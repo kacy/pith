@@ -145,7 +145,7 @@ struct AliasSolve:
 REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
 
 # the builtin methods whose result is a part of their receiver or an argument
-PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,remove,take,reduce,pop,pop_front,remove_at,"
+PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,get_or_insert,remove,take,reduce,pop,pop_front,remove_at,"
 
 ## the E248, E275, E276 and E309 errors for buffers a call, a literal or an
 ## alias shares with another task, over the program rooted at `roots` (the
@@ -172,7 +172,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut at := 0
     while at < queue.len():
         bi := queue[at]
-        at = at + 1
+        at += 1
         queued.insert(bi, false)
         body := af.bodies[bi]
         summary := alias_solve(af, body, false)
@@ -215,9 +215,9 @@ fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
         cn := get_node(child)
         if cn.kind == "param":
             body.initial.insert(child, "p" + k.to_string())
-            k = k + 1
+            k += 1
         elif cn.kind == "body" or cn.kind == "block":
-            alias_collect(af, body, child, false, 0 - 1)
+            alias_collect(af, body, child, false, -1)
     af.bodies.push(body)
 
 # a module's global initializers run once, and each value they build is held
@@ -229,11 +229,11 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
         node := get_node(idx)
         if node.kind == "binding" and node.children.len() > 0:
             value := node.children[node.children.len() - 1]
-            alias_collect(af, body, value, false, 0 - 1)
+            alias_collect(af, body, value, false, -1)
             if node.value.contains(" guard:"):
-                push_alias_event(body, "guarded_init", 0 - 1, value, value, 0 - 1, binding_name(node.value))
+                push_alias_event(body, "guarded_init", -1, value, value, -1, binding_name(node.value))
             else:
-                push_alias_event(body, "escape", 0 - 1, value, value, 0 - 1, "")
+                push_alias_event(body, "escape", -1, value, value, -1, "")
     af.bodies.push(body)
 
 fn push_alias_event(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String):
@@ -253,10 +253,7 @@ fn note_aliasing_guards(af: AliasFlow):
         mut assigned: Map[Int, List[Int]] := {}
         for ev in body.events:
             if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
-                if assigned.contains_key(ev.a):
-                    assigned[ev.a].push(ev.b)
-                else:
-                    assigned.insert(ev.a, [ev.b])
+                assigned.get_or_insert(ev.a, []).push(ev.b)
         for ev in body.events:
             if ev.kind == "guarded":
                 guard := guarded_segment(ev.a)
@@ -283,7 +280,7 @@ fn reads_guard(af: AliasFlow, idx: Int, guard: String, assigned: Map[Int, List[I
 # a value handed to another task. it is refused unless nothing else holds
 # what it holds, so the handoff needs no escape of its own.
 fn push_handoff(body: AliasBody, value: Int, block: Int, what: String):
-    push_alias_event(body, "handoff", 0 - 1, value, value, block, what)
+    push_alias_event(body, "handoff", -1, value, value, block, what)
 
 # each local a spawn's argument reads, outside a closure (which the closure
 # rule judges)
@@ -339,7 +336,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
                 push_task_reads(af, body, value, value, block)
         # the task's result reaches the task that awaits it
         if note_call_targets(af, body, node.children[0]):
-            push_alias_event(body, "task_result", node.children[0], 0 - 1, idx, block, "")
+            push_alias_event(body, "task_result", node.children[0], -1, idx, block, "")
         for child, i in call.children:
             if i == 0 and call.kind == "call" and get_node(child).kind == "ident":
                 continue
@@ -360,11 +357,15 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event(body, "store", target, value, idx, block, "")
     elif kind == "return" and node.children.len() >= 1:
         if in_lambda:
-            push_alias_event(body, "escape", 0 - 1, node.children[0], idx, block, "")
+            push_alias_event(body, "escape", -1, node.children[0], idx, block, "")
         else:
-            push_alias_event(body, "return", 0 - 1, node.children[0], idx, block, "")
+            push_alias_event(body, "return", -1, node.children[0], idx, block, "")
     elif kind == "for_stmt" and node.children.len() >= 3:
         alias_pattern(body, node.children[2], node.children[0], block)
+        if node.children.len() >= 4:
+            iter_tid := c_get_expr_type(node.children[0])
+            if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                alias_pattern(body, node.children[3], node.children[0], block)
     elif (kind == "if_let" or kind == "while_let") and node.children.len() >= 2:
         alias_pattern(body, node.children[0], node.children[1], block)
     elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:
@@ -402,7 +403,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
         # the closure called may keep what it is given
         for child, i in node.children:
             if i >= 1:
-                push_alias_event(body, "escape", 0 - 1, arg_value(child), idx, block, "")
+                push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
         return
     if node.kind == "method_call":
         receiver := node.children[0]
@@ -414,7 +415,16 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
             return
         if rkind == "list" or rkind == "map" or rkind == "set":
             guarded := block >= 0 and guarded_segment(receiver) != ""
-            if STORING_METHODS.contains("," + node.value + ","):
+            if node.value == "extend":
+                if not guarded:
+                    push_alias_event(body, "mutate", receiver, -1, idx, block, "")
+                for child, i in node.children:
+                    if i >= 1 and not content_safe(af, arg_value(child)):
+                        if guarded:
+                            push_guarded_store(af, body, receiver, arg_value(child), idx, block)
+                        else:
+                            push_alias_event(body, "store", receiver, arg_value(child), idx, block, "")
+            elif STORING_METHODS.contains("," + node.value + ","):
                 for child, i in node.children:
                     if i >= 1:
                         if guarded:
@@ -422,12 +432,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
                         else:
                             push_alias_event(body, "store", receiver, arg_value(child), idx, block, "")
             elif COLLECTION_MUTATORS.contains("," + node.value + ",") and not guarded:
-                push_alias_event(body, "mutate", receiver, 0 - 1, idx, block, "")
+                push_alias_event(body, "mutate", receiver, -1, idx, block, "")
             return
         if rkind != "" and BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
             return
     if note_call_targets(af, body, idx):
-        push_alias_event(body, "call", idx, 0 - 1, idx, block, "")
+        push_alias_event(body, "call", idx, -1, idx, block, "")
         return
     # a struct literal keeps nothing, but a guarded field it sets is reached
     # under a lock from then on, so its value must be fresh
@@ -443,7 +453,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
                 elif i - 1 < info.fields.len():
                     fname = info.fields[i - 1]
                 if fname != "" and is_guarded_field(tid, fname):
-                    push_alias_event(body, "guarded_init", 0 - 1, arg_value(child), idx, block, fname)
+                    push_alias_event(body, "guarded_init", -1, arg_value(child), idx, block, fname)
                 elif fname != "" and is_frozen_field(tid, fname):
                     push_alias_event(body, "frozen_init", tid, arg_value(child), idx, block, fname)
         return
@@ -452,7 +462,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
     # arguments.
     if node.kind == "method_call" and receiver_kind(node.children[0]) == "":
         for child in node.children:
-            push_alias_event(body, "escape", 0 - 1, arg_value(child), idx, block, "")
+            push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
 
 # resolve the functions a call may run, recording the body being collected as
 # their caller; false when it runs none the program declares
@@ -469,10 +479,7 @@ fn note_call_targets(af: AliasFlow, body: AliasBody, idx: Int) -> Bool:
                 if get_node(child).kind == "param":
                     params.push(child)
             af.params_of.insert(t, params)
-        if af.callers.contains_key(t):
-            af.callers[t].push(af.bodies.len())
-        else:
-            af.callers.insert(t, [af.bodies.len()])
+        af.callers.get_or_insert(t, []).push(af.bodies.len())
     return true
 
 # the kind of type a node has in every typing the check gave it, or "" when
@@ -745,17 +752,17 @@ fn call_arg(af: AliasFlow, call: Int, target: Int, key: String) -> Int:
     if key == "s":
         if node.kind == "method_call" and node.children.len() > 0:
             return node.children[0]
-        return 0 - 1
+        return -1
     k := parse_integer_string(key.substring(1, key.len()))
     if not af.params_of.contains_key(target):
-        return 0 - 1
+        return -1
     params := af.params_of[target]
     if k >= params.len():
-        return 0 - 1
+        return -1
     for child, i in node.children:
         if i >= 1 and param_for_arg(params, child, i - 1) == params[k]:
             return arg_value(child)
-    return 0 - 1
+    return -1
 
 fn uf_find(st: AliasSolve, l: Int) -> Int:
     if not st.parent.contains_key(l):
@@ -781,10 +788,7 @@ fn uf_union(st: AliasSolve, a: Int, b: Int) -> Bool:
     return true
 
 fn add_local_source(table: Map[Int, List[String]], l: Int, src: String):
-    if table.contains_key(l):
-        push_source(table[l], src)
-    else:
-        table.insert(l, [src])
+    push_source(table.get_or_insert(l, []), src)
 
 fn mark_site(table: Map[Int, Int], l: Int, site: Int):
     if not table.contains_key(l):
@@ -857,12 +861,12 @@ fn apply_call(af: AliasFlow, st: AliasSolve, ev: AliasEvent):
             arg := call_arg(af, call, t, key)
             if arg >= 0:
                 mark_escaped(st, alias_roots(af, st, arg), ev.site)
-        for key in s.stores.keys():
+        for key, val in s.stores:
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue
             guarded := is_guarded_arg(arg, ev.block)
-            for src in s.stores[key]:
+            for src in val:
                 if src == "s" or src.starts_with("p"):
                     value := call_arg(af, call, t, src)
                     if value >= 0:
@@ -876,9 +880,9 @@ fn apply_call(af: AliasFlow, st: AliasSolve, ev: AliasEvent):
 
 fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, escs: {}, direct_mut: {}, direct_esc: {}, guarded_stores: [])
-    for l in body.initial.keys():
+    for l, val in body.initial:
         uf_find(st, l)
-        add_local_source(st.srcs, l, body.initial[l])
+        add_local_source(st.srcs, l, val)
     for ev in body.events:
         if ev.kind == "take" and not af.aliasing_guards.contains_key(guarded_segment(ev.b)):
             # a value taken out of a guard was fresh when it was stored, and
@@ -964,27 +968,24 @@ fn alias_groups(st: AliasSolve) -> AliasGroups:
     g := AliasGroups(own: {}, all: {}, mutated: {}, deep: {}, escaped: {}, members: {})
     for l in st.parent.keys():
         root := uf_find(st, l)
-        if g.members.contains_key(root):
-            g.members[root].push(l)
-        else:
-            g.members.insert(root, [l])
-    for l in st.srcs.keys():
+        g.members.get_or_insert(root, []).push(l)
+    for l, val in st.srcs:
         root := uf_find(st, l)
-        for s in st.srcs[l]:
+        for s in val:
             add_local_source(g.own, root, s)
             add_local_source(g.all, root, s)
-    for l in st.held_srcs.keys():
+    for l, val in st.held_srcs:
         root := uf_find(st, l)
-        for s in st.held_srcs[l]:
+        for s in val:
             add_local_source(g.all, root, s)
-    for l in st.muts.keys():
-        mark_site(g.mutated, uf_find(st, l), st.muts[l])
-    for l in st.deep_muts.keys():
+    for l, val in st.muts:
+        mark_site(g.mutated, uf_find(st, l), val)
+    for l, val in st.deep_muts:
         root := uf_find(st, l)
-        mark_site(g.mutated, root, st.deep_muts[l])
+        mark_site(g.mutated, root, val)
         g.deep.insert(root, true)
-    for l in st.escs.keys():
-        mark_site(g.escaped, uf_find(st, l), st.escs[l])
+    for l, val in st.escs:
+        mark_site(g.escaped, uf_find(st, l), val)
     # a holder reaches everything it holds: their sources are its sources,
     # its escape is theirs, and a change through a part of it may change them
     mut changed := true
@@ -1060,8 +1061,8 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
     mut keys: List[String] := []
     for k in s.stores.keys():
         keys.push(k + "=" + s.stores[k].sort().join(","))
-    for k in consumed.keys():
-        keys.push(k + ":" + consumed[k])
+    for k, val in consumed:
+        keys.push(k + ":" + val)
     s.sig = s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + keys.sort().join(" ")
     return s
 
@@ -1102,8 +1103,8 @@ fn describe_source(af: AliasFlow, src: String) -> String:
         return "the module global '" + source_global_name(src) + "'"
     if src.starts_with("z"):
         return "the frozen field '" + slot_field_name(src) + "'"
-    if src.starts_with("q"):
-        return "the guarded field '" + src.substring(1, src.len()) + "'"
+    if let rest = src.strip_prefix("q"):
+        return "the guarded field '" + rest + "'"
     return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
 
 # what makes a value shared rather than fresh, as a phrase, or ""
@@ -1155,7 +1156,7 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
         for h, i in st.holders:
             if uf_find(st, h) == groups[at]:
                 push_local(groups, uf_find(st, st.held[i]))
-        at = at + 1
+        at += 1
     mut moved: List[String] := []
     for root in groups:
         mut members: List[Int] := [root]
@@ -1194,7 +1195,7 @@ fn used_again(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) ->
     # ancestor that returns after it: nothing outside that one runs after
     # the value.
     mut path: Map[Int, Int] := {}
-    mut limit := 0 - 1
+    mut limit := -1
     mut at := value
     while body.parents.contains_key(at):
         parent := body.parents[at]
@@ -1211,7 +1212,7 @@ fn used_again(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) ->
     collect_subtree(value, inside)
     mut uses: List[Int] := []
     mut closure_uses: List[Int] := []
-    collect_uses(af, body.decl, members, inside, 0 - 1, value, uses, closure_uses)
+    collect_uses(af, body.decl, members, inside, -1, value, uses, closure_uses)
     # a use inside a closure the value is not in may run at any time
     if closure_uses.len() > 0:
         return true
@@ -1313,7 +1314,7 @@ fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
         for h, i in st.holders:
             if uf_find(st, h) == groups[at]:
                 push_local(groups, uf_find(st, st.held[i]))
-        at = at + 1
+        at += 1
     mut propagated: List[String] := []
     for root in groups:
         mut members: List[Int] := [root]
@@ -1469,13 +1470,13 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
             arg := call_arg(af, ev.a, t, key)
             if arg >= 0:
                 report_lock_leak(af, body, st, g, arg, ev.block, "'" + name + "' lets it escape", false)
-        for key in s.stores.keys():
+        for key, val in s.stores:
             container := call_arg(af, ev.a, t, key)
             if container < 0 or is_guarded_arg(container, ev.block) or content_safe(af, container):
                 continue
             if not outlives_block(af, st, g, alias_roots(af, st, container), ev.block):
                 continue
-            for src in s.stores[key]:
+            for src in val:
                 if is_param_source(src):
                     value := call_arg(af, ev.a, t, src)
                     if value >= 0:
@@ -1514,7 +1515,7 @@ fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block
     mut at := 0
     while at < groups.len():
         root := groups[at]
-        at = at + 1
+        at += 1
         if g.members.contains_key(root):
             for m in g.members[root]:
                 if not inside_block(af, block, m):
@@ -1527,16 +1528,12 @@ fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block
 # the first guarded buffer a value holds, as a source, or ""
 fn guarded_source(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots) -> String:
     mut found: List[String] := []
-    for src in r.sources:
-        found.push(src)
-    for src in r.held_sources:
-        found.push(src)
+    found.extend(r.sources)
+    found.extend(r.held_sources)
     for l in r.locals:
-        for src in list_of(g.all, uf_find(st, l)):
-            found.push(src)
+        found.extend(list_of(g.all, uf_find(st, l)))
     for l in r.held_locals:
-        for src in list_of(g.all, uf_find(st, l)):
-            found.push(src)
+        found.extend(list_of(g.all, uf_find(st, l)))
     for src in found:
         if src.starts_with("q") or src.starts_with("t"):
             return src
@@ -1558,7 +1555,7 @@ fn read_only_local(st: AliasSolve, g: AliasGroups, r: Roots, body: AliasBody) ->
         for h, i in st.holders:
             if uf_find(st, h) == groups[at]:
                 push_local(groups, uf_find(st, st.held[i]))
-        at = at + 1
+        at += 1
     for root in groups:
         if g.mutated.contains_key(root) or g.escaped.contains_key(root):
             return false
@@ -1598,10 +1595,10 @@ fn report_alias_errors(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasG
             for src in list_of(g.all, root):
                 if not own.contains(src):
                     report_shared_change(af, body, src, body.decl, "is stored into a value '" + get_node(body.decl).value + "' was handed")
-    for src in st.direct_mut.keys():
-        report_shared_change(af, body, src, st.direct_mut[src], "is changed in place")
-    for src in st.direct_esc.keys():
-        report_shared_change(af, body, src, st.direct_esc[src], "is handed where the checker cannot follow it")
+    for src, val in st.direct_mut:
+        report_shared_change(af, body, src, val, "is changed in place")
+    for src, val in st.direct_esc:
+        report_shared_change(af, body, src, val, "is handed where the checker cannot follow it")
 
 # a module global or a frozen field whose buffer `how` at `site`
 fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, how: String):
@@ -1610,8 +1607,8 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
     if af.reported.contains_key(src):
         return
     at := af.files[body.module] + ":" + get_node(site).line.to_string()
-    if src.starts_with("g"):
-        d := parse_integer_string(src.substring(1, src.len()))
+    if let num = src.strip_prefix("g"):
+        d := parse_integer_string(num)
         if af.skip_globals.contains_key(d):
             return
         af.reported.insert(src, true)

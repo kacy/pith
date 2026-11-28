@@ -10,7 +10,6 @@ from checker_diagnostics import checker_current_file_path, checker_is_reporting,
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
 from errors import Diagnostic
 from scope import get_scope_return_type
-from std.collections import copy_list, copy_map
 from types import get_type_info, get_type_name, is_error_type, is_none_type, TID_BYTES, TID_STRING
 
 # the mutex paths held at the statement being checked: the function's
@@ -61,27 +60,27 @@ pub fn reset_guard_state():
 ## capture a snapshot of all guard and field-modifier checker state.
 pub fn take_guard_snapshot() -> GuardStateSnapshot:
     return GuardStateSnapshot(
-        locked_paths: copy_list(locked_paths),
-        struct_field_guards: copy_map(struct_field_guards),
-        struct_field_frozen: copy_map(struct_field_frozen),
-        struct_field_weak: copy_map(struct_field_weak),
-        struct_field_writes: copy_map(struct_field_writes),
-        shared_field_sites: copy_list(shared_field_sites),
-        shared_field_site_seen: copy_map(shared_field_site_seen),
-        guarded_aliases: copy_map(guarded_aliases),
-        returns_parameter_cache: copy_map(returns_parameter_cache))
+        locked_paths: locked_paths.copy(),
+        struct_field_guards: struct_field_guards.copy(),
+        struct_field_frozen: struct_field_frozen.copy(),
+        struct_field_weak: struct_field_weak.copy(),
+        struct_field_writes: struct_field_writes.copy(),
+        shared_field_sites: shared_field_sites.copy(),
+        shared_field_site_seen: shared_field_site_seen.copy(),
+        guarded_aliases: guarded_aliases.copy(),
+        returns_parameter_cache: returns_parameter_cache.copy())
 
 ## restore guard and field-modifier checker state from a prior snapshot.
 pub fn restore_guard_snapshot(s: GuardStateSnapshot):
-    locked_paths = copy_list(s.locked_paths)
-    struct_field_guards = copy_map(s.struct_field_guards)
-    struct_field_frozen = copy_map(s.struct_field_frozen)
-    struct_field_weak = copy_map(s.struct_field_weak)
-    struct_field_writes = copy_map(s.struct_field_writes)
-    shared_field_sites = copy_list(s.shared_field_sites)
-    shared_field_site_seen = copy_map(s.shared_field_site_seen)
-    guarded_aliases = copy_map(s.guarded_aliases)
-    returns_parameter_cache = copy_map(s.returns_parameter_cache)
+    locked_paths = s.locked_paths.copy()
+    struct_field_guards = s.struct_field_guards.copy()
+    struct_field_frozen = s.struct_field_frozen.copy()
+    struct_field_weak = s.struct_field_weak.copy()
+    struct_field_writes = s.struct_field_writes.copy()
+    shared_field_sites = s.shared_field_sites.copy()
+    shared_field_site_seen = s.shared_field_site_seen.copy()
+    guarded_aliases = s.guarded_aliases.copy()
+    returns_parameter_cache = s.returns_parameter_cache.copy()
 
 ## record that `fname` on struct `tid` is guarded by sibling mutex field `guard`.
 pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
@@ -90,9 +89,7 @@ pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
 ## return the sibling mutex field guarding `fname` on struct `tid`, or "".
 pub fn struct_field_guard_of(tid: Int, fname: String) -> String:
     key := tid.to_string() + "." + fname
-    if struct_field_guards.contains_key(key):
-        return struct_field_guards[key]
-    return ""
+    return struct_field_guards.get_default(key, "")
 
 ## record that `fname` on struct `tid` is declared `frozen`.
 pub fn register_struct_field_frozen(tid: Int, fname: String):
@@ -117,7 +114,7 @@ pub fn push_locked_path(path: String):
 ## pop the innermost mutex path from the active lock stack.
 pub fn pop_locked_path():
     if locked_paths.len() > 0:
-        locked_paths.remove(locked_paths.len() - 1)
+        locked_paths.pop()
 
 ## replace the active lock stack with `next` and return the previous stack.
 pub fn swap_locked_paths(next: List[String]) -> List[String]:
@@ -196,11 +193,9 @@ pub fn locked_path_names(idx: Int) -> List[String]:
     if node.kind == "ident":
         names.push(node.value)
     elif node.kind == "field_access" and node.children.len() == 1:
-        for n in locked_path_names(node.children[0]):
-            names.push(n)
+        names.extend(locked_path_names(node.children[0]))
     elif node.kind == "index" and node.children.len() == 2:
-        for n in locked_path_names(node.children[0]):
-            names.push(n)
+        names.extend(locked_path_names(node.children[0]))
         key := get_node(node.children[1])
         if key.kind == "ident":
             names.push(key.value)
@@ -492,7 +487,7 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 # both checks run after a body is checked, when every expression has a type.
 
 # the methods that change a list, a map or a set in place
-pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,"
+pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
 BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_range,write_word,copy_within,take_bytes,clear,free,"
 
 fn is_frozen_mutator_call(node: Node) -> Bool:
@@ -544,7 +539,7 @@ pub fn holds_shared_buffer_type(tid: Int) -> Bool:
     return buffer_path(tid, seen) != ""
 
 # the builtin methods that hand back part of their receiver
-ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,"
+ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,get_or_insert,"
 
 # the expressions that can read a guarded value: a path, or a call that hands
 # back part of a guarded argument
@@ -638,7 +633,7 @@ fn path_root_node(idx: Int) -> Int:
         return idx
     if (node.kind == "field_access" or node.kind == "index") and node.children.len() >= 1:
         return path_root_node(node.children[0])
-    return 0 - 1
+    return -1
 
 # a name bound inside a `locked` block from a guarded value reaches it for the
 # rest of the block: a local bound to it, a loop variable over it, or a
@@ -654,6 +649,10 @@ fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
         name := guarded_segment(node.children[0])
         if name != "":
             guarded_aliases.insert(node.children[2], name)
+            if node.children.len() >= 4:
+                iter_tid := c_get_expr_type(node.children[0])
+                if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                    guarded_aliases.insert(node.children[3], name)
     elif (node.kind == "if_let" or node.kind == "while_let") and node.children.len() >= 2:
         name := guarded_segment(node.children[1])
         if name != "":
@@ -832,14 +831,14 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
                     return false
             else:
                 return false
-            ci = ci + 1
+            ci += 1
         return true
     return false
 
 fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool) -> Bool:
     node := get_node(idx)
     if node.kind == "block" or node.kind == "body":
-        mut found := 0 - 1
+        mut found := -1
         for child, i in node.children:
             if ast_subtree_contains(child, read_idx):
                 found = i
@@ -862,7 +861,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
                 return false
             if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(stmt, remove_key):
                 cur_base = ""
-            j = j + 1
+            j += 1
         return false
     if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
         for child in node.children:
@@ -893,4 +892,4 @@ fn first_guarded_read(idx: Int) -> Int:
         found := first_guarded_read(child)
         if found >= 0:
             return found
-    return 0 - 1
+    return -1

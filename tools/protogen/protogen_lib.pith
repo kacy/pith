@@ -57,37 +57,37 @@ pub fn lex(src: String) -> List[String]:
     while i < n:
         c := data[i]
         if is_space(c):
-            i = i + 1
+            i += 1
             continue
         if c == 47 and i + 1 < n and data[i + 1] == 47:
             i = i + 2
             while i < n and data[i] != 10:
-                i = i + 1
+                i += 1
             continue
         if c == 47 and i + 1 < n and data[i + 1] == 42:
             i = i + 2
             while i + 1 < n and not (data[i] == 42 and data[i + 1] == 47):
-                i = i + 1
+                i += 1
             i = i + 2
             continue
         if c == 34:
-            i = i + 1
+            i += 1
             start := i
             while i < n and data[i] != 34:
-                i = i + 1
+                i += 1
             toks.push(slice_text(data, start, i))
-            i = i + 1
+            i += 1
             continue
         if is_punct(c):
             toks.push(slice_text(data, i, i + 1))
-            i = i + 1
+            i += 1
             continue
         start := i
         while i < n and is_ident_char(data[i]):
-            i = i + 1
+            i += 1
         if i == start:
             # a stray character we do not tokenize; skip it
-            i = i + 1
+            i += 1
             continue
         toks.push(slice_text(data, start, i))
     return toks
@@ -188,7 +188,7 @@ impl Parser:
 
     fn advance() -> String:
         t := self.peek()
-        self.pos = self.pos + 1
+        self.pos += 1
         return t
 
     fn expect(tok: String) -> Bool!ParseError:
@@ -216,7 +216,7 @@ fn to_int(text: String, fallback: Int) -> Int:
         if c < 48 or c > 57:
             return fallback
         value = (value * 10) + (c - 48)
-        i = i + 1
+        i += 1
     return value
 
 # parse a whole proto3 file into its messages and enums.
@@ -694,7 +694,7 @@ fn topo_sort(messages: List[Message], message_names: List[String]) -> List[Messa
             if ready:
                 ordered.push(m)
                 emitted.push(m.name)
-                remaining = remaining - 1
+                remaining -= 1
                 progress = true
         if not progress:
             for m in messages:
@@ -838,8 +838,7 @@ fn decode_field(f: Field, first: Bool, message_names: List[String], enum_names: 
             out.push("            {fref}.push(r.read_bytes()!)")
         elif is_packable_varint(f.ptype, enum_names):
             out.push("            if tag.wire == WIRE_LEN:")
-            out.push("                for v in r.read_packed_varints()!:")
-            out.push("                    {fref}.push(v)")
+            out.push("                {fref}.extend(r.read_packed_varints()!)")
             out.push("            else:")
             out.push("                {fref}.push(r.read_int64()!)")
         else:
@@ -864,19 +863,20 @@ fn encode_map(mf: MapField, message_names: List[String], enum_names: List[String
     # per-field binding names, so two map fields in one message never share a
     # name across loops of different types.
     k := "k_{mf.name}"
+    v := "v_{mf.name}"
     ew := "ew_{mf.name}"
     kmethod := write_method(mf.key_type, enum_names)
-    out.push("    for {k} in {fref}.keys():")
+    out.push("    for {k}, {v} in {fref}:")
     out.push("        {ew} := writer()")
     out.push("        {ew}.{kmethod}(1, {k}) catch false")
     if is_message(mf.value_type, message_names):
         tn := simple_name(mf.value_type)
-        out.push("        {ew}.write_message(2, encode_{tn}({fref}[{k}])) catch false")
+        out.push("        {ew}.write_message(2, encode_{tn}({v})) catch false")
     else:
         vmethod := write_method(mf.value_type, enum_names)
         if vmethod == "":
             fail parse_fail("map value type '{mf.value_type}' is not supported yet")
-        out.push("        {ew}.{vmethod}(2, {fref}[{k}]) catch false")
+        out.push("        {ew}.{vmethod}(2, {v}) catch false")
     out.push("        w.write_message({num}, {ew}.bytes()) catch false")
     out.push("        {ew}.free()")
     return out
@@ -1012,8 +1012,7 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
     # definitions and generate like any other message.
     wkt_used := used_wkts(pf, message_names_of(pf.messages))!
     all_messages: List[Message] := []
-    for m in pf.messages:
-        all_messages.push(m)
+    all_messages.extend(pf.messages)
     for wkt_name in wkt_used:
         all_messages.push(wkt_message(wkt_name))
     message_names := message_names_of(all_messages)
@@ -1048,8 +1047,7 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
         # each oneof group gets its payload enum + constructors first, so the
         # struct below can name them.
         for o in m.oneofs:
-            for ln in oneof_type_lines(m.name, o, message_names, enum_names):
-                lines.push(ln)
+            lines.extend(oneof_type_lines(m.name, o, message_names, enum_names))
 
         # struct
         if list_has(wkt_used, m.name):
@@ -1094,14 +1092,11 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
         lines.push("pub fn encode_{m.name}(m: {m.name}) -> Bytes:")
         lines.push("    w := writer()")
         for f in m.fields:
-            for ln in encode_field(f, message_names, enum_names)!:
-                lines.push(ln)
+            lines.extend(encode_field(f, message_names, enum_names)!)
         for mf in m.maps:
-            for ln in encode_map(mf, message_names, enum_names)!:
-                lines.push(ln)
+            lines.extend(encode_map(mf, message_names, enum_names)!)
         for o in m.oneofs:
-            for ln in encode_oneof(m.name, o, message_names, enum_names)!:
-                lines.push(ln)
+            lines.extend(encode_oneof(m.name, o, message_names, enum_names)!)
         lines.push("    out := w.bytes()")
         lines.push("    w.free()")
         lines.push("    return out")
@@ -1119,8 +1114,7 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
         lines.push("fn decode_{m.name}_at(data: Bytes, depth: Int) -> {m.name}!ProtoError:")
         lines.push("    if depth > MAX_NESTING_DEPTH:")
         lines.push("        fail nesting_error()")
-        for ln in locals:
-            lines.push(ln)
+        lines.extend(locals)
         lines.push("    r := reader(data)")
         lines.push("    while not r.at_end():")
         lines.push("        tag := r.read_tag()!")
@@ -1129,18 +1123,15 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
         else:
             mut first := true
             for f in m.fields:
-                for ln in decode_field(f, first, message_names, enum_names)!:
-                    lines.push(ln)
+                lines.extend(decode_field(f, first, message_names, enum_names)!)
                 first = false
             for mf in m.maps:
-                for ln in decode_map_field(mf, first, message_names, enum_names):
-                    lines.push(ln)
+                lines.extend(decode_map_field(mf, first, message_names, enum_names))
                 first = false
             for o in m.oneofs:
                 ename := oneof_enum_name(m.name, o)
                 for f in o.fields:
-                    for ln in decode_oneof_field(ename, o.name, f, first, message_names, enum_names):
-                        lines.push(ln)
+                    lines.extend(decode_oneof_field(ename, o.name, f, first, message_names, enum_names))
                     first = false
             lines.push("        else:")
             lines.push("            r.skip(tag.wire)!")
@@ -1148,12 +1139,9 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
         lines.push("")
 
     for svc in pf.services:
-        for ln in gen_service_lines(svc, pf.package):
-            lines.push(ln)
-        for ln in gen_server_lines(svc, pf.package):
-            lines.push(ln)
-        for ln in gen_streaming_server_lines(svc, pf.package):
-            lines.push(ln)
+        lines.extend(gen_service_lines(svc, pf.package))
+        lines.extend(gen_server_lines(svc, pf.package))
+        lines.extend(gen_streaming_server_lines(svc, pf.package))
 
     return strings.join_lines(lines)
 
@@ -1173,7 +1161,7 @@ fn gen_reply_struct_lines(svc: Service, rpc: Rpc) -> List[String]:
 # the stream's own recv: done marks the end of the stream, and a non-OK
 # terminal status or a reset fails, as do bytes that do not decode (INTERNAL).
 fn gen_client_recv_lines(svc: Service, rpc: Rpc) -> List[String]:
-    q := chr(34)
+    q := "\""
     reply := "{svc.name}{rpc.name}Reply"
     resp := rpc.resp_type
     return [
@@ -1192,7 +1180,7 @@ fn gen_client_recv_lines(svc: Service, rpc: Rpc) -> List[String]:
 # the handle structs come first so the client impl can name them.
 fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
-    q := chr(34)
+    q := "\""
     mut svc_path := svc.name
     if pkg != "":
         svc_path = "{pkg}.{svc.name}"
@@ -1203,16 +1191,14 @@ fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
         resp := rpc.resp_type
         derr := "{q}grpc: decode {resp} failed{q}"
         if rpc.server_streaming:
-            for ln in gen_reply_struct_lines(svc, rpc):
-                out.push(ln)
+            out.extend(gen_reply_struct_lines(svc, rpc))
         if rpc.server_streaming and not rpc.client_streaming:
             out.push("# a typed server-stream of {resp} messages from {svc.name}.{rpc.name}.")
             out.push("pub struct {handle}:")
             out.push("    pub inner: grpc.ServerStream")
             out.push("")
             out.push("impl {handle}:")
-            for ln in gen_client_recv_lines(svc, rpc):
-                out.push(ln)
+            out.extend(gen_client_recv_lines(svc, rpc))
             out.push("    # gather and decode every response message.")
             out.push("    pub fn collect() -> List[{resp}]!grpc.GrpcError:")
             out.push("        items: List[{resp}] := []")
@@ -1262,8 +1248,7 @@ fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
             out.push("    # half-close the request stream.")
             out.push("    pub fn close_send() -> Int:")
             out.push("        return self.inner.close_send()")
-            for ln in gen_client_recv_lines(svc, rpc):
-                out.push(ln)
+            out.extend(gen_client_recv_lines(svc, rpc))
             out.push("    # gather and decode every remaining response message.")
             out.push("    pub fn collect() -> List[{resp}]!grpc.GrpcError:")
             out.push("        items: List[{resp}] := []")
@@ -1328,7 +1313,7 @@ fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
 # through memory — which fits bounded streams, not endless ones.
 fn gen_server_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
-    q := chr(34)
+    q := "\""
     mut svc_path := svc.name
     if pkg != "":
         svc_path = "{pkg}.{svc.name}"
@@ -1451,7 +1436,7 @@ fn stream_handler_type(svc: Service, rpc: Rpc) -> String:
 # to end and interactive or endless streams work.
 fn gen_streaming_server_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
-    q := chr(34)
+    q := "\""
     mut svc_path := svc.name
     if pkg != "":
         svc_path = "{pkg}.{svc.name}"

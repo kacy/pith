@@ -39,13 +39,13 @@ fn csv_is_trim_byte(value: Int) -> Bool:
 fn csv_trim_start(data: Bytes, start: Int, end: Int) -> Int:
     mut pos := start
     while pos < end and csv_is_trim_byte(data[pos]):
-        pos = pos + 1
+        pos += 1
     return pos
 
 fn csv_trim_end(data: Bytes, start: Int, end: Int) -> Int:
     mut pos := end
     while pos > start and csv_is_trim_byte(data[pos - 1]):
-        pos = pos - 1
+        pos -= 1
     return pos
 
 fn csv_field_from_bytes(data: Bytes, start: Int, end: Int) -> String:
@@ -67,9 +67,9 @@ fn csv_parse_int_bytes(data: Bytes, start: Int, end: Int) -> Int:
     mut sign := 1
     if data[pos] == 45:
         sign = -1
-        pos = pos + 1
+        pos += 1
     elif data[pos] == 43:
-        pos = pos + 1
+        pos += 1
     if pos >= trimmed_end:
         return 0
     mut value := 0
@@ -82,7 +82,7 @@ fn csv_parse_int_bytes(data: Bytes, start: Int, end: Int) -> Int:
         if value > 922337203685477580 / 10:
             return 0
         value = value * 10 + (digit - 48)
-        pos = pos + 1
+        pos += 1
     return value * sign
 
 fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
@@ -94,7 +94,7 @@ fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
         while scan < trimmed_end - 1:
             if data[scan] == CSV_QUOTE:
                 escaped = true
-            scan = scan + 1
+            scan += 1
         if not escaped:
             return bytes.substring_utf8(data, trimmed_start + 1, trimmed_end - 1) catch ""
     out := bytes.buffer()
@@ -108,7 +108,7 @@ fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
             if c == CSV_QUOTE:
                 if i + 1 < end and data[i + 1] == CSV_QUOTE:
                     out.write_byte(CSV_QUOTE)
-                    i = i + 1
+                    i += 1
                 else:
                     in_quotes = false
             else:
@@ -122,7 +122,7 @@ fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
             else:
                 if quoted:
                     out.write_byte(c)
-        i = i + 1
+        i += 1
     return (out.take_bytes().to_string_utf8() catch "").trim()
 
 fn csv_row_field_count(row: Row) -> Int:
@@ -150,7 +150,7 @@ fn csv_row_bytes(row: Row, index: Int) -> Bytes:
             while scan < trimmed_end - 1:
                 if row.data[scan] == CSV_QUOTE:
                     escaped = true
-                scan = scan + 1
+                scan += 1
             if not escaped:
                 return row.data.slice(trimmed_start + 1, trimmed_end - 1)
         return bytes.from_string_utf8(csv_row_get(row, index))
@@ -174,7 +174,7 @@ fn csv_row_eq_unquoted(row: Row, index: Int, value: String) -> Bool:
     while i < value.len():
         if row.data[trimmed_start + i] != ord(value[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn csv_row_eq(row: Row, index: Int, value: String) -> Bool:
@@ -189,7 +189,7 @@ fn csv_row_to_list(row: Row) -> List[String]:
     mut i := 0
     while i < row.len():
         fields.push(row.get(i))
-        i = i + 1
+        i += 1
     return fields
 
 fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
@@ -205,7 +205,7 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
         if in_quotes:
             if c == CSV_QUOTE:
                 if i + 1 < end and data[i + 1] == CSV_QUOTE:
-                    i = i + 1
+                    i += 1
                 else:
                     in_quotes = false
         else:
@@ -221,7 +221,7 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
                     quoted_fields.push(0)
                 field_start = i + 1
                 quoted = false
-        i = i + 1
+        i += 1
     starts.push(field_start)
     ends.push(end)
     if quoted:
@@ -297,12 +297,12 @@ pub fn fold_bytes[T](data: Bytes, init: T, reducer: fn(T, Row, Int) -> T) -> T:
         if data[i] == CSV_LF:
             mut line_end := i
             if line_end > line_start and data[line_end - 1] == CSV_CR:
-                line_end = line_end - 1
+                line_end -= 1
             if csv_line_has_content(data, line_start, line_end):
                 acc = reducer(acc, csv_row_from_bytes(data, line_start, line_end), row_index)
-                row_index = row_index + 1
+                row_index += 1
             line_start = i + 1
-        i = i + 1
+        i += 1
     if line_start < data.len() and csv_line_has_content(data, line_start, data.len()):
         acc = reducer(acc, csv_row_from_bytes(data, line_start, data.len()), row_index)
     return acc
@@ -414,8 +414,8 @@ pub fn encode_row(row: List[String]) -> String:
     for field in row:
         if csv_field_needs_quoting(field):
             # quote the field: escape internal quotes by doubling them
-            escaped := field.replace(chr(34), chr(34) + chr(34))
-            fields.push(chr(34) + escaped + chr(34))
+            escaped := field.replace("\"", "\"" + "\"")
+            fields.push("\"" + escaped + "\"")
         else:
             fields.push(field)
     return fields.join(",")
@@ -429,30 +429,30 @@ fn parse_row(line: String) -> List[String]:
     while i < line.len():
         c := line[i]
         if in_quotes:
-            if c == chr(34):
+            if c == "\"":
                 # check for escaped quote (doubled)
-                if i + 1 < line.len() and line[i + 1] == chr(34):
-                    current = current + chr(34)
-                    i = i + 1
+                if i + 1 < line.len() and line[i + 1] == "\"":
+                    current = current + "\""
+                    i += 1
                 else:
                     in_quotes = false
             else:
                 current = current + c
         else:
-            if c == chr(34):
+            if c == "\"":
                 in_quotes = true
             elif c == ",":
                 fields.push(current.trim())
                 current = ""
             else:
                 current = current + c
-        i = i + 1
+        i += 1
     fields.push(current.trim())
     return fields
 
 test "csv parses rows and headers":
-    rows := parse("name,score" + chr(10) + "ada,10" + chr(10) + "grace,20")
-    records := parse_with_headers("name,score" + chr(10) + "ada,10" + chr(10) + "grace,20")
+    rows := parse("name,score" + "\n" + "ada,10" + "\n" + "grace,20")
+    records := parse_with_headers("name,score" + "\n" + "ada,10" + "\n" + "grace,20")
 
     assert_eq(rows.len(), 3)
     assert_eq(rows[0][0], "name")
@@ -462,28 +462,28 @@ test "csv parses rows and headers":
     assert_eq(records[1]["score"], "20")
 
 test "csv handles quoted fields":
-    quote := chr(34)
+    quote := "\""
     row := parse(quote + "ada, lovelace" + quote + "," + quote + "quote " + quote + quote + "mark" + quote + quote + quote)
 
     assert_eq(row[0][0], "ada, lovelace")
     assert_eq(row[0][1], "quote " + quote + "mark" + quote)
 
 test "csv encodes rows with escaping":
-    quote := chr(34)
+    quote := "\""
     encoded := encode_row(["ada, lovelace", "quote " + quote + "mark" + quote])
 
     assert_eq(encoded, quote + "ada, lovelace" + quote + "," + quote + "quote " + quote + quote + "mark" + quote + quote + quote)
-    assert_eq(encode([["name", "score"], ["ada", "10"]]), "name,score" + chr(10) + "ada,10")
+    assert_eq(encode([["name", "score"], ["ada", "10"]]), "name,score" + "\n" + "ada,10")
 
 test "csv folds rows without building a table":
-    nl := chr(10)
+    nl := "\n"
     text := "name,score,active" + nl + "ada,10,true" + nl + "grace,20,false"
     summary := fold_bytes(bytes.from_string_utf8(text), "", fn(acc: String, row: Row, index: Int) => acc + index.to_string() + ":" + row.get(0) + ":" + row.get_int(1).to_string() + ":" + csv_test_bool_word(row.eq(2, "true")) + ":" + (row.bytes(0).to_string_utf8() catch "") + ";")
 
     assert_eq(summary, "0:name:0:no:name;1:ada:10:yes:ada;2:grace:20:no:grace;")
 
 test "csv row views match parse for quoted fields":
-    quote := chr(34)
+    quote := "\""
     text := quote + "ada, lovelace" + quote + "," + quote + "quote " + quote + quote + "mark" + quote + quote + quote
     folded := fold_bytes(bytes.from_string_utf8(text), "", fn(acc: String, row: Row, index: Int) => row.get(0) + "|" + row.get(1))
     parsed := parse(text)
@@ -494,7 +494,7 @@ test "csv row views match parse for quoted fields":
     assert_eq(rows[0].bytes(0).to_string_utf8()!, "ada, lovelace")
 
 test "csv fold skips blank lines like parse":
-    nl := chr(10)
+    nl := "\n"
     text := "name" + nl + nl + "ada" + nl + "   " + nl + "grace"
     count := fold_bytes(bytes.from_string_utf8(text), 0, fn(acc: Int, row: Row, index: Int) => acc + 1)
 

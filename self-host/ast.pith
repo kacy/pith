@@ -61,7 +61,7 @@ mut nodes: List[Node] := []
 
 # add a node with children, return its index
 pub fn add_node(kind: String, value: String, children: List[Int], line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, 0 - 1, line, col))
+    nodes.push(Node(kind, value, children, line, col, -1, line, col))
     return nodes.len() - 1
 
 # add a node that also carries written type arguments: `type_args` is the
@@ -74,7 +74,7 @@ pub fn add_node_with_type_args(kind: String, value: String, children: List[Int],
 # add a leaf node (no children), return its index
 pub fn add_leaf(kind: String, value: String, line: Int, col: Int) -> Int:
     mut empty: List[Int] := []
-    nodes.push(Node(kind, value, empty, line, col, 0 - 1, line, col))
+    nodes.push(Node(kind, value, empty, line, col, -1, line, col))
     return nodes.len() - 1
 
 # retrieve a node by index
@@ -91,8 +91,7 @@ pub fn set_node_value(idx: Int, value: String):
 pub fn append_node_child(idx: Int, child: Int):
     n := nodes[idx]
     mut kids: List[Int] := []
-    for c in n.children:
-        kids.push(c)
+    kids.extend(n.children)
     kids.push(child)
     nodes[idx] = Node(n.kind, n.value, kids, n.line, n.col, n.type_args, n.name_line, n.name_col)
 
@@ -151,7 +150,7 @@ pub fn truncate_arena(count: Int):
     if count < 0:
         return
     while nodes.len() > count:
-        nodes.remove(nodes.len() - 1)
+        nodes.pop()
 
 # copy every node from `start` on out of the arena and drop them from it,
 # so they can be put back at another position with append_relocated_nodes.
@@ -164,7 +163,7 @@ pub fn take_nodes_from(start: Int) -> List[Node]:
     mut i := start
     while i < nodes.len():
         taken.push(nodes[i])
-        i = i + 1
+        i += 1
     truncate_arena(start)
     return taken
 
@@ -200,7 +199,7 @@ pub fn from_import_names(value: String) -> List[String]:
         if i + 2 < parts.len() and parts[i + 1] == "as":
             i = i + 3
         else:
-            i = i + 1
+            i += 1
     return names
 
 ## the name each of from_import_names is bound under in the importing
@@ -216,7 +215,7 @@ pub fn from_import_name_aliases(value: String) -> List[String]:
         else:
             if parts[i].len() > 0:
                 aliases.push("")
-            i = i + 1
+            i += 1
     return aliases
 
 # `from m import f as g` reaches f the way `import m` would, through a
@@ -230,9 +229,7 @@ pub fn from_import_alias_receiver(alias: String) -> String:
 
 ## the `as` name behind a from_import_alias_receiver spelling, or "".
 pub fn from_import_alias_of_receiver(receiver: String) -> String:
-    if receiver.starts_with("__as_"):
-        return receiver.substring(5, receiver.len())
-    return ""
+    return receiver.strip_prefix("__as_").unwrap_or("")
 
 # ---------------------------------------------------------------
 # shared AST conventions (pub unwrapping, names, imports)
@@ -279,12 +276,11 @@ pub fn parse_import_spec(idx: Int) -> ImportSpec:
     mut empty_names: List[String] := []
     mut empty_aliases: List[String] := []
     if inner.kind == "import":
-        as_pos := inner.value.index_of(" as ")
         mut mod_path := inner.value
         mut alias := ""
-        if as_pos >= 0:
-            mod_path = inner.value.substring(0, as_pos)
-            alias = inner.value.substring(as_pos + 4, inner.value.len())
+        if let parts = inner.value.split_once(" as "):
+            mod_path = parts.0
+            alias = parts.1
         else:
             dot := mod_path.last_index_of(".")
             if dot >= 0:
@@ -293,12 +289,11 @@ pub fn parse_import_spec(idx: Int) -> ImportSpec:
                 alias = mod_path
         return ImportSpec("import", mod_path, alias, false, empty_names, empty_aliases)
     if inner.kind == "from_import":
-        space_pos := inner.value.index_of(" ")
         mut mod_path := inner.value
         mut rest := ""
-        if space_pos >= 0:
-            mod_path = inner.value.substring(0, space_pos)
-            rest = inner.value.substring(space_pos + 1, inner.value.len()).trim()
+        if let parts = inner.value.split_once(" "):
+            mod_path = parts.0
+            rest = parts.1.trim()
         if rest == "*":
             return ImportSpec("from_import", mod_path, "", true, empty_names, empty_aliases)
         return ImportSpec("from_import", mod_path, "", false, from_import_names(inner.value), from_import_name_aliases(inner.value))

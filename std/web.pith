@@ -230,7 +230,7 @@ CAPACITY_BODY := "server at capacity"
 # response can only improve on the reset, never replace it, so the operator's
 # signal is the refusal counter rather than anything the client reports.
 fn refuse_conn(fd: Int):
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     head := "HTTP/1.1 503 Service Unavailable" + crlf + "Content-Type: text/plain" + crlf + "Content-Length: " + CAPACITY_BODY.len().to_string() + crlf + "Retry-After: 1" + crlf + "Connection: close" + crlf + crlf
     tcp.write_all(fd, head + CAPACITY_BODY) catch 0
     tcp_close(fd)
@@ -286,16 +286,12 @@ impl Request:
 
     # a value an earlier middleware attached, or "" when nothing did.
     fn value(key: String) -> String:
-        if self.values.contains_key(key):
-            return self.values[key]
-        return ""
+        return self.values.get_default(key, "")
 
     # the value of a path parameter, e.g. req.param("id") for a `/users/:id`
     # route. returns "" when the route has no such parameter.
     fn param(name: String) -> String:
-        if self.params.contains_key(name):
-            return self.params[name]
-        return ""
+        return self.params.get_default(name, "")
 
     # the value of a query-string parameter, or "" when it is absent.
     fn query(name: String) -> String:
@@ -418,8 +414,7 @@ pub fn bare() -> App:
 # App builder pure: adding a route never mutates an App someone else is holding.
 fn with_route(routes: List[Route], route: Route) -> List[Route]:
     mut out: List[Route] := []
-    for existing in routes:
-        out.push(existing)
+    out.extend(routes)
     out.push(route)
     return out
 
@@ -428,8 +423,7 @@ fn with_route(routes: List[Route], route: Route) -> List[Route]:
 # with_route, just for the middleware list.
 fn with_mw(middleware: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse], mw: fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse) -> List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse]:
     mut out: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse] := []
-    for existing in middleware:
-        out.push(existing)
+    out.extend(middleware)
     out.push(mw)
     return out
 
@@ -566,7 +560,7 @@ pub fn is_local_path(target: String) -> Bool:
         byte := ord(target[i])
         if byte < 32 or byte == 127:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # A 303 to `target` when `is_local_path` accepts it, and to `fallback`
@@ -620,7 +614,7 @@ fn path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
     while i < prefix_parts.len():
         if not http.segment_matches(parts[i], prefix_parts[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # the middleware onion for a path split into `parts`: app-wide first, then any
@@ -747,7 +741,7 @@ fn dispatch(router: Router, req: http.HttpRequestBytes) -> http.HttpResponse:
                 return run_route(router, route, req, parts)
             if is_head and get_index < 0 and route.method == "GET":
                 get_index = i
-        i = i + 1
+        i += 1
     if get_index >= 0:
         return run_route(router, router.routes[get_index], req, parts)
     allow := allowed_methods(router, parts, false)
@@ -907,8 +901,8 @@ impl App:
     # and 404 for anything outside root.
     fn static(prefix: String, root: String) -> App:
         mut base := prefix
-        while base.ends_with("/"):
-            base = base.substring(0, base.len() - 1)
+        while let next = base.strip_suffix("/"):
+            base = next
         files := fn(req: Request) => http.serve_dir(req.raw, root, req.param("path"))
         return self.get(base + "/*path", files)
 
@@ -945,8 +939,7 @@ impl App:
     fn group(prefix: String, mw: fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse) -> App:
         r := self.current_router()
         mut out: List[Scoped] := []
-        for existing in r.scoped:
-            out.push(existing)
+        out.extend(r.scoped)
         out.push(Scoped(prefix, http.path_segments(prefix), mw))
         return App(config: self.config, router: Router(r.routes, r.middleware, out))
 
@@ -989,7 +982,7 @@ impl App:
                 # the drain beginning, not a failure to back off from.
                 if shutdown.requested():
                     break
-                failures = failures + 1
+                failures += 1
                 tcp.back_off_after_accept_failure(failures, accepted.err)!
                 continue
             failures = 0
@@ -1042,7 +1035,7 @@ impl App:
             if accepted.is_err:
                 if shutdown.requested():
                     break
-                failures = failures + 1
+                failures += 1
                 # a give-up here leaves the config open on purpose: nothing
                 # drains on this path, and a task already mid-handshake still
                 # reads the certificate and key out of the registry.
@@ -1079,7 +1072,7 @@ fn get_body(port: Int, path: String) -> String:
         return ""
     fd := connected.ok
     tcp.set_timeout(fd, 2000)
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     tcp.write(fd, "GET " + path + " HTTP/1.1" + crlf + "Host: localhost" + crlf + "Connection: close" + crlf + crlf) catch 0
     return read_response_body(fd)
 
@@ -1091,13 +1084,13 @@ fn get_body_with_content_type(port: Int, path: String, content_type: String) -> 
         return ""
     fd := connected.ok
     tcp.set_timeout(fd, 2000)
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     tcp.write(fd, "GET " + path + " HTTP/1.1" + crlf + "Host: localhost" + crlf + "Content-Type: " + content_type + crlf + "Connection: close" + crlf + crlf) catch 0
     return read_response_body(fd)
 
 # read a whole response off a socket and return only the body.
 fn read_response_body(fd: Int) -> String:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := tcp.read(fd, 65536) catch ""
     tcp.close(fd)
     split := raw.index_of(crlf + crlf)
@@ -1228,7 +1221,7 @@ fn request_with_body(body: String) -> Request:
     return Request(raw, {}, "/users", {})
 
 test "web.parse decodes a valid json body into a typed struct":
-    dq := chr(34)
+    dq := "\""
     body := chr(123) + dq + "name" + dq + ":" + dq + "ada" + dq + "," + dq + "age" + dq + ":36" + chr(125)
     parsed := parse[ParsedUser](request_with_body(body))
     assert(parsed.is_ok)
@@ -1257,7 +1250,7 @@ test "the default app serves /metrics and records the request counter":
     # scraping /metrics returns the prometheus text with the auto-recorded counter.
     metrics_text := get_body(port, "/metrics")
     assert(metrics_text.contains("# TYPE http_server_requests_total counter"))
-    assert(metrics_text.contains("route=" + chr(34) + "/obs-ping" + chr(34)))
+    assert(metrics_text.contains("route=" + "\"" + "/obs-ping" + "\""))
 
 test "a bare app has no observability middleware and no /metrics":
     app := bare().get("/", ping)
@@ -1528,7 +1521,7 @@ fn accepted_pairs(port: Int, count: Int, clients: List[Int]) -> List[Int]:
         accepted := tcp.accept(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i = i + 1
+        i += 1
     tcp_close(listener)
     return served
 
@@ -1575,7 +1568,7 @@ test "an accepted tls connection is in the drain count before its handshake star
         accepted := tls.accept_socket(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i = i + 1
+        i += 1
     for fd in served:
         spawn_tls_conn(app, listener, fd)
     # a connection still mid-handshake when a shutdown lands is a client waiting
@@ -1605,19 +1598,19 @@ fn hold_connection_slots(n: Int):
     mut taken := 0
     while taken < n:
         assert(claim_connection_slot(server_config()))
-        taken = taken + 1
+        taken += 1
 
 # hand `n` slots back, undoing hold_connection_slots.
 fn drop_connection_slots(n: Int):
     mut given := 0
     while given < n:
         release_connection_slot()
-        given = given + 1
+        given += 1
 
 # send a request on an already-connected socket and return the response body.
 # the peer is a socket this test accepted itself, so there is nothing to connect.
 fn request_on(fd: Int, path: String) -> String:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     tcp.write(fd, "GET " + path + " HTTP/1.1" + crlf + "Host: localhost" + crlf + "Connection: close" + crlf + crlf) catch 0
     return read_response_body(fd)
 
@@ -1763,7 +1756,7 @@ test "an app serves with the config it carries":
     port := 18996
     spawn serve_bg(app, port)
     sleep(200)
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     fd := tcp.connect("127.0.0.1", port)!
     tcp.set_timeout(fd, 2000)
     tcp.write(fd, "POST / HTTP/1.1" + crlf + "Host: localhost" + crlf + "Content-Length: 10" + crlf + crlf + "0123456789")!

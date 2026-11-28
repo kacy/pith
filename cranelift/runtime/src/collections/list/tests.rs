@@ -620,3 +620,63 @@ fn list_clear_empties_storage_before_releasing_elements() {
         pith_list_release(list);
     }
 }
+
+#[test]
+fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
+    unsafe {
+        // pop_opt on int list distinguishes Some(0) from empty None
+        let nums = pith_list_new(8, 0);
+        assert_eq!(pith_list_pop_opt(nums), 0);
+        assert_eq!(pith_list_pop_opt(bogus_list()), 0);
+        pith_list_push_value(nums, 42);
+        pith_list_push_value(nums, 0);
+        let opt_zero = pith_list_pop_opt(nums);
+        assert_ne!(opt_zero, 0);
+        assert_eq!(*(opt_zero as *const i64), 1);
+        assert_eq!(*((opt_zero as *const i64).add(1)), 0);
+        crate::runtime_core::pith_struct_release(opt_zero);
+        let opt_42 = pith_list_pop_opt(nums);
+        assert_ne!(opt_42, 0);
+        assert_eq!(*(opt_42 as *const i64), 1);
+        assert_eq!(*((opt_42 as *const i64).add(1)), 42);
+        crate::runtime_core::pith_struct_release(opt_42);
+        assert_eq!(pith_list_pop_opt(nums), 0);
+
+        // extend adopts src's tag onto empty untagged dst, and supports self-extend
+        let dst = pith_list_new(8, 0);
+        let src = pith_list_new(8, 1); // CString
+        let s1 = crate::pith_copy_bytes_to_cstring(b"alpha");
+        let s2 = crate::pith_copy_bytes_to_cstring(b"beta");
+        pith_list_push_value_owned(src, s1 as i64);
+        pith_list_push_value_owned(src, s2 as i64);
+        pith_list_extend(dst, src);
+        assert_eq!(pith_list_len(dst), 2);
+        pith_list_extend(dst, dst);
+        assert_eq!(pith_list_len(dst), 4);
+        // invalid handle extend is a safe no-op
+        pith_list_extend(bogus_list(), src);
+        pith_list_extend(dst, bogus_list());
+
+        // copy clones independently and retains heap elements
+        let copied = PithList {
+            ptr: pith_list_copy(dst.ptr as i64) as *mut (),
+        };
+        assert_eq!(pith_list_len(copied), 4);
+        pith_list_clear_value(dst);
+        assert_eq!(pith_list_len(dst), 0);
+        assert_eq!(pith_list_len(copied), 4);
+        assert_eq!(pith_list_get_value(copied, 0), s1 as i64);
+
+        // invalid copy returns an empty valid list
+        let bad_copy = PithList {
+            ptr: pith_list_copy(12345) as *mut (),
+        };
+        assert_eq!(pith_list_len(bad_copy), 0);
+
+        pith_list_release(bad_copy);
+        pith_list_release(copied);
+        pith_list_release(dst);
+        pith_list_release(src);
+        pith_list_release(nums);
+    }
+}

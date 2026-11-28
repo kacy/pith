@@ -15,7 +15,7 @@ from std.pith.lexer import Token, lex
 # the value of one digit in `base`, or -1 when the character is not one
 fn literal_digit_value(c: String, base: Int) -> Int:
     code := ord(c)
-    mut value := 0 - 1
+    mut value := -1
     if code >= 48 and code <= 57:
         value = code - 48
     elif code >= 97 and code <= 102:
@@ -23,7 +23,7 @@ fn literal_digit_value(c: String, base: Int) -> Int:
     elif code >= 65 and code <= 70:
         value = code - 55
     if value >= base:
-        return 0 - 1
+        return -1
     return value
 
 ## the magnitude an integer literal's token text spells: decimal digits, or
@@ -66,7 +66,7 @@ pub fn int_literal_magnitude(text: String) -> (Int, Bool):
         if digit < 0 or magnitude < 0 or magnitude > limit or (magnitude == limit and digit > rest):
             return (0, true)
         magnitude = magnitude.wrapping_mul(base).wrapping_add(digit)
-        i = i + 1
+        i += 1
     return (magnitude, false)
 
 ## the value of an integer literal's text, which may start with `-`, as the
@@ -189,7 +189,7 @@ pub fn pop_tokens():
     _tok_cols = top.cols
     _tok_offsets = top.offsets
     _tok_lens = top.lens
-    _tok_stack.remove(_tok_stack.len() - 1)
+    _tok_stack.pop()
 
 # the largest source file the compiler reads. the front end holds a few
 # hundred bytes per token, so a 16 MiB file dense with tokens already
@@ -213,6 +213,5 @@ pub fn lex_all(src: String) -> List[Token]:
     if src.len() <= max_source_bytes:
         return lex(src)
     mut refused: List[Token] := [Token("err", "source file too large: {src.len()} bytes, and the limit is {max_source_bytes} (16 MiB)", 1, 1, 0, 0)]
-    for tok in lex(""):
-        refused.push(tok)
+    refused.extend(lex(""))
     return refused

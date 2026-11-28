@@ -243,7 +243,7 @@ fn normalize_path(path: String) -> String:
     return "/" + path
 
 fn quoted_filename(name: String) -> String:
-    return chr(34) + name + chr(34)
+    return "\"" + name + "\""
 
 fn fallback_download_name(file_path: String) -> String:
     name := path_mod.base(file_path)
@@ -281,22 +281,13 @@ pub fn content_type_for_path(file_path: String) -> String:
     return content_type_for_extension(path_mod.ext(file_path).to_lower())
 
 fn copy_headers_map(headers: Map[String, String]) -> Map[String, String]:
-    mut copied: Map[String, String] := {}
-    for key in headers:
-        copied.insert(key, headers[key])
-    return copied
+    return headers.copy()
 
 fn copy_string_list(items: List[String]) -> List[String]:
-    mut copied: List[String] := []
-    for item in items:
-        copied.push(item)
-    return copied
+    return items.copy()
 
 fn copy_header_fields(items: List[HeaderField]) -> List[HeaderField]:
-    mut copied: List[HeaderField] := []
-    for item in items:
-        copied.push(item)
-    return copied
+    return items.copy()
 
 fn header_fields_without(items: List[HeaderField], name: String) -> List[HeaderField]:
     mut copied: List[HeaderField] := []
@@ -332,13 +323,11 @@ fn parse_cookie_map(header_value: String) -> Map[String, String]:
         entry := part.trim()
         if entry == "":
             continue
-        eq := entry.index_of("=")
-        if eq <= 0:
-            continue
-        name := entry.substring(0, eq).trim()
-        value := entry.substring(eq + 1, entry.len()).trim()
-        if name != "":
-            cookies.insert(name, value)
+        if let kv = entry.split_once("="):
+            name := kv.0.trim()
+            value := kv.1.trim()
+            if name != "":
+                cookies.insert(name, value)
     return cookies
 
 fn append_cookie_header(existing: String, name: String, value: String) -> String:
@@ -384,7 +373,7 @@ fn output_file_writer(file: FileStream) -> BufferedBytesWriter:
     return file.buffered_bytes_writer_chunked(HTTP_FILE_STREAM_CHUNK_SIZE)
 
 fn trim_quotes(value: String) -> String:
-    if value.len() >= 2 and value[0] == chr(34) and value[value.len() - 1] == chr(34):
+    if value.len() >= 2 and value[0] == "\"" and value[value.len() - 1] == "\"":
         return value.substring(1, value.len() - 1)
     return value
 
@@ -415,7 +404,7 @@ fn bytes_starts_with_at(data: Bytes, start: Int, needle: Bytes) -> Bool:
     while i < needle.len():
         if data[start + i] != needle[i]:
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn find_bytes(data: Bytes, start: Int, needle: Bytes) -> Int:
@@ -425,7 +414,7 @@ fn find_bytes(data: Bytes, start: Int, needle: Bytes) -> Int:
     while pos + needle.len() <= data.len():
         if bytes_starts_with_at(data, pos, needle):
             return pos
-        pos = pos + 1
+        pos += 1
     return -1
 
 # cap how many parts a single multipart/form-data body may contain, so a crafted
@@ -445,7 +434,7 @@ fn multipart_header_bounds(data: Bytes, start: Int) -> List[Int]:
             return [i, 4]
         if b == 10 and i + 1 < n and data[i + 1] == 10:
             return [i, 2]
-        i = i + 1
+        i += 1
     return []
 
 fn parse_header_text_map(text: String) -> Map[String, String]:
@@ -457,12 +446,12 @@ fn parse_header_text_map(text: String) -> Map[String, String]:
         line := scanned.slice.text.trim()
         if line == "":
             continue
-        colon := line.index_of(":")
-        if colon <= 0:
-            continue
-        name := line.substring(0, colon).trim()
-        value := line.substring(colon + 1, line.len()).trim()
-        result = header_with(result, name, value)
+        if let kv = line.split_once(":"):
+            if kv.0.len() == 0:
+                continue
+            name := kv.0.trim()
+            value := kv.1.trim()
+            result = header_with(result, name, value)
     return result
 
 # the next boundary delimiter from `start`, with the line ending before it,
@@ -532,9 +521,9 @@ fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
     return parts
 
 fn multipart_content_disposition(part: MultipartPart) -> String:
-    mut out := "form-data; name=" + chr(34) + part.name + chr(34)
+    mut out := "form-data; name=" + "\"" + part.name + "\""
     if part.filename != "":
-        out = out + "; filename=" + chr(34) + part.filename + chr(34)
+        out = out + "; filename=" + "\"" + part.filename + "\""
     return out
 
 fn multipart_random_boundary() -> String!:
@@ -542,7 +531,7 @@ fn multipart_random_boundary() -> String!:
     return "pith-boundary-" + id.replace("-", "")
 
 fn encode_multipart(parts: List[MultipartPart], boundary: String) -> Bytes!:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     out := bytes.buffer()
     errdefer out.free()
     for part in parts:
@@ -550,10 +539,10 @@ fn encode_multipart(parts: List[MultipartPart], boundary: String) -> Bytes!:
         out.write_string_utf8("Content-Disposition: " + multipart_content_disposition(part) + crlf)!
         if part.content_type != "":
             out.write_string_utf8("Content-Type: " + part.content_type + crlf)!
-        for key in part.headers:
+        for key, val in part.headers:
             if header_key_matches(key, "Content-Disposition") or header_key_matches(key, "Content-Type"):
                 continue
-            out.write_string_utf8(key + ": " + part.headers[key] + crlf)!
+            out.write_string_utf8(key + ": " + val + crlf)!
         out.write_string_utf8(crlf)!
         out.write(part.body)!
         out.write_string_utf8(crlf)!
@@ -569,20 +558,20 @@ fn header_key_matches(left: String, right: String) -> Bool:
     while i < left.len():
         if ascii_lower(ord(left[i])) != ascii_lower(ord(right[i])):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn header_lookup(headers: Map[String, String], name: String) -> String:
-    for key in headers:
+    for key, val in headers:
         if header_key_matches(key, name):
-            return headers[key]
+            return val
     return ""
 
 fn header_without(headers: Map[String, String], name: String) -> Map[String, String]:
     mut copied: Map[String, String] := {}
-    for key in headers:
+    for key, val in headers:
         if not header_key_matches(key, name):
-            copied.insert(key, headers[key])
+            copied.insert(key, val)
     return copied
 
 fn header_with(headers: Map[String, String], name: String, value: String) -> Map[String, String]:
@@ -603,8 +592,8 @@ fn form_component_encode(input: String) -> String:
 
 fn form_encode_fields(fields: Map[String, String]) -> String:
     mut pairs: List[String] := []
-    for key in fields:
-        pairs.push(form_component_encode(key) + "=" + form_component_encode(fields[key]))
+    for key, val in fields:
+        pairs.push(form_component_encode(key) + "=" + form_component_encode(val))
     return pairs.join("&")
 
 # Splits a request path into its non-empty segments, so "/a//b/" and "/a/b"
@@ -669,7 +658,7 @@ pub fn path_is_clean(path: String) -> Bool:
             if dot_segment_dots(path, start, i) > 0:
                 return false
             start = i + 1
-        i = i + 1
+        i += 1
     return true
 
 # the canonical form of a request path, as net/http's ServeMux computes it: a
@@ -693,20 +682,20 @@ pub fn clean_path(path: String) -> String:
             continue
         if dots == 2:
             if depth > 0:
-                depth = depth - 1
+                depth -= 1
             continue
         if depth < kept.len():
             kept[depth] = part
         else:
             kept.push(part)
-        depth = depth + 1
+        depth += 1
     if depth == 0:
         return "/"
     mut out := ""
     mut i := 0
     while i < depth:
         out = out + "/" + kept[i]
-        i = i + 1
+        i += 1
     if path.ends_with("/"):
         out = out + "/"
     return out
@@ -718,7 +707,7 @@ pub fn clean_path(path: String) -> String:
 pub fn segments_match(path_parts: List[String], pattern_parts: List[String]) -> Bool:
     mut fixed := pattern_parts.len()
     if fixed > 0 and pattern_parts[fixed - 1].starts_with("*"):
-        fixed = fixed - 1
+        fixed -= 1
         if path_parts.len() < fixed:
             return false
     elif path_parts.len() != fixed:
@@ -728,7 +717,7 @@ pub fn segments_match(path_parts: List[String], pattern_parts: List[String]) -> 
         pat := pattern_parts[i]
         if not pat.starts_with(":") and not segment_matches(path_parts[i], pat):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # the value of the parameter `name` in a path that segments_match accepted,
@@ -747,9 +736,9 @@ pub fn segment_param(path_parts: List[String], pattern_parts: List[String], name
                 mut j := i
                 while j < path_parts.len():
                     rest.push(url_mod.decode_path(path_parts[j]))
-                    j = j + 1
+                    j += 1
                 return rest.join("/")
-        i = i + 1
+        i += 1
     return ""
 
 fn route_match_path(path: String, pattern: String) -> Bool:
@@ -811,10 +800,7 @@ pub fn parse_form(text: String) -> Map[String, List[String]]:
     return values
 
 fn add_form_value(values: Map[String, List[String]], key: String, value: String):
-    if values.contains_key(key):
-        values[key].push(value)
-    else:
-        values.insert(key, [value])
+    values.get_or_insert(key, []).push(value)
 
 # the media type of a Content-Type value, lowercased, without its parameters.
 fn media_type(content_type: String) -> String:
@@ -851,12 +837,12 @@ pub struct BasicAuth:
 
 # `value` as an http quoted-string, with any quote or backslash escaped.
 fn quoted_string(value: String) -> String:
-    return chr(34) + value.replace(chr(92), chr(92) + chr(92)).replace(chr(34), chr(92) + chr(34)) + chr(34)
+    return "\"" + value.replace("\\", "\\" + "\\").replace("\"", "\\" + "\"") + "\""
 
 # a 401 that asks for basic credentials for `realm` (rfc 7617), the answer a
 # handler gives when basic_auth fails or the credentials are wrong.
 pub fn basic_auth_challenge(realm: String) -> HttpResponse:
-    return unauthorized_response().header("WWW-Authenticate", "Basic realm=" + quoted_string(realm) + ", charset=" + chr(34) + "UTF-8" + chr(34))
+    return unauthorized_response().header("WWW-Authenticate", "Basic realm=" + quoted_string(realm) + ", charset=" + "\"" + "UTF-8" + "\"")
 
 fn parse_json_or_fail(text: String) -> Int!:
     handle := json_mod.parse(text)
@@ -877,17 +863,17 @@ fn find_byte(data: Bytes, start: Int, value: Int) -> Int:
     while i < data.len():
         if data[i] == value:
             return i
-        i = i + 1
+        i += 1
     return -1
 fn trim_ascii_start(data: Bytes, start: Int, end: Int) -> Int:
     mut i := start
     while i < end and (data[i] == 32 or data[i] == 9):
-        i = i + 1
+        i += 1
     return i
 fn trim_ascii_end(data: Bytes, start: Int, end: Int) -> Int:
     mut i := end
     while i > start and (data[i - 1] == 32 or data[i - 1] == 9):
-        i = i - 1
+        i -= 1
     return i
 fn trim_trailing_cr(data: Bytes, start: Int, end: Int) -> Int:
     if end > start and data[end - 1] == 13:
@@ -900,7 +886,7 @@ fn header_name_matches(data: Bytes, start: Int, end: Int, name: String) -> Bool:
     while i < name.len():
         if ascii_lower(data[start + i]) != ascii_lower(ord(name[i])):
             return false
-        i = i + 1
+        i += 1
     return true
 # ===============================================================
 # Request Parsing
@@ -910,8 +896,8 @@ fn header_name_matches(data: Bytes, start: Int, end: Int, name: String) -> Bool:
 # this is the lenient string parser behind the packed api; it validates
 # nothing. requests read off the wire go through parse_request_head instead.
 pub fn parse_request(raw: String) -> String:
-    nl := chr(10)
-    cr := chr(13)
+    nl := "\n"
+    cr := "\r"
     sep := chr(31)
     mut header_part := raw
     mut req_body := ""
@@ -948,7 +934,7 @@ pub fn parse_request(raw: String) -> String:
                 elif sp2 < 0:
                     sp2 = ri
                     break
-            ri = ri + 1
+            ri += 1
         if sp1 > 0:
             meth = request_line.substring(0, sp1)
         if sp1 >= 0 and sp2 > sp1:
@@ -967,7 +953,7 @@ pub fn parse_request(raw: String) -> String:
             if qi + 1 < fp_len:
                 req_query = full_path.substring(qi + 1, fp_len)
             break
-        qi = qi + 1
+        qi += 1
     # pack fields
     mut p := meth
     p = p + sep
@@ -992,19 +978,19 @@ fn request_line_end(raw_head: Bytes) -> Int:
             if i > 0 and byte_eq(raw_head, i - 1, 13):
                 return i - 1
             return i
-        i = i + 1
+        i += 1
     return raw_head.len()
 fn headers_block_bounds(raw_head: Bytes) -> List[Int]:
     mut start := request_line_end(raw_head)
     if start < raw_head.len():
-        start = start + 1
+        start += 1
         if start < raw_head.len() and byte_eq(raw_head, start, 10):
-            start = start + 1
+            start += 1
     mut end := raw_head.len()
     if end >= 2 and byte_eq(raw_head, end - 2, 13) and byte_eq(raw_head, end - 1, 10):
         end = end - 2
     elif end >= 1 and byte_eq(raw_head, end - 1, 10):
-        end = end - 1
+        end -= 1
     return [start, end]
 fn request_line_field_bytes(raw_head: Bytes, field_index: Int) -> Bytes:
     line_end := request_line_end(raw_head)
@@ -1019,9 +1005,9 @@ fn request_line_field_bytes(raw_head: Bytes, field_index: Int) -> Bytes:
         if at_end or at_space:
             if field == field_index:
                 return raw_head.slice(field_start, pos)
-            field = field + 1
+            field += 1
             field_start = pos + 1
-        pos = pos + 1
+        pos += 1
     return bytes.empty()
 fn request_target_bytes(raw_head: Bytes) -> Bytes:
     return request_line_field_bytes(raw_head, 1)
@@ -1067,7 +1053,7 @@ fn header_value_bytes(raw_head: Bytes, name: String) -> Bytes:
                 if value_bounds.len() == 2:
                     return hdrs.slice(value_bounds[0], value_bounds[1])
             line_start = pos + 1
-        pos = pos + 1
+        pos += 1
     return bytes.empty()
 
 # the value of every `name` field in a request head, joined with ", " in the
@@ -1078,7 +1064,7 @@ fn header_value_bytes(raw_head: Bytes, name: String) -> Bytes:
 # read only a few fields.
 fn head_header_value(raw_head: Bytes, name: String) -> String:
     hdrs := headers_bytes(raw_head)
-    mut first_start := 0 - 1
+    mut first_start := -1
     mut first_end := 0
     mut joined := ""
     mut combined := false
@@ -1230,7 +1216,7 @@ fn list_has_token(data: Bytes, start: Int, end: Int, token: String) -> Bool:
     while item < end:
         mut item_end := item
         while item_end < end and data[item_end] != 44:
-            item_end = item_end + 1
+            item_end += 1
         token_start := trim_ascii_start(data, item, item_end)
         if header_name_matches(data, token_start, trim_ascii_end(data, token_start, item_end), token):
             return true
@@ -1264,7 +1250,7 @@ fn is_field_name(name: String) -> Bool:
     while i < name.len():
         if not is_tchar(ord(name[i])):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn is_digit(b: Int) -> Bool:
@@ -1292,7 +1278,7 @@ fn valid_host(data: Bytes, start: Int, end: Int) -> Bool:
     while i < end:
         if not is_host_byte(data[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # data[start..end] equals `text`, byte for byte.
@@ -1303,7 +1289,7 @@ fn bytes_equal_text(data: Bytes, start: Int, end: Int, text: String) -> Bool:
     while i < text.len():
         if data[start + i] != ord(text[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # the offset past the empty lines at `start`, each one LF or CRLF.
@@ -1311,7 +1297,7 @@ fn skip_empty_lines(data: Bytes, start: Int) -> Int:
     mut pos := start
     while pos < data.len():
         if data[pos] == 10:
-            pos = pos + 1
+            pos += 1
         elif data[pos] == 13 and pos + 1 < data.len() and data[pos + 1] == 10:
             pos = pos + 2
         else:
@@ -1342,7 +1328,7 @@ fn parse_content_length(data: Bytes, start: Int, end: Int) -> Int!:
         if value > DECIMAL_INT_MAX_DIV10 or (value == DECIMAL_INT_MAX_DIV10 and digit > DECIMAL_INT_MAX_LAST_DIGIT):
             fail bad_request("Content-Length overflows")
         value = value * 10 + digit
-        pos = pos + 1
+        pos += 1
     return value
 
 # what the field lines of a head say about its framing and its connection,
@@ -1369,7 +1355,7 @@ struct FieldScan:
 fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
     n := head.len()
     mut pos := start
-    mut content_length := 0 - 1
+    mut content_length := -1
     mut host_count := 0
     mut host_valid := true
     mut te_seen := false
@@ -1394,13 +1380,13 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
             # obs-fold, or whitespace before the first field (rfc 9112 2.2, 5.2)
             fail bad_request("folded or indented header field")
         while pos < n and is_tchar(head[pos]):
-            pos = pos + 1
+            pos += 1
         name_end := pos
         if name_end == line_start or pos >= n or head[pos] != 58:
             fail bad_request("malformed header field")
-        pos = pos + 1
+        pos += 1
         while pos < n and (head[pos] == 32 or head[pos] == 9):
-            pos = pos + 1
+            pos += 1
         value_start := pos
         mut value_end := pos
         while true:
@@ -1415,16 +1401,16 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
                 fail bad_request("bare CR in a header field")
             if is_ctl(c):
                 fail bad_request("control character in a header field")
-            pos = pos + 1
+            pos += 1
             if c != 32 and c != 9:
                 value_end = pos
         if head[pos] == 13:
-            pos = pos + 1
-        pos = pos + 1
+            pos += 1
+        pos += 1
 
         name_len := name_end - line_start
         if name_len == 4 and header_name_matches(head, line_start, name_end, "host"):
-            host_count = host_count + 1
+            host_count += 1
             if not valid_host(head, value_start, value_end):
                 host_valid = false
         elif name_len == 14 and header_name_matches(head, line_start, name_end, "content-length"):
@@ -1440,12 +1426,12 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
             while item <= value_end:
                 mut item_end := item
                 while item_end < value_end and head[item_end] != 44:
-                    item_end = item_end + 1
+                    item_end += 1
                 coding_start := trim_ascii_start(head, item, item_end)
                 coding_end := trim_ascii_end(head, coding_start, item_end)
                 if coding_end > coding_start:
                     if header_name_matches(head, coding_start, coding_end, "chunked"):
-                        te_chunked_count = te_chunked_count + 1
+                        te_chunked_count += 1
                         te_last_chunked = true
                     else:
                         te_other = true
@@ -1480,30 +1466,30 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
     # request-line = method SP request-target SP HTTP-version (rfc 9112 3)
     mut pos := 0
     while pos < n and is_tchar(head[pos]):
-        pos = pos + 1
+        pos += 1
     method_end := pos
     if method_end == 0 or pos >= n or head[pos] != 32:
         fail bad_request("malformed request line")
-    pos = pos + 1
+    pos += 1
     target_start := pos
     while pos < n and head[pos] > 32 and head[pos] != 127:
-        pos = pos + 1
+        pos += 1
     target_end := pos
     if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
         fail TARGET_LIMIT_MESSAGE
     if target_end == target_start or pos >= n or head[pos] != 32:
         fail bad_request("malformed request line")
-    pos = pos + 1
+    pos += 1
     if not is_http_version(head, pos):
         fail bad_request("malformed http version")
     major := head[pos + 5] - 48
     minor := head[pos + 7] - 48
     pos = pos + 8
     if pos < n and head[pos] == 13:
-        pos = pos + 1
+        pos += 1
     if pos >= n or head[pos] != 10:
         fail bad_request("malformed request line")
-    pos = pos + 1
+    pos += 1
     if major != 1:
         fail VERSION_MESSAGE
 
@@ -1511,8 +1497,8 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
     is_connect := bytes_equal_text(head, 0, method_end, "CONNECT")
     mut path_start := target_start
     mut path_end := target_end
-    mut authority_start := 0 - 1
-    mut authority_end := 0 - 1
+    mut authority_start := -1
+    mut authority_end := -1
     first := head[target_start]
     if is_connect:
         # authority-form, and only for CONNECT
@@ -1530,23 +1516,23 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
         # absolute-form: http or https, then the authority, which replaces Host
         mut i := target_start
         while i < target_end and head[i] != 58:
-            i = i + 1
+            i += 1
         scheme_matches := header_name_matches(head, target_start, i, "http") or header_name_matches(head, target_start, i, "https")
         if not scheme_matches or i + 3 > target_end or head[i + 1] != 47 or head[i + 2] != 47:
             fail bad_request("malformed request target")
         authority_start = i + 3
         mut j := authority_start
         while j < target_end and head[j] != 47 and head[j] != 63:
-            j = j + 1
+            j += 1
         authority_end = j
         if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
             fail bad_request("malformed request target authority")
         path_start = authority_end
-    mut query_start := 0 - 1
+    mut query_start := -1
     if not is_connect:
         mut q := path_start
         while q < target_end and head[q] != 63:
-            q = q + 1
+            q += 1
         path_end = q
         if q < target_end:
             query_start = q + 1
@@ -1683,16 +1669,16 @@ impl HttpRequestBytes:
     fn raw_headers() -> List[HeaderField]:
         mut items := head_raw_headers(self.head)
         if self.header_map.len() > 0:
-            for key in self.header_map:
+            for key, val in self.header_map:
                 items = header_fields_without(items, key)
-                items.push(HeaderField(key, self.header_map[key]))
+                items.push(HeaderField(key, val))
         return items
     # every header field as a map with lowercase names, repeated fields
     # combined as header() combines them.
     fn header_fields() -> Map[String, String]:
         mut fields := head_header_fields(self.head)
-        for key in self.header_map:
-            fields.insert(key.to_lower(), self.header_map[key])
+        for key, val in self.header_map:
+            fields.insert(key.to_lower(), val)
         return fields
     fn header_or(name: String, fallback: String) -> String:
         value := self.header(name) catch ""
@@ -1716,8 +1702,8 @@ impl HttpRequestBytes:
     fn form() -> Map[String, List[String]]:
         values := body_form_values(self)
         query_values := parse_form(self.query_text)
-        for key in query_values:
-            for value in query_values[key]:
+        for key, val in query_values:
+            for value in val:
                 add_form_value(values, key, value)
         return values
     # the form values of the request body only: an urlencoded or multipart
@@ -1745,10 +1731,9 @@ impl HttpRequestBytes:
         if not ascii_starts_with_ci(header, "Basic "):
             fail "no basic credentials in the Authorization header"
         decoded := encoding.b64_decode(header.substring(6, header.len()).trim())!.to_string_utf8()!
-        colon := decoded.index_of(":")
-        if colon < 0:
-            fail "basic credentials have no colon"
-        return BasicAuth(decoded.substring(0, colon), decoded.substring(colon + 1, decoded.len()))
+        if let creds = decoded.split_once(":"):
+            return BasicAuth(creds.0, creds.1)
+        fail "basic credentials have no colon"
     # the token from an `Authorization: Bearer <token>` header. fails when the
     # header is missing or names another scheme, which is the shape an auth
     # guard wants: `token := req.bearer_token() catch: return unauthorized`.
@@ -1776,9 +1761,7 @@ impl HttpRequestBytes:
         if self.query_map.contains_key(name):
             return self.query_map[name]
         params := query_params_map_from_string(self.query_text)
-        if params.contains_key(name):
-            return params[name]
-        return ""
+        return params.get_default(name, "")
     fn query_param_or(name: String, fallback: String) -> String:
         value := self.query_param(name) catch ""
         if value == "":
@@ -1790,9 +1773,7 @@ impl HttpRequestBytes:
         return parse_cookie_map(self.header_or("Cookie", ""))
     fn cookie(name: String) -> String!:
         cookies := self.cookies()!
-        if cookies.contains_key(name):
-            return cookies[name]
-        return ""
+        return cookies.get_default(name, "")
     fn cookie_or(name: String, fallback: String) -> String:
         value := self.cookie(name) catch ""
         if value == "":
@@ -1911,7 +1892,7 @@ fn source_wait_bytes(src: ByteSource) -> Int!:
 # the next line through its LF, at most `cap` bytes before it. at end of stream
 # it is whatever arrived, which then has no LF.
 fn source_read_line(src: ByteSource, cap: Int) -> Bytes!:
-    nl := bytes.from_string_utf8(chr(10))
+    nl := bytes.from_string_utf8("\n")
     if src.use_tls:
         return read_until_including_from_tls(src.conn, nl, cap)
     return src.reader.read_until_bytes_including_bounded(nl, cap)
@@ -1942,7 +1923,7 @@ fn ascii_starts_with_ci(text: String, prefix: String) -> Bool:
     while i < prefix.len():
         if ascii_lower(ord(text[i])) != ascii_lower(ord(prefix[i])):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn is_ascii_string(text: String) -> Bool:
@@ -1950,7 +1931,7 @@ fn is_ascii_string(text: String) -> Bool:
     while i < text.len():
         if ord(text[i]) >= 128:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # the end of the content on a chunked-body line, before its required CRLF
@@ -1975,7 +1956,7 @@ fn hex_digit_value(b: Int) -> Int:
         return b - 55
     if b >= 97 and b <= 102:
         return b - 87
-    return 0 - 1
+    return -1
 
 # the size on a chunk-size line (rfc 9112 7.1): hex digits, then optional
 # extensions after a ";", which are checked for control bytes and ignored.
@@ -1990,17 +1971,17 @@ fn chunk_size_from_line(line: Bytes) -> Int!:
         if value > CHUNK_SIZE_MAX_DIV16:
             fail bad_request("chunk size overflows")
         value = value * 16 + digit
-        pos = pos + 1
+        pos += 1
     if pos == 0:
         fail bad_request("malformed chunk size")
     while pos < end and (line[pos] == 32 or line[pos] == 9):
-        pos = pos + 1
+        pos += 1
     if pos < end and line[pos] != 59:
         fail bad_request("malformed chunk size")
     while pos < end:
         if is_ctl(line[pos]):
             fail bad_request("control character in a chunk extension")
-        pos = pos + 1
+        pos += 1
     return value
 
 # true at the empty line that ends a chunked body. a trailer field before it
@@ -2011,14 +1992,14 @@ fn chunk_trailer_ends(line: Bytes, trailers: Map[String, String]) -> Bool!:
         return true
     mut pos := 0
     while pos < end and is_tchar(line[pos]):
-        pos = pos + 1
+        pos += 1
     name_end := pos
     if pos == 0 or pos >= end or line[pos] != 58:
         fail bad_request("malformed trailer field")
     while pos < end:
         if is_ctl(line[pos]):
             fail bad_request("control character in a trailer field")
-        pos = pos + 1
+        pos += 1
     value_start := trim_ascii_start(line, name_end + 1, end)
     value_end := trim_ascii_end(line, value_start, end)
     name := decode_utf8(line.slice(0, name_end)) catch ""
@@ -2132,7 +2113,7 @@ fn sep_end_from(data: Bytes, start: Int, sep: Bytes) -> Int:
         return io.head_end(data, start)
     at := bytes.index_of(data.slice(start, data.len()), sep)
     if at < 0:
-        return 0 - 1
+        return -1
     return start + at + sep.len()
 
 # `cap` bounds the bytes read before the separator, so a tls peer that
@@ -2272,8 +2253,8 @@ struct ResponseHead:
 fn response_failure(message: String) -> String:
     if message == "unexpected eof" or message == "http: chunked body ended early":
         return RESPONSE_BODY_EOF_MESSAGE
-    if message.starts_with(BAD_REQUEST_PREFIX):
-        return RESPONSE_PREFIX + message.substring(BAD_REQUEST_PREFIX.len(), message.len())
+    if let rest = message.strip_prefix(BAD_REQUEST_PREFIX):
+        return RESPONSE_PREFIX + rest
     if message == INCOMPLETE_HEAD_MESSAGE:
         return RESPONSE_INCOMPLETE_MESSAGE
     if message == HEADER_LIMIT_MESSAGE:
@@ -2316,13 +2297,13 @@ fn parse_response_head(raw: Bytes, method: String) -> ResponseHead!:
     mut pos := 12
     if pos < n and head[pos] == 32:
         # the reason phrase: text, spaces and tabs (rfc 9112 4)
-        pos = pos + 1
+        pos += 1
         while pos < n and head[pos] != 10 and head[pos] != 13:
             if is_ctl(head[pos]):
                 fail RESPONSE_PREFIX + "control character in the reason phrase"
-            pos = pos + 1
+            pos += 1
     if pos < n and head[pos] == 13:
-        pos = pos + 1
+        pos += 1
     if pos >= n:
         fail RESPONSE_INCOMPLETE_MESSAGE
     if head[pos] != 10:
@@ -2373,7 +2354,7 @@ fn read_response_head_from(src: ByteSource, method: String, head_limit: Int) -> 
         parsed := parse_response_head(raw, method)!
         if parsed.status >= 200 or parsed.status == 101:
             return parsed
-        interim = interim + 1
+        interim += 1
         if interim >= MAX_INTERIM_RESPONSES:
             fail "http: too many interim responses"
     fail NO_RESPONSE_MESSAGE
@@ -2463,9 +2444,9 @@ fn req_field(req: String, n: Int) -> String:
         if char_eq(req, pos, sep):
             if field == n:
                 return req.substring(start, pos)
-            field = field + 1
+            field += 1
             start = pos + 1
-        pos = pos + 1
+        pos += 1
     if field == n:
         return req.substring(start, req_len)
     return ""
@@ -2506,7 +2487,7 @@ pub fn get_header(req: String, name: String) -> String:
                 if char_eq(line, ci, ":"):
                     colon = ci
                     break
-                ci = ci + 1
+                ci += 1
             if colon > 0:
                 hname := line.substring(0, colon).trim().to_lower()
                 if hname == target:
@@ -2517,9 +2498,7 @@ pub fn get_header(req: String, name: String) -> String:
 # looks up one query parameter in a packed request string.
 pub fn get_query_param(req: String, name: String) -> String:
     params := query_params_map_from_string(req_field(req, 2))
-    if params.contains_key(name):
-        return params[name]
-    return ""
+    return params.get_default(name, "")
 # ===============================================================
 # Response Building
 # ===============================================================
@@ -2654,7 +2633,7 @@ pub fn http_date(unix_seconds: Int) -> String:
 # the Date field every server response carries (rfc 9110 6.6.1), through its
 # CRLF. it is formatted at most once a second per task, so a busy connection
 # reads the clock per request but formats the date once a second.
-threadlocal mut date_cache_second: Int := 0 - 1
+threadlocal mut date_cache_second: Int := -1
 threadlocal mut date_cache_field: String := ""
 
 fn current_date_field() -> String:
@@ -2792,8 +2771,8 @@ impl HttpResponse:
         if next_raw.len() == 0:
             if self.content_type != "":
                 next_raw.push(HeaderField("Content-Type", self.content_type))
-            for key in self.headers:
-                next_raw.push(HeaderField(key, self.headers[key]))
+            for key, val in self.headers:
+                next_raw.push(HeaderField(key, val))
             for cookie in self.set_cookie_headers:
                 next_raw.push(HeaderField("Set-Cookie", cookie))
         next_raw.push(HeaderField(name, value))
@@ -2885,9 +2864,9 @@ impl HttpResponse:
             return []
         if header_key_matches(name, "Content-Type") and self.content_type != "":
             return [self.content_type]
-        for key in self.headers:
+        for key, val in self.headers:
             if header_key_matches(key, name):
-                return [self.headers[key]]
+                return [val]
         return []
 
     fn body_bytes() -> Bytes:
@@ -2921,7 +2900,7 @@ impl HttpResponse:
 # the way out so a crafted value degrades to a harmless single-line header. the
 # common case, a value with no control bytes, returns the string untouched.
 fn strip_header_controls(text: String) -> String:
-    if text.index_of(chr(13)) < 0 and text.index_of(chr(10)) < 0 and text.index_of(chr(0)) < 0:
+    if text.index_of("\r") < 0 and text.index_of("\n") < 0 and text.index_of(chr(0)) < 0:
         return text
     out := bytes.buffer()
     mut i := 0
@@ -2929,7 +2908,7 @@ fn strip_header_controls(text: String) -> String:
         b := ord(text[i])
         if b != 13 and b != 10 and b != 0:
             out.write_byte(b) catch 0
-        i = i + 1
+        i += 1
     return out.take_bytes().to_string_utf8() catch ""
 
 # serialize the head of a response written outside a keep-alive serve loop: a
@@ -2956,7 +2935,7 @@ fn is_decimal_text(text: String) -> Bool:
         b := ord(text[i])
         if b < 48 or b > 57:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # write the field that frames a response body (rfc 9112 6.3), through its
@@ -3078,9 +3057,9 @@ impl StreamedHttpResponse:
             return []
         if header_key_matches(name, "Content-Type") and self.content_type != "":
             return [self.content_type]
-        for key in self.headers:
+        for key, val in self.headers:
             if header_key_matches(key, name):
-                return [self.headers[key]]
+                return [val]
         return []
 
     fn cookies() -> List[String]:
@@ -3775,7 +3754,7 @@ fn read_head_line_bounded(reader: BufferedReader, cap: Int) -> String!:
     return ""
 
 fn read_request_from_buffered_string(reader: BufferedReader) -> HttpRequestBytes!:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     request_line := read_head_line_bounded(reader, MAX_HEADER_BYTES)!
     if request_line == "":
         return empty_request()
@@ -3926,7 +3905,7 @@ fn bytes_have_text(data: Bytes, at: Int, text: String, fold: Bool) -> Bool:
             got = ascii_lower(got)
         if want != got:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # true when `data` starts with the byte values in `signature`.
@@ -3937,7 +3916,7 @@ fn bytes_have_prefix(data: Bytes, signature: List[Int]) -> Bool:
     while i < signature.len():
         if data[i] != signature[i]:
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn is_sniff_space(b: Int) -> Bool:
@@ -3957,7 +3936,7 @@ fn looks_like_json(data: Bytes, at: Int, end: Int) -> Bool:
         return false
     mut i := at + 1
     while i < end and is_sniff_space(data[i]):
-        i = i + 1
+        i += 1
     if i >= end:
         return false
     next := data[i]
@@ -3981,7 +3960,7 @@ pub fn detect_content_type(data: Bytes) -> String:
         return "text/plain; charset=utf-8"
     mut at := 0
     while at < end and is_sniff_space(data[at]):
-        at = at + 1
+        at += 1
     for tag in HTML_SNIFF_TAGS:
         if bytes_have_text(data, at, tag, true) and at + tag.len() < end:
             after := data[at + tag.len()]
@@ -4009,7 +3988,7 @@ pub fn detect_content_type(data: Bytes) -> String:
     while i < end:
         if is_binary_byte(data[i]):
             return MIME_BINARY
-        i = i + 1
+        i += 1
     if at < end and looks_like_json(data, at, end):
         return MIME_JSON
     return "text/plain; charset=utf-8"
@@ -4077,7 +4056,7 @@ fn month_number(name: String) -> Int:
     while i < months.len():
         if months[i] == name:
             return i + 1
-        i = i + 1
+        i += 1
     return -1
 
 # unix seconds for a calendar date and an "hh:mm:ss" clock, or a failure when
@@ -4133,7 +4112,7 @@ fn etag_list_matches(list: String, etag: String, weak_ok: Bool) -> Bool:
     while i < list.len():
         b := ord(list[i])
         if b == 32 or b == 9 or b == 44:
-            i = i + 1
+            i += 1
             continue
         mut is_weak := false
         if i + 1 < list.len() and b == 87 and ord(list[i + 1]) == 47:
@@ -4268,7 +4247,7 @@ fn byteranges_body(src: ContentSource, plan: RangePlan, content_type: String, bo
         out.write_string_utf8("--" + boundary + "\r\nContent-Type: " + content_type + "\r\nContent-Range: " + content_range(plan.starts[i], plan.lengths[i], src.size) + "\r\n\r\n")!
         out.write(source_range(src, plan.starts[i], plan.lengths[i])!)!
         out.write_string_utf8("\r\n")!
-        i = i + 1
+        i += 1
     out.write_string_utf8("--" + boundary + "--\r\n")!
     return out.take_bytes()
 
@@ -4389,7 +4368,7 @@ pub fn send_chunked_response_head(writer: BufferedBytesWriter, response: HttpRes
 pub fn send_chunked_response_bytes(writer: BufferedBytesWriter, data: Bytes) -> Int!:
     if data.is_empty():
         return 0
-    crlf := bytes.from_string_utf8(chr(13) + chr(10))
+    crlf := bytes.from_string_utf8("\r" + "\n")
     chunk_size := bytes.from_string_utf8(lower_hex_int(data.len()))
     mut written := 0
     written = written + writer.write_all_bytes(chunk_size.concat(crlf))!
@@ -4404,7 +4383,7 @@ pub fn send_chunked_response_text(writer: BufferedBytesWriter, data: String) -> 
 
 # finishes a chunked response body.
 pub fn finish_chunked_response(writer: BufferedBytesWriter) -> Int!:
-    tail := bytes.from_string_utf8("0" + chr(13) + chr(10) + chr(13) + chr(10))
+    tail := bytes.from_string_utf8("0" + "\r" + "\n" + "\r" + "\n")
     mut written := writer.write_all_bytes(tail)!
     writer.flush()!
     return written
@@ -4453,7 +4432,7 @@ fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
                     name := line_text.substring(0, colon).trim()
                     mut i := 0
                     while i < names.len() and not header_key_matches(names[i], name):
-                        i = i + 1
+                        i += 1
                     if i < names.len():
                         result.remove(names[i])
                         names[i] = name
@@ -4461,7 +4440,7 @@ fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
                         names.push(name)
                     result.insert(name, line_text.substring(colon + 1, line_text.len()).trim())
             line_start = pos + 1
-        pos = pos + 1
+        pos += 1
     return result
 
 # every Set-Cookie value in a response head, in the order they arrived.
@@ -4485,7 +4464,7 @@ fn response_set_cookie_headers(raw_head: Bytes) -> List[String]:
                         value_end := trim_ascii_end(hdrs, value_start, line_end)
                         result.push(decode_utf8(hdrs.slice(value_start, value_end)) catch "")
             line_start = pos + 1
-        pos = pos + 1
+        pos += 1
     return result
 
 # every header field in a response or request head, in wire order, preserving
@@ -4511,7 +4490,7 @@ fn head_raw_headers(raw_head: Bytes) -> List[HeaderField]:
                         value_end := trim_ascii_end(hdrs, value_start, line_end)
                         result.push(HeaderField(name, decode_utf8(hdrs.slice(value_start, value_end)) catch ""))
             line_start = pos + 1
-        pos = pos + 1
+        pos += 1
     return result
 
 # parses a raw http response payload into a structured response. the head is
@@ -4706,7 +4685,7 @@ fn method_expects_body(method: String) -> Bool:
 # of its own. an empty Accept-Encoding is kept, since it asks for no encoding
 # (rfc 9110 12.5.3). a field name that is not a token fails the request.
 fn request_head_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     out := bytes.buffer()
     errdefer out.free()
     # one pass over the names for everything the head asks about them, since
@@ -4775,7 +4754,7 @@ fn request_head_bytes(req: ClientRequest, target: String, connection: String, ac
 fn request_body_bytes(req: ClientRequest) -> Bytes:
     if not request_sends_chunked(req):
         return req.body
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     if req.body.is_empty():
         return bytes.from_string_utf8("0" + crlf + crlf)
     out := bytes.buffer_with_capacity(req.body.len() + 32)
@@ -4920,7 +4899,7 @@ struct WireConn:
 # closes its handle when dropped, so a placeholder must use a handle that is
 # never issued.
 fn no_tls_config() -> tls.Config:
-    return tls.Config(0 - 1)
+    return tls.Config(-1)
 
 fn plain_wire(stream: TcpStream, key: String) -> WireConn:
     return WireConn(stream, stream.buffered_bytes_reader_chunked(4096), stream.buffered_bytes_writer(), tls.no_conn(), false, key, 0, false)
@@ -5003,7 +4982,7 @@ fn send_request_following_redirects(req: ClientRequest) -> HttpResponse!:
         if redirects_left <= 0 or not redirect_status(resp.status):
             return resp
         current = redirect_request(current, resp)!
-        redirects_left = redirects_left - 1
+        redirects_left -= 1
 
 fn send_request_following_redirects_with_tls_config(req: ClientRequest, tls_config: tls.Config) -> HttpResponse!:
     mut current := req
@@ -5013,7 +4992,7 @@ fn send_request_following_redirects_with_tls_config(req: ClientRequest, tls_conf
         if redirects_left <= 0 or not redirect_status(resp.status):
             return resp
         current = redirect_request(current, resp)!
-        redirects_left = redirects_left - 1
+        redirects_left -= 1
 
 # the tls send path shared by send_tls_with_config and its traced wrapper: force
 # tls on, then dispatch to the plain-host redirect path or a single sni request.
@@ -5136,7 +5115,7 @@ fn send_request_following_redirects_into(req: ClientRequest, writer: BufferedByt
             resp = send_request_wire_into(current, current.host, no_tls_config(), writer, current.redirect_limit > 0)!
         if redirects_left <= 0 or not redirect_status(resp.status):
             return resp
-        redirects_left = redirects_left - 1
+        redirects_left -= 1
         current = streamed_redirect_request(current, resp, redirects_left)!
 
 fn send_request_following_redirects_into_with_tls_config(req: ClientRequest, tls_config: tls.Config, writer: BufferedBytesWriter) -> StreamedHttpResponse!:
@@ -5150,7 +5129,7 @@ fn send_request_following_redirects_into_with_tls_config(req: ClientRequest, tls
             resp = send_request_wire_into(current, current.host, no_tls_config(), writer, current.redirect_limit > 0)!
         if redirects_left <= 0 or not redirect_status(resp.status):
             return resp
-        redirects_left = redirects_left - 1
+        redirects_left -= 1
         current = streamed_redirect_request(current, resp, redirects_left)!
 
 # the TLS SNI hostname to present and verify for `req`: `req.server_name` when
@@ -5177,9 +5156,9 @@ impl ClientRequest:
     # every value set for `name` in insertion order (case-insensitive).
     fn header_values(name: String) -> List[String]:
         mut values: List[String] := []
-        for key in self.headers:
+        for key, val in self.headers:
             if header_key_matches(key, name):
-                values.push(self.headers[key])
+                values.push(val)
         for item in self.extra_headers:
             if header_key_matches(item.name, name):
                 values.push(item.value)
@@ -5217,8 +5196,8 @@ impl ClientRequest:
 
     fn query_params(values: Map[String, String]) -> ClientRequest:
         mut next := self
-        for key in values:
-            next = next.query_param(key, values[key])
+        for key, val in values:
+            next = next.query_param(key, val)
         return next
 
     fn body_text(text: String) -> ClientRequest:
@@ -5432,8 +5411,8 @@ struct ConnPool:
 impl Drop for ConnPool:
     fn drop():
         locked self.mu:
-            for key in self.idle:
-                for c in self.idle[key]:
+            for _, val in self.idle:
+                for c in val:
                     if not c.use_tls:
                         tcp_close(c.stream.fd)
 
@@ -5673,7 +5652,7 @@ fn is_loopback_ipv4(name: String) -> Bool:
             if c < 48 or c > 57:
                 return false
             value = value * 10 + (c - 48)
-            i = i + 1
+            i += 1
         if value > 255:
             return false
     return true
@@ -5702,17 +5681,17 @@ fn proxy_for(proxy: String, no_proxy: String, host: String, port: Int) -> String
         if entry == "*":
             return ""
         # a port follows a bracketed ipv6 address, or the one colon of a name
-        mut entry_port := 0 - 1
+        mut entry_port := -1
         if entry.starts_with("["):
             close := entry.index_of("]")
             if close > 0:
                 rest := entry.substring(close + 1, entry.len())
-                if rest.starts_with(":"):
-                    entry_port = parse_int(rest.substring(1, rest.len())) catch (0 - 1)
+                if let stripped = rest.strip_prefix(":"):
+                    entry_port = parse_int(stripped) catch (-1)
                 entry = entry.substring(1, close)
         elif entry.index_of(":") >= 0 and entry.index_of(":") == entry.last_index_of(":"):
             colon := entry.index_of(":")
-            entry_port = parse_int(entry.substring(colon + 1, entry.len())) catch (0 - 1)
+            entry_port = parse_int(entry.substring(colon + 1, entry.len())) catch (-1)
             entry = entry.substring(0, colon)
         if entry_port >= 0 and entry_port != port:
             continue
@@ -5729,9 +5708,9 @@ fn proxy_for(proxy: String, no_proxy: String, host: String, port: Int) -> String
 fn apply_route_proxy_auth(req: ClientRequest, route: ClientRoute) -> ClientRequest:
     if route.tunnel and (header_lookup(req.headers, "Proxy-Authorization") != "" or header_fields_has(req.extra_headers, "Proxy-Authorization")):
         mut next_headers: Map[String, String] := {}
-        for k in req.headers:
+        for k, val in req.headers:
             if k.to_lower() != "proxy-authorization":
-                next_headers.insert(k, req.headers[k])
+                next_headers.insert(k, val)
         return ClientRequest(req.method, req.host, req.port, req.path, next_headers, req.body, req.use_tls, req.timeout_ms, req.redirect_limit, req.max_response_body_bytes, req.server_name, header_fields_without(req.extra_headers, "Proxy-Authorization"))
     if route.absolute and route.proxy_auth != "" and header_lookup(req.headers, "Proxy-Authorization") == "":
         return req.header("Proxy-Authorization", route.proxy_auth)
@@ -5742,7 +5721,7 @@ fn apply_route_proxy_auth(req: ClientRequest, route: ClientRoute) -> ClientReque
 fn connect_tunnel_request_bytes(req: ClientRequest, proxy_auth: String) -> Bytes:
     authority := host_header_value(req.host, 0, false) + ":" + req.port.to_string()
     safe_authority := strip_header_controls(authority)
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     mut head := "CONNECT " + safe_authority + " HTTP/1.1" + crlf + "Host: " + safe_authority + crlf
     if proxy_auth != "":
         head = head + "Proxy-Authorization: " + strip_header_controls(proxy_auth) + crlf
@@ -5760,8 +5739,8 @@ fn open_tunnel(stream: TcpStream, req: ClientRequest, proxy_auth: String) -> Int
     stream.write_all_bytes(connect_tunnel_request_bytes(req, proxy_auth))!
     buf := bytes.buffer()
     defer buf.free()
-    mut prev := 0 - 1
-    mut prev2 := 0 - 1
+    mut prev := -1
+    mut prev2 := -1
     mut done := false
     while not done:
         if buf.len() > MAX_RESPONSE_HEADER_BYTES:
@@ -5914,16 +5893,16 @@ impl Client:
         locked self.pool.mu:
             idle = self.pool.idle
             self.pool.idle = {}
-        for key in idle:
-            for c in idle[key]:
+        for _, val in idle:
+            for c in val:
                 wire_close(c)
 
     # how many idle connections the client holds.
     fn idle_connections() -> Int:
         locked self.pool.mu:
             mut total := 0
-            for key in self.pool.idle:
-                total = total + self.pool.idle[key].len()
+            for _, val in self.pool.idle:
+                total = total + val.len()
             return total
 
     # send `req` and return as soon as the response head arrives, leaving the body
@@ -6037,7 +6016,7 @@ impl Client:
             if hops >= self.max_redirects:
                 fail "http: stopped after {self.max_redirects} redirects"
             current = redirect_request(current, resp)!
-            hops = hops + 1
+            hops += 1
         fail "http: redirect loop ended"
 
     # one exchange for `req` on an idle connection to its origin, or a new
@@ -6207,8 +6186,7 @@ impl Client:
                 mut oldest_key := ""
                 mut oldest_idx := 0
                 mut oldest_since := 9223372036854775807
-                for k in self.pool.idle:
-                    bucket := self.pool.idle[k]
+                for k, bucket in self.pool.idle:
                     total = total + bucket.len()
                     mut bi := 0
                     while bi < bucket.len():
@@ -6216,7 +6194,7 @@ impl Client:
                             oldest_since = bucket[bi].idle_since
                             oldest_key = k
                             oldest_idx = bi
-                        bi = bi + 1
+                        bi += 1
                 if total >= 100 and oldest_key != "":
                     ob := self.pool.idle[oldest_key]
                     evicted = ob[oldest_idx]
@@ -6351,7 +6329,7 @@ impl Client:
                 return send_body
             if parsed.status >= 200 or parsed.status == 101:
                 return parsed
-            interim = interim + 1
+            interim += 1
             if interim >= MAX_INTERIM_RESPONSES:
                 fail "http: too many interim responses"
         return send_body
@@ -6545,9 +6523,9 @@ impl OpenResponse:
             return []
         if header_key_matches(name, "Content-Type") and self.content_type != "":
             return [self.content_type]
-        for key in self.headers:
+        for key, val in self.headers:
             if header_key_matches(key, name):
-                return [self.headers[key]]
+                return [val]
         return []
 
 # whether a client request names Expect: 100-continue.
@@ -6802,7 +6780,7 @@ fn serve_requests(conn: ServerConn) -> Int!:
     while true:
         exchange := serve_exchange(conn, served, true)!
         total = total + exchange.written
-        served = served + 1
+        served += 1
         if not exchange.keep_open:
             return total
     return total
@@ -6926,7 +6904,7 @@ pub fn post_text(host: String, port: Int, url_path: String, text: String) -> Htt
     return post_request(host, port, url_path).text_body(text).send()
 
 test "http parses packed requests":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "POST /items/42?draft=1 HTTP/1.1" + crlf + "Host: example.test" + crlf + "Content-Length: 5" + crlf + crlf + "hello"
     req := parse_request(raw)
 
@@ -6939,7 +6917,7 @@ test "http parses packed requests":
     assert_eq(body(req), "hello")
 
 test "http parses bytes requests and route helpers":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "GET /users/7?tab=profile HTTP/1.1" + crlf + "Host: example.test" + crlf + crlf
     reader := bytes.from_string_utf8(raw)
     req := read_request_buffered_bytes(io.bytes_reader(reader).buffered_chunked(4))!
@@ -6969,7 +6947,7 @@ test "http strips control characters from outbound request headers":
     # a client that reflects untrusted input into a request header (a bearer
     # token, a cookie, a custom header) must not be able to inject a second
     # header or splice a second request into the outbound stream.
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     req := get_request("example.test", 80, "/").header("X-Echo", "value" + crlf + "Injected: evil")
     wire := req.to_bytes()!.to_string_utf8()!
     assert(not wire.contains(crlf + "Injected:"))
@@ -6978,7 +6956,7 @@ test "http strips control characters from outbound request headers":
 test "http strips control characters from response headers":
     # a handler that reflects untrusted input into a header value must not be
     # able to inject a second header or split the response with CR/LF.
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     resp := text(200, "ok").header("X-Echo", "value" + crlf + "Injected: evil")
     payload := resp.to_string()!
     # no injected header line survives; the value collapses onto one line
@@ -6986,13 +6964,13 @@ test "http strips control characters from response headers":
     assert(payload.contains("X-Echo: valueInjected: evil"))
 
 test "http rejects a request that smuggles both transfer-encoding and content-length":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "POST / HTTP/1.1" + crlf + "Host: x" + crlf + "Content-Length: 6" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "0" + crlf + crlf
     result := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(8))
     assert(result.is_err)
 
 test "http frames the request body by the chunked transfer-encoding token, not a substring":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     # a substring match on "chunked" would frame `xchunked` as a chunked body;
     # it must be treated as an unframable encoding and rejected, not read as CL.
     head := bytes.from_string_utf8("POST / HTTP/1.1" + crlf + "Host: x" + crlf + "Transfer-Encoding: xchunked" + crlf + crlf)
@@ -7012,7 +6990,7 @@ test "http frames the request body by the chunked transfer-encoding token, not a
     assert_eq(parsed.content_length, 3)
 
 test "http accepts zero content length":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "GET / HTTP/1.1" + crlf + "Host: example.test" + crlf + "Content-Length: 0" + crlf + crlf
     req := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(4))!
 
@@ -7020,7 +6998,7 @@ test "http accepts zero content length":
     assert_eq(req.body_bytes().len(), 0)
 
 test "http streams request bodies into writers":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "POST /upload?draft=1 HTTP/1.1" + crlf + "Host: example.test" + crlf + "Content-Length: 11" + crlf + crlf + "hello world"
     output := io.memory_writer()
 
@@ -7033,7 +7011,7 @@ test "http streams request bodies into writers":
     assert_eq(output.bytes().to_string_utf8()!, "hello world")
 
 test "http decodes chunked request and response bodies":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw_req := "POST /chunked HTTP/1.1" + crlf + "Host: example.test" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "4" + crlf + "wiki" + crlf + "5" + crlf + "pedia" + crlf + "0" + crlf + crlf
     req := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw_req)).buffered_chunked(4))!
     assert_eq(req.body_text()!, "wikipedia")
@@ -7043,7 +7021,7 @@ test "http decodes chunked request and response bodies":
     assert_eq(resp.body_text()!, "pong")
 
 test "read_chunked_body rejects an oversized chunk size before allocating":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     # a tiny request body whose chunk-size line claims ~2 GiB. with a limit the guard
     # must reject it on the declared size, before read_exact_bytes pre-allocates.
     raw := "7fffffff" + crlf + "AAAA" + crlf + "0" + crlf + crlf
@@ -7053,7 +7031,7 @@ test "read_chunked_body rejects an oversized chunk size before allocating":
     assert_eq(result.err, BODY_LIMIT_MESSAGE)
 
 test "a chunk size near Int's maximum fails the read instead of overflowing":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     for size in ["4000000000000000", "7fffffffffffffff"]:
         raw := size + crlf + "AAAA" + crlf + "0" + crlf + crlf
         reader := io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(8)
@@ -7064,7 +7042,7 @@ test "a chunk size near Int's maximum fails the read instead of overflowing":
         assert(parse_response(raw_resp).is_err)
 
 test "http rejects a request head that exceeds the size limit":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     # a single header value long enough to push the head past MAX_HEADER_BYTES.
     mut big := "x"
     while big.len() < MAX_HEADER_BYTES + 16:
@@ -7086,7 +7064,7 @@ test "http string path rejects a single head line that exceeds the size limit":
     assert_eq(result.err, HEADER_LIMIT_MESSAGE)
 
 test "http rejects an over-large content-length before allocating for it":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     # the body never arrives; the declared length alone must be refused, so a
     # hostile "Content-Length: 10000000000" cannot force a giant allocation.
     raw := "POST / HTTP/1.1" + crlf + "Host: example.test" + crlf + "Content-Length: 10000000000" + crlf + crlf
@@ -7103,7 +7081,7 @@ test "http maps size-limit failures to 431 and 413 responses that close the conn
     assert_eq(body_response.header_value("Connection").to_lower(), "close")
 
 test "http streams chunked request bodies into writers":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "POST /chunked HTTP/1.1" + crlf + "Host: example.test" + crlf + "Transfer-Encoding: chunked" + crlf + crlf + "6" + crlf + "hello " + crlf + "5" + crlf + "world" + crlf + "0" + crlf + crlf
     output := io.memory_writer()
 
@@ -7137,7 +7115,7 @@ test "http client request builder renders headers and bodies":
     assert(payload.contains("Host: example.test"))
     assert(payload.contains("Connection: close"))
     assert(payload.contains("Content-Length: 2"))
-    assert(payload.ends_with(chr(13) + chr(10) + chr(13) + chr(10) + "hi"))
+    assert(payload.ends_with("\r" + "\n" + "\r" + "\n" + "hi"))
 
 test "http client requests carry transport options":
     req := https_request("GET", "example.test", "/").with_timeout(1500).follow_redirects(4)
@@ -7185,11 +7163,11 @@ test "http serves keep-alive connections":
     # the second, to a request that asked to close, says so.
     assert(not payload.contains("Connection: keep-alive"))
     assert(payload.contains("Connection: close"))
-    assert(payload.contains(chr(13) + chr(10) + chr(13) + chr(10) + "/one"))
-    assert(payload.contains(chr(13) + chr(10) + chr(13) + chr(10) + "/two"))
+    assert(payload.contains("\r" + "\n" + "\r" + "\n" + "/one"))
+    assert(payload.contains("\r" + "\n" + "\r" + "\n" + "/two"))
 
 test "http keep-alive serialization writes Connection without rebuilding the response":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     # to_bytes_conn writes the disposition into the head directly, exactly once.
     ka := text(200, "hi").to_bytes_conn("keep-alive")!.to_string_utf8()!
     assert(ka.contains("Connection: keep-alive"))
@@ -7203,7 +7181,7 @@ test "http keep-alive serialization writes Connection without rebuilding the res
     assert(not forced.contains("Connection: keep-alive"))
 
 test "http connection_value_for decides keep-alive per request":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     plain := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8("GET /a HTTP/1.1" + crlf + "Host: x" + crlf + crlf)).buffered_chunked(8))!
     assert_eq(connection_value_for(plain, text(200, "a")), "")
     asked_close := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8("GET /a HTTP/1.1" + crlf + "Connection: keep-alive, Close" + crlf + crlf)).buffered_chunked(8))!
@@ -7231,7 +7209,7 @@ test "http reads sequential responses from one reader":
     assert_eq(resp2.header_value("Connection"), "close")
 
 test "http reads close-delimited responses from a reader":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "HTTP/1.1 200 OK" + crlf + "Connection: close" + crlf + crlf + "legacy body"
     resp := read_response_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(4))!
     assert_eq(resp.body_text()!, "legacy body")
@@ -7299,12 +7277,12 @@ test "http static and download helpers set file headers":
     download_resp := read_response_buffered_bytes(io.bytes_reader(download_out.bytes()).buffered_chunked(4))!
     assert_eq(static_resp.header_value("Content-Type"), MIME_HTML)
     assert_eq(download_resp.header_value("Content-Type"), MIME_HTML)
-    assert_eq(download_resp.header_value("Content-Disposition"), "attachment; filename=" + chr(34) + "index.html" + chr(34))
+    assert_eq(download_resp.header_value("Content-Disposition"), "attachment; filename=" + "\"" + "index.html" + "\"")
     assert_eq(download_resp.body_text()!, "<h1>ok</h1>")
     fs.remove(file_path)
 
 test "http streams chunked response bodies into writers":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "HTTP/1.1 200 OK" + crlf + "Transfer-Encoding: chunked" + crlf + "Connection: keep-alive" + crlf + crlf + "6" + crlf + "hello " + crlf + "5" + crlf + "world" + crlf + "0" + crlf + crlf
     output := io.memory_writer()
 
@@ -7315,7 +7293,7 @@ test "http streams chunked response bodies into writers":
     assert_eq(output.bytes().to_string_utf8()!, "hello world")
 
 test "http client requests can stream responses into files":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "HTTP/1.1 200 OK" + crlf + "Content-Length: 11" + crlf + "Connection: close" + crlf + crlf + "hello world"
     file_path := "/tmp/pith-http-download-" + time_mod.now().to_string() + ".txt"
     request_buf := io.memory_writer()
@@ -7365,7 +7343,7 @@ test "http instrumentation logs requests and records metrics":
     log_path := "/tmp/pith-http-observe-" + time_mod.now().to_string() + ".txt"
     logger := log.root().json().file(log_path).with([log.str("service", "api")])
 
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "GET /metrics HTTP/1.1" + crlf + "Host: example.test" + crlf + crlf
     req := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(4))!
     started := time_mod.now()
@@ -7386,8 +7364,8 @@ test "http instrumentation logs requests and records metrics":
     assert(snapshot.contains("http_test_in_flight 0"))
     assert(snapshot.contains("http_test_responses_total_201 1"))
     assert(snapshot.contains("http_test_request_duration_ms_count 1"))
-    assert(log_text.contains(chr(34) + "message" + chr(34) + ":" + chr(34) + "request complete" + chr(34)))
-    assert(log_text.contains(chr(34) + "trace_id" + chr(34) + ":" + chr(34)))
+    assert(log_text.contains("\"" + "message" + "\"" + ":" + "\"" + "request complete" + "\""))
+    assert(log_text.contains("\"" + "trace_id" + "\"" + ":" + "\""))
     remove_file(log_path)
 
 test "query values are percent-decoded and plus becomes space":
@@ -7513,8 +7491,8 @@ test "basic_auth reads the user and password":
     assert(no_header.basic_auth().is_err)
 
 test "basic_auth_challenge asks for credentials with a quoted realm":
-    q := chr(34)
-    bs := chr(92)
+    q := "\""
+    bs := "\\"
     resp := basic_auth_challenge("ops " + q + "x" + q)
     assert_eq(resp.status, 401)
     assert_eq(resp.header_value("WWW-Authenticate"), "Basic realm=" + q + "ops " + bs + q + "x" + bs + q + q + ", charset=" + q + "UTF-8" + q)
@@ -7526,7 +7504,7 @@ fn bytes_of(values: List[Int]) -> Bytes:
     return buf.take_bytes()
 
 test "detect_content_type knows the common signatures":
-    q := chr(34)
+    q := "\""
     assert_eq(detect_content_type(bytes.from_string_utf8("  <!doctype html><p>")), "text/html; charset=utf-8")
     assert_eq(detect_content_type(bytes.from_string_utf8("<HTML>")), "text/html; charset=utf-8")
     assert_eq(detect_content_type(bytes.from_string_utf8("<a href=x>")), "text/html; charset=utf-8")
@@ -7578,13 +7556,13 @@ test "plan_ranges follows rfc 9110 14":
     assert_eq(plan_ranges("bytes=0-9,0-9", 10).status, 0)
 
 test "etag lists are scanned with strong and weak comparison":
-    tag := chr(34) + "a,b" + chr(34)
+    tag := "\"" + "a,b" + "\""
     assert(etag_list_matches(tag, tag, false))
-    assert(etag_list_matches(chr(34) + "x" + chr(34) + ", " + tag, tag, false))
+    assert(etag_list_matches("\"" + "x" + "\"" + ", " + tag, tag, false))
     assert(etag_list_matches("W/" + tag, tag, true))
     assert(not etag_list_matches("W/" + tag, tag, false))
     assert(etag_list_matches("*", tag, false))
-    assert(not etag_list_matches(chr(34) + "a" + chr(34), tag, true))
+    assert(not etag_list_matches("\"" + "a" + "\"", tag, true))
 
 fn response_head_of(text: String, method: String) -> ResponseHead!:
     return parse_response_head(bytes.from_string_utf8(text), method)
@@ -7695,7 +7673,7 @@ test "proxy_for follows net/http's NO_PROXY rules":
     assert(parse_proxy_address("socks5://proxy.test:1080").is_err)
 
 test "response headers keep the last of a repeated name, in any case":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     head := "HTTP/1.1 200 OK" + crlf + "Content-Length: 1" + crlf + "X-A: one" + crlf + "content-length: 2" + crlf + "x-a: two" + crlf + "X-A: three" + crlf + "X-B: b" + crlf + crlf
     headers := response_headers_map(bytes.from_string_utf8(head))
     assert_eq(headers.len(), 3)
@@ -7922,7 +7900,7 @@ fn serve_multi_header_test(listener: Int):
                 if wire.is_ok:
                     send_response_bytes(conn_fd, wire.ok) catch 0
             tcp_close(conn_fd)
-            served = served + 1
+            served += 1
 
 test "loopback HTTP/1.1 multi-value headers survive Client send and send_to_file":
     port := 18944
@@ -7957,7 +7935,7 @@ test "loopback HTTP/1.1 multi-value headers survive Client send and send_to_file
     assert_eq(fs.read(tmp_path)!, "c1|c2|c3")
 
 test "multipart parser handles CRLF/LF linearly and enforces MAX_MULTIPART_PARTS":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     part := "--b" + crlf + "Content-Disposition: form-data; name=\"k\"" + crlf + crlf + "v" + crlf
     ok_body := bytes.from_string_utf8(part.repeat(50) + "--b--" + crlf)
     parsed := parse_multipart_parts(ok_body, "b")!
@@ -7972,13 +7950,13 @@ test "http normalizes authority-like paths, checks strict loopback, and caps 1xx
     assert(is_loopback_host("127.255.0.1"))
     assert(not is_loopback_host("127.evil.example"))
     assert(not is_loopback_host("127.0.0.999"))
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     interim := ("HTTP/1.1 100 Continue" + crlf + crlf).repeat(MAX_INTERIM_RESPONSES + 2) + "HTTP/1.1 200 OK" + crlf + "Content-Length: 0" + crlf + crlf
     r := io.bytes_reader(bytes.from_string_utf8(interim))
     br := r.buffered_chunked(64)
     defer br.free()
     defer r.close()
-    src := ByteSource(br, tls.no_conn(), false, 0 - 1)
+    src := ByteSource(br, tls.no_conn(), false, -1)
     assert(read_response_head_from(src, "GET", MAX_RESPONSE_HEADER_BYTES).is_err)
 
 test "http handles multibyte utf-8 in basic_auth, etags, and dates without panicking":
@@ -8020,7 +7998,7 @@ test "http chunked framing rejects bare LF line endings":
     assert_eq(read_chunked_body(br2, 1024)!.to_string_utf8()!, "abc")
 
 fn serve_https_smuggle_test(listener: tls.Listener):
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     mut conn_num := 0
     while conn_num < 2:
         conn := tls.accept(listener) catch:
@@ -8038,7 +8016,7 @@ fn serve_https_smuggle_test(listener: tls.Listener):
                 second := "HTTP/1.1 200 OK" + crlf + "Content-Length: 6" + crlf + crlf + "second"
                 conn.write_all_bytes(bytes.from_string_utf8(second)) catch 0
         conn.close()
-        conn_num = conn_num + 1
+        conn_num += 1
 
 test "https pool refuses to reuse a tls connection with pending decrypted bytes":
     port := 18945

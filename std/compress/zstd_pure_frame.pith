@@ -36,7 +36,7 @@ fn read_le(data: Bytes, off: Int, count: Int) -> Int:
     mut i := count - 1
     while i >= 0:
         value = bits.bor(bits.shl(value, 8), data[off + i])
-        i = i - 1
+        i -= 1
     return value
 
 ## true when `data` starts with the zstd frame magic.
@@ -75,7 +75,7 @@ pub fn parse_header(data: Bytes) -> FrameHeader!:
         window_log := 10 + exponent
         window_base := bits.shl(1, window_log)
         window_size = window_base + bits.shr(window_base, 3) * mantissa
-        pos = pos + 1
+        pos += 1
 
     mut dict_size := 0
     if dict_flag == 1:
@@ -172,7 +172,7 @@ fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, m
             if not buf.copy_within(0, lit.regenerated_size - 1):
                 fail "zstd: rle literal fill out of range"
         literals = buf.bytes()
-        pos = pos + 1
+        pos += 1
     else:
         # compressed literals carry their own tree; treeless literals reuse
         # the last one this frame built, which is why the table is threaded
@@ -407,7 +407,7 @@ test "frame rejects dictionary_id, negative 64-bit content size, and oversized r
     mut i := 0
     while i < 8:
         neg.write_byte(0xFF)
-        i = i + 1
+        i += 1
     assert(parse_header(neg.take_bytes()).is_err)
 
     # Compressed block whose RLE literal header claims 5000 bytes must fail

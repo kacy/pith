@@ -12,7 +12,6 @@ from driver import init_driver, begin_driver, resolve_imports, resolve_import_li
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module, get_definition_of, CheckerSnapshot, take_checker_snapshot, restore_checker_snapshot
 from errors import Diagnostic
 from sharing_lint import add_sharing_errors
-from std.collections import copy_list
 import std.time as time
 
 # where the last run's wall time went, in milliseconds per phase. the
@@ -59,7 +58,7 @@ pub fn last_module_timing_lines() -> List[String]:
     mut i := 0
     while i < timing_check_files.len():
         lines.push("check " + timing_check_files[i] + " " + timing_check_us[i].to_string() + "us")
-        i = i + 1
+        i += 1
     return lines
 
 ## one front-end run's result. a parse failure carries the parser's
@@ -236,7 +235,7 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
         record_entry_node_range(entry_start, node_count(), path)
         restore_checker_snapshot(cache_checker[0])
         timing_snapshot_ms = time.mono_millis() - restore_started
-        import_roots := copy_list(cache_import_roots)
+        import_roots := cache_import_roots.copy()
         resolved := time.mono_millis()
         timing_imports_ms = resolved - parsed
         timing_module_count = import_roots.len() + 1
@@ -270,9 +269,9 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
     cache_driver = [take_driver_snapshot()]
     cache_checker = [take_checker_snapshot()]
     cache_entry_path = path
-    cache_imports = copy_list(imports)
+    cache_imports = imports.copy()
     cache_prefix_end = prefix_end
-    cache_import_roots = copy_list(import_roots)
+    cache_import_roots = import_roots.copy()
     closure_cache_ready = true
     timing_snapshot_ms = time.mono_millis() - snapshot_started
     return check_entry(path, root, import_roots, resolved, true)
@@ -330,9 +329,9 @@ fn run_plain_pipeline(path: String, run_sharing: Bool) -> CheckOutcome!:
 pub fn definition_pairs() -> List[String]:
     defs := get_definition_of()
     mut pairs: List[String] := []
-    for use_idx in defs.keys():
+    for use_idx, val in defs:
         use_node := get_node(use_idx)
-        def_node := get_node(defs[use_idx])
+        def_node := get_node(val)
         pairs.push(use_node.line.to_string() + ":" + use_node.col.to_string() + " -> " + def_node.line.to_string() + ":" + def_node.col.to_string())
     return pairs.sort()
 
@@ -420,8 +419,7 @@ test "definition map crosses modules through a qualified call":
     # the qualified call in main resolves to the helper's declaration,
     # which lives in the helper module's file
     mut found := false
-    for use_idx in defs.keys():
-        def_idx := defs[use_idx]
+    for use_idx, def_idx in defs:
         if file_for_node(def_idx) == "__overlay_dhelper.pith":
             assert_eq(file_for_node(use_idx), "__overlay_dmain.pith")
             # the declaration node sits at its last token, line 2

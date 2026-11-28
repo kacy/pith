@@ -84,6 +84,21 @@ fn list_slice_impl(impl_ref: &ListImpl, start: i64, end: i64) -> PithList {
 fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
     // SAFETY: Allocates a fresh list with the source list's element tag.
     let new_list = unsafe { pith_list_new(8, impl_ref.type_tag as i32) };
+    if impl_ref.uses_value_storage() && !impl_ref.values8.is_empty() {
+        // SAFETY: `new_list` was just freshly allocated with exclusive access.
+        let dst = unsafe { &mut *(new_list.ptr as *mut ListImpl) };
+        let tag = impl_ref.type_tag;
+        dst.values8.reserve(impl_ref.values8.len());
+        for &val in &impl_ref.values8 {
+            if tag != super::ListTypeTag::Primitive {
+                // SAFETY: Elements in `impl_ref` match `tag`.
+                unsafe { super::retain_element(tag, val) };
+            }
+            dst.values8.push(val);
+        }
+        dst.sync_value_view();
+        return new_list;
+    }
     for i in 0..impl_ref.len() {
         if let Some(val) = impl_ref.get_value(i) {
             // SAFETY: `new_list` is freshly allocated and `val` matches its element tag.
@@ -91,6 +106,17 @@ fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
         }
     }
     new_list
+}
+
+/// Return a shallow copy of a list, preserving its element tag and retaining
+/// every counted element.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_copy(list_ptr: i64) -> i64 {
+    // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
+    let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
+        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
+        .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
+    new_list.ptr as i64
 }
 
 /// Return a freshly allocated sub-slice of a list (Rust-callable backing for `pith_list_slice_copy`).

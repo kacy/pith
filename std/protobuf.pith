@@ -106,7 +106,7 @@ impl Writer:
                 self.put(low)!
                 return true
             self.put(bits.bor(low, 128))!
-            i = i + 1
+            i += 1
         fail proto_fail("varint encoding overflow")
 
     # write a field key: (field_number << 3) | wire_type.
@@ -249,7 +249,7 @@ impl Reader:
         if self.pos >= self.data.len():
             fail proto_fail("unexpected end of buffer")
         value := self.data[self.pos]
-        self.pos = self.pos + 1
+        self.pos += 1
         return value
 
     # read raw bytes and advance the cursor.
@@ -283,7 +283,7 @@ impl Reader:
             if shift == 63 and chunk > 1:
                 fail proto_fail("varint out of range")
             result = bits.bor(result, bits.shl(chunk, shift))
-            count = count + 1
+            count += 1
             if bits.band(b, 128) == 0:
                 return result
             shift = shift + 7
@@ -427,7 +427,7 @@ fn float32_bits(value: Float) -> Int:
     if e > 127:
         # too large for any finite f32
         return bits.bor(sign, 0x7f800000)
-    if e >= 0 - 126:
+    if e >= -126:
         # a normal f32 candidate: round the 52-bit mantissa down to 23 bits.
         keep := bits.shr(frac, 29)
         dropped := bits.band(frac, 0x1fffffff)
@@ -437,7 +437,7 @@ fn float32_bits(value: Float) -> Int:
         if mant == 0x800000:
             # the mantissa carried out; bump the exponent instead
             mant = 0
-            e = e + 1
+            e += 1
             if e > 127:
                 return bits.bor(sign, 0x7f800000)
         return bits.bor(sign, bits.bor(bits.shl(e + 127, 23), mant))
@@ -473,10 +473,10 @@ fn float32_from_bits(b: Int) -> Float:
         # an f32 subnormal is a normal f64: normalize the mantissa by hand,
         # walking the leading 1 up to the implicit position.
         mut f := frac
-        mut e := 0 - 126
+        mut e := -126
         while bits.band(f, 0x800000) == 0:
             f = bits.shl(f, 1)
-            e = e - 1
+            e -= 1
         f = bits.band(f, 0x7fffff)
         return float_from_bits(bits.bor(sign, bits.bor(bits.shl(e + 1023, 52), bits.shl(f, 29))))
     return float_from_bits(bits.bor(sign, bits.bor(bits.shl((exp - 127) + 1023, 52), bits.shl(frac, 29))))
@@ -500,8 +500,8 @@ fn zigzag_decode(value: Int) -> Int:
 
 fn bytes_of(values: List[Int]) -> Bytes:
     out := bytes.array()
-    for value in values:
-        out.push(value)
+    for v in values:
+        out.push(v)
     return out.bytes()
 
 fn varint_bytes(value: Int) -> Bytes:
@@ -524,10 +524,10 @@ test "varint round-trips a range of values":
         assert_eq(r.read_varint()!, value)
 
 test "a negative int is a ten-byte varint":
-    encoded := varint_bytes(0 - 1)
+    encoded := varint_bytes(-1)
     assert_eq(encoded.len(), 10)
     r := reader(encoded)
-    assert_eq(r.read_varint()!, 0 - 1)
+    assert_eq(r.read_varint()!, -1)
 
 test "field 1 = 150 is the canonical 08 96 01":
     w := writer()
@@ -555,20 +555,20 @@ test "tags carry the field number and wire type":
 
 test "zigzag maps small magnitudes to small varints":
     assert_eq(zigzag_encode(0), 0)
-    assert_eq(zigzag_encode(0 - 1), 1)
+    assert_eq(zigzag_encode(-1), 1)
     assert_eq(zigzag_encode(1), 2)
-    assert_eq(zigzag_encode(0 - 2), 3)
+    assert_eq(zigzag_encode(-2), 3)
     assert_eq(zigzag_encode(2147483647), 4294967294)
-    for value in [0, 1, 0 - 1, 2, 0 - 2, 63, 0 - 64, 2147483647, 0 - 2147483648]:
+    for value in [0, 1, -1, 2, -2, 63, -64, 2147483647, 0 - 2147483648]:
         assert_eq(zigzag_decode(zigzag_encode(value)), value)
 
 test "sint fields zigzag on the wire":
     w := writer()
-    w.write_sint32(1, 0 - 1)!
+    w.write_sint32(1, -1)!
     assert_eq(encoding.to_hex(w.bytes()), "0801")
     r := reader(w.bytes())
     r.read_tag()!
-    assert_eq(r.read_sint32()!, 0 - 1)
+    assert_eq(r.read_sint32()!, -1)
     w.free()
 
 test "fixed32 and fixed64 are little-endian":
@@ -587,10 +587,10 @@ test "fixed32 and fixed64 are little-endian":
 
 test "sfixed32 sign-extends on read":
     w := writer()
-    w.write_sfixed32(1, 0 - 2)!
+    w.write_sfixed32(1, -2)!
     r := reader(w.bytes())
     r.read_tag()!
-    assert_eq(r.read_sfixed32()!, 0 - 2)
+    assert_eq(r.read_sfixed32()!, -2)
     w.free()
 
 test "double round-trips through fixed64":

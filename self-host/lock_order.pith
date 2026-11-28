@@ -107,9 +107,7 @@ fn module_label(path: String) -> String:
     slash := name.last_index_of("/")
     if slash >= 0:
         name = name.substring(slash + 1, name.len())
-    if name.ends_with(".pith"):
-        name = name.substring(0, name.len() - 5)
-    return name
+    return name.strip_suffix(".pith").unwrap_or(name)
 
 fn collect_lock_functions(idx: Int, module: Int, g: LockGraph):
     node := get_node(idx)
@@ -205,8 +203,8 @@ fn walk_locks(idx: Int, k: Int, held: List[String], held_paths: List[String], g:
             return
         g.takes[k].insert(name, true)
         path := path_text(node.children[0])
-        if path.starts_with("self."):
-            g.self_takes[k].insert(path.substring(5, path.len()), true)
+        if let field = path.strip_prefix("self."):
+            g.self_takes[k].insert(field, true)
         for h in held:
             if h != name:
                 g.edge_from.push(h)
@@ -243,8 +241,7 @@ fn walk_locks(idx: Int, k: Int, held: List[String], held_paths: List[String], g:
 
 fn copy_names(names: List[String]) -> List[String]:
     mut out: List[String] := []
-    for n in names:
-        out.push(n)
+    out.extend(names)
     return out
 
 # a function takes what its callees take, until nothing changes
@@ -324,7 +321,7 @@ fn first_edge_back(start: String, goal: String, g: LockGraph) -> Int:
     # each frontier entry: the mutex reached, and the edge out of `start` that
     # began the path to it
     mut frontier: List[String] := [start]
-    mut first: List[Int] := [0 - 1]
+    mut first: List[Int] := [-1]
     while frontier.len() > 0:
         mut next_frontier: List[String] := []
         mut next_first: List[Int] := []
@@ -345,4 +342,4 @@ fn first_edge_back(start: String, goal: String, g: LockGraph) -> Int:
                     next_first.push(path_first)
         frontier = next_frontier
         first = next_first
-    return 0 - 1
+    return -1

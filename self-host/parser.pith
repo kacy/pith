@@ -60,7 +60,7 @@ fn _cur_tok_kind() -> String:
         k := tok_kind(i)
         if k != "comment":
             return k
-        i = i + 1
+        i += 1
     return tok_kind(tc - 1)
 
 fn _cur_tok_value() -> String:
@@ -72,7 +72,7 @@ fn _cur_tok_value() -> String:
         k := tok_kind(i)
         if k != "comment":
             return tok_value(i)
-        i = i + 1
+        i += 1
     return tok_value(tc - 1)
 
 fn _peek_ahead_kind(offset: Int) -> String:
@@ -86,8 +86,8 @@ fn _peek_ahead_kind(offset: Int) -> String:
         if k != "comment":
             if skipped == offset:
                 return k
-            skipped = skipped + 1
-        i = i + 1
+            skipped += 1
+        i += 1
     return tok_kind(tc - 1)
 
 fn _peek_ahead_value(offset: Int) -> String:
@@ -101,8 +101,8 @@ fn _peek_ahead_value(offset: Int) -> String:
         if k != "comment":
             if skipped == offset:
                 return tok_value(i)
-            skipped = skipped + 1
-        i = i + 1
+            skipped += 1
+        i += 1
     return tok_value(tc - 1)
 
 # -------------------------------------------------------------
@@ -122,13 +122,13 @@ fn get_current_position() -> (Int, Int):
         bk := tok_kind(back)
         if bk != "comment" and bk != "newline" and bk != "indent" and bk != "dedent":
             return (tok_line(back), tok_col(back))
-        back = back - 1
+        back -= 1
     mut i := current_token_position
     while i < tc:
         k := tok_kind(i)
         if k != "comment":
             return (tok_line(i), tok_col(i))
-        i = i + 1
+        i += 1
     if tc > 0:
         return (tok_line(tc - 1), tok_col(tc - 1))
     return (0, 0)
@@ -145,7 +145,7 @@ fn get_previous_position() -> (Int, Int):
             return (tok_line(i), tok_col(i))
         if i == 0:
             break
-        i = i - 1
+        i -= 1
     return (tok_line(0), tok_col(0))
 
 fn parser_report_error_at(line: Int, col: Int, code: String, message: String, fix: String):
@@ -185,7 +185,7 @@ fn report_lexer_error_tokens():
             prev_was_err = true
         else:
             prev_was_err = false
-        i = i + 1
+        i += 1
 
 # the stream without its "bad_escape" tokens, each reported as E243 on the
 # way. the lexer adds one after a string whose literal text holds an escape the
@@ -238,7 +238,7 @@ fn position_from_mark(mark: Int) -> (Int, Int):
         k := tok_kind(i)
         if k != "comment" and k != "newline" and k != "indent" and k != "dedent":
             return (tok_line(i), tok_col(i))
-        i = i + 1
+        i += 1
     return get_current_position()
 
 # a keyword where a name belongs, such as a local named `from`. the report
@@ -320,7 +320,7 @@ fn enter_nesting() -> Bool:
     if recursion_depth >= max_depth:
         report_nesting_overflow("expression nesting too deep: more than {max_depth} levels")
         return false
-    recursion_depth = recursion_depth + 1
+    recursion_depth += 1
     return true
 
 # a statement that starts outside any expression starts clean: the
@@ -344,7 +344,7 @@ fn advance_token() -> Token:
         c := tok_col(current_token_position)
         o := tok_offset(current_token_position)
         n := tok_len(current_token_position)
-        current_token_position = current_token_position + 1
+        current_token_position += 1
         if k != "comment":
             return Token(k, v, l, c, o, n)
     return Token(tok_kind(tc - 1), tok_value(tc - 1), tok_line(tc - 1), tok_col(tc - 1), tok_offset(tc - 1), tok_len(tc - 1))
@@ -391,7 +391,7 @@ fn parse_type_expr() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("type", "")
     result := parse_type_expr_nested()
-    recursion_depth = recursion_depth - 1
+    recursion_depth -= 1
     return result
 
 fn parse_type_expr_nested() -> Int:
@@ -526,7 +526,7 @@ pub fn parse_expression() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("error", "max recursion_depth exceeded")
     left := parse_catch_expression()
-    recursion_depth = recursion_depth - 1
+    recursion_depth -= 1
     return left
 
 # set while a statement header (`if`, `while`, `for`, `match` and the like)
@@ -693,7 +693,7 @@ fn parse_unary() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("error", "max recursion_depth exceeded")
     result := parse_prefix_operator()
-    recursion_depth = recursion_depth - 1
+    recursion_depth -= 1
     return result
 
 fn parse_prefix_operator() -> Int:
@@ -777,8 +777,7 @@ fn parse_postfix() -> Int:
                     call_args := parse_arg_list()
                     expect("rparen")
                     mut children: List[Int] := [expr]
-                    for a in call_args:
-                        children.push(a)
+                    children.extend(call_args)
                     expr = add_node_from_mark("method_call", name_tok.value, children, mark)
                     set_node_name_position(expr, name_tok.line, name_tok.column)
                 elif check("lbracket") and method_type_args_follow(expr):
@@ -795,8 +794,7 @@ fn parse_postfix() -> Int:
                     call_args := parse_arg_list()
                     expect("rparen")
                     mut children: List[Int] := [expr]
-                    for a in call_args:
-                        children.push(a)
+                    children.extend(call_args)
                     pos := position_from_mark(mark)
                     expr = track_tree_depth(add_node_with_type_args("method_call", name_tok.value, children, type_args, pos.0, pos.1), "method_call", children)
                     set_node_name_position(expr, name_tok.line, name_tok.column)
@@ -857,9 +855,9 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
         if kind == "eof":
             return false
         if kind == "lbracket":
-            depth = depth + 1
+            depth += 1
         elif kind == "rbracket":
-            depth = depth - 1
+            depth -= 1
             if depth == 0:
                 return first_word_seen and _peek_ahead_kind(i + 1) == "lparen"
         elif i > 0 and first_word_seen == false and kind != "lparen":
@@ -872,7 +870,7 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
                 return false
         elif i > 0 and type_list_token(kind) == false:
             return false
-        i = i + 1
+        i += 1
 
 # the tokens a type expression is spelled from.
 fn type_list_token(kind: String) -> Bool:
@@ -890,8 +888,7 @@ fn parse_call_expr(callee: Int) -> Int:
     call_args := parse_arg_list()
     expect("rparen")
     mut children: List[Int] := [callee]
-    for a in call_args:
-        children.push(a)
+    children.extend(call_args)
     return add_node_at_node("call", "", children, callee)
 
 fn parse_arg_list() -> List[Int]:
@@ -937,8 +934,7 @@ fn parse_from_import_alias_use(alias: String) -> Int:
     mut children: List[Int] := [recv]
     if check("lparen"):
         advance_token()
-        for a in parse_arg_list():
-            children.push(a)
+        children.extend(parse_arg_list())
         expect("rparen")
         return add_node_from_mark("method_call", from_import_renames[alias], children, mark)
     return add_node_from_mark("field_access", from_import_renames[alias], children, mark)
@@ -1210,8 +1206,7 @@ fn parse_select_arm() -> Int:
         timeout_expr := parse_expression()
         expect("fat_arrow")
         mut children := [timeout_expr]
-        for child in parse_select_arm_body():
-            children.push(child)
+        children.extend(parse_select_arm_body())
         return add_node_from_mark("select_timeout_arm", "", children, mark)
 
     if check("identifier") and _peek_ahead_kind(1) == "colon_eq":
@@ -1220,15 +1215,13 @@ fn parse_select_arm() -> Int:
         recv_expr := parse_expression()
         expect("fat_arrow")
         mut children := [recv_expr]
-        for child in parse_select_arm_body():
-            children.push(child)
+        children.extend(parse_select_arm_body())
         return add_node_from_mark("select_recv_arm", name_tok.value, children, mark)
 
     send_expr := parse_expression()
     expect("fat_arrow")
     mut children := [send_expr]
-    for child in parse_select_arm_body():
-        children.push(child)
+    children.extend(parse_select_arm_body())
     return add_node_from_mark("select_send_arm", "", children, mark)
 
 fn parse_select_arm_body() -> List[Int]:
@@ -1250,7 +1243,7 @@ fn parse_lambda() -> Int:
     # infers its return type from its body when none is given; declaring one
     # gives the checker something to hold each return against instead, and the
     # arrow is where a reader looks for it.
-    mut declared_return := 0 - 1
+    mut declared_return := -1
     if match_tok("arrow"):
         ret := parse_type_expr()
         mut ret_children: List[Int] := [ret]
@@ -1262,8 +1255,7 @@ fn parse_lambda() -> Int:
         body_expr := parse_expression()
         mut body_children: List[Int] := [body_expr]
         mut children: List[Int] := []
-        for p in params:
-            children.push(p)
+        children.extend(params)
         if declared_return >= 0:
             children.push(declared_return)
         children.push(add_node_at_node("body", "", body_children, body_expr))
@@ -1274,8 +1266,7 @@ fn parse_lambda() -> Int:
         advance_token()
         body := parse_block()
         mut children: List[Int] := []
-        for p in params:
-            children.push(p)
+        children.extend(params)
         if declared_return >= 0:
             children.push(declared_return)
         children.push(body)
@@ -1325,7 +1316,7 @@ fn parse_string_interpolation() -> Int:
     # brace; drop the quote here so a lone leading part (just the quote)
     # doesn't survive the emitter's len>=2 quote stripping as a literal
     # quote character
-    if _tv.len() > 0 and _tv[0] == chr(34):
+    if _tv.len() > 0 and _tv[0] == "\"":
         _tv = _tv.substring(1, _tv.len())
     if _tv.len() > 0:
         parts.push(add_leaf_with_position("lit", _tv))
@@ -1451,7 +1442,7 @@ fn parse_pattern() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("pat_wildcard", "_")
     result := parse_pattern_nested()
-    recursion_depth = recursion_depth - 1
+    recursion_depth -= 1
     return result
 
 # a pattern that may list alternatives, `a | b | c`, matching any of them: an
@@ -1598,7 +1589,7 @@ fn parse_block() -> Int:
 fn parse_block_after(prefix: List[Int]) -> Int:
     if block_depth >= max_block_depth:
         return skip_nested_block()
-    block_depth = block_depth + 1
+    block_depth += 1
     expect("newline")
     expect("indent")
     # a block inside a header (a block lambda argument) has statements of
@@ -1621,7 +1612,7 @@ fn parse_block_after(prefix: List[Int]) -> Int:
         skip_newlines()
     expect("dedent")
     in_header_expression = saved_header
-    block_depth = block_depth - 1
+    block_depth -= 1
 
     return add_node_with_position("block", "", stmts)
 
@@ -1632,7 +1623,7 @@ fn _prev_tok_kind() -> String:
         k := tok_kind(i)
         if k != "comment":
             return k
-        i = i - 1
+        i -= 1
     return ""
 
 # a statement ends at a line end, or at the dedent that closed a block it
@@ -1668,9 +1659,9 @@ fn skip_nested_block() -> Int:
         kind := _cur_tok_kind()
         advance_token()
         if kind == "indent":
-            open = open + 1
+            open += 1
         elif kind == "dedent":
-            open = open - 1
+            open -= 1
             if open <= 0:
                 break
     return add_leaf_with_position("error", "blocks nested too deep")
@@ -1783,7 +1774,7 @@ fn looks_like_binding() -> Bool:
         if ak == "eof" or ak == "newline" or ak == "dedent":
             return false
         if ak == "identifier" or ak == "dot" or ak == "lbracket" or ak == "rbracket" or ak == "lparen" or ak == "rparen" or ak == "comma" or ak == "question" or ak == "bang" or ak == "arrow" or ak == "kw_fn" or ak == "plus":
-            i = i + 1
+            i += 1
             continue
         return false
 
@@ -2038,10 +2029,8 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
             skip_newlines()
 
     mut children: List[Int] := []
-    for i in imports:
-        children.push(i)
-    for d in decls:
-        children.push(d)
+    children.extend(imports)
+    children.extend(decls)
 
     return add_node_with_position("module", "", children)
 
@@ -2144,7 +2133,7 @@ fn parse_module_guard_block(decls: List[Int]):
     name_tok := expect("identifier")
     line := name_tok.line
     col := name_tok.column
-    mut count := 0 - 1
+    mut count := -1
     if match_tok("lbracket"):
         count_tok := expect("int_lit")
         value := int_literal_magnitude(count_tok.value)
@@ -2165,7 +2154,7 @@ fn parse_module_guard_block(decls: List[Int]):
         mut i := 0
         while i < count:
             items.push(mutex_call_at(line, col))
-            i = i + 1
+            i += 1
         mutex = add_node("list", "", items, line, col)
     mut mutex_children: List[Int] := [mutex]
     decls.push(add_node("binding", name_tok.value, mutex_children, line, col))
@@ -2263,7 +2252,7 @@ fn parse_fn_decl() -> Int:
     params := parse_param_list()
     expect("rparen")
 
-    mut ret_node := 0 - 1
+    mut ret_node := -1
     if match_tok("arrow"):
         ret := parse_type_expr()
         mut ret_children: List[Int] := [ret]
@@ -2275,10 +2264,8 @@ fn parse_fn_decl() -> Int:
     # the child layout the checker and emitter walk: generics, params,
     # returns (when present), holding (when present), then the body.
     mut children: List[Int] := []
-    for g in generics:
-        children.push(g)
-    for p in params:
-        children.push(p)
+    children.extend(generics)
+    children.extend(params)
     if ret_node >= 0:
         children.push(ret_node)
     if holding_node >= 0:
@@ -2298,7 +2285,7 @@ fn parse_fn_decl() -> Int:
 # paths, or -1 when the signature has none.
 fn parse_optional_holding() -> Int:
     if check("identifier") == false or _cur_tok_value() != "holding":
-        return 0 - 1
+        return -1
     advance_token()
     mut paths: List[Int] := [parse_expression()]
     while match_tok("comma"):
@@ -2349,10 +2336,8 @@ fn parse_bound_list() -> List[Int]:
 fn merge_generic_param_bounds(gp_idx: Int, extra: List[Int]) -> Int:
     gp := get_node(gp_idx)
     mut merged: List[Int] := []
-    for b in gp.children:
-        merged.push(b)
-    for e in extra:
-        merged.push(e)
+    merged.extend(gp.children)
+    merged.extend(extra)
     return add_node_with_position("generic_param", gp.value, merged)
 
 # tags on a test block: `test "name" [slow, network]:`. the labels are
@@ -2373,7 +2358,7 @@ fn parse_test_tags() -> Int:
 fn parse_test_decl() -> Int:
     advance_token()
     name_tok := expect("string_lit")
-    mut tags := 0 - 1
+    mut tags := -1
     if check("lbracket"):
         tags = parse_test_tags()
     expect("colon")
@@ -2457,8 +2442,7 @@ fn parse_struct_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can access bounds
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     # a guard block's mutex becomes the struct's last field, defaulting to a
     # fresh Mutex(), so a constructor call leaves it out
     mut guard_fields: List[Int] := []
@@ -2473,8 +2457,7 @@ fn parse_struct_decl() -> Int:
             advance_token()
         skip_newlines()
     expect("dedent")
-    for g in guard_fields:
-        children.push(g)
+    children.extend(guard_fields)
 
     idx := add_node_with_position("struct_decl", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
@@ -2545,8 +2528,7 @@ fn parse_enum_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can access bounds
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     while not check("dedent") and not check("eof"):
         before := current_token_position
         children.push(parse_enum_variant())
@@ -2584,8 +2566,7 @@ fn parse_interface_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can detect E233
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     while not check("dedent") and not check("eof"):
         before := current_token_position
         # an associated type member: `type Item` (no binding on the interface)
@@ -2612,7 +2593,7 @@ fn parse_fn_sig() -> Int:
     params := parse_param_list()
     expect("rparen")
 
-    mut ret_node := 0 - 1
+    mut ret_node := -1
     if match_tok("arrow"):
         ret := parse_type_expr()
         mut ret_children: List[Int] := [ret]
@@ -2625,10 +2606,8 @@ fn parse_fn_sig() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can detect E233
-    for g in generics:
-        children.push(g)
-    for p in params:
-        children.push(p)
+    children.extend(generics)
+    children.extend(params)
     if ret_node >= 0:
         children.push(ret_node)
 
@@ -2698,8 +2677,7 @@ fn parse_type_alias_decl() -> Int:
     type_node := parse_type_expr()
     mut children: List[Int] := [type_node]
     # store generic_param nodes for generic type aliases
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     idx := add_node_with_position("type_alias", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx

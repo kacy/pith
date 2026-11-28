@@ -202,13 +202,13 @@ fn escape_help(text: String) -> String:
     mut i := 0
     while i < text.len():
         c := text[i]
-        if c == chr(92):
-            parts.push(chr(92) + chr(92))
-        elif c == chr(10):
-            parts.push(chr(92) + "n")
+        if c == "\\":
+            parts.push("\\" + "\\")
+        elif c == "\n":
+            parts.push("\\" + "n")
         else:
             parts.push(c)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # label names follow the same rule as metric names.
@@ -223,7 +223,7 @@ fn escape_label_value(value: String) -> String:
         b := ord(value[j])
         if b == 92 or b == 34 or b == 10:
             break
-        j = j + 1
+        j += 1
     if j == value.len():
         return value
     # collect the pieces and join once at the end: appending each character
@@ -233,15 +233,15 @@ fn escape_label_value(value: String) -> String:
     mut i := 0
     while i < value.len():
         c := value[i]
-        if c == chr(92):
-            parts.push(chr(92) + chr(92))
-        elif c == chr(34):
-            parts.push(chr(92) + chr(34))
-        elif c == chr(10):
-            parts.push(chr(92) + "n")
+        if c == "\\":
+            parts.push("\\" + "\\")
+        elif c == "\"":
+            parts.push("\\" + "\"")
+        elif c == "\n":
+            parts.push("\\" + "n")
         else:
             parts.push(c)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # build the {k="v",...} suffix from [k1,v1,k2,v2,...] with keys sorted so a label
@@ -266,7 +266,7 @@ fn label_suffix(pairs: List[String]) -> String:
     for name in sorted:
         if not first:
             out = out + ","
-        out = out + name + "=" + chr(34) + escape_label_value(value_by_name[name]) + chr(34)
+        out = out + name + "=" + "\"" + escape_label_value(value_by_name[name]) + "\""
         first = false
     return out + chr(125)
 
@@ -329,7 +329,7 @@ fn metric_name_is_clean(name: String) -> Bool:
                 return false
         elif not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn normalize_metric_name(name: String) -> String:
@@ -347,7 +347,7 @@ fn normalize_metric_name(name: String) -> String:
     mut i := 0
     while i < name.len():
         parts.push(metric_name_char(name[i]))
-        i = i + 1
+        i += 1
     out := parts.join("")
     if out == "":
         return "metric"
@@ -365,7 +365,7 @@ fn new_bucket_cells(count: Int) -> List[AtomicInt]:
     mut i := 0
     while i < count:
         cells.push(AtomicInt(0))
-        i = i + 1
+        i += 1
     return cells
 
 fn new_hist_series(key: String, bare: String, pairs: List[String], bounds: List[Float]) -> HistSeries:
@@ -388,7 +388,7 @@ fn observed_total(buckets: List[AtomicInt], overflow: AtomicInt) -> Int:
     mut i := 0
     while i < buckets.len():
         total = total + buckets[i].load()
-        i = i + 1
+        i += 1
     return total
 
 # find or create a counter series and hand back an instrument bound to its cell.
@@ -402,7 +402,7 @@ fn observed_total(buckets: List[AtomicInt], overflow: AtomicInt) -> Int:
 # registry_epoch, and a task whose cache is from an older epoch drops it,
 # which keeps the documented rule that a reset needs fresh instruments.
 mut registry_epoch := AtomicInt(0)
-threadlocal mut cache_epoch: Int := 0 - 1
+threadlocal mut cache_epoch: Int := -1
 # the caches hold the instruments themselves: an instrument never changes once
 # built, so every lookup can hand back the same one instead of a new struct.
 threadlocal mut counter_cache: Map[String, Counter] := {}
@@ -508,7 +508,7 @@ fn same_bounds(a: List[Float], b: List[Float]) -> Bool:
     while i < a.len():
         if a[i] != b[i]:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # --- the whole-registry walk ---------------------------------------------
@@ -577,7 +577,7 @@ fn fill_view(view: RegistryView) holding shard_mu:
             view.descriptions.insert(bare, metric_descriptions[shard][bare])
         for bare in metric_units[shard]:
             view.units.insert(bare, metric_units[shard][bare])
-        shard = shard + 1
+        shard += 1
 
 # which value map holds this series key, with the same precedence the
 # single-map version had: a name registered as two kinds renders as the first
@@ -608,14 +608,10 @@ fn view_pairs(view: RegistryView, key: String) -> List[String]:
     return []
 
 fn view_description(view: RegistryView, bare: String) -> String:
-    if view.descriptions.contains_key(bare):
-        return view.descriptions[bare]
-    return ""
+    return view.descriptions.get_default(bare, "")
 
 fn view_unit(view: RegistryView, bare: String) -> String:
-    if view.units.contains_key(bare):
-        return view.units[bare]
-    return ""
+    return view.units.get_default(bare, "")
 
 # --- public api ----------------------------------------------------------
 
@@ -636,7 +632,7 @@ fn clear_registry() holding shard_mu:
         metric_descriptions[shard].clear()
         metric_units[shard].clear()
         histogram_bucket_defs[shard].clear()
-        shard = shard + 1
+        shard += 1
     registry_epoch.store(registry_epoch.load() + 1)
 
 # create or reopen a counter by name.
@@ -749,7 +745,7 @@ impl Histogram:
             if value <= self.bounds[i]:
                 atomic_add_int(self.buckets[i], 1)
                 return
-            i = i + 1
+            i += 1
         atomic_add_int(self.overflow, 1)
 
     # choose this histogram's bucket boundaries (upper bounds, ascending). set it
@@ -819,8 +815,7 @@ impl Histogram:
 # a copy of `pairs` with one more k=v appended, for adding le to a bucket line.
 fn append_pair(pairs: List[String], k: String, v: String) -> List[String]:
     mut out: List[String] := []
-    for p in pairs:
-        out.push(p)
+    out.extend(pairs)
     out.push(k)
     out.push(v)
     return out
@@ -838,7 +833,7 @@ fn render_histogram_lines(h: HistSeries) -> List[String]:
         running = running + h.buckets[i].load()
         le := append_pair(h.pairs, "le", render_value(h.bounds[i]))
         lines.push(h.bare + "_bucket" + label_suffix(le) + " " + running.to_string())
-        i = i + 1
+        i += 1
     observed := running + h.overflow.load()
     inf := append_pair(h.pairs, "le", "+Inf")
     lines.push(h.bare + "_bucket" + label_suffix(inf) + " " + observed.to_string())
@@ -879,9 +874,8 @@ pub fn snapshot_text() -> String:
                 lines.push("# HELP " + bare + " " + escape_help(help))
             lines.push("# TYPE " + bare + " " + kind)
             typed.insert(bare, true)
-        for line in render_series_lines(view, key, kind):
-            lines.push(line)
-    return lines.join(chr(10))
+        lines.extend(render_series_lines(view, key, kind))
+    return lines.join("\n")
 
 # a typed view of one metric series, for building OTLP data points. the
 # histogram fields are empty/zero for counters and gauges. bucket_bounds are the
@@ -910,7 +904,7 @@ fn cumulative_buckets(h: HistSeries) -> List[Int]:
     while i < h.bounds.len():
         running = running + h.buckets[i].load()
         out.push(running)
-        i = i + 1
+        i += 1
     return out
 
 fn histogram_sample(h: HistSeries, desc: String, unit: String) -> MetricSample:
@@ -974,9 +968,9 @@ test "metrics histograms export bucketed text":
     assert_eq(latency.min(), 4.0)
     assert_eq(latency.max(), 30.0)
     assert(snapshot.contains("# TYPE request_latency_ms histogram"))
-    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + chr(34) + "5" + chr(34) + chr(125) + " 1"))
-    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + chr(34) + "50" + chr(34) + chr(125) + " 2"))
-    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + chr(34) + "+Inf" + chr(34) + chr(125) + " 2"))
+    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + "\"" + "5" + "\"" + chr(125) + " 1"))
+    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + "\"" + "50" + "\"" + chr(125) + " 2"))
+    assert(snapshot.contains("request_latency_ms_bucket" + chr(123) + "le=" + "\"" + "+Inf" + "\"" + chr(125) + " 2"))
     assert(snapshot.contains("request_latency_ms_count 2"))
     assert(snapshot.contains("request_latency_ms_sum 34"))
 
@@ -985,7 +979,7 @@ fn stress_counter(name: String, times: Int) -> Int:
     mut i := 0
     while i < times:
         c.inc()
-        i = i + 1
+        i += 1
     return times
 
 fn stress_histogram(name: String, times: Int) -> Int:
@@ -993,7 +987,7 @@ fn stress_histogram(name: String, times: Int) -> Int:
     mut i := 0
     while i < times:
         h.observe(7.0)
-        i = i + 1
+        i += 1
     return times
 
 test "metrics stay exact under concurrent updates":
@@ -1054,7 +1048,7 @@ test "labels create independent series and render with a shared TYPE line":
     text := snapshot_text()
     # one TYPE line for the metric, one line per series with sorted labels
     assert(text.contains("# TYPE http_requests_total counter"))
-    assert(text.contains("http_requests_total" + chr(123) + "method=" + chr(34) + "GET" + chr(34) + ",route=" + chr(34) + "/api" + chr(34) + chr(125) + " 3"))
+    assert(text.contains("http_requests_total" + chr(123) + "method=" + "\"" + "GET" + "\"" + ",route=" + "\"" + "/api" + "\"" + chr(125) + " 3"))
 
 test "a repeated label list reuses its series, in any spelling":
     reset()
@@ -1063,7 +1057,7 @@ test "a repeated label list reuses its series, in any spelling":
     while i < 3:
         reqs.labels(["route", "/api", "method", "GET"]).inc()
         reqs.labels(["method", "GET", "route", "/api"]).inc()
-        i = i + 1
+        i += 1
     assert_eq(reqs.labels(["route", "/api", "method", "GET"]).value(), 6.0)
     # a label holding the separator the cache keys on takes the canonical
     # path, and still counts into its own series
@@ -1089,13 +1083,13 @@ test "names and label values that need rewriting still get it":
     assert_eq(normalize_metric_name("caf" + chr(233)), "caf_")
     assert_eq(escape_label_value("/api"), "/api")
     assert_eq(escape_label_value(""), "")
-    assert_eq(escape_label_value("a" + chr(34) + "b"), "a" + chr(92) + chr(34) + "b")
-    assert_eq(escape_label_value("x" + chr(92)), "x" + chr(92) + chr(92))
-    assert_eq(escape_label_value("l1" + chr(10) + "l2"), "l1" + chr(92) + "nl2")
+    assert_eq(escape_label_value("a" + "\"" + "b"), "a" + "\\" + "\"" + "b")
+    assert_eq(escape_label_value("x" + "\\"), "x" + "\\" + "\\")
+    assert_eq(escape_label_value("l1" + "\n" + "l2"), "l1" + "\\" + "nl2")
     reset()
     hits := counter("hits")
-    hits.labels(["bad-key", "v" + chr(34)]).inc()
-    assert(snapshot_text().contains("hits" + chr(123) + "bad_key=" + chr(34) + "v" + chr(92) + chr(34) + chr(34) + chr(125) + " 1"))
+    hits.labels(["bad-key", "v" + "\""]).inc()
+    assert(snapshot_text().contains("hits" + chr(123) + "bad_key=" + "\"" + "v" + "\\" + "\"" + "\"" + chr(125) + " 1"))
 
 test "structured snapshot reports typed samples with labels":
     reset()
@@ -1156,11 +1150,11 @@ test "custom histogram buckets replace the defaults":
 
     text := snapshot_text()
     # 0.003 and 0.02 fall at/under 0.025; 0.2 only at/under 0.5.
-    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + chr(34) + "0.025" + chr(34) + chr(125) + " 2"))
-    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + chr(34) + "0.5" + chr(34) + chr(125) + " 3"))
-    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + chr(34) + "+Inf" + chr(34) + chr(125) + " 3"))
+    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + "\"" + "0.025" + "\"" + chr(125) + " 2"))
+    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + "\"" + "0.5" + "\"" + chr(125) + " 3"))
+    assert(text.contains("request_seconds_bucket" + chr(123) + "le=" + "\"" + "+Inf" + "\"" + chr(125) + " 3"))
     # the default 1..5000 boundaries must not appear for this metric.
-    assert(not text.contains("request_seconds_bucket" + chr(123) + "le=" + chr(34) + "5000" + chr(34)))
+    assert(not text.contains("request_seconds_bucket" + chr(123) + "le=" + "\"" + "5000" + "\""))
     assert_eq(lat.count(), 3)
 
 test "custom buckets registered before a labelled series reach every series":
@@ -1170,8 +1164,8 @@ test "custom buckets registered before a labelled series reach every series":
     per_route.observe(0.05)
 
     text := snapshot_text()
-    assert(text.contains("le=" + chr(34) + "0.1" + chr(34) + ",route=" + chr(34) + "/api" + chr(34) + chr(125) + " 1"))
-    assert(not text.contains("le=" + chr(34) + "5000" + chr(34)))
+    assert(text.contains("le=" + "\"" + "0.1" + "\"" + ",route=" + "\"" + "/api" + "\"" + chr(125) + " 1"))
+    assert(not text.contains("le=" + "\"" + "5000" + "\""))
 
 test "repeating the same boundaries leaves an observed histogram alone":
     reset()
@@ -1192,7 +1186,7 @@ test "describe renders a HELP line and fills the sample":
 
     text := snapshot_text()
     # the HELP line renders immediately before the TYPE line for the metric.
-    assert(text.contains("# HELP http_requests_total total http requests handled" + chr(10) + "# TYPE http_requests_total counter"))
+    assert(text.contains("# HELP http_requests_total total http requests handled" + "\n" + "# TYPE http_requests_total counter"))
 
     mut checked := false
     for s in snapshot():
@@ -1245,11 +1239,11 @@ test "an empty histogram reports no min or max":
 fn sample_line_value(line: String) -> Int:
     cut := line.last_index_of(" ")
     if cut < 0:
-        return 0 - 1
+        return -1
     parsed := parse_int(line.substring(cut + 1, line.len()))
     if parsed.is_ok:
         return parsed.ok
-    return 0 - 1
+    return -1
 
 # read one histogram out of a prometheus exposition and check everything a
 # scrape racing an observation could break: the cumulative buckets must not
@@ -1266,15 +1260,15 @@ fn histogram_text_count(text: String, bare: String, extreme: String) -> Int:
     bucket_prefix := bare + "_bucket" + chr(123)
     count_prefix := bare + "_count "
     mut previous := 0
-    mut inf := 0 - 1
-    mut counted := 0 - 1
+    mut inf := -1
+    mut counted := -1
     mut lo := ""
     mut hi := ""
-    for line in text.split(chr(10)):
+    for line in text.split("\n"):
         if line.starts_with(bucket_prefix):
             value := sample_line_value(line)
             if value < previous:
-                return 0 - 1
+                return -1
             previous = value
             if line.contains("+Inf"):
                 inf = value
@@ -1285,12 +1279,12 @@ fn histogram_text_count(text: String, bare: String, extreme: String) -> Int:
         elif line.starts_with(bare + "_max "):
             hi = line.substring(bare.len() + 5, line.len())
     if inf < 0 or counted < 0:
-        return 0 - 2
+        return -2
     if inf != counted:
-        return 0 - 1
+        return -1
     if counted > 0 and extreme != "":
         if lo != extreme or hi != extreme:
-            return 0 - 1
+            return -1
     return counted
 
 # scrape and check until the series reaches `target`, or until the scrape
@@ -1310,13 +1304,13 @@ fn scrape_while_written(target: Int, bare: String, extreme: String) -> Int:
     mut spins := 0
     while spins < 2000:
         seen := histogram_text_count(snapshot_text(), bare, extreme)
-        if seen == 0 - 1:
-            return 0 - 1
+        if seen == -1:
+            return -1
         if seen >= 0:
-            checked = checked + 1
+            checked += 1
             if seen >= target:
                 return checked
-        spins = spins + 1
+        spins += 1
     return checked
 
 test "a scrape taken while a histogram is written is never incoherent":
@@ -1348,7 +1342,7 @@ fn stress_gauge(name: String, times: Int) -> Int:
     mut i := 0
     while i < times:
         g.add(1.0)
-        i = i + 1
+        i += 1
     return times
 
 test "concurrent gauge adds are not lost":

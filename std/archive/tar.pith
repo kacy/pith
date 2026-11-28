@@ -30,7 +30,7 @@ fn tar_is_zero_block(data: Bytes, offset: Int) -> Bool:
     while i < BLOCK_SIZE:
         if data[offset + i] != 0:
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn tar_padded_size(size: Int) -> Int:
@@ -43,7 +43,7 @@ fn tar_push_zeroes(out: List[Int], count: Int):
     mut i := 0
     while i < count:
         out.push(0)
-        i = i + 1
+        i += 1
 
 fn tar_push_string_field(out: List[Int], text: String, width: Int) -> Bool!:
     if text.len() > width:
@@ -51,7 +51,7 @@ fn tar_push_string_field(out: List[Int], text: String, width: Int) -> Bool!:
     mut i := 0
     while i < text.len():
         out.push(ord(text[i]))
-        i = i + 1
+        i += 1
     tar_push_zeroes(out, width - text.len())
     return true
 
@@ -76,11 +76,11 @@ fn tar_push_octal_field(out: List[Int], value: Int, width: Int) -> Bool!:
     mut i := 0
     while i < width - digits.len() - 1:
         out.push(48)
-        i = i + 1
+        i += 1
     i = 0
     while i < digits.len():
         out.push(ord(digits[i]))
-        i = i + 1
+        i += 1
     out.push(0)
     return true
 
@@ -94,13 +94,13 @@ fn tar_set_checksum_field(header: List[Int], value: Int) -> Bool!:
     mut i := 0
     while i < 6 - digits.len():
         header[at] = 48
-        at = at + 1
-        i = i + 1
+        at += 1
+        i += 1
     i = 0
     while i < digits.len():
         header[at] = ord(digits[i])
-        at = at + 1
-        i = i + 1
+        at += 1
+        i += 1
     header[at] = 0
     header[at + 1] = 32
     return true
@@ -133,7 +133,7 @@ fn tar_read_string_field(data: Bytes, offset: Int, width: Int) -> String!:
         if byte == 0:
             return out
         out = out + chr(byte)
-        i = i + 1
+        i += 1
     return out
 
 fn tar_read_octal_field(data: Bytes, offset: Int, width: Int) -> Int!:
@@ -147,13 +147,13 @@ fn tar_read_octal_field(data: Bytes, offset: Int, width: Int) -> Int!:
         if byte == 0 or byte == 32:
             if seen:
                 return value
-            i = i + 1
+            i += 1
             continue
         if byte < 48 or byte > 55:
             fail "invalid tar octal field"
         seen = true
         value = value * 8 + (byte - 48)
-        i = i + 1
+        i += 1
     return value
 
 fn tar_block_checksum(data: Bytes, offset: Int) -> Int!:
@@ -166,7 +166,7 @@ fn tar_block_checksum(data: Bytes, offset: Int) -> Int!:
             sum = sum + 32
         else:
             sum = sum + data[offset + i]
-        i = i + 1
+        i += 1
     return sum
 
 fn tar_validate_header(data: Bytes, offset: Int) -> Bool!:
@@ -224,7 +224,7 @@ fn tar_build_header(name: String, size: Int, is_dir: Bool) -> Bytes!:
     mut i := 0
     while i < 8:
         header.push(32)
-        i = i + 1
+        i += 1
     if is_dir:
         header.push(ord(TYPE_DIR))
     else:
@@ -249,7 +249,7 @@ fn tar_write_entry(out: ByteBuffer, name: String, content: Bytes, is_dir: Bool) 
         mut i := 0
         while i < padding:
             total = total + out.write_byte(0)!
-            i = i + 1
+            i += 1
     return total
 
 fn tar_entry_from_header(data: Bytes, offset: Int) -> TarEntry!:
@@ -292,7 +292,7 @@ pub fn create(paths: List[String]) -> Bytes!:
     mut i := 0
     while i < BLOCK_SIZE * 2:
         out.write_byte(0)!
-        i = i + 1
+        i += 1
     return out.bytes()
 
 # extract a tar archive into a directory.
@@ -339,7 +339,7 @@ fn tar_test_unsafe_archive() -> Bytes!:
     mut checksum_i := 0
     while checksum_i < 8:
         header.push(32)
-        checksum_i = checksum_i + 1
+        checksum_i += 1
     header.push(ord(TYPE_FILE))
     tar_push_string_field(header, "", 100)!
     tar_push_string_field(header, "ustar", 6)!
@@ -358,7 +358,7 @@ fn tar_test_unsafe_archive() -> Bytes!:
     mut i := 0
     while i < BLOCK_SIZE * 2:
         out.write_byte(0)!
-        i = i + 1
+        i += 1
     return out.bytes()
 
 test "tar creates extracts and rejects unsafe paths":
@@ -392,7 +392,7 @@ fn tar_test_field(header: Bytes, offset: Int, width: Int) -> String:
     mut i := 0
     while i < width:
         out = out + chr(header[offset + i])
-        i = i + 1
+        i += 1
     return out
 
 test "tar headers follow the posix layout":

@@ -104,10 +104,7 @@ fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
 fn add_flow(flow: TaskFlow, slot: String, expr: Int):
     if slot == "" or expr < 0 or not may_hold_function(expr):
         return
-    if flow.sources.contains_key(slot):
-        flow.sources[slot].push(expr)
-    else:
-        flow.sources.insert(slot, [expr])
+    flow.sources.get_or_insert(slot, []).push(expr)
 
 # whether an expression's value may be or hold a function value: a closure, a
 # value whose type holds one, or one with no recorded type. only these are
@@ -161,6 +158,10 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         add_flow(flow, ret_slot, node.children[0])
     elif kind == "for_stmt" and node.children.len() >= 3:
         add_flow(flow, "n" + node.children[2].to_string(), node.children[0])
+        if node.children.len() >= 4:
+            iter_tid := c_get_expr_type(node.children[0])
+            if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                add_flow(flow, "n" + node.children[3].to_string(), node.children[0])
     elif (kind == "if_let" or kind == "while_let") and node.children.len() >= 2:
         bind_pattern(flow, node.children[0], node.children[1])
     elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:
@@ -288,8 +289,7 @@ fn slot_reason(flow: TaskFlow, slot: String, why: String) -> String:
     hops := why.split(", then ")
     if hops.len() >= 3:
         mut last := hops[hops.len() - 1]
-        if last.starts_with("... "):
-            last = last.substring(4, last.len())
+        last = last.strip_prefix("... ").unwrap_or(last)
         return step + ", then " + hops[0] + ", then ... " + last
     return step + ", then " + why
 

@@ -304,7 +304,7 @@ fn build_decode_map() -> Map[Int, Int]:
     while i < table.len():
         entry := table[i]
         built.insert(decode_key(entry.length, entry.code), i)
-        i = i + 1
+        i += 1
     return built
 
 # a low bit mask of `n` ones (0 for n == 0).
@@ -333,7 +333,7 @@ pub fn encode(input: Bytes) -> Bytes:
             nbits = nbits - 8
             out.write_byte(bits.band(bits.shr(acc, nbits), 255)) catch 0
         acc = bits.band(acc, low_mask(nbits))
-        i = i + 1
+        i += 1
     if nbits > 0:
         pad := 8 - nbits
         final := bits.bor(bits.shl(acc, pad), low_mask(pad))
@@ -350,7 +350,7 @@ pub fn encoded_length(input: Bytes) -> Int:
     mut i := 0
     while i < input.len():
         total_bits = total_bits + table[input[i]].length
-        i = i + 1
+        i += 1
     return (total_bits + 7) / 8
 
 # huffman-decode bytes, rejecting a whole EOS symbol and malformed padding.
@@ -364,7 +364,7 @@ pub fn decode(input: Bytes) -> Bytes!:
         mut bit := 7
         while bit >= 0:
             code = bits.bor(bits.shl(code, 1), bits.band(bits.shr(byte, bit), 1))
-            length = length + 1
+            length += 1
             if length > MAX_CODE_LENGTH:
                 out.free()
                 fail "invalid huffman code"
@@ -377,8 +377,8 @@ pub fn decode(input: Bytes) -> Bytes!:
                 out.write_byte(symbol) catch 0
                 code = 0
                 length = 0
-            bit = bit - 1
-        i = i + 1
+            bit -= 1
+        i += 1
     if length >= 8:
         out.free()
         fail "huffman padding is too long"
@@ -426,7 +426,7 @@ test "huffman round-trips every byte value":
     mut i := 0
     while i < 256:
         out.write_byte(i) catch 0
-        i = i + 1
+        i += 1
     original := out.bytes()
     out.free()
     decoded := decode(encode(original))!

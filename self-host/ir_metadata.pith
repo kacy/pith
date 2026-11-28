@@ -8,7 +8,7 @@ BYTES_RETURNING_FUNCS := "term_read,bytes_from_string_utf8,read_file_bytes,file_
 LIST_RETURNING_FUNCS := "args,range,repeat_val,zeros,sort,sort_desc,reversed,take,drop,slice,unique,without,intersection,difference,flatten,chunks"
 LIST_STRING_RETURNING_FUNCS := "sort_strings,zip,enumerate,toml_keys"
 BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_is_empty,send,try_send,close,is_closed,is_done"
-VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,list_reverse,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
+VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
 STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,reverse,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,read_file,env,chr"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
@@ -173,8 +173,7 @@ pub fn ir_is_pair_builtin_name(name: String) -> Bool:
 pub fn ir_sentinel_result_builtin_names() -> List[String]:
     mut names: List[String] := []
     for table in [RESULT_INT_FUNCS, RESULT_BOOL_FUNCS, RESULT_STRING_FUNCS, RESULT_BYTES_FUNCS]:
-        for name in table.split(","):
-            names.push(name)
+        names.extend(table.split(","))
     return names
 
 # the ok-value kind for a builtin whose result is carried as result_int/bool,
@@ -393,6 +392,12 @@ fn ir_method_string_emit_name(mname: String) -> String:
         return "string_is_empty"
     if mname == "get":
         return "pith_cstring_char_at_opt"
+    if mname == "strip_prefix":
+        return "pith_cstring_strip_prefix"
+    if mname == "strip_suffix":
+        return "pith_cstring_strip_suffix"
+    if mname == "split_once":
+        return "pith_cstring_split_once"
     return mname
 
 fn ir_method_bytes_emit_name(mname: String) -> String:
@@ -431,6 +436,12 @@ fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
         return "pith_list_first_opt"
     if mname == "last":
         return "pith_list_last_opt"
+    if mname == "pop":
+        return "pith_list_pop_opt"
+    if mname == "extend":
+        return "list_extend"
+    if mname == "copy":
+        return "list_copy"
     return mname
 
 # the key-flavor suffix a map method's runtime name carries: the int and
@@ -469,6 +480,12 @@ fn ir_method_map_emit_name(mname: String, obj_type: String) -> String:
         return "map_get_default" + suffix
     if mname == "get":
         return "map_get" + suffix + "_opt"
+    if mname == "pop":
+        return "map_pop" + suffix + "_opt"
+    if mname == "get_or_insert":
+        return "map_get_or_insert" + suffix
+    if mname == "copy":
+        return "map_copy"
     return mname
 
 # the element-flavor suffix of a set method's runtime name, on the same
@@ -494,6 +511,8 @@ fn ir_method_set_emit_name(mname: String, obj_type: String) -> String:
         return "set_clear"
     if mname == "remove":
         return "set_remove" + suffix
+    if mname == "copy":
+        return "set_copy"
     return mname
 
 # the name a method call is emitted under, picked from the source method

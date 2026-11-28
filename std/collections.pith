@@ -23,7 +23,7 @@ pub fn range(start: Int, end: Int) -> List[Int]:
     mut i := start
     while i < end:
         result.push(i)
-        i = i + 1
+        i += 1
     return result
 
 # Create a list with value repeated count times
@@ -32,7 +32,7 @@ pub fn repeat_val(value: Int, count: Int) -> List[Int]:
     mut i := 0
     while i < count:
         result.push(value)
-        i = i + 1
+        i += 1
     return result
 
 # Create a list of n zeros
@@ -42,24 +42,15 @@ pub fn zeros(n: Int) -> List[Int]:
 # shallow copies keep nested collection aliases intact on purpose.
 # they give callers a separate top-level container they can mutate freely.
 pub fn copy_list[T](items: List[T]) -> List[T]:
-    mut result: List[T] := []
-    for item in items:
-        result.push(item)
-    return result
+    return items.copy()
 
 # make a shallow copy of a map.
 pub fn copy_map[K, V](items: Map[K, V]) -> Map[K, V]:
-    mut result: Map[K, V] := {}
-    for key in items:
-        result.insert(key, items[key])
-    return result
+    return items.copy()
 
 # make a shallow copy of a set.
 pub fn copy_set[T](items: Set[T]) -> Set[T]:
-    mut result: Set[T] := {}
-    for item in items:
-        result.add(item)
-    return result
+    return items.copy()
 
 # whether two lists hold equal elements in the same order. `==` on two
 # lists is refused because it would compare the handles; this compares the
@@ -84,18 +75,13 @@ pub fn sets_equal[T](left: Set[T], right: Set[T]) -> Bool:
 # drop items from the end until at most len remain.
 pub fn truncate_list[T](items: List[T], len: Int):
     while items.len() > len:
-        items.remove(items.len() - 1)
+        items.pop()
 
 # remove the last item and return it, or none for an empty list. a value
 # taken this way is no longer in the list, so a pool guarded by a lock can
 # hand it out and the lock no longer reaches it.
 pub fn pop_last[T](items: List[T]) -> T?:
-    n := items.len()
-    if n == 0:
-        return none
-    last := items[n - 1]
-    items.remove(n - 1)
-    return last
+    return items.pop()
 
 # map a list of strings to a new list of strings.
 pub fn map_strings(items: List[String], mapper: fn(String) -> String) -> List[String]:
@@ -222,7 +208,7 @@ pub fn count(list: List[Int], value: Int) -> Int:
     mut result := 0
     for item in list:
         if item == value:
-            result = result + 1
+            result += 1
     return result
 
 # True if list is sorted ascending
@@ -242,7 +228,7 @@ pub fn reversed(list: List[Int]) -> List[Int]:
     mut i := list.len() - 1
     while i >= 0:
         result.push(list[i])
-        i = i - 1
+        i -= 1
     return result
 
 # First n elements (or all if shorter)
@@ -326,8 +312,7 @@ pub fn enumerate(list: List[Int]) -> List[String]:
 pub fn flatten(lists: List[List[Int]]) -> List[Int]:
     mut result: List[Int] := []
     for inner in lists:
-        for item in inner:
-            result.push(item)
+        result.extend(inner)
     return result
 
 # Split list into chunks of given size
@@ -342,7 +327,7 @@ pub fn chunks(list: List[Int], size: Int) -> List[List[Int]]:
         mut j := 0
         while j < size and i + j < n:
             chunk.push(list[i + j])
-            j = j + 1
+            j += 1
         result.push(chunk)
         i = i + size
     return result
@@ -447,9 +432,7 @@ pub fn partition[T](items: List[T], keep: fn(T) -> Bool) -> List[List[T]]:
 pub fn flat_map[T, U](items: List[T], mapper: fn(T) -> List[U]) -> List[U]:
     mut result: List[U] := []
     for item in items:
-        mapped := mapper(item)
-        for value in mapped:
-            result.push(value)
+        result.extend(mapper(item))
     return result
 
 # count how many items match the predicate.
@@ -457,7 +440,7 @@ pub fn count_where[T](items: List[T], keep: fn(T) -> Bool) -> Int:
     mut result := 0
     for item in items:
         if keep(item):
-            result = result + 1
+            result += 1
     return result
 
 # count items by a computed string key.
@@ -479,28 +462,20 @@ pub fn index_by[T](items: List[T], key_fn: fn(T) -> String) -> Map[String, T]:
 pub fn group_by[T](items: List[T], key_fn: fn(T) -> String) -> Map[String, List[T]]:
     mut result: Map[String, List[T]] := {}
     for item in items:
-        key := key_fn(item)
-        if result.contains_key(key):
-            bucket := result[key]
-            bucket.push(item)
-        else:
-            mut bucket: List[T] := []
-            bucket.push(item)
-            result.insert(key, bucket)
+        result.get_or_insert(key_fn(item), []).push(item)
     return result
 
 # map only the values in a map and keep the same keys.
 pub fn map_values[K, V, U](items: Map[K, V], mapper: fn(V) -> U) -> Map[K, U]:
     mut result: Map[K, U] := {}
-    for key in items:
-        result.insert(key, mapper(items[key]))
+    for key, value in items:
+        result.insert(key, mapper(value))
     return result
 
 # keep only the map entries that match the predicate.
 pub fn filter_entries[K, V](items: Map[K, V], keep: fn(K, V) -> Bool) -> Map[K, V]:
     mut result: Map[K, V] := {}
-    for key in items:
-        value := items[key]
+    for key, value in items:
         if keep(key, value):
             result.insert(key, value)
     return result
@@ -545,7 +520,7 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
     mut i := 0
     while i < n:
         src.push(i)
-        i = i + 1
+        i += 1
     if n < 2:
         return src
 
@@ -571,9 +546,9 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
                 held := src[left_end]
                 src[left_end] = src[right_end]
                 src[right_end] = held
-                left_end = left_end + 1
-                right_end = right_end - 1
-        run = run + 1
+                left_end += 1
+                right_end -= 1
+        run += 1
     if count <= 2:
         # one run covers the whole input, so src is already the answer and the
         # sort was the scan
@@ -583,7 +558,7 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
     i = 0
     while i < n:
         dst.push(0)
-        i = i + 1
+        i += 1
     # merge neighbouring runs pairwise until one is left, rewriting the run
     # boundaries in place as it goes: a pass never produces more runs than it
     # consumed, so the boundary it writes always lands on an index it has
@@ -597,7 +572,7 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
         mut lo := 0
         while boundary + 1 < count:
             runs[merged] = lo
-            merged = merged + 1
+            merged += 1
             if boundary + 2 < count:
                 mid := runs[boundary + 1]
                 hi := runs[boundary + 2]
@@ -611,19 +586,19 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
                     right_pos := src[right]
                     if less(items[right_pos], items[left_pos]):
                         dst[out] = right_pos
-                        right = right + 1
+                        right += 1
                     else:
                         dst[out] = left_pos
-                        left = left + 1
-                    out = out + 1
+                        left += 1
+                    out += 1
                 while left < mid:
                     dst[out] = src[left]
-                    left = left + 1
-                    out = out + 1
+                    left += 1
+                    out += 1
                 while right < hi:
                     dst[out] = src[right]
-                    right = right + 1
-                    out = out + 1
+                    right += 1
+                    out += 1
                 lo = hi
                 boundary = boundary + 2
             else:
@@ -633,9 +608,9 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
                 mut k := lo
                 while k < tail:
                     dst[k] = src[k]
-                    k = k + 1
+                    k += 1
                 lo = tail
-                boundary = boundary + 1
+                boundary += 1
         runs[merged] = n
         count = merged + 1
         # the pass just written becomes the next pass's input, and the buffer
@@ -670,7 +645,7 @@ fn detect_runs[T](items: List[T], less: fn(T, T) -> Bool, n: Int) -> List[Int]:
             # two of them per element.
             mut last := items[j]
             descending := less(last, items[i])
-            j = j + 1
+            j += 1
             while j < n:
                 cur := items[j]
                 if descending:
@@ -679,7 +654,7 @@ fn detect_runs[T](items: List[T], less: fn(T, T) -> Bool, n: Int) -> List[Int]:
                 elif less(cur, last):
                     break
                 last = cur
-                j = j + 1
+                j += 1
         i = j
     starts.push(n)
     return starts
@@ -693,7 +668,7 @@ fn bottom_up_positions[T](items: List[T], less: fn(T, T) -> Bool, positions: Lis
     mut i := 0
     while i < n:
         dst.push(0)
-        i = i + 1
+        i += 1
     mut width := 1
     while width < n:
         mut lo := 0
@@ -710,19 +685,19 @@ fn bottom_up_positions[T](items: List[T], less: fn(T, T) -> Bool, positions: Lis
                 right_pos := src[right]
                 if less(items[right_pos], items[left_pos]):
                     dst[out] = right_pos
-                    right = right + 1
+                    right += 1
                 else:
                     dst[out] = left_pos
-                    left = left + 1
-                out = out + 1
+                    left += 1
+                out += 1
             while left < mid:
                 dst[out] = src[left]
-                left = left + 1
-                out = out + 1
+                left += 1
+                out += 1
             while right < hi:
                 dst[out] = src[right]
-                right = right + 1
-                out = out + 1
+                right += 1
+                out += 1
             lo = hi
         # the pass just written becomes the next pass's input, and the buffer
         # it read from becomes the next pass's scratch.
@@ -811,7 +786,7 @@ pub fn reversed_strings(list: List[String]) -> List[String]:
     mut i := list.len() - 1
     while i >= 0:
         result.push(list[i])
-        i = i - 1
+        i -= 1
     return result
 
 # True if any string in the list equals the value
@@ -824,18 +799,9 @@ pub fn has_string(list: List[String], value: String) -> Bool:
 # Join strings with a separator (builtin .join() exists but this
 # works on any List[String] passed cross-module)
 pub fn join_with(list: List[String], sep: String) -> String:
-    n := list.len()
-    if n == 0:
+    if list.len() == 0:
         return ""
-    # copy into a local list and join once: appending each element to the
-    # result string recopied everything accumulated so far, which made the
-    # join quadratic in the total length.
-    mut parts: List[String] := []
-    mut i := 0
-    while i < n:
-        parts.push(list[i])
-        i = i + 1
-    return parts.join(sep)
+    return list.copy().join(sep)
 
 test "collection constructors and aggregations work":
     nums := range(1, 5)
@@ -1062,7 +1028,7 @@ test "sorted_positions is a stable merge sort that leaves its input alone":
     assert_eq(ordered.join(","), "1,2,3")
 
     # a comparator that captures
-    dir := 0 - 1
+    dir := -1
     assert_eq(sorted_by([1, 3, 2], fn(l: Int, r: Int) => l * dir < r * dir).join(","), "3,2,1")
 
     # sizes that straddle the merge widths, so the odd tail of a pass is covered
@@ -1070,7 +1036,7 @@ test "sorted_positions is a stable merge sort that leaves its input alone":
     mut i := 0
     while i < 37:
         wide.push((i * 7) % 37)
-        i = i + 1
+        i += 1
     ranked := sort_by_key(wide, fn(v: Int) => v)
     assert_eq(ranked.len(), 37)
     assert_eq(ranked[0], 0)

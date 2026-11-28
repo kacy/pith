@@ -237,7 +237,7 @@ impl StringBuffer:
         return string_buffer_write_line(self, data)
 
     fn newline() -> Int!:
-        return string_buffer_write(self, chr(10))
+        return string_buffer_write(self, "\n")
 
     fn string() -> String:
         return string_buffer_string(self)
@@ -651,7 +651,7 @@ fn string_buffer_write_line(buf: StringBuffer, data: String) -> Int!:
     wrote := string_buffer_write_internal(buf, data)
     if wrote.is_err:
         return wrote
-    wrote_nl := string_buffer_write_internal(buf, chr(10))
+    wrote_nl := string_buffer_write_internal(buf, "\n")
     if wrote_nl.is_err:
         return wrote_nl
     return wrote.ok + wrote_nl.ok
@@ -1048,14 +1048,14 @@ fn continues_character(data: String, at: Int) -> Bool:
 fn boundary_at_or_before(data: String, at: Int, floor: Int) -> Int:
     mut back := at
     while back > floor and back < data.len() and continues_character(data, back):
-        back = back - 1
+        back -= 1
     return back
 
 # the character boundary at or after `at`.
 fn boundary_at_or_after(data: String, at: Int) -> Int:
     mut ahead := at
     while ahead < data.len() and continues_character(data, ahead):
-        ahead = ahead + 1
+        ahead += 1
     return ahead
 
 # where a read that asked to stop at byte `at` stops instead.
@@ -1080,8 +1080,8 @@ fn find_newline_from(data: String, start: Int) -> Int:
     while i < data.len():
         if ord(data[i]) == 10:
             return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # byte offset of the first occurrence of `sep` at or after `start`, or -1.
 #
@@ -1090,7 +1090,7 @@ fn find_newline_from(data: String, start: Int) -> Int:
 # exists to avoid.
 fn find_sep_from(data: String, sep: String, start: Int) -> Int:
     if sep.len() == 0:
-        return 0 - 1
+        return -1
     first := ord(sep[0])
     mut i := start
     limit := data.len() - sep.len()
@@ -1100,11 +1100,11 @@ fn find_sep_from(data: String, sep: String, start: Int) -> Int:
             while j < sep.len():
                 if ord(data[i + j]) != ord(sep[j]):
                     break
-                j = j + 1
+                j += 1
             if j == sep.len():
                 return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 fn find_bytes_sep(data: Bytes, sep: Bytes) -> Int:
     return bytes.index_of(data, sep)
@@ -1354,9 +1354,7 @@ fn string_reader_read_internal(reader: StringReader, max_bytes: Int) -> String!:
         return ""
 
     data := string_reader_data[reader.handle]
-    mut offset := 0
-    if string_reader_offsets.contains_key(reader.handle):
-        offset = string_reader_offsets[reader.handle]
+    mut offset := string_reader_offsets.get_default(reader.handle, 0)
     if offset >= data.len():
         return ""
 
@@ -1393,9 +1391,7 @@ fn bytes_cursor_read_internal(reader: BytesCursor, max_bytes: Int) -> Bytes!:
         return bytes.empty()
 
     data := bytes_reader_data[reader.handle]
-    mut offset := 0
-    if bytes_reader_offsets.contains_key(reader.handle):
-        offset = bytes_reader_offsets[reader.handle]
+    mut offset := bytes_reader_offsets.get_default(reader.handle, 0)
     if offset >= data.len():
         return bytes.empty()
 
@@ -1717,8 +1713,8 @@ pub fn head_end(data: Bytes, start: Int) -> Int:
                 return i + 2
             if next == 13 and i + 2 < n and data[i + 2] == 10:
                 return i + 3
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # the end of a head can start up to two bytes before the end of what has
 # arrived (an LF, then the CR of a CRLF), so those bytes stay cached for the
@@ -1877,8 +1873,8 @@ fn complete_character_prefix(data: Bytes) -> Int:
     mut lead := data.len() - 1
     mut steps := 0
     while lead > 0 and steps < 3 and continues_a_character(bytes.get(data, lead)):
-        lead = lead - 1
-        steps = steps + 1
+        lead -= 1
+        steps += 1
     first := bytes.get(data, lead)
     if first < 192:
         return data.len()
@@ -2077,7 +2073,7 @@ fn buffered_text_read_until(reader: BufferedReader, sep: String, include_sep: Bo
     while true:
         cursor := state.cursor
         data := state.cache
-        mut sep_pos := 0 - 1
+        mut sep_pos := -1
         if data.len() > cursor:
             sep_pos = find_sep_from(data, sep, cursor)
         if sep_pos >= 0:
@@ -2117,7 +2113,7 @@ fn buffered_text_read_until_ctx(reader: BufferedReader, ctx: Context, sep: Strin
     while true:
         cursor := state.cursor
         data := state.cache
-        mut sep_pos := 0 - 1
+        mut sep_pos := -1
         if data.len() > cursor:
             sep_pos = find_sep_from(data, sep, cursor)
         if sep_pos >= 0:
@@ -2817,7 +2813,7 @@ pub struct StdErr:
 fn stdio_read_bytes(fd: Int, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
         return bytes.empty()
-    got := term_read(fd, max_bytes, 0 - 1)
+    got := term_read(fd, max_bytes, -1)
     if got.is_err:
         return bytes.empty()
     return got.ok
@@ -2938,7 +2934,7 @@ test "io string readers and buffers keep offsets":
     assert(out.is_empty())
     assert_eq(out.write("hi")!, 2)
     assert_eq(out.write_line("there")!, 6)
-    assert_eq(out.string(), "hithere" + chr(10))
+    assert_eq(out.string(), "hithere" + "\n")
     assert_eq(out.len(), 8)
     out.clear()
     assert(out.is_empty())
@@ -2965,7 +2961,7 @@ test "io byte readers support exact reads":
     assert(reader.read_exact_bytes(2).is_err)
 
 test "io buffered string readers split lines and separators":
-    reader := string_reader("alpha" + chr(10) + "beta" + chr(13) + chr(10) + "gamma")
+    reader := string_reader("alpha" + "\n" + "beta" + "\r" + "\n" + "gamma")
     buffered := reader.buffered_chunked(3)
 
     assert_eq(buffered.read_line()!, "alpha")
@@ -2973,8 +2969,8 @@ test "io buffered string readers split lines and separators":
     assert_eq(buffered.read_until("ma")!, "gam")
 
 test "io buffered read_line_opt tells an empty line from the end":
-    nl := chr(10)
-    buffered := string_reader("one" + nl + nl + "three" + chr(13) + nl + "last").buffered_chunked(2)
+    nl := "\n"
+    buffered := string_reader("one" + nl + nl + "three" + "\r" + nl + "last").buffered_chunked(2)
     mut lines: List[String] := []
     while true:
         line := buffered.read_line_opt()!
@@ -3048,7 +3044,7 @@ test "io string readers, buffers and cursors deregister on close":
     cursor.close()
 
 test "io buffered text readers and writers deregister on close":
-    source := string_reader("line one" + chr(10) + "line two")
+    source := string_reader("line one" + "\n" + "line two")
     buffered := source.buffered()
     assert_eq(buffered.read_line()!, "line one")
     buffered.close()
@@ -3072,10 +3068,10 @@ test "io string buffer counts and keeps every write":
     assert(buf.is_empty())
     assert_eq(buf.string(), "")
     assert_eq(buf.write_line("")!, 1)
-    assert_eq(buf.string(), chr(10))
+    assert_eq(buf.string(), "\n")
     assert_eq(buf.write_line("row")!, 4)
     assert_eq(buf.newline()!, 1)
-    assert_eq(buf.string(), chr(10) + "row" + chr(10) + chr(10))
+    assert_eq(buf.string(), "\n" + "row" + "\n" + "\n")
     assert_eq(buf.len(), 6)
     buf.close()
 
@@ -3087,7 +3083,7 @@ test "io string buffer joins mixed chunk sizes in order":
         piece := "x".repeat(i % 7) + i.to_string() + "|"
         assert_eq(buf.write(piece)!, piece.len())
         expected = expected + piece
-        i = i + 1
+        i += 1
     assert_eq(buf.len(), expected.len())
     assert_eq(buf.string(), expected)
     buf.close()
@@ -3130,7 +3126,7 @@ test "io string buffer snapshots stay unchanged after later writes":
     mut i := 0
     while i < 40:
         buf.write("ab")!
-        i = i + 1
+        i += 1
     early := buf.string()
     assert_eq(early.len(), 80)
     buf.write("Z")!
@@ -3155,13 +3151,13 @@ test "io string buffer resets and is reused":
         mut i := 0
         while i < 100:
             buf.write("chunk-{round}-{i};")!
-            i = i + 1
+            i += 1
         assert(buf.string().starts_with("chunk-{round}-0;chunk-{round}-1;"))
         assert(buf.string().ends_with("chunk-{round}-99;"))
         buf.clear()
         assert(buf.is_empty())
         assert_eq(buf.string(), "")
-        round = round + 1
+        round += 1
     buf.close()
 
 test "io string buffer close frees and stays closed":
@@ -3190,13 +3186,13 @@ test "io string buffer survives repeated create, write and close cycles":
         mut i := 0
         while i < 33:
             buf.write("c{cycle}.{i} ")!
-            i = i + 1
+            i += 1
         out := buf.string()
         buf.close()
         assert(out.starts_with("c{cycle}.0 "))
         assert(out.ends_with("c{cycle}.32 "))
         total = total + out.len()
-        cycle = cycle + 1
+        cycle += 1
     assert(total > 200 * 33 * 4)
 
 # how many entries the registries hold on this task, across every map.
@@ -3273,5 +3269,5 @@ test "process stdio stream wrappers satisfy io interfaces":
     assert_eq(write_all_bytes_to(so, bytes.empty())!, 0)
     assert_eq(write_all_bytes_to(se, bytes.empty())!, 0)
     # invalid fd reports a clean error instead of crashing
-    bad := StdOut(0 - 1)
+    bad := StdOut(-1)
     assert(bad.write_bytes(bytes.from_string_utf8("x")).is_err)

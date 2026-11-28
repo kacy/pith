@@ -78,7 +78,7 @@ pub RESPONSE_BODY_LIMIT := "http2: response body exceeds the maximum"
 # the reset_event code the reader delivers to a unary stream whose body passed
 # the limit. it is outside the RFC 9113 §7 codes, so it never collides with a
 # reset the peer sent.
-BODY_LIMIT_RESET := 0 - 1
+BODY_LIMIT_RESET := -1
 
 # how many consumed body bytes the sequential read loop lets accumulate before
 # granting the peer fresh flow-control credit mid-response. must sit well below
@@ -186,8 +186,7 @@ NO_FIELDS := empty_fields()
 # regular fields in `extra`.
 fn request_fields(method: String, scheme: String, authority: String, path: String, extra: List[hpack.HeaderField]) -> List[hpack.HeaderField]:
     mut fields := [hpack.header_field(":method", method), hpack.header_field(":path", path), hpack.header_field(":scheme", scheme), hpack.header_field(":authority", authority)]
-    for f in extra:
-        fields.push(f)
+    fields.extend(extra)
     return fields
 
 impl Connection:
@@ -309,7 +308,7 @@ impl Connection:
                 fail "http2: expected a CONTINUATION frame to complete the header block"
             if frame.header.stream_id != first.stream_id:
                 fail "http2: CONTINUATION frame on the wrong stream"
-            continuations = continuations + 1
+            continuations += 1
             if continuations > MAX_CONTINUATION_FRAMES:
                 fail "http2: too many CONTINUATION frames in one header block"
             cont := frames.parse_continuation(frame)!
@@ -963,7 +962,7 @@ pub fn open_pool(host: String, port: Int, n: Int) -> Pool!:
     mut i := 0
     while i < n:
         clients.push(open(host, port)!)
-        i = i + 1
+        i += 1
     return Pool(clients: clients, next: 0)
 
 # like open_pool but dialing each connection with the caller's tls `config`
@@ -973,7 +972,7 @@ pub fn open_pool_with_config(host: String, port: Int, n: Int, config: tls.Config
     mut i := 0
     while i < n:
         clients.push(open_with_config(host, port, config)!)
-        i = i + 1
+        i += 1
     return Pool(clients: clients, next: 0)
 
 # drop `target` from an id list, returning the remaining ids.
@@ -1171,8 +1170,7 @@ fn handle_frame(client: Client, frame: frames.Frame, accums: Map[Int, UnaryAccum
     if t == frames.FRAME_RST_STREAM:
         rs := frames.parse_rst_stream(frame)!
         # drop any half-built unary accumulator; the reset ends the stream.
-        if accums.contains_key(rs.stream_id):
-            accums.remove(rs.stream_id)
+        accums.remove(rs.stream_id)
         if let inbox = inbox_for(client, rs.stream_id):
             inbox.send(reset_event(rs.error_code))
         # a reset is terminal: close() must not answer it with a reset of ours.
@@ -1565,9 +1563,7 @@ impl Client:
     # fusing a body into the HEADERS write) reserves through this and saves the
     # lock round trip.
     fn reserve_send_locked(stream_id: Int, want: Int) -> Int holding self.mu:
-        mut win := 0
-        if self.send_windows.contains_key(stream_id):
-            win = self.send_windows[stream_id]
+        mut win := self.send_windows.get_default(stream_id, 0)
         mut grant := want
         if grant > win:
             grant = win
@@ -1640,8 +1636,7 @@ impl Client:
     # time, which after a terminal event means they are dropped.
     fn stop_unary(stream_id: Int):
         locked self.mu:
-            if self.unary.contains_key(stream_id):
-                self.unary.remove(stream_id)
+            self.unary.remove(stream_id)
 
     # remove a finished stream from the table and its flow-control state, then
     # record that the reader delivered `stream_id`'s terminal event, so a
@@ -1656,14 +1651,10 @@ impl Client:
     # free a concurrency slot so a request queued behind the peer's limit can go.
     fn forget(stream_id: Int):
         locked self.mu:
-            if self.streams.contains_key(stream_id):
-                self.streams.remove(stream_id)
-            if self.unary.contains_key(stream_id):
-                self.unary.remove(stream_id)
-            if self.finished.contains_key(stream_id):
-                self.finished.remove(stream_id)
-            if self.send_windows.contains_key(stream_id):
-                self.send_windows.remove(stream_id)
+            self.streams.remove(stream_id)
+            self.unary.remove(stream_id)
+            self.finished.remove(stream_id)
+            self.send_windows.remove(stream_id)
             if self.credit.contains_key(stream_id):
                 # drain before closing: a channel the runtime can reclaim must be
                 # both closed and empty, and a stream that never spent its last
@@ -2970,7 +2961,7 @@ test "a dropped stream skips the reset when the outbound queue is full":
     # released anyway, with no RST_STREAM queued and no wait.
     mut queued := 0
     while client.outbound.try_recv() != none:
-        queued = queued + 1
+        queued += 1
     assert_eq(queued, OUTBOUND_CAP)
     locked client.mu:
         assert(not client.streams.contains_key(sid))
@@ -2993,7 +2984,7 @@ test "streams dropped without close() do not accumulate":
 
 fn open_second_stream(client: Client) -> Int:
     opened := client.open_stream_with_fields(post_fields(), false, false) catch:
-        return 0 - 1
+        return -1
     return opened.id
 
 test "a stream waits for a concurrency slot and opens once one frees":

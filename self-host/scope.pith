@@ -4,8 +4,6 @@
 # links as integer indices (-1 for root). bindings are stored in
 # separate flat lists tagged with scope_id, avoiding nested structs.
 
-from std.collections import copy_list
-
 # ---------------------------------------------------------------
 # scope entry — a single lexical scope (no nested collections)
 # ---------------------------------------------------------------
@@ -102,26 +100,20 @@ pub fn define_binding_at(scope_id: Int, name: String, type_id: Int, is_mut: Bool
     binding_decl_nodes.push(decl_node)
     key := binding_key(scope_id, name)
     idx := binding_names.len() - 1
-    if binding_index.contains_key(key):
-        mut entries := binding_index[key]
-        entries.push(idx)
-        binding_index.insert(key, entries)
-    else:
-        binding_index.insert(key, [idx])
+    binding_index.get_or_insert(key, []).push(idx)
 
 ## every binding name the last run defined, builtins included, in
 ## definition order. tooling reads this for completion; names repeat
 ## when several scopes bind the same one.
 pub fn all_binding_names() -> List[String]:
     mut names: List[String] := []
-    for name in binding_names:
-        names.push(name)
+    names.extend(binding_names)
     return names
 
 ## every binding's declaration node, parallel to all_binding_names;
 ## -1 for bindings registered without a source node. returns a fresh copy.
 pub fn all_binding_decl_nodes() -> List[Int]:
-    return copy_list(binding_decl_nodes)
+    return binding_decl_nodes.copy()
 
 ## the type id recorded for each binding, positionally parallel to
 ## all_binding_names and all_binding_decl_nodes. tooling walks the
@@ -129,7 +121,7 @@ pub fn all_binding_decl_nodes() -> List[Int]:
 ## innermost binding that shadows it. this returns a fresh copy, not
 ## the arena's own list.
 pub fn all_binding_types() -> List[Int]:
-    return copy_list(binding_types)
+    return binding_types.copy()
 
 ## true when any binding of the name reachable from the scope was
 ## defined by the given module or by the builtins ("") — a name can
@@ -144,7 +136,7 @@ pub fn binding_visible_from(scope_id: Int, name: String, module_path: String) ->
             tag := binding_module_tags[entries[i]]
             if tag == "" or tag == module_path:
                 return true
-            i = i - 1
+            i -= 1
     entry := scope_entries[scope_id]
     if entry.parent >= 0:
         return binding_visible_from(entry.parent, name, module_path)
@@ -162,7 +154,7 @@ pub fn module_declared_top_level(name: String, module_path: String) -> Bool:
         while i >= 0:
             if binding_module_tags[entries[i]] == module_path:
                 return true
-            i = i - 1
+            i -= 1
     return false
 
 ## the type of a binding the module owns, or -1. bindings tagged with a
@@ -179,7 +171,7 @@ pub fn lookup_binding_owned_by(scope_id: Int, name: String, module_path: String)
             tag := binding_module_tags[entries[i]]
             if tag == "" or tag == module_path:
                 return binding_types[entries[i]]
-            i = i - 1
+            i -= 1
     entry := scope_entries[scope_id]
     if entry.parent >= 0:
         return lookup_binding_owned_by(entry.parent, name, module_path)
@@ -205,13 +197,13 @@ pub fn lookup_binding_index_preferring(scope_id: Int, name: String, module_path:
             while i >= 0:
                 if binding_module_tags[entries[i]] == source:
                     return entries[i]
-                i = i - 1
+                i -= 1
         mut j := entries.len() - 1
         while j >= 0:
             tag := binding_module_tags[entries[j]]
             if tag == "" or tag == module_path:
                 return entries[j]
-            j = j - 1
+            j -= 1
     entry := scope_entries[scope_id]
     if entry.parent >= 0:
         return lookup_binding_index_preferring(entry.parent, name, module_path, source_modules)
@@ -412,24 +404,24 @@ pub struct ScopeSnapshot:
 
 fn copy_binding_index(src: Map[String, List[Int]]) -> Map[String, List[Int]]:
     mut out: Map[String, List[Int]] := {}
-    for key in src.keys():
-        out.insert(key, copy_list(src[key]))
+    for key, val in src:
+        out.insert(key, val.copy())
     return out
 
 # copy the arena out. the live arena keeps changing afterwards; the
 # snapshot does not.
 pub fn take_scope_snapshot() -> ScopeSnapshot:
-    return ScopeSnapshot(copy_list(scope_entries), copy_list(binding_scope_ids), copy_list(binding_names), copy_list(binding_types), copy_list(binding_mutable_flags), copy_list(binding_module_tags), copy_list(binding_decl_nodes), copy_binding_index(binding_index), defining_module)
+    return ScopeSnapshot(scope_entries.copy(), binding_scope_ids.copy(), binding_names.copy(), binding_types.copy(), binding_mutable_flags.copy(), binding_module_tags.copy(), binding_decl_nodes.copy(), copy_binding_index(binding_index), defining_module)
 
 # make the live arena a copy of the snapshot, leaving the snapshot as it
 # was so it can be restored again after the next run.
 pub fn restore_scope_snapshot(s: ScopeSnapshot):
-    scope_entries = copy_list(s.entries)
-    binding_scope_ids = copy_list(s.scope_ids)
-    binding_names = copy_list(s.names)
-    binding_types = copy_list(s.types)
-    binding_mutable_flags = copy_list(s.mutable_flags)
-    binding_module_tags = copy_list(s.module_tags)
-    binding_decl_nodes = copy_list(s.decl_nodes)
+    scope_entries = s.entries.copy()
+    binding_scope_ids = s.scope_ids.copy()
+    binding_names = s.names.copy()
+    binding_types = s.types.copy()
+    binding_mutable_flags = s.mutable_flags.copy()
+    binding_module_tags = s.module_tags.copy()
+    binding_decl_nodes = s.decl_nodes.copy()
     binding_index = copy_binding_index(s.index)
     defining_module = s.module

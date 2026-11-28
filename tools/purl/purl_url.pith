@@ -35,7 +35,7 @@ fn is_digits(text: String) -> Bool:
         c := ord(text[i])
         if c < 48 or c > 57:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # True when a string is a valid RFC 3986 scheme name (ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")).
@@ -52,7 +52,7 @@ fn is_scheme_name(text: String) -> Bool:
         ok := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46
         if not ok:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # Find the index of the first delimiter character ('/', '?', '#') from `start`.
@@ -62,7 +62,7 @@ fn authority_end_index(text: String, start: Int) -> Int:
         c := ord(text[i])
         if c == 47 or c == 63 or c == 35:
             return i
-        i = i + 1
+        i += 1
     return text.len()
 
 # Split an authority string (`[userinfo@]host[:port]` or `[userinfo@][ipv6][:port]`)
@@ -130,12 +130,10 @@ pub fn parse_target_url(raw_input: String, default_scheme: String) -> ParsedUrl!
 
     mut scheme := ""
     mut rest := trimmed
-    scheme_sep := trimmed.index_of("://")
-    if scheme_sep > 0:
-        candidate := trimmed.substring(0, scheme_sep)
-        if is_scheme_name(candidate):
-            scheme = candidate.to_lower()
-            rest = trimmed.substring(scheme_sep + 3, trimmed.len())
+    if let parts = trimmed.split_once("://"):
+        if parts.0.len() > 0 and is_scheme_name(parts.0):
+            scheme = parts.0.to_lower()
+            rest = parts.1
     if scheme == "":
         mut fallback := default_scheme.to_lower()
         if fallback == "":
@@ -236,10 +234,9 @@ pub fn resolve_redirect(base: ParsedUrl, raw_location: String) -> ParsedUrl!:
         next_query = loc.substring(1, loc.len())
     else:
         mut rel_path := loc
-        q_pos := loc.index_of("?")
-        if q_pos >= 0:
-            rel_path = loc.substring(0, q_pos)
-            next_query = loc.substring(q_pos + 1, loc.len())
+        if let parts = loc.split_once("?"):
+            rel_path = parts.0
+            next_query = parts.1
 
         if rel_path.starts_with("/"):
             next_path = rel_path
@@ -274,9 +271,6 @@ pub fn remote_filename(u: ParsedUrl) -> String:
 
 # Decode embedded URL userinfo ("user:pass") into (user, password).
 pub fn split_userinfo(userinfo: String) -> (String, String):
-    colon := userinfo.index_of(":")
-    if colon < 0:
-        return (url.decode_path(userinfo), "")
-    user_part := userinfo.substring(0, colon)
-    pass_part := userinfo.substring(colon + 1, userinfo.len())
-    return (url.decode_path(user_part), url.decode_path(pass_part))
+    if let parts = userinfo.split_once(":"):
+        return (url.decode_path(parts.0), url.decode_path(parts.1))
+    return (url.decode_path(userinfo), "")

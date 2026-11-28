@@ -8,8 +8,6 @@
 # name key remembers the owning tid so a lookup on a different declaration
 # of the same name can refuse it. only the tid can disambiguate.
 
-from std.collections import copy_map
-
 mut method_decl_index_map: Map[String, Int] := {}
 mut method_decl_owner_map: Map[String, Int] := {}
 
@@ -44,16 +42,13 @@ pub fn has_method_declaration(key: String) -> Bool:
 ## never registered. callers feed the result straight to get_node, so
 ## check has_method_declaration first rather than passing -1 on.
 pub fn get_method_declaration_index(key: String) -> Int:
-    if method_decl_index_map.contains_key(key):
-        return method_decl_index_map[key]
-    return -1
+    return method_decl_index_map.get_default(key, -1)
 
 ## every registered method key, name-keyed ("Type.method") and
 ## tid-keyed ("#<tid>.method") alike, in registration order.
 pub fn all_method_keys() -> List[String]:
     mut keys: List[String] := []
-    for key in method_decl_index_map.keys():
-        keys.push(key)
+    keys.extend(method_decl_index_map.keys())
     return keys
 
 ## the tid-keyed lookup key for a method on a specific declaration.
@@ -69,14 +64,11 @@ pub fn register_method_owner(key: String, owner_tid: Int):
 ## drop the recorded owner for a name key whose latest registration could not
 ## resolve its impl target to a concrete type.
 pub fn clear_method_owner(key: String):
-    if method_decl_owner_map.contains_key(key):
-        method_decl_owner_map.remove(key)
+    method_decl_owner_map.remove(key)
 
 ## the tid the name-keyed declaration belongs to, or -1 when unknown.
 pub fn method_declaration_owner(key: String) -> Int:
-    if method_decl_owner_map.contains_key(key):
-        return method_decl_owner_map[key]
-    return -1
+    return method_decl_owner_map.get_default(key, -1)
 
 ## both registries copied, so a run can be put back to the state they
 ## held after some modules were checked.
@@ -86,9 +78,9 @@ pub struct MethodsSnapshot:
 
 ## copy the registries out.
 pub fn take_methods_snapshot() -> MethodsSnapshot:
-    return MethodsSnapshot(copy_map(method_decl_index_map), copy_map(method_decl_owner_map))
+    return MethodsSnapshot(method_decl_index_map.copy(), method_decl_owner_map.copy())
 
 ## make the live registries a copy of the snapshot.
 pub fn restore_methods_snapshot(s: MethodsSnapshot):
-    method_decl_index_map = copy_map(s.decl_index)
-    method_decl_owner_map = copy_map(s.decl_owner)
+    method_decl_index_map = s.decl_index.copy()
+    method_decl_owner_map = s.decl_owner.copy()

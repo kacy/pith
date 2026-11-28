@@ -130,7 +130,7 @@ fn read_len(data: Bytes, pos: Int, available_end: Int) -> Int!:
     mut i := 0
     while i < count:
         value = bits.shl(value, 8) + data[pos + 1 + i]
-        i = i + 1
+        i += 1
     if value < 128:
         fail "non-canonical der length"
     return value
@@ -209,7 +209,7 @@ fn read_oid_value(data: Bytes, value: DerValue) -> String!:
             parts.push(component.to_string())
             component = 0
             in_arc = false
-        i = i + 1
+        i += 1
     if in_arc:
         fail "truncated object id"
     return parts.join(".")
@@ -325,7 +325,7 @@ fn der_small_int(body: Bytes) -> Int:
         if value > 1000000:
             return 1000000
         value = value * 256 + body[i]
-        i = i + 1
+        i += 1
     return value
 
 fn parse_basic_constraints(data: Bytes, extn_value: DerValue) -> BasicConstraints!:
@@ -725,7 +725,7 @@ fn parse_ipv4_bytes(text: String) -> Bytes:
             if digits == 0 or (leading_zero and digits > 1) or value > 255 or octets >= 4:
                 return bytes.empty()
             out.write_byte(value) catch 0
-            octets = octets + 1
+            octets += 1
             digits = 0
             value = 0
             leading_zero = false
@@ -736,20 +736,20 @@ fn parse_ipv4_bytes(text: String) -> Bytes:
             if digits == 0 and c == 48:
                 leading_zero = true
             value = value * 10 + (c - 48)
-            digits = digits + 1
-        i = i + 1
+            digits += 1
+        i += 1
     if octets != 4:
         return bytes.empty()
     return out.bytes()
 
 fn parse_ipv6_group(text: String) -> Int:
     if text.len() == 0 or text.len() > 4:
-        return 0 - 1
+        return -1
     mut value := 0
     mut i := 0
     while i < text.len():
         c := ord(text[i])
-        mut digit := 0 - 1
+        mut digit := -1
         if c >= 48 and c <= 57:
             digit = c - 48
         elif c >= 97 and c <= 102:
@@ -757,9 +757,9 @@ fn parse_ipv6_group(text: String) -> Int:
         elif c >= 65 and c <= 70:
             digit = c - 65 + 10
         else:
-            return 0 - 1
+            return -1
         value = value * 16 + digit
-        i = i + 1
+        i += 1
     return value
 
 fn parse_ipv6_side(text: String, allow_ipv4_tail: Bool) -> List[Int]:
@@ -783,7 +783,7 @@ fn parse_ipv6_side(text: String, allow_ipv4_tail: Bool) -> List[Int]:
             if g < 0:
                 return [-1]
             groups.push(g)
-        i = i + 1
+        i += 1
     return groups
 
 fn parse_ipv6_bytes(raw: String) -> Bytes:
@@ -822,7 +822,7 @@ fn parse_ipv6_bytes(raw: String) -> Bytes:
     while z < zeros:
         out.write_byte(0) catch 0
         out.write_byte(0) catch 0
-        z = z + 1
+        z += 1
     for g in right:
         out.write_byte(bits.shr(g, 8)) catch 0
         out.write_byte(bits.band(g, 255)) catch 0
@@ -856,7 +856,7 @@ fn ip_in_subtree(ip: Bytes, base: Bytes) -> Bool:
         mask := base[half + i]
         if bits.band(ip[i], mask) != bits.band(base[i], mask):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn name_constraints_permit_leaf(leaf: Certificate, ca: Certificate) -> Bool:
@@ -915,7 +915,7 @@ fn parse_two_digits(text: String, start: Int) -> Int!:
 fn days_from_civil(year: Int, month: Int, day: Int) -> Int:
     mut y := year
     if month <= 2:
-        y = y - 1
+        y -= 1
     era := y / 400
     year_of_era := y - era * 400
     # shift so march is month 0, which keeps the leap day at the year's end.
@@ -1065,7 +1065,7 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
     mut k := 0
     while k < chain.len():
         used.push(k == 0)
-        k = k + 1
+        k += 1
     mut current := leaf
     mut intermediates_used := 0
     while intermediates_used <= chain.len():
@@ -1095,11 +1095,11 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
                 if res.ok:
                     used[i] = true
                     current = chain[i]
-                    intermediates_used = intermediates_used + 1
+                    intermediates_used += 1
                     advanced = true
                     break
                 chain_failure = res
-            i = i + 1
+            i += 1
         if advanced:
             continue
         if matched_any_chain:
@@ -1573,5 +1573,5 @@ test "x509 enforces preflight name constraints, keyCertSign, intermediate EKU, o
             tampered.write_byte(cert_der[pos] + 1)!
         else:
             tampered.write_byte(cert_der[pos])!
-        pos = pos + 1
+        pos += 1
     assert(parse_der(tampered.bytes()).is_err)

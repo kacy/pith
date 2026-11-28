@@ -29,7 +29,7 @@ test "a point encodes to the canonical wire bytes":
     assert_eq(encoding.to_hex(encode_Point(p)), "089601")
 
 test "a shape round-trips every field kind":
-    s := Shape(name: "sq", id: 42, filled: true, color: Color_RED, center: Point(x: 1, y: 2), vertices: [Point(x: 3, y: 4), Point(x: 5, y: 6)], tags: [10, 20, 30], labels: ["a", "b"], blob: bytes.from_string_utf8("xy"), area: 2.5, offset: 0 - 7, weight: 1.5)
+    s := Shape(name: "sq", id: 42, filled: true, color: Color_RED, center: Point(x: 1, y: 2), vertices: [Point(x: 3, y: 4), Point(x: 5, y: 6)], tags: [10, 20, 30], labels: ["a", "b"], blob: bytes.from_string_utf8("xy"), area: 2.5, offset: -7, weight: 1.5)
     back := decode_Shape(encode_Shape(s))!
     assert_eq(back.name, "sq")
     assert_eq(back.id, 42)
@@ -46,7 +46,7 @@ test "a shape round-trips every field kind":
     assert_eq(back.labels, ["a", "b"])
     assert_eq(encoding.to_hex(back.blob), "7879")
     assert_eq(back.area, 2.5)
-    assert_eq(back.offset, 0 - 7)
+    assert_eq(back.offset, -7)
     assert_eq(back.weight, 1.5)
 
 test "a string field is the canonical tag-length-utf8":
@@ -262,7 +262,7 @@ fn proto_message(body: String) -> String:
 
 # an `import "<path>";` line, quotes via chr for the same reason.
 fn proto_import(path: String) -> String:
-    return "import " + chr(34) + path + chr(34) + "; "
+    return "import " + "\"" + path + "\"" + "; "
 
 # --- well-known types -------------------------------------------------------
 
@@ -288,11 +288,11 @@ test "a timestamp encodes its canonical bytes":
 
 test "a negative duration round-trips":
     e := empty_event()
-    e.elapsed = Duration(seconds: 0 - 3, nanos: 0 - 500000000)
+    e.elapsed = Duration(seconds: -3, nanos: -500000000)
     back := decode_Event(encode_Event(e))!
     if let d = back.elapsed:
-        assert_eq(d.seconds, 0 - 3)
-        assert_eq(d.nanos, 0 - 500000000)
+        assert_eq(d.seconds, -3)
+        assert_eq(d.nanos, -500000000)
     else:
         assert(false)
 
@@ -471,7 +471,7 @@ fn nested_nodes(levels: Int) -> Bytes:
     while i < levels:
         lengths.push(len)
         len = 1 + varint_width(len) + len
-        i = i + 1
+        i += 1
     buf := bytes.buffer()
     mut j := levels - 1
     while j >= 0:
@@ -481,7 +481,7 @@ fn nested_nodes(levels: Int) -> Bytes:
             buf.write_byte(bits.bor(bits.band(v, 127), 128)) catch 0
             v = bits.shr(v, 7)
         buf.write_byte(v) catch 0
-        j = j - 1
+        j -= 1
     out := buf.bytes()
     buf.free()
     return out
@@ -490,7 +490,7 @@ fn varint_width(v: Int) -> Int:
     mut n := 1
     mut x := bits.shr(v, 7)
     while x != 0:
-        n = n + 1
+        n += 1
         x = bits.shr(x, 7)
     return n
 
@@ -498,7 +498,7 @@ fn depth_of(n: Node) -> Int:
     mut d := 0
     mut cur := n.child
     while cur != none:
-        d = d + 1
+        d += 1
         cur = cur.unwrap_or(Node(label: "", child: none)).child
     return d
 

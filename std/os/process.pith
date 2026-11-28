@@ -12,7 +12,6 @@
 
 from std.io import ProcessHandle, ProcessStdin, ProcessStdout, ProcessStderr, buffered_writer
 from std.concurrent import Context, BlockingError, WaitError, blocking_failed
-from std.collections import copy_list
 import std.bytes as bytes
 import std.time as time
 
@@ -51,29 +50,28 @@ pub fn command(program: String) -> Command:
 
 impl Command:
     fn arg(value: String) -> Command:
-        argv := copy_list(self.argv)
+        argv := self.argv.copy()
         argv.push(value)
-        return Command(self.program, argv, self.cwd_path, copy_list(self.env_keys), copy_list(self.env_values))
+        return Command(self.program, argv, self.cwd_path, self.env_keys.copy(), self.env_values.copy())
 
     fn args(values: List[String]) -> Command:
-        argv := copy_list(self.argv)
-        for value in values:
-            argv.push(value)
-        return Command(self.program, argv, self.cwd_path, copy_list(self.env_keys), copy_list(self.env_values))
+        argv := self.argv.copy()
+        argv.extend(values)
+        return Command(self.program, argv, self.cwd_path, self.env_keys.copy(), self.env_values.copy())
 
     fn env(name: String, value: String) -> Command:
-        keys := copy_list(self.env_keys)
-        values := copy_list(self.env_values)
+        keys := self.env_keys.copy()
+        values := self.env_values.copy()
         idx := keys.index_of(name)
         if idx != none:
             values[idx.unwrap_or(0)] = value
         else:
             keys.push(name)
             values.push(value)
-        return Command(self.program, copy_list(self.argv), self.cwd_path, keys, values)
+        return Command(self.program, self.argv.copy(), self.cwd_path, keys, values)
 
     fn cwd(path: String) -> Command:
-        return Command(self.program, copy_list(self.argv), path, copy_list(self.env_keys), copy_list(self.env_values))
+        return Command(self.program, self.argv.copy(), path, self.env_keys.copy(), self.env_values.copy())
 
     fn start() -> Process!:
         return start(self)
@@ -268,8 +266,8 @@ test "process command builder stores argv cwd and env":
     assert(cmd.env_values[0] == "dev")
 
 test "process output helpers classify status":
-    ok := Output(0, " pith" + chr(10), "")
-    bad := Output(7, "", "problem" + chr(10))
+    ok := Output(0, " pith" + "\n", "")
+    bad := Output(7, "", "problem" + "\n")
     checked := bad.ensure_success()
 
     assert(ok.success())
@@ -284,7 +282,7 @@ test "process shell helpers capture output":
     assert(output_shell("printf shell")! == "shell")
 
 test "process stdin close lets a child read to the end":
-    nl := chr(10)
+    nl := "\n"
     child := command("sort").start()!
     child.stdin().write_all("pear" + nl + "apple" + nl + "fig" + nl)!
     child.stdin().close()
@@ -297,7 +295,7 @@ test "process stdin close lets a child read to the end":
 test "process stdin takes a buffered writer that flushes before the close":
     counter := command("wc").arg("-l").start()!
     writer := buffered_writer(counter.stdin(), 0)
-    writer.write("one" + chr(10) + "two" + chr(10))!
+    writer.write("one" + "\n" + "two" + "\n")!
     writer.flush()!
     writer.close()
     counter.stdin().close()

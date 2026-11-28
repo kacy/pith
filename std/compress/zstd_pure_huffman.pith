@@ -53,7 +53,7 @@ fn bit_length(v: Int) -> Int:
     mut n := 0
     mut x := v
     while x > 0:
-        n = n + 1
+        n += 1
         x = bits.shr(x, 1)
     return n
 
@@ -86,8 +86,7 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
         fail "zstd: huffman weights do not leave a power-of-two remainder"
 
     mut all_weights: List[Int] := []
-    for w in weights:
-        all_weights.push(w)
+    all_weights.extend(weights)
     all_weights.push(bit_length(left))
 
     # rank starts: symbols are laid out by ascending weight, and a weight-w
@@ -97,7 +96,7 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
     mut i := 0
     while i <= max_bits:
         rank_count.push(0)
-        i = i + 1
+        i += 1
     for w in all_weights:
         if w > 0:
             rank_count[w] = rank_count[w] + 1
@@ -106,20 +105,20 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
     i = 0
     while i <= max_bits:
         rank_start.push(0)
-        i = i + 1
+        i += 1
     mut next_start := 0
     mut w := 1
     while w <= max_bits:
         rank_start[w] = next_start
         next_start = next_start + rank_count[w] * bits.shl(1, w - 1)
-        w = w + 1
+        w += 1
 
     size := bits.shl(1, max_bits)
     mut entries: List[Int] := []
     i = 0
     while i < size:
         entries.push(0)
-        i = i + 1
+        i += 1
 
     mut sym := 0
     while sym < all_weights.len():
@@ -131,9 +130,9 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
             mut k := 0
             while k < span:
                 entries[start + k] = huff_entry(sym, nbits)
-                k = k + 1
+                k += 1
             rank_start[weight] = start + span
-        sym = sym + 1
+        sym += 1
 
     return HuffTable(max_bits, entries)
 
@@ -185,7 +184,7 @@ pub fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: In
             acc = 0
             shift = 0
         pos = pos - nbits
-        i = i + 1
+        i += 1
     if shift > 0:
         out.write_word(acc, shift / 8)
     reader.pos = pos
@@ -201,7 +200,7 @@ pub fn decode_stream(table: HuffTable, reader: stream.BackReader, count: Int) ->
     mut i := 0
     while i < data.len():
         out.push(data[i])
-        i = i + 1
+        i += 1
     return out
 
 ## the code assigned to each symbol by `table`, as (code, nbits) pairs
@@ -215,7 +214,7 @@ pub fn build_codes(table: HuffTable) -> (List[Int], List[Int]):
     while i < 256:
         codes.push(0)
         lengths.push(0)
-        i = i + 1
+        i += 1
     mut index := 0
     while index < table.entries.len():
         symbol := entry_symbol(table.entries[index])
@@ -225,7 +224,7 @@ pub fn build_codes(table: HuffTable) -> (List[Int], List[Int]):
             # every index sharing this prefix decodes to the symbol, so the
             # code is the first such index shifted down to its own width.
             codes[symbol] = bits.shr(index, table.log - nbits)
-        index = index + 1
+        index += 1
     return (codes, lengths)
 
 ## the weights of the first `count` symbols, packed 4 bits each, high nibble
@@ -243,7 +242,7 @@ pub fn read_direct_weights(data: Bytes, off: Int, count: Int) -> List[Int]!:
             weights.push(bits.shr(byte, 4))
         else:
             weights.push(bits.band(byte, 15))
-        i = i + 1
+        i += 1
     return weights
 
 ## the largest weight value a huffman description can carry.
@@ -335,7 +334,7 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
             fail "zstd: malformed literals stream " + i.to_string()
         decode_stream_into(table, reader, want, out)!
         produced = produced + want
-        i = i + 1
+        i += 1
 
     if produced != regenerated:
         fail "zstd: literals streams produced the wrong length"
@@ -356,7 +355,7 @@ fn read_le(data: Bytes, off: Int, count: Int) -> Int:
     mut i := count - 1
     while i >= 0:
         value = bits.bor(bits.shl(value, 8), data[off + i])
-        i = i - 1
+        i -= 1
     return value
 
 ## parse the literals section header at `off`, failing if it runs past `end`.
@@ -450,7 +449,7 @@ test "a table built from weights round trips a symbol stream":
     mut i := 0
     while i < symbols.len():
         assert_eq(decoded[i], symbols[i])
-        i = i + 1
+        i += 1
 
 test "a skewed table gives the common symbol the shortest code":
     # 8 + 2 + 1 + 1 = 12, next power 16, remainder 4 → inferred weight 3.
@@ -472,7 +471,7 @@ test "a skewed table gives the common symbol the shortest code":
     mut i := 0
     while i < symbols.len():
         assert_eq(decoded[i], symbols[i])
-        i = i + 1
+        i += 1
 
 test "malformed weight sets are refused":
     empty: List[Int] := []
@@ -545,7 +544,7 @@ test "literals headers parse every size format":
     mut i := 0
     while i < 4:
         d.write_byte(bits.band(bits.shr(dword, i * 8), 255))
-        i = i + 1
+        i += 1
     hd := parse_literals_header(d.take_bytes(), 0)!
     assert_eq(hd.regenerated_size, 9000)
     assert_eq(hd.compressed_size, 5000)
@@ -557,8 +556,8 @@ test "build_table rejects more than 255 weights and out-of-range weights":
     mut k := 0
     while k < 256:
         too_many.push(0)
-        k = k + 1
+        k += 1
     too_many[0] = 1
     assert(build_table(too_many).is_err)
     assert(build_table([MAX_TABLE_LOG + 1]).is_err)
-    assert(build_table([0 - 1]).is_err)
+    assert(build_table([-1]).is_err)

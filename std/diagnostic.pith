@@ -52,7 +52,7 @@ fn caret_line(col: Int) -> String:
     mut i := 1
     while i < col:
         out = out + " "
-        i = i + 1
+        i += 1
     return out + "^"
 
 # render one diagnostic for humans.
@@ -61,9 +61,9 @@ pub fn render(diag: Diagnostic) -> String:
     if diag.span.file != "":
         out = diag.span.file + ":" + diag.span.line.to_string() + ":" + diag.span.col.to_string() + ": " + out
     if diag.span.source_line != "":
-        out = out + chr(10) + diag.span.source_line + chr(10) + caret_line(diag.span.col)
+        out = out + "\n" + diag.span.source_line + "\n" + caret_line(diag.span.col)
     if diag.fix.message != "":
-        out = out + chr(10) + "fix: " + diag.fix.message
+        out = out + "\n" + "fix: " + diag.fix.message
     return out
 
 fn json_escape(text: String) -> String:
@@ -71,19 +71,19 @@ fn json_escape(text: String) -> String:
     mut i := 0
     while i < text.len():
         c := text[i]
-        if c == chr(34):
-            out = out + chr(92) + chr(34)
-        elif c == chr(92):
-            out = out + chr(92) + chr(92)
-        elif c == chr(10):
-            out = out + chr(92) + "n"
+        if c == "\"":
+            out = out + "\\" + "\""
+        elif c == "\\":
+            out = out + "\\" + "\\"
+        elif c == "\n":
+            out = out + "\\" + "n"
         else:
             out = out + c
-        i = i + 1
+        i += 1
     return out
 
 fn json_field(name: String, value: String) -> String:
-    return chr(34) + name + chr(34) + ":" + chr(34) + json_escape(value) + chr(34)
+    return "\"" + name + "\"" + ":" + "\"" + json_escape(value) + "\""
 
 # render one diagnostic as json.
 pub fn render_json(diag: Diagnostic) -> String:
@@ -91,8 +91,8 @@ pub fn render_json(diag: Diagnostic) -> String:
     fields.push(json_field("severity", diag.severity))
     fields.push(json_field("message", diag.message))
     fields.push(json_field("file", diag.span.file))
-    fields.push(chr(34) + "line" + chr(34) + ":" + diag.span.line.to_string())
-    fields.push(chr(34) + "col" + chr(34) + ":" + diag.span.col.to_string())
+    fields.push("\"" + "line" + "\"" + ":" + diag.span.line.to_string())
+    fields.push("\"" + "col" + "\"" + ":" + diag.span.col.to_string())
     fields.push(json_field("fix", diag.fix.message))
     return chr(123) + fields.join(",") + chr(125)
 
@@ -101,7 +101,7 @@ pub fn render_all(diags: List[Diagnostic]) -> String:
     mut parts: List[String] := []
     for diag in diags:
         parts.push(render(diag))
-    return parts.join(chr(10) + chr(10))
+    return parts.join("\n" + "\n")
 
 # render diagnostics as a json array.
 pub fn render_json_all(diags: List[Diagnostic]) -> String:
@@ -121,5 +121,5 @@ test "diagnostics render json output":
     diag := with_span(warning("be careful"), "main.pith", 1, 1, "x")
     json := render_json(diag)
 
-    assert(json.contains(chr(34) + "severity" + chr(34) + ":" + chr(34) + "warning" + chr(34)))
-    assert(json.contains(chr(34) + "file" + chr(34) + ":" + chr(34) + "main.pith" + chr(34)))
+    assert(json.contains("\"" + "severity" + "\"" + ":" + "\"" + "warning" + "\""))
+    assert(json.contains("\"" + "file" + "\"" + ":" + "\"" + "main.pith" + "\""))

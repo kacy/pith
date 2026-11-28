@@ -114,9 +114,9 @@ fn parse_alt(c: Compiler):
     mut branch_starts: List[Int] := [start]
     mut jmp_slots: List[Int] := []
     while c_peek(c) == "|" and c.error == "":
-        c.pos = c.pos + 1
+        c.pos += 1
         # close the previous branch with a jmp-to-end placeholder
-        jmp_slots.push(c_emit(c, OP_JMP, 0 - 1, 0))
+        jmp_slots.push(c_emit(c, OP_JMP, -1, 0))
         branch_starts.push(c.insts.len())
         parse_concat(c)
     # the branches were emitted one after another with no splits between
@@ -129,14 +129,14 @@ fn parse_alt(c: Compiler):
     mut i := branch_starts.len() - 2
     while i >= 0:
         insert_split(c, branch_starts[i], branch_starts[i + 1])
-        i = i - 1
+        i -= 1
     end_pc := c.insts.len()
     # the placeholder after branch k sits behind the splits for branches
     # 0 through k, so it moved forward by k + 1
     mut k := 0
     while k < jmp_slots.len():
         c.insts[jmp_slots[k] + k + 1] = Inst(OP_JMP, end_pc, 0)
-        k = k + 1
+        k += 1
 
 fn insert_split(c: Compiler, at: Int, alt_target: Int):
     # insert OP_SPLIT at index `at`. every target past `at` moves up by
@@ -153,21 +153,21 @@ fn insert_split(c: Compiler, at: Int, alt_target: Int):
         mut b := inst.b
         if inst.op == OP_JMP or inst.op == OP_SPLIT:
             if a > at or (a == at and i >= at):
-                a = a + 1
+                a += 1
             if inst.op == OP_SPLIT and (b > at or (b == at and i >= at)):
-                b = b + 1
+                b += 1
         fixed.push(Inst(inst.op, a, b))
-        i = i + 1
+        i += 1
     mut alt := alt_target
     if alt >= at:
-        alt = alt + 1
+        alt += 1
     mut out: List[Inst] := []
     mut j := 0
     while j < fixed.len():
         if j == at:
             out.push(Inst(OP_SPLIT, at + 1, alt))
         out.push(fixed[j])
-        j = j + 1
+        j += 1
     if at == fixed.len():
         out.push(Inst(OP_SPLIT, at + 1, alt))
     c.insts = out
@@ -195,18 +195,18 @@ fn parse_repeat(c: Compiler):
         c.pos = count.end
         expand_count(c, atom_start, count.min, count.max)
     elif ch == "*":
-        c.pos = c.pos + 1
+        c.pos += 1
         # split(body, out) before atom; jmp back after
         insert_split(c, atom_start, 0)
         jmp_pc := c_emit(c, OP_JMP, atom_start, 0)
         # split's alternative exits past the jmp
         c.insts[atom_start] = Inst(OP_SPLIT, atom_start + 1, jmp_pc + 1)
     elif ch == "+":
-        c.pos = c.pos + 1
+        c.pos += 1
         split_pc := c_emit(c, OP_SPLIT, atom_start, 0)
         c.insts[split_pc] = Inst(OP_SPLIT, atom_start, split_pc + 1)
     elif ch == "?":
-        c.pos = c.pos + 1
+        c.pos += 1
         insert_split(c, atom_start, 0)
         end_pc := c.insts.len()
         c.insts[atom_start] = Inst(OP_SPLIT, atom_start + 1, end_pc)
@@ -243,23 +243,23 @@ fn scan_count(c: Compiler) -> Count:
     mut lo := 0
     while i < p.len() and is_digit(p[i]):
         lo = digit_push(lo, p[i])
-        i = i + 1
+        i += 1
     if i == lo_start or i >= p.len():
-        return Count(0 - 1, 0, 0)
+        return Count(-1, 0, 0)
     if p[i] == "}}":
         return Count(lo, lo, i + 1)
     if p[i] != ",":
-        return Count(0 - 1, 0, 0)
-    i = i + 1
+        return Count(-1, 0, 0)
+    i += 1
     hi_start := i
     mut hi := 0
     while i < p.len() and is_digit(p[i]):
         hi = digit_push(hi, p[i])
-        i = i + 1
+        i += 1
     if i >= p.len() or p[i] != "}}":
-        return Count(0 - 1, 0, 0)
+        return Count(-1, 0, 0)
     if i == hi_start:
-        return Count(lo, 0 - 1, i + 1)
+        return Count(lo, -1, i + 1)
     return Count(lo, hi, i + 1)
 
 fn is_digit(ch: String) -> Bool:
@@ -287,7 +287,7 @@ fn expand_count(c: Compiler, atom_start: Int, lo: Int, hi: Int):
     mut i := atom_start
     while i < c.insts.len():
         frag.push(c.insts[i])
-        i = i + 1
+        i += 1
     mut copies := lo
     if hi > lo:
         copies = hi
@@ -297,7 +297,7 @@ fn expand_count(c: Compiler, atom_start: Int, lo: Int, hi: Int):
         c_fail(c, TOO_LARGE)
         return
     while c.insts.len() > atom_start:
-        c.insts.remove(c.insts.len() - 1)
+        c.insts.pop()
     if hi < 0:
         if lo == 0:
             # x{0,} is x*
@@ -310,7 +310,7 @@ fn expand_count(c: Compiler, atom_start: Int, lo: Int, hi: Int):
         mut k := 1
         while k < lo:
             copy_fragment(c, frag, atom_start)
-            k = k + 1
+            k += 1
         last := c.insts.len()
         copy_fragment(c, frag, atom_start)
         c_emit(c, OP_SPLIT, last, c.insts.len() + 1)
@@ -318,13 +318,13 @@ fn expand_count(c: Compiler, atom_start: Int, lo: Int, hi: Int):
     mut k := 0
     while k < lo:
         copy_fragment(c, frag, atom_start)
-        k = k + 1
+        k += 1
     # each optional copy may skip straight to the end, which nests them
     mut splits: List[Int] := []
     while k < hi:
         splits.push(c_emit(c, OP_SPLIT, 0, 0))
         copy_fragment(c, frag, atom_start)
-        k = k + 1
+        k += 1
     end_pc := c.insts.len()
     for s in splits:
         c.insts[s] = Inst(OP_SPLIT, s + 1, end_pc)
@@ -348,7 +348,7 @@ fn parse_atom(c: Compiler):
         if c.depth >= MAX_GROUP_DEPTH:
             c_fail(c, "group nesting too deep")
             return
-        c.pos = c.pos + 1
+        c.pos += 1
         mut capture := true
         if c_peek(c) == "?":
             if not group_kind_supported(c):
@@ -358,17 +358,17 @@ fn parse_atom(c: Compiler):
             capture = false
         group := c.ngroups
         if capture:
-            c.ngroups = c.ngroups + 1
+            c.ngroups += 1
             c_emit(c, OP_SAVE, group * 2, 0)
-        c.depth = c.depth + 1
+        c.depth += 1
         parse_alt(c)
-        c.depth = c.depth - 1
+        c.depth -= 1
         if c.error != "":
             return
         if c_peek(c) != ")":
             c_fail(c, "unclosed group")
             return
-        c.pos = c.pos + 1
+        c.pos += 1
         if capture:
             c_emit(c, OP_SAVE, group * 2 + 1, 0)
         return
@@ -376,31 +376,31 @@ fn parse_atom(c: Compiler):
         parse_class(c)
         return
     if ch == ".":
-        c.pos = c.pos + 1
+        c.pos += 1
         c_emit(c, OP_ANY, 0, 0)
         return
     if ch == "^":
-        c.pos = c.pos + 1
+        c.pos += 1
         c_emit(c, OP_BOL, 0, 0)
         return
     if ch == "$":
-        c.pos = c.pos + 1
+        c.pos += 1
         c_emit(c, OP_EOL, 0, 0)
         return
-    if ch == chr(92):
-        c.pos = c.pos + 1
+    if ch == "\\":
+        c.pos += 1
         esc := c_peek(c)
         problem := escape_problem(esc)
         if problem != "":
             c_fail(c, problem)
             return
-        c.pos = c.pos + 1
+        c.pos += 1
         emit_escape(c, esc)
         return
     if ch == "*" or ch == "+" or ch == "?" or (ch == "{{" and scan_count(c).min >= 0):
         c_fail(c, "quantifier with nothing to repeat")
         return
-    c.pos = c.pos + 1
+    c.pos += 1
     c_emit(c, OP_CHAR, ord(ch), 0)
 
 # the cursor is on the `?` of `(?`. only `(?:` is supported; name the
@@ -436,7 +436,7 @@ fn escape_problem(esc: String) -> String:
     if esc == "b" or esc == "B":
         return "word boundaries are not supported"
     if is_digit(esc) or (esc >= "a" and esc <= "z") or (esc >= "A" and esc <= "Z"):
-        return "unsupported escape " + chr(92) + esc
+        return "unsupported escape " + "\\" + esc
     return ""
 
 # the byte an escape stands for, for the escapes that name one.
@@ -476,7 +476,7 @@ fn complement(ranges: List[Int]) -> List[Int]:
         mut code := ranges[i]
         while code <= ranges[i + 1] and code < 256:
             hit[code] = true
-            code = code + 1
+            code += 1
         i = i + 2
     mut out: List[Int] := []
     mut code := 0
@@ -484,10 +484,10 @@ fn complement(ranges: List[Int]) -> List[Int]:
         if not hit[code]:
             lo := code
             while code + 1 < 256 and not hit[code + 1]:
-                code = code + 1
+                code += 1
             out.push(lo)
             out.push(code)
-        code = code + 1
+        code += 1
     return out
 
 fn emit_escape(c: Compiler, esc: String):
@@ -504,7 +504,7 @@ fn at_posix_class(c: Compiler) -> Bool:
         return false
     mut i := c.pos + 2
     while i < p.len() and ((p[i] >= "a" and p[i] <= "z") or p[i] == "^"):
-        i = i + 1
+        i += 1
     return i + 1 < p.len() and i > c.pos + 2 and p[i] == ":" and p[i + 1] == "]"
 
 fn add_class(c: Compiler, ranges: List[Int], negate: Bool) -> Int:
@@ -512,26 +512,26 @@ fn add_class(c: Compiler, ranges: List[Int], negate: Bool) -> Int:
     return c.classes.len() - 1
 
 fn parse_class(c: Compiler):
-    c.pos = c.pos + 1
+    c.pos += 1
     mut negate := false
     if c_peek(c) == "^":
         negate = true
-        c.pos = c.pos + 1
+        c.pos += 1
     mut ranges: List[Int] := []
     mut closed := false
     while c.pos < c.pattern.len() and not closed:
         ch := c_peek(c)
         if ch == "]":
-            c.pos = c.pos + 1
+            c.pos += 1
             closed = true
-        elif ch == chr(92):
-            c.pos = c.pos + 1
+        elif ch == "\\":
+            c.pos += 1
             esc := c_peek(c)
             problem := escape_problem(esc)
             if problem != "":
                 c_fail(c, problem)
                 return
-            c.pos = c.pos + 1
+            c.pos += 1
             mut add: List[Int] := []
             if is_shorthand(esc):
                 add = shorthand_ranges(esc)
@@ -540,18 +540,17 @@ fn parse_class(c: Compiler):
             else:
                 code := escape_code(esc)
                 add = [code, code]
-            for v in add:
-                ranges.push(v)
+            ranges.extend(add)
         elif ch == "[" and at_posix_class(c):
             c_fail(c, "posix classes such as [:alpha:] are not supported")
             return
         else:
             lo := ord(ch)
-            c.pos = c.pos + 1
+            c.pos += 1
             if c_peek(c) == "-" and c.pos + 1 < c.pattern.len() and c.pattern[c.pos + 1] != "]":
-                c.pos = c.pos + 1
+                c.pos += 1
                 hi := ord(c_peek(c))
-                c.pos = c.pos + 1
+                c.pos += 1
                 if hi < lo:
                     c_fail(c, "reversed class range")
                     return
@@ -624,10 +623,9 @@ fn add_thread(re: Regex, list_pcs: List[Int], list_slots: List[List[Int]], seen:
             continue
         if inst.op == OP_SAVE:
             mut copied: List[Int] := []
-            for v in cur_slots:
-                copied.push(v)
+            copied.extend(cur_slots)
             while copied.len() <= inst.a:
-                copied.push(0 - 1)
+                copied.push(-1)
             copied[inst.a] = pos
             work_pcs.push(cur_pc + 1)
             work_slots.push(copied)
@@ -664,7 +662,7 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
     mut best: List[Int] := []
     mut pos := start
     while pos <= n:
-        mut code := 0 - 1
+        mut code := -1
         if pos < n:
             code = ord(input[pos])
         # a continuation byte (0x80-0xbf) is not a character boundary
@@ -676,7 +674,7 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
                 return best
             # no thread survived: move on without building empty lists
             seen.clear()
-            pos = pos + 1
+            pos += 1
             continue
         mut next_pcs: List[Int] := []
         mut next_slots: List[List[Int]] := []
@@ -700,11 +698,11 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
             elif inst.op == OP_CLASS:
                 if code >= 0 and class_matches(re.classes[inst.a], code):
                     add_thread(re, next_pcs, next_slots, next_seen, cur_pcs[thread_index] + 1, slots, pos + 1, n)
-            thread_index = thread_index + 1
+            thread_index += 1
         cur_pcs = next_pcs
         cur_slots = next_slots
         seen = next_seen
-        pos = pos + 1
+        pos += 1
     return best
 
 # the instructions that consume input or match, reachable from pc 0
@@ -778,7 +776,7 @@ fn slots_aligned(input: String, slots: List[Int]) -> Bool:
     while i < slots.len():
         if slots[i] >= 0 and not on_boundary(input, slots[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # --- iterating over every match -------------------------------------------
@@ -832,7 +830,7 @@ fn intersects(a: List[Int], a_base: Int, b: List[Int], b_base: Int, words: Int) 
     while w < words:
         if bit_and(a[a_base + w], b[b_base + w]) != 0:
             return true
-        w = w + 1
+        w += 1
     return false
 
 fn zeros(count: Int) -> List[Int]:
@@ -848,12 +846,12 @@ fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bo
     mut w := 0
     while w < words:
         out.push(0)
-        w = w + 1
+        w += 1
     mut visited: Set[Int] := {}
     mut stack: List[Int] := [pc]
     while stack.len() > 0:
         at := stack[stack.len() - 1]
-        stack.remove(stack.len() - 1)
+        stack.pop()
         if visited.contains(at):
             continue
         visited.add(at)
@@ -893,8 +891,8 @@ fn new_scan(re: Regex, input: String) -> Scan:
             leaf_of.push(leaves.len())
             leaves.push(pc)
         else:
-            leaf_of.push(0 - 1)
-        pc = pc + 1
+            leaf_of.push(-1)
+        pc += 1
     words := (leaves.len() + LEAF_BITS - 1) / LEAF_BITS
     mut next_inner: List[Int] := []
     mut next_end: List[Int] := []
@@ -921,7 +919,7 @@ fn new_scan(re: Regex, input: String) -> Scan:
     while leaf < leaves.len():
         if re.insts[leaves[leaf]].op == OP_MATCH:
             matches.push(leaf)
-        leaf = leaf + 1
+        leaf += 1
     for m in matches:
         set_bit(live, n * words, m)
     mut pos := n - 1
@@ -937,10 +935,10 @@ fn new_scan(re: Regex, input: String) -> Scan:
             inst := re.insts[leaves[leaf]]
             if reads_byte(re, inst, code) and intersects(next, leaf * words, live, next_row, words):
                 set_bit(live, row, leaf)
-            leaf = leaf + 1
+            leaf += 1
         for m in matches:
             set_bit(live, row, m)
-        pos = pos - 1
+        pos -= 1
     return Scan(re, input, leaf_of, words, next_inner, next_end, entry, live, zeros(re.insts.len()), 0)
 
 # follow control instructions from pc at pos in priority order and return
@@ -948,7 +946,7 @@ fn new_scan(re: Regex, input: String) -> Scan:
 # the way to that leaf record pos into slots.
 fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
     if s.mark[pc] == s.step:
-        return 0 - 1
+        return -1
     s.mark[pc] = s.step
     inst := s.re.insts[pc]
     if inst.op == OP_JMP:
@@ -965,15 +963,15 @@ fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
         return leaf
     if inst.op == OP_BOL:
         if pos != 0:
-            return 0 - 1
+            return -1
         return pick(s, pc + 1, pos, slots)
     if inst.op == OP_EOL:
         if pos != s.input.len():
-            return 0 - 1
+            return -1
         return pick(s, pc + 1, pos, slots)
     if has_bit(s.live, pos * s.words, s.leaf_of[pc]):
         return pc
-    return 0 - 1
+    return -1
 
 # the match that starts at `start`, as capture slots, or an empty list.
 # once the entry check passes, every step finds a leaf that can finish,
@@ -989,18 +987,18 @@ fn walk(s: Scan, start: Int) -> List[Int]:
         return []
     mut slots: List[Int] := []
     while slots.len() < s.re.ngroups * 2:
-        slots.push(0 - 1)
+        slots.push(-1)
     mut pc := 0
     mut pos := start
     while true:
-        s.step = s.step + 1
+        s.step += 1
         leaf := pick(s, pc, pos, slots)
         if leaf < 0:
             return []
         if s.re.insts[leaf].op == OP_MATCH:
             return slots
         pc = leaf + 1
-        pos = pos + 1
+        pos += 1
     return []
 
 # the leftmost match at or after `start` whose offsets fall on character
@@ -1013,7 +1011,7 @@ fn scan_search(s: Scan, start: Int) -> List[Int]:
             slots := walk(s, at)
             if slots.len() >= 2 and slots_aligned(s.input, slots):
                 return slots
-        at = at + 1
+        at += 1
     return []
 
 # every match as a flat list of start, stop pairs. after a match the next
@@ -1024,7 +1022,7 @@ fn match_spans(re: Regex, input: String) -> List[Int]:
     s := new_scan(re, input)
     mut out: List[Int] := []
     mut pos := 0
-    mut prev_end := 0 - 1
+    mut prev_end := -1
     while pos <= input.len():
         slots := scan_search(s, pos)
         if slots.len() < 2:
@@ -1033,7 +1031,7 @@ fn match_spans(re: Regex, input: String) -> List[Int]:
         if slots[1] == pos:
             if slots[0] == prev_end:
                 accept = false
-            pos = pos + 1
+            pos += 1
         else:
             pos = slots[1]
         prev_end = slots[1]
@@ -1069,7 +1067,7 @@ impl Regex:
                 out.push(input.substring(slots[lo_i], slots[hi_i]))
             else:
                 out.push("")
-            g = g + 1
+            g += 1
         return out
 
     ## every non-overlapping match, left to right, in time linear in the

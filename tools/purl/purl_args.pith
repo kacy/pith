@@ -171,7 +171,7 @@ pub fn parse_seconds_to_ms(raw: String) -> Int!:
         if scale > 0:
             frac_ms = frac_ms + (c - 48) * scale
             scale = scale / 10
-        i = i + 1
+        i += 1
     return whole * 1000 + frac_ms
 
 # Read all bytes from stdin (fd 0) via std.io.
@@ -195,7 +195,7 @@ pub fn tokenize_config(text: String) -> List[String]:
             c := ord(line[pos])
             if c == 32 or c == 9 or c == 61 or c == 58:
                 break
-            pos = pos + 1
+            pos += 1
         raw_key := line.substring(key_start, pos)
         if raw_key == "":
             continue
@@ -206,44 +206,44 @@ pub fn tokenize_config(text: String) -> List[String]:
 
         # Skip whitespace and optional '=' or ':' separator.
         while pos < n and (ord(line[pos]) == 32 or ord(line[pos]) == 9):
-            pos = pos + 1
+            pos += 1
         if pos < n and (ord(line[pos]) == 61 or ord(line[pos]) == 58):
-            pos = pos + 1
+            pos += 1
             while pos < n and (ord(line[pos]) == 32 or ord(line[pos]) == 9):
-                pos = pos + 1
+                pos += 1
 
         if pos >= n:
             continue
 
         # Parse parameter value (quoted or unquoted).
         if ord(line[pos]) == 34:
-            pos = pos + 1
+            pos += 1
             mut val_parts: List[String] := []
             while pos < n:
                 ch := ord(line[pos])
                 if ch == 92 and pos + 1 < n:
                     nxt := line[pos + 1]
                     if nxt == "n":
-                        val_parts.push(chr(10))
+                        val_parts.push("\n")
                     elif nxt == "r":
-                        val_parts.push(chr(13))
+                        val_parts.push("\r")
                     elif nxt == "t":
-                        val_parts.push(chr(9))
+                        val_parts.push("\t")
                     else:
                         val_parts.push(nxt)
                     pos = pos + 2
                 elif ch == 34:
-                    pos = pos + 1
+                    pos += 1
                     break
                 else:
                     val_parts.push(line[pos])
-                    pos = pos + 1
+                    pos += 1
             tokens.push(val_parts.join(""))
         else:
             # Unquoted value runs to whitespace or end of line.
             mut val_start := pos
             while pos < n and ord(line[pos]) != 32 and ord(line[pos]) != 9:
-                pos = pos + 1
+                pos += 1
             tokens.push(line.substring(val_start, pos))
     return tokens
 
@@ -740,9 +740,9 @@ fn apply_option(st: ParseState, name: String, value: String, has_value: Bool) ->
             content = read_stdin_bytes().to_string_utf8() catch ""
         else:
             content = fs.read(value)!
-        st.config_depth = st.config_depth + 1
+        st.config_depth += 1
         parse_tokens(st, tokenize_config(content))!
-        st.config_depth = st.config_depth - 1
+        st.config_depth -= 1
         return 0
     # Harmless curl script-compatibility flags accepted as no-ops.
     if name == "progress-bar" or name == "no-progress-meter" or name == "no-buffer" or name == "ipv4" or name == "tcp-nodelay" or name == "http1.0" or name == "anyauth" or name == "basic":
@@ -756,20 +756,19 @@ fn parse_tokens(st: ParseState, tokens: List[String]) -> Int!:
         tok := tokens[i]
         if positional_only:
             st.cur.urls.push(tok)
-            i = i + 1
+            i += 1
             continue
         if tok == "--":
             positional_only = true
-            i = i + 1
+            i += 1
             continue
         if tok.starts_with("--"):
             body := tok.substring(2, tok.len())
-            eq := body.index_of("=")
-            if eq >= 0:
-                opt_name := body.substring(0, eq)
-                opt_val := body.substring(eq + 1, body.len())
+            if let parts = body.split_once("="):
+                opt_name := parts.0
+                opt_val := parts.1
                 apply_option(st, opt_name, opt_val, true)!
-                i = i + 1
+                i += 1
             else:
                 if long_takes_value(body):
                     if i + 1 >= tokens.len():
@@ -778,7 +777,7 @@ fn parse_tokens(st: ParseState, tokens: List[String]) -> Int!:
                     i = i + 2
                 else:
                     apply_option(st, body, "", false)!
-                    i = i + 1
+                    i += 1
             continue
         if tok.starts_with("-") and tok.len() > 1:
             mut j := 1
@@ -797,16 +796,16 @@ fn parse_tokens(st: ParseState, tokens: List[String]) -> Int!:
                         if i + 1 >= tokens.len():
                             fail "option -{ch}: requires parameter"
                         apply_option(st, long_name, tokens[i + 1], true)!
-                        i = i + 1
+                        i += 1
                         j = tok.len()
                 else:
                     apply_option(st, long_name, "", false)!
-                    j = j + 1
-            i = i + 1
+                    j += 1
+            i += 1
             continue
         # Bare positional argument is a URL.
         st.cur.urls.push(tok)
-        i = i + 1
+        i += 1
     return 0
 
 # Parse full CLI arguments (including argv[0] program name).
@@ -816,7 +815,7 @@ pub fn parse_cli(argv: List[String]) -> ParsedCli:
     mut idx := 1
     while idx < argv.len():
         raw_tokens.push(argv[idx])
-        idx = idx + 1
+        idx += 1
 
     # Check curl's -q / --disable rule: disables rc file when given as first arg.
     mut skip_rc := false

@@ -49,7 +49,7 @@ pub mut ir_all_module_roots: List[Int] := []
 ## resolved module paths parallel to ir_all_module_roots.
 pub mut ir_all_module_paths: List[String] := []
 ## entry file AST root index, or -1.
-pub mut ir_entry_root := 0 - 1
+pub mut ir_entry_root := -1
 ## resolved module path of the module currently being emitted ("" for entry).
 pub mut ir_current_module_path := ""
 ## true when emitting a `pith test` module build.
@@ -67,7 +67,7 @@ pub mut ir_index_offsets_scanned := 0
 pub mut ir_index_offset_targets: Map[Int, Int] := {}
 
 ## cached PITH_RESULT_REG flag (-1 uninitialized, 0 disabled, 1 enabled).
-pub mut ir_result_reg_flag := 0 - 1
+pub mut ir_result_reg_flag := -1
 ## monotonic counter for generated lambda, spawn, and fn-value wrapper symbols.
 pub mut ir_lambda_count := 0
 ## monotonic counter for unique `for` loop slot prefixes across modules.
@@ -274,7 +274,7 @@ pub mut ir_generic_struct_dtor_kinds: Map[String, String] := {}
 pub mut ir_generic_struct_dtor_drop: Map[String, String] := {}
 
 ## module root currently being lowered (for same-module cascade/borrow walks).
-pub mut ir_tuple_walk_root := 0 - 1
+pub mut ir_tuple_walk_root := -1
 ## cycle guard for recursive borrow-parameter walks.
 pub mut ir_tuple_borrow_walk_active: List[String] := []
 ## true while borrow walk inspects a register-pair returning callee.
@@ -369,7 +369,7 @@ pub mut ir_tuple_cascade_names: List[String] := []
 ## cascade-eligible result locals allocated in stack slots.
 pub mut ir_stack_tuple_names: List[String] := []
 ## call node index whose pair result should materialize into a stack box.
-pub mut ir_stack_box_call_idx := 0 - 1
+pub mut ir_stack_box_call_idx := -1
 ## set true when the stack-box call actually built a stack box.
 pub mut ir_stack_box_built := false
 ## every local name bound inside the current function body.
@@ -377,7 +377,7 @@ pub mut ir_func_local_names: Set[String] := {}
 ## captured weak binding names inside the current lambda body.
 pub mut ir_weak_capture_names: List[String] := []
 ## getter call node whose owned receiver was already released by the getter.
-pub mut ir_getter_consumed_idx := 0 - 1
+pub mut ir_getter_consumed_idx := -1
 
 ## in-flight owned registers held across sub-expressions (released on early exit).
 pub mut ir_inflight_regs: List[Int] := []
@@ -405,8 +405,10 @@ pub mut ir_defer_loop_slots: List[Map[String, String]] := []
 pub mut ir_defer_scope_starts: List[Int] := []
 ## loop-entry base offsets into ir_defer_nodes.
 pub mut ir_defer_loop_base_stack: List[Int] := []
+## loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
+pub mut ir_inflight_loop_base_stack: List[Int] := []
 ## upper bound on defer indices while emitting a defer body (-1 = uncapped).
-pub mut ir_defer_emit_limit := 0 - 1
+pub mut ir_defer_emit_limit := -1
 
 ## loop counter step nodes proven not to overflow.
 pub mut ir_counter_steps: Map[Int, Bool] := {}
@@ -420,9 +422,9 @@ pub mut ir_caught_error_reg := 0
 pub mut ir_select_takes_counts := false
 
 ## register-pair rcall handshake state.
-pub mut ir_rcall_defer_idx := 0 - 1
+pub mut ir_rcall_defer_idx := -1
 ## current call node index in rcall evaluation.
-pub mut ir_rcall_current_idx := 0 - 1
+pub mut ir_rcall_current_idx := -1
 ## true when the deferred rcall delivered a live (flag, val) pair.
 pub mut ir_rcall_pair_ready := false
 ## flag register from the deferred rcall.
@@ -431,13 +433,13 @@ pub mut ir_rcall_flag_reg := 0
 pub mut ir_rcall_val_reg := 0
 
 ## checked tid of the active match subject (-1 outside match).
-pub mut ir_match_subject_tid := 0 - 1
+pub mut ir_match_subject_tid := -1
 ## pending match subject pin slot name (consumed when match starts).
 pub mut ir_match_pin_slot := ""
 ## RC kind parallel to ir_match_pin_slot.
 pub mut ir_match_pin_slot_kind := ""
 ## AST node index of the current function's implicit tail match, or -1.
-pub mut ir_tail_match_node := 0 - 1
+pub mut ir_tail_match_node := -1
 
 ## global kinds seeded at function entry, used to filter `mark kind` lines.
 pub mut ir_count_marks_seeded: Map[String, String] := {}
@@ -501,6 +503,7 @@ pub struct IrFuncFrame:
     pub defer_loop_slots: List[Map[String, String]]
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
+    pub inflight_loop_base_stack: List[Int]
     pub defer_emit_limit: Int
     pub counter_steps: Map[Int, Bool]
     pub plain_int_arith: Bool
@@ -569,6 +572,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_loop_slots,
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
+        ir_inflight_loop_base_stack,
         ir_defer_emit_limit,
         ir_counter_steps,
         ir_plain_int_arith,
@@ -616,11 +620,11 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_tuple_local_tid = {}
     ir_tuple_cascade_names = []
     ir_stack_tuple_names = []
-    ir_stack_box_call_idx = 0 - 1
+    ir_stack_box_call_idx = -1
     ir_stack_box_built = false
     ir_func_local_names = {}
     ir_weak_capture_names = []
-    ir_getter_consumed_idx = 0 - 1
+    ir_getter_consumed_idx = -1
     ir_inflight_regs = []
     ir_inflight_kinds = []
     ir_break_stack = []
@@ -633,21 +637,22 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_defer_loop_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
-    ir_defer_emit_limit = 0 - 1
+    ir_inflight_loop_base_stack = []
+    ir_defer_emit_limit = -1
     ir_counter_steps = {}
     ir_plain_int_arith = false
     ir_exact_int_arith = false
     ir_caught_error_reg = 0
     ir_select_takes_counts = false
-    ir_rcall_defer_idx = 0 - 1
-    ir_rcall_current_idx = 0 - 1
+    ir_rcall_defer_idx = -1
+    ir_rcall_current_idx = -1
     ir_rcall_pair_ready = false
     ir_rcall_flag_reg = 0
     ir_rcall_val_reg = 0
-    ir_match_subject_tid = 0 - 1
+    ir_match_subject_tid = -1
     ir_match_pin_slot = ""
     ir_match_pin_slot_kind = ""
-    ir_tail_match_node = 0 - 1
+    ir_tail_match_node = -1
     ir_count_marks_seeded = {}
     ir_decode_partial_regs = []
     ir_decode_partial_kinds = []
@@ -702,6 +707,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_loop_slots = saved.defer_loop_slots
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
+    ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
     ir_defer_emit_limit = saved.defer_emit_limit
     ir_counter_steps = saved.counter_steps
     ir_plain_int_arith = saved.plain_int_arith
@@ -730,8 +736,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
 pub fn ir_append_deferred_lambda_body():
     lines := ir_builder_lines()
     mut bodies: List[String] := ir_lambda_bodies
-    for line in lines:
-        bodies.push(line)
+    bodies.extend(lines)
     ir_lambda_bodies = bodies
 
 ## file a global under its name regardless of type so assignments recognize it.
@@ -745,10 +750,10 @@ pub fn ir_record_global_type(name: String, global_type: String):
 
 ## seed the current function's variable and map-value type maps from module globals.
 pub fn ir_seed_global_types():
-    for name in ir_global_kinds.keys():
-        ir_var_types.insert(name, ir_global_kinds[name])
-    for name in ir_global_map_value_types.keys():
-        ir_map_value_types.insert(name, ir_global_map_value_types[name])
+    for name, val in ir_global_kinds:
+        ir_var_types.insert(name, val)
+    for name, val in ir_global_map_value_types:
+        ir_map_value_types.insert(name, val)
 
 ## clear cached ir_struct_needs_dtor answers when the struct registry resets.
 pub fn ir_reset_dtor_memo():
@@ -836,7 +841,7 @@ pub fn ir_reset_module_state():
     ir_named_fn_value_wrappers = {}
     ir_lambda_bodies = []
     ir_reset_generic_dtor_maps()
-    ir_tuple_walk_root = 0 - 1
+    ir_tuple_walk_root = -1
     ir_tuple_borrow_walk_active = []
     ir_tuple_walk_pair_callee = false
     ir_tuple_walk_pair_returns = []
@@ -885,11 +890,11 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_tuple_local_tid = {}
     ir_tuple_cascade_names = []
     ir_stack_tuple_names = []
-    ir_stack_box_call_idx = 0 - 1
+    ir_stack_box_call_idx = -1
     ir_stack_box_built = false
     ir_func_local_names = {}
     ir_weak_capture_names = []
-    ir_getter_consumed_idx = 0 - 1
+    ir_getter_consumed_idx = -1
     ir_inflight_regs = []
     ir_inflight_kinds = []
     ir_break_stack = []
@@ -902,30 +907,29 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_defer_loop_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
-    ir_defer_emit_limit = 0 - 1
+    ir_inflight_loop_base_stack = []
+    ir_defer_emit_limit = -1
     ir_counter_steps = {}
     ir_plain_int_arith = false
     ir_exact_int_arith = false
     ir_caught_error_reg = 0
     ir_select_takes_counts = false
-    ir_rcall_defer_idx = 0 - 1
-    ir_rcall_current_idx = 0 - 1
+    ir_rcall_defer_idx = -1
+    ir_rcall_current_idx = -1
     ir_rcall_pair_ready = false
     ir_rcall_flag_reg = 0
     ir_rcall_val_reg = 0
-    ir_match_subject_tid = 0 - 1
+    ir_match_subject_tid = -1
     ir_match_pin_slot = ""
     ir_match_pin_slot_kind = ""
-    ir_tail_match_node = 0 - 1
+    ir_tail_match_node = -1
     ir_decode_last_args = []
     ir_decode_partial_regs = []
     ir_decode_partial_kinds = []
     ir_decode_partial_floor = 0
     ir_seed_global_types()
     if ir_count_marks:
-        ir_count_marks_seeded = {}
-        for name in ir_var_types.keys():
-            ir_count_marks_seeded.insert(name, ir_var_types[name])
+        ir_count_marks_seeded = ir_var_types.copy()
 
 ## reset import metadata maps before collecting preloaded roots.
 pub fn ir_reset_import_metadata():
@@ -971,7 +975,7 @@ pub fn ir_reset_generic_dtor_maps():
 
 ## advance module ordinal and consume per-module driver flags at emit_ir exit.
 pub fn ir_finish_module_emit():
-    ir_module_count = ir_module_count + 1
+    ir_module_count += 1
     ir_preloaded_import_roots = []
     ir_preloaded_import_paths = []
     ir_emit_tests = false
@@ -994,18 +998,16 @@ pub fn ir_inflight_drop(r: Int):
             ir_inflight_regs.remove(i)
             ir_inflight_kinds.remove(i)
             return
-        i = i - 1
+        i -= 1
 
 ## pop the top entry from the in-flight release stack.
 pub fn ir_inflight_pop():
-    ir_inflight_regs.remove(ir_inflight_regs.len() - 1)
-    ir_inflight_kinds.remove(ir_inflight_kinds.len() - 1)
+    ir_inflight_regs.pop()
+    ir_inflight_kinds.pop()
 
 ## return the private `for`-loop slot for `name`, or "" if not shadowed by a loop.
 pub fn ir_loop_var_slot(name: String) -> String:
-    if ir_loop_var_slots.contains_key(name):
-        return ir_loop_var_slots[name]
-    return ""
+    return ir_loop_var_slots.get_default(name, "")
 
 ## bind `name` to a loop variable slot and return the previous mapping.
 pub fn ir_loop_var_push(name: String, slot: String) -> String:
@@ -1038,20 +1040,17 @@ pub fn ir_defer_push_scope():
 pub fn ir_defer_register(stmt_idx: Int, is_err: Int):
     ir_defer_nodes.push(stmt_idx)
     ir_defer_is_err.push(is_err)
-    mut snap: Map[String, String] := {}
-    for k in ir_loop_var_slots.keys():
-        snap.insert(k, ir_loop_var_slots[k])
-    ir_defer_loop_slots.push(snap)
+    ir_defer_loop_slots.push(ir_loop_var_slots.copy())
 
-## record loop-entry defer depth so break/continue only emit loop-local defers.
+## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():
     ir_defer_loop_base_stack.push(ir_defer_nodes.len())
+    ir_inflight_loop_base_stack.push(ir_inflight_regs.len())
 
-## pop the loop-entry defer depth mark at loop exit.
+## pop the loop-entry defer and in-flight depth marks at loop exit.
 pub fn ir_defer_loop_exit():
-    n := ir_defer_loop_base_stack.len()
-    if n > 0:
-        ir_defer_loop_base_stack.remove(n - 1)
+    ir_defer_loop_base_stack.pop()
+    ir_inflight_loop_base_stack.pop()
 
 ## hold a decoded field register until its owning struct is allocated.
 pub fn ir_decode_partial_push(r: Int, kind: String):
@@ -1069,8 +1068,8 @@ pub fn ir_decode_partial_begin() -> Int:
 ## commit held decoded values into their struct and restore the outer floor.
 pub fn ir_decode_partial_end(saved: Int):
     while ir_decode_partial_regs.len() > ir_decode_partial_floor:
-        ir_decode_partial_regs.remove(ir_decode_partial_regs.len() - 1)
-        ir_decode_partial_kinds.remove(ir_decode_partial_kinds.len() - 1)
+        ir_decode_partial_regs.pop()
+        ir_decode_partial_kinds.pop()
     ir_decode_partial_floor = saved
 
 ## ask the next match expression to pin its subject in `slot` under RC `kind`.

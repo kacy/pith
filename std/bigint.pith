@@ -139,7 +139,7 @@ pub fn parse(text: String) -> BigInt!:
         code := ord(text[index])
         if code < 48 or code > 57:
             fail "bigint: '{text}' is not a decimal integer"
-        index = index + 1
+        index += 1
     if start == 0:
         # the overwhelmingly common shape, and slicing it would copy the string
         # for nothing.
@@ -187,7 +187,7 @@ pub fn trailing_zeros(value: BigInt) -> Int:
         if value.limbs[index] != 0:
             return count + int_trailing_zeros(value.limbs[index])
         count = count + BIGINT_BASE_DIGITS
-        index = index + 1
+        index += 1
     return count
 
 # --- comparison ---
@@ -367,8 +367,7 @@ pub fn mul_pow10(value: BigInt, exponent: Int) -> BigInt:
     whole := exponent / BIGINT_BASE_DIGITS
     rest := exponent % BIGINT_BASE_DIGITS
     mut raw := zeros(whole)
-    for limb in magnitude_limbs(value):
-        raw.push(limb)
+    raw.extend(magnitude_limbs(value))
     if rest > 0:
         raw = mul_limb_grow(raw, int_pow10(rest))
     return from_limbs(value.sign, raw)
@@ -404,11 +403,11 @@ fn split_pow10(value: BigInt, exponent: Int) -> DivMod:
     mut index := 0
     while index < whole:
         low.push(source[index])
-        index = index + 1
+        index += 1
     mut high: List[Int] := []
     while index < source.len():
         high.push(source[index])
-        index = index + 1
+        index += 1
     if rest == 0:
         return DivMod(
             quotient: from_limbs(value.sign, high),
@@ -436,10 +435,10 @@ pub fn to_string(value: BigInt) -> String:
     else:
         mut index := value.limbs.len() - 1
         parts.push("{value.limbs[index]}")
-        index = index - 1
+        index -= 1
         while index >= 0:
             parts.push(pad_limb(value.limbs[index]))
-            index = index - 1
+            index -= 1
     return parts.join("")
 
 # the value as a machine Int, or none when it does not fit in 64 bits.
@@ -499,7 +498,7 @@ fn from_limbs(sign: Int, raw: List[Int]) -> BigInt:
     while top > 0:
         if raw[top - 1] != 0:
             break
-        top = top - 1
+        top -= 1
     if top == 0:
         return zero()
     if top <= 2:
@@ -546,7 +545,7 @@ fn zeros(count: Int) -> List[Int]:
     mut index := 0
     while index < count:
         out.push(0)
-        index = index + 1
+        index += 1
     return out
 
 # --- internals: magnitude arithmetic ---
@@ -576,7 +575,7 @@ fn compare_magnitude(left: BigInt, right: BigInt) -> Int:
             if left.limbs[index] < right.limbs[index]:
                 return -1
             return 1
-        index = index - 1
+        index -= 1
     return 0
 
 # the sum of two magnitudes, given the sign to hang on it.
@@ -618,7 +617,7 @@ fn add_limbs(left: List[Int], right: List[Int]) -> List[Int]:
         else:
             out.push(total)
             carry = 0
-        index = index + 1
+        index += 1
     if carry > 0:
         out.push(carry)
     return out
@@ -638,7 +637,7 @@ fn sub_limbs(left: List[Int], right: List[Int]) -> List[Int]:
         else:
             borrow = 0
         out.push(digit)
-        index = index + 1
+        index += 1
     return out
 
 # schoolbook multiplication. the accumulator peaks at
@@ -656,14 +655,14 @@ fn mul_limbs_schoolbook(left: List[Int], right: List[Int]) -> List[Int]:
                 current := out[i + j] + multiplier * right[j] + carry
                 out[i + j] = current % BIGINT_BASE
                 carry = current / BIGINT_BASE
-                j = j + 1
+                j += 1
             mut k := i + right.len()
             while carry > 0:
                 current := out[k] + carry
                 out[k] = current % BIGINT_BASE
                 carry = current / BIGINT_BASE
-                k = k + 1
-        i = i + 1
+                k += 1
+        i += 1
     return out
 
 # below this many limbs in the shorter operand the schoolbook loop wins: the
@@ -714,7 +713,7 @@ fn limb_range(source: List[Int], start: Int, end: Int) -> List[Int]:
     mut index := start
     while index < end:
         out.push(source[index])
-        index = index + 1
+        index += 1
     return out
 
 # add `addend` into `target` starting at limb `offset`, carrying upward. the
@@ -724,7 +723,7 @@ fn limb_range(source: List[Int], start: Int, end: Int) -> List[Int]:
 fn add_shifted(target: List[Int], addend: List[Int], offset: Int):
     mut top := addend.len()
     while top > 0 and addend[top - 1] == 0:
-        top = top - 1
+        top -= 1
     mut carry := 0
     mut index := 0
     while index < top or carry > 0:
@@ -737,7 +736,7 @@ fn add_shifted(target: List[Int], addend: List[Int], offset: Int):
         else:
             target[offset + index] = total
             carry = 0
-        index = index + 1
+        index += 1
 
 # multiply by a single limb, growing the result only when there is a carry out
 # of the top.
@@ -774,7 +773,7 @@ fn divmod_limb(source: List[Int], divisor: Int) -> LimbPair:
         current := rest * BIGINT_BASE + source[index]
         quotient[index] = current / divisor
         rest = current % divisor
-        index = index - 1
+        index -= 1
     leftover := [rest]
     return LimbPair(quotient: quotient, remainder: leftover)
 
@@ -802,7 +801,7 @@ fn divmod_limbs(dividend: List[Int], divisor: List[Int]) -> LimbPair:
         while refining:
             refining = false
             if estimate >= BIGINT_BASE or estimate * scaled_divisor[width - 2] > rest * BIGINT_BASE + working[position + width - 2]:
-                estimate = estimate - 1
+                estimate -= 1
                 rest = rest + scaled_divisor[width - 1]
                 if rest < BIGINT_BASE:
                     refining = true
@@ -820,30 +819,30 @@ fn divmod_limbs(dividend: List[Int], divisor: List[Int]) -> LimbPair:
             else:
                 borrow = 0
             working[index + position] = digit
-            index = index + 1
+            index += 1
         top := working[position + width] - carry - borrow
         if top < 0:
             # the estimate was one too large: add the divisor back and step the
             # quotient digit down.
             working[position + width] = top + BIGINT_BASE
-            estimate = estimate - 1
+            estimate -= 1
             mut add_carry := 0
             mut back := 0
             while back < width:
                 total := working[back + position] + scaled_divisor[back] + add_carry
                 working[back + position] = total % BIGINT_BASE
                 add_carry = total / BIGINT_BASE
-                back = back + 1
+                back += 1
             working[position + width] = (working[position + width] + add_carry) % BIGINT_BASE
         else:
             working[position + width] = top
         quotient[position] = estimate
-        position = position - 1
+        position -= 1
     mut scaled_remainder: List[Int] := []
     mut index := 0
     while index < width:
         scaled_remainder.push(working[index])
-        index = index + 1
+        index += 1
     remainder := divmod_limb(scaled_remainder, scale).quotient
     return LimbPair(quotient: quotient, remainder: remainder)
 
@@ -856,7 +855,7 @@ fn from_digits(sign: Int, digits: String) -> BigInt:
     while begin < digits.len() - 1:
         if ord(digits[begin]) != 48:
             break
-        begin = begin + 1
+        begin += 1
     mut body := digits
     if begin > 0:
         body = digits.substring(begin, digits.len())
@@ -884,7 +883,7 @@ fn decimal_width(value: Int) -> Int:
     mut count := 1
     mut rest := value / 10
     while rest > 0:
-        count = count + 1
+        count += 1
         rest = rest / 10
     return count
 
@@ -894,7 +893,7 @@ fn int_trailing_zeros(value: Int) -> Int:
     mut count := 0
     mut rest := value
     while rest % 10 == 0:
-        count = count + 1
+        count += 1
         rest = rest / 10
     return count
 
@@ -905,7 +904,7 @@ fn int_pow10(exponent: Int) -> Int:
     mut remaining := exponent
     while remaining > 0:
         result = result * 10
-        remaining = remaining - 1
+        remaining -= 1
     return result
 
 fn int_max_magnitude() -> BigInt:

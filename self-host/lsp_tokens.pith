@@ -71,7 +71,7 @@ fn legend_index(kind: String) -> Int:
         return TOKEN_TYPE_VARIABLE
     if kind == "operator":
         return TOKEN_TYPE_OPERATOR
-    return 0 - 1
+    return -1
 
 # the document split into lines once, so per-token position conversion
 # works on the token's line instead of rescanning the whole text.
@@ -83,7 +83,7 @@ fn split_lines(text: String) -> List[String]:
         if ord(text[i]) == 10:
             lines.push(text.substring(start, i))
             start = i + 1
-        i = i + 1
+        i += 1
     lines.push(text.substring(start, text.len()))
     return lines
 
@@ -114,7 +114,7 @@ pub fn semantic_tokens_full(uri: String) -> Int:
             continue
         while line0 + 1 < lines.len() and span.start > line_start + lines[line0].len():
             line_start = line_start + lines[line0].len() + 1
-            line0 = line0 + 1
+            line0 += 1
         lt := lines[line0]
         col1 := span.start - line_start + 1
         start := line_col_to_lsp_pos(lt, 1, col1, mode)
@@ -163,7 +163,7 @@ fn call_site_before(line_text: String, cursor: Int) -> CallSite:
         c := ord(line_text[i])
         if in_string:
             if c == 92 and i + 1 < cursor:
-                i = i + 1
+                i += 1
             elif c == 34:
                 in_string = false
         elif c == 34:
@@ -176,25 +176,25 @@ fn call_site_before(line_text: String, cursor: Int) -> CallSite:
             commas.push(0)
         elif c == 41 or c == 93:
             if kinds.len() > 0:
-                kinds.remove(kinds.len() - 1)
-                offsets.remove(offsets.len() - 1)
-                commas.remove(commas.len() - 1)
+                kinds.pop()
+                offsets.pop()
+                commas.pop()
         elif c == 44:
             if commas.len() > 0:
                 commas[commas.len() - 1] = commas[commas.len() - 1] + 1
-        i = i + 1
+        i += 1
     mut f := kinds.len() - 1
     while f >= 0:
         if kinds[f] == 40:
             return CallSite(offsets[f], commas[f])
-        f = f - 1
-    return CallSite(0 - 1, 0)
+        f -= 1
+    return CallSite(-1, 0)
 
 # the identifier ending immediately before a byte offset, or "".
 fn ident_before(line_text: String, end: Int) -> String:
     mut start := end
     while start > 0 and is_ident_byte(ord(line_text[start - 1])):
-        start = start - 1
+        start -= 1
     return line_text.substring(start, end)
 
 # the type and declaration node of the named function binding from the
@@ -202,7 +202,7 @@ fn ident_before(line_text: String, end: Int) -> String:
 # (-1, -1) when the name is not bound to a function.
 fn function_binding(name: String) -> (Int, Int):
     if name == "":
-        return (0 - 1, 0 - 1)
+        return (-1, -1)
     names := all_binding_names()
     types := all_binding_types()
     decls := all_binding_decl_nodes()
@@ -210,27 +210,27 @@ fn function_binding(name: String) -> (Int, Int):
     while i >= 0:
         if names[i] == name and get_type_info(types[i]).kind == "function":
             return (types[i], decls[i])
-        i = i - 1
-    return (0 - 1, 0 - 1)
+        i -= 1
+    return (-1, -1)
 
 # the byte offset of the ")" closing the first "(" in a label, or -1
 # when the label holds no complete argument list.
 fn matched_close(label: String) -> Int:
     open := label.index_of("(")
     if open < 0:
-        return 0 - 1
+        return -1
     mut depth := 0
     mut i := open
     while i < label.len():
         c := ord(label[i])
         if c == 40 or c == 91:
-            depth = depth + 1
+            depth += 1
         elif c == 41 or c == 93:
-            depth = depth - 1
+            depth -= 1
             if depth == 0 and c == 41:
                 return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # the declaration's own source line rendered as a signature label,
 # "name(params) -> Ret": the line is found the same way documentSymbol
@@ -253,12 +253,11 @@ fn decl_signature_label(decl_idx: Int, name: String) -> String:
     if at.line <= 0:
         return ""
     line := text_line(source, at.line - 1)
-    mut label := line.substring(at.col - 1, line.len()).trim()
-    if label.ends_with(":"):
-        label = label.substring(0, label.len() - 1).trim()
-    if matched_close(label) < 0:
+    label := line.substring(at.col - 1, line.len()).trim()
+    stripped := label.strip_suffix(":").unwrap_or(label).trim()
+    if matched_close(stripped) < 0:
         return ""
-    return label
+    return stripped
 
 # a signature label rendered from the function's type, used when the
 # declaration line is unavailable: parameter types only, no names.
@@ -270,7 +269,7 @@ fn type_signature_label(name: String, tid: Int) -> String:
         if i > 0:
             label = label + ", "
         label = label + get_type_name(info.param_types[i])
-        i = i + 1
+        i += 1
     label = label + ")"
     ret := get_type_name(info.return_type)
     if ret != "" and ret != "Void":
@@ -291,15 +290,15 @@ fn signature_parameters(label: String) -> List[String]:
     while i < close:
         c := ord(label[i])
         if c == 40 or c == 91:
-            depth = depth + 1
+            depth += 1
         elif c == 41 or c == 93:
-            depth = depth - 1
+            depth -= 1
         elif c == 44 and depth == 1:
             piece := label.substring(start, i).trim()
             if piece != "":
                 params.push(piece)
             start = i + 1
-        i = i + 1
+        i += 1
     last := label.substring(start, close).trim()
     if last != "":
         params.push(last)
@@ -313,7 +312,7 @@ fn signature_parameters(label: String) -> List[String]:
 ## not parse.
 pub fn signature_help(uri: String, line0: Int, character: Int) -> Int:
     if not analysis_is_checked():
-        return 0 - 1
+        return -1
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     line_text := text_line(text, pos.line - 1)
@@ -322,11 +321,11 @@ pub fn signature_help(uri: String, line0: Int, character: Int) -> Int:
         cursor = line_text.len()
     site := call_site_before(line_text, cursor)
     if site.offset < 0:
-        return 0 - 1
+        return -1
     name := ident_before(line_text, site.offset)
     binding := function_binding(name)
     if binding.0 < 0:
-        return 0 - 1
+        return -1
     mut label := decl_signature_label(binding.1, name)
     if label == "":
         label = type_signature_label(name, binding.0)
@@ -361,8 +360,8 @@ pub fn signature_help(uri: String, line0: Int, character: Int) -> Int:
 # a guessed one.
 fn binding_name_end(line_text: String, name: String) -> Int:
     if name == "":
-        return 0 - 1
-    mut found := 0 - 1
+        return -1
+    mut found := -1
     mut count := 0
     mut i := 0
     while i + name.len() <= line_text.len():
@@ -372,13 +371,13 @@ fn binding_name_end(line_text: String, name: String) -> Int:
             boundary_after := j >= line_text.len() or not is_ident_byte(ord(line_text[j]))
             if boundary_before and boundary_after:
                 while j < line_text.len() and ord(line_text[j]) == 32:
-                    j = j + 1
+                    j += 1
                 if j + 1 < line_text.len() and ord(line_text[j]) == 58 and ord(line_text[j + 1]) == 61:
                     found = i + name.len()
-                    count = count + 1
-        i = i + 1
+                    count += 1
+        i += 1
     if count != 1:
-        return 0 - 1
+        return -1
     return found
 
 # hint types that carry no information worth pinning to the line: the
@@ -430,5 +429,5 @@ pub fn inlay_hints(uri: String, start_line0: Int, end_line0: Int) -> Int:
                         json.object_set(hint, "label", json.make_string(": " + type_name))
                         json.object_set(hint, "kind", json.make_int(1))
                         json.array_push(arr, hint)
-        i = i + 1
+        i += 1
     return arr

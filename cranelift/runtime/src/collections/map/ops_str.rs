@@ -1,8 +1,8 @@
 //! C-string-keyed map CRUD operations.
 
 use super::ops::{
-    get_keyed, get_keyed_strict, insert_keyed, invalid_map_handle_exit, map_adopt_value_tag,
-    map_trace_enabled, null_map_key_exit, remove_keyed,
+    get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
+    map_adopt_value_tag, map_trace_enabled, null_map_key_exit, remove_keyed,
 };
 use super::{
     require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
@@ -252,6 +252,66 @@ pub unsafe extern "C" fn pith_map_get_default_cstr(
     unsafe { with_map_ref_handle(map_handle, run) }
         .flatten()
         .unwrap_or(default)
+}
+
+#[inline(always)]
+unsafe fn get_or_insert_cstr_inner(
+    map_handle: i64,
+    key: *const i8,
+    default: i64,
+    val_tag: Option<i64>,
+) -> i64 {
+    if key.is_null() {
+        return default;
+    }
+    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_get_or_insert");
+        crate::perf_stats!(PERF_MAP_STRING_GETS += 1);
+        // SAFETY: `key` is non-null and a valid C string per caller contract.
+        unsafe {
+            with_cstr_key(key, |map_key| {
+                get_or_insert_keyed(impl_ref, map_key, default, kind_tag)
+            })
+        }
+        .unwrap_or(default)
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(default)
+}
+
+/// Return the existing value under C-string `key`, or insert `default` and
+/// return it. Both `key` and `default` are borrowed; the map retains `default`
+/// on insertion when heap-valued.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a valid null-terminated C string or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_cstr(
+    map_handle: i64,
+    key: *const i8,
+    default: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_cstr_inner(map_handle, key, default, None) }
+}
+
+/// Kind-carrying `get_or_insert` for C-string keys: adopts `val_tag` when the
+/// map is empty and untagged, matching `pith_map_insert_cstr_kind`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a valid null-terminated C string or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_cstr_kind(
+    map_handle: i64,
+    key: *const i8,
+    default: i64,
+    val_tag: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_cstr_inner(map_handle, key, default, Some(val_tag)) }
 }
 
 /// Remove an entry by C-string key.

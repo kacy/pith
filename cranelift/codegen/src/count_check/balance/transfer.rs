@@ -576,13 +576,24 @@ impl FuncCheck<'_, '_> {
                 }
             }
         }
-        if callee == "pith_channel_recv" || callee == "pith_channel_try_recv" {
+        if callee == "pith_channel_recv"
+            || callee == "pith_channel_try_recv"
+            || callee == "pith_list_pop_opt"
+            || callee == "map_pop_opt"
+            || callee == "map_pop_ikey_opt"
+            || callee == "map_pop_bkey_opt"
+        {
             if let Val::Obj(o) = &result {
                 st.none_is_null.insert(o.clone());
                 st.shells.insert(o.clone());
             }
         }
-        if callee == "env_opt" || callee == "pith_cstring_char_at_opt" {
+        if callee == "env_opt"
+            || callee == "pith_cstring_char_at_opt"
+            || callee == "pith_cstring_strip_prefix"
+            || callee == "pith_cstring_strip_suffix"
+            || callee == "pith_cstring_split_once"
+        {
             if let Val::Obj(o) = &result {
                 st.none_is_null.insert(o.clone());
                 st.shells.insert(o.clone());

@@ -36,7 +36,7 @@ pub struct Report:
 # # the line grammar as one pattern: ip, bracketed stamp, quoted
 # # request (method and path captured), then status, size, and millis.
 pub fn line_pattern() -> Regex!:
-    q := chr(34)
+    q := "\""
     return regex.compile("^([^ ]+) [^ ]+ [^ ]+ \\[([^\\]]+)\\] " + q + "([^ ]+) ([^ " + q + "]+)[^" + q + "]*" + q + " (\\d+) (\\d+) (\\d+)")
 
 # # parse one log line; none when the line is malformed.
@@ -92,11 +92,11 @@ pub fn analyze_text(text: String) -> Report:
     mut errors := 0
     mut served := 0
     re := line_pattern() catch Regex([], [], 0)
-    for line in text.split(chr(10)):
+    for line in text.split("\n"):
         if line.trim() == "":
             continue
         if let h = parse_line(re, line):
-            total = total + 1
+            total += 1
             served = served + h.size
             cls := status_class(h.status)
             by_class.insert(cls, by_class.get_default(cls, 0) + 1)
@@ -105,7 +105,7 @@ pub fn analyze_text(text: String) -> Report:
             hr := hour_of(h.stamp)
             by_hour.insert(hr, by_hour.get_default(hr, 0) + 1)
         else:
-            errors = errors + 1
+            errors += 1
     return Report(total, errors, served, by_class, by_path_hits, by_path_millis, by_hour)
 
 fn top_paths(r: Report, n: Int) -> List[String]:
@@ -131,7 +131,7 @@ fn top_paths(r: Report, n: Int) -> List[String]:
 
 # # the human-readable summary printed by the cli.
 pub fn render_report(r: Report) -> String:
-    nl := chr(10)
+    nl := "\n"
     mut out := "requests: " + r.total.to_string() + "  malformed: " + r.parse_errors.to_string() + "  bytes: " + r.bytes_served.to_string() + nl
     out = out + "status:" + nl
     for cls in ["2xx", "3xx", "4xx", "5xx"]:

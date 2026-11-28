@@ -51,7 +51,7 @@ impl Retry:
         mut step := 1
         while step < attempt and delay < self.max_ms:
             delay = delay * 2
-            step = step + 1
+            step += 1
         if delay > self.max_ms:
             return self.max_ms
         return delay
@@ -75,7 +75,7 @@ pub fn attempt[T](policy: Retry, op: fn() -> T!) -> T!:
         result := op()
         if result.is_ok:
             return result.ok
-        tries = tries + 1
+        tries += 1
         if tries >= policy.attempts:
             fail result.err
         sleep(policy.delay_ms(tries))
@@ -92,7 +92,7 @@ pub fn attempt_if[T](policy: Retry, op: fn() -> T!, transient: fn(String) -> Boo
             return result.ok
         if not transient(result.err):
             fail result.err
-        tries = tries + 1
+        tries += 1
         if tries >= policy.attempts:
             fail result.err
         sleep(policy.delay_ms(tries))
@@ -226,13 +226,13 @@ impl Breaker:
 mut test_calls := 0
 
 fn test_flaky() -> String!:
-    test_calls = test_calls + 1
+    test_calls += 1
     if test_calls < 3:
         fail "transient wobble"
     return "recovered"
 
 fn test_permanent() -> Int!:
-    test_calls = test_calls + 1
+    test_calls += 1
     fail "permanent: bad request"
 
 fn test_is_transient(err: String) -> Bool:

@@ -87,7 +87,7 @@ fn word32_to_hex(val: Int) -> String:
     while i < 8:
         nibble := bits.band(bits.shr(val, 28 - i * 4), 15)
         result = result + hex[nibble]
-        i = i + 1
+        i += 1
     return result
 
 fn word64_to_hex(val: Int) -> String:
@@ -97,7 +97,7 @@ fn word64_to_hex(val: Int) -> String:
     while i < 16:
         nibble := bits.band(bits.shr(val, 60 - i * 4), 15)
         result = result + hex[nibble]
-        i = i + 1
+        i += 1
     return result
 
 fn add64_4(a: Int, b: Int, c: Int, d: Int) -> Int:
@@ -122,7 +122,7 @@ fn sha_padded_tail(input: Bytes, start: Int, block_size: Int) -> List[Int]:
     mut i := start
     while i < n:
         tail.push(input[i])
-        i = i + 1
+        i += 1
     tail.push(128)
     # the length field is block_size / 8 bytes wide: eight for the 64-byte
     # block, sixteen for the 128-byte one. zeros run up to the field, and
@@ -150,7 +150,7 @@ fn zero_words(count: Int) -> List[Int]:
     mut i := 0
     while i < count:
         w.push(0)
-        i = i + 1
+        i += 1
     return w
 
 # reverse the byte order of a 32-bit value: bytes_read_word reads little-
@@ -187,7 +187,7 @@ fn sha_load_words32_tail(w: List[Int], tail: List[Int], off: Int):
     while j < 16:
         at := off + j * 4
         w[j] = tail[at] * 16777216 + tail[at + 1] * 65536 + tail[at + 2] * 256 + tail[at + 3]
-        j = j + 1
+        j += 1
 
 # fill w[0..16] with the sixteen big-endian 64-bit words of the 128-byte
 # block at `off` in `input`; see sha_load_words32 for the read.
@@ -195,14 +195,14 @@ fn sha_load_words64(w: List[Int], input: Bytes, off: Int):
     mut j := 0
     while j < 16:
         w[j] = swap64(bytes_read_word(input, off + j * 8, 8))
-        j = j + 1
+        j += 1
 
 # fill w[0..16] from the 128-byte block at `off` in a padded tail.
 fn sha_load_words64_tail(w: List[Int], tail: List[Int], off: Int):
     mut j := 0
     while j < 16:
         w[j] = word64_from_be(tail, off + j * 8)
-        j = j + 1
+        j += 1
 
 # the 32-bit sha-2 core behind sha-224 and sha-256. whole 64-byte blocks
 # are hashed straight out of `input`; the final partial block and the
@@ -572,7 +572,7 @@ fn sha2_32_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
     mut i := 0
     while i < input.len():
         msg.push(input[i])
-        i = i + 1
+        i += 1
 
     msg.push(128)
     while msg.len() % 64 != 56:
@@ -596,12 +596,12 @@ fn sha2_32_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
             off := block + i * 4
             word := msg[off] * 16777216 + msg[off + 1] * 65536 + msg[off + 2] * 256 + msg[off + 3]
             w.push(word)
-            i = i + 1
+            i += 1
         while i < 64:
             s0 := bits.xor(bits.xor(rotate_right(w[i - 15], 7), rotate_right(w[i - 15], 18)), bits.shr(w[i - 15], 3))
             s1 := bits.xor(bits.xor(rotate_right(w[i - 2], 17), rotate_right(w[i - 2], 19)), bits.shr(w[i - 2], 10))
             w.push(mask32(w[i - 16] + s0 + w[i - 7] + s1))
-            i = i + 1
+            i += 1
 
         mut a := h0
         mut b := h1
@@ -628,7 +628,7 @@ fn sha2_32_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
             c = b
             b = a
             a = mask32(temp1 + temp2)
-            i = i + 1
+            i += 1
 
         h0 = mask32(h0 + a)
         h1 = mask32(h1 + b)
@@ -662,7 +662,7 @@ fn sha2_64_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
     mut i := 0
     while i < input.len():
         msg.push(input[i])
-        i = i + 1
+        i += 1
 
     msg.push(128)
     while msg.len() % 128 != 112:
@@ -671,7 +671,7 @@ fn sha2_64_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
     i = 0
     while i < 8:
         msg.push(0)
-        i = i + 1
+        i += 1
 
     bit_len := input.len() * 8
     msg.push(bits.mask8(bits.shr(bit_len, 56)))
@@ -689,12 +689,12 @@ fn sha2_64_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
         i = 0
         while i < 16:
             w.push(word64_from_be(msg, block + i * 8))
-            i = i + 1
+            i += 1
         while i < 80:
             s0 := bits.xor(bits.xor(bits.rotr64(w[i - 15], 1), bits.rotr64(w[i - 15], 8)), bits.shr(w[i - 15], 7))
             s1 := bits.xor(bits.xor(bits.rotr64(w[i - 2], 19), bits.rotr64(w[i - 2], 61)), bits.shr(w[i - 2], 6))
             w.push(add64_4(w[i - 16], s0, w[i - 7], s1))
-            i = i + 1
+            i += 1
 
         mut a := h0
         mut b := h1
@@ -721,7 +721,7 @@ fn sha2_64_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
             c = b
             b = a
             a = bits.add64(temp1, temp2)
-            i = i + 1
+            i += 1
 
         h0 = bits.add64(h0, a)
         h1 = bits.add64(h1, b)
@@ -830,7 +830,7 @@ pub fn fnv1a(input: Bytes) -> Int:
         i = i + 8
     while i < n:
         h = bits.band(bits.xor(h, input[i]) * 16777619, 4294967295)
-        i = i + 1
+        i += 1
     return h
 
 # the byte-at-a-time fnv-1a this module shipped before the word loop, kept
@@ -842,7 +842,7 @@ fn fnv1a_reference(input: Bytes) -> Int:
     while i < input.len():
         h = bits.xor(h, input[i])
         h = bits.mask32(h * 16777619)
-        i = i + 1
+        i += 1
     return h
 
 # hash a utf-8 string with fnv-1a.
@@ -888,7 +888,7 @@ pub fn sha1(input: Bytes) -> String:
         while i < 80:
             x := bits.xor(bits.xor(bits.xor(w[i - 3], w[i - 8]), w[i - 14]), w[i - 16])
             w[i] = bits.rotl32(x, 1)
-            i = i + 1
+            i += 1
 
         mut a := h0
         mut b := h1
@@ -920,7 +920,7 @@ pub fn sha1(input: Bytes) -> String:
             c = bits.rotl32(b, 30)
             b = a
             a = temp
-            i = i + 1
+            i += 1
 
         h0 = bits.band(h0 + a, 4294967295)
         h1 = bits.band(h1 + b, 4294967295)
@@ -945,7 +945,7 @@ fn sha1_reference(input: Bytes) -> String:
     mut i := 0
     while i < input.len():
         msg.push(input[i])
-        i = i + 1
+        i += 1
 
     msg.push(128)
     while msg.len() % 64 != 56:
@@ -968,12 +968,12 @@ fn sha1_reference(input: Bytes) -> String:
         while i < 16:
             word := msg[block + i * 4] * 16777216 + msg[block + i * 4 + 1] * 65536 + msg[block + i * 4 + 2] * 256 + msg[block + i * 4 + 3]
             w.push(word)
-            i = i + 1
+            i += 1
 
         i = 16
         while i < 80:
             w.push(bits.rotl32(bits.xor(bits.xor(bits.xor(w[i - 3], w[i - 8]), w[i - 14]), w[i - 16]), 1))
-            i = i + 1
+            i += 1
 
         mut a := h0
         mut b := h1
@@ -1005,7 +1005,7 @@ fn sha1_reference(input: Bytes) -> String:
             c = bits.rotl32(b, 30)
             b = a
             a = temp
-            i = i + 1
+            i += 1
 
         h0 = add32(h0, a)
         h1 = add32(h1, b)
@@ -1097,7 +1097,7 @@ pub fn md5_bytes(input: Bytes) -> Bytes:
         mut wi := 0
         while wi < 16:
             m.push(md5_read_u32_le(msg, offset + wi * 4))
-            wi = wi + 1
+            wi += 1
 
         mut a := a0
         mut b := b0
@@ -1126,7 +1126,7 @@ pub fn md5_bytes(input: Bytes) -> Bytes:
             d = c
             c = b
             b = bits.add32(b, bits.rotl32(f, md5_shifts[i]))
-            i = i + 1
+            i += 1
 
         a0 = bits.add32(a0, a)
         b0 = bits.add32(b0, b)
@@ -1238,11 +1238,11 @@ test "fnv1a word loop agrees with the byte-at-a-time definition":
             state = bits.xor(state, bits.shr(state, 7))
             state = bits.xor(state, bits.shl(state, 17))
             buf.write_byte(bits.band(state, 255))!
-            filled = filled + 1
+            filled += 1
         data := buf.take_bytes()
         assert_eq(data.len(), want)
         assert_eq(fnv1a(data), fnv1a_reference(data))
-        trial = trial + 1
+        trial += 1
 
 # `want` bytes of xorshift64 content seeded from `seed`, for the randomized
 # kernel cross-checks below: the low byte of each step is the next byte.
@@ -1255,7 +1255,7 @@ fn sha_test_content(seed: Int, want: Int) -> Bytes:
         state = bits.xor(state, bits.shr(state, 7))
         state = bits.xor(state, bits.shl(state, 17))
         buf.write_byte(bits.band(state, 255)) catch 0
-        filled = filled + 1
+        filled += 1
     return buf.take_bytes()
 
 # the length of the randomized trial `trial`: every length from 0 to 200
@@ -1274,7 +1274,7 @@ fn million_a() -> Bytes:
     mut i := 0
     while i < 125000:
         buf.write_word(7016996765293437281, 8)
-        i = i + 1
+        i += 1
     return buf.take_bytes()
 
 test "sha256 and sha224 match the fips 180-4 vectors":
@@ -1315,7 +1315,7 @@ test "sha2_32 agrees with the copy-into-a-list definition":
         # the pith block loop alone, which sha256 skips on cpus with sha
         # instructions
         assert_eq(sha2_32(data, 1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225, 8, false), sha256(data))
-        trial = trial + 1
+        trial += 1
 
 test "sha2_64 agrees with the copy-into-a-list definition":
     mut trial := 0
@@ -1328,7 +1328,7 @@ test "sha2_64 agrees with the copy-into-a-list definition":
         # the pith block loop alone, which sha512/sha384 bypass via sha512_blocks
         assert_eq(sha2_64(data, 7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809, 8, false), sha512(data))
         assert_eq(sha2_64(data, -3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257, 7436329637833083697, -8163818279084223215, -2662702644619276377, 5167115440072839076, 6, false), sha384(data))
-        trial = trial + 1
+        trial += 1
 
 test "sha1 agrees with the copy-into-a-list definition":
     mut trial := 0
@@ -1337,4 +1337,4 @@ test "sha1 agrees with the copy-into-a-list definition":
         data := sha_test_content(trial, want)
         assert_eq(data.len(), want)
         assert_eq(sha1(data), sha1_reference(data))
-        trial = trial + 1
+        trial += 1

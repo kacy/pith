@@ -84,10 +84,10 @@ fn pump_requests(call: grpc.GrpcStream, upstream: grpc.BidiStream) -> Int:
 fn upstream_headers(call: grpc.GrpcStream, subject: String) -> List[String]:
     mut headers: List[String] := []
     fields := call.metadata()
-    for name in fields:
+    for name, val in fields:
         if name != auth.SUBJECT_HEADER.to_lower():
             headers.push(name)
-            headers.push(fields[name])
+            headers.push(val)
     if subject != "":
         headers.push(auth.SUBJECT_HEADER.to_lower())
         headers.push(subject)
@@ -124,8 +124,8 @@ impl Proxy:
         fields := call.metadata()
         if fields.contains_key("authorization"):
             header := fields["authorization"]
-            if header.starts_with("Bearer "):
-                verified := self.check.keys.verify(header.substring(7, header.len()), self.check.options)
+            if let token = header.strip_prefix("Bearer "):
+                verified := self.check.keys.verify(token, self.check.options)
                 if verified.is_ok:
                     return verified.ok.subject()
         fail grpc.GrpcError(grpc.GRPC_UNAUTHENTICATED, "unauthenticated")

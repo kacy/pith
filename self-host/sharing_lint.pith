@@ -24,8 +24,7 @@ from sharing_globals import written_shared_globals, globals_reaching_reassigned_
 pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
     if has_errors(diags):
         return diags
-    for d in shared_field_errors():
-        diags.push(d)
+    diags.extend(shared_field_errors())
     mut roots: List[Int] := [entry_root]
     mut files: List[String] := [entry_path]
     for r in import_roots:
@@ -36,8 +35,7 @@ pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: 
     if not program_has_spawn(roots):
         return diags
     fns := build_program_fns(roots)
-    for d in closure_sharing_errors_with_graph(roots, files, fns):
-        diags.push(d)
+    diags.extend(closure_sharing_errors_with_graph(roots, files, fns))
     # like E309, the buffer-alias and shared-global rules apply only when the
     # program actually reaches a spawn; a library that spawns in an unreachable
     # helper does not make the program share anything.
@@ -52,12 +50,9 @@ pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: 
         through := globals_reaching_reassigned_fields(r, found)
         written_by_mod.push(found)
         reaching_by_mod.push(through)
-        for g in found:
-            skip.push(g)
-    for d in alias_sharing_errors_with_graph(roots, files, skip, fns):
-        diags.push(d)
-    for d in lint_shared_globals_with_spawn(roots, files, spawn_at, written_by_mod, reaching_by_mod):
-        diags.push(d)
+        skip.extend(found)
+    diags.extend(alias_sharing_errors_with_graph(roots, files, skip, fns))
+    diags.extend(lint_shared_globals_with_spawn(roots, files, spawn_at, written_by_mod, reaching_by_mod))
     return diags
 
 ## the E309 errors for the program rooted at `entry_root`, read from

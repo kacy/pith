@@ -31,7 +31,7 @@ pub fn fmt_source(source: String) -> String:
 
         # handle blank lines — allow at most one
         if line.len() == 0:
-            consecutive_blank = consecutive_blank + 1
+            consecutive_blank += 1
             if consecutive_blank <= 1:
                 formatted_lines.push("")
             continue
@@ -55,13 +55,13 @@ pub fn fmt_source(source: String) -> String:
 
     # every slot is a line that ends in a newline, so the join needs one
     # more after the last slot.
-    mut output := formatted_lines.join(chr(10)) + chr(10)
+    mut output := formatted_lines.join("\n") + "\n"
 
     # end with exactly one newline. the output always ends in at least
     # one, so only extra blank lines at the end need trimming.
     while output.len() > 1:
-        if output[output.len() - 1] == chr(10):
-            if output[output.len() - 2] == chr(10):
+        if output[output.len() - 1] == "\n":
+            if output[output.len() - 2] == "\n":
                 output = output.substring(0, output.len() - 1)
                 continue
         break
@@ -73,10 +73,10 @@ fn split_lines_preserve_empty(source: String) -> List[String]:
     mut start := 0
     mut i := 0
     while i < source.len():
-        if source[i] == chr(10):
+        if source[i] == "\n":
             lines.push(source.substring(start, i))
             start = i + 1
-        i = i + 1
+        i += 1
     lines.push(source.substring(start, source.len()))
     return lines
 
@@ -110,9 +110,9 @@ fn format_code_line(line: String) -> String:
 
     # preserve leading whitespace (indentation)
     while i < line.len():
-        if line[i] == " " or line[i] == chr(9):
+        if line[i] == " " or line[i] == "\t":
             output = output + line[i]
-            i = i + 1
+            i += 1
         else:
             break
     # a closing delimiter trims the space before it, but never into the
@@ -123,7 +123,7 @@ fn format_code_line(line: String) -> String:
 
     while i < line.len():
         ch := line[i]
-        quote := chr(34)
+        quote := "\""
 
         # string handling — preserve contents exactly
         if ch == quote:
@@ -131,14 +131,14 @@ fn format_code_line(line: String) -> String:
                 in_string = true
                 interp_quote = ""
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
 
         if in_string:
             LB := chr(123)
             RB := chr(125)
             if brace_depth == 0:
-                if ch == chr(92) and i + 1 < line.len():
+                if ch == "\\" and i + 1 < line.len():
                     # escape sequence — copy both chars
                     output = output + ch + line[i + 1]
                     i = i + 2
@@ -157,45 +157,45 @@ fn format_code_line(line: String) -> String:
                     brace_depth = 1
                     interp_quote = ""
                     output = output + ch
-                    i = i + 1
+                    i += 1
                     continue
                 if ch == quote:
                     in_string = false
                     output = output + ch
-                    i = i + 1
+                    i += 1
                     continue
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
             # inside `{...}` interpolation: track nested string literals so
             # braces or quotes inside them do not corrupt brace_depth
             if interp_quote != "":
-                if ch == chr(92) and i + 1 < line.len():
+                if ch == "\\" and i + 1 < line.len():
                     output = output + ch + line[i + 1]
                     i = i + 2
                     continue
                 if ch == interp_quote:
                     interp_quote = ""
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
-            if ch == chr(34) or ch == chr(39):
+            if ch == "\"" or ch == chr(39):
                 interp_quote = ch
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
             if ch == LB:
-                brace_depth = brace_depth + 1
+                brace_depth += 1
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
             if ch == RB:
-                brace_depth = brace_depth - 1
+                brace_depth -= 1
                 output = output + ch
-                i = i + 1
+                i += 1
                 continue
             output = output + ch
-            i = i + 1
+            i += 1
             continue
 
         # inline comment — normalize and copy rest
@@ -217,7 +217,7 @@ fn format_code_line(line: String) -> String:
                 i = i + 2
                 if i < line.len() and line[i] == "=":
                     output = output + "..="
-                    i = i + 1
+                    i += 1
                 else:
                     output = output + ".."
                 i = skip_leading_spaces(line, i)
@@ -242,12 +242,12 @@ fn format_code_line(line: String) -> String:
         # single-char binary operators: + * / %
         if ch == "+" and is_sci_exponent_sign(output, line, i):
             output = output + "+"
-            i = i + 1
+            i += 1
             continue
         if ch == "+" or ch == "*" or ch == "/" or ch == "%":
             output = ensure_trailing_space(output)
             output = output + ch + " "
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -255,12 +255,12 @@ fn format_code_line(line: String) -> String:
         if ch == "-":
             if is_sci_exponent_sign(output, line, i):
                 output = output + "-"
-                i = i + 1
+                i += 1
                 continue
             if is_preceded_by_operand(output):
                 output = ensure_trailing_space(output)
                 output = output + "- "
-                i = i + 1
+                i += 1
                 i = skip_leading_spaces(line, i)
                 continue
             # unary — binds tight to its operand, so no space after. skipping
@@ -269,7 +269,7 @@ fn format_code_line(line: String) -> String:
             # being preserved. the binary arm above is unreachable from here,
             # so a real subtraction (`a - 1`, `x[i - 1]`) keeps its spacing.
             output = output + "-"
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -277,7 +277,7 @@ fn format_code_line(line: String) -> String:
         if ch == "=":
             output = ensure_trailing_space(output)
             output = output + "= "
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -285,7 +285,7 @@ fn format_code_line(line: String) -> String:
         if ch == "<" or ch == ">":
             output = ensure_trailing_space(output)
             output = output + ch + " "
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -293,7 +293,7 @@ fn format_code_line(line: String) -> String:
         if ch == "|":
             output = ensure_trailing_space(output)
             output = output + "| "
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -301,9 +301,9 @@ fn format_code_line(line: String) -> String:
         if ch == ":":
             output = trim_trailing_spaces(output)
             output = output + ":"
-            i = i + 1
+            i += 1
             if i < line.len():
-                if line[i] != chr(10):
+                if line[i] != "\n":
                     i = skip_leading_spaces(line, i)
                     if i < line.len():
                         output = output + " "
@@ -316,7 +316,7 @@ fn format_code_line(line: String) -> String:
             if output.len() > indent_len:
                 output = trim_trailing_spaces(output)
             output = output + ","
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             if i < line.len():
                 output = output + " "
@@ -326,20 +326,20 @@ fn format_code_line(line: String) -> String:
         if ch == ".":
             output = trim_trailing_spaces(output)
             output = output + "."
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
         # opening delimiters — no space after
         if ch == "(" or ch == "[":
             output = output + ch
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
         LB := chr(123)
         if ch == LB:
             output = output + ch
-            i = i + 1
+            i += 1
             i = skip_leading_spaces(line, i)
             continue
 
@@ -349,12 +349,12 @@ fn format_code_line(line: String) -> String:
             if output.len() > indent_len:
                 output = trim_trailing_spaces(output)
             output = output + ch
-            i = i + 1
+            i += 1
             continue
 
         # regular character — just copy
         output = output + ch
-        i = i + 1
+        i += 1
 
     return output
 
@@ -413,7 +413,7 @@ fn skip_leading_spaces(line: String, start: Int) -> Int:
     mut i := start
     while i < line.len():
         if line[i] == " ":
-            i = i + 1
+            i += 1
         else:
             break
     return i
@@ -432,7 +432,7 @@ fn is_preceded_by_operand(output: String) -> Bool:
     mut idx := output.len()
     while idx > 0:
         if output[idx - 1] == " ":
-            idx = idx - 1
+            idx -= 1
         else:
             break
     if idx == 0:
@@ -447,7 +447,7 @@ fn is_preceded_by_operand(output: String) -> Bool:
         while start > 0:
             ch := output[start - 1]
             if is_alphanumeric(ch) or ch == "_":
-                start = start - 1
+                start -= 1
             else:
                 break
         word := output.substring(start, idx)
@@ -478,12 +478,12 @@ fn is_sci_exponent_sign(output: String, line: String, i: Int) -> Bool:
         c := ord(output[idx])
         if c >= 48 and c <= 57:
             saw_digit = true
-            idx = idx - 1
+            idx -= 1
         elif output[idx] == "_" and saw_digit:
-            idx = idx - 1
+            idx -= 1
         elif output[idx] == "." and not saw_dot:
             saw_dot = true
-            idx = idx - 1
+            idx -= 1
         else:
             break
     if not saw_digit:
@@ -513,8 +513,8 @@ fn trim_right(s: String) -> String:
     mut end := s.len()
     while end > 0:
         ch := s[end - 1]
-        if ch == " " or ch == chr(9) or ch == chr(13):
-            end = end - 1
+        if ch == " " or ch == "\t" or ch == "\r":
+            end -= 1
         else:
             break
     return s.substring(0, end)
@@ -523,8 +523,8 @@ fn trim_right(s: String) -> String:
 fn trim_left(s: String) -> String:
     mut start := 0
     while start < s.len():
-        if s[start] == " " or s[start] == chr(9):
-            start = start + 1
+        if s[start] == " " or s[start] == "\t":
+            start += 1
         else:
             break
     return s.substring(start, s.len())
@@ -536,20 +536,20 @@ test "a unary minus after a keyword stays glued to its operand":
     # `return - 1` — valid, but not what anyone wrote, and 91 sites in the
     # tree had already been rewritten that way before this was caught. they
     # are normalised now; the test below covers the repair direction.
-    assert(fmt_source("fn f() -> Int:" + chr(10) + "    return -1" + chr(10)).contains("return -1"))
-    assert(fmt_source("fn g(a: Int) -> Int:" + chr(10) + "    return -a" + chr(10)).contains("return -a"))
-    assert(fmt_source("fn h(a: Int) -> Bool:" + chr(10) + "    return a > 0 and -1 < a" + chr(10)).contains("and -1 < a"))
-    assert(fmt_source("fn i(a: Int):" + chr(10) + "    if -1 < a:" + chr(10) + "        print(\"x\")" + chr(10)).contains("if -1 < a"))
+    assert(fmt_source("fn f() -> Int:" + "\n" + "    return -1" + "\n").contains("return -1"))
+    assert(fmt_source("fn g(a: Int) -> Int:" + "\n" + "    return -a" + "\n").contains("return -a"))
+    assert(fmt_source("fn h(a: Int) -> Bool:" + "\n" + "    return a > 0 and -1 < a" + "\n").contains("and -1 < a"))
+    assert(fmt_source("fn i(a: Int):" + "\n" + "    if -1 < a:" + "\n" + "        print(\"x\")" + "\n").contains("if -1 < a"))
 
 test "a binary minus is still spaced, including after a value keyword":
     # the four keywords that ARE values must keep binary spacing — they end an
     # operand just like an identifier does.
-    assert(fmt_source("fn f(a: Int) -> Int:" + chr(10) + "    return a - 1" + chr(10)).contains("a - 1"))
-    assert(fmt_source("fn g(a: Int) -> Int:" + chr(10) + "    return f(a) - 1" + chr(10)).contains("f(a) - 1"))
-    assert(fmt_source("fn h(xs: List[Int]) -> Int:" + chr(10) + "    return xs[0] - 1" + chr(10)).contains("xs[0] - 1"))
+    assert(fmt_source("fn f(a: Int) -> Int:" + "\n" + "    return a - 1" + "\n").contains("a - 1"))
+    assert(fmt_source("fn g(a: Int) -> Int:" + "\n" + "    return f(a) - 1" + "\n").contains("f(a) - 1"))
+    assert(fmt_source("fn h(xs: List[Int]) -> Int:" + "\n" + "    return xs[0] - 1" + "\n").contains("xs[0] - 1"))
 
 test "formatting is idempotent across the minus cases":
-    src := "fn f(a: Int) -> Int:" + chr(10) + "    b := [-1, -2]" + chr(10) + "    return a - 1" + chr(10)
+    src := "fn f(a: Int) -> Int:" + "\n" + "    b := [-1, -2]" + "\n" + "    return a - 1" + "\n"
     once := fmt_source(src)
     assert(fmt_source(once) == once)
 
@@ -559,7 +559,7 @@ test "a unary minus already spaced apart is pulled back to its operand":
     # because the discriminator has to get both right from one rule: skipping
     # the spaces after a unary minus normalises the damage, and the binary arm
     # is unreachable from that branch so a real subtraction is untouched.
-    fix := "fn f(a: Int, xs: List[Int]) -> Int:" + chr(10) + "    b := - 1" + chr(10) + "    c := [-1, - 2]" + chr(10) + "    if a == - 1:" + chr(10) + "        return - 1" + chr(10) + "    return b + c[0]" + chr(10)
+    fix := "fn f(a: Int, xs: List[Int]) -> Int:" + "\n" + "    b := - 1" + "\n" + "    c := [-1, - 2]" + "\n" + "    if a == - 1:" + "\n" + "        return - 1" + "\n" + "    return b + c[0]" + "\n"
     out := fmt_source(fix)
     assert(out.contains("b := -1"))
     assert(out.contains("[-1, -2]"))
@@ -569,7 +569,7 @@ test "a unary minus already spaced apart is pulled back to its operand":
 
     # the other direction: a binary minus must keep its spacing in every shape
     # where the left side is an operand — identifier, index, call, paren.
-    keep := "fn g(a: Int, n: Int, xs: List[Int]) -> Int:" + chr(10) + "    return a - 1 + xs[n - 1] + g(n - 1, 0, xs) + (0 - 1)" + chr(10)
+    keep := "fn g(a: Int, n: Int, xs: List[Int]) -> Int:" + "\n" + "    return a - 1 + xs[n - 1] + g(n - 1, 0, xs) + (0 - 1)" + "\n"
     kept := fmt_source(keep)
     assert(kept.contains("a - 1"))
     assert(kept.contains("xs[n - 1]"))
@@ -577,18 +577,18 @@ test "a unary minus already spaced apart is pulled back to its operand":
     assert(kept.contains("(0 - 1)"))
 
 test "a line that starts with a closing delimiter keeps its indentation":
-    call := "fn f() -> Int:" + chr(10) + "    if true:" + chr(10) + "        return g(" + chr(10) + "            a: 1," + chr(10) + "        )" + chr(10) + "    xs := [" + chr(10) + "        1," + chr(10) + "    ]" + chr(10) + "    return 0" + chr(10)
+    call := "fn f() -> Int:" + "\n" + "    if true:" + "\n" + "        return g(" + "\n" + "            a: 1," + "\n" + "        )" + "\n" + "    xs := [" + "\n" + "        1," + "\n" + "    ]" + "\n" + "    return 0" + "\n"
     out := fmt_source(call)
-    assert(out.contains(chr(10) + "        )" + chr(10)))
-    assert(out.contains(chr(10) + "    ]" + chr(10)))
+    assert(out.contains("\n" + "        )" + "\n"))
+    assert(out.contains("\n" + "    ]" + "\n"))
     assert(fmt_source(out) == out)
     # a closing delimiter after other text still drops the space before it
-    assert(fmt_source("fn h() -> Int:" + chr(10) + "    return g(1 )" + chr(10)).contains("g(1)"))
+    assert(fmt_source("fn h() -> Int:" + "\n" + "    return g(1 )" + "\n").contains("g(1)"))
 
 test "a line that starts with a comma keeps its indentation":
     # the comma after a block lambda argument opens the line that goes on
     # with the call
-    nl := chr(10)
+    nl := "\n"
     call := "fn f() -> Int:" + nl + "    return apply(fn(x: Int) -> Int:" + nl + "        return x" + nl + "    , 3)" + nl
     out := fmt_source(call)
     assert(out.contains(nl + "    , 3)" + nl))
@@ -599,14 +599,14 @@ test "a line ending in an operator keeps no trailing space":
     # anything follows on the line, so a multi-line match arm's `=>` came back
     # with a space hanging off the end. self-host has no multi-line arms, so
     # the fmt gate never exercised this until std came under it.
-    arm := "fn f(k: Int) -> Int:" + chr(10) + "    match k:" + chr(10) + "        1 =>" + chr(10) + "            return 2" + chr(10)
-    assert(fmt_source(arm).contains("1 =>" + chr(10)))
-    assert(not fmt_source(arm).contains(" " + chr(10)))
+    arm := "fn f(k: Int) -> Int:" + "\n" + "    match k:" + "\n" + "        1 =>" + "\n" + "            return 2" + "\n"
+    assert(fmt_source(arm).contains("1 =>" + "\n"))
+    assert(not fmt_source(arm).contains(" " + "\n"))
 
 test "a range keeps its operator tight, inclusive or not":
     # `..=` used to be read as a dot pair followed by an assignment `=`, which
     # came out as `1.. = 3` and no longer parsed.
-    nl := chr(10)
+    nl := "\n"
     incl := fmt_source("fn f():" + nl + "    for n in 1..=3:" + nl + "        print(n)" + nl)
     assert(incl.contains("for n in 1..=3:"))
     assert(fmt_source(incl) == incl)
@@ -615,7 +615,7 @@ test "a range keeps its operator tight, inclusive or not":
     assert(fmt_source("fn f(n: Int) -> Int:" + nl + "    match n:" + nl + "        0..=9 => 1" + nl + "        _ => 2" + nl).contains("0..=9 =>"))
 
 test "scientific notation floats and escaped braces in strings survive formatting":
-    nl := chr(10)
+    nl := "\n"
     sci := fmt_source("fn f() -> Float:" + nl + "    a := 1e-5 + 2.5E+3" + nl + "    return a - 1e-9" + nl)
     assert(sci.contains("a := 1e-5 + 2.5E+3"))
     assert(sci.contains("return a - 1e-9"))
@@ -626,7 +626,7 @@ test "scientific notation floats and escaped braces in strings survive formattin
     # escaped {{ and nested string containing } inside interpolation stay intact
     lb := chr(123)
     rb := chr(125)
-    q := chr(34)
+    q := "\""
     esc_src := "fn h(x: Int) -> String:" + nl + "    return " + q + lb + lb + "a" + rb + rb + " " + lb + "x" + rb + q + "+" + q + "ok" + q + nl
     esc := fmt_source(esc_src)
     assert(esc.contains(q + lb + lb + "a" + rb + rb + " " + lb + "x" + rb + q + " + " + q + "ok" + q))

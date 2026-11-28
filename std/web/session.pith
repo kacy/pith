@@ -194,7 +194,7 @@ pub fn store(secret: Bytes) -> Store!:
     mut handle := 0
     locked session_mu:
         handle = next_store_handle
-        next_store_handle = next_store_handle + 1
+        next_store_handle += 1
     return Store(handle, secret, DEFAULT_COOKIE, DEFAULT_TTL, DEFAULT_PATH, DEFAULT_SAME_SITE, true)
 
 impl Store:
@@ -248,9 +248,8 @@ fn drop_session(key: String) holding session_mu:
         session_values.remove(key + "|" + name)
     session_keys.remove(key)
     session_expiry.remove(key)
-    if session_provisional.contains_key(key):
-        session_provisional.remove(key)
-    session_count = session_count - 1
+    session_provisional.remove(key)
+    session_count -= 1
 
 # rebuild the eviction queue from the provisional sessions still in it. each
 # rebuild follows at least as many pushes or pops as the entries it keeps, so
@@ -262,7 +261,7 @@ fn compact_provisional() holding session_mu:
         key := provisional_queue[i]
         if session_provisional.contains_key(key):
             kept.push(key)
-        i = i + 1
+        i += 1
     provisional_queue = kept
     provisional_head = 0
 
@@ -277,7 +276,7 @@ fn queue_provisional(key: String) holding session_mu:
 fn evict_provisional() -> Bool holding session_mu:
     while provisional_head < provisional_queue.len():
         key := provisional_queue[provisional_head]
-        provisional_head = provisional_head + 1
+        provisional_head += 1
         if session_provisional.contains_key(key):
             drop_session(key)
             if provisional_head > 1024 and provisional_head * 2 > provisional_queue.len():
@@ -322,8 +321,8 @@ fn forget_key(key: String, name: String) holding session_mu:
 # drop every expired session. returns how many went.
 fn sweep_expired(now: Int) -> Int holding session_mu:
     mut doomed: List[String] := []
-    for key in session_expiry:
-        if session_expiry[key] <= now:
+    for key, val in session_expiry:
+        if val <= now:
             doomed.push(key)
     for key in doomed:
         drop_session(key)
@@ -363,7 +362,7 @@ fn ensure_session(key: String, now: Int, ttl: Int, provisional: Bool) -> Bool ho
         queue_provisional(key)
     session_expiry.insert(key, now + ttl_for(key, ttl))
     session_keys.insert(key, "")
-    session_count = session_count + 1
+    session_count += 1
     return true
 
 # ---------------------------------------------------------------
@@ -381,15 +380,14 @@ fn cookie_value(secret: Bytes, id: String) -> String:
 # through std.crypto.subtle: a mac check that returns early tells the caller
 # how many bytes it got right, one request at a time.
 fn opened_cookie(secret: Bytes, presented: String) -> String:
-    cut := presented.index_of(".")
-    if cut <= 0 or cut >= presented.len() - 1:
-        return ""
-    id := presented.substring(0, cut)
-    mac := presented.substring(cut + 1, presented.len())
-    expected := sign(secret, id)
-    if not subtle.equal(bytes.from_string_utf8(mac), bytes.from_string_utf8(expected)):
-        return ""
-    return id
+    if let parts = presented.split_once("."):
+        if parts.0.len() == 0 or parts.1.len() == 0:
+            return ""
+        expected := sign(secret, parts.0)
+        if not subtle.equal(bytes.from_string_utf8(parts.1), bytes.from_string_utf8(expected)):
+            return ""
+        return parts.0
+    return ""
 
 fn fresh_id() -> String!:
     return encoding.b64_url_raw_encode(random.bytes(ID_BYTES)!)
@@ -582,7 +580,7 @@ impl Store:
         while i < names.len():
             session_values.insert(value_key(self.handle, fresh, names[i]), values[i])
             record_key(target, names[i])
-            i = i + 1
+            i += 1
         return WRITE_OK
 
     # end this request's session: the server forgets it and the response
@@ -614,7 +612,7 @@ impl Store:
             prefix := self.handle.to_string() + "|"
             for key in session_expiry:
                 if key.starts_with(prefix):
-                    total = total + 1
+                    total += 1
             return total
 
     # drop every expired session now rather than waiting for traffic to do
@@ -888,7 +886,7 @@ test "many tasks writing at once each get their own session":
     while i < 32:
         group.add(1)
         spawn create_one(sessions, group)
-        i = i + 1
+        i += 1
     group.wait()
 
     # one mutex over the table, so 32 tasks racing to create sessions leave
@@ -927,7 +925,7 @@ test "a session id is 32 bytes of os randomness and never repeats":
         assert_eq(id.len(), 43)
         assert(not seen.contains_key(id))
         seen.insert(id, i)
-        i = i + 1
+        i += 1
 
 # a handler that stores a csrf-style token, the write an anonymous visitor's
 # form view makes.
@@ -1035,6 +1033,6 @@ test "the eviction queue stays bounded by the provisional sessions it holds":
         line := set_cookie_for(guard(provisional_for(sessions), request_with_cookie("")), DEFAULT_COOKIE)
         # promoting each one leaves a stale queue entry behind
         guard(writer_for(sessions), request_with_cookie(cookie_pair(line)))
-        i = i + 1
+        i += 1
     locked session_mu:
         assert(provisional_queue.len() - provisional_head <= 2 * session_provisional.len() + 1025)

@@ -64,31 +64,25 @@ pub fn ir_remove_string(items: List[String], drop: String) -> List[String]:
 # digits.
 pub fn ir_parse_field_index(text: String) -> Int:
     if text.len() == 0:
-        return 0 - 1
+        return -1
     mut value := 0
     mut i := 0
     while i < text.len():
         ch := text[i]
         code := ord(ch)
         if code < 48 or code > 57:
-            return 0 - 1
+            return -1
         value = (value * 10) + (code - 48)
-        i = i + 1
+        i += 1
     return value
 
 # an element-by-element copy of a name-to-register map.
 pub fn ir_copy_var_regs(src: Map[String, Int]) -> Map[String, Int]:
-    mut copy: Map[String, Int] := {}
-    for key in src.keys():
-        copy.insert(key, src[key])
-    return copy
+    return src.copy()
 
 # an element-by-element copy of a name-to-type map.
 pub fn ir_copy_var_types(src: Map[String, String]) -> Map[String, String]:
-    mut copy: Map[String, String] := {}
-    for key in src.keys():
-        copy.insert(key, src[key])
-    return copy
+    return src.copy()
 
 # read back a field position from ir_struct_field_index_lookup, which
 # stores each "Struct.field" index as a decimal string.
@@ -97,7 +91,7 @@ pub fn ir_unpack_field_index(meta: String) -> Int:
     mut i := 0
     while i < meta.len():
         value = (value * 10) + (ord(meta[i]) - ord("0"))
-        i = i + 1
+        i += 1
     return value
 
 # --- statement and control-flow AST destructuring ---
@@ -138,8 +132,8 @@ pub fn ir_stmt_is_expr(kind: String) -> Bool:
 
 # pick the condition and the body out of one arm of an if chain.
 pub fn ir_collect_if_branch(node: Node) -> IrIfBranch:
-    mut cond_idx := 0 - 1
-    mut body_idx := 0 - 1
+    mut cond_idx := -1
+    mut body_idx := -1
     for child in node.children:
         cn := get_node(child)
         if cond_idx < 0 and cn.kind != "then" and cn.kind != "else" and cn.kind != "elif" and cn.kind != "block":
@@ -150,14 +144,9 @@ pub fn ir_collect_if_branch(node: Node) -> IrIfBranch:
 
 # split a for statement's loop variables.
 pub fn ir_for_binding_names(node: Node) -> IrForBindingNames:
-    mut value_name := node.value
-    mut index_name := ""
-    if value_name.contains(","):
-        parts := value_name.split(",")
-        value_name = parts[0].trim()
-        if parts.len() > 1:
-            index_name = parts[1].trim()
-    return IrForBindingNames(value_name, index_name)
+    if let parts = node.value.split_once(","):
+        return IrForBindingNames(parts.0.trim(), parts.1.trim())
+    return IrForBindingNames(node.value, "")
 
 # the bare variable name from a binding node's value (modifiers stripped).
 pub fn ir_bind_stmt_name(raw_name: String) -> String:
@@ -168,8 +157,8 @@ pub fn ir_bind_stmt_name(raw_name: String) -> String:
 
 # take a binding apart into its name, its initializer and its type annotation.
 pub fn ir_collect_bind_parts(node: Node) -> IrBindParts:
-    mut val_idx := 0 - 1
-    mut type_idx := 0 - 1
+    mut val_idx := -1
+    mut type_idx := -1
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "type" or cn.kind == "generic_type" or cn.kind == "optional_type" or cn.kind == "result_type" or cn.kind == "tuple_type" or cn.kind == "fn_type":
@@ -197,17 +186,13 @@ fn ir_collect_string_nodes(idx: Int) -> List[Int]:
     mut string_nodes: List[Int] := []
     mut decode_calls: List[Int] := []
     mut stack: List[Int] := [idx]
-    while stack.len() > 0:
-        current := stack[stack.len() - 1]
-        stack.remove(stack.len() - 1)
+    while let current = stack.pop():
         node := get_node(current)
         if ir_is_string_literal_kind(node.kind):
             string_nodes.push(current)
         elif ir_is_decode_call_node(node):
             decode_calls.push(current)
-        kids := node.children
-        for kid in kids:
-            stack.push(kid)
+        stack.extend(node.children)
     ir_decode_call_cache.insert(idx, decode_calls)
     return string_nodes
 

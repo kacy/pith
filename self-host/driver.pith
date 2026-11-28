@@ -9,13 +9,12 @@ from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_spec
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
-from std.collections import copy_list, copy_map
 import std.time as time
 
 # extract directory from a file path.
 # "foo/bar/baz.pith" -> "foo/bar", "baz.pith" -> "."
 pub fn get_directory(path: String) -> String:
-    mut last_slash := 0 - 1
+    mut last_slash := -1
     for ch, i in path:
         if ch == "/":
             last_slash = i
@@ -62,7 +61,7 @@ mut first_import_spellings: Map[String, String] := {}
 mut import_respellings: Map[String, String] := {}
 
 fn import_respelling_key(source_path: String, mod_path: String) -> String:
-    return source_path + chr(9) + mod_path
+    return source_path + "\t" + mod_path
 
 # give every import in `root` the spelling its file was first reached by, so
 # the checker and the emitter see one name for one module. `root` is the file at
@@ -190,7 +189,7 @@ pub fn import_module_timings() -> List[String]:
     mut i := 0
     while i < import_timed_files.len():
         lines.push(import_timed_files[i] + " " + import_timed_us[i].to_string() + "us")
-        i = i + 1
+        i += 1
     return lines
 
 # what the last walk did, in the order it did it: every import edge it
@@ -208,7 +207,7 @@ mut walk_contents: List[String] := []
 
 # every module file the last walk read, in walk order.
 pub fn walk_module_files() -> List[String]:
-    return copy_list(walk_read_files)
+    return walk_read_files.copy()
 
 # the driver's state after a walk, copied out so a later run can resume
 # from it without walking again. package dependency tables are included
@@ -237,45 +236,45 @@ pub struct DriverSnapshot:
 pub fn take_driver_snapshot() -> DriverSnapshot:
     return DriverSnapshot(
         stdlib_root: stdlib_root_directory,
-        visited: copy_map(visited_files),
-        parse_diagnostics: copy_list(driver_parse_diagnostics),
-        module_paths: copy_map(resolved_module_paths),
-        module_files: copy_map(resolved_module_files),
-        dependency_loaded: copy_map(package_dependency_loaded),
-        dependency_roots: copy_map(package_dependency_roots),
-        range_starts: copy_list(module_range_starts),
-        range_ends: copy_list(module_range_ends),
-        range_files: copy_list(module_range_files),
-        edge_paths: copy_list(walk_edge_paths),
-        edge_sources: copy_list(walk_edge_sources),
-        edge_files: copy_list(walk_edge_files),
-        read_files: copy_list(walk_read_files),
-        contents: copy_list(walk_contents),
-        first_spellings: copy_map(first_import_spellings),
-        respellings: copy_map(import_respellings))
+        visited: visited_files.copy(),
+        parse_diagnostics: driver_parse_diagnostics.copy(),
+        module_paths: resolved_module_paths.copy(),
+        module_files: resolved_module_files.copy(),
+        dependency_loaded: package_dependency_loaded.copy(),
+        dependency_roots: package_dependency_roots.copy(),
+        range_starts: module_range_starts.copy(),
+        range_ends: module_range_ends.copy(),
+        range_files: module_range_files.copy(),
+        edge_paths: walk_edge_paths.copy(),
+        edge_sources: walk_edge_sources.copy(),
+        edge_files: walk_edge_files.copy(),
+        read_files: walk_read_files.copy(),
+        contents: walk_contents.copy(),
+        first_spellings: first_import_spellings.copy(),
+        respellings: import_respellings.copy())
 
 # make the driver's state a copy of the snapshot: what a walk over the
 # same closure would have left, timings aside. the snapshot is left as
 # it was.
 pub fn restore_driver_snapshot(s: DriverSnapshot):
     stdlib_root_directory = s.stdlib_root
-    visited_files = copy_map(s.visited)
+    visited_files = s.visited.copy()
     files_being_checked = {}
-    driver_parse_diagnostics = copy_list(s.parse_diagnostics)
-    resolved_module_paths = copy_map(s.module_paths)
-    resolved_module_files = copy_map(s.module_files)
-    package_dependency_loaded = copy_map(s.dependency_loaded)
-    package_dependency_roots = copy_map(s.dependency_roots)
-    module_range_starts = copy_list(s.range_starts)
-    module_range_ends = copy_list(s.range_ends)
-    module_range_files = copy_list(s.range_files)
-    walk_edge_paths = copy_list(s.edge_paths)
-    walk_edge_sources = copy_list(s.edge_sources)
-    walk_edge_files = copy_list(s.edge_files)
-    walk_read_files = copy_list(s.read_files)
-    walk_contents = copy_list(s.contents)
-    first_import_spellings = copy_map(s.first_spellings)
-    import_respellings = copy_map(s.respellings)
+    driver_parse_diagnostics = s.parse_diagnostics.copy()
+    resolved_module_paths = s.module_paths.copy()
+    resolved_module_files = s.module_files.copy()
+    package_dependency_loaded = s.dependency_loaded.copy()
+    package_dependency_roots = s.dependency_roots.copy()
+    module_range_starts = s.range_starts.copy()
+    module_range_ends = s.range_ends.copy()
+    module_range_files = s.range_files.copy()
+    walk_edge_paths = s.edge_paths.copy()
+    walk_edge_sources = s.edge_sources.copy()
+    walk_edge_files = s.edge_files.copy()
+    walk_read_files = s.read_files.copy()
+    walk_contents = s.contents.copy()
+    first_import_spellings = s.first_spellings.copy()
+    import_respellings = s.respellings.copy()
     reset_import_timings()
 
 # true when walking the closure again would read exactly what the
@@ -313,7 +312,7 @@ fn record_module_node_range(start: Int, end: Int, file: String):
 pub fn file_for_node(idx: Int) -> String:
     mut lo := 0
     mut hi := module_range_starts.len() - 1
-    mut found := 0 - 1
+    mut found := -1
     while lo <= hi:
         mid := (lo + hi) / 2
         if module_range_starts[mid] <= idx:
@@ -342,7 +341,7 @@ pub fn node_range_for_file(file: String) -> (Int, Int):
             if start < end:
                 return (start, end)
             return (0, 0)
-        i = i - 1
+        i -= 1
     return (0, 0)
 
 ## join a child path onto a base directory (empty/`.` base returns `child`).
@@ -366,7 +365,7 @@ fn dr_lock_path(package_root: String) -> String:
 
 fn dr_strip_quotes(value: String) -> String:
     trimmed := value.trim()
-    if trimmed.len() >= 2 and trimmed[0] == chr(34) and trimmed[trimmed.len() - 1] == chr(34):
+    if trimmed.len() >= 2 and trimmed[0] == "\"" and trimmed[trimmed.len() - 1] == "\"":
         return trimmed.substring(1, trimmed.len() - 1)
     return trimmed
 
@@ -395,7 +394,7 @@ fn dr_find_package_root(source_path: String) -> String:
         if parent == dir:
             break
         dir = parent
-        depth = depth + 1
+        depth += 1
     return ""
 
 fn dr_root_file_for_package(package_root: String) -> String:
@@ -403,7 +402,7 @@ fn dr_root_file_for_package(package_root: String) -> String:
     if not file_exists(manifest_path):
         return dr_join_path(package_root, "lib.pith")
     manifest := read_file(manifest_path).unwrap_or("")
-    for line in manifest.split(chr(10)):
+    for line in manifest.split("\n"):
         root := dr_value_for_key(line, "root")
         if root.len() > 0:
             return dr_join_path(package_root, root)
@@ -420,18 +419,18 @@ fn dr_extract_braced_path(value: String) -> String:
     after := rest.substring(eq + 1, rest.len()).trim()
     if after.len() == 0:
         return ""
-    if after[0] == chr(34):
+    if after[0] == "\"":
         mut end := 1
         while end < after.len():
-            if after[end] == chr(34):
+            if after[end] == "\"":
                 return after.substring(1, end)
-            end = end + 1
+            end += 1
         return ""
     mut end := 0
     while end < after.len():
         if after[end] == "," or after[end] == chr(125):
             break
-        end = end + 1
+        end += 1
     return after.substring(0, end).trim()
 
 ## extract the dependency path from either a quoted string or `{ path = "..." }`.
@@ -439,7 +438,7 @@ pub fn manifest_dependency_path(value: String) -> String:
     trimmed := value.trim()
     if trimmed.len() == 0:
         return ""
-    if trimmed[0] == chr(34):
+    if trimmed[0] == "\"":
         return dr_strip_quotes(trimmed)
     if trimmed[0] == chr(123):
         return dr_extract_braced_path(trimmed)
@@ -456,7 +455,7 @@ fn dr_load_dependency_file(package_root: String, path: String):
         return
     manifest := read_file(path).unwrap_or("")
     mut in_dependencies := false
-    for line in manifest.split(chr(10)):
+    for line in manifest.split("\n"):
         trimmed := line.trim()
         if trimmed.len() == 0 or trimmed.starts_with("#"):
             continue
@@ -464,15 +463,13 @@ fn dr_load_dependency_file(package_root: String, path: String):
             in_dependencies = trimmed == "[dependencies]"
             continue
         if in_dependencies:
-            eq := trimmed.index_of("=")
-            if eq < 0:
-                continue
-            dep_name := trimmed.substring(0, eq).trim()
-            dep_path := dr_dependency_path_value(trimmed.substring(eq + 1, trimmed.len()))
-            if dep_name.len() > 0 and dep_path.len() > 0:
-                key := dr_dependency_key(package_root, dep_name)
-                root := dr_join_path(package_root, dep_path)
-                package_dependency_roots.insert(key, root)
+            if let kv = trimmed.split_once("="):
+                dep_name := kv.0.trim()
+                dep_path := dr_dependency_path_value(kv.1)
+                if dep_name.len() > 0 and dep_path.len() > 0:
+                    key := dr_dependency_key(package_root, dep_name)
+                    root := dr_join_path(package_root, dep_path)
+                    package_dependency_roots.insert(key, root)
 
 fn dr_load_package_dependencies(package_root: String):
     if package_root == "":
@@ -498,9 +495,7 @@ fn dr_dependency_root_for(source_path: String, dep_name: String) -> String:
         return ""
     dr_load_package_dependencies(package_root)
     key := dr_dependency_key(package_root, dep_name)
-    if package_dependency_roots.contains_key(key):
-        return package_dependency_roots[key]
-    return ""
+    return package_dependency_roots.get_default(key, "")
 
 fn dr_dependency_module_file(mod_path: String, source_path: String) -> String:
     dep_name := dr_first_module_segment(mod_path)
@@ -558,9 +553,7 @@ pub fn package_root_file(package_root: String) -> String:
 pub fn package_dependency_root(package_root: String, dep_name: String) -> String:
     dr_load_package_dependencies(package_root)
     key := dr_dependency_key(package_root, dep_name)
-    if package_dependency_roots.contains_key(key):
-        return package_dependency_roots[key]
-    return ""
+    return package_dependency_roots.get_default(key, "")
 
 # the names of every dependency this package declares, as they appear on
 # the left of `=` in the table package_dependency_root reads. only
@@ -572,20 +565,14 @@ pub fn package_dependency_names(package_root: String) -> List[String]:
     mut names: List[String] := []
     prefix := package_root + "|"
     for key in package_dependency_roots.keys():
-        if key.starts_with(prefix):
-            names.push(key.substring(prefix.len(), key.len()))
+        if let rest = key.strip_prefix(prefix):
+            names.push(rest)
     return names
 
 # convert a dotted module path to a file path segment.
 # "std.math" -> "std/math", "foo" -> "foo"
 fn dots_to_slashes(mod_path: String) -> String:
-    mut result := ""
-    for ch in mod_path:
-        if ch == ".":
-            result = result + "/"
-        else:
-            result = result + ch
-    return result
+    return mod_path.replace(".", "/")
 
 ## the toolchain root whose std/ lives at or above `start_dir`, else the
 ## installed one.
@@ -606,11 +593,11 @@ pub fn dr_find_stdlib_root_from_dir(start_dir: String) -> String:
                     cwd_parent := get_directory(cwd)
                     if cwd_parent != cwd:
                         dir = cwd_parent
-                        depth = depth + 1
+                        depth += 1
                         continue
             break
         dir = parent
-        depth = depth + 1
+        depth += 1
     return installed_stdlib_root()
 
 ## the toolchain root whose std/ a file at `source_path` imports from:
@@ -720,8 +707,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         if driver_parse_diagnostics.len() > 0:
             return roots
         files_being_checked.remove(file_path)
-        for sr in sub_roots:
-            roots.push(sr)
+        roots.extend(sub_roots)
         roots.push(mod_root)
     return roots
 
@@ -794,15 +780,11 @@ pub fn driver_has_parse_errors() -> Bool:
 # set_checker_module_path before checking the module so its declarations
 # get qualified names.
 pub fn get_resolved_module_path(root_idx: Int) -> String:
-    if resolved_module_paths.contains_key(root_idx):
-        return resolved_module_paths[root_idx]
-    return ""
+    return resolved_module_paths.get_default(root_idx, "")
 
 # the file the import walk parsed to produce this module root, or "" for
 # a root it did not produce (the entry file's root included). this is
 # what a diagnostic raised while checking the module should name, so
 # callers set it via set_checker_file_path alongside the module path.
 pub fn get_resolved_module_file(root_idx: Int) -> String:
-    if resolved_module_files.contains_key(root_idx):
-        return resolved_module_files[root_idx]
-    return ""
+    return resolved_module_files.get_default(root_idx, "")

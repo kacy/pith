@@ -8,7 +8,9 @@ use super::{
 };
 #[cfg(test)]
 use super::{with_map_mut, PithMap};
-use crate::collections::list::{element_tag_from_code, release_element, ListTypeTag};
+use crate::collections::list::{element_tag_from_code, release_element, retain_element, ListTypeTag};
+use crate::runtime_core::optional_from;
+use hashbrown::hash_map::EntryRef;
 
 /// Store `value` under a key given as bytes, with `pith_map_insert_cstr`'s
 /// contract when `takes_caller_count` is false and `pith_map_insert_cstr_owned`'s
@@ -177,11 +179,118 @@ pub unsafe extern "C" fn pith_map_take_bkey(map_handle: i64, key: i64) -> i64 {
 /// Remove an entry and hand its value's count to the caller: the map's
 /// count leaves with the value instead of being released here.
 #[inline(always)]
+fn take_keyed_opt(impl_ref: &mut MapImpl, map_key: &KeyRef<'_>) -> Option<i64> {
+    impl_ref.remove(map_key).and_then(|val| val.word())
+}
+
+#[inline(always)]
 fn take_keyed(impl_ref: &mut MapImpl, map_key: &KeyRef<'_>) -> i64 {
-    impl_ref
-        .remove(map_key)
-        .and_then(|val| val.word())
-        .unwrap_or(0)
+    take_keyed_opt(impl_ref, map_key).unwrap_or(0)
+}
+
+/// Remove a C-string-keyed entry and return `Some(value)` (transferring the
+/// map's ownership count into the optional shell), or `none` (0) when absent.
+///
+/// # Safety
+/// `map_handle` must be a valid map handle; `key` a valid C string or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_pop_cstr_opt(map_handle: i64, key: *const i8) -> i64 {
+    if key.is_null() {
+        return 0;
+    }
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_pop");
+        // SAFETY: `with_cstr_key` rejects null and scopes the borrowed key bytes.
+        unsafe { with_cstr_key(key, |map_key| take_keyed_opt(impl_ref, map_key)) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    let found = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    optional_from(found)
+}
+
+/// Remove an integer-keyed entry and return `Some(value)` (transferring the
+/// map's ownership count into the optional shell), or `none` (0) when absent.
+///
+/// # Safety
+/// `map_handle` must be a valid map handle or garbage (rejected by magic check).
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_pop_ikey_opt(map_handle: i64, key: i64) -> i64 {
+    let run = |impl_ref: &mut MapImpl| {
+        if impl_ref.uses_int_values8() {
+            impl_ref.remove_int_value(key)
+        } else {
+            take_keyed_opt(impl_ref, &KeyRef::Int(key))
+        }
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    let found = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    optional_from(found)
+}
+
+/// Remove a bytes-keyed entry and return `Some(value)` (transferring the
+/// map's ownership count into the optional shell), or `none` (0) when absent.
+///
+/// # Safety
+/// `map_handle` must be a valid map handle; `key` a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_pop_bkey_opt(map_handle: i64, key: i64) -> i64 {
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_pop_bkey");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, |map_key| take_keyed_opt(impl_ref, map_key)) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    let found = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    optional_from(found)
+}
+
+/// Single-probe lookup-or-insert for `m.get_or_insert(k, default)`.
+///
+/// On a hit, returns the existing value word without touching `default`. On a
+/// miss, adopts `kind_tag` (when supplied), retains `default` for the map's
+/// own ownership count, inserts `default`, and returns `default`. The caller
+/// retains the returned value (`ir_method_result_retains_over_args`) and drops
+/// any temporary count on `default`.
+#[inline(always)]
+pub(super) unsafe fn get_or_insert_keyed(
+    impl_ref: &mut MapImpl,
+    map_key: &KeyRef<'_>,
+    default: i64,
+    kind_tag: Option<ListTypeTag>,
+) -> i64 {
+    let owns = match kind_tag {
+        Some(tag) => impl_ref.adopt_value_tag(tag),
+        None => true,
+    };
+    let val_tag = impl_ref.val_tag;
+    let is_shared = impl_ref
+        .cycle_flags
+        .load(std::sync::atomic::Ordering::Relaxed)
+        & crate::share::CONTAINER_SHARED_FLAG
+        != 0;
+    match impl_ref.data.entry_ref(map_key) {
+        EntryRef::Occupied(entry) => entry.get().word().unwrap_or(0),
+        EntryRef::Vacant(entry) => {
+            if val_tag != ListTypeTag::Primitive {
+                // SAFETY: Caller passes a handle matching `val_tag`.
+                unsafe { retain_element(val_tag, default) };
+                if is_shared {
+                    // SAFETY: Non-primitive map values match `val_tag`.
+                    unsafe { crate::share::share_value(default, val_tag) };
+                }
+            }
+            if let Some(tag) = kind_tag {
+                if !owns {
+                    // Fallback when a non-empty untagged map cannot adopt: retain under
+                    // `tag` so the stored value never dangles (leak rather than UAF).
+                    // SAFETY: Caller passes a handle matching `tag`.
+                    unsafe { retain_element(tag, default) };
+                }
+            }
+            entry.insert(MapVal::Word(default));
+            default
+        }
+    }
 }
 
 /// Whether `PITH_MAP_TRACE` is set, read once.

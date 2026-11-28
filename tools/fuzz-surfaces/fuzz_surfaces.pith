@@ -70,7 +70,7 @@ fn arg_text(flag: String, fallback: String) -> String:
     while i < argv.len():
         if argv[i] == flag and i + 1 < argv.len():
             return argv[i + 1]
-        i = i + 1
+        i += 1
     return fallback
 
 fn arg_int(flag: String, fallback: Int) -> Int:
@@ -88,8 +88,8 @@ fn arg_int(flag: String, fallback: Int) -> Int:
 fn status_kb(field: String) -> Int:
     text := fs.read("/proc/self/status") catch ""
     for line in text.split("\n"):
-        if line.starts_with(field):
-            return parse_int(line.substring(field.len(), line.len()).replace("kB", "").trim()) catch -1
+        if let rest = line.strip_prefix(field):
+            return parse_int(rest.replace("kB", "").trim()) catch -1
     return -1
 
 fn reset_peak_rss():
@@ -120,7 +120,7 @@ fn as_text(data: Bytes) -> String:
             out.write_byte(data[i]) catch 0
         else:
             out.write_byte(63) catch 0
-        i = i + 1
+        i += 1
     return out.bytes().to_string_utf8() catch ""
 
 fn repeat_bytes(unit: Bytes, total: Int) -> Bytes:
@@ -142,10 +142,10 @@ fn last_line(data: Bytes) -> Bytes:
         return b(CRLF)
     mut end := data.len()
     if data[end - 1] == 10:
-        end = end - 1
+        end -= 1
     mut start := end
     while start > 0 and data[start - 1] != 10:
-        start = start - 1
+        start -= 1
     if end - start == 0 or end - start > 4096:
         start = data.len() - 16
         if start < 0:
@@ -225,7 +225,7 @@ fn mutate_once(input: Bytes, other: Bytes, dict: List[Bytes], max_len: Int) -> B
         mut i := 0
         while i < copies and out.len() < max_len:
             out.write(piece) catch 0
-            i = i + 1
+            i += 1
         out.write(input.slice(stop, n)) catch 0
     elif choice == 6:
         # splice with another entry
@@ -250,18 +250,18 @@ fn mutate_once(input: Bytes, other: Bytes, dict: List[Bytes], max_len: Int) -> B
         mut i := rand.int(1, 8)
         while i > 0:
             out.write_byte(rand.int(0, 255)) catch 0
-            i = i - 1
+            i -= 1
         out.write(input.slice(at, n)) catch 0
     elif choice == 10:
         # replace a run of ascii digits with an extreme number
         mut start := at
         while start < n and (input[start] < 48 or input[start] > 57):
-            start = start + 1
+            start += 1
         if start >= n:
             return input
         mut stop := start
         while stop < n and input[stop] >= 48 and input[stop] <= 57:
-            stop = stop + 1
+            stop += 1
         out.write(input.slice(0, start)) catch 0
         out.write(b(EXTREME_NUMBERS[rand.int(0, EXTREME_NUMBERS.len() - 1)])) catch 0
         out.write(input.slice(stop, n)) catch 0
@@ -298,7 +298,7 @@ fn mutate(input: Bytes, other: Bytes, dict: List[Bytes], max_len: Int) -> Bytes:
     mut steps := rand.int(1, 6)
     while steps > 0:
         out = mutate_once(out, other, dict, max_len)
-        steps = steps - 1
+        steps -= 1
     return out
 
 # ---------------------------------------------------------------
@@ -318,7 +318,7 @@ fn signature(text: String) -> String:
             return out
         if ch < "0" or ch > "9":
             out = out + ch
-        i = i + 1
+        i += 1
     return out
 
 fn err_sig(message: String) -> String:
@@ -359,7 +359,7 @@ fn run_http1(input: Bytes) -> Outcome:
             total = total + (req.multipart_parts() catch []).len()
         auth := req.basic_auth()
         if auth.is_ok:
-            total = total + 1
+            total += 1
         sig = "ok:" + ["GET", "POST", "HEAD"].contains(req.method() catch "?").to_string() + ":" + (total > 0).to_string() + ":" + req.wants_keep_alive().to_string()
     left := cursor_left(cursor)
     io.free_buffered_bytes_reader(reader)
@@ -380,7 +380,7 @@ fn run_websocket(input: Bytes) -> Outcome:
             sig = err_sig(got.err)
             messages = 64
         else:
-            messages = messages + 1
+            messages += 1
     left := cursor_left(cursor)
     ws.close_now()
     io.free_buffered_bytes_reader(reader)
@@ -403,7 +403,7 @@ fn run_http2(input: Bytes) -> Outcome:
             if not sig.contains(piece):
                 sig = sig + piece
             parse_any_frame(frame)
-            frames_read = frames_read + 1
+            frames_read += 1
     return outcome(signature(sig))
 
 fn parse_any_frame(frame: frames.Frame) -> Int:
@@ -455,7 +455,7 @@ fn run_hpack(input: Bytes) -> Outcome:
         elif not sig.contains("ok,"):
             sig = sig + "ok,"
         pos = stop
-        blocks = blocks + 1
+        blocks += 1
     return outcome(signature(sig))
 
 fn run_yaml(input: Bytes) -> Outcome:
@@ -549,7 +549,7 @@ fn walk_proto(data: Bytes, depth: Int) -> String:
         else:
             r.skip(tag.wire) catch:
                 return "skip-err"
-        fields = fields + 1
+        fields += 1
     return "ok" + min(fields, 4).to_string()
 
 fn run_protobuf(input: Bytes) -> Outcome:
@@ -589,7 +589,7 @@ fn run_zip(input: Bytes) -> Outcome:
 fn split_pair(input: Bytes) -> List[String]:
     mut i := 0
     while i < input.len() and input[i] != 1:
-        i = i + 1
+        i += 1
     if i >= input.len():
         return [as_text(input), ""]
     return [as_text(input.slice(0, i)), as_text(input.slice(i + 1, input.len()))]
@@ -644,7 +644,7 @@ fn choose_port(start: Int) -> Int!:
         probe := tcp_listen("127.0.0.1", port)
         if probe.is_ok:
             return probe.ok * 100000 + port
-        port = port + 1
+        port += 1
     fail "no free tcp port"
 
 threadlocal mut h2_listener: Int := -1
@@ -962,8 +962,7 @@ fn main() -> Int!:
     count := arg_int("--count", 1000)
     max_len := arg_int("--max-len", 16384)
     mut corpus := seeds_for(target, out_dir)
-    for entry in load_dir(corpus_dir, CORPUS_CAP):
-        corpus.push(entry)
+    corpus.extend(load_dir(corpus_dir, CORPUS_CAP))
     dict := dict_for(target)
     seen: Map[String, Bool] := {}
     for entry in corpus:
@@ -995,7 +994,7 @@ fn main() -> Int!:
             if corpus.len() < CORPUS_CAP:
                 corpus.push(input)
                 fs.write_bytes(corpus_dir + "/" + seed.to_string() + "-" + execs.to_string(), input) catch false
-                added = added + 1
-        execs = execs + 1
+                added += 1
+        execs += 1
     print("fuzz-surfaces " + target + ": " + execs.to_string() + " execs, " + seen.len().to_string() + " outcomes, corpus " + corpus.len().to_string() + " (+" + added.to_string() + ")")
     return 0

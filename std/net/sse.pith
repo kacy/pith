@@ -64,19 +64,19 @@ impl Event:
         return self.json_data() catch fallback
 
 fn strip_sse_line_breaks(text: String) -> String:
-    return text.replace(chr(13), "").replace(chr(10), "").replace(chr(0), "")
+    return text.replace("\r", "").replace("\n", "").replace(chr(0), "")
 
 fn encode_comment(text: String) -> String:
     if text == "":
-        return ":" + chr(10) + chr(10)
+        return ":" + "\n" + "\n"
     mut lines: List[String] := []
     for line in strings.split_lines(text):
-        clean := line.replace(chr(13), "").replace(chr(0), "")
+        clean := line.replace("\r", "").replace(chr(0), "")
         if clean == "":
             lines.push(":")
         else:
             lines.push(": " + clean)
-    return strings.join_lines(lines) + chr(10) + chr(10)
+    return strings.join_lines(lines) + "\n" + "\n"
 
 # a frame of only comments parses to an empty event, which parse_all drops.
 fn event_has_content(item: Event) -> Bool:
@@ -86,13 +86,9 @@ fn event_has_content(item: Event) -> Bool:
 # is part of the separator, as the event-stream format defines; a line with
 # no colon is a field with an empty value.
 fn parse_line_value(line: String) -> List[String]:
-    colon := line.index_of(":")
-    if colon < 0:
-        return [line, ""]
-    mut value := line.substring(colon + 1, line.len())
-    if value.starts_with(" "):
-        value = value.substring(1, value.len())
-    return [line.substring(0, colon), value]
+    if let parts = line.split_once(":"):
+        return [parts.0, parts.1.strip_prefix(" ").unwrap_or(parts.1)]
+    return [line, ""]
 
 # encodes one event into the wire format.
 pub fn encode(item: Event) -> String:
@@ -110,14 +106,14 @@ pub fn encode(item: Event) -> String:
         lines.push("data:")
     else:
         for line in data_lines:
-            lines.push("data: " + line.replace(chr(13), ""))
-    return strings.join_lines(lines) + chr(10) + chr(10)
+            lines.push("data: " + line.replace("\r", ""))
+    return strings.join_lines(lines) + "\n" + "\n"
 
 # encodes one retry control frame.
 pub fn encode_retry(ms: Int) -> String!:
     if ms < 0:
         fail "retry must be non-negative"
-    return "retry: " + ms.to_string() + chr(10) + chr(10)
+    return "retry: " + ms.to_string() + "\n" + "\n"
 
 # parses one event frame.
 pub fn parse(frame: String) -> Event!:
@@ -199,7 +195,7 @@ pub fn close(writer: BufferedBytesWriter) -> Int!:
     return http.finish_chunked_response(writer)
 
 test "sse encodes multiline events":
-    payload := encode(named_event("tick", "one" + chr(10) + "two").with_id("evt-1").with_retry(1500))
+    payload := encode(named_event("tick", "one" + "\n" + "two").with_id("evt-1").with_retry(1500))
 
     assert(payload.contains("id: evt-1"))
     assert(payload.contains("event: tick"))
@@ -208,7 +204,7 @@ test "sse encodes multiline events":
     assert(payload.contains("data: two"))
 
 test "sse request helpers read stream headers":
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     raw := "GET /events HTTP/1.1" + crlf + "Host: example.test" + crlf + "Accept: text/event-stream" + crlf + "Last-Event-ID: evt-42" + crlf + crlf
     req := http.read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(4))!
 
@@ -216,13 +212,13 @@ test "sse request helpers read stream headers":
     assert(last_event_id(req).contains("evt-42"))
 
 test "sse parses encoded events":
-    frame := encode(named_event("tick", "one" + chr(10) + "two").with_id("evt-1").with_retry(1500))
+    frame := encode(named_event("tick", "one" + "\n" + "two").with_id("evt-1").with_retry(1500))
     item := parse(frame)!
 
     assert_eq(item.event, "tick")
     assert_eq(item.id, "evt-1")
     assert_eq(item.retry_ms, 1500)
-    assert_eq(item.data, "one" + chr(10) + "two")
+    assert_eq(item.data, "one" + "\n" + "two")
 
 test "sse parses event streams and skips comments":
     stream := encode_comment("keep alive") + encode_retry(2500)! + encode(named_event("tick", "hello").with_id("evt-2"))
@@ -271,8 +267,8 @@ test "sse streams over chunked http":
     assert(body.contains(":"))
 
 test "sse encode and comments cannot inject extra frames via line breaks":
-    nl := chr(10)
-    cr := chr(13)
+    nl := "\n"
+    cr := "\r"
     ev := named_event("msg" + cr + nl + "data: injected", "real").with_id("id1" + nl + nl + "data: evil")
     wire := encode(ev)
     items := parse_all(wire)!

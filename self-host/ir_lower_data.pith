@@ -152,14 +152,14 @@ pub fn ir_emit_byte_operand_with(idx: Int, hooks: IrEmitHooks) -> Int:
             # `byte_at` must not be able to capture it, nor be captured by it.
             ir_emit_call2(r, "pith_cstring_byte_at", "int", obj_r, idx_r)
             return r
-        return 0 - 1
+        return -1
     if node.kind == "string_lit" or node.kind == "string" or node.kind == "str_lit":
         b := ir_string_lit_single_byte(node.value)
         if b >= 0:
             r := ir_reg()
             ir_emit("iconst " + r.to_string() + " " + b.to_string())
             return r
-        return 0 - 1
+        return -1
     if node.kind == "call" and node.children.len() >= 2:
         callee := get_node(node.children[0])
         arg := get_node(node.children[1])
@@ -167,14 +167,14 @@ pub fn ir_emit_byte_operand_with(idx: Int, hooks: IrEmitHooks) -> Int:
             r := ir_reg()
             ir_emit("iconst " + r.to_string() + " " + arg.value)
             return r
-    return 0 - 1
+    return -1
 
 fn ir_emit_interp_spec_part(node: Node, hooks: IrEmitHooks) -> Int:
     spec := node.value
     expr_idx := node.children[0]
     prec := ir_interp_spec_precision(spec)
     part_type := ir_infer_type(expr_idx)
-    mut str_r := 0 - 1
+    mut str_r := -1
     if prec >= 0 and part_type == "float":
         raw_r := hooks.emit_expr(expr_idx)
         prec_r := ir_reg()
@@ -285,7 +285,7 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
     # fold the parts left to right, releasing each intermediate the moment
     # the next concat has copied it. the fold is straight-line code, so the
     # releases stay in the same block as the values they drop.
-    mut result_r := 0 - 1
+    mut result_r := -1
     mut result_owned := false
     mut _fi4 := 0
     kids4_children := node.children
@@ -299,11 +299,11 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
         child := kids4_children[_fi4]
         if result_r >= 0 and result_owned:
             ir_inflight_push(result_r, "string")
-            inflight = inflight + 1
+            inflight += 1
         part_r := ir_string_interp_part_reg(child, hooks)
         if result_r >= 0 and result_owned:
             ir_inflight_pop()
-            inflight = inflight - 1
+            inflight -= 1
         part_owned := ir_string_interp_part_owned(child)
         if not part_owned:
             pin_kind := ir_pin_operand(child, part_r, later_drops[_fi4])
@@ -311,7 +311,7 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
             pinned_kinds.push(pin_kind)
             if pin_kind.len() > 0:
                 ir_inflight_push(part_r, pin_kind)
-                inflight = inflight + 1
+                inflight += 1
         if result_r < 0:
             result_r = part_r
             result_owned = part_owned
@@ -324,7 +324,7 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
                 ir_string_release_reg(part_r)
             result_r = nr
             result_owned = true
-        _fi4 = _fi4 + 1
+        _fi4 += 1
     if result_r < 0:
         result_r = ir_reg()
         ir_emit("strref " + result_r.to_string() + " " + ir_str(""))
@@ -335,7 +335,7 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
         ir_string_retain_reg(result_r)
     while inflight > 0:
         ir_inflight_pop()
-        inflight = inflight - 1
+        inflight -= 1
     ir_unpin_args(pinned_regs, pinned_kinds)
     return result_r
 
@@ -381,7 +381,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
     while field_idx < total_fields:
         field_name := ir_ctor_field_name_at(sname, tid, field_idx)
         field_type := ir_ctor_field_type_name(sname, tid, field_name)
-        mut value_node := 0 - 1
+        mut value_node := -1
         for an_idx in arg_nodes:
             an := get_node(an_idx)
             if an.kind == "arg" and an.value == field_name and an.children.len() > 0:
@@ -411,7 +411,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
                 field_regs.push(ir_emit_field_default(sname, tid, field_name, default_idx, hooks))
             else:
                 field_regs.push(ir_zero_reg())
-        field_idx = field_idx + 1
+        field_idx += 1
     ir_inflight_pop_n(inflight)
 
     r := ir_reg()
@@ -442,7 +442,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             value_idx = cn.children[0]
         if ir_struct_field_is_weak(sname, field_name):
             field_regs.push(ir_emit_weak_payload_with(value_idx, hooks))
-            field_idx = field_idx + 1
+            field_idx += 1
             continue
         fr := ir_emit_holder_value_with(value_idx, ftype, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
         pos_field_kind := ir_rc_kind(ftype)
@@ -451,7 +451,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             ir_rc_retain_reg(fr, pos_field_kind)
         inflight = inflight + ir_inflight_field_value(fr, pos_field_kind)
         field_regs.push(fr)
-        field_idx = field_idx + 1
+        field_idx += 1
     ir_inflight_pop_n(inflight)
     total_fields := ir_ctor_field_count(sname, tid)
     while field_idx < total_fields:
@@ -461,7 +461,7 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             field_regs.push(ir_emit_field_default(sname, tid, field_name, default_idx, hooks))
         else:
             field_regs.push(ir_zero_reg())
-        field_idx = field_idx + 1
+        field_idx += 1
 
     r := ir_reg()
     field_count_r := ir_reg()
@@ -483,18 +483,18 @@ pub fn ir_static_struct_init_call(idx: Int, node: Node, callee_name: String, hoo
     if expr_tid >= 0:
         checked_kind = get_type_info(expr_tid).kind
     mut init_name := callee_name
-    mut init_tid := 0 - 1
+    mut init_tid := -1
     if checked_kind == "struct":
         init_name = get_type_info(expr_tid).name
         init_tid = expr_tid
     else:
-        return 0 - 1
+        return -1
     if ir_is_declared_callable(callee_name) or ir_is_sync_primitive_name(callee_name):
-        return 0 - 1
+        return -1
     # a closure-typed variable or parameter is an indirect call, not a
     # construction: the consumer dispatches through the closure handle
     if ir_lookup_name_type(callee_name) == "closure":
-        return 0 - 1
+        return -1
     # the scope check above reads ir_var_types, which only tracks the current
     # scope's locals. a captured fn-value read inside a closure body isn't in
     # there (captures are borrowed from the env, so they're deliberately left
@@ -504,7 +504,7 @@ pub fn ir_static_struct_init_call(idx: Int, node: Node, callee_name: String, hoo
     if node.children.len() > 0:
         callee_tid := c_get_expr_type(node.children[0])
         if callee_tid >= 0 and get_type_info(callee_tid).kind == "function":
-            return 0 - 1
+            return -1
     mut arg_nodes: List[Int] := []
     for child, i in node.children:
         if i == 0:
@@ -545,7 +545,7 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
             if payload_kind.len() > 0 and ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx):
                 ir_rc_retain_reg(arg_r, payload_kind)
             ir_emit("sstore " + r.to_string() + " " + (i + 1).to_string() + " " + arg_r.to_string())
-        i = i + 1
+        i += 1
     ir_inflight_drop(r)
     return r
 
@@ -566,7 +566,7 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     if entry.kind != "entry" or entry.children.len() < 2:
         return
     k_r := hooks.emit_expr(entry.children[0])
-    k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], 0 - 1, 0 - 1))
+    k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], -1, -1))
     key_inflight := ir_inflight_operand(entry.children[0], k_r, k_pin)
     # wrap the value to its declared kind so an optional value type
     # stores Some(v), not the raw v, the same fix collection element
@@ -814,7 +814,7 @@ fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> Int:
     ir_emit_call1(r, "pith_channel_try_recv", "tuple", ch_r)
     # the runtime builds the shell without a destructor, as it does for a
     # plain receive (ir_runtime_opt_producer_payload_kind)
-    payload_kind := ir_runtime_opt_producer_payload_kind("pith_channel_try_recv", ir_method_receiver_type(recv_node))
+    payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "pith_channel_try_recv", ir_method_receiver_type(recv_node))
     if payload_kind.len() > 0:
         ir_emit_optional_attach_dtor(r, payload_kind)
     return r
@@ -939,10 +939,10 @@ fn ir_emit_rotated_select_probes(probe_arms: List[Int], offset_name: String, res
         while j < probe_count:
             probe_idx := (i + j) % probe_count
             ir_emit_select_probe_arm(probe_arms[probe_idx], result_temp, end_l, hooks)
-            j = j + 1
+            j += 1
         ir_emit("jmp " + probe_done_l)
         ir_emit_label(next_case_l)
-        i = i + 1
+        i += 1
     ir_emit_label(probe_done_l)
 
 fn ir_emit_select_probes(probe_arms: List[Int], offset_name: String, result_temp: String, end_l: String, hooks: IrEmitHooks):

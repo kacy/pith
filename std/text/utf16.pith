@@ -22,7 +22,7 @@ from std.text import Decoded
 # decode at an offset, or report a one-byte step with a negative code point
 # when the bytes are undecodable — the same walking rule std.text uses.
 fn decode_step(s: String, byte_index: Int) -> Decoded:
-    return text.decode_at(s, byte_index).unwrap_or(Decoded(0 - 1, 1))
+    return text.decode_at(s, byte_index).unwrap_or(Decoded(-1, 1))
 
 # code points outside the basic multilingual plane encode as a surrogate
 # pair; everything else — including the stand-in for an undecodable byte —
@@ -100,7 +100,7 @@ test "utf16 offsets convert to byte offsets":
     assert(mid_pair.is_err)
     past := to_byte_offset(s, 5)
     assert(past.is_err)
-    negative := to_byte_offset(s, 0 - 1)
+    negative := to_byte_offset(s, -1)
     assert(negative.is_err)
 
 test "byte offsets convert to utf16 offsets":
@@ -113,7 +113,7 @@ test "byte offsets convert to utf16 offsets":
     assert(inside.is_err)
     past := from_byte_offset(s, 7)
     assert(past.is_err)
-    negative := from_byte_offset(s, 0 - 1)
+    negative := from_byte_offset(s, -1)
     assert(negative.is_err)
 
 test "utf16 conversions round trip at every unit boundary":
@@ -124,4 +124,4 @@ test "utf16 conversions round trip at every unit boundary":
         # the only unconvertible unit offset is the middle of a pair
         if not b.is_err:
             assert_eq(from_byte_offset(s, b.ok)!, u)
-        u = u + 1
+        u += 1

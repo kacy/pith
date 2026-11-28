@@ -2,6 +2,7 @@
 //! padding, and string repetition builtins.
 
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
+use crate::runtime_core::optional_from;
 use std::mem::MaybeUninit;
 
 fn index_of_impl(h_bytes: &[u8], n_bytes: &[u8]) -> i64 {
@@ -191,6 +192,94 @@ pub unsafe extern "C" fn pith_cstring_ends_with(s: *const i8, suffix: *const i8)
     // SAFETY: Both arguments are null or valid null-terminated C strings.
     let res = unsafe { with_cstr_bytes2(s, suffix, |bytes, suf| bytes.ends_with(suf)) }.unwrap_or(false);
     i64::from(res)
+}
+
+/// Strip `prefix` from the start of `s`, returning `Some(rest)` as an owned
+/// optional shell holding a fresh C string, or `none` (0) if `s` does not
+/// start with `prefix`.
+///
+/// # Safety
+/// Both arguments must be null or valid null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_strip_prefix(s: *const i8, prefix: *const i8) -> i64 {
+    // SAFETY: Both arguments are null or valid null-terminated C strings.
+    let found = unsafe {
+        with_cstr_bytes2(s, prefix, |bytes, p| {
+            bytes
+                .strip_prefix(p)
+                .map(|rest| crate::pith_copy_bytes_to_cstring(rest) as i64)
+        })
+    }
+    .flatten();
+    optional_from(found)
+}
+
+/// Strip `suffix` from the end of `s`, returning `Some(rest)` as an owned
+/// optional shell holding a fresh C string, or `none` (0) if `s` does not
+/// end with `suffix`.
+///
+/// # Safety
+/// Both arguments must be null or valid null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_strip_suffix(s: *const i8, suffix: *const i8) -> i64 {
+    // SAFETY: Both arguments are null or valid null-terminated C strings.
+    let found = unsafe {
+        with_cstr_bytes2(s, suffix, |bytes, suf| {
+            bytes
+                .strip_suffix(suf)
+                .map(|rest| crate::pith_copy_bytes_to_cstring(rest) as i64)
+        })
+    }
+    .flatten();
+    optional_from(found)
+}
+
+unsafe extern "C" fn pith_string_pair_dtor(ptr: *mut u8) {
+    // SAFETY: `ptr` points to a 2-slot `(String, String)` tuple allocated by `pith_cstring_split_once`.
+    let fields = ptr as *const i64;
+    unsafe {
+        crate::pith_cstring_release(*fields as *const i8);
+        crate::pith_cstring_release(*fields.add(1) as *const i8);
+    }
+}
+
+fn split_once_impl(bytes: &[u8], sep: &[u8]) -> Option<i64> {
+    let at = crate::substring::find(bytes, sep)?;
+    let left = crate::pith_copy_bytes_to_cstring(&bytes[..at]);
+    let right = crate::pith_copy_bytes_to_cstring(&bytes[at + sep.len()..]);
+    // SAFETY: Allocates a fresh 2-slot tuple `(String, String)` with a C dtor
+    // releasing both strings when the tuple's strong count reaches zero.
+    let pair = unsafe { crate::runtime_core::pith_struct_alloc(2) };
+    if pair == 0 {
+        unsafe {
+            crate::pith_cstring_release(left);
+            crate::pith_cstring_release(right);
+        }
+        return None;
+    }
+    unsafe {
+        let fields = pair as *mut i64;
+        *fields = left as i64;
+        *fields.add(1) = right as i64;
+        crate::runtime_core::pith_struct_set_dtor(
+            pair,
+            pith_string_pair_dtor as *const () as usize as i64,
+        );
+    }
+    Some(pair)
+}
+
+/// Split `s` at the first occurrence of `sep`, returning `Some((before, after))`
+/// as an optional shell wrapping a 2-string tuple, or `none` (0) when `sep`
+/// does not occur in `s`.
+///
+/// # Safety
+/// Both arguments must be null or valid null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_split_once(s: *const i8, sep: *const i8) -> i64 {
+    // SAFETY: Both arguments are null or valid null-terminated C strings.
+    let found = unsafe { with_cstr_bytes2(s, sep, split_once_impl) }.flatten();
+    optional_from(found)
 }
 
 #[inline(always)]
@@ -412,6 +501,56 @@ mod tests {
         assert_eq!(repeat("abc", i64::MAX), b"");
         assert_eq!(repeat("ab", i64::MAX), b"");
         assert_eq!(repeat("a", i64::MAX), b"");
+    }
+
+    #[test]
+    fn strip_prefix_suffix_and_split_once_edge_cases() {
+        unsafe {
+            let s = c"https://example.com/path".as_ptr();
+            let pre = c"https://".as_ptr();
+            let bad = c"ftp://".as_ptr();
+            let suf = c"/path".as_ptr();
+            let slash = c"/".as_ptr();
+
+            let opt_p = pith_cstring_strip_prefix(s, pre);
+            assert_ne!(opt_p, 0);
+            assert_eq!(*(opt_p as *const i64), 1);
+            let p_str = *((opt_p as *const i64).add(1)) as *const i8;
+            assert_eq!(with_cstr_bytes(p_str, <[u8]>::to_vec).unwrap(), b"example.com/path");
+            crate::pith_cstring_release(p_str);
+            crate::runtime_core::pith_struct_release(opt_p);
+
+            assert_eq!(pith_cstring_strip_prefix(s, bad), 0);
+            assert_eq!(pith_cstring_strip_prefix(std::ptr::null(), pre), 0);
+            assert_eq!(pith_cstring_strip_prefix(s, std::ptr::null()), 0);
+
+            let opt_s = pith_cstring_strip_suffix(s, suf);
+            assert_ne!(opt_s, 0);
+            assert_eq!(*(opt_s as *const i64), 1);
+            let s_str = *((opt_s as *const i64).add(1)) as *const i8;
+            assert_eq!(with_cstr_bytes(s_str, <[u8]>::to_vec).unwrap(), b"https://example.com");
+            crate::pith_cstring_release(s_str);
+            crate::runtime_core::pith_struct_release(opt_s);
+
+            assert_eq!(pith_cstring_strip_suffix(s, bad), 0);
+            assert_eq!(pith_cstring_strip_suffix(std::ptr::null(), suf), 0);
+
+            let opt_pair = pith_cstring_split_once(c"k=v=extra".as_ptr(), c"=".as_ptr());
+            assert_ne!(opt_pair, 0);
+            assert_eq!(*(opt_pair as *const i64), 1);
+            let pair = *((opt_pair as *const i64).add(1));
+            assert_ne!(pair, 0);
+            let left = *(pair as *const i64) as *const i8;
+            let right = *((pair as *const i64).add(1)) as *const i8;
+            assert_eq!(with_cstr_bytes(left, <[u8]>::to_vec).unwrap(), b"k");
+            assert_eq!(with_cstr_bytes(right, <[u8]>::to_vec).unwrap(), b"v=extra");
+            // releasing the tuple triggers `pith_string_pair_dtor`, releasing both strings
+            crate::runtime_core::pith_struct_release(pair);
+            crate::runtime_core::pith_struct_release(opt_pair);
+
+            assert_eq!(pith_cstring_split_once(c"no-delim".as_ptr(), slash), 0);
+            assert_eq!(pith_cstring_split_once(std::ptr::null(), slash), 0);
+        }
     }
 }
 

@@ -9,7 +9,7 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
@@ -22,8 +22,8 @@ from ir_analysis import ir_collect_lambda_parts, ir_count_direct_calls, ir_count
 # result box this frame owns: it has no destructor, so its payload is dropped
 # with it (ir_emit_result_box_release).
 pub fn ir_release_inflight_kind(r: Int, kind: String):
-    if kind.starts_with("result:"):
-        ir_emit_result_box_release(r, parse_int(kind.substring(7, kind.len())) catch 0 - 1)
+    if let tid_text = kind.strip_prefix("result:"):
+        ir_emit_result_box_release(r, parse_int(tid_text) catch -1)
         return
     ir_rc_release_reg(r, kind)
 
@@ -61,10 +61,10 @@ pub fn ir_match_alias_release(node: Node, subj_owned: Bool) -> String:
                 while j < arm.children.len():
                     if not ir_tuple_uses_all_safe(arm.children[j], pat.value, is_result):
                         return ""
-                    j = j + 1
+                    j += 1
             elif not ir_match_pattern_keeps_subject_free(arm.children[0], false):
                 return ""
-        i = i + 1
+        i += 1
     if not is_result and not has_bare:
         return ""
     if is_result:
@@ -84,7 +84,7 @@ pub fn ir_rc_local_kind(name: String) -> String:
     while i < ir_rc_locals.len():
         if ir_rc_locals[i] == name and i < ir_rc_local_kinds.len():
             return ir_rc_local_kinds[i]
-        i = i + 1
+        i += 1
     return ""
 
 fn ir_rc_track_local(name: String, kind: String):
@@ -362,7 +362,7 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
 # (ir_emit_optional_for_target), so it is owned.
 fn ir_branch_values_are_owned(idx: Int) -> Bool:
     values := ir_branch_value_nodes(idx)
-    if values.contains(0 - 1):
+    if values.contains(-1):
         return false
     want := ir_infer_type(idx)
     retains := ir_branch_retain_kind(idx).len() > 0
@@ -414,15 +414,15 @@ fn ir_branch_value_nodes(idx: Int) -> List[Int]:
     mut values: List[Int] := []
     if node.kind == "if_expr":
         if node.children.len() < 3:
-            return [0 - 1]
+            return [-1]
         values.push(node.children[1])
         mut i := 2
         while i < node.children.len() - 1:
             branch := get_node(node.children[i])
             if branch.children.len() < 2:
-                return [0 - 1]
+                return [-1]
             values.push(branch.children[1])
-            i = i + 1
+            i += 1
         values.push(node.children[node.children.len() - 1])
         return values
     # a match arm starts with its pattern after the subject; a select has no
@@ -432,29 +432,29 @@ fn ir_branch_value_nodes(idx: Int) -> List[Int]:
     if node.kind == "select_expr":
         first = 0
     elif node.children.len() < 2:
-        return [0 - 1]
+        return [-1]
     mut i := first
     while i < node.children.len():
         arm := get_node(node.children[i])
-        mut body_idx := 0 - 1
+        mut body_idx := -1
         mut j := first
         while j < arm.children.len():
             if node_kind(arm.children[j]) != "guard":
                 body_idx = arm.children[j]
-            j = j + 1
+            j += 1
         if body_idx < 0:
-            return [0 - 1]
+            return [-1]
         body := get_node(body_idx)
         if body.kind == "block":
             if not statement_always_leaves(body_idx):
-                return [0 - 1]
+                return [-1]
         elif body.kind == "body":
             if body.children.len() == 0:
-                return [0 - 1]
+                return [-1]
             values.push(body.children[0])
         else:
             values.push(body_idx)
-        i = i + 1
+        i += 1
     return values
 
 # whether the branches of the match or if expression at idx are emitted
@@ -491,7 +491,7 @@ pub fn ir_field_access_is_bare_variant(idx: Int) -> Bool:
     key := ename + "." + node.value
     if not ir_struct_field_index_lookup.contains_key(key):
         return false
-    return ir_struct_field_lookup.contains_key(key) and ir_struct_field_lookup[key] == ename
+    return ir_struct_field_lookup.get_default(key, "") == ename
 
 # true when the checker typed the expression as a String
 fn ir_expr_is_string_receiver(idx: Int) -> Bool:
@@ -537,7 +537,7 @@ pub fn ir_loop_iter_emit_releases():
         r := ir_reg()
         ir_emit("load " + r.to_string() + " " + ir_loop_iter_vars[i])
         ir_rc_release_reg(r, ir_loop_iter_kinds[i])
-        i = i - 1
+        i -= 1
 
 # record the producing result/optional type id for a tuple local. a rebind to a
 # tuple of a different type (tid) can't pick one payload shape, so it is marked
@@ -565,10 +565,10 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
         return
     mut recorded := tid
     if not widened_res and (ir_expr_is_borrowed(val_idx) or not ir_shell_producer_transfers(val_idx)):
-        recorded = 0 - 1
+        recorded = -1
     if ir_tuple_local_tid.contains_key(name):
         if not ir_tuple_tids_same_shape(ir_tuple_local_tid[name], recorded):
-            ir_tuple_local_tid.insert(name, 0 - 1)
+            ir_tuple_local_tid.insert(name, -1)
         return
     ir_tuple_local_tid.insert(name, recorded)
 
@@ -641,14 +641,24 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
 # channel's own drain does for the elements nobody received. this used to
 # leave such an element out, and every received pair, `Int?` or result
 # leaked with everything it carried.
-pub fn ir_runtime_opt_producer_payload_kind(emit_name: String, obj_type: String) -> String:
+pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_type: String) -> String:
     if emit_name == "env_opt" or emit_name == "pith_env_opt":
         return "string"
-    if emit_name == "pith_cstring_char_at_opt":
+    if emit_name == "pith_cstring_char_at_opt" or emit_name == "pith_cstring_strip_prefix" or emit_name == "pith_cstring_strip_suffix":
         return "string"
+    if emit_name == "pith_cstring_split_once":
+        return "tuple"
+    if emit_name == "pith_list_pop_opt" or emit_name == "map_pop_opt" or emit_name == "map_pop_ikey_opt" or emit_name == "map_pop_bkey_opt":
+        if idx >= 0:
+            opt_tid := c_get_expr_type(idx)
+            if opt_tid >= 0 and get_type_info(opt_tid).kind == "optional" and get_type_info(opt_tid).inner >= 0:
+                return ir_rc_kind(ir_type_from_tid(get_type_info(opt_tid).inner))
+        if obj_type == "list_string":
+            return "string"
+        return ""
     if emit_name == "pith_channel_recv" or emit_name == "pith_channel_try_recv":
-        if obj_type.starts_with("channel:"):
-            return ir_rc_kind(ir_resolve_type_hint(obj_type.substring(8, obj_type.len())))
+        if let elem = obj_type.strip_prefix("channel:"):
+            return ir_rc_kind(ir_resolve_type_hint(elem))
         return ""
     return ""
 
@@ -715,7 +725,7 @@ fn ir_tuple_cascade_scan(body_idx: Int):
                     is_result := get_type_info(tid).kind == "result"
                     if ir_tuple_uses_all_safe(body_idx, name, is_result):
                         ir_tuple_cascade_names.push(name)
-        i = i + 1
+        i += 1
 
 # release a tracked local at cleanup / reassignment. a cascade-eligible tuple
 # local additionally drops its owned payload before the shell is freed; every
@@ -791,6 +801,16 @@ pub fn ir_emit_clear_result_box_dtor(box_r: Int):
     ir_emit("iconst " + zero_r.to_string() + " 0")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, zero_r)
 
+## release in-flight registers pushed inside the active loop body before a break/continue jump.
+pub fn ir_emit_inflight_for_loop_jump():
+    if ir_inflight_loop_base_stack.len() == 0:
+        return
+    base := ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1]
+    mut i := ir_inflight_regs.len() - 1
+    while i >= base:
+        ir_release_inflight_kind(ir_inflight_regs[i], ir_inflight_kinds[i])
+        i -= 1
+
 # release every rc local the function owns before a return, minus `exclude`,
 # the one being returned (its count transfers to the caller). the prologue
 # zero-stores each tracked name, so the loads are valid on every path.
@@ -810,7 +830,7 @@ pub fn ir_emit_rc_cleanup(exclude: String):
                 ir_emit_result_box_release(r, ir_tuple_local_tid[name])
             else:
                 ir_rc_release_local(r, kind, name)
-        i = i + 1
+        i += 1
     # a kinded local releases what the last binding on the path taken left in
     # its slot, under the kind that binding recorded. a return never
     # transfers one (ir_rc_local_kind does not report it, so the return
@@ -990,14 +1010,14 @@ fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String
                         ir_prepass_track_or_poison(pn.value, payload_kind, names, poisoned)
                     else:
                         ir_prepass_poison_uncounted_pat_binds(arm.children[0], names, poisoned)
-                ai = ai + 1
+                ai += 1
         else:
             mut ai := 1
             while ai < node.children.len():
                 arm := get_node(node.children[ai])
                 if arm.children.len() > 0:
                     ir_prepass_poison_uncounted_pat_binds(arm.children[0], names, poisoned)
-                ai = ai + 1
+                ai += 1
     # a select receive arm manages its received binding's own lifetime (released
     # at the end of the arm or moved as the select value), so poison its name if
     # another site in the function tracks the same name as an rc local.
@@ -1041,7 +1061,7 @@ fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String
         # by the declared ones left every generic rc payload binding retained
         # and never released. a pattern nested in a payload resolves against
         # its own slot's enum, not the subject's.
-        mut fallback_tid := 0 - 1
+        mut fallback_tid := -1
         if ir_prepass_subject_tids.len() > 0:
             fallback_tid = ir_prepass_subject_tids[ir_prepass_subject_tids.len() - 1]
         variant_kinds := ir_variant_pattern_kinds_for(idx, fallback_tid)
@@ -1070,7 +1090,7 @@ fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String
         ir_prepass_subject_tids.push(c_get_expr_type(node.children[0]))
         for child in node.children:
             ir_collect_rc_bind_names(child, names, poisoned)
-        ir_prepass_subject_tids.remove(ir_prepass_subject_tids.len() - 1)
+        ir_prepass_subject_tids.pop()
         return
     for child in node.children:
         ir_collect_rc_bind_names(child, names, poisoned)
@@ -1103,8 +1123,8 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
             while j < arm.children.len():
                 if ir_match_arm_part_may_drop(arm.children[j], subj_idx):
                     return kind
-                j = j + 1
-        i = i + 1
+                j += 1
+        i += 1
     return ""
 
 ## match pin name.
@@ -1128,7 +1148,7 @@ fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
     subj := get_node(subj_idx)
     if subj.kind == "ident":
         return ir_subtree_assigns_name(part_idx, subj.value) or ir_subtree_binds_name(part_idx, subj.value)
-    return not ir_subtree_keeps_storage(part_idx, 0 - 1, 0 - 1)
+    return not ir_subtree_keeps_storage(part_idx, -1, -1)
 
 # params are borrows: the caller keeps its count alive for the whole call,
 # so an unmodified string param needs no rc traffic at all. a param the
@@ -1166,7 +1186,7 @@ pub fn ir_untrack_rc_locals(names: List[String]):
                 kept_kinds.push(ir_rc_local_kinds[i])
             else:
                 kept_kinds.push("string")
-        i = i + 1
+        i += 1
     ir_rc_locals = kept
     ir_rc_local_kinds = kept_kinds
 
@@ -1200,7 +1220,7 @@ fn ir_collect_borrowed_element_binds(idx: Int, body_idx: Int, names: List[String
         if ir_bind_can_borrow_element(node, i, body_idx):
             names.push(ir_collect_bind_parts(get_node(child)).name)
         ir_collect_borrowed_element_binds(child, body_idx, names)
-        i = i + 1
+        i += 1
 
 # true when the binding at `block.children[pos]` qualifies under the rules
 # listed at ir_borrowed_element_binds. the closing count is what proves the
@@ -1244,7 +1264,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, body_idx: Int) -> Bool:
         if not ir_borrow_range_is_safe(block.children[j], src, loops_ok):
             return false
         in_range = in_range + ir_count_name_nodes(block.children[j], name)
-        j = j + 1
+        j += 1
     return ir_count_name_nodes(body_idx, name) == ir_count_name_nodes(block.children[pos], name) + in_range
 
 fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
@@ -1348,7 +1368,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
                 # leaves the single-kind tracking for the kinded form, whose
                 # side slot records the kind of what the slot owns.
                 ir_kinded_rc_binds.push(pname)
-            pi = pi + 1
+            pi += 1
         ir_rc_locals = kept
         ir_rc_local_kinds = kept_kinds
         # publish the poisoned names. the kinded ones are zero-stored below
@@ -1377,7 +1397,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
             z := ir_reg()
             ir_emit("iconst " + z.to_string() + " 0")
             ir_emit_name_store(name, z)
-        i = i + 1
+        i += 1
     for kname in ir_kinded_rc_binds:
         mut code := 0
         if ir_var_regs.contains_key(kname):
@@ -1420,7 +1440,7 @@ fn ir_collect_task_owners(body_idx: Int) -> List[String]:
     if candidates.len() == 0:
         return owners
     mut escaped: List[String] := []
-    ir_task_owner_escapes(body_idx, 0 - 1, candidates, escaped, false)
+    ir_task_owner_escapes(body_idx, -1, candidates, escaped, false)
     for name in candidates:
         if not escaped.contains(name) and not ir_var_regs.contains_key(name) and not ir_rc_locals.contains(name) and not ir_kinded_rc_binds.contains(name):
             owners.push(name)
@@ -1629,7 +1649,11 @@ pub fn ir_release_owned_method_args(node: Node, arg_regs: List[Int], skip_pos: I
 # would free the value in between. that is the shape that made the first
 # attempt at this hand back a recycled handle.
 pub fn ir_method_result_retains_over_args(emit_name: String) -> Bool:
-    return emit_name == "map_get_default" or emit_name == "map_get_default_ikey" or emit_name == "map_get_default_bkey"
+    if emit_name == "map_get_default" or emit_name == "map_get_default_ikey" or emit_name == "map_get_default_bkey":
+        return true
+    if emit_name == "map_get_or_insert" or emit_name == "map_get_or_insert_ikey" or emit_name == "map_get_or_insert_bkey":
+        return true
+    return emit_name == "map_get_or_insert_kind" or emit_name == "map_get_or_insert_ikey_kind" or emit_name == "map_get_or_insert_bkey_kind"
 
 # true for a builtin whose receiver relinquishes its own count into the
 # result: the value leaves the container and the container's count leaves
@@ -1655,7 +1679,7 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
                 continue
             expr_idx = cn.children[0]
         if ir_stack_closure_regs.contains(arg_regs[reg_i]):
-            reg_i = reg_i + 1
+            reg_i += 1
             continue
         if ir_arg_release_is_skipped(expr_idx) == false:
             ir_release_owned_operand(expr_idx, arg_regs[reg_i], ir_infer_type(expr_idx))
@@ -1664,7 +1688,7 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
         # caller built, and the fresh-optional release knows how to drop it.
         ir_release_fresh_optional_arg(expr_idx, arg_regs[reg_i])
         ir_release_fresh_result_arg(expr_idx, arg_regs[reg_i])
-        reg_i = reg_i + 1
+        reg_i += 1
 
 # a result box owns its payload but has no destructor, which is fine while a
 # local's cleanup releases the payload with it. a box that lands in a holder
@@ -1797,7 +1821,7 @@ pub fn ir_inflight_pop_n(n: Int):
     mut left := n
     while left > 0:
         ir_inflight_pop()
-        left = left - 1
+        left -= 1
 
 ## release owned operand.
 pub fn ir_release_owned_operand(expr_idx: Int, reg: Int, expr_type: String):
@@ -2184,7 +2208,7 @@ pub fn ir_bind_fn_specialization(spec_name: String, bindings: String) -> String:
     if bindings.len() == 0 or not ir_generic_specialization_by_symbol.contains_key(spec_name):
         return spec_name
     key := ir_generic_specialization_by_symbol[spec_name]
-    bound_key := key + chr(9) + "fnb" + chr(9) + bindings
+    bound_key := key + "\t" + "fnb" + "\t" + bindings
     if ir_generic_specialization_names.contains_key(bound_key):
         return ir_generic_specialization_names[bound_key]
     bound_name := spec_name + "__fb" + ir_generic_spec_fn_bindings.len().to_string()
@@ -2473,7 +2497,7 @@ pub fn ir_has_active_defers(is_error_exit: Bool) -> Bool:
     while i < ir_defer_nodes.len():
         if is_error_exit or ir_defer_is_err[i] == 0:
             return true
-        i = i + 1
+        i += 1
     return false
 
 # true when the container an index reads is a temporary nothing else holds,
@@ -2504,7 +2528,7 @@ fn ir_index_read_is_pinned(idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() < 2:
         return false
-    if ir_subtree_keeps_storage(node.children[1], 0 - 1, 0 - 1):
+    if ir_subtree_keeps_storage(node.children[1], -1, -1):
         return false
     return ir_arg_pin_kind(node.children[0]).len() > 0
 

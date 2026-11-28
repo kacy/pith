@@ -25,27 +25,27 @@ pub fn ir_interp_spec_width(spec: String) -> Int:
     if c0 == "<" or c0 == ">" or c0 == "^":
         i = 1
     if i < spec.len() and spec[i] == "0":
-        i = i + 1
+        i += 1
     mut w := 0
     mut saw := false
     while i < spec.len() and spec[i] != ".":
         w = w * 10 + (ord(spec[i]) - 48)
         saw = true
-        i = i + 1
+        i += 1
     if not saw:
-        return 0 - 1
+        return -1
     return w
 
 ## extract the decimal precision from an interpolation format spec, or -1.
 pub fn ir_interp_spec_precision(spec: String) -> Int:
     dot := spec.index_of(".")
     if dot < 0:
-        return 0 - 1
+        return -1
     mut p := 0
     mut i := dot + 1
     while i < spec.len():
         p = p * 10 + (ord(spec[i]) - 48)
-        i = i + 1
+        i += 1
     return p
 
 ## extract the alignment byte (`<`, `^`, or `>`) from an interpolation format spec.
@@ -152,7 +152,7 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
         if field_kind == "int" or field_kind == "float" or field_kind == "bool":
             ir_string_release_reg(text_r)
         acc_r = next_acc
-        fi = fi + 1
+        fi += 1
     close_r := ir_reg()
     ir_emit("strref " + close_r.to_string() + " " + ir_str(")"))
     out_r := ir_reg()
@@ -172,8 +172,8 @@ fn ir_owned_payload_text(value_r: Int, value_tid: Int) -> Int:
 
 ## render a boxed Result register as an owned string by formatting its active arm.
 pub fn ir_emit_result_value_to_string(recv_r: Int, recv_tid: Int) -> Int:
-    mut ok_tid := 0 - 1
-    mut err_tid := 0 - 1
+    mut ok_tid := -1
+    mut err_tid := -1
     if recv_tid >= 0:
         recv_info := get_type_info(recv_tid)
         if recv_info.kind == "result":
@@ -205,7 +205,7 @@ pub fn ir_emit_result_value_to_string(recv_r: Int, recv_tid: Int) -> Int:
 # retained first, since the fold that concatenates interpolation parts
 # releases every converted part once it has been copied.
 pub fn ir_emit_optional_value_to_string(value_r: Int, value_tid: Int) -> Int:
-    mut inner_tid := 0 - 1
+    mut inner_tid := -1
     if value_tid >= 0:
         value_info := get_type_info(value_tid)
         if value_info.kind == "optional":

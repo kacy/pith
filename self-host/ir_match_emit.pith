@@ -22,8 +22,8 @@ struct IrMatchArm:
 
 fn ir_parse_match_arm(arm: Node) -> IrMatchArm:
     pat_idx := arm.children[0]
-    mut guard_idx := 0 - 1
-    mut body_idx := 0 - 1
+    mut guard_idx := -1
+    mut body_idx := -1
     mut j := 1
     while j < arm.children.len():
         cn := get_node(arm.children[j])
@@ -32,7 +32,7 @@ fn ir_parse_match_arm(arm: Node) -> IrMatchArm:
                 guard_idx = cn.children[0]
         else:
             body_idx = arm.children[j]
-        j = j + 1
+        j += 1
     return IrMatchArm(pat_idx, guard_idx, body_idx)
 
 # pin the subject just evaluated, when the caller asked for it: drop what the
@@ -190,10 +190,10 @@ pub fn ir_variant_pattern_key(value: String) -> String:
     mut i := value.len() - 1
     while i >= 0:
         if value[i] == ".":
-            dots = dots + 1
+            dots += 1
             if dots == 2:
                 return value.substring(i + 1, value.len())
-        i = i - 1
+        i -= 1
     return value
 
 # the ir key of the variant a pattern matches: the key the enum it matches
@@ -255,7 +255,7 @@ fn ir_match_subject_release_kind(node: Node, subj_type: String, subj_owned: Bool
         if arm.children.len() > 0:
             if not ir_match_pattern_keeps_subject_free(arm.children[0], subj_is_optional):
                 return ""
-        i = i + 1
+        i += 1
     return kind
 
 ## lower a function-tail match directly into returns. subj_owned reports
@@ -278,7 +278,7 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
         if alias_release.len() > 0:
             alias_track(subj_r, alias_release, false)
         ir_emit_label(next_l)
-        i = i + 1
+        i += 1
     # no arm matched: the fall-through lands on the function's default
     # return, and the subject dies unread.
     if subj_release.len() > 0:
@@ -376,7 +376,7 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
             or_r := ir_reg()
             ir_emit("or " + or_r.to_string() + " " + acc_r.to_string() + " " + alt_r.to_string())
             acc_r = or_r
-            k = k + 1
+            k += 1
         return acc_r
     if pat.kind == "pat_tuple":
         # each element loads its slot and recurses into the ordinary
@@ -409,7 +409,7 @@ pub fn ir_match_tuple_element_kinds(pat_idx: Int, count: Int) -> List[String]:
             out.push(ir_type_from_tid(info.elements[i]))
         else:
             out.push("unknown")
-        i = i + 1
+        i += 1
     return out
 
 ## the enum a variant pattern name belongs to, or "".
@@ -418,7 +418,7 @@ pub fn ir_variant_enum_name(variant_key: String) -> String:
     while i < variant_key.len():
         if variant_key[i] == ".":
             return variant_key.substring(0, i)
-        i = i + 1
+        i += 1
     return variant_key
 
 # the variant a pattern key names ("Opt.Some" -> "Some"), or the key
@@ -428,7 +428,7 @@ fn ir_variant_pattern_variant_name(variant_key: String) -> String:
     while i < variant_key.len():
         if variant_key[i] == ".":
             return variant_key.substring(i + 1, variant_key.len())
-        i = i + 1
+        i += 1
     return variant_key
 
 # whether an emission kind is a leftover type-parameter name, not a
@@ -465,7 +465,7 @@ fn ir_variant_kinds_from_tid(tid: Int, variant_name: String) -> List[String]:
             if vi < info.variant_types.len():
                 for ptid in info.variant_types[vi]:
                     out.push(ir_struct_base_name(ir_type_from_tid(ptid)))
-        vi = vi + 1
+        vi += 1
     return out
 
 ## merge a variant's declared payload kinds with the concrete ones its
@@ -574,7 +574,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
             ir_emit_pattern_bindings(pat.children[k], subj_r, subj_type, counted)
             ir_emit("jmp " + done_l)
             ir_emit_label(next_l)
-            k = k + 1
+            k += 1
         ir_emit_label(done_l)
         return
     if pat.kind == "pat_tuple":
@@ -675,7 +675,7 @@ pub fn ir_emit_if_expr(node: Node, hooks: IrEmitHooks) -> Int:
         ir_emit("store " + result_temp + " " + branch_r.to_string())
         ir_emit("jmp " + end_l)
         ir_emit_label(after_l)
-        i = i + 1
+        i += 1
     else_r := hooks.emit_value(node.children[node.children.len() - 1])
     ir_emit("store " + result_temp + " " + else_r.to_string())
     ir_emit_label(end_l)
@@ -707,7 +707,7 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alia
         if not ir_last_was_ret:
             ir_emit("jmp " + end_l)
         ir_emit_label(next_l)
-        i = i + 1
+        i += 1
     # no arm matched: the subject dies unread, and a zero keeps the result
     # temp defined.
     if subj_release.len() > 0:
@@ -727,9 +727,9 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alia
 ## the tail match node of a function body, or -1.
 pub fn ir_function_tail_match(body_idx: Int) -> Int:
     if ir_current_func_return_kind.len() == 0:
-        return 0 - 1
+        return -1
     if ir_current_func_return_kind == "void":
-        return 0 - 1
+        return -1
     return ir_unwrap_tail_match(body_idx)
 
 ## unwrap a returns-wrapped tail match node.
@@ -739,6 +739,6 @@ pub fn ir_unwrap_tail_match(idx: Int) -> Int:
         return idx
     if n.kind == "body" or n.kind == "block" or n.kind == "then" or n.kind == "else":
         if n.children.len() == 0:
-            return 0 - 1
+            return -1
         return ir_unwrap_tail_match(n.children[n.children.len() - 1])
-    return 0 - 1
+    return -1

@@ -26,7 +26,7 @@ MAX_BODY_BYTES := 64 * 1024 * 1024
 
 # a carriage return + line feed pair; pith string literals have no \r escape.
 fn crlf() -> String:
-    return chr(13) + chr(10)
+    return "\r" + "\n"
 
 fn is_blank_byte(b: Int) -> Bool:
     return b == 32 or b == 9
@@ -50,9 +50,9 @@ fn is_content_length(buf: Bytes, start: Int, end: Int) -> Bool:
     mut s := start
     mut e := end
     while s < e and is_blank_byte(bytes.get(buf, s)):
-        s = s + 1
+        s += 1
     while e > s and is_blank_byte(bytes.get(buf, e - 1)):
-        e = e - 1
+        e -= 1
     if e - s != name.len():
         return false
     mut i := 0
@@ -62,7 +62,7 @@ fn is_content_length(buf: Bytes, start: Int, end: Int) -> Bool:
             b = b + 32
         if b != ord(name[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # parse the decimal value in buf[start, end), blanks trimmed. returns the
@@ -72,40 +72,40 @@ fn parse_length_value(buf: Bytes, start: Int, end: Int) -> Int:
     mut s := start
     mut e := end
     while s < e and is_blank_byte(bytes.get(buf, s)):
-        s = s + 1
+        s += 1
     while e > s and is_blank_byte(bytes.get(buf, e - 1)):
-        e = e - 1
+        e -= 1
     if s >= e:
-        return 0 - 1
+        return -1
     mut value := 0
     mut i := s
     while i < e:
         b := bytes.get(buf, i)
         if b < 48 or b > 57:
-            return 0 - 1
+            return -1
         value = value * 10 + (b - 48)
         if value > MAX_BODY_BYTES:
             return MAX_BODY_BYTES + 1
-        i = i + 1
+        i += 1
     return value
 
 # classify one header line: the declared length for a content-length line,
 # -1 for any other name: value header, -2 for a line with no colon or a
 # content-length value that is not a number.
 fn parse_header_line(buf: Bytes, start: Int, end: Int) -> Int:
-    mut colon := 0 - 1
+    mut colon := -1
     mut i := start
     while i < end and colon < 0:
         if bytes.get(buf, i) == 58:
             colon = i
-        i = i + 1
+        i += 1
     if colon < 0:
-        return 0 - 2
+        return -2
     if not is_content_length(buf, start, colon):
-        return 0 - 1
+        return -1
     value := parse_length_value(buf, colon + 1, end)
     if value < 0:
-        return 0 - 2
+        return -2
     return value
 
 impl FrameReader:
@@ -138,30 +138,30 @@ impl FrameReader:
         while skipping and self.pos < total:
             b := bytes.get(self.buf, self.pos)
             if b == 13 or b == 10 or b == 32 or b == 9:
-                self.pos = self.pos + 1
+                self.pos += 1
             else:
                 skipping = false
         # walk complete lines until the blank line that ends the header block
         mut i := self.pos
         mut line_start := self.pos
-        mut length := 0 - 1
-        mut body_start := 0 - 1
+        mut length := -1
+        mut body_start := -1
         while i < total and body_start < 0:
             if bytes.get(self.buf, i) == 10:
                 mut line_end := i
                 if line_end > line_start and bytes.get(self.buf, line_end - 1) == 13:
-                    line_end = line_end - 1
+                    line_end -= 1
                 if line_end == line_start:
                     body_start = i + 1
                 else:
                     parsed := parse_header_line(self.buf, line_start, line_end)
-                    if parsed == 0 - 2:
+                    if parsed == -2:
                         self.err = "malformed header line in frame header block"
                         return none
                     if parsed >= 0:
                         length = parsed
                 line_start = i + 1
-            i = i + 1
+            i += 1
         if body_start < 0:
             return none
         if length < 0:
@@ -201,7 +201,7 @@ test "a frame fed byte at a time completes only at the last byte":
     while i < bytes.len(data) - 1:
         r.feed(bytes.slice(data, i, i + 1))
         assert(r.next() == none)
-        i = i + 1
+        i += 1
     r.feed(bytes.slice(data, bytes.len(data) - 1, bytes.len(data)))
     assert_eq(body_text(r.next()), "hi")
 

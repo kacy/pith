@@ -7,8 +7,6 @@
 # since two tasks writing one buffer would corrupt it (the compiler refuses
 # the shared case with E248).
 
-import std.collections as collections
-
 struct Line:
     sku: String
     qty: Int
@@ -34,14 +32,14 @@ fn main() -> Int!:
 
     # checkout freezes the order. the copy has its own buffer, so the shopper
     # can keep editing the cart without changing what was ordered.
-    order := collections.copy_list(cart)
+    order := cart.copy()
     add(cart, "teapot", 1)
     print("cart now:            {cart.len()} lines, {units(cart)} units")
     print("order placed:        {order.len()} lines, {units(order)} units")
 
     # the order goes to the packing task as a copy; the stock list is built in
     # the call, so neither buffer is shared with main.
-    packing := spawn pack(collections.copy_list(order), {"kettle", "mug"})
+    packing := spawn pack(order.copy(), {"kettle", "mug"})
     print("warehouse: {await packing}")
-    print("warehouse: {await spawn pack(collections.copy_list(cart), {"kettle", "mug"})}")
+    print("warehouse: {await spawn pack(cart.copy(), {"kettle", "mug"})}")
     return 0

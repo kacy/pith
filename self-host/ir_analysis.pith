@@ -19,10 +19,7 @@ from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fuse
 # --- lambda capture analysis (merged from ir_capture) ---
 
 fn ir_copy_names(names: List[String]) -> List[String]:
-    mut copy: List[String] := []
-    for name in names:
-        copy.push(name)
-    return copy
+    return names.copy()
 
 fn ir_should_capture_name(name: String, bound: List[String], free: List[String], blocked_names: Map[String, Bool], locals: Map[String, Int]) -> Bool:
     if ir_list_contains(bound, name) or ir_list_contains(free, name):
@@ -65,10 +62,7 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
         for child in node.children:
             cn := get_node(child)
             if cn.kind == "param":
-                mut pname := cn.value
-                if pname.ends_with(" mut"):
-                    pname = pname.substring(0, pname.len() - 4)
-                inner_bound.push(pname)
+                inner_bound.push(cn.value.strip_suffix(" mut").unwrap_or(cn.value))
         mut updated_free := ir_copy_names(free)
         for child in node.children:
             cn := get_node(child)
@@ -110,7 +104,7 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
         mut k := 1
         while k < node.children.len():
             arm_free = ir_find_free_vars_walk(node.children[k], arm_bound, arm_free, blocked_names, locals)
-            k = k + 1
+            k += 1
         return arm_free
     # a select recv arm evaluates its receive expression under the outer scope,
     # then binds its name for the arm body only.
@@ -122,7 +116,7 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
         mut k := 1
         while k < node.children.len():
             recv_free = ir_find_free_vars_walk(node.children[k], recv_bound, recv_free, blocked_names, locals)
-            k = k + 1
+            k += 1
         return recv_free
     if node.kind == "body" or node.kind == "block":
         mut scoped_bound := ir_copy_names(bound)
@@ -266,7 +260,7 @@ fn ir_tuple_use_is_whitelisted(parent: Node, name: String, is_result: Bool) -> B
             while ai < parent.children.len():
                 if ir_subtree_mentions_ident(parent.children[ai], name):
                     arg_mentions = true
-                ai = ai + 1
+                ai += 1
             return not arg_mentions
     if is_result and (parent.kind == "catch_expr" or parent.kind == "catch_block") and parent.children.len() > 1:
         operand := get_node(parent.children[0])
@@ -343,7 +337,7 @@ fn ir_tuple_call_uses_safe(node: Node, name: String, is_result: Bool) -> Bool:
                 if cn.children.len() > 0:
                     expr_idx = cn.children[0]
                 else:
-                    expr_idx = 0 - 1
+                    expr_idx = -1
             if expr_idx >= 0:
                 en := get_node(expr_idx)
                 if en.kind == "ident" and en.value == name:
@@ -418,7 +412,7 @@ fn ir_tuple_param_walk(fname: String, body_idx: Int, param: String, is_result: B
     safe := ir_tuple_uses_all_safe(body_idx, param, is_result)
     ir_tuple_walk_pair_callee = saved_pair_callee
     ir_tuple_walk_pair_returns = saved_pair_returns
-    ir_tuple_borrow_walk_active.remove(ir_tuple_borrow_walk_active.len() - 1)
+    ir_tuple_borrow_walk_active.pop()
     return safe
 
 # the walk's view of a method call whose receiver is not the tracked name
@@ -451,7 +445,7 @@ fn ir_tuple_method_call_uses_safe(idx: Int, node: Node, name: String, is_result:
                     return false
             elif not ir_tuple_uses_all_safe(expr_idx, name, is_result):
                 return false
-        ai = ai + 1
+        ai += 1
     return true
 
 # the symbol a method call lowers to, for the two shapes a borrow record can
@@ -556,7 +550,7 @@ fn ir_record_fn_borrow_params(decl_idx: Int, sym: String) -> Bool:
                 if ir_tuple_param_walk(sym, body_idx, cn.value, flavor == "result"):
                     ir_record_borrow_param(sym, pos, flavor)
                     added = true
-            pos = pos + 1
+            pos += 1
     return added
 
 # parameters of function type that a function only ever calls, or hands to a
@@ -592,7 +586,7 @@ fn ir_record_fn_closure_params(decl_idx: Int, sym: String) -> Bool:
                 if not ir_subtree_assigns_name(body_idx, name) and ir_count_name_nodes(body_idx, name) == ir_count_local_closure_uses(body_idx, name, shadowed):
                     ir_record_borrow_param(sym, pos, "closure")
                     added = true
-            pos = pos + 1
+            pos += 1
     return added
 
 # collect names bound locally inside `decl_idx` (parameters and local/pattern/
@@ -603,11 +597,8 @@ fn ir_collect_decl_shadow_names(decl_idx: Int, body_idx: Int, out: Map[String, B
     for child in get_node(decl_idx).children:
         cn := get_node(child)
         if cn.kind == "param":
-            mut pname := cn.value
-            if pname.ends_with(" mut"):
-                pname = pname.substring(0, pname.len() - 4)
-            elif pname.ends_with(" ref"):
-                pname = pname.substring(0, pname.len() - 4)
+            mut pname := cn.value.strip_suffix(" mut").unwrap_or(cn.value)
+            pname = pname.strip_suffix(" ref").unwrap_or(pname)
             if pname.len() > 0:
                 out.insert(pname, true)
     ir_collect_body_shadow_names(body_idx, out)
@@ -643,7 +634,7 @@ fn ir_count_local_closure_uses(idx: Int, name: String, shadowed: Map[String, Boo
                 arg_idx := ir_call_arg_expr_index(node.children[pos + 1])
                 arg := get_node(arg_idx)
                 if arg.kind == "ident" and arg.value == name:
-                    n = n + 1
+                    n += 1
     for child in node.children:
         n = n + ir_count_local_closure_uses(child, name, shadowed)
     return n
@@ -667,7 +658,7 @@ pub fn ir_local_closure_arg_positions(node: Node, callee_name: String) -> List[I
                 flavor = ir_borrow_param_exported[key]
             if flavor == "closure":
                 positions.push(i - 1)
-        i = i + 1
+        i += 1
     return positions
 
 # functions and plain methods that never drop a value some other owner
@@ -826,11 +817,11 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
     if recv_type == "string" or recv_type == "int" or recv_type == "float" or recv_type == "bool":
         return true
     if recv_type.starts_with("list"):
-        return ["len", "is_empty", "contains", "get", "index_of", "first", "last", "slice", "join", "push", "insert", "reverse", "sort"].contains(name)
+        return ["len", "is_empty", "contains", "get", "index_of", "first", "last", "slice", "join", "push", "insert", "reverse", "sort", "extend", "copy"].contains(name)
     if recv_type.starts_with("map"):
-        return ["len", "is_empty", "contains_key", "get", "get_default", "keys", "values"].contains(name)
+        return ["len", "is_empty", "contains_key", "get", "get_default", "keys", "values", "copy"].contains(name)
     if recv_type.starts_with("set"):
-        return ["len", "is_empty", "contains"].contains(name)
+        return ["len", "is_empty", "contains", "copy"].contains(name)
     if recv_type == "bytes":
         return ["len", "is_empty", "get", "slice"].contains(name)
     # a load releases nothing and hands nothing to another task. a store or a
@@ -891,8 +882,8 @@ fn ir_collect_tail_match_returns(match_idx: Int):
                 ir_tuple_walk_pair_returns.push(ir_unwrap_grouped(body.children[0]))
             elif body.kind != "guard" and body.kind != "block":
                 ir_tuple_walk_pair_returns.push(ir_unwrap_grouped(arm.children[j]))
-            j = j + 1
-        i = i + 1
+            j += 1
+        i += 1
 
 fn ir_unwrap_grouped(idx: Int) -> Int:
     node := get_node(idx)
@@ -924,7 +915,7 @@ fn ir_tuple_pair_block_safe(node: Node, name: String) -> Bool:
             while k < node.children.len():
                 if not ir_tuple_pair_child_safe(node.children[k], alias):
                     return false
-                k = k + 1
+                k += 1
         elif not ir_tuple_pair_child_safe(child_idx, name):
             return false
     return true
@@ -947,8 +938,8 @@ fn ir_tuple_pair_match_safe(node: Node, name: String) -> Bool:
                 return false
             if binding.len() > 0 and not ir_tuple_pair_child_safe(arm.children[j], binding):
                 return false
-            j = j + 1
-        i = i + 1
+            j += 1
+        i += 1
     return true
 
 # the walk judges a name by its parent, so a statement or an arm value that
@@ -963,12 +954,12 @@ fn ir_tuple_pair_child_safe(idx: Int, name: String) -> Bool:
 # ir_root_items unwraps `pub`, so public declarations resolve too.
 fn ir_tuple_walk_fn_decl(fname: String) -> Int:
     if ir_tuple_walk_root < 0:
-        return 0 - 1
+        return -1
     for item_idx in ir_root_items(ir_tuple_walk_root):
         item := get_node(item_idx)
         if ir_is_fn_decl_kind(item.kind) and (item.value == fname or ir_local_sym(item.value) == fname):
             return item_idx
-    return 0 - 1
+    return -1
 
 # the declared parameter a call argument lands in: a named argument by its own
 # name, a positional one by index among the param nodes. a `mut` or `ref`
@@ -988,7 +979,7 @@ fn ir_tuple_walk_param_name(decl_idx: Int, arg_pos: Int, arg_name: String) -> St
                 if cn.value.split(" ").len() > 1:
                     return ""
                 return cn.value
-            pi = pi + 1
+            pi += 1
     return ""
 
 fn ir_tuple_walk_fn_body(decl_idx: Int) -> Int:
@@ -997,7 +988,7 @@ fn ir_tuple_walk_fn_body(decl_idx: Int) -> Int:
         cn := get_node(child)
         if cn.kind == "body" and cn.children.len() > 0:
             return cn.children[0]
-    return 0 - 1
+    return -1
 
 # walk the subtree: every occurrence of ident `name` must appear as the child of
 # a whitelisted parent. any other appearance (bound, returned, matched,
@@ -1045,7 +1036,7 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
             while mi < node.children.len():
                 if not ir_tuple_uses_all_safe(node.children[mi], name, is_result):
                     return false
-                mi = mi + 1
+                mi += 1
             return true
     # an `if let` / `while let` bare binding on an OPTIONAL local is the same
     # contract as the match above: the condition reads the shell's flag, and
@@ -1064,7 +1055,7 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
                 while li < node.children.len():
                     if not ir_tuple_uses_all_safe(node.children[li], name, is_result):
                         return false
-                    li = li + 1
+                    li += 1
                 return true
     if ir_tuple_walk_pair_callee and (node.kind == "body" or node.kind == "block"):
         return ir_tuple_pair_block_safe(node, name)
@@ -1235,7 +1226,7 @@ fn ir_subtree_reads_uncounted(idx: Int, params: List[String]) -> Bool:
         if not skip_callee:
             if not ir_subtree_reads_uncounted(node.children[i], params):
                 return false
-        i = i + 1
+        i += 1
     return true
 
 # true when a node's packed value string ("item, i", "x mut") names `name`.
@@ -1271,9 +1262,9 @@ pub fn ir_later_operands_drop(exprs: List[Int]) -> List[Bool]:
     mut i := exprs.len() - 1
     while i >= 0:
         out[i] = drops
-        if not drops and exprs[i] >= 0 and not ir_subtree_keeps_storage(exprs[i], 0 - 1, 0 - 1):
+        if not drops and exprs[i] >= 0 and not ir_subtree_keeps_storage(exprs[i], -1, -1):
             drops = true
-        i = i - 1
+        i -= 1
     return out
 
 # true when calling the callee at callee_idx can run user code. a bare name
@@ -1376,7 +1367,7 @@ pub struct LambdaParts:
 pub fn ir_collect_lambda_parts(idx: Int) -> LambdaParts:
     mut params: List[String] := []
     mut param_types: List[String] := []
-    mut body_idx := 0 - 1
+    mut body_idx := -1
     mut ret_kind := ""
     mut ret_inner := ""
     mut i := 0
@@ -1384,10 +1375,7 @@ pub fn ir_collect_lambda_parts(idx: Int) -> LambdaParts:
         child := node_child(idx, i)
         cn := get_node(child)
         if cn.kind == "param":
-            mut pname := cn.value
-            if pname.ends_with(" mut"):
-                pname = pname.substring(0, pname.len() - 4)
-            params.push(pname)
+            params.push(cn.value.strip_suffix(" mut").unwrap_or(cn.value))
             param_types.push(ir_extract_param_type(child))
         elif cn.kind == "body" or cn.kind == "block":
             body_idx = child
@@ -1395,7 +1383,7 @@ pub fn ir_collect_lambda_parts(idx: Int) -> LambdaParts:
             if cn.children.len() > 0:
                 ret_kind = ir_resolve_type_node(cn.children[0])
                 ret_inner = ir_optional_inner_type_of_node(cn.children[0])
-        i = i + 1
+        i += 1
     mut captures: List[String] := []
     if body_idx >= 0:
         captures = ir_find_free_vars(body_idx, params)
@@ -1478,7 +1466,7 @@ fn ir_same_pure_read(a_idx: Int, b_idx: Int) -> Bool:
     while i < a.children.len():
         if not ir_same_pure_read(a.children[i], b.children[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # the delta in a value expression of the form `m[k] + d`, where `m[k]` reads
@@ -1486,18 +1474,18 @@ fn ir_same_pure_read(a_idx: Int, b_idx: Int) -> Bool:
 pub fn ir_upsert_delta_idx(map_idx: Int, key_idx: Int, value_idx: Int) -> Int:
     value := get_node(value_idx)
     if value.kind != "binary" or value.value != "add" or value.children.len() < 2:
-        return 0 - 1
+        return -1
     read := get_node(value.children[0])
     if read.kind != "index" or read.children.len() < 2:
-        return 0 - 1
+        return -1
     if not ir_same_pure_read(read.children[0], map_idx):
-        return 0 - 1
+        return -1
     if not ir_same_pure_read(read.children[1], key_idx):
-        return 0 - 1
+        return -1
     if not ir_pure_read_expr(value.children[1]):
-        return 0 - 1
+        return -1
     if ir_checked_index_type(value.children[0]) != "int":
-        return 0 - 1
+        return -1
     return value.children[1]
 
 # the one statement a branch body holds, unwrapping block wrappers, or -1
@@ -1506,7 +1494,7 @@ pub fn ir_single_stmt(idx: Int) -> Int:
     kind := node_kind(idx)
     if kind == "block" or kind == "then" or kind == "else" or kind == "body":
         if node_child_count(idx) != 1:
-            return 0 - 1
+            return -1
         return ir_single_stmt(node_child(idx, 0))
     return idx
 
@@ -1531,12 +1519,12 @@ fn ir_stores_map_slot(stmt: Node, map_idx: Int, key_idx: Int, op: String) -> Boo
 # the value `m.insert(k, v)` stores, for this map and key, or -1.
 fn ir_inserted_map_value(stmt: Node, map_idx: Int, key_idx: Int) -> Int:
     if stmt.kind != "method_call" or ir_plain_method_name(stmt.value) != "insert" or stmt.children.len() != 3:
-        return 0 - 1
+        return -1
     if not ir_same_pure_read(stmt.children[0], map_idx):
-        return 0 - 1
+        return -1
     arg_key := ir_method_call_arg_expr(stmt, 0)
     if arg_key < 0 or not ir_same_pure_read(arg_key, key_idx):
-        return 0 - 1
+        return -1
     return ir_method_call_arg_expr(stmt, 1)
 
 # the delta the update arm adds to `m[k]`, or -1 when the arm is not an
@@ -1548,17 +1536,17 @@ pub fn ir_count_update_delta(stmt_idx: Int, map_idx: Int, key_idx: Int) -> Int:
         value_idx = stmt.children[1]
     if value_idx >= 0:
         if ir_fused_add_declines(c_get_expr_type(value_idx)):
-            return 0 - 1
+            return -1
         return ir_upsert_delta_idx(map_idx, key_idx, value_idx)
     if not ir_stores_map_slot(stmt, map_idx, key_idx, "+="):
-        return 0 - 1
+        return -1
     target_idx := stmt.children[0]
     if ir_checked_index_type(target_idx) != "int":
-        return 0 - 1
+        return -1
     if ir_fused_add_declines(c_get_expr_type(target_idx)):
-        return 0 - 1
+        return -1
     if not ir_pure_read_expr(stmt.children[1]):
-        return 0 - 1
+        return -1
     return stmt.children[1]
 
 # the value the insert arm stores under `m[k]`, or -1.
@@ -1568,9 +1556,9 @@ pub fn ir_count_insert_value(stmt_idx: Int, map_idx: Int, key_idx: Int) -> Int:
     if value_idx < 0 and ir_stores_map_slot(stmt, map_idx, key_idx, "="):
         value_idx = stmt.children[1]
     if value_idx < 0 or not ir_pure_read_expr(value_idx):
-        return 0 - 1
+        return -1
     if ir_fused_add_declines(c_get_expr_type(value_idx)):
-        return 0 - 1
+        return -1
     return value_idx
 
 # whether `idx` is a length: a `.len()` call, or a local bound once to one.
@@ -1638,7 +1626,7 @@ fn ir_counter_step_node(idx: Int, name: String, dir: String) -> Int:
         return idx
     if n.value == "=" and ir_is_counter_step_sum(rhs, name, dir):
         return n.children[1]
-    return 0 - 1
+    return -1
 
 # the statements of a block, or the node alone when it is one statement. an
 # `if` branch is a `then` holding one `block`, which runs the same
@@ -1681,9 +1669,9 @@ fn ir_mark_counter_uses(body_idx: Int, step: Int, name: String, dir: String):
             mut j := 0
             while j < k:
                 ir_mark_counter_sums(stmts[j], name, dir)
-                j = j + 1
+                j += 1
             return
-        k = k + 1
+        k += 1
 
 # mark the step an `if` branch takes on a name its condition bounds the way
 # a while condition does (ir_counter_candidates). with `x > e` true on the
@@ -1718,16 +1706,16 @@ pub fn ir_mark_guarded_steps(cond_idx: Int, body_idx: Int):
 fn ir_counter_assignments(idx: Int, name: String, dir: String, nested: Bool, out: List[Int]):
     n := get_node(idx)
     if ir_is_binding_kind(n.kind) and ir_binding_name(n) == name:
-        out.push(0 - 1)
+        out.push(-1)
     if (n.kind == "pat_binding" or n.kind == "param") and n.value == name:
-        out.push(0 - 1)
+        out.push(-1)
     if n.kind == "for" or n.kind == "for_stmt":
         names := ir_for_binding_names(n)
         if names.value_name == name or names.index_name == name:
-            out.push(0 - 1)
+            out.push(-1)
     if n.kind == "assignment" and n.children.len() == 2 and node_kind(n.children[0]) == "ident" and node_value(n.children[0]) == name:
         if nested:
-            out.push(0 - 1)
+            out.push(-1)
         else:
             out.push(ir_counter_step_node(idx, name, dir))
     inner := nested or n.kind == "lambda" or n.kind == "while" or n.kind == "while_stmt" or n.kind == "while_let" or n.kind == "for" or n.kind == "for_stmt"
@@ -1791,7 +1779,7 @@ pub fn ir_mark_index_offsets():
                 lit := get_node(offset.children[1])
                 if lit.kind == "int_lit" and lit.value.len() < 10:
                     ir_index_offset_targets.insert(n.children[1], n.children[0])
-        idx = idx + 1
+        idx += 1
     ir_index_offsets_scanned = end
 
 ## index offset unchecked.

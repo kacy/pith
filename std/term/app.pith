@@ -98,10 +98,8 @@ pub fn batch[M](cmds: List[Cmd[M]]) -> Cmd[M]:
     for c in cmds:
         if c.stop:
             stop = true
-        for r in c.runs:
-            runs.push(r)
-        for t in c.timers:
-            timers.push(t)
+        runs.extend(c.runs)
+        timers.extend(c.timers)
     return Cmd(stop: stop, runs: runs, timers: timers)
 
 # a terminal application. implement this for your model struct; the
@@ -170,18 +168,18 @@ pub fn render_diff(prev: List[String], frame: String, full: Bool) -> (String, Li
         mut i := 0
         while i < next_lines.len():
             parts.push(ansi.cursor_to(0, i) + next_lines[i])
-            i = i + 1
+            i += 1
         return (parts.join(""), next_lines)
     mut i := 0
     while i < next_lines.len():
         changed := i >= prev.len() or prev[i] != next_lines[i]
         if changed:
             parts.push(ansi.cursor_to(0, i) + ansi.clear_line() + next_lines[i])
-        i = i + 1
+        i += 1
     mut j := next_lines.len()
     while j < prev.len():
         parts.push(ansi.cursor_to(0, j) + ansi.clear_line())
-        j = j + 1
+        j += 1
     return (parts.join(""), next_lines)
 
 # ---------------------------------------------------------------
@@ -208,11 +206,11 @@ fn interpret[A: App](application: A, first: Cmd[A.Msg], eng: Engine[A.Msg], now:
     mut steps := 0
     mut i := 0
     while i < pending.len() and not eng.stopped:
-        steps = steps + 1
+        steps += 1
         if steps > max_chain:
             return
         f := pending[i]
-        i = i + 1
+        i += 1
         cmd := application.update(f())
         absorb(cmd, eng, now, pending)
 
@@ -221,8 +219,7 @@ fn interpret[A: App](application: A, first: Cmd[A.Msg], eng: Engine[A.Msg], now:
 fn absorb[M](cmd: Cmd[M], eng: Engine[M], now: Int, pending: List[fn() -> M]):
     if cmd.stop:
         eng.stopped = true
-    for r in cmd.runs:
-        pending.push(r)
+    pending.extend(cmd.runs)
     for spec in cmd.timers:
         eng.timer_specs.push(spec)
         eng.timer_due.push(now + spec.ms)
@@ -238,13 +235,13 @@ fn fire_due[A: App](application: A, eng: Engine[A.Msg], now: Int, max_chain: Int
             cmd := application.update(mk(now))
             if spec.repeat:
                 eng.timer_due[i] = now + spec.ms
-                i = i + 1
+                i += 1
             else:
                 eng.timer_specs.remove(i)
                 eng.timer_due.remove(i)
             interpret(application, cmd, eng, now, max_chain)
         else:
-            i = i + 1
+            i += 1
 
 # ---------------------------------------------------------------
 # the loop, headless and real
@@ -390,7 +387,7 @@ impl App for Probe:
     fn update(msg: ProbeMsg) -> Cmd[ProbeMsg]:
         match msg:
             ProbeMsg.Bump =>
-                self.count = self.count + 1
+                self.count += 1
             ProbeMsg.Double =>
                 self.count = self.count * 2
                 return emit(ProbeMsg.Bump)

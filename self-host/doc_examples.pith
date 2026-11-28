@@ -91,7 +91,7 @@ pub fn pith_examples(source: String) -> List[Example]:
 # word `n` of an info string, counted from 0, or "" past the last.
 fn info_word(info: String, n: Int) -> String:
     # split drops the empty strings between repeated spaces
-    words := info.replace(chr(9), " ").split(" ")
+    words := info.replace("\t", " ").split(" ")
     if n < words.len():
         return words[n]
     return ""
@@ -235,7 +235,7 @@ fn bare_signature(lines: List[String], i: Int) -> Bool:
 fn prepare(code: String) -> Prepared:
     mut lines := strings.split_keep_empty(code, "\n")
     if lines.len() > 0 and lines[lines.len() - 1] == "":
-        lines.remove(lines.len() - 1)
+        lines.pop()
     mut margin := 1000000
     for line in lines:
         if not is_blank(line):
@@ -312,8 +312,7 @@ pub fn check_examples(path: String, source: String) -> DocReport:
         errors := check_one(context, example)
         if errors.len() > 0:
             report.failed += 1
-            for line in errors:
-                report.errors.push(line)
+            report.errors.extend(errors)
     clear_source_overlay(entry)
     return report
 
@@ -482,18 +481,16 @@ fn std_modules(root: String) -> Map[String, String]:
     if root == "":
         return found
     mut pending := ["std"]
-    while pending.len() > 0:
-        module_dir := pending[pending.len() - 1]
-        pending.remove(pending.len() - 1)
+    while let module_dir = pending.pop():
         for name in list_dir(root + "/" + module_dir):
             full := root + "/" + module_dir + "/" + name
             if dir_exists(full):
                 pending.push(module_dir + "/" + name)
-            elif name.ends_with(".pith"):
-                short := name.substring(0, name.len() - 5)
-                if found.contains_key(short):
-                    shared[short] = true
-                found[short] = module_dir + "/" + short
+            else:
+                if let short = name.strip_suffix(".pith"):
+                    if found.contains_key(short):
+                        shared[short] = true
+                    found[short] = module_dir + "/" + short
     for name in shared.keys():
         found.remove(name)
     return found

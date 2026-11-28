@@ -157,8 +157,7 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
         inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0), rest)
         if inner.0:
             witness.push("_")
-            for w in inner.1:
-                witness.push(w)
+            witness.extend(inner.1)
         return (inner.0, witness)
     mut ctors: List[String] := []
     mut ctor_types: List[List[Int]] := []
@@ -179,10 +178,8 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
     for ctor, ci in ctors:
         fields := ctor_types[ci]
         mut sub_types: List[Int] := []
-        for f in fields:
-            sub_types.push(f)
-        for t in rest:
-            sub_types.push(t)
+        sub_types.extend(fields)
+        sub_types.extend(rest)
         inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len()), sub_types)
         if inner.0:
             mut args: List[String] := []
@@ -258,15 +255,14 @@ fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String,
             # a sub-pattern count the checker already refused reads as all
             # wildcards, so the rows keep one shape
             if pat.children.len() == arity:
-                for c in pat.children:
-                    next.push(c)
+                next.extend(pat.children)
             else:
                 wild = true
     if wild and form != "default":
         mut k := 0
         while k < arity:
-            next.push(0 - 1)
-            k = k + 1
+            next.push(-1)
+            k += 1
     for c, ci in row:
         if ci > 0:
             next.push(c)

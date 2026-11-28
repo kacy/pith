@@ -285,16 +285,16 @@ impl TerminalRenderer:
                 self.blank_due = true
             Tag.BlockQuote =>
                 self.end_implicit()
-                self.frames.remove(self.frames.len() - 1)
+                self.frames.pop()
                 self.blank_due = true
             Tag.CodeBlock(info) =>
                 return
             Tag.List(start, tight) =>
-                self.lists.remove(self.lists.len() - 1)
+                self.lists.pop()
                 self.blank_due = true
             Tag.Item =>
                 self.end_implicit()
-                self.frames.remove(self.frames.len() - 1)
+                self.frames.pop()
                 # the items of a tight list follow each other directly
                 if self.lists.len() > 0 and self.lists[self.lists.len() - 1].tight:
                     self.blank_due = false
@@ -324,7 +324,7 @@ impl TerminalRenderer:
                 self.inline_open = false
             Tag.FootnoteDefinition(label) =>
                 self.end_implicit()
-                self.frames.remove(self.frames.len() - 1)
+                self.frames.pop()
                 self.blank_due = true
 
     # the frame of a new list item: its bullet or number, then as many
@@ -389,8 +389,8 @@ impl TerminalRenderer:
     fn end_link():
         url := self.link_urls[self.link_urls.len() - 1]
         start := self.link_starts[self.link_starts.len() - 1]
-        self.link_urls.remove(self.link_urls.len() - 1)
-        self.link_starts.remove(self.link_starts.len() - 1)
+        self.link_urls.pop()
+        self.link_starts.pop()
         if url == "":
             return
         if start >= 0:
@@ -600,8 +600,7 @@ fn wrap(pieces: List[Piece], room: Int) -> List[List[Piece]]:
         if used + gap + word.cells <= room:
             if gap > 0:
                 line.push(Piece(text: " ", style: space_style(line, word)))
-            for piece in word.pieces:
-                line.push(piece)
+            line.extend(word.pieces)
             used += gap + word.cells
         elif word.cells <= room:
             lines.push(line)
@@ -668,7 +667,7 @@ fn code_lines(code: String, pith: Bool, style: String) -> List[List[Piece]]:
         add_code(lines, code, style)
     # the newline that ends the block's last line starts no line of its own
     if lines.len() > 1 and lines[lines.len() - 1].len() == 0:
-        lines.remove(lines.len() - 1)
+        lines.pop()
     return lines
 
 fn add_code(lines: List[List[Piece]], content: String, style: String):
@@ -677,7 +676,7 @@ fn add_code(lines: List[List[Piece]], content: String, style: String):
         if k > 0:
             lines.push([])
         if part != "":
-            lines[lines.len() - 1].push(Piece(text: visible(part.replace(chr(9), "    ")), style: style))
+            lines[lines.len() - 1].push(Piece(text: visible(part.replace("\t", "    ")), style: style))
 
 ## the terminal style of a highlight span's kind.
 fn span_style(kind: String) -> String:
@@ -755,7 +754,7 @@ fn aligned(content: String, cells: Int, room: Int, alignment: Alignment) -> Stri
 ## inline text made safe for a terminal: a tab or a line break is a space,
 ## and other control characters are visible.
 fn inline_text(content: String) -> String:
-    return visible(content.replace(chr(9), " ").replace(chr(10), " ").replace(chr(13), " "))
+    return visible(content.replace("\t", " ").replace("\n", " ").replace("\r", " "))
 
 ## `content` with every c0 control character in caret notation,
 ## `^[` for escape and `^?` for delete, and every c1 control as U+FFFD, so
@@ -791,7 +790,7 @@ fn visible(content: String) -> String:
 
 # the first word of an info string, which names the block's language.
 fn first_word(info: String) -> String:
-    words := info.replace(chr(9), " ").split(" ")
+    words := info.replace("\t", " ").split(" ")
     if words.len() == 0:
         return ""
     return words[0]

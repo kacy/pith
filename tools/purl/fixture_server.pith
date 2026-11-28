@@ -109,7 +109,7 @@ fn route(req: HttpRequestBytes) -> HttpResponse:
         mut i := 0
         while i < 4096:
             buf.write(chunk) catch 0
-            i = i + 1
+            i += 1
         return http.response(200).content_type("application/octet-stream").bytes_body(buf.bytes())
 
     if path == "/etag":
@@ -134,8 +134,8 @@ fn route(req: HttpRequestBytes) -> HttpResponse:
             return http.text(200, "digest-ok-" + algo)
         return http.text(401, "digest mismatch").header("WWW-Authenticate", challenge)
 
-    if path.starts_with("/item/"):
-        return http.text(200, "item=" + path.substring(6, path.len()))
+    if let rest = path.strip_prefix("/item/"):
+        return http.text(200, "item=" + rest)
 
     if path == "/slow":
         time.delay(350)
@@ -170,11 +170,10 @@ fn route(req: HttpRequestBytes) -> HttpResponse:
         range_hdr := req.header_or("Range", "")
         if range_hdr.starts_with("bytes="):
             spec := range_hdr.substring(6, range_hdr.len())
-            dash := spec.index_of("-")
-            if dash >= 0:
-                start := parse_int(spec.substring(0, dash)) catch 0
+            if let parts = spec.split_once("-"):
+                start := parse_int(parts.0) catch 0
                 mut end_idx := full.len()
-                end_text := spec.substring(dash + 1, spec.len()).trim()
+                end_text := parts.1.trim()
                 if end_text != "":
                     end_idx = (parse_int(end_text) catch (full.len() - 1)) + 1
                 if start >= 0 and start < full.len() and end_idx <= full.len() and end_idx > start:
@@ -301,7 +300,7 @@ fn serve_socks5_conn(client_fd: Int, req_user: String, req_pass: String, wg: Wai
         mut zi := 0
         while zi < 6:
             fail_rep.write_byte(0) catch 0
-            zi = zi + 1
+            zi += 1
         stream.write_all_bytes(fail_rep.bytes()) catch 0
         return 1
     up := up_res.ok
@@ -317,7 +316,7 @@ fn serve_socks5_conn(client_fd: Int, req_user: String, req_pass: String, wg: Wai
     mut zj := 0
     while zj < 6:
         ok_rep.write_byte(0) catch 0
-        zj = zj + 1
+        zj += 1
     stream.write_all_bytes(ok_rep.bytes()) catch 0
 
     t1 := spawn relay_fd(client_fd, up.fd)
@@ -354,7 +353,7 @@ fn main() -> Int!:
             client := listener.accept_fd()!
             wg.add(1)
             spawn serve_http_conn(client, wg)
-            served = served + 1
+            served += 1
         wg.wait()
         return 0
 
@@ -366,7 +365,7 @@ fn main() -> Int!:
             client := tcp_accept(fd)!
             wg.add(1)
             spawn serve_http_conn(client, wg)
-            served = served + 1
+            served += 1
         wg.wait()
         tcp_close(fd)
         return 0
@@ -378,7 +377,7 @@ fn main() -> Int!:
             client := tcp_accept(fd)!
             tcp_set_timeout(client, 5000)
             http.serve_connection_fd(client, proxy_route) catch 0
-            served = served + 1
+            served += 1
         tcp_close(fd)
         return 0
 
@@ -395,7 +394,7 @@ fn main() -> Int!:
             client := tcp_accept(fd)!
             wg.add(1)
             spawn serve_socks5_conn(client, req_user, req_pass, wg)
-            served = served + 1
+            served += 1
         wg.wait()
         tcp_close(fd)
         return 0
@@ -407,7 +406,7 @@ fn main() -> Int!:
             client := tcp_accept(fd)!
             tcp_set_timeout(client, 5000)
             h2server.serve_h2c_connection(client, route)
-            served = served + 1
+            served += 1
         tcp_close(fd)
         return 0
 
@@ -426,7 +425,7 @@ fn main() -> Int!:
         mut served := 0
         while served < max_conns:
             conn_res := tls.accept(listener)
-            served = served + 1
+            served += 1
             if conn_res.is_err:
                 continue
             conn := conn_res.ok

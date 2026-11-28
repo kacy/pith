@@ -30,7 +30,7 @@ fn le_int(value: Int, width: Int) -> Bytes:
     mut i := 0
     while i < width:
         out.write_byte(bits.band(bits.shr(value, i * 8), 255)) catch 0
-        i = i + 1
+        i += 1
     result := out.bytes()
     out.free()
     return result
@@ -41,7 +41,7 @@ fn xor_bytes(a: Bytes, b: Bytes) -> Bytes:
     mut i := 0
     while i < bytes.len(a):
         out.write_byte(bits.xor(bytes.get(a, i), bytes.get(b, i))) catch 0
-        i = i + 1
+        i += 1
     result := out.bytes()
     out.free()
     return result
@@ -63,7 +63,7 @@ impl Reader:
         if self.remaining() < 1:
             return 0
         v := bytes.get(self.data, self.pos)
-        self.pos = self.pos + 1
+        self.pos += 1
         return v
 
     fn le(width: Int) -> Int:
@@ -74,7 +74,7 @@ impl Reader:
         mut i := 0
         while i < width:
             value = bits.bor(value, bits.shl(bytes.get(self.data, self.pos + i), i * 8))
-            i = i + 1
+            i += 1
         self.pos = self.pos + width
         return value
 
@@ -100,7 +100,7 @@ impl Reader:
         if first == 254:
             if self.remaining() < 8:
                 self.pos = self.data.len()
-                return 0 - 1
+                return -1
             return self.le(8)
         return 0
 
@@ -117,11 +117,11 @@ impl Reader:
     fn cstring() -> String!:
         start := self.pos
         while self.pos < self.data.len() and bytes.get(self.data, self.pos) != 0:
-            self.pos = self.pos + 1
+            self.pos += 1
         if self.pos >= self.data.len():
             fail "mysql: unterminated cstring"
         s := bytes.to_string_utf8(bytes.slice(self.data, start, self.pos))!
-        self.pos = self.pos + 1
+        self.pos += 1
         return s
 
 # --- connection ---
@@ -321,7 +321,7 @@ pub fn connect_tls(host: String, port: Int, user: String, password: String, data
     mut reserved := 0
     while reserved < 23:
         ssl.write_byte(0) catch 0
-        reserved = reserved + 1
+        reserved += 1
     sent := conn.send_packet(1, ssl.take_bytes())
     if sent.is_err:
         conn.close()
@@ -366,7 +366,7 @@ impl Conn:
         mut reserved := 0
         while reserved < 23:
             out.write_byte(0) catch 0
-            reserved = reserved + 1
+            reserved += 1
         out.write(user_bytes) catch 0
         out.write_byte(bytes.len(scramble)) catch 0
         out.write(scramble) catch 0
@@ -383,7 +383,7 @@ impl Conn:
         mut rounds := 0
         mut switched := false
         while true:
-            rounds = rounds + 1
+            rounds += 1
             if rounds > MAX_AUTH_ROUNDS:
                 fail "mysql: auth exchange exceeded maximum rounds"
             reply := self.read_packet()!
@@ -486,7 +486,7 @@ impl Iterator for Rows:
         if self.pos >= self.rows.len():
             return none
         row := self.rows[self.pos]
-        self.pos = self.pos + 1
+        self.pos += 1
         return row
 
 # a column's name and mysql type code, the two fields we need from a column
@@ -540,7 +540,7 @@ pub fn query(conn: Conn, text: String) -> Rows!:
         def := read_column_def(conn)!
         names.push(def.name)
         types.push(def.kind)
-        c = c + 1
+        c += 1
 
     eof_cols := conn.read_packet()!
     if bytes.len(eof_cols) > 0 and bytes.get(eof_cols, 0) == 255:
@@ -568,7 +568,7 @@ pub fn query(conn: Conn, text: String) -> Rows!:
                 values.push(sql.null_value())
             else:
                 values.push(decode_value(r.lenenc_str()!, types[i]))
-            i = i + 1
+            i += 1
         rows.push(sql.row(values, names))
 
 # decode a text value by its mysql column type.
@@ -638,7 +638,7 @@ fn skip_defs(conn: Conn, count: Int) -> Bool!:
     mut i := 0
     while i < count:
         conn.read_packet()!
-        i = i + 1
+        i += 1
     conn.read_packet()!
     return true
 
@@ -723,13 +723,13 @@ fn build_execute(stmt: Stmt, params: List[String]) -> Bytes:
         mut i := 0
         while i < null_bytes:
             out.write_byte(0) catch 0
-            i = i + 1
+            i += 1
         out.write_byte(1) catch 0
         mut j := 0
         while j < stmt.num_params:
             out.write_byte(253) catch 0
             out.write_byte(0) catch 0
-            j = j + 1
+            j += 1
         for p in params:
             value := bytes.from_string_utf8(p)
             out.write(lenenc_bytes(bytes.len(value))) catch 0
@@ -773,7 +773,7 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         def := read_column_def(conn)!
         names.push(def.name)
         types.push(def.kind)
-        c = c + 1
+        c += 1
     eof_bin := conn.read_packet()!
     if bytes.len(eof_bin) > 0 and bytes.get(eof_bin, 0) == 255:
         fail "mysql: {err_text(eof_bin)}"
@@ -808,7 +808,7 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
                 values.push(sql.null_value())
             else:
                 values.push(decode_binary(r, types[column])!)
-            column = column + 1
+            column += 1
         rows.push(sql.row(values, names))
 
 # run a prepared statement, binding `params`, and collect its rows.
@@ -878,7 +878,7 @@ pub fn pool(host: String, port: Int, user: String, password: String, database: S
     mut i := 0
     while i < cap:
         slots.send(true)
-        i = i + 1
+        i += 1
     return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.

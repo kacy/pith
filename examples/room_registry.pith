@@ -18,7 +18,6 @@
 # for, and doing it by hand means holding every task handle and remembering to
 # await them all even after one has failed.
 
-import std.collections as collections
 import std.concurrent as concurrent
 import std.time as time
 
@@ -47,9 +46,7 @@ FLUSH_PERMITS := 2
 # the two members.
 fn join(room_name: String, member: String):
     locked rooms_mu:
-        room := rooms.get(room_name).unwrap_or(Room(room_name, []))
-        room.members.push(member)
-        rooms[room_name] = room
+        rooms.get_or_insert(room_name, Room(room_name, [])).members.push(member)
     # compare_set in a loop, not store(load() + 1): between a load and a store
     # another task can bump the same counter, and that increment would be lost.
     mut settled := false
@@ -62,7 +59,7 @@ fn join(room_name: String, member: String):
 fn members_of(room_name: String) -> List[String]:
     locked rooms_mu:
         room := rooms.get(room_name).unwrap_or(Room(room_name, []))
-        return collections.copy_list(room.members)
+        return room.members.copy()
 
 fn room_names() -> List[String]:
     locked rooms_mu:

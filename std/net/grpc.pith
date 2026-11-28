@@ -185,10 +185,8 @@ impl Conn:
         locked self.credentials_mu:
             if self.credentials.len() == 0:
                 return extra
-            for item in self.credentials:
-                out.push(item)
-        for item in extra:
-            out.push(item)
+            out.extend(self.credentials)
+        out.extend(extra)
         return out
 
     # run a unary rpc over this channel. `full_method` is "/package.Service/Method"
@@ -212,7 +210,7 @@ impl Conn:
                 return result.ok
             if not retryable_code(result.err.status):
                 fail result.err
-            tries = tries + 1
+            tries += 1
             if tries >= policy.attempts:
                 fail result.err
             sleep(policy.delay_ms(tries))
@@ -323,8 +321,7 @@ fn with_metadata(base: List[hpack.HeaderField], extra: List[String]) -> List[hpa
     if extra.len() == 0:
         return base
     mut fields: List[hpack.HeaderField] := []
-    for f in base:
-        fields.push(f)
+    fields.extend(base)
     mut i := 0
     while i + 1 < extra.len():
         fields.push(hpack.header_field(extra[i], extra[i + 1]))
@@ -338,8 +335,7 @@ fn with_timeout_header(fields: List[hpack.HeaderField], timeout_ms: Int) -> List
     if timeout_ms <= 0:
         return fields
     mut out: List[hpack.HeaderField] := []
-    for f in fields:
-        out.push(f)
+    out.extend(fields)
     out.push(hpack.header_field("grpc-timeout", format_grpc_timeout(timeout_ms)))
     return out
 
@@ -374,7 +370,7 @@ pub fn parse_grpc_timeout(text: String) -> Int?:
         if c < 48 or c > 57:
             return none
         value = (value * 10) + (c - 48)
-        i = i + 1
+        i += 1
     unit := raw[raw.len() - 1]
     if unit == 72: # 'H'
         return value * 3600000
@@ -404,8 +400,7 @@ fn transport_error(detail: String) -> GrpcError:
 # this trace. builds a fresh list rather than pushing onto the shared cached one.
 fn headers_with_traceparent(ctx: trace.SpanContext) -> List[hpack.HeaderField]:
     mut fields: List[hpack.HeaderField] := []
-    for f in grpc_headers():
-        fields.push(f)
+    fields.extend(grpc_headers())
     fields.push(hpack.header_field("traceparent", trace.format_traceparent(ctx)))
     return fields
 
@@ -527,7 +522,7 @@ fn percent_encode(text: String) -> String:
             out.write_byte(37)
             out.write_byte(hex_digits[code / 16])
             out.write_byte(hex_digits[code % 16])
-        i = i + 1
+        i += 1
     # every byte written above is printable ascii or an ascii escape, so the
     # decode cannot fail; an empty result would be a visible total failure
     # rather than a silently wrong encoding.
@@ -552,10 +547,10 @@ fn percent_decode(text: String) -> String:
                 i = i + 3
             else:
                 parts.push(text[i])
-                i = i + 1
+                i += 1
         else:
             parts.push(text[i])
-            i = i + 1
+            i += 1
     return parts.join("")
 
 fn percent_nibble(c: String) -> Int:
@@ -565,7 +560,7 @@ fn percent_nibble(c: String) -> Int:
         return ord(c) - 97 + 10
     if c >= "A" and c <= "F":
         return ord(c) - 65 + 10
-    return 0 - 1
+    return -1
 
 # parse a decimal grpc-status value; an empty or non-numeric value reads as 0.
 # an absurdly large value that would overflow i64 reads as UNKNOWN (2).
@@ -581,7 +576,7 @@ fn parse_status(text: String) -> Int:
         if value > (9223372036854775807 - digit) / 10:
             return 2
         value = (value * 10) + digit
-        i = i + 1
+        i += 1
     return value
 
 # the value of a header field by name, or "" when absent.
@@ -1258,7 +1253,7 @@ pub fn dial_pool(host: String, port: Int, n: Int) -> PoolConn!:
     mut i := 0
     while i < n:
         conns.push(dial(host, port)!)
-        i = i + 1
+        i += 1
     return PoolConn(conns: conns, next: 0)
 
 # like dial_pool but dialing each channel with the caller's tls `config` (which
@@ -1270,7 +1265,7 @@ pub fn dial_pool_with_config(host: String, port: Int, n: Int, config: tls.Config
     mut i := 0
     while i < n:
         conns.push(dial_with_config(host, port, config)!)
-        i = i + 1
+        i += 1
     return PoolConn(conns: conns, next: 0)
 
 # --- server ---
@@ -1326,9 +1321,9 @@ fn is_reserved_metadata_key(name: String) -> Bool:
 fn request_metadata(req: http.HttpRequestBytes) -> Map[String, String]:
     mut out: Map[String, String] := {}
     fields := req.header_fields()
-    for name in fields:
+    for name, val in fields:
         if not is_reserved_metadata_key(name):
-            out.insert(name, fields[name])
+            out.insert(name, val)
     return out
 
 # the request's grpc-timeout in milliseconds, or none when the header is
@@ -1528,7 +1523,7 @@ pub fn bearer_token(metadata: Map[String, String]) -> String:
             got = got + 32
         if got != bit_and(ord(expected[position]), 255):
             return ""
-        position = position + 1
+        position += 1
     return value.substring(7, value.len())
 
 ## an interceptor that spends one token from `limiter` per call and answers
@@ -1813,8 +1808,7 @@ impl GrpcStream:
             self.stream.send_trailers(grpc_status_fields(status, message))
             return
         mut fields := grpc_response_fields()
-        for f in grpc_status_fields(status, message):
-            fields.push(f)
+        fields.extend(grpc_status_fields(status, message))
         self.stream.send_headers(fields, true)
 
     # end the rpc with grpc-status 0 (OK).
@@ -1864,7 +1858,7 @@ pub fn streams_closed_by_shutdown() -> Int:
 fn register_live_stream(call: GrpcStream) -> Int:
     locked live_mu:
         id := next_live_id
-        next_live_id = next_live_id + 1
+        next_live_id += 1
         live_streams.insert(id, call)
         return id
 
@@ -1872,8 +1866,7 @@ fn register_live_stream(call: GrpcStream) -> Int:
 # is what a handler that outlived the deadline finds on its way out.
 fn forget_live_stream(id: Int):
     locked live_mu:
-        if live_streams.contains_key(id):
-            live_streams.remove(id)
+        live_streams.remove(id)
 
 # take every held rpc out of the registry and end it with `status`. taking them
 # out first means a second sweep finds nothing, and finishing them outside the
@@ -1882,8 +1875,8 @@ fn forget_live_stream(id: Int):
 fn close_live_streams(status: Int, message: String) -> Int:
     mut doomed: List[GrpcStream] := []
     locked live_mu:
-        for id in live_streams.keys():
-            doomed.push(live_streams[id])
+        for _, val in live_streams:
+            doomed.push(val)
         empty: Map[Int, GrpcStream] := {}
         live_streams = empty
         closed_by_shutdown = closed_by_shutdown + doomed.len()
@@ -2121,7 +2114,7 @@ test "the circuit counts server faults and ignores caller faults":
     mut i := 0
     while i < 5:
         assert(guarded("/x.T/BadArg", bytes.empty()).is_err)
-        i = i + 1
+        i += 1
     assert(guarded("/x.T/Echo", bytes.empty()).is_ok)
     # two server faults reach the threshold and open the circuit
     assert(guarded("/x.T/Boom", bytes.empty()).is_err)

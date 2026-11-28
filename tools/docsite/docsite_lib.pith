@@ -44,9 +44,9 @@ fn indent_width(line: String) -> Int:
     mut width := 0
     while width < line.len():
         character := line[width]
-        if character != " " and character != chr(9):
+        if character != " " and character != "\t":
             return width
-        width = width + 1
+        width += 1
     return width
 
 # strip a comment line's leading markers, leaving an empty string for a bare
@@ -58,9 +58,9 @@ fn strip_comment_marker(line: String) -> String:
     trimmed := line.trim()
     mut i := 0
     while i < trimmed.len() and trimmed[i] == "#":
-        i = i + 1
+        i += 1
     if i < trimmed.len() and trimmed[i] == " ":
-        i = i + 1
+        i += 1
     return trimmed.substring(i, trimmed.len())
 
 fn is_comment_line(line: String) -> Bool:
@@ -92,7 +92,7 @@ fn split_on_dash(text: String) -> (String, String):
                 return (text.substring(0, i).trim(), text.substring(i + 5, text.len()).trim())
             if i + 3 <= text.len() and text.substring(i, i + 3) == " - ":
                 return (text.substring(0, i).trim(), text.substring(i + 3, text.len()).trim())
-        i = i + 1
+        i += 1
     return (text.trim(), "")
 
 # --- declaration parsing -----------------------------------------------
@@ -124,7 +124,7 @@ fn name_after(trimmed: String, prefix: String) -> String:
         character := rest[end]
         if character == "(" or character == ":" or character == " " or character == "[":
             return rest.substring(0, end)
-        end = end + 1
+        end += 1
     return rest
 
 fn declaration_name(trimmed: String, kind: String) -> String:
@@ -169,16 +169,16 @@ fn doc_above(lines: List[String], index: Int, floor: Int) -> String:
         if not is_comment_line(lines[back]) or is_divider_line(lines[back]):
             break
         collected.push(strip_comment_marker(lines[back]))
-        back = back - 1
+        back -= 1
     if collected.len() == 0:
         return ""
     mut text := ""
     mut i := collected.len() - 1
     while i >= 0:
         if text != "":
-            text = text + chr(10)
+            text = text + "\n"
         text = text + collected[i]
-        i = i - 1
+        i -= 1
     return text.trim()
 
 # the indented body of a struct or enum: its fields or variants.
@@ -195,7 +195,7 @@ fn indented_block(lines: List[String], start: Int) -> List[String]:
                 collected.push(entry.substring(4, entry.len()))
             else:
                 collected.push(entry)
-        i = i + 1
+        i += 1
     return collected
 
 # read one module's documentation out of its source text.
@@ -216,7 +216,7 @@ pub fn extract_module(source: String, module_name: String, rel_path: String) -> 
         cursor = 1
         while cursor < lines.len() and is_comment_line(lines[cursor]):
             overview.push(strip_comment_marker(lines[cursor]))
-            cursor = cursor + 1
+            cursor += 1
 
     header_end := cursor
     mut items: List[Item] := []
@@ -250,18 +250,18 @@ pub fn extract_module(source: String, module_name: String, rel_path: String) -> 
             signature := strip_trailing_colon(trimmed)
             items.push(Item("method", name_after(trimmed, "fn "), signature, doc_above(lines, i, header_end), current_type, current_trait, []))
 
-        i = i + 1
+        i += 1
 
     group := module_group(module_name)
     return Module(module_name, group, rel_path, summary, overview, items)
 
 fn module_group(module_name: String) -> String:
-    mut last_dot := 0 - 1
+    mut last_dot := -1
     mut i := 0
     while i < module_name.len():
         if module_name[i] == ".":
             last_dot = i
-        i = i + 1
+        i += 1
     if last_dot <= 0:
         return module_name
     return module_name.substring(0, last_dot)
@@ -270,8 +270,7 @@ fn module_group(module_name: String) -> String:
 
 fn path_to_module(rel_path: String) -> String:
     mut name := rel_path
-    if name.ends_with(".pith"):
-        name = name.substring(0, name.len() - 5)
+    name = name.strip_suffix(".pith").unwrap_or(name)
     return name.replace("/", ".")
 
 # find every stdlib module under `root`, sorted by group and then by name, so

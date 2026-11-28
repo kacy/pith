@@ -37,7 +37,7 @@ fn bit_length(v: Int) -> Int:
     mut n := 0
     mut x := v
     while x > 0:
-        n = n + 1
+        n += 1
         x = bits.shr(x, 1)
     return n
 
@@ -93,7 +93,7 @@ fn all_same(raw: Bytes, start: Int, end: Int) -> Bool:
     while i < end:
         if raw[i] != first:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # ---------------------------------------------------------------
@@ -114,7 +114,7 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
     while s < 256:
         if hist[s] > 0:
             syms.push(s)
-        s = s + 1
+        s += 1
     n := syms.len()
     nothing: List[Int] := []
     if n < 2:
@@ -126,9 +126,9 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
         mut k := j - 1
         while k >= 0 and hist[syms[k]] > kf:
             syms[k + 1] = syms[k]
-            k = k - 1
+            k -= 1
         syms[k + 1] = key
-        j = j + 1
+        j += 1
 
     # a node arena: leaves carry a symbol, packages carry two children.
     mut nw: List[Int] := []
@@ -166,18 +166,18 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
         while li < leaves.len() or pi < packs.len():
             if pi >= packs.len():
                 merged.push(leaves[li])
-                li = li + 1
+                li += 1
             elif li >= leaves.len():
                 merged.push(packs[pi])
-                pi = pi + 1
+                pi += 1
             elif nw[leaves[li]] <= nw[packs[pi]]:
                 merged.push(leaves[li])
-                li = li + 1
+                li += 1
             else:
                 merged.push(packs[pi])
-                pi = pi + 1
+                pi += 1
         cur = merged
-        level = level + 1
+        level += 1
 
     # the first 2(n-1) items pay for the code; each time a symbol's leaf
     # appears inside one, its code grows a bit.
@@ -185,17 +185,17 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
     mut z := 0
     while z < 256:
         lengths.push(0)
-        z = z + 1
+        z += 1
     take := 2 * (n - 1)
     mut work: List[Int] := []
     mut t := 0
     while t < take:
         work.push(cur[t])
-        t = t + 1
+        t += 1
     mut wi := 0
     while wi < work.len():
         node := work[wi]
-        wi = wi + 1
+        wi += 1
         if nsym[node] >= 0:
             lengths[nsym[node]] = lengths[nsym[node]] + 1
         else:
@@ -224,7 +224,7 @@ fn encode_hstream(lit: Bytes, start: Int, end: Int, codes: List[Int], lengths: L
     while i >= start:
         sym := lit[i]
         p.push(codes[sym], lengths[sym])
-        i = i - 1
+        i -= 1
     p.finish()
     return out.len() - before
 
@@ -267,7 +267,7 @@ fn normalize_weight_counts(freq: List[Int], log: Int) -> List[Int]:
                 c = cap
         counts.push(c)
         sum = sum + c
-        i = i + 1
+        i += 1
     # settle the remainder a step at a time: grow the most frequent value
     # still under the cap, shrink the largest count above one. with at
     # least two present values the caps can always absorb the difference.
@@ -277,18 +277,18 @@ fn normalize_weight_counts(freq: List[Int], log: Int) -> List[Int]:
         while i < counts.len():
             if counts[i] > 0 and counts[i] < cap and (best < 0 or freq[i] > freq[best]):
                 best = i
-            i = i + 1
+            i += 1
         counts[best] = counts[best] + 1
-        sum = sum + 1
+        sum += 1
     while sum > size:
         mut best := -1
         i = 0
         while i < counts.len():
             if counts[i] > 1 and (best < 0 or counts[i] > counts[best]):
                 best = i
-            i = i + 1
+            i += 1
         counts[best] = counts[best] - 1
-        sum = sum - 1
+        sum -= 1
     return counts
 
 # the fse-coded huffman weight description: a normalized-count table over
@@ -310,13 +310,13 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
     mut z := 0
     while z <= max_w:
         freq.push(0)
-        z = z + 1
+        z += 1
     for w in weights:
         freq[w] = freq[w] + 1
     mut distinct := 0
     for f in freq:
         if f > 0:
-            distinct = distinct + 1
+            distinct += 1
     if distinct < 2:
         return bytes.empty()
 
@@ -333,7 +333,7 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
             even.push(weights[i])
         else:
             odd.push(weights[i])
-        i = i + 1
+        i += 1
     widths := slot_widths(slots, log)
     even_path := fse_path(even, log, slots, widths)!
     odd_path := fse_path(odd, log, slots, widths)!
@@ -360,7 +360,7 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
         else:
             step = odd_path.1[no - 2 - k / 2]
         p.push(bits.band(step, STEP_VALUE_MASK), bits.shr(step, STEP_WIDTH_SHIFT))
-        k = k - 1
+        k -= 1
     p.push(odd_path.0, log)
     p.push(even_path.0, log)
     p.finish()
@@ -388,11 +388,11 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
     mut z := 0
     while z < 256:
         hist.push(0)
-        z = z + 1
+        z += 1
     mut i := 0
     while i < reg:
         hist[lit[i]] = hist[lit[i]] + 1
-        i = i + 1
+        i += 1
 
     lengths := limited_lengths(hist, huffman.MAX_TABLE_LOG)
     if lengths.len() == 0:
@@ -406,7 +406,7 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
             max_bits = lengths[s]
         if lengths[s] > 0:
             last = s
-        s = s + 1
+        s += 1
     # weights: max_bits + 1 - nbits, zero for absent — the last symbol's is
     # implied, so only symbols 0..last-1 are written
     mut weights: List[Int] := []
@@ -416,7 +416,7 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
         if lengths[s] > 0:
             w = max_bits + 1 - lengths[s]
         weights.push(w)
-        s = s + 1
+        s += 1
 
     # the decode table is built from exactly what will be written, so the
     # codes derived from it can never disagree with a conforming decoder
@@ -592,7 +592,7 @@ fn match_length(raw: Bytes, src: Int, at: Int, have: Int, end: Int) -> Int:
     while at + len + 8 <= end and bytes.read_word(raw, src + len, 8) == bytes.read_word(raw, at + len, 8):
         len = len + 8
     while at + len < end and raw[src + len] == raw[at + len]:
-        len = len + 1
+        len += 1
     return len
 
 # how much longer a fresh offset must be before it is worth taking over a
@@ -646,7 +646,7 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
                 best_len = fresh
                 best_off = i - cand
         if best_len == 0:
-            i = i + 1
+            i += 1
             continue
 
         # lazy: if the next position starts a clearly longer match, drop
@@ -658,7 +658,7 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
             acand := head[hash4(ahead, hash_shift)] - 1
             if acand >= 0 and i + 1 - acand <= window and bytes.read_word(raw, acand, 4) == ahead:
                 if match_length(raw, acand, i + 1, 4, end) > best_len + LAZY_BIAS:
-                    i = i + 1
+                    i += 1
                     continue
 
         ll_codes.push(ll_code_packed(i - anchor))
@@ -679,7 +679,7 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
         stop := i + best_len
         while p + 4 <= end and p < stop:
             head[hash4(bytes.read_word(raw, p, 4), hash_shift)] = p + 1
-            p = p + 1
+            p += 1
         i = stop
         anchor = stop
     if end > anchor:
@@ -720,11 +720,11 @@ fn fse_path(symbols: List[Int], log: Int, slots: List[List[Int]], widths: List[I
         mut nb := bits.band(packed, 255)
         mut counter := bits.shr(next_state + size, nb)
         if counter < count:
-            nb = nb - 1
+            nb -= 1
             counter = bits.shr(next_state + size, nb)
         steps.push(next_state - bits.shl(counter, nb) + size + bits.shl(nb, STEP_WIDTH_SHIFT))
         next_state = slots[sym][counter - count]
-        k = k - 1
+        k -= 1
     return (next_state, steps)
 
 # per symbol, how many slots it owns and the wider of the two bit-widths
@@ -776,7 +776,7 @@ fn offset_value_for(offset: Int, no_literals: Bool, reps: List[Int]) -> Int:
                 reps[1] = r0
                 reps[2] = r1
             return v
-        v = v + 1
+        v += 1
     reps[0] = offset
     reps[1] = r0
     reps[2] = r1
@@ -821,7 +821,7 @@ fn stream_bits256(hist: List[Int], last: Int, counts: List[Int], log: Int) -> In
             if s >= counts.len() or counts[s] == 0:
                 return 1073741824
             total = total + hist[s] * symbol_cost256(counts[s], log)
-        s = s + 1
+        s += 1
     return total
 
 # normalize `hist` over symbols 0..last so the counts sum to exactly
@@ -845,7 +845,7 @@ fn normalize_seq_counts(hist: List[Int], last: Int, log: Int, total: Int) -> Lis
         if h > 0:
             if h <= low:
                 c = -1
-                sum = sum + 1
+                sum += 1
             else:
                 # sixteen fractional bits is plenty: size is at most 512 and
                 # a block holds at most 128 KiB of sequences, so the product
@@ -858,7 +858,7 @@ fn normalize_seq_counts(hist: List[Int], last: Int, log: Int, total: Int) -> Lis
                 sum = sum + c
         counts.push(c)
         residual.push(r)
-        s = s + 1
+        s += 1
 
     while sum < size:
         mut best := -1
@@ -866,20 +866,20 @@ fn normalize_seq_counts(hist: List[Int], last: Int, log: Int, total: Int) -> Lis
         while s <= last:
             if counts[s] > 0 and (best < 0 or residual[s] > residual[best]):
                 best = s
-            s = s + 1
+            s += 1
         counts[best] = counts[best] + 1
         # charge the slot against the residual so one symbol cannot hog
         residual[best] = residual[best] - 65536
-        sum = sum + 1
+        sum += 1
     while sum > size:
         mut best := -1
         s = 0
         while s <= last:
             if counts[s] > 1 and (best < 0 or counts[s] > counts[best]):
                 best = s
-            s = s + 1
+            s += 1
         counts[best] = counts[best] - 1
-        sum = sum - 1
+        sum -= 1
     return counts
 
 # choose how one stream is coded. the predefined table is free — it costs
@@ -894,8 +894,8 @@ fn plan_stream(hist: List[Int], max_symbol: Int, max_log: Int, predef: List[Int]
     while s <= max_symbol:
         if hist[s] > 0:
             last = s
-            distinct = distinct + 1
-        s = s + 1
+            distinct += 1
+        s += 1
     nothing: List[Int] := []
     fallback := StreamPlan(predef, predef_log, nothing, 0)
     # one symbol needs no table worth describing, and the state walk needs
@@ -933,7 +933,7 @@ fn histogram(codes: List[Int], span: Int) -> List[Int]:
     mut s := 0
     while s < span:
         hist.push(0)
-        s = s + 1
+        s += 1
     for v in codes:
         hist[code_symbol(v)] = hist[code_symbol(v)] + 1
     return hist
@@ -1004,7 +1004,7 @@ fn sequences_section(ll_codes: List[Int], ml_codes: List[Int], of_codes: List[In
         oc := of_codes[i]
         if code_width(oc) > 0:
             p.push(code_extra(oc), code_width(oc))
-        i = i - 1
+        i -= 1
     p.push(ml_path.0, ml_plan.log)
     p.push(of_path.0, of_plan.log)
     p.push(ll_path.0, ll_plan.log)
@@ -1079,7 +1079,7 @@ pub fn compress_checked(raw: Bytes) -> Bytes!:
     mut z := 0
     while z < buckets:
         head.push(0)
-        z = z + 1
+        z += 1
     # the repeat-offset history starts where every decoder starts it
     mut reps := [1, 4, 8]
 
@@ -1141,7 +1141,7 @@ test "stored frames round trip the edge sizes":
         mut i := 0
         while i < size:
             buf.write_byte((i * 31 + i / 997) % 256)
-            i = i + 1
+            i += 1
         assert(round_trip(buf.take_bytes()))
 
 test "a repeated byte becomes an rle block":
@@ -1149,7 +1149,7 @@ test "a repeated byte becomes an rle block":
     mut i := 0
     while i < 50000:
         buf.write_byte(122)
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     # header + one rle block + checksum: far below the content size
@@ -1178,7 +1178,7 @@ test "huffman literals shrink text and round trip":
     mut i := 0
     while i < 60000:
         buf.write_byte(97 + (i * i + i / 7) % 11)
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(packed.len() < raw.len() / 2)
@@ -1190,7 +1190,7 @@ test "small single-stream huffman blocks round trip":
     mut i := 0
     while i < 600:
         buf.write_byte(65 + (i * 13) % 7)
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(packed.len() < raw.len())
@@ -1202,7 +1202,7 @@ test "incompressible data stays a raw block":
     mut i := 0
     while i < 5000:
         buf.write_byte((i * 197 + 31) % 256)
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     # frame overhead only
@@ -1214,14 +1214,14 @@ test "package-merge lengths are complete and within the limit":
     mut i := 0
     while i < 256:
         hist.push(0)
-        i = i + 1
+        i += 1
     # a wildly skewed histogram that would need 20+ bits unconstrained
     mut f := 1
     mut s := 0
     while s < 24:
         hist[s] = f
         f = f * 2
-        s = s + 1
+        s += 1
     lengths := limited_lengths(hist, 11)
     # kraft sum over 2^(11 - len) must be exactly 2^11
     mut total := 0
@@ -1230,7 +1230,7 @@ test "package-merge lengths are complete and within the limit":
         if lengths[s] > 0:
             assert(lengths[s] <= 11)
             total = total + bits.shl(1, 11 - lengths[s])
-        s = s + 1
+        s += 1
     assert_eq(total, 2048)
 
 test "sequences code repeated structure and round trip":
@@ -1239,7 +1239,7 @@ test "sequences code repeated structure and round trip":
     mut i := 0
     while i < 500:
         buf.write_string_utf8("the quick brown fox {i} jumps over the lazy dog. ")
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(packed.len() < raw.len() / 5)
@@ -1250,7 +1250,7 @@ test "a two-byte cycle compresses to one long match":
     mut i := 0
     while i < 40000:
         buf.write_string_utf8("ab")
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(packed.len() < 60)
@@ -1263,7 +1263,7 @@ test "matches reach across block boundaries":
     mut i := 0
     while i < 1000:
         unit.write_string_utf8("segment {i} of shared content; ")
-        i = i + 1
+        i += 1
     piece := unit.take_bytes()
     mut buf := bytes.buffer()
     mut total := 0
@@ -1287,7 +1287,7 @@ test "every sequence shape survives the interleaved stream":
         buf.write_string_utf8("word" + (i % 17).to_string())
         buf.write_string_utf8("word" + (i % 17).to_string())
         buf.write_byte(32 + i % 60)
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(frame.decompress_bounded(packed, 100000)! == raw)
@@ -1299,11 +1299,11 @@ test "the fse weight description round trips through the decoder":
     mut i := 0
     while i < 256:
         hist.push(0)
-        i = i + 1
+        i += 1
     mut s := 40
     while s < 220:
         hist[s] = 1 + (s * s) % 61
-        s = s + 1
+        s += 1
     lengths := limited_lengths(hist, huffman.MAX_TABLE_LOG)
     mut max_bits := 0
     mut last := 0
@@ -1313,7 +1313,7 @@ test "the fse weight description round trips through the decoder":
             max_bits = lengths[s]
         if lengths[s] > 0:
             last = s
-        s = s + 1
+        s += 1
     mut weights: List[Int] := []
     s = 0
     while s < last:
@@ -1321,7 +1321,7 @@ test "the fse weight description round trips through the decoder":
         if lengths[s] > 0:
             w = max_bits + 1 - lengths[s]
         weights.push(w)
-        s = s + 1
+        s += 1
 
     desc := fse_weight_description(weights)!
     assert(desc.len() > 0)
@@ -1333,7 +1333,7 @@ test "the fse weight description round trips through the decoder":
     mut k := 0
     while k < expected.entries.len():
         assert_eq(parsed.table.entries[k], expected.entries[k])
-        k = k + 1
+        k += 1
 
 test "high-alphabet literals still reach the huffman tier":
     # utf-8-heavy text: symbols above 128 force the fse-coded weights
@@ -1341,7 +1341,7 @@ test "high-alphabet literals still reach the huffman tier":
     mut i := 0
     while i < 30000:
         buf.write_string_utf8("čísla — {i} øre; ")
-        i = i + 1
+        i += 1
     raw := buf.take_bytes()
     packed := compress_checked(raw)!
     assert(packed.len() < raw.len() / 4)
@@ -1374,7 +1374,7 @@ test "a long sequence run decodes back sequence for sequence":
         off := 1 + i % 7
         ofs.push(off)
         of_codes.push(of_code_packed(offset_value_for(off, ll == 0, reps)))
-        i = i + 1
+        i += 1
     data := sequences_section(ll_codes, ml_codes, of_codes)!
     cnt := sequences.read_sequence_count(data, 0)!
     assert_eq(cnt.count, 33000)
@@ -1387,8 +1387,8 @@ test "a long sequence run decodes back sequence for sequence":
     mut k := 0
     while k < 33000:
         if seqs[k].literal_length != lls[k] or seqs[k].match_length != mls[k] or seqs[k].offset != ofs[k]:
-            mismatches = mismatches + 1
-        k = k + 1
+            mismatches += 1
+        k += 1
     assert_eq(mismatches, 0)
 
 test "a repeated-byte literals section takes the rle form":
@@ -1396,7 +1396,7 @@ test "a repeated-byte literals section takes the rle form":
     mut i := 0
     while i < 100:
         buf.write_byte(55)
-        i = i + 1
+        i += 1
     section := literals_section(buf.take_bytes())!
     parsed := huffman.parse_literals_header(section, 0)!
     assert_eq(parsed.kind, huffman.LITERALS_RLE)

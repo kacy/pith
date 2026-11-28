@@ -3,8 +3,8 @@
 use super::read::strict_index_bad_handle;
 use super::{
     displaced_element, element_tag_from_code, release_element, release_taken_elements,
-    retain_element, take_elements_for_release, with_list_mut, with_list_ref, ListImpl, ListTypeTag,
-    PithList,
+    retain_element, take_elements_for_release, with_list_mut, with_list_mut_and_ref,
+    with_list_ref, ListImpl, ListTypeTag, PithList,
 };
 
 #[cfg(test)]
@@ -593,4 +593,72 @@ fn list_reverse_impl(impl_ref: &mut ListImpl) {
 pub(crate) unsafe fn pith_list_reverse(list: PithList) {
     // SAFETY: `with_list_mut` validates `list` before reversing it.
     unsafe { with_list_mut(list, list_reverse_impl) };
+}
+
+unsafe fn list_extend_distinct_impl(dst: &mut ListImpl, src: &ListImpl) {
+    if dst.elem_size != src.elem_size {
+        return;
+    }
+    if dst.uses_value_storage() {
+        dst.adopt_element_tag(src.type_tag);
+        let n = src.values8.len();
+        if n == 0 {
+            return;
+        }
+        crate::perf_stats!(PERF_LIST_PUSHES += n);
+        dst.values8.reserve(n);
+        let tag = dst.type_tag;
+        for &val in &src.values8 {
+            if tag != ListTypeTag::Primitive {
+                // SAFETY: Elements in `src` match `dst.type_tag`.
+                unsafe { retain_element(tag, val) };
+            }
+            dst.share_stored(val);
+            dst.values8.push(val);
+        }
+        dst.sync_value_view();
+    } else {
+        dst.elements.extend(src.elements.iter().cloned());
+    }
+}
+
+unsafe fn list_extend_same_impl(same: &mut ListImpl) {
+    if same.uses_value_storage() {
+        let n = same.values8.len();
+        if n == 0 {
+            return;
+        }
+        crate::perf_stats!(PERF_LIST_PUSHES += n);
+        same.values8.reserve(n);
+        let tag = same.type_tag;
+        for i in 0..n {
+            let val = same.values8[i];
+            if tag != ListTypeTag::Primitive {
+                // SAFETY: Elements in `same` match `same.type_tag`.
+                unsafe { retain_element(tag, val) };
+            }
+            same.share_stored(val);
+            same.values8.push(val);
+        }
+        same.sync_value_view();
+    } else {
+        let copy = same.elements.clone();
+        same.elements.extend(copy);
+    }
+}
+
+/// Append every element of `src` onto `dst`, retaining heap elements under
+/// `dst`'s element tag (and adopting `src`'s tag if `dst` is empty and
+/// untagged). Safely handles `dst == src` self-extension.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_extend(dst: PithList, src: PithList) {
+    // SAFETY: `with_list_mut_and_ref` validates both handles without aliasing UB.
+    unsafe {
+        with_list_mut_and_ref(
+            dst,
+            src,
+            |d, s| list_extend_distinct_impl(d, s),
+            |same| list_extend_same_impl(same),
+        );
+    }
 }

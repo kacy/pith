@@ -54,7 +54,7 @@ fn hex_digit_value(c: Int) -> Int:
         return c - 87
     if c >= 65 and c <= 70:
         return c - 55
-    return 0 - 1
+    return -1
 
 ## decode %XX escapes byte by byte; anything unescaped passes through.
 pub fn percent_decode(s: String) -> String:
@@ -72,17 +72,14 @@ pub fn percent_decode(s: String) -> String:
                 consumed = true
         if not consumed:
             out = out + s[i]
-            i = i + 1
+            i += 1
     return out
 
 ## the filesystem path behind a file:// uri: scheme stripped, percent
 ## escapes decoded. a uri with another scheme comes back decoded but
 ## otherwise untouched.
 pub fn uri_to_path(uri: String) -> String:
-    mut rest := uri
-    if rest.starts_with("file://"):
-        rest = rest.substring(7, rest.len())
-    return percent_decode(rest)
+    return percent_decode(uri.strip_prefix("file://").unwrap_or(uri))
 
 ## the uri a path was opened under, or a plain file:// uri when the
 ## path never came from the client.
@@ -132,9 +129,7 @@ pub fn document_is_open(uri: String) -> Bool:
 
 ## the current text of an open document, or "" for an unknown uri.
 pub fn document_text(uri: String) -> String:
-    if open_docs.contains_key(uri):
-        return open_docs[uri]
-    return ""
+    return open_docs.get_default(uri, "")
 
 ## every uri the client holds open, sorted. map key order follows the
 ## hash of the absolute uris, so publishing in that order would make the
@@ -182,8 +177,8 @@ pub fn text_line_count(text: String) -> Int:
     mut i := 0
     while i < text.len():
         if ord(text[i]) == 10:
-            n = n + 1
-        i = i + 1
+            n += 1
+        i += 1
     return n
 
 ## the text of the 0-based line, without its newline. a trailing \r from
@@ -197,9 +192,9 @@ pub fn text_line(text: String, line0: Int) -> String:
         if ord(text[i]) == 10:
             if current == line0:
                 return text.substring(start, i)
-            current = current + 1
+            current += 1
             start = i + 1
-        i = i + 1
+        i += 1
     return text.substring(start, text.len())
 
 # the byte length of a line's content. a trailing \r from a crlf ending
@@ -281,10 +276,10 @@ fn line_start_offset(text: String, line0: Int) -> Int:
     mut i := 0
     while i < text.len():
         if ord(text[i]) == 10:
-            current = current + 1
+            current += 1
             if current == line0:
                 return i + 1
-        i = i + 1
+        i += 1
     return text.len()
 
 ## an lsp position to a byte offset into the whole text, clamped into
@@ -314,7 +309,7 @@ pub fn text_has_at(line_text: String, at: Int, word: String) -> Bool:
     while j < word.len():
         if ord(line_text[at + j]) != ord(word[j]):
             return false
-        j = j + 1
+        j += 1
     return true
 
 test "percent decoding handles escapes, case, and passthrough":
@@ -376,7 +371,7 @@ test "a line made only of multi-byte characters converts both ways":
         # in utf-8 the character is the byte offset itself
         assert_eq(lsp_pos_to_line_col(text, 0, cols[i] - 1, "utf-8").col, cols[i])
         assert_eq(line_col_to_lsp_pos(text, 1, cols[i], "utf-8").character, cols[i] - 1)
-        i = i + 1
+        i += 1
 
 test "surrogate pairs never split":
     text := "𝄞𝄞x"
@@ -437,7 +432,7 @@ test "text_has_at compares without cutting a character":
     assert(not text_has_at(line, 2, "b"))
     assert(not text_has_at(line, 3, "b :"))
     assert(not text_has_at(line, 8, "1 2"))
-    assert(not text_has_at(line, 0 - 1, "a"))
+    assert(not text_has_at(line, -1, "a"))
 
 test "document lifecycle tracks text, dirtiness, and uris":
     uri := "file:///tmp/lsp_state_test.pith"

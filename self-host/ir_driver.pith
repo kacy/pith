@@ -26,7 +26,7 @@ fn next_space(text: String, start: Int) -> Int:
     while i < text.len():
         if text[i] == " ":
             return i
-        i = i + 1
+        i += 1
     return text.len()
 
 # one body per function name in the combined file. two module sections can
@@ -140,7 +140,7 @@ fn is_numeric_token(text: String) -> Bool:
         ch := text[i]
         if ch < "0" or ch > "9":
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn validate_field_contract(line_no: Int, line: String, parts: List[String]):
@@ -179,21 +179,21 @@ fn validate_combined_ir_contract(lines: List[String]):
         if line.starts_with("string "):
             string_parts := line.split(" ")
             string_names.insert(string_parts[1], true)
-            line_no = line_no + 1
+            line_no += 1
             continue
         if not line.starts_with("struct ") and not line.starts_with("func "):
-            line_no = line_no + 1
+            line_no += 1
             continue
         parts := line.split(" ")
         if parts.len() >= 2 and parts[0] == "struct":
             struct_names.insert(parts[1], true)
         validate_declared_func_retkind(line_no, parts, struct_names, func_kinds)
-        line_no = line_no + 1
+        line_no += 1
 
     line_no = 1
     for line in lines:
         if not line.starts_with("call ") and not line.starts_with("callc ") and not line.starts_with("rcall ") and not line.starts_with("field ") and not line.starts_with("strref "):
-            line_no = line_no + 1
+            line_no += 1
             continue
         parts := line.split(" ")
         validate_call_retkind(line_no, parts, struct_names, func_kinds)
@@ -201,7 +201,7 @@ fn validate_combined_ir_contract(lines: List[String]):
         validate_rcall_contract(line_no, parts, func_kinds)
         validate_field_contract(line_no, line, parts)
         validate_strref_contract(line_no, parts, string_names)
-        line_no = line_no + 1
+        line_no += 1
     return
 
 fn parse_args() -> CliArgs:
@@ -339,11 +339,10 @@ fn emission_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int
             extra.push(dep)
             if module_declares_generics(dep):
                 queue.push(dep)
-        i = i + 1
+        i += 1
     if extra.len() == 0:
         return direct
-    for dep in direct:
-        extra.push(dep)
+    extra.extend(direct)
     return extra
 
 # hand the emitter every module in the build, so impl-method collection can
@@ -410,17 +409,15 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
         module_deps := emission_module_roots(import_root, roots_by_path)
         if all_lines.len() > 0:
             all_lines.push("")
-        for line in emit_module_ir_lines(import_root, module_deps, module_path, false):
-            all_lines.push(line)
+        all_lines.extend(emit_module_ir_lines(import_root, module_deps, module_path, false))
     if all_lines.len() > 0:
         all_lines.push("")
-    for line in emit_module_ir_lines(root, emission_module_roots(root, roots_by_path), "", emit_tests):
-        all_lines.push(line)
+    all_lines.extend(emit_module_ir_lines(root, emission_module_roots(root, roots_by_path), "", emit_tests))
 
     combined_lines := drop_repeated_function_bodies(all_lines)
     if validate_combined:
         validate_combined_ir_contract(combined_lines)
-    print(combined_lines.join(chr(10)))
+    print(combined_lines.join("\n"))
     return ""
 
 fn main() -> Int:

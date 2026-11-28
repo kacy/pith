@@ -24,10 +24,10 @@ fn br_read_bit(r: BitReader) -> Int!:
         fail "inflate: unexpected end of stream"
     b := bytes.get(r.data, r.pos)
     v := bits.band(bits.shr(b, r.bit), 1)
-    r.bit = r.bit + 1
+    r.bit += 1
     if r.bit == 8:
         r.bit = 0
-        r.pos = r.pos + 1
+        r.pos += 1
     return v
 
 fn br_read_bits(r: BitReader, n: Int) -> Int!:
@@ -35,13 +35,13 @@ fn br_read_bits(r: BitReader, n: Int) -> Int!:
     mut i := 0
     while i < n:
         v = bits.bor(v, bits.shl(br_read_bit(r)!, i))
-        i = i + 1
+        i += 1
     return v
 
 fn br_align(r: BitReader):
     if r.bit != 0:
         r.bit = 0
-        r.pos = r.pos + 1
+        r.pos += 1
 
 # build a canonical decoder from code lengths (0 = unused symbol)
 fn huffman_from_lengths(lengths: List[Int]) -> Huffman:
@@ -56,8 +56,8 @@ fn huffman_from_lengths(lengths: List[Int]) -> Huffman:
         while sym < lengths.len():
             if lengths[sym] == length:
                 symbols.push(sym)
-            sym = sym + 1
-        length = length + 1
+            sym += 1
+        length += 1
     return Huffman(counts, symbols)
 
 fn huffman_decode(r: BitReader, h: Huffman) -> Int!:
@@ -73,7 +73,7 @@ fn huffman_decode(r: BitReader, h: Huffman) -> Int!:
         index = index + count
         first = bits.shl(first + count, 1)
         code = bits.shl(code, 1)
-        length = length + 1
+        length += 1
     fail "inflate: invalid huffman code"
 
 # length and distance tables (rfc 1951 section 3.2.5)
@@ -107,7 +107,7 @@ fn fixed_literal_huffman() -> Huffman:
             lengths.push(7)
         else:
             lengths.push(8)
-        i = i + 1
+        i += 1
     return huffman_from_lengths(lengths)
 
 fn fixed_distance_huffman() -> Huffman:
@@ -115,7 +115,7 @@ fn fixed_distance_huffman() -> Huffman:
     mut i := 0
     while i < 30:
         lengths.push(5)
-        i = i + 1
+        i += 1
     return huffman_from_lengths(lengths)
 
 # the code-length alphabet arrives in this fixed order
@@ -134,7 +134,7 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
     mut i := 0
     while i < hclen:
         clen_lengths[clen_order(i)] = br_read_bits(r, 3)!
-        i = i + 1
+        i += 1
     clen_tree := huffman_from_lengths(clen_lengths)
 
     # literal and distance lengths share one run-length-coded sequence
@@ -150,26 +150,26 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
             mut rep := br_read_bits(r, 2)! + 3
             while rep > 0:
                 lengths.push(prev)
-                rep = rep - 1
+                rep -= 1
         elif sym == 17:
             mut rep := br_read_bits(r, 3)! + 3
             while rep > 0:
                 lengths.push(0)
-                rep = rep - 1
+                rep -= 1
         else:
             mut rep := br_read_bits(r, 7)! + 11
             while rep > 0:
                 lengths.push(0)
-                rep = rep - 1
+                rep -= 1
     mut lit_lengths: List[Int] := []
     mut dist_lengths: List[Int] := []
     i = 0
     while i < hlit:
         lit_lengths.push(lengths[i])
-        i = i + 1
+        i += 1
     while i < hlit + hdist:
         dist_lengths.push(lengths[i])
-        i = i + 1
+        i += 1
     return HuffmanPair(huffman_from_lengths(lit_lengths), huffman_from_lengths(dist_lengths))
 
 fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max_output: Int) -> Bool!:
@@ -264,7 +264,7 @@ pub fn inflate_with_end_bounded(data: Bytes, start: Int, max_output: Int) -> Inf
             fail "inflate: reserved block type"
     mut end_pos := r.pos
     if r.bit > 0:
-        end_pos = end_pos + 1
+        end_pos += 1
     return InflateResult(out.take_bytes(), end_pos)
 
 # a final stored block: header bits 1 (final) and 00 (stored), padded to the

@@ -113,8 +113,7 @@ pub fn request():
         if not requested_flag:
             requested_at_ms = now
         requested_flag = true
-        for fd in listener_fds:
-            stopping.push(fd)
+        stopping.extend(listener_fds)
     for fd in stopping:
         tcp_shutdown(fd)
 
@@ -167,13 +166,13 @@ pub fn listeners() -> Int:
 ## is reported by `drain()`, where counting too little loses a client silently.
 pub fn enter():
     locked mu:
-        inflight_count = inflight_count + 1
+        inflight_count += 1
 
 ## mark one unit of in-flight work finished. pair it with `enter()` through
 ## `defer`, so a handler that fails still releases its count.
 pub fn leave():
     locked mu:
-        inflight_count = inflight_count - 1
+        inflight_count -= 1
 
 ## how many units of work are in flight right now.
 pub fn inflight() -> Int:
@@ -185,7 +184,7 @@ pub fn inflight() -> Int:
 ## `drain()` waits for it. std.obs calls this when its exporter starts.
 pub fn expect_flush():
     locked mu:
-        pending_flushes = pending_flushes + 1
+        pending_flushes += 1
 
 ## report that this subsystem's shutdown work is done. pair with
 ## `expect_flush()`; a subsystem that never calls this holds the drain open for
@@ -193,7 +192,7 @@ pub fn expect_flush():
 pub fn flush_done():
     locked mu:
         if pending_flushes > 0:
-            pending_flushes = pending_flushes - 1
+            pending_flushes -= 1
 
 ## how many subsystems have shutdown work still outstanding.
 pub fn flushes_pending() -> Int:

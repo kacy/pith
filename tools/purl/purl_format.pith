@@ -41,7 +41,7 @@ fn strip_crlf_bytes(data: Bytes) -> Bytes:
         b := data[i]
         if b != 10 and b != 13:
             out.write_byte(b) catch 0
-        i = i + 1
+        i += 1
     return out.bytes()
 
 # Read file bytes or cached stdin when `path` is "-".
@@ -157,7 +157,7 @@ pub fn build_multipart_parts(forms: List[FormSpec], stdin_cache: Bytes?) -> (Lis
                     custom_type = sv
                 elif sk == "filename":
                     custom_filename = sv
-            si = si + 1
+            si += 1
 
         if main_val.starts_with("@"):
             file_path := unquote(main_val.substring(1, main_val.len()))
@@ -309,11 +309,11 @@ pub fn format_write_out(raw_template: String, m: TransferMetrics) -> String!:
         if c == 92 and i + 1 < n:
             nxt := tpl[i + 1]
             if nxt == "n":
-                parts.push(chr(10))
+                parts.push("\n")
             elif nxt == "r":
-                parts.push(chr(13))
+                parts.push("\r")
             elif nxt == "t":
-                parts.push(chr(9))
+                parts.push("\t")
             else:
                 parts.push(nxt)
             i = i + 2
@@ -327,7 +327,7 @@ pub fn format_write_out(raw_template: String, m: TransferMetrics) -> String!:
             if i + 7 < n and tpl.substring(i, i + 8) == "%header" + chr(123):
                 mut end_h := i + 8
                 while end_h < n and ord(tpl[end_h]) != 125:
-                    end_h = end_h + 1
+                    end_h += 1
                 if end_h < n:
                     hkey := tpl.substring(i + 8, end_h).to_lower()
                     if m.response_headers.contains_key(hkey):
@@ -337,7 +337,7 @@ pub fn format_write_out(raw_template: String, m: TransferMetrics) -> String!:
             if nxt_code == 123:
                 mut end := i + 2
                 while end < n and ord(tpl[end]) != 125:
-                    end = end + 1
+                    end += 1
                 if end < n:
                     var_name := tpl.substring(i + 2, end)
                     if var_name == "onerror":
@@ -348,7 +348,7 @@ pub fn format_write_out(raw_template: String, m: TransferMetrics) -> String!:
                     i = end + 1
                     continue
         parts.push(tpl[i])
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # Extract a safe basename from a Content-Disposition header for -J / --remote-header-name.
@@ -373,7 +373,7 @@ fn sanitize_download_filename(raw: String) -> String:
     slash := name.last_index_of("/")
     if slash >= 0:
         name = name.substring(slash + 1, name.len())
-    bslash := name.last_index_of(chr(92))
+    bslash := name.last_index_of("\\")
     if bslash >= 0:
         name = name.substring(bslash + 1, name.len())
     if name == "" or name == "." or name == "..":

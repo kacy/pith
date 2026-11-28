@@ -48,7 +48,7 @@ fn printed_diagnostics(diags: List[Diagnostic]) -> List[Diagnostic]:
 fn omitted_diagnostics_note(diags: List[Diagnostic]) -> String:
     if diags.len() <= max_printed_diagnostics:
         return ""
-    return "note: too many errors; {diags.len() - max_printed_diagnostics} more not shown" + chr(10)
+    return "note: too many errors; {diags.len() - max_printed_diagnostics} more not shown" + "\n"
 
 # render all diagnostics as human-readable text with source context.
 pub fn render_diagnostics(diags: List[Diagnostic], source: String) -> String:
@@ -116,9 +116,9 @@ fn render_single_diagnostic(d: Diagnostic, source_lines: List[String]) -> String
         location = location + ": "
 
     if d.code != "":
-        output = output + location + d.severity + "[" + d.code + "]: " + d.message + chr(10)
+        output = output + location + d.severity + "[" + d.code + "]: " + d.message + "\n"
     else:
-        output = output + location + d.severity + ": " + d.message + chr(10)
+        output = output + location + d.severity + ": " + d.message + "\n"
 
     # source line + underline (only if we have line info)
     if d.line > 0:
@@ -126,17 +126,17 @@ fn render_single_diagnostic(d: Diagnostic, source_lines: List[String]) -> String
         if line_idx >= 0 and line_idx < source_lines.len():
             shown := snippet_window(source_lines[line_idx], d.col)
             line_num := d.line.to_string()
-            output = output + "  " + line_num + " | " + shown.0 + chr(10)
+            output = output + "  " + line_num + " | " + shown.0 + "\n"
 
             # underline: spaces for margin + carets
             margin_width := line_num.len() + 4
-            output = output + " ".repeat(margin_width + shown.1) + "^" + chr(10)
+            output = output + " ".repeat(margin_width + shown.1) + "^" + "\n"
 
     # fix suggestion
     if d.fix != "":
-        output = output + "  fix: " + d.fix + chr(10)
+        output = output + "  fix: " + d.fix + "\n"
 
-    output = output + chr(10)
+    output = output + "\n"
     return output
 
 # the longest source line a diagnostic quotes whole. a longer one is cut
@@ -160,9 +160,9 @@ fn snippet_window(line: String, col: Int) -> (String, Int):
         hi = raw.len()
     # a byte of the form 10xxxxxx continues a character
     while lo > 0 and raw[lo] >= 128 and raw[lo] < 192:
-        lo = lo - 1
+        lo -= 1
     while hi < raw.len() and raw[hi] >= 128 and raw[hi] < 192:
-        hi = hi + 1
+        hi += 1
     mut text := line.substring(lo, hi)
     mut caret := col - lo
     if lo > 0:
@@ -187,9 +187,9 @@ pub fn unreadable_source_diagnostic(path: String) -> Diagnostic:
     mut i := 0
     while i < bad:
         if data[i] == 10:
-            line = line + 1
+            line += 1
             line_start = i + 1
-        i = i + 1
+        i += 1
     return Diagnostic("error", "E243", "the file is not valid utf-8 (invalid byte at offset {bad})", path, line, bad - line_start + 1, "")
 
 # unreadable_source_diagnostic as one line of text. there is no snippet:
@@ -244,9 +244,9 @@ pub fn first_invalid_utf8(data: Bytes) -> Int:
                 return i
             if c < 128 or c > 191:
                 return i
-            k = k + 1
+            k += 1
         i = i + need + 1
-    return 0 - 1
+    return -1
 
 # render diagnostics as JSON.
 pub fn render_diagnostics_json(diags: List[Diagnostic]) -> String:
@@ -257,11 +257,11 @@ pub fn render_diagnostics_json(diags: List[Diagnostic]) -> String:
     mut objects: List[String] := []
     for d in diags:
         objects.push(render_diagnostic_json(d))
-    return "[" + objects.join(",") + "]" + chr(10)
+    return "[" + objects.join(",") + "]" + "\n"
 
 # render a single diagnostic as a JSON object.
 fn render_diagnostic_json(d: Diagnostic) -> String:
-    quote := chr(34)
+    quote := "\""
     mut output := chr(123)
     output = output + quote + "file" + quote + ":"
     if d.file != "":
@@ -287,17 +287,17 @@ fn render_diagnostic_json(d: Diagnostic) -> String:
 
 # escape a string for JSON output.
 fn escape_json_string(s: String) -> String:
-    quote := chr(34)
-    backslash := chr(92)
+    quote := "\""
+    backslash := "\\"
     mut output := ""
     for ch in s:
         if ch == quote:
             output = output + backslash + quote
         elif ch == backslash:
             output = output + backslash + backslash
-        elif ch == chr(10):
+        elif ch == "\n":
             output = output + backslash + "n"
-        elif ch == chr(9):
+        elif ch == "\t":
             output = output + backslash + "t"
         else:
             output = output + ch
@@ -308,7 +308,7 @@ pub fn count_errors(diags: List[Diagnostic]) -> Int:
     mut count := 0
     for d in diags:
         if d.severity == "error":
-            count = count + 1
+            count += 1
     return count
 
 # check if a diagnostic list has any errors (not just warnings).

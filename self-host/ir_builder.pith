@@ -25,15 +25,15 @@ pub struct IrBuilderSnapshot:
 fn ir_strip_quotes(s: String) -> String:
     mut result := s
     if result.len() >= 2:
-        if result[0] == chr(34):
+        if result[0] == "\"":
             result = result.substring(1, result.len())
-        if result.len() > 0 and result[result.len() - 1] == chr(34):
+        if result.len() > 0 and result[result.len() - 1] == "\"":
             # a final quote is only a delimiter when it is not itself escaped.
             mut backslashes := 0
             mut j := result.len() - 2
-            while j >= 0 and result[j] == chr(92):
-                backslashes = backslashes + 1
-                j = j - 1
+            while j >= 0 and result[j] == "\\":
+                backslashes += 1
+                j -= 1
             if backslashes % 2 == 0:
                 result = result.substring(0, result.len() - 1)
     return result
@@ -79,8 +79,7 @@ pub fn ir_builder_lines() -> List[String]:
 
 ## append pre-rendered lines to the output buffer.
 pub fn ir_builder_append_lines(lines: List[String]):
-    for line in lines:
-        ir_lines.push(line)
+    ir_lines.extend(lines)
 
 ## allocate a fresh temp variable name unique within the current function.
 pub fn ir_new_temp_name(prefix: String) -> String:
@@ -107,12 +106,12 @@ pub fn ir_str_interned(s: String) -> Bool:
 ## write all interned module strings at the head of the IR output.
 pub fn ir_emit_string_table():
     for value, i in ir_strings:
-        ir_emit("string " + ir_string_symbol_name(i) + " " + chr(34) + value + chr(34))
+        ir_emit("string " + ir_string_symbol_name(i) + " " + "\"" + value + "\"")
 
 ## allocate the next sequential IR register number.
 pub fn ir_reg() -> Int:
     r := ir_next_reg
-    ir_next_reg = ir_next_reg + 1
+    ir_next_reg += 1
     return r
 
 ## emit `iconst R 0` into a fresh register and return R.
@@ -124,5 +123,5 @@ pub fn ir_zero_reg() -> Int:
 ## allocate the next unique basic-block label name.
 pub fn ir_label() -> String:
     n := ir_next_label
-    ir_next_label = ir_next_label + 1
+    ir_next_label += 1
     return "L" + n.to_string()

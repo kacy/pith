@@ -15,7 +15,7 @@ from types import get_type_info, get_type_name, is_error_type
 pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
 
 # the methods that store an argument into the collection they are called on
-pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,"
+pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
 
 # the declaration kinds a name can resolve to that hold no value of their own
 pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
@@ -155,7 +155,7 @@ pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[In
         found := collect_call_targets(child, module, fns, out)
         if found >= 0:
             return found
-    return 0 - 1
+    return -1
 
 ## the functions a call or a method call in `module` may run, appended to `out`.
 pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
@@ -225,8 +225,7 @@ fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int])
         if BUILTIN_RECEIVER_KINDS.contains("," + get_type_info(tid).kind + ","):
             return
     if fns.methods_by_name.contains_key(name):
-        for m in fns.methods_by_name[name]:
-            out.push(m)
+        out.extend(fns.methods_by_name[name])
 
 # the first spawn under a node, or -1
 fn first_spawn(idx: Int) -> Int:
@@ -237,7 +236,7 @@ fn first_spawn(idx: Int) -> Int:
         found := first_spawn(child)
         if found >= 0:
             return found
-    return 0 - 1
+    return -1
 
 ## the expression an argument node carries.
 pub fn arg_value(idx: Int) -> Int:
@@ -279,10 +278,10 @@ pub fn param_for_arg(params: List[Int], arg: Int, pos: Int) -> Int:
         for p in params:
             if binding_name(get_node(p).value) == an.value:
                 return p
-        return 0 - 1
+        return -1
     if pos < params.len():
         return params[pos]
-    return 0 - 1
+    return -1
 
 ## insert `idx` and every descendant node index into `out`.
 pub fn collect_subtree(idx: Int, out: Map[Int, Bool]):

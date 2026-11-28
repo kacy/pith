@@ -1236,3 +1236,108 @@ fn map_clear_empties_storage_before_releasing_values() {
         pith_map_release_handle(map);
     }
 }
+
+#[test]
+fn map_pop_get_or_insert_entries_and_copy() {
+    unsafe {
+        // get_or_insert on string -> int: zero allocations on hit
+        let smap = pith_map_new_default().ptr as i64;
+        let k1 = c"alpha".as_ptr();
+        let k2 = c"beta".as_ptr();
+        assert_eq!(pith_map_get_or_insert_cstr(smap, k1, 10), 10);
+        assert_eq!(
+            allocations_during(|| {
+                assert_eq!(pith_map_get_or_insert_cstr(smap, k1, 99), 10);
+            }),
+            0
+        );
+        assert_eq!(pith_map_get_or_insert_cstr(smap, k2, 0), 0);
+
+        // entries snapshot returns 2-slot [keys, vals] struct with matching lengths
+        let pair = pith_map_entries(smap);
+        assert_ne!(pair, 0);
+        let keys_h = *(pair as *const i64);
+        let vals_h = *((pair as *const i64).add(1));
+        assert_eq!(
+            crate::collections::list::pith_list_len(crate::collections::list::PithList {
+                ptr: keys_h as *mut ()
+            }),
+            2
+        );
+        assert_eq!(
+            crate::collections::list::pith_list_len(crate::collections::list::PithList {
+                ptr: vals_h as *mut ()
+            }),
+            2
+        );
+        crate::runtime_core::pith_struct_release(pair);
+
+        // copy clones independently
+        let scopy = pith_map_copy(smap);
+        assert_eq!(pith_map_len_handle(scopy), 2);
+        // pop distinguishes Some(0) from None
+        let pop_zero = pith_map_pop_cstr_opt(smap, k2);
+        assert_ne!(pop_zero, 0);
+        assert_eq!(*(pop_zero as *const i64), 1);
+        assert_eq!(*((pop_zero as *const i64).add(1)), 0);
+        crate::runtime_core::pith_struct_release(pop_zero);
+        assert_eq!(pith_map_pop_cstr_opt(smap, k2), 0);
+        assert_eq!(pith_map_len_handle(smap), 1);
+        assert_eq!(pith_map_len_handle(scopy), 2);
+        pith_map_release_handle(smap);
+        pith_map_release_handle(scopy);
+
+        // int fast-path map: get_or_insert + pop + copy + entries
+        let imap = pith_map_new_int().ptr as i64;
+        assert_eq!(pith_map_get_or_insert_ikey(imap, 7, 100), 100);
+        assert_eq!(
+            allocations_during(|| {
+                assert_eq!(pith_map_get_or_insert_ikey(imap, 7, 200), 100);
+            }),
+            0
+        );
+        let icopy = pith_map_copy(imap);
+        let ipop = pith_map_pop_ikey_opt(imap, 7);
+        assert_ne!(ipop, 0);
+        assert_eq!(*(ipop as *const i64), 1);
+        assert_eq!(*((ipop as *const i64).add(1)), 100);
+        crate::runtime_core::pith_struct_release(ipop);
+        assert_eq!(pith_map_pop_ikey_opt(imap, 7), 0);
+        assert_eq!(pith_map_get_ikey(icopy, 7), 100);
+        pith_map_release_handle(imap);
+        pith_map_release_handle(icopy);
+
+        // heap-valued get_or_insert_kind retains only on miss and adopts tag
+        let hmap = pith_map_new_default().ptr as i64;
+        let v1 = crate::pith_copy_bytes_to_cstring(b"first");
+        let v2 = crate::pith_copy_bytes_to_cstring(b"second");
+        assert_eq!(pith_map_get_or_insert_cstr_kind(hmap, k1, v1 as i64, 1), v1 as i64);
+        assert_eq!(pith_map_get_or_insert_cstr_kind(hmap, k1, v2 as i64, 1), v1 as i64);
+        let hcopy = pith_map_copy(hmap);
+        pith_map_release_handle(hmap);
+        let hpop = pith_map_pop_cstr_opt(hcopy, k1);
+        assert_ne!(hpop, 0);
+        assert_eq!(*(hpop as *const i64), 1);
+        let popped_s = *((hpop as *const i64).add(1)) as *const i8;
+        assert_eq!(popped_s, v1);
+        crate::pith_cstring_release(popped_s);
+        crate::runtime_core::pith_struct_release(hpop);
+        pith_map_release_handle(hcopy);
+        crate::pith_cstring_release(v1);
+        crate::pith_cstring_release(v2);
+
+        // bytes-key map: get_or_insert + pop + copy
+        let bmap = pith_map_new_bytes().ptr as i64;
+        let bk = crate::bytes::pith_bytes_from_vec(b"k".to_vec());
+        assert_eq!(pith_map_get_or_insert_bkey(bmap, bk, 55), 55);
+        assert_eq!(pith_map_get_or_insert_bkey(bmap, bk, 66), 55);
+        let bpop = pith_map_pop_bkey_opt(bmap, bk);
+        assert_ne!(bpop, 0);
+        assert_eq!(*(bpop as *const i64), 1);
+        assert_eq!(*((bpop as *const i64).add(1)), 55);
+        crate::runtime_core::pith_struct_release(bpop);
+        assert_eq!(pith_map_pop_bkey_opt(bmap, bk), 0);
+        crate::bytes::pith_bytes_release(bk);
+        pith_map_release_handle(bmap);
+    }
+}

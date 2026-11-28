@@ -7,20 +7,52 @@ use super::{
 };
 use hashbrown::hash_map::EntryRef;
 
+#[cold]
+#[inline(never)]
+fn int_overflow_error() -> i64 {
+    // SAFETY: `pith_runtime_error` with `ERR_INT_OVERFLOW` fails the call/process with no pointer args.
+    unsafe {
+        crate::runtime_core::pith_runtime_error(crate::runtime_core::ERR_INT_OVERFLOW);
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn fused_heap_value_exit() -> ! {
+    eprintln!("pith runtime error: map update on a map whose values are reference-counted");
+    // panic-guard: the fused update is emitted only for an integer-valued map, so a counted value here is a compiler bug with no correct answer.
+    std::process::exit(1)
+}
+
+#[cold]
+#[inline(never)]
+fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64>, key: i64, init: i64) -> i64 {
+    data.insert(key, init);
+    init
+}
+
+#[cold]
+#[inline(never)]
+fn add_or_insert_ikey_fallback(impl_ref: &mut MapImpl, key: i64, delta: i64, init: i64) -> i64 {
+    impl_ref.add_or_insert(&KeyRef::Int(key), delta, init)
+}
+
+#[cold]
+#[inline(never)]
+fn upsert_add_ikey_fallback(impl_ref: &mut MapImpl, key: i64, delta: i64) -> Option<i64> {
+    impl_ref.upsert_add(&KeyRef::Int(key), delta)
+}
+
 impl MapImpl {
     /// `word + delta`, or the integer-overflow runtime error when the sum does
     /// not fit. The fused update stands in for `m[k] + d` on an Int value,
     /// which traps on overflow like any other Int `+`.
+    #[inline(always)]
     fn checked_word_add(word: i64, delta: i64) -> i64 {
         match word.checked_add(delta) {
             Some(sum) => sum,
-            None => {
-                // SAFETY: `pith_runtime_error` with `ERR_INT_OVERFLOW` fails the call/process with no pointer args.
-                unsafe {
-                    crate::runtime_core::pith_runtime_error(crate::runtime_core::ERR_INT_OVERFLOW);
-                }
-                0
-            }
+            None => int_overflow_error(),
         }
     }
 
@@ -32,6 +64,7 @@ impl MapImpl {
     /// three times for the one slot; the fused form hashes and probes once.
     /// Ownership does not enter into it: the fused path is only taken for a
     /// map of integer values, on which the map holds no counts.
+    #[inline(always)]
     fn upsert_add(&mut self, key: &KeyRef<'_>, delta: i64) -> Option<i64> {
         if let KeyRef::Int(n) = key {
             if let Some(data) = &mut self.int_values8 {
@@ -61,11 +94,15 @@ impl MapImpl {
     /// the counting shape `if m.contains_key(k): m[k] += d else: m[k] = e` in
     /// one hash and one probe, where the unfused form paid two calls and two
     /// probes. Like `upsert_add`, it is only reached for integer values.
+    #[inline(always)]
     fn add_or_insert(&mut self, key: &KeyRef<'_>, delta: i64, init: i64) -> i64 {
         if let KeyRef::Int(n) = key {
             if let Some(data) = &mut self.int_values8 {
-                let slot = data.entry(*n).and_modify(|v| *v = Self::checked_word_add(*v, delta)).or_insert(init);
-                return *slot;
+                if let Some(slot) = data.get_mut(n) {
+                    *slot = Self::checked_word_add(*slot, delta);
+                    return *slot;
+                }
+                return int_insert_vacant(data, *n, init);
             }
         }
         match self.data.entry_ref(key) {
@@ -75,7 +112,7 @@ impl MapImpl {
                     *word
                 }
                 #[cfg(test)]
-            MapVal::Wide(_) => {
+                MapVal::Wide(_) => {
                     eprintln!(
                         "pith runtime error: map update on a map whose values are not word-sized"
                     );
@@ -97,9 +134,7 @@ impl MapImpl {
 #[inline(always)]
 fn upsert_add_keyed(impl_ref: &mut MapImpl, map_key: &KeyRef<'_>, delta: i64) -> i64 {
     if impl_ref.val_is_heap() {
-        eprintln!("pith runtime error: map update on a map whose values are reference-counted");
-        // panic-guard: the fused update is emitted only for an integer-valued map, so a counted value here is a compiler bug with no correct answer.
-        std::process::exit(1);
+        fused_heap_value_exit();
     }
     match impl_ref.upsert_add(map_key, delta) {
         Some(v) => v,
@@ -150,7 +185,21 @@ pub unsafe extern "C" fn pith_map_upsert_add_cstr(
 pub unsafe extern "C" fn pith_map_upsert_add_ikey(map_handle: i64, key: i64, delta: i64) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
-        upsert_add_keyed(impl_ref, &KeyRef::Int(key), delta)
+        if impl_ref.val_is_heap() {
+            fused_heap_value_exit();
+        }
+        let updated = if let Some(data) = &mut impl_ref.int_values8 {
+            data.get_mut(&key).map(|slot| {
+                *slot = MapImpl::checked_word_add(*slot, delta);
+                *slot
+            })
+        } else {
+            upsert_add_ikey_fallback(impl_ref, key, delta)
+        };
+        match updated {
+            Some(v) => v,
+            None => strict_miss(key.to_string()),
+        }
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     match unsafe { with_map_mut_handle(map_handle, run) } {
@@ -191,9 +240,7 @@ pub unsafe extern "C" fn pith_map_upsert_add_bkey(map_handle: i64, key: i64, del
 #[inline(always)]
 fn try_upsert_add_keyed(impl_ref: &mut MapImpl, map_key: &KeyRef<'_>, delta: i64) -> i64 {
     if impl_ref.val_is_heap() {
-        eprintln!("pith runtime error: map update on a map whose values are reference-counted");
-        // panic-guard: the fused update is emitted only for an integer-valued map, so a counted value here is a compiler bug with no correct answer.
-        std::process::exit(1);
+        fused_heap_value_exit();
     }
     i64::from(impl_ref.upsert_add(map_key, delta).is_some())
 }
@@ -237,7 +284,20 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_ikey(
 ) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
-        try_upsert_add_keyed(impl_ref, &KeyRef::Int(key), delta)
+        if impl_ref.val_is_heap() {
+            fused_heap_value_exit();
+        }
+        let hit = if let Some(data) = &mut impl_ref.int_values8 {
+            if let Some(slot) = data.get_mut(&key) {
+                *slot = MapImpl::checked_word_add(*slot, delta);
+                true
+            } else {
+                false
+            }
+        } else {
+            upsert_add_ikey_fallback(impl_ref, key, delta).is_some()
+        };
+        i64::from(hit)
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(0)
@@ -267,9 +327,7 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_bkey(
 #[inline(always)]
 fn add_or_insert_keyed(impl_ref: &mut MapImpl, map_key: &KeyRef<'_>, delta: i64, init: i64) -> i64 {
     if impl_ref.val_is_heap() {
-        eprintln!("pith runtime error: map update on a map whose values are reference-counted");
-        // panic-guard: the fused update is emitted only for an integer-valued map, so a counted value here is a compiler bug with no correct answer.
-        std::process::exit(1);
+        fused_heap_value_exit();
     }
     impl_ref.add_or_insert(map_key, delta, init)
 }
@@ -326,7 +384,17 @@ pub unsafe extern "C" fn pith_map_add_or_insert_ikey(
 ) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
-        add_or_insert_keyed(impl_ref, &KeyRef::Int(key), delta, init)
+        if impl_ref.val_is_heap() {
+            fused_heap_value_exit();
+        }
+        if let Some(data) = &mut impl_ref.int_values8 {
+            if let Some(slot) = data.get_mut(&key) {
+                *slot = MapImpl::checked_word_add(*slot, delta);
+                return *slot;
+            }
+            return int_insert_vacant(data, key, init);
+        }
+        add_or_insert_ikey_fallback(impl_ref, key, delta, init)
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
     match unsafe { with_map_mut_handle(map_handle, run) } {

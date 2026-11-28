@@ -378,7 +378,7 @@ impl ServerConn:
                 fail "http2: expected a CONTINUATION frame to complete the header block"
             if frame.header.stream_id != first.stream_id:
                 fail "http2: CONTINUATION frame on the wrong stream"
-            continuations = continuations + 1
+            continuations += 1
             if continuations > MAX_CONTINUATION_FRAMES:
                 fail "http2: too many CONTINUATION frames in one header block"
             cont := frames.parse_continuation(frame)!
@@ -517,8 +517,7 @@ impl Server:
             if self.streams.contains_key(stream_id):
                 self.streams[stream_id].close()
                 self.streams.remove(stream_id)
-            if self.send_windows.contains_key(stream_id):
-                self.send_windows.remove(stream_id)
+            self.send_windows.remove(stream_id)
             if self.credit.contains_key(stream_id):
                 self.credit[stream_id].close()
                 self.credit.remove(stream_id)
@@ -583,7 +582,7 @@ impl Server:
     fn note_completed_stream():
         locked self.mu:
             if self.rapid_resets > 0:
-                self.rapid_resets = self.rapid_resets - 1
+                self.rapid_resets -= 1
 
     fn cancel_active_streams():
         mut ids: List[Int] := []
@@ -776,13 +775,13 @@ fn response_fields(response: http.HttpResponse) -> List[hpack.HeaderField]:
             if is_h2_header_name(name) and field_value_is_clean(item.value):
                 fields.push(hpack.header_field(name, item.value))
     else:
-        for key in response.headers:
+        for key, v in response.headers:
             name := key.to_lower()
             # as on http/1.1, cookies come from the list alone: a response read by
             # the http client also has its last one in this map
             if is_hop_by_hop(name) or name == "content-type" or name == "content-length" or name == "set-cookie":
                 continue
-            val := response.headers[key]
+            val := v
             if is_h2_header_name(name) and field_value_is_clean(val):
                 fields.push(hpack.header_field(name, val))
     for cookie in response.set_cookie_headers:
@@ -794,9 +793,9 @@ fn response_fields(response: http.HttpResponse) -> List[hpack.HeaderField]:
 # block. empty when the response has no trailers (the common case).
 fn response_trailer_fields(response: http.HttpResponse) -> List[hpack.HeaderField]:
     mut fields: List[hpack.HeaderField] := []
-    for key in response.trailers:
+    for key, v in response.trailers:
         name := key.to_lower()
-        val := response.trailers[key]
+        val := v
         if is_h2_header_name(name) and field_value_is_clean(val):
             fields.push(hpack.header_field(name, val))
     return fields
@@ -1205,7 +1204,7 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             fail "http2: RST_STREAM frame on stream 0"
         mut too_many_resets := false
         locked server.mu:
-            server.rapid_resets = server.rapid_resets + 1
+            server.rapid_resets += 1
             if server.rapid_resets > MAX_RAPID_RESETS:
                 too_many_resets = true
         if too_many_resets:
@@ -1280,7 +1279,7 @@ fn is_h2_header_name(name: String) -> Bool:
             return false
         if not is_tchar(b):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # RFC 9110 §9.1: :method must be a non-empty token (no spaces or CTLs so it
@@ -1293,7 +1292,7 @@ fn is_http_token(text: String) -> Bool:
     while i < data.len():
         if not is_tchar(data[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # RFC 9113 §8.2.1: a field value must not contain NUL, CR, LF, or other CTLs
@@ -1305,7 +1304,7 @@ fn field_value_is_clean(text: String) -> Bool:
         b := data[i]
         if (b < 32 and b != 9) or b == 127:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # pseudo-header values like :path and :authority must carry no whitespace or
@@ -1318,7 +1317,7 @@ fn pseudo_value_no_space_or_ctl(text: String) -> Bool:
         b := data[i]
         if b <= 32 or b == 127:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # whether a decoded header name or value is free of the octets that MUST NOT
@@ -1333,7 +1332,7 @@ fn field_text_is_clean(text: String) -> Bool:
         b := data[i]
         if b == 0 or b == 10 or b == 13:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # validate a decoded HTTP/2 request header or trailer block against RFC 9113
@@ -1695,7 +1694,7 @@ fn listen_h2c_loop(host: String, port: Int, handlers: Handlers) -> Int!:
             # beginning, not a failure to back off from.
             if shutdown.requested():
                 break
-            failures = failures + 1
+            failures += 1
             tcp.back_off_after_accept_failure(failures, accepted.err)!
             continue
         failures = 0
@@ -1796,7 +1795,7 @@ fn listen_h2_tls_loop(host: String, port: Int, cert: String, key: String, handle
         if accepted.is_err:
             if shutdown.requested():
                 break
-            failures = failures + 1
+            failures += 1
             # a give-up here leaves the config open on purpose: nothing drains
             # on this path, and a task already mid-handshake still reads the
             # certificate and key out of the registry.
@@ -2008,15 +2007,15 @@ test "open_stream refuses a request missing :path with RST_STREAM":
 
 test "the header octet check rejects CR, LF, and NUL but passes clean text":
     assert(field_text_is_clean("text/plain"))
-    assert(not field_text_is_clean("a" + chr(13) + chr(10) + "b"))
-    assert(not field_text_is_clean("a" + chr(10) + "b"))
+    assert(not field_text_is_clean("a" + "\r" + "\n" + "b"))
+    assert(not field_text_is_clean("a" + "\n" + "b"))
     assert(not field_text_is_clean("a" + chr(0) + "b"))
 
 test "open_stream refuses a header value carrying a CRLF injection with RST_STREAM":
     server := test_server(server_conn_from_bytes(bytes.empty()))
     # a value that, if concatenated into an http/1.1 head, would splice a new
     # header line — exactly the request-smuggling vector the guard closes.
-    evil := "keep" + chr(13) + chr(10) + "x-injected: yes"
+    evil := "keep" + "\r" + "\n" + "x-injected: yes"
     fields := [hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http"), hpack.header_field("x-note", evil)]
     hf := frames.parse_headers(frames.headers_frame(1, encode_block(fields), true, true))!
     open_stream(server, hf, fields)!
@@ -2036,7 +2035,7 @@ test "open_stream refuses an over-large header list with RST_STREAM":
     mut n := 0
     while n <= MAX_HEADER_COUNT:
         fields.push(hpack.header_field("x-pad", "v"))
-        n = n + 1
+        n += 1
     assert(not header_list_within_limits(fields))
     hf := frames.parse_headers(frames.headers_frame(1, encode_block(fields), true, true))!
     open_stream(server, hf, fields)!
@@ -2071,7 +2070,7 @@ test "read_header_block refuses a CONTINUATION flood":
     mut i := 0
     while i <= MAX_CONTINUATION_FRAMES:
         flood.write(frames.frame_bytes(frames.continuation_frame(1, bytes.from_string_utf8("x"), false))!)!
-        i = i + 1
+        i += 1
     conn := server_conn_from_bytes(flood.bytes())
     hf := frames.parse_headers(frames.headers_frame(1, bytes.from_string_utf8("start"), false, false))!
     result := conn.read_header_block(hf)
@@ -2087,7 +2086,7 @@ test "read_header_block refuses a header block past the byte cap":
     mut i := 0
     while i < 8:
         flood.write(frames.frame_bytes(frames.continuation_frame(1, big, false))!)!
-        i = i + 1
+        i += 1
     conn := server_conn_from_bytes(flood.bytes())
     hf := frames.parse_headers(frames.headers_frame(1, bytes.empty(), false, false))!
     result := conn.read_header_block(hf)
@@ -2353,7 +2352,7 @@ fn accepted_pairs(port: Int, count: Int, clients: List[Int]) -> List[Int]:
         accepted := tcp.accept(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i = i + 1
+        i += 1
     tcp_close(listener)
     return served
 
@@ -2411,7 +2410,7 @@ test "an accepted tls connection is in the drain count before its handshake star
         accepted := tls.accept_socket(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i = i + 1
+        i += 1
     for fd in served:
         spawn_h2_tls_conn(listener, fd, buffered(ok_handler))
     # a connection still mid-handshake is a client waiting for an answer, and it
@@ -2445,7 +2444,7 @@ test "response_fields emits repeated headers from HttpResponse.add_header":
         elif f.name == "set-cookie":
             cookies.push(f.value)
         elif f.name == "content-type":
-            ct_count = ct_count + 1
+            ct_count += 1
     assert_eq(ct_count, 1)
     assert_eq(multi.len(), 2)
     assert_eq(multi[0], "alpha")
@@ -2482,7 +2481,7 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
             assert_eq(res.err, RAPID_RESET_ERROR)
             tripped = true
             break
-        r = r + 1
+        r += 1
     assert(tripped)
 
     # 4. Full stream inbox resets the stalled stream instead of blocking handle_frame.
@@ -2530,7 +2529,7 @@ test "send_headers_bounded splits large response headers into HEADERS and CONTIN
     mut i := 0
     while i < 24:
         big_fields.push(hpack.header_field("x-hdr-" + i.to_string(), big_val))
-        i = i + 1
+        i += 1
     send_headers_bounded(conn, 1, big_fields, true, frames.DEFAULT_MAX_FRAME_SIZE)!
     reader := binary.reader(conn.sent_bytes())
     f1 := frames.read_frame(reader, frames.DEFAULT_MAX_FRAME_SIZE)!
@@ -2552,7 +2551,7 @@ test "send_headers_bounded splits large response headers into HEADERS and CONTIN
         cf := frames.parse_continuation(fc)!
         assembled.write(cf.block_fragment)!
         done = cf.end_headers
-        cont_count = cont_count + 1
+        cont_count += 1
     assert(cont_count >= 1)
     assert_eq(binary.remaining(reader), 0)
     dec := hpack.new_decoder(hpack.DEFAULT_HEADER_TABLE_SIZE)

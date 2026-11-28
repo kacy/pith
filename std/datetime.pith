@@ -147,7 +147,7 @@ fn parse_int_safe(s: String) -> Int:
             result = result * 10 + (code - 48)
         else:
             return 0
-        i = i + 1
+        i += 1
     return result
 
 # ===============================================================
@@ -211,7 +211,7 @@ pub fn weekday(d: Int) -> Int:
     elif m == 12:
         t0 = 4
     if m < 3:
-        y = y - 1
+        y -= 1
     return (y + y / 4 - y / 100 + y / 400 + t0 + dy) % 7
 
 # Returns the day of the year (1-366)
@@ -223,7 +223,7 @@ pub fn day_of_year(d: Int) -> Int:
     mut i := 1
     while i < m:
         total = total + days_in_month(y, i)
-        i = i + 1
+        i += 1
     return total + dy
 
 # Returns true if the date is valid
@@ -274,7 +274,7 @@ fn civil_from_days(z: Int) -> Int:
         m = mp - 9
     mut y := yoe + era * 400
     if m <= 2:
-        y = y + 1
+        y += 1
     return date(y, m, d)
 
 # Adds n days to a date (n can be negative). the work does not grow with n:
@@ -365,7 +365,7 @@ test "datetime calendar helpers handle leap years":
 
 test "datetime date arithmetic crosses boundaries":
     assert_eq(add_days(date(2026, 3, 31), 1), date(2026, 4, 1))
-    assert_eq(add_days(date(2026, 3, 1), 0 - 1), date(2026, 2, 28))
+    assert_eq(add_days(date(2026, 3, 1), -1), date(2026, 2, 28))
     assert_eq(add_months(date(2024, 1, 31), 1), date(2024, 2, 29))
     assert_eq(add_years(date(2024, 2, 29), 1), date(2025, 2, 28))
     assert_eq(diff_days(date(2026, 3, 1), date(2026, 3, 10)), 9)
@@ -406,7 +406,7 @@ test "add_years clamps a leap day to february 28":
 test "add_days crosses month and year boundaries in both directions":
     forward := add_days(date(2023, 12, 31), 1)
     assert_eq(forward, date(2024, 1, 1))
-    back := add_days(date(2024, 3, 1), 0 - 1)
+    back := add_days(date(2024, 3, 1), -1)
     assert_eq(month(back), 2)
     assert_eq(day(back), 29)
 
@@ -430,11 +430,11 @@ test "weekday and diff_days line up with the calendar":
 test "date arithmetic takes constant time and agrees with stepping":
     # these used to loop once per month or year of the offset
     assert_eq(add_days(date(2024, 1, 1), 1000000000), date(2739931, 1, 4))
-    assert_eq(add_days(add_days(date(2024, 1, 1), 1000000000), 0 - 1000000000), date(2024, 1, 1))
+    assert_eq(add_days(add_days(date(2024, 1, 1), 1000000000), -1000000000), date(2024, 1, 1))
     assert_eq(add_months(date(2024, 1, 31), 1200000001), date(100002024, 2, 29))
-    assert_eq(from_timestamp(0 - 86400000), date(1969, 12, 31))
+    assert_eq(from_timestamp(-86400000), date(1969, 12, 31))
     assert_eq(from_timestamp(951782400000), date(2000, 2, 29))
-    assert_eq(to_timestamp(date(1969, 12, 31)), 0 - 86400000)
+    assert_eq(to_timestamp(date(1969, 12, 31)), -86400000)
     # every day across four centuries matches a one-day step
     mut d := date(1899, 12, 25)
     mut n := 0
@@ -443,5 +443,5 @@ test "date arithmetic takes constant time and agrees with stepping":
         assert_eq(diff_days(d, next), 1)
         assert(is_valid(next))
         d = next
-        n = n + 1
+        n += 1
     assert_eq(d, add_days(date(1899, 12, 25), 146100))

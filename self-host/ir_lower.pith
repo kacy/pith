@@ -77,7 +77,7 @@ fn ir_defer_emit_through(stop: Int, is_error_exit: Bool):
             ir_defer_emit_limit = i
             ir_defer_emit_entry(i)
             ir_defer_emit_limit = saved_limit
-        i = i - 1
+        i -= 1
 
 # emit every deferred statement still in scope, then release the open loop
 # iterables, all before the ARC cleanup. used at the function-level exit edges:
@@ -96,7 +96,7 @@ fn ir_defer_pop_scope_emit():
     if ir_defer_scope_starts.len() == 0:
         return
     start := ir_defer_scope_starts[ir_defer_scope_starts.len() - 1]
-    ir_defer_scope_starts.remove(ir_defer_scope_starts.len() - 1)
+    ir_defer_scope_starts.pop()
     if not ir_last_was_ret:
         mut limit := ir_defer_nodes.len()
         if ir_defer_emit_limit >= 0 and ir_defer_emit_limit < limit:
@@ -108,11 +108,11 @@ fn ir_defer_pop_scope_emit():
                 ir_defer_emit_limit = i
                 ir_defer_emit_entry(i)
                 ir_defer_emit_limit = saved_limit
-            i = i - 1
+            i -= 1
     while ir_defer_nodes.len() > start:
-        ir_defer_nodes.remove(ir_defer_nodes.len() - 1)
-        ir_defer_is_err.remove(ir_defer_is_err.len() - 1)
-        ir_defer_loop_slots.remove(ir_defer_loop_slots.len() - 1)
+        ir_defer_nodes.pop()
+        ir_defer_is_err.pop()
+        ir_defer_loop_slots.pop()
 
 # emit the current loop body's defers before a break/continue jump. break and
 # continue are success exits, so errdefers are skipped here.
@@ -188,11 +188,11 @@ fn ir_try_emit_byte_compare(node: Node, op: String) -> Int:
     left := get_node(node.children[0])
     right := get_node(node.children[1])
     if left.kind != "index" and right.kind != "index":
-        return 0 - 1
+        return -1
     if ir_infer_type(node.children[0]) != "string" or ir_infer_type(node.children[1]) != "string":
-        return 0 - 1
+        return -1
     if not ir_is_byte_operand(node.children[0]) or not ir_is_byte_operand(node.children[1]):
-        return 0 - 1
+        return -1
     left_b := ir_emit_byte_operand(node.children[0])
     right_b := ir_emit_byte_operand(node.children[1])
     r := ir_reg()
@@ -246,7 +246,7 @@ fn ir_emit_binary_expr(node: Node) -> Int:
     if node.value == "and" or node.value == "or":
         return ir_emit_short_circuit_logic(node)
     left_r := ir_emit_binary_operand(node.children[0], node.value)
-    left_pin := ir_pin_operand(node.children[0], left_r, not ir_subtree_keeps_storage(node.children[1], 0 - 1, 0 - 1))
+    left_pin := ir_pin_operand(node.children[0], left_r, not ir_subtree_keeps_storage(node.children[1], -1, -1))
     # the left operand's count, its own or a pin's, is in flight while the
     # right operand is built: a `!` or an index miss in there leaves the
     # function, and the early exit releases it with the locals.
@@ -364,7 +364,7 @@ fn ir_emit_lambda(idx: Int) -> Int:
     ir_lambda_on_stack = false
     ir_lambda_borrows_captures = false
     lambda_name := ir_local_sym("__lambda_" + ir_lambda_count.to_string())
-    ir_lambda_count = ir_lambda_count + 1
+    ir_lambda_count += 1
     parts := ir_collect_lambda_parts(idx)
 
     # decide which captures are weak while the ENCLOSING function's frame is active.
@@ -411,7 +411,7 @@ fn ir_emit_lambda(idx: Int) -> Int:
 # wrapper's captures, so the call is evaluated inside the task.
 fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     wrapper_name := ir_local_sym("__spawn_" + ir_lambda_count.to_string())
-    ir_lambda_count = ir_lambda_count + 1
+    ir_lambda_count += 1
     mut captures: List[String] := []
     call_node := get_node(call_idx)
     if call_node.children.len() > 0:
@@ -424,8 +424,8 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
             while j < free_in_arg.len():
                 if not ir_list_contains(captures, free_in_arg[j]):
                     captures.push(free_in_arg[j])
-                j = j + 1
-            i = i + 1
+                j += 1
+            i += 1
 
     saved := ir_enter_nested_func()
     ir_emit_func_header(wrapper_name, 1, "unknown")
@@ -691,7 +691,7 @@ fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
     # pins the container for the read. the element then takes a count of its
     # own before the pin goes, since the pin may have been the container's
     # last, and ir_index_read_is_pinned tells the consumer it arrives owned.
-    obj_pin := ir_pin_inflight(node.children[0], obj_r, not ir_subtree_keeps_storage(node.children[1], 0 - 1, 0 - 1))
+    obj_pin := ir_pin_inflight(node.children[0], obj_r, not ir_subtree_keeps_storage(node.children[1], -1, -1))
     if obj_pin.len() > 0:
         read_r := ir_emit_index_read(idx, node, obj_r)
         ir_rc_retain_reg(read_r, ir_rc_kind(ir_infer_type(idx)))
@@ -856,14 +856,14 @@ fn ir_emit_list_store_miss_arm(ok_r: Int, key_idx: Int, idx_r: Int, value_r: Int
 fn ir_try_emit_map_upsert_add(map_idx: Int, key_idx: Int, value_idx: Int) -> Int:
     obj_type := ir_infer_type(map_idx)
     if obj_type != "map" and obj_type != "map_int":
-        return 0 - 1
+        return -1
     if not ir_pure_read_expr(map_idx) or not ir_pure_read_expr(key_idx):
-        return 0 - 1
+        return -1
     delta_idx := ir_upsert_delta_idx(map_idx, key_idx, value_idx)
     if delta_idx < 0:
-        return 0 - 1
+        return -1
     if ir_fused_add_declines(c_get_expr_type(value_idx)):
-        return 0 - 1
+        return -1
     return ir_emit_map_upsert_call(map_idx, key_idx, delta_idx, obj_type)
 
 fn ir_emit_map_upsert_call(map_idx: Int, key_idx: Int, delta_idx: Int, obj_type: String) -> Int:
@@ -902,29 +902,29 @@ fn ir_try_emit_map_upsert_delta(target_idx: Int, delta_idx: Int) -> Int:
     key_idx := target.children[1]
     obj_type := ir_infer_type(map_idx)
     if obj_type != "map" and obj_type != "map_int":
-        return 0 - 1
+        return -1
     if ir_checked_index_type(target_idx) != "int":
-        return 0 - 1
+        return -1
     if ir_fused_add_declines(c_get_expr_type(target_idx)):
-        return 0 - 1
+        return -1
     if not ir_pure_read_expr(map_idx) or not ir_pure_read_expr(key_idx) or not ir_pure_read_expr(delta_idx):
-        return 0 - 1
+        return -1
     return ir_emit_map_upsert_call(map_idx, key_idx, delta_idx, obj_type)
 
 # `m.insert(k, m[k] + d)` written as a method call. -1 for anything else.
 fn ir_try_emit_map_upsert_method(idx: Int) -> Int:
     node := get_node(idx)
     if ir_plain_method_name(node_value(idx)) != "insert":
-        return 0 - 1
+        return -1
     if node.children.len() != 3:
-        return 0 - 1
+        return -1
     # the arguments read through the accessor: a call site whose arguments the
     # parser wrapped in `arg` nodes hands back the expression underneath, and
     # the recognizer below only ever sees real expressions.
     key_idx := ir_method_call_arg_expr(node, 0)
     value_idx := ir_method_call_arg_expr(node, 1)
     if key_idx < 0 or value_idx < 0:
-        return 0 - 1
+        return -1
     return ir_try_emit_map_upsert_add(node.children[0], key_idx, value_idx)
 
 # --- the counting branch ---
@@ -943,9 +943,9 @@ fn ir_try_emit_map_upsert_method(idx: Int) -> Int:
 # every operand is verified pure-read, the update arm runs only when the key
 # exists, and the fused runtime helper returns void.
 fn ir_try_emit_map_count_if(node: Node) -> Bool:
-    mut cond_idx := 0 - 1
-    mut then_idx := 0 - 1
-    mut else_idx := 0 - 1
+    mut cond_idx := -1
+    mut then_idx := -1
+    mut else_idx := -1
     for child in node.children:
         kind := node_kind(child)
         if kind == "elif":
@@ -1020,7 +1020,7 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
         value_type = ir_lookup_map_value_type_for_expr(target.children[0])
     if value_type.len() == 0:
         value_type = ir_infer_type(value_idx)
-    mut value_r := 0 - 1
+    mut value_r := -1
     if compound_op.len() > 0:
         # the checker admits only numeric targets here, so the result is a
         # plain word with no count to take or drop
@@ -1211,7 +1211,7 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
         # left, not a value; evaluating it loaded a variable that does not
         # exist. hand it straight to the construction path instead.
         if ir_field_access_is_bare_variant(idx):
-            return ir_emit_field_access(idx, node, 0 - 1)
+            return ir_emit_field_access(idx, node, -1)
         obj_r := ir_expr(node.children[0])
         # result fields are special: `.ok` and status checks read the tagged value,
         # not a struct field.
@@ -1222,7 +1222,7 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
         # hand the already-evaluated receiver to the field read so it is not
         # emitted a second time (a stateful receiver would advance and misread).
         return ir_emit_field_access(idx, node, obj_r)
-    return ir_emit_field_access(idx, node, 0 - 1)
+    return ir_emit_field_access(idx, node, -1)
 
 fn ir_emit_await_expr(idx: Int, node: Node) -> Int:
     if node.children.len() == 0:
@@ -1713,7 +1713,7 @@ fn ir_emit_main_result_return(r: Int, is_none: Bool, forwards: Bool, expr_tid: I
             ir_emit("ret " + r.to_string())
             ir_last_was_ret = true
             return
-        ok_kind := ir_result_payload_rc_kind(0 - 1, "ok")
+        ok_kind := ir_result_payload_rc_kind(-1, "ok")
         if ok_kind.len() > 0:
             ir_rc_release_reg(r, ok_kind)
     ir_emit_main_zero_ret()
@@ -1768,7 +1768,7 @@ fn ir_emit_catch_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
 fn ir_emit_return_box_as_pair(box_r: Int, exclude: String, source: String, box_tid: Int):
     ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup(exclude)
-    mut sole_r := 0 - 1
+    mut sole_r := -1
     if source == "local":
         count_r := ir_reg()
         ir_emit_call1(count_r, "pith_struct_strong_count", "int", box_r)
@@ -1809,7 +1809,7 @@ fn ir_emit_slot_assign(name: String, val_idx: Int, target_type: String, target_i
     r := ir_emit_value_for_target_inner(val_idx, assign_target, target_inner)
     if assign_kind.len() > 0 and assign_target != "tuple" and ir_expr_is_borrowed(val_idx):
         ir_rc_retain_reg(r, assign_kind)
-    mut old_r := 0 - 1
+    mut old_r := -1
     if assign_kind.len() > 0 and ir_rc_release_enabled(assign_kind):
         if tracked or (assign_kind == "string" and ir_global_kinds.get_default(name, "") == "string") or ir_assign_targets_global_slot(name):
             old_r = ir_reg()
@@ -1916,7 +1916,7 @@ fn ir_emit_bind_stmt(node: Node):
         # a self-referencing bind stays alive.
         bind_kind := ir_rc_local_kind(name)
         tracked := bind_kind.len() > 0
-        mut old_r := 0 - 1
+        mut old_r := -1
         if tracked and ir_rc_release_enabled(bind_kind):
             old_r = ir_reg()
             ir_emit_name_load(old_r, name)
@@ -1928,7 +1928,7 @@ fn ir_emit_bind_stmt(node: Node):
             ir_stack_box_built = false
         r := ir_emit_value_for_target_inner(val_idx, bind_target, ir_optional_inner_type_of_node(type_idx))
         ir_lambda_on_stack = false
-        ir_stack_box_call_idx = 0 - 1
+        ir_stack_box_call_idx = -1
         if stack_box and not ir_stack_box_built:
             ir_stack_tuple_names = ir_remove_string(ir_stack_tuple_names, name)
         if tracked and bind_target != "tuple" and ir_expr_is_borrowed(val_idx):
@@ -2002,7 +2002,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     obj_r := ir_expr(recv_idx)
     # the receiver read out of storage (`h.o.name = v`) has to outlive a
     # value that can drop it
-    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, 0 - 1, 0 - 1))
+    recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, -1, -1))
     mut value_type := ir_checked_struct_field_type(recv_idx, fname)
     if value_type.len() == 0:
         value_type = ir_infer_type(value_idx)
@@ -2034,7 +2034,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # value ran, and the release of a copy read beforehand freed it twice. a
     # self-referential rhs (`obj.f = obj.f`) still works, because the value
     # took its count above before this read.
-    mut old_r := 0 - 1
+    mut old_r := -1
     if fassign_kind.len() > 0 and ir_rc_release_enabled(fassign_kind):
         old_r = ir_reg()
         ir_emit_named_field_access(old_r, obj_r, lookup_key, fname, value_type)
@@ -2270,7 +2270,7 @@ fn ir_emit_if_stmt(node: Node):
     if ir_try_emit_map_count_if(node):
         return
     mut elif_indices: List[Int] := []
-    mut else_idx := 0 - 1
+    mut else_idx := -1
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "elif":
@@ -2374,8 +2374,8 @@ fn ir_emit_while_let_stmt(node: Node):
     ir_defer_loop_exit()
     if owns_subject:
         ir_inflight_drop(subj_r)
-    ir_break_stack.remove(ir_break_stack.len() - 1)
-    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
     # release this iteration's owned shell before looping (the body borrowed its
     # value); the shell that fails the condition is released after the loop.
     # a weak-read subject is one of these, a fresh shell per iteration.
@@ -2404,8 +2404,8 @@ fn ir_emit_while_stmt(node: Node):
         ir_mark_counter_steps(node.children[0], node.children[1])
         ir_block(node.children[1])
         ir_defer_loop_exit()
-        ir_break_stack.remove(ir_break_stack.len() - 1)
-        ir_continue_stack.remove(ir_continue_stack.len() - 1)
+        ir_break_stack.pop()
+        ir_continue_stack.pop()
         ir_emit("jmp " + head_label)
     ir_emit_label(end_label)
 
@@ -2428,7 +2428,7 @@ fn ir_emit_for_stmt(node: Node):
                 if ir_strip_type_args(concrete) == iter_struct:
                     iter_struct = concrete
                     gi = ir_active_generic_concrete_types.len()
-                gi = gi + 1
+                gi += 1
         # prefer a specialized method body (recorded by per-instantiation
         # emission) so iterators specialized for this instance dispatch
         # without falling back to the base body's unresolved calls
@@ -2470,7 +2470,7 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     key_ret := ir_retkind(key_type)
     val_ret := ir_retkind(val_type)
     fid := ir_for_count
-    ir_for_count = ir_for_count + 1
+    ir_for_count += 1
     fi := "__for_idx_" + fid.to_string()
     fl := "__for_len_" + fid.to_string()
     ft := "__for_iter_" + fid.to_string()
@@ -2529,13 +2529,13 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     ir_loop_iter_vars.push(ft)
     ir_loop_iter_kinds.push("struct")
     ir_block(node.children[1])
-    ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
-    ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+    ir_loop_iter_vars.pop()
+    ir_loop_iter_kinds.pop()
     ir_defer_loop_exit()
     ir_loop_var_pop(names.index_name, prev_v_slot)
     ir_loop_var_pop(names.value_name, prev_k_slot)
-    ir_break_stack.remove(ir_break_stack.len() - 1)
-    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
     ir_emit_label(step_l)
     idx3 := ir_reg()
     ir_emit("load " + idx3.to_string() + " " + fi)
@@ -2581,7 +2581,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         ir_rc_retain_reg(iter_r, iter_kind)
         iter_release_kind = iter_kind
     fid := ir_for_count
-    ir_for_count = ir_for_count + 1
+    ir_for_count += 1
     fi := "__for_idx_" + fid.to_string()
     fl := "__for_len_" + fid.to_string()
     ft := "__for_iter_" + fid.to_string()
@@ -2614,7 +2614,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     # the length taken at the start still caps the walk and a body that
     # pushes does not loop forever. a converted iterable is a fresh list only
     # the loop can reach, so it needs neither.
-    may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], 0 - 1, 0 - 1)
+    may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], -1, -1)
     mut value_kind := ""
     if item_kind == "char":
         value_kind = "string"
@@ -2675,16 +2675,16 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         ir_loop_iter_kinds.push(value_kind)
     ir_block(node.children[1])
     if owns_value:
-        ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
-        ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+        ir_loop_iter_vars.pop()
+        ir_loop_iter_kinds.pop()
     if pushed_iter:
-        ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
-        ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+        ir_loop_iter_vars.pop()
+        ir_loop_iter_kinds.pop()
     ir_defer_loop_exit()
     ir_loop_var_pop(names.index_name, prev_index_slot)
     ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.remove(ir_break_stack.len() - 1)
-    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
     ir_emit_label(step_l)
     if owns_value:
         ir_emit_for_value_release(value_slot, value_kind)
@@ -2718,7 +2718,7 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
     lo_r := ir_expr(iter_node.children[0])
     hi_r := ir_expr(iter_node.children[1])
     fid := ir_for_count
-    ir_for_count = ir_for_count + 1
+    ir_for_count += 1
     fv := "__for_val_" + fid.to_string()
     fh := "__for_hi_" + fid.to_string()
     fp := "__for_pos_" + fid.to_string()
@@ -2763,8 +2763,8 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
     ir_defer_loop_exit()
     ir_loop_var_pop(names.index_name, prev_index_slot)
     ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.remove(ir_break_stack.len() - 1)
-    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
     ir_emit_label(step_l)
     # an inclusive range can end at the largest Int, which has no next value,
     # so the loop leaves here once the value has reached hi, and otherwise
@@ -2821,7 +2821,7 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
     if not ir_expr_is_borrowed(node.children[0]):
         iter_kind = ir_rc_kind(ir_infer_type(node.children[0]))
     fid := ir_for_count
-    ir_for_count = ir_for_count + 1
+    ir_for_count += 1
     it_var := "__for_it_" + fid.to_string()
     fp := "__for_pos_" + fid.to_string()
     has_index := names.index_name.len() > 0
@@ -2871,16 +2871,16 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
     ir_loop_iter_vars.push(opt_var)
     ir_loop_iter_kinds.push("tuple")
     ir_block(node.children[1])
-    ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
-    ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+    ir_loop_iter_vars.pop()
+    ir_loop_iter_kinds.pop()
     if iter_kind.len() > 0:
-        ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
-        ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+        ir_loop_iter_vars.pop()
+        ir_loop_iter_kinds.pop()
     ir_defer_loop_exit()
     ir_loop_var_pop(names.index_name, prev_index_slot)
     ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.remove(ir_break_stack.len() - 1)
-    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
     ir_emit_label(step_l)
     # release the optional next() returned this iteration; the element was
     # borrowed into the loop var (the body retained it if it kept it), so the
@@ -2951,7 +2951,7 @@ pub fn ir_block(idx: Int) -> Int:
         child_count := node_child_count(idx)
         while i < child_count:
             ir_block(node_child(idx, i))
-            i = i + 1
+            i += 1
         # fall-through off the end of the block runs its defers, then the
         # enclosing exit edge (or default return) runs the ARC cleanup.
         ir_defer_pop_scope_emit()

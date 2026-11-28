@@ -94,10 +94,10 @@ fn binding_col_in_line(line_text: String, name: String) -> Int:
         if word_starts_at(line_text, col, name):
             mut after := col - 1 + name.len()
             while after < line_text.len() and ord(line_text[after]) == 32:
-                after = after + 1
+                after += 1
             if after < line_text.len() and ord(line_text[after]) == 58:
                 return col
-        col = col + 1
+        col += 1
     return 0
 
 # locate the declared identifier of a binding or parameter node on its
@@ -164,10 +164,10 @@ fn cursor_word(line_text: String, pos_col: Int) -> String:
         return ""
     mut start := idx
     while start > 0 and is_ident_byte(ord(line_text[start - 1])):
-        start = start - 1
+        start -= 1
     mut end := idx + 1
     while end < line_text.len() and is_ident_byte(ord(line_text[end])):
-        end = end + 1
+        end += 1
     return line_text.substring(start, end)
 
 # the definition_of key under the cursor: the use node on the cursor's
@@ -184,18 +184,18 @@ fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
     # method name, so the column comparison below cannot tell the two
     # apart on its own.
     if word != "":
-        mut named := 0 - 1
-        for use_idx in defs.keys():
+        mut named := -1
+        for use_idx, val in defs:
             if named < 0:
                 node := get_node(use_idx)
                 if node.line == pos.line and file_for_node(use_idx) == path:
-                    if bare_symbol_name(get_node(defs[use_idx]).value) == word:
+                    if bare_symbol_name(get_node(val).value) == word:
                         named = use_idx
         if named >= 0:
             return named
     # fallback: the entry starting closest before the cursor on its line
-    mut best := 0 - 1
-    mut best_col := 0 - 1
+    mut best := -1
+    mut best_col := -1
     for use_idx in defs.keys():
         node := get_node(use_idx)
         if node.line == pos.line and node.col <= pos.col and file_for_node(use_idx) == path:
@@ -213,18 +213,18 @@ fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
 ## file; the uri points wherever it is.
 pub fn definition_location(uri: String, line0: Int, character: Int) -> Int:
     if not analysis_is_checked():
-        return 0 - 1
+        return -1
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     word := cursor_word(text_line(text, pos.line - 1), pos.col)
     use_idx := use_node_at(path, pos, word)
     if use_idx < 0:
-        return 0 - 1
+        return -1
     defs := get_definition_of()
     site := decl_site(defs[use_idx])
     if site.path == "" or site.line == 0:
-        return 0 - 1
+        return -1
     return location_json(site)
 
 # ---------------------------------------------------------------
@@ -271,9 +271,8 @@ fn decl_node_at(path: String, text: String, pos: PithPos, word: String) -> Int:
     if use_idx >= 0:
         return defs[use_idx]
     mut seen: Map[Int, Bool] := {}
-    mut best := 0 - 1
-    for key in defs.keys():
-        decl_idx := defs[key]
+    mut best := -1
+    for _, decl_idx in defs:
         if seen.contains_key(decl_idx):
             continue
         seen.insert(decl_idx, true)
@@ -305,7 +304,7 @@ fn sort_sites(sites: List[Site]) -> List[Site]:
             if before:
                 sorted.insert(i, s)
                 inserted = true
-            i = i + 1
+            i += 1
         if not inserted:
             sorted.push(s)
     return sorted
@@ -328,8 +327,8 @@ pub fn references_locations(uri: String, line0: Int, character: Int, include_dec
     mut text_cache: Map[String, String] := {}
     text_cache.insert(path, text)
     mut sites: List[Site] := []
-    for use_idx in defs.keys():
-        if defs[use_idx] != decl_idx:
+    for use_idx, val in defs:
+        if val != decl_idx:
             continue
         node := get_node(use_idx)
         use_path := file_for_node(use_idx)
@@ -368,7 +367,7 @@ fn valid_new_name(name: String) -> Bool:
     while i < name.len():
         if not is_ident_byte(ord(name[i])):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # every site rename must edit: use sites straight from the definition
@@ -386,8 +385,8 @@ fn rename_sites(decl_idx: Int, name: String) -> List[Site]:
     defs := get_definition_of()
     mut sites: List[Site] := []
     mut none_found: List[Site] := []
-    for use_idx in defs.keys():
-        if defs[use_idx] != decl_idx:
+    for use_idx, val in defs:
+        if val != decl_idx:
             continue
         node := get_node(use_idx)
         use_path := file_for_node(use_idx)
@@ -425,22 +424,22 @@ fn rename_sites(decl_idx: Int, name: String) -> List[Site]:
 ## because a reference site cannot be edited.
 pub fn prepare_rename_range(uri: String, line0: Int, character: Int) -> Int:
     if not analysis_is_checked():
-        return 0 - 1
+        return -1
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     line_text := text_line(text, pos.line - 1)
     word := cursor_word(line_text, pos.col)
     if word == "":
-        return 0 - 1
+        return -1
     decl_idx := decl_node_at(path, text, pos, word)
     if decl_idx < 0:
-        return 0 - 1
+        return -1
     if rename_sites(decl_idx, word).len() == 0:
-        return 0 - 1
+        return -1
     mut start_col := pos.col
     while start_col > 1 and is_ident_byte(ord(line_text[start_col - 2])):
-        start_col = start_col - 1
+        start_col -= 1
     return range_json_with_text(Site(path, pos.line, start_col, word.len()), text)
 
 ## the WorkspaceEdit renaming the symbol at a position to new_name, as
@@ -450,24 +449,24 @@ pub fn prepare_rename_range(uri: String, line0: Int, character: Int) -> Int:
 ## the declaration included.
 pub fn rename_workspace_edit(uri: String, line0: Int, character: Int, new_name: String) -> Int:
     if not analysis_is_checked():
-        return 0 - 1
+        return -1
     if not valid_new_name(new_name):
-        return 0 - 1
+        return -1
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     word := cursor_word(text_line(text, pos.line - 1), pos.col)
     if word == "":
-        return 0 - 1
+        return -1
     decl_idx := decl_node_at(path, text, pos, word)
     if decl_idx < 0:
-        return 0 - 1
+        return -1
     sites := rename_sites(decl_idx, word)
     if sites.len() == 0:
-        return 0 - 1
+        return -1
     changes := json.make_object()
     mut current_uri := ""
-    mut edits := 0 - 1
+    mut edits := -1
     mut last_key := ""
     for s in sort_sites(sites):
         key := s.path + ":{s.line}:{s.col}"
@@ -519,16 +518,16 @@ RANK_BUILTIN := 3
 # a candidate entry packs "<rank digit>label<TAB>kind" so lists of
 # candidates sort by rank and then by label with a plain string sort.
 fn item_entry(rank: Int, label: String, kind: Int) -> String:
-    return rank.to_string() + label + chr(9) + kind.to_string()
+    return rank.to_string() + label + "\t" + kind.to_string()
 
 fn entry_label(entry: String) -> String:
-    tab := entry.index_of(chr(9))
+    tab := entry.index_of("\t")
     if tab < 0:
         return entry.substring(1, entry.len())
     return entry.substring(1, tab)
 
 fn entry_kind(entry: String) -> Int:
-    tab := entry.index_of(chr(9))
+    tab := entry.index_of("\t")
     if tab < 0:
         return 6
     suffix := entry.substring(tab + 1, entry.len())
@@ -557,9 +556,9 @@ fn member_entries(path: String, line1: Int, line_text: String, dot_off: Int) -> 
         safe_dot = line_text.len()
     mut recv_start := safe_dot
     while recv_start > 0 and is_receiver_byte(ord(line_text[recv_start - 1])):
-        recv_start = recv_start - 1
-    mut best := 0 - 1
-    mut best_col := 0 - 1
+        recv_start -= 1
+    mut best := -1
+    mut best_col := -1
     if recv_start < safe_dot and analysis_is_checked():
         file_range := node_range_for_file(path)
         mut i := file_range.0
@@ -579,7 +578,7 @@ fn member_entries(path: String, line1: Int, line_text: String, dot_off: Int) -> 
                     if node.col > best_col or (node.col == best_col and i < best):
                         best = i
                         best_col = node.col
-            i = i + 1
+            i += 1
     mut entries: List[String] := []
     if best >= 0:
         tid := c_get_expr_type(best)
@@ -638,7 +637,7 @@ pub fn completion_items(uri: String, line0: Int, character: Int) -> Int:
         cursor = line_text.len()
     mut word_start := cursor
     while word_start > 0 and is_ident_byte(ord(line_text[word_start - 1])):
-        word_start = word_start - 1
+        word_start -= 1
     word := line_text.substring(word_start, cursor)
     mut entries: List[String] := []
     if word_start > 0 and ord(line_text[word_start - 1]) == 46:
@@ -662,5 +661,5 @@ pub fn completion_items(uri: String, line0: Int, character: Int) -> Int:
         json.object_set(item, "label", json.make_string(entry_label(entry)))
         json.object_set(item, "kind", json.make_int(entry_kind(entry)))
         json.array_push(arr, item)
-        emitted = emitted + 1
+        emitted += 1
     return arr

@@ -256,7 +256,7 @@ fn validate_ec_point_formats(data: Bytes) -> Bool!:
     while i < formats.len():
         if formats[i] == 0:
             has_uncompressed = true
-        i = i + 1
+        i += 1
     if not has_uncompressed:
         fail "tls ec point formats omit uncompressed"
     return true
@@ -513,7 +513,7 @@ fn sequence_nonce(static_iv: Bytes, sequence: Int) -> Bytes!:
             shift := (11 - i) * 8
             seq_byte = bits.band(bits.shr(sequence, shift), 255)
         out.write_byte(bits.xor(static_iv[i], seq_byte))!
-        i = i + 1
+        i += 1
     return out.bytes()
 
 # the outer header of a protected record. it doubles as the aead additional
@@ -548,7 +548,7 @@ fn open_inner_plaintext(data: Bytes) -> Record!:
     # padding is trailing zeros; the last nonzero byte is the content type.
     mut pos := data.len() - 1
     while pos > 0 and data[pos] == 0:
-        pos = pos - 1
+        pos -= 1
     content_type := data[pos]
     if not valid_content_type(content_type):
         fail "invalid tls inner content type"
@@ -604,7 +604,7 @@ fn zero_secret_sha256() -> Bytes:
     mut i := 0
     while i < 32:
         out.write_byte(0)
-        i = i + 1
+        i += 1
     return out.bytes()
 
 fn certificate_verify_context(context: String, transcript_hash: Bytes) -> Bytes!:
@@ -617,7 +617,7 @@ fn certificate_verify_context(context: String, transcript_hash: Bytes) -> Bytes!
     mut i := 0
     while i < 64:
         out.write_byte(32)
-        i = i + 1
+        i += 1
     out.write(bytes.from_string_utf8(context))!
     out.write_byte(0)
     out.write(transcript_hash)!
@@ -729,8 +729,8 @@ pub fn decode_handshakes_prefix(data: Bytes) -> List[HandshakeMessage]:
     mut messages: List[HandshakeMessage] := []
     r := binary.reader(data)
     while binary.remaining(r) >= 4:
-        message_type := checked_read(binary.read_u8(r)) catch 0 - 1
-        length := checked_read(binary.read_u24_be(r)) catch 0 - 1
+        message_type := checked_read(binary.read_u8(r)) catch -1
+        length := checked_read(binary.read_u24_be(r)) catch -1
         if message_type < 0 or length < 0 or length > binary.remaining(r):
             return messages
         body := checked_bytes(binary.read_bytes(r, length)) catch bytes.empty()
@@ -1009,7 +1009,7 @@ fn parse_psk_key_exchange_modes(data: Bytes) -> Bool!:
     while i < modes.len():
         if modes[i] == PSK_MODE_DHE_KE:
             return true
-        i = i + 1
+        i += 1
     return false
 
 fn empty_client_psk_extension() -> ClientPskExtension:
@@ -1037,7 +1037,7 @@ fn parse_client_psk_extension(body: Bytes, extension_body_start: Int, extension_
         if identity_count == 0:
             identity = entry
             obfuscated_ticket_age = age
-        identity_count = identity_count + 1
+        identity_count += 1
     binders_len := checked_read(binary.read_u16_be(r))!
     binders := checked_bytes(binary.read_bytes(r, binders_len))!
     if binary.remaining(r) != 0:
@@ -1055,7 +1055,7 @@ fn parse_client_psk_extension(body: Bytes, extension_body_start: Int, extension_
             fail "tls psk binder has an invalid length"
         if binder_count == 0:
             binder = entry
-        binder_count = binder_count + 1
+        binder_count += 1
     if binder_count == 0 or identity_count == 0:
         # a psk offer with an empty identities or binders vector violates the
         # message grammar outright (rfc 8446 §4.2.11: both are <1..>-vectors).
@@ -1152,7 +1152,7 @@ pub fn parse_client_hello(body: Bytes) -> ClientHello!:
 
 # encode a tls 1.3 server hello.
 pub fn encode_server_hello(random: Bytes, session_id: Bytes, cipher_suite: Int, x25519_public_key: Bytes) -> Bytes!:
-    return encode_server_hello_with_options(random, session_id, cipher_suite, x25519_public_key, GROUP_X25519, 0 - 1)
+    return encode_server_hello_with_options(random, session_id, cipher_suite, x25519_public_key, GROUP_X25519, -1)
 
 ## Encode a ServerHello with optional selected PSK identity.
 pub fn encode_server_hello_with_options(random: Bytes, session_id: Bytes, cipher_suite: Int, key_share_public_key: Bytes, key_share_group: Int, selected_psk_identity: Int) -> Bytes!:
@@ -1280,7 +1280,7 @@ pub fn encode_hello_retry_request_with_ech(session_id: Bytes, cipher_suite: Int,
         mut zi := 0
         while zi < 8:
             zeros.write_byte(0)
-            zi = zi + 1
+            zi += 1
         extensions = extensions.concat(extension_record(EXT_ENCRYPTED_CLIENT_HELLO, zeros.bytes())!)
     body := bytes.buffer()
     defer body.free()
@@ -1467,7 +1467,7 @@ pub fn parse_client_hello_lenient(body: Bytes) -> LenientClientHello!:
     while ci < compression.len():
         if compression[ci] == 0:
             has_null_compression = true
-        ci = ci + 1
+        ci += 1
     if not has_null_compression:
         fail "tls client hello compression must include null"
     mut supported_versions: List[Int] := []
@@ -1617,7 +1617,7 @@ pub fn parse_server_hello(body: Bytes) -> ServerHello!:
     mut supported_version := 0
     mut key_share_group := 0
     mut key_share := bytes.empty()
-    mut selected_psk_identity := 0 - 1
+    mut selected_psk_identity := -1
     mut seen_extensions: List[Int] := []
     er := binary.reader(extensions)
     while binary.remaining(er) > 0:
@@ -2133,7 +2133,7 @@ fn zero_secret_sha384() -> Bytes:
     mut i := 0
     while i < 48:
         out.write_byte(0)
-        i = i + 1
+        i += 1
     return out.bytes()
 
 # hkdf-expand-label (rfc 8446 §7.1) over sha-384.
@@ -2513,7 +2513,7 @@ test "tls13 offers a second p-256 key share when given one":
     mut i := 0
     while i < 64:
         p.write_byte(i)
-        i = i + 1
+        i += 1
     p_pub := p.bytes()
     hello := encode_client_hello_with_options("example.com", random, bytes.empty(), x_pub, p_pub, [], bytes.empty(), 0, bytes.empty())!
     parsed := parse_client_hello(decode_handshakes(hello)![0].body)!

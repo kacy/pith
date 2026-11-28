@@ -36,8 +36,8 @@ fn config_join_key(prefix: String, key: String) -> String:
 
 fn config_copy_values(values: Map[String, String]) -> Map[String, String]:
     mut result: Map[String, String] := {}
-    for key in values:
-        result.insert(key, values[key])
+    for key, val in values:
+        result.insert(key, val)
     return result
 
 fn config_set_scalar(out: Map[String, String], key: String, value: String):
@@ -49,15 +49,15 @@ fn config_strip_comment(line: String) -> String:
     mut i := 0
     while i < line.len():
         c := line[i]
-        if c == chr(34):
+        if c == "\"":
             in_string = not in_string
         if c == "#" and not in_string:
             return line.substring(0, i)
-        i = i + 1
+        i += 1
     return line
 
 fn config_unquote(value: String) -> String:
-    if value.len() >= 2 and value[0] == chr(34) and value[value.len() - 1] == chr(34):
+    if value.len() >= 2 and value[0] == "\"" and value[value.len() - 1] == "\"":
         return value.substring(1, value.len() - 1)
     return value
 
@@ -87,7 +87,7 @@ fn config_flatten_toml_text(out: Map[String, String], text: String):
         mut i := 2
         while i < parts.len():
             raw_value = raw_value + "=" + parts[i]
-            i = i + 1
+            i += 1
         config_store_toml_scalar(out, config_join_key(section, key), raw_value)
 
 fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: Int, depth: Int):
@@ -110,29 +110,29 @@ fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: I
 
 fn config_json_skip_ws(input: String, position: Int) -> Int:
     mut pos := position
-    while pos < input.len() and (input[pos] == " " or input[pos] == chr(9) or input[pos] == chr(10) or input[pos] == chr(13)):
-        pos = pos + 1
+    while pos < input.len() and (input[pos] == " " or input[pos] == "\t" or input[pos] == "\n" or input[pos] == "\r"):
+        pos += 1
     return pos
 
 fn config_json_read_string(input: String, position: Int) -> ConfigStringScan:
     mut pos := position
-    if pos >= input.len() or input[pos] != chr(34):
+    if pos >= input.len() or input[pos] != "\"":
         return ConfigStringScan("", pos)
     # collect the pieces and join once at the end: appending each character
     # to the result string recopied everything accumulated so far, which
     # made reading a long string value quadratic in its length.
     mut parts: List[String] := []
-    pos = pos + 1
+    pos += 1
     while pos < input.len():
-        if input[pos] == chr(92):
+        if input[pos] == "\\":
             if pos + 1 < input.len():
                 parts.push(input[pos + 1])
                 pos = pos + 2
                 continue
-        if input[pos] == chr(34):
+        if input[pos] == "\"":
             return ConfigStringScan(parts.join(""), pos + 1)
         parts.push(input[pos])
-        pos = pos + 1
+        pos += 1
     return ConfigStringScan(parts.join(""), pos)
 
 fn config_json_starts_at(input: String, position: Int, text: String) -> Bool:
@@ -142,7 +142,7 @@ fn config_json_starts_at(input: String, position: Int, text: String) -> Bool:
     while i < text.len():
         if input[position + i] != text[i]:
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn config_json_is_number_char(c: String) -> Bool:
@@ -154,17 +154,17 @@ fn config_json_skip_array(input: String, position: Int) -> Int:
     mut pos := position
     mut depth := 0
     while pos < input.len():
-        if input[pos] == chr(34):
+        if input[pos] == "\"":
             scan := config_json_read_string(input, pos)
             pos = scan.position
             continue
         if input[pos] == "[":
-            depth = depth + 1
+            depth += 1
         elif input[pos] == "]":
-            depth = depth - 1
+            depth -= 1
             if depth <= 0:
                 return pos + 1
-        pos = pos + 1
+        pos += 1
     return pos
 
 fn config_json_flatten_value(input: String, position: Int, key: String, out: Map[String, String], depth: Int) -> Int:
@@ -175,7 +175,7 @@ fn config_json_flatten_value(input: String, position: Int, key: String, out: Map
         return config_json_flatten_object(input, pos, key, out, depth)
     if input[pos] == "[":
         return config_json_skip_array(input, pos)
-    if input[pos] == chr(34):
+    if input[pos] == "\"":
         scan := config_json_read_string(input, pos)
         config_set_scalar(out, key, scan.value)
         return scan.position
@@ -189,7 +189,7 @@ fn config_json_flatten_value(input: String, position: Int, key: String, out: Map
         return pos + 4
     start := pos
     while pos < input.len() and config_json_is_number_char(input[pos]):
-        pos = pos + 1
+        pos += 1
     if pos > start:
         config_set_scalar(out, key, input.substring(start, pos))
     return pos
@@ -202,7 +202,7 @@ fn config_json_flatten_object(input: String, position: Int, prefix: String, out:
     mut pos := config_json_skip_ws(input, position)
     if pos >= input.len() or input[pos] != chr(123):
         return pos
-    pos = pos + 1
+    pos += 1
     while pos < input.len():
         pos = config_json_skip_ws(input, pos)
         if pos >= input.len():
@@ -213,11 +213,11 @@ fn config_json_flatten_object(input: String, position: Int, prefix: String, out:
         key := key_scan.value
         pos = config_json_skip_ws(input, key_scan.position)
         if pos < input.len() and input[pos] == ":":
-            pos = pos + 1
+            pos += 1
         pos = config_json_flatten_value(input, pos, config_join_key(prefix, key), out, depth + 1)
         pos = config_json_skip_ws(input, pos)
         if pos < input.len() and input[pos] == ",":
-            pos = pos + 1
+            pos += 1
             continue
         if pos < input.len() and input[pos] == chr(125):
             return pos + 1
@@ -318,8 +318,8 @@ pub fn from_json_file(file_path: String) -> Config!ConfigError:
 ## merge two configs, with values from overrides winning.
 pub fn merge(base: Config, overrides: Config) -> Config:
     mut values := config_copy_values(base.values)
-    for key in overrides.values:
-        values.insert(key, overrides.values[key])
+    for key, val in overrides.values:
+        values.insert(key, val)
     return Config(values)
 
 ## return true when a key exists.
@@ -487,8 +487,8 @@ test "config dotted keys and required scalars stay strict":
     assert(require_bool(cfg, "feature.broken").is_err)
 
 test "config flattens json and toml text":
-    json_cfg := from_json(chr(123) + chr(34) + "server" + chr(34) + ":" + chr(123) + chr(34) + "host" + chr(34) + ":" + chr(34) + "localhost" + chr(34) + "," + chr(34) + "port" + chr(34) + ":8080" + chr(125) + chr(125))!
-    toml_cfg := from_toml("[server]" + chr(10) + "host = " + chr(34) + "localhost" + chr(34) + chr(10) + "debug = true")!
+    json_cfg := from_json(chr(123) + "\"" + "server" + "\"" + ":" + chr(123) + "\"" + "host" + "\"" + ":" + "\"" + "localhost" + "\"" + "," + "\"" + "port" + "\"" + ":8080" + chr(125) + chr(125))!
+    toml_cfg := from_toml("[server]" + "\n" + "host = " + "\"" + "localhost" + "\"" + "\n" + "debug = true")!
 
     assert_eq(get(json_cfg, "server.host"), "localhost")
     assert_eq(get_int_or(json_cfg, "server.port", 0), 8080)
@@ -496,8 +496,8 @@ test "config flattens json and toml text":
     assert_eq(get_bool_or(toml_cfg, "server.debug", false), true)
 
 test "config loads files and reports missing values":
-    nl := chr(10)
-    q := chr(34)
+    nl := "\n"
+    q := "\""
     lb := chr(123)
     rb := chr(125)
 
@@ -566,8 +566,8 @@ test "config loads files and reports missing values":
     assert(fs.remove_tree(root))
 
 test "config decodes typed text and file prefixes":
-    nl := chr(10)
-    q := chr(34)
+    nl := "\n"
+    q := "\""
     lb := chr(123)
     rb := chr(125)
 

@@ -63,7 +63,7 @@ pub fn paragraph(spans: List[Span], cols: Int) -> String:
             for piece in split_to_fit(w, cols):
                 words.push(piece)
                 word_spans.push(span_index)
-        span_index = span_index + 1
+        span_index += 1
     # greedy fill
     mut lines: List[String] := []
     mut line: List[String] := []
@@ -84,7 +84,7 @@ pub fn paragraph(spans: List[Span], cols: Int) -> String:
             line.push(" ")
         line.push(spans[word_spans[i]].st.render(w))
         used = used + needed
-        i = i + 1
+        i += 1
     if line.len() > 0:
         lines.push(line.join(""))
     return lines.join("\n")
@@ -158,7 +158,7 @@ fn repeat_edge(edge: String, count: Int) -> String:
     mut i := 0
     while i < count:
         parts.push(edge)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # ---------------------------------------------------------------
@@ -194,7 +194,7 @@ impl Progress:
                 parts.push(self.full)
             else:
                 parts.push(self.empty)
-            i = i + 1
+            i += 1
         bar := parts.join("")
         if not self.show_percent:
             return bar
@@ -249,7 +249,7 @@ pub fn tabs(titles: List[String], active: Int, cols: Int) -> String:
             parts.push("[" + titles[i] + "]")
         else:
             parts.push(" " + titles[i] + " ")
-        i = i + 1
+        i += 1
     return width.truncate_to_with(parts.join(" "), cols, "…")
 
 # the one-line key help a status bar shows: "q quit • / filter", built
@@ -416,7 +416,7 @@ impl Viewport:
             self.scroll_by(1)
             return true
         if name == "up" or name == "k":
-            self.scroll_by(0 - 1)
+            self.scroll_by(-1)
             return true
         if name == "pgdn":
             self.scroll_by(self.rows)
@@ -443,7 +443,7 @@ impl Viewport:
             if i < self.lines.len():
                 line = width.truncate_to(self.lines[i], self.cols)
             out.push(line)
-            r = r + 1
+            r += 1
         return out.join("\n")
 
 # a scrollable, selectable list of items. the cursor line is marked with a
@@ -540,7 +540,7 @@ impl ListView:
                     line = width.pad_left("", pad) + self.items[i]
                 line = width.truncate_to(line, cols)
             out.push(line)
-            r = r + 1
+            r += 1
         return out.join("\n")
 
 # a table with a header row and a selectable body. column widths come from
@@ -622,7 +622,7 @@ impl TableView:
         mut c := 0
         while c < cols:
             widths.push(self.col_width(c))
-            c = c + 1
+            c += 1
         mut out: List[String] := []
         out.push("  " + render_row(self.headers, widths))
         mut r := 0
@@ -635,7 +635,7 @@ impl TableView:
                 out.push(mark + render_row(self.rows_data[i], widths))
             else:
                 out.push("")
-            r = r + 1
+            r += 1
         return out.join("\n")
 
 fn render_row(row: List[String], widths: List[Int]) -> String:
@@ -646,7 +646,7 @@ fn render_row(row: List[String], widths: List[Int]) -> String:
         if c < row.len():
             text = row[c]
         cells.push(width.pad_right(width.truncate_to(text, widths[c]), widths[c]))
-        c = c + 1
+        c += 1
     return cells.join("  ")
 
 # ---------------------------------------------------------------
@@ -692,7 +692,7 @@ test "viewport scrolls clamps and pads to its shape":
     v.to_top()
     assert_eq(v.percent(), 0)
     # scrolling past the ends clamps
-    v.scroll_by(0 - 5)
+    v.scroll_by(-5)
     assert_eq(v.offset, 0)
     # short content pads with blank lines
     short := viewport(8, 3)
@@ -827,12 +827,12 @@ impl Input:
         match k.code:
             KeyCode.Char(c) =>
                 self.value = insert_at(self.value, self.cursor, c)
-                self.cursor = self.cursor + 1
+                self.cursor += 1
                 return true
             KeyCode.Backspace =>
                 if self.cursor > 0:
                     self.value = remove_at(self.value, self.cursor - 1)
-                    self.cursor = self.cursor - 1
+                    self.cursor -= 1
                 return true
             KeyCode.Delete =>
                 if self.cursor < text.char_count(self.value):
@@ -840,11 +840,11 @@ impl Input:
                 return true
             KeyCode.Left =>
                 if self.cursor > 0:
-                    self.cursor = self.cursor - 1
+                    self.cursor -= 1
                 return true
             KeyCode.Right =>
                 if self.cursor < text.char_count(self.value):
-                    self.cursor = self.cursor + 1
+                    self.cursor += 1
                 return true
             KeyCode.Home =>
                 self.cursor = 0
@@ -894,7 +894,7 @@ fn strings_repeat_mask(n: Int) -> String:
     mut i := 0
     while i < n:
         parts.push("•")
-        i = i + 1
+        i += 1
     return parts.join("")
 
 fn min_int(a: Int, b: Int) -> Int:
@@ -949,27 +949,27 @@ impl TextArea:
         match k.code:
             KeyCode.Char(c) =>
                 self.lines[self.row] = insert_at(self.current_line(), self.col, c)
-                self.col = self.col + 1
+                self.col += 1
                 self.want_col = self.col
             KeyCode.Enter =>
                 line := self.current_line()
                 n := text.char_count(line)
                 self.lines[self.row] = text.slice(line, 0, self.col)
                 self.lines.insert(self.row + 1, text.slice(line, self.col, n))
-                self.row = self.row + 1
+                self.row += 1
                 self.col = 0
                 self.want_col = 0
             KeyCode.Backspace =>
                 if self.col > 0:
                     self.lines[self.row] = remove_at(self.current_line(), self.col - 1)
-                    self.col = self.col - 1
+                    self.col -= 1
                 elif self.row > 0:
                     above := self.lines[self.row - 1]
                     joined := above + self.current_line()
                     self.col = text.char_count(above)
                     self.lines[self.row - 1] = joined
                     self.lines.remove(self.row)
-                    self.row = self.row - 1
+                    self.row -= 1
                 self.want_col = self.col
             KeyCode.Delete =>
                 line := self.current_line()
@@ -980,25 +980,25 @@ impl TextArea:
                     self.lines.remove(self.row + 1)
             KeyCode.Left =>
                 if self.col > 0:
-                    self.col = self.col - 1
+                    self.col -= 1
                 elif self.row > 0:
-                    self.row = self.row - 1
+                    self.row -= 1
                     self.col = text.char_count(self.current_line())
                 self.want_col = self.col
             KeyCode.Right =>
                 if self.col < text.char_count(self.current_line()):
-                    self.col = self.col + 1
+                    self.col += 1
                 elif self.row + 1 < self.lines.len():
-                    self.row = self.row + 1
+                    self.row += 1
                     self.col = 0
                 self.want_col = self.col
             KeyCode.Up =>
                 if self.row > 0:
-                    self.row = self.row - 1
+                    self.row -= 1
                     self.clamp_col()
             KeyCode.Down =>
                 if self.row + 1 < self.lines.len():
-                    self.row = self.row + 1
+                    self.row += 1
                     self.clamp_col()
             KeyCode.PageUp =>
                 self.row = max_int(0, self.row - self.rows)
@@ -1042,9 +1042,9 @@ impl TextArea:
                 n := text.char_count(line)
                 self.lines[self.row] = text.slice(line, 0, self.col)
                 self.lines.insert(self.row + 1, text.slice(line, self.col, n))
-                self.row = self.row + 1
+                self.row += 1
                 self.col = 0
-            i = i + 1
+            i += 1
         self.want_col = self.col
         self.follow_cursor()
 
@@ -1063,7 +1063,7 @@ impl TextArea:
                 else:
                     line = width.truncate_to(self.lines[i], self.cols)
             out.push(line)
-            r = r + 1
+            r += 1
         return out.join("\n")
 
     fn render_cursor_line() -> String:

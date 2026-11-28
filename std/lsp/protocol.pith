@@ -20,25 +20,25 @@
 import std.json as json
 
 # the body was not parsable json at all.
-pub PARSE_ERROR := 0 - 32700
+pub PARSE_ERROR := -32700
 
 # the body was json but not a valid request object.
-pub INVALID_REQUEST := 0 - 32600
+pub INVALID_REQUEST := -32600
 
 # the requested method does not exist on this server.
-pub METHOD_NOT_FOUND := 0 - 32601
+pub METHOD_NOT_FOUND := -32601
 
 # the params do not fit the method's signature.
-pub INVALID_PARAMS := 0 - 32602
+pub INVALID_PARAMS := -32602
 
 # the server failed internally while handling a valid request.
-pub INTERNAL_ERROR := 0 - 32603
+pub INTERNAL_ERROR := -32603
 
 # a request arrived before the initialize handshake completed.
-pub SERVER_NOT_INITIALIZED := 0 - 32002
+pub SERVER_NOT_INITIALIZED := -32002
 
 # the client cancelled the request before a reply was sent.
-pub REQUEST_CANCELLED := 0 - 32800
+pub REQUEST_CANCELLED := -32800
 
 # one classified json-rpc message. kind is "request", "notification",
 # "response", or "invalid". ids may be integers or strings on the wire:
@@ -56,7 +56,7 @@ pub struct Message:
     pub error_text: String
 
 fn invalid(reason: String) -> Message:
-    return Message("invalid", 0 - 1, "", false, "", 0 - 1, reason)
+    return Message("invalid", -1, "", false, "", -1, reason)
 
 # classify a message body per json-rpc 2.0: a request has a method and an
 # id, a notification a method and no id, a response an id plus a result or
@@ -71,7 +71,7 @@ pub fn parse_message(body: String) -> Message:
         return invalid("body is not a json object")
     if json.object_get_string_or(root, "jsonrpc", "") != "2.0":
         return invalid("jsonrpc field is missing or not \"2.0\"")
-    mut id := 0 - 1
+    mut id := -1
     mut id_text := ""
     mut id_is_text := false
     mut has_id := false
@@ -100,7 +100,7 @@ pub fn parse_message(body: String) -> Message:
             return Message("request", id, id_text, id_is_text, method, params, "")
         return Message("notification", id, id_text, id_is_text, method, params, "")
     if has_id and (json.object_has(root, "result") or json.object_has(root, "error")):
-        return Message("response", id, id_text, id_is_text, "", 0 - 1, "")
+        return Message("response", id, id_text, id_is_text, "", -1, "")
     return invalid("not a request, notification, or response")
 
 # an id json node matching how the id arrived: a string node when
@@ -175,14 +175,14 @@ test "a request with a string id keeps the id text":
     assert_eq(m.kind, "request")
     assert(m.id_is_text)
     assert_eq(m.id_text, "abc-1")
-    assert_eq(m.id, 0 - 1)
-    assert_eq(m.params, 0 - 1)
+    assert_eq(m.id, -1)
+    assert_eq(m.params, -1)
 
 test "a method without an id classifies as a notification":
     m := parse_message("{{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}}")
     assert_eq(m.kind, "notification")
     assert_eq(m.method, "initialized")
-    assert_eq(m.id, 0 - 1)
+    assert_eq(m.id, -1)
 
 test "an id with a result and no method classifies as a response":
     m := parse_message("{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}}")
@@ -220,24 +220,24 @@ test "request and notification bodies round-trip through parse_message":
     assert_eq(req.id, 9)
     assert_eq(req.method, "textDocument/hover")
     assert_eq(json.object_get_int(req.params, "line"), 3)
-    note := parse_message(notification_body("exit", 0 - 1))
+    note := parse_message(notification_body("exit", -1))
     assert_eq(note.kind, "notification")
     assert_eq(note.method, "exit")
-    assert_eq(note.params, 0 - 1)
+    assert_eq(note.params, -1)
 
 test "response bodies round-trip and a -1 result encodes null":
-    body := response_body(4, "", false, 0 - 1)
+    body := response_body(4, "", false, -1)
     assert(body.contains("\"result\":null"))
     m := parse_message(body)
     assert_eq(m.kind, "response")
     assert_eq(m.id, 4)
-    named := parse_message(response_body(0 - 1, "req-2", true, json.make_int(6)))
+    named := parse_message(response_body(-1, "req-2", true, json.make_int(6)))
     assert_eq(named.kind, "response")
     assert(named.id_is_text)
     assert_eq(named.id_text, "req-2")
 
 test "a negative integer id encodes as the null id":
-    body := error_body(0 - 1, "", false, PARSE_ERROR, "bad json")
+    body := error_body(-1, "", false, PARSE_ERROR, "bad json")
     assert(body.contains("\"id\":null"))
     m := parse_message(body)
     assert_eq(m.kind, "response")
@@ -249,5 +249,5 @@ test "an error body carries the code and message":
     root := json.parse(body)
     err := json.object_get(root, "error")
     assert(err >= 0)
-    assert_eq(json.object_get_int(err, "code"), 0 - 32601)
+    assert_eq(json.object_get_int(err, "code"), -32601)
     assert_eq(json.object_get_string(err, "message"), "unknown method")

@@ -74,7 +74,7 @@ fn read_be(data: Bytes, off: Int, width: Int) -> Int:
     mut i := 0
     while i < width:
         value = bits.bor(bits.shl(value, 8), bytes.get(data, off + i))
-        i = i + 1
+        i += 1
     return value
 
 # xor two equal-length byte strings.
@@ -83,7 +83,7 @@ fn xor_bytes(a: Bytes, b: Bytes) -> Bytes:
     mut i := 0
     while i < bytes.len(a):
         out.write_byte(bits.xor(bytes.get(a, i), bytes.get(b, i))) catch 0
-        i = i + 1
+        i += 1
     return out.take_bytes()
 
 # a decoded backend message: a type byte and its payload.
@@ -206,7 +206,7 @@ fn cstring(text: String) -> Bytes!:
     while i < raw.len():
         if raw[i] == 0:
             fail "postgres: string contains embedded null byte"
-        i = i + 1
+        i += 1
     out := bytes.buffer_with_capacity(raw.len() + 1)
     errdefer out.free()
     out.write(raw)!
@@ -224,7 +224,7 @@ fn error_text(payload: Bytes) -> String:
         start := i + 1
         mut j := start
         while j < bytes.len(payload) and bytes.get(payload, j) != 0:
-            j = j + 1
+            j += 1
         if field == 77:
             return bytes.to_string_utf8(bytes.slice(payload, start, j)) catch "error"
         i = j + 1
@@ -302,7 +302,7 @@ impl Conn:
         mut sasl_finished := false
         mut startup_messages := 0
         while true:
-            startup_messages = startup_messages + 1
+            startup_messages += 1
             if startup_messages > 128:
                 fail "postgres: startup exchange exceeded message limit"
             msg := self.read_message()!
@@ -465,7 +465,7 @@ impl Iterator for Rows:
         if self.pos >= self.rows.len():
             return none
         r := self.rows[self.pos]
-        self.pos = self.pos + 1
+        self.pos += 1
         return r
 
 # the outcome of one round-trip: the rows (empty for a non-select) and the
@@ -479,7 +479,7 @@ struct QueryResult:
 fn command_affected(payload: Bytes) -> Int:
     mut end := 0
     while end < bytes.len(payload) and bytes.get(payload, end) != 0:
-        end = end + 1
+        end += 1
     tag := bytes.to_string_utf8(bytes.slice(payload, 0, end)) catch ""
     parts := tag.split(" ")
     if parts.len() == 0:
@@ -505,13 +505,13 @@ fn read_response(conn: Conn) -> QueryResult!:
             while f < count:
                 start := off
                 while bytes.get(msg.payload, off) != 0:
-                    off = off + 1
+                    off += 1
                 names.push(bytes.to_string_utf8(bytes.slice(msg.payload, start, off))!)
                 # skip null + table_oid(4) + col(2), then read type_oid(4)
                 oids.push(read_be(msg.payload, off + 7, 4))
                 # advance past name-null(1) + 18 fixed descriptor bytes
                 off = off + 1 + 18
-                f = f + 1
+                f += 1
         elif msg.mtype == 68:
             # DataRow: field count, then length-prefixed values (text format).
             count := read_be(msg.payload, 0, 2)
@@ -521,7 +521,7 @@ fn read_response(conn: Conn) -> QueryResult!:
             while c < count:
                 vlen := read_be(msg.payload, off, 4)
                 off = off + 4
-                if vlen == bits.mask32(0 - 1):
+                if vlen == bits.mask32(-1):
                     values.push(sql.null_value())
                 else:
                     # any length other than the NULL sentinel must fit inside
@@ -538,7 +538,7 @@ fn read_response(conn: Conn) -> QueryResult!:
                         col_oid = oids[c]
                     values.push(decode_value(raw, col_oid))
                     off = off + vlen
-                c = c + 1
+                c += 1
             rows.push(sql.row(values, names))
         elif msg.mtype == 67:
             # CommandComplete
@@ -691,7 +691,7 @@ pub fn pool(host: String, port: Int, user: String, password: String, database: S
     mut i := 0
     while i < cap:
         slots.send(true)
-        i = i + 1
+        i += 1
     return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.

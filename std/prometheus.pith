@@ -44,7 +44,7 @@ mut scrape_slots := Semaphore(MAX_CONCURRENT_SCRAPES)
 
 # the /metrics response for the current metric snapshot.
 pub fn metrics_response() -> http.HttpResponse:
-    body := metrics.snapshot_text() + chr(10)
+    body := metrics.snapshot_text() + "\n"
     return http.response(200).with_body_text(body).header("Content-Type", PROMETHEUS_CONTENT_TYPE)
 
 # handle one scrape connection: answer GET /metrics, 404 for anything else. a
@@ -112,7 +112,7 @@ pub fn serve(host: String, port: Int) -> Int!:
             # beginning, not a failure to back off from.
             if shutdown.requested():
                 break
-            failures = failures + 1
+            failures += 1
             tcp.back_off_after_accept_failure(failures, accepted.err)!
             continue
         failures = 0
@@ -134,7 +134,7 @@ test "metrics_response carries the prometheus content type and current snapshot"
     rendered := resp.to_bytes()!.to_string_utf8()!
     assert(rendered.contains("Content-Type: text/plain; version=0.0.4"))
     assert(rendered.contains("# TYPE http_requests_total counter"))
-    assert(rendered.contains("http_requests_total" + chr(123) + "route=" + chr(34) + "/api" + chr(34) + chr(125) + " 1"))
+    assert(rendered.contains("http_requests_total" + chr(123) + "route=" + "\"" + "/api" + "\"" + chr(125) + " 1"))
 
 test "metrics_response includes help text for described metrics":
     metrics.reset()
@@ -174,7 +174,7 @@ fn raw_scrape(port: Int) -> String:
         return ""
     fd := connected.ok
     tcp.set_timeout(fd, 2000)
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     tcp.write_all(fd, "GET /metrics HTTP/1.1" + crlf + "Host: localhost" + crlf + "Connection: close" + crlf + crlf) catch 0
     # read to the end of the connection rather than once. the server closes the
     # socket when it is done, so an empty read is the end of the response —
@@ -235,7 +235,7 @@ fn accepted_pairs(port: Int, count: Int, clients: List[Int]) -> List[Int]:
         accepted := tcp.accept(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i = i + 1
+        i += 1
     tcp_close(listener)
     return served
 

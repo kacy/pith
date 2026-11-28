@@ -19,14 +19,14 @@ fn crc32_build_table() -> List[Int]:
                 crc = bits.xor(bits.shr(crc, 1), 3988292384)
             else:
                 crc = bits.shr(crc, 1)
-            i = i + 1
+            i += 1
         table.push(crc)
-        value = value + 1
+        value += 1
     mut entry := 256
     while entry < 2048:
         previous := table[entry - 256]
         table.push(bits.xor(bits.shr(previous, 8), table[bits.band(previous, 255)]))
-        entry = entry + 1
+        entry += 1
     return table
 
 # built when the module loads. module initializers run on the main thread
@@ -77,7 +77,7 @@ fn crc32_update(start_crc: Int, data: Bytes, start: Int) -> Int:
     # index in range.
     while pos < n:
         crc = bits.xor(crc32_table[bits.band(bits.xor(crc, bytes_get(data, pos)), 255)], bits.shr(crc, 8))
-        pos = pos + 1
+        pos += 1
     return crc
 
 # the bit-at-a-time crc-32 this module shipped before the table, kept
@@ -96,8 +96,8 @@ fn crc32_reference(data: Bytes) -> Int:
             else:
                 crc = bits.shr(crc, 1)
             crc = bits.mask32(crc)
-            i = i + 1
-        pos = pos + 1
+            i += 1
+        pos += 1
     return bits.mask32(bits.invert(crc))
 
 # compute the adler-32 checksum used by zlib.
@@ -145,7 +145,7 @@ pub fn adler32(data: Bytes) -> Int:
         while pos < run_end:
             a = a + bytes_get(data, pos)
             b = b + a
-            pos = pos + 1
+            pos += 1
         a = a % 65521
         b = b % 65521
     return bits.bor(bits.shl(b, 16), a)
@@ -162,7 +162,7 @@ fn adler32_reference(data: Bytes) -> Int:
     while pos < n:
         a = (a + bytes_get(data, pos)) % 65521
         b = (b + a) % 65521
-        pos = pos + 1
+        pos += 1
     return bits.bor(bits.shl(b, 16), a)
 
 test "crc32 matches common vectors":
@@ -195,14 +195,14 @@ test "slicing-by-8 crc32 agrees with the bit-at-a-time definition":
             state = bits.xor(state, bits.shr(state, 7))
             state = bits.xor(state, bits.shl(state, 17))
             buf.write_byte(bits.band(state, 255))!
-            filled = filled + 1
+            filled += 1
         data := buf.take_bytes()
         assert_eq(data.len(), want)
         assert_eq(crc32(data), crc32_reference(data))
         # the pith loop alone, which crc32 skips for long inputs on cpus
         # where the runtime folds them
         assert_eq(bits.xor(crc32_update(4294967295, data, 0), 4294967295), crc32_reference(data))
-        trial = trial + 1
+        trial += 1
 
 # random content at random lengths, checked against the modulo-per-byte
 # definition: every length from 0 to 40 several times over, so the
@@ -228,8 +228,8 @@ test "deferred-modulo adler32 agrees with the modulo-per-byte definition":
             state = bits.xor(state, bits.shr(state, 7))
             state = bits.xor(state, bits.shl(state, 17))
             buf.write_byte(bits.band(state, 255))!
-            filled = filled + 1
+            filled += 1
         data := buf.take_bytes()
         assert_eq(data.len(), want)
         assert_eq(adler32(data), adler32_reference(data))
-        trial = trial + 1
+        trial += 1

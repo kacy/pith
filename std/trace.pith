@@ -257,7 +257,7 @@ fn trace_id_sample_value(decoded: Bytes) -> Int:
     while i < 16:
         byte := binary.read_u8_at(decoded, i) catch 0
         value = bits.shl(value, 8) + byte
-        i = i + 1
+        i += 1
     return value
 
 # the deterministic trace-id-ratio decision: the same trace id always yields the
@@ -335,7 +335,7 @@ impl Span:
     # reached it records the drop instead so the counter reflects what was lost.
     fn can_add_attr() -> Bool:
         if self.attrs.len() >= MAX_SPAN_ATTRIBUTES:
-            self.dropped_attributes_count = self.dropped_attributes_count + 1
+            self.dropped_attributes_count += 1
             return false
         return true
 
@@ -374,7 +374,7 @@ impl Span:
     fn add_event_attrs(name: String, attrs: List[Attr]) -> Span:
         if self.recording:
             if self.events.len() >= MAX_SPAN_EVENTS:
-                self.dropped_events_count = self.dropped_events_count + 1
+                self.dropped_events_count += 1
             else:
                 time_ns := self.start_unix_ns + (time.mono_nanos() - self.start_mono_ns)
                 self.events.push(SpanEvent(name, time_ns, attrs))
@@ -385,7 +385,7 @@ impl Span:
     fn add_link(ctx: SpanContext) -> Span:
         if self.recording:
             if self.links.len() >= MAX_SPAN_LINKS:
-                self.dropped_links_count = self.dropped_links_count + 1
+                self.dropped_links_count += 1
             else:
                 self.links.push(Link(ctx.trace_id, ctx.span_id))
         return self
@@ -457,7 +457,7 @@ pub fn set_sink(on: Bool):
     while i < SINK_SHARDS:
         locked sink_mus[i]:
             sink_shards[i] = []
-        i = i + 1
+        i += 1
 
 fn record_finished_span(span: Span):
     if sink_active.load() == 0:
@@ -478,7 +478,7 @@ pub fn drain_finished_spans() -> List[Span]:
             sink_shards[i] = []
         for span in taken:
             out.push(span)
-        i = i + 1
+        i += 1
     return out
 
 # --- W3C trace-context propagation (the `traceparent` header) ---
@@ -536,7 +536,7 @@ fn hex_field(field: String, width: Int) -> String?:
         if digit < 0:
             return none
         canonical = canonical + HEX_LOWER[digit]
-        position = position + 1
+        position += 1
     return canonical
 
 # parse a W3C traceparent header into a context, or none when malformed. every
@@ -799,7 +799,7 @@ test "the attribute cap drops extras and counts them":
     mut i := 0
     while i < MAX_SPAN_ATTRIBUTES + 2:
         span.set_attr_int("k", i)
-        i = i + 1
+        i += 1
     assert_eq(span.attrs.len(), MAX_SPAN_ATTRIBUTES)
     assert_eq(span.dropped_attributes_count, 2)
     span.end()
@@ -812,7 +812,7 @@ test "the event cap drops extras and counts them":
     mut i := 0
     while i < MAX_SPAN_EVENTS + 3:
         span.add_event("e")
-        i = i + 1
+        i += 1
     assert_eq(span.events.len(), MAX_SPAN_EVENTS)
     assert_eq(span.dropped_events_count, 3)
     span.end()
@@ -826,7 +826,7 @@ test "the link cap drops extras and counts them":
     mut i := 0
     while i < MAX_SPAN_LINKS + 1:
         span.add_link(ctx)
-        i = i + 1
+        i += 1
     assert_eq(span.links.len(), MAX_SPAN_LINKS)
     assert_eq(span.dropped_links_count, 1)
     span.end()
@@ -840,7 +840,7 @@ test "ratio_sampled is deterministic for a fixed trace id":
     mut i := 0
     while i < 10:
         assert_eq(ratio_sampled(fixed, 0.5), first)
-        i = i + 1
+        i += 1
 
 test "ratio_sampled samples everything at 1.0 and nothing at 0.0":
     fixed := "0af7651916cd43dd8448eb211c80319c"
@@ -855,8 +855,8 @@ test "trace-id-ratio sampling picks a fraction of traces":
     while i < 200:
         id := new_id(32)
         if ratio_sampled(id, 0.5):
-            sampled_count = sampled_count + 1
-        i = i + 1
+            sampled_count += 1
+        i += 1
     assert(sampled_count > 40)
     assert(sampled_count < 160)
 

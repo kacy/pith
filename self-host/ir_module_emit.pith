@@ -135,7 +135,7 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
 fn ir_emit_generic_specialization(key: String):
     if not ir_generic_specialization_names.contains_key(key):
         return
-    base_name := key.split(chr(9))[0]
+    base_name := key.split("\t")[0]
     if not ir_generic_decl_indices.contains_key(base_name):
         return
     decl_idx := ir_generic_decl_indices[base_name]
@@ -165,7 +165,7 @@ fn ir_emit_generic_specialization(key: String):
     mut owner_type := ""
     if ir_generic_method_owners.contains_key(base_name):
         owner_type = ir_generic_method_owners[base_name]
-    mut owner_tid := 0 - 1
+    mut owner_tid := -1
     mut owner_params: List[String] := []
     mut owner_kinds: List[String] := []
     # type-check the body against this specialization's concrete types
@@ -295,7 +295,7 @@ fn ir_emit_generic_specializations():
         if not ir_generic_emitted_specializations.contains_key(key):
             ir_emit_generic_specialization(key)
             ir_generic_emitted_specializations.insert(key, 1)
-        i = i + 1
+        i += 1
 
 # returns a throwaway 0 so it can travel as a fn value: void
 # functions are not yet recognized by the function-value path.
@@ -330,7 +330,7 @@ fn ir_finish_func_emission(body_idx: Int):
         # discarding it; ir_block emits the body, prefix statements included.
         ir_tail_match_node = ir_function_tail_match(body_idx)
         ir_block(body_idx)
-        ir_tail_match_node = 0 - 1
+        ir_tail_match_node = -1
     ir_emit_default_return()
 
 fn ir_emit_test_func(idx: Int, ordinal: Int):
@@ -497,7 +497,7 @@ fn ir_emit_top_level_items(root_idx: Int, root: Node):
         elif actual_node.kind == "test_decl":
             if ir_emit_tests:
                 ir_emit_test_func(item_idx, test_ord)
-                test_ord = test_ord + 1
+                test_ord += 1
         elif actual_node.kind == "impl_decl":
             impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
             ir_emit_impl_methods(actual_node, impl_type)
@@ -578,7 +578,7 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     while preload_i < ir_preloaded_import_roots.len():
         ir_collect_strings(ir_preloaded_import_roots[preload_i])
         ir_collect_struct_field_strings(ir_preloaded_import_roots[preload_i])
-        preload_i = preload_i + 1
+        preload_i += 1
     ir_collect_strings(root_idx)
     ir_collect_struct_field_strings(root_idx)
     ir_preseed_synthesized_error_strings()
@@ -619,4 +619,4 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
 
 ## emit textual IR for the module rooted at `root_idx` as a single newline-joined string.
 pub fn emit_ir(root_idx: Int) -> String:
-    return emit_ir_lines(root_idx).join(chr(10))
+    return emit_ir_lines(root_idx).join("\n")

@@ -160,7 +160,7 @@ fn backend_command(command: String, path: String, extra: List[String]) -> String
 fn run_backend_command(command: String, path: String, extra: List[String]) -> String!:
     line := backend_command(command, path, extra)
     status := exec(line)
-    if status == 0 - 1:
+    if status == -1:
         print_err("error: could not start the native backend: " + line)
         exit(1)
     if status != 0:
@@ -360,8 +360,8 @@ fn guide_names(dir: String) -> String:
     mut names: List[String] := []
     if dir != "":
         for name in list_dir(dir):
-            if name.ends_with(".md"):
-                names.push(name.substring(0, name.len() - 3))
+            if let stem = name.strip_suffix(".md"):
+                names.push(stem)
     names = names.sort()
     return names.join(", ")
 
@@ -412,7 +412,7 @@ fn paged(text: String) -> Bool:
         return false
     if env("LESS") == "":
         _set := os.set_env("LESS", "FRX")
-    return exec(pager + " " + file) != 0 - 1
+    return exec(pager + " " + file) != -1
 
 fn cmd_doc_search(query: String) -> String!:
     result := doc_search(query, ".")!
@@ -469,7 +469,7 @@ fn cmd_package(action: String, args_list: List[String]) -> String!:
             else:
                 print("usage: pith package inspect [package] [--api|--files]")
                 exit(1)
-            ai = ai + 1
+            ai += 1
         return cmd_package_inspect(name, api_only, files_only)
     if action == "context":
         mut name := "."

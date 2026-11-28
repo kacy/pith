@@ -45,9 +45,7 @@ pub fn ir_module_alias_member_name(alias: String, member: String) -> String:
 
 ## method name with any leading "." stripped.
 pub fn ir_plain_method_name(name: String) -> String:
-    if name.starts_with("."):
-        return name.substring(1, name.len())
-    return name
+    return name.strip_prefix(".").unwrap_or(name)
 
 ## resolve a bare callee identifier through import renames, active generic module scope,
 ## and the current module's own function table.
@@ -162,7 +160,7 @@ pub fn ir_register_import_alias(value: String):
             alias = value.substring(i + 4, value.len())
             has_alias = true
             break
-        i = i + 1
+        i += 1
     if has_alias:
         ir_module_aliases.insert(alias, path)
     else:
@@ -226,7 +224,7 @@ pub fn ir_collect_generic_param_names(node: Node) -> List[String]:
         child := get_node(node.children[i])
         if child.kind == "generic_param":
             names.push(child.value)
-        i = i + 1
+        i += 1
     return names
 
 ## the n-th parameter name of a function declaration node, or "".
@@ -238,7 +236,7 @@ pub fn ir_param_name_at(fn_idx: Int, param_index: Int) -> String:
         if cn.kind == "param":
             if seen == param_index:
                 return cn.value
-            seen = seen + 1
+            seen += 1
     return ""
 
 ## prefer `preferred` when it names a recorded generic declaration, else `fallback`.
@@ -268,17 +266,17 @@ pub fn ir_handle_generic_name(base_name: String, module_path: String) -> String:
 
 ## pack type names into one tab-joined string for map storage.
 pub fn ir_encode_type_list(type_names: List[String]) -> String:
-    return type_names.join(chr(9))
+    return type_names.join("\t")
 
 ## unpack a tab-joined type-name list.
 pub fn ir_decode_type_list(encoded: String) -> List[String]:
     if encoded.len() == 0:
         return []
-    return encoded.split(chr(9))
+    return encoded.split("\t")
 
 ## deduplication key for one kind-keyed generic specialization request.
 pub fn ir_generic_specialization_key(name: String, type_names: List[String]) -> String:
-    return name + chr(9) + ir_encode_type_list(type_names)
+    return name + "\t" + ir_encode_type_list(type_names)
 
 fn ir_sanitize_symbol_part(name: String) -> String:
     mut out := ""
@@ -289,7 +287,7 @@ fn ir_sanitize_symbol_part(name: String) -> String:
             out = out + "_"
         else:
             out = out + ch
-        i = i + 1
+        i += 1
     return out
 
 ## emitted symbol name for one kind-keyed generic specialization.
@@ -424,9 +422,7 @@ pub fn ir_record_generic_method_decl(method_idx: Int, full_name: String, impl_ty
 
 ## number of owner type parameters for a generic method, or 0.
 pub fn ir_generic_owner_param_count(name: String) -> Int:
-    if ir_generic_method_owner_param_counts.contains_key(name):
-        return ir_generic_method_owner_param_counts[name]
-    return 0
+    return ir_generic_method_owner_param_counts.get_default(name, 0)
 
 ## true when `name` is a recorded generic impl method.
 pub fn ir_is_generic_method_name(name: String) -> Bool:
@@ -505,7 +501,7 @@ pub fn ir_queue_generic_specialization_for_tids(name: String, tids: List[Int], r
         if kind.len() == 0:
             kind = "unknown"
         kinds.push(kind)
-    key := name + chr(9) + "tids" + chr(9) + spellings.join(chr(9))
+    key := name + "\t" + "tids" + "\t" + spellings.join("\t")
     if ir_generic_specialization_names.contains_key(key):
         return ir_generic_specialization_names[key]
     spec_name := ir_qualify_spec_name(name, ir_generic_specialization_symbol(name, spellings))

@@ -114,7 +114,7 @@ fn zip_find_eocd(data: Bytes) -> Int!:
             comment_len := zip_read_u16(data, pos + 20)!
             if pos + 22 + comment_len == data.len():
                 return pos
-        pos = pos - 1
+        pos -= 1
     fail "zip end record not found"
 
 fn zip_records(data: Bytes) -> List[ZipRecord]!:
@@ -149,7 +149,7 @@ fn zip_records(data: Bytes) -> List[ZipRecord]!:
             fail "zip directory entry must be empty"
         records.push(ZipRecord(name, size, compressed_size, crc, method, local_offset, is_dir))
         pos = pos + 46 + name_len + extra_len + comment_len
-        i = i + 1
+        i += 1
     zip_check_no_overlaps(data, records, central_offset)!
     return records
 
@@ -176,14 +176,14 @@ fn zip_check_no_overlaps(data: Bytes, records: List[ZipRecord], central_offset: 
         mut j := i - 1
         while j >= 0 and spans[j].start > cur.start:
             spans[j + 1] = spans[j]
-            j = j - 1
+            j -= 1
         spans[j + 1] = cur
-        i = i + 1
+        i += 1
     mut k := 1
     while k < spans.len():
         if spans[k - 1].end > spans[k].start:
             fail "overlapping zip entries"
-        k = k + 1
+        k += 1
     return true
 
 fn zip_local_data_start(data: Bytes, record: ZipRecord) -> Int!:

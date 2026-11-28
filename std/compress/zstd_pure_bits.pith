@@ -39,7 +39,7 @@ fn extract(data: Bytes, at: Int, n: Int) -> Int:
         if idx < data.len():
             b = data[idx]
         word = bits.bor(bits.shl(word, 8), b)
-        k = k - 1
+        k -= 1
     return bits.band(bits.shr(word, shift), bits.shl(1, n) - 1)
 
 # ---------------------------------------------------------------
@@ -69,7 +69,7 @@ pub fn back_reader(data: Bytes, start: Int, end: Int) -> BackReader:
         return BackReader(data, 0, 0, false, 0, WINDOW_UNSET)
     mut top := 7
     while bits.band(bits.shr(last, top), 1) == 0:
-        top = top - 1
+        top -= 1
     return BackReader(data, start * 8, (end - 1) * 8 + top, true, 0, WINDOW_UNSET)
 
 impl BackReader:
@@ -119,7 +119,7 @@ impl BackReader:
             if idx < self.data.len():
                 b = self.data[idx]
             word = bits.bor(bits.shl(word, 8), b)
-            k = k - 1
+            k -= 1
         self.window = word
 
     ## look at the next `n` bits without consuming them. huffman decoding
@@ -252,7 +252,7 @@ impl BackWriter:
                 out.push(bits.band(acc, 255))
                 acc = bits.shr(acc, 8)
                 nbits = nbits - 8
-            i = i - 1
+            i -= 1
         # sentinel: a 1 above the last real bit
         acc = bits.bor(acc, bits.shl(1, nbits))
         out.push(bits.band(acc, 255))
@@ -348,13 +348,13 @@ test "the packer and the writer agree byte for byte":
         if n > 0:
             v = bits.band(i * 2654435761 + i / 7, bits.shl(1, n) - 1)
         values.push(v)
-        i = i + 1
+        i += 1
 
     w := back_writer()
     mut k := 0
     while k < values.len():
         w.write(values[k], widths[k])
-        k = k + 1
+        k += 1
     mut recorded := bytes.buffer()
     for b in w.finish():
         recorded.write_byte(b)
@@ -364,7 +364,7 @@ test "the packer and the writer agree byte for byte":
     k = values.len() - 1
     while k >= 0:
         p.push(values[k], widths[k])
-        k = k - 1
+        k -= 1
     p.finish()
     assert_eq(packed.bytes(), recorded.bytes())
 
@@ -375,7 +375,7 @@ test "the packer and the writer agree byte for byte":
     k = 0
     while k < values.len():
         assert_eq(r.read(widths[k]), values[k])
-        k = k + 1
+        k += 1
     assert_eq(r.remaining(), 0)
 
 test "an all-zero final byte is corrupt, not a stream":

@@ -65,28 +65,26 @@ pub fn parse_url(url: String) -> Dsn!:
     # fixed, so the choice is now inertia — the builtin ops cover the small parse
     # here, and moving to std.strings is a mechanical change to measure on its own
     # rather than fold into a comment cleanup.
-    scheme_at := url.index_of("://")
-    if scheme_at < 0:
+    scheme_parts := url.split_once("://")
+    if scheme_parts == none:
         fail "db: url has no scheme: {url}"
-    driver := normalize_driver(url.substring(0, scheme_at))!
-    mut rest := url.substring(scheme_at + 3, url.len())
+    driver := normalize_driver(scheme_parts.value().0)!
+    mut rest := scheme_parts.value().1
 
     # peel the query string (`pool` is honored; TLS/SSL options fail closed so a
     # caller asking for `?sslmode=require` or `?tls=true` never silently gets a
     # plaintext TCP connection).
     mut pool_size := DEFAULT_POOL_SIZE
-    query_at := rest.index_of("?")
-    if query_at >= 0:
-        pool_size = pool_from_query(rest.substring(query_at + 1, rest.len()), pool_size)!
-        rest = rest.substring(0, query_at)
+    if let qparts = rest.split_once("?"):
+        pool_size = pool_from_query(qparts.1, pool_size)!
+        rest = qparts.0
 
     # split the authority (credentials + host) from the database path.
     mut authority := rest
     mut dbname := ""
-    path_at := rest.index_of("/")
-    if path_at >= 0:
-        authority = rest.substring(0, path_at)
-        dbname = rest.substring(path_at + 1, rest.len())
+    if let pparts = rest.split_once("/"):
+        authority = pparts.0
+        dbname = pparts.1
 
     # split optional user:password off the host:port, honoring the last '@' so a
     # password may itself contain one.
@@ -97,19 +95,17 @@ pub fn parse_url(url: String) -> Dsn!:
     if cred_at >= 0:
         userinfo := authority.substring(0, cred_at)
         hostport = authority.substring(cred_at + 1, authority.len())
-        colon_at := userinfo.index_of(":")
-        if colon_at >= 0:
-            user = userinfo.substring(0, colon_at)
-            password = userinfo.substring(colon_at + 1, userinfo.len())
+        if let uparts = userinfo.split_once(":"):
+            user = uparts.0
+            password = uparts.1
         else:
             user = userinfo
 
     mut host := hostport
     mut port := default_port(driver)
-    port_at := hostport.index_of(":")
-    if port_at >= 0:
-        host = hostport.substring(0, port_at)
-        port = parse_int(hostport.substring(port_at + 1, hostport.len()))!
+    if let hparts = hostport.split_once(":"):
+        host = hparts.0
+        port = parse_int(hparts.1)!
     if host.len() == 0:
         fail "db: url has no host: {url}"
 
@@ -135,10 +131,9 @@ fn default_port(driver: String) -> Int:
 fn pool_from_query(query: String, fallback: Int) -> Int!:
     mut result := fallback
     for pair in query.split("&"):
-        eq_at := pair.index_of("=")
-        if eq_at >= 0:
-            key := pair.substring(0, eq_at).to_lower()
-            val := pair.substring(eq_at + 1, pair.len()).to_lower()
+        if let kv = pair.split_once("="):
+            key := kv.0.to_lower()
+            val := kv.1.to_lower()
             if key == "pool":
                 n := parse_int(val) catch fallback
                 if n > 0:

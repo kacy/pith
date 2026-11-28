@@ -65,7 +65,7 @@ pub fn is_whitespace(s: String) -> Bool:
     while i < s.len():
         if not is_space(s[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 # returns true if the string is empty or contains only whitespace.
@@ -95,7 +95,7 @@ fn starts_with_at(s: String, substr: String, start: Int) -> Bool:
     while j < substr.len():
         if s[start + j] != substr[j]:
             return false
-        j = j + 1
+        j += 1
     return true
 
 fn index_of_from(s: String, substr: String, start: Int) -> Int:
@@ -105,13 +105,13 @@ fn index_of_from(s: String, substr: String, start: Int) -> Int:
     if start < 0:
         start = 0
     if start >= s.len():
-        return 0 - 1
+        return -1
     mut i := start
     while i + substr.len() <= s.len():
         if starts_with_at(s, substr, i):
             return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # ---------------------------------------------------------------
 # Trimming
@@ -123,7 +123,7 @@ pub fn trim_left(s: String) -> String:
     while start < s.len():
         if not is_space(s[start]):
             break
-        start = start + 1
+        start += 1
     return s.substring(start, s.len())
 
 # removes trailing whitespace.
@@ -132,7 +132,7 @@ pub fn trim_right(s: String) -> String:
     while end > 0:
         if not is_space(s[end - 1]):
             break
-        end = end - 1
+        end -= 1
     return s.substring(0, end)
 
 # removes leading characters that appear in chars.
@@ -169,7 +169,7 @@ pub fn count(s: String, substr: String) -> Int:
         mut found_pos := index_of_from(s, substr, pos)
         if found_pos < 0:
             break
-        result = result + 1
+        result += 1
         pos = found_pos + substr.len()
     return result
 
@@ -209,7 +209,7 @@ pub fn swap_case(s: String) -> String:
             parts.push(c.to_upper())
         else:
             parts.push(c)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # compares two strings for equality, ignoring ascii case.
@@ -238,17 +238,17 @@ pub fn split_lines(s: String) -> List[String]:
     mut i := 0
     while i < s.len():
         c := s[i]
-        if c == chr(10):
+        if c == "\n":
             result.push(current)
             current = ""
-        elif c == chr(13):
+        elif c == "\r":
             result.push(current)
             current = ""
-            if i + 1 < s.len() and s[i + 1] == chr(10):
-                i = i + 1
+            if i + 1 < s.len() and s[i + 1] == "\n":
+                i += 1
         else:
             current = current + c
-        i = i + 1
+        i += 1
     result.push(current)
     return result
 
@@ -256,7 +256,7 @@ fn ends_with_line_break(s: String) -> Bool:
     if s.len() == 0:
         return false
     last := s[s.len() - 1]
-    return last == chr(10) or last == chr(13)
+    return last == "\n" or last == "\r"
 
 fn split_pair_missing(s: String) -> SplitPair:
     return SplitPair(false, s, "")
@@ -299,7 +299,7 @@ pub fn words(s: String) -> List[String]:
                 current = ""
         else:
             current = current + c
-        i = i + 1
+        i += 1
     if current.len() > 0:
         result.push(current)
     return result
@@ -422,7 +422,7 @@ pub fn rpartition(s: String, sep: String) -> List[String]:
 
 # joins lines with newline separators.
 pub fn join_lines(lines: List[String]) -> String:
-    return lines.join(chr(10))
+    return lines.join("\n")
 
 # alias for join_lines with a more text-oriented name.
 pub fn unlines(lines: List[String]) -> String:
@@ -450,15 +450,11 @@ pub fn join_nonempty(parts: List[String], sep: String) -> String:
 
 # removes a prefix when it is present.
 pub fn remove_prefix(s: String, prefix: String) -> String:
-    if s.starts_with(prefix):
-        return s.substring(prefix.len(), s.len())
-    return s
+    return s.strip_prefix(prefix).unwrap_or(s)
 
 # removes a suffix when it is present.
 pub fn remove_suffix(s: String, suffix: String) -> String:
-    if s.ends_with(suffix):
-        return s.substring(0, s.len() - suffix.len())
-    return s
+    return s.strip_suffix(suffix).unwrap_or(s)
 
 # alias for remove_prefix.
 pub fn strip_prefix(s: String, prefix: String) -> String:
@@ -489,7 +485,7 @@ pub fn repeat(text: String, times: Int) -> String:
     mut i := 0
     while i < times:
         parts.push(text)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # centers the string in a field of the given width.
@@ -520,7 +516,7 @@ pub fn reverse(s: String) -> String:
     mut i := parts.len() - 1
     while i >= 0:
         reversed.push(parts[i])
-        i = i - 1
+        i -= 1
     return reversed.join("")
 
 # ---------------------------------------------------------------
@@ -569,7 +565,7 @@ pub fn find_all(s: String, substr: String) -> List[Int]:
 fn line_indent_width(line: String) -> Int:
     mut indent := 0
     while indent < line.len() and is_space(line[indent]):
-        indent = indent + 1
+        indent += 1
     return indent
 
 # removes common leading whitespace from all non-empty lines.
@@ -595,7 +591,7 @@ pub fn dedent(s: String) -> String:
         else:
             result.push(line)
 
-    return result.join(chr(10))
+    return result.join("\n")
 
 # adds a prefix to every line.
 pub fn indent(s: String, prefix: String) -> String:
@@ -603,7 +599,7 @@ pub fn indent(s: String, prefix: String) -> String:
     mut result: List[String] := []
     for line in lines:
         result.push(prefix + line)
-    return result.join(chr(10))
+    return result.join("\n")
 
 # adds a prefix only to non-empty lines.
 pub fn indent_nonempty(s: String, prefix: String) -> String:
@@ -614,7 +610,7 @@ pub fn indent_nonempty(s: String, prefix: String) -> String:
             result.push(line)
         else:
             result.push(prefix + line)
-    return result.join(chr(10))
+    return result.join("\n")
 
 # replaces at most count occurrences of old with new.
 pub fn replace_n(s: String, old: String, new: String, count: Int) -> String:
@@ -632,14 +628,14 @@ pub fn replace_n(s: String, old: String, new: String, count: Int) -> String:
         if starts_with_at(s, old, pos):
             parts.push(new)
             pos = pos + old.len()
-            replacements = replacements + 1
+            replacements += 1
         else:
             parts.push(s[pos])
-            pos = pos + 1
+            pos += 1
 
     while pos < s.len():
         parts.push(s[pos])
-        pos = pos + 1
+        pos += 1
 
     return parts.join("")
 
@@ -649,7 +645,7 @@ fn shared_prefix(a: String, b: String) -> String:
     if b.len() < limit:
         limit = b.len()
     while i < limit and a[i] == b[i]:
-        i = i + 1
+        i += 1
     # two strings can agree on the first byte of a character and differ on the
     # second -- "Ärger" and "Örger" share only 0xC3 -- so the match has to be
     # pulled back to a boundary or the result is not utf-8 at all.
@@ -659,8 +655,8 @@ fn shared_suffix(a: String, b: String) -> String:
     mut a_idx := a.len() - 1
     mut b_idx := b.len() - 1
     while a_idx >= 0 and b_idx >= 0 and a[a_idx] == b[b_idx]:
-        a_idx = a_idx - 1
-        b_idx = b_idx - 1
+        a_idx -= 1
+        b_idx -= 1
     # as in shared_prefix, a match that stops mid-character has to be pushed
     # forward to the next boundary.
     return a.substring(text.ceil_boundary(a, a_idx + 1), a.len())
@@ -725,8 +721,8 @@ test "string character helpers classify simple chars":
     assert(not is_digit("x"))
     assert(is_alpha("A"))
     assert(is_alnum("9"))
-    assert(is_space(chr(9)))
-    assert(is_blank(" " + chr(10)))
+    assert(is_space("\t"))
+    assert(is_blank(" " + "\n"))
 
 test "string trimming and case helpers transform text":
     assert_eq(trim_left("  pith"), "pith")
@@ -739,13 +735,13 @@ test "string trimming and case helpers transform text":
 
 test "string line and word helpers split text":
     assert_eq(lines("").len(), 0)
-    assert_eq(lines("a" + chr(10) + "b" + chr(10)).len(), 2)
-    assert_eq(lines_keep_empty("a" + chr(10) + chr(10)).len(), 3)
-    assert_eq(lines("a" + chr(13) + chr(10) + "b" + chr(13) + chr(10)).len(), 2)
+    assert_eq(lines("a" + "\n" + "b" + "\n").len(), 2)
+    assert_eq(lines_keep_empty("a" + "\n" + "\n").len(), 3)
+    assert_eq(lines("a" + "\r" + "\n" + "b" + "\r" + "\n").len(), 2)
     assert_eq(lines_keep_empty("").len(), 1)
-    assert_eq(words(" alpha" + chr(9) + "beta" + chr(10) + "gamma ").join(","), "alpha,beta,gamma")
-    assert_eq(words("   " + chr(9) + chr(10)).len(), 0)
-    assert_eq(collapse_whitespace(" alpha" + chr(9) + "beta" + chr(10) + "gamma "), "alpha beta gamma")
+    assert_eq(words(" alpha" + "\t" + "beta" + "\n" + "gamma ").join(","), "alpha,beta,gamma")
+    assert_eq(words("   " + "\t" + "\n").len(), 0)
+    assert_eq(collapse_whitespace(" alpha" + "\t" + "beta" + "\n" + "gamma "), "alpha beta gamma")
 
 test "string split pair helpers find edges":
     first := split_once("key=value=rest", "=")
@@ -778,8 +774,8 @@ test "string prefix suffix helpers remove known parts":
     assert_eq(after_last("a/b/c", "/"), "c")
     assert_eq(before_last("abc", "/"), "abc")
     assert_eq(after_last("abc", "/"), "")
-    assert_eq(join_lines(["a", "b", "c"]), "a" + chr(10) + "b" + chr(10) + "c")
-    assert_eq(unlines(["a", "b"]), "a" + chr(10) + "b")
+    assert_eq(join_lines(["a", "b", "c"]), "a" + "\n" + "b" + "\n" + "c")
+    assert_eq(unlines(["a", "b"]), "a" + "\n" + "b")
     assert_eq(split_nonempty("a,,b,c,", ",").join(","), "a,b,c")
     assert_eq(join_nonempty(["a", "", "b", ""], ","), "a,b")
     assert_eq(strip_prefix("prefix-value", "prefix-"), "value")
@@ -791,12 +787,12 @@ test "string prefix suffix helpers remove known parts":
     assert(contains_any("alpha beta", ["gamma", "beta"]))
     assert_eq(common_prefix(["pith.toml", "pith.lock", "pith.json"]), "pith.")
     assert_eq(common_suffix(["build.log", "debug.log", "trace.log"]), ".log")
-    assert_eq(indent_nonempty("a" + chr(10) + chr(10) + "b", "> "), "> a" + chr(10) + chr(10) + "> b")
+    assert_eq(indent_nonempty("a" + "\n" + "\n" + "b", "> "), "> a" + "\n" + "\n" + "> b")
 
 test "repeat copies a string and clamps non-positive counts":
     assert_eq(repeat("ab", 3), "ababab")
     assert_eq(repeat(" ", 0), "")
-    assert_eq(repeat("x", 0 - 2), "")
+    assert_eq(repeat("x", -2), "")
 
 test "split_n stops after max_splits and keeps empty fields":
     assert_eq(split_n("a.b.c", ".", 1).join("|"), "a|b.c")

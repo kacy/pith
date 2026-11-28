@@ -53,7 +53,7 @@ pub fn peek_at(cursor: Cursor, offset: Int) -> String:
     mut stepped := 0
     while stepped < offset and at < cursor.source.len():
         at = character_end(cursor.source, at)
-        stepped = stepped + 1
+        stepped += 1
     if at >= cursor.source.len():
         return ""
     return cursor.source.substring(at, character_end(cursor.source, at))
@@ -74,7 +74,7 @@ pub fn starts_with(cursor: Cursor, prefix: String) -> Bool:
     while i < prefix.len():
         if ord(cursor.source[cursor.pos + i]) != ord(prefix[i]):
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn scanner_slice_from(start: Cursor, end: Cursor) -> Slice:
@@ -92,7 +92,7 @@ pub fn advance(cursor: Cursor) -> Cursor:
     if done(cursor):
         return cursor
     width := character_end(cursor.source, cursor.pos) - cursor.pos
-    if peek(cursor) == chr(10):
+    if peek(cursor) == "\n":
         return scanner_advance_line(cursor, width)
     return Cursor(cursor.source, cursor.pos + width, cursor.line, cursor.col + 1)
 
@@ -102,7 +102,7 @@ pub fn advance_by(cursor: Cursor, count: Int) -> Cursor:
     mut i := 0
     while i < count:
         cur = advance(cur)
-        i = i + 1
+        i += 1
     return cur
 
 # take characters while pred returns true.
@@ -126,9 +126,9 @@ pub fn take_line(cursor: Cursor) -> ScanResult:
     mut cur := cursor
     while not done(cur):
         ch := peek(cur)
-        if ch == chr(10) or ch == chr(13):
+        if ch == "\n" or ch == "\r":
             slice := scanner_slice_from(cursor, cur)
-            if ch == chr(13) and peek_at(cur, 1) == chr(10):
+            if ch == "\r" and peek_at(cur, 1) == "\n":
                 return ScanResult(scanner_advance_line(cur, 2), slice)
             return ScanResult(scanner_advance_line(cur, 1), slice)
         cur = advance(cur)
@@ -141,13 +141,13 @@ pub fn remaining(cursor: Cursor) -> String:
     return cursor.source.substring(cursor.pos, cursor.source.len())
 
 test "scanner peeks and advances positions":
-    mut c := new("a" + chr(10) + "b")
+    mut c := new("a" + "\n" + "b")
     assert_eq(peek(c), "a")
 
     c = advance(c)
     assert_eq(c.line, 1)
     assert_eq(c.col, 2)
-    assert_eq(peek(c), chr(10))
+    assert_eq(peek(c), "\n")
 
     c = advance(c)
     assert_eq(c.line, 2)
@@ -170,7 +170,7 @@ test "scanner takes until a delimiter":
     assert_eq(remaining(result.cursor), ": pith")
 
 test "scanner takes lines":
-    first := take_line(new("one" + chr(13) + chr(10) + "two" + chr(10) + "three"))
+    first := take_line(new("one" + "\r" + "\n" + "two" + "\n" + "three"))
     second := take_line(first.cursor)
     third := take_line(second.cursor)
 

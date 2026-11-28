@@ -24,16 +24,13 @@ pub fn ir_alias_target_node(type_idx: Int) -> Int:
         if tn.kind != "type" or not ir_type_alias_nodes.contains_key(tn.value):
             return idx
         idx = ir_type_alias_nodes[tn.value]
-        hops = hops + 1
+        hops += 1
     return idx
 
 ## resolve a written type name through aliases and the struct table to an emission kind.
 pub fn ir_resolve_type_hint(type_name: String) -> String:
-    mut resolved := type_name
-    if ir_type_aliases.contains_key(resolved):
-        resolved = ir_type_aliases[resolved]
-    if resolved.starts_with("opaque:"):
-        resolved = resolved.substring(7, resolved.len())
+    mut resolved := ir_type_aliases.get_default(type_name, type_name)
+    resolved = resolved.strip_prefix("opaque:").unwrap_or(resolved)
     if resolved == "String":
         return "string"
     if resolved == "Bytes":
@@ -157,7 +154,7 @@ pub fn ir_type_from_tid(tid: Int) -> String:
         while vi < info.variant_types.len():
             if info.variant_types[vi].len() > 0:
                 return info.name
-            vi = vi + 1
+            vi += 1
         return "int"
     if info.kind == "struct":
         if c_is_interface_value_type(tid):
@@ -179,7 +176,7 @@ pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
     if tid < 0:
         return obj_type
     info := get_type_info(tid)
-    mut key_tid := 0 - 1
+    mut key_tid := -1
     if info.kind == "set":
         key_tid = info.inner
     elif info.kind == "map":
@@ -206,10 +203,10 @@ pub fn ir_list_element_kind(expr_idx: Int) -> String:
 pub fn ir_list_element_tid(expr_idx: Int) -> Int:
     tid := c_get_expr_type(expr_idx)
     if tid < 0:
-        return 0 - 1
+        return -1
     info := get_type_info(tid)
     if info.kind != "list":
-        return 0 - 1
+        return -1
     return info.inner
 
 ## return emission kind of a function-value expression, or "unknown".
@@ -260,9 +257,7 @@ pub fn ir_checked_index_type(idx: Int) -> String:
 pub fn ir_lookup_name_type(name: String) -> String:
     if ir_var_types.contains_key(name):
         return ir_var_types[name]
-    if ir_global_kinds.contains_key(name):
-        return ir_global_kinds[name]
-    return ""
+    return ir_global_kinds.get_default(name, "")
 
 ## scalar kind returned by a builtin function, or "".
 pub fn ir_known_scalar_return_type(fname: String) -> String:
@@ -378,9 +373,7 @@ pub fn ir_struct_layout_name(struct_name: String) -> String:
 ## number of fields/slots in a registered struct layout, or 0 when unknown.
 pub fn ir_struct_field_count(struct_name: String) -> Int:
     layout_name := ir_struct_layout_name(struct_name)
-    if ir_struct_names.contains_key(layout_name):
-        return ir_struct_names[layout_name]
-    return 0
+    return ir_struct_names.get_default(layout_name, 0)
 
 ## field name at `field_index` in declaration order, or "".
 pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
@@ -401,9 +394,7 @@ pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
 ## emission kind recorded for a struct field, or "".
 pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> String:
     key := ir_struct_layout_name(struct_name) + "." + field_name
-    if ir_struct_field_lookup.contains_key(key):
-        return ir_struct_field_lookup[key]
-    return ""
+    return ir_struct_field_lookup.get_default(key, "")
 
 ## resolve a type annotation AST node without generic substitution.
 pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
@@ -441,7 +432,7 @@ pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> 
             if field_node.children.len() > 0:
                 return ir_resolve_plain_type_node(field_node.children[0])
             return ""
-        current_index = current_index + 1
+        current_index += 1
     return ""
 
 ## map an emission kind back to its primitive or struct type id, or -1.
@@ -460,7 +451,7 @@ pub fn ir_field_kind_tid(kind: String) -> Int:
         return TID_VOID
     if ir_struct_names.contains_key(kind):
         return lookup_type_id(kind)
-    return 0 - 1
+    return -1
 
 ## checked tid for a struct field by index, reconciling against declaration layout.
 pub fn ir_struct_field_tid_at(struct_name: String, field_index: Int, fallback_tid: Int) -> Int:
@@ -482,9 +473,7 @@ pub fn ir_struct_field_tid_at(struct_name: String, field_index: Int, fallback_ti
 ## AST node index of a struct field's default expression, or -1.
 pub fn ir_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     key := ir_struct_layout_name(struct_name) + "." + field_name
-    if ir_struct_field_default_nodes.contains_key(key):
-        return ir_struct_field_default_nodes[key]
-    return 0 - 1
+    return ir_struct_field_default_nodes.get_default(key, -1)
 
 ## true when any field of `target_info` declares a default value expression.
 pub fn ir_struct_has_default_fields(target_info: TypeInfo) -> Bool:
@@ -592,7 +581,7 @@ pub fn ir_struct_needs_dtor(raw_name: String) -> Bool:
         ftype := ir_struct_field_type_name(sname, fname)
         if ir_rc_field_kind(ftype).len() > 0:
             needs = true
-        i = i + 1
+        i += 1
     if ir_struct_drop_symbol(sname).len() > 0:
         needs = true
     if needs:
@@ -605,9 +594,7 @@ pub fn ir_struct_drop_symbol(raw_name: String) -> String:
     if not ir_struct_decl_nodes.contains_key(sname):
         return ""
     decl_idx := ir_struct_decl_nodes[sname]
-    if ir_struct_drop_symbols.contains_key(decl_idx):
-        return ir_struct_drop_symbols[decl_idx]
-    return ""
+    return ir_struct_drop_symbols.get_default(decl_idx, "")
 
 ## RC kind of a struct field, including nested dtor-bearing structs.
 pub fn ir_rc_field_kind(ftype: String) -> String:
@@ -626,9 +613,7 @@ pub fn ir_rc_field_kind(ftype: String) -> String:
 ## bound type name for an associated type on a concrete impl, else unchanged.
 pub fn ir_resolve_assoc_type(impl_type: String, type_name: String) -> String:
     key := impl_type + "." + type_name
-    if ir_assoc_bindings.contains_key(key):
-        return ir_assoc_bindings[key]
-    return type_name
+    return ir_assoc_bindings.get_default(key, type_name)
 
 ## lookup key for an impl method on a type: "Type.method".
 pub fn ir_impl_method_key(type_name: String, method_name: String) -> String:
@@ -647,11 +632,11 @@ pub fn ir_sanitize_symbol(name: String) -> String:
         if c == "[" or c == "]" or c == ",":
             out = out + "_"
         elif c == " ":
-            i = i + 1
+            i += 1
             continue
         else:
             out = out + c
-        i = i + 1
+        i += 1
     return out
 
 ## drop `[T]` type arguments from a type name.

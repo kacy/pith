@@ -107,20 +107,20 @@ fn der_length(into: ByteBuffer, length: Int):
     mut width := 0
     mut probe := length
     while probe > 0:
-        width = width + 1
+        width += 1
         probe = probe / 256
     into.write_byte(128 + width) catch 0
     mut shift := width - 1
     while shift >= 0:
         into.write_byte((length / pow_256(shift)) % 256) catch 0
-        shift = shift - 1
+        shift -= 1
 
 fn pow_256(exponent: Int) -> Int:
     mut out := 1
     mut i := 0
     while i < exponent:
         out = out * 256
-        i = i + 1
+        i += 1
     return out
 
 # one der INTEGER holding a big-endian unsigned value. der wants the shortest
@@ -129,7 +129,7 @@ fn pow_256(exponent: Int) -> Int:
 fn der_unsigned_integer(value: Bytes) -> Bytes:
     mut start := 0
     while start + 1 < value.len() and value[start] == 0:
-        start = start + 1
+        start += 1
     body := value.slice(start, value.len())
     pad := body[0] >= 128
 
@@ -181,7 +181,7 @@ fn padded(value: Bytes, width: Int) -> Bytes!:
     mut i := value.len()
     while i < width:
         out.write_byte(0) catch 0
-        i = i + 1
+        i += 1
     out.write(value) catch 0
     return out.bytes()
 
@@ -239,7 +239,7 @@ fn read_key(node: Int) -> Key!:
         # first so 00 01 cannot masquerade as a multi-byte value.
         mut sig_start := 0
         while sig_start < exponent.len() and exponent[sig_start] == 0:
-            sig_start = sig_start + 1
+            sig_start += 1
         significant := exponent.len() - sig_start
         last_byte := exponent[exponent.len() - 1]
         exponent_is_odd := last_byte % 2 == 1
@@ -285,7 +285,7 @@ pub fn parse(document: String) -> KeySet!:
     mut i := 0
     while i < count:
         node := json.array_get(array, i)
-        i = i + 1
+        i += 1
         if json.type_of(node) != "object":
             fail "a jwks key is a json object"
         use := json.object_get_string(node, "use")
@@ -426,7 +426,7 @@ pub fn cache(jwks_url: String) -> Cache:
     mut handle := 0
     locked jwks_mu:
         handle = next_cache_handle
-        next_cache_handle = next_cache_handle + 1
+        next_cache_handle += 1
     return Cache(handle, jwks_url, DEFAULT_TTL, DEFAULT_TIMEOUT_MS, MAX_DOCUMENT_BYTES, DEFAULT_REFRESH_COOLDOWN)
 
 impl Cache:
@@ -580,7 +580,7 @@ fn is_loopback_ipv4(host: String) -> Bool:
             if code < 48 or code > 57:
                 return false
             value = value * 10 + code - 48
-            i = i + 1
+            i += 1
         if value > 255:
             return false
     return true
@@ -789,7 +789,7 @@ test "an rsa key with the identity exponent e=1 is refused":
     # which makes signatures forgeable with no private key.
     lb := chr(123)
     rb := chr(125)
-    q := chr(34)
+    q := "\""
     doc := lb + q + "keys" + q + ":[" + lb + q + "kty" + q + ":" + q + "RSA" + q + "," + q + "kid" + q + ":" + q + "bad-e" + q + "," + q + "n" + q + ":" + q + RSA_N + q + "," + q + "e" + q + ":" + q + "AQ" + q + rb + "]" + rb
     result := parse(doc)
     assert(result.is_err)
@@ -872,7 +872,7 @@ test "a document with too many keys is refused before they are read":
         if i > 0:
             document = document + ","
         document = document + es256_key("ec-" + i.to_string())
-        i = i + 1
+        i += 1
     assert(parse(document + "]}}").is_err)
 
 test "a cache url must be https, or http on a port we can reach":

@@ -3,8 +3,6 @@
 # flat type table used by the self-hosted checker and IR emitter. TypeIds are
 # plain integers indexing into a flat list.
 
-from std.collections import copy_list, copy_map
-
 # ---------------------------------------------------------------
 # type id constants — must match checker and IR emitter assumptions
 # ---------------------------------------------------------------
@@ -107,10 +105,10 @@ pub fn ti_struct(name: String, fields: List[String], field_types: List[Int], fie
     mut empty_i: List[Int] := []
     mut empty_s: List[String] := []
     mut empty_li: List[List[Int]] := []
-    copied_fields := copy_list(fields)
-    copied_field_types := copy_list(field_types)
-    copied_field_pub := copy_list(field_pub)
-    copied_field_mut := copy_list(field_mut)
+    copied_fields := fields.copy()
+    copied_field_types := field_types.copy()
+    copied_field_pub := field_pub.copy()
+    copied_field_mut := field_mut.copy()
     return TypeInfo("struct", name, copied_fields, copied_field_types, copied_field_pub, copied_field_mut, empty_i, -1, -1, -1, -1, empty_i, empty_s, empty_li)
 
 # a named sum type. variants and variant_types are parallel: variant i
@@ -135,7 +133,7 @@ pub fn ti_function(param_types: List[Int], return_type: Int) -> TypeInfo:
     mut empty_i: List[Int] := []
     mut empty_b: List[Bool] := []
     mut empty_li: List[List[Int]] := []
-    copied_params := copy_list(param_types)
+    copied_params := param_types.copy()
     return TypeInfo("function", "", empty_s, empty_i, empty_b, empty_b, copied_params, return_type, -1, -1, -1, empty_i, empty_s, empty_li)
 
 # `T?`, with T in the `inner` field. a bare `none` is not this type —
@@ -267,36 +265,28 @@ pub fn register_qualified_type_name(module_path: String, name: String, tid: Int)
     if module_path.len() == 0:
         tt_entry_names.insert(name, tid)
         return
-    tt_qualified_names.insert(module_path + chr(9) + name, tid)
+    tt_qualified_names.insert(module_path + "\t" + name, tid)
 
 # look up a type a pith module declared, by bare name; -1 for a builtin or an
 # unknown name. two modules declaring the same name answer the later one, which
 # is enough for the questions asked here (is it a struct at all).
 pub fn lookup_declared_type_id(name: String) -> Int:
-    if tt_declared_names.contains_key(name):
-        return tt_declared_names[name]
-    return -1
+    return tt_declared_names.get_default(name, -1)
 
 # look up a type the entry file declared, by bare name; -1 when the entry
 # declared no type of that name.
 pub fn lookup_entry_type_id(name: String) -> Int:
-    if tt_entry_names.contains_key(name):
-        return tt_entry_names[name]
-    return -1
+    return tt_entry_names.get_default(name, -1)
 
 # look up a type by name, returns -1 if not found
 pub fn lookup_type_id(name: String) -> Int:
-    if tt_names.contains_key(name):
-        return tt_names[name]
-    return -1
+    return tt_names.get_default(name, -1)
 
 # look up a type declared by a specific module, returns -1 if that module never
 # declared the name. used for module-scoped resolution of same-named structs.
 pub fn lookup_qualified_type_id(module_path: String, name: String) -> Int:
-    key := module_path + chr(9) + name
-    if tt_qualified_names.contains_key(key):
-        return tt_qualified_names[key]
-    return -1
+    key := module_path + "\t" + name
+    return tt_qualified_names.get_default(key, -1)
 
 # get the number of types in the table
 pub fn get_type_count() -> Int:
@@ -483,13 +473,13 @@ pub struct TypeTableSnapshot:
 # copy the table out. the live table keeps changing afterwards; the
 # snapshot does not.
 pub fn take_type_table_snapshot() -> TypeTableSnapshot:
-    return TypeTableSnapshot(copy_list(tt_types), copy_map(tt_names), copy_map(tt_qualified_names), copy_map(tt_declared_names), copy_map(tt_entry_names))
+    return TypeTableSnapshot(tt_types.copy(), tt_names.copy(), tt_qualified_names.copy(), tt_declared_names.copy(), tt_entry_names.copy())
 
 # make the live table a copy of the snapshot. the snapshot itself is left
 # untouched, so it can be restored again after the next run.
 pub fn restore_type_table_snapshot(s: TypeTableSnapshot):
-    tt_types = copy_list(s.types)
-    tt_names = copy_map(s.names)
-    tt_qualified_names = copy_map(s.qualified_names)
-    tt_declared_names = copy_map(s.declared_names)
-    tt_entry_names = copy_map(s.entry_names)
+    tt_types = s.types.copy()
+    tt_names = s.names.copy()
+    tt_qualified_names = s.qualified_names.copy()
+    tt_declared_names = s.declared_names.copy()
+    tt_entry_names = s.entry_names.copy()

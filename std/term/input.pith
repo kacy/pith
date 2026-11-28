@@ -122,7 +122,7 @@ pub fn feed(p: Parser, data: Bytes) -> List[Event]:
     n := data.len()
     while i < n:
         b := bytes.get(data, i)
-        i = i + 1
+        i += 1
         if p.state == ST_GROUND:
             ground_byte(p, b, out)
         elif p.state == ST_ESC:
@@ -240,7 +240,7 @@ fn utf8_byte(p: Parser, b: Int, out: List[Event]):
         ground_byte(p, b, out)
         return
     p.seq.push(b)
-    p.utf8_need = p.utf8_need - 1
+    p.utf8_need -= 1
     if p.utf8_need == 0:
         mods := alt_mods(p)
         arr := bytes.array()
@@ -378,14 +378,14 @@ fn decode_mouse(p: Parser, is_press: Bool, out: List[Event]):
     low := b % 4
     mut button := low
     if low == 3:
-        button = 0 - 1
+        button = -1
     mut kind := MouseKind.Press
     if b >= 64:
         if b % 2 == 0:
             kind = MouseKind.ScrollUp
         else:
             kind = MouseKind.ScrollDown
-        button = 0 - 1
+        button = -1
     elif bits.band(b, 32) != 0:
         if button < 0:
             kind = MouseKind.Move
@@ -419,7 +419,7 @@ PASTE_END := [27, 91, 50, 48, 49, 126]
 
 fn paste_byte(p: Parser, b: Int, out: List[Event]):
     if b == PASTE_END[p.paste_match]:
-        p.paste_match = p.paste_match + 1
+        p.paste_match += 1
         if p.paste_match == 6:
             arr := bytes.array()
             for v in p.paste_buf:
@@ -434,7 +434,7 @@ fn paste_byte(p: Parser, b: Int, out: List[Event]):
     mut j := 0
     while j < p.paste_match:
         p.paste_buf.push(PASTE_END[j])
-        j = j + 1
+        j += 1
     p.paste_match = 0
     if b == 27:
         p.paste_match = 1

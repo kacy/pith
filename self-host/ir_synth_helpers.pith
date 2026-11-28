@@ -160,11 +160,11 @@ fn ir_emit_binary_neq(result_reg: Int, left_r: Int, right_r: Int, is_str_op: Boo
 # either side is anything other than a bare `none`.
 pub fn ir_try_emit_none_to_none_compare(node: Node) -> Int:
     if node.children.len() < 2:
-        return 0 - 1
+        return -1
     if node_kind(node.children[0]) != "none_lit":
-        return 0 - 1
+        return -1
     if node_kind(node.children[1]) != "none_lit":
-        return 0 - 1
+        return -1
     r := ir_reg()
     if node.value == "eq":
         ir_emit("iconst " + r.to_string() + " 1")
@@ -228,7 +228,7 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
             ir_release_owned_operand(node.children[0], left_r, ir_infer_type(node.children[0]))
             ir_release_owned_optional_operand(node.children[1], right_r)
             return r
-    return 0 - 1
+    return -1
 
 ## emit value binary.
 pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> Int:
@@ -725,7 +725,7 @@ pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
                 return ir_emit_result_value_field(obj_r, obj_tid, "err")
             if fname == "is_ok" or fname == "is_err":
                 return ir_emit_result_flag_field(obj_r, fname)
-    return 0 - 1
+    return -1
 
 fn ir_select_probe_arm_indices(node: Node) -> List[Int]:
     mut probe_arms: List[Int] := []
@@ -743,8 +743,8 @@ pub struct IrSelectParts:
 
 ## collect select parts.
 pub fn ir_collect_select_parts(node: Node) -> IrSelectParts:
-    mut timeout_idx := 0 - 1
-    mut default_idx := 0 - 1
+    mut timeout_idx := -1
+    mut default_idx := -1
     for child in node.children:
         arm_node := get_node(child)
         if arm_node.kind == "select_timeout_arm" and timeout_idx < 0:
@@ -844,13 +844,13 @@ pub fn ir_emit_interface_adapters():
         mut i := 0
         while i < param_count:
             ir_emit_named_param("__arg_" + i.to_string(), "")
-            i = i + 1
+            i += 1
         i = 0
         while i < param_count:
             arg_r := ir_reg()
             ir_emit("load " + arg_r.to_string() + " __arg_" + i.to_string())
             arg_regs.push(arg_r)
-            i = i + 1
+            i += 1
         box_r := ir_emit_result_reg_call(ir_reg(), symbol, param_count, ir_join_arg_regs(arg_regs))
         ir_emit("ret " + box_r.to_string())
         ir_emit_count_marks()
@@ -860,9 +860,7 @@ pub fn ir_emit_interface_adapters():
 pub fn ir_emit_lambda_params(params: List[String], param_types: List[String]):
     for param, i in params:
         lr := ir_reg()
-        mut bare := param
-        if bare.ends_with(" mut"):
-            bare = bare.substring(0, bare.len() - 4)
+        bare := param.strip_suffix(" mut").unwrap_or(param)
         ir_var_regs.insert(bare, lr)
         mut ptype := ""
         if i < param_types.len():
@@ -882,7 +880,7 @@ pub fn ir_named_function_value_wrapper(idx: Int, target_name: String) -> String:
         return ir_named_fn_value_wrappers[target_name]
 
     wrapper_name := ir_local_sym("__fnval_" + ir_lambda_count.to_string())
-    ir_lambda_count = ir_lambda_count + 1
+    ir_lambda_count += 1
     tid := c_get_expr_type(idx)
     info := get_type_info(tid)
     mut ret_type := ir_declared_callable_return_type(target_name)
@@ -903,7 +901,7 @@ pub fn ir_named_function_value_wrapper(idx: Int, target_name: String) -> String:
             arg_name := "__arg_" + i.to_string()
             arg_names.push(arg_name)
             ir_emit_named_param(arg_name, "")
-            i = i + 1
+            i += 1
 
     mut arg_regs: List[Int] := []
     for arg_name in arg_names:
@@ -1226,9 +1224,7 @@ pub fn ir_emit_named_param(name: String, param_type: String):
     # consumer reads off the param line. the name the body uses is the bare
     # one: keyed with the flag, nothing could find the parameter, so a body
     # that reassigned it never took ownership of the new value and leaked it.
-    mut bare := name
-    if bare.ends_with(" mut"):
-        bare = bare.substring(0, bare.len() - 4)
+    bare := name.strip_suffix(" mut").unwrap_or(name)
     ir_var_regs.insert(bare, r)
     if param_type.len() > 0:
         ir_var_types.insert(bare, param_type)
@@ -1278,7 +1274,7 @@ pub fn ir_emit_fn_params_with_types(fn_idx: Int, param_types: List[String]):
                 param_type = param_types[param_idx]
             ir_emit_named_param(cn.value, param_type)
             ir_record_closure_param_return(child)
-            param_idx = param_idx + 1
+            param_idx += 1
 
 ## reset per-function IR emission frame state for a function returning `ret_type`.
 pub fn ir_prepare_func_emission(ret_type: String):

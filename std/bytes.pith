@@ -78,9 +78,9 @@ pub fn eq(left: Bytes, right: Bytes) -> Bool:
 # everywhere.
 pub fn index_of(data: Bytes, needle: Bytes) -> Int:
     if needle.is_empty():
-        return 0 - 1
+        return -1
     if data.len() < needle.len():
-        return 0 - 1
+        return -1
     mut i := 0
     while i + needle.len() <= data.len():
         mut matched := true
@@ -89,11 +89,11 @@ pub fn index_of(data: Bytes, needle: Bytes) -> Int:
             if get(data, i + j) != get(needle, j):
                 matched = false
                 break
-            j = j + 1
+            j += 1
         if matched:
             return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # true when `data` begins with `prefix`. an empty prefix is a prefix of
 # everything.
@@ -155,7 +155,7 @@ pub fn array_filled(count: Int, value: Int) -> ByteArray!:
     mut i := 0
     while i < count:
         out.push(value)!
-        i = i + 1
+        i += 1
     return out
 
 impl ByteBuffer:
@@ -179,7 +179,7 @@ impl ByteBuffer:
 
     fn write_line_utf8(text: String) -> Int!:
         wrote := self.write_string_utf8(text)!
-        return wrote + self.write_string_utf8(chr(10))!
+        return wrote + self.write_string_utf8("\n")!
 
     fn bytes() -> Bytes:
         return byte_buffer_bytes(self.handle)
@@ -306,7 +306,7 @@ test "byte buffers write and reset":
     out.write_line_utf8("there")!
     out.write_byte(33)!
 
-    assert_eq(out.bytes().to_string_utf8()!, "hithere" + chr(10) + "!")
+    assert_eq(out.bytes().to_string_utf8()!, "hithere" + "\n" + "!")
     out.reset()
     assert_eq(out.bytes().len(), 0)
 
@@ -348,8 +348,8 @@ test "bytes index_of and starts_with":
     assert_eq(index_of(data, from_string_utf8("length")), 8)
     assert_eq(index_of(data, from_string_utf8(": ")), 14)
     assert_eq(index_of(data, from_string_utf8("42")), 16)
-    assert_eq(index_of(data, from_string_utf8("nope")), 0 - 1)
-    assert_eq(index_of(data, empty()), 0 - 1)
+    assert_eq(index_of(data, from_string_utf8("nope")), -1)
+    assert_eq(index_of(data, empty()), -1)
     # the scan must not anchor on the first partial match
     assert_eq(index_of(from_string_utf8("aab"), from_string_utf8("ab")), 1)
     assert(starts_with(data, from_string_utf8("content")))

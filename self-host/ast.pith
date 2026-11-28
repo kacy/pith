@@ -61,7 +61,7 @@ mut nodes: List[Node] := []
 
 # add a node with children, return its index
 pub fn add_node(kind: String, value: String, children: List[Int], line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, 0 - 1, line, col))
+    nodes.push(Node(kind, value, children, line, col, -1, line, col))
     return nodes.len() - 1
 
 # add a node that also carries written type arguments: `type_args` is the
@@ -74,7 +74,7 @@ pub fn add_node_with_type_args(kind: String, value: String, children: List[Int],
 # add a leaf node (no children), return its index
 pub fn add_leaf(kind: String, value: String, line: Int, col: Int) -> Int:
     mut empty: List[Int] := []
-    nodes.push(Node(kind, value, empty, line, col, 0 - 1, line, col))
+    nodes.push(Node(kind, value, empty, line, col, -1, line, col))
     return nodes.len() - 1
 
 # retrieve a node by index
@@ -151,7 +151,7 @@ pub fn truncate_arena(count: Int):
     if count < 0:
         return
     while nodes.len() > count:
-        nodes.remove(nodes.len() - 1)
+        nodes.pop()
 
 # copy every node from `start` on out of the arena and drop them from it,
 # so they can be put back at another position with append_relocated_nodes.
@@ -164,7 +164,7 @@ pub fn take_nodes_from(start: Int) -> List[Node]:
     mut i := start
     while i < nodes.len():
         taken.push(nodes[i])
-        i = i + 1
+        i += 1
     truncate_arena(start)
     return taken
 
@@ -200,7 +200,7 @@ pub fn from_import_names(value: String) -> List[String]:
         if i + 2 < parts.len() and parts[i + 1] == "as":
             i = i + 3
         else:
-            i = i + 1
+            i += 1
     return names
 
 ## the name each of from_import_names is bound under in the importing
@@ -216,7 +216,7 @@ pub fn from_import_name_aliases(value: String) -> List[String]:
         else:
             if parts[i].len() > 0:
                 aliases.push("")
-            i = i + 1
+            i += 1
     return aliases
 
 # `from m import f as g` reaches f the way `import m` would, through a
@@ -230,9 +230,7 @@ pub fn from_import_alias_receiver(alias: String) -> String:
 
 ## the `as` name behind a from_import_alias_receiver spelling, or "".
 pub fn from_import_alias_of_receiver(receiver: String) -> String:
-    if receiver.starts_with("__as_"):
-        return receiver.substring(5, receiver.len())
-    return ""
+    return receiver.strip_prefix("__as_").unwrap_or("")
 
 # ---------------------------------------------------------------
 # shared AST conventions (pub unwrapping, names, imports)

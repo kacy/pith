@@ -43,7 +43,7 @@ fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, 
     elif ir_call_returns_pair(callee.name):
         ir_rcall_current_idx = idx
         r = ir_emit_result_reg_call(r, callee.name, arg_regs.len(), ir_join_arg_regs(arg_regs))
-        ir_rcall_current_idx = 0 - 1
+        ir_rcall_current_idx = -1
     elif devirt_name.len() > 0:
         ir_emit_devirtualized_call(r, callee.name, ret_type, devirt_name, arg_regs)
     else:
@@ -190,7 +190,7 @@ fn ir_emit_list_reduce_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
 fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_idx: Int, hooks: IrEmitHooks) -> Int:
     # the initial value runs after the list is read, so one that can drop the
     # list (`o.items.reduce(reset(o), f)`) needs the walked copy too
-    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, 0 - 1, 0 - 1)
+    may_drop := ir_higher_order_fn_may_drop(reducer_idx) or not ir_subtree_keeps_storage(init_idx, -1, -1)
     list_r := ir_higher_order_walk_list(list_idx, hooks.emit_expr(list_idx), may_drop)
     init_r := hooks.emit_expr(init_idx)
     reducer_r := ir_emit_local_fn_arg(reducer_idx, hooks)
@@ -247,7 +247,7 @@ fn ir_emit_list_index_search(node: Node, obj_type: String, hooks: IrEmitHooks) -
     list_r := hooks.emit_expr(list_idx)
     # a list read out of storage has to outlive a target that can drop it:
     # `o.items.contains(rename(o))` scanned a freed list
-    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, 0 - 1, 0 - 1))
+    list_pin := ir_pin_inflight(list_idx, list_r, not ir_subtree_keeps_storage(target_idx, -1, -1))
     target_r := ir_emit_call_arg_with(target_idx, hooks)
     mut elem_kind := ir_list_element_kind(list_idx)
     if obj_type == "list_string":
@@ -347,7 +347,7 @@ fn ir_emit_index_json_decode_call(idx: Int, node: Node, callee_idx: Int, hooks: 
         return ir_emit_json_decode_file_call(idx, node, false, hooks)
     if ir_is_json_decode_callee(callee_idx, "decode_file_path") or ir_is_local_generic_callee(callee_idx, "decode_file_path", "file_path"):
         return ir_emit_json_decode_file_call(idx, node, true, hooks)
-    return 0 - 1
+    return -1
 
 fn ir_emit_index_handle_decode_call(idx: Int, node: Node, callee_idx: Int, callee_node: Node, decode_hooks: IrDecodeHooks, hooks: IrEmitHooks) -> Int:
     if ir_is_handle_decode_callee(callee_idx, "decode") or ir_is_local_generic_callee(callee_idx, "decode", "handle"):
@@ -364,7 +364,7 @@ fn ir_emit_index_handle_decode_call(idx: Int, node: Node, callee_idx: Int, calle
         return ir_emit_handle_decode_file_call(idx, node, false, decode_hooks)
     if ir_is_handle_decode_callee(callee_idx, "decode_file_path") or ir_is_local_generic_callee(callee_idx, "decode_file_path", "file_path"):
         return ir_emit_handle_decode_file_call(idx, node, true, decode_hooks)
-    return 0 - 1
+    return -1
 
 fn ir_emit_index_decode_call(idx: Int, node: Node, callee_idx: Int, callee_node: Node, hooks: IrEmitHooks, decode_hooks: IrDecodeHooks) -> Int:
     json_r := ir_emit_index_json_decode_call(idx, node, callee_idx, decode_hooks)
@@ -502,7 +502,7 @@ fn ir_emit_named_handler_call(handler_idx: Int, arg_r: Int, ret_type: String, ho
             call_type = legacy_kind
         ir_emit_call_text(out_r, call_name, call_type, 1, " " + arg_r.to_string())
         if legacy_kind.len() > 0 and ret_type == "tuple":
-            return ir_emit_wrapped_legacy_result(out_r, legacy_kind, call_name, 0 - 1)
+            return ir_emit_wrapped_legacy_result(out_r, legacy_kind, call_name, -1)
         return out_r
     handler_r := hooks.emit_expr(handler_idx)
     out_r := ir_reg()
@@ -658,7 +658,7 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
     # the built-in assertions lower the same way in every build, not only under
     # the test runner. a module that declares its own function by one of these
     # names keeps it; ir_is_declared_callable is that check.
-    mut assert_r := 0 - 1
+    mut assert_r := -1
     if closure_slot_kind.len() == 0:
         if callee.name == "assert" and arg_regs.len() >= 1 and not ir_is_declared_callable("assert"):
             assert_r = ir_emit_test_assert(node, arg_regs)
@@ -679,18 +679,18 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
 fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     node := get_node(idx)
     if node.children.len() == 0:
-        return 0 - 1
+        return -1
     recv_idx := node.children[0]
     recv_tid := c_get_expr_type(recv_idx)
     if recv_tid < 0 or not c_is_interface_value_type(recv_tid):
-        return 0 - 1
+        return -1
     mname := ir_plain_method_name(node_value(idx))
-    mut slot := 0 - 1
+    mut slot := -1
     for m, i in ir_interface_method_names(get_type_info(recv_tid).name):
         if m == mname:
             slot = i
     if slot < 0:
-        return 0 - 1
+        return -1
     recv_r := hooks.emit_expr(recv_idx)
     # the method runs user code that could drop the last other count on the
     # receiver, so it is pinned for the call, as a closure field is. the pin
@@ -710,14 +710,14 @@ fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
         arg_r := ir_emit_call_arg_with(arg_idx, hooks)
         arg_regs.push(arg_r)
         arg_pins.push(ir_pin_operand(arg_idx, arg_r, true))
-        ai = ai + 1
+        ai += 1
     r := ir_reg()
     ir_emit("calli " + r.to_string() + " " + fn_r.to_string() + " " + ir_retkind(ir_infer_type(idx)) + " " + arg_regs.len().to_string() + ir_join_arg_regs(arg_regs))
     mut plain_args: List[Int] := []
     for reg, i in arg_regs:
         if i > 0:
             plain_args.push(reg)
-    ir_release_owned_method_args(node, plain_args, 0 - 1)
+    ir_release_owned_method_args(node, plain_args, -1)
     ir_unpin_args(arg_regs, arg_pins)
     ir_inflight_drop(recv_r)
     ir_rc_release_reg(recv_r, "struct")
@@ -750,7 +750,7 @@ fn ir_emit_variant_ctor_method(idx: Int, hooks: IrEmitHooks) -> Int:
                 qual_key := ename + "." + mname
                 if ir_boxed_enums.contains_key(ename) and ir_struct_field_index_lookup.contains_key(qual_key):
                     return ir_emit_variant_construction(idx, node, ename, qual_key, hooks)
-    return 0 - 1
+    return -1
 
 # methods whose lowering is chosen by the receiver's static type rather than by
 # name resolution: unsigned `to_string`, the `Result` combinators, and the
@@ -847,7 +847,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 out_r := ir_reg()
                 ir_emit("load " + out_r.to_string() + " " + tmp)
                 return out_r
-    return 0 - 1
+    return -1
 
 # a module-qualified call, `mod.member(...)`, where `mod` is an import alias.
 # resolves to the target name and emits it, as an inline struct construction
@@ -894,7 +894,7 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
             closure_kind = "global"
             closure_slot = call_name
         return ir_finish_static_or_alias_call(idx, node, ResolvedCallee(call_name, true), "", closure_kind, closure_slot, arg_regs, arg_pins, false)
-    return 0 - 1
+    return -1
 
 struct IrStoreCallSpec:
     call_name: String
@@ -920,10 +920,10 @@ fn ir_emit_closure_field_call(node: Node, mname: String, obj_type: String, hooks
         arg_r := ir_emit_call_arg_with(arg_idx, hooks)
         arg_regs.push(arg_r)
         arg_pins.push(ir_pin_operand(arg_idx, arg_r, true))
-        ai = ai + 1
+        ai += 1
     r := ir_reg()
     ir_emit_callc_text(r, handle_r, "unknown", arg_regs.len(), ir_join_arg_regs(arg_regs))
-    ir_release_owned_method_args(node, arg_regs, 0 - 1)
+    ir_release_owned_method_args(node, arg_regs, -1)
     ir_unpin_args(arg_regs, arg_pins)
     ir_inflight_drop(handle_r)
     ir_rc_release_reg(handle_r, "closure")
@@ -935,13 +935,13 @@ fn ir_emit_closure_field_call(node: Node, mname: String, obj_type: String, hooks
 # rewrite borrowed values to kind-carrying stores, transfer counts for owned
 # values, mark sent values shared, and attach result-box dtors.
 fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch: Bool, arg_regs: List[Int]) -> IrStoreCallSpec:
-    mut store_value_pos := 0 - 1
+    mut store_value_pos := -1
     if ir_is_channel_send_name(emit_name) or emit_name == "push" or emit_name == "pith_list_push_value" or emit_name == "__list_push":
         store_value_pos = 0
     elif emit_name == "insert" or emit_name == "map_insert" or emit_name == "map_insert_ikey" or emit_name == "map_insert_bkey" or emit_name == "set" or emit_name == "pith_list_set_value" or emit_name == "list_insert":
         store_value_pos = 1
     mut call_name := emit_name
-    mut store_tag_r := 0 - 1
+    mut store_tag_r := -1
     if not impl_dispatch and store_value_pos < 0 and arg_regs.len() >= 2:
         goi_kind := ir_map_get_or_insert_kind_name(emit_name)
         if goi_kind.len() > 0:
@@ -1030,7 +1030,7 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     mut ci := 0
     while ci + 1 < call_regs.len():
         arg_regs.push(call_regs[ci + 1])
-        ci = ci + 1
+        ci += 1
     mut r := ir_reg()
     uses_result_abi := ir_callee_uses_result_abi(ResolvedCallee(emit_name, impl_dispatch), idx)
     mut ret_type := ir_call_retkind_for_name(idx, uses_result_abi, emit_name)
@@ -1047,11 +1047,11 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     mut call_arg_count := call_args.len()
     if store_spec.store_tag_r >= 0:
         call_arg_text = call_arg_text + " " + store_spec.store_tag_r.to_string()
-        call_arg_count = call_arg_count + 1
+        call_arg_count += 1
     if ir_call_returns_pair(call_name):
         ir_rcall_current_idx = idx
         r = ir_emit_result_reg_call(r, call_name, call_arg_count, call_arg_text)
-        ir_rcall_current_idx = 0 - 1
+        ir_rcall_current_idx = -1
     else:
         ir_emit_call_text(r, call_name, ret_type, call_arg_count, call_arg_text)
     if not impl_dispatch:

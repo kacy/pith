@@ -47,7 +47,7 @@ fn first_delim_index(s: String, start: Int, len: Int, a: Int, b: Int, c: Int) ->
         ch := ord(s[i])
         if ch == a or ch == b or ch == c:
             return i
-        i = i + 1
+        i += 1
     return len
 
 # Parses a URL string into its components.
@@ -57,7 +57,7 @@ pub fn parse(input: String) -> URL:
     mut r_scheme := ""
     mut r_userinfo := ""
     mut r_host := ""
-    mut r_port := 0 - 1
+    mut r_port := -1
     mut r_path := ""
     mut r_query := ""
     mut r_fragment := ""
@@ -67,7 +67,7 @@ pub fn parse(input: String) -> URL:
     # followed immediately by "://". stop at the first non-scheme byte so a
     # relative path or query carrying "https://..." is never misparsed as a
     # scheme + host.
-    mut scheme_end := 0 - 1
+    mut scheme_end := -1
     mut i := 0
     if input.len() > 0:
         first_b := ord(input[0])
@@ -82,7 +82,7 @@ pub fn parse(input: String) -> URL:
                 ok := (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46
                 if not ok:
                     break
-                i = i + 1
+                i += 1
     if scheme_end > 0:
         r_scheme = input.substring(0, scheme_end)
         pos = scheme_end + 3
@@ -92,12 +92,12 @@ pub fn parse(input: String) -> URL:
     host_end := first_delim_index(input, pos, input.len(), ord("/"), ord("?"), ord("#"))
 
     # optional userinfo before the last '@' inside the authority
-    mut at := 0 - 1
+    mut at := -1
     i = auth_start
     while i < host_end:
         if ord(input[i]) == ord("@"):
             at = i
-        i = i + 1
+        i += 1
     mut host_start := auth_start
     if at >= auth_start:
         r_userinfo = input.substring(auth_start, at)
@@ -105,15 +105,15 @@ pub fn parse(input: String) -> URL:
 
     # host and optional :port; bracketed IPv6 literals ([::1]:8080) keep their
     # colons inside the brackets rather than splitting on the first ':'.
-    mut colon := 0 - 1
+    mut colon := -1
     if host_start < host_end and ord(input[host_start]) == ord("["):
-        mut close := 0 - 1
+        mut close := -1
         i = host_start + 1
         while i < host_end:
             if ord(input[i]) == ord("]"):
                 close = i
                 break
-            i = i + 1
+            i += 1
         if close > host_start:
             r_host = input.substring(host_start + 1, close)
             if close + 1 < host_end and ord(input[close + 1]) == ord(":"):
@@ -126,7 +126,7 @@ pub fn parse(input: String) -> URL:
             if ord(input[i]) == ord(":"):
                 colon = i
                 break
-            i = i + 1
+            i += 1
         if colon >= 0:
             r_host = input.substring(host_start, colon)
         else:
@@ -142,7 +142,7 @@ pub fn parse(input: String) -> URL:
         while i < host_end:
             b := ord(input[i])
             if b >= ord("0") and b <= ord("9"):
-                port_digits = port_digits + 1
+                port_digits += 1
                 if port_val > 65535:
                     port_valid = false
                 else:
@@ -150,28 +150,28 @@ pub fn parse(input: String) -> URL:
             else:
                 port_valid = false
                 break
-            i = i + 1
+            i += 1
         if port_valid and port_digits > 0 and port_val <= 65535:
             r_port = port_val
     pos = host_end
 
     # path: up to ? # or end
     path_start := pos
-    path_end := first_delim_index(input, pos, input.len(), ord("?"), ord("#"), 0 - 1)
+    path_end := first_delim_index(input, pos, input.len(), ord("?"), ord("#"), -1)
     if path_end > path_start:
         r_path = input.substring(path_start, path_end)
     pos = path_end
 
     # query: after ? before #
     if pos < input.len() and input[pos] == "?":
-        pos = pos + 1
-        query_end := first_delim_index(input, pos, input.len(), ord("#"), 0 - 1, 0 - 1)
+        pos += 1
+        query_end := first_delim_index(input, pos, input.len(), ord("#"), -1, -1)
         r_query = input.substring(pos, query_end)
         pos = query_end
 
     # fragment: after #
     if pos < input.len() and input[pos] == "#":
-        pos = pos + 1
+        pos += 1
         r_fragment = input.substring(pos, input.len())
 
     return URL(scheme: r_scheme, userinfo: r_userinfo, host: r_host, port: r_port, path: r_path, query: r_query, fragment: r_fragment)
@@ -214,13 +214,13 @@ pub fn path_len(input: String) -> Int:
         if input[i] == ":" and input[i + 1] == "/" and input[i + 2] == "/":
             pos = i + 3
             break
-        i = i + 1
+        i += 1
 
     host_end := first_delim_index(input, pos, n, ord("/"), ord("?"), ord("#"))
     if host_end >= n or input[host_end] != "/":
         return 0
 
-    path_end := first_delim_index(input, host_end, n, ord("?"), ord("#"), 0 - 1)
+    path_end := first_delim_index(input, host_end, n, ord("?"), ord("#"), -1)
     return path_end - host_end
 
 # Returns the query string without the leading "?".
@@ -291,7 +291,7 @@ pub fn encode(input: String) -> String:
             out.write_byte(37)
             out.write_byte(hex_digits[char_value / 16])
             out.write_byte(hex_digits[char_value % 16])
-        position = position + 1
+        position += 1
     # every byte written above is unreserved ascii or an ascii escape, so the
     # decode cannot fail; an empty result would be a visible total failure
     # rather than a silently wrong encoding.
@@ -305,7 +305,7 @@ fn hex_digit(c: String) -> Int:
         return ord(c) - 97 + 10
     if c >= "A" and c <= "F":
         return ord(c) - 65 + 10
-    return 0 - 1
+    return -1
 
 # Percent-decodes a string, converting %XX sequences to characters.
 # Also converts "+" to space (application/x-www-form-urlencoded).
@@ -338,13 +338,13 @@ fn unescape(input: String, plus_is_space: Bool) -> String:
                 position = position + 3
             else:
                 parts.push(input[position])
-                position = position + 1
+                position += 1
         elif plus_is_space and input[position] == "+":
             parts.push(" ")
-            position = position + 1
+            position += 1
         else:
             parts.push(input[position])
-            position = position + 1
+            position += 1
     return parts.join("")
 
 test "percent coding survives non-ascii and a trailing escape":
@@ -387,7 +387,7 @@ test "url parse handles missing pieces":
 
     assert_eq(scheme(u), "")
     assert_eq(host(u), "example.com")
-    assert_eq(port(u), 0 - 1)
+    assert_eq(port(u), -1)
     assert_eq(path(u), "/path")
     assert_eq(path_len("example.com/path"), 5)
     assert_eq(path_len("https://example.com?x=1"), 0)
@@ -410,8 +410,8 @@ fn concurrent_url_worker(rounds: Int) -> Int:
     while i < rounds:
         u := parse("https://example.com:8443/api/v1?q=pith#docs")
         if host(u) == "example.com" and port(u) == 8443 and path(u) == "/api/v1" and query(u) == "q=pith" and scheme(u) == "https" and fragment(u) == "docs":
-            ok = ok + 1
-        i = i + 1
+            ok += 1
+        i += 1
     return ok
 
 test "url parse handles userinfo, bracketed ipv6, and invalid ports":
@@ -434,16 +434,16 @@ test "url parse handles userinfo, bracketed ipv6, and invalid ports":
     v6_auth := parse("http://bob:pw@[2001:db8::1]/status")
     assert_eq(userinfo(v6_auth), "bob:pw")
     assert_eq(host(v6_auth), "2001:db8::1")
-    assert_eq(port(v6_auth), 0 - 1)
+    assert_eq(port(v6_auth), -1)
     assert_eq(to_string(v6_auth), "http://bob:pw@[2001:db8::1]/status")
 
     bad_port := parse("http://example.com:80abc/path")
     assert_eq(host(bad_port), "example.com")
-    assert_eq(port(bad_port), 0 - 1)
+    assert_eq(port(bad_port), -1)
 
     empty_port := parse("http://example.com:/path")
     assert_eq(host(empty_port), "example.com")
-    assert_eq(port(empty_port), 0 - 1)
+    assert_eq(port(empty_port), -1)
 
     rel_with_nested_url := parse("/redirect?next=https://evil.example/a")
     assert_eq(scheme(rel_with_nested_url), "")
@@ -456,7 +456,7 @@ test "url parsing is safe from concurrent threads":
     mut w := 0
     while w < 8:
         tasks.push(spawn concurrent_url_worker(300))
-        w = w + 1
+        w += 1
     mut total := 0
     for t in tasks:
         total = total + await t

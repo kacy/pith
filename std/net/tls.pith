@@ -416,7 +416,7 @@ fn config_create(record: ConfigRecord) -> Config:
     mut handle := 0
     locked native_config_mu:
         handle = next_native_config_handle
-        next_native_config_handle = next_native_config_handle + 1
+        next_native_config_handle += 1
         native_configs.insert(handle, record)
     return Config(handle)
 
@@ -450,8 +450,7 @@ fn config_edit(handle: Int, edit: fn(ConfigRecord)):
 
 fn config_close(handle: Int):
     locked native_config_mu:
-        if native_configs.contains_key(handle):
-            native_configs.remove(handle)
+        native_configs.remove(handle)
 
 struct PeerIdentity:
     common_name: String
@@ -631,7 +630,7 @@ fn der_read_tlv(data: Bytes, offset: Int) -> (Int, Int, Int)!:
         mut i := 0
         while i < num_octets:
             length = length * 256 + data[offset + 2 + i]
-            i = i + 1
+            i += 1
         body_start = offset + 2 + num_octets
     body_end := body_start + length
     if body_end > data.len():
@@ -1128,7 +1127,7 @@ fn select_server_config_for(config: Config, server_name: String, alpn_protocols:
 fn selected_psk_identity(did_resume: Bool) -> Int:
     if did_resume:
         return 0
-    return 0 - 1
+    return -1
 
 fn handshake_secret_for_resumption(cipher: Int, did_resume: Bool, psk: Bytes, shared_secret: Bytes) -> Bytes!:
     if did_resume:
@@ -1248,13 +1247,11 @@ fn cached_session_expired(entry: CachedSession) -> Bool:
 # atomic (a lookup that also evicts, say) locks once and uses the _locked forms.
 
 fn forget_server_ticket_locked(ticket_key: String) holding native_session_mu:
-    if native_server_session_tickets.contains_key(ticket_key):
-        native_server_session_tickets.remove(ticket_key)
+    native_server_session_tickets.remove(ticket_key)
     native_server_session_ticket_order = drop_key(native_server_session_ticket_order, ticket_key)
 
 fn forget_client_cached_session_locked(cache_key: String) holding native_session_mu:
-    if native_client_session_cache.contains_key(cache_key):
-        native_client_session_cache.remove(cache_key)
+    native_client_session_cache.remove(cache_key)
     native_client_session_cache_order = drop_key(native_client_session_cache_order, cache_key)
 
 fn remember_server_ticket_locked(ticket_key: String, entry: SessionTicketEntry) holding native_session_mu:
@@ -1264,8 +1261,7 @@ fn remember_server_ticket_locked(ticket_key: String, entry: SessionTicketEntry) 
     while native_server_session_ticket_order.len() > TLS_MAX_SERVER_SESSION_TICKETS:
         oldest := native_server_session_ticket_order[0]
         native_server_session_ticket_order = native_server_session_ticket_order.slice(1, native_server_session_ticket_order.len())
-        if native_server_session_tickets.contains_key(oldest):
-            native_server_session_tickets.remove(oldest)
+        native_server_session_tickets.remove(oldest)
 
 fn touch_server_ticket_locked(ticket_key: String) holding native_session_mu:
     if native_server_session_tickets.contains_key(ticket_key):
@@ -1279,8 +1275,7 @@ fn remember_client_cached_session_locked(cache_key: String, session: CachedSessi
     while native_client_session_cache_order.len() > TLS_MAX_CLIENT_SESSION_CACHE:
         oldest := native_client_session_cache_order[0]
         native_client_session_cache_order = native_client_session_cache_order.slice(1, native_client_session_cache_order.len())
-        if native_client_session_cache.contains_key(oldest):
-            native_client_session_cache.remove(oldest)
+        native_client_session_cache.remove(oldest)
 
 fn touch_client_cached_session_locked(cache_key: String) holding native_session_mu:
     if native_client_session_cache.contains_key(cache_key):
@@ -1390,7 +1385,7 @@ fn write_sealed_flight(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, st
         if chunk_end > payload.len():
             chunk_end = payload.len()
         native_write_all(stream, seal_record_for_cipher(cipher, key, iv, seq, TLS_CONTENT_HANDSHAKE, payload.slice(offset, chunk_end))!)!
-        seq = seq + 1
+        seq += 1
         offset = chunk_end
     return seq
 
@@ -1507,7 +1502,7 @@ fn native_client_handshake(stream: TcpStream, server_name: String, config: Confi
     # a p-384 pair exists only if a HelloRetryRequest asks for that group;
     # until then this placeholder holds an invalid handle and close() on it is
     # a no-op.
-    mut p384pair := ecdh.X25519KeyPair(0 - 1, bytes.empty())
+    mut p384pair := ecdh.X25519KeyPair(-1, bytes.empty())
     # the 32-byte legacy_session_id is 1.3 middlebox-compatibility theater
     # (rfc 8446 D.4); a hello capped at 1.2 sends none, like a real 1.2 client.
     mut session_id := bytes.empty()
@@ -1591,7 +1586,7 @@ fn read_tls12_peer_finished(stream: TcpStream, cipher: Int, peer_key: Bytes, pee
         record := native_read_record(stream)!
         if record.content_type == TLS_CONTENT_ALERT:
             if not native_fail_alert(record)!:
-                pre_ccs_warnings = pre_ccs_warnings + 1
+                pre_ccs_warnings += 1
                 if pre_ccs_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                     tls12_finished_stage_alert(stream, cipher, alert_key, alert_iv, alert_seq, ALERT_UNEXPECTED_MESSAGE)
                     fail "too many tls warning alerts"
@@ -1629,7 +1624,7 @@ fn read_tls12_peer_finished(stream: TcpStream, cipher: Int, peer_key: Bytes, pee
         inner := open_conn_record(TLS_VERSION_12, cipher, peer_key, peer_iv, records_read, record_bytes(finished_record)!) catch:
             tls12_finished_stage_alert(stream, cipher, alert_key, alert_iv, alert_seq, ALERT_BAD_RECORD_MAC)
             fail "tls 1.2 finished record failed to open"
-        records_read = records_read + 1
+        records_read += 1
         if inner.content_type == TLS_CONTENT_ALERT:
             alert := tls13.parse_alert(inner.payload) catch:
                 tls12_finished_stage_alert(stream, cipher, alert_key, alert_iv, alert_seq, ALERT_DECODE_ERROR)
@@ -1638,7 +1633,7 @@ fn read_tls12_peer_finished(stream: TcpStream, cipher: Int, peer_key: Bytes, pee
                 tls12_finished_stage_alert(stream, cipher, alert_key, alert_iv, alert_seq, ALERT_ILLEGAL_PARAMETER)
                 fail "unknown tls alert level"
             if alert.level == 1 and alert.description != tls13.ALERT_CLOSE_NOTIFY:
-                post_ccs_warnings = post_ccs_warnings + 1
+                post_ccs_warnings += 1
                 if post_ccs_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                     tls12_finished_stage_alert(stream, cipher, alert_key, alert_iv, alert_seq, ALERT_UNEXPECTED_MESSAGE)
                     fail "too many tls warning alerts"
@@ -1763,7 +1758,7 @@ fn native_client_handshake_tls12(stream: TcpStream, server_name: String, config:
         record := native_read_record(stream)!
         if record.content_type == TLS_CONTENT_ALERT:
             if not native_fail_alert(record)!:
-                flight_warnings = flight_warnings + 1
+                flight_warnings += 1
                 if flight_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                     fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                 continue
@@ -1961,13 +1956,13 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             if first_record.content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC:
                 if not is_valid_change_cipher_spec(first_record):
                     fail refuse_with(stream, ALERT_DECODE_ERROR, "malformed tls change cipher spec")
-                pre_hello_ccs = pre_hello_ccs + 1
+                pre_hello_ccs += 1
                 if pre_hello_ccs > MAX_HANDSHAKE_CHANGE_CIPHER_SPEC:
                     fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls change cipher spec records")
                 continue
             if first_record.content_type == TLS_CONTENT_ALERT:
                 if not native_fail_alert(first_record)!:
-                    pre_hello_warnings = pre_hello_warnings + 1
+                    pre_hello_warnings += 1
                     if pre_hello_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                         fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                     continue
@@ -2147,7 +2142,7 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
         if record.content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC:
             if not is_valid_change_cipher_spec(record):
                 fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls change cipher spec")
-            client_ccs_count = client_ccs_count + 1
+            client_ccs_count += 1
             if client_ccs_count > MAX_HANDSHAKE_CHANGE_CIPHER_SPEC:
                 fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too many tls change cipher spec records")
             continue
@@ -2160,7 +2155,7 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "expected encrypted tls handshake record")
         inner := open_record_for_cipher(server_hello.cipher_suite, server_hs_keys.key, server_hs_keys.iv, server_hs_seq, record_bytes(record)!) catch:
             fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "tls server record failed to open")
-        server_hs_seq = server_hs_seq + 1
+        server_hs_seq += 1
         if inner.content_type == TLS_CONTENT_ALERT:
             client_hs_warnings = handle_encrypted_tls13_handshake_alert(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, inner.payload, client_hs_warnings)!
             continue
@@ -2241,7 +2236,7 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
                 # even when chain verification is skipped.
                 if certs.len() > 0 and certs[0].has_key_usage and not certs[0].digital_signature:
                     fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "server certificate key usage does not permit signing")
-                chain_ok := verify_certificate_chain(certs, config, server_name, 0 - 1) catch:
+                chain_ok := verify_certificate_chain(certs, config, server_name, -1) catch:
                     fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "tls server certificate verification failed")
                 if not chain_ok:
                     fail "tls server certificate verification failed"
@@ -2560,7 +2555,7 @@ fn native_server_handshake_tls12(stream: TcpStream, config: Config, client_hello
         cke_record := native_read_record(stream)!
         if cke_record.content_type == TLS_CONTENT_ALERT:
             if not native_fail_alert(cke_record)!:
-                cke_warnings = cke_warnings + 1
+                cke_warnings += 1
                 if cke_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                     fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                 continue
@@ -2702,7 +2697,7 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         first_record := read_plaintext_handshake_record(stream)!
         if first_record.content_type == TLS_CONTENT_ALERT:
             if not native_fail_alert(first_record)!:
-                hello1_warnings = hello1_warnings + 1
+                hello1_warnings += 1
                 if hello1_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                     fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                 continue
@@ -2825,13 +2820,13 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
             while client_messages.len() == 0:
                 second_record := read_plaintext_handshake_record(stream)!
                 if second_record.content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC:
-                    second_hello_ccs = second_hello_ccs + 1
+                    second_hello_ccs += 1
                     if second_hello_ccs > MAX_HANDSHAKE_CHANGE_CIPHER_SPEC or not is_valid_change_cipher_spec(second_record):
                         fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "invalid tls change cipher spec")
                     continue
                 if second_record.content_type == TLS_CONTENT_ALERT:
                     if not native_fail_alert(second_record)!:
-                        second_hello_warnings = second_hello_warnings + 1
+                        second_hello_warnings += 1
                         if second_hello_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
                             fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                         continue
@@ -2910,7 +2905,7 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         mut zt := 0
         while zt < 8:
             zero_tail.write_byte(0)
-            zt = zt + 1
+            zt += 1
         server_random = server_random.slice(0, 24).concat(zero_tail.bytes())
     mut server_hello := tls13.encode_server_hello_with_options(server_random, client_hello.session_id, cipher, keypair.public_key, client_hello.key_share_group, selected_psk_identity(did_resume))!
     if lenient_hello.ech_inner_present:
@@ -3006,7 +3001,7 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         if record.content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC:
             if not is_valid_change_cipher_spec(record):
                 fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_DECODE_ERROR, "malformed tls change cipher spec")
-            server_ccs_count = server_ccs_count + 1
+            server_ccs_count += 1
             if server_ccs_count > MAX_HANDSHAKE_CHANGE_CIPHER_SPEC:
                 fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too many tls change cipher spec records")
             continue
@@ -3035,12 +3030,12 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
             tcp_set_timeout(stream.fd, 200)
             mut drained := 0
             while drained < 64:
-                drained = drained + 1
+                drained += 1
                 native_read_record(stream) catch:
                     break
             fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_BAD_RECORD_MAC, "tls client record failed to open")
         inner := opened_client_record.ok
-        client_hs_seq = client_hs_seq + 1
+        client_hs_seq += 1
         if inner.content_type == TLS_CONTENT_ALERT:
             server_hs_warnings = handle_encrypted_tls13_handshake_alert(stream, cipher, server_app_keys.key, server_app_keys.iv, inner.payload, server_hs_warnings)!
             continue
@@ -3311,7 +3306,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
                 # of them burns a decrypt each while yielding nothing.
                 if cs.version == TLS_VERSION_13 and alert.description != tls13.ALERT_USER_CANCELED:
                     fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "unexpected tls warning alert")
-                warning_alerts = warning_alerts + 1
+                warning_alerts += 1
                 if warning_alerts > 4:
                     fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
                 continue
@@ -3319,7 +3314,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
         if inner.content_type == TLS_CONTENT_HANDSHAKE:
             if inner.payload.len() == 0:
                 fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "empty tls handshake record")
-            handshake_records = handshake_records + 1
+            handshake_records += 1
             if handshake_records > MAX_POST_HANDSHAKE_RECORDS:
                 fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "too many tls post-handshake records")
             # post-handshake messages may span records (a peer fragmenting its
@@ -3363,7 +3358,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
                         fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "malformed tls session ticket")
                 else:
                     fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "unexpected tls post-handshake message")
-                msg_idx = msg_idx + 1
+                msg_idx += 1
             continue
         if inner.content_type == TLS_CONTENT_APPLICATION_DATA:
             payload := inner.payload
@@ -3374,7 +3369,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
             # shaping); skip it rather than returning empty, which the caller
             # reads as a clean close_notify end-of-stream.
             if payload.len() == 0:
-                empty_records = empty_records + 1
+                empty_records += 1
                 if empty_records > 32:
                     fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "too many empty tls records")
                 continue
@@ -3487,7 +3482,7 @@ fn apply_peer_key_update(cs: NativeConnState, cipher: Int, message: tls13.Handsh
         fail "unexpected key update on a non-1.3 connection"
     # a peer streaming KeyUpdates costs a full key derivation each while
     # yielding no data; bound how many arrive between application records.
-    cs.key_updates_received = cs.key_updates_received + 1
+    cs.key_updates_received += 1
     if cs.key_updates_received > 32:
         fail "too many tls key updates"
     request_peer_update := tls13.parse_key_update(message.body)!
@@ -3667,9 +3662,9 @@ pub fn release_listener_config(listener: Listener):
 pub fn open_server_configs() -> Int:
     locked native_config_mu:
         mut n := 0
-        for handle in native_configs.keys():
-            if native_configs[handle].server_cert_pem != "":
-                n = n + 1
+        for _, val in native_configs:
+            if val.server_cert_pem != "":
+                n += 1
         return n
 
 # how many server handshakes have failed since this process started.
@@ -4127,7 +4122,7 @@ test "closing a client config removes its registry record":
     # never reissued, so a stale one misses the registry and fails cleanly
     # instead of landing on somebody else's certificate and key.
     assert(native_config_roots(cfg).is_err)
-    assert(client(TcpStream(0 - 1), "example.com", cfg).is_err)
+    assert(client(TcpStream(-1), "example.com", cfg).is_err)
 
     # closing again is a no-op, so a failure path can close unconditionally.
     cfg.close()
@@ -4248,7 +4243,7 @@ test "tls cache helpers evict oldest and expire entries":
     while i < TLS_MAX_CLIENT_SESSION_CACHE + 1:
         key := "client-" + i.to_string()
         remember_client_cached_session(key, cached_session_from_peer(bytes.from_string_utf8(key), bytes.from_string_utf8("psk"), TLS_CIPHER_AES_128_GCM_SHA256, "pith", empty_peer_identity(), time.now() + 1000))
-        i = i + 1
+        i += 1
     touch_client_cached_session("client-1")
     remember_client_cached_session("client-extra", cached_session_from_peer(bytes.from_string_utf8("extra"), bytes.from_string_utf8("psk"), TLS_CIPHER_AES_128_GCM_SHA256, "pith", empty_peer_identity(), time.now() + 1000))
     locked native_session_mu:
@@ -4265,7 +4260,7 @@ test "tls cache helpers evict oldest and expire entries":
     while i < TLS_MAX_SERVER_SESSION_TICKETS + 1:
         key := "server-" + i.to_string()
         remember_server_ticket(key, SessionTicketEntry(1, TLS_CIPHER_AES_128_GCM_SHA256, bytes.from_string_utf8("psk"), "pith", time.now(), 1000))
-        i = i + 1
+        i += 1
     touch_server_ticket("server-1")
     remember_server_ticket("server-extra", SessionTicketEntry(1, TLS_CIPHER_AES_128_GCM_SHA256, bytes.from_string_utf8("psk"), "pith", time.now(), 1000))
     locked native_session_mu:
@@ -4453,7 +4448,7 @@ test "setters racing on one config from several tasks keep every change":
         assert(config_resumption_enabled(cfg))
         assert(not config_offers_tls12(cfg))
         cfg.close()
-        round = round + 1
+        round += 1
 
 test "decode_private_key_pkcs8 converts PKCS#1 RSA and SEC1 EC keys to working PKCS#8 DER":
     # 1. Extract PKCS#1 RSA DER from PKCS#8 fixture and re-wrap as RSA PRIVATE KEY.
@@ -4614,7 +4609,7 @@ test "tls post-handshake rejects client-sent tickets, unknown messages, coalesce
     done4.recv()
 
 fn tls_test_raw_server_send(lfd: Int, payload: Bytes, done: Channel[Int]):
-    fd := tcp_accept(lfd) catch 0 - 1
+    fd := tcp_accept(lfd) catch -1
     if fd >= 0:
         stream := io.from_fd(fd)
         native_read_record(stream) catch tls13.Record(0, 0, bytes.empty())
@@ -4623,7 +4618,7 @@ fn tls_test_raw_server_send(lfd: Int, payload: Bytes, done: Channel[Int]):
     done.send(1)
 
 fn tls_test_raw_server_write_only(lfd: Int, payload: Bytes, done: Channel[Int]):
-    fd := tcp_accept(lfd) catch 0 - 1
+    fd := tcp_accept(lfd) catch -1
     if fd >= 0:
         stream := io.from_fd(fd)
         if payload.len() > 0:
@@ -4632,7 +4627,7 @@ fn tls_test_raw_server_write_only(lfd: Int, payload: Bytes, done: Channel[Int]):
     done.send(1)
 
 fn tls_test_raw_server_tls12_dup_cert(lfd: Int, cert_der: Bytes, done: Channel[Int]):
-    fd := tcp_accept(lfd) catch 0 - 1
+    fd := tcp_accept(lfd) catch -1
     if fd >= 0:
         stream := io.from_fd(fd)
         native_read_record(stream) catch tls13.Record(0, 0, bytes.empty())
@@ -4710,7 +4705,7 @@ test "tls handshake bounds pre-ServerHello CCS/warnings, handles encrypted alert
     mut ci := 0
     while ci < MAX_HANDSHAKE_CHANGE_CIPHER_SPEC + 2:
         ccs_flood.write(valid_ccs)!
-        ci = ci + 1
+        ci += 1
     spawn tls_test_raw_server_send(l6, ccs_flood.bytes(), d6)
     r6 := dial_with_config("127.0.0.1", 18956, "localhost", cli_cfg)
     assert(r6.is_err)
@@ -4727,7 +4722,7 @@ test "tls handshake bounds pre-ServerHello CCS/warnings, handles encrypted alert
     mut wi := 0
     while wi < MAX_HANDSHAKE_WARNING_ALERTS + 2:
         warn_flood.write(warn_rec)!
-        wi = wi + 1
+        wi += 1
     spawn tls_test_raw_server_send(l7, warn_flood.bytes(), d7)
     r7 := dial_with_config("127.0.0.1", 18957, "localhost", cli_cfg)
     assert(r7.is_err)

@@ -261,8 +261,8 @@ fn find_pair(source: String, start: Int, first: Int, second: Int) -> Int:
     while position < limit:
         if ord(source[position]) == first and ord(source[position + 1]) == second:
             return position
-        position = position + 1
-    return 0 - 1
+        position += 1
+    return -1
 
 # true when `path` is a name, or dot-joined names, made of letters, digits, and
 # underscores. rejecting anything else at compile time is what keeps the
@@ -283,15 +283,15 @@ fn is_path(path: String) -> Bool:
             digit := byte >= 48 and byte <= 57
             if not letter and not digit and byte != 95:
                 return false
-            segment_length = segment_length + 1
-        position = position + 1
+            segment_length += 1
+        position += 1
     return segment_length > 0
 
 fn node_text(text: String, offset: Int) -> Node:
-    return Node(NODE_TEXT, text, "", "", false, 0 - 1, 0 - 1, offset, MODE_TEXT)
+    return Node(NODE_TEXT, text, "", "", false, -1, -1, offset, MODE_TEXT)
 
 fn node_output(kind: Int, path: String, offset: Int) -> Node:
-    return Node(kind, "", path, "", false, 0 - 1, 0 - 1, offset, MODE_TEXT)
+    return Node(kind, "", path, "", false, -1, -1, offset, MODE_TEXT)
 
 fn fail_at(message: String, offset: Int) -> Node!TemplateError:
     fail TemplateError(message, offset)
@@ -319,9 +319,9 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             return fail_at("expected a name or dotted path after 'md', got '{path}'", offset)!
         return node_output(NODE_MARKDOWN, path, offset)
     if trimmed == "end":
-        return Node(NODE_END, "", "", "", false, 0 - 1, 0 - 1, offset, MODE_TEXT)
+        return Node(NODE_END, "", "", "", false, -1, -1, offset, MODE_TEXT)
     if trimmed == "else":
-        return Node(NODE_ELSE, "", "", "", false, 0 - 1, 0 - 1, offset, MODE_TEXT)
+        return Node(NODE_ELSE, "", "", "", false, -1, -1, offset, MODE_TEXT)
     if trimmed.starts_with("if "):
         mut condition := trimmed.substring(3, trimmed.len()).trim()
         mut negate := false
@@ -330,7 +330,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             negate = true
         if not is_path(condition):
             return fail_at("expected a name or dotted path after 'if', got '{condition}'", offset)!
-        return Node(NODE_IF, "", condition, "", negate, 0 - 1, 0 - 1, offset, MODE_TEXT)
+        return Node(NODE_IF, "", condition, "", negate, -1, -1, offset, MODE_TEXT)
     if trimmed.starts_with("for "):
         rest := trimmed.substring(4, trimmed.len())
         parts := rest.split(" in ")
@@ -342,7 +342,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             return fail_at("'{name}' is not a usable loop variable name", offset)!
         if not is_path(source):
             return fail_at("expected a name or dotted path to loop over, got '{source}'", offset)!
-        return Node(NODE_FOR, "", source, name, false, 0 - 1, 0 - 1, offset, MODE_TEXT)
+        return Node(NODE_FOR, "", source, name, false, -1, -1, offset, MODE_TEXT)
     return fail_at("unknown tag '{trimmed}'", offset)!
 
 # ---------------------------------------------------------------
@@ -437,7 +437,7 @@ fn ascii_matches_lower(text: String, start: Int, lower: String) -> Bool:
             b = b + 32
         if b != ord(lower[k]):
             return false
-        k = k + 1
+        k += 1
     return true
 
 # appendable lowercase token for a tag or attribute name byte; non-ascii bytes map to
@@ -551,7 +551,7 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 if is_url_attr(attr):
                     if i + 1 > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i + 1), offset + seg_start))
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, 0 - 1, 0 - 1, offset + i + 1, MODE_URL))
+                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, offset + i + 1, MODE_URL))
                     seg_start = i + 1
             elif byte == 62:
                 ended = true
@@ -563,14 +563,14 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 if is_url_attr(attr):
                     if i > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, 0 - 1, 0 - 1, offset + i, MODE_UNQUOTED_URL))
+                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, offset + i, MODE_UNQUOTED_URL))
                     seg_start = i
         elif kind == H_DOUBLE or kind == H_SINGLE:
             if (byte == 34 and kind == H_DOUBLE) or (byte == 39 and kind == H_SINGLE):
                 if is_url_attr(attr):
                     if i > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, 0 - 1, 0 - 1, offset + i, MODE_TEXT))
+                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
                     seg_start = i
                 kind = H_IN_TAG
                 prefix = ""
@@ -579,7 +579,7 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 if is_url_attr(attr):
                     if i > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, 0 - 1, 0 - 1, offset + i, MODE_TEXT))
+                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
                     seg_start = i
                 kind = H_IN_TAG
                 prefix = ""
@@ -587,7 +587,7 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 if is_url_attr(attr):
                     if i > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, 0 - 1, 0 - 1, offset + i, MODE_TEXT))
+                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
                     seg_start = i
                 ended = true
         elif kind == H_COMMENT:
@@ -610,7 +610,7 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
             prefix = ""
             known = true
             ended = false
-        i = i + 1
+        i += 1
     if seg_start < text.len():
         nodes.push(node_text(text.substring(seg_start, text.len()), offset + seg_start))
     if kind == H_DOUBLE or kind == H_SINGLE or kind == H_UNQUOTED:
@@ -688,7 +688,7 @@ fn escape_unquoted(input: String) -> String:
                 parts.push(input.substring(copied, position))
             parts.push("&#{byte};")
             copied = position + 1
-        position = position + 1
+        position += 1
     if copied == 0:
         return input
     if copied < input.len():
@@ -707,21 +707,21 @@ fn decode_html_entities_for_url(input: String) -> String:
     mut i := 0
     while i < n:
         if ord(input[i]) != 38:
-            i = i + 1
+            i += 1
             continue
         mut decoded := ""
-        mut next_i := 0 - 1
+        mut next_i := -1
         if i + 2 < n and ord(input[i + 1]) == 35:
             mut j := i + 2
             mut is_hex := false
             if ord(input[j]) == 120 or ord(input[j]) == 88:
                 is_hex = true
-                j = j + 1
+                j += 1
             mut digits := 0
             mut cp := 0
             while j < n:
                 b := ord(input[j])
-                mut d := 0 - 1
+                mut d := -1
                 if b >= 48 and b <= 57:
                     d = b - 48
                 elif is_hex and b >= 65 and b <= 70:
@@ -735,11 +735,11 @@ fn decode_html_entities_for_url(input: String) -> String:
                         cp = cp * 16 + d
                     else:
                         cp = cp * 10 + d
-                digits = digits + 1
-                j = j + 1
+                digits += 1
+                j += 1
             if digits > 0:
                 if j < n and ord(input[j]) == 59:
-                    j = j + 1
+                    j += 1
                 if cp > 0 and cp < 128:
                     decoded = chr(cp)
                 elif cp >= 128:
@@ -783,7 +783,7 @@ fn decode_html_entities_for_url(input: String) -> String:
             copied = next_i
             i = next_i
         else:
-            i = i + 1
+            i += 1
     if copied == 0:
         return input
     if copied < n:
@@ -869,12 +869,12 @@ pub fn compile(source: String) -> Template!TemplateError:
             elif node.kind == NODE_ESCAPED:
                 mode := escape_mode(state, open)!
                 if state.kind == H_BEFORE_VALUE and is_url_attr(state.attr):
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, 0 - 1, 0 - 1, open, MODE_UNQUOTED_URL))
-                nodes.push(Node(NODE_ESCAPED, "", node.path, "", false, 0 - 1, 0 - 1, open, mode))
+                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
+                nodes.push(Node(NODE_ESCAPED, "", node.path, "", false, -1, -1, open, mode))
                 state = after_value(state)
             elif node.kind == NODE_RAW:
                 if state.kind == H_BEFORE_VALUE and is_url_attr(state.attr):
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, 0 - 1, 0 - 1, open, MODE_UNQUOTED_URL))
+                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
                 nodes.push(node)
                 state = after_value(state)
             elif node.kind == NODE_MARKDOWN:
@@ -889,7 +889,7 @@ pub fn compile(source: String) -> Template!TemplateError:
     if open_blocks.len() > 0:
         fail TemplateError("missing 'end'", nodes[open_blocks[open_blocks.len() - 1]].offset)
     if is_url_value_state(state.kind, state.attr):
-        nodes.push(Node(NODE_URL_END, "", "", "", false, 0 - 1, 0 - 1, source.len(), MODE_TEXT))
+        nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, source.len(), MODE_TEXT))
     return Template(nodes)
 
 impl Template:
@@ -968,7 +968,7 @@ pub fn load_in(dir: String, name: String) -> Template!TemplateError:
     while position < name.len():
         if ord(name[position]) < 32:
             fail TemplateError("template name contains a control character", 0)
-        position = position + 1
+        position += 1
     mut prefix := dir
     if not prefix.ends_with("/"):
         prefix = prefix + "/"
@@ -989,15 +989,15 @@ fn resolve(root: Int, names: List[String], values: List[Int], path: String) -> I
         if names[frame] == segments[0]:
             handle = values[frame]
             start = 1
-            frame = 0 - 1
+            frame = -1
         else:
-            frame = frame - 1
+            frame -= 1
     mut index := start
     while index < segments.len():
         if handle < 0:
-            return 0 - 1
+            return -1
         handle = json.object_get(handle, segments[index])
-        index = index + 1
+        index += 1
     return handle
 
 # the text a node renders to, before escaping. containers render empty: a page
@@ -1040,7 +1040,7 @@ fn extend_names(names: List[String], name: String) -> List[String]:
     mut index := 0
     while index < names.len():
         out.push(names[index])
-        index = index + 1
+        index += 1
     out.push(name)
     return out
 
@@ -1049,7 +1049,7 @@ fn extend_values(values: List[Int], value: Int) -> List[Int]:
     mut index := 0
     while index < values.len():
         out.push(values[index])
-        index = index + 1
+        index += 1
     out.push(value)
     return out
 
@@ -1080,7 +1080,7 @@ fn flush_url_attr(out: RenderOut):
         mut i := 0
         while i < out.url_rendered.len():
             out.parts.push(out.url_rendered[i])
-            i = i + 1
+            i += 1
     elif out.url_unquoted:
         out.parts.push(escape_unquoted("about:blank"))
     else:
@@ -1106,10 +1106,10 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
             out.url_has_escaped = false
             out.url_rendered = []
             out.url_raw = []
-            index = index + 1
+            index += 1
         elif node.kind == NODE_URL_END:
             flush_url_attr(out)
-            index = index + 1
+            index += 1
         elif node.kind == NODE_TEXT:
             add_rendered_bytes(out, node.text.len(), node.offset)!
             if out.url_active:
@@ -1117,7 +1117,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_raw.push(decode_html_entities_for_url(node.text))
             else:
                 out.parts.push(node.text)
-            index = index + 1
+            index += 1
         elif node.kind == NODE_ESCAPED:
             raw_val := stringify(resolve(root, names, values, node.path))
             piece := escape_for(node.mode, raw_val)
@@ -1128,7 +1128,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_raw.push(raw_val)
             else:
                 out.parts.push(piece)
-            index = index + 1
+            index += 1
         elif node.kind == NODE_RAW:
             piece := stringify(resolve(root, names, values, node.path))
             add_rendered_bytes(out, piece.len(), node.offset)!
@@ -1137,7 +1137,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_raw.push(decode_html_entities_for_url(piece))
             else:
                 out.parts.push(piece)
-            index = index + 1
+            index += 1
         elif node.kind == NODE_MARKDOWN:
             source := stringify(resolve(root, names, values, node.path))
             # a source longer than the whole output cap fails before it is
@@ -1147,7 +1147,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
             piece := markdown.render(source, t.markdown_opts)
             add_rendered_bytes(out, piece.len(), node.offset)!
             out.parts.push(piece)
-            index = index + 1
+            index += 1
         elif node.kind == NODE_IF:
             mut taken := truthy(resolve(root, names, values, node.path))
             if node.negate:
@@ -1168,10 +1168,10 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 inner_names := extend_names(names, node.name)
                 inner_values := extend_values(values, json.array_get(items, item_index))
                 render_range(t, index + 1, node.close, root, inner_names, inner_values, out)!
-                item_index = item_index + 1
+                item_index += 1
             index = node.close + 1
         else:
-            index = index + 1
+            index += 1
     return true
 
 # Renders `t` with `data`, escaping every `<%= %>` value.
@@ -1388,10 +1388,10 @@ test "compile refuses runaway nesting":
     mut level := 0
     while level < MAX_NESTING + 1:
         deep = deep + "<% if a %>"
-        level = level + 1
+        level += 1
     while level > 0:
         deep = deep + "<% end %>"
-        level = level - 1
+        level -= 1
 
     assert_eq(compile_rejects(deep), true)
 
@@ -1533,7 +1533,7 @@ test "nested for loops enforce MAX_OUTPUT_BYTES during rendering":
     mut i := 0
     while i < 200:
         items = items.push_text("x")
-        i = i + 1
+        i += 1
     chunk := "a".repeat(256)
     ctx := context().set_child("rows", items).set("chunk", chunk)
     res := render_string("<% for a in rows %><% for b in rows %><%= chunk %><% end %><% end %>", ctx)
@@ -1625,6 +1625,6 @@ test "md output counts against MAX_OUTPUT_BYTES":
     mut i := 0
     while i < 2100:
         rows = rows.push_text("x")
-        i = i + 1
+        i += 1
     ctx := context().set_child("rows", rows).set("v", "y".repeat(4096))
     assert(render_string("<% for r in rows %><%md v %><% end %>", ctx).is_err)

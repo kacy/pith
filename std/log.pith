@@ -79,7 +79,7 @@ guard settings_mu:
 mut min_level_cell := AtomicInt(LEVEL_DEBUG)
 
 fn trace_rank() -> Int:
-    return 0 - 1
+    return -1
 
 # return the trace level rank.
 pub fn trace_level() -> Int:
@@ -362,7 +362,7 @@ fn has_control(text: String) -> Bool:
     while i < text.len():
         if is_control(text[i]):
             return true
-        i = i + 1
+        i += 1
     return false
 
 # the escape for one control character: the short form where json has one,
@@ -370,13 +370,13 @@ fn has_control(text: String) -> Bool:
 fn control_escape(c: String) -> String:
     code := ord(c)
     if code == 10:
-        return chr(92) + "n"
+        return "\\" + "n"
     if code == 13:
-        return chr(92) + "r"
+        return "\\" + "r"
     if code == 9:
-        return chr(92) + "t"
+        return "\\" + "t"
     hex := "0123456789abcdef"
-    return chr(92) + "u00" + hex[code / 16] + hex[code % 16]
+    return "\\" + "u00" + hex[code / 16] + hex[code % 16]
 
 # escape the control characters in `text`, and with `quoted` also the quote
 # and the backslash, for text written inside quotes.
@@ -388,15 +388,15 @@ fn escape_text(text: String, quoted: Bool) -> String:
     mut i := 0
     while i < text.len():
         c := text[i]
-        if quoted and c == chr(34):
-            parts.push(chr(92) + chr(34))
-        elif quoted and c == chr(92):
-            parts.push(chr(92) + chr(92))
+        if quoted and c == "\"":
+            parts.push("\\" + "\"")
+        elif quoted and c == "\\":
+            parts.push("\\" + "\\")
         elif is_control(c):
             parts.push(control_escape(c))
         else:
             parts.push(c)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 fn needs_console_quotes(value: String) -> Bool:
@@ -421,7 +421,7 @@ fn render_console_field(field: Field) -> String:
         return ""
     mut value := field_value_text(field)
     if field.kind == "string" and needs_console_quotes(value):
-        value = chr(34) + console_escape(value) + chr(34)
+        value = "\"" + console_escape(value) + "\""
     return field.key + "=" + value
 
 fn render_console_fields(fields: List[Field]) -> String:
@@ -438,7 +438,7 @@ fn json_escape(text: String) -> String:
     return escape_text(text, true)
 
 fn json_string_field(name: String, value: String) -> String:
-    return chr(34) + name + chr(34) + ":" + chr(34) + json_escape(value) + chr(34)
+    return "\"" + name + "\"" + ":" + "\"" + json_escape(value) + "\""
 
 fn json_field_value(field: Field) -> String:
     if field.kind == "int":
@@ -447,7 +447,7 @@ fn json_field_value(field: Field) -> String:
         return field.float_value.to_string()
     if field.kind == "bool":
         return field.bool_value.to_string()
-    return chr(34) + json_escape(field.string_value) + chr(34)
+    return "\"" + json_escape(field.string_value) + "\""
 
 fn render_json_fields(fields: List[Field]) -> String:
     mut parts: List[String] := []
@@ -456,7 +456,7 @@ fn render_json_fields(fields: List[Field]) -> String:
         if field.kind == "raw" and key == "":
             key = "fields_text"
         if key != "":
-            parts.push(chr(34) + json_escape(key) + chr(34) + ":" + json_field_value(field))
+            parts.push("\"" + json_escape(key) + "\"" + ":" + json_field_value(field))
     return chr(123) + parts.join(",") + chr(125)
 
 fn render_console(logger: Logger, ts: Int, level: Int, msg: String, fields: List[Field]) -> String:
@@ -471,21 +471,21 @@ fn render_console(logger: Logger, ts: Int, level: Int, msg: String, fields: List
 
 fn render_json(logger: Logger, ts: Int, level: Int, msg: String, fields: List[Field]) -> String:
     mut parts: List[String] := []
-    parts.push(chr(34) + "time" + chr(34) + ":" + ts.to_string())
+    parts.push("\"" + "time" + "\"" + ":" + ts.to_string())
     parts.push(json_string_field("level", level_text(level)))
-    parts.push(chr(34) + "severity" + chr(34) + ":" + severity_number(level).to_string())
+    parts.push("\"" + "severity" + "\"" + ":" + severity_number(level).to_string())
     parts.push(json_string_field("message", msg))
     parts.push(json_string_field("target", logger.target_name))
     parts.push(json_string_field("trace_id", logger.trace_id))
     parts.push(json_string_field("span_id", logger.span_id))
-    parts.push(chr(34) + "fields" + chr(34) + ":" + render_json_fields(fields))
+    parts.push("\"" + "fields" + "\"" + ":" + render_json_fields(fields))
     return chr(123) + parts.join(",") + chr(125)
 
 fn emit_line_to(path: String, line: String):
     print_err(line)
     if path == "":
         return
-    _wrote := io.append_file_text(path, line + chr(10))
+    _wrote := io.append_file_text(path, line + "\n")
 
 fn emit_record(logger: Logger, level: Int, msg: String, fields: List[Field]):
     if level < logger.min_level:
@@ -632,35 +632,35 @@ test "structured logger renders json fields and context":
     logger.info().str("route", "/").bool("cached", false).duration_ms("elapsed_ms", 12).msg("request complete")
 
     text := io.read_file_text(path)!
-    assert(text.contains(chr(34) + "level" + chr(34) + ":" + chr(34) + "info" + chr(34)))
-    assert(text.contains(chr(34) + "severity" + chr(34) + ":9"))
-    assert(text.contains(chr(34) + "message" + chr(34) + ":" + chr(34) + "request complete" + chr(34)))
-    assert(text.contains(chr(34) + "target" + chr(34) + ":" + chr(34) + "http" + chr(34)))
-    assert(text.contains(chr(34) + "trace_id" + chr(34) + ":" + chr(34) + "trace-1" + chr(34)))
-    assert(text.contains(chr(34) + "service" + chr(34) + ":" + chr(34) + "api" + chr(34)))
-    assert(text.contains(chr(34) + "port" + chr(34) + ":8080"))
-    assert(text.contains(chr(34) + "cached" + chr(34) + ":false"))
+    assert(text.contains("\"" + "level" + "\"" + ":" + "\"" + "info" + "\""))
+    assert(text.contains("\"" + "severity" + "\"" + ":9"))
+    assert(text.contains("\"" + "message" + "\"" + ":" + "\"" + "request complete" + "\""))
+    assert(text.contains("\"" + "target" + "\"" + ":" + "\"" + "http" + "\""))
+    assert(text.contains("\"" + "trace_id" + "\"" + ":" + "\"" + "trace-1" + "\""))
+    assert(text.contains("\"" + "service" + "\"" + ":" + "\"" + "api" + "\""))
+    assert(text.contains("\"" + "port" + "\"" + ":8080"))
+    assert(text.contains("\"" + "cached" + "\"" + ":false"))
     remove_file(path)
 
 test "control characters in logged text are escaped":
     # a newline or carriage return in logged input would end the record and
     # let the input forge the next one; an escape byte would drive the
     # terminal. each comes out as a visible escape in both formats.
-    hostile := "ok" + chr(10) + "2026-01-01 00:00:00 [ERROR] forged" + chr(13) + chr(27) + "[2J" + chr(9) + chr(34)
-    logger := root().target("t" + chr(10))
-    console := render_console(logger, 0, LEVEL_INFO, hostile, [str("user", hostile), raw_fields("k=" + chr(10) + "v")])
-    assert(not console.contains(chr(10)))
-    assert(not console.contains(chr(13)))
+    hostile := "ok" + "\n" + "2026-01-01 00:00:00 [ERROR] forged" + "\r" + chr(27) + "[2J" + "\t" + "\""
+    logger := root().target("t" + "\n")
+    console := render_console(logger, 0, LEVEL_INFO, hostile, [str("user", hostile), raw_fields("k=" + "\n" + "v")])
+    assert(not console.contains("\n"))
+    assert(not console.contains("\r"))
     assert(not console.contains(chr(27)))
-    assert(not console.contains(chr(9)))
-    assert(console.contains("ok" + chr(92) + "n2026"))
-    assert(console.contains(chr(92) + "r" + chr(92) + "u001b[2J" + chr(92) + "t"))
-    assert(console.contains("target=t" + chr(92) + "n"))
-    assert(console.contains("user=" + chr(34) + "ok" + chr(92) + "n"))
+    assert(not console.contains("\t"))
+    assert(console.contains("ok" + "\\" + "n2026"))
+    assert(console.contains("\\" + "r" + "\\" + "u001b[2J" + "\\" + "t"))
+    assert(console.contains("target=t" + "\\" + "n"))
+    assert(console.contains("user=" + "\"" + "ok" + "\\" + "n"))
     json_line := render_json(logger, 0, LEVEL_INFO, hostile, [str("user", hostile)])
-    assert(not json_line.contains(chr(10)))
+    assert(not json_line.contains("\n"))
     assert(not json_line.contains(chr(27)))
-    assert(json_line.contains(chr(92) + "u001b" + "[2J" + chr(92) + "t" + chr(92) + chr(34)))
+    assert(json_line.contains("\\" + "u001b" + "[2J" + "\\" + "t" + "\\" + "\""))
     # plain text is left alone
     assert(console_plain("plain text") == "plain text")
 
@@ -686,5 +686,5 @@ test "structured logger filters by local minimum level":
     text := io.read_file_text(path)!
     assert(not text.contains("hidden"))
     assert(text.contains("visible"))
-    assert(text.contains(chr(34) + "error" + chr(34) + ":" + chr(34) + "boom" + chr(34)))
+    assert(text.contains("\"" + "error" + "\"" + ":" + "\"" + "boom" + "\""))
     remove_file(path)

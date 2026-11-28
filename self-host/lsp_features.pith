@@ -57,7 +57,7 @@ mut parse_only_cost_ms: Map[String, Int] := {}
 # checker ran for it (a parse or import failure stops before checking,
 # leaving the type cache stale).
 mut analyzed_uri := ""
-mut analyzed_root := 0 - 1
+mut analyzed_root := -1
 mut analyzed_import_roots: List[Int] := []
 mut analyzed_checked := false
 
@@ -105,7 +105,7 @@ fn sort_diagnostics(diags: List[Diagnostic]) -> List[Diagnostic]:
             if after:
                 sorted.insert(i, d)
                 inserted = true
-            i = i + 1
+            i += 1
         if not inserted:
             sorted.push(d)
     return sorted
@@ -161,7 +161,7 @@ fn publish_body(uri: String, diags: List[Diagnostic], mode: String) -> String:
         if emitted >= MAX_DIAGNOSTICS_PER_FILE:
             break
         json.array_push(arr, diagnostic_json(d, text, mode))
-        emitted = emitted + 1
+        emitted += 1
     params := json.make_object()
     json.object_set(params, "uri", json.make_string(uri))
     json.object_set(params, "diagnostics", arr)
@@ -212,7 +212,7 @@ pub fn module_interface_digest(root_idx: Int) -> String:
         if get_node(unwrap_pub(child)).kind == "test_decl":
             continue
         render_interface(child, out)
-    return out.join(chr(9))
+    return out.join("\t")
 
 # the open documents other than `uri` whose last closure held `path`.
 fn dependents_of(uri: String, path: String) -> List[String]:
@@ -259,7 +259,7 @@ fn analyze_one(uri: String) -> List[String]:
     mut bodies: List[String] := []
     analyzed_parse_ok = false
     analyzed_checked = false
-    analyzed_root = 0 - 1
+    analyzed_root = -1
     analyzed_import_roots = []
     outcome := run_check_pipeline(path) catch:
         return bodies
@@ -280,10 +280,7 @@ fn analyze_one(uri: String) -> List[String]:
         mut file := d.file
         if file == "":
             file = path
-        if by_path.contains_key(file):
-            by_path[file].push(d)
-        else:
-            by_path.insert(file, [d])
+        by_path.get_or_insert(file, []).push(d)
 
     for open_uri in open_document_uris():
         open_path := uri_to_path(open_uri)
@@ -381,10 +378,10 @@ fn word_at(line_text: String, pos_col: Int) -> String:
         return ""
     mut start := idx
     while start > 0 and is_ident_byte(ord(line_text[start - 1])):
-        start = start - 1
+        start -= 1
     mut end := idx + 1
     while end < line_text.len() and is_ident_byte(ord(line_text[end])):
-        end = end + 1
+        end += 1
     return line_text.substring(start, end)
 
 # the type and declaration node of the named binding from the last
@@ -392,7 +389,7 @@ fn word_at(line_text: String, pos_col: Int) -> String:
 # over an outer one. (-1, -1) when the name is unknown.
 fn binding_by_name(name: String) -> (Int, Int):
     if name == "":
-        return (0 - 1, 0 - 1)
+        return (-1, -1)
     names := all_binding_names()
     types := all_binding_types()
     decls := all_binding_decl_nodes()
@@ -400,8 +397,8 @@ fn binding_by_name(name: String) -> (Int, Int):
     while i >= 0:
         if names[i] == name:
             return (types[i], decls[i])
-        i = i - 1
-    return (0 - 1, 0 - 1)
+        i -= 1
+    return (-1, -1)
 
 # the contiguous run of comment lines directly above the 1-based
 # declaration line, with the leading comment marker stripped — the
@@ -415,11 +412,11 @@ fn doc_comment_above(source: String, decl_line: Int) -> String:
         if trimmed.len() > 0 and ord(trimmed[0]) == 35:
             mut start := 0
             while start < trimmed.len() and ord(trimmed[start]) == 35:
-                start = start + 1
+                start += 1
             if start < trimmed.len() and trimmed[start] == " ":
-                start = start + 1
+                start += 1
             collected.push(trimmed.substring(start, trimmed.len()))
-            line0 = line0 - 1
+            line0 -= 1
         else:
             scanning = false
     if collected.len() == 0:
@@ -429,9 +426,9 @@ fn doc_comment_above(source: String, decl_line: Int) -> String:
     mut i := collected.len() - 1
     while i >= 0:
         if out != "":
-            out = out + chr(10)
+            out = out + "\n"
         out = out + collected[i]
-        i = i - 1
+        i -= 1
     return out
 
 # the doc comment above a declaration node, read from the file that
@@ -472,13 +469,13 @@ fn hover_body(value: String) -> Int:
 ## straight back otherwise.
 pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
     if not analyzed_checked:
-        return 0 - 1
+        return -1
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     word := word_at(text_line(text, pos.line - 1), pos.col)
-    mut best_idx := 0 - 1
-    mut best_col := 0 - 1
+    mut best_idx := -1
+    mut best_col := -1
     file_range := node_range_for_file(path)
     mut i := file_range.0
     if i < 0:
@@ -498,9 +495,9 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
                 if node.col > best_col or (node.col == best_col and i < best_idx):
                     best_idx = i
                     best_col = node.col
-        i = i + 1
+        i += 1
     mut name := ""
-    mut decl_idx := 0 - 1
+    mut decl_idx := -1
     if best_idx >= 0:
         name = get_type_name(c_get_expr_type(best_idx))
         defs := get_definition_of()
@@ -511,11 +508,11 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
             # node, which sits at the closing token — not under the
             # cursor. accept a same-line entry only when its target
             # declaration is named exactly what the cursor sits on.
-            for use_idx in defs.keys():
+            for use_idx, val in defs:
                 if decl_idx < 0:
                     use_node := get_node(use_idx)
                     if use_node.line == pos.line and file_for_node(use_idx) == path:
-                        candidate := defs[use_idx]
+                        candidate := val
                         if get_node(candidate).value == word:
                             decl_idx = candidate
     # the expression walk misses the commonest hover there is — a name
@@ -526,10 +523,10 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
     if name == "" or name == "<error>" or name == "Void":
         fallback := binding_by_name(word)
         if fallback.0 < 0:
-            return 0 - 1
+            return -1
         name = get_type_name(fallback.0)
         if name == "" or name == "<error>":
-            return 0 - 1
+            return -1
         decl_idx = fallback.1
     # "name: Type" when the cursor is on an identifier; a literal or
     # an operator hovers as its bare type. a documented declaration
@@ -539,7 +536,7 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
         value = word + ": " + name
         doc := doc_comment_for(decl_idx, word)
         if doc != "":
-            value = value + chr(10) + chr(10) + doc
+            value = value + "\n" + "\n" + doc
     return hover_body(value)
 
 # ---------------------------------------------------------------
@@ -606,7 +603,7 @@ pub fn word_col_in_line(line_text: String, name: String) -> Int:
     while col + name.len() - 1 <= line_text.len():
         if word_starts_at(line_text, col, name):
             return col
-        col = col + 1
+        col += 1
     return 0
 
 ## where a top-level declaration's name sits in the source: ast nodes
@@ -623,18 +620,18 @@ pub fn find_decl_position(text: String, node_kind: String, name: String) -> Pith
     while pos <= n:
         mut end := pos
         while end < n and ord(text[end]) != 10:
-            end = end + 1
+            end += 1
         mut line_end := end
         if line_end > pos and ord(text[line_end - 1]) == 13:
-            line_end = line_end - 1
+            line_end -= 1
         line := text.substring(pos, line_end)
         # methods inside an impl block are indented; measure the indent
         # so their names locate at the real column, not just at column 1
         mut indent := 0
         while indent < line.len() and line[indent] == " ":
-            indent = indent + 1
+            indent += 1
         body := line.substring(indent, line.len())
-        mut name_col := 0 - 1
+        mut name_col := -1
         if body.starts_with(plain):
             name_col = indent + keyword.len() + 1
         elif body.starts_with(public):
@@ -644,7 +641,7 @@ pub fn find_decl_position(text: String, node_kind: String, name: String) -> Pith
         if end >= n:
             break
         pos = end + 1
-        line_no = line_no + 1
+        line_no += 1
     return PithPos(0, 0)
 
 # one SymbolInformation object {name, kind, location} for a declaration
@@ -736,7 +733,7 @@ pub fn workspace_symbols(query: String) -> Int:
             text := file_cache[path]
             entry := symbol_information_json(path_to_uri(path), text, child.kind, kind_num, name, PithPos(child.name_line, child.name_col), PithPos(child.line, child.col), mode)
             json.array_push(arr, entry)
-            emitted = emitted + 1
+            emitted += 1
     return arr
 
 # ---------------------------------------------------------------
@@ -765,8 +762,8 @@ fn fix_for_client_diagnostic(d: Int, stored: List[Diagnostic], text: String, mod
     start := json.object_get(range, "start")
     if start < 0:
         return ""
-    line0 := json.object_get_int_or(start, "line", 0 - 1)
-    character := json.object_get_int_or(start, "character", 0 - 1)
+    line0 := json.object_get_int_or(start, "line", -1)
+    character := json.object_get_int_or(start, "character", -1)
     mut fix := ""
     for s in stored:
         if fix == "" and s.code == code and s.fix != "":
@@ -784,15 +781,15 @@ fn mut_quickfix_action(uri: String, text: String, mode: String, fix: String, d: 
     name := fix.substring(MUT_FIX_PREFIX.len(), fix.len())
     binding := binding_by_name(name)
     if binding.1 < 0:
-        return 0 - 1
+        return -1
     if file_for_node(binding.1) != uri_to_path(uri):
-        return 0 - 1
+        return -1
     # a binding node sits at its initializer's last token; the name is
     # found by scanning the declaring line, as rename does
     decl := get_node(binding.1)
     col := word_col_in_line(text_line(text, decl.line - 1), name)
     if col == 0:
-        return 0 - 1
+        return -1
     range := json.make_object()
     json.object_set(range, "start", position_json(text, decl.line, col, mode))
     json.object_set(range, "end", position_json(text, decl.line, col, mode))
@@ -841,7 +838,7 @@ pub fn code_actions(uri: String, params: Int) -> Int:
             action := mut_quickfix_action(uri, text, mode, fix, d)
             if action >= 0:
                 json.array_push(arr, action)
-        i = i + 1
+        i += 1
     return arr
 
 # ---------------------------------------------------------------

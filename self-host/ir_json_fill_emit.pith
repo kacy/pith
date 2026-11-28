@@ -195,7 +195,7 @@ fn ir_jf_text_word(text: String, at: Int, width: Int) -> Int:
     mut i := width - 1
     while i >= 0:
         word = word * 256 + ord(text[at + i])
-        i = i - 1
+        i -= 1
     return word
 
 # the width of the next compare over `text` from `at`: eight bytes when
@@ -228,7 +228,7 @@ fn ir_jf_match_text(v: JsonFillVars, base_var: String, offset: Int, text: String
 # sets its high bit and nothing else can, so the answer is exact.
 fn ir_jf_has_zero_byte(x: Int) -> Int:
     low := ir_jf_op_const("sub", x, 72340172838076673)
-    high := ir_jf_op_const("band", ir_jf_op("bxor", x, ir_jf_const(0 - 1)), 0 - 9187201950435737472)
+    high := ir_jf_op_const("band", ir_jf_op("bxor", x, ir_jf_const(-1)), 0 - 9187201950435737472)
     return ir_jf_op("band", low, high)
 
 # scan the string whose opening quote is at pos: leaves the index of its
@@ -500,7 +500,7 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     while kind_i < 4:
         value_ls.push(ir_label())
         kinds_used.push(false)
-        kind_i = kind_i + 1
+        kind_i += 1
     key_l := ir_label()
     generic_l := ir_label()
     unknown_l := ir_label()
@@ -544,7 +544,7 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     ir_jf_emit_guess_dispatch(v, 0, n - 1, try_ls)
     for f, k in fields:
         ir_emit_label(try_ls[k])
-        quoted := chr(34) + f.name + chr(34)
+        quoted := "\"" + f.name + "\""
         ir_jf_need(v, v.pos, quoted.len(), generic_l)
         ir_jf_match_text(v, v.pos, 0, quoted, generic_l)
         ir_jf_advance(v, quoted.len())
@@ -593,7 +593,7 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
                 ir_jf_emit_bool(v, bad_l, after_l)
             else:
                 ir_jf_emit_float(v, bad_l, after_l)
-        kind_i = kind_i + 1
+        kind_i += 1
 
     # a key the struct does not name: its value is stepped over
     ir_emit_label(unknown_l)

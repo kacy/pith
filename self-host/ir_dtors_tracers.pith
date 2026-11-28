@@ -176,7 +176,7 @@ fn ir_struct_needs_tracer(raw_name: String) -> Bool:
         # read the reference can upgrade it
         if ir_struct_field_is_weak(sname, fname) or ir_trace_kind_enabled(ir_rc_field_kind(ftype)):
             needs = true
-        i = i + 1
+        i += 1
     if needs:
         ir_tracer_memo.insert(sname, 1)
     return needs
@@ -261,7 +261,7 @@ pub fn ir_emit_kinded_release_helper():
     while code < ir_kinded_code_count():
         kind := ir_kinded_code_kind(code)
         if kind.len() == 0:
-            code = code + 1
+            code += 1
             continue
         code_r := ir_reg()
         ir_emit("iconst " + code_r.to_string() + " " + code.to_string())
@@ -274,7 +274,7 @@ pub fn ir_emit_kinded_release_helper():
         ir_rc_release_reg(pr, kind)
         ir_emit("jmp " + done_l)
         ir_emit_label(next_l)
-        code = code + 1
+        code += 1
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
     ir_emit_zero_ret_endfunc()
@@ -394,7 +394,7 @@ fn ir_tuple_sig_has_trace(sig: String) -> Bool:
     while i < sig.len():
         if ir_trace_kind_enabled(ir_tuple_dtor_code_kind(sig[i])):
             return true
-        i = i + 1
+        i += 1
     return false
 
 # attach the shared destructor when a tuple holds any rc element; an
@@ -508,7 +508,7 @@ fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
                     resolved_any = true
                 else:
                     parts.push("-")
-        i = i + 1
+        i += 1
     drop_sym := ir_generic_struct_instance_drop(base, tid)
     if not resolved_any and drop_sym.len() == 0:
         return ""
@@ -610,7 +610,7 @@ pub fn ir_emit_struct_walks(trace: Bool):
                 fr := ir_reg()
                 ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + fname)
                 ir_rc_walk_slot(fr, fkind, trace)
-            i = i + 1
+            i += 1
         ir_emit_zero_ret_endfunc()
 
 ## emit destructors for all non-generic boxed enums declared in this module.
@@ -646,7 +646,7 @@ pub fn ir_emit_generic_struct_instance_dtors():
                 fr := ir_reg()
                 ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + ir_generic_struct_field_label(base, i))
                 ir_rc_release_reg(fr, kinds[i])
-            i = i + 1
+            i += 1
         ir_emit_zero_ret_endfunc()
 
 fn ir_generic_struct_field_label(base: String, index: Int) -> String:
@@ -685,7 +685,7 @@ pub fn ir_emit_generic_struct_instance_tracers():
                     ir_emit_weak_visit(fr)
                 else:
                     ir_rc_visit_reg(fr, kinds[i])
-            i = i + 1
+            i += 1
         ir_emit_zero_ret_endfunc()
 
 fn ir_generic_enum_variant_kinds(sym: String) -> List[String]:
@@ -720,7 +720,7 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
             while c < kinds.len():
                 if ir_rc_walk_covers(ir_rc_field_kind(kinds[c]), trace):
                     has_slot = true
-                c = c + 1
+                c += 1
             if has_slot:
                 vtag := ir_reg()
                 ir_emit("iconst " + vtag.to_string() + " " + vi.to_string())
@@ -737,9 +737,9 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
                         slot_r := ir_reg()
                         ir_emit("field " + slot_r.to_string() + " " + pr.to_string() + " " + ((si + 1) * 8).to_string() + " unknown __p" + si.to_string())
                         ir_rc_walk_slot(slot_r, rk, trace)
-                    si = si + 1
+                    si += 1
                 ir_emit_label(skip_l)
-        vi = vi + 1
+        vi += 1
     ir_emit_zero_ret_endfunc()
 
 ## emit cycle-collector tracers for non-generic boxed enums in this module.
@@ -782,7 +782,7 @@ pub fn ir_emit_tuple_walks(trace: Bool):
                 fr := ir_reg()
                 ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown __tuple_" + i.to_string())
                 ir_rc_walk_slot(fr, kind, trace)
-            i = i + 1
+            i += 1
         ir_emit_zero_ret_endfunc()
 
 # one equality helper per boxed enum: same pointer or same tag with
@@ -857,9 +857,9 @@ pub fn ir_emit_enum_eq_fns():
                     next_slot_l := ir_label()
                     ir_emit("brif " + cmp_r.to_string() + " " + next_slot_l + " " + false_l)
                     ir_emit_label(next_slot_l)
-                    k = k + 1
+                    k += 1
                 ir_emit("jmp " + true_l)
-            vi = vi + 1
+            vi += 1
         ir_emit_label(chain_l)
         ir_emit("jmp " + true_l)
         ir_emit_label(false_l)

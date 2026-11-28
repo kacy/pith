@@ -18,9 +18,7 @@ from ir_storage_emit import ir_name_is_func_local
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
 
 fn ir_lookup_map_value_type(name: String) -> String:
-    if ir_map_value_types.contains_key(name):
-        return ir_map_value_types[name]
-    return ""
+    return ir_map_value_types.get_default(name, "")
 
 # the ir return kind of a struct's fn-value field (e.g. `make: fn() -> T!`),
 # or "" when the field isn't a fn_type. a `self.make()` call is a closure-field
@@ -287,7 +285,7 @@ pub fn ir_substitute_type_name(name: String) -> String:
     while i < ir_current_impl_subst_params.len():
         if ir_current_impl_subst_params[i] == name and i < ir_current_impl_subst_args.len():
             return ir_current_impl_subst_args[i]
-        i = i + 1
+        i += 1
     return name
 
 ## impl target type.
@@ -510,20 +508,20 @@ fn ir_field_receiver_type(recv_idx: Int) -> String:
 pub fn ir_try_checked_field_read(obj_r: Int, recv_idx: Int, field_name: String) -> Int:
     recv_tid := c_get_expr_type(recv_idx)
     if recv_tid < 0:
-        return 0 - 1
+        return -1
     recv_info := get_type_info(recv_tid)
     if recv_info.kind != "struct":
-        return 0 - 1
-    mut field_index := 0 - 1
+        return -1
+    mut field_index := -1
     for name, i in recv_info.fields:
         if name == field_name:
             field_index = i
     if field_index < 0 or field_index >= recv_info.field_types.len():
-        return 0 - 1
+        return -1
     # a weak field needs the optional-synthesizing read path; leave those to the
     # map path, which already handles them.
     if ir_struct_field_is_weak(recv_info.name, field_name):
-        return 0 - 1
+        return -1
     field_offset := field_index * 8
     field_kind := ir_type_from_tid(recv_info.field_types[field_index])
     r := ir_reg()
@@ -653,9 +651,7 @@ fn ir_field_expr_type(node: Node) -> String:
     if obj_type.len() == 0:
         return ""
     lookup_key := obj_type + "." + fname
-    if ir_struct_field_lookup.contains_key(lookup_key):
-        return ir_struct_field_lookup[lookup_key]
-    return ""
+    return ir_struct_field_lookup.get_default(lookup_key, "")
 
 # --- centralized type inference for AST nodes ---
 # Returns: "int", "float", "bool", "string", "list", "list_string",
@@ -901,13 +897,13 @@ pub fn ir_binary_op_is_comparison(simple_op: String) -> Bool:
 pub fn ir_string_lit_single_byte(raw: String) -> Int:
     n := raw.len()
     if n < 3:
-        return 0 - 1
+        return -1
     inner_len := n - 2
     if inner_len == 1:
         # a plain character; a lone backslash is an incomplete escape, not a byte
         c := raw[1]
         if c == "\\":
-            return 0 - 1
+            return -1
         return ord(c)
     if inner_len == 2 and raw[1] == "\\":
         e := raw[2]
@@ -925,7 +921,7 @@ pub fn ir_string_lit_single_byte(raw: String) -> Int:
             return 34
         if e == "'":
             return 39
-    return 0 - 1
+    return -1
 
 # whether one side of a widened T? == T comparison qualifies as the plain
 # operand: a well-typed non-optional value. TID_ERR and TID_NONE are
@@ -1248,7 +1244,7 @@ pub fn ir_tuple_sig_has_rc(sig: String) -> Bool:
     while i < sig.len():
         if sig[i] != "0":
             return true
-        i = i + 1
+        i += 1
     return false
 
 # module-suffixed like the destructor it twins.
@@ -1370,7 +1366,7 @@ pub fn ir_legacy_call_result_wraps(idx: Int, uses_result_abi: Bool, ret_type: St
 pub fn ir_method_call_arg_expr(node: Node, arg_index: Int) -> Int:
     actual_index := arg_index + 1
     if actual_index >= node.children.len():
-        return 0 - 1
+        return -1
     child := node.children[actual_index]
     cn := get_node(child)
     if cn.kind == "arg" and cn.children.len() > 0:
@@ -1406,13 +1402,13 @@ pub fn ir_is_channel_send_name(emit_name: String) -> Bool:
 # already the interface value.
 pub fn ir_interface_coercion(idx: Int) -> Int:
     if idx < 0 or ir_interface_coercion_bypass.contains_key(idx):
-        return 0 - 1
+        return -1
     iface := c_interface_coercion(idx)
     if iface < 0:
-        return 0 - 1
+        return -1
     actual := c_get_expr_type(idx)
     if actual < 0 or actual == iface or c_is_interface_value_type(actual):
-        return 0 - 1
+        return -1
     return iface
 
 # the name an alias-qualified enum receiver (`b.Opt` in `b.Opt.Some(x)`) is
@@ -1513,7 +1509,7 @@ pub fn ir_ctor_field_tid(sname: String, tid: Int, field_name: String) -> Int:
             for name, i in info.fields:
                 if name == field_name and i < info.field_types.len():
                     return info.field_types[i]
-    return 0 - 1
+    return -1
 
 ## ctor field type name.
 pub fn ir_ctor_field_type_name(sname: String, tid: Int, field_name: String) -> String:
@@ -1620,10 +1616,10 @@ pub fn ir_find_body(fn_idx: Int) -> Int:
         cn := get_node(nk[i])
         if cn.kind == "body":
             return nk[i]
-        i = i + 1
+        i += 1
     if nk.len() > 0:
         return nk[nk.len() - 1]
-    return 0 - 1
+    return -1
 
 ## param count.
 pub fn ir_param_count(fn_idx: Int) -> Int:
@@ -1633,7 +1629,7 @@ pub fn ir_param_count(fn_idx: Int) -> Int:
     for child in nk:
         cn := get_node(child)
         if cn.kind == "param":
-            count = count + 1
+            count += 1
     return count
 
 ## extract return type.
@@ -1737,20 +1733,20 @@ pub fn ir_lookup_impl_method_name(type_name: String, method_name: String) -> Str
 # (tid-keyed specialization is the follow-up that removes the sharing).
 fn ir_checked_receiver_tid(recv_idx: Int, type_name: String) -> Int:
     if recv_idx < 0:
-        return 0 - 1
+        return -1
     mut tid := c_get_expr_type(recv_idx)
     if tid < 0:
-        return 0 - 1
+        return -1
     mut info := get_type_info(tid)
     if info.kind == "optional" or info.kind == "result":
         if info.inner < 0:
-            return 0 - 1
+            return -1
         tid = info.inner
         info = get_type_info(tid)
     if info.kind != "struct" and info.kind != "enum":
-        return 0 - 1
+        return -1
     if info.name != type_name:
-        return 0 - 1
+        return -1
     return tid
 
 # the impl method symbol for a call on this receiver expression. two modules
@@ -1826,7 +1822,7 @@ pub fn ir_struct_instance_for_args(base: String, tids: List[Int]) -> Int:
                 same = false
         if same:
             return inst_tid
-    return 0 - 1
+    return -1
 
 # the emission kinds of the type arguments the checker recorded at a generic
 # call, or an empty list when it recorded none. this is the one source of a
@@ -1898,7 +1894,7 @@ pub fn ir_explicit_generic_concrete_types(index_node: Node) -> List[String]:
     mut i := 1
     while i < index_node.children.len():
         concrete_types.push(ir_resolve_explicit_generic_type_arg(index_node.children[i]))
-        i = i + 1
+        i += 1
     return concrete_types
 
 # resolve a `T.Item` type name through a generic specialization: substitute the
@@ -1915,7 +1911,7 @@ pub fn ir_resolve_assoc_in_generic(type_name: String, params: List[String], conc
             akey := ir_strip_type_args(concrete[i]) + "." + parts[1]
             if ir_assoc_bindings.contains_key(akey):
                 return ir_assoc_bindings[akey]
-        i = i + 1
+        i += 1
     return type_name
 
 # the parsed root of a module in this build, or -1.
@@ -1926,7 +1922,7 @@ pub fn ir_module_root_for_path(module_path: String) -> Int:
     for path, i in ir_all_module_paths:
         if path == module_path:
             return ir_all_module_roots[i]
-    return 0 - 1
+    return -1
 
 ## is type node kind.
 pub fn ir_is_type_node_kind(kind: String) -> Bool:

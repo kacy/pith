@@ -60,7 +60,7 @@ pub fn silence_output():
 fn record_pass(name: String):
     mut quiet := false
     locked counts_mu:
-        pass_count = pass_count + 1
+        pass_count += 1
         quiet = silent
     if quiet:
         return
@@ -69,7 +69,7 @@ fn record_pass(name: String):
 fn record_fail(name: String, detail: String):
     mut quiet := false
     locked counts_mu:
-        fail_count = fail_count + 1
+        fail_count += 1
         quiet = silent
     # the run has failed whether or not anyone is listening. marking it here,
     # rather than only counting it, is what makes a failed check inside a `test`
@@ -144,7 +144,7 @@ pub fn assert_contains(text: String, part: String):
     if text.contains(part):
         record_pass("assert_contains")
     else:
-        record_fail("assert_contains", "missing substring: " + chr(34) + part + chr(34))
+        record_fail("assert_contains", "missing substring: " + "\"" + part + "\"")
 
 # assert that two strings are equal and print a compact diff hint.
 pub fn assert_eq_text(got: String, want: String):
@@ -169,7 +169,7 @@ pub fn assert_err_contains(message: String, part: String):
     if message.contains(part):
         record_pass("assert_err_contains")
         return
-    record_fail("assert_err_contains", "error said " + chr(34) + message + chr(34) + ", expected it to mention " + chr(34) + part + chr(34))
+    record_fail("assert_err_contains", "error said " + "\"" + message + "\"" + ", expected it to mention " + "\"" + part + "\"")
 
 ## where two strings first differ, with a little of each side for context.
 ## reporting the two lengths — which is what this used to do — tells you
@@ -187,17 +187,17 @@ pub fn text_difference(got: String, want: String) -> String:
     if want.len() < limit:
         limit = want.len()
     while i < limit and got[i] == want[i]:
-        i = i + 1
+        i += 1
     if i == limit:
         return "identical for {limit} bytes, then got {got.len()} bytes total, want {want.len()}"
-    return "first differ at byte {i}: got " + chr(34) + window(got, character_start(got, i)) + chr(34) + ", want " + chr(34) + window(want, character_start(want, i)) + chr(34)
+    return "first differ at byte {i}: got " + "\"" + window(got, character_start(got, i)) + "\"" + ", want " + "\"" + window(want, character_start(want, i)) + "\""
 
 # the start of the character `at` falls inside, so a report is cut where a
 # String can be cut.
 fn character_start(text: String, at: Int) -> Int:
     mut back := at
     while back > 0 and back < text.len() and continues_character(text, back):
-        back = back - 1
+        back -= 1
     return back
 
 fn continues_character(text: String, at: Int) -> Bool:
@@ -213,7 +213,7 @@ fn window(text: String, at: Int) -> String:
     if end > text.len():
         end = text.len()
     while end > at and end < text.len() and continues_character(text, end):
-        end = end - 1
+        end -= 1
     return text.substring(at, end)
 
 # assert that a file exists.
@@ -417,7 +417,7 @@ fn assert_from_task(rounds: Int) -> Int:
     while i < rounds:
         assert_eq(i, i)
         assert_ne(i, i + 1)
-        i = i + 1
+        i += 1
     return rounds * 2
 
 test "the tally survives assertions made from several tasks at once":

@@ -140,8 +140,8 @@ threadlocal mut nodes_this_parse: Int := 0
 # appends a node and returns its id.
 fn allocate_node(kind: YamlKind, payload: Int, count: Int) -> Int:
     node_id := next_node_id
-    next_node_id = next_node_id + 1
-    nodes_this_parse = nodes_this_parse + 1
+    next_node_id += 1
+    nodes_this_parse += 1
     slot := node_kinds.len()
     last := segment_ids.len() - 1
     if last < 0 or segment_ids[last] + (slot - segment_slots[last]) != node_id:
@@ -156,7 +156,7 @@ fn allocate_node(kind: YamlKind, payload: Int, count: Int) -> Int:
 fn node_slot(handle: Int) -> Int:
     count := segment_ids.len()
     if count == 0 or handle < segment_ids[0]:
-        return 0 - 1
+        return -1
     # the newest segment holds the handle in the common case
     mut seg := count - 1
     if handle < segment_ids[seg]:
@@ -175,7 +175,7 @@ fn node_slot(handle: Int) -> Int:
     if seg + 1 < count:
         end = segment_slots[seg + 1]
     if slot >= end:
-        return 0 - 1
+        return -1
     return slot
 
 # the payload and child count of a node already known to be live.
@@ -222,7 +222,7 @@ fn yaml_restore_to(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
             if node_kinds[slot] == YamlKind.String:
                 truncate_list(node_strings, node_payloads[slot])
                 break
-            slot = slot + 1
+            slot += 1
         truncate_list(node_kinds, cut)
         truncate_list(node_payloads, cut)
         truncate_list(node_counts, cut)
@@ -260,7 +260,7 @@ pub fn pool_restore(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
 ## for the life of the task. copy what you need out of the tree before the
 ## scope closes.
 pub fn open_scope() -> YamlScope:
-    open_scope_depth = open_scope_depth + 1
+    open_scope_depth += 1
     return YamlScope(open_scope_depth, next_node_id, map_keys_flat.len(), seq_items_flat.len())
 
 ## closes a scope opened by open_scope() and reclaims the nodes parsed inside.
@@ -367,7 +367,7 @@ fn skip_quoted(text: String, start: Int) -> Int:
     mut i := start + 1
     while i < text.len():
         c := text[i]
-        if quote == chr(34) and c == chr(92):
+        if quote == "\"" and c == "\\":
             i = i + 2
             continue
         if c == quote:
@@ -376,7 +376,7 @@ fn skip_quoted(text: String, start: Int) -> Int:
                 i = i + 2
                 continue
             return i + 1
-        i = i + 1
+        i += 1
     return text.len()
 
 # true when a quote opens in this text and never closes.
@@ -384,13 +384,13 @@ fn has_unterminated_quote(text: String) -> Bool:
     mut i := 0
     while i < text.len():
         c := text[i]
-        if c == chr(34) or c == "'":
+        if c == "\"" or c == "'":
             after := skip_quoted(text, i)
             if after >= text.len() and (after == i + 1 or text[text.len() - 1] != c):
                 return true
             i = after
             continue
-        i = i + 1
+        i += 1
     return false
 
 # drops a trailing comment. a "#" only starts one at the beginning of the line
@@ -400,13 +400,13 @@ fn strip_comment(text: String) -> String:
     mut i := 0
     while i < text.len():
         c := text[i]
-        if c == chr(34) or c == "'":
+        if c == "\"" or c == "'":
             i = skip_quoted(text, i)
             continue
         if c == "#":
-            if i == 0 or text[i - 1] == " " or text[i - 1] == chr(9):
+            if i == 0 or text[i - 1] == " " or text[i - 1] == "\t":
                 return text.substring(0, i)
-        i = i + 1
+        i += 1
     return text
 
 # splits the input into the line table. returns false when the input is not
@@ -422,23 +422,23 @@ fn scan_lines(input: String) -> Bool:
     mut i := 0
     while i <= input.len():
         at_end := i == input.len()
-        if at_end or input[i] == chr(10):
+        if at_end or input[i] == "\n":
             mut end := i
-            if end > start and input[end - 1] == chr(13):
-                end = end - 1
+            if end > start and input[end - 1] == "\r":
+                end -= 1
             if not add_line(input.substring(start, end), start, end):
                 return false
             start = i + 1
-        i = i + 1
+        i += 1
     return true
 
 fn add_line(raw: String, start: Int, end: Int) -> Bool:
     mut indent := 0
     while indent < raw.len() and raw[indent] == " ":
-        indent = indent + 1
+        indent += 1
     # YAML forbids tabs in indentation. accepting them would make the file mean
     # one thing here and another in every other parser, so refuse instead.
-    if indent < raw.len() and raw[indent] == chr(9):
+    if indent < raw.len() and raw[indent] == "\t":
         yaml_fail_at("tab used for indentation", line_indent.len())
         return false
     line_indent.push(indent)
@@ -465,7 +465,7 @@ fn at_document_boundary() -> Bool:
 
 fn skip_blank_lines():
     while line_pos < line_count() and line_text[line_pos] == "":
-        line_pos = line_pos + 1
+        line_pos += 1
 
 # ===============================================================
 # Scalars
@@ -477,7 +477,7 @@ fn null_node() -> Int:
 fn string_node(value: String) -> Int:
     if value.len() > MAX_SCALAR_BYTES:
         yaml_fail("scalar of " + value.len().to_string() + " bytes exceeds the " + MAX_SCALAR_BYTES.to_string() + "-byte limit")
-        return 0 - 1
+        return -1
     node_strings.push(value)
     return allocate_node(YamlKind.String, node_strings.len() - 1, 0)
 
@@ -499,7 +499,7 @@ fn hex_digit_value(c: String) -> Int:
         return ord(c) - 87
     if c >= "A" and c <= "F":
         return ord(c) - 55
-    return 0 - 1
+    return -1
 
 # a unicode scalar as utf-8. chr() writes one byte, so anything past ascii is
 # assembled here rather than handed to chr() directly.
@@ -519,20 +519,20 @@ fn decode_double_quoted(body: String) -> String:
     mut i := 0
     while i < body.len():
         c := body[i]
-        if c != chr(92):
+        if c != "\\":
             parts.push(c)
-            i = i + 1
+            i += 1
             continue
         if i + 1 >= body.len():
             yaml_fail("double-quoted scalar ends with a dangling backslash")
             return ""
         e := body[i + 1]
         if e == "n":
-            parts.push(chr(10))
+            parts.push("\n")
         elif e == "t":
-            parts.push(chr(9))
+            parts.push("\t")
         elif e == "r":
-            parts.push(chr(13))
+            parts.push("\r")
         elif e == "0":
             parts.push(chr(0))
         elif e == "a":
@@ -545,7 +545,7 @@ fn decode_double_quoted(body: String) -> String:
             parts.push(chr(11))
         elif e == "e":
             parts.push(chr(27))
-        elif e == chr(34) or e == chr(92) or e == "/" or e == " ":
+        elif e == "\"" or e == "\\" or e == "/" or e == " ":
             parts.push(e)
         elif e == "u":
             if i + 5 >= body.len():
@@ -559,7 +559,7 @@ fn decode_double_quoted(body: String) -> String:
                     yaml_fail("invalid \\u escape in a double-quoted scalar")
                     return ""
                 code = code * 16 + digit
-                d = d + 1
+                d += 1
             if code >= 0xD800 and code <= 0xDFFF:
                 yaml_fail("invalid surrogate code point in \\u escape")
                 return ""
@@ -587,20 +587,20 @@ fn decode_single_quoted(body: String) -> String:
             i = i + 2
             continue
         parts.push(c)
-        i = i + 1
+        i += 1
     return parts.join("")
 
 # the text of a quoted scalar, with its quotes removed and escapes applied.
 fn decode_quoted(text: String) -> String:
     quote := text[0]
     if text.len() < 2 or text[text.len() - 1] != quote or skip_quoted(text, 0) != text.len():
-        if quote == chr(34):
+        if quote == "\"":
             yaml_fail("unterminated double-quoted scalar: " + text)
         else:
             yaml_fail("unterminated single-quoted scalar: " + text)
         return ""
     body := text.substring(1, text.len() - 1)
-    if quote == chr(34):
+    if quote == "\"":
         return decode_double_quoted(body)
     return decode_single_quoted(body)
 
@@ -617,7 +617,7 @@ fn all_digits_in_base(text: String, start: Int, base: Int) -> Bool:
         v := hex_digit_value(text[i])
         if v < 0 or v >= base:
             return false
-        i = i + 1
+        i += 1
     return true
 
 fn parse_digits_in_base(text: String, start: Int, base: Int) -> Int:
@@ -629,7 +629,7 @@ fn parse_digits_in_base(text: String, start: Int, base: Int) -> Int:
             yaml_fail("integer literal out of range: " + text)
             return 0
         value = value * base + digit
-        i = i + 1
+        i += 1
     return value
 
 # the sign of a numeric literal and where its digits start.
@@ -657,10 +657,10 @@ fn try_integer_node(text: String) -> Int:
         base = 8
         start = start + 2
     if not all_digits_in_base(text, start, base):
-        return 0 - 1
+        return -1
     value := parse_digits_in_base(text, start, base)
     if parser_error:
-        return 0 - 1
+        return -1
     if sign.negative:
         return int_node(0 - value)
     return int_node(value)
@@ -677,19 +677,19 @@ fn looks_like_float(text: String) -> Bool:
     while i < text.len():
         c := text[i]
         if is_digit_char(c):
-            digits = digits + 1
+            digits += 1
         elif c == ".":
-            dots = dots + 1
+            dots += 1
             saw_marker = true
         elif c == "e" or c == "E":
-            exponents = exponents + 1
+            exponents += 1
             saw_marker = true
             # an exponent may carry its own sign
             if i + 1 < text.len() and (text[i + 1] == "+" or text[i + 1] == "-"):
-                i = i + 1
+                i += 1
         else:
             return false
-        i = i + 1
+        i += 1
     return digits > 0 and saw_marker and dots <= 1 and exponents <= 1
 
 # the exponent is applied one factor of ten at a time, so it is clamped
@@ -716,9 +716,9 @@ fn parse_float_manual(text: String) -> Float:
             in_exponent = true
             if i + 1 < text.len() and text[i + 1] == "-":
                 exponent_negative = true
-                i = i + 1
+                i += 1
             elif i + 1 < text.len() and text[i + 1] == "+":
-                i = i + 1
+                i += 1
         elif in_exponent:
             # stop growing past the clamp below so a long exponent cannot
             # overflow the int
@@ -729,7 +729,7 @@ fn parse_float_manual(text: String) -> Float:
             frac = frac + (ord(c) - 48).to_float() / frac_div
         else:
             int_part = int_part * 10.0 + (ord(c) - 48).to_float()
-        i = i + 1
+        i += 1
     mut value := int_part + frac
     if exponent > YAML_MAX_EXPONENT:
         exponent = YAML_MAX_EXPONENT
@@ -739,7 +739,7 @@ fn parse_float_manual(text: String) -> Float:
             value = value / 10.0
         else:
             value = value * 10.0
-        e = e + 1
+        e += 1
     if sign.negative:
         return 0.0 - value
     return value
@@ -758,7 +758,7 @@ fn plain_scalar_node(text: String) -> Int:
         return bool_node(false)
     as_int := try_integer_node(text)
     if parser_error:
-        return 0 - 1
+        return -1
     if as_int >= 0:
         return as_int
     if looks_like_float(text):
@@ -772,14 +772,14 @@ fn scalar_node(text: String) -> Int:
     c := text[0]
     if c == "&" or c == "*":
         yaml_fail("anchors and aliases are not supported: " + text)
-        return 0 - 1
+        return -1
     if c == "!":
         yaml_fail("yaml tags are not supported: " + text)
-        return 0 - 1
-    if c == chr(34) or c == "'":
+        return -1
+    if c == "\"" or c == "'":
         value := decode_quoted(text)
         if parser_error:
-            return 0 - 1
+            return -1
         return string_node(value)
     return plain_scalar_node(text)
 
@@ -804,7 +804,7 @@ fn key_text(raw: String) -> String:
     if c == "!":
         yaml_fail("yaml tags are not supported: " + raw)
         return ""
-    if c == chr(34) or c == "'":
+    if c == "\"" or c == "'":
         value := decode_quoted(raw)
         if parser_error:
             return ""
@@ -847,8 +847,8 @@ fn too_many_entries(count: Int) -> Bool:
 # ===============================================================
 
 fn flow_skip_spaces():
-    while flow_pos < flow_input.len() and (flow_input[flow_pos] == " " or flow_input[flow_pos] == chr(9)):
-        flow_pos = flow_pos + 1
+    while flow_pos < flow_input.len() and (flow_input[flow_pos] == " " or flow_input[flow_pos] == "\t"):
+        flow_pos += 1
 
 # the raw text of one flow scalar, stopping at a separator that belongs to the
 # enclosing collection. quotes hide separators.
@@ -856,31 +856,31 @@ fn flow_read_scalar_text(stop_at_colon: Bool) -> String:
     start := flow_pos
     while flow_pos < flow_input.len():
         c := flow_input[flow_pos]
-        if c == chr(34) or c == "'":
+        if c == "\"" or c == "'":
             flow_pos = skip_quoted(flow_input, flow_pos)
             continue
         if c == "," or c == "]" or is_close_brace(c):
             break
         if stop_at_colon and c == ":":
             break
-        flow_pos = flow_pos + 1
+        flow_pos += 1
     return flow_input.substring(start, flow_pos).trim()
 
 fn parse_flow_value() -> Int:
-    parser_depth = parser_depth + 1
+    parser_depth += 1
     if parser_depth > MAX_NESTING_DEPTH:
         yaml_fail("nesting exceeds " + MAX_NESTING_DEPTH.to_string() + " levels")
-        parser_depth = parser_depth - 1
-        return 0 - 1
+        parser_depth -= 1
+        return -1
     result := parse_flow_value_inner()
-    parser_depth = parser_depth - 1
+    parser_depth -= 1
     return result
 
 fn parse_flow_value_inner() -> Int:
     flow_skip_spaces()
     if flow_pos >= flow_input.len():
         yaml_fail("flow collection ends early")
-        return 0 - 1
+        return -1
     c := flow_input[flow_pos]
     if is_open_brace(c):
         return parse_flow_map()
@@ -889,72 +889,72 @@ fn parse_flow_value_inner() -> Int:
     return scalar_node(flow_read_scalar_text(false))
 
 fn parse_flow_map() -> Int:
-    flow_pos = flow_pos + 1
+    flow_pos += 1
     mut keys_in: List[String] := []
     mut values_in: List[Int] := []
     flow_skip_spaces()
     if flow_pos < flow_input.len() and is_close_brace(flow_input[flow_pos]):
-        flow_pos = flow_pos + 1
+        flow_pos += 1
         return finish_map(keys_in, values_in)
     while flow_pos < flow_input.len() and not parser_error:
         flow_skip_spaces()
         raw_key := flow_read_scalar_text(true)
         key := key_text(raw_key)
         if parser_error:
-            return 0 - 1
+            return -1
         flow_skip_spaces()
         if flow_pos >= flow_input.len() or flow_input[flow_pos] != ":":
             yaml_fail("flow mapping entry '" + raw_key + "' has no value")
-            return 0 - 1
-        flow_pos = flow_pos + 1
+            return -1
+        flow_pos += 1
         value := parse_flow_value()
         if parser_error:
-            return 0 - 1
+            return -1
         if too_many_entries(keys_in.len()) or over_budget():
-            return 0 - 1
+            return -1
         keys_in.push(key)
         values_in.push(value)
         flow_skip_spaces()
         if flow_pos >= flow_input.len():
             break
         if flow_input[flow_pos] == ",":
-            flow_pos = flow_pos + 1
+            flow_pos += 1
             continue
         if is_close_brace(flow_input[flow_pos]):
-            flow_pos = flow_pos + 1
+            flow_pos += 1
             return finish_map(keys_in, values_in)
         yaml_fail("unexpected '" + flow_input[flow_pos] + "' in a flow mapping")
-        return 0 - 1
+        return -1
     yaml_fail("unterminated flow mapping")
-    return 0 - 1
+    return -1
 
 fn parse_flow_seq() -> Int:
-    flow_pos = flow_pos + 1
+    flow_pos += 1
     mut items: List[Int] := []
     flow_skip_spaces()
     if flow_pos < flow_input.len() and flow_input[flow_pos] == "]":
-        flow_pos = flow_pos + 1
+        flow_pos += 1
         return finish_seq(items)
     while flow_pos < flow_input.len() and not parser_error:
         value := parse_flow_value()
         if parser_error:
-            return 0 - 1
+            return -1
         if too_many_entries(items.len()) or over_budget():
-            return 0 - 1
+            return -1
         items.push(value)
         flow_skip_spaces()
         if flow_pos >= flow_input.len():
             break
         if flow_input[flow_pos] == ",":
-            flow_pos = flow_pos + 1
+            flow_pos += 1
             continue
         if flow_input[flow_pos] == "]":
-            flow_pos = flow_pos + 1
+            flow_pos += 1
             return finish_seq(items)
         yaml_fail("unexpected '" + flow_input[flow_pos] + "' in a flow sequence")
-        return 0 - 1
+        return -1
     yaml_fail("unterminated flow sequence")
-    return 0 - 1
+    return -1
 
 # a value written on one line: a flow collection or a single scalar. flow
 # collections have to close on the line they open on; a multi-line flow
@@ -965,11 +965,11 @@ fn parse_inline_value(text: String) -> Int:
         flow_pos = 0
         value := parse_flow_value()
         if parser_error:
-            return 0 - 1
+            return -1
         flow_skip_spaces()
         if flow_pos != flow_input.len():
             yaml_fail("unexpected text after a flow collection: " + text.substring(flow_pos, text.len()))
-            return 0 - 1
+            return -1
         return value
     return scalar_node(text)
 
@@ -984,8 +984,8 @@ fn repeat_newlines(count: Int) -> String:
     mut parts: List[String] := []
     mut i := 0
     while i < count:
-        parts.push(chr(10))
-        i = i + 1
+        parts.push("\n")
+        i += 1
     return parts.join("")
 
 # reads a `|` or `>` block whose header is `header` and whose owning key sits
@@ -1002,19 +1002,19 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
             chomp = "keep"
         elif is_digit_char(c):
             yaml_fail("explicit block scalar indentation indicators are not supported: " + header)
-            return 0 - 1
+            return -1
         else:
             yaml_fail("unexpected text in a block scalar header: " + header)
-            return 0 - 1
-        i = i + 1
+            return -1
+        i += 1
 
     mut content: List[String] := []
-    mut block_indent := 0 - 1
+    mut block_indent := -1
     while line_pos < line_count():
         raw := raw_line(line_pos)
         if raw.trim() == "":
             content.push("")
-            line_pos = line_pos + 1
+            line_pos += 1
             continue
         indent := line_indent[line_pos]
         if indent <= parent_indent:
@@ -1024,14 +1024,14 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
         if indent < block_indent:
             break
         content.push(raw.substring(block_indent, raw.len()))
-        line_pos = line_pos + 1
+        line_pos += 1
 
     # trailing blank lines belong to the block, but how many survive is what
     # the chomping indicator decides, so hold them aside while folding.
     mut trailing := 0
     while content.len() > 0 and content[content.len() - 1] == "":
-        content.remove(content.len() - 1)
-        trailing = trailing + 1
+        content.pop()
+        trailing += 1
 
     # collect the folded pieces and join once. appending to `body` directly
     # recopied the whole accumulated block on every line, which made a block
@@ -1044,17 +1044,17 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
         if j == 0:
             parts.push(line)
         elif style == "|":
-            parts.push(chr(10))
+            parts.push("\n")
             parts.push(line)
         elif line == "":
             # a blank line inside a folded block is a real line break
-            parts.push(chr(10))
+            parts.push("\n")
         elif content[j - 1] == "":
             parts.push(line)
         else:
             parts.push(" ")
             parts.push(line)
-        j = j + 1
+        j += 1
     body := parts.join("")
 
     if content.len() == 0:
@@ -1065,7 +1065,7 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
         return string_node(body)
     if chomp == "keep":
         return string_node(body + repeat_newlines(trailing + 1))
-    return string_node(body + chr(10))
+    return string_node(body + "\n")
 
 # ===============================================================
 # Block structure
@@ -1079,18 +1079,18 @@ fn find_key_colon(text: String) -> Int:
     mut depth := 0
     while i < text.len():
         c := text[i]
-        if c == chr(34) or c == "'":
+        if c == "\"" or c == "'":
             i = skip_quoted(text, i)
             continue
         if c == "[" or is_open_brace(c):
-            depth = depth + 1
+            depth += 1
         elif c == "]" or is_close_brace(c):
-            depth = depth - 1
+            depth -= 1
         elif c == ":" and depth == 0:
             if i + 1 >= text.len() or text[i + 1] == " ":
                 return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 fn starts_sequence_entry(text: String) -> Bool:
     return text == "-" or text.starts_with("- ")
@@ -1100,33 +1100,33 @@ fn starts_sequence_entry(text: String) -> Bool:
 fn dash_content_offset(text: String) -> Int:
     mut i := 1
     while i < text.len() and text[i] == " ":
-        i = i + 1
+        i += 1
     return i
 
 fn parse_block(indent: Int) -> Int:
-    parser_depth = parser_depth + 1
+    parser_depth += 1
     if parser_depth > MAX_NESTING_DEPTH:
         yaml_fail("nesting exceeds " + MAX_NESTING_DEPTH.to_string() + " levels")
-        parser_depth = parser_depth - 1
-        return 0 - 1
+        parser_depth -= 1
+        return -1
     result := parse_block_inner(indent)
-    parser_depth = parser_depth - 1
+    parser_depth -= 1
     return result
 
 fn parse_block_inner(indent: Int) -> Int:
     text := line_text[line_pos]
     if text == "?" or text.starts_with("? "):
         yaml_fail_at("explicit (complex) keys are not supported", line_pos)
-        return 0 - 1
+        return -1
     if starts_sequence_entry(text):
         return parse_seq(indent)
     if starts_flow(text):
-        line_pos = line_pos + 1
+        line_pos += 1
         return parse_inline_value(text)
     if find_key_colon(text) >= 0:
         return parse_map(indent)
     # a document that is a single scalar, such as a file holding just `hello`
-    line_pos = line_pos + 1
+    line_pos += 1
     return scalar_node(text)
 
 # the value of `key:` (`after_key`) or of a bare `-` when the rest of the line
@@ -1167,7 +1167,7 @@ fn parse_value_after_key(parent_indent: Int, rest: String) -> Int:
         return parse_block_scalar(parent_indent, rest)
     value := parse_inline_value(rest)
     if parser_error:
-        return 0 - 1
+        return -1
     reject_deeper_continuation(parent_indent)
     return value
 
@@ -1201,7 +1201,7 @@ fn parse_map(indent: Int) -> Int:
         if parser_error:
             break
         rest := text.substring(colon + 1, text.len()).trim()
-        line_pos = line_pos + 1
+        line_pos += 1
         value := parse_value_after_key(indent, rest)
         if parser_error:
             break
@@ -1210,7 +1210,7 @@ fn parse_map(indent: Int) -> Int:
         keys_in.push(key)
         values_in.push(value)
     if parser_error:
-        return 0 - 1
+        return -1
     return finish_map(keys_in, values_in)
 
 fn parse_seq(indent: Int) -> Int:
@@ -1227,9 +1227,9 @@ fn parse_seq(indent: Int) -> Int:
         text := line_text[line_pos]
         if not starts_sequence_entry(text):
             break
-        mut item := 0 - 1
+        mut item := -1
         if text == "-":
-            line_pos = line_pos + 1
+            line_pos += 1
             item = parse_nested_value(indent, false)
         else:
             offset := dash_content_offset(text)
@@ -1243,10 +1243,10 @@ fn parse_seq(indent: Int) -> Int:
                 line_text[line_pos] = rest
                 item = parse_block(indent + offset)
             elif rest.starts_with("|") or rest.starts_with(">"):
-                line_pos = line_pos + 1
+                line_pos += 1
                 item = parse_block_scalar(indent, rest)
             else:
-                line_pos = line_pos + 1
+                line_pos += 1
                 item = parse_inline_value(rest)
                 if not parser_error:
                     reject_deeper_continuation(indent)
@@ -1256,7 +1256,7 @@ fn parse_seq(indent: Int) -> Int:
             break
         items.push(item)
     if parser_error:
-        return 0 - 1
+        return -1
     return finish_seq(items)
 
 fn parse_document_body() -> Int:
@@ -1274,13 +1274,13 @@ fn parse_documents() -> List[Int]:
             break
         text := line_text[line_pos]
         if text == "...":
-            line_pos = line_pos + 1
+            line_pos += 1
             continue
         if text.starts_with("--- "):
             yaml_fail_at("content on the same line as a '---' marker is not supported", line_pos)
             break
         if text == "---":
-            line_pos = line_pos + 1
+            line_pos += 1
             roots.push(parse_document_body())
             continue
         if text.starts_with("%"):
@@ -1313,11 +1313,11 @@ fn begin_parse(input: String) -> Bool:
 pub fn parse(input: String) -> Int:
     if not begin_parse(input):
         release_line_table()
-        return 0 - 1
+        return -1
     roots := parse_documents()
     release_line_table()
     if parser_error or roots.len() == 0:
-        return 0 - 1
+        return -1
     return roots[0]
 
 ## parses every document in the input and returns a sequence handle holding one
@@ -1325,11 +1325,11 @@ pub fn parse(input: String) -> Int:
 pub fn parse_all(input: String) -> Int:
     if not begin_parse(input):
         release_line_table()
-        return 0 - 1
+        return -1
     roots := parse_documents()
     release_line_table()
     if parser_error:
-        return 0 - 1
+        return -1
     return finish_seq(roots)
 
 ## parses a YAML file from disk. returns -1 when the file cannot be read or the
@@ -1341,7 +1341,7 @@ pub fn parse_file(path: String) -> Int:
 pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
     data := io.read_file_text_chunked(path, chunk_size)
     if data.is_err:
-        return 0 - 1
+        return -1
     return parse(data.ok)
 
 # --- flat scalar scanning ---------------------------------------------------
@@ -1377,13 +1377,13 @@ fn empty_yaml_scalars(ok: Bool) -> YamlScalars:
 fn scan_skip_blanks(data: Bytes, start: Int) -> Int:
     mut i := start
     while i < data.len() and (data[i] == 32 or data[i] == 9):
-        i = i + 1
+        i += 1
     return i
 
 fn scan_line_end(data: Bytes, start: Int) -> Int:
     mut i := start
     while i < data.len() and data[i] != 10:
-        i = i + 1
+        i += 1
     return i
 
 # where a value ends: at the newline, or at a ` #` comment. yaml only starts a
@@ -1414,7 +1414,7 @@ fn scan_int(data: Bytes, pos: Int, stop: Int) -> YamlScannedInt:
     mut negative := false
     if i < stop and (data[i] == 43 or data[i] == 45):
         negative = data[i] == 45
-        i = i + 1
+        i += 1
     mut digits := 0
     mut value := 0
     while i < stop and data[i] >= 48 and data[i] <= 57:
@@ -1422,8 +1422,8 @@ fn scan_int(data: Bytes, pos: Int, stop: Int) -> YamlScannedInt:
         if value > (9223372036854775807 - digit) / 10:
             return YamlScannedInt(false, true, 0)
         value = value * 10 + digit
-        digits = digits + 1
-        i = i + 1
+        digits += 1
+        i += 1
     if digits == 0 or not scan_value_ends(data, i, stop):
         return YamlScannedInt(false, false, 0)
     if negative:
@@ -1439,7 +1439,7 @@ fn scan_word(data: Bytes, pos: Int, word: String, stop: Int) -> Bool:
     while i < w.len():
         if data[pos + i] != w[i]:
             return false
-        i = i + 1
+        i += 1
     return scan_value_ends(data, pos + w.len(), stop)
 
 ## scan a flat yaml mapping's scalar fields in one pass. see the note above for
@@ -1458,7 +1458,7 @@ pub fn scan_scalars(input: String) -> YamlScalars:
             continue
         b := data[pos]
         if b == 10:
-            pos = pos + 1
+            pos += 1
             continue
         if b == 35:
             pos = scan_line_end(data, pos) + 1
@@ -1469,7 +1469,7 @@ pub fn scan_scalars(input: String) -> YamlScalars:
 
         key_start := pos
         while pos < data.len() and is_plain_key_byte(data[pos]):
-            pos = pos + 1
+            pos += 1
         if pos == key_start or pos >= data.len() or data[pos] != 58:
             return empty_yaml_scalars(false)
         key := data.slice(key_start, pos).to_string_utf8() catch ""
@@ -1489,7 +1489,7 @@ pub fn scan_scalars(input: String) -> YamlScalars:
             while i < stop and data[i] != v:
                 if data[i] == 92:
                     escaped = true
-                i = i + 1
+                i += 1
             if i >= stop or escaped:
                 return empty_yaml_scalars(false)
             text := data.slice(pos + 1, i).to_string_utf8() catch ""
@@ -1521,10 +1521,10 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                     if data[j] == 35 and j > pos and (data[j - 1] == 32 or data[j - 1] == 9):
                         cut = j
                         break
-                    j = j + 1
+                    j += 1
                 mut last := cut
                 while last > pos and (data[last - 1] == 32 or data[last - 1] == 9):
-                    last = last - 1
+                    last -= 1
                 text := data.slice(pos, last).to_string_utf8() catch ""
                 if text.len() == 0:
                     return empty_yaml_scalars(false)
@@ -1562,21 +1562,15 @@ impl YamlScalars:
 
     ## the string at `key`, or `fallback` when it is absent.
     pub fn string_or(key: String, fallback: String) -> String:
-        if self.strings.contains_key(key):
-            return self.strings[key]
-        return fallback
+        return self.strings.get_default(key, fallback)
 
     ## the integer at `key`, or `fallback` when it is absent.
     pub fn int_or(key: String, fallback: Int) -> Int:
-        if self.ints.contains_key(key):
-            return self.ints[key]
-        return fallback
+        return self.ints.get_default(key, fallback)
 
     ## the boolean at `key`, or `fallback` when it is absent.
     pub fn bool_or(key: String, fallback: Bool) -> Bool:
-        if self.bools.contains_key(key):
-            return self.bools[key]
-        return fallback
+        return self.bools.get_default(key, fallback)
 
     ## whether a string field named `key` was scanned.
     pub fn has_string(key: String) -> Bool:
@@ -1624,15 +1618,15 @@ pub fn is_null(handle: Int) -> Bool:
 # looks up a direct key in a mapping and returns the child handle, or -1.
 fn map_lookup(handle: Int, key: String) -> Int:
     if node_kind(handle) != "map":
-        return 0 - 1
+        return -1
     off := node_payload(handle)
     count := node_count(handle)
     mut i := 0
     while i < count:
         if map_keys_flat[off + i] == key:
             return map_values_flat[off + i]
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # ===============================================================
 # Public API — Reading a node directly
@@ -1747,7 +1741,7 @@ pub fn get_map(handle: Int, key: String) -> Int:
     node := map_lookup(handle, key)
     if node_kind(node) == "map":
         return node
-    return 0 - 1
+    return -1
 
 ## a nested mapping by key. the same thing get_map returns, under the name
 ## std.toml uses for it, so code that moves between the two formats reads the
@@ -1760,7 +1754,7 @@ pub fn get_array(handle: Int, key: String) -> Int:
     node := map_lookup(handle, key)
     if node_kind(node) == "seq":
         return node
-    return 0 - 1
+    return -1
 
 ## the keys of a mapping in document order. empty for anything else.
 pub fn keys(handle: Int) -> List[String]:
@@ -1772,7 +1766,7 @@ pub fn keys(handle: Int) -> List[String]:
     mut i := 0
     while i < count:
         result.push(map_keys_flat[off + i])
-        i = i + 1
+        i += 1
     return result
 
 ## true when a mapping holds the given key.
@@ -1792,9 +1786,9 @@ pub fn array_len(handle: Int) -> Int:
 ## the handle of a sequence element, or -1 when the index is out of bounds.
 pub fn array_get(handle: Int, index: Int) -> Int:
     if node_kind(handle) != "seq":
-        return 0 - 1
+        return -1
     if index < 0 or index >= node_count(handle):
-        return 0 - 1
+        return -1
     return seq_items_flat[node_payload(handle) + index]
 
 # ===============================================================
@@ -1847,24 +1841,24 @@ pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!YamlDeco
 # ===============================================================
 
 test "yaml scanner strips comments outside quotes":
-    dq := chr(34)
+    dq := "\""
     assert_eq(strip_comment("key: value # trailing"), "key: value ")
     assert_eq(strip_comment("key: " + dq + "a#b" + dq), "key: " + dq + "a#b" + dq)
     assert_eq(strip_comment("key: a#b"), "key: a#b")
     assert_eq(strip_comment("# whole line"), "")
 
 test "yaml scanner finds the key separator":
-    dq := chr(34)
+    dq := "\""
     assert_eq(find_key_colon("key: value"), 3)
     assert_eq(find_key_colon("key:"), 3)
     flow := chr(123) + "a: 1" + chr(125)
-    assert_eq(find_key_colon(flow), 0 - 1)
+    assert_eq(find_key_colon(flow), -1)
     assert_eq(find_key_colon("key: " + flow), 3)
     assert_eq(find_key_colon(dq + "a: b" + dq + ": v"), 6)
-    assert_eq(find_key_colon("12:30"), 0 - 1)
+    assert_eq(find_key_colon("12:30"), -1)
 
 test "yaml types plain scalars against the core schema":
-    root := parse("a: 1" + chr(10) + "b: 1.5" + chr(10) + "c: true" + chr(10) + "d: text" + chr(10) + "e: ~" + chr(10) + "f: yes")
+    root := parse("a: 1" + "\n" + "b: 1.5" + "\n" + "c: true" + "\n" + "d: text" + "\n" + "e: ~" + "\n" + "f: yes")
     assert_eq(type_of(get_value(root, "a")), "int")
     assert_eq(type_of(get_value(root, "b")), "float")
     assert_eq(type_of(get_value(root, "c")), "bool")
@@ -1875,7 +1869,7 @@ test "yaml types plain scalars against the core schema":
 
 test "yaml clamps a huge float exponent instead of looping per unit":
     # 1e99999999999 used to take minutes, one multiply per unit of exponent
-    root := parse("a: 1e99999999999" + chr(10) + "b: -2.5e+99999999999" + chr(10) + "c: 1e-99999999999" + chr(10) + "d: 0e99999999999" + chr(10) + "e: 1.5e3" + chr(10) + "f: .5e-2" + chr(10) + "g: 1e999999999999999999999")
+    root := parse("a: 1e99999999999" + "\n" + "b: -2.5e+99999999999" + "\n" + "c: 1e-99999999999" + "\n" + "d: 0e99999999999" + "\n" + "e: 1.5e3" + "\n" + "f: .5e-2" + "\n" + "g: 1e999999999999999999999")
     assert(get_float(root, "a") > 1.0e308)
     assert(get_float(root, "b") < -1.0e308)
     assert_eq(get_float(root, "c"), 0.0)
@@ -1887,7 +1881,7 @@ test "yaml clamps a huge float exponent instead of looping per unit":
     assert_eq(parse_float_manual("9.99e-1000"), 0.0)
 
 test "yaml reads nested blocks and sequences":
-    nl := chr(10)
+    nl := "\n"
     doc := "server:" + nl + "  host: localhost" + nl + "  ports:" + nl + "    - 80" + nl + "    - 443"
     root := parse(doc)
     server := get_map(root, "server")
@@ -1898,9 +1892,9 @@ test "yaml reads nested blocks and sequences":
     assert_eq(keys(root).join(","), "server")
 
 test "yaml rejects tabs and unterminated quotes":
-    nl := chr(10)
-    dq := chr(34)
-    assert(parse("a:" + nl + chr(9) + "b: 1") < 0)
+    nl := "\n"
+    dq := "\""
+    assert(parse("a:" + nl + "\t" + "b: 1") < 0)
     assert(last_error().contains("tab"))
     assert(parse("a: " + dq + "unclosed") < 0)
     assert(parse("a: [1, 2") < 0)
@@ -1958,7 +1952,7 @@ test "the yaml scalar scanner and the tree parser agree on a flat mapping":
     assert_eq(cfg.require_bool("debug")!, require_bool(root, "debug")!)
 
 test "yaml folds literal and folded block scalars correctly":
-    nl := chr(10)
+    nl := "\n"
     # a literal block keeps every newline; a folded block joins lines with a
     # space and keeps a blank line as one newline. this locks the folding after
     # the quadratic-append rewrite.
@@ -1980,8 +1974,8 @@ test "yaml handles huge integer and float literals without overflowing":
     assert_eq(get_int(max_root, "max"), 9223372036854775807)
 
 test "yaml rejects UTF-16 surrogate escapes in double-quoted scalars":
-    dq := chr(34)
-    bs := chr(92)
+    dq := "\""
+    bs := "\\"
     assert(parse("bad: " + dq + bs + "uD800" + dq) < 0)
     assert(parse("bad: " + dq + bs + "uDFFF" + dq) < 0)
     assert(last_error().contains("surrogate"))

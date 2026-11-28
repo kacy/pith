@@ -78,7 +78,7 @@ pub fn spans(code: String) -> List[Span]:
     mut i := 0
     while i < b.kinds.len():
         out.push(Span(b.starts[i], b.lens[i], b.kinds[i]))
-        i = i + 1
+        i += 1
     return out
 
 # the spans built so far, as parallel lists. they run without a gap from
@@ -140,7 +140,7 @@ fn walk_tokens(code: String, b: Builder, frame: Frame, toks: List[Token], depth:
         else:
             if tok.len > 0:
                 b.put(frame.at(tok.offset), frame.at(tok.offset + tok.len), token_kind(frame, toks, i))
-            i = i + 1
+            i += 1
 
 # an interpolated string: its literal text, its braces and each expression
 # inside it. returns the index of the first token past its pieces.
@@ -154,14 +154,14 @@ fn walk_string(code: String, b: Builder, frame: Frame, toks: List[Token], i: Int
         if piece.kind == "bad_escape":
             # an unknown escape in the literal text, queued among the pieces;
             # its bytes belong to the string around it
-            j = j + 1
+            j += 1
             continue
         string_delimiters(code, b, frame.at(piece.offset))
         if piece.kind == "interpolation_expr":
             walk_interpolation(code, b, frame, piece, depth)
         else:
             b.put(frame.at(piece.offset), frame.at(piece.offset + piece.len), "string")
-        j = j + 1
+        j += 1
     string_delimiters(code, b, frame.at(region_end))
     return j
 
@@ -178,7 +178,7 @@ fn string_delimiters(code: String, b: Builder, end: Int):
             b.put(p, p + 1, "punctuation")
         else:
             b.put(p, p + 1, "string")
-        p = p + 1
+        p += 1
 
 # the text between an interpolation's braces: the expression as code, then
 # a format spec if there is one
@@ -228,7 +228,7 @@ fn token_kind(frame: Frame, toks: List[Token], i: Int) -> String:
 fn identifier_kind(toks: List[Token], i: Int) -> String:
     tok := toks[i]
     mut next_kind := ""
-    mut next_offset := 0 - 1
+    mut next_offset := -1
     if i + 1 < toks.len():
         next_kind = toks[i + 1].kind
         next_offset = toks[i + 1].offset
@@ -356,7 +356,7 @@ fn check_spans(code: String):
         assert(span.kind != previous)
         text := code.substring(span.start, span.start + span.len)
         if span.kind != "plain":
-            assert(not text.contains(chr(10)))
+            assert(not text.contains("\n"))
         parts.push(text)
         previous = span.kind
         at = span.start + span.len

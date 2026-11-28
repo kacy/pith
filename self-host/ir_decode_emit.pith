@@ -236,32 +236,32 @@ fn ir_kv_scalar_require_member(family: String, field_tid: Int) -> String:
 fn ir_struct_decode_field_tid(field_tid: Int) -> Int:
     if get_type_info(field_tid).kind == "struct":
         return field_tid
-    return 0 - 1
+    return -1
 
 fn ir_optional_inner_tid(field_tid: Int) -> Int:
     info := get_type_info(field_tid)
     if info.kind == "optional":
         return info.inner
-    return 0 - 1
+    return -1
 
 fn ir_json_list_elem_tid(field_tid: Int) -> Int:
     info := get_type_info(field_tid)
     if info.kind != "list" or info.inner < 0:
-        return 0 - 1
+        return -1
     return info.inner
 
 fn ir_json_struct_list_elem_tid(field_tid: Int) -> Int:
     elem_tid := ir_json_list_elem_tid(field_tid)
     if elem_tid < 0:
-        return 0 - 1
+        return -1
     return ir_struct_decode_field_tid(elem_tid)
 
 fn ir_json_map_value_tid(field_tid: Int) -> Int:
     info := get_type_info(field_tid)
     if info.kind != "map" or info.value_type < 0:
-        return 0 - 1
+        return -1
     if info.key_type != lookup_type_id("String"):
-        return 0 - 1
+        return -1
     return info.value_type
 
 fn ir_json_node_built_collection(field_tid: Int) -> Bool:
@@ -295,7 +295,7 @@ fn ir_struct_has_nested_decode_fields(target_info: TypeInfo) -> Bool:
 # a specialization body has no call node to take the checker's field tids from,
 # so lookup_type_id supplies the tid the layout cannot (optionals, lists, maps).
 fn ir_specialized_struct_field_tid(struct_name: String, i: Int) -> Int:
-    mut fallback := 0 - 1
+    mut fallback := -1
     struct_tid := lookup_type_id(struct_name)
     if struct_tid >= 0:
         info := get_type_info(struct_tid)
@@ -339,15 +339,15 @@ fn ir_decode_target_tid(idx: Int, node: Node) -> Int:
         if ret_info.kind == "result" and get_type_info(ret_info.inner).kind == "struct":
             return ret_info.inner
     if node.children.len() == 0:
-        return 0 - 1
+        return -1
     index_node := get_node(node.children[0])
     if index_node.kind != "index" or index_node.children.len() < 2:
-        return 0 - 1
+        return -1
     type_arg := get_node(index_node.children[1])
     concrete_name := ir_specialize_type_name(type_arg.value, ir_active_generic_params, ir_active_generic_concrete_types)
     concrete_tid := lookup_type_id(concrete_name)
     if concrete_tid < 0 or get_type_info(concrete_tid).kind != "struct":
-        return 0 - 1
+        return -1
     return concrete_tid
 
 fn ir_decode_collect_arg_regs(node: Node, start_idx: Int, hooks: IrDecodeHooks) -> List[Int]:
@@ -374,7 +374,7 @@ fn ir_decode_arg_expr_idx(node: Node, start_idx: Int) -> Int:
                 return cn.children[0]
             continue
         return child
-    return 0 - 1
+    return -1
 
 fn ir_decode_arg_is_minted(node: Node, start_idx: Int) -> Bool:
     expr := ir_decode_arg_expr_idx(node, start_idx)
@@ -1038,10 +1038,10 @@ fn ir_emit_kv_decode_struct(site: IrDecodeSite, struct_name: String, container_r
     mut i := 0
     while i < field_count:
         mut field_name := ""
-        mut field_tid := 0 - 1
+        mut field_tid := -1
         if has_target_info:
             if i >= target_info.field_types.len():
-                i = i + 1
+                i += 1
                 continue
             field_name = target_info.fields[i]
             field_tid = ir_struct_field_tid_at(struct_name, i, target_info.field_types[i])
@@ -1073,14 +1073,14 @@ fn ir_emit_kv_decode_struct(site: IrDecodeSite, struct_name: String, container_r
                 if not inline_call:
                     hooks.emit_default_ret()
                     return
-                i = i + 1
+                i += 1
                 continue
             helper_symbol = ir_decode_site_call_name(site, member)
         val_r := ir_emit_decode_field_checked(site, container_r, key_r, field_tid, optional_inner_tid, default_idx, ir_decode_site_call_name(site, has_member), temp_prefix, decode_kind, struct_tid, helper_symbol, hooks)
         field_regs.push(val_r)
         if inline_call:
             ir_decode_partial_push(val_r, ir_decode_held_kind(field_tid))
-        i = i + 1
+        i += 1
     if inline_call:
         ir_decode_partial_end(held)
         for key_r in fresh_keys:
@@ -1102,10 +1102,10 @@ fn ir_emit_json_object_fields(site: IrDecodeSite, struct_name: String, handle_r:
     mut i := 0
     while i < field_count:
         mut field_name := ""
-        mut field_tid := 0 - 1
+        mut field_tid := -1
         if has_target_info:
             if i >= target_info.field_types.len():
-                i = i + 1
+                i += 1
                 continue
             field_name = target_info.fields[i]
             field_tid = ir_struct_field_tid_at(struct_name, i, target_info.field_types[i])
@@ -1140,14 +1140,14 @@ fn ir_emit_json_object_fields(site: IrDecodeSite, struct_name: String, handle_r:
         else:
             helper_name := ir_json_object_helper_name(value_tid)
             if helper_name.len() == 0:
-                i = i + 1
+                i += 1
                 continue
             decode_kind = "scalar"
             helper_symbol = ir_decode_site_call_name(site, helper_name)
         val_r := ir_emit_decode_field_checked(site, handle_r, key_r, field_tid, optional_inner_tid, default_idx, has_fn, temp_prefix, decode_kind, target_tid, helper_symbol, hooks)
         field_regs.push(val_r)
         ir_decode_partial_push(val_r, ir_decode_held_kind(field_tid))
-        i = i + 1
+        i += 1
     ir_decode_partial_end(held)
     ir_emit_struct_result_store(field_regs, "struct:" + struct_name, site.temp_name)
 
@@ -1162,11 +1162,11 @@ pub fn ir_emit_config_decode_specialization_body(struct_name: String, prefixed: 
         return
     cfg_r := ir_reg()
     ir_emit("load " + cfg_r.to_string() + " cfg")
-    mut prefix_r := 0 - 1
+    mut prefix_r := -1
     if prefixed:
         prefix_r = ir_reg()
         ir_emit("load " + prefix_r.to_string() + " prefix")
-    site := IrDecodeSite("config", true, 0 - 1, "", "", "")
+    site := IrDecodeSite("config", true, -1, "", "", "")
     ir_emit_kv_decode_struct(site, struct_name, cfg_r, prefix_r, false, get_type_info(0), hooks)
 
 ## emit an inline std.config `decode[T]` or `decode_prefix[T]` call.
@@ -1175,7 +1175,7 @@ pub fn ir_emit_config_decode_call(idx: Int, node: Node, prefixed: Bool, hooks: I
     if arg_regs.len() == 0:
         return ir_zero_reg()
     cfg_r := arg_regs[0]
-    mut prefix_r := 0 - 1
+    mut prefix_r := -1
     if prefixed:
         if arg_regs.len() < 2:
             return ir_zero_reg()
@@ -1202,7 +1202,7 @@ pub fn ir_emit_config_loader_decode_call(idx: Int, node: Node, loader_name: Stri
     if arg_regs.len() == 0:
         return ir_zero_reg()
     input_r := arg_regs[0]
-    mut prefix_r := 0 - 1
+    mut prefix_r := -1
     if prefixed:
         if arg_regs.len() < 2:
             return ir_zero_reg()
@@ -1253,7 +1253,7 @@ pub fn ir_emit_index_config_decode_call(idx: Int, node: Node, callee_idx: Int, h
         return ir_emit_config_loader_decode_call(idx, node, "from_toml_file", true, hooks)
     if ir_is_config_file_decode_callee(callee_idx, "from_json_file_typed_prefix"):
         return ir_emit_config_loader_decode_call(idx, node, "from_json_file", true, hooks)
-    return 0 - 1
+    return -1
 
 # ===========================================================================
 # Handle-pool (std.toml / std.yaml) decode entry points
@@ -1265,8 +1265,8 @@ fn ir_emit_handle_decode_struct_from_handle(struct_name: String, module_path: St
         return
     handle_r := ir_reg()
     ir_emit("load " + handle_r.to_string() + " " + handle_name)
-    site := IrDecodeSite("handle", true, 0 - 1, module_path, "", "")
-    ir_emit_kv_decode_struct(site, struct_name, handle_r, 0 - 1, false, get_type_info(0), hooks)
+    site := IrDecodeSite("handle", true, -1, module_path, "", "")
+    ir_emit_kv_decode_struct(site, struct_name, handle_r, -1, false, get_type_info(0), hooks)
 
 ## emit the handle-pool `decode[T](handle)` specialization body.
 pub fn ir_emit_handle_decode_specialization_body(struct_name: String, module_path: String, hooks: IrDecodeHooks):
@@ -1347,7 +1347,7 @@ pub fn ir_emit_handle_decode_call(idx: Int, node: Node, text_input: Bool, hooks:
         mark = ir_emit_handle_call_pool_mark(node.children[0])
         handle_r = ir_emit_handle_call_parse(node.children[0], "parse_required", handle_r, temp_name, done_l)
     site := IrDecodeSite("handle", false, node.children[0], "", temp_name, done_l)
-    ir_emit_kv_decode_struct(site, target_info.name, handle_r, 0 - 1, true, target_info, hooks)
+    ir_emit_kv_decode_struct(site, target_info.name, handle_r, -1, true, target_info, hooks)
     ir_emit_label(done_l)
     if text_input:
         ir_emit_handle_pool_restore(mark, ir_resolve_decode_call_name(node.children[0], "pool_restore"))
@@ -1375,7 +1375,7 @@ pub fn ir_emit_handle_decode_path_call(idx: Int, node: Node, text_input: Bool, h
         handle_r = ir_emit_handle_call_parse(node.children[0], "parse_required", handle_r, temp_name, done_l)
     final_handle_r := ir_emit_decode_dotted_path(handle_r, dotted_path_r, ir_resolve_decode_call_name(node.children[0], "require_table"), lookup_type_id("Int"), "handle_decode", temp_name, done_l)
     site := IrDecodeSite("handle", false, node.children[0], "", temp_name, done_l)
-    ir_emit_kv_decode_struct(site, target_info.name, final_handle_r, 0 - 1, true, target_info, hooks)
+    ir_emit_kv_decode_struct(site, target_info.name, final_handle_r, -1, true, target_info, hooks)
     ir_emit_label(done_l)
     if text_input:
         ir_emit_handle_pool_restore(mark, ir_resolve_decode_call_name(node.children[0], "pool_restore"))
@@ -1403,7 +1403,7 @@ pub fn ir_emit_handle_decode_file_call(idx: Int, node: Node, path_input: Bool, h
     if path_input:
         handle_r = ir_emit_decode_dotted_path(handle_r, arg_regs[1], ir_resolve_decode_call_name(node.children[0], "require_table"), lookup_type_id("Int"), "handle_decode_file", temp_name, done_l)
     site := IrDecodeSite("handle", false, node.children[0], "", temp_name, done_l)
-    ir_emit_kv_decode_struct(site, target_info.name, handle_r, 0 - 1, true, target_info, hooks)
+    ir_emit_kv_decode_struct(site, target_info.name, handle_r, -1, true, target_info, hooks)
     ir_emit_label(done_l)
     ir_emit_handle_pool_restore(mark, ir_resolve_decode_call_name(node.children[0], "pool_restore"))
     r := ir_reg()
@@ -1459,9 +1459,7 @@ mut ir_json_nested_decls: Map[String, Int] := {}
 mut ir_json_spec_dtor_names: List[String] := []
 
 fn ir_json_nested_decl_index(type_name: String) -> Int:
-    if ir_json_nested_decls.contains_key(type_name):
-        return ir_json_nested_decls[type_name]
-    return 0 - 1
+    return ir_json_nested_decls.get_default(type_name, -1)
 
 fn ir_json_is_struct_decl_kind(kind: String) -> Bool:
     return kind == "struct_decl" or kind == "struct"
@@ -1672,7 +1670,7 @@ fn ir_json_decode_nested_fill_shape(target_info: TypeInfo, depth: Int) -> Bool:
                 return false
         elif ir_json_type_name_char(type_node.value).len() == 0 or ir_json_type_name_char(type_node.value) != ir_json_field_type_char(field_tid):
             return false
-        i = i + 1
+        i += 1
     return i == n
 
 fn ir_json_decode_nested_spec_for(target_info: TypeInfo) -> String:
@@ -1766,10 +1764,10 @@ fn ir_emit_json_decode_map_call(input_r: Int, target_info: TypeInfo, hooks: IrDe
     scan_r := ir_reg()
     ir_emit_decode_result_call1(scan_r, "std_json_decode_scalars_bytes", input_r)
     ir_emit_result_store_error_branch(scan_r, temp_name, done_l)
-    fields_r := ir_take_result_ok(scan_r, 0 - 1)
+    fields_r := ir_take_result_ok(scan_r, -1)
     fields_done_l := ir_label()
 
-    site := IrDecodeSite("json_scalar", false, 0 - 1, "", temp_name, fields_done_l)
+    site := IrDecodeSite("json_scalar", false, -1, "", temp_name, fields_done_l)
     mut field_regs: List[Int] := []
     held := ir_decode_partial_begin()
     for field_name, i in target_info.fields:
@@ -1921,7 +1919,7 @@ pub fn ir_emit_json_decode_object_specialization_body(struct_name: String, modul
     temp_name := ir_new_temp_name("json_decode_object")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    site := IrDecodeSite("json_object", true, 0 - 1, module_path, temp_name, done_l)
+    site := IrDecodeSite("json_object", true, -1, module_path, temp_name, done_l)
     ir_emit_json_object_fields(site, struct_name, handle_r, false, get_type_info(0), hooks)
     ir_emit_label(done_l)
     r := ir_reg()
@@ -1954,7 +1952,7 @@ pub fn ir_emit_json_decode_specialization_body(struct_name: String, module_path:
     ir_emit_decode_result_call1(checked_r, ir_resolve_generic_module_call_name(module_path, "require_object_handle"), handle_r)
     ir_emit_result_store_error_branch(checked_r, temp_name, done_l)
     object_r := ir_take_result_ok(checked_r, 0)
-    site := IrDecodeSite("json_object", true, 0 - 1, module_path, temp_name, done_l)
+    site := IrDecodeSite("json_object", true, -1, module_path, temp_name, done_l)
     ir_emit_json_object_fields(site, struct_name, object_r, false, get_type_info(0), hooks)
     ir_emit_label(done_l)
     ir_emit_json_pool_restore(mark, ir_resolve_generic_module_call_name(module_path, "pool_restore"))
@@ -1980,7 +1978,7 @@ pub fn ir_emit_json_decode_path_specialization_body(struct_name: String, module_
     dotted_path_r := ir_reg()
     ir_emit("load " + dotted_path_r.to_string() + " dotted_path")
     final_handle_r := ir_emit_decode_dotted_path(root_r, dotted_path_r, ir_resolve_generic_module_call_name(module_path, "object_require_object"), 0, "json", temp_name, done_l)
-    site := IrDecodeSite("json_object", true, 0 - 1, module_path, temp_name, done_l)
+    site := IrDecodeSite("json_object", true, -1, module_path, temp_name, done_l)
     ir_emit_json_object_fields(site, struct_name, final_handle_r, false, get_type_info(0), hooks)
     ir_emit_label(done_l)
     r := ir_reg()

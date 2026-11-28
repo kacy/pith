@@ -49,34 +49,9 @@ pub(super) const STRUCT_POOL_CAP: usize = 512; // max retained blocks per size b
 /// adopted, not created, once the peak has passed.
 pub(super) const STRUCT_POOL_MAX_BYTES: usize = 256 * 1024;
 
-// 0 = not probed yet, 1 = disabled, 2 = enabled. this check runs on every
-// struct alloc and free, so the settled path must be one relaxed load and a
-// predictable branch, same as the perf-stats gate.
-static STRUCT_POOL_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-#[cold]
-fn struct_pool_probe() -> bool {
-    // quarantine never hands a block back, so the pools would only ever be
-    // empty; turning them off says so
-    let enabled = !crate::quarantine::on()
-        && !matches!(
-            std::env::var("PITH_STRUCT_FREELIST").as_deref(),
-            Ok("0") | Ok("off") | Ok("false")
-        );
-    STRUCT_POOL_STATE.store(
-        if enabled { 2 } else { 1 },
-        Ordering::Relaxed,
-    );
-    enabled
-}
-
 #[inline(always)]
 pub(super) fn struct_pool_enabled() -> bool {
-    match STRUCT_POOL_STATE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => struct_pool_probe(),
-    }
+    crate::switches::any(crate::switches::STRUCT_POOL)
 }
 
 /// The recycled blocks one thread is using: struct blocks by size bucket, and
@@ -91,7 +66,7 @@ pub(super) fn struct_pool_enabled() -> bool {
 /// a task-per-thread benchmark, a quarter of the run, with glibc consolidating
 /// on every one of the burst frees), and the next task then rebuilt the same
 /// pool from empty. An adopted slot arrives pre-grown and pre-filled, so a
-/// task's first allocation is a reuse. `channel.rs` and `cycle.rs` keep their
+/// task's first allocation is a reuse. `concurrency/channel/` and `cycle/` keep their
 /// per-thread slots the same way for the same reasons.
 pub(super) struct PoolSlot {
     /// indexed by total_size / 8; each entry is a stack of reusable blocks.
@@ -166,6 +141,7 @@ impl Drop for PoolHandle {
         // it released turns every later pool access on this thread into an
         // allocator call.
         let _ = POOL_SLOT_FAST.try_with(|c| c.set(POOL_SLOT_RELEASED));
+        // SAFETY: `self.0` is a leaked `'static` `PoolSlot` owned exclusively by this thread.
         unsafe {
             (*self.0)
                 .owned
@@ -193,6 +169,7 @@ thread_local! {
 fn adopt_pool_slot() -> *mut PoolSlot {
     let mut registry = crate::sync::lock(&POOL_REGISTRY);
     for &slot in registry.slots.iter() {
+        // SAFETY: Every `slot` in `POOL_REGISTRY` is a leaked `'static` `PoolSlot`.
         let owned = unsafe { &(*slot).owned };
         if owned
             .compare_exchange(
@@ -224,7 +201,7 @@ fn adopt_pool_slot() -> *mut PoolSlot {
 /// the fast path is a single `%fs:`-relative load of the cached pointer and
 /// may be inlined anywhere: the runtime is compiled for the executable it
 /// lives in, so the access carries no thread-local base a frame could keep
-/// across a park (see the accessor block in `concurrency/green.rs`). the
+/// across a park (see the accessor block in `concurrency/green/mod.rs`). the
 /// first-use path is different: the lazily initialized handle's address has
 /// to exist as a value, and a struct release runs the value's destructor
 /// (pith code, which under the green backend can park) right before it

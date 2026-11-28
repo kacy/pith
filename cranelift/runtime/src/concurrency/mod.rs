@@ -1,6 +1,8 @@
-//! Concurrency primitives: Task, Channel, Mutex, WaitGroup, Semaphore
+//! Concurrency primitives: Task, Channel, Mutex, WaitGroup, Semaphore,
+//! green-thread scheduler, and blocking syscall thread pools.
 
 pub mod atomic_int;
+pub mod blocking;
 pub mod channel;
 pub mod green;
 pub mod mutex;

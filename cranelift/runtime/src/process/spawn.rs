@@ -6,7 +6,6 @@ use super::{
 };
 use crate::collections::list::PithList;
 use crate::ffi_util::{with_cstr_str, with_cstr_str_or_empty};
-use crate::handle_registry::{self, HandleKind};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
@@ -41,8 +40,7 @@ pub(super) fn pith_store_process_output(status: i64, stdout: String, stderr: Str
         stdout,
         stderr,
     };
-    process_output_handles().lock().insert(handle, entry);
-    handle_registry::register_id(handle, HandleKind::ProcessOutput);
+    crate::sync::lock(process_output_handles()).insert(handle, entry);
     handle
 }
 fn build_command_from_parts(
@@ -176,10 +174,10 @@ pub unsafe extern "C" fn pith_process_output_argv(
 
 #[no_mangle]
 pub extern "C" fn pith_process_output_status(handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(handle, HandleKind::ProcessOutput) {
+    if handle <= 0 {
         return -1;
     }
-    let outputs = process_output_handles().lock();
+    let outputs = crate::sync::lock(process_output_handles());
     let Some(entry) = outputs.get(&handle) else {
         return -1;
     };
@@ -188,16 +186,15 @@ pub extern "C" fn pith_process_output_status(handle: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn pith_process_output_close(handle: i64) {
-    process_output_handles().lock().remove(&handle);
-    handle_registry::unregister_id(handle, HandleKind::ProcessOutput);
+    crate::sync::lock(process_output_handles()).remove(&handle);
 }
 
 #[no_mangle]
 pub extern "C" fn pith_process_output_stdout(handle: i64) -> *mut i8 {
-    if !handle_registry::is_valid_id(handle, HandleKind::ProcessOutput) {
+    if handle <= 0 {
         return std::ptr::null_mut();
     }
-    let outputs = process_output_handles().lock();
+    let outputs = crate::sync::lock(process_output_handles());
     let Some(entry) = outputs.get(&handle) else {
         return std::ptr::null_mut();
     };
@@ -206,10 +203,10 @@ pub extern "C" fn pith_process_output_stdout(handle: i64) -> *mut i8 {
 
 #[no_mangle]
 pub extern "C" fn pith_process_output_stderr(handle: i64) -> *mut i8 {
-    if !handle_registry::is_valid_id(handle, HandleKind::ProcessOutput) {
+    if handle <= 0 {
         return std::ptr::null_mut();
     }
-    let outputs = process_output_handles().lock();
+    let outputs = crate::sync::lock(process_output_handles());
     let Some(entry) = outputs.get(&handle) else {
         return std::ptr::null_mut();
     };

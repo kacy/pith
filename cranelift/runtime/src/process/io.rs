@@ -20,7 +20,6 @@ use crate::concurrency::scheduler::{backend, Backend};
 use crate::fd_handle::{self, FdKind, Guard};
 use crate::fdio;
 use crate::ffi_util::{write_bytes_result, write_cstr_result, ResultPair};
-use crate::handle_registry::{is_valid_id, HandleKind};
 use crate::process::{process_handles, Pipe};
 
 /// what came back from one read of a child's pipe.
@@ -38,11 +37,11 @@ pub(super) enum PipeRead {
 /// been retired since; `Some(None)` for a handle whose pipe was never
 /// captured.
 fn pipe_guard(handle: i64, pipe: Pipe) -> Option<Option<Guard>> {
-    if !is_valid_id(handle, HandleKind::Process) {
+    if handle <= 0 {
         return None;
     }
     let pipe_handle = {
-        let handles = process_handles().lock();
+        let handles = crate::sync::lock(process_handles());
         handles.get(&handle)?.pipe(pipe)
     };
     match pipe_handle {
@@ -83,8 +82,8 @@ fn write_stdin(handle: i64, data: &[u8]) -> Result<usize, fdio::WriteError> {
     }
 }
 
-/// a chunk as a pith C string: null on failure, an empty string on eof.
-/// The returned pointer is owned by the caller and freed with `pith_free`.
+/// a chunk as a refcounted pith C string (released with `pith_cstring_release`):
+/// null on failure, an empty string on eof.
 fn read_as_cstring(handle: i64, pipe: Pipe, max_bytes: i64) -> *mut i8 {
     match read_pipe(handle, pipe, max_bytes) {
         PipeRead::Data(buf) if buf.is_empty() => crate::pith_cstring_empty(),

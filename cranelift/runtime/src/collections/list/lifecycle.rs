@@ -7,8 +7,7 @@ use super::{
 use crate::child_kind;
 
 /// Release list and free memory
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_release(list: PithList) {
+pub(crate) unsafe fn pith_list_release(list: PithList) {
     // SAFETY: `list_magic_ok_for` validates alignment and magic word.
     if !unsafe { list_magic_ok_for(list.ptr as *const (), crate::quarantine::Op::Release) } {
         return;
@@ -253,18 +252,4 @@ pub unsafe extern "C" fn pith_list_release_handle(handle: i64) {
             ptr: handle as *mut (),
         });
     }
-}
-
-/// Destructor for list elements in collections
-///
-/// Called by cycle collector when freeing cyclic list objects
-#[no_mangle]
-pub extern "C" fn pith_list_destructor(ptr: *mut u8) {
-    if ptr.is_null() {
-        return;
-    }
-
-    let list = ptr as *const PithList;
-    // SAFETY: Caller guarantees `ptr` points to a valid `PithList`.
-    unsafe { pith_list_release(*list) };
 }

@@ -20,17 +20,23 @@
 //! going in and the `Output` coming back are plain owned data; every handle,
 //! `Bytes`, and C string is still built on the calling task's thread.
 
+//! ## lock ordering
+//!
+//! `PROCESS_HANDLES`, `PROCESS_OUTPUT_HANDLES`, and `UNREAPED` are leaf locks:
+//! none is ever held across a blocking syscall, reactor park, `fd_handle::close`,
+//! or another lock. `pith_process_close` removes the entry under
+//! `PROCESS_HANDLES`, drops that guard, then retires pipes and pushes any
+//! still-running child onto `UNREAPED`.
+
 use crate::blocking::{self, Pool};
 use crate::concurrency::scheduler::{backend, Backend};
 use crate::fd_handle::{self, FdKind};
 use crate::fdio;
-use crate::handle_registry::{self, HandleKind};
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::unix::io::{IntoRawFd, RawFd};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex};
 
 /// the threads that run whole-child commands (`Command::output`/`status`) for
 /// green tasks. a child decides for itself when it exits, so one of these can
@@ -125,9 +131,11 @@ pub(super) struct ProcessOutputHandle {
     pub(super) stderr: String,
 }
 
-static PROCESS_HANDLES: OnceLock<Mutex<HashMap<i64, ProcessHandle>>> = OnceLock::new();
+static PROCESS_HANDLES: LazyLock<Mutex<HashMap<i64, ProcessHandle>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 pub(super) static NEXT_PROCESS_HANDLE: AtomicI64 = AtomicI64::new(1);
-static PROCESS_OUTPUT_HANDLES: OnceLock<Mutex<HashMap<i64, ProcessOutputHandle>>> = OnceLock::new();
+static PROCESS_OUTPUT_HANDLES: LazyLock<Mutex<HashMap<i64, ProcessOutputHandle>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 pub(super) static NEXT_PROCESS_OUTPUT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 /// children whose handle was closed while they still ran. nobody can wait for
@@ -138,15 +146,15 @@ pub(super) static UNREAPED: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
 pub(super) fn reap_unreaped() {
     // an error (no such child, say) means there is nothing left to reap
-    UNREAPED.lock().retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    crate::sync::lock(&UNREAPED).retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 }
 
 pub(crate) fn process_handles() -> &'static Mutex<HashMap<i64, ProcessHandle>> {
-    PROCESS_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+    &PROCESS_HANDLES
 }
 
 pub(super) fn process_output_handles() -> &'static Mutex<HashMap<i64, ProcessOutputHandle>> {
-    PROCESS_OUTPUT_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+    &PROCESS_OUTPUT_HANDLES
 }
 pub(super) fn pith_store_process_handle(mut child: Child) -> i64 {
     // a write to the stdin of a child that has exited raises SIGPIPE, which
@@ -166,17 +174,16 @@ pub(super) fn pith_store_process_handle(mut child: Child) -> i64 {
         ],
         child,
     };
-    process_handles().lock().insert(handle, entry);
-    handle_registry::register_id(handle, HandleKind::Process);
+    crate::sync::lock(process_handles()).insert(handle, entry);
     handle
 }
 /// Send a kill signal to a process
 #[no_mangle]
 pub extern "C" fn pith_process_kill(handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(handle, HandleKind::Process) {
+    if handle <= 0 {
         return 0;
     }
-    let mut handles = process_handles().lock();
+    let mut handles = crate::sync::lock(process_handles());
     let Some(entry) = handles.get_mut(&handle) else {
         return 0;
     };
@@ -193,12 +200,12 @@ pub extern "C" fn pith_process_kill(handle: i64) -> i64 {
 /// stdin pipe.
 #[no_mangle]
 pub extern "C" fn pith_process_close_stdin(handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(handle, HandleKind::Process) {
+    if handle <= 0 {
         return 0;
     }
     // take the handle out under the lock and retire it after, as
     // `pith_process_close` does, so a parked writer is woken without the lock.
-    let pipe_handle = match process_handles().lock().get_mut(&handle) {
+    let pipe_handle = match crate::sync::lock(process_handles()).get_mut(&handle) {
         Some(entry) => entry.pipes[Pipe::Stdin as usize].take(),
         None => None,
     };
@@ -214,8 +221,7 @@ pub extern "C" fn pith_process_close(handle: i64) {
     // take the entry out under the lock but close its pipes after, so the
     // closes run outside the lock and a task parked on one of them can be
     // woken without contending for it.
-    let entry = process_handles().lock().remove(&handle);
-    handle_registry::unregister_id(handle, HandleKind::Process);
+    let entry = crate::sync::lock(process_handles()).remove(&handle);
 
     // retiring a pipe's handle is the same teardown a socket gets in
     // `pith_tcp_close`: a task parked on it in the reactor is woken with a
@@ -233,7 +239,7 @@ pub extern "C" fn pith_process_close(handle: i64) {
     // it. one already reaped (`wait` ran, or `try_wait` saw it exit) is done.
     if let Some(mut entry) = entry {
         if let Ok(None) = entry.child.try_wait() {
-            UNREAPED.lock().push(entry.child);
+            crate::sync::lock(&UNREAPED).push(entry.child);
         }
     }
     reap_unreaped();

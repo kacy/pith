@@ -176,7 +176,7 @@ fn register_new_slot() -> Arc<MutatorSlot> {
 /// task resumed on another worker would then act on the first worker's slot.
 /// behind a call the address is computed and consumed on the thread that is
 /// running. the rule and the mechanism are in the accessor block of
-/// `concurrency/green.rs`.
+/// `concurrency/green/mod.rs`.
 #[inline(never)]
 pub(super) fn mutator_slot() -> Option<Arc<MutatorSlot>> {
     MY_MUTATOR
@@ -351,9 +351,7 @@ pub(super) fn park_for_gc(slot: &MutatorSlot) {
         slot.state.store(MUTATOR_PARKED_FOR_GC, Ordering::SeqCst);
         let mut guard = lock_gate();
         while GC_STOP.load(Ordering::SeqCst) {
-            guard = GC_GATE_CV
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = crate::sync::wait(&GC_GATE_CV, guard);
         }
         drop(guard);
         slot.state.store(MUTATOR_RUNNING, Ordering::SeqCst);

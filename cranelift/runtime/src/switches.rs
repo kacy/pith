@@ -30,6 +30,10 @@ pub const CSTRING_DEBUG: u8 = 32;
 /// `PITH_QUARANTINE`: keep freed blocks poisoned and report a use after free
 /// (see `quarantine.rs`).
 pub const QUARANTINE: u8 = 64;
+/// Per-thread struct & closure shell freelists (`runtime_core::pool`).
+/// On by default unless `PITH_STRUCT_FREELIST=0` or `PITH_QUARANTINE` is active.
+/// Clear (off) is the safe fallback if the pre-main constructor never ran.
+pub const STRUCT_POOL: u8 = 128;
 
 static SWITCHES: AtomicU8 = AtomicU8::new(0);
 
@@ -77,6 +81,8 @@ fn from_env(var: impl Fn(&str) -> Option<String>) -> u8 {
     }
     if crate::quarantine::enabled_by(var("PITH_QUARANTINE").as_deref()) {
         bits |= QUARANTINE;
+    } else if !is("PITH_STRUCT_FREELIST", &["0", "off", "false"]) {
+        bits |= STRUCT_POOL;
     }
     bits
 }
@@ -112,32 +118,63 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_keep_local_counts_and_nothing_else() {
-        assert_eq!(bits(&[]), LOCAL_COUNTS);
+    fn the_defaults_keep_local_counts_and_struct_pool_and_nothing_else() {
+        assert_eq!(bits(&[]), LOCAL_COUNTS | STRUCT_POOL);
     }
 
     #[test]
     fn the_cycle_collector_turns_local_counts_and_their_check_off() {
-        assert_eq!(bits(&[("PITH_CYCLE_GC", "1"), ("PITH_RC_CHECK", "1")]), CYCLE_GC);
+        assert_eq!(
+            bits(&[("PITH_CYCLE_GC", "1"), ("PITH_RC_CHECK", "1")]),
+            CYCLE_GC | STRUCT_POOL
+        );
     }
 
     #[test]
     fn the_check_needs_local_counts() {
-        assert_eq!(bits(&[("PITH_RC_CHECK", "on")]), LOCAL_COUNTS | RC_CHECK);
-        assert_eq!(bits(&[("PITH_LOCAL_COUNTS", "0"), ("PITH_RC_CHECK", "on")]), 0);
+        assert_eq!(
+            bits(&[("PITH_RC_CHECK", "on")]),
+            LOCAL_COUNTS | RC_CHECK | STRUCT_POOL
+        );
+        assert_eq!(
+            bits(&[("PITH_LOCAL_COUNTS", "0"), ("PITH_RC_CHECK", "on")]),
+            STRUCT_POOL
+        );
     }
 
     #[test]
     fn any_string_debug_switch_sets_its_bit() {
-        assert_eq!(bits(&[("PITH_LEAK_SCAN", "")]), LOCAL_COUNTS | CSTRING_DEBUG);
-        assert_eq!(bits(&[("PITH_PERF_STATS", "yes")]), LOCAL_COUNTS | PERF_STATS);
-        assert_eq!(bits(&[("PITH_PERF_STATS", "0")]), LOCAL_COUNTS);
+        assert_eq!(
+            bits(&[("PITH_LEAK_SCAN", "")]),
+            LOCAL_COUNTS | CSTRING_DEBUG | STRUCT_POOL
+        );
+        assert_eq!(
+            bits(&[("PITH_PERF_STATS", "yes")]),
+            LOCAL_COUNTS | PERF_STATS | STRUCT_POOL
+        );
+        assert_eq!(
+            bits(&[("PITH_PERF_STATS", "0")]),
+            LOCAL_COUNTS | STRUCT_POOL
+        );
     }
 
     #[test]
-    fn quarantine_takes_its_own_bit() {
-        assert_eq!(bits(&[("PITH_QUARANTINE", "1")]), LOCAL_COUNTS | QUARANTINE);
-        assert_eq!(bits(&[("PITH_QUARANTINE", "trace")]), LOCAL_COUNTS | QUARANTINE);
-        assert_eq!(bits(&[("PITH_QUARANTINE", "0")]), LOCAL_COUNTS);
+    fn quarantine_takes_its_own_bit_and_disables_struct_pool() {
+        assert_eq!(
+            bits(&[("PITH_QUARANTINE", "1")]),
+            LOCAL_COUNTS | QUARANTINE
+        );
+        assert_eq!(
+            bits(&[("PITH_QUARANTINE", "trace")]),
+            LOCAL_COUNTS | QUARANTINE
+        );
+        assert_eq!(
+            bits(&[("PITH_QUARANTINE", "0")]),
+            LOCAL_COUNTS | STRUCT_POOL
+        );
+        assert_eq!(
+            bits(&[("PITH_STRUCT_FREELIST", "0")]),
+            LOCAL_COUNTS
+        );
     }
 }

@@ -3,11 +3,12 @@
 //! The storage is a Rust `Vec` behind a `#[repr(C)]` header whose field
 //! offsets the codegen reads directly for its inlined fast paths.
 
-use crate::handle_registry::{self, HandleKind};
+use crate::handle_registry;
 
 mod ctor;
 mod lifecycle;
 mod read;
+mod sort_slice;
 mod write;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod tests;
 pub use ctor::*;
 pub use lifecycle::*;
 pub use read::*;
+pub use sort_slice::*;
 pub use write::*;
 
 /// FFI-compatible list handle
@@ -184,6 +186,7 @@ impl ListImpl {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn push(&mut self, elem: &[u8]) {
         if self.uses_value_storage() {
             let value = Self::read_i64_padded(elem);
@@ -208,6 +211,7 @@ impl ListImpl {
     #[inline(never)]
     fn share_stored_slow(&self, value: i64) {
         if !matches!(self.type_tag, ListTypeTag::Primitive) {
+            // SAFETY: Non-primitive list elements match `self.type_tag`.
             unsafe { crate::share::share_value(value, self.type_tag) };
         }
     }
@@ -271,6 +275,7 @@ impl ListImpl {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn set(&mut self, index: usize, elem: &[u8]) {
         if self.uses_value_storage() {
             if index < self.values8.len() {
@@ -611,7 +616,7 @@ pub(super) unsafe fn retire_identity(ptr: *mut ()) {
     // SAFETY: Caller has validated `ptr` as a live `ListImpl` being torn down.
     unsafe { (*(ptr as *mut ListImpl)).identity = 0 };
     if crosses_page(ptr) {
-        handle_registry::unregister(ptr as *const (), HandleKind::List);
+        handle_registry::unregister(ptr as *const ());
     }
 }
 
@@ -635,7 +640,7 @@ pub fn is_list_ptr(ptr: *const ()) -> bool {
         return false;
     }
     if crosses_page(ptr) {
-        return handle_registry::is_valid(ptr, HandleKind::List);
+        return handle_registry::is_valid(ptr);
     }
     // SAFETY: the magic read showed `ptr` is aligned and readable, and the
     // identity word lies on the page it starts on.
@@ -657,6 +662,6 @@ pub extern "C" fn pith_auto_len(ptr: i64) -> i64 {
         };
         pith_list_len(list)
     } else {
-        crate::string::pith_cstring_len(ptr as *const i8)
+        crate::strings::pith_cstring_len(ptr as *const i8)
     }
 }

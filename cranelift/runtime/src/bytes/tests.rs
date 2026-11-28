@@ -176,7 +176,7 @@ fn invalid_byte_buffer_handles_return_safe_defaults() {
         assert_eq!(pith_byte_buffer_set(12345, 0, 1), 0);
         assert_eq!(pith_byte_buffer_bytes(12345), 0);
         pith_byte_buffer_clear(12345);
-        assert_eq!(crate::string::pith_cstring_len(pith_byte_buffer_string(12345)), 0);
+        assert_eq!(crate::strings::pith_cstring_len(pith_byte_buffer_string(12345)), 0);
     }
 }
 
@@ -250,19 +250,19 @@ fn byte_buffer_string_copies_every_byte_verbatim() {
         let raw = pith_bytes_from_vec(vec![0xC8, 0xFF, 0x00, b'z']);
         assert_eq!(unbox_result(pith_byte_buffer_write(buffer, raw)), Ok(4));
         let text = pith_byte_buffer_string(buffer);
-        assert_eq!(crate::string::pith_cstring_len(text), 4);
+        assert_eq!(crate::strings::pith_cstring_len(text), 4);
         let copied = std::slice::from_raw_parts(text as *const u8, 4);
         assert_eq!(copied, &[0xC8, 0xFF, 0x00, b'z']);
         // the buffer is untouched and a later write does not reach the copy
         assert_eq!(pith_byte_buffer_len(buffer), 4);
         assert_eq!(unbox_result(pith_byte_buffer_write(buffer, raw)), Ok(4));
-        assert_eq!(crate::string::pith_cstring_len(text), 4);
+        assert_eq!(crate::strings::pith_cstring_len(text), 4);
         crate::pith_cstring_release(text);
         pith_bytes_release(raw);
         pith_byte_buffer_free(buffer);
         // an empty buffer reads back as the empty string
         let empty = pith_byte_buffer_new();
-        assert_eq!(crate::string::pith_cstring_len(pith_byte_buffer_string(empty)), 0);
+        assert_eq!(crate::strings::pith_cstring_len(pith_byte_buffer_string(empty)), 0);
         pith_byte_buffer_free(empty);
     }
 }

@@ -73,9 +73,7 @@ fn wait_state<'a>(
     // holding the re-acquired semaphore lock, which is safe: a stop that
     // parks us there stops only mutators, and the collection pass itself
     // never takes a semaphore lock.
-    let _native = crate::cycle::native_bracket();
-    cvar.wait(state)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::wait_native(cvar, state)
 }
 
 /// wake a single green task parked in `acquire()` so it re-checks the permit

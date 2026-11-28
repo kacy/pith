@@ -58,6 +58,7 @@ impl TlsMap {
 pub(crate) fn release_finished_tls(values: Vec<(i64, u8)>) {
     for (value, tag) in values {
         let tag = crate::collections::list::element_tag_from_code(tag as i32);
+        // SAFETY: Task is finished; mark value shared and drop the slot's owned refcount.
         unsafe {
             // the release runs after the task is gone, outside any task, so
             // what it drops is no longer its builder's alone
@@ -186,6 +187,7 @@ unsafe fn tls_get_or_init_slow(slot: i64, init_thunk: i64, tag: i64) -> i64 {
         if let Some(v) = unsafe { (*map).get(&slot) } {
             return v;
         }
+        // SAFETY: Caller guarantees `init_thunk` is a compiled `extern "C" fn() -> i64`.
         // panic-guard: calling a compiler-emitted threadlocal initializer thunk.
         let thunk: extern "C" fn() -> i64 = unsafe { std::mem::transmute(init_thunk as usize) };
         let value = thunk();
@@ -197,6 +199,7 @@ unsafe fn tls_get_or_init_slow(slot: i64, init_thunk: i64, tag: i64) -> i64 {
     if let Some(v) = tls_globals_get(slot) {
         return v;
     }
+    // SAFETY: Caller guarantees `init_thunk` is a compiled `extern "C" fn() -> i64`.
     // panic-guard: calling a compiler-emitted threadlocal initializer thunk.
     let thunk: extern "C" fn() -> i64 = unsafe { std::mem::transmute(init_thunk as usize) };
     let value = thunk();
@@ -214,7 +217,7 @@ unsafe fn tls_get_or_init_slow(slot: i64, init_thunk: i64, tag: i64) -> i64 {
 /// is only taken off a green task, where the thunk cannot suspend a
 /// coroutine, but the rule that no frame spanning pith code holds a
 /// thread-local address is kept without exceptions, so that coupling is not
-/// load-bearing. see the accessor block in `concurrency/green.rs`.
+/// load-bearing. see the accessor block in `concurrency/green/mod.rs`.
 #[inline(never)]
 fn tls_globals_get(slot: i64) -> Option<i64> {
     TLS_GLOBALS.with(|t| t.borrow().get(&slot))

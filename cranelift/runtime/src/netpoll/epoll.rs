@@ -18,6 +18,7 @@ impl Poller {
         if epfd < 0 {
             runtime_fatal!("epoll_create1 failed: {}", std::io::Error::last_os_error())
         }
+        // SAFETY: Plain `eventfd(2)` call with valid flags; return value checked below.
         let eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if eventfd < 0 {
             runtime_fatal!("eventfd failed: {}", std::io::Error::last_os_error())

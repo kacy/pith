@@ -1,7 +1,7 @@
 //! stand-in for the epoll reactor on platforms without epoll (macOS, the BSDs).
 //!
 //! the real reactor (`netpoll`) is built on `epoll` and `eventfd`, which are
-//! linux-only. this module presents the same entry points so `network.rs` and
+//! linux-only. this module presents the same entry points so `network/` and
 //! the green scheduler stay platform-agnostic; `lib.rs` picks one or the other
 //! at compile time.
 //!
@@ -61,10 +61,7 @@ pub(crate) fn poll_ready(_index: usize) -> bool {
 pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
     let park = park_spot(index);
     let guard = crate::sync::lock(park.notified);
-    let (mut notified, _) = park
-        .cv
-        .wait_timeout_while(guard, timeout, |n| !*n)
-        .unwrap_or_else(|p| p.into_inner());
+    let (mut notified, _) = crate::sync::wait_timeout_while(park.cv, guard, timeout, |n| !*n);
     let was = *notified;
     *notified = false;
     !was

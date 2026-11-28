@@ -2,7 +2,8 @@
 
 use super::cstring::pith_cstring_release;
 use super::pool::{closure_pool_take, pool_slot, struct_pool_enabled};
-use super::struct_rc::{pith_struct_release, pith_struct_weak_release};
+use super::struct_rc::pith_struct_release;
+use super::struct_weak::pith_struct_weak_release;
 use crate::child_kind::{
     BYTES as CLOSURE_TAG_BYTES, CHANNEL as CLOSURE_TAG_CHANNEL, CLOSURE as CLOSURE_TAG_CLOSURE,
     LIST as CLOSURE_TAG_LIST, MAP as CLOSURE_TAG_MAP, SET as CLOSURE_TAG_SET,

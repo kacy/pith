@@ -28,6 +28,14 @@
 //!
 //! With the flag off, the default, every release path pays one relaxed
 //! atomic load and a predicted branch, the same shape as the perf-stats gate.
+//!
+//! ## Lock ordering
+//!
+//! The collector thread acquires stop-the-world rendezvous locks (`stw.rs`)
+//! before draining suspects (`suspects.rs`) and invoking registered tracers
+//! (`tracers.rs`). Mutators never nest suspect/tracer locks with scheduler,
+//! channel, or handle locks, and the collector never acquires mutator locks
+//! while the world is stopped.
 
 
 #[cfg(test)]

@@ -14,10 +14,13 @@ impl MapImpl {
     fn checked_word_add(word: i64, delta: i64) -> i64 {
         match word.checked_add(delta) {
             Some(sum) => sum,
-            None => unsafe {
-                crate::runtime_core::pith_runtime_error(7);
+            None => {
+                // SAFETY: `pith_runtime_error` with `ERR_INT_OVERFLOW` fails the call/process with no pointer args.
+                unsafe {
+                    crate::runtime_core::pith_runtime_error(crate::runtime_core::ERR_INT_OVERFLOW);
+                }
                 0
-            },
+            }
         }
     }
 
@@ -42,6 +45,7 @@ impl MapImpl {
                 *word = Self::checked_word_add(*word, delta);
                 Some(*word)
             }
+            #[cfg(test)]
             MapVal::Wide(_) => {
                 eprintln!(
                     "pith runtime error: map update on a map whose values are not word-sized"
@@ -70,7 +74,8 @@ impl MapImpl {
                     *word = Self::checked_word_add(*word, delta);
                     *word
                 }
-                MapVal::Wide(_) => {
+                #[cfg(test)]
+            MapVal::Wide(_) => {
                     eprintln!(
                         "pith runtime error: map update on a map whose values are not word-sized"
                     );

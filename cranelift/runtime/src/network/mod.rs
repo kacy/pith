@@ -251,6 +251,7 @@ pub unsafe extern "C" fn pith_dns_resolve(hostname: *const i8) -> *mut i8 {
     unsafe { with_cstr_str(hostname, dns_resolve_impl) }.unwrap_or(std::ptr::null_mut())
 }
 
+pub mod dns;
 mod io;
 mod tcp;
 mod unix;

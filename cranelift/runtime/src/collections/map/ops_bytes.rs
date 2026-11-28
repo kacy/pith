@@ -1,0 +1,223 @@
+//! Bytes-keyed map CRUD operations (content-hashed `Bytes` keys).
+//!
+//! A `Bytes` key is stored the way a string key is: as the map's own copy of
+//! the content. The handle the caller passes is only read, never retained, so
+//! the caller keeps whatever count it holds on it, and a map releases nothing
+//! key-wise when it frees.
+
+use super::ops::{
+    get_keyed, get_keyed_strict, insert_keyed, invalid_map_handle_exit, map_adopt_value_tag,
+    remove_keyed, strict_miss,
+};
+use super::{
+    require_key_flavor, with_bytes_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
+    MapImpl,
+};
+use crate::collections::list::{element_tag_from_code, release_element, retain_element};
+use crate::ffi_util::ResultPair;
+use crate::runtime_core::{optional_from, optional_pair};
+
+/// Insert a value under a bytes key.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_insert_bkey(map_handle: i64, key: i64, value: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { insert_bkey_inner(map_handle, key, value, false) };
+}
+
+/// Insert a value the caller owns under a bytes key; see
+/// `pith_map_insert_cstr_owned`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_insert_bkey_owned(map_handle: i64, key: i64, value: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { insert_bkey_inner(map_handle, key, value, true) };
+}
+
+/// Insert a borrowed value of a named heap kind under a bytes key; see
+/// `pith_map_insert_cstr_kind`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_insert_bkey_kind(
+    map_handle: i64,
+    key: i64,
+    value: i64,
+    val_tag: i64,
+) {
+    // SAFETY: `map_adopt_value_tag` validates `map_handle`.
+    let Some(owns) = (unsafe { map_adopt_value_tag(map_handle, val_tag) }) else {
+        return;
+    };
+    if !owns {
+        // SAFETY: Caller passes a value matching `val_tag`.
+        unsafe { retain_element(element_tag_from_code(val_tag as i32), value) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { insert_bkey_inner(map_handle, key, value, false) };
+}
+
+/// Insert an owned value of a named heap kind under a bytes key; see
+/// `pith_map_insert_cstr_owned_kind`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_insert_bkey_owned_kind(
+    map_handle: i64,
+    key: i64,
+    value: i64,
+    val_tag: i64,
+) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        map_adopt_value_tag(map_handle, val_tag);
+        insert_bkey_inner(map_handle, key, value, true);
+    }
+}
+
+#[inline(always)]
+unsafe fn insert_bkey_inner(map_handle: i64, key: i64, value: i64, takes_caller_count: bool) {
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_insert_bkey");
+        let do_insert = |map_key: &KeyRef<'_>| {
+            // SAFETY: Caller passes a value matching the map's value kind.
+            unsafe { insert_keyed(impl_ref, map_key, value, takes_caller_count) }
+        };
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, do_insert) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
+    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
+    }
+}
+
+/// Get a value by bytes key (test-only legacy helper; compiled code uses `pith_map_get_bkey_opt*`).
+#[cfg(test)]
+pub(super) unsafe fn pith_map_get_bkey(map_handle: i64, key: i64) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_bkey");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, |map_key| get_keyed(impl_ref, map_key)) }.flatten()
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    unsafe { with_map_ref_handle(map_handle, run) }
+        .flatten()
+        .unwrap_or(0)
+}
+
+/// Get a value by bytes key, wrapped in an Optional tuple; see
+/// `pith_map_get_cstr_opt`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+unsafe fn map_get_bkey(map_handle: i64, key: i64) -> Option<i64> {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_bkey_opt");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, |map_key| get_keyed(impl_ref, map_key)) }.flatten()
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    unsafe { with_map_ref_handle(map_handle, run) }.flatten()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_bkey_opt(map_handle: i64, key: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    optional_from(unsafe { map_get_bkey(map_handle, key) })
+}
+
+/// `pith_map_get_bkey_opt` as a register pair; see `optional_pair`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_bkey_opt_pair(map_handle: i64, key: i64) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    optional_pair(unsafe { map_get_bkey(map_handle, key) })
+}
+
+/// Get a value by bytes key, exiting with a diagnostic on a miss: the
+/// strict path for `m[k]`, see `pith_map_get_cstr_strict`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_bkey_strict(map_handle: i64, key: i64) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_bkey_strict");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        match unsafe { with_bytes_key(key, |map_key| get_keyed_strict(impl_ref, map_key)) } {
+            Some(v) => v,
+            None => strict_miss(String::from("<not a bytes value>")),
+        }
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    match unsafe { with_map_ref_handle(map_handle, run) } {
+        Some(v) => v,
+        None => invalid_map_handle_exit(),
+    }
+}
+
+/// Check if a bytes key exists in the map. Returns 1 if present, 0 otherwise.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_contains_bkey(map_handle: i64, key: i64) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_contains_bkey");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        let found = unsafe { with_bytes_key(key, |map_key| impl_ref.contains_key(map_key)) }
+            .unwrap_or(false);
+        i64::from(found)
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before probing it.
+    unsafe { with_map_ref_handle(map_handle, run) }.unwrap_or(0)
+}
+
+/// Get value by bytes key with a default if not found.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_default_bkey(map_handle: i64, key: i64, default: i64) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_default_bkey");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, |map_key| get_keyed(impl_ref, map_key)) }.flatten()
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    unsafe { with_map_ref_handle(map_handle, run) }
+        .flatten()
+        .unwrap_or(default)
+}
+
+/// Remove an entry by bytes key.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_remove_bkey(map_handle: i64, key: i64) {
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_remove_bkey");
+        let do_remove = |map_key: &KeyRef<'_>| remove_keyed(impl_ref, map_key);
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe { with_bytes_key(key, do_remove) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
+    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
+    }
+}

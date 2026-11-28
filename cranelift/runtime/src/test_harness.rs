@@ -1,7 +1,8 @@
 //! Built-in assertions and the fork-per-test runner (`pith test`).
 
-use super::cstring::{pith_cstring_eq, pith_strdup_string};
-use super::primitives::cstr_to_display;
+use crate::runtime_core::cstring::pith_strdup_string;
+use crate::runtime_core::cstring_ops::pith_cstring_eq;
+use crate::runtime_core::primitives::cstr_to_display;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 // one verdict for the whole process. a built-in assertion ends the process at
@@ -408,6 +409,7 @@ fn record_failure_detail(message: &str) {
         }
         payload.truncate(cut);
     }
+    // SAFETY: `fd` is the open write end of the test detail pipe; `payload` is valid for `payload.len()` bytes.
     unsafe {
         libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len());
     }
@@ -424,6 +426,7 @@ fn read_failure_detail() -> Option<(String, Option<(String, i64, i64)>)> {
     let mut buf = [0u8; DETAIL_MAX];
     let mut text: Vec<u8> = Vec::new();
     loop {
+        // SAFETY: `fd` is the open read end of the detail pipe; `buf` is writable for `buf.len()` bytes.
         let read = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if read <= 0 {
             break;
@@ -433,6 +436,7 @@ fn read_failure_detail() -> Option<(String, Option<(String, i64, i64)>)> {
             break;
         }
     }
+    // SAFETY: `fd` was atomically taken from `DETAIL_READ_FD` and is owned exclusively here.
     unsafe {
         libc::close(fd);
     }
@@ -619,8 +623,10 @@ pub extern "C" fn pith_test_fork() -> i64 {
         *start = Some(std::time::Instant::now());
     }
     let mut fds: [libc::c_int; 2] = [-1, -1];
+    // SAFETY: `fds` points to a valid 2-element `c_int` array for `pipe(2)`.
     let piped = unsafe { libc::pipe(fds.as_mut_ptr()) } == 0;
     if piped {
+        // SAFETY: `pipe(2)` succeeded, so `fds[0]` and `fds[1]` are valid open descriptors.
         unsafe {
             // a subprocess a test starts must not inherit the write end, or the
             // parent's read would wait on a descriptor nobody is going to close
@@ -631,11 +637,13 @@ pub extern "C" fn pith_test_fork() -> i64 {
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
+    // SAFETY: Test runner forks a single-threaded dispatcher before each test case.
     let pid = unsafe { libc::fork() as i64 };
     if !piped {
         return pid;
     }
     if pid < 0 {
+        // SAFETY: Fork failed; close both ends of the freshly opened pipe.
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
@@ -644,6 +652,7 @@ pub extern "C" fn pith_test_fork() -> i64 {
         return -1;
     }
     if pid == 0 {
+        // SAFETY: Child process closes the unused read end of the pipe.
         unsafe {
             libc::close(fds[0]);
         }
@@ -651,6 +660,7 @@ pub extern "C" fn pith_test_fork() -> i64 {
         DETAIL_WRITTEN.store(false, Ordering::Relaxed);
         DETAIL_WRITE_FD.store(fds[1], Ordering::Relaxed);
     } else {
+        // SAFETY: Parent process closes the unused write end of the pipe.
         unsafe {
             libc::close(fds[1]);
         }

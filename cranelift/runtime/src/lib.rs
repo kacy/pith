@@ -1,16 +1,33 @@
-//! Pith Runtime - Core runtime library for the Pith language
+//! Pith Runtime — native runtime library linked into compiled Pith programs.
 //!
-//! This crate provides the runtime support for Pith programs:
-//! - Reference counting (ARC) with cycle collection
-//! - String operations
-//! - Collections (List, Map, Set)
-//! - Concurrency: tasks (green threads by default on linux), channels and
-//!   locks
-//! - I/O: files, sockets on an epoll reactor, processes, terminals
-//! - Hashing, crypto and compression helpers
+//! # Architecture Map
 //!
-//! The runtime is designed to be called from Cranelift-generated code
-//! via a C-compatible FFI boundary.
+//! Start with [`abi`] for the complete heap object memory-layout diagram,
+//! tag tables, non-function linker hooks, and global lock hierarchy.
+//!
+//! - **ABI & Core Memory**: [`abi`], [`runtime_core`] (ARC structs, weak refs,
+//!   closures, headered cstrings, per-thread object pools, TLS globals, scalar
+//!   builtins), [`cycle`] (stop-the-world cycle collector), [`share`],
+//!   [`child_kind`], [`quarantine`], [`switches`], [`handle_registry`],
+//!   [`failure`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
+//!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
+//! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
+//!   split/replace/trim/case, formatting, SIMD/SWAR search), [`bytes`]
+//!   (`Bytes` & `ByteBuffer`), [`collections`] (`List`, `Map`, `Set`).
+//! - **Concurrency**: [`concurrency`] (green-thread work-stealing scheduler,
+//!   OS-thread tasks, channels, `Mutex`/`WaitGroup`/`Semaphore`/`AtomicInt`,
+//!   and `blocking` syscall thread pools).
+//! - **OS, I/O & Networking**: [`fd_handle`], [`fdio`], [`netpoll`] (Linux
+//!   epoll reactor + non-Linux fallback), [`network`] (TCP, Unix sockets, DNS),
+//!   [`host_fs`] (files + `env_overlay`), [`process`], [`signals`],
+//!   [`terminal`], [`platform`].
+//! - **Stdlib Native Kernels**: [`json`], [`hash_blocks`], [`crypto`],
+//!   [`argon2`], [`blake2b`], [`encoding`], [`zstd_codec`].
+//! - **Test Runner**: [`test_harness`] (`pith test` fork-per-test assertions).
+//!
+//! Every `#[no_mangle] extern "C"` entrypoint is checked 1:1 against
+//! `cranelift/runtime-abi/runtime_functions.txt` by
+//! `abi::tests::abi_exports_match_runtime_functions_txt`.
 
 #![allow(clippy::missing_safety_doc)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -55,80 +72,97 @@ macro_rules! acquire_last_count {
     }};
 }
 
+// --- Core ABI, Memory, ARC, Diagnostics & Traps ---
+pub mod abi;
 pub mod alloc_sites;
-pub mod argon2;
-pub mod blake2b;
-pub mod blocking;
-pub(crate) mod overflow_trap;
-pub mod bytes;
-pub(crate) mod child_kind;
-pub mod collections;
-pub mod concurrency;
-pub mod crypto;
+pub mod child_kind;
 pub mod cycle;
-pub mod dns;
-pub mod encoding;
-pub mod env_overlay;
 pub mod failure;
-pub mod fd_handle;
-pub mod fdio;
 pub mod ffi_util;
 pub mod handle_registry;
-pub mod hash_blocks;
-pub mod host_fs;
 pub(crate) mod int_hash;
-pub mod json;
-// the netpoller is epoll-based, so it only builds on linux. everywhere else a
-// fallback with the same entry points keeps `network` compiling, at the cost
-// of green tasks parking their worker on socket i/o. see `netpoll_fallback`
-// for what that means in practice.
-#[cfg(target_os = "linux")]
-pub mod netpoll;
-#[cfg(not(target_os = "linux"))]
-#[path = "netpoll_fallback.rs"]
-pub mod netpoll;
-pub mod network;
+pub(crate) mod overflow_trap;
 pub mod perf;
-pub mod platform;
-pub mod process;
-pub use process::io as process_io;
 pub mod quarantine;
 pub mod runtime_core;
 pub mod sampler;
 pub mod share;
-pub mod signals;
 pub mod stack_guard;
-pub mod string;
-pub mod string_list;
-pub mod string_search;
-pub mod substring;
 pub mod switches;
 pub(crate) mod sync;
+
+// --- Strings, Bytes & Collections ---
+pub mod bytes;
+pub mod collections;
+pub mod strings;
+
+// --- Concurrency ---
+pub mod concurrency;
+
+// --- OS, I/O, Networking & Process ---
+pub mod fd_handle;
+pub mod fdio;
+pub mod host_fs;
+// the netpoller is epoll-based, so it only builds on linux. everywhere else a
+// fallback with the same entry points keeps `network` compiling, at the cost
+// of green tasks parking their worker on socket i/o. see `netpoll/fallback.rs`
+// for what that means in practice.
+#[cfg(target_os = "linux")]
+pub mod netpoll;
+#[cfg(not(target_os = "linux"))]
+#[path = "netpoll/fallback.rs"]
+pub mod netpoll;
+pub mod network;
+pub mod platform;
+pub mod process;
+pub mod signals;
 pub mod terminal;
-pub mod utility;
+
+// --- Stdlib Native Kernels ---
+pub mod argon2;
+pub mod blake2b;
+pub mod crypto;
+pub mod encoding;
+pub mod hash_blocks;
+pub mod json;
 pub mod zstd_codec;
+
+// --- Built-in Test Runner ---
+pub mod test_harness;
 
 #[cfg(all(test, loom))]
 mod loom_models;
 
+// Companion module aliases kept for clean intra-crate paths.
+pub use concurrency::blocking;
+pub use host_fs::env_overlay;
+pub use network::dns;
+pub use process::io as process_io;
+pub use strings::substring;
+
+// Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
+pub use collections::list::{
+    pith_list_slice, pith_list_slice_copy, pith_list_sort, pith_list_sort_copy,
+    pith_list_sort_strings, pith_list_sort_strings_copy,
+};
+pub use concurrency::{
+    pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,
+    pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set, pith_mutex_lock,
+    pith_mutex_new, pith_mutex_unlock, pith_semaphore_acquire, pith_semaphore_new,
+    pith_semaphore_release, pith_sync_release, pith_sync_retain, pith_waitgroup_add,
+    pith_waitgroup_done, pith_waitgroup_new, pith_waitgroup_wait,
+};
 pub use encoding::*;
+pub use hash_blocks::pith_fnv1a;
 pub use host_fs::*;
 pub use network::*;
 pub use perf::*;
 pub use platform::*;
 pub use process::*;
 pub use runtime_core::*;
-pub use string_list::*;
-pub use utility::*;
+pub use strings::*;
+pub use test_harness::*;
 
 pub(crate) use runtime_core::{
-    pith_alloc, pith_copy_bytes_to_cstring, pith_cstring_empty, pith_layout, pith_strdup_string,
-};
-
-pub use concurrency::{
-    pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,
-    pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set,
-    pith_mutex_lock, pith_mutex_new, pith_mutex_unlock, pith_semaphore_acquire, pith_semaphore_new,
-    pith_semaphore_release, pith_sync_release, pith_sync_retain, pith_waitgroup_add,
-    pith_waitgroup_done, pith_waitgroup_new, pith_waitgroup_wait,
+    pith_copy_bytes_to_cstring, pith_cstring_empty, pith_strdup_string,
 };

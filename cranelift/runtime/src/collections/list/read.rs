@@ -11,7 +11,7 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                total_len += crate::string::pith_cstring_len(ptr_val) as usize;
+                total_len += crate::strings::pith_cstring_len(ptr_val) as usize;
             }
         }
         if i + 1 < count {
@@ -27,7 +27,7 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                let len = crate::string::pith_cstring_len(ptr_val) as usize;
+                let len = crate::strings::pith_cstring_len(ptr_val) as usize;
                 // SAFETY: `ptr_val` is a readable C string of `len` bytes and `out + write..+len` fits in `total_len`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -344,70 +344,4 @@ pub unsafe extern "C" fn pith_list_get_value_unchecked(list: PithList, index: i6
     // SAFETY: `with_list_ref` validates `list` before reading from it.
     unsafe { with_list_ref(list, |impl_ref| list_get_value_unchecked_impl(impl_ref, index)) }
         .unwrap_or(0)
-}
-
-#[inline(always)]
-unsafe fn list_get_bytes_impl(
-    impl_ref: &ListImpl,
-    index: i64,
-    elem_size: i64,
-    out: *mut u8,
-) -> bool {
-    crate::perf_stats!(PERF_LIST_GETS += 1, PERF_LIST_GET_BYTES_CALLS += 1);
-
-    if index < 0 || index >= impl_ref.len() as i64 {
-        return false;
-    }
-
-    if impl_ref.elem_size != elem_size as usize {
-        eprintln!("pith: list element size mismatch");
-        return false;
-    }
-    if elem_size == 8 {
-        crate::perf_count(&crate::PERF_LIST_GET_ELEM8, 1);
-    } else {
-        crate::perf_count(&crate::PERF_LIST_GET_ELEM_OTHER, 1);
-    }
-
-    match impl_ref.get_value(index as usize) {
-        Some(value) => {
-            if elem_size == 8 {
-                // SAFETY: Caller guarantees `out` is writable for 8 bytes.
-                unsafe { std::ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), out, 8) };
-            } else if let Some(elem_data) = impl_ref.elements.get(index as usize) {
-                // SAFETY: Caller guarantees `out` is writable for `elem_size == elem_data.len()` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(elem_data.as_ptr(), out, elem_data.len()) };
-            } else {
-                return false;
-            }
-
-            // Reads borrow: the element stays in the list with its count,
-            // and the caller retains only if it keeps the value.
-            true
-        }
-        None => false,
-    }
-}
-
-/// Get element at index (copies to out buffer)
-///
-/// Returns true if successful, false if index out of bounds
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_get(
-    list: PithList,
-    index: i64,
-    elem_size: i64,
-    out: *mut u8,
-) -> bool {
-    if out.is_null() {
-        return false;
-    }
-
-    // SAFETY: `with_list_ref` validates `list`; `out` is writable for `elem_size` bytes.
-    unsafe {
-        with_list_ref(list, |impl_ref| {
-            list_get_bytes_impl(impl_ref, index, elem_size, out)
-        })
-    }
-    .unwrap_or(false)
 }

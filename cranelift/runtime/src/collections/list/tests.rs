@@ -104,9 +104,9 @@ fn an_identity_word_across_a_page_is_answered_by_the_registry() {
     }
     // not registered, so not a list, whatever its words say
     assert!(!is_list_ptr(at as *const ()));
-    handle_registry::register(at as *const (), HandleKind::List);
+    handle_registry::register(at as *const ());
     assert!(is_list_ptr(at as *const ()));
-    handle_registry::unregister(at as *const (), HandleKind::List);
+    handle_registry::unregister(at as *const ());
     assert!(!is_list_ptr(at as *const ()));
 }
 

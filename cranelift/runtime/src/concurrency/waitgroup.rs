@@ -64,9 +64,7 @@ fn wait_state<'a>(
     // holding the re-acquired waitgroup lock, which is safe: a stop that
     // parks us there stops only mutators, and the collection pass itself
     // never takes a waitgroup lock.
-    let _native = crate::cycle::native_bracket();
-    cvar.wait(state)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::wait_native(cvar, state)
 }
 
 /// wake every green task parked in `wait()` so it re-checks the counter. paired

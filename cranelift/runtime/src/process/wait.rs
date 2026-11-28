@@ -3,7 +3,6 @@
 use super::{exit_code, process_handles};
 use crate::blocking;
 use crate::fdio;
-use crate::handle_registry::{self, HandleKind};
 use crate::netpoll;
 use std::os::unix::io::RawFd;
 #[cfg(test)]
@@ -63,7 +62,7 @@ fn watch_pid(_pid: u32) -> Option<RawFd> {
 /// must not hold it: a task parked with the registry locked would wedge every
 /// other process call on that worker, and at one worker that is a deadlock.
 fn exit_state(handle: i64) -> ExitState {
-    let mut handles = process_handles().lock();
+    let mut handles = crate::sync::lock(process_handles());
     let Some(entry) = handles.get_mut(&handle) else {
         return ExitState::Unknown;
     };
@@ -123,7 +122,7 @@ fn wait_off_green(handle: i64) -> i64 {
 /// `poll_until_exit` which releases the lock between checks.
 fn reap(handle: i64) -> i64 {
     {
-        let mut handles = process_handles().lock();
+        let mut handles = crate::sync::lock(process_handles());
         let Some(entry) = handles.get_mut(&handle) else {
             return -1;
         };
@@ -144,7 +143,7 @@ fn reap(handle: i64) -> i64 {
 pub(super) fn poll_until_exit(handle: i64) -> i64 {
     loop {
         {
-            let mut handles = process_handles().lock();
+            let mut handles = crate::sync::lock(process_handles());
             let Some(entry) = handles.get_mut(&handle) else {
                 return -1;
             };
@@ -165,7 +164,7 @@ pub(super) fn poll_until_exit(handle: i64) -> i64 {
 /// else until the child exits.
 #[no_mangle]
 pub extern "C" fn pith_process_wait(handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(handle, HandleKind::Process) {
+    if handle <= 0 {
         return -1;
     }
     // off a green task there is no worker to keep free and blocking is what an

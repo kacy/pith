@@ -705,3 +705,19 @@ mod tests {
         assert_eq!(words, snapshot);
     }
 }
+
+fn fnv1a_impl(bytes: &[u8]) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
+/// 64-bit FNV-1a hash of a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_fnv1a(s: *const i8) -> i64 {
+    // SAFETY: `s` is null or a valid null-terminated C string for this call.
+    unsafe { crate::ffi_util::with_cstr_bytes(s, fnv1a_impl) }.unwrap_or(0)
+}

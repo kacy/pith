@@ -3,8 +3,7 @@
 use super::{set_magic_ok, set_magic_ok_for, with_set_mut_handle, with_set_ref_handle, PithSet, SetImpl};
 
 /// Release set and free memory
-#[no_mangle]
-pub unsafe extern "C" fn pith_set_release(set: PithSet) {
+pub(crate) unsafe fn pith_set_release(set: PithSet) {
     // SAFETY: `set_magic_ok_for` validates alignment and magic word.
     if !unsafe { set_magic_ok_for(set.ptr as *const (), crate::quarantine::Op::Release) } {
         return;
@@ -114,17 +113,4 @@ unsafe fn drop_set_shell(ptr: *mut SetImpl) {
         let magic = std::ptr::addr_of_mut!((*ptr).magic);
         crate::quarantine::free_box(ptr, magic, crate::quarantine::Kind::Set);
     }
-}
-/// Destructor for set elements in collections
-///
-/// Called by cycle collector when freeing cyclic set objects
-#[no_mangle]
-pub extern "C" fn pith_set_destructor(ptr: *mut u8) {
-    if ptr.is_null() {
-        return;
-    }
-
-    let set = ptr as *const PithSet;
-    // SAFETY: Caller guarantees `ptr` points to a valid `PithSet`.
-    unsafe { pith_set_release(*set) };
 }

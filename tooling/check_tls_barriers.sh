@@ -43,9 +43,8 @@ fi
 # runtime's own accessors first; then the collection pass, which runs on a
 # plain thread that never resumes a coroutine; then the stack guard's
 # per-thread setup, which runs at thread start before any coroutine; then
-# std's and parking_lot's
-# own frames, which block the os thread and return without ever suspending
-# a coroutine. a path is matched against the mangled symbol as its sequence
+# std's own frames, which block the os thread and return without ever
+# suspending a coroutine. a path is matched against the mangled symbol as its sequence
 # of length-prefixed segments (`12pith_runtime12runtime_core14pool_slot_slow`),
 # which is how both the legacy and the v0 mangling spell a path, so this
 # works whichever the toolchain emits. the length prefix makes each segment
@@ -74,9 +73,7 @@ std::sys::thread_local
 std::sync::once
 std::thread
 std::rt
-std::panicking::panic_count
-parking_lot
-lock_api'
+std::panicking::panic_count'
 
 # the regex for one allowed path: each segment as `<len><ident>`, in order,
 # anything between. the legacy mangling spells a trait-impl path inside one
@@ -156,7 +153,7 @@ while IFS=$'\t' read -r fn sym insn; do
 done <<<"$materialized"
 
 if [ $fail -ne 0 ]; then
-    echo "a frame outside the accessors holds a thread-local address; see the accessor block in green.rs" >&2
+    echo "a frame outside the accessors holds a thread-local address; see the accessor block in concurrency/green/mod.rs" >&2
     exit 1
 fi
 if [ "$seen" -eq 0 ]; then

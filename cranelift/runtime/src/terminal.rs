@@ -114,7 +114,7 @@ pub extern "C" fn pith_term_raw_enter(fd: i64) -> i64 {
     }
     if !ATEXIT_ARMED.swap(true, Ordering::SeqCst) {
         // SAFETY: registering a plain extern "C" hook; atexit accepts exactly
-        // this (see green.rs and perf.rs for the precedent).
+        // this (see concurrency/green/mod.rs and perf.rs for the precedent).
         unsafe { libc::atexit(restore_at_exit) };
     }
     1

@@ -127,12 +127,9 @@ pub unsafe extern "C" fn pith_rename_file(from: *const i8, to: *const i8) -> i64
     )
 }
 
-/// Read entire file contents as a C string
-/// Returns null pointer on error. Caller must free with pith_free.
-///
-/// # Safety
-/// path must be a valid null-terminated C string
-/// read a whole file as text, `None` if it cannot be read or is not utf-8.
+/// Read a whole file as UTF-8 text, returning `None` on I/O or UTF-8 failure.
+/// (The exported `pith_read_file` wraps the result in a refcounted cstring
+/// released with `pith_cstring_release`.)
 fn read_file_text_at(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
@@ -355,4 +352,18 @@ pub unsafe extern "C" fn pith_list_dir(path: *const i8) -> i64 {
         unsafe { pith_list_push_value_owned(list, cstr) };
     }
     list.ptr as i64
+}
+
+/// Legacy alias for `pith_write_file` (returns 1 on success, 0 on failure).
+#[no_mangle]
+pub unsafe extern "C" fn pith_fs_write(path: *const i8, content: *const i8) -> i64 {
+    // SAFETY: Both pointers are null or valid null-terminated C strings.
+    unsafe { pith_write_file(path, content) }
+}
+
+/// Legacy alias for `pith_dir_exists`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_is_dir(path: i64) -> i64 {
+    // SAFETY: `path` is null or a valid null-terminated C string.
+    unsafe { pith_dir_exists(path as *const i8) }
 }

@@ -119,11 +119,7 @@ pub(super) fn block_on_channel<'a>(
             // that is safe because a stop that parks us there stops only
             // mutators, and the collection pass itself never takes a channel
             // lock.
-            let mut state = {
-                let _native = crate::cycle::native_bracket();
-                cvar.wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            };
+            let mut state = crate::sync::wait_native(cvar, state);
             match role {
                 Role::Sender => state.os_senders_waiting -= 1,
                 Role::Receiver => state.os_receivers_waiting -= 1,

@@ -1,43 +1,56 @@
 //! Core Pith runtime primitives: allocator helpers, refcounted C strings,
 //! closures, structs & weak references, per-thread object pools, TLS globals,
-//! test harness, and scalar/display builtins.
+//! and scalar/display builtins.
 
 use std::alloc::{alloc, Layout};
 use std::sync::atomic::AtomicU32;
 
 pub(crate) mod closure;
 pub(crate) mod cstring;
+pub(crate) mod cstring_ops;
 pub(crate) mod pool;
 pub(crate) mod primitives;
 pub(crate) mod struct_rc;
-pub(crate) mod test_harness;
+pub(crate) mod struct_weak;
 pub(crate) mod tls;
 #[cfg(test)]
 mod tests;
 
 pub use closure::*;
 pub use cstring::*;
+pub use cstring_ops::*;
 pub use primitives::*;
 pub use struct_rc::*;
-pub use test_harness::*;
+pub use struct_weak::*;
 pub use tls::*;
+
+/// Runtime error trap codes emitted by `cranelift/codegen` into `pith_runtime_error`.
+pub const ERR_DIV_ZERO: i64 = 1;
+pub const ERR_DIV_OVERFLOW: i64 = 2;
+pub const ERR_ALLOC_FAILED: i64 = 3;
+pub const ERR_INVALID_LAYOUT: i64 = 4;
+pub const ERR_UNRESOLVED_CALL: i64 = 5;
+pub const ERR_VALUE_ON_NONE: i64 = 6;
+pub const ERR_INT_OVERFLOW: i64 = 7;
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
     let message = match code {
-        1 => "division by zero",
-        2 => "integer division overflow",
-        3 => "allocation failed",
-        4 => "invalid allocation layout",
-        5 => "call to a function the compiler could not resolve — a compiler bug, not a problem in your program",
-        6 => "value() on none",
-        7 => "integer overflow",
+        ERR_DIV_ZERO => "division by zero",
+        ERR_DIV_OVERFLOW => "integer division overflow",
+        ERR_ALLOC_FAILED => "allocation failed",
+        ERR_INVALID_LAYOUT => "invalid allocation layout",
+        ERR_UNRESOLVED_CALL => {
+            "call to a function the compiler could not resolve — a compiler bug, not a problem in your program"
+        }
+        ERR_VALUE_ON_NONE => "value() on none",
+        ERR_INT_OVERFLOW => "integer overflow",
         _ => "runtime error",
     };
     // a failed allocation and a compiler bug stop the program wherever they
     // happen. the rest are program errors, which an isolated call (an http
     // handler, a grpc method) survives: see `failure`.
-    if matches!(code, 3..=5) {
+    if matches!(code, ERR_ALLOC_FAILED..=ERR_UNRESOLVED_CALL) {
         eprintln!("pith runtime error: {message}");
         // panic-guard: the compiler's runtime-error trap for conditions no caller can recover from.
         std::process::exit(1);
@@ -83,15 +96,6 @@ pub(crate) fn count_release(count: &AtomicU32) -> u32 {
     count.fetch_sub(1, Ordering::Release)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pith_free(ptr: *mut i8) {
-    use std::alloc::Layout;
-
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` was allocated with `Layout::new::<u8>()`.
-        unsafe { std::alloc::dealloc(ptr as *mut u8, Layout::new::<u8>()) };
-    }
-}
 #[no_mangle]
 pub extern "C" fn pith_second(_a: i64, b: i64) -> i64 {
     b

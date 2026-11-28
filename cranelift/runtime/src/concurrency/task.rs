@@ -42,21 +42,20 @@
 //! about *when the handle should stop resolving*, matching green, not about
 //! memory safety.
 
+//! ## lock ordering
+//!
+//! `TASKS` (the global slab lock) and each task's `TaskShared` mutex are never
+//! nested: every operation copies out the `Arc` under `TASKS`, drops `TASKS`,
+//! and only then locks `TaskShared` (or joins the thread).
+
 use super::scheduler::{make_handle, split_handle, GEN_MASK};
-use crate::handle_registry::{self, HandleKind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-static TASKS: std::sync::OnceLock<Mutex<Slab>> = std::sync::OnceLock::new();
-
-fn tasks() -> &'static Mutex<Slab> {
-    TASKS.get_or_init(|| Mutex::new(Slab::new()))
-}
+static TASKS: LazyLock<Mutex<Slab>> = LazyLock::new(|| Mutex::new(Slab::new()));
 
 fn lock_tasks() -> MutexGuard<'static, Slab> {
-    tasks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::lock(&TASKS)
 }
 
 fn lock_shared(lock: &Mutex<TaskShared>) -> MutexGuard<'_, TaskShared> {
@@ -67,8 +66,7 @@ fn wait_shared<'a>(
     cvar: &Condvar,
     state: MutexGuard<'a, TaskShared>,
 ) -> MutexGuard<'a, TaskShared> {
-    cvar.wait(state)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::wait(cvar, state)
 }
 
 struct TaskState {
@@ -282,7 +280,6 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
         finished: false,
     });
     let task_handle = make_handle(index, generation);
-    handle_registry::register_id(task_handle, HandleKind::Task);
 
     // the task thread moves reference counts, so it is a mutator the cycle
     // collector must be able to stop. its slot is created and registered here,
@@ -314,18 +311,14 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
         // `finish_task` reclaim: reclaim our slot now if we were detached, else
         // record that we finished so a later detach reclaims immediately. done
         // outside the shared lock; the slab lock is a separate, un-nested lock.
-        if let Some(handle) = lock_tasks().mark_finished_and_maybe_reclaim(index, generation) {
-            handle_registry::unregister_id(handle, HandleKind::Task);
-        }
+        let _ = lock_tasks().mark_finished_and_maybe_reclaim(index, generation);
     });
 
     let join_handle = match spawned {
         Ok(handle) => handle,
         Err(_) => {
             crate::cycle::abandon_mutator_slot(cycle_slot_on_err);
-            if lock_tasks().reclaim(index, generation) {
-                handle_registry::unregister_id(task_handle, HandleKind::Task);
-            }
+            lock_tasks().reclaim(index, generation);
             return 0;
         }
     };
@@ -373,9 +366,6 @@ pub unsafe extern "C" fn pith_await(task_handle: i64) -> i64 {
 /// after the first or alongside it, and an await of a stale/garbage one,
 /// safely return 0.
 pub(crate) fn os_thread_await(task_handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(task_handle, HandleKind::Task) {
-        return 0;
-    }
     let Some((index, generation)) = split_handle(task_handle) else {
         return 0;
     };
@@ -428,9 +418,7 @@ pub(crate) fn os_thread_await(task_handle: i64) -> i64 {
     // the reclaim is generation-gated, so if the task was already reclaimed (it
     // was detached, or another awaiter of the same handle beat us) this is a safe
     // no-op and we skip the unregister.
-    if lock_tasks().reclaim(index, generation) {
-        handle_registry::unregister_id(task_handle, HandleKind::Task);
-    }
+    lock_tasks().reclaim(index, generation);
     result
 }
 
@@ -444,9 +432,6 @@ pub extern "C" fn pith_task_is_done(task_handle: i64) -> i64 {
 /// Poll an os-thread task's done flag. A stale or garbage handle reports "not
 /// done" (0) rather than reading a reused slot.
 pub(crate) fn os_thread_is_done(task_handle: i64) -> i64 {
-    if !handle_registry::is_valid_id(task_handle, HandleKind::Task) {
-        return 0;
-    }
     let Some((index, generation)) = split_handle(task_handle) else {
         return 0;
     };
@@ -477,15 +462,10 @@ pub extern "C" fn pith_task_detach(task_handle: i64) {
 /// invalidated at the same point on both backends. a stale or invalid handle is a
 /// no-op.
 pub(crate) fn os_thread_detach(task_handle: i64) {
-    if !handle_registry::is_valid_id(task_handle, HandleKind::Task) {
-        return;
-    }
     let Some((index, generation)) = split_handle(task_handle) else {
         return;
     };
-    if let Some(handle) = lock_tasks().detach(index, generation) {
-        handle_registry::unregister_id(handle, HandleKind::Task);
-    }
+    let _ = lock_tasks().detach(index, generation);
 }
 
 #[cfg(test)]

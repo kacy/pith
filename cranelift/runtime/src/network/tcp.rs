@@ -239,7 +239,7 @@ pub extern "C" fn pith_tcp_peer_address(conn: i64) -> *mut i8 {
     use std::os::unix::io::FromRawFd;
 
     let address = socket(conn).and_then(|guard| {
-        // the guard keeps the descriptor open, and ManuallyDrop leaves it open
+        // SAFETY: `guard` keeps `guard.fd()` open and `ManuallyDrop` ensures it is not closed.
         let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(guard.fd()) });
         stream.peer_addr().ok()
     });

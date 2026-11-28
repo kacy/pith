@@ -610,7 +610,7 @@ A value may cross only when nothing else holds what it holds:
   of a function whose result holds no buffer of its arguments, of a global or
   of anything the checker cannot follow. `Box(items: xs)` holds `xs`, and so
   does the result of a function that returns its parameter or builds a struct
-  around it. A copy is fresh as far as it copies: `copy_list` of a
+  around it. A copy is fresh as far as it copies: `.copy()` (or `copy_list`) of a
   `List[Int]` is fresh, while a copy of a `List[List[Int]]` shares the inner
   lists.
 - A local is moved when the scope does not use it again and nothing else
@@ -1192,7 +1192,7 @@ accessor on it (`get`, `first`, `last`, `unwrap`, `unwrap_or`, `expect`,
 parameters when a guarded value is passed in. A value that holds a guarded
 buffer some other way, such as a struct a call builds around it, may not
 leave the block either. Storing such a value back under the same guard
-(`rooms[name] = room`) is not an escape. A copy (`list.slice(0,
+(`rooms[name] = room`) is not an escape. A copy (`list.copy()`, `list.slice(0,
 list.len())`, or `copy_list` of a list whose elements hold no buffer) is a
 new buffer and may leave.
 

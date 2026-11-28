@@ -70,7 +70,7 @@ garbage handle does.
 
 ## What close does
 
-`pith_channel_close` (`cranelift/runtime/src/concurrency/channel.rs`) sets
+`pith_channel_close` (`cranelift/runtime/src/concurrency/channel/mod.rs`) sets
 `state.closed`, publishes `closed_flag`, clears any rendezvous
 `pending_value`, then `notify_all`s both condvars and drains both green waiter
 lists. A woken caller re-checks and returns a failure or a `none`:

@@ -21,13 +21,13 @@ never stops the process on its own.
 
 | Error | Raised by |
 |---|---|
-| Division by zero, integer division overflow, `.value()` on none (and integer overflow, code 7) | `pith_runtime_error(code)` in `runtime_core.rs`, called from the slow block the codegen emits beside a checked `div`/`mod` (`emit_checked_int_div_or_mod` in `ir_consumer.rs`) and from the none check |
+| Division by zero, integer division overflow, `.value()` on none (and integer overflow, code 7) | `pith_runtime_error(code)` in `runtime_core/mod.rs`, called from the slow block the codegen emits beside a checked `div`/`mod` (`emit_checked_int_div_or_mod` in `ir_consumer/arith.rs`) and from the none check |
 | Integer overflow in `+`, `-`, `*`, a narrow-type op, an integer conversion or a shift count | The trap instruction the codegen emits on the overflow path, which the SIGILL handler in `overflow_trap.rs` turns into `pith_runtime_error(7)` |
-| Integer overflow in `abs` and `Float.to_int`, and `to_int` on NaN | `pith_abs` and `pith_float_to_int` in `runtime_core.rs` |
-| `xs[i]` and `xs[i] = v` out of range | `strict_index_out_of_bounds` and `strict_store_out_of_bounds` in `collections/list.rs`. The codegen inlines the in-bounds case (`inline_list_get_value_strict`) and calls `pith_list_get_value_strict` and the strict stores only on the slow path |
-| `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map.rs` |
-| `s[i]` and `b[i]` out of range | `pith_cstring_char_at_strict` in `string_list.rs`, `pith_bytes_get_strict` in `bytes.rs` (the latter also inlined, `inline_bytes_get_strict`) |
-| `substring` cutting a character in half | `report_split` in `string_list.rs` |
+| Integer overflow in `abs` and `Float.to_int`, and `to_int` on NaN | `pith_abs` and `pith_float_to_int` in `runtime_core/primitives.rs` |
+| `xs[i]` and `xs[i] = v` out of range | `strict_index_out_of_bounds` in `collections/list/read.rs` and `strict_store_out_of_bounds` in `collections/list/write.rs`. The codegen inlines the in-bounds case (`inline_list_get_value_strict` in `ir_consumer/fast_paths/list.rs`) and calls `pith_list_get_value_strict` and the strict stores only on the slow path |
+| `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map/ops.rs` |
+| `s[i]` and `b[i]` out of range | `pith_cstring_char_at_strict` in `strings/mod.rs`, `pith_bytes_get_strict` in `bytes/ops.rs` (the latter also inlined via `inline_bytes_get_strict` in `ir_consumer/fast_paths/bytes.rs`) |
+| `substring` cutting a character in half | `report_split` in `strings/mod.rs` |
 
 The other `exit(1)` sites in the runtime stay as they are: a failed
 allocation, an invalid layout, a call the compiler could not resolve (codes

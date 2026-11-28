@@ -48,11 +48,15 @@ for line_index in 0..lines.len():
     process_line(lines[line_index])
 ```
 
-When you need the element and its position, `for` gives you both:
+When you need the element and its position, or a map's key and value together,
+`for` gives you both:
 
 ```pith
 for line, line_index in lines:
     print("{line_index + 1}: {line}")
+
+for key, value in settings:
+    print("{key}={value}")
 ```
 
 Keep `while` for loops that do not step one element at a time, such as a
@@ -426,14 +430,10 @@ fn should_skip_line(line: String) -> Bool:
     return line[0] == "#"
 
 fn parse_setting_line(line: String, line_number: Int) -> ParseResult:
-    equals_position := line.index_of("=")
-    if equals_position < 0:
-        message := "line {line_number}: missing '=' in setting"
-        return ParseResult(is_error: true, key: "", value: "", error_message: message)
-
-    setting_key := line.substring(0, equals_position).trim()
-    setting_value := line.substring(equals_position + 1, line.len()).trim()
-    return ParseResult(is_error: false, key: setting_key, value: setting_value, error_message: "")
+    if let pair = line.split_once("="):
+        return ParseResult(is_error: false, key: pair.0.trim(), value: pair.1.trim(), error_message: "")
+    message := "line {line_number}: missing '=' in setting"
+    return ParseResult(is_error: true, key: "", value: "", error_message: message)
 ```
 
 The example demonstrates descriptive names, small functions with one job each,

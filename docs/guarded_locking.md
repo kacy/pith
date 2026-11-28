@@ -118,7 +118,8 @@ fn store_document(handle: Int, text: String):
 The block is an ordinary block. `return`, `break`, `continue`, a `!` that
 propagates and falling off the end all unlock. That is the same shape as
 `defer`, which the emitter already lowers statically at each exit, loops
-included (`ir_defer_loop_base_stack` in self-host/ir_emitter_core.pith), so
+included (`ir_defer_loop_base_stack` in `self-host/ir_state.pith` /
+`self-host/ir_lower.pith`), so
 `locked m:` lowers to `m.lock()`, the body, and `m.unlock()` on each exit
 edge. No runtime machinery is added.
 

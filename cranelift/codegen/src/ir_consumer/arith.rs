@@ -7,6 +7,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
 use cranelift_module::FuncId;
+use pith_runtime::abi::{ERR_DIV_OVERFLOW, ERR_DIV_ZERO, ERR_INT_OVERFLOW};
 use std::collections::HashMap;
 
 pub(super) fn emit_bits_op(builder: &mut FunctionBuilder<'_>, op: &str, a: Value, b: Value) -> Value {
@@ -59,9 +60,8 @@ pub(super) fn emit_int_fit(builder: &mut FunctionBuilder<'_>, x: Value, lo: i64,
 }
 
 
-/// The trap code an integer overflow raises; any nonzero user code works,
-/// since the runtime reads the faulting instruction rather than the code.
-pub(super) const OVERFLOW_TRAP_CODE: u8 = 7;
+/// The trap code an integer overflow raises; matches `pith_runtime::abi::ERR_INT_OVERFLOW`.
+pub(super) const OVERFLOW_TRAP_CODE: u8 = ERR_INT_OVERFLOW as u8;
 
 /// The plain opcode behind a checked or exact one (`addc` -> `add`, `uaddc`
 /// -> `add`, `addnsw` -> `add`), or the opcode itself. A checked op on a
@@ -276,7 +276,8 @@ pub(super) fn emit_checked_int_div_or_mod(
         .brif(zero_divisor, zero_error, &[], after_zero_check, &[]);
 
     builder.switch_to_block(zero_error);
-    let zero_result = emit_runtime_error_value(codegen, builder, func_ref_cache, runtime_funcs, 1)?;
+    let zero_result =
+        emit_runtime_error_value(codegen, builder, func_ref_cache, runtime_funcs, ERR_DIV_ZERO)?;
     jump_with_i64_arg(builder, done, zero_result);
 
     builder.switch_to_block(after_zero_check);
@@ -298,8 +299,13 @@ pub(super) fn emit_checked_int_div_or_mod(
         .brif(overflows, overflow_error, &[], calculate, &[]);
 
     builder.switch_to_block(overflow_error);
-    let overflow_result =
-        emit_runtime_error_value(codegen, builder, func_ref_cache, runtime_funcs, 2)?;
+    let overflow_result = emit_runtime_error_value(
+        codegen,
+        builder,
+        func_ref_cache,
+        runtime_funcs,
+        ERR_DIV_OVERFLOW,
+    )?;
     jump_with_i64_arg(builder, done, overflow_result);
 
     builder.switch_to_block(calculate);

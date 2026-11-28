@@ -1,14 +1,9 @@
-//! The string entry points in string_list.rs, utility.rs, string.rs and the
-//! substring search behind them, called with arbitrary bytes and arbitrary
-//! (negative, huge, off-by-one) indexes, each checked against a plain
-//! slice-based model.
+//! The string entry points in `strings/` and the substring search behind them,
+//! called with arbitrary bytes and arbitrary (negative, huge, off-by-one)
+//! indexes, each checked against a plain slice-based model.
 #![no_main]
 
 use pith_runtime::collections::list::{pith_list_get_value, pith_list_len, pith_list_release_handle, PithList};
-use pith_runtime::string::{
-    pith_string_contains, pith_string_ends_with, pith_string_len, pith_string_new, pith_string_release,
-    pith_string_starts_with, pith_string_substring, pith_string_trim, PithString,
-};
 use pith_runtime_fuzz::{cstr_vec, fuzz_target, take_cstr, Input, PStr};
 
 /// The most bytes a call may be asked to produce. Past this a padding or a
@@ -99,26 +94,12 @@ unsafe fn take_list(handle: i64) -> Vec<Vec<u8>> {
     strings
 }
 
-unsafe fn pstring_bytes(s: PithString) -> Vec<u8> {
-    let len = pith_string_len(s);
-    if len <= 0 {
-        return Vec::new();
-    }
-    std::slice::from_raw_parts(s.ptr, len as usize).to_vec()
-}
-
-unsafe fn take_pstring(s: PithString) -> Vec<u8> {
-    let bytes = pstring_bytes(s);
-    pith_string_release(s);
-    bytes
-}
-
 fuzz_target!(|data| {
     let mut input = Input::new(data);
     let op = input.byte();
     let kind = input.byte();
     unsafe {
-        match op % 13 {
+        match op % 12 {
             0 => {
                 let text = input.chunk();
                 let a = input.index(text.len());
@@ -287,40 +268,10 @@ fuzz_target!(|data| {
                     assert_eq!(got.chars().count(), width);
                 }
             }
-            11 => {
-                // the struct-shaped strings of string.rs
-                let text = input.chunk();
-                let a = input.index(text.len());
-                let b = input.index(text.len());
-                let needle = input.rest();
-                let s = pith_string_new(text.as_ptr(), text.len() as i64);
-                let n = pith_string_new(needle.as_ptr(), needle.len() as i64);
-                let sc = pstring_bytes(s);
-                let nc = pstring_bytes(n);
-                match std::str::from_utf8(text) {
-                    Ok(_) => assert_eq!(sc, text),
-                    Err(_) => assert!(sc.is_empty()),
-                }
-                let sub = take_pstring(pith_string_substring(s, a, b));
-                let want = std::str::from_utf8(&sc)
-                    .ok()
-                    .filter(|_| a >= 0 && b <= sc.len() as i64 && a < b)
-                    .and_then(|t| t.get(a as usize..b as usize))
-                    .map(|t| t.as_bytes().to_vec())
-                    .unwrap_or_default();
-                assert_eq!(sub, want);
-                let trimmed = take_pstring(pith_string_trim(s));
-                assert_eq!(trimmed, std::str::from_utf8(&sc).unwrap_or("").trim().as_bytes());
-                assert_eq!(pith_string_contains(s, n), find_from(&sc, &nc, 0).is_some());
-                assert_eq!(pith_string_starts_with(s, n), sc.starts_with(&nc));
-                assert_eq!(pith_string_ends_with(s, n), sc.ends_with(&nc));
-                pith_string_release(s);
-                pith_string_release(n);
-            }
             _ => {
                 let s = PStr::new(input.rest(), kind);
                 let c = s.content();
-                assert_eq!(pith_runtime::string::pith_cstring_len(s.ptr()), c.len() as i64);
+                assert_eq!(pith_runtime::pith_cstring_len(s.ptr()), c.len() as i64);
                 let copy = pith_runtime::pith_strdup(s.ptr());
                 assert_eq!(take_cstr(copy), Some(c));
             }

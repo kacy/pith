@@ -2,6 +2,7 @@
 //! tuple virtualization, and untyped float/string register kind inference.
 
 use super::super::arith::plain_arith_op;
+use crate::runtime_imports::{runtime_param_is_float, runtime_returns_float};
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
@@ -149,11 +150,10 @@ pub(in crate::ir_consumer) fn is_sanctioned_opt_use(parts: &[&str], i: usize) ->
 // numeric token equal to a candidate register that sits outside a sanctioned
 // position disqualifies it, so an escaping optional (`.get(i)` stored in a
 // variable, passed on, returned) always takes the real runtime call.
-pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(body_lines: &[&str]) -> HashSet<usize> {
+pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(tokenized: &[Vec<&str>]) -> HashSet<usize> {
     let mut candidates: HashMap<usize, u32> = HashMap::new();
-    for line in body_lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if is_unpackable_opt_def(&parts) {
+    for parts in tokenized {
+        if is_unpackable_opt_def(parts) {
             if let Ok(r) = parts[1].parse::<usize>() {
                 *candidates.entry(r).or_insert(0) += 1;
             }
@@ -164,14 +164,13 @@ pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(body_lines: &[&str]) -> H
     if candidates.is_empty() {
         return HashSet::new();
     }
-    for line in body_lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+    for parts in tokenized {
         if parts.is_empty() || parts[0].starts_with(';') {
             continue;
         }
         for (i, tok) in parts.iter().enumerate() {
             let Ok(r) = tok.parse::<usize>() else { continue };
-            if candidates.contains_key(&r) && !is_sanctioned_opt_use(&parts, i) {
+            if candidates.contains_key(&r) && !is_sanctioned_opt_use(parts, i) {
                 candidates.remove(&r);
             }
         }
@@ -185,14 +184,15 @@ pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(body_lines: &[&str]) -> H
 /// result of a float instruction is a float. A parameter is a float when its
 /// param line says `float`; one whose line names no kind (e.g. a lambda
 /// parameter) is inferred as float only when a register loaded from it is
-/// directly consumed by a float operation or a float-taking runtime call, so
-/// an Int parameter in a lambda that also touches Floats is never poisoned.
+/// directly consumed by a float operation or a float-taking runtime call
+/// (queried directly from the ABI table in `runtime_imports`), so an Int
+/// parameter in a lambda that also touches Floats is never poisoned.
 /// Then three rounds propagate the kind through loads, float-typed consumers,
 /// integer-spelled arithmetic on a float operand, and stores.
 pub(in crate::ir_consumer) fn scan_float_vars(
     param_names: &[String],
     param_kinds: &[String],
-    body_lines: &[&str],
+    tokenized: &[Vec<&str>],
 ) -> HashSet<String> {
     let mut float_vars: HashSet<String> = HashSet::new();
     let mut float_source_regs: HashSet<usize> = HashSet::new();
@@ -211,12 +211,8 @@ pub(in crate::ir_consumer) fn scan_float_vars(
         }
     }
 
-    let parsed: Vec<Vec<&str>> = body_lines
-        .iter()
-        .map(|l| l.split_whitespace().collect())
-        .collect();
     let mut reg_from_param: HashMap<usize, &str> = HashMap::new();
-    for p in &parsed {
+    for p in tokenized {
         if p.is_empty() {
             continue;
         }
@@ -227,18 +223,15 @@ pub(in crate::ir_consumer) fn scan_float_vars(
                 }
             }
             "call" if p.len() >= 5 => {
-                if p[3] == "float"
-                    || matches!(
-                        p[2],
-                        "int_to_float"
-                            | "pith_int_to_float"
-                            | "bits_to_float"
-                            | "pith_bits_to_float"
-                    )
-                {
+                if p[3] == "float" || runtime_returns_float(p[2]) {
                     if let Ok(r) = p[1].parse::<usize>() {
                         float_source_regs.insert(r);
                     }
+                }
+            }
+            "callc" | "calli" if p.len() >= 5 && p[3] == "float" => {
+                if let Ok(r) = p[1].parse::<usize>() {
+                    float_source_regs.insert(r);
                 }
             }
             "rcall" if p.len() >= 6 && p[4] == "float" => {
@@ -269,43 +262,9 @@ pub(in crate::ir_consumer) fn scan_float_vars(
         }
     }
 
-    let takes_float_arg = |fname: &str, arg_pos: usize| -> bool {
-        matches!(
-            (fname, arg_pos),
-            (
-                "float_to_string"
-                    | "pith_float_to_cstr"
-                    | "float_format"
-                    | "pith_float_format"
-                    | "float_to_int"
-                    | "pith_float_to_int"
-                    | "float_to_bits"
-                    | "pith_float_to_bits"
-                    | "sqrt"
-                    | "floor"
-                    | "ceil"
-                    | "round"
-                    | "sin"
-                    | "cos"
-                    | "tan"
-                    | "asin"
-                    | "acos"
-                    | "atan"
-                    | "log"
-                    | "log2"
-                    | "log10"
-                    | "exp"
-                    | "fabs"
-                    | "is_nan"
-                    | "is_inf",
-                0
-            ) | ("pow" | "atan2" | "fmin" | "fmax", 0 | 1)
-        )
-    };
-
     for _ in 0..3 {
         // a load of a float variable yields a float
-        for p in &parsed {
+        for p in tokenized {
             if p.len() >= 3 && p[0] == "load" {
                 if let Ok(r) = p[1].parse::<usize>() {
                     if float_vars.contains(p[2]) {
@@ -316,7 +275,7 @@ pub(in crate::ir_consumer) fn scan_float_vars(
         }
         // Infer unannotated params from direct float consumers, and propagate
         // float kind through integer-spelled arithmetic on a float operand.
-        for p in &parsed {
+        for p in tokenized {
             if p.is_empty() {
                 continue;
             }
@@ -369,7 +328,7 @@ pub(in crate::ir_consumer) fn scan_float_vars(
                     if let Ok(nargs) = p[4].parse::<usize>() {
                         for j in 0..nargs {
                             if let Some(tok) = p.get(5 + j) {
-                                if takes_float_arg(fname, j) {
+                                if runtime_param_is_float(fname, j) {
                                     if let Ok(r) = tok.parse::<usize>() {
                                         if let Some(&pname) = reg_from_param.get(&r) {
                                             float_vars.insert(pname.to_string());
@@ -385,7 +344,7 @@ pub(in crate::ir_consumer) fn scan_float_vars(
             }
         }
         // Store propagation
-        for p in &parsed {
+        for p in tokenized {
             if p.len() >= 3 && p[0] == "store" {
                 if let Ok(r) = p[2].parse::<usize>() {
                     if float_source_regs.contains(&r) {

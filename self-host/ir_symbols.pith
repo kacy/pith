@@ -5,12 +5,12 @@
 # ir_alias_registry onto ir_state and ir_types with zero *_with_state wrappers.
 
 from ast import Node, get_node, from_import_names, from_import_name_aliases, from_import_alias_receiver
-from checker import c_ident_is_shadowed_alias
+from checker import c_ident_is_shadowed_alias, decode_tid_list
 from types import get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_module_default_alias, ir_push_string, ir_root_items
-from ir_state import ir_import_renames, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_generic_method_owners, ir_generic_method_owner_param_counts, ir_generic_specialization_by_symbol, ir_generic_specialization_subst_tids
-from ir_types import ir_alias_target_node, ir_resolve_type_hint, ir_resolve_generic_type_node, ir_resolve_result_type_kind, ir_type_from_tid
+from ir_state import ir_current_module_path, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_generic_method_owners, ir_generic_method_owner_param_counts, ir_generic_specialization_by_symbol, ir_generic_specialization_subst_tids
+from ir_types import ir_alias_target_node, ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind, ir_type_from_tid
 
 # ===========================================================================
 # Static callee & module-alias resolution
@@ -49,12 +49,15 @@ pub fn ir_plain_method_name(name: String) -> String:
         return name.substring(1, name.len())
     return name
 
-## resolve a bare callee identifier through import renames and active generic module scope.
+## resolve a bare callee identifier through import renames, active generic module scope,
+## and the current module's own function table.
 pub fn ir_ident_callee(name: String) -> ResolvedCallee:
     if ir_import_renames.contains_key(name):
         return ResolvedCallee(ir_import_renames[name], true)
     if ir_active_generic_module_path.len() > 0 and ir_import_declares_function(ir_active_generic_module_path, name):
         return ResolvedCallee(ir_import_target_name(ir_active_generic_module_path, name), true)
+    if (ir_active_generic_module_path.len() == 0 or ir_active_generic_module_path == ir_current_module_path) and ir_local_func_names.contains_key(name):
+        return ResolvedCallee(ir_local_func_names[name], false)
     return ResolvedCallee(name, false)
 
 ## qualified symbol for a `mod.fn` field-access callee node, or "".
@@ -112,6 +115,8 @@ pub fn ir_capture_blocked_names() -> Map[String, Bool]:
     for name in ir_struct_names.keys():
         blocked.insert(name, true)
     for name in ir_func_returns.keys():
+        blocked.insert(name, true)
+    for name in ir_local_func_names.keys():
         blocked.insert(name, true)
     for name in ir_global_slot_names:
         blocked.insert(name, true)
@@ -187,27 +192,7 @@ pub fn ir_resolve_type_node(type_idx: Int) -> String:
         resolved := ir_resolve_type_node_with_subst(type_idx, ir_active_generic_params, ir_active_generic_concrete_types)
         if resolved.len() > 0:
             return resolved
-    tn := get_node(type_idx)
-    if tn.kind == "type":
-        target := ir_alias_target_node(type_idx)
-        if target != type_idx:
-            return ir_resolve_type_node(target)
-        return ir_resolve_type_hint(tn.value)
-    if tn.kind == "generic_type":
-        generic_type := ir_resolve_generic_type_node(tn)
-        if generic_type.len() > 0:
-            return generic_type
-        return ir_resolve_type_hint(tn.value)
-    if tn.kind == "result_type" and tn.children.len() > 0:
-        inner_type := ir_resolve_type_node(tn.children[0])
-        return ir_resolve_result_type_kind(inner_type)
-    if tn.kind == "optional_type" and tn.children.len() > 0:
-        return "tuple"
-    if tn.kind == "fn_type":
-        return "closure"
-    if tn.kind == "tuple_type":
-        return "tuple"
-    return ""
+    return ir_resolve_plain_type_node(type_idx)
 
 ## resolve a `Map[K, V]` annotation node's value-type kind, or "".
 pub fn ir_resolve_map_value_type_node(type_idx: Int) -> String:
@@ -447,12 +432,22 @@ pub fn ir_generic_owner_param_count(name: String) -> Int:
 pub fn ir_is_generic_method_name(name: String) -> Bool:
     return ir_generic_method_owners.contains_key(name)
 
+# qualify a specialization emitted by the current module so two modules
+# instantiating a third module's generic over same-named local structs keep
+# distinct symbols, without double-prefixing a generic this module declares.
+fn ir_qualify_spec_name(base_name: String, raw_spec: String) -> String:
+    if ir_current_module_path.len() == 0:
+        return raw_spec
+    if ir_generic_decl_module_paths.contains_key(base_name) and ir_generic_decl_module_paths[base_name] == ir_current_module_path:
+        return raw_spec
+    return ir_local_sym(raw_spec)
+
 ## request a kind-keyed generic specialization, returning its emitted symbol.
 pub fn ir_queue_generic_specialization(name: String, arg_types: List[String], ret_type: String) -> String:
     key := ir_generic_specialization_key(name, arg_types)
     if ir_generic_specialization_names.contains_key(key):
         return ir_generic_specialization_names[key]
-    spec_name := ir_generic_specialization_name(name, arg_types)
+    spec_name := ir_qualify_spec_name(name, ir_generic_specialization_name(name, arg_types))
     if ir_generic_specialization_by_symbol.contains_key(spec_name):
         return spec_name
     ir_generic_specialization_by_symbol.insert(spec_name, key)
@@ -513,7 +508,7 @@ pub fn ir_queue_generic_specialization_for_tids(name: String, tids: List[Int], r
     key := name + chr(9) + "tids" + chr(9) + spellings.join(chr(9))
     if ir_generic_specialization_names.contains_key(key):
         return ir_generic_specialization_names[key]
-    spec_name := ir_generic_specialization_symbol(name, spellings)
+    spec_name := ir_qualify_spec_name(name, ir_generic_specialization_symbol(name, spellings))
     if ir_generic_specialization_by_symbol.contains_key(spec_name):
         return spec_name
     ir_generic_specialization_by_symbol.insert(spec_name, key)
@@ -544,25 +539,6 @@ fn ir_generic_specialization_symbol(name: String, spellings: List[String]) -> St
 
 ## decode the comma-joined substitution tids recorded for a specialization key.
 pub fn ir_decode_generic_spec_subst_tids(key: String) -> List[Int]:
-    result: List[Int] := []
     if not ir_generic_specialization_subst_tids.contains_key(key):
-        return result
-    encoded := ir_generic_specialization_subst_tids[key]
-    if encoded.len() == 0:
-        return result
-    for part in encoded.split(","):
-        mut val := 0
-        mut neg := false
-        mut i := 0
-        if part.len() > 0 and part[0] == "-":
-            neg = true
-            i = 1
-        while i < part.len():
-            c := part[i]
-            if c >= "0" and c <= "9":
-                val = val * 10 + (ord(c) - 48)
-            i = i + 1
-        if neg:
-            val = 0 - val
-        result.push(val)
-    return result
+        return []
+    return decode_tid_list(ir_generic_specialization_subst_tids[key])

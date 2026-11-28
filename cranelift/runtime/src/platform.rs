@@ -72,8 +72,8 @@ pub extern "C" fn pith_time_nanos() -> i64 {
     start.elapsed().as_nanos() as i64
 }
 
-/// Read a line from stdin
-/// Returns C string. Caller must free with pith_free.
+/// Read a line from stdin, returning a refcounted C string (released with
+/// `pith_cstring_release`), or null on EOF / error.
 #[no_mangle]
 pub unsafe extern "C" fn pith_input() -> *mut i8 {
     use std::io::{self, BufRead};
@@ -288,9 +288,61 @@ pub(crate) fn format_time_utc(timestamp_ms: i64, fmt: &[u8]) -> String {
 }
 
 
+/// Get command-line arguments as a Pith list of C string pointers.
+#[no_mangle]
+pub unsafe extern "C" fn pith_args() -> crate::collections::list::PithList {
+    use crate::collections::list::{pith_list_new, pith_list_push_value};
+    use std::env;
+
+    // SAFETY: Allocates a fresh string-tagged list.
+    let list = unsafe { pith_list_new(8, 1) };
+
+    for arg in env::args() {
+        let arg_ptr = crate::pith_copy_bytes_to_cstring(arg.as_bytes());
+        // SAFETY: `list` is freshly allocated and `arg_ptr` is a valid heap cstring.
+        unsafe {
+            pith_list_push_value(list, arg_ptr as i64);
+            crate::pith_cstring_release(arg_ptr as *const i8);
+        }
+    }
+
+    list
+}
+
+/// Legacy alias for `pith_fmt_float`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_float_fixed(value: f64, decimals: i64) -> *mut i8 {
+    // SAFETY: Delegates directly to `pith_fmt_float`.
+    unsafe { pith_fmt_float(value, decimals) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_time_handles_the_strftime_subset() {
+        let f = |ms: i64, fmt: &str| format_time_utc(ms, fmt.as_bytes());
+        assert_eq!(f(0, "%Y-%m-%d %H:%M:%S"), "1970-01-01 00:00:00");
+        // 2024-02-29 13:45:07.089 utc, a leap day
+        let ms = 1_709_214_307_089;
+        assert_eq!(f(ms, "%Y-%m-%d %H:%M:%S"), "2024-02-29 13:45:07");
+        assert_eq!(f(ms, "%FT%T.%3fZ"), "2024-02-29T13:45:07.089Z");
+        assert_eq!(f(ms, "100%% at %H"), "100% at 13");
+        assert_eq!(f(ms, ""), "");
+        assert_eq!(f(ms, "%q %"), "%q %");
+        assert_eq!(f(ms, "zeit é %Y"), "zeit é 2024");
+        // before the epoch: one millisecond earlier is the last moment of 1969
+        assert_eq!(f(-1, "%F %T.%3f"), "1969-12-31 23:59:59.999");
+        assert_eq!(f(951_782_400_000, "%F"), "2000-02-29");
+        assert_eq!(f(4_107_542_400_000, "%F"), "2100-03-01");
+        unsafe {
+            let p = pith_format_time_fmt(0, b"%F\0".as_ptr() as *const i8);
+            assert_eq!(std::ffi::CStr::from_ptr(p).to_str().unwrap(), "1970-01-01");
+            let p = pith_format_time_fmt(0, std::ptr::null());
+            assert_eq!(std::ffi::CStr::from_ptr(p).to_str().unwrap(), "");
+        }
+    }
 
     // both random tests reseed the one process-global sequence, so they must
     // not interleave with each other (cargo runs tests concurrently).

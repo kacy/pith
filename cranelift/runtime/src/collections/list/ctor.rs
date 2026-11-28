@@ -1,7 +1,7 @@
 //! List constructors and literal builders.
 
 use super::{crosses_page, element_tag_from_code, identity_tag, ListImpl, PithList};
-use crate::handle_registry::{self, HandleKind};
+use crate::handle_registry;
 
 #[inline(always)]
 fn list_new_impl(elem_size: i64, type_tag: i32) -> PithList {
@@ -19,7 +19,7 @@ fn list_new_impl(elem_size: i64, type_tag: i32) -> PithList {
         (*slot).identity = id;
     }
     if crosses_page(ptr) {
-        handle_registry::register(ptr as *const (), HandleKind::List);
+        handle_registry::register(ptr as *const ());
     }
 
     PithList { ptr }

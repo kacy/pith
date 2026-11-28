@@ -26,17 +26,16 @@ use super::ir::ParsedIr;
 use super::{is_counted, kind_of_text};
 use std::collections::HashMap;
 
-/// constructors of containers that take no count of what is stored in them
-const UNTAGGED_CTORS: &[&str] = &[
+/// Constructors of containers that take no count of what is stored in them.
+pub(crate) const UNTAGGED_CTORS: &[&str] = &[
     "pith_map_new_default",
     "pith_map_new_int",
     "pith_map_new_bytes",
     "pith_list_new_default",
 ];
 
-/// the plain stores whose count depends on the container's tag: callee,
-/// container argument, value argument
-const TAG_DEPENDENT_STORES: &[(&str, usize, usize)] = &[
+/// Plain stores whose count depends on the container's tag: `(callee, container_arg, value_arg)`.
+pub(crate) const TAG_DEPENDENT_STORES: &[(&str, usize, usize)] = &[
     ("map_insert", 0, 2),
     ("map_insert_ikey", 0, 2),
     ("map_insert_bkey", 0, 2),
@@ -73,11 +72,12 @@ pub(super) fn check_untagged_stores_parsed(parsed: &ParsedIr<'_>) -> Vec<String>
             problems.push(format!("{}: {p}", f.name));
         }
         for ins in &f.body {
-            if ins[0] == "call"
+            let is_error_struct = (ins[0] == "call"
                 && ins.len() >= 4
                 && ins[2] == "pith_struct_alloc"
-                && ins[3].contains("<error>")
-            {
+                && ins[3].contains("<error>"))
+                || (ins[0] == "salloc" && ins.len() >= 4 && ins[2].contains("<error>"));
+            if is_error_struct {
                 error_structs.push((f.name, ins.join(" ")));
             }
         }
@@ -97,11 +97,11 @@ fn check_function(body: &[Vec<&str>], kinds: &HashMap<&str, &str>) -> Vec<String
     let mut reg_kind: HashMap<&str, &str> = HashMap::new();
     for ins in body {
         match ins[0] {
-            "call" if ins.len() >= 4 => {
+            "call" | "calli" | "callc" if ins.len() >= 4 => {
                 reg_kind.insert(ins[1], kind_of_text(ins[3]));
             }
-            "calli" if ins.len() >= 4 => {
-                reg_kind.insert(ins[1], kind_of_text(ins[3]));
+            "salloc" if ins.len() >= 4 => {
+                reg_kind.insert(ins[1], kind_of_text(ins[2]));
             }
             "rcall" if ins.len() >= 5 => {
                 reg_kind.insert(ins[2], kind_of_text(ins[4]));
@@ -192,9 +192,9 @@ fn check_function(body: &[Vec<&str>], kinds: &HashMap<&str, &str>) -> Vec<String
                 }
             }
             // Any other instruction that defines a register clears untagged status
-            "call" | "calli" | "optval" | "concat" | "concatn" | "appendn" | "closure_ref"
-            | "iconst" | "fconst" | "strref" | "funcref" | "tuple_stack" | "closure_stack"
-            | "optflag"
+            "call" | "calli" | "callc" | "salloc" | "optval" | "concat" | "concatn" | "appendn"
+            | "closure_ref" | "iconst" | "fconst" | "strref" | "funcref" | "tuple_stack"
+            | "closure_stack" | "optflag"
                 if ins.len() >= 2 =>
             {
                 st.regs.remove(ins[1]);

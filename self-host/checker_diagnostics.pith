@@ -36,6 +36,13 @@ mut checker_severity_override := ""
 # adds nothing. the first report names the type it was found at.
 mut checker_dedup_active := false
 mut checker_dedup_seen: Map[String, Bool] := {}
+# `from m import f as g` reaches f through a module alias only the parser
+# writes (see from_import_alias_receiver), so a message built from the
+# rewritten tree would show `__as_g.f` where the source says `g`, or
+# `__as_g` where it means the module m. the receiver's module is noted here
+# when the checker registers it, and checker_record puts back what the
+# user wrote.
+mut checker_alias_modules: Map[String, String] := {}
 
 ## stamp `idx` as the node that plain report_error calls take their line
 ## and column from, and hand back the previous stamp so a nested check
@@ -71,13 +78,14 @@ fn checker_node_position(node_idx: Int) -> (Int, Int):
 ## start of a check run and nothing resets again, so the diagnostics of
 ## a multi-module run all pile into one list.
 pub fn checker_reset_diagnostics(file_path: String):
-    checker_diagnostics = []
+    checker_diagnostics.clear()
     checker_file_path = file_path
     checker_reporting_enabled = true
     checker_message_suffix = ""
     checker_severity_override = ""
     checker_dedup_active = false
-    checker_dedup_seen = {}
+    checker_dedup_seen.clear()
+    checker_alias_modules.clear()
 
 ## change the file stamped on diagnostics from here on, keeping the ones
 ## already reported. a check run walks several modules through one
@@ -156,14 +164,6 @@ pub fn checker_reported_at(node_idx: Int, code: String) -> Bool:
         if d.code == code and d.line == pos.0 and d.col == pos.1 and d.file == checker_file_path:
             return true
     return false
-
-# `from m import f as g` reaches f through a module alias only the parser
-# writes (see from_import_alias_receiver), so a message built from the
-# rewritten tree would show `__as_g.f` where the source says `g`, or
-# `__as_g` where it means the module m. the receiver's module is noted here
-# when the checker registers it, and checker_record puts back what the
-# user wrote.
-mut checker_alias_modules: Map[String, String] := {}
 
 ## note the module a from-import alias receiver reaches, so a message that
 ## names the receiver can name the module instead.
@@ -286,11 +286,12 @@ pub struct DiagnosticsSnapshot:
     pub severity_override: String
     pub dedup_active: Bool
     pub dedup_seen: Map[String, Bool]
+    pub alias_modules: Map[String, String]
 
 ## copy the state out. Diagnostic records are never mutated, so the
 ## list is shared one level down.
 pub fn take_diagnostics_snapshot() -> DiagnosticsSnapshot:
-    return DiagnosticsSnapshot(copy_list(checker_diagnostics), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_severity_override, checker_dedup_active, copy_map(checker_dedup_seen))
+    return DiagnosticsSnapshot(copy_list(checker_diagnostics), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_severity_override, checker_dedup_active, copy_map(checker_dedup_seen), copy_map(checker_alias_modules))
 
 ## make the live state a copy of the snapshot, leaving the snapshot as
 ## it was.
@@ -303,3 +304,4 @@ pub fn restore_diagnostics_snapshot(s: DiagnosticsSnapshot):
     checker_severity_override = s.severity_override
     checker_dedup_active = s.dedup_active
     checker_dedup_seen = copy_map(s.dedup_seen)
+    checker_alias_modules = copy_map(s.alias_modules)

@@ -5,6 +5,27 @@
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
+/// Pure string-formatting / cstring-RC runtime keys that may sit between two
+/// fused concats without mutating or deallocating an earlier borrowed string
+/// part. Every entry must be a real key in `runtime_functions.txt`.
+pub(crate) const PURE_CONCAT_CALLS: &[&str] = &[
+    "pith_cstring_release",
+    "pith_cstring_retain",
+    "int_to_string",
+    "uint_to_string",
+    "bool_to_string",
+    "float_to_string",
+    "float_format",
+    "float_fixed",
+    "fmt_float",
+    "format_pad",
+    "chr",
+    "string_len",
+    "pith_cstring_len",
+    "byte_at",
+    "pith_cstring_byte_at",
+];
+
 /// Rewrite each chain of string concatenations in a function body into one
 /// `concatn dst count part...` instruction, or return `None` when the body has
 /// no chain. The emitter lowers `a + b + c + d` to a concat per `+`, each
@@ -57,35 +78,13 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
         {
             return false;
         }
-        matches!(
-            callee,
-            "pith_cstring_release"
-                | "pith_cstring_retain"
-                | "int_to_string"
-                | "pith_int_to_cstr"
-                | "uint_to_string"
-                | "pith_uint_to_cstr"
-                | "bool_to_string"
-                | "pith_bool_to_cstr"
-                | "float_to_string"
-                | "pith_float_to_cstr"
-                | "float_format"
-                | "pith_float_format"
-                | "format_pad"
-                | "pith_format_pad"
-                | "char_to_string"
-                | "pith_char_to_string"
-                | "chr"
-                | "string_len"
-                | "pith_cstring_len"
-                | "byte_at"
-                | "pith_cstring_byte_at"
-        )
+        PURE_CONCAT_CALLS.contains(&callee)
     };
     let is_barrier = |p: &[&str]| match p.first().copied() {
-        Some("label" | "brif" | "jmp" | "ret" | "ret2" | "store" | "sstore" | "rcall" | "calli") => {
-            true
-        }
+        Some(
+            "label" | "brif" | "jmp" | "ret" | "ret2" | "store" | "sstore" | "rcall" | "calli"
+            | "callc",
+        ) => true,
         Some("call") => p.get(2).is_none_or(|callee| !is_pure_concat_call(callee)),
         _ => false,
     };

@@ -1,4 +1,12 @@
 //! Channel[T]: thread-safe bounded and unbuffered message-passing channels.
+//!
+//! ## Lock ordering
+//!
+//! Each channel's internal `Mutex<ChannelState>` is a leaf lock with respect
+//! to green-scheduler waking: woken green tasks are popped under the mutex,
+//! the guard is dropped, and only then is `green::wake_task` called. Blocking
+//! OS-thread condvar waits release the mutex inside `Condvar::wait` within a
+//! `cycle::native_bracket()`.
 
 mod buffered;
 mod handle;

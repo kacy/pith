@@ -36,7 +36,10 @@ fn a_child_closed_before_it_exits_is_reaped_later() {
     let mut reaped = false;
     for _ in 0..400 {
         reap_unreaped();
-        if !UNREAPED.lock().iter().any(|c| c.id() as libc::pid_t == pid) {
+        if !crate::sync::lock(&UNREAPED)
+            .iter()
+            .any(|c| c.id() as libc::pid_t == pid)
+        {
             reaped = true;
             break;
         }

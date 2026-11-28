@@ -6,6 +6,7 @@ use crate::ffi_util::{with_cstr_bytes, write_result, ResultPair};
 /// Magic word for PithByteBuffer ("PBUF")
 const BYTE_BUFFER_MAGIC: u32 = 0x50425546;
 
+#[repr(C)]
 pub(crate) struct PithByteBuffer {
     pub(crate) data: Vec<u8>,
     magic: u32,

@@ -1,3 +1,9 @@
+//! Cryptographic native kernels backed by `ring`: AEAD (AES-GCM, ChaCha20-Poly1305),
+//! X25519 / P-256 / P-384 ECDH key agreement, RSA / ECDSA / Ed25519 signing and
+//! verification, HKDF/HMAC, and CSPRNG bytes.
+//!
+//! Higher-level TLS 1.3/1.2 and X.509 certificate validation live in Pith `std/`.
+
 use crate::bytes::{pith_bytes_from_vec, with_bytes, with_bytes2, with_bytes3, with_bytes4};
 use crate::int_hash::IntMap;
 use ring::{aead, agreement, rand, signature};

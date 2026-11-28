@@ -2,6 +2,7 @@
 
 use super::ir::{Func, ParsedIr};
 use super::{is_emitted_release, is_emitted_unshare};
+use crate::ir_symbols::{FOR_IDX_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
 use crate::runtime_ownership::runtime_ownership;
 use std::collections::{HashMap, HashSet};
 
@@ -90,13 +91,16 @@ fn instruction_writes(
     match ins[0] {
         "sstore" => ins.len() < 2 || !fresh.contains(ins[1]),
         "store" if ins.len() >= 2 => globals.contains(ins[1]),
-        // a call through a function pointer may run anything
-        "calli" => true,
+        // a call through a function pointer or closure may run anything
+        "calli" | "callc" => true,
         "call" | "rcall" => {
             let callee = if ins[0] == "call" { ins.get(2) } else { ins.get(3) };
             let Some(callee) = callee else { return true };
             // an emitted release helper drops only its own argument
-            if is_emitted_release(callee) || is_emitted_unshare(callee) || callee.contains("__tuple_stack_cascade_") {
+            if is_emitted_release(callee)
+                || is_emitted_unshare(callee)
+                || callee.contains(TUPLE_STACK_CASCADE)
+            {
                 return false;
             }
             if user.contains(callee) {
@@ -128,118 +132,146 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
     for f in funcs {
         let (name, body) = (f.name, &f.body);
         for &(var, from) in &f.borrows {
-        let Some(start) = body.iter().position(|ins| ins[0] == "store" && ins.get(1) == Some(&var)) else { continue };
-        // the loop's head is the label before the first read of its index;
-        // the body runs from the variable's store to the jmp back there
-        let fid = var.trim_start_matches("__loopvar_").split('_').next().unwrap_or("");
-        let idx_slot = format!("__for_idx_{fid}");
-        let Some(head) = body
-            .iter()
-            .position(|ins| ins[0] == "load" && ins.get(2) == Some(&idx_slot.as_str()))
-            .and_then(|i| body[..i].iter().rposition(|ins| ins[0] == "label"))
-            .and_then(|i| body[i].get(1).copied())
-        else {
-            continue;
-        };
-        let Some(end) = body.iter().rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head)) else { continue };
-        if end <= start {
-            continue;
-        }
-        let region = &body[start + 1..end];
-        let fresh = fresh_allocations(body);
-        // track registers pre-loaded from `var` (and label positions inside
-        // `region` for inner-loop back-edges).
-        let mut loaded_regs: HashSet<&str> = HashSet::new();
-        let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, ins) in region.iter().enumerate() {
-            if ins[0] == "label" && ins.len() >= 2 {
-                label_pos.insert(ins[1], idx);
-            }
-        }
-        let mut inner_loops: Vec<(usize, usize)> = Vec::new();
-        for (idx, ins) in region.iter().enumerate() {
-            let targets: &[&str] = match ins[0] {
-                "jmp" if ins.len() >= 2 => &[ins[1]],
-                "brif" if ins.len() >= 4 => &[ins[2], ins[3]],
-                _ => &[],
+            let Some(start) = body
+                .iter()
+                .position(|ins| ins[0] == "store" && ins.get(1) == Some(&var))
+            else {
+                continue;
             };
-            for target in targets {
-                if let Some(&lpos) = label_pos.get(target) {
-                    if lpos < idx {
-                        inner_loops.push((lpos, idx));
+            // the loop's head is the label before the first read of its index;
+            // the body runs from the variable's store to the jmp back there
+            let fid = var
+                .trim_start_matches(LOOPVAR_PREFIX)
+                .split('_')
+                .next()
+                .unwrap_or("");
+            let idx_slot = format!("{FOR_IDX_PREFIX}{fid}");
+            let Some(head) = body
+                .iter()
+                .position(|ins| ins[0] == "load" && ins.get(2) == Some(&idx_slot.as_str()))
+                .and_then(|i| body[..i].iter().rposition(|ins| ins[0] == "label"))
+                .and_then(|i| body[i].get(1).copied())
+            else {
+                continue;
+            };
+            let Some(end) = body
+                .iter()
+                .rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head))
+            else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let region = &body[start + 1..end];
+            let fresh = fresh_allocations(body);
+            // track registers pre-loaded from `var` (and label positions inside
+            // `region` for inner-loop back-edges).
+            let mut loaded_regs: HashSet<&str> = HashSet::new();
+            let mut label_pos: HashMap<&str, usize> = HashMap::new();
+            for (idx, ins) in region.iter().enumerate() {
+                if ins[0] == "label" && ins.len() >= 2 {
+                    label_pos.insert(ins[1], idx);
+                }
+            }
+            let mut inner_loops: Vec<(usize, usize)> = Vec::new();
+            for (idx, ins) in region.iter().enumerate() {
+                let targets: &[&str] = match ins[0] {
+                    "jmp" if ins.len() >= 2 => &[ins[1]],
+                    "brif" if ins.len() >= 4 => &[ins[2], ins[3]],
+                    _ => &[],
+                };
+                for target in targets {
+                    if let Some(&lpos) = label_pos.get(target) {
+                        if lpos < idx {
+                            inner_loops.push((lpos, idx));
+                        }
                     }
                 }
             }
-        }
-        let uses_var_or_reg = |ins: &[&str], regs: &HashSet<&str>| -> bool {
-            if ins[0] == "load" && ins.get(2) == Some(&var) {
-                return true;
-            }
-            if regs.is_empty() {
-                return false;
-            }
-            let operands: &[&str] = match ins[0] {
-                "call" if ins.len() > 5 => &ins[5..],
-                "calli" if ins.len() > 5 => &ins[5..],
-                "rcall" if ins.len() > 6 => &ins[6..],
-                "store" if ins.len() >= 3 => &ins[2..3],
-                "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
-                "field" if ins.len() >= 3 => &ins[2..3],
-                "optval" if ins.len() >= 3 => &ins[2..3],
-                "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div" if ins.len() >= 4 => &ins[2..4],
-                "concatn" if ins.len() >= 4 => &ins[3..],
-                "appendn" if ins.len() >= 4 => &ins[3..],
-                "ret" if ins.len() >= 2 => &ins[1..2],
-                "ret2" if ins.len() >= 3 => &ins[2..3],
-                "brif" if ins.len() >= 2 => &ins[1..2],
-                _ => &[],
-            };
-            operands.iter().any(|op| regs.contains(op))
-        };
-        let mut reported = false;
-        let mut first_writer: Option<usize> = None;
-        for (idx, ins) in region.iter().enumerate() {
-            if let Some(w) = first_writer {
-                if uses_var_or_reg(ins, &loaded_regs) {
-                    problems.push(format!(
-                        "{name}: {var} borrows from {from}, and `{}` can drop the element before a later read",
-                        region[w].join(" ")
-                    ));
-                    reported = true;
-                    break;
+            let uses_var_or_reg = |ins: &[&str], regs: &HashSet<&str>| -> bool {
+                if ins[0] == "load" && ins.get(2) == Some(&var) {
+                    return true;
                 }
-            }
-            if ins[0] == "load" && ins.len() >= 3 && ins[2] == var {
-                loaded_regs.insert(ins[1]);
-            }
-            if first_writer.is_none() && instruction_writes(ins, &globals, &user, &writers, &fresh) {
-                first_writer = Some(idx);
-            }
-        }
-        // an inner loop containing both a write and a read of `var` can drop
-        // `var` on one iteration and read it on the next via its back-edge.
-        if !reported {
-            for (lstart, lend) in inner_loops {
-                let inner = &region[lstart..=lend];
-                if let Some(w) = inner.iter().position(|ins| instruction_writes(ins, &globals, &user, &writers, &fresh)) {
-                    let mut inner_regs = HashSet::new();
-                    let has_read = inner.iter().any(|ins| {
-                        let hit = uses_var_or_reg(ins, &inner_regs);
-                        if ins[0] == "load" && ins.len() >= 3 && ins[2] == var {
-                            inner_regs.insert(ins[1]);
-                        }
-                        hit
-                    });
-                    if has_read {
+                if regs.is_empty() {
+                    return false;
+                }
+                let operands: &[&str] = match ins[0] {
+                    "call" | "calli" if ins.len() > 5 => &ins[5..],
+                    "callc" if ins.len() >= 5 => {
+                        return regs.contains(ins[2])
+                            || ins[5..].iter().any(|op| regs.contains(op));
+                    }
+                    "salloc" if ins.len() > 4 => &ins[4..],
+                    "rcall" if ins.len() > 6 => &ins[6..],
+                    "store" if ins.len() >= 3 => &ins[2..3],
+                    "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
+                    "field" if ins.len() >= 3 => &ins[2..3],
+                    "optval" if ins.len() >= 3 => &ins[2..3],
+                    "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub"
+                    | "mul" | "div"
+                        if ins.len() >= 4 =>
+                    {
+                        &ins[2..4]
+                    }
+                    "concatn" if ins.len() >= 4 => &ins[3..],
+                    "appendn" if ins.len() >= 4 => &ins[3..],
+                    "ret" if ins.len() >= 2 => &ins[1..2],
+                    "ret2" if ins.len() >= 3 => &ins[2..3],
+                    "brif" if ins.len() >= 2 => &ins[1..2],
+                    _ => &[],
+                };
+                operands.iter().any(|op| regs.contains(op))
+            };
+            let mut reported = false;
+            let mut first_writer: Option<usize> = None;
+            for (idx, ins) in region.iter().enumerate() {
+                if let Some(w) = first_writer {
+                    if uses_var_or_reg(ins, &loaded_regs) {
                         problems.push(format!(
                             "{name}: {var} borrows from {from}, and `{}` can drop the element before a later read",
-                            inner[w].join(" ")
+                            region[w].join(" ")
                         ));
+                        reported = true;
                         break;
                     }
                 }
+                if ins[0] == "load" && ins.len() >= 3 && ins[2] == var {
+                    loaded_regs.insert(ins[1]);
+                }
+                if first_writer.is_none()
+                    && instruction_writes(ins, globals, &user, &writers, &fresh)
+                {
+                    first_writer = Some(idx);
+                }
             }
-        }
+            // an inner loop containing both a write and a read of `var` can drop
+            // `var` on one iteration and read it on the next via its back-edge.
+            if !reported {
+                for (lstart, lend) in inner_loops {
+                    let inner = &region[lstart..=lend];
+                    if let Some(w) = inner
+                        .iter()
+                        .position(|ins| instruction_writes(ins, globals, &user, &writers, &fresh))
+                    {
+                        let mut inner_regs = HashSet::new();
+                        let has_read = inner.iter().any(|ins| {
+                            let hit = uses_var_or_reg(ins, &inner_regs);
+                            if ins[0] == "load" && ins.len() >= 3 && ins[2] == var {
+                                inner_regs.insert(ins[1]);
+                            }
+                            hit
+                        });
+                        if has_read {
+                            problems.push(format!(
+                                "{name}: {var} borrows from {from}, and `{}` can drop the element before a later read",
+                                inner[w].join(" ")
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     problems

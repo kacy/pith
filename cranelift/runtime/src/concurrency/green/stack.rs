@@ -57,7 +57,7 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
     if let Some(Some(stack)) = with_own_cache(|cache| cache.stacks.pop()) {
         return stack;
     }
-    if let Some(stack) = STACK_POOL.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+    if let Some(stack) = crate::sync::lock(&STACK_POOL).pop() {
         return stack;
     }
     let size = stack_size();
@@ -86,7 +86,7 @@ pub(super) fn recycle_stack(coro: SendCoroutine) {
     let Some(stack) = stack else {
         return;
     };
-    let mut pool = STACK_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    let mut pool = crate::sync::lock(&STACK_POOL);
     if pool.len() < STACK_POOL_MAX {
         pool.push(stack);
     }

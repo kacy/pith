@@ -82,12 +82,21 @@ pub fn int_literal_value(text: String) -> Int:
 # token table
 # ---------------------------------------------------------------
 
+struct TokenStream:
+    kinds: List[String]
+    values: List[String]
+    lines: List[Int]
+    cols: List[Int]
+    offsets: List[Int]
+    lens: List[Int]
+
 mut _tok_kinds: List[String] := []
 mut _tok_values: List[String] := []
 mut _tok_lines: List[Int] := []
 mut _tok_cols: List[Int] := []
 mut _tok_offsets: List[Int] := []
 mut _tok_lens: List[Int] := []
+mut _tok_stack: List[TokenStream] := []
 
 # kind of token `i` in the loaded token table. the table is the
 # parallel-array copy of a token stream that load_tokens() installs, and
@@ -127,11 +136,28 @@ pub fn tok_count() -> Int:
     return _tok_kinds.len()
 
 # install `token_list` as the token table the tok_* accessors read,
-# discarding whatever was loaded before. this is how the parser hands a
-# stream over to itself: parse_with_file() loads the file's tokens, and
-# interpolation parsing swaps in a sub-lexed fragment here and puts the
-# outer stream back with load_token_snapshot().
+# discarding whatever was loaded before. clearing in place releases old
+# token strings when a long-lived tool (LSP) re-parses per keystroke.
 pub fn load_tokens(token_list: List[Token]):
+    _tok_kinds.clear()
+    _tok_values.clear()
+    _tok_lines.clear()
+    _tok_cols.clear()
+    _tok_offsets.clear()
+    _tok_lens.clear()
+    for tok in token_list:
+        _tok_kinds.push(tok.kind)
+        _tok_values.push(tok.value)
+        _tok_lines.push(tok.line)
+        _tok_cols.push(tok.column)
+        _tok_offsets.push(tok.offset)
+        _tok_lens.push(tok.len)
+
+# push the current token table onto a stack in O(1) and install `token_list`
+# for sub-parsing a `{...}` string interpolation fragment, avoiding copying
+# the enclosing file's token stream on every interpolation.
+pub fn push_tokens(token_list: List[Token]):
+    _tok_stack.push(TokenStream(_tok_kinds, _tok_values, _tok_lines, _tok_cols, _tok_offsets, _tok_lens))
     _tok_kinds = []
     _tok_values = []
     _tok_lines = []
@@ -146,31 +172,24 @@ pub fn load_tokens(token_list: List[Token]):
         _tok_offsets.push(tok.offset)
         _tok_lens.push(tok.len)
 
-# restore the token table from six parallel lists — the shape you get by
-# reading tok_kind()/tok_value()/… across a whole stream. the parser uses
-# this to put the outer token stream back after sub-parsing a string
-# interpolation. the six lists are copied column by column and their
-# lengths are never compared, so passing lists of unequal length leaves a
-# ragged table that traps only when an accessor reaches past a short one.
-pub fn load_token_snapshot(kinds: List[String], values: List[String], lines: List[Int], cols: List[Int], offsets: List[Int], lens: List[Int]):
-    _tok_kinds = []
-    _tok_values = []
-    _tok_lines = []
-    _tok_cols = []
-    _tok_offsets = []
-    _tok_lens = []
-    for kind in kinds:
-        _tok_kinds.push(kind)
-    for value in values:
-        _tok_values.push(value)
-    for line in lines:
-        _tok_lines.push(line)
-    for col in cols:
-        _tok_cols.push(col)
-    for off in offsets:
-        _tok_offsets.push(off)
-    for ln in lens:
-        _tok_lens.push(ln)
+# restore the token table saved by the matching push_tokens() call in O(1).
+pub fn pop_tokens():
+    if _tok_stack.len() == 0:
+        return
+    _tok_kinds.clear()
+    _tok_values.clear()
+    _tok_lines.clear()
+    _tok_cols.clear()
+    _tok_offsets.clear()
+    _tok_lens.clear()
+    top := _tok_stack[_tok_stack.len() - 1]
+    _tok_kinds = top.kinds
+    _tok_values = top.values
+    _tok_lines = top.lines
+    _tok_cols = top.cols
+    _tok_offsets = top.offsets
+    _tok_lens = top.lens
+    _tok_stack.remove(_tok_stack.len() - 1)
 
 # the largest source file the compiler reads. the front end holds a few
 # hundred bytes per token, so a 16 MiB file dense with tokens already

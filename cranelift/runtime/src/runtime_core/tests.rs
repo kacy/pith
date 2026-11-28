@@ -1,9 +1,11 @@
 use super::closure::*;
 use super::cstring::*;
+use super::cstring_ops::*;
 use super::struct_rc::*;
+use super::struct_weak::*;
 use super::*;
 use crate::child_kind::STRUCT as CLOSURE_TAG_STRUCT;
-use crate::string;
+use crate::strings as string;
 use std::sync::atomic::Ordering;
 
 
@@ -101,7 +103,7 @@ fn the_shared_empty_string_carries_a_literal_header() {
         assert!(cstring_base(empty).is_none(), "never counted or freed");
         pith_cstring_retain(empty);
         pith_cstring_release(empty);
-        assert_eq!(crate::string::pith_cstring_len(empty), 0);
+        assert_eq!(crate::strings::pith_cstring_len(empty), 0);
     }
 }
 
@@ -181,7 +183,7 @@ fn concat_and_strdup_produce_owned_cstrings() {
         let b = pith_copy_bytes_to_cstring(b"cd");
         let joined = pith_concat_cstr(a, b);
         assert_eq!(heap_refcount(joined), 1);
-        assert_eq!(crate::string::pith_cstring_len(joined), 4);
+        assert_eq!(crate::strings::pith_cstring_len(joined), 4);
         let dup = pith_strdup(joined);
         assert_eq!(heap_refcount(dup), 1);
         pith_cstring_release(joined);
@@ -322,7 +324,7 @@ fn a_literal_header_gives_the_length_and_is_never_counted() {
         std::ptr::copy_nonoverlapping(text.as_ptr(), base.add(16), text.len());
         let s = base.add(16) as *const i8;
         assert_eq!(cstring_header_len(s), Some(7));
-        assert_eq!(crate::string::pith_cstring_len(s), 7);
+        assert_eq!(crate::strings::pith_cstring_len(s), 7);
         assert!(cstring_base(s).is_none());
         pith_cstring_retain(s);
         pith_cstring_release(s);

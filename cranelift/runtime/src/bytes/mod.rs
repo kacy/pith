@@ -14,7 +14,7 @@ use crate::ffi_util::with_cstr_bytes;
 #[repr(C)]
 pub(crate) struct PithBytes {
     // data_ptr and data_len must stay at offsets 0 and 8: the codegen
-    // inlines bytes indexing against this layout (ir_consumer.rs), so the
+    // inlines bytes indexing against this layout (`ir_consumer::fast_paths`), so the
     // magic word lives at the end. The strict `bytes[i]` fast path also
     // reads the magic word, through BYTES_MAGIC_OFFSET below.
     pub(crate) data_ptr: *const u8,

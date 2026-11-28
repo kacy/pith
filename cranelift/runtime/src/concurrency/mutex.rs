@@ -66,9 +66,7 @@ pub(crate) unsafe fn free_mutex(p: *mut PithMutex) {
 }
 
 fn lock_waiters(m: &PithMutex) -> std::sync::MutexGuard<'_, Vec<usize>> {
-    m.green_waiters
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::lock(&m.green_waiters)
 }
 
 /// try to take the lock exactly once, with a *strong* compare-exchange. on the

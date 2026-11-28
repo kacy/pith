@@ -31,6 +31,7 @@ use crate::blocking::Pool;
 pub(super) static POOL: Pool = Pool::new("pith-file", 4);
 
 mod env;
+pub mod env_overlay;
 mod handles;
 mod ops;
 #[cfg(test)]

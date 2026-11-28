@@ -1,26 +1,9 @@
 # checker_interfaces.pith - interface declaration registry
 
+from ast import strip_generic_params
 from std.collections import copy_list
 
 mut interface_declaration_names: List[String] := []
-
-fn names_equal(a: String, b: String) -> Bool:
-    if a.len() != b.len():
-        return false
-    mut i := 0
-    while i < a.len():
-        if ord(a[i]) != ord(b[i]):
-            return false
-        i = i + 1
-    return true
-
-fn base_type_name(name: String) -> String:
-    mut i := 0
-    while i < name.len():
-        if ord(name[i]) == 91:
-            return name.substring(0, i)
-        i = i + 1
-    return name
 
 # drop every registered interface name. the registry is module-global
 # and lives for one whole check run, so the checker clears it alongside
@@ -28,7 +11,7 @@ fn base_type_name(name: String) -> String:
 # should call this mid-run, since an emptied registry turns every
 # interface bound into an unknown-interface error.
 pub fn checker_interfaces_reset():
-    interface_declaration_names = []
+    interface_declaration_names.clear()
 
 # record that an interface of this name was declared. registering the
 # same name twice is a no-op, which is what lets a generic interface be
@@ -38,7 +21,7 @@ pub fn checker_interfaces_reset():
 # declare this name", never which one.
 pub fn register_interface_declaration_name(name: String):
     for iface_name in interface_declaration_names:
-        if names_equal(iface_name, name):
+        if iface_name == name:
             return
     interface_declaration_names.push(name)
 
@@ -53,12 +36,12 @@ pub fn register_interface_declaration_name(name: String):
 # anywhere", not "not exported by that module".
 pub fn has_interface_declaration(name: String) -> Bool:
     for iface_name in interface_declaration_names:
-        if names_equal(iface_name, name):
+        if iface_name == name:
             return true
-    base := base_type_name(name)
+    base := strip_generic_params(name)
     if base != name:
         for iface_name in interface_declaration_names:
-            if names_equal(iface_name, base):
+            if iface_name == base:
                 return true
     return false
 

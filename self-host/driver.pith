@@ -1,11 +1,12 @@
-# driver.pith - shared utilities for self-hosted compiler entry points
+# driver.pith - module path helpers, import resolution, and source overlays
 #
-# provides path helpers, import resolution, and the compile pipeline
-# used by pith_main.pith and the IR driver.
+# provides path helpers, manifest/lock dependency lookup, DFS import
+# resolution, source overlays, and arena node-range attribution for
+# check_pipeline.pith, pith_main.pith, and ir_driver.pith.
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from ast import get_node, node_count, set_node_value
+from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_spec
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from std.collections import copy_list, copy_map
@@ -20,6 +21,8 @@ pub fn get_directory(path: String) -> String:
             last_slash = i
     if last_slash < 0:
         return "."
+    if last_slash == 0:
+        return "/"
     return path.substring(0, last_slash)
 
 # the line and column of the import declaration for a module path, so
@@ -28,9 +31,7 @@ pub fn get_directory(path: String) -> String:
 fn dr_import_position(root_idx: Int, mod_path: String) -> (Int, Int):
     root := get_node(root_idx)
     for child in root.children:
-        mut node := get_node(child)
-        if node.kind == "pub":
-            node = get_node(node.children[0])
+        node := get_node(unwrap_pub(child))
         if node.kind == "import" or node.kind == "from_import":
             if node.value == mod_path or node.value.starts_with(mod_path + " "):
                 return (node.line, node.col)
@@ -40,34 +41,16 @@ fn dr_import_position(root_idx: Int, mod_path: String) -> (Int, Int):
 # only the root's own children are scanned, so this is one level of the
 # import graph, not the transitive closure — resolve_imports recurses to
 # get the rest. the `pub` wrapper, a `from x import a, b` name list and
-# an `import x as y` alias are all stripped, leaving just "x": a
-# from_import node's value is "path name1 name2 ...", and an import
-# node's is "path" or "path as alias".
+# an `import x as y` alias are all stripped, leaving just "x".
 # duplicates are not removed; a caller that cares dedups (ir_driver
 # does).
 pub fn find_imports(root_idx: Int) -> List[String]:
     root := get_node(root_idx)
     mut imports: List[String] := []
     for child in root.children:
-        node := get_node(child)
-        mut kind := node.kind
-        mut value := node.value
-        if kind == "pub":
-            inner := get_node(node.children[0])
-            kind = inner.kind
-            value = inner.value
-        if kind == "from_import":
-            space_pos := value.index_of(" ")
-            if space_pos >= 0:
-                imports.push(value.substring(0, space_pos))
-            else:
-                imports.push(value)
-        elif kind == "import":
-            as_pos := value.index_of(" as ")
-            if as_pos >= 0:
-                imports.push(value.substring(0, as_pos))
-            else:
-                imports.push(value)
+        spec := parse_import_spec(child)
+        if spec.kind != "" and spec.module_path.len() > 0:
+            imports.push(spec.module_path)
     return imports
 
 # one file can be imported under several spellings: `import config` beside it,
@@ -123,8 +106,9 @@ mut files_being_checked: Map[String, Bool] := {}
 # stdlib root - set before resolving imports
 mut stdlib_root_directory: String := ""
 # the stdlib root never moves while a process lives, and finding it
-# costs up to twenty exec() probes — a long-lived tool re-running the
-# pipeline per keystroke pays that every run without this cache
+# walks up to twenty parent directories with dir_exists probes — a
+# long-lived tool re-running the pipeline per keystroke avoids repeating
+# those filesystem checks by caching the first result.
 mut cached_stdlib_root := ""
 mut stdlib_root_known := false
 mut driver_parse_diagnostics: List[Diagnostic] := []
@@ -149,7 +133,7 @@ pub fn clear_source_overlay(path: String):
 
 ## drop every overlay.
 pub fn clear_source_overlays():
-    source_overlays = {}
+    source_overlays.clear()
 
 ## read a source file, honouring overlays.
 pub fn dr_read_source(path: String) -> String!:
@@ -361,7 +345,8 @@ pub fn node_range_for_file(file: String) -> (Int, Int):
         i = i - 1
     return (0, 0)
 
-fn dr_join_path(base: String, child: String) -> String:
+## join a child path onto a base directory (empty/`.` base returns `child`).
+pub fn join_path(base: String, child: String) -> String:
     if child.len() == 0:
         return base
     if child.starts_with("/"):
@@ -370,11 +355,14 @@ fn dr_join_path(base: String, child: String) -> String:
         return child
     return base + "/" + child
 
+fn dr_join_path(base: String, child: String) -> String:
+    return join_path(base, child)
+
 fn dr_manifest_path(package_root: String) -> String:
-    return dr_join_path(package_root, "pith.toml")
+    return join_path(package_root, "pith.toml")
 
 fn dr_lock_path(package_root: String) -> String:
-    return dr_join_path(package_root, "pith.lock")
+    return join_path(package_root, "pith.lock")
 
 fn dr_strip_quotes(value: String) -> String:
     trimmed := value.trim()
@@ -382,7 +370,8 @@ fn dr_strip_quotes(value: String) -> String:
         return trimmed.substring(1, trimmed.len() - 1)
     return trimmed
 
-fn dr_value_for_key(line: String, key: String) -> String:
+## read the unquoted value from a `key = "..."` line in pith.toml, or "".
+pub fn manifest_value_for_key(line: String, key: String) -> String:
     trimmed := line.trim()
     prefix := key + " "
     if not trimmed.starts_with(prefix):
@@ -391,6 +380,9 @@ fn dr_value_for_key(line: String, key: String) -> String:
     if eq < 0:
         return ""
     return dr_strip_quotes(trimmed.substring(eq + 1, trimmed.len()))
+
+fn dr_value_for_key(line: String, key: String) -> String:
+    return manifest_value_for_key(line, key)
 
 fn dr_find_package_root(source_path: String) -> String:
     mut dir := get_directory(source_path)
@@ -442,7 +434,8 @@ fn dr_extract_braced_path(value: String) -> String:
         end = end + 1
     return after.substring(0, end).trim()
 
-fn dr_dependency_path_value(value: String) -> String:
+## extract the dependency path from either a quoted string or `{ path = "..." }`.
+pub fn manifest_dependency_path(value: String) -> String:
     trimmed := value.trim()
     if trimmed.len() == 0:
         return ""
@@ -451,6 +444,9 @@ fn dr_dependency_path_value(value: String) -> String:
     if trimmed[0] == chr(123):
         return dr_extract_braced_path(trimmed)
     return ""
+
+fn dr_dependency_path_value(value: String) -> String:
+    return manifest_dependency_path(value)
 
 fn dr_dependency_key(package_root: String, dep_name: String) -> String:
     return package_root + "|" + dep_name
@@ -591,22 +587,36 @@ fn dots_to_slashes(mod_path: String) -> String:
             result = result + ch
     return result
 
-## the toolchain root whose std/ a file at `source_path` imports from:
-## the nearest directory above it that holds std/, else the installed one.
-pub fn dr_find_stdlib_root(source_path: String) -> String:
-    mut dir := get_directory(source_path)
+## the toolchain root whose std/ lives at or above `start_dir`, else the
+## installed one.
+pub fn dr_find_stdlib_root_from_dir(start_dir: String) -> String:
+    mut dir := start_dir
+    if dir == "":
+        dir = "."
     mut depth := 0
     while depth < 20:
         test_path := dir + "/std"
         if dir_exists(test_path):
             return dir
-        # go up one level
         parent := get_directory(dir)
         if parent == dir:
+            if dir == ".":
+                cwd := os_getcwd()
+                if cwd != "" and cwd != ".":
+                    cwd_parent := get_directory(cwd)
+                    if cwd_parent != cwd:
+                        dir = cwd_parent
+                        depth = depth + 1
+                        continue
             break
         dir = parent
         depth = depth + 1
     return installed_stdlib_root()
+
+## the toolchain root whose std/ a file at `source_path` imports from:
+## the nearest directory above it that holds std/, else the installed one.
+pub fn dr_find_stdlib_root(source_path: String) -> String:
+    return dr_find_stdlib_root_from_dir(get_directory(source_path))
 
 # the stdlib of an installed toolchain. the `pith` command sets PITH_HOME
 # when it runs from an install, so a program outside any checkout still
@@ -735,24 +745,24 @@ pub fn begin_driver(source_path: String):
         cached_stdlib_root = dr_find_stdlib_root(source_path)
         stdlib_root_known = true
     stdlib_root_directory = cached_stdlib_root
-    visited_files = {}
-    files_being_checked = {}
-    driver_parse_diagnostics = []
-    resolved_module_paths = {}
-    resolved_module_files = {}
-    package_dependency_loaded = {}
-    package_dependency_roots = {}
+    visited_files.clear()
+    files_being_checked.clear()
+    driver_parse_diagnostics.clear()
+    resolved_module_paths.clear()
+    resolved_module_files.clear()
+    package_dependency_loaded.clear()
+    package_dependency_roots.clear()
     reset_import_timings()
-    module_range_starts = []
-    module_range_ends = []
-    module_range_files = []
-    walk_edge_paths = []
-    first_import_spellings = {}
-    import_respellings = {}
-    walk_edge_sources = []
-    walk_edge_files = []
-    walk_read_files = []
-    walk_contents = []
+    module_range_starts.clear()
+    module_range_ends.clear()
+    module_range_files.clear()
+    walk_edge_paths.clear()
+    first_import_spellings.clear()
+    import_respellings.clear()
+    walk_edge_sources.clear()
+    walk_edge_files.clear()
+    walk_read_files.clear()
+    walk_contents.clear()
     files_being_checked.insert(source_path, true)
     mark_visited(source_path)
 

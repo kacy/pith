@@ -7,29 +7,40 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from types import get_type_info, lookup_type_id
-from ir_common import ir_global_storage_symbol, ir_unpack_field_index
+from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_zero_reg
-from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_module_path, ir_boxed_enums, ir_decode_last_args, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_struct_field_index_lookup, ir_var_types
+from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_module_path, ir_boxed_enums, ir_current_global_symbol, ir_decode_last_args, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_struct_field_index_lookup, ir_var_types
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_resolve_generic_module_call_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
-from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_ok_field_typed, ir_emit_result_store_error_branch, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call_text, ir_emit_callc_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_ok_field_typed, ir_emit_result_store_error_branch, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop, ir_is_list_runtime_type
 from ir_decode_emit import ir_emit_handle_decode_call, ir_emit_handle_decode_file_call, ir_emit_handle_decode_path_call, ir_emit_index_config_decode_call, ir_emit_json_decode_call, ir_emit_json_decode_file_call, ir_emit_json_decode_object_call, ir_emit_json_decode_path_call, ir_is_handle_decode_callee, ir_is_json_decode_callee
-from ir_type_infer import ir_alias_generic_base_identity, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_emit_element_tag_const, ir_emit_tls_load, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_name_is_func_local, ir_name_is_threadlocal, ir_owned_container_store_name, ir_qualified_enum_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_wrap_to_tid
+from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
+from ir_type_infer import ir_alias_generic_base_identity, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_qualified_enum_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_subtree_keeps_storage
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_extraction_retains, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_ident_names_module, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
-from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_result_reg_call, ir_emit_result_value_to_string, ir_emit_share_expr, ir_emit_test_assert, ir_emit_test_assert_eq, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
+from ir_display_emit import ir_emit_result_value_to_string
+from ir_dtors_tracers import ir_emit_share_expr
+from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_result_reg_call, ir_emit_test_assert, ir_emit_test_assert_eq, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_struct_positional_init, ir_emit_variant_construction, ir_static_struct_init_call
 
-# emit the call instruction (pair-ABI rcall, devirtualized closure call, or
-# plain call), attach any transferring runtime-getter destructor, release owned
-# arguments, unpin arguments, and wrap a legacy single-register result.
-fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, devirt_name: String, arg_regs: List[Int], arg_pins: List[String], check_free_opt_dtor: Bool) -> Int:
+# emit the call instruction (explicit closure callc, pair-ABI rcall,
+# devirtualized closure call, or plain call), attach any transferring
+# runtime-getter destructor, release owned arguments, unpin arguments,
+# and wrap a legacy single-register result.
+fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, devirt_name: String, closure_slot_kind: String, closure_slot_name: String, arg_regs: List[Int], arg_pins: List[String], check_free_opt_dtor: Bool) -> Int:
     mut r := ir_reg()
-    uses_result_abi := ir_callee_uses_result_abi(callee, idx)
+    uses_result_abi := closure_slot_kind.len() == 0 and ir_callee_uses_result_abi(callee, idx)
     ret_type := ir_call_retkind_for_name(idx, uses_result_abi, callee.name)
-    if ir_call_returns_pair(callee.name):
+    if closure_slot_kind.len() > 0:
+        closure_r := ir_reg()
+        if closure_slot_kind == "tls":
+            ir_emit_tls_load(closure_r, closure_slot_name)
+        else:
+            ir_emit("load " + closure_r.to_string() + " " + closure_slot_name)
+        ir_emit_callc_text(r, closure_r, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
+    elif ir_call_returns_pair(callee.name):
         ir_rcall_current_idx = idx
         r = ir_emit_result_reg_call(r, callee.name, arg_regs.len(), ir_join_arg_regs(arg_regs))
         ir_rcall_current_idx = 0 - 1
@@ -37,7 +48,7 @@ fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, 
         ir_emit_devirtualized_call(r, callee.name, ret_type, devirt_name, arg_regs)
     else:
         ir_emit_call_text(r, callee.name, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
-    if check_free_opt_dtor and not ir_is_declared_callable(callee.name):
+    if check_free_opt_dtor and closure_slot_kind.len() == 0 and not ir_is_declared_callable(callee.name):
         free_opt_kind := ir_runtime_opt_producer_payload_kind(callee.name, "")
         if free_opt_kind.len() > 0:
             ir_emit_optional_attach_dtor(r, free_opt_kind)
@@ -464,13 +475,22 @@ fn ir_emit_result_to_string(node: Node, hooks: IrEmitHooks) -> Int:
     ir_release_fresh_result_arg(node.children[0], recv_r)
     return text_r
 
+fn ir_ident_is_closure_storage(node: Node, callee: ResolvedCallee) -> Bool:
+    if node.kind == "ident":
+        if ir_loop_var_slot(node.value).len() > 0 or ir_name_is_func_local(node.value):
+            return true
+        if not callee.imported and not ir_is_declared_callable(callee.name):
+            if ir_name_is_threadlocal(node.value) or ir_global_slot_names.contains(node.value):
+                return true
+    return callee.name.contains("___g_")
+
 fn ir_emit_named_handler_call(handler_idx: Int, arg_r: Int, ret_type: String, hooks: IrEmitHooks) -> Int:
     handler_node := get_node(handler_idx)
     callee := ir_resolve_static_callee(handler_idx)
     mut call_name := callee.name
     if call_name.len() == 0 and handler_node.kind == "ident":
         call_name = handler_node.value
-    if call_name.len() > 0:
+    if call_name.len() > 0 and not ir_ident_is_closure_storage(handler_node, callee):
         out_r := ir_reg()
         if ir_call_returns_pair(call_name):
             # a pair-returning handler: bind the pair and fold it into the
@@ -485,10 +505,8 @@ fn ir_emit_named_handler_call(handler_idx: Int, arg_r: Int, ret_type: String, ho
             return ir_emit_wrapped_legacy_result(out_r, legacy_kind, call_name, 0 - 1)
         return out_r
     handler_r := hooks.emit_expr(handler_idx)
-    handler_name := ir_new_temp_name("handler")
-    ir_emit("store " + handler_name + " " + handler_r.to_string())
     out_r := ir_reg()
-    ir_emit_call_text(out_r, handler_name, ret_type, 1, " " + arg_r.to_string())
+    ir_emit_callc_text(out_r, handler_r, ret_type, 1, " " + arg_r.to_string())
     return out_r
 
 fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
@@ -519,15 +537,10 @@ fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     return r
 
 # a call whose callee is an expression rather than a name: a function
-# value fetched from a list, a field, or another call. emit the callee
-# to a register, stash it in a fresh temp so the consumer sees a named
-# closure handle, and dispatch through it. without this the callee's
-# base name was mistaken for the target (`ops[0](x)` called `ops`, the
-# list itself, and segfaulted).
+# value fetched from a list, a field, or another call. evaluate the callee
+# into a register and dispatch directly through `callc`.
 fn ir_emit_indirect_expr_call(idx: Int, node: Node, callee_idx: Int, hooks: IrEmitHooks) -> Int:
     callee_r := hooks.emit_expr(callee_idx)
-    tmp := ir_new_temp_name("__callee")
-    ir_emit("store " + tmp + " " + callee_r.to_string())
     # a closure read out of a field or an element is pinned like an argument
     # read from one: its body can drop the owner's count while it runs
     callee_pin := ir_arg_pin_kind(callee_idx)
@@ -539,7 +552,7 @@ fn ir_emit_indirect_expr_call(idx: Int, node: Node, callee_idx: Int, hooks: IrEm
     if ret_kind == "unknown":
         ret_kind = "int"
     r := ir_reg()
-    ir_emit_call_text(r, tmp, ret_kind, arg_regs.len(), ir_join_arg_regs(arg_regs))
+    ir_emit_callc_text(r, callee_r, ret_kind, arg_regs.len(), ir_join_arg_regs(arg_regs))
     ir_release_owned_args(node, 1, arg_regs)
     ir_unpin_args(arg_regs, arg_pins)
     if callee_pin.len() > 0:
@@ -559,10 +572,7 @@ fn ir_emit_indirect_expr_call(idx: Int, node: Node, callee_idx: Int, hooks: IrEm
 # lower a call whose callee is written as a name. after the special forms
 # (an indexed decode call, a call through a function-valued expression) it
 # resolves the callee: a loop variable, a local bound to a known lambda, a
-# module global holding a fn value. then the builtin shortcuts (`ord` on a
-# byte, higher-order list calls, struct construction, the assertions) get
-# their chance before the plain call, which is followed by the release of
-# owned arguments and, for a legacy single-register result, its wrapping.
+# local/threadlocal/module-global closure variable, or a direct/builtin call.
 pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hooks: IrDecodeHooks) -> Int:
     mut explicit_generic_types: List[String] := []
     if node.children.len() > 0:
@@ -579,15 +589,14 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
     # set when the callee is a local holding a known lambda: the call names the
     # lambda directly and passes the closure handle as its hidden first argument
     mut devirt_name := ""
+    # set when the callee is a local/loop/threadlocal/global holding a closure
+    # value: the finish step loads the handle and emits explicit `callc`.
+    mut closure_slot_kind := ""
+    mut closure_slot_name := ""
     if node.children.len() > 0:
         callee = ir_resolve_static_callee(node.children[0])
         if callee.name.len() == 0:
             callee = ResolvedCallee("unknown", false)
-        # a call through a loop variable: `for f in fns:` binds f to a loop
-        # slot, so the call has to name that slot or the consumer will look up
-        # a variable that does not exist and fall through to the error stub.
-        # only a name that is not a declared function can be a variable call,
-        # which keeps a loop variable that shadows nothing extra out of this.
         callee_n := get_node(node.children[0])
         bound := ir_bound_fn_target(callee.name)
         if bound.starts_with("fn:"):
@@ -595,76 +604,74 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
         elif bound.starts_with("lambda:"):
             devirt_name = callee.name
             callee = ResolvedCallee(bound.substring(7, bound.len()), false)
-        elif callee_n.kind == "ident" and not ir_is_declared_callable(callee.name):
-            direct := ir_devirtualized_lambda_target(callee.name)
-            if direct.len() > 0:
-                devirt_name = callee.name
-                callee = ResolvedCallee(direct, false)
-            loop_slot := ir_loop_var_slot(callee.name)
+        elif callee_n.kind == "ident":
+            loop_slot := ir_loop_var_slot(callee_n.value)
             if loop_slot.len() > 0:
-                callee = ResolvedCallee(loop_slot, callee.imported)
-            elif not callee.imported and ir_name_is_threadlocal(callee.name):
-                # a threadlocal holding a fn value has no data slot to call
-                # through: this thread's value is read into a slot of the
-                # function's own, and the call goes through that. the
-                # threadlocal keeps its count; a callee that replaces it
-                # mid-call is no different from one replacing a global.
-                fn_r := ir_reg()
-                ir_emit_tls_load(fn_r, callee.name)
-                fn_slot := ir_new_temp_name("tlfn")
-                ir_emit("store " + fn_slot + " " + fn_r.to_string())
-                callee = ResolvedCallee(fn_slot, false)
-            elif not callee.imported and not ir_name_is_func_local(callee.name) and ir_global_slot_names.contains(callee.name):
-                # a module global holding a fn value, called by its own name.
-                # the consumer resolves a callee it cannot find among the
-                # functions against the global data slots, and those are keyed
-                # by the global's storage symbol rather than its written name.
-                callee = ResolvedCallee(ir_global_storage_symbol(callee.name), false)
-    # ord of any byte operand is just that byte: ord(s[i]) reads it with byte_at
-    # instead of minting a one-character string, and ord("/") folds to a
-    # constant. the argument is wrapped in an "arg" node, so unwrap it first.
-    if callee.name == "ord" and node.children.len() >= 2:
-        byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
-        if byte_r >= 0:
-            return byte_r
-    higher_order_r := ir_emit_higher_order_list_call(idx, node, callee.name, hooks)
-    if higher_order_r >= 0:
-        return higher_order_r
-    struct_r := ir_static_struct_init_call(idx, node, callee.name, hooks)
-    if struct_r >= 0:
-        return struct_r
-    local_fn_positions := ir_local_closure_arg_positions(node, callee.name)
-    is_generic_callee := ir_is_generic_function_name(callee.name)
-    callee = ir_specialize_static_callee(idx, node, callee, explicit_generic_types)
+                closure_slot_kind = "loop"
+                closure_slot_name = loop_slot
+            elif ir_name_is_func_local(callee_n.value):
+                direct := ir_devirtualized_lambda_target(callee_n.value)
+                if direct.len() > 0:
+                    devirt_name = callee_n.value
+                    callee = ResolvedCallee(direct, false)
+                else:
+                    closure_slot_kind = "local"
+                    closure_slot_name = callee_n.value
+            elif not callee.imported and not ir_is_declared_callable(callee.name):
+                if ir_name_is_threadlocal(callee_n.value):
+                    closure_slot_kind = "tls"
+                    closure_slot_name = callee_n.value
+                elif ir_global_slot_names.contains(callee_n.value):
+                    closure_slot_kind = "global"
+                    closure_slot_name = ir_current_global_symbol(callee_n.value)
+            elif callee.imported and callee.name.contains("___g_"):
+                closure_slot_kind = "global"
+                closure_slot_name = callee.name
+    if closure_slot_kind.len() == 0:
+        # ord of any byte operand is just that byte: ord(s[i]) reads it with byte_at
+        # instead of minting a one-character string, and ord("/") folds to a
+        # constant. the argument is wrapped in an "arg" node, so unwrap it first.
+        if callee.name == "ord" and node.children.len() >= 2:
+            byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
+            if byte_r >= 0:
+                return byte_r
+        higher_order_r := ir_emit_higher_order_list_call(idx, node, callee.name, hooks)
+        if higher_order_r >= 0:
+            return higher_order_r
+        struct_r := ir_static_struct_init_call(idx, node, callee.name, hooks)
+        if struct_r >= 0:
+            return struct_r
+    mut local_fn_positions: List[Int] := []
+    mut is_generic_callee := false
+    if closure_slot_kind.len() == 0:
+        local_fn_positions = ir_local_closure_arg_positions(node, callee.name)
+        is_generic_callee = ir_is_generic_function_name(callee.name)
+        callee = ir_specialize_static_callee(idx, node, callee, explicit_generic_types)
     mut arg_pins: List[String] := []
-    pins_args := ir_callee_runs_user_code(node.children[0]) and not ir_call_needs_no_pins(callee.name)
+    pins_args := closure_slot_kind.len() > 0 or (ir_callee_runs_user_code(node.children[0]) and not ir_call_needs_no_pins(callee.name))
     arg_regs := ir_collect_call_arg_regs(node, 1, local_fn_positions, pins_args, arg_pins, hooks)
     if is_generic_callee and local_fn_positions.len() > 0:
         callee = ResolvedCallee(ir_bind_fn_specialization(callee.name, ir_fn_arg_bindings(node, local_fn_positions, arg_regs)), callee.imported)
-    if callee.name == "Channel":
+    if closure_slot_kind.len() == 0 and callee.name == "Channel":
         ir_push_channel_ctor_args(arg_regs, explicit_generic_types)
 
     # the built-in assertions lower the same way in every build, not only under
-    # the test runner: a helper holding a table's assertions is compiled once
-    # and may be reached from a test block or from ordinary code, and it has to
-    # mean the same thing on both paths. a module that declares its own function
-    # by one of these names keeps it; ir_is_declared_callable is that check.
-    # a passing assertion releases its owned arguments like any call: the
-    # failing path ends the process. `assert_eq(encoding.to_hex(tag), want)`
-    # leaked the hex string on every pass.
+    # the test runner. a module that declares its own function by one of these
+    # names keeps it; ir_is_declared_callable is that check.
     mut assert_r := 0 - 1
-    if callee.name == "assert" and arg_regs.len() >= 1 and not ir_is_declared_callable("assert"):
-        assert_r = ir_emit_test_assert(node, arg_regs)
-    elif callee.name == "assert_eq" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_eq"):
-        assert_r = ir_emit_test_assert_eq(node, arg_regs, true)
-    elif callee.name == "assert_ne" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_ne"):
-        assert_r = ir_emit_test_assert_eq(node, arg_regs, false)
+    if closure_slot_kind.len() == 0:
+        if callee.name == "assert" and arg_regs.len() >= 1 and not ir_is_declared_callable("assert"):
+            assert_r = ir_emit_test_assert(node, arg_regs)
+        elif callee.name == "assert_eq" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_eq"):
+            assert_r = ir_emit_test_assert_eq(node, arg_regs, true)
+        elif callee.name == "assert_ne" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_ne"):
+            assert_r = ir_emit_test_assert_eq(node, arg_regs, false)
     if assert_r >= 0:
         ir_release_owned_args(node, 1, arg_regs)
         ir_unpin_args(arg_regs, arg_pins)
         return assert_r
 
-    return ir_finish_static_or_alias_call(idx, node, callee, devirt_name, arg_regs, arg_pins, true)
+    return ir_finish_static_or_alias_call(idx, node, callee, devirt_name, closure_slot_kind, closure_slot_name, arg_regs, arg_pins, true)
 
 # a method call on an interface value: load the method's pointer from its
 # slot and call it with the concrete value as the receiver. -1 when the
@@ -881,7 +888,12 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
             call_name = ir_queue_generic_call(call_name, idx, no_explicit_types, generic_ret_type)
         mut arg_pins: List[String] := []
         arg_regs := ir_collect_call_arg_regs(node, 1, [], not ir_call_needs_no_pins(call_name), arg_pins, hooks)
-        return ir_finish_static_or_alias_call(idx, node, ResolvedCallee(call_name, true), "", arg_regs, arg_pins, false)
+        mut closure_kind := ""
+        mut closure_slot := ""
+        if call_name.contains("___g_"):
+            closure_kind = "global"
+            closure_slot = call_name
+        return ir_finish_static_or_alias_call(idx, node, ResolvedCallee(call_name, true), "", closure_kind, closure_slot, arg_regs, arg_pins, false)
     return 0 - 1
 
 struct IrStoreCallSpec:
@@ -890,16 +902,14 @@ struct IrStoreCallSpec:
     store_tag_r: Int
 
 # `recv.f(args)` where `f` is a closure-typed field of recv's struct: load the
-# field into a named temp, pin the closure handle and arguments across the call,
-# dispatch through the closure ABI, and release owned args/receiver.
+# field, pin the closure handle and arguments across the call, dispatch through
+# explicit `callc`, and release owned args/receiver.
 fn ir_emit_closure_field_call(node: Node, mname: String, obj_type: String, hooks: IrEmitHooks) -> Int:
     field_key := ir_strip_type_args(obj_type) + "." + mname
     recv_r := hooks.emit_expr(node.children[0])
     field_idx := ir_unpack_field_index(ir_struct_field_index_lookup[field_key])
     handle_r := ir_reg()
     ir_emit("field " + handle_r.to_string() + " " + recv_r.to_string() + " " + (field_idx * 8).to_string() + " unknown " + mname)
-    tmp_name := ir_temp_name("__cl_field")
-    ir_emit("store " + tmp_name + " " + handle_r.to_string())
     ir_rc_retain_reg(handle_r, "closure")
     ir_inflight_push(handle_r, "closure")
     mut arg_regs: List[Int] := []
@@ -912,7 +922,7 @@ fn ir_emit_closure_field_call(node: Node, mname: String, obj_type: String, hooks
         arg_pins.push(ir_pin_operand(arg_idx, arg_r, true))
         ai = ai + 1
     r := ir_reg()
-    ir_emit("call " + r.to_string() + " " + tmp_name + " unknown " + arg_regs.len().to_string() + ir_join_arg_regs(arg_regs))
+    ir_emit_callc_text(r, handle_r, "unknown", arg_regs.len(), ir_join_arg_regs(arg_regs))
     ir_release_owned_method_args(node, arg_regs, 0 - 1)
     ir_unpin_args(arg_regs, arg_pins)
     ir_inflight_drop(handle_r)

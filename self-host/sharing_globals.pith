@@ -1,0 +1,175 @@
+# sharing_globals.pith — E309 unguarded shared module globals check
+#
+# in a program that spawns tasks, a `mut` module global that holds a shared
+# buffer or counted value, or any global whose value reaches a reassigned
+# counted field, must live in a `guard` block, be `threadlocal`, or never be
+# written after module init.
+
+from ast import Node, get_node, unwrap_pub, binding_name, strip_generic_params
+from checker_guards import COLLECTION_MUTATORS, is_counted_type, reassigned_field_of
+from checker_tables import c_get_expr_type
+from driver import get_resolved_module_file
+from errors import Diagnostic
+from program_graph import build_program_fns, program_has_spawn, reached_spawn_with_graph
+from types import get_type_info, get_type_name, is_error_type, is_none_type
+
+# builtin values that synchronize themselves, or hold no shared buffer
+SELF_SYNCHRONIZED := ",AtomicInt,Mutex,WaitGroup,Semaphore,Channel,Task,"
+
+## emit E309 diagnostics from precomputed `written` and `reaching` global lists
+## once `spawn_at` is already known.
+pub fn lint_shared_globals_with_spawn(roots: List[Int], files: List[String], spawn_at: String, written: List[List[Int]], reaching: List[List[Int]]) -> List[Diagnostic]:
+    mut out: List[Diagnostic] := []
+    if spawn_at == "":
+        return out
+    for found, i in written:
+        for idx in found:
+            node := get_node(idx)
+            name := binding_name(node.value)
+            mut holding := "a shared buffer"
+            if shared_global_kind(node) != "buffer":
+                holding = "a counted value, which a write releases while another task may be reading it"
+            out.push(Diagnostic("error", "E309", "'" + name + "' is a mut module global holding " + holding + ", written after module init, in a program that spawns tasks (" + spawn_at + ")", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop writing it after init"))
+    for found, i in reaching:
+        for idx in found:
+            node := get_node(idx)
+            name := binding_name(node.value)
+            field := reassigned_field_of(c_get_expr_type(node.children[node.children.len() - 1]))
+            out.push(Diagnostic("error", "E309", "'" + name + "' is a module global every task can reach, and its field " + field + ", in a program that spawns tasks (" + spawn_at + "); a write frees the value another task may be reading", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop reassigning the field once the value is built"))
+    return out
+
+## standalone E309 pass for `pith lint`. scans top-level globals first and only
+## builds ProgramFns / searches for spawns if candidate globals exist.
+pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
+    mut out: List[Diagnostic] := []
+    mut roots: List[Int] := [entry_root]
+    mut files: List[String] := [entry_path]
+    for r in import_roots:
+        roots.push(r)
+        files.push(get_resolved_module_file(r))
+    # the globals the rule could report come first: they are a scan of each
+    # module's top level, and most programs have none, which spares them the
+    # spawn search over every function
+    mut written: List[List[Int]] := []
+    mut reaching: List[List[Int]] := []
+    mut any := false
+    for r in roots:
+        found := written_shared_globals(r)
+        through := globals_reaching_reassigned_fields(r, found)
+        if found.len() > 0 or through.len() > 0:
+            any = true
+        written.push(found)
+        reaching.push(through)
+    if not any or not program_has_spawn(roots):
+        return out
+    fns := build_program_fns(roots)
+    spawn_at := reached_spawn_with_graph(roots, files, fns)
+    return lint_shared_globals_with_spawn(roots, files, spawn_at, written, reaching)
+
+## the module's `mut` globals holding a shared buffer or counted value that are
+## neither guarded nor threadlocal and are written after module init.
+pub fn written_shared_globals(root_idx: Int) -> List[Int]:
+    root := get_node(root_idx)
+    mut reported: List[Int] := []
+    mut candidates: List[Int] := []
+    mut replace_only: Map[Int, Bool] := {}
+    for child in root.children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        # a threadlocal global is wrapped, and is one copy per thread
+        if node.kind == "binding" and node.value.contains(" mut") and not node.value.contains(" guard:"):
+            how := shared_global_kind(node)
+            if how != "":
+                candidates.push(idx)
+                if how == "handle":
+                    replace_only.insert(idx, true)
+    if candidates.len() == 0:
+        return reported
+    mut written: Map[String, Bool] := {}
+    mut replaced: Map[String, Bool] := {}
+    for child in root.children:
+        idx := unwrap_pub(child)
+        # a global's own initializer runs at module init, before any task
+        kind := get_node(idx).kind
+        if kind != "binding" and kind != "threadlocal":
+            collect_writes(idx, written, replaced)
+    for idx in candidates:
+        name := binding_name(get_node(idx).value)
+        if replace_only.contains_key(idx):
+            if replaced.contains_key(name):
+                reported.push(idx)
+        elif written.contains_key(name):
+            reported.push(idx)
+    return reported
+
+## the module's globals, `mut` or not, neither guarded nor threadlocal and not
+## already in `reported`, whose value reaches a counted field that some code in
+## the program reassigns.
+pub fn globals_reaching_reassigned_fields(root_idx: Int, reported: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    for child in get_node(root_idx).children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if node.kind != "binding" or node.value.contains(" guard:") or node.children.len() == 0 or reported.contains(idx):
+            continue
+        tid := c_get_expr_type(node.children[node.children.len() - 1])
+        if not is_error_type(tid) and reassigned_field_of(tid) != "":
+            out.push(idx)
+    return out
+
+# how a global's value is shared, read from the type the checker recorded for
+# its initializer: "buffer" for a collection or a struct, which a write changes
+# in place; "handle" for a channel, a task or a synchronizing primitive, which
+# only an assignment of a new handle changes; "value" for any other counted
+# value (a string, an optional, a tuple, an enum with a payload, a function),
+# which a new value replaces and releases while a reader may hold it; "" for a
+# plain number or flag
+fn shared_global_kind(node: Node) -> String:
+    if node.children.len() == 0:
+        return ""
+    tid := c_get_expr_type(node.children[node.children.len() - 1])
+    if is_error_type(tid):
+        return ""
+    # `mut g: T? := none` records the none type for its initializer
+    if is_none_type(tid):
+        return "value"
+    info := get_type_info(tid)
+    if info.kind == "list" or info.kind == "map" or info.kind == "set":
+        return "buffer"
+    if info.kind == "channel" or info.kind == "task":
+        return "handle"
+    if info.kind == "struct":
+        bare := strip_generic_params(get_type_name(tid))
+        if SELF_SYNCHRONIZED.contains("," + bare + ","):
+            return "handle"
+        return "buffer"
+    if is_counted_type(tid):
+        return "value"
+    return ""
+
+# the names of the module globals a subtree writes: an assignment rooted at
+# the name (`g = x`, `g[k] = x`, `g.f = x`) or a mutating method called on it.
+# `replaced` gets the names assigned whole (`g = x`).
+fn collect_writes(idx: Int, written: Map[String, Bool], replaced: Map[String, Bool]):
+    node := get_node(idx)
+    if node.kind == "assignment" and node.children.len() >= 1:
+        root := path_root(node.children[0])
+        if root != "":
+            written.insert(root, true)
+        if get_node(node.children[0]).kind == "ident":
+            replaced.insert(get_node(node.children[0]).value, true)
+    if node.kind == "method_call" and node.children.len() >= 1 and COLLECTION_MUTATORS.contains("," + node.value + ","):
+        root := path_root(node.children[0])
+        if root != "":
+            written.insert(root, true)
+    for child in node.children:
+        collect_writes(child, written, replaced)
+
+# the variable at the root of `g`, `g[k]` or `g.f`, or ""
+fn path_root(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return node.value
+    if (node.kind == "index" or node.kind == "field_access") and node.children.len() >= 1:
+        return path_root(node.children[0])
+    return ""

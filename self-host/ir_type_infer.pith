@@ -1,17 +1,20 @@
-# ir_type_infer.pith: AST type inference, return-kind resolution, storage/TLS
-# helpers, container element tags, sized-int rules, and generic/impl queries.
+# ir_type_infer.pith: AST type inference, return-kind resolution, container
+# ownership queries, sized-int rules, and generic/impl dispatch queries.
+#
+# storage/TLS/header emission lives in ir_storage_emit.pith.
 
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
-from ir_common import ir_base_decl_name, ir_global_storage_symbol, ir_import_target_name
+from ir_common import ir_base_decl_name, ir_import_target_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_exact_int_arith, ir_func_local_names, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_global_slot_names, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_coercion_bypass, ir_interface_decl_index, ir_local_lambda_targets, ir_loop_var_slot, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_var_regs
-from ir_types import ir_alias_target_node, ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_known_struct_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
-from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_import_declares_global, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_param_name_at, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
+from ir_state import ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_payload_kinds, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_method_owners, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_local_lambda_targets, ir_local_sym, ir_map_value_types, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_type_alias_nodes
+from ir_types import ir_alias_target_node, ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
+from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generic_owner_param_count, ir_has_generic_params, ir_is_fn_decl_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_param_name_at, ir_plain_method_name, ir_queue_generic_specialization, ir_queue_generic_specialization_for_tids, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_resolve_type_node_with_subst, ir_specialize_type_name
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
+from ir_storage_emit import ir_name_is_func_local
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
 
 fn ir_lookup_map_value_type(name: String) -> String:
@@ -236,18 +239,6 @@ pub fn ir_struct_field_is_weak(struct_name: String, field_name: String) -> Bool:
 pub fn ir_is_sync_primitive_name(name: String) -> Bool:
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
 
-## emit func header.
-pub fn ir_emit_func_header(name: String, param_count: Int, ret_type: String):
-    ir_emit("func " + name + " " + param_count.to_string() + " " + ir_retkind(ret_type))
-
-# close a body whose return value nobody reads: the backend still wants a
-# register returned, so hand it a zero.
-pub fn ir_emit_zero_ret_endfunc():
-    end_r := ir_reg()
-    ir_emit("iconst " + end_r.to_string() + " 0")
-    ir_emit("ret " + end_r.to_string())
-    ir_emit("endfunc")
-
 # a map target whose value type is string picks the heap-value
 # constructor for empty literals, so runtime inserts retain
 pub fn ir_map_init_target(name: String, target_type: String) -> String:
@@ -269,9 +260,12 @@ pub fn ir_is_local_generic_callee(index_idx: Int, member_name: String, first_par
     base_node := get_node(index_node.children[0])
     if base_node.kind != "ident" or base_node.value != member_name:
         return false
-    if not ir_generic_decl_indices.contains_key(member_name):
+    mut key := ir_local_sym(member_name)
+    if not ir_generic_decl_indices.contains_key(key):
+        key = member_name
+    if not ir_generic_decl_indices.contains_key(key):
         return false
-    return ir_param_name_at(ir_generic_decl_indices[member_name], 0) == first_param_name
+    return ir_param_name_at(ir_generic_decl_indices[key], 0) == first_param_name
 
 ## callee uses result abi.
 pub fn ir_callee_uses_result_abi(callee: ResolvedCallee, idx: Int) -> Bool:
@@ -478,9 +472,8 @@ pub fn ir_call_retkind_for_name(idx: Int, uses_result_abi: Bool, callee_name: St
     return ir_call_retkind(idx, uses_result_abi)
 
 fn ir_known_callable_return_type(fname: String) -> String:
-    struct_type := ir_known_struct_return_type(fname)
-    if struct_type.len() > 0:
-        return struct_type
+    if ir_struct_names.contains_key(fname):
+        return fname
     scalar_type := ir_known_scalar_return_type(fname)
     if scalar_type.len() > 0:
         return scalar_type
@@ -1015,30 +1008,6 @@ pub fn ir_list_kind_store_name(emit_name: String) -> String:
         return "list_insert_kind"
     return ""
 
-# the element-tag code a heap kind is written as in the ir. these are the
-# codes `pith_list_new` takes and the kind-carrying map stores carry, so they
-# are part of the ir contract and must not be renumbered.
-pub fn ir_element_tag_code(kind: String) -> Int:
-    if kind == "string":
-        return 1
-    if kind == "list":
-        return 2
-    if kind == "map":
-        return 3
-    if ir_kind_is_struct_header(kind):
-        return 4
-    if kind == "bytes":
-        return 5
-    if kind == "closure":
-        return 6
-    if kind == "set":
-        return 7
-    if kind == "channel":
-        return 8
-    if kind == "sync":
-        return 9
-    return 0
-
 # whether a value of this type is a plain machine word with no count: an
 # Int, a Float or a Bool. this names the types outright rather than taking
 # an empty ir_rc_kind, which also covers types the emitter could not infer.
@@ -1074,12 +1043,6 @@ pub fn ir_store_learns_kind(store_kind: String) -> Bool:
     if ir_kind_is_struct_header(store_kind):
         return true
     return store_kind == "bytes" or store_kind == "closure" or store_kind == "channel" or store_kind == "sync"
-
-# materialize an element-tag code into a register, for the store to carry.
-pub fn ir_emit_element_tag_const(kind: String) -> Int:
-    tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(kind).to_string())
-    return tag_r
 
 # the map store that carries the value's kind with it, or "" when this is not
 # a map store.
@@ -1267,7 +1230,7 @@ pub fn ir_tuple_dtor_signature(elem_nodes: List[Int]) -> String:
 # module-suffixed so each module carries its own copy, exactly like the
 # struct destructors: no cross-module references, no name clashes.
 pub fn ir_tuple_dtor_name(sig: String) -> String:
-    return "__tuple_dtor_" + sig + "_m" + ir_module_count.to_string()
+    return ir_local_sym("__tuple_dtor_" + sig + "_m" + ir_module_count.to_string())
 
 ## tuple sig has rc.
 pub fn ir_tuple_sig_has_rc(sig: String) -> Bool:
@@ -1280,7 +1243,7 @@ pub fn ir_tuple_sig_has_rc(sig: String) -> Bool:
 
 # module-suffixed like the destructor it twins.
 pub fn ir_tuple_tracer_name(sig: String) -> String:
-    return "__tuple_trace_" + sig + "_m" + ir_module_count.to_string()
+    return ir_local_sym("__tuple_trace_" + sig + "_m" + ir_module_count.to_string())
 
 ## field lookup key.
 pub fn ir_field_lookup_key(recv_idx: Int, field_name: String) -> String:
@@ -1464,15 +1427,6 @@ pub fn ir_method_call_is_closure_field(node: Node, mname: String, obj_type: Stri
         return false
     return ir_lookup_impl_method_for(node.children[0], obj_type, mname).len() == 0
 
-# file a name this function frame binds. an empty name is what a binding
-# node with no written name hands over, and it can never be looked up.
-fn ir_record_func_local_name(name: String):
-    if name.len() > 0:
-        ir_func_local_names.add(name)
-
-# true when a bare name in the function being emitted is that function's own
-# storage rather than a module global. parameters and lambda captures live in
-# ir_var_regs; everything else the body binds is in ir_func_local_names.
 # a local bound to a lambda literal. binding the same name to two different
 # lambdas in one function leaves no single target, so the name is poisoned
 # and its calls stay indirect.
@@ -1497,30 +1451,6 @@ pub fn ir_devirtualized_lambda_target(name: String) -> String:
     if not ir_local_lambda_targets.contains_key(name):
         return ""
     return ir_local_lambda_targets[name]
-
-## name is func local.
-pub fn ir_name_is_func_local(name: String) -> Bool:
-    return ir_var_regs.contains_key(name) or ir_func_local_names.contains(name)
-
-# the ir operand a bare name is loaded from and stored to. a name this
-# function binds is its own storage and keeps its written spelling; anything
-# else that resolves to a global takes the global's storage symbol, which no
-# written name shares. without that split a local, a parameter or a match
-# binding spelled like a module global wrote the GLOBAL's data slot: the
-# global's own reads then came back as whatever the local last held (zero,
-# for a global read after a function that never ran), and a container global
-# reached `list indexing on invalid list handle` once the local's cleanup
-# freed what the slot still named.
-pub fn ir_resolve_storage_name(name: String) -> String:
-    if ir_name_is_func_local(name):
-        return name
-    if ir_import_renames.contains_key(name):
-        return ir_import_renames[name]
-    if ir_active_generic_module_path.len() > 0 and ir_import_declares_global(ir_active_generic_module_path, name):
-        return ir_import_target_name(ir_active_generic_module_path, ir_global_storage_symbol(name))
-    if ir_global_slot_names.contains(name):
-        return ir_global_storage_symbol(name)
-    return name
 
 # true when any argument carries a field name (named construction).
 pub fn ir_struct_args_have_names(arg_nodes: List[Int]) -> Bool:
@@ -2020,108 +1950,3 @@ pub fn ir_top_level_decl_name(node: Node) -> String:
     if ir_is_binding_kind(node.kind):
         return ir_binding_name(node)
     return ""
-
-# read a threadlocal global into dest_r: call the runtime, which returns this
-# thread's value (initializing it via the thunk on first access).
-pub fn ir_emit_tls_load(dest_r: Int, name: String):
-    slot_r := ir_reg()
-    ir_emit("iconst " + slot_r.to_string() + " " + ir_threadlocal_slots[ir_tls_key(name)].to_string())
-    fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " __tlsinit_" + name)
-    tag_r := ir_emit_tls_tag(name)
-    ir_emit("call " + dest_r.to_string() + " pith_tls_get_or_init_tagged " + ir_threadlocal_kinds[ir_tls_key(name)] + " 3 " + slot_r.to_string() + " " + fr.to_string() + " " + tag_r.to_string())
-
-# write val_r into a threadlocal global for this thread.
-fn ir_emit_tls_store(name: String, val_r: Int):
-    slot_r := ir_reg()
-    ir_emit("iconst " + slot_r.to_string() + " " + ir_threadlocal_slots[ir_tls_key(name)].to_string())
-    tag_r := ir_emit_tls_tag(name)
-    ir_emit("call " + ir_reg().to_string() + " pith_tls_set_tagged void 3 " + slot_r.to_string() + " " + val_r.to_string() + " " + tag_r.to_string())
-
-# the element tag of a threadlocal's type, which the runtime keeps with each
-# task's value so the count it holds is dropped when the task finishes
-fn ir_emit_tls_tag(name: String) -> Int:
-    tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(ir_rc_kind(ir_threadlocal_kinds[ir_tls_key(name)])).to_string())
-    return tag_r
-
-# a name refers to a threadlocal global only when it is a recorded threadlocal
-# and not shadowed by a local of the same name in the current function.
-pub fn ir_name_is_threadlocal(name: String) -> Bool:
-    return ir_threadlocal_slots.contains_key(ir_tls_key(name)) and not ir_name_is_func_local(name)
-
-# the key a threadlocal's slot and kind are recorded under: the name within the
-# module that declares it. keyed by the bare name, a threadlocal of the same
-# name in two modules shared one slot, so std.json, std.toml and std.yaml all
-# read and wrote each other's parser state and scope depth.
-pub fn ir_tls_key(name: String) -> String:
-    return ir_current_module_path + "::" + name
-
-# emit a load of `name`, routing threadlocal globals through the tls runtime and
-# everything else (locals, plain globals) through the normal storage slot. a
-# name the enclosing `for` loop bound reads its own loop slot, so the loop
-# variable and a function local of the same name stay separate.
-pub fn ir_emit_name_load(dest_r: Int, name: String):
-    loop_slot := ir_loop_var_slot(name)
-    if loop_slot.len() > 0:
-        ir_emit("load " + dest_r.to_string() + " " + loop_slot)
-    elif ir_name_is_threadlocal(name):
-        ir_emit_tls_load(dest_r, name)
-    else:
-        ir_emit("load " + dest_r.to_string() + " " + ir_resolve_storage_name(name))
-
-# emit a store of val_r into `name`, routing threadlocal globals through the tls
-# runtime and everything else through the normal storage slot. loop variables go
-# to their own slot, the same as loads.
-pub fn ir_emit_name_store(name: String, val_r: Int):
-    loop_slot := ir_loop_var_slot(name)
-    if loop_slot.len() > 0:
-        ir_emit("store " + loop_slot + " " + val_r.to_string())
-    elif ir_name_is_threadlocal(name):
-        ir_emit_tls_store(name, val_r)
-    else:
-        ir_emit("store " + ir_resolve_storage_name(name) + " " + val_r.to_string())
-
-# load a tracked local's own slot, ignoring any loop variable shadowing it. the
-# ARC cleanup addresses the function's storage directly: a `return` inside a
-# loop body must release what the local holds, not what the loop variable
-# happens to be borrowing at that moment.
-pub fn ir_emit_local_slot_load(dest_r: Int, name: String):
-    if ir_name_is_threadlocal(name):
-        ir_emit_tls_load(dest_r, name)
-    else:
-        ir_emit("load " + dest_r.to_string() + " " + ir_resolve_storage_name(name))
-
-# collect every name a function body binds function-wide (a local, a
-# parameter, an `if let` or `match` payload) into the set that tells name
-# resolution which bare names in this function are its own. a name in the set
-# keeps its written spelling; a name outside it that the module declares as a
-# global resolves to the global's storage symbol instead.
-# the modifiers the parser packs into a binding's value string are stripped
-# two ways because a binding may carry more than one, and an extra name here
-# only costs the function its access to a same-named global.
-fn ir_collect_func_local_names(idx: Int):
-    node := get_node(idx)
-    if node.kind == "param" or ir_is_binding_kind(node.kind):
-        ir_record_func_local_name(ir_binding_name(node))
-        space := node.value.index_of(" ")
-        if space > 0:
-            ir_record_func_local_name(node.value.substring(0, space))
-    elif node.kind == "pat_binding":
-        ir_record_func_local_name(node.value)
-    # a `for` variable is deliberately NOT collected. it is the one binding
-    # with storage scoped to a block rather than the function: it lives in
-    # the loop's own slot, ir_emit_name_load and ir_emit_name_store reach
-    # that slot before they ever resolve a name, and outside the loop the
-    # name means whatever it meant before, a global included. collecting it
-    # made a global read after the loop resolve to a local slot the ir never
-    # declared.
-    for child in node.children:
-        ir_collect_func_local_names(child)
-
-# start a function frame's name scope: everything the body binds, plus the
-# parameters and lambda captures already in ir_var_regs.
-pub fn ir_begin_func_local_names(body_idx: Int):
-    ir_func_local_names = {}
-    if body_idx >= 0:
-        ir_collect_func_local_names(body_idx)

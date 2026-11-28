@@ -5,7 +5,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
-use pith_runtime::runtime_core::{
+use pith_runtime::abi::{
     STRUCT_DEAD_MASK, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
 };
 use std::collections::HashMap;
@@ -49,26 +49,11 @@ pub(super) fn runtime_func_ref(
 /// green and does not want to pay for a check that cannot fire. The off spellings
 /// are as generous as `PITH_GREEN`'s, and for the same reason: someone reaching
 /// for the opt-out who writes `no` must not silently keep the safe-points.
-pub(super) fn preempt_from_env(value: Option<&str>) -> bool {
+pub(crate) fn preempt_from_env(value: Option<&str>) -> bool {
     !matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0") | Some("off") | Some("false") | Some("no") | Some("n")
     )
-}
-
-/// Read `PITH_GREEN_PREEMPT` and answer whether to emit the safe-points.
-pub(super) fn green_preempt_enabled() -> bool {
-    preempt_from_env(std::env::var("PITH_GREEN_PREEMPT").ok().as_deref())
-}
-
-/// Whether this build checks generated code for a use after free, read from
-/// `PITH_QUARANTINE` when the program is compiled (the runtime reads the same
-/// variable when it runs; see its quarantine.rs). Such a build leaves out the
-/// inline fast paths, so every list, map, bytes and string read is a runtime
-/// call that validates its handle, and it tests the header of a struct before
-/// each field read or write. A default build emits none of this.
-pub(super) fn quarantine_build() -> bool {
-    pith_runtime::quarantine::enabled_by(std::env::var("PITH_QUARANTINE").ok().as_deref())
 }
 
 /// Floats travel as i64 bits in the IR. Bitcast each argument the callee's
@@ -153,7 +138,9 @@ pub(super) struct SanitizeHooks {
 
 /// The hook symbols `PITH_SANITIZE` names: `thread` or `address`. Unset,
 /// empty or `0` means none.
-pub(super) fn sanitize_hook_names(value: Option<&str>) -> Result<Option<(&'static str, &'static str)>, String> {
+pub(crate) fn sanitize_hook_names(
+    value: Option<&str>,
+) -> Result<Option<(&'static str, &'static str)>, String> {
     match value.map(str::trim) {
         None | Some("") | Some("0") => Ok(None),
         Some("thread") => Ok(Some(("__tsan_read8", "__tsan_write8"))),
@@ -162,15 +149,11 @@ pub(super) fn sanitize_hook_names(value: Option<&str>) -> Result<Option<(&'stati
     }
 }
 
-/// `PITH_SANITIZE`, for a build linked against a sanitized runtime. The
-/// sanitizer only sees memory the runtime touches, so with it set the
-/// emitted code calls the runtime instead of taking an inline fast path, and
-/// reports each struct field, optional payload and global it reads or writes
-/// to the sanitizer's check. Every retain and release is a runtime call in
-/// any build, so the counts need nothing here.
-pub(super) fn sanitize_hooks(codegen: &mut CodeGen) -> Result<Option<SanitizeHooks>, CompileError> {
-    let names = sanitize_hook_names(std::env::var("PITH_SANITIZE").ok().as_deref())
-        .map_err(CompileError::ModuleError)?;
+/// Declare the sanitizer 8-byte read/write hooks configured in `CompileOptions`.
+pub(super) fn declare_sanitize_hooks(
+    codegen: &mut CodeGen,
+    names: Option<(&'static str, &'static str)>,
+) -> Result<Option<SanitizeHooks>, CompileError> {
     let Some((read, write)) = names else {
         return Ok(None);
     };
@@ -182,7 +165,10 @@ pub(super) fn sanitize_hooks(codegen: &mut CodeGen) -> Result<Option<SanitizeHoo
             .declare_function(name, Linkage::Import, &sig)
             .map_err(|e| CompileError::ModuleError(e.to_string()))
     };
-    Ok(Some(SanitizeHooks { read: declare(read)?, write: declare(write)? }))
+    Ok(Some(SanitizeHooks {
+        read: declare(read)?,
+        write: declare(write)?,
+    }))
 }
 
 /// Report an 8-byte access at `addr + offset` to the sanitizer, when the
@@ -207,7 +193,7 @@ pub(super) fn emit_sanitize_check(
 
 /// Emit a cooperative-preemption safe-point inline, just before a loop back-edge
 /// branch. Loads the process-global `PITH_PREEMPT_REQUESTED` flag (declared in
-/// the runtime, see `green.rs`); on the hot path, with the flag clear, this is a
+/// the runtime, see `concurrency/green/preempt.rs`); on the hot path, with the flag clear, this is a
 /// single i8 load and a predicted-not-taken branch, no call. Only when the green
 /// monitor has set the flag do we call `pith_green_maybe_yield`, which itself
 /// decides whether the running task must actually yield (and is a no-op off the

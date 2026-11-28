@@ -16,24 +16,17 @@
 //! feed one another are settled together: start from every variable, drop
 //! each one with a store not shown to be non-negative, and repeat until
 //! nothing drops.
-//!
-//! This reads the text, not the Cranelift values, and does not follow the
-//! order the lines are lowered in, so a register counts as non-negative only
-//! when every line that could define it gives a non-negative value. The
-//! lines read here define their first operand; any other line is taken to
-//! define every register it names, and a parameter's register is defined on
-//! entry with a value of unknown sign.
 
 use std::collections::{HashMap, HashSet};
 
 /// Runtime calls whose result is a length or a count, never below zero.
+/// Every entry must be a real key in `cranelift/runtime-abi/runtime_functions.txt`.
 pub(crate) const LENGTH_CALLS: &[&str] = &[
     "pith_cstring_len",
     "string_len",
     "pith_list_len",
     "pith_auto_len",
     "bytes_len",
-    "pith_bytes_len",
 ];
 
 /// Whether `op`'s result is at least zero when both operands are: a checked
@@ -46,13 +39,13 @@ pub(crate) fn keeps_nonneg(op: &str) -> bool {
 /// How a register gets its value, as far as its sign goes.
 #[derive(Clone, Copy)]
 enum Def<'a> {
-    /// a constant of at least zero, or a length
+    /// A constant of at least zero, or a length.
     NonNeg,
-    /// a load of the named variable
+    /// A load of the named variable.
     Load(&'a str),
-    /// a checked or exact sum or product of two registers
+    /// A checked or exact sum or product of two registers.
     Both(usize, usize),
-    /// anything else
+    /// Anything else.
     Unknown,
 }
 
@@ -61,13 +54,9 @@ fn reg_of(token: &str) -> Option<usize> {
 }
 
 /// The variables of a function body that never hold a negative value.
-/// `param_names` are the function's parameters, in order, and `is_global`
-/// says whether a name is a module global; neither kind is a candidate,
-/// since its value comes from outside the body. `is_user_function` keeps a
-/// call to a module function that shares a length call's name from counting
-/// as a length.
+/// `tokenized` is the function's pre-tokenized instruction stream.
 pub(crate) fn nonneg_vars(
-    body_lines: &[&str],
+    tokenized: &[Vec<&str>],
     param_names: &[String],
     is_global: impl Fn(&str) -> bool,
     is_user_function: impl Fn(&str) -> bool,
@@ -77,8 +66,7 @@ pub(crate) fn nonneg_vars(
     for i in 0..param_names.len() {
         defs.entry(i).or_default().push(Def::Unknown);
     }
-    for line in body_lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+    for parts in tokenized {
         let Some(&op) = parts.first() else { continue };
         let first = parts.get(1).and_then(|t| reg_of(t));
         let def = match op {
@@ -148,9 +136,6 @@ pub(crate) fn nonneg_vars(
     }
 }
 
-/// Whether every definition of `reg` is non-negative, given that the
-/// variables in `vars` are. A register reached again through its own
-/// definitions (which a well-formed body never does) counts as unknown.
 fn reg_nonneg(
     reg: usize,
     defs: &HashMap<usize, Vec<Def>>,
@@ -186,17 +171,17 @@ mod tests {
     use super::*;
 
     fn vars(body: &str, params: &[&str]) -> Vec<String> {
-        let lines: Vec<&str> = body
+        let tokenized: Vec<Vec<&str>> = body
             .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+            .filter(|p| !p.is_empty())
             .collect();
         let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
         let mut out: Vec<String> = nonneg_vars(
-            &lines,
+            &tokenized,
             &params,
             |name| name.starts_with("__g_"),
-            |name| name == "pith_bytes_len",
+            |name| name == "pith_auto_len",
         )
         .into_iter()
         .collect();
@@ -204,8 +189,6 @@ mod tests {
         out
     }
 
-    /// bench/tight_loop.pith's `run`: a counter from zero with an exact step,
-    /// and a sum of non-negative products
     #[test]
     fn counter_and_sum_are_nonneg() {
         let body = "
@@ -237,7 +220,6 @@ mod tests {
         assert_eq!(vars(body, &["n"]), ["i", "sum"]);
     }
 
-    /// a plain add may wrap (`wrapping_add` lowers to one), so it proves nothing
     #[test]
     fn plain_add_is_unknown() {
         let body = "
@@ -251,8 +233,6 @@ mod tests {
         assert!(vars(body, &[]).is_empty());
     }
 
-    /// one negative store anywhere, even after a return, drops the variable,
-    /// and a variable fed from it drops too
     #[test]
     fn negative_store_drops_dependents() {
         let body = "
@@ -267,9 +247,6 @@ mod tests {
         assert!(vars(body, &[]).is_empty());
     }
 
-    /// a subtraction, a parameter, a global, an unknown call and a module
-    /// function named like a length call are all of unknown sign; a length is
-    /// not
     #[test]
     fn unknown_sources() {
         let body = "
@@ -285,7 +262,7 @@ mod tests {
             store d 6
             call 7 pith_list_len int 1 0
             store e 7
-            call 8 pith_bytes_len int 1 0
+            call 8 pith_auto_len int 1 0
             store f 8
             iconst 9 2
             store __g_total 9
@@ -293,8 +270,6 @@ mod tests {
         assert_eq!(vars(body, &["n"]), ["e"]);
     }
 
-    /// a parameter's register is defined on entry, so a body that also
-    /// defines it does not make it non-negative
     #[test]
     fn parameter_register_is_unknown() {
         let body = "
@@ -305,7 +280,6 @@ mod tests {
         assert!(vars(body, &["n"]).is_empty());
     }
 
-    /// a register an unrecognized line names counts as redefined there
     #[test]
     fn register_named_elsewhere_is_unknown() {
         let body = "
@@ -318,7 +292,6 @@ mod tests {
         assert_eq!(vars(body, &[]), ["b"]);
     }
 
-    /// two variables that feed each other are settled together
     #[test]
     fn mutual_dependence() {
         let body = "
@@ -338,8 +311,6 @@ mod tests {
         assert!(vars(&poisoned, &[]).is_empty());
     }
 
-    /// `bytes_len` and `string_len` are the short runtime keys emitted for
-    /// `Bytes.len()` and `String.len()` and must be recognized as non-negative
     #[test]
     fn short_bytes_and_string_len_keys_are_nonneg() {
         let body = "

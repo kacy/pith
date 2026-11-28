@@ -5,6 +5,7 @@ use crate::args::{print_usage, Command as CliCommand, TestOpts};
 use crate::driver::{resolve_driver_for_frontend, stamp_if_ir_driver};
 use crate::pipeline::{
     compile_to_object, default_exe_path, object_from_ir, readable_source, write_and_link,
+    write_object_and_link,
 };
 use crate::temp_run::{child_exit_code, run_temp_paths, TempBuildDir};
 use crate::toolchain::{apply_pith_home, find_self_hosted_compiler, run_frontend_capture};
@@ -81,8 +82,6 @@ fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
 /// in a private directory removed automatically on drop unless
 /// `PITH_KEEP_RUN_ARTIFACTS` is set.
 fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, String> {
-    use pith_codegen::linker::build_executable;
-
     let (bytes, _) = compile_to_object(path, test_opts.is_some())?;
     let keep_artifacts = env::var("PITH_KEEP_RUN_ARTIFACTS").is_ok();
     let temp_root = env::temp_dir();
@@ -95,9 +94,11 @@ fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, Stri
     })?;
 
     let (exe_path, obj_path) = run_temp_paths(dir.path(), path);
-    fs::write(&obj_path, &bytes).map_err(|e| format!("Error writing object: {}", e))?;
-    build_executable(&obj_path.to_string_lossy(), &exe_path.to_string_lossy())
-        .map_err(|e| format!("Error linking {}: {}", exe_path.display(), e))?;
+    write_object_and_link(
+        &bytes,
+        &obj_path.to_string_lossy(),
+        &exe_path.to_string_lossy(),
+    )?;
 
     let mut cmd = Command::new(&exe_path);
     apply_pith_home(&mut cmd);

@@ -1,3 +1,12 @@
+//! Handle pointer pre-checks and the sharded registry for page-crossing lists.
+//!
+//! Almost every runtime heap object carries a magic word verified through
+//! [`plausibly_aligned`] + [`crate::quarantine::magic_is`]. Lists also carry a
+//! per-process `identity` word so `pith_auto_len` can tell a list apart from a
+//! C string that happens to start with `LIST_MAGIC`. On the rare allocation
+//! whose `identity` field would cross into the next 4 KiB page, the list is
+//! registered here so `is_list_ptr` never reads across a page boundary.
+
 use std::sync::{LazyLock, Mutex};
 
 /// Pre-check before reading a magic word: dereferencing an unverified handle
@@ -5,82 +14,50 @@ use std::sync::{LazyLock, Mutex};
 /// corruption shape, and what the safe-defaults tests throw at us) fails
 /// here instead of faulting; stale handles fail the magic compare because
 /// free scrubs the word.
-#[inline]
+#[inline(always)]
 pub(crate) fn plausibly_aligned<T>(ptr: *const ()) -> bool {
     !ptr.is_null() && (ptr as usize) % std::mem::align_of::<T>() == 0
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum HandleKind {
-    List,
-    Process,
-    ProcessOutput,
-    Task,
-}
-
-/// the live handle set, split into independently locked shards. every list
-/// allocation used to register here and every free unregister (only the few
-/// lists that cross a page boundary do now; see `is_list_ptr`), and a single
-/// lock put all of a program's threads in one queue: an http server on 32
-/// green workers spent about 90% of its cpu in the kernel waiting on it, and
-/// served a quarter of the requests it served on 4. a handle always hashes to
-/// the same shard, so each operation still takes exactly one lock.
-///
-/// 256 shards rather than 64: at 64, a `std.web` server on 32 workers still
-/// had a fifth of its thread samples waiting on a shard.
+/// The live page-crossing list set, split into independently locked shards.
+/// Every list allocation used to register here and every free unregister (only
+/// the few lists that cross a page boundary do now; see `is_list_ptr`), and a
+/// single lock put all of a program's threads in one queue. 256 cache-line-
+/// padded shards spread aligned addresses with a single Fibonacci hash.
 const SHARDS: usize = 256;
 
-/// one shard, padded to a cache line so neighbouring locks do not share one.
+/// One shard, padded to a cache line so neighbouring locks do not share one.
 #[repr(align(64))]
 struct Shard(Mutex<HandleSet>);
 
-/// the keys are addresses and small ids, hashed with the runtime's integer
-/// hasher: siphash would spend its time inside the lock.
-type HandleSet = crate::int_hash::IntSet<(usize, HandleKind)>;
+/// Keys are allocation addresses hashed with the runtime's integer hasher.
+type HandleSet = crate::int_hash::IntSet<usize>;
 
 static HANDLES: LazyLock<[Shard; SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| Shard(Mutex::new(HandleSet::default()))));
 
-/// the shard that holds `key`. a fibonacci hash spreads both aligned
-/// allocation addresses and small sequential ids across the shards.
 fn shard(key: usize) -> std::sync::MutexGuard<'static, HandleSet> {
     let index = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SHARDS.trailing_zeros());
     crate::sync::lock(&HANDLES[index as usize].0)
 }
 
-pub(crate) fn register(ptr: *const (), kind: HandleKind) {
+pub(crate) fn register(ptr: *const ()) {
     if ptr.is_null() {
         return;
     }
-    shard(ptr as usize).insert((ptr as usize, kind));
+    shard(ptr as usize).insert(ptr as usize);
 }
 
-pub(crate) fn unregister(ptr: *const (), kind: HandleKind) -> bool {
+pub(crate) fn unregister(ptr: *const ()) -> bool {
     if ptr.is_null() {
         return false;
     }
-    shard(ptr as usize).remove(&(ptr as usize, kind))
+    shard(ptr as usize).remove(&(ptr as usize))
 }
 
-pub(crate) fn is_valid(ptr: *const (), kind: HandleKind) -> bool {
+pub(crate) fn is_valid(ptr: *const ()) -> bool {
     if ptr.is_null() {
         return false;
     }
-    shard(ptr as usize).contains(&(ptr as usize, kind))
-}
-
-pub(crate) fn register_id(id: i64, kind: HandleKind) {
-    if id > 0 {
-        register(id as usize as *const (), kind);
-    }
-}
-
-pub(crate) fn unregister_id(id: i64, kind: HandleKind) {
-    if id > 0 {
-        unregister(id as usize as *const (), kind);
-    }
-}
-
-pub(crate) fn is_valid_id(id: i64, kind: HandleKind) -> bool {
-    id > 0 && is_valid(id as usize as *const (), kind)
+    shard(ptr as usize).contains(&(ptr as usize))
 }

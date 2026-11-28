@@ -1,16 +1,36 @@
-//! Cranelift code generation for Pith
+//! Cranelift code generation for Pith.
 //!
-//! Pipeline: Pith IR text → ir_consumer → Cranelift → native object code
+//! # Architecture & Pipeline
+//!
+//! ```text
+//!   Pith text IR (`self-host/ir_*.pith`, see `docs/ir-contract.md`)
+//!     │
+//!     ├──► `count_check`          optional static RC balance, loop-borrow & untagged-store analysis
+//!     ├──► `ir_consumer::ir`      wire contract validation (`validate_combined_ir_contract`) & parsing
+//!     ├──► `ir_consumer::dce`     reachability from `main` / startup inits; dead fn/global/string pruning
+//!     ├──► `ir_consumer::passes`  string concat/append/int fusion, float/opt/bits scans, `nonneg`
+//!     ├──► `ir_consumer::lower`   Cranelift lowering (`fast_paths`, `arith`, `instrumentation`)
+//!     ├──► `ir_consumer::post_passes`  small-function inlining & loop-invariant list header hoisting
+//!     └──► `linker`               links `.o` with `libpith_runtime.a` into a native executable
+//! ```
+//!
+//! # Runtime ABI Contract
+//!
+//! - `runtime_imports`: generated from `cranelift/runtime-abi/runtime_functions.txt` (sorted SSOT).
+//! - `runtime_ownership`: generated from `cranelift/runtime-abi/runtime_ownership.txt`.
+//! - `pith_runtime::abi`: shared heap object offsets, magic words, trap codes, and `child_kind` tags.
+//! - `ir_symbols`: emitter-mangled internal symbol names and prefixes (`__g_`, `__init_globals`, ...).
 
 use cranelift::prelude::*;
 use cranelift_module::Module;
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use pith_runtime::abi::{CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_STATIC_MAGIC};
 
 pub mod count_check;
 pub mod ir_consumer;
+pub(crate) mod ir_symbols;
 pub mod linker;
-mod loop_hoist;
-mod nonneg;
+pub mod options;
 pub mod runtime_imports;
 pub mod runtime_ownership;
 
@@ -91,8 +111,8 @@ pub fn create_codegen() -> Result<CodeGen, CompileError> {
     })
 }
 
-/// Declare a string literal in the data section, behind the header a heap
-/// cstring carries.
+/// Declare a string literal in the data section, behind the 16-byte header a
+/// heap cstring carries (`CSTRING_HEADER_SIZE`, `CSTRING_STATIC_MAGIC`).
 pub fn declare_string_data(
     module: &mut ObjectModule,
     name: &str,
@@ -100,16 +120,12 @@ pub fn declare_string_data(
 ) -> Result<cranelift_module::DataId, CompileError> {
     use cranelift_module::DataDescription;
 
-    // a sixteen-byte header precedes the characters, laid out like a heap
-    // cstring's: [magic: u32][0: u32][length: u64]. its magic is
-    // `runtime_core::CSTRING_STATIC_MAGIC`, never the heap one, so retain and
-    // release still leave a literal alone, but every reader of a string's
-    // length takes it from the header instead of scanning for the NUL. the
-    // data is 8-aligned so the address after the header passes the same
-    // alignment check a heap cstring does. the returned address skips the
-    // header.
-    let mut data = Vec::with_capacity(16 + content.len() + 1);
-    data.extend_from_slice(&pith_runtime::CSTRING_STATIC_MAGIC.to_le_bytes());
+    // A sixteen-byte header precedes the characters, laid out like a heap
+    // cstring's: [magic: u32][0: u32][length: u64]. Its magic is
+    // `CSTRING_STATIC_MAGIC`, never the heap one, so retain and release still
+    // leave a literal alone, while every length reader takes it from the header.
+    let mut data = Vec::with_capacity(CSTRING_HEADER_SIZE + content.len() + 1);
+    data.extend_from_slice(&CSTRING_STATIC_MAGIC.to_le_bytes());
     data.extend_from_slice(&0u32.to_le_bytes());
     data.extend_from_slice(&(content.len() as u64).to_le_bytes());
     data.extend_from_slice(content.as_bytes());
@@ -117,7 +133,7 @@ pub fn declare_string_data(
 
     let mut data_desc = DataDescription::new();
     data_desc.define(data.into_boxed_slice());
-    data_desc.set_align(8);
+    data_desc.set_align(CSTRING_ALIGN as u64);
 
     let data_id = module
         .declare_data(name, cranelift_module::Linkage::Local, false, false)
@@ -130,7 +146,7 @@ pub fn declare_string_data(
     Ok(data_id)
 }
 
-/// Finalize the module and return object bytes
+/// Finalize the module and return object bytes.
 pub fn finalize_module(module: ObjectModule) -> Result<Vec<u8>, CompileError> {
     let object = module.finish();
     let bytes = object

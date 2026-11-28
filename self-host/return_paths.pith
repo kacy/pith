@@ -11,7 +11,7 @@
 # each is reported once. the checker reports what it finds as error E270
 # and the linter as a warning under the same code.
 
-from ast import Node, get_node
+from ast import Node, get_node, unwrap_pub
 
 ## one path that falls off: the node to report at and what to say
 pub struct MissingReturn:
@@ -23,20 +23,14 @@ pub struct MissingReturn:
 ## has to return a value, including the closures inside them
 pub fn missing_return_sites(decl_idx: Int) -> List[MissingReturn]:
     mut sites: List[MissingReturn] := []
-    mut node_idx := decl_idx
-    mut decl := get_node(decl_idx)
-    if decl.kind == "pub" and decl.children.len() > 0:
-        node_idx = decl.children[0]
-        decl = get_node(node_idx)
+    node_idx := unwrap_pub(decl_idx)
+    decl := get_node(node_idx)
     if decl.kind == "fn_decl":
         function_sites(node_idx, decl, sites)
     elif decl.kind == "impl_decl" or decl.kind == "interface_decl":
         for child in decl.children:
-            mut member := get_node(child)
-            mut member_idx := child
-            if member.kind == "pub" and member.children.len() > 0:
-                member_idx = member.children[0]
-                member = get_node(member_idx)
+            member_idx := unwrap_pub(child)
+            member := get_node(member_idx)
             if member.kind == "fn_decl":
                 function_sites(member_idx, member, sites)
     elif decl.kind == "test_decl":

@@ -1,3 +1,6 @@
+//! Numeric parsing (`parse_int`, `parse_float`), base64/hex/radix encoding and
+//! decoding, and UTF-8 byte-level string encoding builtins.
+
 use crate::ffi_util::{result_err, result_ok, with_cstr_bytes, with_cstr_str, ResultPair};
 use std::mem::MaybeUninit;
 

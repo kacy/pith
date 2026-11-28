@@ -328,7 +328,7 @@ pub(super) fn free_id(id: TaskId) {
 }
 
 pub(super) fn lock_ids() -> MutexGuard<'static, Vec<TaskId>> {
-    SHARED_IDS.lock().unwrap_or_else(|p| p.into_inner())
+    crate::sync::lock(&SHARED_IDS)
 }
 
 /// the coroutine type every task runs: no input/yield, returns the pith result
@@ -414,6 +414,6 @@ impl Join {
 }
 
 pub(super) fn lock_join(lock: &Mutex<Join>) -> MutexGuard<'_, Join> {
-    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::lock(lock)
 }
 

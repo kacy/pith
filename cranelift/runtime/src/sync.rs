@@ -49,6 +49,21 @@ pub(crate) fn wait_timeout<'a, T>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// timed conditional wait on a std condvar through poisoning.
+#[inline]
+pub(crate) fn wait_timeout_while<'a, T, F>(
+    cvar: &std::sync::Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+    dur: std::time::Duration,
+    condition: F,
+) -> (std::sync::MutexGuard<'a, T>, std::sync::WaitTimeoutResult)
+where
+    F: FnMut(&mut T) -> bool,
+{
+    cvar.wait_timeout_while(guard, dur, condition)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// wait on a std condvar inside a cycle-collector native window: an OS-thread
 /// waiter touches no heap handle while parked in the kernel, so a stop-the-world
 /// GC rendezvous must not wait for it to wake.

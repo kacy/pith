@@ -1,0 +1,168 @@
+# ir_storage_emit.pith: function headers, local/global/TLS storage emission,
+# and ListTypeTag element-tag constants.
+#
+# sits at Layer 2 right above ir_primitives so ir_type_infer stays focused on
+# pure type/ABI queries while storage/TLS/header emission lives in one place.
+
+from ast import get_node
+from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
+from ir_common import ir_global_storage_symbol, ir_import_target_name
+from ir_builder import ir_emit, ir_reg
+from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir_current_module_path, ir_func_local_names, ir_global_slot_names, ir_import_renames, ir_local_sym, ir_loop_var_slot, ir_threadlocal_kinds, ir_threadlocal_slots, ir_var_regs
+from ir_types import ir_rc_kind, ir_retkind
+from ir_symbols import ir_import_declares_global
+from ir_primitives import ir_kind_is_struct_header
+
+# --- function headers & zero-return epilogues ------------------------------
+
+## emit a `func NAME NPARAMS RETKIND` header line into the current IR buffer.
+pub fn ir_emit_func_header(name: String, param_count: Int, ret_type: String):
+    ir_emit("func " + name + " " + param_count.to_string() + " " + ir_retkind(ret_type))
+
+# close a body whose return value nobody reads: the backend still wants a
+# register returned, so hand it a zero.
+pub fn ir_emit_zero_ret_endfunc():
+    end_r := ir_reg()
+    ir_emit("iconst " + end_r.to_string() + " 0")
+    ir_emit("ret " + end_r.to_string())
+    ir_emit("endfunc")
+
+# --- container / TLS / share element-tag codes (ListTypeTag ABI) -----------
+
+# the element-tag code a heap kind is written as in the ir. these are the
+# codes `pith_list_new` / `pith_share` / `pith_tls_*` take and the
+# kind-carrying map/list stores carry; matches ListTypeTag in the runtime.
+pub fn ir_element_tag_code(kind: String) -> Int:
+    if kind == "string":
+        return 1
+    if kind == "list":
+        return 2
+    if kind == "map":
+        return 3
+    if ir_kind_is_struct_header(kind):
+        return 4
+    if kind == "bytes":
+        return 5
+    if kind == "closure":
+        return 6
+    if kind == "set":
+        return 7
+    if kind == "channel":
+        return 8
+    if kind == "sync":
+        return 9
+    return 0
+
+# materialize an element-tag code into a register, for container/TLS stores.
+pub fn ir_emit_element_tag_const(kind: String) -> Int:
+    tag_r := ir_reg()
+    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(kind).to_string())
+    return tag_r
+
+# --- function-local vs global vs threadlocal name resolution ---------------
+
+fn ir_record_func_local_name(name: String):
+    if name.len() > 0:
+        ir_func_local_names.add(name)
+
+# true when a bare name in the function being emitted is that function's own
+# storage rather than a module global. parameters and lambda captures live in
+# ir_var_regs; everything else the body binds is in ir_func_local_names.
+pub fn ir_name_is_func_local(name: String) -> Bool:
+    return ir_var_regs.contains_key(name) or ir_func_local_names.contains(name)
+
+# the ir operand a bare name is loaded from and stored to. a name this
+# function binds keeps its written spelling; anything else that resolves to a
+# global takes the global's storage symbol (`__g_<name>`).
+pub fn ir_resolve_storage_name(name: String) -> String:
+    if ir_name_is_func_local(name):
+        return name
+    if ir_import_renames.contains_key(name):
+        return ir_import_renames[name]
+    if ir_active_generic_module_path.len() > 0 and ir_import_declares_global(ir_active_generic_module_path, name):
+        return ir_import_target_name(ir_active_generic_module_path, ir_global_storage_symbol(name))
+    if ir_global_slot_names.contains(name):
+        return ir_current_global_symbol(name)
+    return name
+
+# the key a threadlocal's slot and kind are recorded under: the name within the
+# module that declares it, so two modules declaring the same threadlocal name
+# receive distinct runtime slots.
+pub fn ir_tls_key(name: String) -> String:
+    return ir_current_module_path + "::" + name
+
+# a name refers to a threadlocal global only when it is a recorded threadlocal
+# and not shadowed by a local of the same name in the current function.
+pub fn ir_name_is_threadlocal(name: String) -> Bool:
+    return ir_threadlocal_slots.contains_key(ir_tls_key(name)) and not ir_name_is_func_local(name)
+
+# --- storage & threadlocal load/store emission -----------------------------
+
+fn ir_emit_tls_tag(name: String) -> Int:
+    tag_r := ir_reg()
+    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(ir_rc_kind(ir_threadlocal_kinds[ir_tls_key(name)])).to_string())
+    return tag_r
+
+# read a threadlocal global into dest_r: call the runtime, which returns this
+# thread's value (initializing it via the thunk on first access).
+pub fn ir_emit_tls_load(dest_r: Int, name: String):
+    slot_r := ir_reg()
+    ir_emit("iconst " + slot_r.to_string() + " " + ir_threadlocal_slots[ir_tls_key(name)].to_string())
+    fr := ir_reg()
+    ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__tlsinit_" + name))
+    tag_r := ir_emit_tls_tag(name)
+    ir_emit("call " + dest_r.to_string() + " pith_tls_get_or_init_tagged " + ir_threadlocal_kinds[ir_tls_key(name)] + " 3 " + slot_r.to_string() + " " + fr.to_string() + " " + tag_r.to_string())
+
+fn ir_emit_tls_store(name: String, val_r: Int):
+    slot_r := ir_reg()
+    ir_emit("iconst " + slot_r.to_string() + " " + ir_threadlocal_slots[ir_tls_key(name)].to_string())
+    tag_r := ir_emit_tls_tag(name)
+    ir_emit("call " + ir_reg().to_string() + " pith_tls_set_tagged void 3 " + slot_r.to_string() + " " + val_r.to_string() + " " + tag_r.to_string())
+
+# emit a load of `name`, routing loop vars, threadlocals, and normal slots.
+pub fn ir_emit_name_load(dest_r: Int, name: String):
+    loop_slot := ir_loop_var_slot(name)
+    if loop_slot.len() > 0:
+        ir_emit("load " + dest_r.to_string() + " " + loop_slot)
+    elif ir_name_is_threadlocal(name):
+        ir_emit_tls_load(dest_r, name)
+    else:
+        ir_emit("load " + dest_r.to_string() + " " + ir_resolve_storage_name(name))
+
+# emit a store of val_r into `name`, routing loop vars, threadlocals, and normal slots.
+pub fn ir_emit_name_store(name: String, val_r: Int):
+    loop_slot := ir_loop_var_slot(name)
+    if loop_slot.len() > 0:
+        ir_emit("store " + loop_slot + " " + val_r.to_string())
+    elif ir_name_is_threadlocal(name):
+        ir_emit_tls_store(name, val_r)
+    else:
+        ir_emit("store " + ir_resolve_storage_name(name) + " " + val_r.to_string())
+
+# load a tracked local's own slot, ignoring any loop variable shadowing it.
+pub fn ir_emit_local_slot_load(dest_r: Int, name: String):
+    if ir_name_is_threadlocal(name):
+        ir_emit_tls_load(dest_r, name)
+    else:
+        ir_emit("load " + dest_r.to_string() + " " + ir_resolve_storage_name(name))
+
+# collect every name a function body binds function-wide (a local, a
+# parameter, an `if let` or `match` payload) into ir_func_local_names.
+# `for` loop variables are deliberately excluded (block-scoped private slots).
+fn ir_collect_func_local_names(idx: Int):
+    node := get_node(idx)
+    if node.kind == "param" or ir_is_binding_kind(node.kind):
+        ir_record_func_local_name(ir_binding_name(node))
+        space := node.value.index_of(" ")
+        if space > 0:
+            ir_record_func_local_name(node.value.substring(0, space))
+    elif node.kind == "pat_binding":
+        ir_record_func_local_name(node.value)
+    for child in node.children:
+        ir_collect_func_local_names(child)
+
+# start a function frame's name scope from its body AST.
+pub fn ir_begin_func_local_names(body_idx: Int):
+    ir_func_local_names = {}
+    if body_idx >= 0:
+        ir_collect_func_local_names(body_idx)

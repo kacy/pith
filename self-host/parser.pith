@@ -1,10 +1,9 @@
 # parser.pith — recursive descent parser for pith
 #
 # consumes a token list from the lexer and builds an arena-indexed AST.
-# the entry points are parse_with_file() and parse(); parse_main.pith is
-# a small command-line wrapper around them.
+# the entry points are parse_with_file() and parse().
 
-from lexer import int_literal_magnitude, lex_all, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, load_token_snapshot
+from lexer import int_literal_magnitude, lex_all, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
 from ast import add_node, add_node_with_type_args, add_leaf, get_node, node_count, set_node_value, set_node_name_position, node_kind, from_import_alias_receiver
 from errors import Diagnostic
@@ -329,60 +328,6 @@ fn enter_nesting() -> Bool:
 fn begin_statement():
     if recursion_depth == 0:
         nesting_overflow = false
-
-fn snapshot_token_kinds() -> List[String]:
-    mut snapshot: List[String] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_kind(i))
-        i = i + 1
-    return snapshot
-
-fn snapshot_token_values() -> List[String]:
-    mut snapshot: List[String] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_value(i))
-        i = i + 1
-    return snapshot
-
-fn snapshot_token_lines() -> List[Int]:
-    mut snapshot: List[Int] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_line(i))
-        i = i + 1
-    return snapshot
-
-fn snapshot_token_cols() -> List[Int]:
-    mut snapshot: List[Int] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_col(i))
-        i = i + 1
-    return snapshot
-
-fn snapshot_token_offsets() -> List[Int]:
-    mut snapshot: List[Int] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_offset(i))
-        i = i + 1
-    return snapshot
-
-fn snapshot_token_lens() -> List[Int]:
-    mut snapshot: List[Int] := []
-    tc := tok_count()
-    mut i := 0
-    while i < tc:
-        snapshot.push(tok_len(i))
-        i = i + 1
-    return snapshot
 
 # ---------------------------------------------------------------
 # token navigation
@@ -1447,13 +1392,8 @@ fn parse_string_interpolation() -> Int:
 # a fragment holding a newline is the one shape this cannot place by
 # offset, so a token past the first line keeps the fragment's own column.
 fn parse_interp_expr(text: String, base_line: Int, base_col: Int) -> Int:
-    # save parser state
-    saved_kinds := snapshot_token_kinds()
-    saved_values := snapshot_token_values()
-    saved_lines := snapshot_token_lines()
-    saved_cols := snapshot_token_cols()
-    saved_offsets := snapshot_token_offsets()
-    saved_lens := snapshot_token_lens()
+    # save parser cursor and depth; push_tokens/pop_tokens swap the token
+    # table in O(1) without copying the enclosing file's token stream
     saved_pos := current_token_position
     saved_depth := recursion_depth
 
@@ -1480,7 +1420,7 @@ fn parse_interp_expr(text: String, base_line: Int, base_col: Int) -> Int:
             prev_was_err = true
         else:
             prev_was_err = false
-    load_tokens(report_bad_escapes(sub_tokens))
+    push_tokens(report_bad_escapes(sub_tokens))
     current_token_position = 0
     # recursion_depth carries on from the enclosing expression, so a string
     # nested in an interpolation nested in a string counts toward max_depth
@@ -1496,8 +1436,8 @@ fn parse_interp_expr(text: String, base_line: Int, base_col: Int) -> Int:
         else:
             parser_report_error_at(tok_line(current_token_position), tok_col(current_token_position), "E242", "unexpected token in interpolation: " + _cur_tok_kind(), "")
 
-    # restore parser state
-    load_token_snapshot(saved_kinds, saved_values, saved_lines, saved_cols, saved_offsets, saved_lens)
+    # restore parser state in O(1)
+    pop_tokens()
     current_token_position = saved_pos
     recursion_depth = saved_depth
 
@@ -1870,7 +1810,9 @@ fn parse_binding() -> Int:
         mod = " mut"
     if is_weak:
         mod = mod + " weak"
-    return add_node_with_position("binding", name_tok.value + mod, children)
+    idx := add_node_with_position("binding", name_tok.value + mod, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_expr_stmt_or_assignment() -> Int:
     expr := parse_expression()
@@ -2347,7 +2289,9 @@ fn parse_fn_decl() -> Int:
     mut body_children: List[Int] := [body]
     children.push(add_node_with_position("body", "", body_children))
 
-    return add_node_with_position("fn_decl", name_tok.value, children)
+    idx := add_node_with_position("fn_decl", name_tok.value, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 # `holding m, self.pick` after a signature: the mutexes a caller must hold.
 # a contextual keyword, like `where`. the node's children are the mutex
@@ -2475,7 +2419,9 @@ fn parse_param() -> Int:
         mut default_children: List[Int] := [parse_expression()]
         children.push(add_node_from_mark("arg", "", default_children, default_mark))
 
-    return add_node_with_position("param", name_tok.value + modifiers, children)
+    idx := add_node_with_position("param", name_tok.value + modifiers, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_optional_generic_params() -> List[Int]:
     if check("lbracket"):
@@ -2530,7 +2476,9 @@ fn parse_struct_decl() -> Int:
     for g in guard_fields:
         children.push(g)
 
-    return add_node_with_position("struct_decl", name_tok.value, children)
+    idx := add_node_with_position("struct_decl", name_tok.value, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 # `guard name:` inside a struct: the fields under it are marked with the
 # guard, and a `name: Mutex = Mutex()` field is queued for the end.
@@ -2582,7 +2530,9 @@ fn parse_struct_field() -> Int:
     if match_tok("eq"):
         children.push(parse_expression())
 
-    return add_node_with_position("field", name_tok.value + modifiers, children)
+    idx := add_node_with_position("field", name_tok.value + modifiers, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_enum_decl() -> Int:
     advance_token()
@@ -2606,7 +2556,9 @@ fn parse_enum_decl() -> Int:
         skip_newlines()
     expect("dedent")
 
-    return add_node_with_position("enum_decl", name_tok.value, children)
+    idx := add_node_with_position("enum_decl", name_tok.value, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_enum_variant() -> Int:
     name_tok := expect("identifier")
@@ -2617,7 +2569,9 @@ fn parse_enum_variant() -> Int:
             fields.push(parse_type_expr())
         expect("rparen")
 
-    return add_node_with_position("variant", name_tok.value, fields)
+    idx := add_node_with_position("variant", name_tok.value, fields)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_interface_decl() -> Int:
     advance_token()
@@ -2645,7 +2599,9 @@ fn parse_interface_decl() -> Int:
         skip_newlines()
     expect("dedent")
 
-    return add_node_with_position("interface_decl", name_tok.value, children)
+    idx := add_node_with_position("interface_decl", name_tok.value, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 fn parse_fn_sig() -> Int:
     expect("kw_fn")
@@ -2684,9 +2640,13 @@ fn parse_fn_sig() -> Int:
         body := parse_block()
         mut body_children: List[Int] := [body]
         children.push(add_node_with_position("body", "", body_children))
-        return add_node_with_position("fn_decl", name_tok.value, children)
+        idx := add_node_with_position("fn_decl", name_tok.value, children)
+        set_node_name_position(idx, name_tok.line, name_tok.column)
+        return idx
 
-    return add_node_with_position("fn_sig", name_tok.value, children)
+    sig_idx := add_node_with_position("fn_sig", name_tok.value, children)
+    set_node_name_position(sig_idx, name_tok.line, name_tok.column)
+    return sig_idx
 
 fn parse_impl_decl() -> Int:
     advance_token()
@@ -2740,7 +2700,9 @@ fn parse_type_alias_decl() -> Int:
     # store generic_param nodes for generic type aliases
     for g in generics:
         children.push(g)
-    return add_node_with_position("type_alias", name_tok.value, children)
+    idx := add_node_with_position("type_alias", name_tok.value, children)
+    set_node_name_position(idx, name_tok.line, name_tok.column)
+    return idx
 
 # `type Item` inside an interface: declares an associated type with no binding.
 fn parse_assoc_type_decl() -> Int:

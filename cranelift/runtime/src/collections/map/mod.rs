@@ -14,6 +14,9 @@ use hashbrown::HashMap;
 mod fused;
 mod lifecycle;
 mod ops;
+mod ops_bytes;
+mod ops_int;
+mod ops_str;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -21,6 +24,9 @@ mod tests;
 pub use fused::*;
 pub use lifecycle::*;
 pub use ops::*;
+pub use ops_bytes::*;
+pub use ops_int::*;
+pub use ops_str::*;
 pub use views::*;
 
 #[inline(always)]
@@ -39,23 +45,18 @@ pub struct PithMap {
 /// A stored value.
 ///
 /// Everything a pith program puts in a map is one word: an int, a float's
-/// bits, or a handle to a string, list, map, set or struct. A map's value
-/// size is fixed at construction, so a map whose values are word-sized holds
-/// every one of them inline and allocates no box for any of them.
-///
-/// The wide arm exists for `pith_map_insert_int`, the only entry point that
-/// takes a value of some other size. No pith-level type reaches it: every
-/// map constructor in this file passes a value size of 8, and the emitter
-/// calls only those constructors. Keeping the arm costs nothing anyway,
-/// since the enum occupies the same 24 bytes the `Vec<u8>` it replaces did.
+/// bits, or a handle to a string, list, map, set or struct. In non-test builds
+/// `MapVal` is a single 8-byte word; unit tests additionally exercise the
+/// test-only `Wide` variant for raw multi-byte values.
 pub(super) enum MapVal {
     Word(i64),
+    #[cfg(test)]
     Wide(Box<[u8]>),
 }
 
 impl MapVal {
-    /// The stored form of a value handed over as raw bytes. The one place a
-    /// value's representation is chosen.
+    /// The stored form of a value handed over as raw bytes (test-only wide-value helper).
+    #[cfg(test)]
     pub(super) fn from_bytes(bytes: &[u8]) -> MapVal {
         match <[u8; 8]>::try_from(bytes) {
             Ok(word) => MapVal::Word(i64::from_le_bytes(word)),
@@ -72,9 +73,11 @@ impl MapVal {
     pub(super) fn word(&self) -> Option<i64> {
         match self {
             MapVal::Word(word) => Some(*word),
+            #[cfg(test)]
             MapVal::Wide(bytes) if bytes.len() >= 8 => {
                 Some(i64::from_le_bytes(bytes[..8].try_into().unwrap_or([0u8; 8])))
             }
+            #[cfg(test)]
             MapVal::Wide(_) => None,
         }
     }
@@ -479,8 +482,8 @@ pub unsafe extern "C" fn pith_map_new_bytes_cstr_val() -> PithMap {
     pith_map_new_tagged(2, 8, ListTypeTag::String as i32)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pith_map_new(key_type: i32, val_size: i64, val_is_heap: i64) -> PithMap {
+#[cfg(test)]
+pub(super) unsafe fn pith_map_new(key_type: i32, val_size: i64, val_is_heap: i64) -> PithMap {
     // the historical spelling: "heap" meant cstring, the only kind a map
     // could own. pith_map_new_tagged is the general form.
     pith_map_new_tagged(
@@ -521,9 +524,9 @@ pub extern "C" fn pith_map_len(map: PithMap) -> i64 {
     // SAFETY: `with_map_ref` validates `map` before reading its length.
     unsafe { with_map_ref(map, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
 }
-/// Clear all entries from map
-#[no_mangle]
-pub unsafe extern "C" fn pith_map_clear(map: *mut PithMap) {
+/// Clear all entries from map (test-only legacy pointer helper).
+#[cfg(test)]
+pub(super) unsafe fn pith_map_clear(map: *mut PithMap) {
     if map.is_null() {
         return;
     }

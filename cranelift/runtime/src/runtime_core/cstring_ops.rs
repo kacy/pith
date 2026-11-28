@@ -1,0 +1,472 @@
+//! C-string operations: concatenation & in-place append fusion, comparison,
+//! byte `ord`/`chr`, and fast scalar-to-string formatters.
+
+use super::cstring::{
+    alloc_cstring_raw, cstring_alloc_size, cstring_base, cstring_data_len, cstring_debug_no_free,
+    cstring_layout, leak_scan_registry, pith_copy_bytes_to_cstring, pith_cstring_release,
+    with_cstring_refcount, StaticChar, CSTRING_HEADER_SIZE, CSTRING_STATIC_MAGIC,
+};
+use crate::strings as string;
+use std::sync::atomic::Ordering;
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_concat_cstr(a: *const i8, b: *const i8) -> *mut i8 {
+    if a.is_null() {
+        return if b.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: Preconditions forwarded from caller.
+            unsafe { pith_strdup(b) }
+        };
+    }
+    if b.is_null() {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { pith_strdup(a) };
+    }
+
+    let len_a = string::pith_cstring_len(a) as usize;
+    let len_b = string::pith_cstring_len(b) as usize;
+    let result = alloc_cstring_raw(len_a + len_b);
+    // SAFETY: `a` and `b` are valid for `len_a` and `len_b` readable bytes, and
+    // `result` is a fresh non-overlapping buffer of at least `len_a + len_b + 1` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(a, result, len_a);
+        std::ptr::copy_nonoverlapping(b, result.add(len_a), len_b);
+    }
+    result
+}
+
+/// The most strings one `pith_concat_cstr_many` call joins. The consumer
+/// splits a longer chain into calls of at most this many.
+pub const CONCAT_MANY_MAX: usize = 8;
+
+/// The first argument of the two join calls holds the part count in its low
+/// byte. Above that, bit `i` is set when part `i` is an Int to be written in
+/// decimal instead of a string, which is how `"id=" + n.to_string()` joins
+/// without first making a string for the number.
+pub const JOIN_INT_SHIFT: u32 = 8;
+
+/// Whether part `i` of a join is an Int, going by the call's Int bits.
+#[inline(always)]
+fn join_part_is_int(ints: u64, i: usize) -> bool {
+    ints >> i & 1 != 0
+}
+
+/// Fill `lens` with the byte length of each part and return their sum. A
+/// null string is empty. Inlined into both join calls so the parts stay in
+/// the caller's array: handing them over in a struct made the copy read back
+/// words that were still being stored.
+#[inline(always)]
+fn measure_join_parts(parts: &[*const i8], ints: u64, lens: &mut [usize; CONCAT_MANY_MAX]) -> usize {
+    let mut total = 0usize;
+    for (i, &part) in parts.iter().enumerate() {
+        lens[i] = if join_part_is_int(ints, i) {
+            int_text_len(part as i64)
+        } else if part.is_null() {
+            0
+        } else {
+            string::pith_cstring_len(part) as usize
+        };
+        total += lens[i];
+    }
+    total
+}
+
+/// Write every part, in order, into `dst`, whose length equals `sum(lens[..parts.len()])`.
+#[inline(always)]
+unsafe fn write_join_parts(
+    parts: &[*const i8],
+    ints: u64,
+    lens: &[usize; CONCAT_MANY_MAX],
+    mut dst: &mut [std::mem::MaybeUninit<u8>],
+) {
+    for (i, &part) in parts.iter().enumerate() {
+        let len = lens[i];
+        let Some((slice, rest)) = dst.split_at_mut_checked(len) else {
+            break;
+        };
+        if join_part_is_int(ints, i) {
+            write_int_text(part as i64, slice);
+        } else if len > 0 {
+            // SAFETY: Caller guarantees `part` has `len` readable bytes non-overlapping with `slice`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(part as *const u8, slice.as_mut_ptr() as *mut u8, len)
+            };
+        }
+        dst = rest;
+    }
+}
+
+/// Split a join call's first argument into its part count, capped at `max`,
+/// and its Int bits.
+fn join_count_and_ints(packed: i64, max: usize) -> (usize, u64) {
+    let count = ((packed & 0xff) as usize).min(max);
+    let ints = (packed as u64 >> JOIN_INT_SHIFT) & ((1 << count) - 1);
+    (count, ints)
+}
+
+/// Join the first `count` of up to eight parts into one fresh string, the
+/// way a chain of `pith_concat_cstr` calls would, with one allocation and one
+/// copy of each part instead of one per step. `count` is packed as
+/// `JOIN_INT_SHIFT` describes. A null string part is empty; with every part a
+/// null string the result is null, as `pith_concat_cstr(null, null)` is.
+/// The consumer turns `a + b + c ...` into this.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pith_concat_cstr_many(
+    count: i64,
+    s0: *const i8,
+    s1: *const i8,
+    s2: *const i8,
+    s3: *const i8,
+    s4: *const i8,
+    s5: *const i8,
+    s6: *const i8,
+    s7: *const i8,
+) -> *mut i8 {
+    let (count, ints) = join_count_and_ints(count, CONCAT_MANY_MAX);
+    let all = [s0, s1, s2, s3, s4, s5, s6, s7];
+    let parts = &all[..count];
+    if ints == 0 && parts.iter().all(|p| p.is_null()) {
+        return std::ptr::null_mut();
+    }
+    let mut lens = [0usize; CONCAT_MANY_MAX];
+    let total = measure_join_parts(parts, ints, &mut lens);
+    let result = alloc_cstring_raw(total);
+    // SAFETY: `result` points to `total` freshly allocated writable bytes.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(result as *mut std::mem::MaybeUninit<u8>, total)
+    };
+    // SAFETY: Caller guarantees non-int, non-null parts are valid non-overlapping C strings.
+    unsafe { write_join_parts(parts, ints, &lens, dst) };
+    result
+}
+
+/// The most parts one `pith_cstring_append_many` call adds to its base.
+pub const APPEND_MANY_MAX: usize = CONCAT_MANY_MAX - 1;
+
+/// `base` followed by the first `count` of up to seven parts, for
+/// `s = s + a + b ...` where `s` owns `base`. `count` is packed as
+/// `JOIN_INT_SHIFT` describes, with bit 0 naming the first part after the
+/// base. The call takes over the caller's count on `base`: the result
+/// carries it, and `base` must not be released afterwards. When that count
+/// is the only one, nothing else can see the string, so the parts are
+/// written in place, reallocating only when the new length leaves the size
+/// class (see `cstring_alloc_size`). A shared or literal base, or a part
+/// that is the base itself, gets a fresh string and the base loses the
+/// caller's count. A null part is empty.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pith_cstring_append_many(
+    count: i64,
+    base: *const i8,
+    s0: *const i8,
+    s1: *const i8,
+    s2: *const i8,
+    s3: *const i8,
+    s4: *const i8,
+    s5: *const i8,
+    s6: *const i8,
+) -> *mut i8 {
+    let (count, ints) = join_count_and_ints(count, APPEND_MANY_MAX);
+    let all = [s0, s1, s2, s3, s4, s5, s6];
+    let parts = &all[..count];
+    let mut lens = [0usize; CONCAT_MANY_MAX];
+    let added = measure_join_parts(parts, ints, &mut lens);
+    // a string part that is the base itself would be read while it grows
+    let reads_base = parts
+        .iter()
+        .enumerate()
+        .any(|(i, &part)| part == base && !join_part_is_int(ints, i));
+    // SAFETY: `base` is validated by `cstring_base` before checking sole ownership.
+    let header = unsafe { cstring_base(base) }.filter(|&h| {
+        // SAFETY: `h` was just validated as a live heap cstring header.
+        let sole = unsafe { with_cstring_refcount(h, |rc| rc.load(Ordering::Acquire) == 1) };
+        sole && !reads_base && !cstring_debug_no_free() && leak_scan_registry().is_none()
+    });
+    let Some(mut header) = header else {
+        let packed = (count + 1) as i64 | (ints << (JOIN_INT_SHIFT + 1)) as i64;
+        // SAFETY: Preconditions forwarded from caller.
+        let fresh = unsafe { pith_concat_cstr_many(packed, base, s0, s1, s2, s3, s4, s5, s6) };
+        // SAFETY: Caller transferred one refcount on `base` to this call.
+        unsafe { pith_cstring_release(base) };
+        return fresh;
+    };
+    // SAFETY: `header` is a validated sole-owned heap cstring header.
+    let len = unsafe { cstring_data_len(header) };
+    let Some(new_len) = len.checked_add(added) else {
+        eprintln!("pith runtime error: invalid allocation layout");
+        // panic-guard: concatenated string length overflows usize.
+        std::process::exit(1);
+    };
+    let new_size = cstring_alloc_size(new_len);
+    if new_size != cstring_alloc_size(len) {
+        let old_layout = cstring_layout(len);
+        // SAFETY: `header` is sole-owned and was allocated with `old_layout`.
+        header = unsafe { std::alloc::realloc(header, old_layout, new_size) };
+        if header.is_null() {
+            eprintln!("pith runtime error: allocation failed");
+            // panic-guard: out of memory.
+            std::process::exit(1);
+        }
+    }
+    // SAFETY: `header` is sole-owned with capacity for `CSTRING_HEADER_SIZE + new_len + 1` bytes.
+    let (data, tail) = unsafe {
+        let data = header.add(CSTRING_HEADER_SIZE) as *mut i8;
+        let tail = std::slice::from_raw_parts_mut(
+            (data as *mut std::mem::MaybeUninit<u8>).add(len),
+            added,
+        );
+        (data, tail)
+    };
+    // SAFETY: `reads_base` is false, so no part aliases `tail`, and lengths match `added`.
+    unsafe { write_join_parts(parts, ints, &lens, tail) };
+    // SAFETY: `header` is sole-owned; write trailing NUL and updated byte length.
+    unsafe {
+        *data.add(new_len) = 0;
+        (header.add(8) as *mut u64).write(new_len as u64);
+    }
+    data
+}
+
+pub unsafe fn pith_strdup(ptr: *const i8) -> *mut i8 {
+    // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
+    unsafe { crate::ffi_util::with_cstr_bytes(ptr, pith_copy_bytes_to_cstring) }
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_eq(a: *const i8, b: *const i8) -> i64 {
+    if a.is_null() && b.is_null() {
+        return 1;
+    }
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    if std::ptr::eq(a, b) {
+        return 1;
+    }
+    // most unequal pairs differ in the first byte, which settles it before
+    // either length is taken. an empty string's first byte is its zero
+    // terminator, so this holds for empty strings too.
+    // SAFETY: Both pointers are non-null valid NUL-terminated C strings, so byte 0 is readable.
+    if unsafe { *a != *b } {
+        return 0;
+    }
+    // compare by length, then bytes. a heap string's length is one header
+    // read, and a string holding a zero byte compares in full rather than
+    // stopping at the zero.
+    // SAFETY: Both pointers are non-null valid NUL-terminated C strings.
+    unsafe { crate::ffi_util::with_cstr_bytes2(a, b, |sa, sb| (sa == sb) as i64) }.unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_ord_cstr(s: *const i8) -> i64 {
+    if s.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees non-null `s` points to a readable NUL-terminated C string.
+    let first = unsafe { *s };
+    if first == 0 {
+        return 0;
+    }
+    // a byte, 0 to 255, as `ord(s[i])` reads it (pith_cstring_byte_at).
+    // widening the signed `i8` turned bytes from 128 up negative, so the same
+    // byte read through a variable and through an index compared unequal.
+    first as u8 as i64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_chr_cstr(n: i64) -> *mut i8 {
+    // the string is static and never written: retain and release leave a
+    // string with the literal magic alone.
+    STATIC_CHARS[(n as u8) as usize].bytes.as_ptr() as *mut i8
+}
+
+/// One static string per byte value, so `chr` hands out a string instead of
+/// allocating one. http code builds CR, LF and quotes with it per request.
+pub(super) static STATIC_CHARS: [StaticChar; 256] = {
+    let mut table = [StaticChar {
+        magic: CSTRING_STATIC_MAGIC,
+        zero: 0,
+        len: 1,
+        bytes: [0; 8],
+    }; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i].bytes[0] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+fn compare_bytes(sa: &[u8], sb: &[u8]) -> i64 {
+    match sa.cmp(sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_compare(a: *const i8, b: *const i8) -> i64 {
+    if a.is_null() && b.is_null() {
+        return 0;
+    }
+    if a.is_null() {
+        return -1;
+    }
+    if b.is_null() {
+        return 1;
+    }
+    // compare the full bytes so a zero byte inside a string does not end
+    // the compare; a string that is a prefix of the other sorts first
+    // SAFETY: Both pointers are non-null valid NUL-terminated C strings.
+    unsafe { crate::ffi_util::with_cstr_bytes2(a, b, compare_bytes) }.unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_lt(a: *const i8, b: *const i8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    if unsafe { pith_cstring_compare(a, b) } < 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_gt(a: *const i8, b: *const i8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    if unsafe { pith_cstring_compare(a, b) } > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_lte(a: *const i8, b: *const i8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    if unsafe { pith_cstring_compare(a, b) } <= 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_gte(a: *const i8, b: *const i8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    if unsafe { pith_cstring_compare(a, b) } >= 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_int_to_cstr(n: i64) -> *mut i8 {
+    let len = int_text_len(n);
+    let ptr = alloc_cstring_raw(len);
+    // SAFETY: `ptr` points to `len` freshly allocated writable bytes.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut std::mem::MaybeUninit<u8>, len) };
+    write_int_text(n, dst);
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_uint_to_cstr(n: i64) -> *mut i8 {
+    let len = uint_text_len(n as u64);
+    let ptr = alloc_cstring_raw(len);
+    // SAFETY: `ptr` points to `len` freshly allocated writable bytes.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(ptr as *mut std::mem::MaybeUninit<u8>, len) };
+    write_decimal_into(n as u64, dst);
+    ptr
+}
+
+/// The number of digits `n` has in decimal.
+#[inline]
+fn uint_text_len(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+/// The number of bytes `n` takes in decimal, sign included.
+#[inline]
+pub(super) fn int_text_len(n: i64) -> usize {
+    uint_text_len(n.unsigned_abs()) + usize::from(n < 0)
+}
+
+/// Write `n` in decimal into `dst`, whose length is `int_text_len(n)`.
+#[inline(always)]
+fn write_int_text(n: i64, dst: &mut [std::mem::MaybeUninit<u8>]) {
+    write_decimal_into(n.unsigned_abs(), dst);
+    if n < 0 {
+        if let Some(first) = dst.first_mut() {
+            first.write(b'-');
+        }
+    }
+}
+
+/// "00", "01" ... "99", end to end.
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0u8; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    pairs
+};
+
+/// Write the digits of `n` right-aligned into `dst`. The caller measured the
+/// number, so the digits go straight to their place: a number's text costs one
+/// allocation and no copy. Two digits per step halve the chain of divisions
+/// each digit waits on, which is what a conversion spends most of its time in.
+#[inline(always)]
+fn write_decimal_into(mut n: u64, mut dst: &mut [std::mem::MaybeUninit<u8>]) {
+    while n >= 100 {
+        let Some((rest, tail)) = dst.split_last_chunk_mut::<2>() else {
+            return;
+        };
+        let pair = DIGIT_PAIRS[(n % 100) as usize];
+        n /= 100;
+        tail[0].write(pair[0]);
+        tail[1].write(pair[1]);
+        dst = rest;
+    }
+    if n >= 10 {
+        if let Some((_, tail)) = dst.split_last_chunk_mut::<2>() {
+            let pair = DIGIT_PAIRS[n as usize];
+            tail[0].write(pair[0]);
+            tail[1].write(pair[1]);
+        }
+    } else if let Some(last) = dst.last_mut() {
+        last.write(b'0' + n as u8);
+    }
+}
+
+pub(super) fn format_float(n: f64) -> String {
+    if n == n.floor() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        let formatted = format!("{:.6}", n);
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pith_float_to_cstr(n: f64) -> *mut i8 {
+    pith_copy_bytes_to_cstring(format_float(n).as_bytes())
+}
+
+#[no_mangle]
+pub extern "C" fn pith_bool_to_cstr(b: i64) -> *mut i8 {
+    let s = if b != 0 { "true" } else { "false" };
+    pith_copy_bytes_to_cstring(s.as_bytes())
+}

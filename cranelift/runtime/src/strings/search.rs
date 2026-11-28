@@ -301,3 +301,117 @@ pub unsafe extern "C" fn pith_cstring_repeat(s: *const i8, n: i64) -> *mut i8 {
         .unwrap_or_else(crate::pith_cstring_empty)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The word-at-a-time search has to agree with the obvious loop for every
+    /// set size, match position and tail length, including the bytes whose
+    /// neighbours make the zero-byte test over-report (a 0x01 above a match).
+    #[test]
+    fn find_any_byte_matches_a_byte_loop() {
+        let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));
+        let sets: [&[u8]; 6] = [b"", b",", b",\"", b",\"\n", b"\x00\x01\x80\xff", b",;:|\t\n"];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for len in 0..70 {
+            for _ in 0..200 {
+                let hay: Vec<u8> = (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        // a small alphabet, so the sets match often
+                        b"ab,\"\n\x00\x01\x02\x80\xff;x"[(state % 12) as usize]
+                    })
+                    .collect();
+                for set in sets {
+                    assert_eq!(find_any_byte(&hay, set), naive(&hay, set), "{hay:?} {set:?}");
+                }
+            }
+        }
+        unsafe {
+            let hay = b"plain,field\0".as_ptr() as *const i8;
+            assert_eq!(pith_cstring_index_of_any(hay, b"\"\n,\0".as_ptr() as *const i8), 5);
+            assert_eq!(pith_cstring_index_of_any(hay, b";\0".as_ptr() as *const i8), -1);
+            assert_eq!(pith_cstring_index_of_any(hay, b"\0".as_ptr() as *const i8), -1);
+            assert_eq!(pith_cstring_index_of_any(std::ptr::null(), hay), -1);
+        }
+    }
+
+    #[test]
+    fn cstring_search_and_alias_callers_handle_null_and_invalid_utf8() {
+        let invalid = [0xffu8, 0x00];
+        let ptr = invalid.as_ptr() as *const i8;
+
+        unsafe {
+            assert_eq!(crate::host_fs::pith_fs_write(ptr, b"x\0".as_ptr() as *const i8), 0);
+            assert!(crate::process::pith_exec_output(ptr).is_null());
+            assert!(crate::encoding::pith_b64_decode(std::ptr::null()).is_null());
+            assert_eq!(pith_cstring_index_of(std::ptr::null(), ptr), -1);
+            assert_eq!(pith_cstring_contains(ptr, b"x\0".as_ptr() as *const i8), 0);
+            assert_eq!(crate::host_fs::pith_is_dir(ptr as i64), 0);
+        }
+    }
+
+    fn index_of(haystack: &str, needle: &str) -> i64 {
+        let h = std::ffi::CString::new(haystack).unwrap();
+        let n = std::ffi::CString::new(needle).unwrap();
+        unsafe { pith_cstring_index_of(h.as_ptr(), n.as_ptr()) }
+    }
+
+    fn contains(haystack: &str, needle: &str) -> i64 {
+        let h = std::ffi::CString::new(haystack).unwrap();
+        let n = std::ffi::CString::new(needle).unwrap();
+        unsafe { pith_cstring_contains(h.as_ptr(), n.as_ptr()) }
+    }
+
+    #[test]
+    fn index_of_and_contains_edge_cases() {
+        assert_eq!(index_of("", ""), 0);
+        assert_eq!(index_of("abc", ""), 0);
+        assert_eq!(contains("", ""), 1);
+        assert_eq!(contains("abc", ""), 1);
+        assert_eq!(index_of("", "a"), -1);
+        assert_eq!(index_of("ab", "abc"), -1);
+        assert_eq!(contains("ab", "abc"), 0);
+        assert_eq!(index_of("needle in a haystack", "needle"), 0);
+        assert_eq!(index_of("a haystack ends in a needle", "needle"), 21);
+        assert_eq!(index_of("abc", "abc"), 0);
+        assert_eq!(index_of("abc", "c"), 2);
+        assert_eq!(contains("abc", "c"), 1);
+        assert_eq!(index_of("aaaaaaab", "ab"), 6);
+        assert_eq!(index_of("aaaaaaaa", "ab"), -1);
+        assert_eq!(index_of("aaaa", "aa"), 0);
+        assert_eq!(contains("aaaaaaaa", "ab"), 0);
+        assert_eq!(index_of("abcabd", "abd"), 3);
+        assert_eq!(index_of("ababac", "abac"), 2);
+        assert_eq!(index_of("ababab", "abac"), -1);
+        assert_eq!(contains("xxabcxxabcdxx", "abcd"), 1);
+        assert_eq!(index_of("héllo wörld", "ö"), 8);
+        assert_eq!(index_of("héllo wörld", "wörld"), 7);
+        assert_eq!(contains("héllo wörld", "ü"), 0);
+    }
+
+    fn repeat(text: &str, n: i64) -> Vec<u8> {
+        let t = std::ffi::CString::new(text).unwrap();
+        unsafe {
+            let out = pith_cstring_repeat(t.as_ptr(), n);
+            let bytes = with_cstr_bytes(out, <[u8]>::to_vec).unwrap();
+            crate::pith_cstring_release(out);
+            bytes
+        }
+    }
+
+    #[test]
+    fn repeat_of_the_empty_string_returns_at_once() {
+        assert_eq!(repeat("", i64::MAX), b"");
+        assert_eq!(repeat("", 3), b"");
+        assert_eq!(repeat("ab", 3), b"ababab");
+        assert_eq!(repeat("ab", 0), b"");
+        assert_eq!(repeat("ab", -1), b"");
+        assert_eq!(repeat("abc", i64::MAX), b"");
+        assert_eq!(repeat("ab", i64::MAX), b"");
+        assert_eq!(repeat("a", i64::MAX), b"");
+    }
+}
+

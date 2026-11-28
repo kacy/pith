@@ -7,6 +7,7 @@ use super::{
     PithList,
 };
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn list_push_bytes_impl(impl_ref: &mut ListImpl, elem: *const u8, elem_size: i64) {
     crate::perf_stats!(PERF_LIST_PUSHES += 1);
@@ -29,12 +30,12 @@ unsafe fn list_push_bytes_impl(impl_ref: &mut ListImpl, elem: *const u8, elem_si
     impl_ref.push(elem_slice);
 }
 
-/// Push element to end of list
+/// Push element to end of list (internal/test helper).
 ///
 /// # Safety
 /// * `elem` must point to valid data of size `elem_size`
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_push(list: *mut PithList, elem: *const u8, elem_size: i64) {
+#[cfg(test)]
+pub(crate) unsafe fn pith_list_push(list: *mut PithList, elem: *const u8, elem_size: i64) {
     if list.is_null() || elem.is_null() {
         return;
     }
@@ -462,6 +463,7 @@ pub unsafe extern "C" fn pith_list_set_value_kind_strict(
         pith_list_set_value_kind(list, index, value, elem_tag);
     }
 }
+#[cfg(test)]
 #[inline(always)]
 unsafe fn list_set_bytes_impl(
     impl_ref: &mut ListImpl,
@@ -494,11 +496,11 @@ unsafe fn list_set_bytes_impl(
     (true, displaced.map(|raw| (impl_ref.type_tag, raw)))
 }
 
-/// Set element at index (copies from elem buffer)
+/// Set element at index (copies from elem buffer; test-only legacy helper).
 ///
 /// Returns true if successful, false if index out of bounds
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_set(
+#[cfg(test)]
+pub(super) unsafe fn pith_list_set(
     list: PithList,
     index: i64,
     elem: *const u8,
@@ -519,55 +521,6 @@ pub unsafe extern "C" fn pith_list_set(
     };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `list` under `tag`; `&mut ListImpl` borrow has ended.
-        unsafe { release_element(tag, raw) };
-    }
-    ok
-}
-
-#[inline(always)]
-unsafe fn list_remove_bytes_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    elem_size: i64,
-) -> (bool, Option<(ListTypeTag, i64)>) {
-    crate::perf_stats!(PERF_LIST_REMOVES += 1);
-
-    if index < 0 || index >= impl_ref.len() as i64 {
-        return (false, None);
-    }
-
-    if impl_ref.elem_size != elem_size as usize {
-        eprintln!("pith: list element size mismatch");
-        return (false, None);
-    }
-
-    let displaced = displaced_element(impl_ref, index as usize);
-    impl_ref.remove(index as usize);
-    (true, displaced.map(|raw| (impl_ref.type_tag, raw)))
-}
-
-/// Remove element at index
-///
-/// Returns true if successful
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_remove(list: *mut PithList, index: i64, elem_size: i64) -> bool {
-    if list.is_null() {
-        return false;
-    }
-
-    // SAFETY: `list` is non-null per caller contract.
-    let list_val = unsafe { *list };
-    // SAFETY: `with_list_mut` validates `list_val`; release displaced element after borrow ends.
-    let res = unsafe {
-        with_list_mut(list_val, |impl_ref| {
-            list_remove_bytes_impl(impl_ref, index, elem_size)
-        })
-    };
-    let Some((ok, displaced)) = res else {
-        return false;
-    };
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `list_val` under `tag`.
         unsafe { release_element(tag, raw) };
     }
     ok
@@ -627,16 +580,6 @@ pub unsafe extern "C" fn pith_list_reverse_value(list: PithList) {
     unsafe { pith_list_reverse(list) };
 }
 
-/// Clear all elements from list
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_clear(list: *mut PithList) {
-    if list.is_null() {
-        return;
-    }
-    // SAFETY: `list` is non-null per caller contract.
-    unsafe { pith_list_clear_value(*list) };
-}
-
 fn list_reverse_impl(impl_ref: &mut ListImpl) {
     if impl_ref.uses_value_storage() {
         impl_ref.values8.reverse();
@@ -646,9 +589,8 @@ fn list_reverse_impl(impl_ref: &mut ListImpl) {
     }
 }
 
-/// Reverse list elements in-place
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_reverse(list: PithList) {
+/// Reverse list elements in-place (internal helper behind `pith_list_reverse_value`).
+pub(crate) unsafe fn pith_list_reverse(list: PithList) {
     // SAFETY: `with_list_mut` validates `list` before reversing it.
     unsafe { with_list_mut(list, list_reverse_impl) };
 }

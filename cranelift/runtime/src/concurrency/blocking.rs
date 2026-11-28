@@ -390,10 +390,7 @@ impl Pool {
                 return job;
             }
             queue.idle += 1;
-            queue = self
-                .ready
-                .wait(queue)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue = crate::sync::wait(&self.ready, queue);
             queue.idle -= 1;
         }
     }
@@ -402,7 +399,7 @@ impl Pool {
 /// lock through a poisoned mutex: a panicking pool thread must not wedge every
 /// later job, and none of this state has an invariant a panic could break.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::sync::lock(mutex)
 }
 
 #[cfg(test)]

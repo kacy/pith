@@ -4,21 +4,17 @@ use super::POOL;
 use crate::blocking;
 use crate::bytes::pith_bytes_from_vec;
 use crate::ffi_util::{with_cstr_str, write_bytes_result, write_cstr_result, ResultPair};
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex};
 
 /// open files by handle. a handle is a counter value that is never reused, so
 /// a closed handle can never name a later file (see `fd_handle` for why
 /// sockets need more than this).
-static FILE_HANDLES: OnceLock<Mutex<HashMap<i64, File>>> = OnceLock::new();
+static FILE_HANDLES: LazyLock<Mutex<HashMap<i64, File>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_FILE_HANDLE: AtomicI64 = AtomicI64::new(1);
-
-fn file_handles() -> &'static Mutex<HashMap<i64, File>> {
-    FILE_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// the open itself, with no pith types anywhere near it so it can run on a pool
 /// thread.
@@ -38,7 +34,7 @@ pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) 
 /// task's thread, never on a pool thread.
 fn register_file(file: File) -> i64 {
     let handle = NEXT_FILE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    file_handles().lock().insert(handle, file);
+    crate::sync::lock(&FILE_HANDLES).insert(handle, file);
     handle
 }
 
@@ -51,7 +47,10 @@ fn register_file(file: File) -> i64 {
 /// the clone shares the file description and therefore the offset: a
 /// sequential read still picks up where the last one left off.
 pub(super) fn clone_file(handle: i64) -> Option<File> {
-    file_handles().lock().get(&handle)?.try_clone().ok()
+    crate::sync::lock(&FILE_HANDLES)
+        .get(&handle)?
+        .try_clone()
+        .ok()
 }
 
 /// read up to `size` bytes, `None` on error. `Some` of an empty vec is eof.
@@ -144,7 +143,7 @@ pub(super) fn read_handle_chunk(handle: i64, max_bytes: i64) -> Option<Vec<u8>> 
 /// handle, one opened for reading included, as an empty pipe or socket write
 /// does.
 fn write_handle_chunk(handle: i64, data: &[u8]) -> Result<usize, String> {
-    let cloned = match file_handles().lock().get(&handle) {
+    let cloned = match crate::sync::lock(&FILE_HANDLES).get(&handle) {
         Some(_) if data.is_empty() => return Ok(0),
         Some(file) => file.try_clone(),
         None => return Err(UNKNOWN_FILE_HANDLE.to_string()),
@@ -195,5 +194,5 @@ pub unsafe extern "C" fn pith_file_write_bytes(handle: i64, data: i64) -> Result
 
 #[no_mangle]
 pub extern "C" fn pith_file_close(handle: i64) {
-    file_handles().lock().remove(&handle);
+    crate::sync::lock(&FILE_HANDLES).remove(&handle);
 }

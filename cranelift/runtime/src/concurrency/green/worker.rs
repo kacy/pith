@@ -184,7 +184,7 @@ pub(super) fn find_work(
     // pinned first: these are woken tasks this worker must resume itself.
     {
         let worker = &sched.workers[index];
-        let mut pinned = worker.pinned.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pinned = crate::sync::lock(&worker.pinned);
         if let Some(id) = pinned.pop() {
             worker.pinned_fifo.store(pinned.queue.len(), AtomicOrdering::Relaxed);
             return Some(id);
@@ -313,7 +313,7 @@ pub(super) fn steal_pinned(victim: usize, thief: usize, watch: &mut PinWatch) ->
         return None;
     }
     let id = {
-        let mut pinned = worker.pinned.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pinned = crate::sync::lock(&worker.pinned);
         let id = pinned.queue.pop_front()?;
         worker.pinned_fifo.store(pinned.queue.len(), AtomicOrdering::Relaxed);
         id
@@ -338,11 +338,7 @@ pub(super) fn steal_pinned(victim: usize, thief: usize, watch: &mut PinWatch) ->
 
 /// take the oldest preempted task off worker `index`'s deferred queue.
 pub(super) fn pop_deferred(index: usize) -> Option<TaskId> {
-    scheduler().workers[index]
-        .deferred
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pop_front()
+    crate::sync::lock(&scheduler().workers[index].deferred).pop_front()
 }
 
 /// cheap per-thread rotating start index for steal victim selection. it needs
@@ -452,12 +448,7 @@ pub(super) fn spin_for_work(index: usize) -> bool {
 pub(super) fn has_any_work(index: usize) -> bool {
     let sched = scheduler();
     // own pinned first: the woken work this worker must resume itself.
-    if !sched.workers[index]
-        .pinned
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
-    {
+    if !crate::sync::lock(&sched.workers[index].pinned).is_empty() {
         return true;
     }
     // the injector and any worker's local queue are stealable (own or a
@@ -467,11 +458,7 @@ pub(super) fn has_any_work(index: usize) -> bool {
     }
     // own deferred (preempted) work is reachable only by this worker, so like the
     // pinned queue it must count here or the worker would park on a task it owns.
-    !sched.workers[index]
-        .deferred
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
+    !crate::sync::lock(&sched.workers[index].deferred).is_empty()
 }
 
 /// the worker thread body: take work, run it, park when there is none.

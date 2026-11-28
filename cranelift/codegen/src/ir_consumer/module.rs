@@ -4,14 +4,19 @@
 
 use super::dce::{collect_live_globals_and_strings, filter_tracer_reg_body, live_functions};
 use super::fast_paths::string_lit_addr;
-use super::instrumentation::{green_preempt_enabled, quarantine_build, sanitize_hooks};
+use super::instrumentation::declare_sanitize_hooks;
 use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
 };
 use super::lower::{compile_ir_function, ModuleCtx};
 use super::passes::scans::detect_bits_wrapper;
 use super::passes::string_fusion::{fuse_concat_chains, fuse_int_parts, fuse_self_appends};
-use crate::{loop_hoist, CodeGen, CompileError};
+use super::post_passes::loop_hoist;
+use crate::ir_symbols::{
+    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
+};
+use crate::options::{CompileOptions, CountCheckMode};
+use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
@@ -19,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 // the count checker's findings on stderr. the compiler only reports them;
 // a test or a tooling pass reads the lines and decides whether to fail.
-fn report_counts(report: &crate::count_check::CountReport) {
+fn report_counts(report: &crate::count_check::CountReport, verbose: bool) {
     eprintln!("{}", report.summary());
     for p in &report.problems {
         eprintln!("  unbalanced: {p}");
@@ -32,7 +37,7 @@ fn report_counts(report: &crate::count_check::CountReport) {
             .collect();
         eprintln!("  undecided: {}", reasons.join(", "));
     }
-    if std::env::var("PITH_CHECK_COUNTS").ok().as_deref() == Some("2") {
+    if verbose {
         for d in &report.join_details {
             eprintln!("  join: {d}");
         }
@@ -42,18 +47,29 @@ fn report_counts(report: &crate::count_check::CountReport) {
     }
 }
 
-/// Compile IR text to native code via Cranelift.
+/// Compile IR text to native code via Cranelift, reading build knobs once from
+/// the environment via [`CompileOptions::from_env`].
 pub fn compile_from_ir(
     codegen: &mut CodeGen,
     ir_text: &str,
     runtime_funcs: &HashMap<String, FuncId>,
 ) -> Result<HashMap<String, FuncId>, CompileError> {
+    let options = CompileOptions::from_env()?;
+    compile_from_ir_with_options(codegen, ir_text, runtime_funcs, &options)
+}
+
+/// Compile IR text to native code using explicit [`CompileOptions`].
+pub fn compile_from_ir_with_options(
+    codegen: &mut CodeGen,
+    ir_text: &str,
+    runtime_funcs: &HashMap<String, FuncId>,
+    options: &CompileOptions,
+) -> Result<HashMap<String, FuncId>, CompileError> {
     // the count checker reads the marks, so it runs before they are dropped
-    let count_mode = std::env::var("PITH_CHECK_COUNTS").unwrap_or_default();
-    if matches!(count_mode.as_str(), "1" | "2" | "only") {
+    if options.count_check.is_enabled() {
         let raw: Vec<&str> = ir_text.lines().collect();
         let (report, loop_problems, untagged_problems) = crate::count_check::check_all(&raw);
-        report_counts(&report);
+        report_counts(&report, options.count_check == CountCheckMode::Verbose);
         for p in loop_problems {
             eprintln!("  borrow: {p}");
         }
@@ -62,7 +78,7 @@ pub fn compile_from_ir(
         }
         // `only` is for tools that want the report and nothing else, such as
         // the mutation run that checks the checker
-        if count_mode == "only" {
+        if options.count_check == CountCheckMode::Only {
             return Err(CompileError::ModuleError(
                 "stopped after the count check (PITH_CHECK_COUNTS=only)".into(),
             ));
@@ -80,8 +96,8 @@ pub fn compile_from_ir(
 
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
-    // the struct names (and aliases) the IR declares: a call to one is its
-    // constructor, and a load of one is a zero
+    // the struct names (and aliases) the IR declares: a legacy call to one is
+    // its constructor, and a load of one is a zero
     let mut struct_names: HashSet<String> = HashSet::new();
     let mut global_data: HashMap<String, DataId> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
@@ -89,7 +105,7 @@ pub fn compile_from_ir(
 
     // green preemption safe-points are emitted by default. `PITH_GREEN_PREEMPT=0`
     // is the opt-out for a build that will never run green.
-    let preempt_flag = if green_preempt_enabled() {
+    let preempt_flag = if options.green_preempt {
         Some(
             codegen
                 .module
@@ -99,18 +115,26 @@ pub fn compile_from_ir(
     } else {
         None
     };
-    let sanitize = sanitize_hooks(codegen)?;
-    // Compute quarantine mode once per module instead of calling `env::var` per function.
-    let quarantine = quarantine_build();
-    let fast_paths = sanitize.is_none() && !quarantine;
+    let sanitize = declare_sanitize_hooks(codegen, options.sanitize_hooks)?;
+    let quarantine = options.quarantine;
+    let fast_paths = options.fast_paths();
 
     // Pass 1: collect string data and declare globals & functions
+    let mut in_func = false;
     for line in &lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.is_empty() {
             continue;
         }
+        if in_func {
+            if parts[0] == "endfunc" {
+                in_func = false;
+            }
+            continue;
+        }
         match parts[0] {
+            "runtime_abi" => {}
+            tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
             "string" if parts.len() >= 3 => {
                 string_data.push((parts[1].to_string(), decode_string_literal(line)));
             }
@@ -127,7 +151,7 @@ pub fn compile_from_ir(
                     use cranelift_module::DataDescription;
                     // Rename global if it conflicts with a function name
                     let data_name = if declared_funcs.contains_key(&gname) {
-                        format!("__g_{}", gname)
+                        format!("{GLOBAL_SHADOW_PREFIX}{gname}")
                     } else {
                         gname.clone()
                     };
@@ -169,6 +193,7 @@ pub fn compile_from_ir(
                 }
             }
             "func" if parts.len() >= 4 => {
+                in_func = true;
                 let name = parts[1];
                 if !declared_funcs.contains_key(name) && is_live(name) {
                     let nparam: usize = parts[2].parse().map_err(|_| {
@@ -199,7 +224,11 @@ pub fn compile_from_ir(
                     declared_funcs.insert(name.to_string(), func_id);
                 }
             }
-            _ => {}
+            other => {
+                return Err(CompileError::ModuleError(format!(
+                    "IR consumer: unknown or malformed top-level directive '{other}': {line}"
+                )));
+            }
         }
     }
 
@@ -266,7 +295,7 @@ pub fn compile_from_ir(
         let param_names = &function.params;
         let param_kinds = &function.param_kinds;
         let body_lines: Vec<&str> = match &live {
-            Some(live_set) if func_name.contains("__cc_register_tracers") => {
+            Some(live_set) if func_name.contains(CC_REGISTER_TRACERS) => {
                 filter_tracer_reg_body(&function.body, live_set)
             }
             _ => function.body.clone(),
@@ -313,20 +342,19 @@ pub fn compile_from_ir(
         .filter_map(|name| runtime_funcs.get(*name))
         .map(|id| id.as_u32())
         .collect();
-    define_with_inlining(codegen, built, &keep_calls)?;
+    define_with_inlining(codegen, built, &keep_calls, options.inline_small_fns)?;
     Ok(declared_funcs)
 }
 
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow
 /// report, then the static string globals (so any global initializer sees a
-/// valid pointer and any `mut` write survives), then every module's tracer
-/// registration, then each unprefixed `__init_globals_N`, then the main
-/// module's `__init_globals` (skipped when `main`'s body already calls it).
+/// valid pointer and any `mut` write survives), then any module tracer
+/// registration or `__init_globals*` not already invoked explicitly by `main`.
 pub(super) fn emit_main_prologue(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     ctx: &ModuleCtx<'_>,
-    body_lines: &[&str],
+    tokenized: &[Vec<&str>],
 ) {
     if let Some(&start_id) = ctx.runtime_funcs.get("pith_runtime_start") {
         let start_ref = codegen
@@ -349,10 +377,17 @@ pub(super) fn emit_main_prologue(
             builder.ins().store(MemFlags::new(), s_addr, g_addr, 0);
         }
     }
+    let body_callees: HashSet<&str> = tokenized
+        .iter()
+        .filter(|parts| parts.first() == Some(&"call"))
+        .filter_map(|parts| parts.get(2).copied())
+        .collect();
     let mut tracer_regs: Vec<(&str, FuncId)> = ctx
         .declared_funcs
         .iter()
-        .filter(|(name, _)| name.contains("__cc_register_tracers"))
+        .filter(|(name, _)| {
+            name.contains(CC_REGISTER_TRACERS) && !body_callees.contains(name.as_str())
+        })
         .map(|(name, &id)| (name.as_str(), id))
         .collect();
     tracer_regs.sort_by_key(|(name, _)| (name.len(), *name));
@@ -363,7 +398,9 @@ pub(super) fn emit_main_prologue(
     let mut init_funcs: Vec<(&str, FuncId)> = ctx
         .declared_funcs
         .iter()
-        .filter(|(name, _)| name.starts_with("__init_globals_"))
+        .filter(|(name, _)| {
+            name.starts_with(INIT_GLOBALS_PREFIX) && !body_callees.contains(name.as_str())
+        })
         .map(|(name, &id)| (name.as_str(), id))
         .collect();
     init_funcs.sort_by_key(|(name, _)| (name.len(), *name));
@@ -371,11 +408,8 @@ pub(super) fn emit_main_prologue(
         let fref = codegen.module.declare_func_in_func(fid, builder.func);
         builder.ins().call(fref, &[]);
     }
-    let body_calls_init = body_lines
-        .iter()
-        .any(|line| line.split_whitespace().nth(2) == Some("__init_globals"));
-    if !body_calls_init {
-        if let Some(&init_id) = ctx.declared_funcs.get("__init_globals") {
+    if !body_callees.contains(INIT_GLOBALS) {
+        if let Some(&init_id) = ctx.declared_funcs.get(INIT_GLOBALS) {
             let init_ref = codegen.module.declare_func_in_func(init_id, builder.func);
             builder.ins().call(init_ref, &[]);
         }
@@ -386,7 +420,7 @@ pub(super) fn emit_main_prologue(
 const INLINE_MAX_INSTS: usize = 24;
 
 /// Runtime functions a loop may call and still have its list header reads hoisted.
-const LOOP_KEEP_CALLS: &[&str] = &[
+pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_green_maybe_yield",
     "pith_list_get_value_strict",
     "pith_list_len",
@@ -409,8 +443,8 @@ fn define_with_inlining(
     codegen: &mut CodeGen,
     built: Vec<(FuncId, String, Function)>,
     keep_calls: &[u32],
+    enabled: bool,
 ) -> Result<(), CompileError> {
-    let enabled = std::env::var("PITH_INLINE").map_or(true, |v| v != "0");
     let mut bodies: HashMap<FuncId, Function> = HashMap::new();
     if enabled {
         for (id, name, func) in &built {
@@ -459,7 +493,7 @@ fn names_data(func: &Function) -> bool {
 /// Whether calls to this function may be inlined: small, and not one of the
 /// entry points the runtime calls by name.
 fn is_inline_candidate(name: &str, func: &Function) -> bool {
-    if name == "main" || name.starts_with("__init_globals") {
+    if name == "main" || name.starts_with(INIT_GLOBALS) {
         return false;
     }
     let mut insts = 0usize;

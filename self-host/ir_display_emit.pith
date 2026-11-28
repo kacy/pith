@@ -1,0 +1,282 @@
+# ir_display_emit.pith: format-spec parsing and value display emitters
+#
+# lowers interpolation format specs (`{x:8.2}`), default struct/list/map
+# display formatting, and owned `to_string` rendering for Result and Optional
+# values.
+
+from types import get_type_info
+from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
+from ir_state import ir_boxed_enums, ir_struct_names
+from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_type_from_tid
+from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
+from ir_type_infer import ir_lookup_impl_method_name
+
+ALIGN_LEFT_BYTE := 60 # '<'
+ALIGN_CENTER_BYTE := 94 # '^'
+ALIGN_RIGHT_BYTE := 62 # '>'
+FILL_ZERO_BYTE := 48 # '0'
+FILL_SPACE_BYTE := 32 # ' '
+
+# {x:8.2}-style parts: convert with precision when asked, then pad.
+# the spec was validated by the parser, so parsing here is positional.
+pub fn ir_interp_spec_width(spec: String) -> Int:
+    mut i := 0
+    c0 := spec[0]
+    if c0 == "<" or c0 == ">" or c0 == "^":
+        i = 1
+    if i < spec.len() and spec[i] == "0":
+        i = i + 1
+    mut w := 0
+    mut saw := false
+    while i < spec.len() and spec[i] != ".":
+        w = w * 10 + (ord(spec[i]) - 48)
+        saw = true
+        i = i + 1
+    if not saw:
+        return 0 - 1
+    return w
+
+## extract the decimal precision from an interpolation format spec, or -1.
+pub fn ir_interp_spec_precision(spec: String) -> Int:
+    dot := spec.index_of(".")
+    if dot < 0:
+        return 0 - 1
+    mut p := 0
+    mut i := dot + 1
+    while i < spec.len():
+        p = p * 10 + (ord(spec[i]) - 48)
+        i = i + 1
+    return p
+
+## extract the alignment byte (`<`, `^`, or `>`) from an interpolation format spec.
+pub fn ir_interp_spec_align(spec: String) -> Int:
+    c0 := spec[0]
+    if c0 == "<":
+        return ALIGN_LEFT_BYTE
+    if c0 == "^":
+        return ALIGN_CENTER_BYTE
+    return ALIGN_RIGHT_BYTE
+
+## extract the pad fill byte (`0` or space) from an interpolation format spec.
+pub fn ir_interp_spec_fill(spec: String) -> Int:
+    mut i := 0
+    c0 := spec[0]
+    if c0 == "<" or c0 == ">" or c0 == "^":
+        i = 1
+    if i < spec.len() and spec[i] == "0":
+        return FILL_ZERO_BYTE
+    return FILL_SPACE_BYTE
+
+# kind codes shared with the runtime display helpers:
+# 0=int, 1=float, 2=bool, 3=string
+fn ir_display_kind_code(kind: String) -> Int:
+    if kind == "float":
+        return 1
+    if kind == "bool":
+        return 2
+    if kind == "string":
+        return 3
+    return 0
+
+## emit a `pith_display_list` call to render a list or set register as a string.
+pub fn ir_emit_display_list(list_r: Int, elem_kind: String, sorted: Bool) -> Int:
+    kind_r := ir_reg()
+    ir_emit("iconst " + kind_r.to_string() + " " + ir_display_kind_code(elem_kind).to_string())
+    sort_r := ir_reg()
+    mut sort_flag := "0"
+    if sorted:
+        sort_flag = "1"
+    ir_emit("iconst " + sort_r.to_string() + " " + sort_flag)
+    r := ir_reg()
+    ir_emit_call3(r, "pith_display_list", "string", list_r, kind_r, sort_r)
+    return r
+
+## emit a `pith_display_map` call to render a map register as a sorted string.
+pub fn ir_emit_display_map(map_r: Int, key_kind: String, val_kind: String) -> Int:
+    kk_r := ir_reg()
+    ir_emit("iconst " + kk_r.to_string() + " " + ir_display_kind_code(key_kind).to_string())
+    vk_r := ir_reg()
+    ir_emit("iconst " + vk_r.to_string() + " " + ir_display_kind_code(val_kind).to_string())
+    r := ir_reg()
+    ir_emit_call3(r, "pith_display_map", "string", map_r, kk_r, vk_r)
+    return r
+
+# a struct in interpolation renders through its show() impl when one
+# exists; otherwise as "Name(field: value, ...)" with scalar and string
+# fields formatted and anything deeper shown as "...".
+pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String, struct_tid: Int) -> Int:
+    show_name := ir_lookup_impl_method_name(full_name, "show")
+    if show_name.len() > 0:
+        r := ir_reg()
+        ir_emit_call1(r, show_name, "string", obj_r)
+        return r
+    mut acc_r := ir_reg()
+    ir_emit("strref " + acc_r.to_string() + " " + ir_str(struct_name + "("))
+    total := ir_struct_field_count(struct_name)
+    mut fi := 0
+    while fi < total:
+        field_name := ir_struct_field_name_at(struct_name, fi)
+        mut field_kind := ir_struct_field_type_name(struct_name, field_name)
+        if struct_tid >= 0:
+            sinfo := get_type_info(struct_tid)
+            if sinfo.kind == "struct" and fi < sinfo.field_types.len():
+                concrete_fk := ir_type_from_tid(sinfo.field_types[fi])
+                if concrete_fk.len() > 0:
+                    field_kind = concrete_fk
+        mut label := field_name + ": "
+        if fi > 0:
+            label = ", " + field_name + ": "
+        label_r := ir_reg()
+        ir_emit("strref " + label_r.to_string() + " " + ir_str(label))
+        with_label := ir_reg()
+        ir_emit("concat " + with_label.to_string() + " " + acc_r.to_string() + " " + label_r.to_string())
+        ir_string_release_reg(acc_r)
+        field_r := ir_reg()
+        ir_emit("field " + field_r.to_string() + " " + obj_r.to_string() + " " + (fi * 8).to_string() + " " + field_kind + " " + field_name)
+        mut text_r := field_r
+        if field_kind == "int":
+            text_r = ir_reg()
+            ir_emit_call1(text_r, "int_to_string", "string", field_r)
+        elif field_kind == "float":
+            text_r = ir_reg()
+            ir_emit_call1(text_r, "float_to_string", "string", field_r)
+        elif field_kind == "bool":
+            text_r = ir_reg()
+            ir_emit_call1(text_r, "bool_to_string", "string", field_r)
+        elif field_kind != "string":
+            text_r = ir_reg()
+            ir_emit("strref " + text_r.to_string() + " " + ir_str("..."))
+        next_acc := ir_reg()
+        ir_emit("concat " + next_acc.to_string() + " " + with_label.to_string() + " " + text_r.to_string())
+        ir_string_release_reg(with_label)
+        if field_kind == "int" or field_kind == "float" or field_kind == "bool":
+            ir_string_release_reg(text_r)
+        acc_r = next_acc
+        fi = fi + 1
+    close_r := ir_reg()
+    ir_emit("strref " + close_r.to_string() + " " + ir_str(")"))
+    out_r := ir_reg()
+    ir_emit("concat " + out_r.to_string() + " " + acc_r.to_string() + " " + close_r.to_string())
+    ir_string_release_reg(acc_r)
+    return out_r
+
+# a result payload rendered as text the caller owns. a string payload renders
+# as itself, still the box's, so it takes a count of its own: the caller
+# releases what it gets back (an interpolation's fold does), and that release
+# used the box's count, so the box then held a freed string.
+fn ir_owned_payload_text(value_r: Int, value_tid: Int) -> Int:
+    text_r := ir_emit_stringify_value(value_r, value_tid)
+    if text_r == value_r and ir_type_from_tid(value_tid) == "string":
+        ir_string_retain_reg(text_r)
+    return text_r
+
+## render a boxed Result register as an owned string by formatting its active arm.
+pub fn ir_emit_result_value_to_string(recv_r: Int, recv_tid: Int) -> Int:
+    mut ok_tid := 0 - 1
+    mut err_tid := 0 - 1
+    if recv_tid >= 0:
+        recv_info := get_type_info(recv_tid)
+        if recv_info.kind == "result":
+            ok_tid = recv_info.inner
+            err_tid = recv_info.value_type
+    cond_r := ir_emit_result_flag_field(recv_r, "is_ok")
+    temp_name := ir_new_temp_name("result_to_string")
+    ok_l := ir_label()
+    err_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit_label(ok_l)
+    ok_r := ir_emit_result_value_field(recv_r, recv_tid, "ok")
+    ir_emit("store " + temp_name + " " + ir_owned_payload_text(ok_r, ok_tid).to_string())
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(err_l)
+    err_r := ir_emit_result_value_field(recv_r, recv_tid, "err")
+    ir_emit("store " + temp_name + " " + ir_owned_payload_text(err_r, err_tid).to_string())
+    ir_emit_label(merge_l)
+    r := ir_reg()
+    ir_emit("load " + r.to_string() + " " + temp_name)
+    return r
+
+# render an optional as text: "none" for the empty case, the payload's own
+# rendering otherwise, so `"{maybe}"` prints what the value holds and a
+# generic body can interpolate a `T` that is instantiated at an optional. the
+# payload is read through the same field extract `if let` uses. both paths
+# answer a string the caller may release as its own: a string payload is
+# retained first, since the fold that concatenates interpolation parts
+# releases every converted part once it has been copied.
+pub fn ir_emit_optional_value_to_string(value_r: Int, value_tid: Int) -> Int:
+    mut inner_tid := 0 - 1
+    if value_tid >= 0:
+        value_info := get_type_info(value_tid)
+        if value_info.kind == "optional":
+            inner_tid = value_info.inner
+    cond_r := ir_reg()
+    ir_emit_optional_none_compare(cond_r, "neq", value_r)
+    temp_name := ir_new_temp_name("optional_to_string")
+    some_l := ir_label()
+    none_l := ir_label()
+    merge_l := ir_label()
+    ir_emit("brif " + cond_r.to_string() + " " + some_l + " " + none_l)
+    ir_emit_label(some_l)
+    payload_r := ir_optional_value_field(value_r, value_tid)
+    text_r := ir_emit_stringify_value(payload_r, inner_tid)
+    if ir_type_from_tid(inner_tid) == "string":
+        ir_rc_retain_reg(text_r, "string")
+    ir_emit("store " + temp_name + " " + text_r.to_string())
+    ir_emit("jmp " + merge_l)
+    ir_emit_label(none_l)
+    none_si := ir_str("none")
+    none_r := ir_reg()
+    ir_emit("strref " + none_r.to_string() + " " + none_si)
+    ir_emit("store " + temp_name + " " + none_r.to_string())
+    ir_emit_label(merge_l)
+    r := ir_reg()
+    ir_emit("load " + r.to_string() + " " + temp_name)
+    return r
+
+## return the registered struct name to display `type_name` under (falling back
+## to its stripped generic base name), or "" when not a displayable struct.
+pub fn ir_displayable_struct_name(type_name: String) -> String:
+    if type_name.len() == 0:
+        return ""
+    mut display_name := type_name
+    if not ir_struct_names.contains_key(display_name):
+        base := ir_struct_base_name(type_name)
+        if base.len() > 0 and ir_struct_names.contains_key(base):
+            display_name = base
+    if ir_struct_names.contains_key(display_name) and not ir_boxed_enums.contains_key(display_name):
+        return display_name
+    return ""
+
+fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
+    value_type := ir_type_from_tid(value_tid)
+    if value_type == "string":
+        return value_r
+    out_r := ir_reg()
+    if value_type == "bool":
+        ir_emit_call1(out_r, "bool_to_string", "string", value_r)
+        return out_r
+    if value_type == "float":
+        ir_emit_call1(out_r, "float_to_string", "string", value_r)
+        return out_r
+    if value_type == "int":
+        ir_emit_call1(out_r, "int_to_string", "string", value_r)
+        return out_r
+    if value_tid >= 0:
+        value_info := get_type_info(value_tid)
+        if value_info.kind == "result":
+            return ir_emit_result_value_to_string(value_r, value_tid)
+        if value_info.kind == "optional":
+            return ir_emit_optional_value_to_string(value_r, value_tid)
+        # a payload under an optional or a result renders the way the same
+        # value does as an interpolation part. handing the value itself back
+        # made `"{xs.get(0)}"` on a struct element release the struct as if it
+        # were the string
+        if value_info.kind == "list":
+            return ir_emit_display_list(value_r, ir_type_from_tid(value_info.inner), false)
+        if value_info.kind == "map":
+            return ir_emit_display_map(value_r, ir_type_from_tid(value_info.key_type), ir_type_from_tid(value_info.value_type))
+    display_name := ir_displayable_struct_name(value_type)
+    if display_name.len() > 0:
+        return ir_emit_display_struct(value_r, value_type, display_name, value_tid)
+    return value_r

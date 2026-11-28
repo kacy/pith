@@ -345,12 +345,9 @@ pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
     } else {
         let guard = crate::sync::lock(&poller.park);
         poller.mode.store(WAIT_FUTEX, AtomicOrdering::SeqCst);
-        let _ = poller
-            .park_cv
-            .wait_timeout_while(guard, timeout, |_| {
-                !poller.notified.load(AtomicOrdering::SeqCst)
-            })
-            .unwrap_or_else(|p| p.into_inner());
+        let _ = crate::sync::wait_timeout_while(&poller.park_cv, guard, timeout, |_| {
+            !poller.notified.load(AtomicOrdering::SeqCst)
+        });
         false
     };
     poller.mode.store(WAIT_NONE, AtomicOrdering::SeqCst);

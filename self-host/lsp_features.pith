@@ -13,7 +13,7 @@ from check_pipeline import run_check_pipeline, run_parse_only, last_timing_line,
 from driver import file_for_node, node_range_for_file, dr_read_source
 from checker import c_get_expr_type, get_definition_of
 from types import get_type_name, TID_ERR
-from ast import get_node, node_count
+from ast import get_node, node_count, unwrap_pub, strip_generic_params
 from errors import Diagnostic
 from lexer import lex_all
 from formatter import fmt_source
@@ -546,14 +546,6 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
 # document symbols
 # ---------------------------------------------------------------
 
-# a top-level entry unwrapped: a `pub` declaration is a marker node
-# holding the real declaration as its only child.
-fn unwrap_pub(child_idx: Int) -> Int:
-    node := get_node(child_idx)
-    if node.kind == "pub" and node.children.len() == 1:
-        return node.children[0]
-    return child_idx
-
 fn symbol_kind_number(node_kind: String) -> Int:
     if node_kind == "fn_decl":
         return 12
@@ -567,10 +559,7 @@ fn symbol_kind_number(node_kind: String) -> Int:
 
 ## a declaration name without any generic parameter brackets.
 pub fn bare_symbol_name(value: String) -> String:
-    bracket := value.index_of("[")
-    if bracket >= 0:
-        return value.substring(0, bracket)
-    return value
+    return strip_generic_params(value)
 
 fn decl_keyword(node_kind: String) -> String:
     if node_kind == "fn_decl":
@@ -659,10 +648,12 @@ pub fn find_decl_position(text: String, node_kind: String, name: String) -> Pith
     return PithPos(0, 0)
 
 # one SymbolInformation object {name, kind, location} for a declaration
-# in a file's text, locating the name by the declaration-line scan and
-# falling back to the node position when the scan finds nothing.
-fn symbol_information_json(uri: String, text: String, node_kind: String, kind_num: Int, name: String, fallback: PithPos, mode: String) -> Int:
-    mut at := find_decl_position(text, node_kind, name)
+# in a file's text. uses the parser-stamped name_line/name_col when set,
+# falling back to find_decl_position only for nodes without one.
+fn symbol_information_json(uri: String, text: String, node_kind: String, kind_num: Int, name: String, stamped: PithPos, fallback: PithPos, mode: String) -> Int:
+    mut at := stamped
+    if at.line <= 0:
+        at = find_decl_position(text, node_kind, name)
     if at.line == 0:
         at = fallback
     start := line_col_to_lsp_pos(text, at.line, at.col, mode)
@@ -703,8 +694,8 @@ pub fn document_symbols(uri: String) -> Int:
         kind_num := symbol_kind_number(child.kind)
         if kind_num == 0:
             continue
-        name := bare_symbol_name(child.value)
-        entry := symbol_information_json(uri, text, child.kind, kind_num, name, PithPos(child.line, child.col), mode)
+        name := strip_generic_params(child.value)
+        entry := symbol_information_json(uri, text, child.kind, kind_num, name, PithPos(child.name_line, child.name_col), PithPos(child.line, child.col), mode)
         json.array_push(arr, entry)
     return arr
 
@@ -722,6 +713,7 @@ pub fn workspace_symbols(query: String) -> Int:
     mut roots: List[Int] := [analyzed_root]
     for imp_root in analyzed_import_roots:
         roots.push(imp_root)
+    mut file_cache: Map[String, String] := {}
     mut emitted := 0
     for root_idx in roots:
         root := get_node(root_idx)
@@ -733,14 +725,16 @@ pub fn workspace_symbols(query: String) -> Int:
             kind_num := symbol_kind_number(child.kind)
             if kind_num == 0:
                 continue
-            name := bare_symbol_name(child.value)
+            name := strip_generic_params(child.value)
             if needle != "" and not name.to_lower().contains(needle):
                 continue
             path := file_for_node(decl_idx)
             if path == "":
                 continue
-            text := dr_read_source(path) catch ""
-            entry := symbol_information_json(path_to_uri(path), text, child.kind, kind_num, name, PithPos(child.line, child.col), mode)
+            if not file_cache.contains_key(path):
+                file_cache.insert(path, dr_read_source(path) catch "")
+            text := file_cache[path]
+            entry := symbol_information_json(path_to_uri(path), text, child.kind, kind_num, name, PithPos(child.name_line, child.name_col), PithPos(child.line, child.col), mode)
             json.array_push(arr, entry)
             emitted = emitted + 1
     return arr

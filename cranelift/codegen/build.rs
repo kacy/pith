@@ -1,3 +1,11 @@
+//! Build script generating compile-time runtime ABI & ownership tables from
+//! `cranelift/runtime-abi/runtime_functions.txt` and `runtime_ownership.txt`.
+//!
+//! Both tables are emitted sorted by ABI key so `runtime_imports::runtime_decl`
+//! and `runtime_ownership::runtime_ownership` use O(log N) binary search, while
+//! `RUNTIME_ABI` hashes the raw non-comment lines of `runtime_functions.txt` in
+//! file order to detect stale `ir_driver` binaries and bootstrap seeds.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -17,7 +25,9 @@ fn generate_runtime_table() -> Result<(), String> {
     let contents =
         fs::read_to_string(&abi_path).map_err(|e| format!("{}: {}", abi_path.display(), e))?;
 
-    let mut table = String::from("const ABI_RUNTIME_FUNCTIONS: &[RuntimeDecl] = &[\n");
+    // Collect rows in a BTreeMap keyed by `key` so the generated table is
+    // strictly sorted and `runtime_imports::runtime_decl` can use binary search.
+    let mut rows: BTreeMap<&str, String> = BTreeMap::new();
     let mut param_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut symbol_sigs: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     // FNV-1a over the entry lines, comments and blank lines left out. the
@@ -63,11 +73,18 @@ fn generate_runtime_table() -> Result<(), String> {
         } else {
             symbol_sigs.insert(symbol, (params.clone(), returns.clone()));
         }
-        table.push_str(&format!(
-            "    RuntimeDecl {{ key: \"{key}\", symbol: \"{symbol}\", params: {}, returns: {} }},\n",
-            format_type_slice(&params),
-            format_type_slice(&returns)
-        ));
+        rows.insert(
+            key,
+            format!(
+                "    RuntimeDecl {{ key: \"{key}\", symbol: \"{symbol}\", params: {}, returns: {} }},\n",
+                format_type_slice(&params),
+                format_type_slice(&returns)
+            ),
+        );
+    }
+    let mut table = String::from("const ABI_RUNTIME_FUNCTIONS: &[RuntimeDecl] = &[\n");
+    for row in rows.values() {
+        table.push_str(row);
     }
     table.push_str("];\n");
     let out = format!(

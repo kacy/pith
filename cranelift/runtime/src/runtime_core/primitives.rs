@@ -1,7 +1,8 @@
 //! Print/exit, bitwise, checked/wrapping integer casts, math, float bitcasts,
 //! and container display helpers.
 
-use super::cstring::{format_float, pith_copy_bytes_to_cstring, preview_lossy};
+use super::cstring::{pith_copy_bytes_to_cstring, preview_lossy};
+use super::cstring_ops::format_float;
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_print(s: *const i8) {
@@ -341,7 +342,7 @@ unsafe fn display_value(out: &mut String, raw: i64, kind: i64) {
     }
 }
 
-pub(super) unsafe fn cstr_to_display(ptr: *const i8) -> String {
+pub(crate) unsafe fn cstr_to_display(ptr: *const i8) -> String {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { crate::ffi_util::with_cstr_bytes(ptr, preview_lossy) }.unwrap_or_default()
 }
@@ -425,4 +426,22 @@ pub extern "C" fn pith_float_from_bits(bits: i64) -> f64 {
 #[no_mangle]
 pub extern "C" fn pith_float_to_bits(value: f64) -> i64 {
     value.to_bits() as i64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_log_info(msg: *const i8) {
+    // SAFETY: `msg` is null or a valid null-terminated C string.
+    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[INFO] {s}")) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_log_warn(msg: *const i8) {
+    // SAFETY: `msg` is null or a valid null-terminated C string.
+    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[WARN] {s}")) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pith_log_error(msg: *const i8) {
+    // SAFETY: `msg` is null or a valid null-terminated C string.
+    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[ERROR] {s}")) };
 }

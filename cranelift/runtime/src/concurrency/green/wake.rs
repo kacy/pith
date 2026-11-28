@@ -333,7 +333,7 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
                 if stats_on() {
                     C_PINNED.fetch_add(1, AtomicOrdering::Relaxed);
                 }
-                m.lock().unwrap_or_else(|p| p.into_inner())
+                crate::sync::lock(m)
             }
         };
         // wake affinity: when the waker is the owner worker itself, the woken
@@ -369,11 +369,7 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
 /// re-select the same hog.
 pub(super) fn enqueue_preempted(owner: usize, id: TaskId) {
     let sched = scheduler();
-    sched.workers[owner]
-        .deferred
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push_back(id);
+    crate::sync::lock(&sched.workers[owner].deferred).push_back(id);
     note_notify();
     wake_worker(owner);
 }

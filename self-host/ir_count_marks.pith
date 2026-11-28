@@ -1,0 +1,50 @@
+# ir_count_marks.pith: `PITH_CHECK_COUNTS` count-checker mark directives
+#
+# emits `mark kind`, `mark owns`, `mark mixed`, and `mark untracked` lines at
+# function exit and loop setup so `cranelift/codegen/src/count_check/` can
+# verify reference-count balance without affecting generated machine code.
+
+from ir_builder import ir_emit
+from ir_state import ir_count_marks, ir_count_marks_seeded, ir_kinded_rc_binds, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
+from ir_types import ir_unboxed_enum_hint
+
+# a name as the one token loads and stores use. a `mut` parameter is
+# recorded as "items mut", the way its `param` line spells it.
+fn ir_count_mark_name(name: String) -> String:
+    return name.split(" ")[0]
+
+# a kind as one ir token. a `mut` parameter's kind can arrive as "mut list".
+# an enum with no payload variant arrives under its own name but lowers to
+# an integer tag, so it is marked as an int: the checker would otherwise read
+# the name as a counted struct.
+pub fn ir_count_mark_kind(kind: String) -> String:
+    mut k := kind
+    if k.starts_with("mut "):
+        k = k.substring(4, k.len())
+    if k.len() == 0 or k.contains(" "):
+        return "unknown"
+    if ir_unboxed_enum_hint(k):
+        return "int"
+    return k
+
+# the marks for the function being closed. they come last so they describe
+# the whole body.
+pub fn ir_emit_count_marks():
+    if not ir_count_marks:
+        return
+    mut names: List[String] := []
+    for name in ir_var_types.keys():
+        kind := ir_var_types[name]
+        if ir_count_marks_seeded.contains_key(name) and ir_count_marks_seeded[name] == kind:
+            continue
+        names.push(name)
+    names.sort()
+    for name in names:
+        ir_emit("mark kind " + ir_count_mark_name(name) + " " + ir_count_mark_kind(ir_var_types[name]))
+    for name, i in ir_rc_locals:
+        ir_emit("mark owns " + ir_count_mark_name(name) + " " + ir_count_mark_kind(ir_rc_local_kinds[i]))
+    for name in ir_untracked_rc_binds:
+        if ir_kinded_rc_binds.contains(name):
+            ir_emit("mark mixed " + ir_count_mark_name(name))
+        else:
+            ir_emit("mark untracked " + ir_count_mark_name(name))

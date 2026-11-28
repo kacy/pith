@@ -36,8 +36,7 @@ pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: Vec<i64>) {
     }
 }
 /// Release map and free memory
-#[no_mangle]
-pub unsafe extern "C" fn pith_map_release(map: PithMap) {
+pub(crate) unsafe fn pith_map_release(map: PithMap) {
     // SAFETY: `map_magic_ok_for` validates alignment and magic word.
     if !unsafe { map_magic_ok_for(map.ptr as *const (), crate::quarantine::Op::Release) } {
         return;
@@ -259,18 +258,4 @@ pub unsafe extern "C" fn pith_map_release_handle(handle: i64) {
             ptr: handle as *mut (),
         });
     }
-}
-
-/// Destructor for map elements in collections
-///
-/// Called by cycle collector when freeing cyclic map objects
-#[no_mangle]
-pub extern "C" fn pith_map_destructor(ptr: *mut u8) {
-    if ptr.is_null() {
-        return;
-    }
-
-    let map = ptr as *const PithMap;
-    // SAFETY: Caller guarantees `ptr` points to a valid `PithMap`.
-    unsafe { pith_map_release(*map) };
 }

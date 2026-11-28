@@ -1,27 +1,45 @@
-use crate::collections::list::{with_list_mut_handle, with_list_ref_handle, ListImpl, PithList};
+//! C-string operations: length, UTF-8-checked slicing, splitting, trimming,
+//! character access, case conversion, replacement, formatting/padding, and
+//! SIMD/SWAR substring search.
+//!
+//! Core refcounted cstring allocation, retain/release, concatenation, and
+//! comparison live in `runtime_core::cstring`.
+
+pub mod search;
+pub mod substring;
+
+pub use search::*;
+
+use crate::collections::list::PithList;
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2, with_cstr_str2};
 use crate::runtime_core::optional_tuple;
 use std::mem::MaybeUninit;
 
-/// Get command line arguments as a Pith list of C string pointers.
+/// The byte length of a cstring: read from the 16-byte header when it has one,
+/// counted to the NUL otherwise.
 #[no_mangle]
-pub unsafe extern "C" fn pith_args() -> PithList {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
-    use std::env;
-
-    // SAFETY: Allocates a fresh string-tagged list.
-    let list = unsafe { pith_list_new(8, 1) };
-
-    for arg in env::args() {
-        let arg_ptr = crate::pith_copy_bytes_to_cstring(arg.as_bytes());
-        // SAFETY: `list` is freshly allocated and `arg_ptr` is a valid heap cstring.
-        unsafe {
-            pith_list_push_value(list, arg_ptr as i64);
-            crate::pith_cstring_release(arg_ptr as *const i8);
-        }
+pub extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
+    if cstr.is_null() {
+        return 0;
     }
-
-    list
+    // heap cstrings carry their length in the refcount header, which turns
+    // every s.len(), including loops over multi-megabyte strings, into one
+    // read instead of a strlen.
+    // SAFETY: `cstr` is non-null; `cstring_header_len` validates alignment and magic.
+    if let Some(len) = unsafe { crate::cstring_header_len(cstr) } {
+        return len;
+    }
+    // SAFETY: Under quarantine, reports if `cstr` points to a freed heap string.
+    unsafe { crate::runtime_core::cstring_check_freed(cstr) };
+    let mut len = 0i64;
+    let mut p = cstr;
+    // SAFETY: Caller guarantees `cstr` points to a NUL-terminated C string.
+    while unsafe { *p } != 0 {
+        len += 1;
+        // SAFETY: Advancing within the NUL-terminated C string.
+        p = unsafe { p.add(1) };
+    }
+    len
 }
 
 /// Report whether a byte offset lands strictly inside a well-formed multi-byte
@@ -481,142 +499,6 @@ pub unsafe extern "C" fn pith_cstring_chars(s: *const i8) -> i64 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
     unsafe { with_cstr_bytes(s, |bytes| chars_impl(list, bytes)) };
     list.ptr as i64
-}
-
-/// Compare two nullable C-string pointers lexicographically by raw bytes.
-///
-/// # Safety
-/// Both `a` and `b` must be 0 or valid pointers to null-terminated C strings.
-#[inline(always)]
-unsafe fn compare_cstr_handles(a: i64, b: i64) -> std::cmp::Ordering {
-    let ap = a as *const i8;
-    let bp = b as *const i8;
-    if ap.is_null() {
-        return if bp.is_null() {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Less
-        };
-    }
-    if bp.is_null() {
-        return std::cmp::Ordering::Greater;
-    }
-    // SAFETY: Caller guarantees both non-null pointers are valid C strings.
-    unsafe { with_cstr_bytes2(ap, bp, |ab, bb| ab.cmp(bb)) }.unwrap_or(std::cmp::Ordering::Equal)
-}
-
-unsafe fn sort_strings_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort_by(|&a, &b| {
-        // SAFETY: Caller guarantees every 8-byte element is null or a valid C string.
-        unsafe { compare_cstr_handles(a, b) }
-    });
-    impl_ref.sync_value_view();
-}
-
-/// Sort a list of C-string pointers in-place (lexicographic order)
-///
-/// # Safety
-/// list_ptr is i64 carrying the PithList's internal ptr value;
-/// each 8-byte element is a *const i8 pointer to a null-terminated C string.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort_strings(list_ptr: i64) {
-    // SAFETY: `list_ptr` is validated by `with_list_mut_handle` and caller guarantees
-    // every element is null or a valid C string.
-    unsafe { with_list_mut_handle(list_ptr, |list| sort_strings_impl(list)) };
-}
-
-fn sort_i64_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort();
-    impl_ref.sync_value_view();
-}
-
-/// Sort a list of i64 values in-place
-///
-/// # Safety
-/// list_ptr is i64 carrying the PithList's internal ptr value
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort(list_ptr: i64) {
-    // SAFETY: `list_ptr` is validated by `with_list_mut_handle` before mutating.
-    unsafe { with_list_mut_handle(list_ptr, sort_i64_impl) };
-}
-
-fn list_slice_impl(impl_ref: &ListImpl, start: i64, end: i64) -> PithList {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
-
-    // SAFETY: Allocates a fresh list with the source list's element tag.
-    let new_list = unsafe { pith_list_new(8, impl_ref.type_tag as i32) };
-    let len = impl_ref.len() as i64;
-    let s = start.max(0).min(len) as usize;
-    let e = end.max(0).min(len) as usize;
-    for i in s..e {
-        if let Some(val) = impl_ref.get_value(i) {
-            // SAFETY: `new_list` is freshly allocated and `val` matches its element tag.
-            unsafe { pith_list_push_value(new_list, val) };
-        }
-    }
-    new_list
-}
-
-fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
-
-    // SAFETY: Allocates a fresh list with the source list's element tag.
-    let new_list = unsafe { pith_list_new(8, impl_ref.type_tag as i32) };
-    for i in 0..impl_ref.len() {
-        if let Some(val) = impl_ref.get_value(i) {
-            // SAFETY: `new_list` is freshly allocated and `val` matches its element tag.
-            unsafe { pith_list_push_value(new_list, val) };
-        }
-    }
-    new_list
-}
-
-/// Get a sub-slice of a list
-///
-/// # Safety
-/// list_ptr is i64 carrying the PithList's internal ptr value
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_slice(list_ptr: i64, start: i64, end: i64) -> i64 {
-    // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
-    let new_list =
-        unsafe { with_list_ref_handle(list_ptr, |impl_ref| list_slice_impl(impl_ref, start, end)) }
-            // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-            .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) });
-    new_list.ptr as i64
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort_copy(list_ptr: i64) -> i64 {
-    // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
-    let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
-        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) });
-    // SAFETY: `new_list` is a freshly allocated valid list.
-    unsafe { pith_list_sort(new_list.ptr as i64) };
-    new_list.ptr as i64
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_sort_strings_copy(list_ptr: i64) -> i64 {
-    // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
-    let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
-        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) });
-    // SAFETY: `new_list` is a freshly allocated valid string list.
-    unsafe { pith_list_sort_strings(new_list.ptr as i64) };
-    new_list.ptr as i64
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_slice_copy(list_ptr: i64, start: i64, end: i64) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { pith_list_slice(list_ptr, start, end) }
 }
 
 fn replace_impl(s_bytes: &[u8], from_bytes: &[u8], to_bytes: &[u8]) -> *mut i8 {

@@ -2,9 +2,9 @@
 //! is given up exactly once on every path out of it.
 //!
 //! It reads the IR before the consumer drops its `mark` lines (see
-//! docs/ir-contract.md, "count marks"). The marks say what the instructions
+//! `docs/ir-contract.md`, "count marks"). The marks say what the instructions
 //! leave out: each slot's kind, and which locals the exit cleanup releases.
-//! What each runtime call does with counts comes from runtime_ownership.txt,
+//! What each runtime call does with counts comes from `runtime_ownership.txt`,
 //! not from the emitter, so a wrong decision in the emitter shows up as a
 //! count that doesn't balance.
 //!
@@ -16,6 +16,7 @@
 //! Registers never cross a block boundary, so at a boundary every object is
 //! named by the slots that hold it, and a count nothing holds is a leak.
 
+use crate::ir_symbols::{KINDED_RELEASE, RESULT_ARG_RELEASE, RESULT_UNSHARE, TUPLE_CASCADE};
 use std::collections::BTreeMap;
 
 mod balance;
@@ -23,7 +24,7 @@ mod cfg;
 mod domain;
 mod ir;
 mod loop_borrows;
-mod untagged_stores;
+pub(crate) mod untagged_stores;
 
 #[cfg(test)]
 mod tests;
@@ -43,8 +44,8 @@ pub fn check_all(lines: &[&str]) -> (CountReport, Vec<String>, Vec<String>) {
     (report, loop_problems, untagged_problems)
 }
 
-/// retains are `b` in the ownership table; the checker knows them by name
-pub(super) const RETAINS: &[&str] = &[
+/// Retains are `b` in the ownership table; the checker knows them by name.
+pub(crate) const RETAINS: &[&str] = &[
     "pith_cstring_retain",
     "pith_list_retain_handle",
     "pith_map_retain_handle",
@@ -56,8 +57,8 @@ pub(super) const RETAINS: &[&str] = &[
     "pith_channel_retain",
 ];
 
-/// the plain releases: each gives up one count of its argument
-pub(super) const RELEASES: &[&str] = &[
+/// The plain releases: each gives up one count of its argument.
+pub(crate) const RELEASES: &[&str] = &[
     "pith_cstring_release",
     "pith_list_release_handle",
     "pith_map_release_handle",
@@ -69,45 +70,45 @@ pub(super) const RELEASES: &[&str] = &[
     "pith_channel_release",
 ];
 
-// a task handle is in the list too: the runtime keeps no count on it
-// (runtime_ownership.txt, pith_await and pith_task_detach), so a returned
-// handle that is awaited or detached has nothing to give back
-// the fixed-width integer types reach the IR under their source names
-// (`func f 1 UInt64`, `mark kind x Int8`), and are plain words like `int`
+/// Scalar / uncounted IR kinds (including fixed-width integers and task handles).
 pub(super) const SCALAR_KINDS: &[&str] = &[
     "int", "bool", "float", "void", "uint", "byte", "char", "i32", "u8", "task", "UInt", "Int8",
     "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
 ];
 
-/// the callee name a `calli` is checked under: no function can be named this
+/// Synthetic callee sentinel used when checking indirect `calli`/`callc` calls.
 pub(super) const CALLI_CALLEE: &str = "<calli>";
 
-/// instructions that make a plain value from plain operands
+/// Instructions that produce a plain (uncounted) register value in the consumer.
+/// Kept strictly in sync with `ir_consumer/lower/mod.rs`.
 pub(super) const PLAIN_OPS: &[&str] = &[
-    "iconst", "fconst", "add", "sub", "mul", "div", "mod", "lt", "gt", "lte", "gte", "eq", "neq",
-    "addc", "subc", "mulc", "uaddc", "usubc", "umulc", "addnsw", "udiv", "urem", "ult", "ugt",
-    "ulte", "ugte", "and", "or", "xor", "shl", "shr", "ushr", "not", "neg", "band", "bor", "bxor",
-    "fadd", "fsub", "fmul", "fdiv", "flt", "fgt", "flte", "fgte", "feq", "fneq", "optflag",
-    "funcref", "closure_ref", "strref",
+    "iconst", "fconst", "strref", "funcref", "closure_ref", "optflag",
+    "add", "sub", "mul", "div", "mod",
+    "addc", "subc", "mulc", "uaddc", "usubc", "umulc", "addnsw",
+    "udiv", "urem",
+    "lt", "gt", "lte", "gte", "eq", "neq",
+    "ult", "ugt", "ulte", "ugte",
+    "and", "or", "band", "bor", "bxor", "bnot", "shl", "shr",
+    "fadd", "fsub", "fmul", "fdiv",
 ];
 
-/// the release helpers the emitter writes into each module: a tuple's
-/// cascade, a fallible argument's release, and the release that dispatches
-/// on a side slot's kind code. each gives up its first argument's count.
+/// The release helpers the emitter writes into each module: a tuple's cascade,
+/// a fallible argument's release, and the release that dispatches on a side
+/// slot's kind code. Each gives up its first argument's count.
 pub(super) fn is_emitted_release(callee: &str) -> bool {
-    callee.contains("__tuple_cascade_")
-        || callee.contains("__result_arg_release_")
-        || callee.contains("__kinded_release_m")
+    callee.contains(TUPLE_CASCADE)
+        || callee.contains(RESULT_ARG_RELEASE)
+        || callee.contains(KINDED_RELEASE)
 }
 
-/// the helper the emitter writes into each module to hand back a result box
-/// the caller owns alone (`ir_emit_result_box_unshare`)
+/// The helper the emitter writes into each module to hand back a result box
+/// the caller owns alone (`ir_emit_result_box_unshare`).
 pub(super) fn is_emitted_unshare(callee: &str) -> bool {
-    callee.contains("__result_unshare_")
+    callee.contains(RESULT_UNSHARE)
 }
 
-/// a kind a generic body left unsubstituted, such as `T`: it may be counted
-/// or not, so the checker can't settle a count on it
+/// A kind a generic body left unsubstituted, such as `T`: it may be counted
+/// or not, so the checker can't settle a count on it.
 pub(super) fn kind_of_text(kind: &str) -> &str {
     let unsubstituted =
         kind.len() <= 2 && kind.chars().next().is_some_and(|c| c.is_ascii_uppercase());

@@ -40,9 +40,12 @@
 #
 # name_line and name_col are where the name in `value` was written, for a
 # node whose name is not its first token: the member of a field access or
-# method call (`Local.Nope`) and the variant of a variant pattern. they
+# method call (`Local.Nope`), the variant of a variant pattern, and any
+# declaration, binding, parameter, struct field, or enum variant. they
 # equal line and col for every other node. a diagnostic about the name
-# itself (an unknown variant) points there instead of at the receiver.
+# itself (an unknown variant) or an editor/linter query about where a
+# declaration starts reads name_line/name_col directly instead of scanning
+# raw source text.
 pub struct Node:
     pub kind: String
     pub value: String
@@ -230,3 +233,73 @@ pub fn from_import_alias_of_receiver(receiver: String) -> String:
     if receiver.starts_with("__as_"):
         return receiver.substring(5, receiver.len())
     return ""
+
+# ---------------------------------------------------------------
+# shared AST conventions (pub unwrapping, names, imports)
+# ---------------------------------------------------------------
+
+## unwrap a `pub` wrapper node to its single inner declaration, or return
+## `idx` unchanged when the node is not a `pub` wrapper.
+pub fn unwrap_pub(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "pub" and node.children.len() > 0:
+        return node.children[0]
+    return idx
+
+## extract the identifier name from a binding, param, or field node's `value`,
+## stripping any trailing space-separated modifiers (" mut", " weak", " pub",
+## " frozen", " guard:...").
+pub fn binding_name(value: String) -> String:
+    space := value.index_of(" ")
+    if space >= 0:
+        return value.substring(0, space)
+    return value
+
+## strip generic parameter brackets from a declaration or type name:
+## "Pair[A, B]" -> "Pair".
+pub fn strip_generic_params(name: String) -> String:
+    bracket := name.index_of("[")
+    if bracket >= 0:
+        return name.substring(0, bracket)
+    return name
+
+## parsed view of an `import` or `from_import` AST node (unwrapping `pub`).
+## `kind` is "import", "from_import", or "" for any other node.
+pub struct ImportSpec:
+    pub kind: String
+    pub module_path: String
+    pub alias: String
+    pub is_wildcard: Bool
+    pub names: List[String]
+    pub name_aliases: List[String]
+
+## parse an `import` or `from_import` node (or a `pub` node wrapping one).
+pub fn parse_import_spec(idx: Int) -> ImportSpec:
+    inner := get_node(unwrap_pub(idx))
+    mut empty_names: List[String] := []
+    mut empty_aliases: List[String] := []
+    if inner.kind == "import":
+        as_pos := inner.value.index_of(" as ")
+        mut mod_path := inner.value
+        mut alias := ""
+        if as_pos >= 0:
+            mod_path = inner.value.substring(0, as_pos)
+            alias = inner.value.substring(as_pos + 4, inner.value.len())
+        else:
+            dot := mod_path.last_index_of(".")
+            if dot >= 0:
+                alias = mod_path.substring(dot + 1, mod_path.len())
+            else:
+                alias = mod_path
+        return ImportSpec("import", mod_path, alias, false, empty_names, empty_aliases)
+    if inner.kind == "from_import":
+        space_pos := inner.value.index_of(" ")
+        mut mod_path := inner.value
+        mut rest := ""
+        if space_pos >= 0:
+            mod_path = inner.value.substring(0, space_pos)
+            rest = inner.value.substring(space_pos + 1, inner.value.len()).trim()
+        if rest == "*":
+            return ImportSpec("from_import", mod_path, "", true, empty_names, empty_aliases)
+        return ImportSpec("from_import", mod_path, "", false, from_import_names(inner.value), from_import_name_aliases(inner.value))
+    return ImportSpec("", "", "", false, empty_names, empty_aliases)

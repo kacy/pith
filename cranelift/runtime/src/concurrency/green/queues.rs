@@ -80,7 +80,7 @@ pub(super) const STEAL_MAX: usize = 32;
 
 impl StealQueue {
     pub(super) fn lock(&self) -> MutexGuard<'_, VecDeque<TaskId>> {
-        self.queue.lock().unwrap_or_else(|p| p.into_inner())
+        crate::sync::lock(&self.queue)
     }
 
     pub(super) fn is_empty(&self) -> bool {

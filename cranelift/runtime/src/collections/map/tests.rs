@@ -1,5 +1,8 @@
 use super::lifecycle::*;
 use super::ops::*;
+use super::ops_bytes::*;
+use super::ops_int::*;
+use super::ops_str::*;
 use super::*;
 use crate::collections::list::ListTypeTag;
 use hashbrown::Equivalent;

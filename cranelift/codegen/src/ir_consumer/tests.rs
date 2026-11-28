@@ -12,6 +12,13 @@ use pith_runtime::runtime_core::STRUCT_SHARED_MASK;
 use std::collections::{HashMap, HashSet};
 
 
+fn tokenize<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    lines
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect()
+}
+
 fn fuse(body: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     fuse_concat_chains(&lines, &[], &HashMap::new(), &HashMap::new())
@@ -473,7 +480,7 @@ fn list_get_opt_scan_accepts_the_unpack_pattern_and_nothing_else() {
         "ret 0",
         "label L3",
     ];
-    let regs = scan_unpackable_opt_regs(&body);
+    let regs = scan_unpackable_opt_regs(&tokenize(&body));
     assert!(regs.contains(&10));
 
     // an escaping optional (stored into a variable) must keep the call
@@ -482,7 +489,7 @@ fn list_get_opt_scan_accepts_the_unpack_pattern_and_nothing_else() {
         "store opt 10",
         "field 11 10 0 bool is_some",
     ];
-    assert!(scan_unpackable_opt_regs(&escaping).is_empty());
+    assert!(scan_unpackable_opt_regs(&tokenize(&escaping)).is_empty());
 
     // passing the tuple to any other call disqualifies it too
     let passed = vec![
@@ -490,7 +497,7 @@ fn list_get_opt_scan_accepts_the_unpack_pattern_and_nothing_else() {
         "field 11 10 0 bool is_some",
         "call 12 some_fn int 1 10",
     ];
-    assert!(scan_unpackable_opt_regs(&passed).is_empty());
+    assert!(scan_unpackable_opt_regs(&tokenize(&passed)).is_empty());
 }
 
 #[test]
@@ -504,7 +511,7 @@ fn a_pair_getter_unpacked_in_place_needs_no_shell() {
         "call 11 pith_struct_release void 1 6",
         "label L2",
     ];
-    assert!(scan_unpackable_opt_regs(&body).contains(&6));
+    assert!(scan_unpackable_opt_regs(&tokenize(&body)).contains(&6));
 
     // a destructor attached to the shell means it owns the payload
     let owned = vec![
@@ -513,11 +520,11 @@ fn a_pair_getter_unpacked_in_place_needs_no_shell() {
         "call 8 pith_struct_set_dtor void 2 6 7",
         "optflag 9 6",
     ];
-    assert!(scan_unpackable_opt_regs(&owned).is_empty());
+    assert!(scan_unpackable_opt_regs(&tokenize(&owned)).is_empty());
 
     // a getter with no pair form keeps its call
     let other = vec!["call 6 env_opt tuple 1 5", "optflag 7 6"];
-    assert!(scan_unpackable_opt_regs(&other).is_empty());
+    assert!(scan_unpackable_opt_regs(&tokenize(&other)).is_empty());
 }
 
 #[test]
@@ -616,7 +623,8 @@ fn a_cold_label_marks_its_block_cold() {
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
     let body = ["brif 1 L1 L2", "label L1", "ret 0", "label L2 cold", "ret 0"];
-    let (labels, _) = create_label_blocks(&mut builder, &body);
+    let tokenized: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+    let (labels, _) = create_label_blocks(&mut builder, &tokenized);
     assert!(!builder.func.layout.is_cold(labels["L1"]));
     assert!(builder.func.layout.is_cold(labels["L2"]));
 }
@@ -994,7 +1002,7 @@ fn scan_float_vars_does_not_poison_int_lambda_params() {
         "addc 7 5 6",
         "ret 7",
     ];
-    let floats = scan_float_vars(&params, &kinds, &body);
+    let floats = scan_float_vars(&params, &kinds, &tokenize(&body));
     assert!(!floats.contains("__closure"));
     assert!(!floats.contains("n"));
     assert!(!floats.contains("k"));
@@ -1013,7 +1021,7 @@ fn scan_float_vars_does_not_poison_int_lambda_params() {
         "store k 6",
         "ret 3",
     ];
-    let mixed_floats = scan_float_vars(&float_params, &float_kinds, &mixed_body);
+    let mixed_floats = scan_float_vars(&float_params, &float_kinds, &tokenize(&mixed_body));
     assert!(mixed_floats.contains("x"));
     assert!(mixed_floats.contains("y"));
     assert!(!mixed_floats.contains("n"));
@@ -1166,4 +1174,39 @@ endfunc
     let err = compile_from_ir(&mut codegen, ir, &runtime)
         .expect_err("rcall with fewer args than nargs must return an error, not panic");
     assert!(err.to_string().contains("rcall"), "{err}");
+}
+
+#[test]
+fn explicit_callc_and_salloc_compile_and_validate() {
+    let ir = "
+func closure_body 2 int
+param __closure word
+param x word
+load 1 x
+ret 1
+endfunc
+func main 0 int
+closure_ref 1 closure_body
+store f 1
+load 2 f
+iconst 3 42
+callc 4 2 int 1 3
+salloc 5 struct:Point 2 3 4
+field 6 5 8 int y
+ret 6
+endfunc
+";
+    assert!(super::validate_combined_ir_contract(ir).is_ok());
+    compile_with_runtime_for_ir(ir).expect("callc and salloc must compile cleanly");
+}
+
+#[test]
+fn unknown_top_level_directive_and_truncated_call_are_rejected() {
+    let bad_top = "bogus_directive foo bar\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n";
+    let err = compile_err_for_ir(bad_top);
+    assert!(err.contains("bogus_directive"), "{err}");
+
+    let bad_call = "func f 2 int\nparam a\nparam b\nload 1 a\nret 1\nendfunc\nfunc main 0 int\niconst 1 7\ncall 2 f int 2 1\nret 2\nendfunc\n";
+    let err = compile_err_for_ir(bad_call);
+    assert!(err.contains("missing arguments"), "{err}");
 }

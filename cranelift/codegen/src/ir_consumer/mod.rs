@@ -1,8 +1,9 @@
 //! IR consumer: translates Pith text IR to Cranelift native code.
 //!
-//! Pipeline: Pith text IR → DCE & string fusion (`dce`, `passes`) →
-//! function lowering (`lower`, `fast_paths`, `arith`, `instrumentation`) →
-//! post-lowering inlining & loop header hoisting (`module`) → native object code.
+//! Pipeline: Pith text IR → contract validation (`ir`) → DCE (`dce`) →
+//! string fusion & static scans (`passes`) → function lowering (`lower`,
+//! `fast_paths`, `arith`, `instrumentation`) → post-lowering inlining & loop
+//! header hoisting (`module`, `post_passes`) → native object code.
 //!
 //! The IR grammar, type/retkind vocabulary, and ABI conventions are specified
 //! in `docs/ir-contract.md`.
@@ -10,13 +11,15 @@
 mod arith;
 mod dce;
 mod fast_paths;
-mod instrumentation;
+pub(crate) mod instrumentation;
 mod ir;
 mod lower;
-mod module;
-mod passes;
+pub(crate) mod module;
+pub(crate) mod passes;
+pub(crate) mod post_passes;
 
 #[cfg(test)]
 mod tests;
 
-pub use module::compile_from_ir;
+pub use ir::validate_combined_ir_contract;
+pub use module::{compile_from_ir, compile_from_ir_with_options};

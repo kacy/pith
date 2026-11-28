@@ -1,6 +1,15 @@
-//! Pith CLI - native compilation with Cranelift
+//! Pith native CLI driver (`pith`).
 //!
-//! Pipeline: source → self-hosted parse+emit_ir → text IR → ir_consumer → Cranelift → native
+//! # Command Flow
+//!
+//! - `build` / `run` / `test`: invokes `self-host/ir_driver` (bootstrapping it
+//!   from `self-host/bootstrap/ir_driver.ir` when absent or stale) to produce
+//!   combined text IR, compiles it via `pith_codegen::ir_consumer`, and links
+//!   against `libpith_runtime.a`.
+//! - `build-ir`: compiles a combined text IR file directly (`PITH_DUMP_IR` / seed).
+//! - `check` / `fmt` / `lint` / `lsp` / `doc` / `init` / `new` / `pkg`:
+//!   delegates to the self-hosted frontend binary (`self-host/pith_main`).
+//! - `parse` / `lex`: captures self-hosted frontend output for diagnostics.
 
 mod args;
 mod commands;

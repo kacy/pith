@@ -4,6 +4,75 @@ use crate::CompileError;
 use cranelift::prelude::*;
 use std::collections::HashMap;
 
+/// Validate combined IR wire-contract syntax (`call`, `callc`, `salloc`, `field`)
+/// without allocating per-line token vectors.
+pub fn validate_combined_ir_contract(ir_text: &str) -> Result<(), String> {
+    for (index, raw_line) in ir_text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw_line.trim();
+        if line.starts_with("call ") || line.starts_with("callc ") {
+            let op = if line.starts_with("callc ") { "callc" } else { "call" };
+            let mut parts = line.split_whitespace();
+            let _op = parts.next();
+            let _dst = parts.next();
+            let _target = parts.next();
+            let Some(retkind) = parts.next() else {
+                return Err(format!(
+                    "IR contract error on line {}: malformed {}",
+                    line_no, op
+                ));
+            };
+            let Some(nargs) = parts.next() else {
+                return Err(format!(
+                    "IR contract error on line {}: malformed {}",
+                    line_no, op
+                ));
+            };
+            if retkind.parse::<usize>().is_ok() || nargs.parse::<usize>().is_err() {
+                return Err(format!(
+                    "IR contract error on line {}: {} instructions must include an explicit return kind",
+                    line_no, op
+                ));
+            }
+        } else if line.starts_with("salloc ") {
+            let mut parts = line.split_whitespace();
+            let _op = parts.next();
+            let _dst = parts.next();
+            let Some(kind) = parts.next() else {
+                return Err(format!(
+                    "IR contract error on line {}: malformed salloc",
+                    line_no
+                ));
+            };
+            let Some(nargs) = parts.next() else {
+                return Err(format!(
+                    "IR contract error on line {}: malformed salloc",
+                    line_no
+                ));
+            };
+            if kind.parse::<usize>().is_ok() || nargs.parse::<usize>().is_err() {
+                return Err(format!(
+                    "IR contract error on line {}: salloc instructions must include an explicit type kind and field count",
+                    line_no
+                ));
+            }
+        } else if line.starts_with("field ") {
+            let mut parts = line.split_whitespace();
+            let _op = parts.next();
+            let _dst = parts.next();
+            let _obj = parts.next();
+            let offset = parts.next();
+            if offset.is_none_or(|tok| tok.parse::<i32>().is_err()) {
+                return Err(format!(
+                    "IR contract error on line {}: field instructions must include an explicit offset",
+                    line_no
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The text of a `string ID "..."` line: what lies between its first quote
 /// and the closing one, with the IR's escapes decoded. `{{` and `}}` stand
 /// for a literal brace, and so do `\{` and `\}`; `\n`, `\t`, `\r`, `\0`, `\\`

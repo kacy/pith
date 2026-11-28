@@ -1600,6 +1600,39 @@ endfunc
 }
 
 #[test]
+fn bnot_callc_and_salloc_balance_in_count_checker() {
+    // `bnot` is in PLAIN_OPS (previously missing, causing undecided), and
+    // explicit `callc` / `salloc` follow user-call / struct-field ownership.
+    let ok_ir = "
+func helper 1 string
+param c word
+iconst 1 7
+bnot 2 1
+load 3 c
+callc 4 3 string 1 2
+salloc 5 struct:Wrap 1 4
+ret 5
+mark kind c closure
+endfunc
+";
+    let r = check(ok_ir);
+    assert_eq!((r.passed, r.failed, r.undecided), (1, 0, 0), "{r:?}");
+
+    // Dropping a `callc` owned string result without releasing it must fail as a leak.
+    let leak_ir = "
+func leak_callc 1 void
+param c word
+load 1 c
+callc 2 1 string 0
+ret
+mark kind c closure
+endfunc
+";
+    let r = check(leak_ir);
+    assert_eq!(r.failed, 1, "{r:?}");
+}
+
+#[test]
 fn weak_retain_covers_only_one_weak_sstore() {
     // M-14: a single weak_retain covers one weak sstore, not a second strong sstore.
     let ir = "

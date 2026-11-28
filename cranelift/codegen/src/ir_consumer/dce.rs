@@ -1,6 +1,7 @@
 //! Whole-module reachability and dead function/global/string/tracer pruning.
 
 use super::ir::IrFunction;
+use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS};
 use std::collections::{HashMap, HashSet};
 
 /// Match a 3-line cycle-collector tracer registration inside a
@@ -106,9 +107,9 @@ pub(super) fn live_functions(functions: &[IrFunction<'_>]) -> Option<HashSet<Str
     let mut tracer_regs: Vec<&str> = Vec::new();
     let mut work: Vec<&str> = Vec::new();
     for &name in bodies.keys() {
-        if name.contains("__cc_register_tracers") {
+        if name.contains(CC_REGISTER_TRACERS) {
             tracer_regs.push(name);
-        } else if name == "main" || name.starts_with("__init_globals") {
+        } else if name == "main" || name.starts_with(INIT_GLOBALS) {
             work.push(name);
         }
     }
@@ -200,7 +201,7 @@ pub(super) fn collect_live_globals_and_strings(
             continue;
         }
         let filtered: Vec<&str>;
-        let body: &[&str] = if function.name.contains("__cc_register_tracers") {
+        let body: &[&str] = if function.name.contains(CC_REGISTER_TRACERS) {
             filtered = filter_tracer_reg_body(&function.body, live_set);
             &filtered
         } else {

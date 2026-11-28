@@ -1,5 +1,8 @@
-//! Load, store, field access, optional unpack, closure/tuple allocation,
-//! and struct-store lowering.
+//! Memory, slot, field, and stack-allocated closure/tuple lowering.
+//!
+//! Covers `load`/`store` (locals and globals with sanitizer hooks), `field`/
+//! `sstore` (with quarantine + sanitizer checks), `optflag`/`optval`,
+//! `funcref`/`closure_ref`, and stack-framed `closure_stack`/`tuple_stack`.
 
 use super::{normalize_i64_result, FuncLowerer};
 use crate::ir_consumer::fast_paths::jump_with_i64_arg;
@@ -9,15 +12,34 @@ use crate::ir_consumer::instrumentation::{
 use crate::ir_consumer::ir::{get_reg, parse_reg};
 use crate::CompileError;
 use cranelift::prelude::*;
-use cranelift_module::Module;
-use pith_runtime::runtime_core::{
+use cranelift_module::{DataId, Module};
+use pith_runtime::abi::{
     CLOSURE_CYCLE_FLAGS_OFFSET, CLOSURE_ENV_TAGS_OFFSET, CLOSURE_FUNC_PTR_OFFSET, CLOSURE_MAGIC,
     CLOSURE_MAGIC_OFFSET, CLOSURE_OVERFLOW_OFFSET, CLOSURE_REF_COUNT_OFFSET, CLOSURE_SIZE,
     STRUCT_DEAD_OFFSET, STRUCT_DTOR_OFFSET, STRUCT_HEADER, STRUCT_MAGIC, STRUCT_SIZE_OFFSET,
     STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
 };
 
-impl FuncLowerer<'_, '_, '_, '_> {
+impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
+    /// Load a module global slot with sanitizer read instrumentation.
+    pub(super) fn load_global_value(&mut self, data_id: DataId) -> Value {
+        let gv = self
+            .codegen
+            .module
+            .declare_data_in_func(data_id, self.builder.func);
+        let addr = self.builder.ins().global_value(types::I64, gv);
+        emit_sanitize_check(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            self.mctx.sanitize,
+            false,
+            addr,
+            0,
+        );
+        self.builder.ins().load(types::I64, MemFlags::new(), addr, 0)
+    }
+
     pub(super) fn lower_store(&mut self, parts: &[&str]) -> Result<(), CompileError> {
         let name = parts[1].to_string();
         let stored = format!("n:{name}");
@@ -64,29 +86,17 @@ impl FuncLowerer<'_, '_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn lower_load(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
+    pub(super) fn lower_load(&mut self, line: &str, parts: &[&'ir str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let name = parts[2];
+        self.reg_local.remove(&reg);
         if let Some(&data_id) = self.mctx.global_data.get(name) {
-            let gv = self
-                .codegen
-                .module
-                .declare_data_in_func(data_id, self.builder.func);
-            let addr = self.builder.ins().global_value(types::I64, gv);
-            emit_sanitize_check(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.sanitize,
-                false,
-                addr,
-                0,
-            );
-            let val = self.builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+            let val = self.load_global_value(data_id);
             self.regs.insert(reg, val);
         } else if let Some(&var) = self.named_vars.get(name) {
             let val = self.builder.use_var(var);
             self.regs.insert(reg, val);
+            self.reg_local.insert(reg, name);
         } else if self.mctx.struct_names.contains(name) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);

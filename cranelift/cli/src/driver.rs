@@ -1,7 +1,7 @@
 //! `ir_driver` discovery, ABI/seed staleness verification, atomic `.abi`
 //! stamping, and bootstrap from the tracked IR seed.
 
-use crate::pipeline::object_from_ir;
+use crate::pipeline::{object_from_ir, write_object_and_link};
 use crate::toolchain::{checkout_root, installed_lib, self_host_dirs};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
 use std::env;
@@ -169,8 +169,6 @@ pub(crate) fn ir_driver_older_than_seed(dir: &str, driver: &str) -> bool {
 /// (see ir_driver_staleness), and a seed made against another runtime table
 /// is refused.
 pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
-    use pith_codegen::linker::build_executable;
-
     let dirs = self_host_dirs();
     for dir in &dirs {
         let dir = dir.as_str();
@@ -191,10 +189,9 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         let tmp = format!("{}/ir_driver.{}", dir, std::process::id());
         let obj_path = format!("{}.o", tmp);
         let exe_path = format!("{}/ir_driver", dir);
-        fs::write(&obj_path, &bytes).map_err(|e| format!("seed object: {}", e))?;
-        let linked = build_executable(&obj_path, &tmp);
+        let linked = write_object_and_link(&bytes, &obj_path, &tmp);
         let _ = fs::remove_file(&obj_path);
-        linked.map_err(|e| format!("seed link failed: {}", e))?;
+        linked.map_err(|e| format!("seed build link failed: {}", e))?;
         if let Err(e) = fs::rename(&tmp, &exe_path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("seed install failed: {}", e));

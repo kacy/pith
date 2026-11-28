@@ -62,50 +62,7 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     Ok(ir)
 }
 
-/// Validate combined IR call/field contract without allocating per-line token vectors.
-pub(crate) fn validate_combined_ir_contract(ir_text: &str) -> Result<(), String> {
-    for (index, raw_line) in ir_text.lines().enumerate() {
-        let line_no = index + 1;
-        let line = raw_line.trim();
-        if line.starts_with("call ") {
-            let mut parts = line.split_whitespace();
-            let _op = parts.next();
-            let _dst = parts.next();
-            let _callee = parts.next();
-            let Some(retkind) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed call",
-                    line_no
-                ));
-            };
-            let Some(nargs) = parts.next() else {
-                return Err(format!(
-                    "IR contract error on line {}: malformed call",
-                    line_no
-                ));
-            };
-            if retkind.parse::<usize>().is_ok() || nargs.parse::<usize>().is_err() {
-                return Err(format!(
-                    "IR contract error on line {}: call instructions must include an explicit return kind",
-                    line_no
-                ));
-            }
-        } else if line.starts_with("field ") {
-            let mut parts = line.split_whitespace();
-            let _op = parts.next();
-            let _dst = parts.next();
-            let _obj = parts.next();
-            let offset = parts.next();
-            if offset.is_none_or(|tok| tok.parse::<i32>().is_err()) {
-                return Err(format!(
-                    "IR contract error on line {}: field instructions must include an explicit offset",
-                    line_no
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+pub(crate) use pith_codegen::ir_consumer::validate_combined_ir_contract;
 
 pub(crate) fn compile_to_object(path: &str, emit_tests: bool) -> Result<(Vec<u8>, usize), String> {
     // the ir driver says nothing when it cannot read its input, which would
@@ -168,12 +125,22 @@ pub(crate) fn default_exe_path(path: &str) -> Option<&str> {
         .filter(|stem| !stem.is_empty() && !stem.ends_with('/'))
 }
 
-/// Write an object file and link it into `exe_path`.
-pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Result<(), String> {
+/// Write an object file to `obj_path` and link it into `exe_path`.
+pub(crate) fn write_object_and_link(
+    bytes: &[u8],
+    obj_path: &str,
+    exe_path: &str,
+) -> Result<(), String> {
     use pith_codegen::linker::build_executable;
 
     fs::write(obj_path, bytes).map_err(|e| format!("Error writing object: {}", e))?;
-    build_executable(obj_path, exe_path).map_err(|e| format!("Error linking: {}", e))?;
+    build_executable(obj_path, exe_path)
+        .map_err(|e| format!("Error linking {}: {}", exe_path, e))
+}
+
+/// Write an object file, link it into `exe_path`, and announce the created output.
+pub(crate) fn write_and_link(bytes: &[u8], obj_path: &str, exe_path: &str) -> Result<(), String> {
+    write_object_and_link(bytes, obj_path, exe_path)?;
     eprintln!("Created: {}", exe_path);
     Ok(())
 }

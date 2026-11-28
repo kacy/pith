@@ -1,4 +1,8 @@
 //! Function-level IR lowering into Cranelift IR via `ModuleCtx` and `FuncLowerer`.
+//!
+//! Each function body is tokenized once in [`compile_ir_function`], scanned by
+//! `scan_float_vars`, `create_label_blocks`, `scan_unpackable_opt_regs`, and
+//! `nonneg_vars`, and then lowered linearly into Cranelift SSA blocks.
 
 mod calls;
 mod memory;
@@ -12,6 +16,7 @@ use super::ir::{
     get_label, get_reg, parse_i64_operand, parse_reg, push_return_types, result_abi_payload_type,
 };
 use super::module::emit_main_prologue;
+use super::passes::nonneg::{keeps_nonneg, nonneg_vars, LENGTH_CALLS};
 use super::passes::scans::{scan_float_vars, scan_unpackable_opt_regs, RegKinds};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function};
@@ -20,8 +25,7 @@ use cranelift_module::{DataId, FuncId, Module};
 use std::collections::{HashMap, HashSet};
 
 /// Module-wide read-only context shared across all functions lowered in a
-/// single `compile_from_ir` pass. Replaces the 16-parameter `compile_ir_function`
-/// signature and caches build-mode flags (`quarantine`, `fast_paths`) once per module.
+/// single `compile_from_ir` pass.
 pub(super) struct ModuleCtx<'a> {
     pub(super) runtime_funcs: &'a HashMap<String, FuncId>,
     pub(super) declared_funcs: &'a HashMap<String, FuncId>,
@@ -37,8 +41,7 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) bits_aliases: &'a HashMap<String, &'static str>,
 }
 
-/// Per-function lowering state. Owns `tested_closures` directly (eliminating
-/// the previous `TESTED_CLOSURES` `thread_local!`).
+/// Per-function lowering state.
 pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
     pub(super) codegen: &'a mut CodeGen,
     pub(super) mctx: &'m ModuleCtx<'m>,
@@ -46,8 +49,12 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
     pub(super) func_name: &'ir str,
     pub(super) func_retkind: &'ir str,
     pub(super) body_lines: &'ir [&'ir str],
+    pub(super) tokenized: Vec<Vec<&'ir str>>,
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
     pub(super) regs: HashMap<usize, Value>,
+    /// Tracks which local variable a register was loaded from so `callc`
+    /// shares the same `tested_closures` cache as legacy named-slot calls.
+    pub(super) reg_local: HashMap<usize, &'ir str>,
     pub(super) kinds: RegKinds,
     pub(super) string_vars: HashSet<String>,
     pub(super) float_vars: HashSet<String>,
@@ -75,13 +82,12 @@ pub(super) fn normalize_i64_result(builder: &mut FunctionBuilder<'_>, val: Value
 /// earlier label. A `label NAME cold` block is marked cold.
 pub(super) fn create_label_blocks<'a>(
     builder: &mut FunctionBuilder<'_>,
-    body_lines: &[&'a str],
+    tokenized: &[Vec<&'a str>],
 ) -> (HashMap<String, Block>, HashSet<&'a str>) {
     let mut labels: HashMap<String, Block> = HashMap::new();
     let mut loop_exits: HashSet<&'a str> = HashSet::new();
     let mut after_back_edge = false;
-    for line in body_lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+    for parts in tokenized {
         if !parts.is_empty() && parts[0] == "label" && parts.len() >= 2 {
             let block = builder.create_block();
             labels.insert(parts[1].to_string(), block);
@@ -93,7 +99,9 @@ pub(super) fn create_label_blocks<'a>(
             }
         }
         after_back_edge = parts.first() == Some(&"jmp")
-            && parts.get(1).is_some_and(|target| labels.contains_key(*target));
+            && parts
+                .get(1)
+                .is_some_and(|target| labels.contains_key(*target));
     }
     (labels, loop_exits)
 }
@@ -121,12 +129,17 @@ pub(super) fn compile_ir_function(
     builder.append_block_params_for_function_params(entry_block);
     builder.switch_to_block(entry_block);
 
+    let tokenized: Vec<Vec<&str>> = body_lines
+        .iter()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+
     let block_params: Vec<Value> = builder.block_params(entry_block).to_vec();
     let mut regs: HashMap<usize, Value> = HashMap::new();
     let mut named_vars: HashMap<String, Variable> = HashMap::new();
 
     if func_name == "main" {
-        emit_main_prologue(codegen, &mut builder, mctx, body_lines);
+        emit_main_prologue(codegen, &mut builder, mctx, &tokenized);
     }
 
     for (i, name) in param_names.iter().enumerate() {
@@ -138,16 +151,16 @@ pub(super) fn compile_ir_function(
         }
     }
 
-    let float_vars = scan_float_vars(param_names, param_kinds, body_lines);
-    let (labels, loop_exits) = create_label_blocks(&mut builder, body_lines);
+    let float_vars = scan_float_vars(param_names, param_kinds, &tokenized);
+    let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized);
     let inline_opt_regs = if mctx.fast_paths {
-        scan_unpackable_opt_regs(body_lines)
+        scan_unpackable_opt_regs(&tokenized)
     } else {
         HashSet::new()
     };
 
-    let nonneg_names = crate::nonneg::nonneg_vars(
-        body_lines,
+    let nonneg_names = nonneg_vars(
+        &tokenized,
         param_names,
         |name| mctx.global_data.contains_key(name),
         |name| mctx.declared_funcs.contains_key(name),
@@ -160,8 +173,10 @@ pub(super) fn compile_ir_function(
         func_name,
         func_retkind,
         body_lines,
+        tokenized,
         func_ref_cache: HashMap::new(),
         regs,
+        reg_local: HashMap::new(),
         kinds: RegKinds::default(),
         string_vars: HashSet::new(),
         float_vars,
@@ -182,26 +197,16 @@ pub(super) fn compile_ir_function(
     Ok(ctx.func)
 }
 
-impl FuncLowerer<'_, '_, '_, '_> {
+impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
     fn lower_body(&mut self, nonneg_names: &HashSet<String>) -> Result<(), CompileError> {
         let mut nonneg_values: HashSet<Value> = HashSet::new();
-        let mut pending_nonneg: Option<(usize, Option<Value>)> = None;
 
-        for (line_idx, &line) in self.body_lines.iter().enumerate() {
-            if let Some((reg, before)) = pending_nonneg.take() {
-                if let Some(&v) = self.regs.get(&reg) {
-                    if Some(v) != before
-                        && !self.kinds.floats.contains(&reg)
-                        && !self.kinds.strings.contains(&reg)
-                    {
-                        nonneg_values.insert(v);
-                    }
-                }
-            }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.is_empty() || parts[0].starts_with(';') {
+        for line_idx in 0..self.tokenized.len() {
+            let line = self.body_lines[line_idx];
+            if self.tokenized[line_idx].is_empty() || self.tokenized[line_idx][0].starts_with(';') {
                 continue;
             }
+            let parts: Vec<&'ir str> = self.tokenized[line_idx].clone();
             let value_nonneg = |token: &str| {
                 token
                     .parse::<usize>()
@@ -223,10 +228,9 @@ impl FuncLowerer<'_, '_, '_, '_> {
                         && !self.string_vars.contains(*name)
                 }),
                 "call" => parts.get(2).is_some_and(|f| {
-                    crate::nonneg::LENGTH_CALLS.contains(f)
-                        && !self.mctx.declared_funcs.contains_key(*f)
+                    LENGTH_CALLS.contains(f) && !self.mctx.declared_funcs.contains_key(*f)
                 }),
-                op if crate::nonneg::keeps_nonneg(op) && parts.len() >= 4 => {
+                op if keeps_nonneg(op) && parts.len() >= 4 => {
                     value_nonneg(parts[2]) && value_nonneg(parts[3])
                 }
                 _ => false,
@@ -235,12 +239,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 parts.get(2).is_some_and(|t| value_nonneg(t)),
                 parts.get(3).is_some_and(|t| value_nonneg(t)),
             );
-            if result_nonneg {
-                pending_nonneg = parts[1]
-                    .parse::<usize>()
-                    .ok()
-                    .map(|r| (r, self.regs.get(&r).copied()));
-            }
 
             if parts[0] == "label" && parts.len() >= 2 {
                 if parts.len() > 3 || parts.get(2).is_some_and(|flag| *flag != "cold") {
@@ -262,7 +260,27 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 continue;
             }
 
+            let dst_before = if result_nonneg {
+                parts[1]
+                    .parse::<usize>()
+                    .ok()
+                    .map(|r| (r, self.regs.get(&r).copied()))
+            } else {
+                None
+            };
+
             self.lower_inst(line_idx, line, &parts, operands_nonneg)?;
+
+            if let Some((reg, before)) = dst_before {
+                if let Some(&v) = self.regs.get(&reg) {
+                    if Some(v) != before
+                        && !self.kinds.floats.contains(&reg)
+                        && !self.kinds.strings.contains(&reg)
+                    {
+                        nonneg_values.insert(v);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -271,7 +289,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
         &mut self,
         line_idx: usize,
         line: &str,
-        parts: &[&str],
+        parts: &[&'ir str],
         operands_nonneg: (bool, bool),
     ) -> Result<(), CompileError> {
         match parts[0] {
@@ -428,7 +446,9 @@ impl FuncLowerer<'_, '_, '_, '_> {
             "concat" if parts.len() >= 4 => self.lower_concat(line, parts)?,
             "rcall" if parts.len() >= 6 => self.lower_rcall(line, parts)?,
             "call" if parts.len() >= 4 => self.lower_call(line_idx, line, parts)?,
+            "callc" if parts.len() >= 5 => self.lower_callc(line, parts)?,
             "calli" if parts.len() >= 5 => self.lower_calli(line, parts)?,
+            "salloc" if parts.len() >= 4 => self.lower_salloc(line, parts)?,
 
             "store" if parts.len() >= 3 => self.lower_store(parts)?,
             "load" if parts.len() >= 3 => self.lower_load(line, parts)?,
@@ -555,23 +575,12 @@ impl FuncLowerer<'_, '_, '_, '_> {
         let op = plain_arith_op(checked);
         // Legacy untyped IR fallback: `add` on strings -> concat, `add..div` on floats -> float op.
         if op == "add" && self.kinds.is_string(parts[2]) && self.kinds.is_string(parts[3]) {
-            if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
-                let concat_ref = cached_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    concat_id,
-                );
-                let call = self.builder.ins().call(concat_ref, &[a, b]);
-                if !self.builder.func.dfg.inst_results(call).is_empty() {
-                    self.regs
-                        .insert(reg, self.builder.func.dfg.first_result(call));
-                } else {
-                    self.regs.insert(reg, a);
-                }
+            let joined = if self.mctx.runtime_funcs.contains_key("pith_concat_cstr") {
+                self.emit_concat_cstr(a, b)
             } else {
-                self.regs.insert(reg, self.builder.ins().iadd(a, b));
-            }
+                self.builder.ins().iadd(a, b)
+            };
+            self.regs.insert(reg, joined);
             self.kinds.set(reg, "string");
         } else if matches!(op, "add" | "sub" | "mul" | "div")
             && (self.kinds.is_float(parts[2]) || self.kinds.is_float(parts[3]))

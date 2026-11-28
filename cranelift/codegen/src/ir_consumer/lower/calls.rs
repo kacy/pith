@@ -1,14 +1,13 @@
-//! Call, indirect-call, register-pair `rcall`, and string-join lowering.
+//! Call, closure-call (`callc`), struct-allocation (`salloc`), indirect-call
+//! (`calli`), register-pair (`rcall`), and string-join lowering.
 
 use super::{normalize_i64_result, FuncLowerer};
 use crate::ir_consumer::arith::emit_bits_op;
 use crate::ir_consumer::fast_paths::{
-    checked_store_branch, emit_closure_call, inline_list_get_opt, inline_list_get_value_strict,
-    inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
+    checked_store_branch, emit_closure_call, inline_list_get_opt, inline_list_set_value_branch,
+    inline_runtime_call, is_noop_count_call, is_null_safe_release,
 };
-use crate::ir_consumer::instrumentation::{
-    bitcast_float_args, cached_func_ref, emit_sanitize_check, runtime_func_ref,
-};
+use crate::ir_consumer::instrumentation::{bitcast_float_args, cached_func_ref, runtime_func_ref};
 use crate::ir_consumer::ir::{
     get_label, get_reg, normalize_runtime_result, parse_call_shape, parse_reg,
     retkind_expects_a_value,
@@ -17,12 +16,31 @@ use crate::ir_consumer::passes::scans::{bits_builtin_op, opt_getter_pair};
 use crate::ir_consumer::passes::string_fusion::join_int_bits;
 use crate::CompileError;
 use cranelift::prelude::*;
-use cranelift_module::Module;
+use cranelift_module::{FuncId, Module};
+use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
 
 impl FuncLowerer<'_, '_, '_, '_> {
+    /// Shared helper for `pith_concat_cstr(a, b)` used by both `concat` and
+    /// legacy string-typed `add`.
+    pub(super) fn emit_concat_cstr(&mut self, a: Value, b: Value) -> Value {
+        if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
+            let concat_ref = cached_func_ref(
+                self.codegen,
+                &mut self.builder,
+                &mut self.func_ref_cache,
+                concat_id,
+            );
+            let call = self.builder.ins().call(concat_ref, &[a, b]);
+            if !self.builder.func.dfg.inst_results(call).is_empty() {
+                return self.builder.func.dfg.first_result(call);
+            }
+        }
+        a
+    }
+
     pub(super) fn lower_concatn(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let ints = join_int_bits(parts[2], parts.len() - 3, pith_runtime::CONCAT_MANY_MAX);
+        let ints = join_int_bits(parts[2], parts.len() - 3, CONCAT_MANY_MAX);
         let mut values = Vec::with_capacity(parts.len() - 3);
         for t in &parts[3..] {
             values.push(get_reg(&self.regs, t)?);
@@ -41,7 +59,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
             self.mctx.runtime_funcs,
             "pith_cstring_release",
         )?;
-        let max = pith_runtime::CONCAT_MANY_MAX;
+        let max = CONCAT_MANY_MAX;
         let mut acc: Option<Value> = None;
         let mut rest = &values[..];
         let joined = loop {
@@ -73,7 +91,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
 
     pub(super) fn lower_appendn(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let ints = join_int_bits(parts[2], parts.len() - 4, pith_runtime::APPEND_MANY_MAX);
+        let ints = join_int_bits(parts[2], parts.len() - 4, APPEND_MANY_MAX);
         let mut acc = get_reg(&self.regs, parts[3])?;
         let mut values = Vec::with_capacity(parts.len() - 4);
         for t in &parts[4..] {
@@ -86,7 +104,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
             self.mctx.runtime_funcs,
             "pith_cstring_append_many",
         )?;
-        let max = pith_runtime::APPEND_MANY_MAX;
+        let max = APPEND_MANY_MAX;
         for group in values.chunks(max) {
             let count = self.builder.ins().iconst(types::I64, group.len() as i64 | ints);
             let mut args = vec![count, acc];
@@ -106,24 +124,100 @@ impl FuncLowerer<'_, '_, '_, '_> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let a = get_reg(&self.regs, parts[2])?;
         let b = get_reg(&self.regs, parts[3])?;
-        if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
-            let concat_ref = cached_func_ref(
+        let joined = self.emit_concat_cstr(a, b);
+        self.regs.insert(reg, joined);
+        self.kinds.set(reg, "string");
+        Ok(())
+    }
+
+    /// Collect `nargs` register operands starting at `arg_start`, rejecting
+    /// truncated instructions loudly instead of silently dropping arguments.
+    fn collect_call_args(
+        &self,
+        op: &str,
+        line: &str,
+        parts: &[&str],
+        arg_start: usize,
+        nargs: usize,
+    ) -> Result<Vec<Value>, CompileError> {
+        if parts.len() < arg_start + nargs {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: {op} is missing arguments in {}: {}",
+                self.func_name, line
+            )));
+        }
+        let mut args = Vec::with_capacity(nargs);
+        for j in 0..nargs {
+            args.push(get_reg(&self.regs, parts[arg_start + j])?);
+        }
+        Ok(args)
+    }
+
+    /// Allocate a struct with `args.len()` fields and store each field at `0, 8, ...`.
+    fn lower_struct_alloc_values(&mut self, reg: usize, args: &[Value]) {
+        if let Some(&alloc_id) = self.mctx.runtime_funcs.get("pith_struct_alloc") {
+            let alloc_ref = cached_func_ref(
                 self.codegen,
                 &mut self.builder,
                 &mut self.func_ref_cache,
-                concat_id,
+                alloc_id,
             );
-            let call = self.builder.ins().call(concat_ref, &[a, b]);
-            if !self.builder.func.dfg.inst_results(call).is_empty() {
-                self.regs
-                    .insert(reg, self.builder.func.dfg.first_result(call));
-            } else {
-                self.regs.insert(reg, a);
+            let nfields = self.builder.ins().iconst(types::I64, args.len() as i64);
+            let alloc_call = self.builder.ins().call(alloc_ref, &[nfields]);
+            let ptr = self.builder.func.dfg.first_result(alloc_call);
+            for (i, arg) in args.iter().enumerate() {
+                let offset = (i * 8) as i32;
+                self.builder.ins().store(MemFlags::new(), *arg, ptr, offset);
             }
+            self.regs.insert(reg, ptr);
         } else {
-            self.regs.insert(reg, a);
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.regs.insert(reg, zero);
         }
-        self.kinds.set(reg, "string");
+        self.kinds.clear(reg);
+    }
+
+    /// Explicit struct allocation: `salloc REG TYPE NARGS ARG0 ...`
+    pub(super) fn lower_salloc(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
+        let reg = parse_reg(parts[1], line, self.func_name)?;
+        let nargs: usize = parts[3].parse().map_err(|_| {
+            CompileError::ModuleError(format!(
+                "ir consumer: malformed salloc in {}: {}",
+                self.func_name, line
+            ))
+        })?;
+        let args = self.collect_call_args("salloc", line, parts, 4, nargs)?;
+        self.lower_struct_alloc_values(reg, &args);
+        Ok(())
+    }
+
+    /// Explicit closure call: `callc REG CLOSURE_REG RETKIND NARGS ARG0 ...`
+    pub(super) fn lower_callc(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
+        let reg = parse_reg(parts[1], line, self.func_name)?;
+        let closure_reg = parse_reg(parts[2], line, self.func_name)?;
+        let closure_handle = get_reg(&self.regs, parts[2])?;
+        let retkind = parts[3];
+        let nargs: usize = parts[4].parse().map_err(|_| {
+            CompileError::ModuleError(format!(
+                "ir consumer: malformed callc in {}: {}",
+                self.func_name, line
+            ))
+        })?;
+        let args = self.collect_call_args("callc", line, parts, 5, nargs)?;
+        let local_name = self.reg_local.get(&closure_reg).copied();
+        let result = emit_closure_call(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            self.mctx.runtime_funcs,
+            &mut self.tested_closures,
+            closure_handle,
+            local_name,
+            &args,
+            self.mctx.fast_paths,
+        );
+        self.regs.insert(reg, result);
+        self.kinds.set(reg, retkind);
         Ok(())
     }
 
@@ -139,16 +233,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.func_name, line
             ))
         })?;
-        if parts.len() < 6 + nargs {
-            return Err(CompileError::ModuleError(format!(
-                "ir consumer: rcall is missing arguments in {}: {}",
-                self.func_name, line
-            )));
-        }
-        let mut args: Vec<Value> = Vec::with_capacity(nargs);
-        for j in 0..nargs {
-            args.push(get_reg(&self.regs, parts[6 + j])?);
-        }
+        let mut args = self.collect_call_args("rcall", line, parts, 6, nargs)?;
         let fid = self
             .mctx
             .declared_funcs
@@ -198,56 +283,21 @@ impl FuncLowerer<'_, '_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn lower_call(
+    /// Try lowering a non-escaping optional getter (`pith_list_get_opt` or a
+    /// register-pair getter) or its paired virtual-shell release.
+    fn try_lower_virtual_opt(
         &mut self,
-        line_idx: usize,
-        line: &str,
+        reg: usize,
+        fname: &str,
+        nargs: usize,
         parts: &[&str],
-    ) -> Result<(), CompileError> {
-        let reg = parse_reg(parts[1], line, self.func_name)?;
-        let (mut fname, retkind, nargs, arg_start) = parse_call_shape(parts).ok_or_else(|| {
-            CompileError::ModuleError(format!(
-                "ir consumer: malformed call instruction in {}: {}",
-                self.func_name, line
-            ))
-        })?;
-
-        // Legacy struct constructor: `call REG StructName N args...`
-        if self.mctx.struct_names.contains(fname) {
-            let mut args: Vec<Value> = Vec::new();
-            for j in 0..nargs {
-                if j + arg_start < parts.len() {
-                    args.push(get_reg(&self.regs, parts[j + arg_start])?);
-                }
-            }
-            if let Some(&alloc_id) = self.mctx.runtime_funcs.get("pith_struct_alloc") {
-                let alloc_ref = cached_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    alloc_id,
-                );
-                let nfields = self.builder.ins().iconst(types::I64, nargs as i64);
-                let alloc_call = self.builder.ins().call(alloc_ref, &[nfields]);
-                let ptr = self.builder.func.dfg.first_result(alloc_call);
-                for (i, arg) in args.iter().enumerate() {
-                    let offset = (i * 8) as i32;
-                    self.builder.ins().store(MemFlags::new(), *arg, ptr, offset);
-                }
-                self.regs.insert(reg, ptr);
-                self.kinds.clear(reg);
-            } else {
-                let zero = self.builder.ins().iconst(types::I64, 0);
-                self.regs.insert(reg, zero);
-                self.kinds.clear(reg);
-            }
-            return Ok(());
-        }
-
-        // Virtualized non-escaping `pith_list_get_opt`
+        arg_start: usize,
+        name_is_shadowed: bool,
+    ) -> Result<bool, CompileError> {
         if fname == "pith_list_get_opt"
             && nargs == 2
             && parts.len() > arg_start + 1
+            && !name_is_shadowed
             && self.inline_opt_regs.contains(&reg)
         {
             let list = get_reg(&self.regs, parts[arg_start])?;
@@ -256,19 +306,14 @@ impl FuncLowerer<'_, '_, '_, '_> {
             self.virtual_opts.insert(reg, pair);
             self.regs.remove(&reg);
             self.kinds.clear(reg);
-            return Ok(());
+            return Ok(true);
         }
 
-        // Virtualized non-escaping pair-form optional getters
         if let Some(pair_name) = opt_getter_pair(fname)
-            .filter(|_| self.inline_opt_regs.contains(&reg))
-            .filter(|_| !self.mctx.declared_funcs.contains_key(fname))
+            .filter(|_| !name_is_shadowed && self.inline_opt_regs.contains(&reg))
         {
             if let Some(&fid) = self.mctx.runtime_funcs.get(pair_name) {
-                let mut args = Vec::with_capacity(nargs);
-                for j in 0..nargs {
-                    args.push(get_reg(&self.regs, parts[arg_start + j])?);
-                }
+                let args = self.collect_call_args("call", "", parts, arg_start, nargs)?;
                 let fref = cached_func_ref(
                     self.codegen,
                     &mut self.builder,
@@ -285,17 +330,121 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.virtual_opts.insert(reg, (flag, value));
                 self.regs.remove(&reg);
                 self.kinds.clear(reg);
-                return Ok(());
+                return Ok(true);
             }
         }
 
-        // Release of a virtualized tuple is a no-op
+        // Release of a virtualized tuple is a no-op.
         if fname == "pith_struct_release" && nargs == 1 && parts.len() > arg_start {
             if let Ok(arg_reg) = parts[arg_start].parse::<usize>() {
                 if self.virtual_opts.contains_key(&arg_reg) {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
+        }
+
+        Ok(false)
+    }
+
+    /// Lower a direct call to a user function (`runtime_call = false`) or
+    /// runtime import (`runtime_call = true`).
+    fn lower_direct_call(
+        &mut self,
+        reg: usize,
+        fname: &str,
+        retkind: &str,
+        fid: FuncId,
+        runtime_call: bool,
+        mut args: Vec<Value>,
+    ) -> Result<(), CompileError> {
+        let fref = cached_func_ref(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            fid,
+        );
+        let sig_ref = self.builder.func.dfg.ext_funcs[fref].signature;
+        let sig = &self.builder.func.dfg.signatures[sig_ref];
+        if sig.returns.len() > 1 {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: call to '{}' in {} must be an rcall: it returns a register pair",
+                fname, self.func_name
+            )));
+        }
+        bitcast_float_args(&mut self.builder, fref, &mut args);
+        let guard_null = runtime_call && args.len() == 1 && is_null_safe_release(fname);
+        let done_block = if guard_null {
+            let call_block = self.builder.create_block();
+            let done_block = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(args[0], call_block, &[], done_block, &[]);
+            self.builder.switch_to_block(call_block);
+            self.builder.seal_block(call_block);
+            Some(done_block)
+        } else {
+            None
+        };
+        let call = self.builder.ins().call(fref, &args);
+        if let Some(done_block) = done_block {
+            self.builder.ins().jump(done_block, &[]);
+            self.builder.switch_to_block(done_block);
+            self.builder.seal_block(done_block);
+        }
+        let mut returns_float = false;
+        if !self.builder.func.dfg.inst_results(call).is_empty() {
+            let result = self.builder.func.dfg.first_result(call);
+            let result_ty = self.builder.func.dfg.value_type(result);
+            if result_ty == types::F64 {
+                let cast = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), result);
+                self.regs.insert(reg, cast);
+                returns_float = true;
+            } else {
+                let mut normalized = normalize_i64_result(&mut self.builder, result);
+                if runtime_call {
+                    normalized = normalize_runtime_result(&mut self.builder, normalized, retkind);
+                }
+                self.regs.insert(reg, normalized);
+            }
+        } else {
+            if retkind_expects_a_value(retkind) {
+                return Err(CompileError::ModuleError(format!(
+                    "ir consumer: call to '{}' in {} asks for a {} result, but the function returns nothing",
+                    fname, self.func_name, retkind
+                )));
+            }
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.regs.insert(reg, zero);
+        }
+        self.kinds.set(reg, retkind);
+        if returns_float {
+            self.kinds.floats.insert(reg);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_call(
+        &mut self,
+        line_idx: usize,
+        line: &str,
+        parts: &[&str],
+    ) -> Result<(), CompileError> {
+        let reg = parse_reg(parts[1], line, self.func_name)?;
+        let (mut fname, retkind, nargs, arg_start) = parse_call_shape(parts).ok_or_else(|| {
+            CompileError::ModuleError(format!(
+                "ir consumer: malformed call instruction in {}: {}",
+                self.func_name, line
+            ))
+        })?;
+
+        // Legacy struct constructor: `call REG StructName KIND N args...`
+        if self.mctx.struct_names.contains(fname) {
+            let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
+            self.lower_struct_alloc_values(reg, &args);
+            return Ok(());
         }
 
         // Legacy `__list_get` / `__index` on a string -> `char_at`
@@ -307,16 +456,15 @@ impl FuncLowerer<'_, '_, '_, '_> {
             }
         }
 
-        let mut args: Vec<Value> = Vec::new();
-        for j in 0..nargs {
-            if j + arg_start < parts.len() {
-                args.push(get_reg(&self.regs, parts[j + arg_start])?);
-            }
-        }
-
         let name_is_shadowed = self.mctx.declared_funcs.contains_key(fname)
             || self.named_vars.contains_key(fname)
             || self.mctx.global_data.contains_key(fname);
+
+        if self.try_lower_virtual_opt(reg, fname, nargs, parts, arg_start, name_is_shadowed)? {
+            return Ok(());
+        }
+
+        let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
 
         if !name_is_shadowed
             && args.len() == 1
@@ -328,11 +476,10 @@ impl FuncLowerer<'_, '_, '_, '_> {
             return Ok(());
         }
 
+        // Inline 2-arg bitwise wrappers and bit builtins.
         if args.len() == 2 && !self.named_vars.contains_key(fname) {
             let alias_op = self.mctx.bits_aliases.get(fname).copied().or_else(|| {
-                if self.mctx.declared_funcs.contains_key(fname)
-                    || self.mctx.global_data.contains_key(fname)
-                {
+                if name_is_shadowed {
                     None
                 } else {
                     bits_builtin_op(fname)
@@ -346,10 +493,10 @@ impl FuncLowerer<'_, '_, '_, '_> {
             }
         }
 
+        // Fused checked list store + immediately following `brif`.
         if self.mctx.fast_paths && !name_is_shadowed && args.len() == 3 {
-            if let Some((stored, missed)) =
-                checked_store_branch(fname, reg, self.body_lines.get(line_idx + 1))
-            {
+            let next_tokens = self.tokenized.get(line_idx + 1).map(Vec::as_slice);
+            if let Some((stored, missed)) = checked_store_branch(fname, reg, next_tokens) {
                 let fallback = runtime_func_ref(
                     self.codegen,
                     &mut self.builder,
@@ -383,43 +530,11 @@ impl FuncLowerer<'_, '_, '_, '_> {
             &mut self.func_ref_cache,
             self.mctx.runtime_funcs,
             fname,
+            retkind,
             &args,
             name_is_shadowed || !self.mctx.fast_paths,
         )? {
             self.regs.insert(reg, value);
-            self.kinds.set(reg, retkind);
-            return Ok(());
-        }
-
-        if fname == "pith_list_get_value_strict"
-            && args.len() == 2
-            && self.mctx.fast_paths
-            && !name_is_shadowed
-            && retkind != "result_int"
-            && retkind != "result_bool"
-        {
-            let fallback = runtime_func_ref(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                "pith_list_get_value_strict",
-            )?;
-            let anchor = runtime_func_ref(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                "pith_list_len",
-            )?;
-            let inlined = inline_list_get_value_strict(
-                &mut self.builder,
-                args[0],
-                args[1],
-                fallback,
-                anchor,
-            );
-            self.regs.insert(reg, inlined);
             self.kinds.set(reg, retkind);
             return Ok(());
         }
@@ -437,75 +552,9 @@ impl FuncLowerer<'_, '_, '_, '_> {
         };
 
         if let Some(fid) = fid {
-            let fref = cached_func_ref(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                fid,
-            );
-            let sig_ref = self.builder.func.dfg.ext_funcs[fref].signature;
-            let sig = &self.builder.func.dfg.signatures[sig_ref];
-            if sig.returns.len() > 1 {
-                return Err(CompileError::ModuleError(format!(
-                    "ir consumer: call to '{}' in {} must be an rcall: it returns a register pair",
-                    fname, self.func_name
-                )));
-            }
-            let mut typed_args = args;
-            bitcast_float_args(&mut self.builder, fref, &mut typed_args);
-            let guard_null = runtime_call && typed_args.len() == 1 && is_null_safe_release(fname);
-            let done_block = if guard_null {
-                let call_block = self.builder.create_block();
-                let done_block = self.builder.create_block();
-                self.builder
-                    .ins()
-                    .brif(typed_args[0], call_block, &[], done_block, &[]);
-                self.builder.switch_to_block(call_block);
-                self.builder.seal_block(call_block);
-                Some(done_block)
-            } else {
-                None
-            };
-            let call = self.builder.ins().call(fref, &typed_args);
-            if let Some(done_block) = done_block {
-                self.builder.ins().jump(done_block, &[]);
-                self.builder.switch_to_block(done_block);
-                self.builder.seal_block(done_block);
-            }
-            let mut returns_float = false;
-            if !self.builder.func.dfg.inst_results(call).is_empty() {
-                let result = self.builder.func.dfg.first_result(call);
-                let result_ty = self.builder.func.dfg.value_type(result);
-                if result_ty == types::F64 {
-                    let cast = self
-                        .builder
-                        .ins()
-                        .bitcast(types::I64, MemFlags::new(), result);
-                    self.regs.insert(reg, cast);
-                    returns_float = true;
-                } else {
-                    let mut normalized = normalize_i64_result(&mut self.builder, result);
-                    if runtime_call {
-                        normalized =
-                            normalize_runtime_result(&mut self.builder, normalized, retkind);
-                    }
-                    self.regs.insert(reg, normalized);
-                }
-            } else {
-                if retkind_expects_a_value(retkind) {
-                    return Err(CompileError::ModuleError(format!(
-                        "ir consumer: call to '{}' in {} asks for a {} result, but the function returns nothing",
-                        fname, self.func_name, retkind
-                    )));
-                }
-                let zero = self.builder.ins().iconst(types::I64, 0);
-                self.regs.insert(reg, zero);
-            }
-            self.kinds.set(reg, retkind);
-            if returns_float {
-                self.kinds.floats.insert(reg);
-            }
+            self.lower_direct_call(reg, fname, retkind, fid, runtime_call, args)
         } else if let Some(&var) = self.named_vars.get(fname) {
+            // Legacy local-slot closure call (superseded by explicit `callc`).
             let closure_handle = self.builder.use_var(var);
             let result = emit_closure_call(
                 self.codegen,
@@ -520,22 +569,10 @@ impl FuncLowerer<'_, '_, '_, '_> {
             );
             self.regs.insert(reg, result);
             self.kinds.set(reg, retkind);
+            Ok(())
         } else if let Some(&data_id) = self.mctx.global_data.get(fname) {
-            let gv = self
-                .codegen
-                .module
-                .declare_data_in_func(data_id, self.builder.func);
-            let addr = self.builder.ins().global_value(types::I64, gv);
-            emit_sanitize_check(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.sanitize,
-                false,
-                addr,
-                0,
-            );
-            let closure_handle = self.builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+            // Legacy global-slot closure call (superseded by explicit `callc`).
+            let closure_handle = self.load_global_value(data_id);
             let result = emit_closure_call(
                 self.codegen,
                 &mut self.builder,
@@ -549,13 +586,13 @@ impl FuncLowerer<'_, '_, '_, '_> {
             );
             self.regs.insert(reg, result);
             self.kinds.set(reg, retkind);
+            Ok(())
         } else {
-            return Err(CompileError::ModuleError(format!(
+            Err(CompileError::ModuleError(format!(
                 "ir consumer: call to unknown function '{}' in {}",
                 fname, self.func_name
-            )));
+            )))
         }
-        Ok(())
     }
 
     pub(super) fn lower_calli(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
@@ -568,16 +605,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.func_name, line
             ))
         })?;
-        if parts.len() < 5 + nargs {
-            return Err(CompileError::ModuleError(format!(
-                "ir consumer: calli is missing arguments in {}: {}",
-                self.func_name, line
-            )));
-        }
-        let mut args = Vec::with_capacity(nargs);
-        for j in 0..nargs {
-            args.push(get_reg(&self.regs, parts[5 + j])?);
-        }
+        let args = self.collect_call_args("calli", line, parts, 5, nargs)?;
         let mut sig = self.codegen.module.make_signature();
         for _ in 0..nargs {
             sig.params.push(AbiParam::new(types::I64));

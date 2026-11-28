@@ -127,10 +127,8 @@ fn read_len(data: Bytes, pos: Int, available_end: Int) -> Int!:
     if data[pos + 1] == 0:
         fail "non-canonical der length"
     mut value := 0
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         value = bits.shl(value, 8) + data[pos + 1 + i]
-        i += 1
     if value < 128:
         fail "non-canonical der length"
     return value
@@ -320,12 +318,10 @@ struct BasicConstraints:
 # tiny; an absurd value is clamped so the multiply can never wrap.
 fn der_small_int(body: Bytes) -> Int:
     mut value := 0
-    mut i := 0
-    while i < body.len():
+    for i in 0..body.len():
         if value > 1000000:
             return 1000000
         value = value * 256 + body[i]
-        i += 1
     return value
 
 fn parse_basic_constraints(data: Bytes, extn_value: DerValue) -> BasicConstraints!:
@@ -746,8 +742,7 @@ fn parse_ipv6_group(text: String) -> Int:
     if text.len() == 0 or text.len() > 4:
         return -1
     mut value := 0
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := ord(text[i])
         mut digit := -1
         if c >= 48 and c <= 57:
@@ -759,7 +754,6 @@ fn parse_ipv6_group(text: String) -> Int:
         else:
             return -1
         value = value * 16 + digit
-        i += 1
     return value
 
 fn parse_ipv6_side(text: String, allow_ipv4_tail: Bool) -> List[Int]:
@@ -769,8 +763,7 @@ fn parse_ipv6_side(text: String, allow_ipv4_tail: Bool) -> List[Int]:
     if text.starts_with(":") or text.ends_with(":") or text.contains("::"):
         return [-1]
     parts := text.split(":")
-    mut i := 0
-    while i < parts.len():
+    for i in 0..parts.len():
         p := parts[i]
         if allow_ipv4_tail and i == parts.len() - 1 and p.contains("."):
             v4 := parse_ipv4_bytes(p)
@@ -783,7 +776,6 @@ fn parse_ipv6_side(text: String, allow_ipv4_tail: Bool) -> List[Int]:
             if g < 0:
                 return [-1]
             groups.push(g)
-        i += 1
     return groups
 
 fn parse_ipv6_bytes(raw: String) -> Bytes:
@@ -818,11 +810,9 @@ fn parse_ipv6_bytes(raw: String) -> Bytes:
     for g in left:
         out.write_byte(bits.shr(g, 8)) catch 0
         out.write_byte(bits.band(g, 255)) catch 0
-    mut z := 0
-    while z < zeros:
+    for z in 0..zeros:
         out.write_byte(0) catch 0
         out.write_byte(0) catch 0
-        z += 1
     for g in right:
         out.write_byte(bits.shr(g, 8)) catch 0
         out.write_byte(bits.band(g, 255)) catch 0
@@ -851,12 +841,10 @@ fn ip_in_subtree(ip: Bytes, base: Bytes) -> Bool:
     half := base.len() / 2
     if ip.len() != half:
         return false
-    mut i := 0
-    while i < half:
+    for i in 0..half:
         mask := base[half + i]
         if bits.band(ip[i], mask) != bits.band(base[i], mask):
             return false
-        i += 1
     return true
 
 fn name_constraints_permit_leaf(leaf: Certificate, ca: Certificate) -> Bool:
@@ -1062,10 +1050,8 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
     # track visited chain entries so out-of-order intermediates are discovered
     # regardless of wire order and no certificate is ever matched twice.
     mut used: List[Bool] := []
-    mut k := 0
-    while k < chain.len():
+    for k in 0..chain.len():
         used.push(k == 0)
-        k += 1
     mut current := leaf
     mut intermediates_used := 0
     while intermediates_used <= chain.len():
@@ -1567,11 +1553,9 @@ test "x509 enforces preflight name constraints, keyCertSign, intermediate EKU, o
     # flip the last OID byte inside outer signatureAlgorithm (sha256WithRSA -> sha384WithRSA)
     mut tampered := bytes.buffer_with_capacity(cert_der.len())
     defer tampered.free()
-    mut pos := 0
-    while pos < cert_der.len():
+    for pos in 0..cert_der.len():
         if pos == outer_alg.value_start + 10:
             tampered.write_byte(cert_der[pos] + 1)!
         else:
             tampered.write_byte(cert_der[pos])!
-        pos += 1
     assert(parse_der(tampered.bytes()).is_err)

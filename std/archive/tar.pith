@@ -26,11 +26,9 @@ pub struct TarEntry:
 fn tar_is_zero_block(data: Bytes, offset: Int) -> Bool:
     if offset + BLOCK_SIZE > data.len():
         return false
-    mut i := 0
-    while i < BLOCK_SIZE:
+    for i in 0..BLOCK_SIZE:
         if data[offset + i] != 0:
             return false
-        i += 1
     return true
 
 fn tar_padded_size(size: Int) -> Int:
@@ -40,18 +38,14 @@ fn tar_padded_size(size: Int) -> Int:
     return size + (BLOCK_SIZE - rem)
 
 fn tar_push_zeroes(out: List[Int], count: Int):
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         out.push(0)
-        i += 1
 
 fn tar_push_string_field(out: List[Int], text: String, width: Int) -> Bool!:
     if text.len() > width:
         fail "tar field too long"
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         out.push(ord(text[i]))
-        i += 1
     tar_push_zeroes(out, width - text.len())
     return true
 
@@ -127,13 +121,11 @@ fn tar_read_string_field(data: Bytes, offset: Int, width: Int) -> String!:
     if offset + width > data.len():
         fail "tar header truncated"
     mut out := ""
-    mut i := 0
-    while i < width:
+    for i in 0..width:
         byte := data[offset + i]
         if byte == 0:
             return out
         out = out + chr(byte)
-        i += 1
     return out
 
 fn tar_read_octal_field(data: Bytes, offset: Int, width: Int) -> Int!:
@@ -160,13 +152,11 @@ fn tar_block_checksum(data: Bytes, offset: Int) -> Int!:
     if offset + BLOCK_SIZE > data.len():
         fail "tar header truncated"
     mut sum := 0
-    mut i := 0
-    while i < BLOCK_SIZE:
+    for i in 0..BLOCK_SIZE:
         if i >= TAR_CHECKSUM_OFFSET and i < TAR_CHECKSUM_OFFSET + 8:
             sum = sum + 32
         else:
             sum = sum + data[offset + i]
-        i += 1
     return sum
 
 fn tar_validate_header(data: Bytes, offset: Int) -> Bool!:
@@ -246,10 +236,8 @@ fn tar_write_entry(out: ByteBuffer, name: String, content: Bytes, is_dir: Bool) 
     if not is_dir:
         total = total + tar_write_bytes(out, content)!
         padding := tar_padded_size(content.len()) - content.len()
-        mut i := 0
-        while i < padding:
+        for i in 0..padding:
             total = total + out.write_byte(0)!
-            i += 1
     return total
 
 fn tar_entry_from_header(data: Bytes, offset: Int) -> TarEntry!:
@@ -389,10 +377,8 @@ test "tar creates extracts and rejects unsafe paths":
 
 fn tar_test_field(header: Bytes, offset: Int, width: Int) -> String:
     mut out := ""
-    mut i := 0
-    while i < width:
+    for i in 0..width:
         out = out + chr(header[offset + i])
-        i += 1
     return out
 
 test "tar headers follow the posix layout":

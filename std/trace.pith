@@ -453,11 +453,9 @@ pub fn set_sink(on: Bool):
         sink_active.store(1)
         return
     sink_active.store(0)
-    mut i := 0
-    while i < SINK_SHARDS:
+    for i in 0..SINK_SHARDS:
         locked sink_mus[i]:
             sink_shards[i] = []
-        i += 1
 
 fn record_finished_span(span: Span):
     if sink_active.load() == 0:
@@ -470,23 +468,19 @@ fn record_finished_span(span: Span):
 # take and clear the finished spans collected so far (the exporter calls this).
 pub fn drain_finished_spans() -> List[Span]:
     mut out: List[Span] := []
-    mut i := 0
-    while i < SINK_SHARDS:
+    for i in 0..SINK_SHARDS:
         mut taken: List[Span] := []
         locked sink_mus[i]:
             taken = sink_shards[i]
             sink_shards[i] = []
         out.extend(taken)
-        i += 1
     return out
 
 # --- W3C trace-context propagation (the `traceparent` header) ---
 
 # format a context as a W3C traceparent: version-trace-span-flags.
 pub fn format_traceparent(ctx: SpanContext) -> String:
-    mut flags := "00"
-    if ctx.sampled:
-        flags = "01"
+    flags := if ctx.sampled: "01" else: "00"
     return "00-" + ctx.trace_id + "-" + ctx.span_id + "-" + flags
 
 HEX_LOWER := "0123456789abcdef"
@@ -529,13 +523,11 @@ fn hex_field(field: String, width: Int) -> String?:
     if field.len() != width:
         return none
     mut canonical := ""
-    mut position := 0
-    while position < width:
+    for position in 0..width:
         digit := hex_digit(field[position])
         if digit < 0:
             return none
         canonical = canonical + HEX_LOWER[digit]
-        position += 1
     return canonical
 
 # parse a W3C traceparent header into a context, or none when malformed. every

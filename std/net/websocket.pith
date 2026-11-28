@@ -131,7 +131,7 @@ fn normalize_path(path: String) -> String:
 fn default_host_header(host: String, port: Int) -> String:
     if port == 80:
         return host
-    return host + ":" + port.to_string()
+    return "{host}:{port}"
 fn random_bytes(count: Int) -> Bytes!:
     return crypto_random.bytes(count)
 fn random_mask_key() -> Bytes!:
@@ -144,33 +144,27 @@ fn is_reserved_client_header(name: String) -> Bool:
 fn is_valid_header_token(name: String) -> Bool:
     if name.len() == 0:
         return false
-    mut i := 0
-    while i < name.len():
+    for i in 0..name.len():
         c := ord(name[i])
         is_alpha := (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
         is_digit := c >= 48 and c <= 57
         is_tchar := c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
         if not is_alpha and not is_digit and not is_tchar:
             return false
-        i += 1
     return true
 
 fn has_header_ctl(text: String) -> Bool:
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := ord(text[i])
         if c == 0 or c == 10 or c == 13 or (c < 32 and c != 9) or c == 127:
             return true
-        i += 1
     return false
 
 fn has_request_target_bad_char(text: String) -> Bool:
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := ord(text[i])
         if c <= 32 or c == 127:
             return true
-        i += 1
     return false
 
 fn client_request_with_key(host_header: String, path: String, headers: Map[String, String], key: Bytes) -> Bytes!:
@@ -520,10 +514,8 @@ fn apply_mask(payload: Bytes, mask_key: Bytes) -> Bytes!:
         fail "websocket mask key must be 4 bytes"
     buf := bytes.buffer_with_capacity(payload.len())
     defer buf.free()
-    mut i := 0
-    while i < payload.len():
+    for i in 0..payload.len():
         buf.write_byte(bits.xor(payload[i], mask_key[i % 4]))!
-        i += 1
     return buf.bytes()
 fn frame_mask_key(data: Bytes, header_size: Int) -> Bytes:
     return data.slice(header_size - 4, header_size)

@@ -478,9 +478,7 @@ fn handle_body(body: String):
     defer json.close_scope(scope)
     m := parse_message(body)
     if m.kind == "invalid":
-        mut code := INVALID_REQUEST
-        if m.error_text == "body is not valid json":
-            code = PARSE_ERROR
+        code := if m.error_text == "body is not valid json": PARSE_ERROR else: INVALID_REQUEST
         write_body(error_body(-1, "", false, code, m.error_text))
         return
     if m.kind == "request":
@@ -514,9 +512,7 @@ pub fn run_lsp_server(version: String) -> Int:
     while not exit_requested:
         # a pending analysis shortens the wait so the debounce fires;
         # an idle server just keeps listening
-        mut wait_ms := 1000
-        if has_dirty():
-            wait_ms = DEBOUNCE_MS
+        wait_ms := if has_dirty(): DEBOUNCE_MS else: 1000
         chunk := tty.read(65536, wait_ms) catch:
             # stdin closed: the client is gone
             if shutdown_seen:

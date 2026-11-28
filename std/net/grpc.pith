@@ -169,9 +169,7 @@ impl Conn:
     ## metadata still goes through the *_with_headers forms, and is appended
     ## after these, so a call can add to them but not silently drop them.
     pub fn set_credentials(metadata: List[String]):
-        mut present := 0
-        if metadata.len() > 0:
-            present = 1
+        present := if metadata.len() > 0: 1 else: 0
         locked self.credentials_mu:
             self.credentials = metadata
             self.has_credentials.store(present)
@@ -254,9 +252,7 @@ impl Conn:
             finish_client_span(span, full_method, err.status, started)
             fail err
         result := handle_response(resp.ok)
-        mut status := GRPC_OK
-        if result.is_err:
-            status = result.err.status
+        status := if result.is_err: result.err.status else: GRPC_OK
         finish_client_span(span, full_method, status, started)
         return result!
 
@@ -510,8 +506,7 @@ fn percent_encode(text: String) -> String:
     # recopies everything accumulated so far and makes encoding quadratic.
     out := bytes.buffer_with_capacity(text.len())
     defer out.free()
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := text[i]
         # ord is signed, so a utf8 continuation byte comes back negative; mask
         # it to the 0-255 the escape needs.
@@ -522,7 +517,6 @@ fn percent_encode(text: String) -> String:
             out.write_byte(37)
             out.write_byte(hex_digits[code / 16])
             out.write_byte(hex_digits[code % 16])
-        i += 1
     # every byte written above is printable ascii or an ascii escape, so the
     # decode cannot fail; an empty result would be a visible total failure
     # rather than a silently wrong encoding.
@@ -567,8 +561,7 @@ fn percent_nibble(c: String) -> Int:
 fn parse_status(text: String) -> Int:
     digits := bytes.from_string_utf8(text)
     mut value := 0
-    mut i := 0
-    while i < digits.len():
+    for i in 0..digits.len():
         c := digits[i]
         if c < 48 or c > 57:
             return value
@@ -576,7 +569,6 @@ fn parse_status(text: String) -> Int:
         if value > (9223372036854775807 - digit) / 10:
             return 2
         value = (value * 10) + digit
-        i += 1
     return value
 
 # the value of a header field by name, or "" when absent.
@@ -1250,10 +1242,8 @@ pub fn dial_pool(host: String, port: Int, n: Int) -> PoolConn!:
     if n < 1:
         fail "grpc pool needs at least one channel, got {n}"
     mut conns: List[Conn] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         conns.push(dial(host, port)!)
-        i += 1
     return PoolConn(conns: conns, next: 0)
 
 # like dial_pool but dialing each channel with the caller's tls `config` (which
@@ -1262,10 +1252,8 @@ pub fn dial_pool_with_config(host: String, port: Int, n: Int, config: tls.Config
     if n < 1:
         fail "grpc pool needs at least one channel, got {n}"
     mut conns: List[Conn] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         conns.push(dial_with_config(host, port, config)!)
-        i += 1
     return PoolConn(conns: conns, next: 0)
 
 # --- server ---

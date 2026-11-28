@@ -438,14 +438,14 @@ pub fn ir_emit_test_main(root_idx: Int):
     # every result carries the file it came from, which the runner cannot work
     # out on its own: the binary it runs has no idea what it was built from.
     file_r := ir_reg()
-    ir_emit("strref " + file_r.to_string() + " " + ir_str(ir_test_source_file))
+    ir_emit("strref {file_r} {ir_str(ir_test_source_file)}")
     ir_emit_call1(ir_reg(), "pith_test_set_file", "int", file_r)
 
     for test_idx, i in tests:
         name_r := ir_reg()
-        ir_emit("strref " + name_r.to_string() + " " + ir_str(get_node(test_idx).value))
+        ir_emit("strref {name_r} {ir_str(get_node(test_idx).value)}")
         tags_r := ir_reg()
-        ir_emit("strref " + tags_r.to_string() + " " + ir_str(ir_test_decl_tags(test_idx)))
+        ir_emit("strref {tags_r} {ir_str(ir_test_decl_tags(test_idx))}")
 
         # skip tests filtered out by PITH_TEST_FILTER, or by the tags this run
         # selected or excluded, before doing any work
@@ -453,24 +453,24 @@ pub fn ir_emit_test_main(root_idx: Int):
         ir_emit_call2(run_r, "pith_test_should_run", "int", name_r, tags_r)
         run_l := ir_label()
         skip_l := ir_label()
-        ir_emit("brif " + run_r.to_string() + " " + run_l + " " + skip_l)
+        ir_emit("brif {run_r} {run_l} {skip_l}")
 
         ir_emit_label(run_l)
         pid_r := ir_reg()
         ir_emit_call0(pid_r, "pith_test_fork", "int")
         parent_l := ir_label()
         child_l := ir_label()
-        ir_emit("brif " + pid_r.to_string() + " " + parent_l + " " + child_l)
+        ir_emit("brif {pid_r} {parent_l} {child_l}")
 
         # child: remember the test name (so skip_test can name it), run the one
         # test, then exit cleanly (a failed assert or skip exits first)
         ir_emit_label(child_l)
         ir_emit_call1(ir_reg(), "pith_test_enter", "int", name_r)
-        ir_emit_call0(ir_reg(), "__test_" + i.to_string(), "int")
+        ir_emit_call0(ir_reg(), "__test_{i}", "int")
         ir_emit_call0(ir_reg(), "pith_test_child_ok", "int")
         term_r := ir_reg()
-        ir_emit("iconst " + term_r.to_string() + " 0")
-        ir_emit("ret " + term_r.to_string())
+        ir_emit("iconst {term_r} 0")
+        ir_emit("ret {term_r}")
 
         # parent: wait for the child and record pass/fail, then rejoin
         ir_emit_label(parent_l)
@@ -620,10 +620,7 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
             if global_type.len() == 0:
                 global_type = init_val
         elif gcn.kind == "bool_lit":
-            if gcn.value == "true":
-                init_val = "1"
-            else:
-                init_val = "0"
+            init_val = if gcn.value == "true": "1" else: "0"
             if global_type.len() == 0:
                 global_type = "bool"
     if global_type.len() > 0:
@@ -752,11 +749,9 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
     # collected, so an impl can find its interface's defaults regardless of
     # declaration order across modules
     ir_collect_entry_impls(root_idx)
-    mut iface_i := 0
-    while iface_i < method_roots.len():
+    for iface_i in 0..method_roots.len():
         ir_index_interfaces_in_root(method_roots[iface_i])
         ir_collect_assoc_bindings_in_root(method_roots[iface_i], method_paths[iface_i])
-        iface_i += 1
     ir_index_interfaces_in_root(root_idx)
     ir_collect_assoc_bindings_in_root(root_idx, ir_current_module_path)
 
@@ -778,11 +773,9 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
         elif node.kind == "enum_decl" or node.kind == "enum":
             ir_collect_enum_decl(node, true, ir_current_module_path)
 
-    mut impl_i := 0
-    while impl_i < method_roots.len():
+    for impl_i in 0..method_roots.len():
         if method_roots[impl_i] != root_idx:
             ir_collect_impl_methods(method_roots[impl_i], method_paths[impl_i])
-        impl_i += 1
 
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)

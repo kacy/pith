@@ -1475,9 +1475,7 @@ fn parse_pattern_nested() -> Int:
             _tv = _cur_tok_value()
         advance_token()
         if check("dotdot") or check("dotdoteq"):
-            mut range_kind := "excl"
-            if check("dotdoteq"):
-                range_kind = "incl"
+            range_kind := if check("dotdoteq"): "incl" else: "excl"
             advance_token()
             mut hi_val := ""
             if check("minus"):
@@ -1796,9 +1794,7 @@ fn parse_binding() -> Int:
     expect("colon_eq")
     children.push(parse_expression())
 
-    mut mod := ""
-    if is_mut:
-        mod = " mut"
+    mut mod := if is_mut: " mut" else: ""
     if is_weak:
         mod = mod + " weak"
     idx := add_node_with_position("binding", name_tok.value + mod, children)
@@ -1880,9 +1876,7 @@ fn parse_for_stmt() -> Int:
         advance_token()
         upper := parse_header_expression()
         mut range_children: List[Int] := [iterable, upper]
-        mut range_kind := "exclusive"
-        if inclusive:
-            range_kind = "inclusive"
+        range_kind := if inclusive: "inclusive" else: "exclusive"
         iterable = add_node_with_position("range", range_kind, range_children)
     expect("colon")
     body := parse_block()
@@ -2151,10 +2145,8 @@ fn parse_module_guard_block(decls: List[Int]):
         mutex = mutex_call_at(line, col)
     else:
         mut items: List[Int] := []
-        mut i := 0
-        while i < count:
+        for i in 0..count:
             items.push(mutex_call_at(line, col))
-            i += 1
         mutex = add_node("list", "", items, line, col)
     mut mutex_children: List[Int] := [mutex]
     decls.push(add_node("binding", name_tok.value, mutex_children, line, col))
@@ -2187,15 +2179,11 @@ fn skip_to_line_end():
         advance_token()
 
 fn parse_top_level_decl() -> Int:
-    mut is_pub := false
-    if match_tok("kw_pub"):
-        is_pub = true
+    is_pub := match_tok("kw_pub")
 
     # `threadlocal` marks a module global as per-os-thread storage; it only
     # makes sense on a binding, and wraps it the same way `pub` does.
-    mut is_threadlocal := false
-    if match_tok("kw_threadlocal"):
-        is_threadlocal = true
+    is_threadlocal := match_tok("kw_threadlocal")
 
     # token via _cur_tok_kind/_cur_tok_value
     cur_kind := _cur_tok_kind()
@@ -2491,9 +2479,7 @@ fn parse_struct_guard_block(children: List[Int], guard_fields: List[Int]):
     expect("dedent")
 
 fn parse_struct_field() -> Int:
-    mut modifiers := ""
-    if match_tok("kw_pub"):
-        modifiers = " pub"
+    mut modifiers := if match_tok("kw_pub"): " pub" else: ""
     if match_tok("kw_mut"):
         modifiers = modifiers + " mut"
     if match_tok("kw_weak"):
@@ -2649,9 +2635,7 @@ fn parse_impl_decl() -> Int:
             children.push(parse_assoc_type_bind())
             skip_newlines()
             continue
-        mut method_pub := false
-        if match_tok("kw_pub"):
-            method_pub = true
+        method_pub := match_tok("kw_pub")
         before := current_token_position
         method := parse_fn_decl()
         if current_token_position == before:

@@ -119,9 +119,7 @@ fn route(req: HttpRequestBytes) -> HttpResponse:
         return http.text(200, "etag-body-v1").header("ETag", "\"v1-etag\"")
 
     if path == "/digest-sha256" or path == "/digest-md5":
-        mut algo := "SHA-256"
-        if path == "/digest-md5":
-            algo = "MD5"
+        algo := if path == "/digest-md5": "MD5" else: "SHA-256"
         challenge := "Digest realm=\"purl\", qop=\"auth\", algorithm=" + algo + ", nonce=\"fixednonce123\""
         auth_hdr := req.header_or("Authorization", "")
         if not auth_hdr.to_lower().starts_with("digest "):
@@ -285,9 +283,7 @@ fn serve_socks5_conn(client_fd: Int, req_user: String, req_pass: String, wg: Wai
     target_port := pb[0] * 256 + pb[1]
 
     # Map synthetic remote-DNS test domain to loopback so tests verify ATYP_DOMAIN.
-    mut dial_host := target_host
-    if target_host == "socks-remote.test":
-        dial_host = "127.0.0.1"
+    dial_host := if target_host == "socks-remote.test": "127.0.0.1" else: target_host
 
     up_res := io.connect(dial_host, target_port)
     if up_res.is_err:

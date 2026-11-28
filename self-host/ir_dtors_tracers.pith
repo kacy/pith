@@ -46,11 +46,11 @@ pub fn ir_emit_share_expr(r: Int, expr_idx: Int):
         err_kind := ir_rc_kind(ir_result_field_kind(tid, "err"))
         if ok_kind.len() > 0:
             ok_r := ir_reg()
-            ir_emit("field " + ok_r.to_string() + " " + r.to_string() + " 8 unknown ok")
+            ir_emit("field {ok_r} {r} 8 unknown ok")
             ir_emit_share_reg(ok_r, ok_kind)
         if err_kind.len() > 0:
             err_r := ir_reg()
-            ir_emit("field " + err_r.to_string() + " " + r.to_string() + " 16 unknown err")
+            ir_emit("field {err_r} {r} 16 unknown err")
             ir_emit_share_reg(err_r, err_kind)
         return
     # a function value is a closure handle, whose type has no rc kind
@@ -72,7 +72,7 @@ pub fn ir_emit_share_reg(r: Int, kind: String):
     if not ir_kind_reaches_structs(kind):
         return
     tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(kind).to_string())
+    ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     ir_emit_call2(ir_reg(), "pith_share", "void", r, tag_r)
 
 # the write barrier of a field store: mark `value_r` shared when `obj_r`, the
@@ -81,7 +81,7 @@ pub fn ir_emit_share_into(obj_r: Int, value_r: Int, kind: String):
     if not ir_kind_reaches_structs(kind):
         return
     tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_element_tag_code(kind).to_string())
+    ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     ir_emit_call3(ir_reg(), "pith_share_into", "void", obj_r, value_r, tag_r)
 
 fn ir_kind_reaches_structs(kind: String) -> Bool:
@@ -112,7 +112,7 @@ fn ir_emit_rc_walk_header(symbol: String) -> Int:
     ir_emit_func_header(symbol, 1, "void")
     ir_emit("param p")
     pr := ir_reg()
-    ir_emit("load " + pr.to_string() + " p")
+    ir_emit("load {pr} p")
     return pr
 
 # the symbol prefix a walk emits under. the runtime's side table pairs the
@@ -202,32 +202,32 @@ fn ir_emit_tuple_cascade_helper(sig: String, on_stack: Bool):
         helper = ir_tuple_stack_cascade_helper_name(sig)
     pr := ir_emit_rc_walk_header(helper)
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
+    ir_emit("iconst {zero_r} 0")
     live_r := ir_reg()
-    ir_emit("neq " + live_r.to_string() + " " + pr.to_string() + " " + zero_r.to_string())
+    ir_emit("neq {live_r} {pr} {zero_r}")
     live_l := ir_label()
     done_l := ir_label()
-    ir_emit("brif " + live_r.to_string() + " " + live_l + " " + done_l)
+    ir_emit("brif {live_r} {live_l} {done_l}")
     ir_emit_label(live_l)
     flag_r := ir_reg()
-    ir_emit("field " + flag_r.to_string() + " " + pr.to_string() + " 0 bool is_ok")
+    ir_emit("field {flag_r} {pr} 0 bool is_ok")
     ok_l := ir_label()
     err_l := ir_label()
     rel_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     if ok_kind.len() > 0:
         ok_r := ir_reg()
-        ir_emit("field " + ok_r.to_string() + " " + pr.to_string() + " 8 unknown ok")
+        ir_emit("field {ok_r} {pr} 8 unknown ok")
         ir_rc_release_reg(ok_r, ok_kind)
-        ir_emit("sstore " + pr.to_string() + " 1 " + zero_r.to_string())
+        ir_emit("sstore {pr} 1 {zero_r}")
     ir_emit("jmp " + rel_l)
     ir_emit_label(err_l)
     if err_kind.len() > 0:
         err_r := ir_reg()
-        ir_emit("field " + err_r.to_string() + " " + pr.to_string() + " 16 unknown err")
+        ir_emit("field {err_r} {pr} 16 unknown err")
         ir_rc_release_reg(err_r, err_kind)
-        ir_emit("sstore " + pr.to_string() + " 2 " + zero_r.to_string())
+        ir_emit("sstore {pr} 2 {zero_r}")
     ir_emit("jmp " + rel_l)
     ir_emit_label(rel_l)
     if not on_stack:
@@ -246,16 +246,16 @@ pub fn ir_emit_kinded_release_helper():
     ir_emit("param p")
     ir_emit("param k")
     pr := ir_reg()
-    ir_emit("load " + pr.to_string() + " p")
+    ir_emit("load {pr} p")
     kr := ir_reg()
-    ir_emit("load " + kr.to_string() + " k")
+    ir_emit("load {kr} k")
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
+    ir_emit("iconst {zero_r} 0")
     live_r := ir_reg()
-    ir_emit("neq " + live_r.to_string() + " " + pr.to_string() + " " + zero_r.to_string())
+    ir_emit("neq {live_r} {pr} {zero_r}")
     live_l := ir_label()
     done_l := ir_label()
-    ir_emit("brif " + live_r.to_string() + " " + live_l + " " + done_l)
+    ir_emit("brif {live_r} {live_l} {done_l}")
     ir_emit_label(live_l)
     mut code := 1
     while code < ir_kinded_code_count():
@@ -264,12 +264,12 @@ pub fn ir_emit_kinded_release_helper():
             code += 1
             continue
         code_r := ir_reg()
-        ir_emit("iconst " + code_r.to_string() + " " + code.to_string())
+        ir_emit("iconst {code_r} {code}")
         hit_r := ir_reg()
-        ir_emit("eq " + hit_r.to_string() + " " + kr.to_string() + " " + code_r.to_string())
+        ir_emit("eq {hit_r} {kr} {code_r}")
         hit_l := ir_label()
         next_l := ir_label()
-        ir_emit("brif " + hit_r.to_string() + " " + hit_l + " " + next_l)
+        ir_emit("brif {hit_r} {hit_l} {next_l}")
         ir_emit_label(hit_l)
         ir_rc_release_reg(pr, kind)
         ir_emit("jmp " + done_l)
@@ -287,41 +287,41 @@ pub fn ir_emit_result_arg_release_helpers():
         err_kind := ir_tuple_dtor_code_kind(sig.substring(1, 2))
         pr := ir_emit_rc_walk_header(ir_result_arg_release_helper_name(sig))
         zero_r := ir_reg()
-        ir_emit("iconst " + zero_r.to_string() + " 0")
+        ir_emit("iconst {zero_r} 0")
         live_r := ir_reg()
-        ir_emit("neq " + live_r.to_string() + " " + pr.to_string() + " " + zero_r.to_string())
+        ir_emit("neq {live_r} {pr} {zero_r}")
         live_l := ir_label()
         done_l := ir_label()
-        ir_emit("brif " + live_r.to_string() + " " + live_l + " " + done_l)
+        ir_emit("brif {live_r} {live_l} {done_l}")
         ir_emit_label(live_l)
         count_r := ir_reg()
         ir_emit_call1(count_r, "pith_struct_strong_count", "int", pr)
         one_r := ir_reg()
-        ir_emit("iconst " + one_r.to_string() + " 1")
+        ir_emit("iconst {one_r} 1")
         sole_r := ir_reg()
-        ir_emit("eq " + sole_r.to_string() + " " + count_r.to_string() + " " + one_r.to_string())
+        ir_emit("eq {sole_r} {count_r} {one_r}")
         drop_l := ir_label()
         rel_l := ir_label()
-        ir_emit("brif " + sole_r.to_string() + " " + drop_l + " " + rel_l)
+        ir_emit("brif {sole_r} {drop_l} {rel_l}")
         ir_emit_label(drop_l)
         flag_r := ir_reg()
-        ir_emit("field " + flag_r.to_string() + " " + pr.to_string() + " 0 bool is_ok")
+        ir_emit("field {flag_r} {pr} 0 bool is_ok")
         ok_l := ir_label()
         err_l := ir_label()
-        ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+        ir_emit("brif {flag_r} {ok_l} {err_l}")
         ir_emit_label(ok_l)
         if ok_kind.len() > 0:
             ok_r := ir_reg()
-            ir_emit("field " + ok_r.to_string() + " " + pr.to_string() + " 8 unknown ok")
+            ir_emit("field {ok_r} {pr} 8 unknown ok")
             ir_rc_release_reg(ok_r, ok_kind)
-            ir_emit("sstore " + pr.to_string() + " 1 " + zero_r.to_string())
+            ir_emit("sstore {pr} 1 {zero_r}")
         ir_emit("jmp " + rel_l)
         ir_emit_label(err_l)
         if err_kind.len() > 0:
             err_r := ir_reg()
-            ir_emit("field " + err_r.to_string() + " " + pr.to_string() + " 16 unknown err")
+            ir_emit("field {err_r} {pr} 16 unknown err")
             ir_rc_release_reg(err_r, err_kind)
-            ir_emit("sstore " + pr.to_string() + " 2 " + zero_r.to_string())
+            ir_emit("sstore {pr} 2 {zero_r}")
         ir_emit("jmp " + rel_l)
         ir_emit_label(rel_l)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", pr)
@@ -338,37 +338,37 @@ pub fn ir_emit_result_unshare_helpers():
         ir_emit_func_header(ir_result_unshare_helper_name(sig), 1, "tuple")
         ir_emit("param p")
         pr := ir_reg()
-        ir_emit("load " + pr.to_string() + " p")
+        ir_emit("load {pr} p")
         count_r := ir_reg()
         ir_emit_call1(count_r, "pith_struct_strong_count", "int", pr)
         one_r := ir_reg()
-        ir_emit("iconst " + one_r.to_string() + " 1")
+        ir_emit("iconst {one_r} 1")
         sole_r := ir_reg()
-        ir_emit("eq " + sole_r.to_string() + " " + count_r.to_string() + " " + one_r.to_string())
+        ir_emit("eq {sole_r} {count_r} {one_r}")
         keep_l := ir_label()
         copy_l := ir_label()
-        ir_emit("brif " + sole_r.to_string() + " " + keep_l + " " + copy_l)
+        ir_emit("brif {sole_r} {keep_l} {copy_l}")
         ir_emit_label(keep_l)
         ir_emit_clear_result_box_dtor(pr)
-        ir_emit("ret " + pr.to_string())
+        ir_emit("ret {pr}")
         ir_emit_label(copy_l)
         size_r := ir_reg()
-        ir_emit("iconst " + size_r.to_string() + " 3")
+        ir_emit("iconst {size_r} 3")
         copy_r := ir_reg()
         ir_emit_call1(copy_r, "pith_struct_alloc", "struct:tuple", size_r)
         flag_r := ir_reg()
-        ir_emit("field " + flag_r.to_string() + " " + pr.to_string() + " 0 bool is_ok")
+        ir_emit("field {flag_r} {pr} 0 bool is_ok")
         ok_r := ir_reg()
-        ir_emit("field " + ok_r.to_string() + " " + pr.to_string() + " 8 unknown ok")
+        ir_emit("field {ok_r} {pr} 8 unknown ok")
         err_r := ir_reg()
-        ir_emit("field " + err_r.to_string() + " " + pr.to_string() + " 16 unknown err")
-        ir_emit("sstore " + copy_r.to_string() + " 0 " + flag_r.to_string())
-        ir_emit("sstore " + copy_r.to_string() + " 1 " + ok_r.to_string())
-        ir_emit("sstore " + copy_r.to_string() + " 2 " + err_r.to_string())
+        ir_emit("field {err_r} {pr} 16 unknown err")
+        ir_emit("sstore {copy_r} 0 {flag_r}")
+        ir_emit("sstore {copy_r} 1 {ok_r}")
+        ir_emit("sstore {copy_r} 2 {err_r}")
         ok_l := ir_label()
         err_l := ir_label()
         done_l := ir_label()
-        ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+        ir_emit("brif {flag_r} {ok_l} {err_l}")
         ir_emit_label(ok_l)
         if ok_kind.len() > 0:
             ir_rc_retain_reg(ok_r, ok_kind)
@@ -379,10 +379,10 @@ pub fn ir_emit_result_unshare_helpers():
         ir_emit("jmp " + done_l)
         ir_emit_label(done_l)
         dtor_r := ir_reg()
-        ir_emit("funcref " + dtor_r.to_string() + " " + ir_tuple_stack_cascade_helper_name(sig))
+        ir_emit("funcref {dtor_r} {ir_tuple_stack_cascade_helper_name(sig)}")
         ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", pr, dtor_r)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", pr)
-        ir_emit("ret " + copy_r.to_string())
+        ir_emit("ret {copy_r}")
         ir_emit("endfunc")
 
 # --- tuple/enum/struct destructor attachment -------------------------------
@@ -390,11 +390,9 @@ pub fn ir_emit_result_unshare_helpers():
 # a tuple destructor gets a tracer twin only when some element is a
 # traceable child; string/bytes-only signatures are leaves.
 fn ir_tuple_sig_has_trace(sig: String) -> Bool:
-    mut i := 0
-    while i < sig.len():
+    for i in 0..sig.len():
         if ir_trace_kind_enabled(ir_tuple_dtor_code_kind(sig[i])):
             return true
-        i += 1
     return false
 
 # attach the shared destructor when a tuple holds any rc element; an
@@ -406,8 +404,8 @@ pub fn ir_emit_attach_tuple_dtor(tuple_r: Int, elem_nodes: List[Int]):
     if not ir_tuple_dtor_sigs.contains(sig):
         ir_tuple_dtor_sigs.push(sig)
     fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " " + ir_tuple_dtor_name(sig))
-    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " " + tuple_r.to_string() + " " + fr.to_string())
+    ir_emit("funcref {fr} {ir_tuple_dtor_name(sig)}")
+    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {tuple_r} {fr}")
 
 # allocate a boxed enum value: slot 0 is the variant tag, slots 1..n hold
 # the payload. every box of the enum gets room for its largest variant, and
@@ -417,17 +415,17 @@ pub fn ir_emit_variant_alloc(enum_name: String, variant_key: String, payload_cou
     if payload_count > slots:
         slots = payload_count
     count_r := ir_reg()
-    ir_emit("iconst " + count_r.to_string() + " " + (slots + 1).to_string())
+    ir_emit("iconst {count_r} {slots + 1}")
     r := ir_reg()
     ir_emit_call1(r, "__struct_alloc", "struct:" + enum_name, count_r)
     tag_r := ir_reg()
-    ir_emit("iconst " + tag_r.to_string() + " " + ir_struct_field_index_lookup[variant_key])
-    ir_emit("sstore " + r.to_string() + " 0 " + tag_r.to_string())
+    ir_emit("iconst {tag_r} {ir_struct_field_index_lookup[variant_key]}")
+    ir_emit("sstore {r} 0 {tag_r}")
     inst := ir_generic_enum_instance_dtor(enum_name, tid)
     if inst.len() > 0:
         fr := ir_reg()
         ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__dtor_" + inst))
-        ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " " + r.to_string() + " " + fr.to_string())
+        ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {r} {fr}")
     else:
         ir_emit_attach_dtor(r, enum_name)
     return r
@@ -477,7 +475,7 @@ pub fn ir_emit_attach_instance_dtor(struct_r: Int, raw_name: String, tid: Int):
         return
     fr := ir_reg()
     ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__dtor_" + inst))
-    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " " + struct_r.to_string() + " " + fr.to_string())
+    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {struct_r} {fr}")
 
 fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
     base := ir_struct_base_name(sname)
@@ -492,8 +490,7 @@ fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
         return ""
     mut resolved_any := false
     mut parts: List[String] := []
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         fname := ir_ctor_field_name_at(sname, tid, i)
         if ir_struct_field_is_weak(base, fname):
             parts.push("weak")
@@ -508,7 +505,6 @@ fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
                     resolved_any = true
                 else:
                     parts.push("-")
-        i += 1
     drop_sym := ir_generic_struct_instance_drop(base, tid)
     if not resolved_any and drop_sym.len() == 0:
         return ""
@@ -537,7 +533,7 @@ fn ir_emit_attach_dtor(struct_r: Int, raw_name: String):
     sname := ir_struct_base_name(raw_name)
     fr := ir_reg()
     ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__dtor_" + sname))
-    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " " + struct_r.to_string() + " " + fr.to_string())
+    ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {struct_r} {fr}")
 
 # --- module-level destructor, tracer, and enum-eq emitters -----------------
 
@@ -547,14 +543,14 @@ pub fn ir_emit_optional_tuple_walks():
         return
     pr := ir_emit_rc_walk_header(ir_local_sym("__opt_dtor_tuple"))
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
+    ir_emit("iconst {zero_r} 0")
     payload_r := ir_reg()
-    ir_emit("field " + payload_r.to_string() + " " + pr.to_string() + " 8 unknown value")
+    ir_emit("field {payload_r} {pr} 8 unknown value")
     live_r := ir_reg()
-    ir_emit("neq " + live_r.to_string() + " " + payload_r.to_string() + " " + zero_r.to_string())
+    ir_emit("neq {live_r} {payload_r} {zero_r}")
     live_l := ir_label()
     done_l := ir_label()
-    ir_emit("brif " + live_r.to_string() + " " + live_l + " " + done_l)
+    ir_emit("brif {live_r} {live_l} {done_l}")
     ir_emit_label(live_l)
     ir_rc_release_reg(payload_r, "tuple")
     ir_emit_label(done_l)
@@ -570,7 +566,7 @@ pub fn ir_emit_optional_walks(trace: Bool):
     for k in kinds:
         pr := ir_emit_rc_walk_header(ir_local_sym(prefix + k))
         vr := ir_reg()
-        ir_emit("field " + vr.to_string() + " " + pr.to_string() + " 8 unknown value")
+        ir_emit("field {vr} {pr} 8 unknown value")
         ir_rc_walk_slot(vr, k, trace)
         ir_emit_zero_ret_endfunc()
 
@@ -591,26 +587,24 @@ pub fn ir_emit_struct_walks(trace: Bool):
         if not trace:
             drop_sym := ir_struct_drop_symbol(sname)
             if drop_sym.len() > 0:
-                ir_emit("call " + ir_reg().to_string() + " " + drop_sym + " unknown 1 " + pr.to_string())
+                ir_emit("call {ir_reg()} {drop_sym} unknown 1 {pr}")
         count := ir_struct_field_count(sname)
-        mut i := 0
-        while i < count:
+        for i in 0..count:
             fname := ir_struct_field_name_at(sname, i)
             ftype := ir_struct_field_type_name(sname, fname)
             fkind := ir_rc_field_kind(ftype)
             if ir_struct_field_is_weak(sname, fname):
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + fname)
+                ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
                 if trace:
                     ir_emit_weak_visit(fr)
                 else:
                     rel_r := ir_reg()
-                    ir_emit("call " + rel_r.to_string() + " pith_struct_weak_release void 1 " + fr.to_string())
+                    ir_emit("call {rel_r} pith_struct_weak_release void 1 {fr}")
             elif ir_rc_walk_covers(fkind, trace):
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + fname)
+                ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
                 ir_rc_walk_slot(fr, fkind, trace)
-            i += 1
         ir_emit_zero_ret_endfunc()
 
 ## emit destructors for all non-generic boxed enums declared in this module.
@@ -634,26 +628,24 @@ pub fn ir_emit_generic_struct_instance_dtors():
         kinds := ir_generic_struct_dtor_kinds[sym].split(";")
         pr := ir_emit_rc_walk_header(ir_local_sym("__dtor_" + sym))
         if ir_generic_struct_dtor_drop.contains_key(sym):
-            ir_emit("call " + ir_reg().to_string() + " " + ir_generic_struct_dtor_drop[sym] + " unknown 1 " + pr.to_string())
-        mut i := 0
-        while i < kinds.len():
+            ir_emit("call {ir_reg()} {ir_generic_struct_dtor_drop[sym]} unknown 1 {pr}")
+        for i in 0..kinds.len():
             if kinds[i] == "weak":
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + ir_generic_struct_field_label(base, i))
+                ir_emit("field {fr} {pr} {i * 8} unknown {ir_generic_struct_field_label(base, i)}")
                 rel_r := ir_reg()
-                ir_emit("call " + rel_r.to_string() + " pith_struct_weak_release void 1 " + fr.to_string())
+                ir_emit("call {rel_r} pith_struct_weak_release void 1 {fr}")
             elif kinds[i] != "-":
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + ir_generic_struct_field_label(base, i))
+                ir_emit("field {fr} {pr} {i * 8} unknown {ir_generic_struct_field_label(base, i)}")
                 ir_rc_release_reg(fr, kinds[i])
-            i += 1
         ir_emit_zero_ret_endfunc()
 
 fn ir_generic_struct_field_label(base: String, index: Int) -> String:
     fname := ir_struct_field_name_at(base, index)
     if fname.len() > 0:
         return fname
-    return "__f" + index.to_string()
+    return "__f{index}"
 
 fn ir_generic_struct_instance_needs_tracer(sym: String) -> Bool:
     for k in ir_generic_struct_dtor_kinds[sym].split(";"):
@@ -665,7 +657,7 @@ fn ir_generic_struct_instance_needs_tracer(sym: String) -> Bool:
 # skips and the shared marking walks
 fn ir_emit_weak_visit(r: Int):
     code_r := ir_reg()
-    ir_emit("iconst " + code_r.to_string() + " 8")
+    ir_emit("iconst {code_r} 8")
     ir_emit_call2(ir_reg(), "pith_cc_visit", "void", r, code_r)
 
 ## emit cycle-collector tracers for generic structs instantiated in this module.
@@ -676,16 +668,14 @@ pub fn ir_emit_generic_struct_instance_tracers():
         base := ir_generic_struct_dtor_base[sym]
         kinds := ir_generic_struct_dtor_kinds[sym].split(";")
         pr := ir_emit_rc_walk_header(ir_local_sym("__cc_trace_" + sym))
-        mut i := 0
-        while i < kinds.len():
+        for i in 0..kinds.len():
             if kinds[i] == "weak" or ir_trace_kind_enabled(kinds[i]):
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown " + ir_generic_struct_field_label(base, i))
+                ir_emit("field {fr} {pr} {i * 8} unknown {ir_generic_struct_field_label(base, i)}")
                 if kinds[i] == "weak":
                     ir_emit_weak_visit(fr)
                 else:
                     ir_rc_visit_reg(fr, kinds[i])
-            i += 1
         ir_emit_zero_ret_endfunc()
 
 fn ir_generic_enum_variant_kinds(sym: String) -> List[String]:
@@ -710,9 +700,8 @@ fn ir_declared_variant_kinds(ename: String) -> List[String]:
 fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bool):
     pr := ir_emit_rc_walk_header(symbol)
     tag_r := ir_reg()
-    ir_emit("field " + tag_r.to_string() + " " + pr.to_string() + " 0 int __enum_tag")
-    mut vi := 0
-    while vi < variant_kinds.len():
+    ir_emit("field {tag_r} {pr} 0 int __enum_tag")
+    for vi in 0..variant_kinds.len():
         if variant_kinds[vi].len() > 0:
             kinds := variant_kinds[vi].split(",")
             mut has_slot := false
@@ -723,23 +712,22 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
                 c += 1
             if has_slot:
                 vtag := ir_reg()
-                ir_emit("iconst " + vtag.to_string() + " " + vi.to_string())
+                ir_emit("iconst {vtag} {vi}")
                 is_v := ir_reg()
-                ir_emit("eq " + is_v.to_string() + " " + tag_r.to_string() + " " + vtag.to_string())
+                ir_emit("eq {is_v} {tag_r} {vtag}")
                 hit_l := ir_label()
                 skip_l := ir_label()
-                ir_emit("brif " + is_v.to_string() + " " + hit_l + " " + skip_l)
+                ir_emit("brif {is_v} {hit_l} {skip_l}")
                 ir_emit_label(hit_l)
                 mut si := 0
                 while si < kinds.len():
                     rk := ir_rc_field_kind(kinds[si])
                     if ir_rc_walk_covers(rk, trace):
                         slot_r := ir_reg()
-                        ir_emit("field " + slot_r.to_string() + " " + pr.to_string() + " " + ((si + 1) * 8).to_string() + " unknown __p" + si.to_string())
+                        ir_emit("field {slot_r} {pr} {(si + 1) * 8} unknown __p{si}")
                         ir_rc_walk_slot(slot_r, rk, trace)
                     si += 1
                 ir_emit_label(skip_l)
-        vi += 1
     ir_emit_zero_ret_endfunc()
 
 ## emit cycle-collector tracers for non-generic boxed enums in this module.
@@ -780,7 +768,7 @@ pub fn ir_emit_tuple_walks(trace: Bool):
             kind := ir_tuple_dtor_code_kind(sig[i])
             if ir_rc_walk_covers(kind, trace):
                 fr := ir_reg()
-                ir_emit("field " + fr.to_string() + " " + pr.to_string() + " " + (i * 8).to_string() + " unknown __tuple_" + i.to_string())
+                ir_emit("field {fr} {pr} {i * 8} unknown __tuple_{i}")
                 ir_rc_walk_slot(fr, kind, trace)
             i += 1
         ir_emit_zero_ret_endfunc()
@@ -796,80 +784,78 @@ pub fn ir_emit_enum_eq_fns():
         ir_emit("param a")
         ir_emit("param b")
         ra := ir_reg()
-        ir_emit("load " + ra.to_string() + " a")
+        ir_emit("load {ra} a")
         rb := ir_reg()
-        ir_emit("load " + rb.to_string() + " b")
+        ir_emit("load {rb} b")
         true_l := ir_label()
         false_l := ir_label()
         check_l := ir_label()
         same_r := ir_reg()
-        ir_emit("eq " + same_r.to_string() + " " + ra.to_string() + " " + rb.to_string())
-        ir_emit("brif " + same_r.to_string() + " " + true_l + " " + check_l)
+        ir_emit("eq {same_r} {ra} {rb}")
+        ir_emit("brif {same_r} {true_l} {check_l}")
         ir_emit_label(check_l)
         zn_r := ir_reg()
-        ir_emit("iconst " + zn_r.to_string() + " 0")
+        ir_emit("iconst {zn_r} 0")
         a_ok_l := ir_label()
         b_ok_l := ir_label()
         na_r := ir_reg()
-        ir_emit("eq " + na_r.to_string() + " " + ra.to_string() + " " + zn_r.to_string())
-        ir_emit("brif " + na_r.to_string() + " " + false_l + " " + a_ok_l)
+        ir_emit("eq {na_r} {ra} {zn_r}")
+        ir_emit("brif {na_r} {false_l} {a_ok_l}")
         ir_emit_label(a_ok_l)
         nb_r := ir_reg()
-        ir_emit("eq " + nb_r.to_string() + " " + rb.to_string() + " " + zn_r.to_string())
-        ir_emit("brif " + nb_r.to_string() + " " + false_l + " " + b_ok_l)
+        ir_emit("eq {nb_r} {rb} {zn_r}")
+        ir_emit("brif {nb_r} {false_l} {b_ok_l}")
         ir_emit_label(b_ok_l)
         ta := ir_reg()
-        ir_emit("field " + ta.to_string() + " " + ra.to_string() + " 0 int __enum_tag")
+        ir_emit("field {ta} {ra} 0 int __enum_tag")
         tb := ir_reg()
-        ir_emit("field " + tb.to_string() + " " + rb.to_string() + " 0 int __enum_tag")
+        ir_emit("field {tb} {rb} 0 int __enum_tag")
         tags_r := ir_reg()
-        ir_emit("eq " + tags_r.to_string() + " " + ta.to_string() + " " + tb.to_string())
+        ir_emit("eq {tags_r} {ta} {tb}")
         variants := ir_enum_variant_lists[ename].split(",")
         mut vi := 0
         mut chain_l := ir_label()
-        ir_emit("brif " + tags_r.to_string() + " " + chain_l + " " + false_l)
+        ir_emit("brif {tags_r} {chain_l} {false_l}")
         while vi < variants.len():
             vkey := ename + "." + variants[vi]
             if ir_enum_payload_kinds.contains_key(vkey):
                 ir_emit_label(chain_l)
                 chain_l = ir_label()
                 vtag := ir_reg()
-                ir_emit("iconst " + vtag.to_string() + " " + vi.to_string())
+                ir_emit("iconst {vtag} {vi}")
                 is_v := ir_reg()
-                ir_emit("eq " + is_v.to_string() + " " + ta.to_string() + " " + vtag.to_string())
+                ir_emit("eq {is_v} {ta} {vtag}")
                 slots_l := ir_label()
-                ir_emit("brif " + is_v.to_string() + " " + slots_l + " " + chain_l)
+                ir_emit("brif {is_v} {slots_l} {chain_l}")
                 ir_emit_label(slots_l)
                 kinds := ir_enum_payload_kinds[vkey].split(",")
-                mut k := 0
-                while k < kinds.len():
+                for k in 0..kinds.len():
                     fa := ir_reg()
-                    ir_emit("field " + fa.to_string() + " " + ra.to_string() + " " + ((k + 1) * 8).to_string() + " unknown __p" + k.to_string())
+                    ir_emit("field {fa} {ra} {(k + 1) * 8} unknown __p{k}")
                     fb := ir_reg()
-                    ir_emit("field " + fb.to_string() + " " + rb.to_string() + " " + ((k + 1) * 8).to_string() + " unknown __p" + k.to_string())
+                    ir_emit("field {fb} {rb} {(k + 1) * 8} unknown __p{k}")
                     cmp_r := ir_reg()
                     if kinds[k] == "string":
                         ir_emit_call2(cmp_r, "__str_eq", "bool", fa, fb)
                     elif ir_boxed_enums.contains_key(kinds[k]):
                         ir_emit_call2(cmp_r, ir_local_sym("__enum_eq_" + kinds[k]), "bool", fa, fb)
                     else:
-                        ir_emit("eq " + cmp_r.to_string() + " " + fa.to_string() + " " + fb.to_string())
+                        ir_emit("eq {cmp_r} {fa} {fb}")
                     next_slot_l := ir_label()
-                    ir_emit("brif " + cmp_r.to_string() + " " + next_slot_l + " " + false_l)
+                    ir_emit("brif {cmp_r} {next_slot_l} {false_l}")
                     ir_emit_label(next_slot_l)
-                    k += 1
                 ir_emit("jmp " + true_l)
             vi += 1
         ir_emit_label(chain_l)
         ir_emit("jmp " + true_l)
         ir_emit_label(false_l)
         f_r := ir_reg()
-        ir_emit("iconst " + f_r.to_string() + " 0")
-        ir_emit("ret " + f_r.to_string())
+        ir_emit("iconst {f_r} 0")
+        ir_emit("ret {f_r}")
         ir_emit_label(true_l)
         t_r := ir_reg()
-        ir_emit("iconst " + t_r.to_string() + " 1")
-        ir_emit("ret " + t_r.to_string())
+        ir_emit("iconst {t_r} 1")
+        ir_emit("ret {t_r}")
         ir_emit("endfunc")
 
 # --- cycle-collector tracer registration -----------------------------------
@@ -880,9 +866,9 @@ pub fn ir_cc_register_fn_name() -> String:
 
 fn ir_emit_cc_register_pair(dtor_name: String, trace_name: String):
     dr := ir_reg()
-    ir_emit("funcref " + dr.to_string() + " " + dtor_name)
+    ir_emit("funcref {dr} {dtor_name}")
     tr := ir_reg()
-    ir_emit("funcref " + tr.to_string() + " " + trace_name)
+    ir_emit("funcref {tr} {trace_name}")
     ir_emit_call2(ir_reg(), "pith_cc_register_tracer", "void", dr, tr)
 
 ## emit the startup function that registers every destructor/tracer pair in this module.
@@ -931,7 +917,7 @@ pub fn ir_emit_cc_register_tracers():
 # garbage cycle through it alone (cycle.rs keep_user_drops)
 fn ir_emit_cc_register_user_drop(dtor: String):
     dr := ir_reg()
-    ir_emit("funcref " + dr.to_string() + " " + dtor)
+    ir_emit("funcref {dr} {dtor}")
     ir_emit_call1(ir_reg(), "pith_cc_register_user_drop", "void", dr)
 
 ## emit startup calls at the top of the entry module's `main` (and `pith test`

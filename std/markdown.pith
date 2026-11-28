@@ -1538,10 +1538,7 @@ impl BlockParser:
         block := self.blocks[container]
         block.kind = BlockKind.Heading
         block.content = rest
-        if marker == 61:
-            block.level = 1
-        else:
-            block.level = 2
+        block.level = if marker == 61: 1 else: 2
         self.advance_offset(self.line_length() - self.offset, false)
         return 2
 
@@ -2381,9 +2378,7 @@ impl InlineParser:
             self.append_span(after_bracket - 1, after_bracket)
             return
 
-        mut kind := InlineKind.Link
-        if opener.image:
-            kind = InlineKind.Image
+        kind := if opener.image: InlineKind.Image else: InlineKind.Link
         link := self.new_node(kind)
         self.nodes[link].destination = destination
         self.nodes[link].title = title
@@ -2608,16 +2603,12 @@ impl InlineParser:
                 closer = self.insert_strikethrough(opener, closer)
                 continue
             opening := self.delimiters[opener]
-            mut used := 1
-            if closing.count >= 2 and opening.count >= 2:
-                used = 2
+            used := if closing.count >= 2 and opening.count >= 2: 2 else: 1
             opening.count -= used
             closing.count -= used
             self.nodes[opening.node].end -= used
             self.nodes[closing.node].end -= used
-            mut kind := InlineKind.Emphasis
-            if used == 2:
-                kind = InlineKind.Strong
+            kind := if used == 2: InlineKind.Strong else: InlineKind.Emphasis
             emphasis := self.new_node(kind)
             mut child := self.nodes[opening.node].next
             while child >= 0 and child != closing.node:

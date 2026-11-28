@@ -38,7 +38,7 @@ fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, 
         if closure_slot_kind == "tls":
             ir_emit_tls_load(closure_r, closure_slot_name)
         else:
-            ir_emit("load " + closure_r.to_string() + " " + closure_slot_name)
+            ir_emit("load {closure_r} {closure_slot_name}")
         ir_emit_callc_text(r, closure_r, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
     elif ir_call_returns_pair(callee.name):
         ir_rcall_current_idx = idx
@@ -132,7 +132,7 @@ fn ir_emit_list_map_lowering(idx: Int, list_idx: Int, mapper_idx: Int, hooks: Ir
     mapper_r := ir_emit_local_fn_arg(mapper_idx, hooks)
     mapper_pin := ir_pin_operand(mapper_idx, mapper_r, may_drop)
     mapper_name := ir_temp_name("__map_fn")
-    ir_emit("store " + mapper_name + " " + mapper_r.to_string())
+    ir_emit("store {mapper_name} {mapper_r}")
 
     mut result_kind := ir_checked_type(idx)
     if result_kind.len() == 0:
@@ -164,7 +164,7 @@ fn ir_emit_list_filter_lowering(idx: Int, list_idx: Int, keep_idx: Int, hooks: I
     keep_r := ir_emit_local_fn_arg(keep_idx, hooks)
     keep_pin := ir_pin_operand(keep_idx, keep_r, may_drop)
     keep_name := ir_temp_name("__filter_fn")
-    ir_emit("store " + keep_name + " " + keep_r.to_string())
+    ir_emit("store {keep_name} {keep_r}")
 
     mut result_kind := ir_checked_type(idx)
     if result_kind.len() == 0:
@@ -214,8 +214,8 @@ fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_
         acc_rc = ""
     if acc_rc.len() > 0 and ir_expr_is_borrowed(init_idx):
         ir_rc_retain_reg(init_r, acc_rc)
-    ir_emit("store " + reducer_name + " " + reducer_r.to_string())
-    ir_emit("store " + acc_name + " " + init_r.to_string())
+    ir_emit("store {reducer_name} {reducer_r}")
+    ir_emit("store {acc_name} {init_r}")
 
     out_r := ir_emit_list_reduce_loop(list_r, reducer_name, acc_name, ir_retkind(elem_kind), ir_retkind(result_kind), acc_rc, ir_temp_name("__reduce_i"))
     ir_higher_order_walk_done(list_idx, list_r, may_drop, reducer_idx, reducer_r, reducer_pin)
@@ -325,11 +325,11 @@ fn ir_emit_local_handle_decode_text_path_call(idx: Int, node: Node, callee_node:
     decode_path_name := ir_queue_generic_specialization("decode_path", concrete_types, generic_ret_type)
     path_result_r := ir_reg()
     ir_emit_call2(path_result_r, decode_path_name, "tuple", root_r, dotted_path_r)
-    ir_emit("store " + temp_name + " " + path_result_r.to_string())
+    ir_emit("store {temp_name} {path_result_r}")
     ir_emit_label(done_l)
     ir_unpin_args(arg_regs, arg_pins)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 fn ir_emit_index_json_decode_call(idx: Int, node: Node, callee_idx: Int, hooks: IrDecodeHooks) -> Int:
@@ -393,9 +393,9 @@ fn ir_emit_unwrap_or_pair(idx: Int, node: Node, flag_r: Int, val_r: Int, hooks: 
     ok_l := ir_label()
     fallback_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + fallback_l)
+    ir_emit("brif {flag_r} {ok_l} {fallback_l}")
     ir_emit_label(ok_l)
-    ir_emit("store " + temp_name + " " + val_r.to_string())
+    ir_emit("store {temp_name} {val_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
     fallback_r := hooks.emit_expr(arg_idx)
@@ -404,10 +404,10 @@ fn ir_emit_unwrap_or_pair(idx: Int, node: Node, flag_r: Int, val_r: Int, hooks: 
     err_kind := ir_rc_kind(ir_result_field_kind(recv_tid, "err"))
     if err_kind.len() > 0:
         ir_rc_release_reg(val_r, err_kind)
-    ir_emit("store " + temp_name + " " + fallback_r.to_string())
+    ir_emit("store {temp_name} {fallback_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
@@ -427,7 +427,7 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ok_l := ir_label()
     fallback_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + fallback_l)
+    ir_emit("brif {cond_r} {ok_l} {fallback_l}")
     ir_emit_label(ok_l)
     ok_value_r := ir_emit_result_value_field(recv_r, recv_tid, "ok")
     if operand_class == "borrowed":
@@ -443,7 +443,7 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         # a fresh shell: the extracted payload carries the count out, and
         # the destructor-less tuple frees as just its three slots.
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
-    ir_emit("store " + temp_name + " " + ok_value_r.to_string())
+    ir_emit("store {temp_name} {ok_value_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
     # build the fallback INSIDE the error arm: on the ok path it is never
@@ -462,10 +462,10 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     if operand_class != "borrowed":
         ir_emit_release_result_error(recv_r, recv_tid)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
-    ir_emit("store " + temp_name + " " + fallback_r.to_string())
+    ir_emit("store {temp_name} {fallback_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 fn ir_emit_result_to_string(node: Node, hooks: IrEmitHooks) -> Int:
@@ -495,18 +495,16 @@ fn ir_emit_named_handler_call(handler_idx: Int, arg_r: Int, ret_type: String, ho
         if ir_call_returns_pair(call_name):
             # a pair-returning handler: bind the pair and fold it into the
             # box this consumer expects.
-            return ir_emit_result_reg_call(out_r, call_name, 1, " " + arg_r.to_string())
+            return ir_emit_result_reg_call(out_r, call_name, 1, " {arg_r}")
         legacy_kind := ir_builtin_result_retkind(call_name)
-        mut call_type := ret_type
-        if legacy_kind.len() > 0:
-            call_type = legacy_kind
-        ir_emit_call_text(out_r, call_name, call_type, 1, " " + arg_r.to_string())
+        call_type := if legacy_kind.len() > 0: legacy_kind else: ret_type
+        ir_emit_call_text(out_r, call_name, call_type, 1, " {arg_r}")
         if legacy_kind.len() > 0 and ret_type == "tuple":
             return ir_emit_wrapped_legacy_result(out_r, legacy_kind, call_name, -1)
         return out_r
     handler_r := hooks.emit_expr(handler_idx)
     out_r := ir_reg()
-    ir_emit_callc_text(out_r, handler_r, ret_type, 1, " " + arg_r.to_string())
+    ir_emit_callc_text(out_r, handler_r, ret_type, 1, " {arg_r}")
     return out_r
 
 fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
@@ -519,9 +517,9 @@ fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
-    ir_emit("store " + temp_name + " " + recv_r.to_string())
+    ir_emit("store {temp_name} {recv_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     err_r := ir_emit_result_value_field(recv_r, recv_tid, "err")
@@ -530,10 +528,10 @@ fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # so drop the error value and the tuple shell before continuing
     ir_emit_release_result_error(recv_r, recv_tid)
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
-    ir_emit("store " + temp_name + " " + handled_r.to_string())
+    ir_emit("store {temp_name} {handled_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 # a call whose callee is an expression rather than a name: a function
@@ -699,9 +697,9 @@ fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     ir_rc_retain_reg(recv_r, "struct")
     ir_inflight_push(recv_r, "struct")
     value_r := ir_reg()
-    ir_emit("field " + value_r.to_string() + " " + recv_r.to_string() + " 8 int value")
+    ir_emit("field {value_r} {recv_r} 8 int value")
     fn_r := ir_reg()
-    ir_emit("field " + fn_r.to_string() + " " + recv_r.to_string() + " " + ((slot + 2) * 8).to_string() + " int slot")
+    ir_emit("field {fn_r} {recv_r} {(slot + 2) * 8} int slot")
     mut arg_regs: List[Int] := [value_r]
     mut arg_pins: List[String] := [""]
     mut ai := 0
@@ -712,7 +710,7 @@ fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
         arg_pins.push(ir_pin_operand(arg_idx, arg_r, true))
         ai += 1
     r := ir_reg()
-    ir_emit("calli " + r.to_string() + " " + fn_r.to_string() + " " + ir_retkind(ir_infer_type(idx)) + " " + arg_regs.len().to_string() + ir_join_arg_regs(arg_regs))
+    ir_emit("calli {r} {fn_r} {ir_retkind(ir_infer_type(idx))} {arg_regs.len()}{ir_join_arg_regs(arg_regs)}")
     mut plain_args: List[Int] := []
     for reg, i in arg_regs:
         if i > 0:
@@ -820,12 +818,12 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 some_l := ir_label()
                 none_l := ir_label()
                 end_l := ir_label()
-                ir_emit("brif " + flag_r.to_string() + " " + some_l + " " + none_l)
+                ir_emit("brif {flag_r} {some_l} {none_l}")
                 ir_emit_label(some_l)
                 inner_r := ir_optional_value_field(obj_r, recv_tid)
                 if ir_extraction_retains(node.children[0], inner_kind, owns_subject):
                     ir_rc_retain_reg(inner_r, inner_kind)
-                ir_emit("store " + tmp + " " + inner_r.to_string())
+                ir_emit("store {tmp} {inner_r}")
                 ir_emit("jmp " + end_l)
                 ir_emit_label(none_l)
                 default_idx := ir_method_call_arg_expr(node, 0)
@@ -840,12 +838,12 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 # the same gate covers them.
                 if inner_kind.len() > 0 and not ir_expr_is_borrowed(idx) and ir_expr_is_borrowed(default_idx):
                     ir_rc_retain_reg(default_r, inner_kind)
-                ir_emit("store " + tmp + " " + default_r.to_string())
+                ir_emit("store {tmp} {default_r}")
                 ir_emit_label(end_l)
                 if owns_subject:
                     ir_emit_call1(ir_reg(), "pith_struct_release", "void", obj_r)
                 out_r := ir_reg()
-                ir_emit("load " + out_r.to_string() + " " + tmp)
+                ir_emit("load {out_r} {tmp}")
                 return out_r
     return -1
 
@@ -909,7 +907,7 @@ fn ir_emit_closure_field_call(node: Node, mname: String, obj_type: String, hooks
     recv_r := hooks.emit_expr(node.children[0])
     field_idx := ir_unpack_field_index(ir_struct_field_index_lookup[field_key])
     handle_r := ir_reg()
-    ir_emit("field " + handle_r.to_string() + " " + recv_r.to_string() + " " + (field_idx * 8).to_string() + " unknown " + mname)
+    ir_emit("field {handle_r} {recv_r} {field_idx * 8} unknown {mname}")
     ir_rc_retain_reg(handle_r, "closure")
     ir_inflight_push(handle_r, "closure")
     mut arg_regs: List[Int] := []
@@ -1046,7 +1044,7 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     mut call_arg_text := ir_join_arg_regs(call_args)
     mut call_arg_count := call_args.len()
     if store_spec.store_tag_r >= 0:
-        call_arg_text = call_arg_text + " " + store_spec.store_tag_r.to_string()
+        call_arg_text = "{call_arg_text} {store_spec.store_tag_r}"
         call_arg_count += 1
     if ir_call_returns_pair(call_name):
         ir_rcall_current_idx = idx

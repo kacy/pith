@@ -71,10 +71,8 @@ fn be16(n: Int) -> Bytes:
 # read a big-endian integer of `width` bytes at `off`.
 fn read_be(data: Bytes, off: Int, width: Int) -> Int:
     mut value := 0
-    mut i := 0
-    while i < width:
+    for i in 0..width:
         value = bits.bor(bits.shl(value, 8), bytes.get(data, off + i))
-        i += 1
     return value
 
 # xor two equal-length byte strings.
@@ -202,11 +200,9 @@ impl Drop for Conn:
 # extra startup parameters or truncate wire fields.
 fn cstring(text: String) -> Bytes!:
     raw := bytes.from_string_utf8(text)
-    mut i := 0
-    while i < raw.len():
+    for i in 0..raw.len():
         if raw[i] == 0:
             fail "postgres: string contains embedded null byte"
-        i += 1
     out := bytes.buffer_with_capacity(raw.len() + 1)
     errdefer out.free()
     out.write(raw)!
@@ -416,12 +412,12 @@ fn scram_client_final(server_first: String, client_first_bare: String, password:
     # RFC 7677: the iteration count floor is 4096. a server sending i=1 makes a
     # captured ClientProof brute-forceable at one HMAC per guess.
     if iterations < 4096:
-        fail "postgres: SCRAM iteration count " + iterations.to_string() + " is below the RFC 7677 minimum of 4096"
+        fail "postgres: SCRAM iteration count {iterations} is below the RFC 7677 minimum of 4096"
     # the server names the count, and a hostile one could name the kdf's own
     # ceiling and hold this task for over a minute. postgres defaults to 4096
     # and a hardened server uses tens of thousands.
     if iterations > MAX_SCRAM_ITERATIONS:
-        fail "postgres: SCRAM iteration count " + iterations.to_string() + " is above the client maximum of " + MAX_SCRAM_ITERATIONS.to_string()
+        fail "postgres: SCRAM iteration count {iterations} is above the client maximum of {MAX_SCRAM_ITERATIONS}"
 
     salt := encoding.b64_decode(salt_b64)!
     if salt.len() == 0:
@@ -501,8 +497,7 @@ fn read_response(conn: Conn) -> QueryResult!:
             # RowDescription: field count, then a descriptor per field.
             count := read_be(msg.payload, 0, 2)
             mut off := 2
-            mut f := 0
-            while f < count:
+            for f in 0..count:
                 start := off
                 while bytes.get(msg.payload, off) != 0:
                     off += 1
@@ -511,14 +506,12 @@ fn read_response(conn: Conn) -> QueryResult!:
                 oids.push(read_be(msg.payload, off + 7, 4))
                 # advance past name-null(1) + 18 fixed descriptor bytes
                 off = off + 1 + 18
-                f += 1
         elif msg.mtype == 68:
             # DataRow: field count, then length-prefixed values (text format).
             count := read_be(msg.payload, 0, 2)
             mut values: List[sql.Value] := []
             mut off := 2
-            mut c := 0
-            while c < count:
+            for c in 0..count:
                 vlen := read_be(msg.payload, off, 4)
                 off = off + 4
                 if vlen == bits.mask32(-1):
@@ -538,7 +531,6 @@ fn read_response(conn: Conn) -> QueryResult!:
                         col_oid = oids[c]
                     values.push(decode_value(raw, col_oid))
                     off = off + vlen
-                c += 1
             rows.push(sql.row(values, names))
         elif msg.mtype == 67:
             # CommandComplete
@@ -688,10 +680,8 @@ pub struct Pool:
 pub fn pool(host: String, port: Int, user: String, password: String, database: String, max_open: Int) -> Pool:
     cap := clamp_open(max_open)
     slots := Channel[Bool](cap)
-    mut i := 0
-    while i < cap:
+    for i in 0..cap:
         slots.send(true)
-        i += 1
     return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.

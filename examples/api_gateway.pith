@@ -122,7 +122,7 @@ fn serve_secure() -> Int:
     return web.bare().get("/*rest", fn(req: web.Request) => http.text(200, "over tls, " + req.path())).listen_tls("127.0.0.1", SECURE_PORT, CERT_PATH, KEY_PATH) catch 0
 
 fn address(port: Int) -> String:
-    return "\"127.0.0.1:" + port.to_string() + "\""
+    return "\"127.0.0.1:{port}\""
 
 fn gateway_config() -> String:
     blue := address(BLUE_PORT)
@@ -216,7 +216,7 @@ fn text_of(response: http.HttpResponse) -> String:
 fn call(req: http.ClientRequest) -> String:
     sent := client.send(req) catch err:
         return "failed: " + err
-    return sent.status.to_string() + " " + text_of(sent)
+    return "{sent.status} {text_of(sent)}"
 
 fn request_to(method: String, path: String) -> http.ClientRequest:
     return http.request(method, "127.0.0.1", GATEWAY_PORT, path)
@@ -313,7 +313,7 @@ fn main() -> Int!:
     print("end of stream: " + feed.read()!.is_empty().to_string())
     feed.close()
     big := client.open(request_to("GET", "/feed/big"))!
-    print("declared length: " + big.content_length.to_string())
+    print("declared length: {big.content_length}")
     print("bytes received: " + big.read_all(1048576)!.len().to_string())
     big.close()
 
@@ -334,7 +334,7 @@ fn main() -> Int!:
     before := broken_hits.load()
     print(get("/breaker/b"))
     print(get("/breaker/c"))
-    print("backend hits while open: " + (broken_hits.load() - before).to_string())
+    print("backend hits while open: {broken_hits.load() - before}")
 
     section("an upstream that takes too long")
     print(get("/slow/report"))
@@ -364,6 +364,6 @@ fn main() -> Int!:
     sleep(100)
     shutdown.request()
     print(await in_flight)
-    print("gateway finished with unfinished work: " + (await gateway_done).to_string())
-    print("new connection refused: " + (not is_listening(GATEWAY_PORT)).to_string())
+    print("gateway finished with unfinished work: {await gateway_done}")
+    print("new connection refused: {not is_listening(GATEWAY_PORT)}")
     return 0

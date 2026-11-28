@@ -85,8 +85,7 @@ fn crc32_update(start_crc: Int, data: Bytes, start: Int) -> Int:
 # with. not part of the module's surface.
 fn crc32_reference(data: Bytes) -> Int:
     mut crc := 4294967295
-    mut pos := 0
-    while pos < data.len():
+    for pos in 0..data.len():
         byte := data[pos]
         crc = bits.xor(crc, byte)
         mut i := 0
@@ -97,7 +96,6 @@ fn crc32_reference(data: Bytes) -> Int:
                 crc = bits.shr(crc, 1)
             crc = bits.mask32(crc)
             i += 1
-        pos += 1
     return bits.mask32(bits.invert(crc))
 
 # compute the adler-32 checksum used by zlib.
@@ -158,11 +156,9 @@ fn adler32_reference(data: Bytes) -> Int:
     mut a := 1
     mut b := 0
     n := data.len()
-    mut pos := 0
-    while pos < n:
+    for pos in 0..n:
         a = (a + bytes_get(data, pos)) % 65521
         b = (b + a) % 65521
-        pos += 1
     return bits.bor(bits.shl(b, 16), a)
 
 test "crc32 matches common vectors":
@@ -188,14 +184,12 @@ test "slicing-by-8 crc32 agrees with the bit-at-a-time definition":
             want = 41 + trial % 1000
         if trial % 100 == 33:
             want = 120 + trial % 40
-        mut filled := 0
-        while filled < want:
+        for filled in 0..want:
             # xorshift64: the low byte of each step is the next content byte
             state = bits.xor(state, bits.shl(state, 13))
             state = bits.xor(state, bits.shr(state, 7))
             state = bits.xor(state, bits.shl(state, 17))
             buf.write_byte(bits.band(state, 255))!
-            filled += 1
         data := buf.take_bytes()
         assert_eq(data.len(), want)
         assert_eq(crc32(data), crc32_reference(data))
@@ -221,14 +215,12 @@ test "deferred-modulo adler32 agrees with the modulo-per-byte definition":
             want = 5540 + trial % 25
         if trial % 100 == 75:
             want = 11090 + trial % 30
-        mut filled := 0
-        while filled < want:
+        for filled in 0..want:
             # xorshift64: the low byte of each step is the next content byte
             state = bits.xor(state, bits.shl(state, 13))
             state = bits.xor(state, bits.shr(state, 7))
             state = bits.xor(state, bits.shl(state, 17))
             buf.write_byte(bits.band(state, 255))!
-            filled += 1
         data := buf.take_bytes()
         assert_eq(data.len(), want)
         assert_eq(adler32(data), adler32_reference(data))

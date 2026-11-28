@@ -188,10 +188,8 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
         z += 1
     take := 2 * (n - 1)
     mut work: List[Int] := []
-    mut t := 0
-    while t < take:
+    for t in 0..take:
         work.push(cur[t])
-        t += 1
     mut wi := 0
     while wi < work.len():
         node := work[wi]
@@ -327,13 +325,11 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
 
     mut even: List[Int] := []
     mut odd: List[Int] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         if i % 2 == 0:
             even.push(weights[i])
         else:
             odd.push(weights[i])
-        i += 1
     widths := slot_widths(slots, log)
     even_path := fse_path(even, log, slots, widths)!
     odd_path := fse_path(odd, log, slots, widths)!
@@ -389,10 +385,8 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
     while z < 256:
         hist.push(0)
         z += 1
-    mut i := 0
-    while i < reg:
+    for i in 0..reg:
         hist[lit[i]] = hist[lit[i]] + 1
-        i += 1
 
     lengths := limited_lengths(hist, huffman.MAX_TABLE_LOG)
     if lengths.len() == 0:
@@ -450,9 +444,7 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
 
     # one stream while the sizes fit the one-stream header form; four
     # streams (with the six-byte jump table) beyond that
-    mut streams := 1
-    if reg > 1023:
-        streams = 4
+    streams := if reg > 1023: 4 else: 1
     if streams == 1:
         encode_hstream(lit, 0, reg, codes, code_lengths, payload)
     else:
@@ -668,7 +660,7 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
         # anything else means the encoder and the decoder disagree about
         # what a repeat code means, which is a bug, not a recoverable state
         if reps[0] != best_off:
-            fail "zstd: offset value " + value.to_string() + " left the repeat history at " + reps[0].to_string() + ", wanted " + best_off.to_string()
+            fail "zstd: offset value {value} left the repeat history at {reps[0]}, wanted {best_off}"
         of_codes.push(of_code_packed(value))
         if i > anchor:
             lit.write_range(raw, anchor, i - anchor)
@@ -714,7 +706,7 @@ fn fse_path(symbols: List[Int], log: Int, slots: List[List[Int]], widths: List[I
         packed := widths[sym]
         count := bits.shr(packed, 8)
         if count == 0:
-            fail "zstd: symbol " + sym.to_string() + " has no state in the table coding it"
+            fail "zstd: symbol {sym} has no state in the table coding it"
         # the wider window first; a counter below the symbol's first one
         # means the state belongs to the narrower half
         mut nb := bits.band(packed, 255)
@@ -753,9 +745,7 @@ fn offset_value_for(offset: Int, no_literals: Bool, reps: List[Int]) -> Int:
     r1 := reps[1]
     r2 := reps[2]
     # a sequence with no literals shifts every repeat code up one slot
-    mut shift := 0
-    if no_literals:
-        shift = 1
+    shift := if no_literals: 1 else: 0
     mut v := 1
     while v <= 3:
         index := v + shift
@@ -930,10 +920,8 @@ fn plan_stream(hist: List[Int], max_symbol: Int, max_log: Int, predef: List[Int]
 # tally the symbols of one stream into a fresh histogram of `span` slots.
 fn histogram(codes: List[Int], span: Int) -> List[Int]:
     mut hist: List[Int] := []
-    mut s := 0
-    while s < span:
+    for s in 0..span:
         hist.push(0)
-        s += 1
     for v in codes:
         hist[code_symbol(v)] = hist[code_symbol(v)] + 1
     return hist
@@ -1076,10 +1064,8 @@ pub fn compress_checked(raw: Bytes) -> Bytes!:
     buckets := bits.shl(1, hash_bits_for(raw.len()))
     hash_shift := 32 - hash_bits_for(raw.len())
     mut head: List[Int] := []
-    mut z := 0
-    while z < buckets:
+    for z in 0..buckets:
         head.push(0)
-        z += 1
     # the repeat-offset history starts where every decoder starts it
     mut reps := [1, 4, 8]
 
@@ -1284,8 +1270,8 @@ test "every sequence shape survives the interleaved stream":
     while i < 300:
         # short repeated words separated by varying literals force many
         # small sequences with assorted ll/ml/of codes
-        buf.write_string_utf8("word" + (i % 17).to_string())
-        buf.write_string_utf8("word" + (i % 17).to_string())
+        buf.write_string_utf8("word{i % 17}")
+        buf.write_string_utf8("word{i % 17}")
         buf.write_byte(32 + i % 60)
         i += 1
     raw := buf.take_bytes()
@@ -1330,10 +1316,8 @@ test "the fse weight description round trips through the decoder":
     expected := huffman.build_table(weights)!
     assert_eq(parsed.table.log, expected.log)
     assert_eq(parsed.table.entries.len(), expected.entries.len())
-    mut k := 0
-    while k < expected.entries.len():
+    for k in 0..expected.entries.len():
         assert_eq(parsed.table.entries[k], expected.entries[k])
-        k += 1
 
 test "high-alphabet literals still reach the huffman tier":
     # utf-8-heavy text: symbols above 128 force the fse-coded weights

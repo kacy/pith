@@ -66,11 +66,9 @@ CRLF := "\r\n"
 
 fn arg_text(flag: String, fallback: String) -> String:
     argv := args()
-    mut i := 0
-    while i < argv.len():
+    for i in 0..argv.len():
         if argv[i] == flag and i + 1 < argv.len():
             return argv[i + 1]
-        i += 1
     return fallback
 
 fn arg_int(flag: String, fallback: Int) -> Int:
@@ -114,13 +112,11 @@ fn as_text(data: Bytes) -> String:
         return direct.ok
     out := bytes.buffer()
     defer out.free()
-    mut i := 0
-    while i < data.len():
+    for i in 0..data.len():
         if data[i] < 128:
             out.write_byte(data[i]) catch 0
         else:
             out.write_byte(63) catch 0
-        i += 1
     return out.bytes().to_string_utf8() catch ""
 
 fn repeat_bytes(unit: Bytes, total: Int) -> Bytes:
@@ -399,7 +395,7 @@ fn run_http2(input: Bytes) -> Outcome:
             frames_read = 256
         else:
             frame := attempt.ok
-            piece := "t" + frame.header.frame_type.to_string() + ","
+            piece := "t{frame.header.frame_type},"
             if not sig.contains(piece):
                 sig = sig + piece
             parse_any_frame(frame)
@@ -466,7 +462,7 @@ fn run_yaml(input: Bytes) -> Outcome:
     if handle < 0:
         sig = err_sig(yaml.last_error())
     else:
-        sig = "ok:" + yaml.type_of(handle) + walk_yaml(handle, 0).to_string()
+        sig = "ok:{yaml.type_of(handle)}{walk_yaml(handle, 0)}"
     decoded := yaml.decode_scalars(text)
     if decoded.is_err:
         sig = sig + "/scalars-err"
@@ -499,7 +495,7 @@ fn run_toml(input: Bytes) -> Outcome:
     if handle < 0:
         sig = "err"
     else:
-        sig = "ok:" + toml.type_of(handle) + ":" + min(toml.keys(handle).len(), 3).to_string()
+        sig = "ok:{toml.type_of(handle)}:{min(toml.keys(handle).len(), 3)}"
         for key in toml.keys(handle):
             v := toml.get_value(handle, key)
             letter := toml.type_of(v).substring(0, 1)
@@ -550,7 +546,7 @@ fn walk_proto(data: Bytes, depth: Int) -> String:
             r.skip(tag.wire) catch:
                 return "skip-err"
         fields += 1
-    return "ok" + min(fields, 4).to_string()
+    return "ok{min(fields, 4)}"
 
 fn run_protobuf(input: Bytes) -> Outcome:
     return outcome(walk_proto(input, 0))
@@ -558,7 +554,7 @@ fn run_protobuf(input: Bytes) -> Outcome:
 fn result_sig(got: Bytes!) -> String:
     if got.is_err:
         return err_sig(got.err)
-    return "ok" + min(got.ok.len(), 1).to_string()
+    return "ok{min(got.ok.len(), 1)}"
 
 fn run_inflate(input: Bytes) -> Outcome:
     mut sig := result_sig(inflate.inflate_bounded(input, 0, DECOMPRESS_CAP))
@@ -600,7 +596,7 @@ fn run_regex(input: Bytes) -> Outcome:
     if compiled.is_err:
         return outcome(err_sig(compiled.err))
     re := compiled.ok
-    mut sig := "ok:" + re.is_match(pair[1]).to_string()
+    mut sig := "ok:{re.is_match(pair[1])}"
     sig = sig + min(re.find_all(pair[1]).len(), 2).to_string()
     caps := re.captures(pair[1])
     if caps != none:
@@ -908,9 +904,9 @@ fn record(out_dir: String, target: String, kind: String, input: Bytes, detail: S
         if so_far == RECORD_CAP:
             print("FINDING " + target + " " + kind + " (more of this kind in this batch are not recorded)")
         return 0
-    name := out_dir + "/findings/" + target + "-" + kind + "-" + time.mono_nanos().to_string() + ".bin"
+    name := "{out_dir}/findings/{target}-{kind}-{time.mono_nanos()}.bin"
     fs.write_bytes(name, input) catch false
-    print("FINDING " + target + " " + kind + " len=" + input.len().to_string() + " " + detail + " -> " + name)
+    print("FINDING {target} {kind} len={input.len()} {detail} -> {name}")
     return 1
 
 threadlocal mut last_stats: String := ""
@@ -926,16 +922,16 @@ fn check_one(target: String, input: Bytes, budget: Budget, out_dir: String, tail
     result := run_target(target, run_input)
     elapsed_ms := (time.mono_nanos() - start) / 1000000
     peak := status_kb("VmHWM:")
-    last_stats = elapsed_ms.to_string() + "ms, peak rss +" + (peak - base).to_string() + "kB"
+    last_stats = "{elapsed_ms}ms, peak rss +{peak - base}kB"
     allowed_ms := budget.time_ms + input.len() / 1000
     if elapsed_ms > allowed_ms:
-        record(out_dir, target, "slow", run_input, elapsed_ms.to_string() + "ms")
+        record(out_dir, target, "slow", run_input, "{elapsed_ms}ms")
     if base >= 0 and peak >= 0:
         grew := peak - base
         if grew > rss_allowance_kb(budget, target, run_input.len()):
-            record(out_dir, target, "rss", run_input, grew.to_string() + "kB over a " + base.to_string() + "kB base")
+            record(out_dir, target, "rss", run_input, "{grew}kB over a {base}kB base")
     if tail > 0 and result.consumed > input.len() + read_budget(target):
-        record(out_dir, target, "unbounded-read", input, "read " + result.consumed.to_string() + " bytes of a " + run_input.len().to_string() + " byte stream")
+        record(out_dir, target, "unbounded-read", input, "read {result.consumed} bytes of a {run_input.len()} byte stream")
     return result.sig
 
 fn main() -> Int!:
@@ -996,5 +992,5 @@ fn main() -> Int!:
                 fs.write_bytes(corpus_dir + "/" + seed.to_string() + "-" + execs.to_string(), input) catch false
                 added += 1
         execs += 1
-    print("fuzz-surfaces " + target + ": " + execs.to_string() + " execs, " + seen.len().to_string() + " outcomes, corpus " + corpus.len().to_string() + " (+" + added.to_string() + ")")
+    print("fuzz-surfaces {target}: {execs} execs, {seen.len()} outcomes, corpus {corpus.len()} (+{added})")
     return 0

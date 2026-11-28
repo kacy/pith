@@ -1439,9 +1439,7 @@ fn register_method_declaration(type_name: String, alias_name: String, node_idx: 
         # never collide; a genuine duplicate within one module still
         # errors.
         kind_key = current_checker_module_path + ":" + key
-    mut new_kind := "inherent"
-    if from_interface:
-        new_kind = "iface"
+    new_kind := if from_interface: "iface" else: "inherent"
     # an impl target that resolves to neither a tid nor a generic base is
     # exempt from the duplicate check: with no owner to key on, the check
     # could only collide unrelated same-named types.
@@ -2313,7 +2311,7 @@ fn drop_escape_refuse(idx: Int, top: Bool, what: String, with_line: Bool) -> Boo
         return true
     drop_escape_reason = "it " + what
     if with_line:
-        drop_escape_reason = "at line " + get_node(idx).line.to_string() + " it " + what
+        drop_escape_reason = "at line {get_node(idx).line} it {what}"
     return false
 
 # walk an expression or statement with `aliases` the names that stand for
@@ -2402,7 +2400,7 @@ fn drop_escape_lend(site: Int, decl: Int, pname: String, callee: String, top: Bo
         body = drop_escape_body(get_node(decl))
     if body < 0 or pname == "":
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
-    key := decl.to_string() + ":" + pname
+    key := "{decl}:{pname}"
     if not drop_escape_memo.contains_key(key):
         drop_escape_memo.insert(key, 1)
         if not drop_escape_walk(body, [pname], false, false):
@@ -3625,9 +3623,7 @@ fn check_return_statement(node: Node, scope_id: Int):
     # `-> List[Map[String, String]]` otherwise built an inner map that took
     # no count of the strings stored into it.
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
-        mut literal_target := expected
-        if exp_info.kind == "result":
-            literal_target = exp_info.inner
+        literal_target := if exp_info.kind == "result": exp_info.inner else: expected
         if collection_literal_matches_target(node.children[0], literal_target, scope_id):
             return
     if is_error_type(actual):
@@ -4370,9 +4366,7 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
         if coll == "":
             coll = equality_collection_kind(right)
         if coll != "":
-            mut symbol := "=="
-            if op == "neq":
-                symbol = "!="
+            symbol := if op == "neq": "!=" else: "=="
             report_error_with_fix("E217", "operator " + symbol + " is not defined on a " + coll + ": it would compare identity, not contents", equality_collection_fix(coll))
             return TID_ERR
     if op == "eq":
@@ -4515,9 +4509,7 @@ fn check_int_literal_range(at_idx: Int, text: String, tid: Int):
 # source too, and one that does not fit in an Int is refused here. a spec
 # like that is more often a brace meant to be printed, as in `{"qty":5}`.
 fn check_format_spec_numbers(spec_idx: Int, spec: String):
-    mut start := 0
-    if spec.starts_with("<") or spec.starts_with(">") or spec.starts_with("^"):
-        start = 1
+    start := if spec.starts_with("<") or spec.starts_with(">") or spec.starts_with("^"): 1 else: 0
     mut width := spec.substring(start, spec.len())
     mut precision := ""
     if let parts = width.split_once("."):
@@ -4660,7 +4652,7 @@ fn resolve_json_decode_type_arg(type_arg_idx: Int) -> Int:
     return TID_ERR
 
 fn decode_support_seen_key(field_tid: Int) -> String:
-    return "|" + field_tid.to_string() + "|"
+    return "|{field_tid}|"
 
 # the field types a typed decode can fill: the scalars every decoder reads,
 # a `Float`, a `List` and a `Map` only where `json_target` says the decoder
@@ -4725,9 +4717,7 @@ fn check_config_decode_call(index_node: Node, arg_indices: List[Int], scope_id: 
         report_error("E222", "config.decode requires an explicit struct type")
         return TID_ERR
 
-    mut expected_args := 1
-    if prefixed:
-        expected_args = 2
+    expected_args := if prefixed: 2 else: 1
     if arg_indices.len() != expected_args:
         report_error("E207", "config.decode expects " + expected_args.to_string() + " argument(s), got " + arg_indices.len().to_string())
         return TID_ERR
@@ -5838,9 +5828,9 @@ pub fn encode_impl_iface_args(impl_struct_base: String, bound_node: Node) -> Str
             if sp == n:
                 found_idx = sp_i
         if found_idx >= 0:
-            parts.push("param:" + found_idx.to_string())
+            parts.push("param:{found_idx}")
         else:
-            parts.push("tid:" + lookup_type_id(n).to_string())
+            parts.push("tid:{lookup_type_id(n)}")
     return parts.join(",")
 
 # Decode an encoded impl-args string into concrete tids, substituting any
@@ -5967,8 +5957,7 @@ fn split_top_level_type_args(text: String) -> List[String]:
     mut parts: List[String] := []
     mut start := 0
     mut depth := 0
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         ch := text[i]
         if ch == "[":
             depth += 1
@@ -5977,7 +5966,6 @@ fn split_top_level_type_args(text: String) -> List[String]:
         elif ch == "," and depth == 0:
             parts.push(trim_type_text(text.substring(start, i)))
             start = i + 1
-        i += 1
     parts.push(trim_type_text(text.substring(start, text.len())))
     return parts
 
@@ -6837,8 +6825,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     # type itself and the variant's payload types are the parameters; the
     # expression produces a value of the enum type.
     if recv_info.kind == "enum":
-        mut vi := 0
-        while vi < recv_info.variants.len():
+        for vi in 0..recv_info.variants.len():
             if recv_info.variants[vi] == method_name:
                 payload_types := recv_info.variant_types[vi]
                 if arg_indices.len() != payload_types.len():
@@ -6866,7 +6853,6 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                                     report_error("E219", "argument type mismatch: expected " + get_type_name(payload_types[pi]) + ", got " + get_type_name(pa_type))
                     pi += 1
                 return receiver_type
-            vi += 1
 
     # a method called on an interface value dispatches at run time; the
     # interface's own declaration gives the signature
@@ -6969,12 +6955,10 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     # a fn-value field invoked like a method: `h.shut(x)` where `shut: fn(C)` is
     # a field, not a method. resolve it as a call on the field's function type.
     if recv_info.kind == "struct":
-        mut ffi := 0
-        while ffi < recv_info.fields.len():
+        for ffi in 0..recv_info.fields.len():
             if recv_info.fields[ffi] == method_name:
                 if ffi < recv_info.field_types.len() and get_type_info(recv_info.field_types[ffi]).kind == "function":
                     return check_callable_type_with_args(recv_info.field_types[ffi], arg_indices, scope_id)
-            ffi += 1
     # a table that recognized the method may have reported already;
     # don't stack the generic "no method" on top of its specific error. a
     # receiver typed by an interface that cannot be a value was refused at its
@@ -7694,8 +7678,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         return TID_ERR
     obj_info := get_type_info(obj_type)
     if obj_info.kind == "struct":
-        mut fidx := 0
-        while fidx < obj_info.fields.len():
+        for fidx in 0..obj_info.fields.len():
             if obj_info.fields[fidx] == field_name:
                 check_field_visible(node_idx, obj_type, obj_info, fidx)
                 field_guard := struct_field_guard_of(obj_type, field_name)
@@ -7704,7 +7687,6 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                 if fidx < obj_info.field_types.len():
                     return obj_info.field_types[fidx]
                 return TID_ERR
-            fidx += 1
         report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
         return TID_ERR
     if obj_info.kind == "tuple":
@@ -8503,7 +8485,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
             if vidx < enum_info.variant_types.len():
                 variant_fields := enum_info.variant_types[vidx]
                 if pat.children.len() != variant_fields.len():
-                    report_error_at(pat_idx, "E213", variant_name + " has " + variant_fields.len().to_string() + " fields, but pattern has " + pat.children.len().to_string())
+                    report_error_at(pat_idx, "E213", "{variant_name} has {variant_fields.len()} fields, but pattern has {pat.children.len()}")
                     return
                 # check each sub-pattern
                 mut fidx := 0
@@ -8646,9 +8628,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
             # a declared return type stands in for the infer sentinel, so every
             # return in the body is held against it by the same check a named
             # function's returns go through.
-            mut block_expect := TID_LAMBDA_INFER
-            if declared_return >= 0:
-                block_expect = declared_return
+            block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
             block_scope := create_function_scope(lambda_scope, block_expect)
             saved_infer := lambda_inferred_return
             lambda_inferred_return = -1
@@ -8973,9 +8953,7 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     # the callee of a plain call is child 0, and a method call's receiver is
     # evaluated in the task like its arguments
-    mut first_arg := 1
-    if inner_node.kind == "method_call":
-        first_arg = 0
+    first_arg := if inner_node.kind == "method_call": 0 else: 1
     for child, i in inner_node.children:
         if i >= first_arg and report_spawn_arg_try(child):
             return TID_ERR
@@ -9099,7 +9077,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     if existing != -1:
         return existing
     if generic_type_inst_depth >= generic_type_inst_max_depth:
-        report_error_at(decl_idx, "E267", "generic type '" + base_name + "' exceeds maximum instantiation depth (" + generic_type_inst_max_depth.to_string() + "); a generic type that expands recursively never stops")
+        report_error_at(decl_idx, "E267", "generic type '{base_name}' exceeds maximum instantiation depth ({generic_type_inst_max_depth}); a generic type that expands recursively never stops")
         return TID_ERR
     generic_type_inst_depth += 1
     generic_params := collect_generic_parameter_names(decl)
@@ -9155,7 +9133,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     if existing != -1:
         return existing
     if generic_type_inst_depth >= generic_type_inst_max_depth:
-        report_error_at(decl_idx, "E267", "generic type '" + base_name + "' exceeds maximum instantiation depth (" + generic_type_inst_max_depth.to_string() + "); a generic type that expands recursively never stops")
+        report_error_at(decl_idx, "E267", "generic type '{base_name}' exceeds maximum instantiation depth ({generic_type_inst_max_depth}); a generic type that expands recursively never stops")
         return TID_ERR
     generic_type_inst_depth += 1
     generic_params := collect_generic_parameter_names(decl)
@@ -9355,13 +9333,13 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
     for t in tids:
         if t < 0 or is_error_type(t):
             return
-    entry := "F" + "\t" + decl_idx.to_string() + "\t" + self_tid.to_string() + "\t" + encode_tid_list(tids)
+    entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
     mut count := generic_body_spec_counts.get_default(decl_idx, 0)
     if count >= generic_body_spec_limit:
         if count == generic_body_spec_limit:
-            report_error_at(decl_idx, "E267", "'" + get_node(decl_idx).value + "' is instantiated at more than " + generic_body_spec_limit.to_string() + " distinct type sets; a generic that calls itself at a larger type never stops")
+            report_error_at(decl_idx, "E267", "'{get_node(decl_idx).value}' is instantiated at more than {generic_body_spec_limit} distinct type sets; a generic that calls itself at a larger type never stops")
             generic_body_spec_counts.insert(decl_idx, count + 1)
         return
     generic_body_spec_counts.insert(decl_idx, count + 1)
@@ -9372,13 +9350,13 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
 fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     if generic_body_check_mode == "off" or method_idx < 0 or inst_tid < 0:
         return
-    entry := "M" + "\t" + method_idx.to_string() + "\t" + inst_tid.to_string()
+    entry := "M\t{method_idx}\t{inst_tid}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
     mut count := generic_body_spec_counts.get_default(method_idx, 0)
     if count >= generic_body_spec_limit:
         if count == generic_body_spec_limit:
-            report_error_at(method_idx, "E267", "'" + get_node(method_idx).value + "' is instantiated at more than " + generic_body_spec_limit.to_string() + " distinct type sets; a generic that calls itself at a larger type never stops")
+            report_error_at(method_idx, "E267", "'{get_node(method_idx).value}' is instantiated at more than {generic_body_spec_limit} distinct type sets; a generic that calls itself at a larger type never stops")
             generic_body_spec_counts.insert(method_idx, count + 1)
         return
     generic_body_spec_counts.insert(method_idx, count + 1)

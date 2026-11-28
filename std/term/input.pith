@@ -376,21 +376,13 @@ fn decode_mouse(p: Parser, is_press: Bool, out: List[Event]):
     if bits.band(b, 16) != 0:
         mods = mods + MOD_CTRL
     low := b % 4
-    mut button := low
-    if low == 3:
-        button = -1
+    mut button := if low == 3: -1 else: low
     mut kind := MouseKind.Press
     if b >= 64:
-        if b % 2 == 0:
-            kind = MouseKind.ScrollUp
-        else:
-            kind = MouseKind.ScrollDown
+        kind = if b % 2 == 0: MouseKind.ScrollUp else: MouseKind.ScrollDown
         button = -1
     elif bits.band(b, 32) != 0:
-        if button < 0:
-            kind = MouseKind.Move
-        else:
-            kind = MouseKind.Drag
+        kind = if button < 0: MouseKind.Move else: MouseKind.Drag
     elif not is_press:
         kind = MouseKind.Release
     out.push(Event.Mouse(MouseEvent(kind: kind, button: button, col: col, row: row, mods: mods)))
@@ -431,10 +423,8 @@ fn paste_byte(p: Parser, b: Int, out: List[Event]):
             out.push(Event.Paste(content))
         return
     # a false start on the terminator: the matched prefix was payload.
-    mut j := 0
-    while j < p.paste_match:
+    for j in 0..p.paste_match:
         p.paste_buf.push(PASTE_END[j])
-        j += 1
     p.paste_match = 0
     if b == 27:
         p.paste_match = 1

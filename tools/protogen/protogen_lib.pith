@@ -210,13 +210,11 @@ impl Parser:
 fn to_int(text: String, fallback: Int) -> Int:
     digits := bytes.from_string_utf8(text)
     mut value := 0
-    mut i := 0
-    while i < digits.len():
+    for i in 0..digits.len():
         c := digits[i]
         if c < 48 or c > 57:
             return fallback
         value = (value * 10) + (c - 48)
-        i += 1
     return value
 
 # parse a whole proto3 file into its messages and enums.
@@ -824,9 +822,7 @@ fn decode_field(f: Field, first: Bool, message_names: List[String], enum_names: 
     out: List[String] := []
     num := "{f.number}"
     fref := decode_local(f.name)
-    mut keyword := "elif"
-    if first:
-        keyword = "if"
+    keyword := if first: "if" else: "elif"
     out.push("        {keyword} tag.field == {num}:")
     if f.label == "repeated":
         if is_message(f.ptype, message_names):
@@ -896,17 +892,13 @@ fn map_value_zero(vtype: String, message_names: List[String], enum_names: List[S
 fn decode_map_field(mf: MapField, first: Bool, message_names: List[String], enum_names: List[String]) -> List[String]:
     out: List[String] := []
     num := "{mf.number}"
-    mut keyword := "elif"
-    if first:
-        keyword = "if"
+    keyword := if first: "if" else: "elif"
     # per-field binding names, same reason as in encode_map.
     er := "er_{mf.name}"
     et := "et_{mf.name}"
     mk := "mk_{mf.name}"
     mv := "mv_{mf.name}"
-    mut key_zero := "0"
-    if mf.key_type == "string":
-        key_zero = "\"\""
+    key_zero := if mf.key_type == "string": "\"\"" else: "0"
     kread := read_method(mf.key_type, enum_names)
     value_zero := map_value_zero(mf.value_type, message_names, enum_names)
     out.push("        {keyword} tag.field == {num}:")
@@ -994,9 +986,7 @@ fn decode_oneof_field(ename: String, oname: String, f: Field, first: Bool, messa
     out: List[String] := []
     num := "{f.number}"
     variant := camel(f.name)
-    mut keyword := "elif"
-    if first:
-        keyword = "if"
+    keyword := if first: "if" else: "elif"
     out.push("        {keyword} tag.field == {num}:")
     if is_message(f.ptype, message_names):
         tn := simple_name(f.ptype)
@@ -1181,9 +1171,7 @@ fn gen_client_recv_lines(svc: Service, rpc: Rpc) -> List[String]:
 fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
     q := "\""
-    mut svc_path := svc.name
-    if pkg != "":
-        svc_path = "{pkg}.{svc.name}"
+    svc_path := if pkg != "": "{pkg}.{svc.name}" else: svc.name
 
     for rpc in svc.rpcs:
         handle := "{svc.name}{rpc.name}Call"
@@ -1314,9 +1302,7 @@ fn gen_service_lines(svc: Service, pkg: String) -> List[String]:
 fn gen_server_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
     q := "\""
-    mut svc_path := svc.name
-    if pkg != "":
-        svc_path = "{pkg}.{svc.name}"
+    svc_path := if pkg != "": "{pkg}.{svc.name}" else: svc.name
     if svc.rpcs.len() == 0:
         return out
 
@@ -1355,9 +1341,7 @@ fn gen_server_lines(svc: Service, pkg: String) -> List[String]:
             out.push("        decoded := decode_{req}(request)")
             out.push("        if decoded.is_err:")
             out.push("            fail grpc.GrpcError(status: grpc.GRPC_INVALID_ARGUMENT, message: {q}grpc: decode {req} failed{q})")
-        mut arg := "decoded.ok"
-        if rpc.client_streaming:
-            arg = "requests"
+        arg := if rpc.client_streaming: "requests" else: "decoded.ok"
         if rpc.server_streaming:
             out.push("        replies := handle_{rpc.name}({arg})!")
             out.push("        mut framed: List[Bytes] := []")
@@ -1437,9 +1421,7 @@ fn stream_handler_type(svc: Service, rpc: Rpc) -> String:
 fn gen_streaming_server_lines(svc: Service, pkg: String) -> List[String]:
     out: List[String] := []
     q := "\""
-    mut svc_path := svc.name
-    if pkg != "":
-        svc_path = "{pkg}.{svc.name}"
+    svc_path := if pkg != "": "{pkg}.{svc.name}" else: svc.name
     if svc.rpcs.len() == 0:
         return out
 

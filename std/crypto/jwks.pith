@@ -117,10 +117,8 @@ fn der_length(into: ByteBuffer, length: Int):
 
 fn pow_256(exponent: Int) -> Int:
     mut out := 1
-    mut i := 0
-    while i < exponent:
+    for i in 0..exponent:
         out = out * 256
-        i += 1
     return out
 
 # one der INTEGER holding a big-endian unsigned value. der wants the shortest
@@ -175,7 +173,7 @@ fn padded(value: Bytes, width: Int) -> Bytes!:
     if value.len() == width:
         return value
     if value.len() > width:
-        fail "jwks key coordinate is longer than " + width.to_string() + " bytes"
+        fail "jwks key coordinate is longer than {width} bytes"
     out := bytes.buffer_with_capacity(width)
     defer out.free()
     mut i := value.len()
@@ -228,7 +226,7 @@ fn read_key(node: Int) -> Key!:
     if algorithm == jwt.RS256 or algorithm == jwt.PS256:
         modulus := decode_member(node, "n", kid)!
         if modulus.len() < MIN_MODULUS_BYTES or modulus.len() > MAX_MODULUS_BYTES:
-            fail "jwks key '" + kid + "' has a modulus of " + modulus.len().to_string() + " bytes, outside what this verifier accepts"
+            fail "jwks key '{kid}' has a modulus of {modulus.len()} bytes, outside what this verifier accepts"
         exponent := decode_member(node, "e", kid)!
         if exponent.len() == 0 or exponent.len() > MAX_EXPONENT_BYTES:
             fail "jwks key '" + kid + "' has an out-of-range exponent"
@@ -253,7 +251,7 @@ fn read_key(node: Int) -> Key!:
         return Key(kid, algorithm, bytes.from_string_utf8(chr(4)).concat(x).concat(y))
     ed := decode_member(node, "x", kid)!
     if ed.len() != ED25519_KEY_LEN:
-        fail "jwks key '" + kid + "' is not a " + ED25519_KEY_LEN.to_string() + " byte ed25519 key"
+        fail "jwks key '{kid}' is not a {ED25519_KEY_LEN} byte ed25519 key"
     return Key(kid, algorithm, ed)
 
 # read a jwks document. keys this module cannot verify with are skipped
@@ -267,7 +265,7 @@ fn read_key(node: Int) -> Key!:
 # happen to line up.
 pub fn parse(document: String) -> KeySet!:
     if document.len() == 0 or document.len() > MAX_DOCUMENT_BYTES:
-        fail "a jwks document is empty or longer than " + MAX_DOCUMENT_BYTES.to_string() + " bytes"
+        fail "a jwks document is empty or longer than {MAX_DOCUMENT_BYTES} bytes"
     scope := json.open_scope()
     defer json.close_scope(scope)
 
@@ -279,7 +277,7 @@ pub fn parse(document: String) -> KeySet!:
         fail "a jwks document has a keys array"
     count := json.array_len(array)
     if count > MAX_KEYS:
-        fail "a jwks document with more than " + MAX_KEYS.to_string() + " keys is refused"
+        fail "a jwks document with more than {MAX_KEYS} keys is refused"
 
     mut out: List[Key] := []
     mut i := 0
@@ -541,14 +539,14 @@ fn fetch(jwks_url: String, wait_ms: Int, limit: Int) -> String!:
     sent := send_jwks_request(target, request_path, wait_ms, limit)
     if sent.is_err:
         if sent.err.contains("exceeds"):
-            fail "the jwks endpoint answered with a body over the " + limit.to_string() + " byte cap"
+            fail "the jwks endpoint answered with a body over the {limit} byte cap"
         fail sent.err
     resp := sent.ok
     if resp.status != 200:
-        fail "the jwks endpoint answered " + resp.status.to_string()
+        fail "the jwks endpoint answered {resp.status}"
     body := resp.body_bytes()
     if body.len() > limit:
-        fail "the jwks endpoint answered with " + body.len().to_string() + " bytes, over the " + limit.to_string() + " byte cap"
+        fail "the jwks endpoint answered with {body.len()} bytes, over the {limit} byte cap"
     text := body.to_string_utf8()
     if text.is_err:
         fail "the jwks endpoint answered with something that is not utf-8"

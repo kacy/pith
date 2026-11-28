@@ -45,10 +45,10 @@ fn ir_take_match_pin(subj_r: Int) -> String:
     if slot.len() == 0:
         return ""
     old_r := ir_reg()
-    ir_emit("load " + old_r.to_string() + " " + slot)
+    ir_emit("load {old_r} {slot}")
     ir_rc_release_reg(old_r, kind)
     ir_rc_retain_reg(subj_r, kind)
-    ir_emit("store " + slot + " " + subj_r.to_string())
+    ir_emit("store {slot} {subj_r}")
     return slot
 
 # drop the pin at the match's merge and clear the slot, so the exit cleanup
@@ -57,11 +57,11 @@ fn ir_release_match_pin(slot: String, kind: String):
     if slot.len() == 0:
         return
     held_r := ir_reg()
-    ir_emit("load " + held_r.to_string() + " " + slot)
+    ir_emit("load {held_r} {slot}")
     ir_rc_release_reg(held_r, kind)
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
-    ir_emit("store " + slot + " " + zero_r.to_string())
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("store {slot} {zero_r}")
 
 # emit the pattern test, bindings, optional guard, and subject-release/alias-track
 # entry for one match arm; returns the fall-through label for the next arm.
@@ -69,13 +69,13 @@ fn ir_emit_match_arm_enter(arm: IrMatchArm, subj_r: Int, subj_type: String, subj
     cond_r := ir_emit_match_cond(arm.pat_idx, subj_r)
     cand_l := ir_label()
     next_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + cand_l + " " + next_l)
+    ir_emit("brif {cond_r} {cand_l} {next_l}")
     ir_emit_label(cand_l)
     ir_emit_match_bindings(arm.pat_idx, subj_r, subj_type)
     if arm.guard_idx >= 0:
         g_r := hooks.emit_expr(arm.guard_idx)
         body_l := ir_label()
-        ir_emit("brif " + g_r.to_string() + " " + body_l + " " + next_l)
+        ir_emit("brif {g_r} {body_l} {next_l}")
         ir_emit_label(body_l)
     # the subject dies here: this arm has bound (and counted) what it needs,
     # no later arm's condition runs on this path, and released after the guard
@@ -231,7 +231,7 @@ fn ir_emit_payload_slot(subj_r: Int, i: Int, kinds: List[String], name: String) 
     if i < kinds.len():
         kind = kinds[i]
     slot_r := ir_reg()
-    ir_emit("field " + slot_r.to_string() + " " + subj_r.to_string() + " " + ((i + 1) * 8).to_string() + " " + kind + " " + name)
+    ir_emit("field {slot_r} {subj_r} {(i + 1) * 8} {kind} {name}")
     return slot_r
 
 # the rc kind a match may release its subject with once an arm is taken, or
@@ -292,7 +292,7 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
     pat := get_node(pat_idx)
     if pat.kind == "pat_wildcard":
         r := ir_reg()
-        ir_emit("iconst " + r.to_string() + " 1")
+        ir_emit("iconst {r} 1")
         return r
     if pat.kind == "pat_binding":
         # on an optional subject a binding matches only the some case
@@ -301,29 +301,29 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         if subj_info.kind == "optional":
             return ir_optional_flag_field(subj_r)
         r := ir_reg()
-        ir_emit("iconst " + r.to_string() + " 1")
+        ir_emit("iconst {r} 1")
         return r
     if pat.kind == "pat_none":
         flag_r := ir_optional_flag_field(subj_r)
         zero_r := ir_reg()
-        ir_emit("iconst " + zero_r.to_string() + " 0")
+        ir_emit("iconst {zero_r} 0")
         r := ir_reg()
-        ir_emit("eq " + r.to_string() + " " + flag_r.to_string() + " " + zero_r.to_string())
+        ir_emit("eq {r} {flag_r} {zero_r}")
         return r
     if pat.kind == "pat_int":
         lit_r := ir_emit_int_literal(pat)
         r := ir_reg()
-        ir_emit("eq " + r.to_string() + " " + subj_r.to_string() + " " + lit_r.to_string())
+        ir_emit("eq {r} {subj_r} {lit_r}")
         return r
     if pat.kind == "pat_bool":
         lit_r := ir_emit_bool_literal(pat)
         r := ir_reg()
-        ir_emit("eq " + r.to_string() + " " + subj_r.to_string() + " " + lit_r.to_string())
+        ir_emit("eq {r} {subj_r} {lit_r}")
         return r
     if pat.kind == "pat_float":
         lit_r := ir_emit_float_literal(pat)
         r := ir_reg()
-        ir_emit("eq " + r.to_string() + " " + subj_r.to_string() + " " + lit_r.to_string())
+        ir_emit("eq {r} {subj_r} {lit_r}")
         return r
     if pat.kind == "pat_string":
         lit_r := ir_emit_string_literal(pat)
@@ -336,17 +336,17 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         if ir_struct_field_index_lookup.contains_key(key):
             enum_name := ir_variant_enum_name(key)
             lit_r := ir_reg()
-            ir_emit("iconst " + lit_r.to_string() + " " + ir_struct_field_index_lookup[key])
+            ir_emit("iconst {lit_r} {ir_struct_field_index_lookup[key]}")
             if ir_boxed_enums.contains_key(enum_name):
                 # boxed enum: the subject is a pointer; compare the stored tag,
                 # then fold in any payload sub-patterns that can fail
                 tag_r := ir_reg()
-                ir_emit("field " + tag_r.to_string() + " " + subj_r.to_string() + " 0 int __enum_tag")
-                ir_emit("eq " + r.to_string() + " " + tag_r.to_string() + " " + lit_r.to_string())
+                ir_emit("field {tag_r} {subj_r} 0 int __enum_tag")
+                ir_emit("eq {r} {tag_r} {lit_r}")
                 return ir_emit_variant_payload_conds(pat_idx, subj_r, r)
-            ir_emit("eq " + r.to_string() + " " + subj_r.to_string() + " " + lit_r.to_string())
+            ir_emit("eq {r} {subj_r} {lit_r}")
             return r
-        ir_emit("iconst " + r.to_string() + " 0")
+        ir_emit("iconst {r} 0")
         return r
     if pat.kind == "pat_range":
         # lo <= subject and subject <= hi ("incl") or < hi ("excl"), compared
@@ -354,18 +354,16 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         lo_r := ir_emit_int_literal(get_node(pat.children[0]))
         hi_r := ir_emit_int_literal(get_node(pat.children[1]))
         subject_name := get_type_name(c_get_expr_type(pat_idx))
-        mut cmp := ""
-        if subject_name == "UInt" or subject_name == "UInt64":
-            cmp = "u"
+        cmp := if subject_name == "UInt" or subject_name == "UInt64": "u" else: ""
         lo_ok := ir_reg()
-        ir_emit(cmp + "gte " + lo_ok.to_string() + " " + subj_r.to_string() + " " + lo_r.to_string())
+        ir_emit("{cmp}gte {lo_ok} {subj_r} {lo_r}")
         hi_ok := ir_reg()
         if pat.value == "incl":
-            ir_emit(cmp + "lte " + hi_ok.to_string() + " " + subj_r.to_string() + " " + hi_r.to_string())
+            ir_emit("{cmp}lte {hi_ok} {subj_r} {hi_r}")
         else:
-            ir_emit(cmp + "lt " + hi_ok.to_string() + " " + subj_r.to_string() + " " + hi_r.to_string())
+            ir_emit("{cmp}lt {hi_ok} {subj_r} {hi_r}")
         r := ir_reg()
-        ir_emit("and " + r.to_string() + " " + lo_ok.to_string() + " " + hi_ok.to_string())
+        ir_emit("and {r} {lo_ok} {hi_ok}")
         return r
     if pat.kind == "pat_or":
         # matches when any alternative matches.
@@ -374,7 +372,7 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         while k < pat.children.len():
             alt_r := ir_emit_match_cond(pat.children[k], subj_r)
             or_r := ir_reg()
-            ir_emit("or " + or_r.to_string() + " " + acc_r.to_string() + " " + alt_r.to_string())
+            ir_emit("or {or_r} {acc_r} {alt_r}")
             acc_r = or_r
             k += 1
         return acc_r
@@ -383,52 +381,46 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         # pattern machinery; bindings and wildcards match anything
         elems := ir_match_tuple_element_kinds(pat_idx, pat.children.len())
         acc_r := ir_reg()
-        ir_emit("iconst " + acc_r.to_string() + " 1")
+        ir_emit("iconst {acc_r} 1")
         mut out_r := acc_r
         for sub_idx, i in pat.children:
             if not ir_pattern_is_refutable(sub_idx):
                 continue
             elem_r := ir_reg()
-            ir_emit("field " + elem_r.to_string() + " " + subj_r.to_string() + " " + (i * 8).to_string() + " " + elems[i] + " __t" + i.to_string())
+            ir_emit("field {elem_r} {subj_r} {i * 8} {elems[i]} __t{i}")
             sub_r := ir_emit_match_cond(sub_idx, elem_r)
             and_r := ir_reg()
-            ir_emit("and " + and_r.to_string() + " " + out_r.to_string() + " " + sub_r.to_string())
+            ir_emit("and {and_r} {out_r} {sub_r}")
             out_r = and_r
         return out_r
     r := ir_reg()
-    ir_emit("iconst " + r.to_string() + " 0")
+    ir_emit("iconst {r} 0")
     return r
 
 ## element kinds for a tuple-pattern subject.
 pub fn ir_match_tuple_element_kinds(pat_idx: Int, count: Int) -> List[String]:
     mut out: List[String] := []
     info := get_type_info(ir_pattern_tid(pat_idx, ir_match_subject_tid))
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         if info.kind == "tuple" and i < info.elements.len():
             out.push(ir_type_from_tid(info.elements[i]))
         else:
             out.push("unknown")
-        i += 1
     return out
 
 ## the enum a variant pattern name belongs to, or "".
 pub fn ir_variant_enum_name(variant_key: String) -> String:
-    mut i := 0
-    while i < variant_key.len():
+    for i in 0..variant_key.len():
         if variant_key[i] == ".":
             return variant_key.substring(0, i)
-        i += 1
     return variant_key
 
 # the variant a pattern key names ("Opt.Some" -> "Some"), or the key
 # itself when it carries no dot.
 fn ir_variant_pattern_variant_name(variant_key: String) -> String:
-    mut i := 0
-    while i < variant_key.len():
+    for i in 0..variant_key.len():
         if variant_key[i] == ".":
             return variant_key.substring(i + 1, variant_key.len())
-        i += 1
     return variant_key
 
 # whether an emission kind is a leftover type-parameter name, not a
@@ -502,10 +494,10 @@ pub fn ir_emit_variant_payload_conds(pat_idx: Int, subj_r: Int, tag_cond_r: Int)
         return tag_cond_r
     kinds := ir_variant_pattern_kinds(pat_idx)
     temp := ir_new_temp_name("variant_match")
-    ir_emit("store " + temp + " " + tag_cond_r.to_string())
+    ir_emit("store {temp} {tag_cond_r}")
     test_l := ir_label()
     done_l := ir_label()
-    ir_emit("brif " + tag_cond_r.to_string() + " " + test_l + " " + done_l)
+    ir_emit("brif {tag_cond_r} {test_l} {done_l}")
     ir_emit_label(test_l)
     mut acc_r := tag_cond_r
     for sub_idx, i in pat.children:
@@ -513,13 +505,13 @@ pub fn ir_emit_variant_payload_conds(pat_idx: Int, subj_r: Int, tag_cond_r: Int)
             slot_r := ir_emit_payload_slot(subj_r, i, kinds, "__payload")
             cond_r := ir_emit_match_cond(sub_idx, slot_r)
             and_r := ir_reg()
-            ir_emit("and " + and_r.to_string() + " " + acc_r.to_string() + " " + cond_r.to_string())
+            ir_emit("and {and_r} {acc_r} {cond_r}")
             acc_r = and_r
-    ir_emit("store " + temp + " " + acc_r.to_string())
+    ir_emit("store {temp} {acc_r}")
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp)
+    ir_emit("load {r} {temp}")
     return r
 
 # give a match binding its own count on an rc payload: release whatever the
@@ -538,7 +530,7 @@ fn ir_bind_owned_rc_payload(name: String, value_r: Int, kind: String):
         return
     if not ir_untracked_rc_binds.contains(name):
         old_r := ir_reg()
-        ir_emit("load " + old_r.to_string() + " " + name)
+        ir_emit("load {old_r} {name}")
         ir_rc_release_reg(old_r, rc_kind)
     ir_rc_retain_reg(value_r, rc_kind)
 
@@ -564,17 +556,15 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
         # different payload slots, so each alternative re-tests its own
         # condition and binds from its own shape
         done_l := ir_label()
-        mut k := 0
-        while k < pat.children.len():
+        for k in 0..pat.children.len():
             cond_r := ir_emit_match_cond(pat.children[k], subj_r)
             bind_l := ir_label()
             next_l := ir_label()
-            ir_emit("brif " + cond_r.to_string() + " " + bind_l + " " + next_l)
+            ir_emit("brif {cond_r} {bind_l} {next_l}")
             ir_emit_label(bind_l)
             ir_emit_pattern_bindings(pat.children[k], subj_r, subj_type, counted)
             ir_emit("jmp " + done_l)
             ir_emit_label(next_l)
-            k += 1
         ir_emit_label(done_l)
         return
     if pat.kind == "pat_tuple":
@@ -583,7 +573,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
             sub := get_node(sub_idx)
             if sub.kind == "pat_binding":
                 elem_r := ir_reg()
-                ir_emit("field " + elem_r.to_string() + " " + subj_r.to_string() + " " + (i * 8).to_string() + " " + elems[i] + " " + sub.value)
+                ir_emit("field {elem_r} {subj_r} {i * 8} {elems[i]} {sub.value}")
                 if counted:
                     ir_bind_owned_rc_payload(sub.value, elem_r, elems[i])
                 else:
@@ -591,10 +581,10 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 ir_var_regs.insert(sub.value, elem_r)
                 if elems[i] != "unknown":
                     ir_var_types.insert(sub.value, elems[i])
-                ir_emit("store " + sub.value + " " + elem_r.to_string())
+                ir_emit("store {sub.value} {elem_r}")
             elif ir_pattern_binds_names(sub_idx):
                 elem_r := ir_reg()
-                ir_emit("field " + elem_r.to_string() + " " + subj_r.to_string() + " " + (i * 8).to_string() + " " + elems[i] + " __t" + i.to_string())
+                ir_emit("field {elem_r} {subj_r} {i * 8} {elems[i]} __t{i}")
                 ir_emit_pattern_bindings(sub_idx, elem_r, elems[i], counted)
         return
     if pat.kind == "pat_binding":
@@ -607,13 +597,13 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
             if inner_kind.len() > 0:
                 ir_var_types.insert(pat.value, inner_kind)
             ir_bind_owned_rc_payload(pat.value, inner_r, inner_kind)
-            ir_emit("store " + pat.value + " " + inner_r.to_string())
+            ir_emit("store {pat.value} {inner_r}")
             return
         ir_var_regs.insert(pat.value, subj_r)
         if subj_type.len() > 0:
             ir_var_types.insert(pat.value, subj_type)
         ir_bind_uncounted_view(pat.value)
-        ir_emit("store " + pat.value + " " + subj_r.to_string())
+        ir_emit("store {pat.value} {subj_r}")
     if pat.kind == "pat_variant" and pat.children.len() > 0:
         kinds := ir_variant_pattern_kinds(pat_idx)
         for sub_idx, i in pat.children:
@@ -627,7 +617,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 ir_var_regs.insert(sub.value, slot_r)
                 if kind != "unknown":
                     ir_var_types.insert(sub.value, kind)
-                ir_emit("store " + sub.value + " " + slot_r.to_string())
+                ir_emit("store {sub.value} {slot_r}")
             elif ir_pattern_binds_names(sub_idx):
                 mut kind := "unknown"
                 if i < kinds.len():
@@ -645,7 +635,7 @@ pub fn ir_emit_match_arm_body(body_idx: Int, result_temp: String, hooks: IrEmitH
     if body.kind == "body" and body.children.len() > 0:
         expr_idx = body.children[0]
     val_r := hooks.emit_value(expr_idx)
-    ir_emit("store " + result_temp + " " + val_r.to_string())
+    ir_emit("store {result_temp} {val_r}")
     ir_last_was_ret = false
 
 ## lower an if used as an expression: evaluate the first branch whose condition
@@ -657,10 +647,10 @@ pub fn ir_emit_if_expr(node: Node, hooks: IrEmitHooks) -> Int:
     cond_r := hooks.emit_expr(node.children[0])
     then_l := ir_label()
     mut next_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + then_l + " " + next_l)
+    ir_emit("brif {cond_r} {then_l} {next_l}")
     ir_emit_label(then_l)
     then_r := hooks.emit_value(node.children[1])
-    ir_emit("store " + result_temp + " " + then_r.to_string())
+    ir_emit("store {result_temp} {then_r}")
     ir_emit("jmp " + end_l)
     ir_emit_label(next_l)
     mut i := 2
@@ -669,18 +659,18 @@ pub fn ir_emit_if_expr(node: Node, hooks: IrEmitHooks) -> Int:
         branch_cond_r := hooks.emit_expr(branch.children[0])
         body_l := ir_label()
         after_l := ir_label()
-        ir_emit("brif " + branch_cond_r.to_string() + " " + body_l + " " + after_l)
+        ir_emit("brif {branch_cond_r} {body_l} {after_l}")
         ir_emit_label(body_l)
         branch_r := hooks.emit_value(branch.children[1])
-        ir_emit("store " + result_temp + " " + branch_r.to_string())
+        ir_emit("store {result_temp} {branch_r}")
         ir_emit("jmp " + end_l)
         ir_emit_label(after_l)
         i += 1
     else_r := hooks.emit_value(node.children[node.children.len() - 1])
-    ir_emit("store " + result_temp + " " + else_r.to_string())
+    ir_emit("store {result_temp} {else_r}")
     ir_emit_label(end_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + result_temp)
+    ir_emit("load {r} {result_temp}")
     return r
 
 ## lower a match used as an expression. hooks.emit_value emits an arm's value
@@ -715,13 +705,13 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alia
     if alias_release.len() > 0:
         alias_free(subj_r, alias_release)
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
-    ir_emit("store " + result_temp + " " + zero_r.to_string())
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("store {result_temp} {zero_r}")
     ir_emit_label(end_l)
     ir_release_match_pin(pin_slot, pin_kind)
     ir_match_leave(saved_subj_tid)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + result_temp)
+    ir_emit("load {r} {result_temp}")
     return r
 
 ## the tail match node of a function body, or -1.

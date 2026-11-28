@@ -154,13 +154,11 @@ fn id_bytes(hex: String, width: Int) -> Bytes:
         return decoded
     # normalize to exactly `width` bytes: copy what we have, zero-pad the rest.
     buf := bytes.buffer_with_capacity(width)
-    mut i := 0
-    while i < width:
+    for i in 0..width:
         if i < decoded.len():
             buf.write_byte(decoded[i]) catch 0
         else:
             buf.write_byte(0) catch 0
-        i += 1
     out := buf.bytes()
     buf.free()
     return out
@@ -525,8 +523,7 @@ fn post_signal(cfg: Target, signal_path: String, body: Bytes) -> http.HttpRespon
 # off and retries until the policy's attempts are exhausted; a permanent rejection (any
 # other 4xx) is dropped immediately. never propagates, so callers keep running.
 fn post_with_retry(cfg: Target, signal_path: String, body: Bytes) -> Bool:
-    mut attempt := 0
-    while attempt < EXPORT_RETRY.attempts:
+    for attempt in 0..EXPORT_RETRY.attempts:
         result := post_signal(cfg, signal_path, body)
         last_attempt := attempt + 1 >= EXPORT_RETRY.attempts
         if result.is_err:
@@ -544,7 +541,6 @@ fn post_with_retry(cfg: Target, signal_path: String, body: Bytes) -> Bool:
             if last_attempt:
                 return false
             time.delay(EXPORT_RETRY.delay_with_hint_ms(attempt + 1, retry_after_ms(result.ok)))
-        attempt += 1
     return false
 
 # --- export over OTLP/grpc ---------------------------------------------------
@@ -592,8 +588,7 @@ fn grpc_export_attempt(cfg: Target, full_method: String, body: Bytes) -> Int:
 fn export_over_grpc(cfg: Target, full_method: String, body: Bytes) -> Bool!:
     if not cfg.use_tls:
         fail "otlp: grpc transport requires tls (h2c cleartext is unsupported); use an https endpoint or http/protobuf"
-    mut attempt := 0
-    while attempt < EXPORT_RETRY.attempts:
+    for attempt in 0..EXPORT_RETRY.attempts:
         status := grpc_export_attempt(cfg, full_method, body)
         if status == grpc.GRPC_OK:
             return true
@@ -601,7 +596,6 @@ fn export_over_grpc(cfg: Target, full_method: String, body: Bytes) -> Bool!:
         if last_attempt or not grpc_is_retryable(status):
             return false
         time.delay(EXPORT_RETRY.delay_ms(attempt + 1))
-        attempt += 1
     return false
 
 # --- export dispatch --------------------------------------------------------

@@ -4,12 +4,12 @@
 # consolidates ir_type_helpers, ir_struct_layouts, ir_struct_registry, and
 # ir_method_tables onto ir_state without any *_with_state trampolines.
 
-from ast import get_node, Node
+from ast import get_node, Node, strip_generic_params
 from checker import c_get_expr_type, c_is_interface_value_type
-from types import TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
+from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds
+from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -44,25 +44,23 @@ pub fn ir_resolve_type_hint(type_name: String) -> String:
         return "int"
     if resolved == "Float":
         return "float"
-    if resolved.contains("List[String]"):
+    if resolved == "List[String]":
         return "list_string"
-    if resolved.contains("List[") or resolved == "List":
+    if resolved.starts_with("List[") or resolved == "List":
         return "list"
-    if resolved.contains("Map[Int,") or resolved.contains("Map[Int, "):
+    if resolved.starts_with("Map[Int,") or resolved.starts_with("Map[Int "):
         return "map_int"
-    if resolved.contains("Map[") or resolved == "Map":
+    if resolved.starts_with("Map[") or resolved == "Map":
         return "map"
-    if resolved.contains("Set[Int]") or resolved.contains("Set[UInt]") or resolved.contains("Set[Int8]") or resolved.contains("Set[Int16]") or resolved.contains("Set[Int32]") or resolved.contains("Set[Int64]") or resolved.contains("Set[UInt8]") or resolved.contains("Set[UInt16]") or resolved.contains("Set[UInt32]") or resolved.contains("Set[UInt64]"):
+    if resolved == "Set[Int]" or resolved == "Set[UInt]" or resolved == "Set[Int8]" or resolved == "Set[Int16]" or resolved == "Set[Int32]" or resolved == "Set[Int64]" or resolved == "Set[UInt8]" or resolved == "Set[UInt16]" or resolved == "Set[UInt32]" or resolved == "Set[UInt64]":
         return "set_int"
-    if resolved.contains("Set[") or resolved == "Set":
+    if resolved.starts_with("Set[") or resolved == "Set":
         return "set"
-    if resolved.contains("Channel[") or resolved == "Channel":
+    if resolved.starts_with("Channel[") or resolved == "Channel":
         return "channel"
-    if resolved.contains("Task[") or resolved == "Task":
+    if resolved.starts_with("Task[") or resolved == "Task":
         return "task"
-    mut base := resolved
-    if base.contains("["):
-        base = base.substring(0, base.index_of("["))
+    base := strip_generic_params(resolved)
     if ir_struct_names.contains_key(base):
         return base
     mut iface_name := resolved
@@ -356,21 +354,15 @@ pub fn ir_unary_expr_type(node: Node) -> String:
 
 ## strip type arguments: Box[Int] and Box share one layout.
 pub fn ir_struct_base_name(sname: String) -> String:
-    if sname.len() == 0:
-        return sname
-    bracket := sname.index_of("[")
-    if bracket >= 0:
-        return sname.substring(0, bracket)
-    return sname
+    return strip_generic_params(sname)
 
 ## resolve a struct annotation name to its registered layout key.
 pub fn ir_struct_layout_name(struct_name: String) -> String:
     if ir_struct_names.contains_key(struct_name):
         return struct_name
-    if struct_name.contains("["):
-        base_name := struct_name.substring(0, struct_name.index_of("["))
-        if ir_struct_names.contains_key(base_name):
-            return base_name
+    base_name := strip_generic_params(struct_name)
+    if base_name != struct_name and ir_struct_names.contains_key(base_name):
+        return base_name
     return struct_name
 
 ## number of fields/slots in a registered struct layout, or 0 when unknown.
@@ -403,7 +395,8 @@ pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> Str
         return ir_struct_field_lookup[key]
     return ""
 
-fn ir_struct_resolve_type_node(type_idx: Int) -> String:
+## resolve a type annotation AST node without generic substitution.
+pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
     type_node := get_node(ir_alias_target_node(type_idx))
     if type_node.kind == "type":
         return ir_resolve_type_hint(type_node.value)
@@ -415,7 +408,7 @@ fn ir_struct_resolve_type_node(type_idx: Int) -> String:
     if type_node.kind == "optional_type" and type_node.children.len() > 0:
         return "tuple"
     if type_node.kind == "result_type" and type_node.children.len() > 0:
-        inner_type := ir_struct_resolve_type_node(type_node.children[0])
+        inner_type := ir_resolve_plain_type_node(type_node.children[0])
         return ir_resolve_result_type_kind(inner_type)
     if type_node.kind == "fn_type":
         return "closure"
@@ -436,7 +429,7 @@ pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> 
             continue
         if current_index == field_index:
             if field_node.children.len() > 0:
-                return ir_struct_resolve_type_node(field_node.children[0])
+                return ir_resolve_plain_type_node(field_node.children[0])
             return ""
         current_index = current_index + 1
     return ""
@@ -444,17 +437,17 @@ pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> 
 ## map an emission kind back to its primitive or struct type id, or -1.
 pub fn ir_field_kind_tid(kind: String) -> Int:
     if kind == "int":
-        return 0
+        return TID_INT
     if kind == "float":
-        return 2
+        return TID_FLOAT
     if kind == "bool":
-        return 3
+        return TID_BOOL
     if kind == "string":
-        return 4
+        return TID_STRING
     if kind == "bytes":
-        return 5
+        return TID_BYTES
     if kind == "void":
-        return 6
+        return TID_VOID
     if ir_struct_names.contains_key(kind):
         return lookup_type_id(kind)
     return 0 - 1
@@ -546,18 +539,6 @@ pub fn ir_rc_kind(type_hint: String) -> String:
     tid := lookup_declared_type_id(bare)
     if tid >= 0 and get_type_info(tid).kind == "struct":
         return "struct"
-    return ""
-
-## struct name returned by well-known compiler/struct constructors, or "".
-pub fn ir_known_struct_return_type(fname: String) -> String:
-    if ir_struct_names.contains_key(fname):
-        return fname
-    if fname == "get_node":
-        return "Node"
-    if fname == "advance_token" or fname == "expect":
-        return "Token"
-    if fname == "ti_primitive" or fname == "ti_struct" or fname == "ti_enum" or fname == "ti_function" or fname == "ti_optional" or fname == "ti_result" or fname == "ti_tuple" or fname == "ti_list" or fname == "ti_map" or fname == "ti_set" or fname == "ti_task" or fname == "ti_channel" or fname == "get_type_info":
-        return "TypeInfo"
     return ""
 
 ## boxed-enum name for an equality node, or "" when neither side is a boxed enum.
@@ -665,12 +646,7 @@ pub fn ir_sanitize_symbol(name: String) -> String:
 
 ## drop `[T]` type arguments from a type name.
 pub fn ir_strip_type_args(name: String) -> String:
-    mut i := 0
-    while i < name.len():
-        if name[i] == "[":
-            return name.substring(0, i)
-        i = i + 1
-    return name
+    return strip_generic_params(name)
 
 ## look up a declared function's recorded return-type hint, or "unknown".
 pub fn ir_lookup_func_return(full_name: String, base_name: String) -> String:
@@ -708,17 +684,7 @@ pub fn ir_lookup_specialized_method(type_name: String, method_name: String) -> S
     key := ir_impl_method_key(type_name, method_name)
     if ir_impl_method_specializations.contains_key(key) == false:
         return ""
-    name := ir_impl_method_specializations[key]
-    base_type := ir_strip_type_args(type_name)
-    base_key := ir_impl_method_key(base_type, method_name)
-    if ir_impl_methods.contains_key(base_key):
-        base_full := ir_impl_methods[base_key]
-        expected_base := base_type + "_" + method_name
-        if base_full.len() > expected_base.len() and base_full.ends_with(expected_base):
-            prefix := base_full.substring(0, base_full.len() - expected_base.len())
-            if name.starts_with(prefix) == false:
-                return prefix + name
-    return name
+    return ir_impl_method_specializations[key]
 
 ## register one generic-method specialization symbol under its instance key.
 pub fn ir_register_one_specialized_method_name(method_node: Node, base_impl_type: String, instance_type: String, arg_names: List[String]):
@@ -726,16 +692,8 @@ pub fn ir_register_one_specialized_method_name(method_node: Node, base_impl_type
     mut suffix := ""
     for an in arg_names:
         suffix = suffix + "_" + ir_sanitize_symbol(an)
-    full_name := base_impl_type + suffix + "_" + orig_name
+    full_name := ir_local_sym(base_impl_type + suffix + "_" + orig_name)
     method_key := ir_impl_method_key(instance_type, orig_name)
     if ir_impl_method_specializations.contains_key(method_key):
         return
-    base_key := ir_impl_method_key(base_impl_type, orig_name)
-    expected_base_sym := base_impl_type + "_" + orig_name
-    mut prefixed_full := full_name
-    if ir_impl_methods.contains_key(base_key):
-        base_sym := ir_impl_methods[base_key]
-        if base_sym.len() > expected_base_sym.len() and base_sym.ends_with(expected_base_sym):
-            prefix_len := base_sym.len() - expected_base_sym.len()
-            prefixed_full = base_sym.substring(0, prefix_len) + full_name
-    ir_impl_method_specializations.insert(method_key, prefixed_full)
+    ir_impl_method_specializations.insert(method_key, full_name)

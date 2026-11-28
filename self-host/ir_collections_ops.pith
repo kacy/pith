@@ -6,7 +6,7 @@
 from ast import get_node, Node
 from ir_builder import ir_emit, ir_reg, ir_label, ir_str
 from ir_state import ir_map_value_types, ir_result_reg_funcs
-from ir_primitives import ir_emit_call_text_raw, ir_emit_call0_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_ret_known_err_box, ir_emit_registered_rcall_boxed_into
+from ir_primitives import ir_emit_call_text_raw, ir_emit_callc_text_raw, ir_emit_call0_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_ret_known_err_box, ir_emit_registered_rcall_boxed_into
 
 # ===========================================================================
 # Collection literal, indexing, upsert, and for-loop dispatch names
@@ -237,8 +237,10 @@ pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, res
     ir_emit("label " + body_l)
     item_r := ir_reg()
     ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    fn_r := ir_reg()
+    ir_emit("load " + fn_r.to_string() + " " + mapper_name)
     mapped_r := ir_reg()
-    ir_emit_call_text_raw(mapped_r, mapper_name, mapped_kind, 1, " " + item_r.to_string())
+    ir_emit_callc_text_raw(mapped_r, fn_r, mapped_kind, 1, " " + item_r.to_string())
     ir_emit_call2_raw(ir_reg(), "pith_list_push_value_owned", "void", result_r, mapped_r)
     ir_emit_list_loop_step(idx_name, i_r, loop_l)
     ir_emit("label " + done_l)
@@ -267,8 +269,10 @@ pub fn ir_emit_list_filter_loop(list_r: Int, ctor: String, keep_name: String, re
     ir_emit("label " + body_l)
     item_r := ir_reg()
     ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
+    fn_r := ir_reg()
+    ir_emit("load " + fn_r.to_string() + " " + keep_name)
     pred_r := ir_reg()
-    ir_emit_call_text_raw(pred_r, keep_name, "int", 1, " " + item_r.to_string())
+    ir_emit_callc_text_raw(pred_r, fn_r, "int", 1, " " + item_r.to_string())
     ir_emit("brif " + pred_r.to_string() + " " + push_l + " " + step_l)
     ir_emit("label " + push_l)
     ir_emit_call2_raw(ir_reg(), "__list_push", "void", result_r, item_r)
@@ -298,8 +302,10 @@ pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: Str
     ir_emit_call2_raw(item_r, "__list_get", elem_kind, list_r, i_r)
     acc_r := ir_reg()
     ir_emit("load " + acc_r.to_string() + " " + acc_name)
+    fn_r := ir_reg()
+    ir_emit("load " + fn_r.to_string() + " " + reducer_name)
     next_acc_r := ir_reg()
-    ir_emit_call_text_raw(next_acc_r, reducer_name, result_kind, 2, " " + acc_r.to_string() + " " + item_r.to_string())
+    ir_emit_callc_text_raw(next_acc_r, fn_r, result_kind, 2, " " + acc_r.to_string() + " " + item_r.to_string())
     ir_emit("store " + acc_name + " " + next_acc_r.to_string())
     if acc_rc.len() > 0:
         ir_rc_release_reg(acc_r, acc_rc)

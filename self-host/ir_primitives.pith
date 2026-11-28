@@ -11,7 +11,7 @@ from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from ir_state import ir_last_was_ret, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_boxed_enums, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor
+from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_boxed_enums, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor
 from ir_types import ir_is_declared_callable, ir_retkind, ir_resolve_type_hint, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
@@ -49,6 +49,17 @@ pub fn ir_emit_call3(result_reg: Int, fname: String, ret_type: String, arg0: Int
 ## emit a four-argument call.
 pub fn ir_emit_call4(result_reg: Int, fname: String, ret_type: String, arg0: Int, arg1: Int, arg2: Int, arg3: Int):
     ir_emit_call_text(result_reg, fname, ret_type, 4, " " + arg0.to_string() + " " + arg1.to_string() + " " + arg2.to_string() + " " + arg3.to_string())
+
+## emit an explicit closure call (`callc REG CLOSURE_REG RETKIND NARGS ARG...`).
+pub fn ir_emit_callc_text(result_reg: Int, closure_reg: Int, ret_type: String, arg_count: Int, arg_text: String):
+    ir_emit_callc_text_raw(result_reg, closure_reg, ir_retkind(ret_type), arg_count, arg_text)
+
+## emit an explicit closure call with an already-normalized IR retkind.
+pub fn ir_emit_callc_text_raw(result_reg: Int, closure_reg: Int, ret_kind: String, arg_count: Int, arg_text: String):
+    mut call_line := "callc " + result_reg.to_string() + " " + closure_reg.to_string() + " " + ret_kind + " " + arg_count.to_string()
+    if arg_text.len() > 0:
+        call_line = call_line + arg_text
+    ir_emit(call_line)
 
 ## emit a raw runtime call line mapped unconditionally through ir_runtime_call_name.
 pub fn ir_emit_call_text_raw(result_reg: Int, fname: String, ret_kind: String, arg_count: Int, arg_text: String):
@@ -370,6 +381,7 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
         ir_emit_call1(ir_reg(), "pith_struct_weak_release", "void", r)
 
 ## side-slot kind code for dynamically tracked mixed-kind locals (0 = uncounted).
+## numbering matches cranelift/runtime/src/child_kind.rs (slot 8 is weak, unused here).
 pub fn ir_kinded_code(kind: String) -> Int:
     if kind == "string":
         return 1
@@ -386,21 +398,21 @@ pub fn ir_kinded_code(kind: String) -> Int:
     if kind == "closure":
         return 7
     if kind == "channel":
-        return 8
-    if kind == "sync":
         return 9
+    if kind == "sync":
+        return 10
     return 0
 
 ## map a kinded-local side-slot code back to its RC kind, or "".
 pub fn ir_kinded_code_kind(code: Int) -> String:
-    kinds := ["", "string", "list", "map", "set", "bytes", "struct", "closure", "channel", "sync"]
+    kinds := ["", "string", "list", "map", "set", "bytes", "struct", "closure", "", "channel", "sync"]
     if code < 0 or code >= kinds.len():
         return ""
     return kinds[code]
 
 ## one past the highest code ir_kinded_code returns.
 pub fn ir_kinded_code_count() -> Int:
-    return 10
+    return 11
 
 ## side-slot storage name holding the RC kind code for a mixed-kind local.
 pub fn ir_kinded_tag_slot(name: String) -> String:
@@ -500,7 +512,7 @@ fn ir_emit_inner_value_eq(inner_tid: Int, a_r: Int, b_r: Int) -> Int:
     elif inner_kind == "bytes":
         ir_emit_call2(val_eq, "bytes_eq", "bool", a_r, b_r)
     elif ir_boxed_enums.contains_key(inner_name):
-        ir_emit_call2(val_eq, "__enum_eq_" + inner_name, "bool", a_r, b_r)
+        ir_emit_call2(val_eq, ir_local_sym("__enum_eq_" + inner_name), "bool", a_r, b_r)
     else:
         ir_emit("eq " + val_eq.to_string() + " " + a_r.to_string() + " " + b_r.to_string())
     return val_eq
@@ -572,7 +584,7 @@ pub fn ir_emit_optional_owned_some(value_r: Int, payload_kind: String) -> Int:
 ## attach `__opt_dtor_<payload_kind>` to an existing optional shell.
 pub fn ir_emit_optional_attach_dtor(tuple_r: Int, payload_kind: String):
     fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " __opt_dtor_" + payload_kind)
+    ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__opt_dtor_" + payload_kind))
     dr := ir_reg()
     ir_emit("call " + dr.to_string() + " pith_struct_set_dtor void 2 " + tuple_r.to_string() + " " + fr.to_string())
 
@@ -587,7 +599,7 @@ fn ir_emit_attach_result_dtor(struct_r: Int, struct_kind: String):
     if raw_name == "tuple" or not ir_struct_needs_dtor(raw_name):
         return
     fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " __dtor_" + ir_struct_base_name(raw_name))
+    ir_emit("funcref " + fr.to_string() + " " + ir_local_sym("__dtor_" + ir_struct_base_name(raw_name)))
     ir_emit("call " + ir_reg().to_string() + " pith_struct_set_dtor void 2 " + struct_r.to_string() + " " + fr.to_string())
 
 fn ir_emit_result_tuple_raw(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:

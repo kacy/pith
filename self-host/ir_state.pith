@@ -14,7 +14,7 @@
 
 from ast import Node
 from ir_builder import IrBuilderSnapshot, ir_builder_reset, ir_builder_reset_function, ir_builder_reset_registers, ir_builder_set_string_module_count, ir_builder_snapshot, ir_builder_restore, ir_builder_lines
-from ir_common import ir_push_string
+from ir_common import ir_global_storage_symbol, ir_import_target_name, ir_push_string
 
 # ===========================================================================
 # Shared lowering callback hooks
@@ -88,8 +88,17 @@ pub mut ir_storage_keepers_exported: Map[String, Bool] := {}
 pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
 ## concrete type name -> interface runtime type id (persistent across modules).
 pub mut ir_interface_type_ids: Map[String, Int] := {}
+## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
+pub mut ir_impl_method_specializations: Map[String, String] := {}
+## imported module startup initializers (`__init_globals_*` and `__cc_register_tracers_m*`)
+## collected in emission order so the entry module's `main` invokes them directly.
+pub mut ir_startup_init_funcs: List[String] := []
 
 # --- public driver configuration setters ---
+
+## clear the cross-module startup initializer list before a new combined build.
+pub fn reset_startup_init_funcs():
+    ir_startup_init_funcs = []
 
 ## declare the direct import roots and paths for the next emit_ir call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
@@ -133,6 +142,10 @@ pub mut ir_global_map_value_types: Map[String, String] := {}
 pub mut ir_global_slot_names: List[String] := []
 ## module globals declared `mut` in the current module.
 pub mut ir_mutable_global_names: Map[String, Bool] := {}
+## true when the current module emitted a runtime `__init_globals` function.
+pub mut ir_current_module_has_global_inits := false
+## bare top-level function name declared by the current module -> prefixed IR symbol.
+pub mut ir_local_func_names: Map[String, String] := {}
 
 ## type alias name -> target type text.
 pub mut ir_type_aliases: Map[String, String] := {}
@@ -180,8 +193,6 @@ pub mut ir_func_returns: Map[String, String] := {}
 pub mut ir_impl_methods: Map[String, String] := {}
 ## "Type.method" -> owning declaration checked tid.
 pub mut ir_impl_method_owner: Map[String, Int] := {}
-## "InstanceType.method" -> specialized method IR symbol.
-pub mut ir_impl_method_specializations: Map[String, String] := {}
 ## interface base name -> interface_decl AST node index.
 pub mut ir_interface_decl_index: Map[String, Int] := {}
 ## "ConcreteType.Assoc" -> bound concrete type name.
@@ -747,106 +758,174 @@ pub fn ir_reset_dtor_memo():
 pub fn ir_set_pair_return(active: Bool):
     ir_result_abi_pair_return = active
 
+## qualify a module-local function or synthesized symbol with the current
+## module's prefix (identity when emitting the entry module).
+pub fn ir_local_sym(name: String) -> String:
+    if ir_current_module_path.len() == 0:
+        return name
+    return ir_import_target_name(ir_current_module_path, name)
+
+## storage symbol for a global declared in the current module (`<mod>___g_<name>`
+## for imported modules, `__g_<name>` for the entry module).
+pub fn ir_current_global_symbol(name: String) -> String:
+    return ir_local_sym(ir_global_storage_symbol(name))
+
 ## reset all per-module state at emit_ir entry, preserving Tier 1 build config.
 pub fn ir_reset_module_state():
     ir_builder_reset()
     ir_builder_set_string_module_count(ir_module_count)
-    ir_var_regs = {}
-    ir_var_types = {}
-    ir_closure_return_kinds = {}
-    ir_local_lambda_targets = {}
-    ir_map_value_types = {}
     ir_global_kinds = {}
     ir_global_map_value_types = {}
     ir_global_slot_names = []
     ir_mutable_global_names = {}
-    ir_local_struct_names = []
-    ir_reset_dtor_memo()
-    ir_tracer_memo = {}
-    ir_tuple_dtor_sigs = []
-    ir_interface_coercion_bypass = {}
-    ir_optional_tuple_dtor_needed = false
-    ir_tuple_cascade_sigs = []
-    ir_tuple_stack_cascade_sigs = []
-    ir_kinded_release_used = false
-    ir_result_arg_release_sigs = []
-    ir_result_unshare_sigs = []
-    ir_struct_names = {}
-    ir_struct_field_lookup = {}
-    ir_struct_field_index_lookup = {}
-    ir_struct_decl_nodes = {}
-    ir_struct_drop_symbols = {}
-    ir_struct_field_default_nodes = {}
-    ir_impl_methods = {}
-    ir_impl_method_owner = {}
+    ir_current_module_has_global_inits = false
+    ir_local_func_names = {}
+    ir_type_aliases = {}
+    ir_type_alias_nodes = {}
     ir_import_renames = {}
-    ir_func_returns = {}
-    ir_func_result_ok_kinds = {}
-    ir_result_reg_funcs = {}
-    ir_result_reg_blocked = {}
-    ir_interface_adapters = {}
-    ir_rcall_defer_idx = 0 - 1
-    ir_rcall_current_idx = 0 - 1
-    ir_rcall_pair_ready = false
-    ir_named_fn_value_wrappers = {}
     ir_module_aliases = {}
     ir_import_declared_functions = {}
     ir_import_declared_globals = {}
     ir_import_mutable_global_symbols = {}
-    ir_current_func_return_kind = ""
-    ir_current_func_optional_inner_kind = ""
-    ir_current_func_returns_result = false
-    ir_current_func_miss_fails = false
+    ir_boxed_enums = {}
+    ir_enum_payload_kinds = {}
+    ir_enum_variant_lists = {}
+    ir_struct_names = {}
+    ir_struct_field_lookup = {}
+    ir_struct_field_index_lookup = {}
+    ir_struct_decl_nodes = {}
+    ir_struct_field_default_nodes = {}
+    ir_struct_drop_symbols = {}
+    ir_local_struct_names = []
+    ir_reset_dtor_memo()
+    ir_tracer_memo = {}
+    ir_func_returns = {}
+    ir_impl_methods = {}
+    ir_impl_method_owner = {}
+    ir_interface_decl_index = {}
+    ir_assoc_bindings = {}
+    ir_type_assoc_names = {}
     ir_generic_decl_indices = {}
     ir_generic_decl_module_paths = {}
-    ir_generic_method_owners = {}
-    ir_generic_method_owner_param_counts = {}
     ir_generic_specialization_keys = []
     ir_generic_specialization_names = {}
     ir_generic_specialization_type_lists = {}
     ir_generic_emitted_specializations = {}
-    ir_generic_specialization_subst_tids = {}
+    ir_generic_method_owners = {}
+    ir_generic_method_owner_param_counts = {}
     ir_generic_specialization_by_symbol = {}
+    ir_generic_specialization_subst_tids = {}
+    ir_generic_spec_fn_bindings = {}
     ir_active_generic_params = []
     ir_active_generic_concrete_types = []
     ir_active_generic_module_path = ""
-    ir_break_stack = []
-    ir_continue_stack = []
+    ir_active_fn_bindings = {}
+    ir_result_reg_funcs = {}
+    ir_func_result_ok_kinds = {}
+    ir_result_reg_blocked = {}
+    ir_interface_coercion_bypass = {}
+    ir_interface_adapters = {}
+    ir_tuple_dtor_sigs = []
+    ir_tuple_cascade_sigs = []
+    ir_tuple_stack_cascade_sigs = []
+    ir_result_arg_release_sigs = []
+    ir_result_unshare_sigs = []
+    ir_optional_tuple_dtor_needed = false
+    ir_kinded_release_symbol = ""
+    ir_kinded_release_used = false
+    ir_named_fn_value_wrappers = {}
+    ir_lambda_bodies = []
+    ir_reset_generic_dtor_maps()
+    ir_tuple_walk_root = 0 - 1
+    ir_tuple_borrow_walk_active = []
+    ir_tuple_walk_pair_callee = false
+    ir_tuple_walk_pair_returns = []
+    ir_borrow_param_local = {}
+    ir_storage_keepers_local = {}
+    ir_cas_return_fns_local = {}
+    ir_keeper_pass_cas = false
+    ir_prepass_subject_tids = []
+    ir_collecting_entry_impls = false
+    ir_emitting_test_func = false
+    ir_current_impl_type = ""
+    ir_current_impl_subst_params = []
+    ir_current_impl_subst_args = []
+    ir_reset_func_frame("")
 
 ## reset per-function state at the start of emitting a top-level function or method.
+## note: ir_active_fn_bindings is specialization context set before ir_reset_func_frame
+## in ir_emit_generic_specialization and restored when specialization exits.
 pub fn ir_reset_func_frame(ret_type: String):
     ir_builder_reset_registers()
     ir_var_regs = {}
     ir_var_types = {}
+    ir_current_func_return_kind = ret_type
+    ir_current_func_optional_inner_kind = ""
+    ir_current_func_returns_result = false
+    ir_current_func_miss_fails = false
+    ir_set_pair_return(ret_type == "result_reg")
+    ir_last_was_ret = false
+    ir_emitting_main_body = false
+    ir_current_arc_func = ""
+    ir_map_value_types = {}
     ir_closure_return_kinds = {}
     ir_local_lambda_targets = {}
-    ir_map_value_types = {}
+    ir_last_lambda_symbol = ""
     ir_rc_locals = []
     ir_rc_local_kinds = []
     ir_untracked_rc_binds = []
     ir_kinded_rc_binds = []
     ir_task_owner_locals = []
+    ir_rc_prologue_captures = []
+    ir_stack_closure_names = []
+    ir_lambda_on_stack = false
+    ir_lambda_borrows_captures = false
+    ir_fn_arg_lambda_symbols = {}
+    ir_stack_closure_regs = []
     ir_tuple_local_tid = {}
     ir_tuple_cascade_names = []
     ir_stack_tuple_names = []
+    ir_stack_box_call_idx = 0 - 1
+    ir_stack_box_built = false
     ir_func_local_names = {}
+    ir_weak_capture_names = []
+    ir_getter_consumed_idx = 0 - 1
+    ir_inflight_regs = []
+    ir_inflight_kinds = []
+    ir_break_stack = []
+    ir_continue_stack = []
+    ir_loop_var_slots = {}
+    ir_loop_iter_vars = []
+    ir_loop_iter_kinds = []
     ir_defer_nodes = []
     ir_defer_is_err = []
     ir_defer_loop_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_defer_emit_limit = 0 - 1
-    ir_loop_iter_vars = []
-    ir_loop_iter_kinds = []
-    ir_loop_var_slots = {}
+    ir_counter_steps = {}
+    ir_plain_int_arith = false
+    ir_exact_int_arith = false
+    ir_caught_error_reg = 0
+    ir_select_takes_counts = false
+    ir_rcall_defer_idx = 0 - 1
+    ir_rcall_current_idx = 0 - 1
+    ir_rcall_pair_ready = false
+    ir_rcall_flag_reg = 0
+    ir_rcall_val_reg = 0
+    ir_match_subject_tid = 0 - 1
+    ir_match_pin_slot = ""
+    ir_match_pin_slot_kind = ""
+    ir_tail_match_node = 0 - 1
+    ir_decode_last_args = []
+    ir_decode_partial_regs = []
+    ir_decode_partial_kinds = []
+    ir_decode_partial_floor = 0
     ir_seed_global_types()
     if ir_count_marks:
         ir_count_marks_seeded = {}
         for name in ir_var_types.keys():
             ir_count_marks_seeded.insert(name, ir_var_types[name])
-    ir_current_func_return_kind = ret_type
-    ir_set_pair_return(ret_type == "result_reg")
-    ir_current_func_optional_inner_kind = ""
 
 ## reset import metadata maps before collecting preloaded roots.
 pub fn ir_reset_import_metadata():
@@ -858,6 +937,7 @@ pub fn ir_reset_import_metadata():
 ## reset phase-one callable, alias, and generic declaration registries.
 pub fn ir_reset_phase_one_metadata():
     ir_func_returns = {}
+    ir_local_func_names = {}
     ir_type_aliases = {}
     ir_type_alias_nodes = {}
     ir_generic_decl_indices = {}

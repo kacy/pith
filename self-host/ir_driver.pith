@@ -2,7 +2,7 @@ from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_pair_builtin_name
-from ir_emitter import emit_ir, set_import_roots, set_all_module_roots, set_entry_root, set_current_module_path, set_test_mode, set_test_source_file, set_count_marks
+from ir_emitter import emit_ir, emit_ir_lines, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_entry_root, set_current_module_path, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
 from sharing_lint import add_sharing_errors
@@ -18,51 +18,16 @@ struct ParsedModule:
     root: Int
     import_roots: List[Int]
 
-struct RenamedImport:
-    ir: String
-    init_funcs: List[String]
-
-struct DeclaredIrNames:
-    global_set: Map[String, Bool]
-    function_set: Map[String, Bool]
-    init_funcs: List[String]
-
 fn usage():
     print("usage: ir_driver [--combined] [--tests] [--validate] <file.pith>")
 
-# split IR text into lines, keeping empty ones. the combined IR of a program
-# that links the http stack is several megabytes, and this runs over all of it
-# more than once, so it scans newline bytes as integers. the earlier form
-# compared `text[end] == chr(10)`, which builds two one-character strings per
-# character; each pass cost about four billion instructions on such a program.
-fn ir_lines(text: String) -> List[String]:
-    raw := bytes_from_string_utf8(text)
-    n := raw.len()
-    mut lines: List[String] := []
-    mut start := 0
-    mut i := 0
-    while i < n:
-        if raw[i] == 10:
-            lines.push(text.substring(start, i))
-            start = i + 1
+fn next_space(text: String, start: Int) -> Int:
+    mut i := start
+    while i < text.len():
+        if text[i] == " ":
+            return i
         i = i + 1
-    lines.push(text.substring(start, n))
-    return lines
-
-fn remove_main_from_import_lines(lines: List[String]) -> List[String]:
-    # imported modules can define their own main, but the combined IR should
-    # only keep the root module entry point.
-    mut out: List[String] := []
-    mut skipping := false
-    for line in lines:
-        trimmed := line.trim()
-        if trimmed.starts_with("func main "):
-            skipping = true
-        elif skipping and trimmed == "endfunc":
-            skipping = false
-        elif not skipping:
-            out.push(line)
-    return out
+    return text.len()
 
 # one body per function name in the combined file. two module sections can
 # both emit the same body: std/io's conformance idiom declares a method in
@@ -93,210 +58,6 @@ fn drop_repeated_function_bodies(lines: List[String]) -> List[String]:
         out.push(line)
     return out
 
-# the globals and functions an imported module's ir defines, which are the
-# names the rewrite below prefixes, and the startup functions (globals init
-# and cycle-tracer registration) the combined main has to call, already
-# under their prefixed names.
-fn collect_declared_ir_names_from_lines(lines: List[String], prefix: String, init_prefix: String) -> DeclaredIrNames:
-    mut global_set: Map[String, Bool] := {}
-    mut function_set: Map[String, Bool] := {}
-    mut init_funcs: List[String] := []
-    for line in lines:
-        first_end := next_space(line, 0)
-        if first_end >= line.len():
-            continue
-        op := line.substring(0, first_end)
-        name_start := first_end + 1
-        name_end := next_space(line, name_start)
-        name := line.substring(name_start, name_end)
-        if op == "global":
-            global_set.insert(name, true)
-        elif op == "func":
-            function_set.insert(name, true)
-            if name.starts_with("__init_globals"):
-                init_funcs.push(prefix + maybe_prefixed_init_name(name, init_prefix))
-            elif name.starts_with("__cc_register_tracers"):
-                # the module's cycle-tracer registration runs at startup like
-                # its globals init. already module-suffixed, so only the
-                # symbol prefix applies.
-                init_funcs.push(prefix + name)
-    return DeclaredIrNames(global_set, function_set, init_funcs)
-
-fn prefixed_init_name(module_index: Int) -> String:
-    return "__init_globals_" + module_index.to_string()
-
-fn next_space(text: String, start: Int) -> Int:
-    mut i := start
-    while i < text.len():
-        if text[i] == " ":
-            return i
-        i = i + 1
-    return text.len()
-
-fn import_symbol_prefix(module_path: String) -> String:
-    mut prefix := ""
-    mut i := 0
-    while i < module_path.len():
-        if module_path[i] == ".":
-            prefix = prefix + "_"
-        else:
-            prefix = prefix + module_path[i]
-        i = i + 1
-    return prefix + "_"
-
-fn prefixed_target_name(prefix: String, name: String) -> String:
-    return prefix + name
-
-fn maybe_prefixed_init_name(name: String, init_prefix: String) -> String:
-    base := "__init_globals"
-    if name == base:
-        return init_prefix
-    if name.starts_with(base):
-        return init_prefix + name.substring(base.len(), name.len())
-    return name
-
-fn replace_token(line: String, start: Int, end: Int, replacement: String) -> String:
-    mut out := line.substring(0, start) + replacement
-    if end < line.len():
-        out = out + line.substring(end, line.len())
-    return out
-
-fn rewrite_declared_global_ref(line: String, declared: DeclaredIrNames, prefix: String, name_start: Int, name_end: Int) -> String:
-    name := line.substring(name_start, name_end)
-    if not declared.global_set.contains_key(name):
-        return line
-    return replace_token(line, name_start, name_end, prefixed_target_name(prefix, name))
-
-fn rewrite_declared_function_ref(line: String, declared: DeclaredIrNames, prefix: String, init_prefix: String, name_start: Int, name_end: Int) -> String:
-    name := line.substring(name_start, name_end)
-    if not declared.function_set.contains_key(name):
-        return line
-    renamed := maybe_prefixed_init_name(name, init_prefix)
-    return replace_token(line, name_start, name_end, prefixed_target_name(prefix, renamed))
-
-# a call's callee is usually a declared function, but it can also be a
-# module-global holding a fn-value, called by name. a function ref carries the
-# init-prefix rename; a global ref just takes the module prefix, matching the
-# global's own `global`/`store`/`load` lines. without the global fallback, a
-# global fn-value called from inside an imported module keeps its bare name and
-# the consumer, which looks up the prefixed global slot, can't resolve it.
-fn rewrite_call_callee(line: String, declared: DeclaredIrNames, prefix: String, init_prefix: String, callee_start: Int, callee_end: Int) -> String:
-    name := line.substring(callee_start, callee_end)
-    if declared.function_set.contains_key(name):
-        return rewrite_declared_function_ref(line, declared, prefix, init_prefix, callee_start, callee_end)
-    return rewrite_declared_global_ref(line, declared, prefix, callee_start, callee_end)
-
-# rewrite one line of an imported module's ir so every symbol it defines or
-# names carries the module prefix: definitions (`func`, `global`), global
-# slot reads and writes, and each instruction that names a function. a name
-# the module does not declare (a runtime builtin, another module's symbol)
-# is left as it is.
-fn rewrite_prefixed_import_line(line: String, declared: DeclaredIrNames, prefix: String, init_prefix: String) -> String:
-    first_end := next_space(line, 0)
-    if first_end >= line.len():
-        return line
-    op := line.substring(0, first_end)
-
-    if op == "func" or op == "global":
-        name_start := first_end + 1
-        name_end := next_space(line, name_start)
-        name := line.substring(name_start, name_end)
-        if op == "global" and name.starts_with("__for_"):
-            return line
-        renamed := maybe_prefixed_init_name(name, init_prefix)
-        return replace_token(line, name_start, name_end, prefixed_target_name(prefix, renamed))
-
-    if op == "store":
-        name_start := first_end + 1
-        name_end := next_space(line, name_start)
-        return rewrite_declared_global_ref(line, declared, prefix, name_start, name_end)
-
-    # `mark global NAME KIND` names a global the way its `global` line does
-    if op == "mark" and line.starts_with("mark global "):
-        name_start := first_end + 8
-        name_end := next_space(line, name_start)
-        return rewrite_declared_global_ref(line, declared, prefix, name_start, name_end)
-
-    if op == "load":
-        reg_start := first_end + 1
-        reg_end := next_space(line, reg_start)
-        if reg_end >= line.len():
-            return line
-        name_start := reg_end + 1
-        name_end := next_space(line, name_start)
-        return rewrite_declared_global_ref(line, declared, prefix, name_start, name_end)
-
-    if op == "call":
-        reg_start := first_end + 1
-        reg_end := next_space(line, reg_start)
-        if reg_end >= line.len():
-            return line
-        callee_start := reg_end + 1
-        callee_end := next_space(line, callee_start)
-        return rewrite_call_callee(line, declared, prefix, init_prefix, callee_start, callee_end)
-
-    if op == "rcall":
-        # two result registers precede the callee: rcall flag val fname ...
-        flag_start := first_end + 1
-        flag_end := next_space(line, flag_start)
-        if flag_end >= line.len():
-            return line
-        val_start := flag_end + 1
-        val_end := next_space(line, val_start)
-        if val_end >= line.len():
-            return line
-        callee_start := val_end + 1
-        callee_end := next_space(line, callee_start)
-        return rewrite_call_callee(line, declared, prefix, init_prefix, callee_start, callee_end)
-
-    if op == "closure_ref" or op == "closure_stack" or op == "funcref":
-        reg_start := first_end + 1
-        reg_end := next_space(line, reg_start)
-        if reg_end >= line.len():
-            return line
-        callee_start := reg_end + 1
-        callee_end := next_space(line, callee_start)
-        return rewrite_declared_function_ref(line, declared, prefix, init_prefix, callee_start, callee_end)
-
-    return line
-
-fn rename_import_ir(ir: String, module_path: String, module_index: Int) -> RenamedImport:
-    trimmed_lines := remove_main_from_import_lines(ir_lines(ir))
-    prefix := import_symbol_prefix(module_path)
-    init_prefix := prefixed_init_name(module_index)
-    declared := collect_declared_ir_names_from_lines(trimmed_lines, prefix, init_prefix)
-
-    mut out: List[String] := []
-    for line in trimmed_lines:
-        out.push(rewrite_prefixed_import_line(line, declared, prefix, init_prefix))
-    return RenamedImport(out.join(chr(10)), declared.init_funcs)
-
-fn inject_imported_init_calls(out: List[String], imported_init_funcs: List[String]) -> List[String]:
-    mut with_inits := out
-    for init_func, i in imported_init_funcs:
-        with_inits.push("call " + (900000 + i).to_string() + " " + init_func + " int 0")
-    return with_inits
-# put the startup calls at the top of main: each import's initializer in
-# import order, then the main module's own __init_globals, so a global in the
-# main file can use what its imports built. the consumer sees the call to
-# __init_globals in main's body and does not make it again.
-fn rewrite_main_ir(main_ir: String, imported_init_funcs: List[String]) -> String:
-    main_lines := ir_lines(main_ir)
-    mut init_funcs: List[String] := []
-    for init_func in imported_init_funcs:
-        init_funcs.push(init_func)
-    if imported_init_funcs.len() > 0:
-        for line in main_lines:
-            if line.starts_with("func __init_globals "):
-                init_funcs.push("__init_globals")
-                break
-    mut out: List[String] := []
-    for line in main_lines:
-        out.push(line)
-        if line.starts_with("func main "):
-            out = inject_imported_init_calls(out, init_funcs)
-    return out.join(chr(10))
-
 fn is_sync_opaque_name(name: String) -> Bool:
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
 
@@ -305,7 +66,7 @@ fn is_explicit_ir_retkind(kind: String) -> Bool:
         return true
     if kind.starts_with("opaque:"):
         return true
-    return kind == "unknown" or kind == "void" or kind == "int" or kind == "result_int" or kind == "float" or kind == "bool" or kind == "result_bool" or kind == "string" or kind == "bytes" or kind == "list" or kind == "list_string" or kind == "map" or kind == "map_int" or kind == "set" or kind == "set_int" or kind == "tuple" or kind == "channel" or kind == "task" or kind == "result_reg" or kind == "result_reg_f"
+    return kind == "unknown" or kind == "void" or kind == "int" or kind == "result_int" or kind == "float" or kind == "bool" or kind == "result_bool" or kind == "string" or kind == "bytes" or kind == "list" or kind == "list_string" or kind == "map" or kind == "map_int" or kind == "set" or kind == "set_int" or kind == "tuple" or kind == "closure" or kind == "channel" or kind == "task" or kind == "result_reg" or kind == "result_reg_f"
 
 fn ir_contract_error(line_no: Int, message: String):
     print("ir contract error on line " + line_no.to_string() + ": " + message)
@@ -402,11 +163,17 @@ fn validate_strref_contract(line_no: Int, parts: List[String], string_names: Map
     if not string_names.contains_key(parts[2]):
         ir_contract_error(line_no, "strref " + parts[2] + " names no string in any string table; intern it in the string prepass")
 
-fn validate_combined_ir_contract(ir: String):
+fn validate_callc_retkind(line_no: Int, parts: List[String], struct_names: Map[String, Bool]):
+    if parts.len() < 5 or parts[0] != "callc":
+        return
+    retkind := parts[3]
+    if is_bare_declared_retkind(retkind, struct_names):
+        ir_contract_error(line_no, "bare or unknown callc retkind '" + retkind + "'")
+
+fn validate_combined_ir_contract(lines: List[String]):
     mut func_kinds: Map[String, String] := {}
     mut struct_names: Map[String, Bool] := {}
     mut string_names: Map[String, Bool] := {}
-    lines := ir_lines(ir)
     mut line_no := 1
     for line in lines:
         if line.starts_with("string "):
@@ -424,26 +191,13 @@ fn validate_combined_ir_contract(ir: String):
         line_no = line_no + 1
 
     line_no = 1
-    # the current function's params and stored locals. the consumer resolves a
-    # called name to a local before a function, so a call through a parameter
-    # that shares a function's name (`dispatch(path, body)` with an entry fn
-    # `dispatch`) is a closure call, not a call to that function.
-    mut locals: Map[String, Bool] := {}
     for line in lines:
-        if line.starts_with("func "):
-            locals = {}
-        elif line.starts_with("param ") or line.starts_with("store "):
-            local_parts := line.split(" ")
-            if local_parts.len() >= 2:
-                locals.insert(local_parts[1], true)
-        if not line.starts_with("call ") and not line.starts_with("rcall ") and not line.starts_with("field ") and not line.starts_with("strref "):
+        if not line.starts_with("call ") and not line.starts_with("callc ") and not line.starts_with("rcall ") and not line.starts_with("field ") and not line.starts_with("strref "):
             line_no = line_no + 1
             continue
         parts := line.split(" ")
-        if parts[0] == "call" and parts.len() >= 3 and locals.contains_key(parts[2]):
-            line_no = line_no + 1
-            continue
         validate_call_retkind(line_no, parts, struct_names, func_kinds)
+        validate_callc_retkind(line_no, parts, struct_names)
         validate_rcall_contract(line_no, parts, func_kinds)
         validate_field_contract(line_no, line, parts)
         validate_strref_contract(line_no, parts, string_names)
@@ -603,16 +357,19 @@ fn configure_all_module_roots(import_roots: List[Int]):
         all_paths.push(get_resolved_module_path(import_root))
     set_all_module_roots(import_roots, all_paths)
 
-fn emit_module_ir(root: Int, import_roots: List[Int], module_path: String, emit_tests: Bool) -> String:
+fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String, emit_tests: Bool) -> List[String]:
     configure_emitter(import_roots, emit_tests)
     set_current_module_path(module_path)
-    return emit_ir(root)
+    return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
     parsed := parse_and_check(path)!
+    reset_startup_init_funcs()
     set_test_source_file(path)
     configure_all_module_roots(parsed.import_roots)
-    ir := emit_module_ir(parsed.root, parsed.import_roots, "", emit_tests)
+    configure_emitter(parsed.import_roots, emit_tests)
+    set_current_module_path("")
+    ir := emit_ir(parsed.root)
     print(ir)
     return ""
 
@@ -640,30 +397,30 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
         print("  fix: `pith build` and `pith run` make an executable. a module without main can be imported, checked and linted, but not built on its own")
         exit(1)
 
-    mut imported_init_funcs: List[String] := []
-    mut all_ir: List[String] := []
+    # every module emits its own prefixed symbols directly and registers any
+    # startup initializers into ir_startup_init_funcs; the entry module's main
+    # calls them in import order without any post-hoc textual IR rewriting.
+    reset_startup_init_funcs()
+    mut all_lines: List[String] := []
     roots_by_path := module_root_map(import_roots)
     configure_all_module_roots(import_roots)
     set_entry_root(root)
-    for import_root, i in import_roots:
+    for import_root in import_roots:
         module_path := get_resolved_module_path(import_root)
         module_deps := emission_module_roots(import_root, roots_by_path)
-        ir := emit_module_ir(import_root, module_deps, module_path, false)
-        renamed := rename_import_ir(ir, module_path, i)
-        for init_func in renamed.init_funcs:
-            imported_init_funcs.push(init_func)
-        all_ir.push(renamed.ir)
-    # the root module keeps its own names. imported modules are already emitted
-    # with stable qualified symbols, so the only remaining combined-file tweak
-    # is to inject any imported init calls into main.
-    mut main_ir := emit_module_ir(root, emission_module_roots(root, roots_by_path), "", emit_tests)
-    main_ir = rewrite_main_ir(main_ir, imported_init_funcs)
-    all_ir.push(main_ir)
+        if all_lines.len() > 0:
+            all_lines.push("")
+        for line in emit_module_ir_lines(import_root, module_deps, module_path, false):
+            all_lines.push(line)
+    if all_lines.len() > 0:
+        all_lines.push("")
+    for line in emit_module_ir_lines(root, emission_module_roots(root, roots_by_path), "", emit_tests):
+        all_lines.push(line)
 
-    combined_ir := drop_repeated_function_bodies(ir_lines(all_ir.join(chr(10) + chr(10)))).join(chr(10))
+    combined_lines := drop_repeated_function_bodies(all_lines)
     if validate_combined:
-        validate_combined_ir_contract(combined_ir)
-    print(combined_ir)
+        validate_combined_ir_contract(combined_lines)
+    print(combined_lines.join(chr(10)))
     return ""
 
 fn main() -> Int:

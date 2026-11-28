@@ -19,11 +19,6 @@ pub struct IrBuilderSnapshot:
     pub next_reg: Int
     pub lines: List[String]
 
-fn ir_push_line(items: List[String], value: String) -> List[String]:
-    mut updated: List[String] := items
-    updated.push(value)
-    return updated
-
 # the quotes are compared byte by byte: a literal's text, such as the part of
 # an interpolated string after its last brace, can end in a multi-byte
 # character, and cutting its last byte off to compare it split the character.
@@ -46,12 +41,6 @@ fn ir_strip_quotes(s: String) -> String:
 fn ir_string_symbol_name(index: Int) -> String:
     return "m" + ir_string_module_count.to_string() + "s" + index.to_string()
 
-fn ir_copy_lines(lines: List[String]) -> List[String]:
-    mut copy: List[String] := []
-    for line in lines:
-        copy.push(line)
-    return copy
-
 ## reset all emission state for a fresh module.
 pub fn ir_builder_reset():
     ir_lines = []
@@ -61,6 +50,8 @@ pub fn ir_builder_reset():
     ir_string_indices = {}
 
 ## reset the output buffer and register counter for a nested function body.
+## replaces ir_lines with a fresh list so any captured IrBuilderSnapshot keeps
+## its outer buffer untouched in O(1).
 pub fn ir_builder_reset_function():
     ir_lines = []
     ir_next_reg = 0
@@ -73,25 +64,23 @@ pub fn ir_builder_reset_registers():
 pub fn ir_builder_set_string_module_count(module_count: Int):
     ir_string_module_count = module_count
 
-## capture the current output buffer and register counter for nested emission.
+## capture the current output buffer and register counter in O(1) for nested emission.
 pub fn ir_builder_snapshot() -> IrBuilderSnapshot:
-    return IrBuilderSnapshot(ir_next_reg, ir_copy_lines(ir_lines))
+    return IrBuilderSnapshot(ir_next_reg, ir_lines)
 
-## restore a previously captured output buffer and register counter.
+## restore a previously captured output buffer and register counter in O(1).
 pub fn ir_builder_restore(snapshot: IrBuilderSnapshot):
     ir_next_reg = snapshot.next_reg
-    ir_lines = ir_copy_lines(snapshot.lines)
+    ir_lines = snapshot.lines
 
-## return a copy of the emitted lines currently in the buffer.
+## return the emitted lines currently in the buffer (treat as read-only).
 pub fn ir_builder_lines() -> List[String]:
-    return ir_copy_lines(ir_lines)
+    return ir_lines
 
 ## append pre-rendered lines to the output buffer.
 pub fn ir_builder_append_lines(lines: List[String]):
-    mut updated: List[String] := ir_lines
     for line in lines:
-        updated.push(line)
-    ir_lines = updated
+        ir_lines.push(line)
 
 ## allocate a fresh temp variable name unique within the current function.
 pub fn ir_new_temp_name(prefix: String) -> String:
@@ -99,7 +88,7 @@ pub fn ir_new_temp_name(prefix: String) -> String:
 
 ## append one IR line to the output buffer.
 pub fn ir_emit(line: String):
-    ir_lines = ir_push_line(ir_lines, line)
+    ir_lines.push(line)
 
 ## intern a string literal into the module string table and return its symbol.
 pub fn ir_str(s: String) -> String:
@@ -107,7 +96,7 @@ pub fn ir_str(s: String) -> String:
     if ir_string_indices.contains_key(cleaned):
         return ir_string_symbol_name(ir_string_indices[cleaned])
     idx := ir_strings.len()
-    ir_strings = ir_push_line(ir_strings, cleaned)
+    ir_strings.push(cleaned)
     ir_string_indices.insert(cleaned, idx)
     return ir_string_symbol_name(idx)
 

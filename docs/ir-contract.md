@@ -2,7 +2,7 @@
 
 The Pith compiler is split in two. The self-hosted front end
 (`self-host/*.pith`) type-checks a program and lowers it to a small text IR.
-The Rust back end (`cranelift/codegen/src/ir_consumer.rs`) reads that text and
+The Rust back end (`cranelift/codegen/src/ir_consumer/`) reads that text and
 hands it to Cranelift for native code. This document is the contract between
 them: the instruction set, the type vocabulary, the ABI conventions, and the
 rules about what the consumer accepts and what it rejects.
@@ -88,7 +88,7 @@ addnsw REG A B                REG = A + B on an Int, where the front end proved
 The consumer narrows a check when an operand is known never to be negative: a
 constant of at least zero, a length, a load of a variable whose every store is
 one of these, or the `addc`, `mulc` or `addnsw` of two of them
-(`cranelift/codegen/src/nonneg.rs`). With such operands `a - b` needs no check,
+(`cranelift/codegen/src/ir_consumer/passes/nonneg.rs`). With such operands `a - b` needs no check,
 `x * c` compares `x` with the top of its range only, and `a + b` compares the
 sum with an operand instead of testing the overflow flag. `wrapping_add` lowers
 to a plain `add`, so an `add` says nothing about the sign of its result, and a
@@ -162,17 +162,28 @@ optval REG OPT KIND NAME    the payload of OPT, typed by KIND, or 0 when OPT
 The emitter reads optionals through these two forms only, never with `field`,
 because a none has no shell to load from (see the optional encoding below).
 
-**Calls**
+**Calls and struct allocation**
 
 ```
 call REG FNAME RETKIND NARGS ARG...
+callc REG CLOSURE_REG RETKIND NARGS ARG...
 rcall FLAG_REG VAL_REG FNAME PAYLOAD_KIND NARGS ARG...
+salloc REG STRUCT_NAME NFIELDS FIELD...
 ```
 
-`call` covers everything that returns a single value: runtime functions, user
-functions, struct construction, and void calls. `RETKIND` names how to treat the
-result (see the type vocabulary). A void call is a `call` with a `void` retkind
-whose result register is never read. There is no separate `callv`.
+`call` covers direct calls that return a single value: runtime functions, user
+functions, and void calls. `RETKIND` names how to treat the result (see the
+type vocabulary). A void call is a `call` with a `void` retkind whose result
+register is never read. There is no separate `callv`.
+
+`callc` is the explicit closure-call form. `CLOSURE_REG` holds a closure handle
+(loaded from a local, parameter, loop variable, threadlocal, global, field, or
+expression); the consumer extracts its code pointer and hidden environment
+pointer and invokes it with `NARGS` user arguments, typing the return value
+according to `RETKIND`. All closure invocations emitted by the self-hosted
+compiler use `callc` directly. (The consumer and count checker still recognize
+the legacy `call REG LOCAL_SLOT ...` shape for backward compatibility with older
+hand-written IR tests.)
 
 `rcall` is the register-result form. It calls a function that returns an
 `(is_ok, payload)` pair and lands the two values in two registers: `FLAG_REG`
@@ -185,6 +196,13 @@ runtime builtin arrives as the f64's bits in the second integer word, where a
 plain `call` to a pair-returning callee is a consumer error, as is an `rcall`
 to anything else, and `ir_driver --validate` rejects both before the consumer
 sees them.
+
+`salloc` is an explicit struct-construction opcode that allocates `NFIELDS`
+slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
+`0..NFIELDS-1`, tagging `REG` as `struct:STRUCT_NAME`. The self-hosted emitter
+currently lowers struct literals via explicit `__struct_alloc` + `sstore` (and
+`pith_struct_set_dtor` when needed), while the consumer, IR validator, and count
+checker accept both `salloc` and the legacy `call REG StructName ...` form.
 
 **Memory and fields**
 
@@ -204,9 +222,20 @@ module-level globals before the function's own variables, so a global and a
 local of the same spelling would name the same storage. The emitter keeps them
 apart by spelling: a local, a parameter and a pattern binding reach the IR
 under the name they were written with, while a global is declared and reached
-under `__g_<name>`. Nothing written in a source file produces that spelling, so
-the two can no longer meet, and `ir_global_storage_symbol` is the single place
+under `__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written
+in a source file produces that spelling, so the two can no longer meet, and
+`ir_current_global_symbol` / `ir_global_storage_symbol` are the single places
 the mapping is applied.
+
+Every imported module emits its own module-prefixed function, global,
+destructor, tracer, lambda, and initializer symbols directly during lowering
+(`ir_local_sym` in `self-host/ir_state.pith`). Imported startup initializers
+(`<mod>___init_globals_<N>` and `<mod>___cc_register_tracers_m<N>`) are
+recorded into `ir_startup_init_funcs` as modules emit and invoked directly at
+the head of the entry module's `main` (and `pith test` main) via
+`ir_emit_startup_calls`; `ir_driver` simply concatenates module line streams,
+deduplicates repeated function bodies, and validates the combined IR without
+post-hoc textual rewriting.
 
 **Function values**
 
@@ -287,7 +316,7 @@ case, and `cranelift/runtime-abi/runtime_ownership.txt` says how; `build.rs`
 refuses a runtime function without a row there.
 
 `PITH_CHECK_COUNTS=1 pith build file.pith` also runs the count checker
-(`cranelift/codegen/src/count_check.rs`) on the marked IR before the
+(`cranelift/codegen/src/count_check/`) on the marked IR before the
 backend drops the marks. It prints, on stderr, how many functions balance,
 how many don't, and how many it couldn't settle, with each unbalanced
 function and the instruction that made the count in question. It checks three
@@ -372,6 +401,7 @@ a call's `RETKIND`, a `field` kind, and a global's init kind:
 | `float` | A float, bitcast through an i64 register |
 | `string` | A heap or literal C-string pointer |
 | `bytes` | A byte buffer pointer |
+| `closure` | A heap- or stack-allocated closure handle (`[code_ptr, env...]`) |
 | `list`, `list_string`, `map`, `map_int`, `set`, `set_int` | A collection handle (with specialized element/key flavors) |
 | `channel`, `task` | A concurrency channel or task handle |
 | `opaque:NAME` | A runtime opaque handle (such as `opaque:Mutex`, `opaque:WaitGroup`, `opaque:Semaphore`) |
@@ -488,21 +518,45 @@ Windows x64 returns a 16-byte struct through a hidden pointer, so
 `runtime_imports.rs` refuses to declare a pair-returning runtime function under
 any calling convention other than System V or Apple aarch64.
 
-**Struct construction.** A struct is built with an ordinary call whose function
-name is a declared struct: `call REG StructName NFIELDS f0 f1 ...`. The consumer
-recognizes the name as a struct, allocates with `pith_struct_alloc(NFIELDS)`, and
-stores each argument at offset `i * 8`. There is no dedicated construction
-instruction; the struct declaration is what makes the call special.
+**Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
+IR/runtime boundary for different purposes:
+
+| Code | `ListTypeTag` (`abi.rs` / `ir_element_tag_code`) — container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`) — `pith_cc_visit` & kinded-local release |
+|------|---------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------|
+| `0` | `Plain` (scalar / uncounted) | unused / plain |
+| `1` | `String` | `STRUCT` (struct, boxed enum, tuple) |
+| `2` | `List` | `LIST` |
+| `3` | `Map` | `MAP` |
+| `4` | `Struct` | `SET` |
+| `5` | `Bytes` | `CLOSURE` |
+| `6` | `Closure` | `STRING` (kinded-local release only; leaf to CC) |
+| `7` | `Set` | `BYTES` (kinded-local release only; leaf to CC) |
+| `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
+| `9` | `Sync` | `CHANNEL` (kinded-local release only) |
+| `10` | — | `SYNC` (kinded-local release only) |
+
+**Synthesized `__*` symbol conventions.** All magic prefix/name agreements
+between the self-hosted emitter, the Cranelift consumer, and the count checker
+are centralized in `cranelift/codegen/src/ir_symbols.rs` (`__init_globals`,
+`__cc_register_tracers`, `__dtor_`, `__opt_dtor_`, `__cc_trace_`,
+`__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
+`__result_unshare_`, `__kinded_release_`, `__for_iter_`, `__g_`, etc.).
+
+**Struct construction.** Struct literals are lowered by the self-hosted emitter
+to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
+type needs a destructor). The consumer, validator, and count checker also
+support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
+`call REG StructName NFIELDS f0 ...` construction forms.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
 lives in `cranelift/runtime-abi/runtime_functions.txt`, one
 `key | symbol | params | returns` row each. `returns` is empty (void), one
 type, or `I64,I64` for a builtin that returns the result pair above; `build.rs`
-rejects any other multi-value return. `cranelift/codegen/build.rs`
-turns that file into the import table the consumer declares. The emitter has its
-own, separate notion of which runtime calls exist and what kind they return
-(`ir_builtin_result_retkind`, `ir_method_tables`). The two are not yet a single
-source of truth.
+rejects any other multi-value return and emits a sorted table in
+`cranelift/codegen/src/runtime_imports.rs` (checked 1:1 against `pith-runtime`
+exports by `cranelift/runtime/src/abi.rs` tests). `cranelift/runtime-abi/runtime_ownership.txt`
+documents RC ownership for every runtime function and is checked 1:1 by
+`build.rs` and `abi.rs`.
 
 ## Consumer-side rewrites (emitter knowledge that currently leaks downstream)
 
@@ -514,8 +568,9 @@ emitter later.
 - **`__list_get` / `__index` on a string register becomes `char_at`.** The
   consumer inspects whether the indexed register holds a string and rewrites the
   call. The emitter knows the receiver's type at emission time.
-- **Struct construction**, above: the consumer re-derives that a call names a
-  struct.
+- **Legacy `call REG StructName` / `call REG LOCAL_SLOT` compatibility.** The
+  self-hosted emitter emits `__struct_alloc`+`sstore` and explicit `callc`,
+  while the consumer retains fallback dispatch for older IR tests.
 
 These are distinct from code-generation choices that belong in the back end
 regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `byte_at`,
@@ -540,7 +595,7 @@ instruction count is not enough.
 ## The robustness contract
 
 The consumer rejects malformed function bodies loudly, with a `CompileError`
-that names the function and the offending line. Tests in `ir_consumer.rs`
+that names the function and the offending line. Tests in `ir_consumer/tests.rs`
 cover these cases:
 
 - An unknown instruction opcode
@@ -591,8 +646,12 @@ be. They are the targets for tightening, not settled behavior:
 
 | Concern | File |
 |---------|------|
-| Producing the IR | `self-host/ir_emitter_core.pith` and its satellites |
-| Consuming the IR | `cranelift/codegen/src/ir_consumer.rs` |
+| Producing the IR | `self-host/ir_module_emit.pith`, `self-host/ir_lower.pith`, and the `self-host/ir_*.pith` DAG |
+| Combining & validating IR | `self-host/ir_driver.pith` |
+| Consuming & lowering the IR | `cranelift/codegen/src/ir_consumer/` |
+| Static RC count verification | `cranelift/codegen/src/count_check/` |
+| Shared `__*` IR symbol conventions | `cranelift/codegen/src/ir_symbols.rs` |
+| Runtime struct/tag ABI layouts | `cranelift/runtime/src/abi.rs` & `cranelift/runtime/src/child_kind.rs` |
 | Runtime function signatures | `cranelift/runtime-abi/runtime_functions.txt` → `build.rs` |
 | What runtime functions do with counts | `cranelift/runtime-abi/runtime_ownership.txt` → `build.rs` |
 | This contract | This file |

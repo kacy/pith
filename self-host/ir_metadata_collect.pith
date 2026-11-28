@@ -5,16 +5,19 @@ from ast import Node, get_node
 from checker import collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, module_declares_generic, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
-from ir_common import ir_base_decl_name, ir_cached_string_nodes, ir_collect_bind_parts, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
+from ir_common import ir_base_decl_name, ir_cached_string_nodes, ir_collect_bind_parts, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_sentinel_result_builtin_names
 from ir_builder import ir_emit, ir_label, ir_reg, ir_str
-from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_local_struct_names, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
+from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
 from ir_types import ir_alias_target_node, ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_retkind, ir_type_from_tid
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
-from ir_type_infer import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_extract_return_type, ir_impl_defines_method, ir_impl_identity_type, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_struct_field_name, ir_tls_key, ir_top_level_decl_name, ir_type_node_text
+from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
+from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_identity_type, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_struct_field_name, ir_top_level_decl_name, ir_type_node_text
 from ir_analysis import ir_mark_index_offsets, ir_maybe_register_result_reg_method
-from ir_synth_helpers import ir_cc_register_fn_name, ir_count_mark_kind, ir_prepare_func_emission
+from ir_count_marks import ir_count_mark_kind
+from ir_dtors_tracers import ir_emit_startup_calls
+from ir_synth_helpers import ir_prepare_func_emission
 
 # --- collect strings (iterative to avoid deep recursion crashes) ---
 pub fn ir_collect_strings(idx: Int):
@@ -45,25 +48,11 @@ pub fn ir_collect_struct_field_strings(root_idx: Int):
                     else:
                         ir_str(", " + fname + ": ")
 
-fn ir_register_struct_layout(name: String, field_names: List[String], field_types: List[String]):
-    if ir_struct_names.contains_key(name):
-        return
-    for field_name, i in field_names:
-        ir_struct_field_lookup.insert(name + "." + field_name, field_types[i])
-        ir_struct_field_index_lookup.insert(name + "." + field_name, i.to_string())
-    ir_struct_names.insert(name, field_names.len())
-    if not ir_local_struct_names.contains(name):
-        ir_local_struct_names.push(name)
-    ir_emit("struct " + name + " " + field_names.join(" "))
-
 # collect each impl's associated-type bindings so a method's `-> Item` header
 # resolves to the bound type (and, for heap types, gets the right return kind).
 fn ir_collect_assoc_bindings_in_root(root_idx: Int, module_path: String):
     for item_idx in ir_root_items(root_idx):
-        node := get_node(item_idx)
-        mut actual := node
-        if node.kind == "pub":
-            actual = get_node(node.children[0])
+        actual := get_node(item_idx)
         if actual.kind == "impl_decl":
             impl_type := ir_impl_identity_type(actual, module_path)
             if impl_type.len() > 0:
@@ -80,13 +69,9 @@ fn ir_collect_assoc_bindings_in_root(root_idx: Int, module_path: String):
 # defaults they inherit. must run before impl signatures are collected.
 fn ir_index_interfaces_in_root(root_idx: Int):
     for item_idx in ir_root_items(root_idx):
-        node := get_node(item_idx)
-        mut actual_idx := item_idx
-        if node.kind == "pub":
-            actual_idx = node.children[0]
-        actual := get_node(actual_idx)
+        actual := get_node(item_idx)
         if actual.kind == "interface_decl":
-            ir_interface_decl_index.insert(actual.value, actual_idx)
+            ir_interface_decl_index.insert(actual.value, item_idx)
 
 fn ir_record_struct_field(struct_name: String, field_names: List[String], field_node: Node) -> List[String]:
     field_name := ir_struct_field_name(field_node)
@@ -235,12 +220,6 @@ fn ir_collect_struct_decls(root_idx: Int, emit_decl: Bool, module_path: String):
             ir_collect_struct_decl(item_idx, cn, emit_decl, module_path)
         elif cn.kind == "enum_decl" or cn.kind == "enum":
             ir_collect_enum_decl(cn, emit_decl, module_path)
-
-fn ir_register_known_import_structs():
-    ir_register_struct_layout("Node", ["kind", "value", "children", "line", "col"], ["string", "string", "list", "int", "int"])
-    ir_register_struct_layout("Token", ["kind", "value", "line", "column", "offset", "len"], ["string", "string", "int", "int", "int", "int"])
-    ir_register_struct_layout("TypeInfo", ["kind", "name", "fields", "field_types", "field_pub", "field_mut", "param_types", "return_type", "inner", "key_type", "value_type", "elements", "variants", "variant_types"], ["string", "string", "list_string", "list", "list", "list", "list", "int", "int", "int", "int", "list", "list_string", "list"])
-    ir_register_struct_layout("Diagnostic", ["severity", "code", "message", "file", "line", "col", "fix"], ["string", "string", "string", "string", "int", "int", "string"])
 
 # the entry's interfaces, associated types and impl method signatures, when
 # another module is being emitted. they go in first, so every name-keyed entry
@@ -459,9 +438,9 @@ pub fn ir_emit_test_main(root_idx: Int):
         return
     ir_prepare_func_emission("int")
     ir_emit_func_header("main", 0, "int")
-    # test builds replace user main, so the tracer registration call the
-    # normal main prelude carries is emitted here instead.
-    ir_emit_call0(ir_reg(), ir_cc_register_fn_name(), "int")
+    # test builds replace user main, so every imported module's startup
+    # initializers plus this module's tracers and globals init run here.
+    ir_emit_startup_calls()
 
     # every result carries the file it came from, which the runner cannot work
     # out on its own: the binary it runs has no idea what it was built from.
@@ -576,17 +555,10 @@ fn ir_register_alias_structs(root_idx: Int):
                     ir_emit("struct_alias " + aname + " " + target)
 
 fn ir_record_function_return(node: Node):
-    mut has_returns := false
-    for returns_idx in node.children:
-        returns_node := get_node(returns_idx)
-        if returns_node.kind == "returns":
-            ir_record_returns_clause(node.value, returns_node)
-            has_returns = true
-    # a function with no returns clause returns void; still record it so it is
-    # recognized as a declared callable (e.g. usable as a fn-value).
-    if not has_returns:
-        ir_func_returns.insert(node.value, "void")
-    ir_maybe_register_result_reg(node.value, node, ir_current_module_path)
+    bare := ir_base_decl_name(node.value)
+    sym := ir_local_sym(bare)
+    ir_local_func_names.insert(bare, sym)
+    ir_record_function_return_as(sym, node, ir_current_module_path)
 
 fn ir_record_function_return_as(name: String, node: Node, home_module: String):
     mut has_returns := false
@@ -677,7 +649,8 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
             ir_next_tls_slot = ir_next_tls_slot + 1
         ir_threadlocal_kinds.insert(key, global_type)
         return
-    ir_emit("global " + ir_global_storage_symbol(gname) + " " + init_val)
+    gsym := ir_current_global_symbol(gname)
+    ir_emit("global " + gsym + " " + init_val)
     if ir_count_marks:
         # an initializer that isn't a plain literal (`-1`, a call) leaves
         # global_type empty; the mark falls back on the checked type, without
@@ -686,7 +659,7 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
         for gc in node.children:
             if mark_kind.len() == 0:
                 mark_kind = ir_checked_type(gc)
-        ir_emit("mark global " + ir_global_storage_symbol(gname) + " " + ir_count_mark_kind(mark_kind))
+        ir_emit("mark global " + gsym + " " + ir_count_mark_kind(mark_kind))
 
 ## emit global bindings.
 pub fn ir_emit_global_bindings(root: Node):
@@ -759,7 +732,7 @@ pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
         if ir_is_fn_decl_kind(node.kind):
             ir_record_function_return(node)
             if ir_has_generic_params(node):
-                ir_record_generic_function_decl(item_idx, node, "")
+                ir_record_generic_function_decl(item_idx, node, ir_current_module_path)
 
 # the second metadata pass, run once names and generic declarations are
 # known from phase one: index interfaces and associated types across the
@@ -768,7 +741,6 @@ pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
 # resolve every field and method a body touches.
 pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
     ir_reset_phase_two_metadata()
-    ir_register_known_import_structs()
 
     # impl blocks (and the interfaces whose defaults they inherit) are
     # collected from every module in the build, not just direct imports: a
@@ -801,21 +773,29 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
         ir_collect_drop_impls(ir_preloaded_import_roots[preload_i], ir_preloaded_import_paths[preload_i])
         preload_i = preload_i + 1
 
-    mut impl_i := 0
-    while impl_i < method_roots.len():
-        ir_collect_impl_methods(method_roots[impl_i], method_paths[impl_i])
-        impl_i = impl_i + 1
     ir_collect_from_imported_enums(root_idx)
 
+    # collect this module's own struct and enum declarations before walking
+    # impl blocks, so methods returning a type declared in this module see its
+    # layout during register-pair ABI classification.
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)
         if node.kind == "struct_decl" or node.kind == "struct":
             ir_collect_struct_decl(item_idx, node, true, ir_current_module_path)
         elif node.kind == "enum_decl" or node.kind == "enum":
             ir_collect_enum_decl(node, true, ir_current_module_path)
-        elif node.kind == "impl_decl":
-            ir_collect_impl_method_signatures(node, "")
-    ir_collect_drop_impls(root_idx, "")
+
+    mut impl_i := 0
+    while impl_i < method_roots.len():
+        if method_roots[impl_i] != root_idx:
+            ir_collect_impl_methods(method_roots[impl_i], method_paths[impl_i])
+        impl_i = impl_i + 1
+
+    for item_idx in ir_root_items(root_idx):
+        node := get_node(item_idx)
+        if node.kind == "impl_decl":
+            ir_collect_impl_method_signatures(node, ir_current_module_path)
+    ir_collect_drop_impls(root_idx, ir_current_module_path)
 
     ir_register_alias_structs(root_idx)
 
@@ -825,10 +805,7 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
 # cross-impl dispatch lookup will already find the right specialized symbol.
 pub fn ir_preregister_all_impl_specializations(root_idx: Int, root: Node):
     for item_idx in ir_root_items(root_idx):
-        node := get_node(item_idx)
-        mut actual_node := node
-        if node.kind == "pub":
-            actual_node = get_node(node.children[0])
+        actual_node := get_node(item_idx)
         if actual_node.kind == "impl_decl":
             impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
             if impl_type.len() > 0:
@@ -853,7 +830,7 @@ fn ir_register_impl_method_specialization_names(impl_node: Node, impl_type: Stri
             arg_names.push(ir_type_from_tid(at))
         instance_type_name := get_type_name(inst_tid)
         for child in impl_node.children:
-            child_node := get_node(child)
+            child_node := ir_unwrap_pub_node(child)
             # a method with type parameters of its own has no per-instance
             # copy: each call queues a specialization keyed by the instance
             # and the method's own arguments (ir_queue_generic_method_call)

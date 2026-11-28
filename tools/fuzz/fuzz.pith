@@ -47,7 +47,7 @@ fn record(kind: String, path: String, detail: String, source: String):
 
 ## oracle 1: the frontend answers loudly or not at all.
 fn check_survives(path: String, source: String) -> Bool:
-    result := run_pith("check", path, "10") catch RunResult(0 - 1, "spawn failed")
+    result := run_pith("check", path, "10") catch RunResult(-1, "spawn failed")
     status := result.status
     output := result.output
     if status == 124:
@@ -63,17 +63,17 @@ fn check_survives(path: String, source: String) -> Bool:
 
 ## oracle 2: formatting reaches a fixed point and stays parseable.
 fn check_fmt_stable(path: String, source: String):
-    once := run_pith("fmt", path, "10") catch RunResult(0 - 1, "")
+    once := run_pith("fmt", path, "10") catch RunResult(-1, "")
     if once.status != 0:
         record("fmt_reject", path, "fmt failed on a program that checks clean", source)
         return
     first := fs.read(path) catch ""
-    twice := run_pith("fmt", path, "10") catch RunResult(0 - 1, "")
+    twice := run_pith("fmt", path, "10") catch RunResult(-1, "")
     second := fs.read(path) catch ""
     if first != second:
         record("fmt_unstable", path, "fmt output changed on second run", source)
         return
-    recheck := run_pith("check", path, "10") catch RunResult(0 - 1, "")
+    recheck := run_pith("check", path, "10") catch RunResult(-1, "")
     if recheck.status != 0:
         record("fmt_breaks", path, "formatted output no longer checks", source)
 
@@ -83,7 +83,7 @@ fn check_fmt_stable(path: String, source: String):
 fn check_builds(path: String, source: String):
     if not source.contains("fn main"):
         return
-    result := run_pith("build", path, "45") catch RunResult(0 - 1, "spawn failed")
+    result := run_pith("build", path, "45") catch RunResult(-1, "spawn failed")
     if result.status == 124:
         record("build_hang", path, "build timed out", source)
         return
@@ -130,7 +130,7 @@ fn main() -> Int!:
     mut index := 0
     for _i in 0..count:
         exercise(gen_program(), index, build_every)
-        index = index + 1
+        index += 1
 
     if mutate_corpus:
         seeds := corpus_seeds(40)
@@ -138,7 +138,7 @@ fn main() -> Int!:
             if source == "":
                 continue
             exercise(mutate(source), index, build_every)
-            index = index + 1
+            index += 1
 
     print("fuzz: {index} programs, {findings.len()} findings (seed {seed})")
     if findings.len() > 0:

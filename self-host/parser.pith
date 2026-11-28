@@ -777,8 +777,7 @@ fn parse_postfix() -> Int:
                     call_args := parse_arg_list()
                     expect("rparen")
                     mut children: List[Int] := [expr]
-                    for a in call_args:
-                        children.push(a)
+                    children.extend(call_args)
                     expr = add_node_from_mark("method_call", name_tok.value, children, mark)
                     set_node_name_position(expr, name_tok.line, name_tok.column)
                 elif check("lbracket") and method_type_args_follow(expr):
@@ -795,8 +794,7 @@ fn parse_postfix() -> Int:
                     call_args := parse_arg_list()
                     expect("rparen")
                     mut children: List[Int] := [expr]
-                    for a in call_args:
-                        children.push(a)
+                    children.extend(call_args)
                     pos := position_from_mark(mark)
                     expr = track_tree_depth(add_node_with_type_args("method_call", name_tok.value, children, type_args, pos.0, pos.1), "method_call", children)
                     set_node_name_position(expr, name_tok.line, name_tok.column)
@@ -890,8 +888,7 @@ fn parse_call_expr(callee: Int) -> Int:
     call_args := parse_arg_list()
     expect("rparen")
     mut children: List[Int] := [callee]
-    for a in call_args:
-        children.push(a)
+    children.extend(call_args)
     return add_node_at_node("call", "", children, callee)
 
 fn parse_arg_list() -> List[Int]:
@@ -937,8 +934,7 @@ fn parse_from_import_alias_use(alias: String) -> Int:
     mut children: List[Int] := [recv]
     if check("lparen"):
         advance_token()
-        for a in parse_arg_list():
-            children.push(a)
+        children.extend(parse_arg_list())
         expect("rparen")
         return add_node_from_mark("method_call", from_import_renames[alias], children, mark)
     return add_node_from_mark("field_access", from_import_renames[alias], children, mark)
@@ -1210,8 +1206,7 @@ fn parse_select_arm() -> Int:
         timeout_expr := parse_expression()
         expect("fat_arrow")
         mut children := [timeout_expr]
-        for child in parse_select_arm_body():
-            children.push(child)
+        children.extend(parse_select_arm_body())
         return add_node_from_mark("select_timeout_arm", "", children, mark)
 
     if check("identifier") and _peek_ahead_kind(1) == "colon_eq":
@@ -1220,15 +1215,13 @@ fn parse_select_arm() -> Int:
         recv_expr := parse_expression()
         expect("fat_arrow")
         mut children := [recv_expr]
-        for child in parse_select_arm_body():
-            children.push(child)
+        children.extend(parse_select_arm_body())
         return add_node_from_mark("select_recv_arm", name_tok.value, children, mark)
 
     send_expr := parse_expression()
     expect("fat_arrow")
     mut children := [send_expr]
-    for child in parse_select_arm_body():
-        children.push(child)
+    children.extend(parse_select_arm_body())
     return add_node_from_mark("select_send_arm", "", children, mark)
 
 fn parse_select_arm_body() -> List[Int]:
@@ -1262,8 +1255,7 @@ fn parse_lambda() -> Int:
         body_expr := parse_expression()
         mut body_children: List[Int] := [body_expr]
         mut children: List[Int] := []
-        for p in params:
-            children.push(p)
+        children.extend(params)
         if declared_return >= 0:
             children.push(declared_return)
         children.push(add_node_at_node("body", "", body_children, body_expr))
@@ -1274,8 +1266,7 @@ fn parse_lambda() -> Int:
         advance_token()
         body := parse_block()
         mut children: List[Int] := []
-        for p in params:
-            children.push(p)
+        children.extend(params)
         if declared_return >= 0:
             children.push(declared_return)
         children.push(body)
@@ -2038,10 +2029,8 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
             skip_newlines()
 
     mut children: List[Int] := []
-    for i in imports:
-        children.push(i)
-    for d in decls:
-        children.push(d)
+    children.extend(imports)
+    children.extend(decls)
 
     return add_node_with_position("module", "", children)
 
@@ -2275,10 +2264,8 @@ fn parse_fn_decl() -> Int:
     # the child layout the checker and emitter walk: generics, params,
     # returns (when present), holding (when present), then the body.
     mut children: List[Int] := []
-    for g in generics:
-        children.push(g)
-    for p in params:
-        children.push(p)
+    children.extend(generics)
+    children.extend(params)
     if ret_node >= 0:
         children.push(ret_node)
     if holding_node >= 0:
@@ -2349,10 +2336,8 @@ fn parse_bound_list() -> List[Int]:
 fn merge_generic_param_bounds(gp_idx: Int, extra: List[Int]) -> Int:
     gp := get_node(gp_idx)
     mut merged: List[Int] := []
-    for b in gp.children:
-        merged.push(b)
-    for e in extra:
-        merged.push(e)
+    merged.extend(gp.children)
+    merged.extend(extra)
     return add_node_with_position("generic_param", gp.value, merged)
 
 # tags on a test block: `test "name" [slow, network]:`. the labels are
@@ -2457,8 +2442,7 @@ fn parse_struct_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can access bounds
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     # a guard block's mutex becomes the struct's last field, defaulting to a
     # fresh Mutex(), so a constructor call leaves it out
     mut guard_fields: List[Int] := []
@@ -2473,8 +2457,7 @@ fn parse_struct_decl() -> Int:
             advance_token()
         skip_newlines()
     expect("dedent")
-    for g in guard_fields:
-        children.push(g)
+    children.extend(guard_fields)
 
     idx := add_node_with_position("struct_decl", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
@@ -2545,8 +2528,7 @@ fn parse_enum_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can access bounds
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     while not check("dedent") and not check("eof"):
         before := current_token_position
         children.push(parse_enum_variant())
@@ -2584,8 +2566,7 @@ fn parse_interface_decl() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can detect E233
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     while not check("dedent") and not check("eof"):
         before := current_token_position
         # an associated type member: `type Item` (no binding on the interface)
@@ -2625,10 +2606,8 @@ fn parse_fn_sig() -> Int:
 
     mut children: List[Int] := []
     # store generic_param nodes so checker can detect E233
-    for g in generics:
-        children.push(g)
-    for p in params:
-        children.push(p)
+    children.extend(generics)
+    children.extend(params)
     if ret_node >= 0:
         children.push(ret_node)
 
@@ -2698,8 +2677,7 @@ fn parse_type_alias_decl() -> Int:
     type_node := parse_type_expr()
     mut children: List[Int] := [type_node]
     # store generic_param nodes for generic type aliases
-    for g in generics:
-        children.push(g)
+    children.extend(generics)
     idx := add_node_with_position("type_alias", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
     return idx

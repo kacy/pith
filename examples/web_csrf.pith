@@ -54,17 +54,15 @@ fn cookie_parts(resp: http.HttpResponse, name: String) -> List[String]:
     for line in resp.cookies():
         if not line.starts_with(name + "="):
             continue
-        cut := line.index_of("; ")
-        if cut < 0:
-            return [line, ""]
-        return [line.substring(0, cut), line.substring(cut + 2, line.len())]
+        if let parts = line.split_once("; "):
+            return [parts.0, parts.1]
+        return [line, ""]
     return ["", ""]
 
 fn with_cookie(req: http.ClientRequest, pair: String) -> http.ClientRequest:
-    if pair.len() == 0:
-        return req
-    cut := pair.index_of("=")
-    return req.cookie(pair.substring(0, cut), pair.substring(cut + 1, pair.len()))
+    if let kv = pair.split_once("="):
+        return req.cookie(kv.0, kv.1)
+    return req
 
 fn load_form(port: Int) -> LoadedForm!:
     resp := http.get_request("127.0.0.1", port, "/form").send()!

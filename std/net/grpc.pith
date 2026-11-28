@@ -185,10 +185,8 @@ impl Conn:
         locked self.credentials_mu:
             if self.credentials.len() == 0:
                 return extra
-            for item in self.credentials:
-                out.push(item)
-        for item in extra:
-            out.push(item)
+            out.extend(self.credentials)
+        out.extend(extra)
         return out
 
     # run a unary rpc over this channel. `full_method` is "/package.Service/Method"
@@ -323,8 +321,7 @@ fn with_metadata(base: List[hpack.HeaderField], extra: List[String]) -> List[hpa
     if extra.len() == 0:
         return base
     mut fields: List[hpack.HeaderField] := []
-    for f in base:
-        fields.push(f)
+    fields.extend(base)
     mut i := 0
     while i + 1 < extra.len():
         fields.push(hpack.header_field(extra[i], extra[i + 1]))
@@ -338,8 +335,7 @@ fn with_timeout_header(fields: List[hpack.HeaderField], timeout_ms: Int) -> List
     if timeout_ms <= 0:
         return fields
     mut out: List[hpack.HeaderField] := []
-    for f in fields:
-        out.push(f)
+    out.extend(fields)
     out.push(hpack.header_field("grpc-timeout", format_grpc_timeout(timeout_ms)))
     return out
 
@@ -404,8 +400,7 @@ fn transport_error(detail: String) -> GrpcError:
 # this trace. builds a fresh list rather than pushing onto the shared cached one.
 fn headers_with_traceparent(ctx: trace.SpanContext) -> List[hpack.HeaderField]:
     mut fields: List[hpack.HeaderField] := []
-    for f in grpc_headers():
-        fields.push(f)
+    fields.extend(grpc_headers())
     fields.push(hpack.header_field("traceparent", trace.format_traceparent(ctx)))
     return fields
 
@@ -1813,8 +1808,7 @@ impl GrpcStream:
             self.stream.send_trailers(grpc_status_fields(status, message))
             return
         mut fields := grpc_response_fields()
-        for f in grpc_status_fields(status, message):
-            fields.push(f)
+        fields.extend(grpc_status_fields(status, message))
         self.stream.send_headers(fields, true)
 
     # end the rpc with grpc-status 0 (OK).

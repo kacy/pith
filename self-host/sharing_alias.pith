@@ -415,7 +415,16 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
             return
         if rkind == "list" or rkind == "map" or rkind == "set":
             guarded := block >= 0 and guarded_segment(receiver) != ""
-            if STORING_METHODS.contains("," + node.value + ","):
+            if node.value == "extend":
+                if not guarded:
+                    push_alias_event(body, "mutate", receiver, -1, idx, block, "")
+                for child, i in node.children:
+                    if i >= 1 and not content_safe(af, arg_value(child)):
+                        if guarded:
+                            push_guarded_store(af, body, receiver, arg_value(child), idx, block)
+                        else:
+                            push_alias_event(body, "store", receiver, arg_value(child), idx, block, "")
+            elif STORING_METHODS.contains("," + node.value + ","):
                 for child, i in node.children:
                     if i >= 1:
                         if guarded:
@@ -1094,8 +1103,8 @@ fn describe_source(af: AliasFlow, src: String) -> String:
         return "the module global '" + source_global_name(src) + "'"
     if src.starts_with("z"):
         return "the frozen field '" + slot_field_name(src) + "'"
-    if src.starts_with("q"):
-        return "the guarded field '" + src.substring(1, src.len()) + "'"
+    if let rest = src.strip_prefix("q"):
+        return "the guarded field '" + rest + "'"
     return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
 
 # what makes a value shared rather than fresh, as a phrase, or ""
@@ -1519,16 +1528,12 @@ fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block
 # the first guarded buffer a value holds, as a source, or ""
 fn guarded_source(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots) -> String:
     mut found: List[String] := []
-    for src in r.sources:
-        found.push(src)
-    for src in r.held_sources:
-        found.push(src)
+    found.extend(r.sources)
+    found.extend(r.held_sources)
     for l in r.locals:
-        for src in list_of(g.all, uf_find(st, l)):
-            found.push(src)
+        found.extend(list_of(g.all, uf_find(st, l)))
     for l in r.held_locals:
-        for src in list_of(g.all, uf_find(st, l)):
-            found.push(src)
+        found.extend(list_of(g.all, uf_find(st, l)))
     for src in found:
         if src.starts_with("q") or src.starts_with("t"):
             return src
@@ -1602,8 +1607,8 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
     if af.reported.contains_key(src):
         return
     at := af.files[body.module] + ":" + get_node(site).line.to_string()
-    if src.starts_with("g"):
-        d := parse_integer_string(src.substring(1, src.len()))
+    if let num = src.strip_prefix("g"):
+        d := parse_integer_string(num)
         if af.skip_globals.contains_key(d):
             return
         af.reported.insert(src, true)

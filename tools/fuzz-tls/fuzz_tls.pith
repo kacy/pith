@@ -53,7 +53,7 @@ fn mutate(input: Bytes) -> Bytes!:
         mut i := 0
         while i < extra:
             out.write_byte(rand.int(0, 255))
-            i = i + 1
+            i += 1
         return out.bytes()
     if choice == 3:
         # overwrite a run with zeros or 0xff
@@ -66,7 +66,7 @@ fn mutate(input: Bytes) -> Bytes!:
         mut i := 0
         while i < run and at + i < input.len():
             out.write_byte(fill)
-            i = i + 1
+            i += 1
         out.write(input.slice(at + i, input.len()))!
         return out.bytes()
     if choice == 4 and input.len() >= 2:
@@ -102,7 +102,7 @@ fn bits_xor(a: Int, b: Int) -> Int:
         x = x / 2
         y = y / 2
         bit = bit * 2
-        i = i + 1
+        i += 1
     return out
 
 fn shl_int(v: Int, count: Int) -> Int:
@@ -110,7 +110,7 @@ fn shl_int(v: Int, count: Int) -> Int:
     mut i := 0
     while i < count:
         out = out * 2
-        i = i + 1
+        i += 1
     return out
 
 # ---------------------------------------------------------------
@@ -189,7 +189,7 @@ fn fuzz_arg_int(flag: String, fallback: Int) -> Int:
     while i < argv.len():
         if argv[i] == flag and i + 1 < argv.len():
             return parse_int(argv[i + 1]) catch fallback
-        i = i + 1
+        i += 1
     return fallback
 
 # ---------------------------------------------------------------
@@ -210,14 +210,14 @@ fn load_corpus() -> List[Bytes]!:
     mut i := 0
     while i < 32:
         random.write_byte(i)
-        i = i + 1
+        i += 1
     session := random.bytes()
     keypairish := bytes.buffer_with_capacity(32)
     defer keypairish.free()
     i = 0
     while i < 32:
         keypairish.write_byte(255 - i)
-        i = i + 1
+        i += 1
     hello := tls13.encode_client_hello("fuzz.example", random.bytes(), session, keypairish.bytes()) catch bytes.empty()
     if hello.len() > 4:
         out.push(hello.slice(4, hello.len()))
@@ -249,6 +249,6 @@ fn main() -> Int!:
             # mutate the pem text as bytes and re-string it
             mutated_pem := mutate(bytes.from_string_utf8(pem_text))!
             sink = sink + fuzz_pem(mutated_pem.to_string_utf8() catch "")
-        round = round + 1
+        round += 1
     print("fuzz-tls: " + (count * corpus.len()).to_string() + " mutations survived (sink " + (sink % 1000).to_string() + ")")
     return 0

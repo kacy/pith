@@ -303,18 +303,18 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
         return fail_at("empty tag", offset)!
     if trimmed.starts_with("#"):
         return node_text("", offset)
-    if trimmed.starts_with("="):
-        path := trimmed.substring(1, trimmed.len()).trim()
+    if let raw_path = trimmed.strip_prefix("="):
+        path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after '=', got '{path}'", offset)!
         return node_output(NODE_ESCAPED, path, offset)
-    if trimmed.starts_with("raw "):
-        path := trimmed.substring(4, trimmed.len()).trim()
+    if let raw_path = trimmed.strip_prefix("raw "):
+        path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after 'raw', got '{path}'", offset)!
         return node_output(NODE_RAW, path, offset)
-    if trimmed.starts_with("md "):
-        path := trimmed.substring(3, trimmed.len()).trim()
+    if let raw_path = trimmed.strip_prefix("md "):
+        path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after 'md', got '{path}'", offset)!
         return node_output(NODE_MARKDOWN, path, offset)
@@ -322,17 +322,16 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
         return Node(NODE_END, "", "", "", false, -1, -1, offset, MODE_TEXT)
     if trimmed == "else":
         return Node(NODE_ELSE, "", "", "", false, -1, -1, offset, MODE_TEXT)
-    if trimmed.starts_with("if "):
-        mut condition := trimmed.substring(3, trimmed.len()).trim()
+    if let raw_cond = trimmed.strip_prefix("if "):
+        mut condition := raw_cond.trim()
         mut negate := false
-        if condition.starts_with("not "):
-            condition = condition.substring(4, condition.len()).trim()
+        if let inner = condition.strip_prefix("not "):
+            condition = inner.trim()
             negate = true
         if not is_path(condition):
             return fail_at("expected a name or dotted path after 'if', got '{condition}'", offset)!
         return Node(NODE_IF, "", condition, "", negate, -1, -1, offset, MODE_TEXT)
-    if trimmed.starts_with("for "):
-        rest := trimmed.substring(4, trimmed.len())
+    if let rest = trimmed.strip_prefix("for "):
         parts := rest.split(" in ")
         if parts.len() != 2:
             return fail_at("expected 'for <name> in <path>', got '{trimmed}'", offset)!

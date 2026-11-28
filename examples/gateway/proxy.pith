@@ -59,7 +59,7 @@ fn upstream_path(path: String, query: String, skip_segments: Int) -> String:
         mut i := skip_segments
         while i < parts.len():
             target = target + "/" + parts[i]
-            i = i + 1
+            i += 1
         if target == "" or path.ends_with("/"):
             target = target + "/"
     if query != "":
@@ -70,7 +70,7 @@ fn count_segments(prefix: String) -> Int:
     mut count := 0
     for part in prefix.split("/"):
         if part != "":
-            count = count + 1
+            count += 1
     return count
 
 fn outbound_headers(req: web.Request, scheme: String, trust_forwarded_for: Bool) -> Map[String, String]:
@@ -79,12 +79,12 @@ fn outbound_headers(req: web.Request, scheme: String, trust_forwarded_for: Bool)
     if fields.contains_key("connection"):
         named = connection_tokens(fields["connection"])
     mut out: Map[String, String] := {}
-    for name in fields:
+    for name, val in fields:
         if is_hop_by_hop(name) or is_gateway_owned(name) or named.contains(name):
             continue
         if name == "host" or name == "content-length" or name.starts_with(":"):
             continue
-        out.insert(name, fields[name])
+        out.insert(name, val)
     if fields.contains_key("host"):
         out.insert("x-forwarded-host", fields["host"])
     out.insert("x-forwarded-proto", scheme)
@@ -101,18 +101,18 @@ fn outbound_headers(req: web.Request, scheme: String, trust_forwarded_for: Bool)
 # connection. a body read whole gets its length from the server that sends it.
 fn relayed_headers(answer: http.OpenResponse, keep_length: Bool) -> Map[String, String]:
     mut named: List[String] := []
-    for name in answer.headers:
+    for name, val in answer.headers:
         if name.to_lower() == "connection":
-            named = connection_tokens(answer.headers[name])
+            named = connection_tokens(val)
     mut headers: Map[String, String] := {}
-    for name in answer.headers:
+    for name, val in answer.headers:
         lower := name.to_lower()
         # the cookies travel in set_cookie_headers, and the map repeats the last
         if is_hop_by_hop(lower) or named.contains(lower) or lower == "set-cookie":
             continue
         if lower == "content-length" and not keep_length:
             continue
-        headers.insert(name, answer.headers[name])
+        headers.insert(name, val)
     return headers
 
 fn relayed_head(answer: http.OpenResponse, body: Bytes, keep_length: Bool) -> http.HttpResponse:
@@ -248,7 +248,7 @@ impl Forwarder:
                 if answer.content_length >= 0 and answer.content_length <= READ_WHOLE_BYTES or method == "HEAD":
                     return read_whole(answer, method)
                 return relay_as_it_comes(answer)
-            attempt = attempt + 1
+            attempt += 1
         return last
 
     # a websocket upgrade goes to one upstream through a tunnel: it can't be

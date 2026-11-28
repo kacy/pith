@@ -81,12 +81,12 @@ fn hop_header(resp: HopResponse, target: String) -> String:
     while i < resp.header_names.len():
         if resp.header_names[i].to_lower() == want:
             return resp.header_values[i]
-        i = i + 1
+        i += 1
     return ""
 
 # Format one HopResponse's status line and headers as HTTP text ending in CRLF CRLF.
 fn format_response_head(resp: HopResponse) -> String:
-    crlf := chr(13) + chr(10)
+    crlf := "\r" + "\n"
     mut out := ""
     if resp.http_version == "2":
         out = "HTTP/2 " + resp.status.to_string() + crlf
@@ -102,10 +102,10 @@ fn format_response_head(resp: HopResponse) -> String:
     while i < resp.header_names.len():
         name := resp.header_names[i]
         if resp.content_type != "" and name.to_lower() == "content-type":
-            i = i + 1
+            i += 1
             continue
         out = out + name + ": " + resp.header_values[i] + crlf
-        i = i + 1
+        i += 1
     for sc in resp.set_cookies:
         out = out + "Set-Cookie: " + sc + crlf
     return out + crlf
@@ -126,10 +126,10 @@ fn log_verbose_response(resp: HopResponse):
     while i < resp.header_names.len():
         name := resp.header_names[i]
         if resp.content_type != "" and name.to_lower() == "content-type":
-            i = i + 1
+            i += 1
             continue
         write_stderr_line("< {name}: {resp.header_values[i]}")
-        i = i + 1
+        i += 1
     for sc in resp.set_cookies:
         write_stderr_line("< Set-Cookie: {sc}")
     write_stderr_line("< ")
@@ -165,9 +165,9 @@ fn get_header_ci(headers: List[http.HeaderField], name: String) -> String:
 # Case-insensitive lookup on a header map (used for stdlib multipart Content-Type).
 fn get_header_map_ci(headers: Map[String, String], name: String) -> String:
     want := name.to_lower()
-    for k in headers:
+    for k, val in headers:
         if k.to_lower() == want:
-            return headers[k]
+            return val
     return ""
 
 # Return `headers` without any entries matching `name` (case-insensitive).
@@ -217,8 +217,7 @@ fn apply_header_spec(headers: List[http.HeaderField], seen_user: List[String], r
             appended.push(http.HeaderField(name, val))
             return (appended, seen_user)
         mut next_seen: List[String] := []
-        for s in seen_user:
-            next_seen.push(s)
+        next_seen.extend(seen_user)
         next_seen.push(lower)
         return (set_header_ci(headers, name, val), next_seen)
     semi := raw.index_of(";")
@@ -232,8 +231,7 @@ fn apply_header_spec(headers: List[http.HeaderField], seen_user: List[String], r
                 appended.push(http.HeaderField(name, ""))
                 return (appended, seen_user)
             mut next_seen: List[String] := []
-            for s in seen_user:
-                next_seen.push(s)
+            next_seen.extend(seen_user)
             next_seen.push(lower)
             return (set_header_ci(headers, name, ""), next_seen)
     return (headers, seen_user)
@@ -258,7 +256,7 @@ fn verbose_tls_hook(state: tls.ConnectionState) -> String:
 
 # Build a tls.Config matching RequestSpec's TLS options.
 fn build_tls_config(spec: RequestSpec, want_h2_alpn: Bool) -> tls.Config!:
-    mut cfg := tls.Config(0 - 1)
+    mut cfg := tls.Config(-1)
     if spec.cacert != "":
         cfg = tls.client_config_with_ca_file(spec.cacert)!
     else:
@@ -291,9 +289,9 @@ fn from_http1_response(resp: http.HttpResponse) -> HopResponse:
             names.push(f.name)
             values.push(f.value)
     else:
-        for k in resp.headers:
+        for k, val in resp.headers:
             names.push(k)
-            values.push(resp.headers[k])
+            values.push(val)
     return HopResponse("1.1", resp.status, resp.content_type, names, values, resp.set_cookie_headers, resp.body, resp.body.len(), false)
 
 # Convert a streamed HTTP/1.1 StreamedHttpResponse into a uniform HopResponse, preserving repeated wire headers.
@@ -307,9 +305,9 @@ fn from_streamed_response(resp: http.StreamedHttpResponse) -> HopResponse:
             names.push(f.name)
             values.push(f.value)
     else:
-        for k in resp.headers:
+        for k, val in resp.headers:
             names.push(k)
-            values.push(resp.headers[k])
+            values.push(val)
     return HopResponse("1.1", resp.status, resp.content_type, names, values, resp.set_cookie_headers, bytes.empty(), resp.body_size, true)
 
 # Convert an HTTP/2 connection.Response into a uniform HopResponse.
@@ -422,10 +420,10 @@ fn is_ip_literal(host: String) -> Bool:
     while i < host.len():
         c := ord(host[i])
         if c == 46:
-            dots = dots + 1
+            dots += 1
         elif c < 48 or c > 57:
             return false
-        i = i + 1
+        i += 1
     return dots == 3
 
 # Resolve `dial_host` via std.net.dns for -v and -w %{remote_ip} / %{time_namelookup}.
@@ -1056,8 +1054,7 @@ fn attach_cookies(spec: RequestSpec, jar: CookieJar, u: ParsedUrl, headers: List
 # Copy an ordered header list cleanly.
 fn clone_headers(src: List[http.HeaderField]) -> List[http.HeaderField]:
     mut dst: List[http.HeaderField] := []
-    for h in src:
-        dst.push(h)
+    dst.extend(src)
     return dst
 
 # Collapse ordered headers into a Map for AWS SigV4 signing (comma-joining duplicates).
@@ -1101,7 +1098,7 @@ fn lower_header_map(resp: HopResponse) -> Map[String, String]:
     mut i := 0
     while i < resp.header_names.len():
         out.insert(resp.header_names[i].to_lower(), resp.header_values[i])
-        i = i + 1
+        i += 1
     return out
 
 fn empty_metrics(u: ParsedUrl, code: Int, err: String) -> TransferMetrics:
@@ -1214,9 +1211,9 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
                 empty_hdrs: Map[String, String] := {}
                 m := TransferMetrics(0, "", 0, cur_body.len(), all_headers_text.len(), last_req_size, elapsed, elapsed, dns_ms, effective_url(cur_url), "", hops, spec.http_version, cur_url.scheme.to_upper(), last_ip, dial_port, "", empty_hdrs, 2, sig_res.err)
                 return AttemptOutcome(2, sig_res.err, 0, m, empty_hop(), cur_url, bytes.empty(), all_headers_text, false, "")
-            for sk in sig_map:
+            for sk, val in sig_map:
                 if sk == "Authorization" or sk.ends_with("-Date") or sk.ends_with("-Content-Sha256"):
-                    hop_headers = set_header_ci(hop_headers, sk, sig_map[sk])
+                    hop_headers = set_header_ci(hop_headers, sk, val)
 
         last_req_size = estimate_request_size(cur_method, target, hop_headers, cur_body.len())
 
@@ -1299,7 +1296,7 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
                 cur_headers = set_header_ci(cur_headers, "Referer", effective_url(cur_url))
 
             cur_url = next_url
-            hops = hops + 1
+            hops += 1
             digest_tried = false
             continue
 
@@ -1367,7 +1364,7 @@ fn execute_url(spec: RequestSpec, client: http.Client, jar: CookieJar, raw_url: 
             backoff_ms = backoff_ms * 2
             if backoff_ms > 600000:
                 backoff_ms = 600000
-        attempt = attempt + 1
+        attempt += 1
         outcome = run_single_attempt(spec, client, jar, prep)
 
     # Save ETag (--etag-save) on successful 2xx responses.
@@ -1448,7 +1445,7 @@ fn expand_spec_targets(spec: RequestSpec) -> List[(String, String)]!:
         for item in expanded:
             resolved_out := substitute_output_template(out_tpl, item.captures)
             out.push((item.url, resolved_out))
-        raw_idx = raw_idx + 1
+        raw_idx += 1
     return out
 
 # Execute all RequestSpecs sequentially (default mode).
@@ -1480,7 +1477,7 @@ pub fn execute_all(specs: List[RequestSpec]) -> Int:
                     needs_tls_cfg = true
 
         mut has_tls_cfg := false
-        mut tls_cfg := tls.Config(0 - 1)
+        mut tls_cfg := tls.Config(-1)
         if needs_tls_cfg:
             built_cfg := build_tls_config(spec, false)
             if built_cfg.is_err:
@@ -1545,8 +1542,7 @@ pub fn execute_cli(parsed: ParsedCli) -> Int:
             continue
         for pair in targets_res.ok:
             mut job_tokens: List[String] := []
-            for tok in spec.opt_tokens:
-                job_tokens.push(tok)
+            job_tokens.extend(spec.opt_tokens)
             job_tokens.push("--globoff")
             if pair.1 != "":
                 job_tokens.push("--output")

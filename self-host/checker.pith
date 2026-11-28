@@ -419,9 +419,8 @@ pub fn process_import_aliases(root_idx: Int):
                 value = inner.value
         if kind == "import":
             # the node's value is "path" or "path as alias"
-            as_pos := value.index_of(" as ")
-            if as_pos >= 0:
-                register_import_alias(value.substring(as_pos + 4, value.len()), value.substring(0, as_pos))
+            if let parts = value.split_once(" as "):
+                register_import_alias(parts.1, parts.0)
             else:
                 register_import_alias(module_default_alias(value), value)
         elif kind == "from_import":
@@ -4187,8 +4186,7 @@ fn bare_name_import_sources(name: String) -> List[String]:
         sources.push(named)
         return sources
     if all_wildcard_import_sources.contains_key(current_checker_module_path):
-        for w in all_wildcard_import_sources[current_checker_module_path]:
-            sources.push(w)
+        sources.extend(all_wildcard_import_sources[current_checker_module_path])
     return sources
 
 # the builtins that take a raw pointer as an Int. the runtime checks the
@@ -4522,10 +4520,9 @@ fn check_format_spec_numbers(spec_idx: Int, spec: String):
         start = 1
     mut width := spec.substring(start, spec.len())
     mut precision := ""
-    dot := width.index_of(".")
-    if dot >= 0:
-        precision = width.substring(dot + 1, width.len())
-        width = width.substring(0, dot)
+    if let parts = width.split_once("."):
+        precision = parts.1
+        width = parts.0
     for part in [("width", width), ("precision", precision)]:
         value := int_literal_magnitude(part.1)
         if part.1.len() > 0 and (value.1 or value.0 < 0):
@@ -6372,9 +6369,7 @@ fn resolve_written_method_type_args(method_name: String, decl_idx: Int, method_p
 # a method-call node's value sometimes carries the leading dot of its
 # spelling (`.next`); resolution always wants the bare name.
 fn normalized_method_name(raw: String) -> String:
-    if raw.starts_with("."):
-        return raw.substring(1, raw.len())
-    return raw
+    return raw.strip_prefix(".").unwrap_or(raw)
 
 # call arguments arrive wrapped in an `arg` node; the expression is inside.
 fn argument_expression_index(arg_idx: Int) -> Int:
@@ -6568,8 +6563,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "variant" and cn.value == variant_name:
-            for vc in cn.children:
-                payload_nodes.push(vc)
+            payload_nodes.extend(cn.children)
     if arg_indices.len() != payload_nodes.len():
         report_error("E207", variant_name + " expects " + payload_nodes.len().to_string() + " arguments, got " + arg_indices.len().to_string())
         return TID_ERR
@@ -6929,10 +6923,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 method_type_args = infer_method_type_arguments(method_node, get_method_declaration_index(key), method_name, method_params, method_arg_types)
             if method_type_args.len() == 0:
                 return TID_ERR
-            for mp in method_params:
-                struct_params.push(mp)
-            for ma in method_type_args:
-                struct_args.push(ma)
+            struct_params.extend(method_params)
+            struct_args.extend(method_type_args)
             # the record the emitter reads is the whole specialization key:
             # on a generic owner the receiver's instance arguments come first,
             # then the method's own, so `Box[Int].map[String]` and
@@ -9334,8 +9326,7 @@ fn owner_and_method_type_args(self_tid: Int, method_tids: List[Int]) -> List[Int
     mut combined: List[Int] := []
     if struct_instance_type_args.contains_key(self_tid):
         combined = decode_tid_list(struct_instance_type_args[self_tid])
-    for t in method_tids:
-        combined.push(t)
+    combined.extend(method_tids)
     return combined
 
 # record the type arguments settled for the generic call being checked,
@@ -9367,9 +9358,7 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
     entry := "F" + "\t" + decl_idx.to_string() + "\t" + self_tid.to_string() + "\t" + encode_tid_list(tids)
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    mut count := 0
-    if generic_body_spec_counts.contains_key(decl_idx):
-        count = generic_body_spec_counts[decl_idx]
+    mut count := generic_body_spec_counts.get_default(decl_idx, 0)
     if count >= generic_body_spec_limit:
         if count == generic_body_spec_limit:
             report_error_at(decl_idx, "E267", "'" + get_node(decl_idx).value + "' is instantiated at more than " + generic_body_spec_limit.to_string() + " distinct type sets; a generic that calls itself at a larger type never stops")
@@ -9386,9 +9375,7 @@ fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     entry := "M" + "\t" + method_idx.to_string() + "\t" + inst_tid.to_string()
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
-    mut count := 0
-    if generic_body_spec_counts.contains_key(method_idx):
-        count = generic_body_spec_counts[method_idx]
+    mut count := generic_body_spec_counts.get_default(method_idx, 0)
     if count >= generic_body_spec_limit:
         if count == generic_body_spec_limit:
             report_error_at(method_idx, "E267", "'" + get_node(method_idx).value + "' is instantiated at more than " + generic_body_spec_limit.to_string() + " distinct type sets; a generic that calls itself at a larger type never stops")
@@ -9467,10 +9454,8 @@ pub fn c_check_specialization(decl_idx: Int, self_tid: Int, concrete_tids: List[
             return
         assoc = instance_assoc_bindings(base, params, args)
         suffix = " in " + get_type_name(self_tid) + "." + suffix.substring(4, suffix.len())
-    for mp in method_params:
-        params.push(mp)
-    for t in concrete_tids:
-        args.push(t)
+    params.extend(method_params)
+    args.extend(concrete_tids)
     mut prev_reporting := true
     if report == false:
         prev_reporting = checker_set_reporting(false)

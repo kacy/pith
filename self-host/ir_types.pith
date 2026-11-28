@@ -485,8 +485,7 @@ pub fn ir_struct_has_default_fields(target_info: TypeInfo) -> Bool:
 ## true when `type_hint` names a tag-only enum (lowered as a plain integer).
 pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:
     mut name := type_hint
-    if name.starts_with("struct:"):
-        name = name.substring(7, name.len())
+    name = name.strip_prefix("struct:").unwrap_or(name)
     name = ir_struct_base_name(name)
     dotted := name.last_index_of(".")
     if dotted >= 0:
@@ -498,8 +497,7 @@ pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:
 ## true when `type_hint` names one of the four sync primitive handles.
 pub fn ir_sync_type_hint(type_hint: String) -> Bool:
     mut name := type_hint
-    if name.starts_with("opaque:"):
-        name = name.substring(7, name.len())
+    name = name.strip_prefix("opaque:").unwrap_or(name)
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
 
 ## reference-counting kind for an emission type hint, or "" for non-RC types.
@@ -601,8 +599,8 @@ pub fn ir_rc_field_kind(ftype: String) -> String:
     base := ir_rc_kind(ftype)
     if base.len() > 0:
         return base
-    if ftype.starts_with("struct:"):
-        if ir_struct_needs_dtor(ftype.substring(7, ftype.len())):
+    if let sname = ftype.strip_prefix("struct:"):
+        if ir_struct_needs_dtor(sname):
             return "struct"
     return ""
 

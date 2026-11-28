@@ -249,8 +249,7 @@ pub fn run_analysis(uri: String) -> List[String]:
     if not changed:
         return bodies
     for dependent in dependents_of(uri, path):
-        for body in analyze_one(dependent):
-            bodies.push(body)
+        bodies.extend(analyze_one(dependent))
     return bodies
 
 # one document's analysis and its publish bodies, no dependents.
@@ -287,9 +286,7 @@ fn analyze_one(uri: String) -> List[String]:
         mut file_diags: List[Diagnostic] := []
         if by_path.contains_key(open_path):
             file_diags = by_path[open_path]
-        mut previous := 0
-        if last_published_counts.contains_key(open_path):
-            previous = last_published_counts[open_path]
+        mut previous := last_published_counts.get_default(open_path, 0)
         if open_uri == uri or file_diags.len() > 0 or previous > 0:
             bodies.push(publish_body(open_uri, file_diags, mode))
             last_published_counts.insert(open_path, file_diags.len())
@@ -708,8 +705,7 @@ pub fn workspace_symbols(query: String) -> Int:
     mode := get_position_encoding()
     needle := query.to_lower()
     mut roots: List[Int] := [analyzed_root]
-    for imp_root in analyzed_import_roots:
-        roots.push(imp_root)
+    roots.extend(analyzed_import_roots)
     mut file_cache: Map[String, String] := {}
     mut emitted := 0
     for root_idx in roots:

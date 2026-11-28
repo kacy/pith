@@ -380,15 +380,14 @@ fn cookie_value(secret: Bytes, id: String) -> String:
 # through std.crypto.subtle: a mac check that returns early tells the caller
 # how many bytes it got right, one request at a time.
 fn opened_cookie(secret: Bytes, presented: String) -> String:
-    cut := presented.index_of(".")
-    if cut <= 0 or cut >= presented.len() - 1:
-        return ""
-    id := presented.substring(0, cut)
-    mac := presented.substring(cut + 1, presented.len())
-    expected := sign(secret, id)
-    if not subtle.equal(bytes.from_string_utf8(mac), bytes.from_string_utf8(expected)):
-        return ""
-    return id
+    if let parts = presented.split_once("."):
+        if parts.0.len() == 0 or parts.1.len() == 0:
+            return ""
+        expected := sign(secret, parts.0)
+        if not subtle.equal(bytes.from_string_utf8(parts.1), bytes.from_string_utf8(expected)):
+            return ""
+        return parts.0
+    return ""
 
 fn fresh_id() -> String!:
     return encoding.b64_url_raw_encode(random.bytes(ID_BYTES)!)

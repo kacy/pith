@@ -162,9 +162,7 @@ fn ir_emit_generic_specialization(key: String):
     # receiver's instance (`Box[Int]`), found from the leading type
     # arguments, and its own parameters are in force the way they are for a
     # per-instance copy of a plain method (ir_impl_func_specialized).
-    mut owner_type := ""
-    if ir_generic_method_owners.contains_key(base_name):
-        owner_type = ir_generic_method_owners[base_name]
+    mut owner_type := ir_generic_method_owners.get_default(base_name, "")
     mut owner_tid := -1
     mut owner_params: List[String] := []
     mut owner_kinds: List[String] := []
@@ -212,10 +210,7 @@ fn ir_emit_generic_specialization(key: String):
     if owner_count > 0:
         ir_current_impl_subst_params = owner_params
         ir_current_impl_subst_args = owner_kinds
-    if ir_generic_decl_module_paths.contains_key(base_name):
-        ir_active_generic_module_path = ir_generic_decl_module_paths[base_name]
-    else:
-        ir_active_generic_module_path = ""
+    ir_active_generic_module_path = ir_generic_decl_module_paths.get_default(base_name, "")
     saved_import_renames := ir_import_renames
     saved_module_aliases := ir_module_aliases
     saved_enum_tables := ir_use_module_names(ir_active_generic_module_path)
@@ -598,8 +593,7 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     # the nested decode specs go last, so a program that never decodes keeps
     # the table it always had and one that does only gains entries at the end
     mut prepass_roots: List[Int] := []
-    for preload_root in ir_preloaded_import_roots:
-        prepass_roots.push(preload_root)
+    prepass_roots.extend(ir_preloaded_import_roots)
     prepass_roots.push(root_idx)
     ir_json_intern_nested_specs(prepass_roots)
     ir_emit_string_table()

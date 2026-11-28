@@ -9,7 +9,7 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
@@ -491,7 +491,7 @@ pub fn ir_field_access_is_bare_variant(idx: Int) -> Bool:
     key := ename + "." + node.value
     if not ir_struct_field_index_lookup.contains_key(key):
         return false
-    return ir_struct_field_lookup.contains_key(key) and ir_struct_field_lookup[key] == ename
+    return ir_struct_field_lookup.get_default(key, "") == ename
 
 # true when the checker typed the expression as a String
 fn ir_expr_is_string_receiver(idx: Int) -> Bool:
@@ -800,6 +800,16 @@ pub fn ir_emit_clear_result_box_dtor(box_r: Int):
     zero_r := ir_reg()
     ir_emit("iconst " + zero_r.to_string() + " 0")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, zero_r)
+
+## release in-flight registers pushed inside the active loop body before a break/continue jump.
+pub fn ir_emit_inflight_for_loop_jump():
+    if ir_inflight_loop_base_stack.len() == 0:
+        return
+    base := ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1]
+    mut i := ir_inflight_regs.len() - 1
+    while i >= base:
+        ir_release_inflight_kind(ir_inflight_regs[i], ir_inflight_kinds[i])
+        i -= 1
 
 # release every rc local the function owns before a return, minus `exclude`,
 # the one being returned (its count transfers to the caller). the prologue

@@ -24,7 +24,7 @@ fn checksum(s: String) -> Int:
     mut i := 0
     while i < s.len():
         h = (h * 31 + ord(s[i])) % 1000003
-        i = i + 1
+        i += 1
     return h
 
 fn word_count(s: String) -> Int:
@@ -36,9 +36,9 @@ fn word_count(s: String) -> Int:
             in_word = false
         else:
             if not in_word:
-                count = count + 1
+                count += 1
             in_word = true
-        i = i + 1
+        i += 1
     return count
 
 fn collatz_steps(n: Int) -> Int:
@@ -49,7 +49,7 @@ fn collatz_steps(n: Int) -> Int:
             cur = cur / 2
         else:
             cur = cur * 3 + 1
-        steps = steps + 1
+        steps += 1
     return steps
 
 # # run one job to its integer result.
@@ -60,7 +60,7 @@ pub fn run_job(job: Job) -> Int:
         return word_count(job.payload)
     if job.op == "collatz":
         return collatz_steps(parse_int(job.payload) catch 1)
-    return 0 - 1
+    return -1
 
 fn worker(id: Int, jobs: Channel[Job], results: Channel[Done]):
     while true:
@@ -75,7 +75,7 @@ fn worker(id: Int, jobs: Channel[Job], results: Channel[Done]):
 # # parse the jobs file: one job per line, `name op payload`.
 pub fn load_jobs(path: String) -> List[Job]!:
     mut out: List[Job] := []
-    for line in fs.read(path)!.split(chr(10)):
+    for line in fs.read(path)!.split("\n"):
         t := line.trim()
         if t == "" or t.starts_with("#"):
             continue
@@ -99,20 +99,20 @@ pub fn run_pool(all_jobs: List[Job], workers: Int) -> List[Done]:
     mut w := 0
     while w < workers:
         handles.push(spawn worker_entry(w, jobs, results))
-        w = w + 1
+        w += 1
     for j in all_jobs:
         jobs.send(j)
     mut s := 0
     while s < workers:
         jobs.send(Job("", "stop", ""))
-        s = s + 1
+        s += 1
     mut done: List[Done] := []
     mut got := 0
     while got < all_jobs.len():
         r := results.recv()
         if let d = r:
             done.push(d)
-        got = got + 1
+        got += 1
     for h in handles:
         await h
     return sort_done(done)
@@ -127,7 +127,7 @@ fn sort_done(items: List[Done]) -> List[Done]:
 # # the report: per-job lines sorted by name, then totals. worker ids
 # # are counted but never printed per-job.
 pub fn render(done: List[Done], workers: Int) -> String:
-    nl := chr(10)
+    nl := "\n"
     mut out := ""
     mut sum := 0
     mut seen_workers: Set[Int] := {}

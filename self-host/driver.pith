@@ -463,15 +463,13 @@ fn dr_load_dependency_file(package_root: String, path: String):
             in_dependencies = trimmed == "[dependencies]"
             continue
         if in_dependencies:
-            eq := trimmed.index_of("=")
-            if eq < 0:
-                continue
-            dep_name := trimmed.substring(0, eq).trim()
-            dep_path := dr_dependency_path_value(trimmed.substring(eq + 1, trimmed.len()))
-            if dep_name.len() > 0 and dep_path.len() > 0:
-                key := dr_dependency_key(package_root, dep_name)
-                root := dr_join_path(package_root, dep_path)
-                package_dependency_roots.insert(key, root)
+            if let kv = trimmed.split_once("="):
+                dep_name := kv.0.trim()
+                dep_path := dr_dependency_path_value(kv.1)
+                if dep_name.len() > 0 and dep_path.len() > 0:
+                    key := dr_dependency_key(package_root, dep_name)
+                    root := dr_join_path(package_root, dep_path)
+                    package_dependency_roots.insert(key, root)
 
 fn dr_load_package_dependencies(package_root: String):
     if package_root == "":
@@ -567,20 +565,14 @@ pub fn package_dependency_names(package_root: String) -> List[String]:
     mut names: List[String] := []
     prefix := package_root + "|"
     for key in package_dependency_roots.keys():
-        if key.starts_with(prefix):
-            names.push(key.substring(prefix.len(), key.len()))
+        if let rest = key.strip_prefix(prefix):
+            names.push(rest)
     return names
 
 # convert a dotted module path to a file path segment.
 # "std.math" -> "std/math", "foo" -> "foo"
 fn dots_to_slashes(mod_path: String) -> String:
-    mut result := ""
-    for ch in mod_path:
-        if ch == ".":
-            result = result + "/"
-        else:
-            result = result + ch
-    return result
+    return mod_path.replace(".", "/")
 
 ## the toolchain root whose std/ lives at or above `start_dir`, else the
 ## installed one.
@@ -715,8 +707,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         if driver_parse_diagnostics.len() > 0:
             return roots
         files_being_checked.remove(file_path)
-        for sr in sub_roots:
-            roots.push(sr)
+        roots.extend(sub_roots)
         roots.push(mod_root)
     return roots
 

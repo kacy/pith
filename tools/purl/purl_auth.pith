@@ -43,14 +43,14 @@ fn tokenize_netrc(text: String) -> List[String]:
         n := trimmed.len()
         while pos < n:
             while pos < n and (ord(trimmed[pos]) == 32 or ord(trimmed[pos]) == 9):
-                pos = pos + 1
+                pos += 1
             if pos >= n:
                 break
             if ord(trimmed[pos]) == 35:
                 break
             mut tok := ""
             if ord(trimmed[pos]) == 34:
-                pos = pos + 1
+                pos += 1
                 mut parts: List[String] := []
                 while pos < n and ord(trimmed[pos]) != 34:
                     if ord(trimmed[pos]) == 92 and pos + 1 < n:
@@ -58,14 +58,14 @@ fn tokenize_netrc(text: String) -> List[String]:
                         pos = pos + 2
                     else:
                         parts.push(trimmed[pos])
-                        pos = pos + 1
+                        pos += 1
                 if pos < n and ord(trimmed[pos]) == 34:
-                    pos = pos + 1
+                    pos += 1
                 tok = parts.join("")
             else:
                 start := pos
                 while pos < n and ord(trimmed[pos]) != 32 and ord(trimmed[pos]) != 9:
-                    pos = pos + 1
+                    pos += 1
                 tok = trimmed.substring(start, pos)
             if tok == "macdef":
                 in_macdef = true
@@ -121,7 +121,7 @@ pub fn lookup_netrc(host: String, netrc_path: String) -> NetrcCreds?:
             has_def = true
             def_login = ""
             def_pass = ""
-            i = i + 1
+            i += 1
             continue
         elif tok == "login" and i + 1 < tokens.len():
             if cur_is_match:
@@ -140,7 +140,7 @@ pub fn lookup_netrc(host: String, netrc_path: String) -> NetrcCreds?:
         elif tok == "account" and i + 1 < tokens.len():
             i = i + 2
             continue
-        i = i + 1
+        i += 1
 
     if has_match and match_login != "":
         return NetrcCreds(match_login, match_pass)
@@ -168,19 +168,19 @@ pub fn parse_digest_challenge(header: String) -> Map[String, String]:
     n := trimmed.len()
     while pos < n:
         while pos < n and (ord(trimmed[pos]) == 32 or ord(trimmed[pos]) == 9 or ord(trimmed[pos]) == 44):
-            pos = pos + 1
+            pos += 1
         if pos >= n:
             break
         k_start := pos
         while pos < n and ord(trimmed[pos]) != 61 and ord(trimmed[pos]) != 44:
-            pos = pos + 1
+            pos += 1
         if pos >= n or ord(trimmed[pos]) != 61:
             break
         key := trimmed.substring(k_start, pos).trim().to_lower()
-        pos = pos + 1
+        pos += 1
         mut val := ""
         if pos < n and ord(trimmed[pos]) == 34:
-            pos = pos + 1
+            pos += 1
             mut parts: List[String] := []
             while pos < n and ord(trimmed[pos]) != 34:
                 if ord(trimmed[pos]) == 92 and pos + 1 < n:
@@ -188,14 +188,14 @@ pub fn parse_digest_challenge(header: String) -> Map[String, String]:
                     pos = pos + 2
                 else:
                     parts.push(trimmed[pos])
-                    pos = pos + 1
+                    pos += 1
             if pos < n and ord(trimmed[pos]) == 34:
-                pos = pos + 1
+                pos += 1
             val = parts.join("")
         else:
             v_start := pos
             while pos < n and ord(trimmed[pos]) != 44 and ord(trimmed[pos]) != 32:
-                pos = pos + 1
+                pos += 1
             val = trimmed.substring(v_start, pos).trim()
         if key != "":
             params.insert(key, val)
@@ -222,7 +222,7 @@ pub fn build_digest_header_with_cnonce(challenge: String, username: String, pass
     realm := params["realm"]
     nonce := params["nonce"]
     mut algo := "MD5"
-    if params.contains_key("algorithm") and params["algorithm"] != "":
+    if params.get_default("algorithm", "") != "":
         algo = params["algorithm"].to_upper()
 
     mut ha1 := digest_hash(algo, "{username}:{realm}:{password}")!
@@ -240,16 +240,16 @@ pub fn build_digest_header_with_cnonce(challenge: String, username: String, pass
     else:
         resp_hash = digest_hash(algo, "{ha1}:{nonce}:{ha2}")!
 
-    dq := chr(34)
+    dq := "\""
     mut hdr := "Digest username=" + dq + username + dq
     hdr = hdr + ", realm=" + dq + realm + dq
     hdr = hdr + ", nonce=" + dq + nonce + dq
     hdr = hdr + ", uri=" + dq + uri + dq
-    if params.contains_key("algorithm") and params["algorithm"] != "":
+    if params.get_default("algorithm", "") != "":
         hdr = hdr + ", algorithm=" + algo
     if use_auth_qop:
         hdr = hdr + ", qop=auth, nc=" + nc + ", cnonce=" + dq + cnonce + dq
-    if params.contains_key("opaque") and params["opaque"] != "":
+    if params.get_default("opaque", "") != "":
         hdr = hdr + ", opaque=" + dq + params["opaque"] + dq
     hdr = hdr + ", response=" + dq + resp_hash + dq
     return hdr
@@ -305,23 +305,22 @@ fn sigv4_uri_encode(text: String, encode_slash: Bool) -> String:
             out.write_byte(37) catch 0
             out.write_byte(ord(hex[b / 16])) catch 0
             out.write_byte(ord(hex[b % 16])) catch 0
-        i = i + 1
+        i += 1
     return out.bytes().to_string_utf8() catch ""
 
 # Insertion-sort a List[String] lexicographically (ASCII byte order).
 fn sort_strings_asc(items: List[String]) -> List[String]:
     mut arr: List[String] := []
-    for item in items:
-        arr.push(item)
+    arr.extend(items)
     mut i := 1
     while i < arr.len():
         key := arr[i]
         mut j := i - 1
         while j >= 0 and arr[j] > key:
             arr[j + 1] = arr[j]
-            j = j - 1
+            j -= 1
         arr[j + 1] = key
-        i = i + 1
+        i += 1
     return arr
 
 # Canonicalize query string for AWS SigV4: decode, re-encode with uppercase hex, sort.
@@ -395,13 +394,13 @@ pub fn sign_aws_sigv4_at(sigv4_param: String, access_key: String, secret_key: St
     # Build lowercase map of headers to sign (always including host, date, and payload hash).
     mut lower_map: Map[String, String] := {}
     mut has_host := false
-    for k in headers:
+    for k, val in headers:
         lk := k.to_lower()
         if lk == "authorization":
             continue
         if lk == "host":
             has_host = true
-        lower_map.insert(lk, headers[k].trim())
+        lower_map.insert(lk, val.trim())
     if not has_host:
         lower_map.insert("host", authority_header(u))
     lower_map.insert(date_hdr, amz_date)

@@ -12,10 +12,10 @@ fn escape_html(text: String) -> String:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 fn escape_attribute(text: String) -> String:
-    return escape_html(text).replace(chr(34), "&quot;").replace(chr(10), " ")
+    return escape_html(text).replace("\"", "&quot;").replace("\n", " ")
 
 fn quoted(value: String) -> String:
-    return chr(34) + value + chr(34)
+    return "\"" + value + "\""
 
 # --- signature highlighting -------------------------------------------
 
@@ -47,8 +47,8 @@ fn next_visible_index(text: String, start: Int) -> Int:
     while i < text.len():
         if text[i] != " ":
             return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # `name := value` declares a constant; the name is what is being introduced.
 fn is_followed_by_assignment(text: String, start: Int) -> Bool:
@@ -78,7 +78,7 @@ pub fn highlight_signature(signature: String) -> String:
         if is_identifier_char(character):
             start := i
             while i < signature.len() and is_identifier_char(signature[i]):
-                i = i + 1
+                i += 1
             word := signature.substring(start, i)
             if is_signature_keyword(word):
                 out = out + span("t-kw", word)
@@ -99,10 +99,10 @@ pub fn highlight_signature(signature: String) -> String:
             i = i + 2
         elif character == "!":
             out = out + span("t-bang", "!")
-            i = i + 1
+            i += 1
         else:
             out = out + escape_html(character)
-            i = i + 1
+            i += 1
     return out
 
 # --- doc comment rendering ---------------------------------------------
@@ -115,19 +115,19 @@ fn render_inline(text: String) -> String:
         if text[i] == "`":
             mut close := i + 1
             while close < text.len() and text[close] != "`":
-                close = close + 1
+                close += 1
             if close < text.len():
                 out = out + "<code>" + escape_html(text.substring(i + 1, close)) + "</code>"
                 i = close + 1
                 continue
         out = out + escape_html(text[i])
-        i = i + 1
+        i += 1
     return out
 
 fn leading_spaces(line: String) -> Int:
     mut width := 0
     while width < line.len() and line[width] == " ":
-        width = width + 1
+        width += 1
     return width
 
 # a doc comment is prose, except that indented lines are usage examples and
@@ -153,16 +153,16 @@ pub fn render_comment_block(lines: List[String]) -> String:
                 out = out + "<p>" + render_inline(paragraph) + "</p>"
                 paragraph = ""
             if code != "":
-                code = code + chr(10)
+                code = code + "\n"
             while pending_blanks > 0:
-                code = code + chr(10)
-                pending_blanks = pending_blanks - 1
+                code = code + "\n"
+                pending_blanks -= 1
             code = code + escape_html(line.substring(2, line.len()))
             continue
 
         if blank:
             if code != "":
-                pending_blanks = pending_blanks + 1
+                pending_blanks += 1
                 continue
             if paragraph != "":
                 out = out + "<p>" + render_inline(paragraph) + "</p>"
@@ -186,10 +186,10 @@ pub fn render_comment_block(lines: List[String]) -> String:
 fn render_doc(doc: String) -> String:
     if doc.trim() == "":
         return ""
-    return "<div class=" + quoted("doc") + ">" + render_comment_block(doc.split(chr(10))) + "</div>"
+    return "<div class=" + quoted("doc") + ">" + render_comment_block(doc.split("\n")) + "</div>"
 
 fn first_line(text: String) -> String:
-    lines := text.split(chr(10))
+    lines := text.split("\n")
     if lines.len() == 0:
         return ""
     return lines[0]

@@ -405,6 +405,8 @@ pub mut ir_defer_loop_slots: List[Map[String, String]] := []
 pub mut ir_defer_scope_starts: List[Int] := []
 ## loop-entry base offsets into ir_defer_nodes.
 pub mut ir_defer_loop_base_stack: List[Int] := []
+## loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
+pub mut ir_inflight_loop_base_stack: List[Int] := []
 ## upper bound on defer indices while emitting a defer body (-1 = uncapped).
 pub mut ir_defer_emit_limit := -1
 
@@ -501,6 +503,7 @@ pub struct IrFuncFrame:
     pub defer_loop_slots: List[Map[String, String]]
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
+    pub inflight_loop_base_stack: List[Int]
     pub defer_emit_limit: Int
     pub counter_steps: Map[Int, Bool]
     pub plain_int_arith: Bool
@@ -569,6 +572,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_loop_slots,
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
+        ir_inflight_loop_base_stack,
         ir_defer_emit_limit,
         ir_counter_steps,
         ir_plain_int_arith,
@@ -633,6 +637,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_defer_loop_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
+    ir_inflight_loop_base_stack = []
     ir_defer_emit_limit = -1
     ir_counter_steps = {}
     ir_plain_int_arith = false
@@ -702,6 +707,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_loop_slots = saved.defer_loop_slots
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
+    ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
     ir_defer_emit_limit = saved.defer_emit_limit
     ir_counter_steps = saved.counter_steps
     ir_plain_int_arith = saved.plain_int_arith
@@ -730,8 +736,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
 pub fn ir_append_deferred_lambda_body():
     lines := ir_builder_lines()
     mut bodies: List[String] := ir_lambda_bodies
-    for line in lines:
-        bodies.push(line)
+    bodies.extend(lines)
     ir_lambda_bodies = bodies
 
 ## file a global under its name regardless of type so assignments recognize it.
@@ -902,6 +907,7 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_defer_loop_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
+    ir_inflight_loop_base_stack = []
     ir_defer_emit_limit = -1
     ir_counter_steps = {}
     ir_plain_int_arith = false
@@ -1036,13 +1042,15 @@ pub fn ir_defer_register(stmt_idx: Int, is_err: Int):
     ir_defer_is_err.push(is_err)
     ir_defer_loop_slots.push(ir_loop_var_slots.copy())
 
-## record loop-entry defer depth so break/continue only emit loop-local defers.
+## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():
     ir_defer_loop_base_stack.push(ir_defer_nodes.len())
+    ir_inflight_loop_base_stack.push(ir_inflight_regs.len())
 
-## pop the loop-entry defer depth mark at loop exit.
+## pop the loop-entry defer and in-flight depth marks at loop exit.
 pub fn ir_defer_loop_exit():
     ir_defer_loop_base_stack.pop()
+    ir_inflight_loop_base_stack.pop()
 
 ## hold a decoded field register until its owning struct is allocated.
 pub fn ir_decode_partial_push(r: Int, kind: String):

@@ -504,9 +504,7 @@ fn listener_config(fd: Int) -> Config!:
     # reason drop_listener_config gives: its release must not happen under the lock.
 fn put_listener_config(fd: Int, config: Config):
     locked native_listener_mu:
-        mut stale := config
-        if native_listener_config.contains_key(fd):
-            stale = native_listener_config[fd]
+        mut stale := native_listener_config.get_default(fd, config)
         native_listener_config.insert(fd, config)
     # `stale` drops its count at the return, off the lock; when there was no
     # stale entry it is a second count on the config being stored and is
@@ -1030,8 +1028,7 @@ fn server_ticket_key(ticket: Bytes) -> String:
 
 fn copy_string_list(items: List[String]) -> List[String]:
     out: List[String] := []
-    for item in items:
-        out.push(item)
+    out.extend(items)
     return out
 
 fn copy_peer_certificate(cert: PeerCertificate) -> PeerCertificate:

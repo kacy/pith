@@ -21,7 +21,7 @@ fn is_all_digits(text: String) -> Bool:
         c := ord(text[i])
         if c < 48 or c > 57:
             return false
-        i = i + 1
+        i += 1
     return true
 
 # Zero-pad a non-negative integer to at least `width` digits.
@@ -56,10 +56,9 @@ fn expand_range(spec: String) -> List[String]:
     mut end_str := spec.substring(dash + 1, spec.len())
     mut step := 1
 
-    colon := end_str.index_of(":")
-    if colon >= 0:
-        step_str := end_str.substring(colon + 1, end_str.len())
-        end_str = end_str.substring(0, colon)
+    if let parts = end_str.split_once(":"):
+        step_str := parts.1
+        end_str = parts.0
         if not is_all_digits(step_str):
             return out
         step = parse_int(step_str) catch 0
@@ -113,18 +112,17 @@ fn split_set_items(body: String) -> List[String]:
         if c == 44:
             items.push(cur.join(""))
             cur = []
-            i = i + 1
+            i += 1
             continue
         cur.push(body[i])
-        i = i + 1
+        i += 1
     items.push(cur.join(""))
     return items
 
 # Copy a List[String] and append one value.
 fn append_capture(base: List[String], val: String) -> List[String]:
     mut next: List[String] := []
-    for item in base:
-        next.push(item)
+    next.extend(base)
     next.push(val)
     return next
 
@@ -138,8 +136,8 @@ fn find_unescaped(text: String, start: Int, target_byte: Int) -> Int:
             continue
         if c == target_byte:
             return i
-        i = i + 1
-    return 0 - 1
+        i += 1
+    return -1
 
 # Expand curl URL globs (`{a,b}` and `[1-5]`, `[01-05]`, `[a-z]`, `[1-10:2]`).
 # When `globoff` is true, returns the literal URL untouched.
@@ -164,7 +162,7 @@ pub fn expand_url(pattern: String, globoff: Bool) -> List[ExpandedUrl]!:
                 i = i + 2
                 continue
             lit.push(pattern[i])
-            i = i + 1
+            i += 1
             continue
 
         if c == 123:
@@ -202,7 +200,7 @@ pub fn expand_url(pattern: String, globoff: Bool) -> List[ExpandedUrl]!:
             continue
 
         lit.push(pattern[i])
-        i = i + 1
+        i += 1
 
     if lit.len() > 0:
         seg_choices.push([lit.join("")])
@@ -224,7 +222,7 @@ pub fn expand_url(pattern: String, globoff: Bool) -> List[ExpandedUrl]!:
                     next_caps = append_capture(cur.captures, ch)
                 next_results.push(ExpandedUrl(cur.url + ch, next_caps))
         results = next_results
-        si = si + 1
+        si += 1
 
     return results
 
@@ -239,7 +237,7 @@ pub fn substitute_output_template(template: String, captures: List[String]) -> S
         if ord(template[i]) == 35 and i + 1 < n:
             mut j := i + 1
             while j < n and ord(template[j]) >= 48 and ord(template[j]) <= 57:
-                j = j + 1
+                j += 1
             if j > i + 1:
                 idx := (parse_int(template.substring(i + 1, j)) catch 0) - 1
                 if idx >= 0 and idx < captures.len():
@@ -247,5 +245,5 @@ pub fn substitute_output_template(template: String, captures: List[String]) -> S
                     i = j
                     continue
         parts.push(template[i])
-        i = i + 1
+        i += 1
     return parts.join("")

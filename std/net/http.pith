@@ -287,10 +287,7 @@ fn copy_string_list(items: List[String]) -> List[String]:
     return items.copy()
 
 fn copy_header_fields(items: List[HeaderField]) -> List[HeaderField]:
-    mut copied: List[HeaderField] := []
-    for item in items:
-        copied.push(item)
-    return copied
+    return items.copy()
 
 fn header_fields_without(items: List[HeaderField], name: String) -> List[HeaderField]:
     mut copied: List[HeaderField] := []
@@ -326,13 +323,11 @@ fn parse_cookie_map(header_value: String) -> Map[String, String]:
         entry := part.trim()
         if entry == "":
             continue
-        eq := entry.index_of("=")
-        if eq <= 0:
-            continue
-        name := entry.substring(0, eq).trim()
-        value := entry.substring(eq + 1, entry.len()).trim()
-        if name != "":
-            cookies.insert(name, value)
+        if let kv = entry.split_once("="):
+            name := kv.0.trim()
+            value := kv.1.trim()
+            if name != "":
+                cookies.insert(name, value)
     return cookies
 
 fn append_cookie_header(existing: String, name: String, value: String) -> String:
@@ -451,12 +446,12 @@ fn parse_header_text_map(text: String) -> Map[String, String]:
         line := scanned.slice.text.trim()
         if line == "":
             continue
-        colon := line.index_of(":")
-        if colon <= 0:
-            continue
-        name := line.substring(0, colon).trim()
-        value := line.substring(colon + 1, line.len()).trim()
-        result = header_with(result, name, value)
+        if let kv = line.split_once(":"):
+            if kv.0.len() == 0:
+                continue
+            name := kv.0.trim()
+            value := kv.1.trim()
+            result = header_with(result, name, value)
     return result
 
 # the next boundary delimiter from `start`, with the line ending before it,
@@ -1736,10 +1731,9 @@ impl HttpRequestBytes:
         if not ascii_starts_with_ci(header, "Basic "):
             fail "no basic credentials in the Authorization header"
         decoded := encoding.b64_decode(header.substring(6, header.len()).trim())!.to_string_utf8()!
-        colon := decoded.index_of(":")
-        if colon < 0:
-            fail "basic credentials have no colon"
-        return BasicAuth(decoded.substring(0, colon), decoded.substring(colon + 1, decoded.len()))
+        if let creds = decoded.split_once(":"):
+            return BasicAuth(creds.0, creds.1)
+        fail "basic credentials have no colon"
     # the token from an `Authorization: Bearer <token>` header. fails when the
     # header is missing or names another scheme, which is the shape an auth
     # guard wants: `token := req.bearer_token() catch: return unauthorized`.
@@ -2259,8 +2253,8 @@ struct ResponseHead:
 fn response_failure(message: String) -> String:
     if message == "unexpected eof" or message == "http: chunked body ended early":
         return RESPONSE_BODY_EOF_MESSAGE
-    if message.starts_with(BAD_REQUEST_PREFIX):
-        return RESPONSE_PREFIX + message.substring(BAD_REQUEST_PREFIX.len(), message.len())
+    if let rest = message.strip_prefix(BAD_REQUEST_PREFIX):
+        return RESPONSE_PREFIX + rest
     if message == INCOMPLETE_HEAD_MESSAGE:
         return RESPONSE_INCOMPLETE_MESSAGE
     if message == HEADER_LIMIT_MESSAGE:
@@ -5692,8 +5686,8 @@ fn proxy_for(proxy: String, no_proxy: String, host: String, port: Int) -> String
             close := entry.index_of("]")
             if close > 0:
                 rest := entry.substring(close + 1, entry.len())
-                if rest.starts_with(":"):
-                    entry_port = parse_int(rest.substring(1, rest.len())) catch (-1)
+                if let stripped = rest.strip_prefix(":"):
+                    entry_port = parse_int(stripped) catch (-1)
                 entry = entry.substring(1, close)
         elif entry.index_of(":") >= 0 and entry.index_of(":") == entry.last_index_of(":"):
             colon := entry.index_of(":")

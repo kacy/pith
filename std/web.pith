@@ -414,8 +414,7 @@ pub fn bare() -> App:
 # App builder pure: adding a route never mutates an App someone else is holding.
 fn with_route(routes: List[Route], route: Route) -> List[Route]:
     mut out: List[Route] := []
-    for existing in routes:
-        out.push(existing)
+    out.extend(routes)
     out.push(route)
     return out
 
@@ -424,8 +423,7 @@ fn with_route(routes: List[Route], route: Route) -> List[Route]:
 # with_route, just for the middleware list.
 fn with_mw(middleware: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse], mw: fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse) -> List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse]:
     mut out: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse] := []
-    for existing in middleware:
-        out.push(existing)
+    out.extend(middleware)
     out.push(mw)
     return out
 
@@ -903,8 +901,8 @@ impl App:
     # and 404 for anything outside root.
     fn static(prefix: String, root: String) -> App:
         mut base := prefix
-        while base.ends_with("/"):
-            base = base.substring(0, base.len() - 1)
+        while let next = base.strip_suffix("/"):
+            base = next
         files := fn(req: Request) => http.serve_dir(req.raw, root, req.param("path"))
         return self.get(base + "/*path", files)
 
@@ -941,8 +939,7 @@ impl App:
     fn group(prefix: String, mw: fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse) -> App:
         r := self.current_router()
         mut out: List[Scoped] := []
-        for existing in r.scoped:
-            out.push(existing)
+        out.extend(r.scoped)
         out.push(Scoped(prefix, http.path_segments(prefix), mw))
         return App(config: self.config, router: Router(r.routes, r.middleware, out))
 

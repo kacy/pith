@@ -34,6 +34,7 @@ mut guarded_aliases: Map[Int, String] := {}
 # memo for whether a function returns one of its parameters
 mut returns_parameter_cache: Map[Int, Bool] := {}
 
+## snapshot of guard, frozen, weak, and shared-field checker state for rollback.
 pub struct GuardStateSnapshot:
     pub locked_paths: List[String]
     pub struct_field_guards: Map[String, String]
@@ -45,6 +46,7 @@ pub struct GuardStateSnapshot:
     pub guarded_aliases: Map[Int, String]
     pub returns_parameter_cache: Map[Int, Bool]
 
+## reset all concurrency-guard and field-modifier tables in place.
 pub fn reset_guard_state():
     locked_paths.clear()
     struct_field_guards.clear()
@@ -56,6 +58,7 @@ pub fn reset_guard_state():
     guarded_aliases.clear()
     returns_parameter_cache.clear()
 
+## capture a snapshot of all guard and field-modifier checker state.
 pub fn take_guard_snapshot() -> GuardStateSnapshot:
     return GuardStateSnapshot(
         locked_paths: copy_list(locked_paths),
@@ -68,6 +71,7 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
         guarded_aliases: copy_map(guarded_aliases),
         returns_parameter_cache: copy_map(returns_parameter_cache))
 
+## restore guard and field-modifier checker state from a prior snapshot.
 pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     locked_paths = copy_list(s.locked_paths)
     struct_field_guards = copy_map(s.struct_field_guards)
@@ -79,39 +83,49 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     guarded_aliases = copy_map(s.guarded_aliases)
     returns_parameter_cache = copy_map(s.returns_parameter_cache)
 
+## record that `fname` on struct `tid` is guarded by sibling mutex field `guard`.
 pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
     struct_field_guards.insert(tid.to_string() + "." + fname, guard)
 
+## return the sibling mutex field guarding `fname` on struct `tid`, or "".
 pub fn struct_field_guard_of(tid: Int, fname: String) -> String:
     key := tid.to_string() + "." + fname
     if struct_field_guards.contains_key(key):
         return struct_field_guards[key]
     return ""
 
+## record that `fname` on struct `tid` is declared `frozen`.
 pub fn register_struct_field_frozen(tid: Int, fname: String):
     struct_field_frozen.insert(tid.to_string() + "." + fname, true)
 
+## record that `fname` on struct `tid` is declared `weak`.
 pub fn register_struct_field_weak(tid: Int, fname: String):
     struct_field_weak.insert(tid.to_string() + "." + fname, true)
 
+## return true when `fname` on struct `tid` is declared `weak`.
 pub fn is_weak_field(tid: Int, fname: String) -> Bool:
     return struct_field_weak.contains_key(tid.to_string() + "." + fname)
 
+## return true when `path` is currently held in the active lock stack.
 pub fn locked_paths_contains(path: String) -> Bool:
     return locked_paths.contains(path)
 
+## push a mutex path onto the active lock stack.
 pub fn push_locked_path(path: String):
     locked_paths.push(path)
 
+## pop the innermost mutex path from the active lock stack.
 pub fn pop_locked_path():
     if locked_paths.len() > 0:
         locked_paths.remove(locked_paths.len() - 1)
 
+## replace the active lock stack with `next` and return the previous stack.
 pub fn swap_locked_paths(next: List[String]) -> List[String]:
     saved := locked_paths
     locked_paths = next
     return saved
 
+## restore the active lock stack previously returned by `swap_locked_paths`.
 pub fn restore_locked_paths(saved: List[String]):
     locked_paths = saved
 
@@ -137,6 +151,7 @@ pub fn path_is_held(path: String, scope_id: Int) -> Bool:
             return true
     return false
 
+## report E271 at `at` unless mutex `path` is currently held in `scope_id`.
 pub fn require_held(at: Int, what: String, path: String, scope_id: Int):
     if path_is_held(path, scope_id):
         return
@@ -152,7 +167,6 @@ pub fn check_guarded_field(at: Int, base_idx: Int, field: String, guard: String,
         report_error_with_fix_at(at, "E271", "'" + field + "' is guarded by '" + guard + "', and the checker can only match the lock through a variable, self or a field path", "bind the value to a name first, then lock `name." + guard + "`")
         return
     require_held(at, "'" + base + "." + field + "' is guarded by " + base + "." + guard, base + "." + guard, scope_id)
-
 
 # the source text of a mutex path, or "" when the expression is not one.
 pub fn locked_path_text(idx: Int) -> String:
@@ -266,12 +280,10 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
             return join_buffer_path(fname, inner)
     return ""
 
-
 fn join_buffer_path(head: String, rest: String) -> String:
     if rest == ".":
         return head
     return head + "." + rest
-
 
 # ---------------------------------------------------------------
 # reassigned fields shared across tasks (E248, E276)
@@ -299,6 +311,7 @@ struct SharedFieldSite:
     lead: String
     file: String
 
+## record the first post-init write site for struct field `fname` on `receiver_tid`.
 pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
     if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != "struct":
         return
@@ -433,7 +446,6 @@ pub fn is_frozen_field(tid: Int, fname: String) -> Bool:
 pub fn is_guarded_field(tid: Int, fname: String) -> Bool:
     return struct_field_guards.contains_key(tid.to_string() + "." + fname)
 
-
 ## the E248 and E276 errors for values shared with another task that reach a
 ## counted field the program reassigns. run once every module is checked,
 ## since a write in any module unsettles a field.
@@ -453,7 +465,6 @@ pub fn shared_field_errors() -> List[Diagnostic]:
         else:
             out.push(Diagnostic("error", site.code, site.lead + ", and its field '" + found.0 + "' is reassigned at " + written_at + ", so a write under the lock frees the value read after the block", site.file, node.line, node.col, "copy what is needed inside the block, move '" + field + "' into a `guard` block, or stop reassigning it once the value is built"))
     return out
-
 
 # ---------------------------------------------------------------
 # frozen guarded fields (E275) and handles that leave a lock (E276)
@@ -493,6 +504,7 @@ fn is_frozen_mutator_call(node: Node) -> Bool:
             return true
     return false
 
+## run frozen-mutation (E275) and lock-escape (E276) checks over `body_idx`.
 pub fn check_guard_rules(body_idx: Int):
     check_frozen_writes(body_idx)
     check_lock_escapes(body_idx, body_idx)

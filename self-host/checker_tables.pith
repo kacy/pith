@@ -42,6 +42,7 @@ mut interface_decl_index: Map[String, Int] := {}
 # reset & snapshots
 # ---------------------------------------------------------------
 
+## snapshot of shared checker lookup tables for speculative checking rollback.
 pub struct CheckerTablesSnapshot:
     pub expression_type_cache: Map[Int, Int]
     pub definition_of: Map[Int, Int]
@@ -69,6 +70,7 @@ pub fn reset_checker_tables():
     implementation_set.clear()
     interface_decl_index.clear()
 
+## capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
     return CheckerTablesSnapshot(
         expression_type_cache: copy_map(expression_type_cache),
@@ -83,6 +85,7 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         implementation_set: copy_map(implementation_set),
         interface_decl_index: copy_map(interface_decl_index))
 
+## restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     expression_type_cache = copy_map(s.expression_type_cache)
     definition_of = copy_map(s.definition_of)
@@ -100,9 +103,11 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
 # expression types & definitions
 # ---------------------------------------------------------------
 
+## record the resolved TypeId for AST node `node_idx`.
 pub fn c_set_expr_type(node_idx: Int, tid: Int):
     expression_type_cache.insert(node_idx, tid)
 
+## return true when `node_idx` has a cached TypeId.
 pub fn c_has_expr_type(node_idx: Int) -> Bool:
     return expression_type_cache.contains_key(node_idx)
 
@@ -125,6 +130,7 @@ pub fn swap_expression_type_cache_fresh() -> Map[Int, Int]:
     expression_type_cache = {}
     return saved
 
+## restore expression_type_cache previously saved by `swap_expression_type_cache_fresh`.
 pub fn restore_expression_type_cache(saved: Map[Int, Int]):
     expression_type_cache = saved
 
@@ -132,9 +138,11 @@ pub fn restore_expression_type_cache(saved: Map[Int, Int]):
 pub fn get_definition_of() -> Map[Int, Int]:
     return definition_of
 
+## return true when use-site `idx` has a recorded declaration node.
 pub fn definition_of_contains(idx: Int) -> Bool:
     return definition_of.contains_key(idx)
 
+## return the recorded declaration node for use-site `idx`.
 pub fn definition_of_get(idx: Int) -> Int:
     return definition_of[idx]
 
@@ -156,41 +164,51 @@ pub fn called_declaration(idx: Int) -> Int:
 # instance metadata & declaration module ownership
 # ---------------------------------------------------------------
 
+## register generic struct instance `tid` with its declaration node and base name.
 pub fn register_struct_instance_meta(tid: Int, decl_idx: Int, base_name: String):
     struct_instance_decl_idx.insert(tid, decl_idx)
     table_struct_instance_tids.push(tid)
     table_struct_instance_base_name.insert(tid, base_name)
 
+## return the generic struct declaration node for instance `tid`, or -1.
 pub fn struct_instance_decl_of(tid: Int) -> Int:
     if struct_instance_decl_idx.contains_key(tid):
         return struct_instance_decl_idx[tid]
     return 0 - 1
 
+## register generic enum instance `tid` with its declaration node.
 pub fn register_enum_instance_decl(tid: Int, decl_idx: Int):
     enum_instance_decl_idx.insert(tid, decl_idx)
 
+## return the generic enum declaration node for instance `tid`, or -1.
 pub fn enum_instance_decl_of(tid: Int) -> Int:
     if enum_instance_decl_idx.contains_key(tid):
         return enum_instance_decl_idx[tid]
     return 0 - 1
 
+## record the owning module path for struct `tid`.
 pub fn register_struct_decl_module(tid: Int, module_path: String):
     struct_decl_modules.insert(tid, module_path)
 
+## record the owning module path for generic declaration `decl_idx`.
 pub fn register_generic_decl_module(decl_idx: Int, module_path: String):
     generic_declaration_modules.insert(decl_idx, module_path)
 
+## return the owning module path for generic declaration `decl_idx`, or "".
 pub fn generic_decl_module_of(decl_idx: Int) -> String:
     if generic_declaration_modules.contains_key(decl_idx):
         return generic_declaration_modules[decl_idx]
     return ""
 
+## return true when generic declaration `decl_idx` has an owning module recorded.
 pub fn has_generic_decl_module(decl_idx: Int) -> Bool:
     return generic_declaration_modules.contains_key(decl_idx)
 
+## record the owning module path for impl method `method_idx`.
 pub fn register_impl_method_module(method_idx: Int, module_path: String):
     impl_method_modules.insert(method_idx, module_path)
 
+## return the owning module path for generic or impl declaration `decl_idx`, or "".
 pub fn declaration_module(decl_idx: Int) -> String:
     if generic_declaration_modules.contains_key(decl_idx):
         return generic_declaration_modules[decl_idx]
@@ -223,21 +241,26 @@ pub fn field_write_key(tid: Int, fname: String) -> String:
 # interfaces & impl membership
 # ---------------------------------------------------------------
 
+## index interface `base_name` to its `interface_decl` AST node.
 pub fn register_interface_decl_node(base_name: String, node_idx: Int):
     interface_decl_index.insert(base_name, node_idx)
 
+## return the `interface_decl` AST node for `name`, or -1 if unknown.
 pub fn interface_declaration_node(name: String) -> Int:
     base := strip_generic_params(name)
     if interface_decl_index.contains_key(base):
         return interface_decl_index[base]
     return 0 - 1
 
+## record an `"Type\tInterface"` impl-set entry.
 pub fn register_implementation(key: String):
     implementation_set.insert(key, 1)
 
+## return true when `"Type\tInterface"` is recorded in the impl set.
 pub fn has_implementation_key(key: String) -> Bool:
     return implementation_set.contains_key(key)
 
+## return true when declaration `node` carries any `generic_param` children.
 pub fn declaration_has_generic_params(node: Node) -> Bool:
     for child in node.children:
         cn := get_node(child)
@@ -328,6 +351,7 @@ pub fn parse_integer_string(s: String) -> Int:
         i = i + 1
     return result
 
+## join a list of type ids into a comma-separated string.
 pub fn encode_tid_list(tids: List[Int]) -> String:
     mut parts: List[String] := []
     for tid in tids:

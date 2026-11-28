@@ -541,6 +541,7 @@ fn ir_emit_attach_dtor(struct_r: Int, raw_name: String):
 
 # --- module-level destructor, tracer, and enum-eq emitters -----------------
 
+## emit `__opt_dtor_tuple` when this module builds optional shells over tuples.
 pub fn ir_emit_optional_tuple_walks():
     if ir_optional_tuple_dtor_needed == false:
         return
@@ -559,6 +560,7 @@ pub fn ir_emit_optional_tuple_walks():
     ir_emit_label(done_l)
     ir_emit_zero_ret_endfunc()
 
+## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`).
 pub fn ir_emit_optional_walks(trace: Bool):
     mut kinds: List[String] := ["struct", "list", "map", "set", "bytes", "closure", "string", "channel", "sync"]
     mut prefix := "__opt_dtor_"
@@ -611,6 +613,7 @@ pub fn ir_emit_struct_walks(trace: Bool):
             i = i + 1
         ir_emit_zero_ret_endfunc()
 
+## emit destructors for all non-generic boxed enums declared in this module.
 pub fn ir_emit_enum_dtors():
     for ename in ir_boxed_enums.keys().sort():
         if not ir_enum_needs_dtor(ename):
@@ -619,10 +622,12 @@ pub fn ir_emit_enum_dtors():
             continue
         ir_emit_enum_walk_body(ir_local_sym("__dtor_" + ename), ir_declared_variant_kinds(ename), false)
 
+## emit per-instance destructors for generic boxed enums instantiated in this module.
 pub fn ir_emit_generic_enum_instance_dtors():
     for sym in ir_generic_enum_dtor_base.keys().sort():
         ir_emit_enum_walk_body(ir_local_sym("__dtor_" + sym), ir_generic_enum_variant_kinds(sym), false)
 
+## emit per-instance destructors for generic structs instantiated in this module.
 pub fn ir_emit_generic_struct_instance_dtors():
     for sym in ir_generic_struct_dtor_base.keys().sort():
         base := ir_generic_struct_dtor_base[sym]
@@ -663,6 +668,7 @@ fn ir_emit_weak_visit(r: Int):
     ir_emit("iconst " + code_r.to_string() + " 8")
     ir_emit_call2(ir_reg(), "pith_cc_visit", "void", r, code_r)
 
+## emit cycle-collector tracers for generic structs instantiated in this module.
 pub fn ir_emit_generic_struct_instance_tracers():
     for sym in ir_generic_struct_dtor_base.keys().sort():
         if not ir_generic_struct_instance_needs_tracer(sym):
@@ -736,6 +742,7 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
         vi = vi + 1
     ir_emit_zero_ret_endfunc()
 
+## emit cycle-collector tracers for non-generic boxed enums in this module.
 pub fn ir_emit_enum_tracers():
     for ename in ir_boxed_enums.keys().sort():
         if not ir_enum_needs_tracer(ename):
@@ -744,6 +751,7 @@ pub fn ir_emit_enum_tracers():
             continue
         ir_emit_enum_walk_body(ir_local_sym("__cc_trace_" + ename), ir_declared_variant_kinds(ename), true)
 
+## emit cycle-collector tracers for generic boxed enums instantiated in this module.
 pub fn ir_emit_generic_enum_instance_tracers():
     for sym in ir_generic_enum_dtor_base.keys().sort():
         if ir_variant_kinds_have_trace(ir_generic_enum_variant_kinds(sym)):
@@ -757,6 +765,7 @@ fn ir_variant_kinds_have_trace(variant_kinds: List[String]) -> Bool:
                     return true
     return false
 
+## emit destructors (`trace == false`) or cycle tracers (`trace == true`) for tuple shapes.
 pub fn ir_emit_tuple_walks(trace: Bool):
     for sig in ir_tuple_dtor_sigs:
         if trace:
@@ -865,6 +874,7 @@ pub fn ir_emit_enum_eq_fns():
 
 # --- cycle-collector tracer registration -----------------------------------
 
+## return the current module's tracer-registration startup function symbol.
 pub fn ir_cc_register_fn_name() -> String:
     return ir_local_sym("__cc_register_tracers_m" + ir_module_count.to_string())
 
@@ -875,6 +885,7 @@ fn ir_emit_cc_register_pair(dtor_name: String, trace_name: String):
     ir_emit("funcref " + tr.to_string() + " " + trace_name)
     ir_emit_call2(ir_reg(), "pith_cc_register_tracer", "void", dr, tr)
 
+## emit the startup function that registers every destructor/tracer pair in this module.
 pub fn ir_emit_cc_register_tracers():
     fn_name := ir_cc_register_fn_name()
     if ir_current_module_path.len() > 0:

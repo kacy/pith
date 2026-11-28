@@ -304,7 +304,7 @@ fn report_cycles(files: List[String], g: LockGraph) -> List[Diagnostic]:
         if back < 0:
             continue
         reported.insert(pair, true)
-        at := files[g.edge_module[back]] + ":" + g.edge_line[back].to_string()
+        at := "{files[g.edge_module[back]]}:{g.edge_line[back]}"
         message := "'" + to + "' is taken here while '" + src + "' is held, and " + at + " takes '" + g.edge_to[back] + "' while '" + g.edge_from[back] + "' is held; two tasks taking these in opposite orders can deadlock"
         out.push(Diagnostic("warning", "E311", message, files[0], g.edge_line[e], g.edge_col[e], "take the mutexes in one fixed order everywhere, or release the first before taking the second"))
     return out
@@ -330,9 +330,7 @@ fn first_edge_back(start: String, goal: String, g: LockGraph) -> Int:
                 if src != at:
                     continue
                 began := first[i]
-                mut path_first := began
-                if began < 0:
-                    path_first = e
+                path_first := if began < 0: e else: began
                 to := g.edge_to[e]
                 if to == goal:
                     return path_first

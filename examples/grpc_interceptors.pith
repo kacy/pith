@@ -58,9 +58,7 @@ fn has_valid_token(metadata: Map[String, String]) -> Bool:
 # count each call by method and outcome, after the rest of the chain has run.
 fn count_calls(next: fn(String, Bytes) -> Bytes!grpc.GrpcError, path: String, request: Bytes) -> Bytes!grpc.GrpcError:
     reply := next(path, request)
-    mut status := grpc.GRPC_OK
-    if reply.is_err:
-        status = reply.err.status
+    status := if reply.is_err: reply.err.status else: grpc.GRPC_OK
     calls.labels(["method", path, "status", grpc.status_name(status)]).inc()
     return reply
 

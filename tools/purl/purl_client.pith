@@ -77,11 +77,9 @@ fn hop_header(resp: HopResponse, target: String) -> String:
     want := target.to_lower()
     if want == "content-type" and resp.content_type != "":
         return resp.content_type
-    mut i := 0
-    while i < resp.header_names.len():
+    for i in 0..resp.header_names.len():
         if resp.header_names[i].to_lower() == want:
             return resp.header_values[i]
-        i += 1
     return ""
 
 # Format one HopResponse's status line and headers as HTTP text ending in CRLF CRLF.
@@ -89,13 +87,13 @@ fn format_response_head(resp: HopResponse) -> String:
     crlf := "\r" + "\n"
     mut out := ""
     if resp.http_version == "2":
-        out = "HTTP/2 " + resp.status.to_string() + crlf
+        out = "HTTP/2 {resp.status}{crlf}"
     else:
         reason := http.reason_phrase(resp.status)
         if reason != "":
-            out = "HTTP/1.1 " + resp.status.to_string() + " " + reason + crlf
+            out = "HTTP/1.1 {resp.status} {reason}{crlf}"
         else:
-            out = "HTTP/1.1 " + resp.status.to_string() + crlf
+            out = "HTTP/1.1 {resp.status}{crlf}"
     if resp.content_type != "":
         out = out + "Content-Type: " + resp.content_type + crlf
     mut i := 0
@@ -416,14 +414,12 @@ fn is_ip_literal(host: String) -> Bool:
     if host.contains(":"):
         return true
     mut dots := 0
-    mut i := 0
-    while i < host.len():
+    for i in 0..host.len():
         c := ord(host[i])
         if c == 46:
             dots += 1
         elif c < 48 or c > 57:
             return false
-        i += 1
     return dots == 3
 
 # Resolve `dial_host` via std.net.dns for -v and -w %{remote_ip} / %{time_namelookup}.
@@ -1095,10 +1091,8 @@ fn lower_header_map(resp: HopResponse) -> Map[String, String]:
     mut out: Map[String, String] := {}
     if resp.content_type != "":
         out.insert("content-type", resp.content_type)
-    mut i := 0
-    while i < resp.header_names.len():
+    for i in 0..resp.header_names.len():
         out.insert(resp.header_names[i].to_lower(), resp.header_values[i])
-        i += 1
     return out
 
 fn empty_metrics(u: ParsedUrl, code: Int, err: String) -> TransferMetrics:
@@ -1324,9 +1318,7 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
                 fs.remove(stream_path)
 
         resume_append := prep.resume_offset > 0 and resp.status == 206
-        mut streamed_to := ""
-        if resp.was_streamed:
-            streamed_to = stream_path
+        streamed_to := if resp.was_streamed: stream_path else: ""
         m := TransferMetrics(resp.status, resp.content_type, dl_size, cur_body.len(), all_headers_text.len(), last_req_size, elapsed, elapsed, dns_ms, effective_url(cur_url), resolved_redir, hops, resp.http_version, cur_url.scheme.to_upper(), last_ip, dial_port, streamed_to, lower_header_map(resp), exit_code, err_msg)
         return AttemptOutcome(exit_code, err_msg, retry_after, m, resp, cur_url, final_body, all_headers_text, resume_append, streamed_to)
 
@@ -1350,9 +1342,7 @@ fn execute_url(spec: RequestSpec, client: http.Client, jar: CookieJar, raw_url: 
         should_retry := is_retryable_status(spec, outcome.final_resp.status) or (outcome.exit_code != 0 and is_retryable_error(spec, outcome.exit_code))
         if not should_retry:
             break
-        mut wait_ms := backoff_ms
-        if spec.retry_delay_ms > 0:
-            wait_ms = spec.retry_delay_ms
+        mut wait_ms := if spec.retry_delay_ms > 0: spec.retry_delay_ms else: backoff_ms
         if outcome.retry_after_sec > 0 and outcome.retry_after_sec * 1000 > wait_ms:
             wait_ms = outcome.retry_after_sec * 1000
         if spec.retry_max_time_ms > 0 and (time.mono_millis() - retry_started) + wait_ms > spec.retry_max_time_ms:
@@ -1436,8 +1426,7 @@ fn execute_url(spec: RequestSpec, client: http.Client, jar: CookieJar, raw_url: 
 # Build the concrete (url, output_path) list for one RequestSpec after glob expansion.
 fn expand_spec_targets(spec: RequestSpec) -> List[(String, String)]!:
     mut out: List[(String, String)] := []
-    mut raw_idx := 0
-    while raw_idx < spec.urls.len():
+    for raw_idx in 0..spec.urls.len():
         mut out_tpl := ""
         if raw_idx < spec.outputs.len():
             out_tpl = spec.outputs[raw_idx]
@@ -1445,7 +1434,6 @@ fn expand_spec_targets(spec: RequestSpec) -> List[(String, String)]!:
         for item in expanded:
             resolved_out := substitute_output_template(out_tpl, item.captures)
             out.push((item.url, resolved_out))
-        raw_idx += 1
     return out
 
 # Execute all RequestSpecs sequentially (default mode).

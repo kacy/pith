@@ -625,10 +625,8 @@ fn der_read_tlv(data: Bytes, offset: Int) -> (Int, Int, Int)!:
         if num_octets < 1 or num_octets > 3 or offset + 2 + num_octets > data.len():
             fail "tls private key der length invalid"
         length = 0
-        mut i := 0
-        while i < num_octets:
+        for i in 0..num_octets:
             length = length * 256 + data[offset + 2 + i]
-            i += 1
         body_start = offset + 2 + num_octets
     body_end := body_start + length
     if body_end > data.len():
@@ -732,7 +730,7 @@ fn config_alpn_key(config: Config) -> String:
     return protocols.join(",")
 
 fn config_session_cache_key(config: Config, server_name: String) -> String:
-    return config.handle.to_string() + "|" + server_name + "|" + config_alpn_key(config)
+    return "{config.handle}|{server_name}|{config_alpn_key(config)}"
 
 fn config_has_client_certificate(config: Config) -> Bool:
     record := config_record(config.handle)
@@ -3322,8 +3320,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
             messages := tls13.decode_handshakes_prefix(combined)
             cs.handshake_tail = combined.slice(tls13.handshakes_encoded_len(messages), combined.len())
             msg_count := messages.len()
-            mut msg_idx := 0
-            while msg_idx < msg_count:
+            for msg_idx in 0..msg_count:
                 message := messages[msg_idx]
                 if cs.version == TLS_VERSION_12:
                     # a HelloRequest to a client or ClientHello to a server on an
@@ -3355,7 +3352,6 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
                         fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "malformed tls session ticket")
                 else:
                     fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "unexpected tls post-handshake message")
-                msg_idx += 1
             continue
         if inner.content_type == TLS_CONTENT_APPLICATION_DATA:
             payload := inner.payload
@@ -4238,7 +4234,7 @@ test "tls cache helpers evict oldest and expire entries":
 
     mut i := 0
     while i < TLS_MAX_CLIENT_SESSION_CACHE + 1:
-        key := "client-" + i.to_string()
+        key := "client-{i}"
         remember_client_cached_session(key, cached_session_from_peer(bytes.from_string_utf8(key), bytes.from_string_utf8("psk"), TLS_CIPHER_AES_128_GCM_SHA256, "pith", empty_peer_identity(), time.now() + 1000))
         i += 1
     touch_client_cached_session("client-1")
@@ -4255,7 +4251,7 @@ test "tls cache helpers evict oldest and expire entries":
 
     i = 0
     while i < TLS_MAX_SERVER_SESSION_TICKETS + 1:
-        key := "server-" + i.to_string()
+        key := "server-{i}"
         remember_server_ticket(key, SessionTicketEntry(1, TLS_CIPHER_AES_128_GCM_SHA256, bytes.from_string_utf8("psk"), "pith", time.now(), 1000))
         i += 1
     touch_server_ticket("server-1")
@@ -4311,9 +4307,7 @@ test "a tls 1.2 certificate verify signature is bound to the transcript it signe
     assert(not tls13.verify_certificate_signature(leaf.subject_public_key, TLS_SIG_RSA_PSS_RSAE_SHA256, other, signed)!)
     # and a signature with one byte changed. pss signatures are randomized,
     # so the replacement must differ from whatever the last byte is.
-    mut replacement := "!"
-    if signed[signed.len() - 1] == ord("!"):
-        replacement = "?"
+    replacement := if signed[signed.len() - 1] == ord("!"): "?" else: "!"
     tampered := bytes.concat(bytes.slice(signed, 0, signed.len() - 1), bytes.from_string_utf8(replacement))
     assert(not tls13.verify_certificate_signature(leaf.subject_public_key, TLS_SIG_RSA_PSS_RSAE_SHA256, transcript, tampered)!)
 

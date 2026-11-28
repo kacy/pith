@@ -940,7 +940,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     for ev in body.events:
         if ev.kind == "frozen_init" and ev.a >= 0 and node_may_share(af, ev.b):
             fr := alias_roots(af, st, ev.b)
-            zsrc := "z" + ev.a.to_string() + "." + ev.what
+            zsrc := "z{ev.a}.{ev.what}"
             for l in fr.locals:
                 if body.initial.contains_key(l):
                     continue
@@ -1493,7 +1493,7 @@ fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
     guarded := guarded_source(af, st, g, alias_roots(af, st, value))
     if guarded == "":
         return
-    key := "E276:" + value.to_string()
+    key := "E276:{value}"
     if af.reported.contains_key(key):
         return
     af.reported.insert(key, true)
@@ -1606,7 +1606,7 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
         return
     if af.reported.contains_key(src):
         return
-    at := af.files[body.module] + ":" + get_node(site).line.to_string()
+    at := "{af.files[body.module]}:{get_node(site).line}"
     if let num = src.strip_prefix("g"):
         d := parse_integer_string(num)
         if af.skip_globals.contains_key(d):

@@ -82,27 +82,27 @@ fn ir_jf_var(prefix: String) -> String:
 
 fn ir_jf_load(var: String) -> Int:
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + var)
+    ir_emit("load {r} {var}")
     return r
 
 fn ir_jf_const(value: Int) -> Int:
     r := ir_reg()
-    ir_emit("iconst " + r.to_string() + " " + value.to_string())
+    ir_emit("iconst {r} {value}")
     return r
 
 fn ir_jf_op(op: String, a: Int, b: Int) -> Int:
     r := ir_reg()
-    ir_emit(op + " " + r.to_string() + " " + a.to_string() + " " + b.to_string())
+    ir_emit("{op} {r} {a} {b}")
     return r
 
 fn ir_jf_op_const(op: String, a: Int, value: Int) -> Int:
     return ir_jf_op(op, a, ir_jf_const(value))
 
 fn ir_jf_store_const(var: String, value: Int):
-    ir_emit("store " + var + " " + ir_jf_const(value).to_string())
+    ir_emit("store {var} {ir_jf_const(value)}")
 
 fn ir_jf_brif(v: JsonFillVars, cond: Int, then_l: String, else_l: String):
-    ir_emit("brif " + cond.to_string() + " " + ir_jf_target(v, then_l) + " " + ir_jf_target(v, else_l))
+    ir_emit("brif {cond} {ir_jf_target(v, then_l)} {ir_jf_target(v, else_l)}")
 
 # a branch to the malformed exit goes through a stub of its own, which
 # leaves the position the decoder stopped at in a word in the frame for the
@@ -130,7 +130,7 @@ fn ir_jf_word_at(v: JsonFillVars, at: Int, width: Int) -> Int:
     elif width == 8:
         fname = "pith_load_u64"
     r := ir_reg()
-    ir_emit_call_text(r, fname, "int", 2, " " + ir_jf_load(v.ptr).to_string() + " " + at.to_string())
+    ir_emit_call_text(r, fname, "int", 2, " {ir_jf_load(v.ptr)} {at}")
     return r
 
 fn ir_jf_byte_at(v: JsonFillVars, at: Int) -> Int:
@@ -277,7 +277,7 @@ fn ir_jf_scan_string(v: JsonFillVars, fail_l: String):
 # store `value` into the struct slot the variable `slot` names.
 fn ir_jf_store_slot(v: JsonFillVars, value: Int):
     off := ir_jf_op_const("mul", ir_jf_load(v.slot), 8)
-    ir_emit_call_text(ir_reg(), "pith_store_u64", "void", 3, " " + ir_jf_load(v.obj).to_string() + " " + off.to_string() + " " + value.to_string())
+    ir_emit_call_text(ir_reg(), "pith_store_u64", "void", 3, " {ir_jf_load(v.obj)} {off} {value}")
 
 # an Int value: an optional `-` and at least one digit. the digits are
 # accumulated as a negative number, since Int's minimum has no positive
@@ -307,7 +307,7 @@ fn ir_jf_emit_int(v: JsonFillVars, fail_l: String, done_l: String):
     ir_jf_jmp(start_l)
     ir_emit_label(start_l)
     ir_jf_store_const(v.aux, 0)
-    ir_emit("store " + v.scan + " " + ir_jf_load(v.pos).to_string())
+    ir_emit("store {v.scan} {ir_jf_load(v.pos)}")
     ir_jf_jmp(top_l)
     ir_emit_label(top_l)
     ir_jf_brif(v, ir_jf_op("lt", ir_jf_load(v.scan), ir_jf_load(v.len)), chk_l, end_l)
@@ -330,7 +330,7 @@ fn ir_jf_emit_int(v: JsonFillVars, fail_l: String, done_l: String):
     ir_emit_label(end_l)
     ir_jf_brif(v, ir_jf_op("eq", ir_jf_load(v.scan), ir_jf_load(v.pos)), fail_l, some_l)
     ir_emit_label(some_l)
-    ir_emit("store " + v.pos + " " + ir_jf_load(v.scan).to_string())
+    ir_emit("store {v.pos} {ir_jf_load(v.scan)}")
     ir_jf_brif(v, ir_jf_load(v.neg), keep_l, flip_l)
     # a positive value is the negation, which Int's minimum does not have
     ir_emit_label(flip_l)
@@ -353,13 +353,13 @@ fn ir_jf_emit_string(v: JsonFillVars, fail_l: String, done_l: String):
     ir_jf_scan_string(v, fail_l)
     off := ir_jf_op_const("mul", ir_jf_load(v.slot), 8)
     old := ir_reg()
-    ir_emit_call_text(old, "pith_load_u64", "int", 2, " " + ir_jf_load(v.obj).to_string() + " " + off.to_string())
+    ir_emit_call_text(old, "pith_load_u64", "int", 2, " {ir_jf_load(v.obj)} {off}")
     ir_emit_call1(ir_reg(), "pith_cstring_release", "void", old)
     first := ir_jf_op_const("add", ir_jf_load(v.pos), 1)
     start := ir_jf_op("add", ir_jf_load(v.ptr), first)
     count := ir_jf_op("sub", ir_jf_load(v.scan), first)
     s := ir_reg()
-    ir_emit_call_text(s, "pith_cstring_from_raw", "string", 2, " " + start.to_string() + " " + count.to_string())
+    ir_emit_call_text(s, "pith_cstring_from_raw", "string", 2, " {start} {count}")
     ir_jf_store_slot(v, s)
     ir_emit("store " + v.pos + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 1).to_string())
     ir_jf_jmp(done_l)
@@ -420,7 +420,7 @@ fn ir_jf_emit_float(v: JsonFillVars, fail_l: String, done_l: String):
     d := ir_jf_op_const("sub", ir_jf_byte_at(v, ir_jf_load(v.pos)), 48)
     ir_jf_brif(v, ir_jf_op("and", ir_jf_op_const("gte", d, 0), ir_jf_op_const("lte", d, 9)), span_l, fail_l)
     ir_emit_label(span_l)
-    ir_emit("store " + v.scan + " " + ir_jf_load(v.pos).to_string())
+    ir_emit("store {v.scan} {ir_jf_load(v.pos)}")
     ir_jf_jmp(top_l)
     ir_emit_label(top_l)
     ir_jf_brif(v, ir_jf_op("lt", ir_jf_load(v.scan), ir_jf_load(v.len)), chk_l, end_l)
@@ -431,12 +431,12 @@ fn ir_jf_emit_float(v: JsonFillVars, fail_l: String, done_l: String):
     ir_jf_jmp(top_l)
     ir_emit_label(end_l)
     bits := ir_reg()
-    ir_emit_call_text(bits, "pith_json_float_bits", "int", 3, " " + ir_jf_load(v.ptr).to_string() + " " + ir_jf_load(v.pos).to_string() + " " + ir_jf_load(v.scan).to_string())
-    ir_emit("store " + v.aux + " " + bits.to_string())
+    ir_emit_call_text(bits, "pith_json_float_bits", "int", 3, " {ir_jf_load(v.ptr)} {ir_jf_load(v.pos)} {ir_jf_load(v.scan)}")
+    ir_emit("store {v.aux} {bits}")
     ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_load(v.aux), JSON_FILL_FLOAT_REFUSED), fail_l, ok_l)
     ir_emit_label(ok_l)
     ir_jf_store_slot(v, ir_jf_load(v.aux))
-    ir_emit("store " + v.pos + " " + ir_jf_load(v.scan).to_string())
+    ir_emit("store {v.pos} {ir_jf_load(v.scan)}")
     ir_jf_jmp(done_l)
 
 # the colon after a key and the whitespace around it; pos is left on the
@@ -514,15 +514,15 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     # the frame word the stubs leave the position in: a one-slot struct on
     # the stack, never released
     stop_r := ir_reg()
-    ir_emit("tuple_stack " + stop_r.to_string() + " 1")
-    ir_emit("store " + v.input + " " + input_r.to_string())
-    ir_emit("store " + v.obj + " " + struct_r.to_string())
+    ir_emit("tuple_stack {stop_r} 1")
+    ir_emit("store {v.input} {input_r}")
+    ir_emit("store {v.obj} {struct_r}")
     ptr_r := ir_reg()
-    ir_emit_call_text(ptr_r, "pith_bytes_data_ptr", "int", 1, " " + input_r.to_string())
-    ir_emit("store " + v.ptr + " " + ptr_r.to_string())
+    ir_emit_call_text(ptr_r, "pith_bytes_data_ptr", "int", 1, " {input_r}")
+    ir_emit("store {v.ptr} {ptr_r}")
     len_r := ir_reg()
-    ir_emit_call_text(len_r, "bytes_len", "int", 1, " " + input_r.to_string())
-    ir_emit("store " + v.len + " " + len_r.to_string())
+    ir_emit_call_text(len_r, "bytes_len", "int", 1, " {input_r}")
+    ir_emit("store {v.len} {len_r}")
     for name in have:
         ir_jf_store_const(name, 0)
     for name in [v.pos, v.scan, v.aux, v.neg, v.slot, v.next, ks_var]:
@@ -599,12 +599,12 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     ir_emit_label(unknown_l)
     ir_jf_emit_colon(v, bad_l)
     skipped := ir_reg()
-    ir_emit_call_text(skipped, skip_fn, "int", 2, " " + ir_jf_load(v.input).to_string() + " " + ir_jf_load(v.pos).to_string())
-    ir_emit("store " + v.aux + " " + skipped.to_string())
+    ir_emit_call_text(skipped, skip_fn, "int", 2, " {ir_jf_load(v.input)} {ir_jf_load(v.pos)}")
+    ir_emit("store {v.aux} {skipped}")
     skipped_l := ir_label()
     ir_jf_brif(v, ir_jf_op_const("lt", ir_jf_load(v.aux), 0), bad_l, skipped_l)
     ir_emit_label(skipped_l)
-    ir_emit("store " + v.pos + " " + ir_jf_load(v.aux).to_string())
+    ir_emit("store {v.pos} {ir_jf_load(v.aux)}")
     ir_jf_jmp(after_l)
 
     # after a value: a comma leads to the next key, the closing brace ends
@@ -631,13 +631,13 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
         ir_emit_label(missing_l)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", ir_jf_load(v.obj))
         name_r := ir_reg()
-        ir_emit("strref " + name_r.to_string() + " " + ir_str(f.name))
+        ir_emit("strref {name_r} {ir_str(f.name)}")
         err_r := ir_reg()
         ir_emit_call1(err_r, error_fn, "struct", name_r)
-        ir_emit("store " + result_var + " " + ir_emit_err_result_tuple_raw(err_r).to_string())
+        ir_emit("store {result_var} {ir_emit_err_result_tuple_raw(err_r)}")
         ir_jf_jmp(end_l)
         ir_emit_label(have_l)
-    ir_emit("store " + result_var + " " + ir_emit_ok_result_tuple_raw(ir_jf_load(v.obj)).to_string())
+    ir_emit("store {result_var} {ir_emit_ok_result_tuple_raw(ir_jf_load(v.obj))}")
     ir_jf_jmp(end_l)
 
     # a malformed document: each stub leaves the position in the frame word,
@@ -649,18 +649,18 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     for stub in v.bad_stubs:
         ir_emit_cold_label(stub)
         zero_r := ir_jf_const(0)
-        ir_emit_call_text(ir_reg(), "pith_store_u64", "void", 3, " " + stop_r.to_string() + " " + zero_r.to_string() + " " + ir_jf_load(v.pos).to_string())
+        ir_emit_call_text(ir_reg(), "pith_store_u64", "void", 3, " {stop_r} {zero_r} {ir_jf_load(v.pos)}")
         ir_jf_jmp(bad_l)
     ir_emit_cold_label(bad_l)
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", ir_jf_load(v.obj))
     stop_pos := ir_reg()
-    ir_emit_call_text(stop_pos, "pith_load_u64", "int", 2, " " + stop_r.to_string() + " " + ir_jf_const(0).to_string())
+    ir_emit_call_text(stop_pos, "pith_load_u64", "int", 2, " {stop_r} {ir_jf_const(0)}")
     bad_err := ir_reg()
-    ir_emit_call_text(bad_err, malformed_fn, "struct", 2, " " + ir_jf_load(v.input).to_string() + " " + stop_pos.to_string())
-    ir_emit("store " + result_var + " " + ir_emit_err_result_tuple_raw(bad_err).to_string())
+    ir_emit_call_text(bad_err, malformed_fn, "struct", 2, " {ir_jf_load(v.input)} {stop_pos}")
+    ir_emit("store {result_var} {ir_emit_err_result_tuple_raw(bad_err)}")
     ir_jf_jmp(end_l)
 
     ir_emit_label(end_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + result_var)
+    ir_emit("load {r} {result_var}")
     return r

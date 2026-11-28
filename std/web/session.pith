@@ -176,7 +176,7 @@ fn current_cap() -> Int:
         return session_cap
 
 fn session_key(handle: Int, id: String) -> String:
-    return handle.to_string() + "|" + id
+    return "{handle}|{id}"
 
 fn value_key(handle: Int, id: String, key: String) -> String:
     return session_key(handle, id) + "|" + key
@@ -190,7 +190,7 @@ fn value_key(handle: Int, id: String, key: String) -> String:
 # the blunt way to sign everybody out.
 pub fn store(secret: Bytes) -> Store!:
     if secret.len() < MIN_SECRET_BYTES:
-        fail "a session secret must be at least " + MIN_SECRET_BYTES.to_string() + " bytes"
+        fail "a session secret must be at least {MIN_SECRET_BYTES} bytes"
     mut handle := 0
     locked session_mu:
         handle = next_store_handle
@@ -576,11 +576,9 @@ impl Store:
         target := session_key(self.handle, fresh)
         if not ensure_session(target, now, self.ttl_v, false):
             return WRITE_FULL
-        mut i := 0
-        while i < names.len():
+        for i in 0..names.len():
             session_values.insert(value_key(self.handle, fresh, names[i]), values[i])
             record_key(target, names[i])
-            i += 1
         return WRITE_OK
 
     # end this request's session: the server forgets it and the response
@@ -609,7 +607,7 @@ impl Store:
     fn count() -> Int:
         locked session_mu:
             mut total := 0
-            prefix := self.handle.to_string() + "|"
+            prefix := "{self.handle}|"
             for key in session_expiry:
                 if key.starts_with(prefix):
                     total += 1

@@ -103,11 +103,9 @@ fn json_byte_string_span(input: Bytes, pos: Int) -> JsonByteSpan:
 fn json_span_equals(input: Bytes, start: Int, end: Int, target: Bytes) -> Bool:
     if end - start != target.len():
         return false
-    mut i := 0
-    while i < target.len():
+    for i in 0..target.len():
         if input[start + i] != target[i]:
             return false
-        i += 1
     return true
 
 # ===============================================================
@@ -326,11 +324,9 @@ fn byte_at(position: Int) -> Int:
 fn literal_at(at: Int, word: String) -> Bool:
     if at + word.len() > parser_input.len():
         return false
-    mut i := 0
-    while i < word.len():
+    for i in 0..word.len():
         if ord(parser_input[at + i]) != ord(word[i]):
             return false
-        i += 1
     return true
 
 # Returns true if a node handle points at a node that is still allocated.
@@ -368,11 +364,9 @@ fn scan_object_key_matches(input: String, key: String, pos: Int) -> Bool:
         return false
     if pos + key.len() + 1 >= input.len():
         return false
-    mut i := 0
-    while i < key.len():
+    for i in 0..key.len():
         if input[pos + 1 + i] != key[i]:
             return false
-        i += 1
     return input[pos + key.len() + 1] == quote
 
 fn scan_object_value_start(input: String, key: String) -> Int:
@@ -635,11 +629,9 @@ fn json_byte_read_int(input: Bytes, pos: Int) -> JsonByteInt:
 fn json_byte_match_literal(input: Bytes, pos: Int, literal: String) -> Bool:
     if pos + literal.len() > input.len():
         return false
-    mut i := 0
-    while i < literal.len():
+    for i in 0..literal.len():
         if input[pos + i] != ord(literal[i]):
             return false
-        i += 1
     return true
 
 # step over the value under a key a scan does not want, returning the
@@ -1890,13 +1882,11 @@ pub fn object_require_int_list(handle: Int, key: String) -> List[Int]!JsonDecode
     arr := object_require_array(handle, key)!
     mut out: List[Int] := []
     n := json_array_len(arr)
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         elem := json_array_get(arr, i)
         if not handle_has_type(elem, JsonKind.Int):
             fail json_element_error("int", key, i)
         out.push(node_int(elem))
-        i += 1
     return out
 
 # gets a required array of strings by key from an object, as a
@@ -1905,13 +1895,11 @@ pub fn object_require_string_list(handle: Int, key: String) -> List[String]!Json
     arr := object_require_array(handle, key)!
     mut out: List[String] := []
     n := json_array_len(arr)
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         elem := json_array_get(arr, i)
         if not handle_has_type(elem, JsonKind.String):
             fail json_element_error("string", key, i)
         out.push(node_string(elem))
-        i += 1
     return out
 
 # gets a required array of bools by key from an object, as a List[Bool];
@@ -1920,13 +1908,11 @@ pub fn object_require_bool_list(handle: Int, key: String) -> List[Bool]!JsonDeco
     arr := object_require_array(handle, key)!
     mut out: List[Bool] := []
     n := json_array_len(arr)
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         elem := json_array_get(arr, i)
         if not handle_has_type(elem, JsonKind.Bool):
             fail json_element_error("bool", key, i)
         out.push(json_get_bool(elem))
-        i += 1
     return out
 
 # gets a required array of numbers by key from an object, as a
@@ -1936,8 +1922,7 @@ pub fn object_require_float_list(handle: Int, key: String) -> List[Float]!JsonDe
     arr := object_require_array(handle, key)!
     mut out: List[Float] := []
     n := json_array_len(arr)
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         elem := json_array_get(arr, i)
         if handle_has_type(elem, JsonKind.Float):
             out.push(node_float(elem))
@@ -1945,7 +1930,6 @@ pub fn object_require_float_list(handle: Int, key: String) -> List[Float]!JsonDe
             out.push(node_int(elem).to_float())
         else:
             fail json_element_error("float", key, i)
-        i += 1
     return out
 
 # gets a required object handle by key from an object, for a
@@ -2037,7 +2021,7 @@ pub fn node_require_map(node: Int, path: String) -> Int!JsonDecodeError:
 
 # the path of element `index` under `path`: "grid[1]" under "grid".
 pub fn element_path(path: String, index: Int) -> String:
-    return path + "[" + index.to_string() + "]"
+    return "{path}[{index}]"
 
 # the path of the member under `key` of the object at `path`:
 # "scores.bob" under "scores", the dotted form decode_path reads.
@@ -2058,8 +2042,7 @@ fn json_object_keys(handle: Int) -> List[String]:
     mut result: List[String] := []
     keys := object_entry_keys(handle)
     count := keys.len()
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         key := keys[i]
         # skip duplicates — keep first occurrence only
         mut is_dup := false
@@ -2070,7 +2053,6 @@ fn json_object_keys(handle: Int) -> List[String]:
             j += 1
         if not is_dup:
             result.push(key)
-        i += 1
     return result
 
 # ===============================================================
@@ -2234,15 +2216,13 @@ fn json_write(out: StringBuffer, handle: Int) -> Int!:
     if kind == JsonKind.Object:
         mut total := out.write_all(chr(123))!
         keys := json_object_keys(handle)
-        mut i := 0
-        while i < keys.len():
+        for i in 0..keys.len():
             if i > 0:
                 total = total + out.write_all(",")!
             key := keys[i]
             total = total + write_escaped_string(out, key)!
             total = total + out.write_all(":")!
             total = total + json_write(out, json_object_get(handle, key))!
-            i += 1
         total = total + out.write_all(chr(125))!
         return total
     return out.write_all("null")
@@ -2304,15 +2284,13 @@ fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
     if kind == JsonKind.Object:
         mut total := out.write_byte(123)!
         keys := json_object_keys(handle)
-        mut i := 0
-        while i < keys.len():
+        for i in 0..keys.len():
             if i > 0:
                 total = total + out.write_byte(44)!
             key := keys[i]
             total = total + write_escaped_bytes(out, key)!
             total = total + out.write_byte(58)!
             total = total + json_write_bytes(out, json_object_get(handle, key))!
-            i += 1
         total = total + out.write_byte(125)!
         return total
     return out.write_string_utf8("null")
@@ -2391,12 +2369,10 @@ pub fn write_object_bool_field(out: StringBuffer, is_first: Bool, key: String, v
 # writes an int array into a string buffer.
 pub fn write_int_array(out: StringBuffer, values: List[Int]) -> Int!:
     mut total := write_array_start(out)!
-    mut i := 0
-    while i < values.len():
+    for i in 0..values.len():
         if i > 0:
             total = total + out.write_all(",")!
         total = total + out.write_all(values[i].to_string())!
-        i += 1
     total = total + write_array_end(out)!
     return total
 
@@ -2454,12 +2430,10 @@ pub fn write_object_bool_field_bytes(out: ByteBuffer, is_first: Bool, key: Strin
 # writes an int array into a byte buffer.
 pub fn write_int_array_bytes(out: ByteBuffer, values: List[Int]) -> Int!:
     mut total := write_array_start_bytes(out)!
-    mut i := 0
-    while i < values.len():
+    for i in 0..values.len():
         if i > 0:
             total = total + out.write_byte(44)!
         total = total + out.write_string_utf8(values[i].to_string())!
-        i += 1
     total = total + write_array_end_bytes(out)!
     return total
 
@@ -2808,10 +2782,8 @@ test "encode escapes every control byte":
     while i < 32:
         original := "a" + chr(i) + "b"
         encoded := encode(make_string(original))
-        mut j := 0
-        while j < encoded.len():
+        for j in 0..encoded.len():
             assert(ord(encoded[j]) >= 32)
-            j += 1
         assert_eq(get_string(parse(encoded)), original)
         i += 1
 
@@ -2851,11 +2823,9 @@ test "json integers cover the full Int range and reject overflow":
 fn nested_arrays(n: Int) -> String:
     mut open: List[String] := []
     mut close: List[String] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         open.push("[")
         close.push("]")
-        i += 1
     return open.join("") + "1" + close.join("")
 
 test "json accepts 127 nested containers and refuses 128":

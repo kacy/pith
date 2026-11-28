@@ -62,15 +62,13 @@ fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
 # while the name is taken. the create never follows a symlink and never
 # opens an existing file.
 fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, mode: Int) -> String!:
-    mut attempt := 0
-    while attempt < TEMP_CREATE_ATTEMPTS:
+    for attempt in 0..TEMP_CREATE_ATTEMPTS:
         file_path := temp_path_impl(dir_path, prefix, suffix)
         errno := fs_create_new(file_path, data, mode)
         if errno == 0:
             return file_path
         if errno != EEXIST:
-            fail "could not create temp file: " + file_path + " (os error " + errno.to_string() + ")"
-        attempt += 1
+            fail "could not create temp file: {file_path} (os error {errno})"
     fail "could not find an unused temp file name in " + dir_path
 
 # create a new private directory under a fresh temp name, retrying while
@@ -78,15 +76,13 @@ fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Byte
 fn create_temp_dir(dir_path: String, prefix: String) -> String!:
     if not make_dirs(dir_path):
         fail "could not create temp dir parent: " + dir_path
-    mut attempt := 0
-    while attempt < TEMP_CREATE_ATTEMPTS:
+    for attempt in 0..TEMP_CREATE_ATTEMPTS:
         temp_dir_path := temp_path_impl(dir_path, prefix, "")
         errno := fs_mkdir_new(temp_dir_path, TEMP_DIR_MODE)
         if errno == 0:
             return temp_dir_path
         if errno != EEXIST:
-            fail "could not create temp dir: " + temp_dir_path + " (os error " + errno.to_string() + ")"
-        attempt += 1
+            fail "could not create temp dir: {temp_dir_path} (os error {errno})"
     fail "could not find an unused temp dir name in " + dir_path
 
 fn entry_for_path(entry_path: String) -> Entry!:

@@ -59,9 +59,7 @@ fn mutate(input: Bytes) -> Bytes!:
         # overwrite a run with zeros or 0xff
         at := rand.int(0, input.len() - 1)
         run := rand.int(1, 16)
-        mut fill := 0
-        if rand.int(0, 1) == 1:
-            fill = 255
+        fill := if rand.int(0, 1) == 1: 255 else: 0
         out.write(input.slice(0, at))!
         mut i := 0
         while i < run and at + i < input.len():
@@ -107,10 +105,8 @@ fn bits_xor(a: Int, b: Int) -> Int:
 
 fn shl_int(v: Int, count: Int) -> Int:
     mut out := v
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         out = out * 2
-        i += 1
     return out
 
 # ---------------------------------------------------------------
@@ -185,11 +181,9 @@ fn fuzz_tls12(input: Bytes) -> Int:
 
 fn fuzz_arg_int(flag: String, fallback: Int) -> Int:
     argv := args()
-    mut i := 0
-    while i < argv.len():
+    for i in 0..argv.len():
         if argv[i] == flag and i + 1 < argv.len():
             return parse_int(argv[i + 1]) catch fallback
-        i += 1
     return fallback
 
 # ---------------------------------------------------------------
@@ -238,8 +232,7 @@ fn main() -> Int!:
         return 1
     pem_text := io.read_file_text("tests/live/fixtures/localhost.crt") catch ""
     mut sink := 0
-    mut round := 0
-    while round < count:
+    for round in 0..count:
         for entry in corpus:
             mutated := mutate(entry)!
             sink = sink + fuzz_x509(mutated)
@@ -249,6 +242,5 @@ fn main() -> Int!:
             # mutate the pem text as bytes and re-string it
             mutated_pem := mutate(bytes.from_string_utf8(pem_text))!
             sink = sink + fuzz_pem(mutated_pem.to_string_utf8() catch "")
-        round += 1
-    print("fuzz-tls: " + (count * corpus.len()).to_string() + " mutations survived (sink " + (sink % 1000).to_string() + ")")
+    print("fuzz-tls: {count * corpus.len()} mutations survived (sink {sink % 1000})")
     return 0

@@ -206,7 +206,7 @@ pub fn ir_emit_result_ok_field_for_expr(obj_r: Int, expr_idx: Int) -> Int:
     if field_kind.len() == 0:
         field_kind = "unknown"
     r := ir_reg()
-    ir_emit("field " + r.to_string() + " " + obj_r.to_string() + " 8 " + field_kind + " ok")
+    ir_emit("field {r} {obj_r} 8 {field_kind} ok")
     return r
 
 ## struct field name.
@@ -525,7 +525,7 @@ pub fn ir_try_checked_field_read(obj_r: Int, recv_idx: Int, field_name: String) 
     field_offset := field_index * 8
     field_kind := ir_type_from_tid(recv_info.field_types[field_index])
     r := ir_reg()
-    ir_emit("field " + r.to_string() + " " + obj_r.to_string() + " " + field_offset.to_string() + " " + field_kind + " " + field_name)
+    ir_emit("field {r} {obj_r} {field_offset} {field_kind} {field_name}")
     return r
 
 fn ir_known_method_return_type(obj_type: String, meth: String) -> String:
@@ -1240,11 +1240,9 @@ pub fn ir_tuple_dtor_name(sig: String) -> String:
 
 ## tuple sig has rc.
 pub fn ir_tuple_sig_has_rc(sig: String) -> Bool:
-    mut i := 0
-    while i < sig.len():
+    for i in 0..sig.len():
         if sig[i] != "0":
             return true
-        i += 1
     return false
 
 # module-suffixed like the destructor it twins.
@@ -1279,10 +1277,7 @@ pub fn ir_enum_max_payload_count(enum_name: String) -> Int:
 pub fn ir_result_reg_enabled() -> Bool:
     if ir_result_reg_flag < 0:
         value := env_opt("PITH_RESULT_REG").unwrap_or("")
-        if value == "0":
-            ir_result_reg_flag = 0
-        else:
-            ir_result_reg_flag = 1
+        ir_result_reg_flag = if value == "0": 0 else: 1
     return ir_result_reg_flag == 1
 
 # register `name` for the two-register result ABI when it qualifies. the gate
@@ -1611,12 +1606,10 @@ pub fn ir_extract_param_type(param_idx: Int) -> String:
 pub fn ir_find_body(fn_idx: Int) -> Int:
     node := get_node(fn_idx)
     nk := node.children
-    mut i := 0
-    while i < nk.len():
+    for i in 0..nk.len():
         cn := get_node(nk[i])
         if cn.kind == "body":
             return nk[i]
-        i += 1
     if nk.len() > 0:
         return nk[nk.len() - 1]
     return -1

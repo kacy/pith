@@ -128,7 +128,7 @@ fn ir_emit_optional_unwrap(node: Node) -> Int:
     some_l := ir_label()
     none_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + some_l + " " + none_l)
+    ir_emit("brif {flag_r} {some_l} {none_l}")
     ir_emit_label(some_l)
     decoded_r := ir_optional_value_field(recv_r, opt_tid)
     if weak_shell:
@@ -160,7 +160,7 @@ fn ir_emit_optional_unwrap(node: Node) -> Int:
         ir_emit_rc_cleanup("")
         si := ir_str("unwrap of none")
         err_r := ir_reg()
-        ir_emit("strref " + err_r.to_string() + " " + si)
+        ir_emit("strref {err_r} {si}")
         if ir_emitting_main_body:
             ir_emit_main_error_report(err_r, true)
             ir_emit_main_zero_ret()
@@ -178,7 +178,7 @@ fn ir_emit_unary_expr(node: Node) -> Int:
     # `-x` on an Int is `0 - x`, which overflows for the most negative Int
     if node.value == "negate" and ir_int_checks_overflow(c_get_expr_type(node.children[0])) and not ir_is_unsigned_word(c_get_expr_type(node.children[0])):
         zero := ir_reg()
-        ir_emit("iconst " + zero.to_string() + " 0")
+        ir_emit("iconst {zero} 0")
         r := ir_reg()
         ir_emit_simple_binary(r, "subc", zero, operand_r)
         return r
@@ -197,9 +197,9 @@ fn ir_try_emit_byte_compare(node: Node, op: String) -> Int:
     right_b := ir_emit_byte_operand(node.children[1])
     r := ir_reg()
     if op == "eq":
-        ir_emit("eq " + r.to_string() + " " + left_b.to_string() + " " + right_b.to_string())
+        ir_emit("eq {r} {left_b} {right_b}")
     else:
-        ir_emit("neq " + r.to_string() + " " + left_b.to_string() + " " + right_b.to_string())
+        ir_emit("neq {r} {left_b} {right_b}")
     return r
 
 # short-circuit `and` / `or`. Pith's other IR operators lower with both
@@ -214,22 +214,22 @@ fn ir_emit_short_circuit_logic(node: Node) -> Int:
     op := node.value
     temp_name := ir_new_temp_name(op)
     default_r := ir_reg()
-    ir_emit("iconst " + default_r.to_string() + " 0")
-    ir_emit("store " + temp_name + " " + default_r.to_string())
+    ir_emit("iconst {default_r} 0")
+    ir_emit("store {temp_name} {default_r}")
     left_r := ir_expr(node.children[0])
-    ir_emit("store " + temp_name + " " + left_r.to_string())
+    ir_emit("store {temp_name} {left_r}")
     right_l := ir_label()
     merge_l := ir_label()
     if op == "or":
-        ir_emit("brif " + left_r.to_string() + " " + merge_l + " " + right_l)
+        ir_emit("brif {left_r} {merge_l} {right_l}")
     else:
-        ir_emit("brif " + left_r.to_string() + " " + right_l + " " + merge_l)
+        ir_emit("brif {left_r} {right_l} {merge_l}")
     ir_emit("label " + right_l)
     right_r := ir_expr(node.children[1])
-    ir_emit("store " + temp_name + " " + right_r.to_string())
+    ir_emit("store {temp_name} {right_r}")
     ir_emit("label " + merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 fn ir_emit_binary_expr(node: Node) -> Int:
@@ -290,7 +290,7 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
     fname := node_value(idx)
     if node.children.len() == 0:
         r := ir_reg()
-        ir_emit("iconst " + r.to_string() + " 0")
+        ir_emit("iconst {r} 0")
         return r
     recv_node := get_node(node.children[0])
     if recv_node.kind == "ident":
@@ -301,7 +301,7 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
                     if ir_boxed_enums.contains_key(recv_node.value):
                         return ir_emit_variant_alloc(recv_node.value, lookup_key, 0, c_get_expr_type(idx))
                     r := ir_reg()
-                    ir_emit("iconst " + r.to_string() + " " + ir_struct_field_index_lookup[lookup_key])
+                    ir_emit("iconst {r} {ir_struct_field_index_lookup[lookup_key]}")
                     return r
     recv_idx := node.children[0]
     mut obj_r := pre_obj_r
@@ -397,11 +397,11 @@ fn ir_emit_lambda(idx: Int) -> Int:
     if borrows_captures and ir_captures_are_frame_locals(parts.captures):
         stack_ok = true
     if on_stack and lambda_weak_caps.len() == 0 and parts.captures.len() <= 16 and stack_ok:
-        ir_emit("closure_stack " + r.to_string() + " " + lambda_name)
+        ir_emit("closure_stack {r} {lambda_name}")
         ir_stack_closure_regs.push(r)
         ir_emit_lambda_capture_setup(r, parts.captures, true)
     else:
-        ir_emit("closure_ref " + r.to_string() + " " + lambda_name)
+        ir_emit("closure_ref {r} {lambda_name}")
         ir_emit_lambda_capture_setup(r, parts.captures, false)
     ir_last_lambda_symbol = lambda_name
     return r
@@ -420,11 +420,9 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
         mut i := 1
         while i < call_node.children.len():
             free_in_arg := ir_find_free_vars(call_node.children[i], [])
-            mut j := 0
-            while j < free_in_arg.len():
+            for j in 0..free_in_arg.len():
                 if not ir_list_contains(captures, free_in_arg[j]):
                     captures.push(free_in_arg[j])
-                j += 1
             i += 1
 
     saved := ir_enter_nested_func()
@@ -433,12 +431,12 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     ir_emit_lambda_capture_loads(captures)
     result_r := ir_expr(call_idx)
     ir_emit_share_expr(result_r, call_idx)
-    ir_emit("ret " + result_r.to_string())
+    ir_emit("ret {result_r}")
     ir_emit_lambda_default_return()
     ir_leave_nested_func(saved)
 
     closure_r := ir_reg()
-    ir_emit("closure_ref " + closure_r.to_string() + " " + wrapper_name)
+    ir_emit("closure_ref {closure_r} {wrapper_name}")
     ir_emit_lambda_capture_setup(closure_r, captures, false)
     return closure_r
 
@@ -451,7 +449,7 @@ fn ir_emit_spawn_expr(node: Node) -> Int:
             ir_emit_call1(r, "spawn", "unknown", closure_r)
             return r
     r := ir_reg()
-    ir_emit("iconst " + r.to_string() + " 0")
+    ir_emit("iconst {r} 0")
     return r
 
 fn ir_emit_try_expr(node: Node) -> Int:
@@ -475,7 +473,7 @@ fn ir_emit_try_expr(node: Node) -> Int:
             ok_l := ir_label()
             err_l := ir_label()
             merge_l := ir_label()
-            ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+            ir_emit("brif {cond_r} {ok_l} {err_l}")
             ir_emit_label(ok_l)
             decoded_r := ir_emit_result_ok_field_for_expr(val_r, node.children[0])
             if operand_class != "borrowed":
@@ -509,15 +507,15 @@ fn ir_emit_try_expr(node: Node) -> Int:
                     ir_defer_emit_to_function_frame(true)
                     ir_emit_rc_cleanup("")
                     zero_flag2_r := ir_reg()
-                    ir_emit("iconst " + zero_flag2_r.to_string() + " 0")
-                    ir_emit("ret2 " + zero_flag2_r.to_string() + " " + err_r.to_string())
+                    ir_emit("iconst {zero_flag2_r} 0")
+                    ir_emit("ret2 {zero_flag2_r} {err_r}")
                 else:
                     ir_defer_emit_to_function_frame(true)
                     ir_emit_rc_cleanup("")
                     if ir_emitting_main_body:
                         ir_emit_main_error_exit(err_r, err_kind)
                     else:
-                        ir_emit("ret " + ir_emit_err_result_tuple(err_r).to_string())
+                        ir_emit("ret {ir_emit_err_result_tuple(err_r)}")
             elif ir_current_func_return_kind == "result_reg":
                 # the enclosing function returns the pair: take the error out
                 # of the owned box, free the shell, and propagate via ret2.
@@ -526,8 +524,8 @@ fn ir_emit_try_expr(node: Node) -> Int:
                 ir_defer_emit_to_function_frame(true)
                 ir_emit_rc_cleanup("")
                 zero_flag_r := ir_reg()
-                ir_emit("iconst " + zero_flag_r.to_string() + " 0")
-                ir_emit("ret2 " + zero_flag_r.to_string() + " " + prop_err_r.to_string())
+                ir_emit("iconst {zero_flag_r} 0")
+                ir_emit("ret2 {zero_flag_r} {prop_err_r}")
             else:
                 # propagating the error out early skips the normal return,
                 # so release the function's owned locals here too; the error
@@ -537,7 +535,7 @@ fn ir_emit_try_expr(node: Node) -> Int:
                 if ir_emitting_main_body:
                     ir_emit_main_box_error_exit(val_r, operand_tid)
                 else:
-                    ir_emit("ret " + val_r.to_string())
+                    ir_emit("ret {val_r}")
             ir_emit_label(merge_l)
             return decoded_r
         mut cond_r := val_r
@@ -547,15 +545,15 @@ fn ir_emit_try_expr(node: Node) -> Int:
         elif result_kind.len() > 0:
             zero_cmp := ir_reg()
             if result_kind == "float":
-                ir_emit("fconst " + zero_cmp.to_string() + " 0.0")
+                ir_emit("fconst {zero_cmp} 0.0")
             else:
-                ir_emit("iconst " + zero_cmp.to_string() + " 0")
+                ir_emit("iconst {zero_cmp} 0")
             cond_r = ir_reg()
-            ir_emit("neq " + cond_r.to_string() + " " + val_r.to_string() + " " + zero_cmp.to_string())
+            ir_emit("neq {cond_r} {val_r} {zero_cmp}")
         ok_l := ir_label()
         err_l := ir_label()
         merge_l := ir_label()
-        ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+        ir_emit("brif {cond_r} {ok_l} {err_l}")
         ir_emit_label(ok_l)
         ir_emit("jmp " + merge_l)
         ir_emit_label(err_l)
@@ -567,20 +565,20 @@ fn ir_emit_try_expr(node: Node) -> Int:
             ir_defer_emit_to_function_frame(true)
             ir_emit_rc_cleanup("")
             zf := ir_reg()
-            ir_emit("iconst " + zf.to_string() + " 0")
+            ir_emit("iconst {zf} 0")
             zv := ir_reg()
-            ir_emit("iconst " + zv.to_string() + " 0")
-            ir_emit("ret2 " + zf.to_string() + " " + zv.to_string())
+            ir_emit("iconst {zv} 0")
+            ir_emit("ret2 {zf} {zv}")
         else:
             ir_defer_emit_to_function_frame(true)
             ir_emit_rc_cleanup("")
             zero := ir_reg()
-            ir_emit("iconst " + zero.to_string() + " 0")
-            ir_emit("ret " + zero.to_string())
+            ir_emit("iconst {zero} 0")
+            ir_emit("ret {zero}")
         ir_emit_label(merge_l)
         return decoded_r
     r := ir_reg()
-    ir_emit("iconst " + r.to_string() + " 0")
+    ir_emit("iconst {r} 0")
     return r
 
 # consume a two-register (flag, payload) result directly at a `!` site: no
@@ -592,7 +590,7 @@ fn ir_emit_try_pair(operand_idx: Int, flag_r: Int, val_r: Int) -> Int:
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
@@ -602,15 +600,15 @@ fn ir_emit_try_pair(operand_idx: Int, flag_r: Int, val_r: Int) -> Int:
         ir_defer_emit_to_function_frame(true)
         ir_emit_rc_cleanup("")
         zero_r := ir_reg()
-        ir_emit("iconst " + zero_r.to_string() + " 0")
-        ir_emit("ret2 " + zero_r.to_string() + " " + val_r.to_string())
+        ir_emit("iconst {zero_r} 0")
+        ir_emit("ret2 {zero_r} {val_r}")
     else:
         ir_defer_emit_to_function_frame(true)
         ir_emit_rc_cleanup("")
         if ir_emitting_main_body:
             ir_emit_main_error_exit(val_r, ir_rc_kind(ir_result_field_kind(operand_tid, "err")))
         else:
-            ir_emit("ret " + ir_emit_err_result_tuple(val_r).to_string())
+            ir_emit("ret {ir_emit_err_result_tuple(val_r)}")
     ir_emit_label(merge_l)
     return val_r
 
@@ -640,34 +638,34 @@ fn ir_emit_fail_expr(node: Node) -> Int:
             ir_defer_emit_to_function_frame(true)
             ir_emit_rc_cleanup(exclude)
             zero_r := ir_reg()
-            ir_emit("iconst " + zero_r.to_string() + " 0")
-            ir_emit("ret2 " + zero_r.to_string() + " " + err_r.to_string())
+            ir_emit("iconst {zero_r} 0")
+            ir_emit("ret2 {zero_r} {err_r}")
         else:
             ir_defer_emit_to_function_frame(true)
             ir_emit_rc_cleanup(exclude)
             if ir_emitting_main_body:
                 ir_emit_main_error_exit(err_r, err_kind)
             else:
-                ir_emit("ret " + ir_emit_err_result_tuple(err_r).to_string())
+                ir_emit("ret {ir_emit_err_result_tuple(err_r)}")
     elif ir_current_func_return_kind == "result_reg":
         ir_defer_emit_to_function_frame(true)
         ir_emit_rc_cleanup("")
         z1 := ir_reg()
-        ir_emit("iconst " + z1.to_string() + " 0")
+        ir_emit("iconst {z1} 0")
         z2 := ir_reg()
-        ir_emit("iconst " + z2.to_string() + " 0")
-        ir_emit("ret2 " + z1.to_string() + " " + z2.to_string())
+        ir_emit("iconst {z2} 0")
+        ir_emit("ret2 {z1} {z2}")
     else:
         ir_defer_emit_to_function_frame(true)
         ir_emit_rc_cleanup("")
         if ir_emitting_main_body:
             ir_emit_main_error_exit(ir_zero_reg(), "")
         else:
-            ir_emit("ret " + ir_emit_err_result_tuple(ir_zero_reg()).to_string())
+            ir_emit("ret {ir_emit_err_result_tuple(ir_zero_reg())}")
     ub := ir_label()
     ir_emit_label(ub)
     r := ir_reg()
-    ir_emit("iconst " + r.to_string() + " 0")
+    ir_emit("iconst {r} 0")
     return r
 
 fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
@@ -756,13 +754,13 @@ fn ir_emit_index_expr_propagate(key_idx: Int, obj_r: Int, idx_r: Int, obj_type: 
     some_l := ir_label()
     none_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + some_l + " " + none_l)
+    ir_emit("brif {flag_r} {some_l} {none_l}")
     ir_emit_label(some_l)
     mut val_kind := value_type
     if val_kind.len() == 0:
         val_kind = "unknown"
     unwrapped_r := ir_reg()
-    ir_emit("field " + unwrapped_r.to_string() + " " + opt_r.to_string() + " 8 " + val_kind + " value")
+    ir_emit("field {unwrapped_r} {opt_r} 8 {val_kind} value")
     # the _opt wrapper is a throwaway tuple shell; free it now that the value is
     # extracted. releasing it frees only the tuple's slots (no destructor), so
     # the extracted value is untouched; without this every `list[i]` leaks it.
@@ -789,7 +787,7 @@ fn ir_emit_miss_return(message: String):
         ir_emit_rc_cleanup("")
         msg := ir_str(message)
         err_r := ir_reg()
-        ir_emit("strref " + err_r.to_string() + " " + msg)
+        ir_emit("strref {err_r} {msg}")
         if ir_emitting_main_body:
             ir_emit_main_error_report(err_r, true)
             ir_emit_main_zero_ret()
@@ -807,7 +805,7 @@ fn ir_emit_optional_value_check(obj_r: Int, owns_shell: Bool):
     flag_r := ir_optional_flag_field(obj_r)
     some_l := ir_label()
     none_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + some_l + " " + none_l)
+    ir_emit("brif {flag_r} {some_l} {none_l}")
     ir_emit_label(none_l)
     if ir_current_func_miss_fails:
         if owns_shell:
@@ -815,7 +813,7 @@ fn ir_emit_optional_value_check(obj_r: Int, owns_shell: Bool):
         ir_emit_miss_return("value() on none")
     else:
         code_r := ir_reg()
-        ir_emit("iconst " + code_r.to_string() + " 6")
+        ir_emit("iconst {code_r} 6")
         ir_emit_call1(ir_reg(), "pith_runtime_error", "int", code_r)
         ir_emit("jmp " + some_l)
     ir_emit_label(some_l)
@@ -828,13 +826,13 @@ fn ir_emit_list_store_bounds_check(key_idx: Int, obj_r: Int, idx_r: Int, value_r
     len_r := ir_reg()
     ir_emit_call1(len_r, "pith_list_len", "int", obj_r)
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
+    ir_emit("iconst {zero_r} 0")
     lo_ok := ir_reg()
-    ir_emit("gte " + lo_ok.to_string() + " " + idx_r.to_string() + " " + zero_r.to_string())
+    ir_emit("gte {lo_ok} {idx_r} {zero_r}")
     hi_ok := ir_reg()
-    ir_emit("lt " + hi_ok.to_string() + " " + idx_r.to_string() + " " + len_r.to_string())
+    ir_emit("lt {hi_ok} {idx_r} {len_r}")
     ok_r := ir_reg()
-    ir_emit("and " + ok_r.to_string() + " " + lo_ok.to_string() + " " + hi_ok.to_string())
+    ir_emit("and {ok_r} {lo_ok} {hi_ok}")
     ir_emit_list_store_miss_arm(ok_r, key_idx, idx_r, value_r, owned_kind)
 
 # branch on `ok_r`, failing the function when it is zero: a store that did not
@@ -842,7 +840,7 @@ fn ir_emit_list_store_bounds_check(key_idx: Int, obj_r: Int, idx_r: Int, value_r
 fn ir_emit_list_store_miss_arm(ok_r: Int, key_idx: Int, idx_r: Int, value_r: Int, owned_kind: String):
     store_l := ir_label()
     miss_l := ir_label()
-    ir_emit("brif " + ok_r.to_string() + " " + store_l + " " + miss_l)
+    ir_emit("brif {ok_r} {store_l} {miss_l}")
     ir_emit_label(miss_l)
     if owned_kind.len() > 0:
         ir_rc_release_reg(value_r, owned_kind)
@@ -880,7 +878,7 @@ fn ir_emit_map_upsert_call(map_idx: Int, key_idx: Int, delta_idx: Int, obj_type:
         ir_release_owned_index_key(key_idx, key_r)
         hit_l := ir_label()
         miss_l := ir_label()
-        ir_emit("brif " + r.to_string() + " " + hit_l + " " + miss_l)
+        ir_emit("brif {r} {hit_l} {miss_l}")
         ir_emit_label(miss_l)
         ir_emit_miss_return("index out of bounds")
         ir_emit_label(hit_l)
@@ -1179,7 +1177,7 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
                 if callee.name.len() > 0:
                     r := ir_reg()
                     wrapper := ir_named_function_value_wrapper(idx, callee.name)
-                    ir_emit("closure_ref " + r.to_string() + " " + wrapper)
+                    ir_emit("closure_ref {r} {wrapper}")
                     return r
             # `frames.FRAME_DATA` where the member is a module-level constant,
             # not a function. a module alias is not a loadable value, so this
@@ -1205,7 +1203,7 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
                         if ir_boxed_enums.contains_key(ename):
                             return ir_emit_variant_alloc(ename, variant_key, 0, c_get_expr_type(idx))
                         r := ir_reg()
-                        ir_emit("iconst " + r.to_string() + " " + ir_struct_field_index_lookup[variant_key])
+                        ir_emit("iconst {r} {ir_struct_field_index_lookup[variant_key]}")
                         return r
         # a bare payload-free variant (`Holder.Empty`) names a type on the
         # left, not a value; evaluating it loaded a variable that does not
@@ -1250,7 +1248,7 @@ fn ir_emit_catch_expr(node: Node) -> Int:
     ok_l := ir_label()
     fallback_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + fallback_l)
+    ir_emit("brif {cond_r} {ok_l} {fallback_l}")
     ir_emit_label(ok_l)
     ok_value_r := ir_emit_result_value_field(result_r, result_tid, "ok")
     if operand_class == "borrowed":
@@ -1262,7 +1260,7 @@ fn ir_emit_catch_expr(node: Node) -> Int:
         ir_rc_retain_reg(ok_value_r, ir_rc_kind(ir_result_field_kind(result_tid, "ok")))
     else:
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", result_r)
-    ir_emit("store " + temp_name + " " + ok_value_r.to_string())
+    ir_emit("store {temp_name} {ok_value_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
     # the error is being thrown away for the fallback value; drop it first,
@@ -1279,10 +1277,10 @@ fn ir_emit_catch_expr(node: Node) -> Int:
     fallback_r := ir_expr(node.children[1])
     if ir_expr_is_borrowed(node.children[1]):
         ir_rc_retain_reg(fallback_r, ir_rc_kind(ir_infer_type(node.children[1])))
-    ir_emit("store " + temp_name + " " + fallback_r.to_string())
+    ir_emit("store {temp_name} {fallback_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 # `expr catch:` with a block. the ok arm is the same extraction the inline
@@ -1295,9 +1293,9 @@ fn ir_emit_catch_block_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
-    ir_emit("store " + temp_name + " " + val_r.to_string())
+    ir_emit("store {temp_name} {val_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     if node.value.len() > 0:
@@ -1311,7 +1309,7 @@ fn ir_emit_catch_block_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     ir_emit("jmp " + merge_l)
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 # catch performs; the error arm disposes of the failed result and then runs
@@ -1334,7 +1332,7 @@ fn ir_emit_catch_block(node: Node) -> Int:
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     ok_value_r := ir_emit_result_value_field(result_r, result_tid, "ok")
     if operand_class == "borrowed":
@@ -1344,7 +1342,7 @@ fn ir_emit_catch_block(node: Node) -> Int:
         ir_rc_retain_reg(ok_value_r, ir_rc_kind(ir_result_field_kind(result_tid, "ok")))
     else:
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", result_r)
-    ir_emit("store " + temp_name + " " + ok_value_r.to_string())
+    ir_emit("store {temp_name} {ok_value_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     if node.value.len() > 0:
@@ -1368,7 +1366,7 @@ fn ir_emit_catch_block(node: Node) -> Int:
     ir_emit("jmp " + merge_l)
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 fn ir_emit_grouped_expr(node: Node) -> Int:
@@ -1498,13 +1496,13 @@ fn ir_emit_return_stmt(node: Node):
         ir_emit_rc_cleanup("")
         r := ir_reg()
         if ir_current_func_return_kind == "result_reg":
-            ir_emit("iconst " + r.to_string() + " 1")
+            ir_emit("iconst {r} 1")
             zero_r := ir_reg()
-            ir_emit("iconst " + zero_r.to_string() + " 0")
-            ir_emit("ret2 " + r.to_string() + " " + zero_r.to_string())
+            ir_emit("iconst {zero_r} 0")
+            ir_emit("ret2 {r} {zero_r}")
         else:
-            ir_emit("iconst " + r.to_string() + " 0")
-            ir_emit("ret " + r.to_string())
+            ir_emit("iconst {r} 0")
+            ir_emit("ret {r}")
         ir_last_was_ret = true
 
 # return one expression as the current function's value, with the full
@@ -1536,7 +1534,7 @@ fn ir_emit_return_value(expr_child: Int):
             ir_rcall_pair_ready = false
             ir_defer_emit_to_function_frame(false)
             ir_emit_rc_cleanup("")
-            ir_emit("ret2 " + ir_rcall_flag_reg.to_string() + " " + ir_rcall_val_reg.to_string())
+            ir_emit("ret2 {ir_rcall_flag_reg} {ir_rcall_val_reg}")
             ir_last_was_ret = true
             return
     else:
@@ -1675,13 +1673,13 @@ fn ir_emit_return_value(expr_child: Int):
         ir_defer_emit_to_function_frame(false)
         ir_emit_rc_cleanup(exclude)
         one_r := ir_reg()
-        ir_emit("iconst " + one_r.to_string() + " 1")
-        ir_emit("ret2 " + one_r.to_string() + " " + r.to_string())
+        ir_emit("iconst {one_r} 1")
+        ir_emit("ret2 {one_r} {r}")
         ir_last_was_ret = true
         return
     ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup(exclude)
-    ir_emit("ret " + r.to_string())
+    ir_emit("ret {r}")
     ir_last_was_ret = true
 
 # a return from `fn main() -> T!`. main settles its result here instead of
@@ -1697,20 +1695,20 @@ fn ir_emit_main_result_return(r: Int, is_none: Bool, forwards: Bool, expr_tid: I
         ok_l := ir_label()
         err_l := ir_label()
         flag_r := ir_emit_result_flag_field(r, "is_ok")
-        ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+        ir_emit("brif {flag_r} {ok_l} {err_l}")
         ir_emit_label(err_l)
         ir_emit_main_box_error_exit(r, expr_tid)
         ir_emit_label(ok_l)
         if returns_exit:
             ok_val := ir_emit_result_value_field(r, expr_tid, "ok")
             ir_emit_result_box_release(r, expr_tid)
-            ir_emit("ret " + ok_val.to_string())
+            ir_emit("ret {ok_val}")
             ir_last_was_ret = true
             return
         ir_emit_result_box_release(r, expr_tid)
     elif not is_none:
         if returns_exit:
-            ir_emit("ret " + r.to_string())
+            ir_emit("ret {r}")
             ir_last_was_ret = true
             return
         ok_kind := ir_result_payload_rc_kind(-1, "ok")
@@ -1730,9 +1728,9 @@ fn ir_emit_catch_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     ok_l := ir_label()
     fallback_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + fallback_l)
+    ir_emit("brif {flag_r} {ok_l} {fallback_l}")
     ir_emit_label(ok_l)
-    ir_emit("store " + temp_name + " " + val_r.to_string())
+    ir_emit("store {temp_name} {val_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
     err_kind := ir_rc_kind(ir_result_field_kind(result_tid, "err"))
@@ -1741,10 +1739,10 @@ fn ir_emit_catch_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     fallback_r := ir_expr(node.children[1])
     if ir_expr_is_borrowed(node.children[1]):
         ir_rc_retain_reg(fallback_r, ir_rc_kind(ir_infer_type(node.children[1])))
-    ir_emit("store " + temp_name + " " + fallback_r.to_string())
+    ir_emit("store {temp_name} {fallback_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 # unpack a result box into the two-register return: branch on its flag and
@@ -1773,13 +1771,13 @@ fn ir_emit_return_box_as_pair(box_r: Int, exclude: String, source: String, box_t
         count_r := ir_reg()
         ir_emit_call1(count_r, "pith_struct_strong_count", "int", box_r)
         one_r := ir_reg()
-        ir_emit("iconst " + one_r.to_string() + " 1")
+        ir_emit("iconst {one_r} 1")
         sole_r = ir_reg()
-        ir_emit("eq " + sole_r.to_string() + " " + count_r.to_string() + " " + one_r.to_string())
+        ir_emit("eq {sole_r} {count_r} {one_r}")
     flag_r := ir_emit_result_flag_field(box_r, "is_ok")
     ok_l := ir_label()
     err_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     ir_emit_pair_payload_return(box_r, "ok", ir_result_payload_rc_kind(box_tid, "ok"), source, sole_r)
     ir_emit_label(err_l)
@@ -2018,7 +2016,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
         new_w := ir_emit_weak_payload(value_idx)
         ir_emit_share_into(obj_r, new_w, "struct")
         off_r := ir_reg()
-        ir_emit("iconst " + off_r.to_string() + " " + (field_index * 8).to_string())
+        ir_emit("iconst {off_r} {field_index * 8}")
         ir_emit_call3(ir_reg(), "pith_struct_weak_store_field", "void", obj_r, off_r, new_w)
         ir_unpin_operand(obj_r, recv_pin)
         return true
@@ -2041,7 +2039,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # mark before the store: once the value sits in a shared struct another
     # task can read it, and its counts must already be atomic by then
     ir_emit_share_into(obj_r, value_r, fassign_kind)
-    ir_emit("sstore " + obj_r.to_string() + " " + field_index.to_string() + " " + value_r.to_string())
+    ir_emit("sstore {obj_r} {field_index} {value_r}")
     if old_r >= 0:
         ir_rc_release_reg(old_r, fassign_kind)
     ir_unpin_operand(obj_r, recv_pin)
@@ -2065,7 +2063,7 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     sum_r := ir_reg()
     ir_emit_simple_binary(sum_r, ir_int_op(c_get_expr_type(target_idx), compound_op), cur, rhs)
     res := ir_narrow_to_tid(c_get_expr_type(target_idx), sum_r)
-    ir_emit("sstore " + obj_r.to_string() + " " + field_index.to_string() + " " + res.to_string())
+    ir_emit("sstore {obj_r} {field_index} {res}")
     return true
 
 fn ir_emit_compound_assignment(node: Node):
@@ -2107,7 +2105,7 @@ fn ir_emit_compound_assignment(node: Node):
 fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String, end_label: String):
     if branch.cond_idx >= 0:
         cr := ir_expr(branch.cond_idx)
-        ir_emit("brif " + cr.to_string() + " " + then_label + " " + next_label)
+        ir_emit("brif {cr} {then_label} {next_label}")
         if branch.body_idx >= 0:
             ir_mark_guarded_steps(branch.cond_idx, branch.body_idx)
     ir_emit_label(then_label)
@@ -2311,7 +2309,7 @@ fn ir_emit_if_let_stmt(node: Node):
     then_l := ir_label()
     else_l := ir_label()
     end_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + then_l + " " + else_l)
+    ir_emit("brif {cond_r} {then_l} {else_l}")
     ir_emit_label(then_l)
     ir_last_was_ret = false
     ir_emit_let_bindings(node.children[0], subj_r, node.children[1])
@@ -2356,7 +2354,7 @@ fn ir_emit_while_let_stmt(node: Node):
     subj_r := subj.subj_r
     owns_subject := subj.owns_subject
     cond_r := subj.cond_r
-    ir_emit("brif " + cond_r.to_string() + " " + body_label + " " + end_label)
+    ir_emit("brif {cond_r} {body_label} {end_label}")
     ir_emit_label(body_label)
     ir_last_was_ret = false
     ir_emit_let_bindings(node.children[0], subj_r, node.children[1])
@@ -2396,7 +2394,7 @@ fn ir_emit_while_stmt(node: Node):
     ir_emit_label(head_label)
     if node.children.len() >= 2:
         cr := ir_expr(node.children[0])
-        ir_emit("brif " + cr.to_string() + " " + body_label + " " + end_label)
+        ir_emit("brif {cr} {body_label} {end_label}")
         ir_emit_label(body_label)
         ir_break_stack = ir_push_string(ir_break_stack, end_label)
         ir_continue_stack = ir_push_string(ir_continue_stack, head_label)
@@ -2447,9 +2445,9 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     if not ir_expr_is_borrowed(node.children[0]):
         ir_rc_release_reg(map_r, "map")
     keys_r := ir_reg()
-    ir_emit("field " + keys_r.to_string() + " " + entries_r.to_string() + " 0 list keys")
+    ir_emit("field {keys_r} {entries_r} 0 list keys")
     vals_r := ir_reg()
-    ir_emit("field " + vals_r.to_string() + " " + entries_r.to_string() + " 8 list vals")
+    ir_emit("field {vals_r} {entries_r} 8 list vals")
     keyed_type := ir_bytes_keyed_type(node.children[0], iter_type)
     mut key_type := ir_for_iter_item_kind(keyed_type)
     mut val_type := ""
@@ -2471,20 +2469,20 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     val_ret := ir_retkind(val_type)
     fid := ir_for_count
     ir_for_count += 1
-    fi := "__for_idx_" + fid.to_string()
-    fl := "__for_len_" + fid.to_string()
-    ft := "__for_iter_" + fid.to_string()
-    fk := "__for_keys_" + fid.to_string()
-    fv := "__for_vals_" + fid.to_string()
+    fi := "__for_idx_{fid}"
+    fl := "__for_len_{fid}"
+    ft := "__for_iter_{fid}"
+    fk := "__for_keys_{fid}"
+    fv := "__for_vals_{fid}"
     len_r := ir_reg()
     ir_emit_call1(len_r, "pith_list_len", "int", keys_r)
     idx_r := ir_reg()
-    ir_emit("iconst " + idx_r.to_string() + " 0")
-    ir_emit("store " + fi + " " + idx_r.to_string())
-    ir_emit("store " + fl + " " + len_r.to_string())
-    ir_emit("store " + ft + " " + entries_r.to_string())
-    ir_emit("store " + fk + " " + keys_r.to_string())
-    ir_emit("store " + fv + " " + vals_r.to_string())
+    ir_emit("iconst {idx_r} 0")
+    ir_emit("store {fi} {idx_r}")
+    ir_emit("store {fl} {len_r}")
+    ir_emit("store {ft} {entries_r}")
+    ir_emit("store {fk} {keys_r}")
+    ir_emit("store {fv} {vals_r}")
     if ir_count_marks:
         ir_emit_for_map_kv_marks(fid, names, key_type, val_type)
     head_l := ir_label()
@@ -2493,29 +2491,29 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     end_l := ir_label()
     ir_emit_label(head_l)
     ci := ir_reg()
-    ir_emit("load " + ci.to_string() + " " + fi)
+    ir_emit("load {ci} {fi}")
     cl := ir_reg()
-    ir_emit("load " + cl.to_string() + " " + fl)
+    ir_emit("load {cl} {fl}")
     cmp_r := ir_reg()
-    ir_emit("lt " + cmp_r.to_string() + " " + ci.to_string() + " " + cl.to_string())
-    ir_emit("brif " + cmp_r.to_string() + " " + body_l + " " + end_l)
+    ir_emit("lt {cmp_r} {ci} {cl}")
+    ir_emit("brif {cmp_r} {body_l} {end_l}")
     ir_emit_label(body_l)
     prev_k_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
     prev_v_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
     if names.value_name.len() > 0:
         kl_r := ir_reg()
-        ir_emit("load " + kl_r.to_string() + " " + fk)
+        ir_emit("load {kl_r} {fk}")
         ki_r := ir_reg()
-        ir_emit("load " + ki_r.to_string() + " " + fi)
+        ir_emit("load {ki_r} {fi}")
         k_r := ir_reg()
         ir_emit_call2(k_r, "__list_get_unchecked", key_ret, kl_r, ki_r)
         ir_var_types.insert(names.value_name, key_type)
         ir_emit_name_store(names.value_name, k_r)
     if names.index_name.len() > 0:
         vl_r := ir_reg()
-        ir_emit("load " + vl_r.to_string() + " " + fv)
+        ir_emit("load {vl_r} {fv}")
         vi_r := ir_reg()
-        ir_emit("load " + vi_r.to_string() + " " + fi)
+        ir_emit("load {vi_r} {fi}")
         v_r := ir_reg()
         ir_emit_call2(v_r, "__list_get_unchecked", val_ret, vl_r, vi_r)
         mut tracked_val_type := val_type
@@ -2538,16 +2536,16 @@ fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: Stri
     ir_continue_stack.pop()
     ir_emit_label(step_l)
     idx3 := ir_reg()
-    ir_emit("load " + idx3.to_string() + " " + fi)
+    ir_emit("load {idx3} {fi}")
     one_r := ir_reg()
-    ir_emit("iconst " + one_r.to_string() + " 1")
+    ir_emit("iconst {one_r} 1")
     inc_r := ir_reg()
-    ir_emit("addnsw " + inc_r.to_string() + " " + idx3.to_string() + " " + one_r.to_string())
-    ir_emit("store " + fi + " " + inc_r.to_string())
+    ir_emit("addnsw {inc_r} {idx3} {one_r}")
+    ir_emit("store {fi} {inc_r}")
     ir_emit("jmp " + head_l)
     ir_emit_label(end_l)
     fin_r := ir_reg()
-    ir_emit("load " + fin_r.to_string() + " " + ft)
+    ir_emit("load {fin_r} {ft}")
     ir_rc_release_reg(fin_r, "struct")
 
 fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
@@ -2563,9 +2561,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     # an owned iterable (a split result, a keys() list) dies when the
     # loop ends; a converted iterable is always a fresh container
     iter_kind := ir_rc_kind(iter_type)
-    mut iter_release_kind := ""
-    if not ir_expr_is_borrowed(node.children[0]):
-        iter_release_kind = iter_kind
+    mut iter_release_kind := if not ir_expr_is_borrowed(node.children[0]): iter_kind else: ""
     conversion_call := ir_for_iter_conversion_call(keyed_type)
     if conversion_call.len() > 0:
         converted_r := ir_reg()
@@ -2582,16 +2578,16 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         iter_release_kind = iter_kind
     fid := ir_for_count
     ir_for_count += 1
-    fi := "__for_idx_" + fid.to_string()
-    fl := "__for_len_" + fid.to_string()
-    ft := "__for_iter_" + fid.to_string()
+    fi := "__for_idx_{fid}"
+    fl := "__for_len_{fid}"
+    ft := "__for_iter_{fid}"
     len_r := ir_reg()
     ir_emit_call1(len_r, ir_for_len_call_name(item_kind), "int", iter_r)
     idx_r := ir_reg()
-    ir_emit("iconst " + idx_r.to_string() + " 0")
-    ir_emit("store " + fi + " " + idx_r.to_string())
-    ir_emit("store " + fl + " " + len_r.to_string())
-    ir_emit("store " + ft + " " + iter_r.to_string())
+    ir_emit("iconst {idx_r} 0")
+    ir_emit("store {fi} {idx_r}")
+    ir_emit("store {fl} {len_r}")
+    ir_emit("store {ft} {iter_r}")
     # a string loop's variable is a fresh one-byte string every iteration:
     # char_at allocates, where a list's get borrows the element. nothing
     # else holds a count on it, so the loop does. the slot starts null and
@@ -2626,29 +2622,29 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         ir_emit_for_loop_marks(node, fid, names, item_kind, iter_type, iter_release_kind, owns_value, value_kind)
     if owns_value:
         null_r := ir_reg()
-        ir_emit("iconst " + null_r.to_string() + " 0")
-        ir_emit("store " + value_slot + " " + null_r.to_string())
+        ir_emit("iconst {null_r} 0")
+        ir_emit("store {value_slot} {null_r}")
     head_l := ir_label()
     body_l := ir_label()
     step_l := ir_label()
     end_l := ir_label()
     ir_emit_label(head_l)
     ci := ir_reg()
-    ir_emit("load " + ci.to_string() + " " + fi)
+    ir_emit("load {ci} {fi}")
     cl := ir_reg()
-    ir_emit("load " + cl.to_string() + " " + fl)
+    ir_emit("load {cl} {fl}")
     cmp_r := ir_reg()
-    ir_emit("lt " + cmp_r.to_string() + " " + ci.to_string() + " " + cl.to_string())
+    ir_emit("lt {cmp_r} {ci} {cl}")
     if may_drop:
         live_l := ir_label()
-        ir_emit("brif " + cmp_r.to_string() + " " + live_l + " " + end_l)
+        ir_emit("brif {cmp_r} {live_l} {end_l}")
         ir_emit_label(live_l)
         live_iter_r := ir_reg()
-        ir_emit("load " + live_iter_r.to_string() + " " + ft)
+        ir_emit("load {live_iter_r} {ft}")
         live_len_r := ir_reg()
         ir_emit_call1(live_len_r, ir_for_len_call_name(item_kind), "int", live_iter_r)
-        ir_emit("lt " + cmp_r.to_string() + " " + ci.to_string() + " " + live_len_r.to_string())
-    ir_emit("brif " + cmp_r.to_string() + " " + body_l + " " + end_l)
+        ir_emit("lt {cmp_r} {ci} {live_len_r}")
+    ir_emit("brif {cmp_r} {body_l} {end_l}")
     ir_emit_label(body_l)
     prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
     prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
@@ -2657,7 +2653,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         # char_at already handed back a fresh char, but a list element is
         # only borrowed, so this is where the variable takes its count
         held_r := ir_reg()
-        ir_emit("load " + held_r.to_string() + " " + value_slot)
+        ir_emit("load {held_r} {value_slot}")
         ir_rc_retain_reg(held_r, value_kind)
     ir_break_stack = ir_push_string(ir_break_stack, end_l)
     ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
@@ -2689,24 +2685,24 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     if owns_value:
         ir_emit_for_value_release(value_slot, value_kind)
         null_again := ir_reg()
-        ir_emit("iconst " + null_again.to_string() + " 0")
-        ir_emit("store " + value_slot + " " + null_again.to_string())
+        ir_emit("iconst {null_again} 0")
+        ir_emit("store {value_slot} {null_again}")
     # the head found the index below a length, and only this step writes
     # it, so the step is exact
     idx3 := ir_reg()
-    ir_emit("load " + idx3.to_string() + " " + fi)
+    ir_emit("load {idx3} {fi}")
     one_r := ir_reg()
-    ir_emit("iconst " + one_r.to_string() + " 1")
+    ir_emit("iconst {one_r} 1")
     inc_r := ir_reg()
-    ir_emit("addnsw " + inc_r.to_string() + " " + idx3.to_string() + " " + one_r.to_string())
-    ir_emit("store " + fi + " " + inc_r.to_string())
+    ir_emit("addnsw {inc_r} {idx3} {one_r}")
+    ir_emit("store {fi} {inc_r}")
     ir_emit("jmp " + head_l)
     ir_emit_label(end_l)
     if owns_value:
         ir_emit_for_value_release(value_slot, value_kind)
     if iter_release_kind.len() > 0:
         fin_r := ir_reg()
-        ir_emit("load " + fin_r.to_string() + " " + ft)
+        ir_emit("load {fin_r} {ft}")
         ir_rc_release_reg(fin_r, iter_release_kind)
 
 # `for i in lo..hi` lowers to a counted loop over an Int counter, with no
@@ -2719,41 +2715,39 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
     hi_r := ir_expr(iter_node.children[1])
     fid := ir_for_count
     ir_for_count += 1
-    fv := "__for_val_" + fid.to_string()
-    fh := "__for_hi_" + fid.to_string()
-    fp := "__for_pos_" + fid.to_string()
+    fv := "__for_val_{fid}"
+    fh := "__for_hi_{fid}"
+    fp := "__for_pos_{fid}"
     has_index := names.index_name.len() > 0
-    ir_emit("store " + fv + " " + lo_r.to_string())
-    ir_emit("store " + fh + " " + hi_r.to_string())
+    ir_emit("store {fv} {lo_r}")
+    ir_emit("store {fh} {hi_r}")
     if has_index:
         zero_r := ir_reg()
-        ir_emit("iconst " + zero_r.to_string() + " 0")
-        ir_emit("store " + fp + " " + zero_r.to_string())
+        ir_emit("iconst {zero_r} 0")
+        ir_emit("store {fp} {zero_r}")
     head_l := ir_label()
     body_l := ir_label()
     step_l := ir_label()
     end_l := ir_label()
     ir_emit_label(head_l)
     cv := ir_reg()
-    ir_emit("load " + cv.to_string() + " " + fv)
+    ir_emit("load {cv} {fv}")
     ch := ir_reg()
-    ir_emit("load " + ch.to_string() + " " + fh)
+    ir_emit("load {ch} {fh}")
     cmp_r := ir_reg()
-    mut cmp_op := "lt"
-    if inclusive:
-        cmp_op = "lte"
-    ir_emit(cmp_op + " " + cmp_r.to_string() + " " + cv.to_string() + " " + ch.to_string())
-    ir_emit("brif " + cmp_r.to_string() + " " + body_l + " " + end_l)
+    cmp_op := if inclusive: "lte" else: "lt"
+    ir_emit("{cmp_op} {cmp_r} {cv} {ch}")
+    ir_emit("brif {cmp_r} {body_l} {end_l}")
     ir_emit_label(body_l)
     prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
     prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
     bind_r := ir_reg()
-    ir_emit("load " + bind_r.to_string() + " " + fv)
+    ir_emit("load {bind_r} {fv}")
     ir_var_types.insert(names.value_name, "int")
     ir_emit_name_store(names.value_name, bind_r)
     if has_index:
         pos_r := ir_reg()
-        ir_emit("load " + pos_r.to_string() + " " + fp)
+        ir_emit("load {pos_r} {fp}")
         ir_var_types.insert(names.index_name, "int")
         ir_emit_name_store(names.index_name, pos_r)
     ir_break_stack = ir_push_string(ir_break_stack, end_l)
@@ -2773,7 +2767,7 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
     # range's head found the value below hi. only this step writes the value,
     # so in both cases the step is exact.
     v3 := ir_reg()
-    ir_emit("load " + v3.to_string() + " " + fv)
+    ir_emit("load {v3} {fv}")
     mut back_l := head_l
     mut last_l := end_l
     if inclusive:
@@ -2783,26 +2777,26 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
         # so every value would take a jump over it.
         last_l = ir_label()
         h3 := ir_reg()
-        ir_emit("load " + h3.to_string() + " " + fh)
+        ir_emit("load {h3} {fh}")
         more_r := ir_reg()
-        ir_emit("lt " + more_r.to_string() + " " + v3.to_string() + " " + h3.to_string())
+        ir_emit("lt {more_r} {v3} {h3}")
         next_l := ir_label()
-        ir_emit("brif " + more_r.to_string() + " " + next_l + " " + last_l)
+        ir_emit("brif {more_r} {next_l} {last_l}")
         ir_emit_label(next_l)
         back_l = body_l
     one_r := ir_reg()
-    ir_emit("iconst " + one_r.to_string() + " 1")
+    ir_emit("iconst {one_r} 1")
     inc_r := ir_reg()
-    ir_emit("addnsw " + inc_r.to_string() + " " + v3.to_string() + " " + one_r.to_string())
-    ir_emit("store " + fv + " " + inc_r.to_string())
+    ir_emit("addnsw {inc_r} {v3} {one_r}")
+    ir_emit("store {fv} {inc_r}")
     if has_index:
         p3 := ir_reg()
-        ir_emit("load " + p3.to_string() + " " + fp)
+        ir_emit("load {p3} {fp}")
         pone_r := ir_reg()
-        ir_emit("iconst " + pone_r.to_string() + " 1")
+        ir_emit("iconst {pone_r} 1")
         pinc_r := ir_reg()
-        ir_emit("add " + pinc_r.to_string() + " " + p3.to_string() + " " + pone_r.to_string())
-        ir_emit("store " + fp + " " + pinc_r.to_string())
+        ir_emit("add {pinc_r} {p3} {pone_r}")
+        ir_emit("store {fp} {pinc_r}")
     ir_emit("jmp " + back_l)
     if inclusive:
         ir_emit_label(last_l)
@@ -2822,14 +2816,14 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
         iter_kind = ir_rc_kind(ir_infer_type(node.children[0]))
     fid := ir_for_count
     ir_for_count += 1
-    it_var := "__for_it_" + fid.to_string()
-    fp := "__for_pos_" + fid.to_string()
+    it_var := "__for_it_{fid}"
+    fp := "__for_pos_{fid}"
     has_index := names.index_name.len() > 0
-    ir_emit("store " + it_var + " " + iter_r.to_string())
+    ir_emit("store {it_var} {iter_r}")
     if has_index:
         zero_r := ir_reg()
-        ir_emit("iconst " + zero_r.to_string() + " 0")
-        ir_emit("store " + fp + " " + zero_r.to_string())
+        ir_emit("iconst {zero_r} 0")
+        ir_emit("store {fp} {zero_r}")
     # the element type was cached on the loop-var node by the checker
     mut elem_kind := ir_retkind(ir_type_from_tid(c_get_expr_type(node.children[2])))
     if elem_kind.len() == 0:
@@ -2840,26 +2834,26 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
     end_l := ir_label()
     ir_emit_label(head_l)
     it_cur := ir_reg()
-    ir_emit("load " + it_cur.to_string() + " " + it_var)
+    ir_emit("load {it_cur} {it_var}")
     opt_r := ir_reg()
-    ir_emit("call " + opt_r.to_string() + " " + next_name + " tuple 1 " + it_cur.to_string())
+    ir_emit("call {opt_r} {next_name} tuple 1 {it_cur}")
     # the step's optional also lives in a slot, so a return from the body,
     # which skips the step and end labels that release it, can release it
     # at the function's exit edges
-    opt_var := "__for_opt_" + fid.to_string()
-    ir_emit("store " + opt_var + " " + opt_r.to_string())
+    opt_var := "__for_opt_{fid}"
+    ir_emit("store {opt_var} {opt_r}")
     flag_r := ir_optional_flag_field(opt_r)
-    ir_emit("brif " + flag_r.to_string() + " " + body_l + " " + end_l)
+    ir_emit("brif {flag_r} {body_l} {end_l}")
     ir_emit_label(body_l)
     prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
     prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
     val_r := ir_reg()
-    ir_emit("field " + val_r.to_string() + " " + opt_r.to_string() + " 8 " + elem_kind + " value")
+    ir_emit("field {val_r} {opt_r} 8 {elem_kind} value")
     ir_var_types.insert(names.value_name, elem_kind)
     ir_emit_name_store(names.value_name, val_r)
     if has_index:
         pos_r := ir_reg()
-        ir_emit("load " + pos_r.to_string() + " " + fp)
+        ir_emit("load {pos_r} {fp}")
         ir_var_types.insert(names.index_name, "int")
         ir_emit_name_store(names.index_name, pos_r)
     ir_break_stack = ir_push_string(ir_break_stack, end_l)
@@ -2889,18 +2883,18 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", opt_r)
     if has_index:
         p3 := ir_reg()
-        ir_emit("load " + p3.to_string() + " " + fp)
+        ir_emit("load {p3} {fp}")
         pone_r := ir_reg()
-        ir_emit("iconst " + pone_r.to_string() + " 1")
+        ir_emit("iconst {pone_r} 1")
         pinc_r := ir_reg()
-        ir_emit("add " + pinc_r.to_string() + " " + p3.to_string() + " " + pone_r.to_string())
-        ir_emit("store " + fp + " " + pinc_r.to_string())
+        ir_emit("add {pinc_r} {p3} {pone_r}")
+        ir_emit("store {fp} {pinc_r}")
     ir_emit("jmp " + head_l)
     ir_emit_label(end_l)
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", opt_r)
     if iter_kind.len() > 0:
         it_end := ir_reg()
-        ir_emit("load " + it_end.to_string() + " " + it_var)
+        ir_emit("load {it_end} {it_var}")
         ir_rc_release_reg(it_end, iter_kind)
 
 fn ir_stmt_control(idx: Int, node: Node):

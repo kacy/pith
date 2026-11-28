@@ -81,12 +81,10 @@ fn ir_display_kind_code(kind: String) -> Int:
 ## emit a `pith_display_list` call to render a list or set register as a string.
 pub fn ir_emit_display_list(list_r: Int, elem_kind: String, sorted: Bool) -> Int:
     kind_r := ir_reg()
-    ir_emit("iconst " + kind_r.to_string() + " " + ir_display_kind_code(elem_kind).to_string())
+    ir_emit("iconst {kind_r} {ir_display_kind_code(elem_kind)}")
     sort_r := ir_reg()
-    mut sort_flag := "0"
-    if sorted:
-        sort_flag = "1"
-    ir_emit("iconst " + sort_r.to_string() + " " + sort_flag)
+    sort_flag := if sorted: "1" else: "0"
+    ir_emit("iconst {sort_r} {sort_flag}")
     r := ir_reg()
     ir_emit_call3(r, "pith_display_list", "string", list_r, kind_r, sort_r)
     return r
@@ -94,9 +92,9 @@ pub fn ir_emit_display_list(list_r: Int, elem_kind: String, sorted: Bool) -> Int
 ## emit a `pith_display_map` call to render a map register as a sorted string.
 pub fn ir_emit_display_map(map_r: Int, key_kind: String, val_kind: String) -> Int:
     kk_r := ir_reg()
-    ir_emit("iconst " + kk_r.to_string() + " " + ir_display_kind_code(key_kind).to_string())
+    ir_emit("iconst {kk_r} {ir_display_kind_code(key_kind)}")
     vk_r := ir_reg()
-    ir_emit("iconst " + vk_r.to_string() + " " + ir_display_kind_code(val_kind).to_string())
+    ir_emit("iconst {vk_r} {ir_display_kind_code(val_kind)}")
     r := ir_reg()
     ir_emit_call3(r, "pith_display_map", "string", map_r, kk_r, vk_r)
     return r
@@ -113,8 +111,7 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
     mut acc_r := ir_reg()
     ir_emit("strref " + acc_r.to_string() + " " + ir_str(struct_name + "("))
     total := ir_struct_field_count(struct_name)
-    mut fi := 0
-    while fi < total:
+    for fi in 0..total:
         field_name := ir_struct_field_name_at(struct_name, fi)
         mut field_kind := ir_struct_field_type_name(struct_name, field_name)
         if struct_tid >= 0:
@@ -127,12 +124,12 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
         if fi > 0:
             label = ", " + field_name + ": "
         label_r := ir_reg()
-        ir_emit("strref " + label_r.to_string() + " " + ir_str(label))
+        ir_emit("strref {label_r} {ir_str(label)}")
         with_label := ir_reg()
-        ir_emit("concat " + with_label.to_string() + " " + acc_r.to_string() + " " + label_r.to_string())
+        ir_emit("concat {with_label} {acc_r} {label_r}")
         ir_string_release_reg(acc_r)
         field_r := ir_reg()
-        ir_emit("field " + field_r.to_string() + " " + obj_r.to_string() + " " + (fi * 8).to_string() + " " + field_kind + " " + field_name)
+        ir_emit("field {field_r} {obj_r} {fi * 8} {field_kind} {field_name}")
         mut text_r := field_r
         if field_kind == "int":
             text_r = ir_reg()
@@ -147,16 +144,15 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
             text_r = ir_reg()
             ir_emit("strref " + text_r.to_string() + " " + ir_str("..."))
         next_acc := ir_reg()
-        ir_emit("concat " + next_acc.to_string() + " " + with_label.to_string() + " " + text_r.to_string())
+        ir_emit("concat {next_acc} {with_label} {text_r}")
         ir_string_release_reg(with_label)
         if field_kind == "int" or field_kind == "float" or field_kind == "bool":
             ir_string_release_reg(text_r)
         acc_r = next_acc
-        fi += 1
     close_r := ir_reg()
     ir_emit("strref " + close_r.to_string() + " " + ir_str(")"))
     out_r := ir_reg()
-    ir_emit("concat " + out_r.to_string() + " " + acc_r.to_string() + " " + close_r.to_string())
+    ir_emit("concat {out_r} {acc_r} {close_r}")
     ir_string_release_reg(acc_r)
     return out_r
 
@@ -184,17 +180,17 @@ pub fn ir_emit_result_value_to_string(recv_r: Int, recv_tid: Int) -> Int:
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     ok_r := ir_emit_result_value_field(recv_r, recv_tid, "ok")
-    ir_emit("store " + temp_name + " " + ir_owned_payload_text(ok_r, ok_tid).to_string())
+    ir_emit("store {temp_name} {ir_owned_payload_text(ok_r, ok_tid)}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     err_r := ir_emit_result_value_field(recv_r, recv_tid, "err")
-    ir_emit("store " + temp_name + " " + ir_owned_payload_text(err_r, err_tid).to_string())
+    ir_emit("store {temp_name} {ir_owned_payload_text(err_r, err_tid)}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 # render an optional as text: "none" for the empty case, the payload's own
@@ -216,22 +212,22 @@ pub fn ir_emit_optional_value_to_string(value_r: Int, value_tid: Int) -> Int:
     some_l := ir_label()
     none_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif " + cond_r.to_string() + " " + some_l + " " + none_l)
+    ir_emit("brif {cond_r} {some_l} {none_l}")
     ir_emit_label(some_l)
     payload_r := ir_optional_value_field(value_r, value_tid)
     text_r := ir_emit_stringify_value(payload_r, inner_tid)
     if ir_type_from_tid(inner_tid) == "string":
         ir_rc_retain_reg(text_r, "string")
-    ir_emit("store " + temp_name + " " + text_r.to_string())
+    ir_emit("store {temp_name} {text_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(none_l)
     none_si := ir_str("none")
     none_r := ir_reg()
-    ir_emit("strref " + none_r.to_string() + " " + none_si)
-    ir_emit("store " + temp_name + " " + none_r.to_string())
+    ir_emit("strref {none_r} {none_si}")
+    ir_emit("store {temp_name} {none_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
-    ir_emit("load " + r.to_string() + " " + temp_name)
+    ir_emit("load {r} {temp_name}")
     return r
 
 ## return the registered struct name to display `type_name` under (falling back

@@ -345,7 +345,7 @@ fn serialize_cookie(item: Cookie) -> String:
     if item.expires_text != "":
         out = out + "; Expires=" + item.expires_text
     if item.max_age_seconds >= 0:
-        out = out + "; Max-Age=" + item.max_age_seconds.to_string()
+        out = "{out}; Max-Age={item.max_age_seconds}"
     if item.secure_flag:
         out = out + "; Secure"
     if item.http_only_flag:
@@ -400,11 +400,9 @@ fn multipart_boundary_from_content_type(content_type: String) -> String!:
 fn bytes_starts_with_at(data: Bytes, start: Int, needle: Bytes) -> Bool:
     if start < 0 or start + needle.len() > data.len():
         return false
-    mut i := 0
-    while i < needle.len():
+    for i in 0..needle.len():
         if data[start + i] != needle[i]:
             return false
-        i += 1
     return true
 
 fn find_bytes(data: Bytes, start: Int, needle: Bytes) -> Int:
@@ -554,11 +552,9 @@ fn encode_multipart(parts: List[MultipartPart], boundary: String) -> Bytes!:
 fn header_key_matches(left: String, right: String) -> Bool:
     if left.len() != right.len():
         return false
-    mut i := 0
-    while i < left.len():
+    for i in 0..left.len():
         if ascii_lower(ord(left[i])) != ascii_lower(ord(right[i])):
             return false
-        i += 1
     return true
 
 fn header_lookup(headers: Map[String, String], name: String) -> String:
@@ -582,9 +578,7 @@ fn header_with(headers: Map[String, String], name: String, value: String) -> Map
 fn append_query_param_to_path(path: String, name: String, value: String) -> String:
     encoded_name := url_mod.encode(name)
     encoded_value := url_mod.encode(value)
-    mut separator := "?"
-    if path.index_of("?") >= 0:
-        separator = "&"
+    separator := if path.index_of("?") >= 0: "&" else: "?"
     return normalize_path(path) + separator + encoded_name + "=" + encoded_value
 
 fn form_component_encode(input: String) -> String:
@@ -692,10 +686,8 @@ pub fn clean_path(path: String) -> String:
     if depth == 0:
         return "/"
     mut out := ""
-    mut i := 0
-    while i < depth:
+    for i in 0..depth:
         out = out + "/" + kept[i]
-        i += 1
     if path.ends_with("/"):
         out = out + "/"
     return out
@@ -712,12 +704,10 @@ pub fn segments_match(path_parts: List[String], pattern_parts: List[String]) -> 
             return false
     elif path_parts.len() != fixed:
         return false
-    mut i := 0
-    while i < fixed:
+    for i in 0..fixed:
         pat := pattern_parts[i]
         if not pat.starts_with(":") and not segment_matches(path_parts[i], pat):
             return false
-        i += 1
     return true
 
 # the value of the parameter `name` in a path that segments_match accepted,
@@ -725,8 +715,7 @@ pub fn segments_match(path_parts: List[String], pattern_parts: List[String]) -> 
 # parameter is the rest of the path, each segment decoded and joined by "/",
 # so an encoded slash inside one segment reads as a "/" in the value.
 pub fn segment_param(path_parts: List[String], pattern_parts: List[String], name: String) -> String:
-    mut i := 0
-    while i < pattern_parts.len():
+    for i in 0..pattern_parts.len():
         pat := pattern_parts[i]
         if pat.len() == name.len() + 1 and pat.substring(1, pat.len()) == name:
             if pat.starts_with(":") and i < path_parts.len():
@@ -738,7 +727,6 @@ pub fn segment_param(path_parts: List[String], pattern_parts: List[String], name
                     rest.push(url_mod.decode_path(path_parts[j]))
                     j += 1
                 return rest.join("/")
-        i += 1
     return ""
 
 fn route_match_path(path: String, pattern: String) -> Bool:
@@ -882,11 +870,9 @@ fn trim_trailing_cr(data: Bytes, start: Int, end: Int) -> Int:
 fn header_name_matches(data: Bytes, start: Int, end: Int, name: String) -> Bool:
     if end - start != name.len():
         return false
-    mut i := 0
-    while i < name.len():
+    for i in 0..name.len():
         if ascii_lower(data[start + i]) != ascii_lower(ord(name[i])):
             return false
-        i += 1
     return true
 # ===============================================================
 # Request Parsing
@@ -1085,9 +1071,7 @@ fn head_header_value(raw_head: Bytes, name: String) -> String:
                 if not combined:
                     joined = decode_utf8(hdrs.slice(first_start, first_end)) catch ""
                     combined = true
-                mut separator := ", "
-                if header_key_matches(name, "Cookie"):
-                    separator = "; "
+                separator := if header_key_matches(name, "Cookie"): "; " else: ", "
                 joined = joined + separator + (decode_utf8(hdrs.slice(value_start, value_end)) catch "")
         line_start = nl + 1
     if combined:
@@ -1246,11 +1230,9 @@ fn is_tchar(b: Int) -> Bool:
 fn is_field_name(name: String) -> Bool:
     if name == "":
         return false
-    mut i := 0
-    while i < name.len():
+    for i in 0..name.len():
         if not is_tchar(ord(name[i])):
             return false
-        i += 1
     return true
 
 fn is_digit(b: Int) -> Bool:
@@ -1285,11 +1267,9 @@ fn valid_host(data: Bytes, start: Int, end: Int) -> Bool:
 fn bytes_equal_text(data: Bytes, start: Int, end: Int, text: String) -> Bool:
     if end - start != text.len():
         return false
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         if data[start + i] != ord(text[i]):
             return false
-        i += 1
     return true
 
 # the offset past the empty lines at `start`, each one LF or CRLF.
@@ -1600,7 +1580,7 @@ fn request_from_head(parsed: RequestHead, body: Bytes) -> HttpRequestBytes!:
     if parsed.minor == 0:
         version_text = "HTTP/1.0"
     elif parsed.minor != 1:
-        version_text = "HTTP/1." + parsed.minor.to_string()
+        version_text = "HTTP/1.{parsed.minor}"
     mut overrides: Map[String, String] := {}
     if parsed.authority_start >= 0:
         overrides.insert("Host", head_text(head, parsed.authority_start, parsed.authority_end)!)
@@ -1919,19 +1899,15 @@ fn source_read_head(src: ByteSource, cap: Int) -> Bytes!:
 fn ascii_starts_with_ci(text: String, prefix: String) -> Bool:
     if text.len() < prefix.len():
         return false
-    mut i := 0
-    while i < prefix.len():
+    for i in 0..prefix.len():
         if ascii_lower(ord(text[i])) != ascii_lower(ord(prefix[i])):
             return false
-        i += 1
     return true
 
 fn is_ascii_string(text: String) -> Bool:
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         if ord(text[i]) >= 128:
             return false
-        i += 1
     return true
 
 # the end of the content on a chunked-body line, before its required CRLF
@@ -2613,11 +2589,11 @@ pub fn reason_phrase(status: Int) -> String:
 fn status_line(status: Int) -> String:
     if status == 200:
         return "HTTP/1.1 200 OK\r\n"
-    return "HTTP/1.1 " + status.to_string() + " " + reason_phrase(status) + "\r\n"
+    return "HTTP/1.1 {status} {reason_phrase(status)}\r\n"
 
 fn two_digits(value: Int) -> String:
     if value < 10:
-        return "0" + value.to_string()
+        return "0{value}"
     return value.to_string()
 
 # a unix time in seconds as an IMF-fixdate (rfc 9110 5.6.7), the form a Date,
@@ -2626,7 +2602,7 @@ pub fn http_date(unix_seconds: Int) -> String:
     d := datetime.from_timestamp(unix_seconds * 1000)
     clock := unix_seconds % 86400
     mut out := datetime.weekday_name(d).substring(0, 3) + ", " + two_digits(datetime.day(d))
-    out = out + " " + datetime.month_short(datetime.month(d)) + " " + datetime.year(d).to_string()
+    out = "{out} {datetime.month_short(datetime.month(d))} {datetime.year(d)}"
     out = out + " " + two_digits(clock / 3600) + ":" + two_digits(clock / 60 % 60) + ":" + two_digits(clock % 60) + " GMT"
     return out
 
@@ -2903,12 +2879,10 @@ fn strip_header_controls(text: String) -> String:
     if text.index_of("\r") < 0 and text.index_of("\n") < 0 and text.index_of(chr(0)) < 0:
         return text
     out := bytes.buffer()
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         b := ord(text[i])
         if b != 13 and b != 10 and b != 0:
             out.write_byte(b) catch 0
-        i += 1
     return out.take_bytes().to_string_utf8() catch ""
 
 # serialize the head of a response written outside a keep-alive serve loop: a
@@ -2930,12 +2904,10 @@ fn standalone_connection(response: HttpResponse, connection: String) -> String:
 fn is_decimal_text(text: String) -> Bool:
     if text.len() == 0:
         return false
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         b := ord(text[i])
         if b < 48 or b > 57:
             return false
-        i += 1
     return true
 
 # write the field that frames a response body (rfc 9112 6.3), through its
@@ -3370,9 +3342,7 @@ fn write_streamed_response(src: ByteSource, writer: BufferedBytesWriter, req: Ht
     sized := header_lookup(resp.headers, "Content-Length") != ""
     chunked := not sized and req.version_text != "HTTP/1.0"
     # without a length or chunks only the close can end the body
-    mut closing := connection
-    if not sized and not chunked:
-        closing = "close"
+    closing := if not sized and not chunked: "close" else: connection
     source_write(src, writer, streamed_head_bytes(resp, chunked, closing, is_head)!)!
     if is_head:
         return closing != "close"
@@ -3896,8 +3866,7 @@ HTML_SNIFF_TAGS := ["<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<
 fn bytes_have_text(data: Bytes, at: Int, text: String, fold: Bool) -> Bool:
     if at + text.len() > data.len():
         return false
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         mut want := ord(text[i])
         mut got := data[at + i]
         if fold:
@@ -3905,18 +3874,15 @@ fn bytes_have_text(data: Bytes, at: Int, text: String, fold: Bool) -> Bool:
             got = ascii_lower(got)
         if want != got:
             return false
-        i += 1
     return true
 
 # true when `data` starts with the byte values in `signature`.
 fn bytes_have_prefix(data: Bytes, signature: List[Int]) -> Bool:
     if signature.len() > data.len():
         return false
-    mut i := 0
-    while i < signature.len():
+    for i in 0..signature.len():
         if data[i] != signature[i]:
             return false
-        i += 1
     return true
 
 fn is_sniff_space(b: Int) -> Bool:
@@ -3984,11 +3950,9 @@ pub fn detect_content_type(data: Bytes) -> String:
         return "application/x-gzip"
     if bytes_have_prefix(data, [0, 97, 115, 109]):
         return MIME_WASM
-    mut i := 0
-    while i < end:
+    for i in 0..end:
         if is_binary_byte(data[i]):
             return MIME_BINARY
-        i += 1
     if at < end and looks_like_json(data, at, end):
         return MIME_JSON
     return "text/plain; charset=utf-8"
@@ -4052,11 +4016,9 @@ fn small_decimal(text: String) -> Int:
 
 fn month_number(name: String) -> Int:
     months := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    mut i := 0
-    while i < months.len():
+    for i in 0..months.len():
         if months[i] == name:
             return i + 1
-        i += 1
     return -1
 
 # unix seconds for a calendar date and an "hh:mm:ss" clock, or a failure when
@@ -4236,18 +4198,16 @@ fn plan_ranges(value: String, size: Int) -> RangePlan:
 # 14.4).
 fn content_range(start: Int, length: Int, size: Int) -> String:
 
-    return "bytes " + start.to_string() + "-" + (start + length - 1).to_string() + "/" + size.to_string()
+    return "bytes {start}-{start + length - 1}/{size}"
 
 # a multipart/byteranges body (rfc 9110 14.6) holding each planned range.
 fn byteranges_body(src: ContentSource, plan: RangePlan, content_type: String, boundary: String) -> Bytes!:
     out := bytes.buffer()
     errdefer out.free()
-    mut i := 0
-    while i < plan.starts.len():
+    for i in 0..plan.starts.len():
         out.write_string_utf8("--" + boundary + "\r\nContent-Type: " + content_type + "\r\nContent-Range: " + content_range(plan.starts[i], plan.lengths[i], src.size) + "\r\n\r\n")!
         out.write(source_range(src, plan.starts[i], plan.lengths[i])!)!
         out.write_string_utf8("\r\n")!
-        i += 1
     out.write_string_utf8("--" + boundary + "--\r\n")!
     return out.take_bytes()
 
@@ -4657,7 +4617,7 @@ fn host_header_value(host: String, port: Int, use_tls: Bool) -> String:
     if host.index_of(":") >= 0 and not host.starts_with("["):
         name = "[" + host + "]"
     if port > 0 and port != request_default_port(use_tls):
-        return name + ":" + port.to_string()
+        return "{name}:{port}"
     return name
 
 # whether a request's body goes out chunked: it names a Transfer-Encoding of
@@ -4745,7 +4705,7 @@ fn request_head_bytes(req: ClientRequest, target: String, connection: String, ac
     if request_sends_chunked(req):
         tail = tail + "Transfer-Encoding: chunked" + crlf
     elif not req.body.is_empty() or method_expects_body(req.method):
-        tail = tail + "Content-Length: " + req.body.len().to_string() + crlf
+        tail = "{tail}Content-Length: {req.body.len()}{crlf}"
     out.write(bytes.from_string_utf8(tail + crlf)) catch 0
     return out.take_bytes()
 
@@ -5549,8 +5509,8 @@ pub fn new_request(method: String, raw_url: String) -> ClientRequest!:
 # the pool key of an origin.
 fn origin_key(use_tls: Bool, host: String, port: Int) -> String:
     if use_tls:
-        return "https://" + host.to_lower() + ":" + port.to_string()
-    return "http://" + host.to_lower() + ":" + port.to_string()
+        return "https://{host.to_lower()}:{port}"
+    return "http://{host.to_lower()}:{port}"
 
 # whether an idle connection can carry another request: it has not been idle
 # too long, and nothing is waiting to be read on it. an idle connection with
@@ -5719,7 +5679,7 @@ fn apply_route_proxy_auth(req: ClientRequest, route: ClientRoute) -> ClientReque
 # format the CONNECT request head for an HTTPS proxy tunnel, including
 # Proxy-Authorization when credentials are supplied.
 fn connect_tunnel_request_bytes(req: ClientRequest, proxy_auth: String) -> Bytes:
-    authority := host_header_value(req.host, 0, false) + ":" + req.port.to_string()
+    authority := "{host_header_value(req.host, 0, false)}:{req.port}"
     safe_authority := strip_header_controls(authority)
     crlf := "\r" + "\n"
     mut head := "CONNECT " + safe_authority + " HTTP/1.1" + crlf + "Host: " + safe_authority + crlf
@@ -5927,9 +5887,7 @@ impl Client:
         return response
 
     fn open_untraced(req: ClientRequest) -> OpenResponse!:
-        mut limit := self.timeout_ms
-        if req.timeout_ms > 0:
-            limit = req.timeout_ms
+        limit := if req.timeout_ms > 0: req.timeout_ms else: self.timeout_ms
         mut deadline := 0
         if limit > 0:
             deadline = time_mod.mono_millis() + limit
@@ -5943,9 +5901,7 @@ impl Client:
                 # the time limit was for the head
                 arm_deadline_at(c.stream.fd, 0, true)
                 resp := response_from_parsed(parsed, bytes.empty(), {})
-                mut length := -1
-                if parsed.kind == BodyFraming.Exact:
-                    length = parsed.content_length
+                length := if parsed.kind == BodyFraming.Exact: parsed.content_length else: -1
                 reusable := self.keep_alives and not parsed.wants_close and parsed.status != 101 and not request_prefers_close_header(req)
                 return OpenResponse(status: resp.status, content_type: resp.content_type, headers: resp.headers, set_cookie_headers: resp.set_cookie_headers, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: false, closed: false, raw_headers: resp.raw_headers)
             wire_close(c)
@@ -5958,9 +5914,7 @@ impl Client:
     # waited for here: the body goes with the head.
     fn send_for_head(c: WireConn, req: ClientRequest, route: ClientRoute, deadline: Int) -> ResponseHead!:
         fd := c.stream.fd
-        mut connection := ""
-        if not self.keep_alives:
-            connection = "close"
+        connection := if not self.keep_alives: "close" else: ""
         mut target := normalize_path(req.path)
         if route.absolute:
             if not target.starts_with("/"):
@@ -5992,9 +5946,7 @@ impl Client:
     # send `req`, then each redirect it is answered with, up to max_redirects.
     # a redirect without a Location is the final response.
     fn follow(req: ClientRequest, writer: BufferedBytesWriter, streaming: Bool) -> ClientResult!:
-        mut limit := self.timeout_ms
-        if req.timeout_ms >= 0:
-            limit = req.timeout_ms
+        limit := if req.timeout_ms >= 0: req.timeout_ms else: self.timeout_ms
         mut deadline := 0
         if limit > 0:
             deadline = time_mod.mono_millis() + limit
@@ -6060,7 +6012,7 @@ impl Client:
         mut proxy_auth := header_lookup(req.headers, "Proxy-Authorization")
         if proxy_auth == "" and target.2 != "":
             proxy_auth = proxy_basic_auth_header(target.2)
-        mut via := "proxy http://" + proxy_host.to_lower() + ":" + proxy_port.to_string()
+        mut via := "proxy http://{proxy_host.to_lower()}:{proxy_port}"
         if proxy_auth != "":
             via = via + " auth=" + proxy_auth
         if req.use_tls:
@@ -6225,9 +6177,7 @@ impl Client:
     # and the body gets what is left before `deadline`.
     fn exchange(c: WireConn, req: ClientRequest, route: ClientRoute, writer: BufferedBytesWriter, streaming: Bool, deadline: Int) -> ClientResult!:
         fd := c.stream.fd
-        mut connection := ""
-        if not self.keep_alives:
-            connection = "close"
+        connection := if not self.keep_alives: "close" else: ""
         accept_gzip := self.compression and not streaming and req.method != "HEAD" and header_lookup(req.headers, "Range") == ""
         mut target := normalize_path(req.path)
         if route.absolute:
@@ -7253,7 +7203,7 @@ test "http streams decoded response bodies into writers":
     assert_eq(output.bytes().to_string_utf8()!, "hello world")
 
 test "http streams file responses over buffered writers":
-    file_path := "/tmp/pith-http-send-file-" + time_mod.now().to_string() + ".txt"
+    file_path := "/tmp/pith-http-send-file-{time_mod.now()}.txt"
     fs.write(file_path, "hello file body")!
     output := io.memory_writer()
 
@@ -7265,7 +7215,7 @@ test "http streams file responses over buffered writers":
     fs.remove(file_path)
 
 test "http static and download helpers set file headers":
-    file_path := "/tmp/pith-http-static-" + time_mod.now().to_string() + ".html"
+    file_path := "/tmp/pith-http-static-{time_mod.now()}.html"
     fs.write(file_path, "<h1>ok</h1>")!
     static_out := io.memory_writer()
     download_out := io.memory_writer()
@@ -7295,7 +7245,7 @@ test "http streams chunked response bodies into writers":
 test "http client requests can stream responses into files":
     crlf := "\r" + "\n"
     raw := "HTTP/1.1 200 OK" + crlf + "Content-Length: 11" + crlf + "Connection: close" + crlf + crlf + "hello world"
-    file_path := "/tmp/pith-http-download-" + time_mod.now().to_string() + ".txt"
+    file_path := "/tmp/pith-http-download-{time_mod.now()}.txt"
     request_buf := io.memory_writer()
     conn := ClientConn(io.from_fd(-1), io.bytes_reader(bytes.from_string_utf8(raw)).buffered_chunked(4), request_buf.buffered_chunked(4))
 
@@ -7340,7 +7290,7 @@ test "http multipart helpers keep binary bodies raw":
 
 test "http instrumentation logs requests and records metrics":
     metrics.reset()
-    log_path := "/tmp/pith-http-observe-" + time_mod.now().to_string() + ".txt"
+    log_path := "/tmp/pith-http-observe-{time_mod.now()}.txt"
     logger := log.root().json().file(log_path).with([log.str("service", "api")])
 
     crlf := "\r" + "\n"

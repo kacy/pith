@@ -356,11 +356,9 @@ fn is_control(c: String) -> Bool:
     return code < 32 or code == 127
 
 fn has_control(text: String) -> Bool:
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         if is_control(text[i]):
             return true
-        i += 1
     return false
 
 # the escape for one control character: the short form where json has one,
@@ -383,8 +381,7 @@ fn escape_text(text: String, quoted: Bool) -> String:
     # to the result string recopied everything accumulated so far, which
     # made escaping quadratic in the text.
     mut parts: List[String] := []
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := text[i]
         if quoted and c == "\"":
             parts.push("\\" + "\"")
@@ -394,7 +391,6 @@ fn escape_text(text: String, quoted: Bool) -> String:
             parts.push(control_escape(c))
         else:
             parts.push(c)
-        i += 1
     return parts.join("")
 
 fn needs_console_quotes(value: String) -> Bool:
@@ -469,9 +465,9 @@ fn render_console(logger: Logger, ts: Int, level: Int, msg: String, fields: List
 
 fn render_json(logger: Logger, ts: Int, level: Int, msg: String, fields: List[Field]) -> String:
     mut parts: List[String] := []
-    parts.push("\"" + "time" + "\"" + ":" + ts.to_string())
+    parts.push("\"time\":{ts}")
     parts.push(json_string_field("level", level_text(level)))
-    parts.push("\"" + "severity" + "\"" + ":" + severity_number(level).to_string())
+    parts.push("\"severity\":{severity_number(level)}")
     parts.push(json_string_field("message", msg))
     parts.push(json_string_field("target", logger.target_name))
     parts.push(json_string_field("trace_id", logger.trace_id))
@@ -605,7 +601,7 @@ test "log levels map to ranks and severity numbers":
     assert_eq(severity_number(LEVEL_ERROR), 17)
 
 test "log file sinks respect minimum level":
-    path := "/tmp/pith-std-log-" + time().to_string() + ".txt"
+    path := "/tmp/pith-std-log-{time()}.txt"
     clear_file()
     set_console()
     set_level(LEVEL_WARN)
@@ -624,7 +620,7 @@ test "log file sinks respect minimum level":
     remove_file(path)
 
 test "structured logger renders json fields and context":
-    path := "/tmp/pith-std-log-json-" + time().to_string() + ".txt"
+    path := "/tmp/pith-std-log-json-{time()}.txt"
     logger := root().json().file(path).with([str("service", "api"), int("port", 8080)]).target("http").trace_context("trace-1", "span-1")
 
     logger.info().str("route", "/").bool("cached", false).duration_ms("elapsed_ms", 12).msg("request complete")
@@ -675,7 +671,7 @@ test "trace ids are compact and span ids stay short":
     assert(child.span_id.len() == 16)
 
 test "structured logger filters by local minimum level":
-    path := "/tmp/pith-std-log-filter-" + time().to_string() + ".txt"
+    path := "/tmp/pith-std-log-filter-{time()}.txt"
     logger := root().json().file(path).level(LEVEL_ERROR)
 
     logger.info().msg("hidden")

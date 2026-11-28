@@ -471,7 +471,7 @@ fn ir_tuple_method_call_symbol(idx: Int, node: Node) -> String:
     return impl_name
 
 fn ir_borrow_param_recorded(sym: String, pos: Int, is_result: Bool) -> Bool:
-    key := sym + "/" + pos.to_string()
+    key := "{sym}/{pos}"
     mut flavor := ""
     if ir_borrow_param_local.contains_key(key):
         flavor = ir_borrow_param_local[key]
@@ -524,7 +524,7 @@ fn ir_walk_module_fns(root_idx: Int, generic_fns: Bool, record: fn(Int, String) 
 # record a parameter under its emitted symbol (already module-prefixed by
 # ir_walk_module_fns), publishing into the cross-module table for imported modules.
 fn ir_record_borrow_param(sym: String, pos: Int, flavor: String):
-    key := sym + "/" + pos.to_string()
+    key := "{sym}/{pos}"
     ir_borrow_param_local.insert(key, flavor)
     if ir_current_module_path.len() > 0:
         ir_borrow_param_exported.insert(key, flavor)
@@ -579,7 +579,7 @@ fn ir_record_fn_closure_params(decl_idx: Int, sym: String) -> Bool:
     for child in get_node(decl_idx).children:
         cn := get_node(child)
         if cn.kind == "param":
-            key_tail := "/" + pos.to_string()
+            key_tail := "/{pos}"
             is_fn := cn.children.len() > 0 and get_node(ir_alias_target_node(cn.children[0])).kind == "fn_type"
             if is_fn and not ir_borrow_param_local.contains_key(sym + key_tail) and not cn.value.contains(" "):
                 name := cn.value
@@ -650,7 +650,7 @@ pub fn ir_local_closure_arg_positions(node: Node, callee_name: String) -> List[I
     while i < node.children.len():
         arg := get_node(node.children[i])
         if not (arg.kind == "arg" and arg.value.len() > 0):
-            key := callee_name + "/" + (i - 1).to_string()
+            key := "{callee_name}/{i - 1}"
             mut flavor := ""
             if ir_borrow_param_local.contains_key(key):
                 flavor = ir_borrow_param_local[key]
@@ -1175,9 +1175,7 @@ pub fn ir_result_unshare_helper_name(sig: String) -> String:
 # so a local spelled like one is not counted at every operator.
 pub fn ir_count_name_nodes(idx: Int, name: String) -> Int:
     node := get_node(idx)
-    mut n := 0
-    if node.value == name and node.kind != "binary" and node.kind != "unary":
-        n = 1
+    mut n := if node.value == name and node.kind != "binary" and node.kind != "unary": 1 else: 0
     for child in node.children:
         n = n + ir_count_name_nodes(child, name)
     return n
@@ -1214,8 +1212,7 @@ fn ir_subtree_reads_uncounted(idx: Int, params: List[String]) -> Bool:
         tid := c_get_expr_type(idx)
         if tid < 0 or ir_rc_kind(ir_type_from_tid(tid)).len() > 0:
             return false
-    mut i := 0
-    while i < node.children.len():
+    for i in 0..node.children.len():
         # skip only free-function callees; a local or param callee is a captured
         # closure variable and must be checked like any other captured ident.
         mut skip_callee := false
@@ -1226,7 +1223,6 @@ fn ir_subtree_reads_uncounted(idx: Int, params: List[String]) -> Bool:
         if not skip_callee:
             if not ir_subtree_reads_uncounted(node.children[i], params):
                 return false
-        i += 1
     return true
 
 # true when a node's packed value string ("item, i", "x mut") names `name`.
@@ -1462,11 +1458,9 @@ fn ir_same_pure_read(a_idx: Int, b_idx: Int) -> Bool:
         return false
     if a.children.len() != b.children.len():
         return false
-    mut i := 0
-    while i < a.children.len():
+    for i in 0..a.children.len():
         if not ir_same_pure_read(a.children[i], b.children[i]):
             return false
-        i += 1
     return true
 
 # the delta in a value expression of the form `m[k] + d`, where `m[k]` reads
@@ -1609,9 +1603,7 @@ fn ir_counter_candidates(cond_idx: Int, out: List[String]):
 
 # whether `n` is `name + 1` (dir "+") or `name - 1` (dir "-")
 fn ir_is_counter_step_sum(n: Node, name: String, dir: String) -> Bool:
-    mut op := "add"
-    if dir == "-":
-        op = "sub"
+    op := if dir == "-": "sub" else: "add"
     if n.kind != "binary" or n.value != op or n.children.len() != 2:
         return false
     return node_kind(n.children[0]) == "ident" and node_value(n.children[0]) == name and node_kind(n.children[1]) == "int_lit" and node_value(n.children[1]) == "1"
@@ -1662,8 +1654,7 @@ fn ir_mark_counter_sums(idx: Int, name: String, dir: String):
 # a counter stepped down) stays in range, as the step itself does.
 fn ir_mark_counter_uses(body_idx: Int, step: Int, name: String, dir: String):
     stmts := ir_block_statements(body_idx)
-    mut k := 0
-    while k < stmts.len():
+    for k in 0..stmts.len():
         stmt := stmts[k]
         if stmt == step or (node_kind(stmt) == "assignment" and node_child_count(stmt) == 2 and node_child(stmt, 1) == step):
             mut j := 0
@@ -1671,7 +1662,6 @@ fn ir_mark_counter_uses(body_idx: Int, step: Int, name: String, dir: String):
                 ir_mark_counter_sums(stmts[j], name, dir)
                 j += 1
             return
-        k += 1
 
 # mark the step an `if` branch takes on a name its condition bounds the way
 # a while condition does (ir_counter_candidates). with `x > e` true on the

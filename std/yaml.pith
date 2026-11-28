@@ -335,7 +335,7 @@ fn yaml_fail(message: String):
         parser_message = message
 
 fn yaml_fail_at(message: String, line_index: Int):
-    yaml_fail(message + " (line " + (line_index + 1).to_string() + ")")
+    yaml_fail("{message} (line {line_index + 1})")
 
 ## the message from the most recent failed parse, or "" after a parse that
 ## succeeded. parse() reports failure as -1; this says what went wrong.
@@ -476,7 +476,7 @@ fn null_node() -> Int:
 
 fn string_node(value: String) -> Int:
     if value.len() > MAX_SCALAR_BYTES:
-        yaml_fail("scalar of " + value.len().to_string() + " bytes exceeds the " + MAX_SCALAR_BYTES.to_string() + "-byte limit")
+        yaml_fail("scalar of {value.len()} bytes exceeds the {MAX_SCALAR_BYTES}-byte limit")
         return -1
     node_strings.push(value)
     return allocate_node(YamlKind.String, node_strings.len() - 1, 0)
@@ -733,13 +733,11 @@ fn parse_float_manual(text: String) -> Float:
     mut value := int_part + frac
     if exponent > YAML_MAX_EXPONENT:
         exponent = YAML_MAX_EXPONENT
-    mut e := 0
-    while e < exponent:
+    for e in 0..exponent:
         if exponent_negative:
             value = value / 10.0
         else:
             value = value * 10.0
-        e += 1
     if sign.negative:
         return 0.0 - value
     return value
@@ -789,7 +787,7 @@ fn key_text(raw: String) -> String:
         yaml_fail("mapping key is empty")
         return ""
     if raw.len() > MAX_KEY_BYTES:
-        yaml_fail("mapping key of " + raw.len().to_string() + " bytes exceeds the " + MAX_KEY_BYTES.to_string() + "-byte limit")
+        yaml_fail("mapping key of {raw.len()} bytes exceeds the {MAX_KEY_BYTES}-byte limit")
         return ""
     if raw.starts_with("<<"):
         yaml_fail("merge keys (<<) are not supported")
@@ -829,13 +827,13 @@ fn finish_seq(items: List[Int]) -> Int:
 # guards against a document that is all structure and no content.
 fn over_budget() -> Bool:
     if nodes_this_parse > MAX_NODES:
-        yaml_fail("document allocates more than " + MAX_NODES.to_string() + " nodes")
+        yaml_fail("document allocates more than {MAX_NODES} nodes")
         return true
     return false
 
 fn too_many_entries(count: Int) -> Bool:
     if count >= MAX_COLLECTION_ENTRIES:
-        yaml_fail("collection holds more than " + MAX_COLLECTION_ENTRIES.to_string() + " entries")
+        yaml_fail("collection holds more than {MAX_COLLECTION_ENTRIES} entries")
         return true
     return false
 
@@ -866,7 +864,7 @@ fn flow_read_scalar_text(stop_at_colon: Bool) -> String:
 fn parse_flow_value() -> Int:
     parser_depth += 1
     if parser_depth > MAX_NESTING_DEPTH:
-        yaml_fail("nesting exceeds " + MAX_NESTING_DEPTH.to_string() + " levels")
+        yaml_fail("nesting exceeds {MAX_NESTING_DEPTH} levels")
         parser_depth -= 1
         return -1
     result := parse_flow_value_inner()
@@ -979,10 +977,8 @@ fn repeat_newlines(count: Int) -> String:
     # time recopied the whole accumulated string, so a long run of blank
     # lines in a block scalar cost quadratic time.
     mut parts: List[String] := []
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         parts.push("\n")
-        i += 1
     return parts.join("")
 
 # reads a `|` or `>` block whose header is `header` and whose owning key sits
@@ -1035,8 +1031,7 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
     # scalar of n lines cost O(n²) — the same trap decode_double_quoted and
     # repeat_newlines already avoid. each piece carries its own separator.
     mut parts: List[String] := []
-    mut j := 0
-    while j < content.len():
+    for j in 0..content.len():
         line := content[j]
         if j == 0:
             parts.push(line)
@@ -1051,7 +1046,6 @@ fn parse_block_scalar(parent_indent: Int, header: String) -> Int:
         else:
             parts.push(" ")
             parts.push(line)
-        j += 1
     body := parts.join("")
 
     if content.len() == 0:
@@ -1103,7 +1097,7 @@ fn dash_content_offset(text: String) -> Int:
 fn parse_block(indent: Int) -> Int:
     parser_depth += 1
     if parser_depth > MAX_NESTING_DEPTH:
-        yaml_fail("nesting exceeds " + MAX_NESTING_DEPTH.to_string() + " levels")
+        yaml_fail("nesting exceeds {MAX_NESTING_DEPTH} levels")
         parser_depth -= 1
         return -1
     result := parse_block_inner(indent)
@@ -1296,7 +1290,7 @@ fn begin_parse(input: String) -> Bool:
     parser_depth = 0
     nodes_this_parse = 0
     if input.len() > MAX_DOCUMENT_BYTES:
-        yaml_fail("document of " + input.len().to_string() + " bytes exceeds the " + MAX_DOCUMENT_BYTES.to_string() + "-byte limit")
+        yaml_fail("document of {input.len()} bytes exceeds the {MAX_DOCUMENT_BYTES}-byte limit")
         return false
     return scan_lines(input)
 
@@ -1432,11 +1426,9 @@ fn scan_word(data: Bytes, pos: Int, word: String, stop: Int) -> Bool:
     w := bytes.from_string_utf8(word)
     if pos + w.len() > stop:
         return false
-    mut i := 0
-    while i < w.len():
+    for i in 0..w.len():
         if data[pos + i] != w[i]:
             return false
-        i += 1
     return scan_value_ends(data, pos + w.len(), stop)
 
 ## scan a flat yaml mapping's scalar fields in one pass. see the note above for
@@ -1618,11 +1610,9 @@ fn map_lookup(handle: Int, key: String) -> Int:
         return -1
     off := node_payload(handle)
     count := node_count(handle)
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         if map_keys_flat[off + i] == key:
             return map_values_flat[off + i]
-        i += 1
     return -1
 
 # ===============================================================
@@ -1760,10 +1750,8 @@ pub fn keys(handle: Int) -> List[String]:
         return result
     off := node_payload(handle)
     count := node_count(handle)
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         result.push(map_keys_flat[off + i])
-        i += 1
     return result
 
 ## true when a mapping holds the given key.

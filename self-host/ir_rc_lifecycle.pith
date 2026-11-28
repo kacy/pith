@@ -68,7 +68,7 @@ pub fn ir_match_alias_release(node: Node, subj_owned: Bool) -> String:
     if not is_result and not has_bare:
         return ""
     if is_result:
-        return "result:" + tid.to_string()
+        return "result:{tid}"
     return kind
 
 ## match alias track.
@@ -535,7 +535,7 @@ pub fn ir_loop_iter_emit_releases():
     mut i := ir_loop_iter_vars.len() - 1
     while i >= 0:
         r := ir_reg()
-        ir_emit("load " + r.to_string() + " " + ir_loop_iter_vars[i])
+        ir_emit("load {r} {ir_loop_iter_vars[i]}")
         ir_rc_release_reg(r, ir_loop_iter_kinds[i])
         i -= 1
 
@@ -798,7 +798,7 @@ pub fn ir_emit_result_box_unshare(box_r: Int, tid: Int) -> Int:
 # frees the shell, and the destructor would release the payload under it.
 pub fn ir_emit_clear_result_box_dtor(box_r: Int):
     zero_r := ir_reg()
-    ir_emit("iconst " + zero_r.to_string() + " 0")
+    ir_emit("iconst {zero_r} 0")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, zero_r)
 
 ## release in-flight registers pushed inside the active loop body before a break/continue jump.
@@ -1129,7 +1129,7 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
 
 ## match pin name.
 pub fn ir_match_pin_name(match_idx: Int) -> String:
-    return "__match_pin_" + match_idx.to_string()
+    return "__match_pin_{match_idx}"
 
 # true for a pattern that binds a name to the subject itself or to a tuple
 # element, which ir_emit_match_bindings binds without a count. everything
@@ -1214,13 +1214,11 @@ fn ir_borrowed_element_binds(body_idx: Int) -> List[String]:
 
 fn ir_collect_borrowed_element_binds(idx: Int, body_idx: Int, names: List[String]):
     node := get_node(idx)
-    mut i := 0
-    while i < node.children.len():
+    for i in 0..node.children.len():
         child := node.children[i]
         if ir_bind_can_borrow_element(node, i, body_idx):
             names.push(ir_collect_bind_parts(get_node(child)).name)
         ir_collect_borrowed_element_binds(child, body_idx, names)
-        i += 1
 
 # true when the binding at `block.children[pos]` qualifies under the rules
 # listed at ir_borrowed_element_binds. the closing count is what proves the
@@ -1395,7 +1393,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
             ir_rc_retain_reg(r, ir_rc_local_kind(name))
         else:
             z := ir_reg()
-            ir_emit("iconst " + z.to_string() + " 0")
+            ir_emit("iconst {z} 0")
             ir_emit_name_store(name, z)
         i += 1
     for kname in ir_kinded_rc_binds:
@@ -1408,19 +1406,19 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
             code = ir_kinded_code(pkind)
             if code > 0:
                 pr := ir_reg()
-                ir_emit("load " + pr.to_string() + " " + kname)
+                ir_emit("load {pr} {kname}")
                 ir_rc_retain_reg(pr, pkind)
         else:
             z := ir_reg()
-            ir_emit("iconst " + z.to_string() + " 0")
-            ir_emit("store " + kname + " " + z.to_string())
+            ir_emit("iconst {z} 0")
+            ir_emit("store {kname} {z}")
         code_r := ir_reg()
-        ir_emit("iconst " + code_r.to_string() + " " + code.to_string())
-        ir_emit("store " + ir_kinded_tag_slot(kname) + " " + code_r.to_string())
+        ir_emit("iconst {code_r} {code}")
+        ir_emit("store {ir_kinded_tag_slot(kname)} {code_r}")
     ir_task_owner_locals = ir_collect_task_owners(body_idx)
     for tname in ir_task_owner_locals:
         z := ir_reg()
-        ir_emit("iconst " + z.to_string() + " 0")
+        ir_emit("iconst {z} 0")
         ir_emit_name_store(tname, z)
 
 # the locals of a function body that own their task: each is bound to a
@@ -1711,7 +1709,7 @@ pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
     if not ir_tuple_stack_cascade_sigs.contains(sig):
         ir_tuple_stack_cascade_sigs.push(sig)
     fr := ir_reg()
-    ir_emit("funcref " + fr.to_string() + " " + ir_tuple_stack_cascade_helper_name(sig))
+    ir_emit("funcref {fr} {ir_tuple_stack_cascade_helper_name(sig)}")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, fr)
 
 # a read of a `weak` field or a `weak` local synthesizes a FRESH borrowing
@@ -2002,7 +2000,7 @@ pub fn ir_emit_pair_payload_release(flag_r: Int, val_r: Int, tid: Int):
     ok_l := ir_label()
     err_l := ir_label()
     done_l := ir_label()
-    ir_emit("brif " + flag_r.to_string() + " " + ok_l + " " + err_l)
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
     if ok_kind.len() > 0:
         ir_rc_release_reg(val_r, ok_kind)
@@ -2198,7 +2196,7 @@ pub fn ir_fn_arg_bindings(node: Node, positions: List[Int], arg_regs: List[Int])
             if target.len() > 0 and not ir_is_generic_function_name(target) and not ir_call_returns_pair(target) and not ir_callee_uses_result_abi(ResolvedCallee(target, false), expr_idx):
                 bound = "fn:" + target
         if bound.len() > 0:
-            parts.push(pos.to_string() + ":" + bound)
+            parts.push("{pos}:{bound}")
     return parts.join(",")
 
 # a copy of the specialization spec_name whose closure parameters call the
@@ -2211,7 +2209,7 @@ pub fn ir_bind_fn_specialization(spec_name: String, bindings: String) -> String:
     bound_key := key + "\t" + "fnb" + "\t" + bindings
     if ir_generic_specialization_names.contains_key(bound_key):
         return ir_generic_specialization_names[bound_key]
-    bound_name := spec_name + "__fb" + ir_generic_spec_fn_bindings.len().to_string()
+    bound_name := "{spec_name}__fb{ir_generic_spec_fn_bindings.len()}"
     ir_generic_specialization_by_symbol.insert(bound_name, bound_key)
     ir_generic_specialization_keys = ir_push_string(ir_generic_specialization_keys, bound_key)
     ir_generic_specialization_names.insert(bound_key, bound_name)
@@ -2793,5 +2791,5 @@ pub fn ir_for_iterable_needs_count(node: Node) -> Bool:
 # first iteration, or after the step label cleared it) releases as a no-op.
 pub fn ir_emit_for_value_release(value_slot: String, kind: String):
     held_r := ir_reg()
-    ir_emit("load " + held_r.to_string() + " " + value_slot)
+    ir_emit("load {held_r} {value_slot}")
     ir_rc_release_reg(held_r, kind)

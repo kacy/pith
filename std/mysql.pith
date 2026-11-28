@@ -27,10 +27,8 @@ from std.iter import Iterator
 # an n-byte little-endian integer.
 fn le_int(value: Int, width: Int) -> Bytes:
     out := bytes.buffer()
-    mut i := 0
-    while i < width:
+    for i in 0..width:
         out.write_byte(bits.band(bits.shr(value, i * 8), 255)) catch 0
-        i += 1
     result := out.bytes()
     out.free()
     return result
@@ -71,10 +69,8 @@ impl Reader:
             self.pos = self.data.len()
             return 0
         mut value := 0
-        mut i := 0
-        while i < width:
+        for i in 0..width:
             value = bits.bor(value, bits.shl(bytes.get(self.data, self.pos + i), i * 8))
-            i += 1
         self.pos = self.pos + width
         return value
 
@@ -193,7 +189,7 @@ impl Conn:
         # bytes as a fresh packet (arbitrary sql smuggled past a bound param).
         # refuse it loudly instead.
         if bytes.len(payload) >= 16777215:
-            fail "mysql: packet payload of " + bytes.len(payload).to_string() + " bytes exceeds the 16 MiB single-packet limit"
+            fail "mysql: packet payload of {bytes.len(payload)} bytes exceeds the 16 MiB single-packet limit"
         out := bytes.buffer()
         out.write(le_int(bytes.len(payload), 3)) catch 0
         out.write_byte(seq) catch 0
@@ -535,12 +531,10 @@ pub fn query(conn: Conn, text: String) -> Rows!:
     # column definitions: keep each column's name and mysql type.
     mut names: List[String] := []
     mut types: List[Int] := []
-    mut c := 0
-    while c < column_count:
+    for c in 0..column_count:
         def := read_column_def(conn)!
         names.push(def.name)
         types.push(def.kind)
-        c += 1
 
     eof_cols := conn.read_packet()!
     if bytes.len(eof_cols) > 0 and bytes.get(eof_cols, 0) == 255:
@@ -559,8 +553,7 @@ pub fn query(conn: Conn, text: String) -> Rows!:
             return Rows(rows: rows, pos: 0)
         r := Reader(data: pkt, pos: 0)
         mut values: List[sql.Value] := []
-        mut i := 0
-        while i < column_count:
+        for i in 0..column_count:
             if r.remaining() < 1:
                 fail "mysql: truncated row packet"
             if bytes.get(pkt, r.pos) == 251:
@@ -568,7 +561,6 @@ pub fn query(conn: Conn, text: String) -> Rows!:
                 values.push(sql.null_value())
             else:
                 values.push(decode_value(r.lenenc_str()!, types[i]))
-            i += 1
         rows.push(sql.row(values, names))
 
 # decode a text value by its mysql column type.
@@ -635,10 +627,8 @@ fn lenenc_bytes(n: Int) -> Bytes:
 
 # read `count` column-definition packets and the EOF packet that ends them.
 fn skip_defs(conn: Conn, count: Int) -> Bool!:
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         conn.read_packet()!
-        i += 1
     conn.read_packet()!
     return true
 
@@ -720,16 +710,12 @@ fn build_execute(stmt: Stmt, params: List[String]) -> Bytes:
     out.write(le_int(1, 4)) catch 0
     if stmt.num_params > 0:
         null_bytes := (stmt.num_params + 7) / 8
-        mut i := 0
-        while i < null_bytes:
+        for i in 0..null_bytes:
             out.write_byte(0) catch 0
-            i += 1
         out.write_byte(1) catch 0
-        mut j := 0
-        while j < stmt.num_params:
+        for j in 0..stmt.num_params:
             out.write_byte(253) catch 0
             out.write_byte(0) catch 0
-            j += 1
         for p in params:
             value := bytes.from_string_utf8(p)
             out.write(lenenc_bytes(bytes.len(value))) catch 0
@@ -768,12 +754,10 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         fail "mysql: column count {column_count} is out of range"
     mut names: List[String] := []
     mut types: List[Int] := []
-    mut c := 0
-    while c < column_count:
+    for c in 0..column_count:
         def := read_column_def(conn)!
         names.push(def.name)
         types.push(def.kind)
-        c += 1
     eof_bin := conn.read_packet()!
     if bytes.len(eof_bin) > 0 and bytes.get(eof_bin, 0) == 255:
         fail "mysql: {err_text(eof_bin)}"
@@ -800,15 +784,13 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         r.skip(null_bytes)
         mut values: List[sql.Value] := []
         # the binary row's null bitmap starts at bit 2, so column i is bit i + 2.
-        mut column := 0
-        while column < column_count:
+        for column in 0..column_count:
             slot := column + 2
             flag := bits.band(bits.shr(bytes.get(bitmap, slot / 8), slot % 8), 1)
             if flag == 1:
                 values.push(sql.null_value())
             else:
                 values.push(decode_binary(r, types[column])!)
-            column += 1
         rows.push(sql.row(values, names))
 
 # run a prepared statement, binding `params`, and collect its rows.
@@ -875,10 +857,8 @@ pub struct Pool:
 pub fn pool(host: String, port: Int, user: String, password: String, database: String, max_open: Int) -> Pool:
     cap := clamp_open(max_open)
     slots := Channel[Bool](cap)
-    mut i := 0
-    while i < cap:
+    for i in 0..cap:
         slots.send(true)
-        i += 1
     return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.

@@ -41,9 +41,7 @@ pub fn build(cfg: config.Config) -> web.App!:
     prober := client.copy().with_keep_alives(false)
     mut app := web.new().with_config(web.server_config().with_max_body_bytes(cfg.server.max_body_bytes).with_max_connections(cfg.server.max_connections))
     check := auth.verifier(cfg.auth)
-    mut scheme := "http"
-    if cfg.server.tls_cert != "":
-        scheme = "https"
+    scheme := if cfg.server.tls_cert != "": "https" else: "http"
     for route in cfg.routes:
         pool := upstream.new_pool(route)!
         forwarder := proxy.forwarder(route, pool, client, scheme, cfg.server.trust_forwarded_for)

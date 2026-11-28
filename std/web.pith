@@ -177,9 +177,7 @@ OBS_CONNECTIONS_REFUSED := "http_server_connections_refused_total"
 # loops can run in the same process, and a lost increment is a cap that drifts
 # upward forever.
 fn claim_connection_slot(config: http.ServerConfig) -> Bool:
-    mut limit := MAX_CONNECTIONS
-    if config.max_connections > 0:
-        limit = config.max_connections
+    limit := if config.max_connections > 0: config.max_connections else: MAX_CONNECTIONS
     mut settled := false
     while not settled:
         live := live_connections.load()
@@ -231,7 +229,7 @@ CAPACITY_BODY := "server at capacity"
 # signal is the refusal counter rather than anything the client reports.
 fn refuse_conn(fd: Int):
     crlf := "\r" + "\n"
-    head := "HTTP/1.1 503 Service Unavailable" + crlf + "Content-Type: text/plain" + crlf + "Content-Length: " + CAPACITY_BODY.len().to_string() + crlf + "Retry-After: 1" + crlf + "Connection: close" + crlf + crlf
+    head := "HTTP/1.1 503 Service Unavailable{crlf}Content-Type: text/plain{crlf}Content-Length: {CAPACITY_BODY.len()}{crlf}Retry-After: 1{crlf}Connection: close{crlf}{crlf}"
     tcp.write_all(fd, head + CAPACITY_BODY) catch 0
     tcp_close(fd)
     metrics.counter(OBS_CONNECTIONS_REFUSED).inc()
@@ -555,12 +553,10 @@ pub fn is_local_path(target: String) -> Bool:
         second := ord(target[1])
         if second == 47 or second == 92:
             return false
-    mut i := 0
-    while i < target.len():
+    for i in 0..target.len():
         byte := ord(target[i])
         if byte < 32 or byte == 127:
             return false
-        i += 1
     return true
 
 # A 303 to `target` when `is_local_path` accepts it, and to `fallback`
@@ -569,9 +565,7 @@ pub fn is_local_path(target: String) -> Bool:
 #
 #   return web.local_redirect(req.query("next"), "/")
 pub fn local_redirect(target: String, fallback: String) -> http.HttpResponse:
-    mut location := fallback
-    if is_local_path(target):
-        location = target
+    location := if is_local_path(target): target else: fallback
     return http.response(303).header("Location", location)
 
 # a middleware that answers 413 to a request whose body is longer than
@@ -610,11 +604,9 @@ fn params_for(route: Route, parts: List[String]) -> Map[String, String]:
 fn path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
     if parts.len() < prefix_parts.len():
         return false
-    mut i := 0
-    while i < prefix_parts.len():
+    for i in 0..prefix_parts.len():
         if not http.segment_matches(parts[i], prefix_parts[i]):
             return false
-        i += 1
     return true
 
 # the middleware onion for a path split into `parts`: app-wide first, then any
@@ -733,15 +725,13 @@ fn dispatch(router: Router, req: http.HttpRequestBytes) -> http.HttpResponse:
     parts := http.path_segments(path)
     is_head := method == "HEAD"
     mut get_index := -1
-    mut i := 0
-    while i < router.routes.len():
+    for i in 0..router.routes.len():
         route := router.routes[i]
         if http.segments_match(parts, route.segments):
             if route.method == method:
                 return run_route(router, route, req, parts)
             if is_head and get_index < 0 and route.method == "GET":
                 get_index = i
-        i += 1
     if get_index >= 0:
         return run_route(router, router.routes[get_index], req, parts)
     allow := allowed_methods(router, parts, false)
@@ -1513,15 +1503,13 @@ fn accepted_pairs(port: Int, count: Int, clients: List[Int]) -> List[Int]:
     listener := tcp_listen("127.0.0.1", port) catch -1
     assert(listener > 0)
     mut served: List[Int] := []
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         connected := tcp.connect("127.0.0.1", port)
         assert(not connected.is_err)
         clients.push(connected.ok)
         accepted := tcp.accept(listener)
         assert(not accepted.is_err)
         served.push(accepted.ok)
-        i += 1
     tcp_close(listener)
     return served
 
@@ -1595,17 +1583,13 @@ test "an accepted tls connection is in the drain count before its handshake star
 
 # take `n` slots the way an accept loop would, asserting each one is granted.
 fn hold_connection_slots(n: Int):
-    mut taken := 0
-    while taken < n:
+    for taken in 0..n:
         assert(claim_connection_slot(server_config()))
-        taken += 1
 
 # hand `n` slots back, undoing hold_connection_slots.
 fn drop_connection_slots(n: Int):
-    mut given := 0
-    while given < n:
+    for given in 0..n:
         release_connection_slot()
-        given += 1
 
 # send a request on an already-connected socket and return the response body.
 # the peer is a socket this test accepted itself, so there is nothing to connect.

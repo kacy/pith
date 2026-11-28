@@ -529,9 +529,7 @@ fn parse_target(url_string: String) -> Target!:
     query := url.query(handle)
     if query != "":
         path = path + "?" + query
-    mut authority := host
-    if port != 443:
-        authority = "{host}:{port}"
+    authority := if port != 443: "{host}:{port}" else: host
     return Target(host, port, authority, path)
 
 # GET an https url over native http/2 on a fresh single-stream connection and
@@ -959,20 +957,16 @@ impl Pool:
 # the system roots. reuse it for many concurrent requests; close() when done.
 pub fn open_pool(host: String, port: Int, n: Int) -> Pool!:
     mut clients: List[Client] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         clients.push(open(host, port)!)
-        i += 1
     return Pool(clients: clients, next: 0)
 
 # like open_pool but dialing each connection with the caller's tls `config`
 # (which must offer alpn "h2") — e.g. one trusting a private ca.
 pub fn open_pool_with_config(host: String, port: Int, n: Int, config: tls.Config) -> Pool!:
     mut clients: List[Client] := []
-    mut i := 0
-    while i < n:
+    for i in 0..n:
         clients.push(open_with_config(host, port, config)!)
-        i += 1
     return Pool(clients: clients, next: 0)
 
 # drop `target` from an id list, returning the remaining ids.

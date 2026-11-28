@@ -245,7 +245,7 @@ pub fn to_string(u: URL) -> String:
     else:
         result = result + u.host
     if u.port >= 0:
-        result = result + ":" + u.port.to_string()
+        result = "{result}:{u.port}"
     result = result + u.path
     if u.query.len() > 0:
         result = result + "?" + u.query
@@ -278,8 +278,7 @@ pub fn encode(input: String) -> String:
     # recopies everything accumulated so far and makes encoding quadratic.
     out := bytes.buffer_with_capacity(input.len())
     defer out.free()
-    mut position := 0
-    while position < input.len():
+    for position in 0..input.len():
         character := input[position]
         if is_unreserved(character):
             out.write_byte(ord(character))
@@ -291,7 +290,6 @@ pub fn encode(input: String) -> String:
             out.write_byte(37)
             out.write_byte(hex_digits[char_value / 16])
             out.write_byte(hex_digits[char_value % 16])
-        position += 1
     # every byte written above is unreserved ascii or an ascii escape, so the
     # decode cannot fail; an empty result would be a visible total failure
     # rather than a silently wrong encoding.
@@ -406,12 +404,10 @@ test "url percent encoding round trips reserved chars":
 # counting how many come back with every component intact.
 fn concurrent_url_worker(rounds: Int) -> Int:
     mut ok := 0
-    mut i := 0
-    while i < rounds:
+    for i in 0..rounds:
         u := parse("https://example.com:8443/api/v1?q=pith#docs")
         if host(u) == "example.com" and port(u) == 8443 and path(u) == "/api/v1" and query(u) == "q=pith" and scheme(u) == "https" and fragment(u) == "docs":
             ok += 1
-        i += 1
     return ok
 
 test "url parse handles userinfo, bracketed ipv6, and invalid ports":

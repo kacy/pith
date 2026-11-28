@@ -67,7 +67,7 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
             mut targets: List[Int] := []
             found := collect_call_targets(top, module, fns, targets)
             if found >= 0:
-                return files[module] + ":" + get_node(found).line.to_string()
+                return "{files[module]}:{get_node(found).line}"
             for target in targets:
                 reached := spawn_reached_from(target, fns, files, visited)
                 if reached != "":
@@ -89,7 +89,7 @@ fn spawn_reached_from(idx: Int, fns: ProgramFns, files: List[String], visited: M
     mut targets: List[Int] := []
     found := collect_call_targets(idx, module, fns, targets)
     if found >= 0:
-        return files[module] + ":" + get_node(found).line.to_string()
+        return "{files[module]}:{get_node(found).line}"
     for target in targets:
         reached := spawn_reached_from(target, fns, files, visited)
         if reached != "":
@@ -185,7 +185,7 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
         if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]):
             out.push(fns.defs[idx])
         push_free_fn(module, node.value, fns, out)
-        key := module.to_string() + "\t" + node.value
+        key := "{module}\t{node.value}"
         if fns.from_names.contains_key(key):
             push_free_fn(fns.from_names[key], node.value, fns, out)
     elif node.kind == "field_access" and node.children.len() > 0:
@@ -196,7 +196,7 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
                 push_method(node.children[0], node.value, fns, out)
 
 fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
-    key := module.to_string() + "\t" + name
+    key := "{module}\t{name}"
     if fns.free_fns.contains_key(key):
         out.push(fns.free_fns[key])
 
@@ -206,7 +206,7 @@ fn push_module_call(module: Int, receiver_idx: Int, name: String, fns: ProgramFn
     receiver := get_node(receiver_idx)
     if receiver.kind != "ident":
         return false
-    key := module.to_string() + "\t" + receiver.value
+    key := "{module}\t{receiver.value}"
     if not fns.aliases.contains_key(key):
         return false
     push_free_fn(fns.aliases[key], name, fns, out)

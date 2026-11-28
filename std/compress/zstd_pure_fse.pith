@@ -155,15 +155,11 @@ impl FseDecoder:
 pub fn build_encode_states(counts: List[Int], log: Int) -> List[List[Int]]:
     table := build_decode_table(counts, log)
     mut by_symbol: List[List[Int]] := []
-    mut s := 0
-    while s < counts.len():
+    for s in 0..counts.len():
         empty: List[Int] := []
         by_symbol.push(empty)
-        s += 1
-    mut i := 0
-    while i < table.entries.len():
+    for i in 0..table.entries.len():
         by_symbol[entry_symbol(table.entries[i])].push(i)
-        i += 1
     return by_symbol
 
 # encode `symbols` into a backward bitstream using the table these counts
@@ -212,12 +208,10 @@ pub fn fse_decode_all(data: Bytes, counts: List[Int], log: Int, count: Int) -> L
     reader := stream.back_reader(data, 0, data.len())
     dec := fse_decoder(table, reader)
     mut out: List[Int] := []
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         out.push(dec.symbol())
         if i + 1 < count:
             dec.advance(reader)
-        i += 1
     return out
 
 ## decode a stand-alone fse stream that carries two interleaved states —
@@ -268,7 +262,7 @@ pub fn read_ncount(data: Bytes, start: Int, end: Int, max_symbol: Int, max_log: 
     reader := stream.forward_reader(data, start, end)
     log := reader.read(4) + 5
     if log > max_log:
-        fail "zstd: fse accuracy log " + log.to_string() + " is out of range"
+        fail "zstd: fse accuracy log {log} is out of range"
 
     mut counts: List[Int] := []
     mut remaining := bits.shl(1, log) + 1
@@ -405,10 +399,8 @@ test "a description round trips low-probability and absent symbols":
     # travel as a run. 4 + 1 + 1 + 24 + 1 + 1 = 32 in magnitude.
     counts := [4, -1, -1, 0, 0, 0, 24, -1, -1]
     got := ncount_round_trip(counts, 5, 255)!.counts
-    mut i := 0
-    while i < counts.len():
+    for i in 0..counts.len():
         assert_eq(got[i], counts[i])
-        i += 1
 
 test "a long run of absent symbols survives":
     mut counts: List[Int] := [16]
@@ -459,10 +451,8 @@ test "fse round trips a symbol sequence through a real backward stream":
     data := buf.take_bytes()
     decoded := fse_decode_all(data, counts, 5, symbols.len())
     assert_eq(decoded.len(), symbols.len())
-    mut i := 0
-    while i < symbols.len():
+    for i in 0..symbols.len():
         assert_eq(decoded[i], symbols[i])
-        i += 1
 
 test "fse round trips a skewed distribution":
     # symbol 3 dominates; the rare symbols get few slots and wide bit reads.
@@ -474,10 +464,8 @@ test "fse round trips a skewed distribution":
         buf.write_byte(byte)
     data := buf.take_bytes()
     decoded := fse_decode_all(data, counts, 5, symbols.len())
-    mut i := 0
-    while i < symbols.len():
+    for i in 0..symbols.len():
         assert_eq(decoded[i], symbols[i])
-        i += 1
 
 test "a decode table places every slot and stays in range":
     # counts summing to the table size (32): the stride is coprime to the

@@ -101,7 +101,7 @@ fn c_emit(c: Compiler, op: Int, a: Int, b: Int) -> Int:
 
 fn c_fail(c: Compiler, msg: String):
     if c.error == "":
-        c.error = msg + " at position " + c.pos.to_string()
+        c.error = "{msg} at position {c.pos}"
 
 # alternation: concat ('|' concat)*
 fn parse_alt(c: Compiler):
@@ -133,10 +133,8 @@ fn parse_alt(c: Compiler):
     end_pc := c.insts.len()
     # the placeholder after branch k sits behind the splits for branches
     # 0 through k, so it moved forward by k + 1
-    mut k := 0
-    while k < jmp_slots.len():
+    for k in 0..jmp_slots.len():
         c.insts[jmp_slots[k] + k + 1] = Inst(OP_JMP, end_pc, 0)
-        k += 1
 
 fn insert_split(c: Compiler, at: Int, alt_target: Int):
     # insert OP_SPLIT at index `at`. every target past `at` moves up by
@@ -146,8 +144,7 @@ fn insert_split(c: Compiler, at: Int, alt_target: Int):
     # is now the new split. moving it would skip the split, so `a?b*`
     # would demand a `b` after skipping the `a`.
     mut fixed: List[Inst] := []
-    mut i := 0
-    while i < c.insts.len():
+    for i in 0..c.insts.len():
         inst := c.insts[i]
         mut a := inst.a
         mut b := inst.b
@@ -157,17 +154,14 @@ fn insert_split(c: Compiler, at: Int, alt_target: Int):
             if inst.op == OP_SPLIT and (b > at or (b == at and i >= at)):
                 b += 1
         fixed.push(Inst(inst.op, a, b))
-        i += 1
     mut alt := alt_target
     if alt >= at:
         alt += 1
     mut out: List[Inst] := []
-    mut j := 0
-    while j < fixed.len():
+    for j in 0..fixed.len():
         if j == at:
             out.push(Inst(OP_SPLIT, at + 1, alt))
         out.push(fixed[j])
-        j += 1
     if at == fixed.len():
         out.push(Inst(OP_SPLIT, at + 1, alt))
     c.insts = out
@@ -772,11 +766,9 @@ fn on_boundary(input: String, at: Int) -> Bool:
 # offset in it is a boundary — which is every pattern and every input the
 # engine had tests for.
 fn slots_aligned(input: String, slots: List[Int]) -> Bool:
-    mut i := 0
-    while i < slots.len():
+    for i in 0..slots.len():
         if slots[i] >= 0 and not on_boundary(input, slots[i]):
             return false
-        i += 1
     return true
 
 # --- iterating over every match -------------------------------------------
@@ -826,11 +818,9 @@ fn set_bit(set: List[Int], base: Int, leaf: Int):
     set[i] = bit_or(set[i], bit_shl(1, leaf % LEAF_BITS))
 
 fn intersects(a: List[Int], a_base: Int, b: List[Int], b_base: Int, words: Int) -> Bool:
-    mut w := 0
-    while w < words:
+    for w in 0..words:
         if bit_and(a[a_base + w], b[b_base + w]) != 0:
             return true
-        w += 1
     return false
 
 fn zeros(count: Int) -> List[Int]:
@@ -843,10 +833,8 @@ fn zeros(count: Int) -> List[Int]:
 # `out` as `words` Ints.
 fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bool, at_end: Bool, out: List[Int]):
     base := out.len()
-    mut w := 0
-    while w < words:
+    for w in 0..words:
         out.push(0)
-        w += 1
     mut visited: Set[Int] := {}
     mut stack: List[Int] := [pc]
     while stack.len() > 0:
@@ -884,15 +872,13 @@ fn reads_byte(re: Regex, inst: Inst, code: Int) -> Bool:
 fn new_scan(re: Regex, input: String) -> Scan:
     mut leaf_of: List[Int] := []
     mut leaves: List[Int] := []
-    mut pc := 0
-    while pc < re.insts.len():
+    for pc in 0..re.insts.len():
         op := re.insts[pc].op
         if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
             leaf_of.push(leaves.len())
             leaves.push(pc)
         else:
             leaf_of.push(-1)
-        pc += 1
     words := (leaves.len() + LEAF_BITS - 1) / LEAF_BITS
     mut next_inner: List[Int] := []
     mut next_end: List[Int] := []
@@ -927,9 +913,7 @@ fn new_scan(re: Regex, input: String) -> Scan:
         code := ord(input[pos])
         row := pos * words
         next_row := row + words
-        mut next := next_inner
-        if pos + 1 == n:
-            next = next_end
+        next := if pos + 1 == n: next_end else: next_inner
         leaf = 0
         while leaf < leaves.len():
             inst := re.insts[leaves[leaf]]
@@ -977,12 +961,8 @@ fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
 # once the entry check passes, every step finds a leaf that can finish,
 # so the walk reads exactly the characters of the match.
 fn walk(s: Scan, start: Int) -> List[Int]:
-    mut at_start := 0
-    if start == 0:
-        at_start = 1
-    mut at_end := 0
-    if start == s.input.len():
-        at_end = 1
+    at_start := if start == 0: 1 else: 0
+    at_end := if start == s.input.len(): 1 else: 0
     if not intersects(s.entry, (at_start * 2 + at_end) * s.words, s.live, start * s.words, s.words):
         return []
     mut slots: List[Int] := []

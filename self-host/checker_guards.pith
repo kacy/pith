@@ -88,7 +88,7 @@ pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
 
 ## return the sibling mutex field guarding `fname` on struct `tid`, or "".
 pub fn struct_field_guard_of(tid: Int, fname: String) -> String:
-    key := tid.to_string() + "." + fname
+    key := "{tid}.{fname}"
     return struct_field_guards.get_default(key, "")
 
 ## record that `fname` on struct `tid` is declared `frozen`.
@@ -312,7 +312,7 @@ pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
         return
     key := field_write_key(receiver_tid, fname)
     if not struct_field_writes.contains_key(key):
-        struct_field_writes.insert(key, checker_current_file_path() + ":" + get_node(at).line.to_string())
+        struct_field_writes.insert(key, "{checker_current_file_path()}:{get_node(at).line}")
 
 # record a value shared with another task whose type could reach a reassigned
 # field. `lead` starts the message.
@@ -325,7 +325,7 @@ pub fn note_shared_field_site(at: Int, code: String, lead: String):
     kind := get_type_info(tid).kind
     if kind != "struct" and kind != "optional" and kind != "enum" and kind != "tuple":
         return
-    key := at.to_string() + ":" + tid.to_string() + ":" + code
+    key := "{at}:{tid}:{code}"
     if shared_field_site_seen.contains_key(key):
         return
     shared_field_site_seen.insert(key, true)
@@ -386,7 +386,7 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
                 return (get_type_name(impl_tid) + "." + found.0, found.1)
         return none_found
     for fname, i in info.fields:
-        fkey := tid.to_string() + "." + fname
+        fkey := "{tid}.{fname}"
         if struct_field_guards.contains_key(fkey) or struct_field_frozen.contains_key(fkey):
             continue
         ftid := info.field_types[i]

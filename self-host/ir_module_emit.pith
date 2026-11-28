@@ -298,15 +298,15 @@ fn ir_emit_default_return() -> Int:
     ir_defer_emit_to_function_frame(false)
     ir_emit_rc_cleanup("")
     dr := ir_reg()
-    ir_emit("iconst " + dr.to_string() + " 0")
+    ir_emit("iconst {dr} 0")
     if ir_current_func_return_kind == "result_reg":
         # a pair-returning function's trailing (unreachable) default return
         # must still match the two-value signature.
         dr2 := ir_reg()
-        ir_emit("iconst " + dr2.to_string() + " 0")
-        ir_emit("ret2 " + dr.to_string() + " " + dr2.to_string())
+        ir_emit("iconst {dr2} 0")
+        ir_emit("ret2 {dr} {dr2}")
     else:
-        ir_emit("ret " + dr.to_string())
+        ir_emit("ret {dr}")
     ir_emit_count_marks()
     ir_emit("endfunc")
     return 0
@@ -331,7 +331,7 @@ fn ir_finish_func_emission(body_idx: Int):
 fn ir_emit_test_func(idx: Int, ordinal: Int):
     body_idx := ir_find_body(idx)
     ir_prepare_func_emission("int")
-    ir_emit_func_header("__test_" + ordinal.to_string(), 0, "int")
+    ir_emit_func_header("__test_{ordinal}", 0, "int")
     ir_emitting_test_func = true
     # a test body is an ordinary function body: without the prologue its
     # locals are never collected or zero-stored, so a match payload binding
@@ -362,9 +362,7 @@ fn ir_func(idx: Int):
     ir_current_func_returns_result = ir_fn_returns_result(idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_emitting_main_body = bare_name == "main" and ir_current_module_path.len() == 0
-    mut header_ret_type := ret_type
-    if ir_main_returns_exit_code():
-        header_ret_type = "int"
+    header_ret_type := if ir_main_returns_exit_code(): "int" else: ret_type
     ir_emit_func_header(sym, param_count, header_ret_type)
     ir_emit_fn_params(idx)
     if ir_emitting_main_body:
@@ -389,9 +387,7 @@ fn ir_impl_func(idx: Int, impl_type: String):
     # a registered method emits the pair signature, but the recorded return
     # below stays "tuple", the same split ir_func keeps for free functions,
     # so everything outside the rcall paths still sees the box world.
-    mut emit_ret := ret_type
-    if ir_result_reg_funcs.contains_key(full_name):
-        emit_ret = "result_reg"
+    emit_ret := if ir_result_reg_funcs.contains_key(full_name): "result_reg" else: ret_type
     ir_prepare_func_emission(emit_ret)
     # an `-> Item?` return: resolve the inner kind too so the optional's
     # payload is reclaimed correctly for heap-typed bindings
@@ -436,7 +432,7 @@ fn ir_emit_tls_thunks(root: Node):
         gkind := ir_rc_kind(target)
         if gkind.len() > 0 and gtarget != "tuple" and ir_expr_is_borrowed(parts.val_idx):
             ir_rc_retain_reg(r, gkind)
-        ir_emit("ret " + r.to_string())
+        ir_emit("ret {r}")
         ir_emit("endfunc")
 
 fn ir_emit_init_globals(root: Node):
@@ -477,7 +473,7 @@ fn ir_emit_init_globals(root: Node):
                 ir_emit_share_reg(r, gkind)
             else:
                 ir_emit_share_expr(r, parts.val_idx)
-            ir_emit("store " + ir_current_global_symbol(gname) + " " + r.to_string())
+            ir_emit("store {ir_current_global_symbol(gname)} {r}")
     ir_emit_zero_ret_endfunc()
 
 fn ir_emit_top_level_items(root_idx: Int, root: Node):

@@ -199,8 +199,7 @@ fn escape_help(text: String) -> String:
     # to the result string recopied everything accumulated so far, which
     # made escaping quadratic in the text.
     mut parts: List[String] := []
-    mut i := 0
-    while i < text.len():
+    for i in 0..text.len():
         c := text[i]
         if c == "\\":
             parts.push("\\" + "\\")
@@ -208,7 +207,6 @@ fn escape_help(text: String) -> String:
             parts.push("\\" + "n")
         else:
             parts.push(c)
-        i += 1
     return parts.join("")
 
 # label names follow the same rule as metric names.
@@ -230,8 +228,7 @@ fn escape_label_value(value: String) -> String:
     # to the result string recopied everything accumulated so far, which
     # made escaping quadratic in the value.
     mut parts: List[String] := []
-    mut i := 0
-    while i < value.len():
+    for i in 0..value.len():
         c := value[i]
         if c == "\\":
             parts.push("\\" + "\\")
@@ -241,7 +238,6 @@ fn escape_label_value(value: String) -> String:
             parts.push("\\" + "n")
         else:
             parts.push(c)
-        i += 1
     return parts.join("")
 
 # build the {k="v",...} suffix from [k1,v1,k2,v2,...] with keys sorted so a label
@@ -321,15 +317,13 @@ fn metric_name_char(c: String) -> String:
 # true when every byte of name is [A-Za-z0-9_] and it does not start with a
 # digit, so normalizing would return it unchanged.
 fn metric_name_is_clean(name: String) -> Bool:
-    mut i := 0
-    while i < name.len():
+    for i in 0..name.len():
         b := ord(name[i])
         if b >= 48 and b <= 57:
             if i == 0:
                 return false
         elif not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95):
             return false
-        i += 1
     return true
 
 fn normalize_metric_name(name: String) -> String:
@@ -344,10 +338,8 @@ fn normalize_metric_name(name: String) -> String:
     # to the result string recopied everything accumulated so far, which
     # made normalizing quadratic in the name.
     mut parts: List[String] := []
-    mut i := 0
-    while i < name.len():
+    for i in 0..name.len():
         parts.push(metric_name_char(name[i]))
-        i += 1
     out := parts.join("")
     if out == "":
         return "metric"
@@ -362,10 +354,8 @@ fn new_series(key: String, bare: String, pairs: List[String]) -> Series:
 
 fn new_bucket_cells(count: Int) -> List[AtomicInt]:
     mut cells: List[AtomicInt] := []
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         cells.push(AtomicInt(0))
-        i += 1
     return cells
 
 fn new_hist_series(key: String, bare: String, pairs: List[String], bounds: List[Float]) -> HistSeries:
@@ -385,10 +375,8 @@ fn histogram_instrument(found: HistSeries) -> Histogram:
 # _count line.
 fn observed_total(buckets: List[AtomicInt], overflow: AtomicInt) -> Int:
     mut total := overflow.load()
-    mut i := 0
-    while i < buckets.len():
+    for i in 0..buckets.len():
         total = total + buckets[i].load()
-        i += 1
     return total
 
 # find or create a counter series and hand back an instrument bound to its cell.
@@ -504,11 +492,9 @@ fn histogram_series_for(shard: Int, key: String, bare: String, pairs: List[Strin
 fn same_bounds(a: List[Float], b: List[Float]) -> Bool:
     if a.len() != b.len():
         return false
-    mut i := 0
-    while i < a.len():
+    for i in 0..a.len():
         if a[i] != b[i]:
             return false
-        i += 1
     return true
 
 # --- the whole-registry walk ---------------------------------------------
@@ -565,8 +551,7 @@ fn registry_view() -> RegistryView:
     return view
 
 fn fill_view(view: RegistryView) holding shard_mu:
-    mut shard := 0
-    while shard < REGISTRY_SHARDS:
+    for shard in 0..REGISTRY_SHARDS:
         for key in counter_series[shard]:
             view.counters.insert(key, counter_series[shard][key])
         for key in gauge_series[shard]:
@@ -577,7 +562,6 @@ fn fill_view(view: RegistryView) holding shard_mu:
             view.descriptions.insert(bare, metric_descriptions[shard][bare])
         for bare in metric_units[shard]:
             view.units.insert(bare, metric_units[shard][bare])
-        shard += 1
 
 # which value map holds this series key, with the same precedence the
 # single-map version had: a name registered as two kinds renders as the first
@@ -624,15 +608,13 @@ pub fn reset():
     walk_all_shards(0, WALK_RESET, RegistryView([], {}, {}, {}, {}, {}))
 
 fn clear_registry() holding shard_mu:
-    mut shard := 0
-    while shard < REGISTRY_SHARDS:
+    for shard in 0..REGISTRY_SHARDS:
         counter_series[shard].clear()
         gauge_series[shard].clear()
         histogram_series[shard].clear()
         metric_descriptions[shard].clear()
         metric_units[shard].clear()
         histogram_bucket_defs[shard].clear()
-        shard += 1
     registry_epoch.store(registry_epoch.load() + 1)
 
 # create or reopen a counter by name.
@@ -740,12 +722,10 @@ impl Histogram:
         atomic_add_float(self.sum, value)
         atomic_min_float(self.lo, value)
         atomic_max_float(self.hi, value)
-        mut i := 0
-        while i < self.bounds.len():
+        for i in 0..self.bounds.len():
             if value <= self.bounds[i]:
                 atomic_add_int(self.buckets[i], 1)
                 return
-            i += 1
         atomic_add_int(self.overflow, 1)
 
     # choose this histogram's bucket boundaries (upper bounds, ascending). set it
@@ -828,17 +808,15 @@ fn append_pair(pairs: List[String], k: String, v: String) -> List[String]:
 fn render_histogram_lines(h: HistSeries) -> List[String]:
     mut lines: List[String] := []
     mut running := 0
-    mut i := 0
-    while i < h.bounds.len():
+    for i in 0..h.bounds.len():
         running = running + h.buckets[i].load()
         le := append_pair(h.pairs, "le", render_value(h.bounds[i]))
-        lines.push(h.bare + "_bucket" + label_suffix(le) + " " + running.to_string())
-        i += 1
+        lines.push("{h.bare}_bucket{label_suffix(le)} {running}")
     observed := running + h.overflow.load()
     inf := append_pair(h.pairs, "le", "+Inf")
-    lines.push(h.bare + "_bucket" + label_suffix(inf) + " " + observed.to_string())
+    lines.push("{h.bare}_bucket{label_suffix(inf)} {observed}")
     suffix := label_suffix(h.pairs)
-    lines.push(h.bare + "_count" + suffix + " " + observed.to_string())
+    lines.push("{h.bare}_count{suffix} {observed}")
     lines.push(h.bare + "_sum" + suffix + " " + render_value(float_from_bits(h.sum.load())))
     if observed > 0:
         lines.push(h.bare + "_min" + suffix + " " + render_value(float_from_bits(h.lo.load())))
@@ -900,11 +878,9 @@ pub struct MetricSample:
 fn cumulative_buckets(h: HistSeries) -> List[Int]:
     mut out: List[Int] := []
     mut running := 0
-    mut i := 0
-    while i < h.bounds.len():
+    for i in 0..h.bounds.len():
         running = running + h.buckets[i].load()
         out.push(running)
-        i += 1
     return out
 
 fn histogram_sample(h: HistSeries, desc: String, unit: String) -> MetricSample:
@@ -976,18 +952,14 @@ test "metrics histograms export bucketed text":
 
 fn stress_counter(name: String, times: Int) -> Int:
     c := counter(name)
-    mut i := 0
-    while i < times:
+    for i in 0..times:
         c.inc()
-        i += 1
     return times
 
 fn stress_histogram(name: String, times: Int) -> Int:
     h := histogram(name)
-    mut i := 0
-    while i < times:
+    for i in 0..times:
         h.observe(7.0)
-        i += 1
     return times
 
 test "metrics stay exact under concurrent updates":
@@ -1339,10 +1311,8 @@ test "a scrape taken while a histogram is written is never incoherent":
 
 fn stress_gauge(name: String, times: Int) -> Int:
     g := gauge(name)
-    mut i := 0
-    while i < times:
+    for i in 0..times:
         g.add(1.0)
-        i += 1
     return times
 
 test "concurrent gauge adds are not lost":

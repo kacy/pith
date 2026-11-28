@@ -290,7 +290,7 @@ fn header_algorithm(header: String) -> String!:
 # that dispatches on the header hands them a valid token.
 fn open_token(token: String, expected_alg: String) -> Parts!:
     if token.len() == 0 or token.len() > MAX_TOKEN_LEN:
-        fail "token is empty or longer than " + MAX_TOKEN_LEN.to_string() + " bytes"
+        fail "token is empty or longer than {MAX_TOKEN_LEN} bytes"
 
     fields := strings.split_n(token, ".", MAX_FIELDS)
     if fields.len() != 3:
@@ -354,11 +354,9 @@ fn audience_matches(root: Int, wanted: String) -> Bool!:
     count := json.array_len(node)
     if count > MAX_AUDIENCE_ENTRIES:
         fail "token audience list is too long"
-    mut i := 0
-    while i < count:
+    for i in 0..count:
         if json.get_string(json.array_get(node, i)) == wanted:
             return true
-        i += 1
     return false
 
 fn check_claims(claims: String, options: Options) -> Bool!:
@@ -400,7 +398,7 @@ fn check_claims(claims: String, options: Options) -> Bool!:
 # minting a token nobody can verify is a bug worth catching at the source.
 fn check_claims_document(claims: String) -> Bool!:
     if claims.len() == 0 or claims.len() > MAX_TOKEN_LEN:
-        fail "claims json is empty or longer than " + MAX_TOKEN_LEN.to_string() + " bytes"
+        fail "claims json is empty or longer than {MAX_TOKEN_LEN} bytes"
     scope := json.open_scope()
     defer json.close_scope(scope)
     root := json.parse(claims)
@@ -531,7 +529,7 @@ fn der_unsigned_integer(value: Bytes) -> Bytes:
 # the two have to be re-wrapped.
 fn ecdsa_der_signature(raw: Bytes, half: Int) -> Bytes!:
     if raw.len() != half * 2:
-        fail "an ecdsa jws signature must be " + (half * 2).to_string() + " bytes"
+        fail "an ecdsa jws signature must be {half * 2} bytes"
     body := der_unsigned_integer(raw.slice(0, half)).concat(der_unsigned_integer(raw.slice(half, raw.len())))
     # two p-256 integers never reach the 128 bytes that would need der's long
     # length form, so the single-byte length below is always enough.
@@ -689,9 +687,7 @@ fn tamper_segment(token: String, which: Int) -> String:
     for field, i in strings.split_n(token, ".", MAX_FIELDS):
         mut part := field
         if i == which:
-            mut swapped := "A"
-            if field[0] == "A":
-                swapped = "B"
+            swapped := if field[0] == "A": "B" else: "A"
             part = swapped + field.substring(1, field.len())
         if i > 0:
             out = out + "."
@@ -714,12 +710,10 @@ test "a tampered token does not verify, whichever segment was touched":
     # attacker rewrites to change the algorithm — never tampered with at all.
     # each segment fails for its own reason, and each reason is named.
     reasons := ["token header is not a json object", "token signature does not verify", "token signature does not verify"]
-    mut which := 0
-    while which < reasons.len():
+    for which in 0..reasons.len():
         forged := tamper_segment(token, which)
         assert(forged != token)
         assert_token_refused(forged, reasons[which])
-        which += 1
 
     # and a segment replaced wholesale rather than nudged: real claims, honestly
     # encoded, saying something their signature never covered.
@@ -809,7 +803,7 @@ test "signing refuses claims that are not a bounded json object":
     while i <= MAX_CLAIMS:
         if i > 0:
             big = big + ","
-        big = big + "\"k" + i.to_string() + "\":1"
+        big = "{big}\"k{i}\":1"
         i += 1
     assert(sign_hs256(big + "}}", secret()).is_err)
 

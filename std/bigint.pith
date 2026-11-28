@@ -182,12 +182,10 @@ pub fn trailing_zeros(value: BigInt) -> Int:
     if value.limbs.len() == 0:
         return int_trailing_zeros(value.small)
     mut count := 0
-    mut index := 0
-    while index < value.limbs.len():
+    for index in 0..value.limbs.len():
         if value.limbs[index] != 0:
             return count + int_trailing_zeros(value.limbs[index])
         count = count + BIGINT_BASE_DIGITS
-        index += 1
     return count
 
 # --- comparison ---
@@ -542,10 +540,8 @@ fn split_magnitude(value: Int) -> List[Int]:
 # a list of `count` zero limbs.
 fn zeros(count: Int) -> List[Int]:
     mut out: List[Int] := []
-    mut index := 0
-    while index < count:
+    for index in 0..count:
         out.push(0)
-        index += 1
     return out
 
 # --- internals: magnitude arithmetic ---
@@ -626,8 +622,7 @@ fn add_limbs(left: List[Int], right: List[Int]) -> List[Int]:
 fn sub_limbs(left: List[Int], right: List[Int]) -> List[Int]:
     mut out: List[Int] := []
     mut borrow := 0
-    mut index := 0
-    while index < left.len():
+    for index in 0..left.len():
         mut digit := left[index] - borrow
         if index < right.len():
             digit = digit - right[index]
@@ -637,7 +632,6 @@ fn sub_limbs(left: List[Int], right: List[Int]) -> List[Int]:
         else:
             borrow = 0
         out.push(digit)
-        index += 1
     return out
 
 # schoolbook multiplication. the accumulator peaks at
@@ -645,8 +639,7 @@ fn sub_limbs(left: List[Int], right: List[Int]) -> List[Int]:
 # signed 64-bit Int with room to spare.
 fn mul_limbs_schoolbook(left: List[Int], right: List[Int]) -> List[Int]:
     mut out := zeros(left.len() + right.len())
-    mut i := 0
-    while i < left.len():
+    for i in 0..left.len():
         multiplier := left[i]
         if multiplier != 0:
             mut carry := 0
@@ -662,7 +655,6 @@ fn mul_limbs_schoolbook(left: List[Int], right: List[Int]) -> List[Int]:
                 out[k] = current % BIGINT_BASE
                 carry = current / BIGINT_BASE
                 k += 1
-        i += 1
     return out
 
 # below this many limbs in the shorter operand the schoolbook loop wins: the
@@ -827,22 +819,18 @@ fn divmod_limbs(dividend: List[Int], divisor: List[Int]) -> LimbPair:
             working[position + width] = top + BIGINT_BASE
             estimate -= 1
             mut add_carry := 0
-            mut back := 0
-            while back < width:
+            for back in 0..width:
                 total := working[back + position] + scaled_divisor[back] + add_carry
                 working[back + position] = total % BIGINT_BASE
                 add_carry = total / BIGINT_BASE
-                back += 1
             working[position + width] = (working[position + width] + add_carry) % BIGINT_BASE
         else:
             working[position + width] = top
         quotient[position] = estimate
         position -= 1
     mut scaled_remainder: List[Int] := []
-    mut index := 0
-    while index < width:
+    for index in 0..width:
         scaled_remainder.push(working[index])
-        index += 1
     remainder := divmod_limb(scaled_remainder, scale).quotient
     return LimbPair(quotient: quotient, remainder: remainder)
 

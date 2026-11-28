@@ -271,8 +271,7 @@ fn is_path(path: String) -> Bool:
     if path == "":
         return false
     mut segment_length := 0
-    mut position := 0
-    while position < path.len():
+    for position in 0..path.len():
         byte := ord(path[position])
         if byte == 46:
             if segment_length == 0:
@@ -284,7 +283,6 @@ fn is_path(path: String) -> Bool:
             if not letter and not digit and byte != 95:
                 return false
             segment_length += 1
-        position += 1
     return segment_length > 0
 
 fn node_text(text: String, offset: Int) -> Node:
@@ -429,14 +427,12 @@ fn after_tag(tag: String, closing: Bool) -> HtmlState:
 fn ascii_matches_lower(text: String, start: Int, lower: String) -> Bool:
     if start < 0 or start + lower.len() > text.len():
         return false
-    mut k := 0
-    while k < lower.len():
+    for k in 0..lower.len():
         mut b := ord(text[start + k])
         if b >= 65 and b <= 90:
             b = b + 32
         if b != ord(lower[k]):
             return false
-        k += 1
     return true
 
 # appendable lowercase token for a tag or attribute name byte; non-ascii bytes map to
@@ -678,8 +674,7 @@ fn merge_states(a: HtmlState, b: HtmlState, offset: Int) -> HtmlState!TemplateEr
 fn escape_unquoted(input: String) -> String:
     mut parts: List[String] := []
     mut copied := 0
-    mut position := 0
-    while position < input.len():
+    for position in 0..input.len():
         byte := ord(input[position])
         plain := byte >= 128 or is_letter(byte) or (byte >= 48 and byte <= 57) or byte == 45 or byte == 95 or byte == 46
         if not plain:
@@ -687,7 +682,6 @@ fn escape_unquoted(input: String) -> String:
                 parts.push(input.substring(copied, position))
             parts.push("&#{byte};")
             copied = position + 1
-        position += 1
     if copied == 0:
         return input
     if copied < input.len():
@@ -963,11 +957,9 @@ pub fn load_in(dir: String, name: String) -> Template!TemplateError:
         fail TemplateError("template name '{name}' may not contain a path separator", 0)
     if name.starts_with("."):
         fail TemplateError("template name '{name}' may not start with '.'", 0)
-    mut position := 0
-    while position < name.len():
+    for position in 0..name.len():
         if ord(name[position]) < 32:
             fail TemplateError("template name contains a control character", 0)
-        position += 1
     mut prefix := dir
     if not prefix.ends_with("/"):
         prefix = prefix + "/"
@@ -1036,19 +1028,15 @@ fn truthy(handle: Int) -> Bool:
 # never leave a stale binding behind.
 fn extend_names(names: List[String], name: String) -> List[String]:
     mut out: List[String] := []
-    mut index := 0
-    while index < names.len():
+    for index in 0..names.len():
         out.push(names[index])
-        index += 1
     out.push(name)
     return out
 
 fn extend_values(values: List[Int], value: Int) -> List[Int]:
     mut out: List[Int] := []
-    mut index := 0
-    while index < values.len():
+    for index in 0..values.len():
         out.push(values[index])
-        index += 1
     out.push(value)
     return out
 
@@ -1076,10 +1064,8 @@ fn flush_url_attr(out: RenderOut):
         if full_url != "" and html.safe_url(full_url) != full_url:
             keep = false
     if keep:
-        mut i := 0
-        while i < out.url_rendered.len():
+        for i in 0..out.url_rendered.len():
             out.parts.push(out.url_rendered[i])
-            i += 1
     elif out.url_unquoted:
         out.parts.push(escape_unquoted("about:blank"))
     else:
@@ -1152,9 +1138,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
             if node.negate:
                 taken = not taken
             if taken:
-                mut body_end := node.close
-                if node.alt >= 0:
-                    body_end = node.alt
+                body_end := if node.alt >= 0: node.alt else: node.close
                 render_range(t, index + 1, body_end, root, names, values, out)!
             elif node.alt >= 0:
                 render_range(t, node.alt + 1, node.close, root, names, values, out)!
@@ -1162,12 +1146,10 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
         elif node.kind == NODE_FOR:
             items := resolve(root, names, values, node.path)
             count := json.array_len(items)
-            mut item_index := 0
-            while item_index < count:
+            for item_index in 0..count:
                 inner_names := extend_names(names, node.name)
                 inner_values := extend_values(values, json.array_get(items, item_index))
                 render_range(t, index + 1, node.close, root, inner_names, inner_values, out)!
-                item_index += 1
             index = node.close + 1
         else:
             index += 1

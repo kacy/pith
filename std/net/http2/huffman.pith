@@ -300,11 +300,9 @@ decode_map: Map[Int, Int] := build_decode_map()
 fn build_decode_map() -> Map[Int, Int]:
     table := huff_table
     mut built: Map[Int, Int] := {}
-    mut i := 0
-    while i < table.len():
+    for i in 0..table.len():
         entry := table[i]
         built.insert(decode_key(entry.length, entry.code), i)
-        i += 1
     return built
 
 # a low bit mask of `n` ones (0 for n == 0).
@@ -324,8 +322,7 @@ pub fn encode(input: Bytes) -> Bytes:
     out := bytes.buffer()
     mut acc := 0
     mut nbits := 0
-    mut i := 0
-    while i < input.len():
+    for i in 0..input.len():
         entry := table[input[i]]
         acc = bits.bor(bits.shl(acc, entry.length), entry.code)
         nbits = nbits + entry.length
@@ -333,7 +330,6 @@ pub fn encode(input: Bytes) -> Bytes:
             nbits = nbits - 8
             out.write_byte(bits.band(bits.shr(acc, nbits), 255)) catch 0
         acc = bits.band(acc, low_mask(nbits))
-        i += 1
     if nbits > 0:
         pad := 8 - nbits
         final := bits.bor(bits.shl(acc, pad), low_mask(pad))
@@ -347,10 +343,8 @@ pub fn encode(input: Bytes) -> Bytes:
 pub fn encoded_length(input: Bytes) -> Int:
     table := huff_table
     mut total_bits := 0
-    mut i := 0
-    while i < input.len():
+    for i in 0..input.len():
         total_bits = total_bits + table[input[i]].length
-        i += 1
     return (total_bits + 7) / 8
 
 # huffman-decode bytes, rejecting a whole EOS symbol and malformed padding.
@@ -358,8 +352,7 @@ pub fn decode(input: Bytes) -> Bytes!:
     out := bytes.buffer()
     mut code := 0
     mut length := 0
-    mut i := 0
-    while i < input.len():
+    for i in 0..input.len():
         byte := input[i]
         mut bit := 7
         while bit >= 0:
@@ -378,7 +371,6 @@ pub fn decode(input: Bytes) -> Bytes!:
                 code = 0
                 length = 0
             bit -= 1
-        i += 1
     if length >= 8:
         out.free()
         fail "huffman padding is too long"

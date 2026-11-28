@@ -1,0 +1,345 @@
+# checker_tables.pith — shared cross-pass lookup tables for semantic analysis
+#
+# holds the core tables populated during Pass 1/2 of `checker.pith` and read
+# by sibling passes (`checker_guards.pith`, `checker_equality.pith`,
+# `sharing_*.pith`, `ir_*.pith`, and LSP tooling):
+#   - expression_type_cache (AST node -> resolved TypeId)
+#   - definition_of (use-site AST node -> declaration AST node)
+#   - struct/enum instance declarations and module-ownership maps
+#   - interface declaration index and impl-set membership
+#
+# keeping these in a lower module lets `checker_guards.pith` and
+# `checker_equality.pith` live cleanly outside `checker.pith` with an acyclic
+# import graph and a single atomic snapshot (`CheckerTablesSnapshot`).
+
+from ast import Node, get_node, strip_generic_params
+from checker_interfaces import has_interface_declaration
+from std.collections import copy_list, copy_map
+from types import get_type_info, get_type_name, lookup_type_id, is_error_type, TID_ERR
+
+# expression type cache — populated by checker, queried by guards, sharing, IR, LSP
+mut expression_type_cache: Map[Int, Int] := {}
+# use-site -> declaration-node map, recorded as identifiers and calls resolve
+mut definition_of: Map[Int, Int] := {}
+
+# generic instance -> declaration node
+mut struct_instance_decl_idx: Map[Int, Int] := {}
+mut enum_instance_decl_idx: Map[Int, Int] := {}
+# mirror of generic struct instance tids and base names for interface implementer queries
+mut table_struct_instance_tids: List[Int] := []
+mut table_struct_instance_base_name: Map[Int, String] := {}
+
+# owning module paths for declarations (used for visibility, runtime buffers, generic drains)
+mut struct_decl_modules: Map[Int, String] := {}
+mut generic_declaration_modules: Map[Int, String] := {}
+mut impl_method_modules: Map[Int, String] := {}
+
+# impl set ("Type\tInterface" -> 1) and interface base name -> interface_decl node
+mut implementation_set: Map[String, Int] := {}
+mut interface_decl_index: Map[String, Int] := {}
+
+# ---------------------------------------------------------------
+# reset & snapshots
+# ---------------------------------------------------------------
+
+pub struct CheckerTablesSnapshot:
+    pub expression_type_cache: Map[Int, Int]
+    pub definition_of: Map[Int, Int]
+    pub struct_instance_decl_idx: Map[Int, Int]
+    pub enum_instance_decl_idx: Map[Int, Int]
+    pub struct_instance_tids: List[Int]
+    pub struct_instance_base_name: Map[Int, String]
+    pub struct_decl_modules: Map[Int, String]
+    pub generic_declaration_modules: Map[Int, String]
+    pub impl_method_modules: Map[Int, String]
+    pub implementation_set: Map[String, Int]
+    pub interface_decl_index: Map[String, Int]
+
+## clear every shared table in place for a fresh check run.
+pub fn reset_checker_tables():
+    expression_type_cache.clear()
+    definition_of.clear()
+    struct_instance_decl_idx.clear()
+    enum_instance_decl_idx.clear()
+    table_struct_instance_tids.clear()
+    table_struct_instance_base_name.clear()
+    struct_decl_modules.clear()
+    generic_declaration_modules.clear()
+    impl_method_modules.clear()
+    implementation_set.clear()
+    interface_decl_index.clear()
+
+pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
+    return CheckerTablesSnapshot(
+        expression_type_cache: copy_map(expression_type_cache),
+        definition_of: copy_map(definition_of),
+        struct_instance_decl_idx: copy_map(struct_instance_decl_idx),
+        enum_instance_decl_idx: copy_map(enum_instance_decl_idx),
+        struct_instance_tids: copy_list(table_struct_instance_tids),
+        struct_instance_base_name: copy_map(table_struct_instance_base_name),
+        struct_decl_modules: copy_map(struct_decl_modules),
+        generic_declaration_modules: copy_map(generic_declaration_modules),
+        impl_method_modules: copy_map(impl_method_modules),
+        implementation_set: copy_map(implementation_set),
+        interface_decl_index: copy_map(interface_decl_index))
+
+pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
+    expression_type_cache = copy_map(s.expression_type_cache)
+    definition_of = copy_map(s.definition_of)
+    struct_instance_decl_idx = copy_map(s.struct_instance_decl_idx)
+    enum_instance_decl_idx = copy_map(s.enum_instance_decl_idx)
+    table_struct_instance_tids = copy_list(s.struct_instance_tids)
+    table_struct_instance_base_name = copy_map(s.struct_instance_base_name)
+    struct_decl_modules = copy_map(s.struct_decl_modules)
+    generic_declaration_modules = copy_map(s.generic_declaration_modules)
+    impl_method_modules = copy_map(s.impl_method_modules)
+    implementation_set = copy_map(s.implementation_set)
+    interface_decl_index = copy_map(s.interface_decl_index)
+
+# ---------------------------------------------------------------
+# expression types & definitions
+# ---------------------------------------------------------------
+
+pub fn c_set_expr_type(node_idx: Int, tid: Int):
+    expression_type_cache.insert(node_idx, tid)
+
+pub fn c_has_expr_type(node_idx: Int) -> Bool:
+    return expression_type_cache.contains_key(node_idx)
+
+## look up cached expression type (returns TID_ERR if not found).
+pub fn c_get_expr_type(node_idx: Int) -> Int:
+    if expression_type_cache.contains_key(node_idx):
+        return expression_type_cache[node_idx]
+    return TID_ERR
+
+## the type a pattern node matches against, or -1 when none was recorded.
+pub fn c_pattern_type(pat_idx: Int) -> Int:
+    if expression_type_cache.contains_key(pat_idx):
+        return expression_type_cache[pat_idx]
+    return 0 - 1
+
+## swap expression_type_cache for a fresh map and return the previous one
+## (used while walking a generic body specialization).
+pub fn swap_expression_type_cache_fresh() -> Map[Int, Int]:
+    saved := expression_type_cache
+    expression_type_cache = {}
+    return saved
+
+pub fn restore_expression_type_cache(saved: Map[Int, Int]):
+    expression_type_cache = saved
+
+## the recorded use-site -> declaration-node map.
+pub fn get_definition_of() -> Map[Int, Int]:
+    return definition_of
+
+pub fn definition_of_contains(idx: Int) -> Bool:
+    return definition_of.contains_key(idx)
+
+pub fn definition_of_get(idx: Int) -> Int:
+    return definition_of[idx]
+
+## record a use-site -> declaration-node pair (-1 on either side is ignored).
+pub fn record_definition(use_idx: Int, decl_idx: Int):
+    if use_idx >= 0 and decl_idx >= 0:
+        definition_of.insert(use_idx, decl_idx)
+
+## the declaration node a call or method call resolved to, or -1.
+pub fn called_declaration(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "call" and node.children.len() > 0 and definition_of.contains_key(node.children[0]):
+        return definition_of[node.children[0]]
+    if (node.kind == "call" or node.kind == "method_call") and definition_of.contains_key(idx):
+        return definition_of[idx]
+    return 0 - 1
+
+# ---------------------------------------------------------------
+# instance metadata & declaration module ownership
+# ---------------------------------------------------------------
+
+pub fn register_struct_instance_meta(tid: Int, decl_idx: Int, base_name: String):
+    struct_instance_decl_idx.insert(tid, decl_idx)
+    table_struct_instance_tids.push(tid)
+    table_struct_instance_base_name.insert(tid, base_name)
+
+pub fn struct_instance_decl_of(tid: Int) -> Int:
+    if struct_instance_decl_idx.contains_key(tid):
+        return struct_instance_decl_idx[tid]
+    return 0 - 1
+
+pub fn register_enum_instance_decl(tid: Int, decl_idx: Int):
+    enum_instance_decl_idx.insert(tid, decl_idx)
+
+pub fn enum_instance_decl_of(tid: Int) -> Int:
+    if enum_instance_decl_idx.contains_key(tid):
+        return enum_instance_decl_idx[tid]
+    return 0 - 1
+
+pub fn register_struct_decl_module(tid: Int, module_path: String):
+    struct_decl_modules.insert(tid, module_path)
+
+pub fn register_generic_decl_module(decl_idx: Int, module_path: String):
+    generic_declaration_modules.insert(decl_idx, module_path)
+
+pub fn generic_decl_module_of(decl_idx: Int) -> String:
+    if generic_declaration_modules.contains_key(decl_idx):
+        return generic_declaration_modules[decl_idx]
+    return ""
+
+pub fn has_generic_decl_module(decl_idx: Int) -> Bool:
+    return generic_declaration_modules.contains_key(decl_idx)
+
+pub fn register_impl_method_module(method_idx: Int, module_path: String):
+    impl_method_modules.insert(method_idx, module_path)
+
+pub fn declaration_module(decl_idx: Int) -> String:
+    if generic_declaration_modules.contains_key(decl_idx):
+        return generic_declaration_modules[decl_idx]
+    if impl_method_modules.contains_key(decl_idx):
+        return impl_method_modules[decl_idx]
+    return ""
+
+## the module that declared a struct, or "" for the root file or when unknown.
+pub fn struct_declared_module(tid: Int) -> String:
+    if struct_decl_modules.contains_key(tid):
+        return struct_decl_modules[tid]
+    if struct_instance_decl_idx.contains_key(tid):
+        return declaration_module(struct_instance_decl_idx[tid])
+    return ""
+
+## std.bytes's buffers keep runtime memory behind a private Int handle.
+pub fn is_runtime_buffer_type(tid: Int) -> Bool:
+    name := get_type_info(tid).name
+    return (name == "ByteBuffer" or name == "ByteArray") and struct_declared_module(tid) == "std.bytes"
+
+## the key a field write is recorded under: the struct's type id, or the
+## declaration for an instance of a generic struct, so a write through any
+## instance counts for all of them.
+pub fn field_write_key(tid: Int, fname: String) -> String:
+    if struct_instance_decl_idx.contains_key(tid):
+        return "d" + struct_instance_decl_idx[tid].to_string() + "." + fname
+    return tid.to_string() + "." + fname
+
+# ---------------------------------------------------------------
+# interfaces & impl membership
+# ---------------------------------------------------------------
+
+pub fn register_interface_decl_node(base_name: String, node_idx: Int):
+    interface_decl_index.insert(base_name, node_idx)
+
+pub fn interface_declaration_node(name: String) -> Int:
+    base := strip_generic_params(name)
+    if interface_decl_index.contains_key(base):
+        return interface_decl_index[base]
+    return 0 - 1
+
+pub fn register_implementation(key: String):
+    implementation_set.insert(key, 1)
+
+pub fn has_implementation_key(key: String) -> Bool:
+    return implementation_set.contains_key(key)
+
+pub fn declaration_has_generic_params(node: Node) -> Bool:
+    for child in node.children:
+        cn := get_node(child)
+        if cn.kind == "generic_param":
+            return true
+    return false
+
+## whether a type id is an interface's zero-field marker struct.
+pub fn is_interface_type(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    return info.kind == "struct" and info.fields.len() == 0 and has_interface_declaration(info.name)
+
+## why an interface cannot be a value type, or "" when it can.
+pub fn interface_value_blocker(name: String) -> String:
+    decl := interface_declaration_node(name)
+    if decl < 0:
+        return ""
+    node := get_node(decl)
+    for child in node.children:
+        cn := get_node(child)
+        if cn.kind == "generic_param":
+            return "it has type parameters"
+        if cn.kind == "assoc_type":
+            return "it has an associated type '" + cn.value + "'"
+        if (cn.kind == "fn_sig" or cn.kind == "fn_decl") and declaration_has_generic_params(cn):
+            return "its method '" + cn.value + "' has type parameters"
+    return ""
+
+## whether a type id is an interface usable as a value type.
+pub fn is_interface_value_type(tid: Int) -> Bool:
+    return is_interface_type(tid) and interface_value_blocker(get_type_info(tid).name).len() == 0
+
+## the types with an impl of the interface named `iface_name`, by type id.
+pub fn interface_implementer_tids(iface_name: String) -> List[Int]:
+    mut tids: List[Int] := []
+    base := strip_generic_params(iface_name)
+    for key in implementation_set.keys():
+        parts := key.split(chr(9))
+        if parts.len() != 2:
+            continue
+        named := parts[1]
+        if named != base and not named.ends_with("." + base):
+            continue
+        impl_target := parts[0]
+        tid := lookup_type_id(impl_target)
+        if tid >= 0:
+            if not tids.contains(tid):
+                tids.push(tid)
+        else:
+            target_has_dot := impl_target.contains(".")
+            for inst_tid in table_struct_instance_tids:
+                if table_struct_instance_base_name.contains_key(inst_tid):
+                    inst_base := table_struct_instance_base_name[inst_tid]
+                    mut matches := inst_base == impl_target
+                    if not matches and not target_has_dot:
+                        matches = strip_generic_params(inst_base) == impl_target
+                    if matches and not tids.contains(inst_tid):
+                        tids.push(inst_tid)
+    return tids
+
+## the struct types an interface value type may hold, or [] for any other type.
+pub fn interface_value_implementers(tid: Int) -> List[Int]:
+    if tid < 0 or is_error_type(tid) or not is_interface_value_type(tid):
+        mut none_found: List[Int] := []
+        return none_found
+    return interface_implementer_tids(get_type_info(tid).name)
+
+# ---------------------------------------------------------------
+# pure integer & tid-list codecs
+# ---------------------------------------------------------------
+
+## the non-negative decimal integer a string spells, or -1 when it is empty
+## or holds anything but digits.
+pub fn parse_integer_string(s: String) -> Int:
+    if s.len() == 0:
+        return -1
+    mut result := 0
+    mut i := 0
+    while i < s.len():
+        digit := ord(s[i]) - 48
+        if digit < 0 or digit > 9:
+            return -1
+        if result > (9223372036854775807 - digit) / 10:
+            return 9223372036854775807
+        result = result * 10 + digit
+        i = i + 1
+    return result
+
+pub fn encode_tid_list(tids: List[Int]) -> String:
+    mut parts: List[String] := []
+    for tid in tids:
+        parts.push(tid.to_string())
+    return parts.join(",")
+
+## split a comma-separated list of type ids back into a List[Int].
+pub fn decode_tid_list(s: String) -> List[Int]:
+    mut tids: List[Int] := []
+    if s.len() == 0:
+        return tids
+    parts := s.split(",")
+    for part in parts:
+        tids.push(parse_integer_string(part))
+    return tids

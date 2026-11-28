@@ -1,0 +1,296 @@
+# program_graph.pith — whole-program function & call-target index
+#
+# builds the program-wide function table, import-alias edges, and call-target
+# resolution helpers once per check/lint run so sharing_globals,
+# sharing_closures, and sharing_alias share a single ProgramFns graph instead
+# of re-walking every module AST four times.
+
+from ast import Node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
+from checker_tables import c_get_expr_type, called_declaration, get_definition_of
+from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
+from driver import get_resolved_module_path
+from types import get_type_info, get_type_name, is_error_type
+
+# the kinds of type with no pith methods of their own
+pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
+
+# the methods that store an argument into the collection they are called on
+pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,"
+
+# the declaration kinds a name can resolve to that hold no value of their own
+pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
+
+# the program's functions, for the spawn search and sharing passes. `nodes[k]`
+# is a function's declaration node and `modules[k]` the index of its module in
+# the roots list. a free function is found by module and name, a method by its
+# declaration node, which the checker hands back for a typed receiver, or by
+# name alone when the receiver's type does not say whose method it is.
+pub struct ProgramFns:
+    pub nodes: List[Int]
+    pub modules: List[Int]
+    pub free_fns: Map[String, Int]
+    pub methods_by_name: Map[String, List[Int]]
+    pub aliases: Map[String, Int]
+    pub from_names: Map[String, Int]
+    pub module_of: Map[Int, Int]
+    pub defs: Map[Int, Int]
+
+## build the whole-program function, method, and import index once for `roots`.
+pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of())
+    for r, i in roots:
+        collect_functions(r, i, false, fns)
+    record_imports(roots, fns)
+    return fns
+
+## whether any module in `roots` contains a `spawn` expression.
+pub fn program_has_spawn(roots: List[Int]) -> Bool:
+    for r in roots:
+        if first_spawn(r) >= 0:
+            return true
+    return false
+
+## where the program reaches a spawn, as "file:line", or "": from the entry
+## module's (roots[0]) functions, or from any module's top level, whose
+## globals are built when the program starts. reuses a prebuilt ProgramFns.
+pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
+    # a depth-first search. a function's calls are resolved only when the
+    # search reaches it, and the search ends at the first spawn, so a
+    # function visited without one cannot reach one.
+    mut visited: Map[Int, Bool] := {}
+    for r, module in roots:
+        for child in get_node(r).children:
+            top := unwrap_pub(child)
+            kind := get_node(top).kind
+            if kind == "fn_decl" or kind == "impl_decl" or kind == "test_decl":
+                continue
+            mut targets: List[Int] := []
+            found := collect_call_targets(top, module, fns, targets)
+            if found >= 0:
+                return files[module] + ":" + get_node(found).line.to_string()
+            for target in targets:
+                reached := spawn_reached_from(target, fns, files, visited)
+                if reached != "":
+                    return reached
+    for idx, k in fns.nodes:
+        if fns.modules[k] == 0:
+            found := spawn_reached_from(idx, fns, files, visited)
+            if found != "":
+                return found
+    return ""
+
+# where a function reaches a spawn, as "file:line", or "" when it does not or
+# the search has already been through it
+fn spawn_reached_from(idx: Int, fns: ProgramFns, files: List[String], visited: Map[Int, Bool]) -> String:
+    if visited.contains_key(idx):
+        return ""
+    visited.insert(idx, true)
+    module := fns.module_of[idx]
+    mut targets: List[Int] := []
+    found := collect_call_targets(idx, module, fns, targets)
+    if found >= 0:
+        return files[module] + ":" + get_node(found).line.to_string()
+    for target in targets:
+        reached := spawn_reached_from(target, fns, files, visited)
+        if reached != "":
+            return reached
+    return ""
+
+# every function and method declared under a module root, and every test
+fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
+    node := get_node(idx)
+    if node.kind == "fn_decl" or node.kind == "test_decl":
+        fns.nodes.push(idx)
+        fns.modules.push(module)
+        fns.module_of.insert(idx, module)
+        if node.kind == "fn_decl" and in_impl:
+            mut same: List[Int] := []
+            if fns.methods_by_name.contains_key(node.value):
+                same = fns.methods_by_name[node.value]
+            same.push(idx)
+            fns.methods_by_name.insert(node.value, same)
+        elif node.kind == "fn_decl":
+            fns.free_fns.insert(module.to_string() + "\t" + node.value, idx)
+        return
+    if node.kind == "module" or node.kind == "pub":
+        for child in node.children:
+            collect_functions(child, module, in_impl, fns)
+    if node.kind == "impl_decl":
+        for child in node.children:
+            collect_functions(child, module, true, fns)
+
+# each module's import aliases and `from` names, keyed by "module\tname",
+# pointing at the index of the module they name
+fn record_imports(roots: List[Int], fns: ProgramFns):
+    mut by_path: Map[String, Int] := {}
+    for r, i in roots:
+        path := get_resolved_module_path(r)
+        if path != "":
+            by_path.insert(path, i)
+    for r, i in roots:
+        for child in get_node(r).children:
+            spec := parse_import_spec(child)
+            if spec.kind == "" or not by_path.contains_key(spec.module_path):
+                continue
+            target := by_path[spec.module_path]
+            if spec.kind == "import":
+                fns.aliases.insert(i.to_string() + "\t" + spec.alias, target)
+            elif spec.kind == "from_import":
+                for name, j in spec.names:
+                    if j < spec.name_aliases.len() and spec.name_aliases[j].len() > 0:
+                        fns.aliases.insert(i.to_string() + "\t" + from_import_alias_receiver(spec.name_aliases[j]), target)
+                    else:
+                        fns.from_names.insert(i.to_string() + "\t" + name, target)
+
+## the functions a subtree in `module` calls, appended to `out`, and the first
+## spawn in it, or -1. the walk stops at a spawn, since then the calls no longer
+## matter.
+pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[Int]) -> Int:
+    node := get_node(idx)
+    if node.kind == "spawn":
+        return idx
+    resolve_call(idx, module, fns, out)
+    resolve_function_name(idx, module, fns, out)
+    for child in node.children:
+        found := collect_call_targets(child, module, fns, out)
+        if found >= 0:
+            return found
+    return 0 - 1
+
+## the functions a call or a method call in `module` may run, appended to `out`.
+pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
+    node := get_node(idx)
+    decl := called_declaration(idx)
+    if decl >= 0 and fns.module_of.contains_key(decl):
+        out.push(decl)
+    elif node.kind == "call" and node.children.len() > 0:
+        callee := get_node(node.children[0])
+        if callee.kind == "ident":
+            push_free_fn(module, callee.value, fns, out)
+            if fns.from_names.contains_key(module.to_string() + "\t" + callee.value):
+                push_free_fn(fns.from_names[module.to_string() + "\t" + callee.value], callee.value, fns, out)
+        elif callee.kind == "field_access" and callee.children.len() > 0:
+            push_module_call(module, callee.children[0], callee.value, fns, out)
+    elif node.kind == "method_call" and node.children.len() > 0:
+        if not push_module_call(module, node.children[0], node.value, fns, out):
+            push_method(node.children[0], node.value, fns, out)
+
+# a function named by a plain name or `alias.f`, called or not. a name the
+# checker resolved goes to its declaration; any other name that matches a
+# function of the module, a `from` import or an import alias counts too, so
+# a local that shadows a function only makes the search wider.
+fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
+    node := get_node(idx)
+    if node.kind == "ident":
+        if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]):
+            out.push(fns.defs[idx])
+        push_free_fn(module, node.value, fns, out)
+        key := module.to_string() + "\t" + node.value
+        if fns.from_names.contains_key(key):
+            push_free_fn(fns.from_names[key], node.value, fns, out)
+    elif node.kind == "field_access" and node.children.len() > 0:
+        if not push_module_call(module, node.children[0], node.value, fns, out):
+            # a method taken as a value
+            tid := c_get_expr_type(idx)
+            if not is_error_type(tid) and get_type_info(tid).kind == "function":
+                push_method(node.children[0], node.value, fns, out)
+
+fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
+    key := module.to_string() + "\t" + name
+    if fns.free_fns.contains_key(key):
+        out.push(fns.free_fns[key])
+
+# `alias.name(...)` with `alias` an import of `module`: push the function it
+# names and return true. false when the receiver is not an import alias.
+fn push_module_call(module: Int, receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int]) -> Bool:
+    receiver := get_node(receiver_idx)
+    if receiver.kind != "ident":
+        return false
+    key := module.to_string() + "\t" + receiver.value
+    if not fns.aliases.contains_key(key):
+        return false
+    push_free_fn(fns.aliases[key], name, fns, out)
+    return true
+
+# a method call: the declaration the receiver's type names, or every method
+# with this name when the type does not say. a builtin collection, channel or
+# task has no pith methods, so a call on one adds nothing.
+fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int]):
+    tid := c_get_expr_type(receiver_idx)
+    if not is_error_type(tid):
+        key := method_tid_key(tid, name)
+        if has_method_declaration(key):
+            out.push(get_method_declaration_index(key))
+            return
+        if BUILTIN_RECEIVER_KINDS.contains("," + get_type_info(tid).kind + ","):
+            return
+    if fns.methods_by_name.contains_key(name):
+        for m in fns.methods_by_name[name]:
+            out.push(m)
+
+# the first spawn under a node, or -1
+fn first_spawn(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "spawn":
+        return idx
+    for child in node.children:
+        found := first_spawn(child)
+        if found >= 0:
+            return found
+    return 0 - 1
+
+## the expression an argument node carries.
+pub fn arg_value(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "arg" and node.children.len() > 0:
+        return node.children[0]
+    return idx
+
+## whether a call goes through a function value: a closure or a function held
+## in a local, a parameter, a field or an element, rather than a named function.
+pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "call" or node.children.len() == 0:
+        return false
+    callee := node.children[0]
+    if get_node(callee).kind == "ident":
+        return defs.contains_key(callee) and get_node(defs[callee]).kind != "fn_decl"
+    if called_declaration(idx) >= 0:
+        return false
+    return get_type_info(c_get_expr_type(callee)).kind == "function"
+
+## whether a call builds a struct: its callee names the struct type it returns.
+pub fn is_struct_literal(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "call" or node.children.len() == 0:
+        return false
+    tid := c_get_expr_type(idx)
+    if is_error_type(tid) or get_type_info(tid).kind != "struct":
+        return false
+    callee := get_node(node.children[0])
+    name := strip_generic_params(get_type_name(tid))
+    return name == callee.value or name.ends_with("." + callee.value)
+
+## the parameter an argument binds: by name for a named argument, else by
+## position, or -1.
+pub fn param_for_arg(params: List[Int], arg: Int, pos: Int) -> Int:
+    an := get_node(arg)
+    if an.kind == "arg" and an.value != "":
+        for p in params:
+            if binding_name(get_node(p).value) == an.value:
+                return p
+        return 0 - 1
+    if pos < params.len():
+        return params[pos]
+    return 0 - 1
+
+## insert `idx` and every descendant node index into `out`.
+pub fn collect_subtree(idx: Int, out: Map[Int, Bool]):
+    out.insert(idx, true)
+    for child in get_node(idx).children:
+        collect_subtree(child, out)
+
+## the field a "f<key>" slot names.
+pub fn slot_field_name(slot: String) -> String:
+    parts := slot.split(".")
+    return parts[parts.len() - 1]

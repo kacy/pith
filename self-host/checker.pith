@@ -19,10 +19,16 @@
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE
 from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver
-from errors import Diagnostic, render_diagnostics_json
+from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, binding_name, strip_generic_params
+from errors import Diagnostic
 from lexer import int_literal_magnitude
-from checker_modules import module_generic_target_name, clean_import_part, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
+from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
+import checker_tables as ct
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_decl, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
+import checker_guards as cg
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, guard_of_value, path_is_held, require_held, check_guarded_field, locked_path_text, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, holds_shared_buffer_type
+from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
+from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import register_builtin_types, builtin_scope_id, set_builtin_scope_id
 from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
@@ -53,10 +59,6 @@ mut all_wildcard_import_sources: Map[String, List[String]] := {}
 mut current_checker_module_path: String := ""
 mut checked_module_paths: Map[String, Bool] := {}
 mut generic_inference_subst: Map[String, Int] := {}
-# active (a, b) type-id pairs inside types_structurally_equal so cyclic
-# self-referential or mutually recursive structs/enums terminate instead of
-# overflowing the stack (#1508).
-mut structural_eq_visiting: Map[String, Bool] := {}
 # the value expression the arm helper just typed, or -1 for a block arm or
 # an empty body. the match and select expression checkers read it straight
 # after each arm, so a branch can be recorded as widening into the optional
@@ -109,16 +111,6 @@ generic_body_spec_limit := 64
 # instead of overflowing the compiler/LSP stack.
 mut generic_type_inst_depth := 0
 generic_type_inst_max_depth := 32
-# each generic struct instance's declaration node, so a method walked
-# against the instance reads the type parameters off the declaration the
-# instance was built from — never a same-named declaration in another
-# module. and the module each impl method was registered from, so its body
-# is walked in that module's context.
-mut struct_instance_decl_idx: Map[Int, Int] := {}
-mut impl_method_modules: Map[Int, String] := {}
-# the module each non-generic struct was declared in; a generic instance
-# answers through its declaration instead
-mut struct_decl_modules: Map[Int, String] := {}
 mut signature_alias_tables: Map[String, Map[String, String]] := {}
 # per-module snapshots taken as each module is checked, so a generic body
 # one module declares can be walked during a later module's turn with the
@@ -165,9 +157,6 @@ pub mut generic_declaration_map: Map[String, Int] := {}
 # see generic_base_identity for how the ambiguous ones are told apart.
 mut generic_base_first_module: Map[String, String] := {}
 mut ambiguous_generic_bases: Map[String, Bool] := {}
-# the module each generic declaration was registered from, keyed by its AST
-# node index, so an instantiation can name the declaration it came from.
-mut generic_declaration_modules: Map[Int, String] := {}
 # the plain (non-generic) struct and enum names each module declares, keyed
 # "module<TAB>name", and the first module to declare each name. a module's
 # own plain type shadows a generic of the same name from another module
@@ -176,11 +165,6 @@ mut generic_declaration_modules: Map[Int, String] := {}
 mut module_plain_type_names: Map[String, Bool] := {}
 mut plain_type_first_module: Map[String, String] := {}
 mut checking_test_decl := false
-# impl set: "Type\tInterface" -> 1
-mut implementation_set: Map[String, Int] := {}
-# interface base name -> its interface_decl node index, so an impl can find
-# the interface's default methods (fn_decl members) to inherit.
-mut interface_decl_index: Map[String, Int] := {}
 # associated types: interface base name -> csv of declared type-member names.
 mut interface_assoc_types: Map[String, String] := {}
 # an impl's bindings, keyed "ConcreteType.Item" -> bound type TID.
@@ -205,7 +189,6 @@ pub mut struct_instance_type_args: Map[Int, String] := {}
 pub mut struct_instance_base_name: Map[Int, String] := {}
 mut enum_instance_type_args: Map[Int, String] := {}
 mut enum_instance_base_name: Map[Int, String] := {}
-mut enum_instance_decl_idx: Map[Int, Int] := {}
 # Pith's cross-module Map read is unreliable for iterating, so we also
 # maintain a parallel list of instance tids that callers can use to walk
 # every generic struct instantiation the program has registered.
@@ -215,11 +198,6 @@ pub mut struct_instance_tids: List[Int] := []
 # reference the struct's type parameters (T) without errors. dispatch
 # substitutes the real types later via resolve_type_with_substitution_map.
 mut suppress_unknown_type_for: Map[String, Int] := {}
-# expression type cache — populated by c_check_expr, queried by codegen
-pub mut expression_type_cache: Map[Int, Int] := {}
-# use-site -> declaration-node map, recorded as identifiers and calls
-# resolve, so editor tooling can answer go-to-definition
-mut definition_of: Map[Int, Int] := {}
 # receivers spelled like a module this file imports (`text` under
 # `import std.text as text`) that a local of the same name holds where they are
 # written: a parameter, a local, a loop variable, a payload binding or a lambda
@@ -229,37 +207,6 @@ mut definition_of: Map[Int, Int] := {}
 # emitter asks through c_ident_is_shadowed_alias.
 mut local_alias_receivers: Map[Int, Bool] := {}
 
-# the mutex paths held at the statement being checked: the function's
-# `holding` paths first, then the `locked` blocks around the statement,
-# innermost last. a nested block on a path already here would deadlock, since
-# a mutex is not reentrant. a closure body starts its own list.
-mut locked_paths: List[String] := []
-
-# "<struct type id>.<field>" -> the sibling field naming its guard mutex
-mut struct_field_guards: Map[String, String] := {}
-# "<struct type id>.<field>" for each field declared `frozen`
-mut struct_field_frozen: Map[String, Bool] := {}
-# weak fields, keyed like the frozen ones. a weak field's load and store are
-# each one step under the runtime's weak lock, so a task may reassign one
-# while another reads it, and the shared-field rule leaves them out.
-mut struct_field_weak: Map[String, Bool] := {}
-# the fields some code assigns after their struct is built (`x.f = v`,
-# `self.f += v`), keyed by field_write_key, with the first such site as
-# "file:line". a counted field not in here is settled: it holds the value it
-# was built with for good, so any task may read it.
-mut struct_field_writes: Map[String, String] := {}
-# values handed to another task, or carried out of a lock, whose type may reach
-# a reassigned field. whether one does depends on every module's writes, so
-# shared_field_errors judges them once the whole program is checked.
-mut shared_field_sites: List[SharedFieldSite] := []
-mut shared_field_site_seen: Map[String, Bool] := {}
-# names bound inside a `locked` block from a guarded value: a local, a loop
-# variable or a pattern binding, by declaration node, with the guarded name it
-# reads. the name reaches the guarded value for the rest of the block.
-mut guarded_aliases: Map[Int, String] := {}
-# whether a function returns one of its parameters, or a path through one, by
-# declaration node
-mut returns_parameter_cache: Map[Int, Bool] := {}
 # the types each node of a generic body took in the specializations the check
 # walked. a generic body keeps no expression types of its own, so the sharing
 # pass reads these to judge what the body shares with another task.
@@ -294,6 +241,33 @@ mut open_empty_literal_bindings: Map[Int, Int] := {}
 # the error type of the `catch err:` block being checked
 mut caught_error_type := TID_ERR
 
+# type-resolution recursion guard and active type node for error reporting
+mut type_resolve_depth := 0
+mut resolving_type_node := 0 - 1
+
+# module-level binding names and shadow-walk state (E266)
+mut c_module_global_names: List[String] := []
+mut c_shadow_seen_names: List[String] := []
+
+# drop-escape analysis memo and refusal reason
+mut drop_escape_reason: String := ""
+mut drop_escape_memo: Map[String, Int] := {}
+mut drop_escape_memo_reason: Map[String, String] := {}
+
+# per-function weak-binding and closure-capture tracking
+mut fn_bound_names: List[String] := []
+mut fn_weak_names: List[String] := []
+mut checker_lambda_depth := 0
+mut checker_lambda_scope := 0 - 1
+mut closure_capture_names: List[String] := []
+mut closure_capture_scopes: List[Int] := []
+mut closure_rebind_names: List[String] := []
+mut closure_rebind_nodes: List[Int] := []
+# a block-bodied lambda infers its return type from its return statements;
+# the sentinel makes the first return record instead of compare.
+TID_LAMBDA_INFER := 0 - 2
+mut lambda_inferred_return := 0 - 1
+
 # ---------------------------------------------------------------
 # initialization
 # ---------------------------------------------------------------
@@ -307,81 +281,85 @@ pub fn initialize_checker(file_path: String):
     initialize_type_table()
     reset_scope_arena()
     checker_reset_diagnostics(file_path)
-    method_type_map = {}
-    method_declared_kinds = {}
-    function_visibility_map = {}
     checker_methods_reset()
-    struct_field_default_nodes = {}
-    predeclared_type_ids = {}
-    generic_declaration_map = {}
-    generic_base_first_module = {}
-    ambiguous_generic_bases = {}
-    generic_declaration_modules = {}
-    module_plain_type_names = {}
-    plain_type_first_module = {}
     checker_interfaces_reset()
-    implementation_set = {}
-    interface_decl_index = {}
-    interface_assoc_types = {}
-    assoc_type_binding = {}
-    assoc_type_binding_node = {}
-    type_assoc_names = {}
-    active_assoc_bindings = {}
-    impl_interface_args = {}
-    struct_instance_type_args = {}
-    struct_instance_base_name = {}
-    enum_instance_type_args = {}
-    enum_instance_base_name = {}
-    enum_instance_decl_idx = {}
-    struct_instance_tids = []
-    suppress_unknown_type_for = {}
-    expression_type_cache = {}
-    definition_of = {}
-    local_alias_receivers = {}
-    struct_field_guards = {}
-    struct_field_frozen = {}
-    struct_field_weak = {}
-    struct_field_writes = {}
-    guarded_aliases = {}
-    returns_parameter_cache = {}
-    generic_node_tids = {}
+    ct.reset_checker_tables()
+    cg.reset_guard_state()
+    reset_equality_state()
+    method_type_map.clear()
+    method_declared_kinds.clear()
+    function_visibility_map.clear()
+    struct_field_default_nodes.clear()
+    predeclared_type_ids.clear()
+    generic_declaration_map.clear()
+    generic_base_first_module.clear()
+    ambiguous_generic_bases.clear()
+    module_plain_type_names.clear()
+    plain_type_first_module.clear()
+    interface_assoc_types.clear()
+    assoc_type_binding.clear()
+    assoc_type_binding_node.clear()
+    type_assoc_names.clear()
+    active_assoc_bindings.clear()
+    impl_interface_args.clear()
+    struct_instance_type_args.clear()
+    struct_instance_base_name.clear()
+    enum_instance_type_args.clear()
+    enum_instance_base_name.clear()
+    struct_instance_tids.clear()
+    suppress_unknown_type_for.clear()
+    local_alias_receivers.clear()
+    generic_node_tids.clear()
     recording_generic_types = false
-    shared_field_sites = []
-    shared_field_site_seen = {}
-    locked_paths = []
-    optional_widened_arguments = {}
-    result_widened_arguments = {}
-    interface_coercions = {}
-    literal_targets = {}
-    open_empty_literal_bindings = {}
-    module_aliases = {}
-    generic_named_import_entries = []
-    generic_wildcard_import_entries = []
-    generic_named_import_sources = {}
-    generic_wildcard_import_sources = {}
-    all_named_import_first_source = {}
-    all_wildcard_import_sources = {}
+    optional_widened_arguments.clear()
+    result_widened_arguments.clear()
+    interface_coercions.clear()
+    literal_targets.clear()
+    open_empty_literal_bindings.clear()
+    module_aliases.clear()
+    generic_named_import_entries.clear()
+    generic_wildcard_import_entries.clear()
+    generic_named_import_sources.clear()
+    generic_wildcard_import_sources.clear()
+    all_named_import_first_source.clear()
+    all_wildcard_import_sources.clear()
     current_checker_module_path = ""
-    checked_module_paths = {}
-    generic_inference_subst = {}
-    structural_eq_visiting = {}
-    active_subst_params = []
-    active_subst_args = []
-    generic_call_subst = {}
-    generic_body_worklist = []
-    generic_body_queued = {}
-    generic_body_checked = {}
-    generic_body_spec_counts = {}
+    checked_module_paths.clear()
+    generic_inference_subst.clear()
+    last_branch_value_expr = 0 - 1
+    variant_binding_rejected = false
+    active_subst_params.clear()
+    active_subst_args.clear()
+    generic_call_subst.clear()
+    generic_body_worklist.clear()
+    generic_body_queued.clear()
+    generic_body_checked.clear()
+    generic_body_spec_counts.clear()
     generic_type_inst_depth = 0
-    generic_drop_decls = {}
-    generic_drop_walked = {}
-    struct_instance_decl_idx = {}
-    impl_method_modules = {}
-    struct_decl_modules = {}
-    signature_alias_tables = {}
-    checker_module_roots = {}
-    checker_module_files = {}
-    checker_module_alias_lists = {}
+    generic_drop_decls.clear()
+    generic_drop_walked.clear()
+    signature_alias_tables.clear()
+    checker_module_roots.clear()
+    checker_module_files.clear()
+    checker_module_alias_lists.clear()
+    checking_test_decl = false
+    caught_error_type = TID_ERR
+    type_resolve_depth = 0
+    resolving_type_node = 0 - 1
+    c_module_global_names.clear()
+    c_shadow_seen_names.clear()
+    drop_escape_reason = ""
+    drop_escape_memo.clear()
+    drop_escape_memo_reason.clear()
+    fn_bound_names.clear()
+    fn_weak_names.clear()
+    checker_lambda_depth = 0
+    checker_lambda_scope = 0 - 1
+    lambda_inferred_return = 0 - 1
+    closure_capture_names.clear()
+    closure_capture_scopes.clear()
+    closure_rebind_names.clear()
+    closure_rebind_nodes.clear()
     # on by default: a fault inside a generic body is an error, reported at
     # its line with the specialization it was found at. the walk also
     # registers a generic struct instance first made inside a generic body
@@ -475,7 +453,7 @@ pub fn process_import_aliases(root_idx: Int):
                     else:
                         import_aliases := from_import_name_aliases(value)
                         for listed_name, pi in from_import_names(value):
-                            imported_name := clean_import_part(listed_name)
+                            imported_name := listed_name
                             if imported_name.len() > 0:
                                 # a phantom import (a name the source module never
                                 # declares) otherwise sails through and dies much
@@ -565,12 +543,6 @@ fn build_instantiated_type_name(base: String, type_args: List[Int]) -> String:
 # ---------------------------------------------------------------
 # type resolution — resolve AST type expression nodes to TypeIds
 # ---------------------------------------------------------------
-
-mut type_resolve_depth := 0
-# the type node being resolved, which an unknown name is reported at. type
-# annotations are resolved while registering declarations too, where no
-# expression is being checked to give the report a position.
-mut resolving_type_node := 0 - 1
 
 # resolve a type expression node to its type id. an active generic
 # substitution (active_subst_params) applies through resolve_named_type.
@@ -829,31 +801,31 @@ fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) -> Boo
 
 fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
     # builtin generic types
-    if strings_equal(base, "List"):
+    if base == "List":
         if type_args.len() != 1:
             report_error("E221", "List expects 1 type argument, got " + type_args.len().to_string())
             return TID_ERR
         return intern_list_type(type_args[0])
-    if strings_equal(base, "Set"):
+    if base == "Set":
         if type_args.len() != 1:
             report_error("E221", "Set expects 1 type argument, got " + type_args.len().to_string())
             return TID_ERR
         if reject_unhashable_component(0 - 1, type_args[0], "a set element type"):
             return TID_ERR
         return intern_set_type(type_args[0])
-    if strings_equal(base, "Map"):
+    if base == "Map":
         if type_args.len() != 2:
             report_error("E221", "Map expects 2 type arguments, got " + type_args.len().to_string())
             return TID_ERR
         if reject_unhashable_component(0 - 1, type_args[0], "a map key type"):
             return TID_ERR
         return intern_map_type(type_args[0], type_args[1])
-    if strings_equal(base, "Task"):
+    if base == "Task":
         if type_args.len() != 1:
             report_error("E221", "Task expects 1 type argument, got " + type_args.len().to_string())
             return TID_ERR
         return intern_task_type(type_args[0])
-    if strings_equal(base, "Channel"):
+    if base == "Channel":
         if type_args.len() != 1:
             report_error("E221", "Channel expects 1 type argument, got " + type_args.len().to_string())
             return TID_ERR
@@ -904,7 +876,7 @@ fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String],
             if dparts.len() == 2:
                 mut bi := 0
                 for p in subst_params:
-                    if strings_equal(p, dparts[0]):
+                    if p == dparts[0]:
                         if bi < subst_args.len():
                             resolved := resolve_assoc_type_of_instance(subst_args[bi], dparts[1])
                             if is_error_type(resolved) == false:
@@ -913,7 +885,7 @@ fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String],
         # check if this type name is a generic param that should be substituted
         mut i := 0
         for p in subst_params:
-            if strings_equal(p, node.value):
+            if p == node.value:
                 if i < subst_args.len():
                     return subst_args[i]
                 return TID_ERR
@@ -1127,7 +1099,7 @@ fn check_weak_field(fname: String, ftid: Int):
 fn is_reserved_type_name(name: String) -> Bool:
     reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt"]
     for r in reserved:
-        if strings_equal(name, r):
+        if name == r:
             return true
     return false
 
@@ -1162,7 +1134,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     mut empty_bools: List[Bool] := []
     tid := declared_type_id(node_idx, ti_struct(base_name, empty_names, empty_ints, empty_bools, empty_bools))
     register_module_type_name(base_name, tid)
-    struct_decl_modules.insert(tid, current_checker_module_path)
+    register_struct_decl_module(tid, current_checker_module_path)
     note_plain_type_declaration(base_name)
     define_binding_at(current_scope, base_name, tid, false, node_idx)
     # non-generic: resolve field types immediately
@@ -1173,23 +1145,23 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "field":
-            fname := extract_field_name(cn.value)
+            fname := binding_name(cn.value)
             is_pub := cn.value.contains(" pub")
             is_mut := cn.value.contains(" mut")
             field_guard := guard_of_value(cn.value)
             if field_guard != "":
-                struct_field_guards.insert(tid.to_string() + "." + fname, field_guard)
+                register_struct_field_guard(tid, fname, field_guard)
             if cn.value.contains(" frozen"):
                 if field_guard != "":
                     report_error_at(child, "E274", "'" + fname + "' is frozen, so it is never changed and needs no guard; move it out of the guard block")
-                struct_field_frozen.insert(tid.to_string() + "." + fname, true)
+                register_struct_field_frozen(tid, fname)
             field_names.push(fname)
             if cn.children.len() > 0:
                 ftid := resolve_type_implementation(cn.children[0])
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
-                    struct_field_weak.insert(tid.to_string() + "." + fname, true)
+                    register_struct_field_weak(tid, fname)
                 if cn.children.len() > 1:
                     note_literal_target(cn.children[1], ftid)
                     default_tid := c_check_expr(cn.children[1], current_scope)
@@ -1271,7 +1243,7 @@ fn register_interface_declaration(node_idx: Int, node: Node):
         register_interface_declaration_name(base_name)
     register_interface_declaration_name(name)
     # remember the node so impls can find this interface's default methods
-    interface_decl_index.insert(base_name, node_idx)
+    register_interface_decl_node(base_name, node_idx)
 
 # ---------------------------------------------------------------
 # pass 1 — impl declarations
@@ -1317,14 +1289,14 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         # record in impl set, keyed on base names so generic instances
         # (FilterIter[Range, Int]) find the impl registered for FilterIter
         key := concrete_name + chr(9) + iface_base
-        implementation_set.insert(key, 1)
+        register_implementation(key)
         # also record the impl's interface-arg encoding (per-arg "tid:N" or
         # "param:N" — see encode_impl_iface_args) so bound-based inference
         # can recover the args and substitute the receiver's instance args
         impl_interface_args.insert(key, encode_impl_iface_args(concrete_name, first_type_node))
         if generic_alias != "":
             alias_key := generic_alias + chr(9) + iface_base
-            implementation_set.insert(alias_key, 1)
+            register_implementation(alias_key)
             impl_interface_args.insert(alias_key, impl_interface_args[key])
 
     # if this impl is for a generic struct, suppress `unknown type` errors for
@@ -1372,7 +1344,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             method_params := suppress_method_type_params(concrete_name, cn)
             register_method_declaration(concrete_name, generic_alias, method_node_idx, cn, interface_name != "")
             release_method_type_params(method_params)
-            impl_method_modules.insert(method_node_idx, current_checker_module_path)
+            register_impl_method_module(method_node_idx, current_checker_module_path)
     active_assoc_bindings = {}
 
     # clear the suppression for the next impl block
@@ -1524,9 +1496,10 @@ fn fill_impl_defaults(node: Node):
     concrete_name := get_type_node_name(for_inner)
     if concrete_name == "" or iface_base == "":
         return
-    if interface_decl_index.contains_key(iface_base) == false:
+    iface_idx := interface_declaration_node(iface_base)
+    if iface_idx < 0:
         return
-    iface_node := get_node(interface_decl_index[iface_base])
+    iface_node := get_node(iface_idx)
     generic_alias := generic_base_alias_key(concrete_name)
     for member in iface_node.children:
         mn := get_node(member)
@@ -1553,7 +1526,7 @@ fn check_type_implements_interface(type_name: String, iface_name: String) -> Boo
     type_base := extract_base_type_name(type_name)
     iface_base := extract_base_type_name(iface_name)
     key := type_base + chr(9) + iface_base
-    return implementation_set.contains_key(key)
+    return has_implementation_key(key)
 
 ## whether the type `tid` names implements Drop, so its destructor gives back
 ## what it holds when the last value naming it goes away.
@@ -1589,20 +1562,7 @@ fn register_type_alias_declaration(node: Node):
 # with no `[` comes back unchanged, which makes this safe to call on any
 # type name without testing first.
 pub fn extract_base_type_name(name: String) -> String:
-    # "swap[T]" -> "swap", "Pair[A, B]" -> "Pair"
-    mut i := 0
-    while i < name.len():
-        if ord(name[i]) == 91:
-            return name.substring(0, i)
-        i = i + 1
-    return name
-
-fn declaration_has_generic_params(node: Node) -> Bool:
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "generic_param":
-            return true
-    return false
+    return strip_generic_params(name)
 
 # the type parameter names a declaration introduces, in source order —
 # ["K", "V"] for `struct Pair[K, V]`. the order is what makes this
@@ -1621,7 +1581,7 @@ pub fn collect_generic_parameter_names(node: Node) -> List[String]:
 fn register_generic_declaration(name: String, node_idx: Int):
     key := module_generic_target_name(current_checker_module_path, name)
     generic_declaration_map.insert(key, node_idx)
-    generic_declaration_modules.insert(node_idx, current_checker_module_path)
+    register_generic_decl_module(node_idx, current_checker_module_path)
     # a second module declaring a generic under this bare base name makes the
     # bare name ambiguous from here on. modules are checked one at a time, so
     # this is only settled once every module has registered — which is why the
@@ -1674,9 +1634,9 @@ pub fn module_declares_generic(module_path: String, name: String) -> Bool:
     if generic_declaration_map.contains_key(key) == false:
         return false
     decl_idx := generic_declaration_map[key]
-    if generic_declaration_modules.contains_key(decl_idx) == false:
+    if not has_generic_decl_module(decl_idx):
         return false
-    return generic_declaration_modules[decl_idx] == module_path
+    return generic_decl_module_of(decl_idx) == module_path
 
 # the identity of the generic declaration at this AST node index, resolved
 # from the module it was registered in. instantiation names an instance from
@@ -1684,8 +1644,8 @@ pub fn module_declares_generic(module_path: String, name: String) -> Bool:
 # two type ids instead of merging into one.
 pub fn generic_declaration_identity(decl_idx: Int) -> String:
     decl := get_node(decl_idx)
-    if generic_declaration_modules.contains_key(decl_idx):
-        return generic_base_identity(generic_declaration_modules[decl_idx], decl.value)
+    if has_generic_decl_module(decl_idx):
+        return generic_base_identity(generic_decl_module_of(decl_idx), decl.value)
     return decl.value
 
 # the declaring module's key for the generic base `name`, or "" when `name`
@@ -1698,9 +1658,9 @@ fn generic_base_alias_key(name: String) -> String:
     decl_idx := get_generic_declaration_index(name)
     if decl_idx < 0:
         return ""
-    if generic_declaration_modules.contains_key(decl_idx) == false:
+    if not has_generic_decl_module(decl_idx):
         return ""
-    qualified := module_generic_target_name(generic_declaration_modules[decl_idx], name)
+    qualified := module_generic_target_name(generic_decl_module_of(decl_idx), name)
     if qualified == name:
         return ""
     return qualified
@@ -1849,25 +1809,6 @@ fn collect_function_return_type(node: Node) -> Int:
             return resolve_type_implementation(cn.children[0])
     return TID_VOID
 
-fn extract_field_name(value: String) -> String:
-    # "name pub mut" -> "name"
-    mut i := 0
-    while i < value.len():
-        if ord(value[i]) == 32:
-            return value.substring(0, i)
-        i = i + 1
-    return value
-
-fn strings_equal(a: String, b: String) -> Bool:
-    if a.len() != b.len():
-        return false
-    mut i := 0
-    while i < a.len():
-        if ord(a[i]) != ord(b[i]):
-            return false
-        i = i + 1
-    return true
-
 fn get_type_node_name(node: Node) -> String:
     # extract the type name from a type expression node
     if node.kind == "type":
@@ -1921,12 +1862,7 @@ fn get_type_node_name_with_substitution(node: Node, subst_map: Map[String, Int])
 # first, followed by any modifiers and a guard marker: "x", "x mut",
 # "cached guard:mu mut"
 pub fn extract_binding_name(value: String) -> String:
-    mut i := 0
-    while i < value.len():
-        if ord(value[i]) == 32:
-            return value.substring(0, i)
-        i = i + 1
-    return value
+    return binding_name(value)
 
 fn binding_is_mutable(value: String) -> Bool:
     return value.contains(" mut")
@@ -1950,11 +1886,7 @@ pub fn c_check_all(root_idx: Int):
 
 # every module-level binding this file declares, by name. collected before
 # any body is checked, so a global written below the function that shadows it
-# still counts. E266 is the only reader.
-mut c_module_global_names: List[String] := []
-# names the shadow walk has already seen mentioned in the body it is walking.
-mut c_shadow_seen_names: List[String] := []
-
+# still counts. E266 is the only reader (uses c_module_global_names / c_shadow_seen_names).
 fn collect_module_global_names(root_idx: Int):
     c_module_global_names = []
     root := get_node(root_idx)
@@ -1964,7 +1896,7 @@ fn collect_module_global_names(root_idx: Int):
             inner = get_node(inner.children[0])
         if inner.kind == "threadlocal" and inner.children.len() > 0:
             inner = get_node(inner.children[0])
-        if inner.kind == "binding" or inner.kind == "bind":
+        if inner.kind == "binding":
             name := extract_binding_name(inner.value)
             if name.len() > 0 and not c_module_global_names.contains(name):
                 c_module_global_names.push(name)
@@ -1997,17 +1929,12 @@ fn check_global_shadow_reads(idx: Int):
         if not c_shadow_seen_names.contains(node.value):
             c_shadow_seen_names.push(node.value)
         return
-    # an `assign` carries its target in the node's value rather than as an
-    # ident child, so it needs its own mention.
-    if node.kind == "assign":
-        if not c_shadow_seen_names.contains(node.value):
-            c_shadow_seen_names.push(node.value)
     # children first: a binding's own initializer is a child of it, and
     # `mut g := g + 1` reads the global on the right of a binding that would
     # then claim the name.
     for child in node.children:
         check_global_shadow_reads(child)
-    if node.kind == "binding" or node.kind == "bind":
+    if node.kind == "binding":
         report_shadow_after_read(extract_binding_name(node.value), idx)
     elif node.kind == "pat_binding":
         report_shadow_after_read(node.value, idx)
@@ -2047,44 +1974,6 @@ fn names_an_interface(name: String) -> Bool:
         tid = lookup_type_id(resolve_imported_type_name(name))
     return is_interface_type(tid)
 
-# whether a type id is an interface's: the zero-field struct an interface
-# declaration registers.
-fn is_interface_type(tid: Int) -> Bool:
-    if tid < 0:
-        return false
-    info := get_type_info(tid)
-    return info.kind == "struct" and info.fields.len() == 0 and has_interface_declaration(info.name)
-
-# the interface_decl node for an interface type name, or -1.
-fn interface_declaration_node(name: String) -> Int:
-    base := extract_base_type_name(name)
-    if interface_decl_index.contains_key(base):
-        return interface_decl_index[base]
-    return 0 - 1
-
-# why an interface cannot be a value type, or "" when it can. a call through
-# an interface value has to know the method's whole signature without the
-# concrete type, which rules out type parameters on the interface or on a
-# method, and associated types.
-fn interface_value_blocker(name: String) -> String:
-    decl := interface_declaration_node(name)
-    if decl < 0:
-        return ""
-    node := get_node(decl)
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "generic_param":
-            return "it has type parameters"
-        if cn.kind == "assoc_type":
-            return "it has an associated type '" + cn.value + "'"
-        if (cn.kind == "fn_sig" or cn.kind == "fn_decl") and declaration_has_generic_params(cn):
-            return "its method '" + cn.value + "' has type parameters"
-    return ""
-
-# a type id that is an interface usable as a value type.
-fn is_interface_value_type(tid: Int) -> Bool:
-    return is_interface_type(tid) and interface_value_blocker(get_type_info(tid).name).len() == 0
-
 ## whether a type id is an interface that can be used as a value type.
 pub fn c_is_interface_value_type(tid: Int) -> Bool:
     return is_interface_value_type(tid)
@@ -2117,37 +2006,6 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
         report_error_with_fix_at(value_idx, "E248", "a " + get_type_name(actual_tid) + " cannot become a " + get_type_info(expected_tid).name + " value: the sharing checks could not follow its buffer to another task", "pass it to a generic function bounded by the interface, or write into io.memory_writer()")
     interface_coercions.insert(value_idx, expected_tid)
     return true
-
-# the types with an impl of the interface named `iface_name`, by type id.
-# concrete struct impls resolve directly via `lookup_type_id`; generic struct
-# impls (`impl Work for Box[T]`) register under the base name `"Box"`, so we
-# include every concrete instantiation recorded in `struct_instance_tids`.
-fn interface_implementer_tids(iface_name: String) -> List[Int]:
-    mut tids: List[Int] := []
-    base := extract_base_type_name(iface_name)
-    for key in implementation_set.keys():
-        parts := key.split(chr(9))
-        if parts.len() != 2:
-            continue
-        named := parts[1]
-        if named != base and not named.ends_with("." + base):
-            continue
-        impl_target := parts[0]
-        tid := lookup_type_id(impl_target)
-        if tid >= 0:
-            if not tids.contains(tid):
-                tids.push(tid)
-        else:
-            target_has_dot := impl_target.contains(".")
-            for inst_tid in struct_instance_tids:
-                if struct_instance_base_name.contains_key(inst_tid):
-                    inst_base := struct_instance_base_name[inst_tid]
-                    mut matches := inst_base == impl_target
-                    if not matches and not target_has_dot:
-                        matches = extract_base_type_name(inst_base) == impl_target
-                    if matches and not tids.contains(inst_tid):
-                        tids.push(inst_tid)
-    return tids
 
 # whether a type implements an interface named by its bare name. an impl
 # written against an imported interface (`impl shapes.Shape for Tri`) is
@@ -2313,10 +2171,11 @@ fn check_implementation_declaration(node: Node):
     # so `self` inside a default resolves to the implementing type
     if method_start == 2:
         iface_base := iface_type_base_name(first_type_node)
-        if interface_decl_index.contains_key(iface_base):
+        iface_idx := interface_declaration_node(iface_base)
+        if iface_idx >= 0:
             # the impl header names the interface: record the reference
-            record_definition(node.children[0], interface_decl_index[iface_base])
-            iface_node := get_node(interface_decl_index[iface_base])
+            record_definition(node.children[0], iface_idx)
+            iface_node := get_node(iface_idx)
             for member in iface_node.children:
                 mn := get_node(member)
                 if mn.kind == "fn_decl":
@@ -2393,14 +2252,8 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
 #
 # the rule is a whole-module pass after pass 2, so every call in a body it
 # follows already has its declaration resolved.
-
-# the reason the innermost refusal gave, for the call site that lent self
-mut drop_escape_reason: String := ""
-# callee checks already made, keyed "decl:name": 1 lends safely or is being
-# checked (a recursive call assumes it does), 2 lets the value escape
-mut drop_escape_memo: Map[String, Int] := {}
-mut drop_escape_memo_reason: Map[String, String] := {}
-
+# drop_escape_memo keys "decl:name": 1 lends safely or is being checked
+# (a recursive call assumes it does), 2 lets the value escape.
 fn check_drop_escapes(root: Node):
     drop_escape_memo = {}
     drop_escape_memo_reason = {}
@@ -2453,7 +2306,7 @@ fn check_generic_drops():
 fn generic_drop_instances(m: Int) -> List[Int]:
     mut out: List[Int] := []
     for tid in struct_instance_tids:
-        if struct_instance_decl_idx.contains_key(tid) and struct_instance_decl_idx[tid] == generic_drop_decls[m]:
+        if struct_instance_decl_of(tid) == generic_drop_decls[m]:
             out.push(tid)
     return out
 
@@ -2747,57 +2600,19 @@ fn defer_body_has_forbidden_node(idx: Int) -> Bool:
     k := node.kind
     if k == "return" or k == "fail" or k == "break" or k == "continue":
         return true
-    if k == "defer" or k == "errdefer" or k == "binding" or k == "bind" or k == "locked_stmt":
+    if k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
         return true
-    if k == "try" or k == "try_expr" or k == "unwrap":
+    if k == "try" or k == "unwrap":
         return true
     for child in node.children:
         if defer_body_has_forbidden_node(child):
             return true
     return false
 
-# the mutex a guarded declaration names in its value ("x guard:mu mut"), or ""
-fn guard_of_value(value: String) -> String:
-    at := value.index_of(" guard:")
-    if at < 0:
-        return ""
-    rest := value.substring(at + 7, value.len())
-    sp := rest.index_of(" ")
-    if sp >= 0:
-        return rest.substring(0, sp)
-    return rest
-
-# whether a mutex path is held: the path itself, or for a guard that is a
-# list of mutexes, any element of it. module init runs before any task, so
-# code outside a function needs no lock.
-fn path_is_held(path: String, scope_id: Int) -> Bool:
-    if get_scope_return_type(scope_id) < 0:
-        return true
-    for held in locked_paths:
-        if held == path or held.starts_with(path + "["):
-            return true
-    return false
-
-fn require_held(at: Int, what: String, path: String, scope_id: Int):
-    if path_is_held(path, scope_id):
-        return
-    report_error_with_fix_at(at, "E271", what + ", which is not held here", "wrap the access in `locked " + path + ":`, or mark the function `holding " + path + "`")
-
-# a guarded field read through a path needs that path's guard field held:
-# `self.next` under `guard pick` needs `self.pick`.
-fn check_guarded_field(at: Int, base_idx: Int, field: String, guard: String, scope_id: Int):
-    if get_scope_return_type(scope_id) < 0:
-        return
-    base := locked_path_text(base_idx)
-    if base == "":
-        report_error_with_fix_at(at, "E271", "'" + field + "' is guarded by '" + guard + "', and the checker can only match the lock through a variable, self or a field path", "bind the value to a name first, then lock `name." + guard + "`")
-        return
-    require_held(at, "'" + base + "." + field + "' is guarded by " + base + "." + guard, base + "." + guard, scope_id)
-
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
 fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
-    saved := locked_paths
+    saved := swap_locked_paths([])
     mut held: List[String] := []
     for child in decl.children:
         cn := get_node(child)
@@ -2811,9 +2626,9 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                     if is_error_type(t) == false and not is_mutex_or_mutex_list(t):
                         report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + get_type_name(t))
                     held.push(text)
-    locked_paths = held
+    restore_locked_paths(held)
     check_function_body(body_idx, scope_id)
-    locked_paths = saved
+    restore_locked_paths(saved)
     check_guard_rules(body_idx)
     if recording_generic_types:
         record_generic_types(body_idx)
@@ -2821,8 +2636,8 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
 # add the types one specialization gave a generic body's nodes to the ones the
 # others gave
 fn record_generic_types(idx: Int):
-    if expression_type_cache.contains_key(idx):
-        tid := expression_type_cache[idx]
+    if c_has_expr_type(idx):
+        tid := c_get_expr_type(idx)
         if not is_error_type(tid):
             if generic_node_tids.contains_key(idx):
                 if not generic_node_tids[idx].contains(tid):
@@ -2951,7 +2766,7 @@ fn check_generic_field_default(field_idx: Int, generic_params: List[String]):
             return
     if kind == "none_lit" and type_kind == "optional_type":
         return
-    report_error_with_fix_at(expr, "E317", "the default of field '" + extract_field_name(field.value) + "' names a type parameter, so it must be an empty `[]` or `{{}}` for a container or `none` for an optional", "pass the value when constructing, or build it in a function that returns the struct")
+    report_error_with_fix_at(expr, "E317", "the default of field '" + binding_name(field.value) + "' names a type parameter, so it must be an empty `[]` or `{{}}` for a container or `none` for an optional", "pass the value when constructing, or build it in a function that returns the struct")
 
 # whether a written type names one of `params`
 fn type_node_mentions(idx: Int, params: List[String]) -> Bool:
@@ -3097,7 +2912,7 @@ fn check_locked_statement(node: Node, scope_id: Int):
     if get_type_name(mutex_type) != "Mutex":
         report_error_at(mutex_idx, "E272", "locked needs a Mutex, got " + get_type_name(mutex_type))
         return
-    if locked_paths.contains(path):
+    if locked_paths_contains(path):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
         return
     body_idx := node.children[3]
@@ -3108,70 +2923,10 @@ fn check_locked_statement(node: Node, scope_id: Int):
         return
     c_check_expr(node.children[1], scope_id)
     c_check_expr(node.children[2], scope_id)
-    locked_paths.push(path)
+    push_locked_path(path)
     check_block_statement(get_node(body_idx), create_scope(scope_id))
-    locked_paths.remove(locked_paths.len() - 1)
+    pop_locked_path()
 
-# the source text of a mutex path, or "" when the expression is not one.
-fn locked_path_text(idx: Int) -> String:
-    node := get_node(idx)
-    if node.kind == "ident":
-        return node.value
-    if node.kind == "self":
-        return "self"
-    if node.kind == "field_access" and node.children.len() == 1:
-        base := locked_path_text(node.children[0])
-        if base == "":
-            return ""
-        return base + "." + node.value
-    if node.kind == "index" and node.children.len() == 2:
-        base := locked_path_text(node.children[0])
-        key := get_node(node.children[1])
-        if base == "":
-            return ""
-        if key.kind == "ident" or key.kind == "int_lit":
-            return base + "[" + key.value + "]"
-    return ""
-
-# every variable a mutex path reads: its root and any index variables.
-fn locked_path_names(idx: Int) -> List[String]:
-    node := get_node(idx)
-    mut names: List[String] := []
-    if node.kind == "ident":
-        names.push(node.value)
-    elif node.kind == "field_access" and node.children.len() == 1:
-        for n in locked_path_names(node.children[0]):
-            names.push(n)
-    elif node.kind == "index" and node.children.len() == 2:
-        for n in locked_path_names(node.children[0]):
-            names.push(n)
-        key := get_node(node.children[1])
-        if key.kind == "ident":
-            names.push(key.value)
-    return names
-
-# the first part of a mutex path that the body assigns or rebinds, or "".
-# an assignment counts when its target is the path or a prefix of it, or one
-# of the variables the path reads; a binding counts when it shadows one of
-# those variables. a closure body runs later, so it is not searched.
-fn locked_body_reassigns(idx: Int, path: String, names: List[String]) -> String:
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return ""
-    if node.kind == "assignment" and node.children.len() >= 1:
-        target := locked_path_text(node.children[0])
-        if target != "":
-            if names.contains(target) or target == path or path.starts_with(target + ".") or path.starts_with(target + "["):
-                return target
-    if node.kind == "binding":
-        bound := extract_binding_name(node.value)
-        if names.contains(bound):
-            return bound
-    for child in node.children:
-        found := locked_body_reassigns(child, path, names)
-        if found != "":
-            return found
-    return ""
 
 # ---------------------------------------------------------------
 # binding statement
@@ -3396,15 +3151,15 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
             propagate_expected_collection_type(literal_idx, expected_info.inner)
         return
     if node.kind == "list" and expected_info.kind == "list":
-        expression_type_cache.insert(literal_idx, expected_tid)
+        c_set_expr_type(literal_idx, expected_tid)
         for child in node.children:
             propagate_expected_collection_type(child, expected_info.inner)
     elif node.kind == "set" and expected_info.kind == "set":
-        expression_type_cache.insert(literal_idx, expected_tid)
+        c_set_expr_type(literal_idx, expected_tid)
         for child in node.children:
             propagate_expected_collection_type(child, expected_info.inner)
     elif node.kind == "map" and expected_info.kind == "map":
-        expression_type_cache.insert(literal_idx, expected_tid)
+        c_set_expr_type(literal_idx, expected_tid)
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
@@ -3415,7 +3170,7 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
         # recorded type back and builds a set rather than a map — without
         # it a `{}` written into a Set position builds a map, and every
         # `add` into it is silently dropped.
-        expression_type_cache.insert(literal_idx, expected_tid)
+        c_set_expr_type(literal_idx, expected_tid)
 
 # give a collection literal written straight into a call or method argument
 # the type the parameter declares. `[]` and `{}` carry no element type of
@@ -3469,8 +3224,8 @@ fn propagate_empty_argument_collection_type(arg_idx: Int, expected: Int, actual:
                 # type. a literal whose spelling does not match it (`{}` against
                 # a `List[T]?`) is left exactly as it was rather than wrapped
                 # around the wrong container.
-                if expression_type_cache.contains_key(expr_idx):
-                    if expression_type_cache[expr_idx] == expected_info.inner:
+                if c_has_expr_type(expr_idx):
+                    if c_get_expr_type(expr_idx) == expected_info.inner:
                         optional_widened_arguments.insert(expr_idx, true)
                 return
         propagate_expected_collection_type(expr_idx, expected)
@@ -3569,13 +3324,6 @@ fn collection_literal_matches_target(value_idx: Int, target_tid: Int, scope_id: 
 # in its function, in both directions. reset per function body; lambda bodies
 # do NOT reset — they nest inside the function, and a lambda referencing an
 # enclosing weak binding captures it weakly through the closure environment.
-mut fn_bound_names: List[String] := []
-mut fn_weak_names: List[String] := []
-mut checker_lambda_depth := 0
-# the parameter scope of the innermost lambda being checked, or -1 outside
-# one. an assignment inside the lambda to a name bound past it is rejected.
-mut checker_lambda_scope := 0 - 1
-
 fn reset_fn_weak_tracking():
     fn_bound_names = []
     fn_weak_names = []
@@ -3592,17 +3340,8 @@ fn note_fn_binding_name(name: String, node_idx: Int):
         report_error_at(node_idx, "E261", "the name '" + name + "' is bound weak elsewhere in this function; use a different name")
     fn_bound_names.push(name)
 
-# what the closure being checked captures, and the nested bindings in its body
-# that reuse the name of a local it could capture. such a binding overwrites a
-# slot only when the closure captures the name, and the read that captures it
-# can come after the binding, so the two are matched once the body is done
-# (finish_closure_captures). each capture keeps the scope it was read from, so
-# an enclosing closure can tell whether it captures the name too.
-mut closure_capture_names: List[String] := []
-mut closure_capture_scopes: List[Int] := []
-mut closure_rebind_names: List[String] := []
-mut closure_rebind_nodes: List[Int] := []
-
+# closure_capture_* / closure_rebind_* track what the closure being checked
+# captures and nested bindings in its body reusing a capturable name.
 fn note_closure_capture(name: String, scope_id: Int):
     if checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, name, checker_lambda_scope):
         closure_capture_names.push(name)
@@ -3695,7 +3434,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                     if gbase != "":
                         ainfo := get_type_info(annotated)
                         if ainfo.kind == "enum" and extract_base_type_name(ainfo.name) == gbase:
-                            expression_type_cache.insert(node.children[1], annotated)
+                            c_set_expr_type(node.children[1], annotated)
                             val_type = annotated
             if optional_target_accepts_value(node.children[1], val_type, annotated):
                 define_binding_at(scope_id, name, annotated, is_mut, node_idx)
@@ -3821,7 +3560,7 @@ fn check_assignment(node: Node, scope_id: Int):
                 # reports the same mismatch an annotated binding reports.
                 if promoted >= 0:
                     set_binding_type_at(slot, promoted)
-                    expression_type_cache.insert(target_idx, promoted)
+                    c_set_expr_type(target_idx, promoted)
                     return
     if is_error_type(target_type):
         return
@@ -3857,11 +3596,6 @@ fn check_assignment(node: Node, scope_id: Int):
 # return statement
 # ---------------------------------------------------------------
 
-# a block-bodied lambda infers its return type from its return statements;
-# the sentinel makes the first return record instead of compare.
-TID_LAMBDA_INFER := 0 - 2
-mut lambda_inferred_return := 0 - 1
-
 fn check_return_statement(node: Node, scope_id: Int):
     expected := get_scope_return_type(scope_id)
     if expected == TID_LAMBDA_INFER:
@@ -3895,7 +3629,7 @@ fn check_return_statement(node: Node, scope_id: Int):
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
         if actual_node.children.len() == 0 and is_error_type(actual):
             if exp_info.kind == "list" or exp_info.kind == "map" or exp_info.kind == "set":
-                expression_type_cache.insert(node.children[0], expected)
+                c_set_expr_type(node.children[0], expected)
                 return
             # into an optional return the literal builds the inner container
             # and widens into the Some, like any other plain value
@@ -4217,7 +3951,7 @@ fn check_for_statement(node: Node, scope_id: Int):
         define_binding_at(loop_scope, elem_name, elem_type, false, node.children[2])
         # cache the element type on the loop-var node so the ir emitter can
         # read it back (used to type the value extracted from an iterator)
-        expression_type_cache.insert(node.children[2], elem_type)
+        c_set_expr_type(node.children[2], elem_type)
         if node.children.len() >= 4:
             idx_name := get_node(node.children[3]).value
             note_fn_binding_name(idx_name, node.children[3])
@@ -4267,12 +4001,12 @@ pub fn c_check_expr(node_idx: Int, scope_id: Int) -> Int:
     else:
         result = check_expression_implementation(node_idx, scope_id)
     checker_restore_current_node(prev)
-    expression_type_cache.insert(node_idx, result)
+    c_set_expr_type(node_idx, result)
     return result
 
 # the recorded use-site -> declaration-node map
 pub fn get_definition_of() -> Map[Int, Int]:
-    return definition_of
+    return ct.get_definition_of()
 
 ## whether the identifier at `idx` is a receiver spelled like an import alias
 ## that a local holds where it is written, so it reads the local and not the
@@ -4305,36 +4039,14 @@ fn names_module_alias(idx: Int) -> Bool:
     n := get_node(idx)
     return n.kind == "ident" and module_aliases.contains_key(n.value) and not local_alias_receivers.contains_key(idx)
 
-# the declaration node a call or a method call resolved to, or -1. a call is
-# recorded under its callee, except a call to a generic function, which is
-# recorded under the call itself, as a method call is.
 pub fn called_declaration(idx: Int) -> Int:
-    node := get_node(idx)
-    if node.kind == "call" and node.children.len() > 0 and definition_of.contains_key(node.children[0]):
-        return definition_of[node.children[0]]
-    if (node.kind == "call" or node.kind == "method_call") and definition_of.contains_key(idx):
-        return definition_of[idx]
-    return 0 - 1
+    return ct.called_declaration(idx)
 
-# record a use-site -> declaration-node pair. -1 on either side means
-# the resolution has no source node (builtins), so nothing is recorded
-fn record_definition(use_idx: Int, decl_idx: Int):
-    if use_idx >= 0 and decl_idx >= 0:
-        definition_of.insert(use_idx, decl_idx)
-
-# look up cached expression type (returns TID_ERR if not found)
 pub fn c_get_expr_type(node_idx: Int) -> Int:
-    if expression_type_cache.contains_key(node_idx):
-        return expression_type_cache[node_idx]
-    return TID_ERR
+    return ct.c_get_expr_type(node_idx)
 
-## the type a pattern node matches against: the subject's for an arm's own
-## pattern, the slot's for a sub-pattern of a payload or a tuple element. -1
-## when the checker recorded none.
 pub fn c_pattern_type(pat_idx: Int) -> Int:
-    if expression_type_cache.contains_key(pat_idx):
-        return expression_type_cache[pat_idx]
-    return 0 - 1
+    return ct.c_pattern_type(pat_idx)
 
 fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     node := get_node(node_idx)
@@ -4408,10 +4120,9 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     if node.kind == "lambda":
         # a closure body runs whenever it is called, so the locks held where
         # it is made say nothing about it
-        saved_locked := locked_paths
-        locked_paths = []
+        saved_locked := swap_locked_paths([])
         lambda_tid := check_lambda_expression(node, scope_id)
-        locked_paths = saved_locked
+        restore_locked_paths(saved_locked)
         return lambda_tid
     if node.kind == "list":
         if literal_targets.contains_key(node_idx):
@@ -4850,7 +4561,7 @@ fn check_unary_expression(node: Node, scope_id: Int) -> Int:
     if node.value == "negate" and node_kind(node.children[0]) == "int_lit":
         tid_int := lookup_type_id("Int")
         check_int_literal_range(checker_current_node_index(), "-" + node_value(node.children[0]), tid_int)
-        expression_type_cache.insert(node.children[0], tid_int)
+        c_set_expr_type(node.children[0], tid_int)
         return tid_int
     operand := c_check_expr(node.children[0], scope_id)
     if is_error_type(operand):
@@ -5605,7 +5316,7 @@ fn struct_args_are_named(arg_indices: List[Int]) -> Bool:
 
 fn struct_has_field(info: TypeInfo, field_name: String) -> Bool:
     for f in info.fields:
-        if strings_equal(f, field_name):
+        if f == field_name:
             return true
     return false
 
@@ -5613,14 +5324,6 @@ fn struct_has_field(info: TypeInfo, field_name: String) -> Bool:
 # given at most once, every name must exist, and any omitted field must have a
 # default. Fields can arrive in any order; the emitter reorders to declaration
 # order independently.
-# the module that declared a struct, or "" for the root file or when unknown
-fn struct_declared_module(tid: Int) -> String:
-    if struct_decl_modules.contains_key(tid):
-        return struct_decl_modules[tid]
-    if struct_instance_decl_idx.contains_key(tid):
-        return declaration_module(struct_instance_decl_idx[tid])
-    return ""
-
 # a field declared without `pub` belongs to its module: code elsewhere may
 # not read it, write it or set it in a constructor (E251). a struct whose
 # handle names runtime memory relies on this, since a copied or made-up
@@ -5654,7 +5357,7 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
                 expr = an.children[0]
             provided.insert(an.value, expr)
             for fname, fi in info.fields:
-                if strings_equal(fname, an.value) and not check_field_visible(ai, struct_tid, info, fi):
+                if fname == an.value and not check_field_visible(ai, struct_tid, info, fi):
                     ok = false
     # every field without a default must be supplied.
     for fld in info.fields:
@@ -5735,35 +5438,35 @@ fn unify_field_type_against_arg(field_node_idx: Int, arg_tid: Int, generic_param
     fnode := get_node(field_node_idx)
     if fnode.kind == "type":
         for gp in generic_params:
-            if strings_equal(gp, fnode.value):
+            if gp == fnode.value:
                 if subst_map.contains_key(gp) == false:
                     subst_map.insert(gp, arg_tid)
                 return
         return
     arg_info := get_type_info(arg_tid)
     if fnode.kind == "generic_type":
-        if strings_equal(fnode.value, "List"):
+        if fnode.value == "List":
             if arg_info.kind == "list":
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
-        if strings_equal(fnode.value, "Set"):
+        if fnode.value == "Set":
             if arg_info.kind == "set":
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
-        if strings_equal(fnode.value, "Map"):
+        if fnode.value == "Map":
             if arg_info.kind == "map":
                 if fnode.children.len() == 2:
                     unify_field_type_against_arg(fnode.children[0], arg_info.key_type, generic_params, subst_map)
                     unify_field_type_against_arg(fnode.children[1], arg_info.value_type, generic_params, subst_map)
             return
-        if strings_equal(fnode.value, "Task"):
+        if fnode.value == "Task":
             if arg_info.kind == "task":
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
-        if strings_equal(fnode.value, "Channel"):
+        if fnode.value == "Channel":
             if arg_info.kind == "channel":
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
@@ -5820,7 +5523,7 @@ fn named_arg_type_for_field(arg_indices: List[Int], fname: String, scope_id: Int
     for ai in arg_indices:
         an := get_node(ai)
         if an.kind == "arg":
-            if strings_equal(an.value, fname):
+            if an.value == fname:
                 if an.children.len() > 0:
                     return c_check_expr(an.children[0], scope_id)
     return -1
@@ -5851,7 +5554,7 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
                 field_type_nodes.push(cn.children[0])
             else:
                 field_type_nodes.push(-1)
-            field_names.push(extract_field_name(cn.value))
+            field_names.push(binding_name(cn.value))
     # evaluate argument types aligned to declaration field order, so the
     # inference walk below lines up whether the call is positional or named.
     # named args are matched to fields by name; an omitted (defaulted) field
@@ -6030,8 +5733,8 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
         return TID_ERR
     if is_error_type(init_tid):
         propagate_empty_argument_collection_type(init_arg, fn_info.param_types[0], init_tid, scope_id)
-        if expression_type_cache.contains_key(init_idx):
-            init_tid = expression_type_cache[init_idx]
+        if c_has_expr_type(init_idx):
+            init_tid = c_get_expr_type(init_idx)
         if is_error_type(init_tid):
             # an empty literal the parameter cannot type (`{}` for an Int
             # accumulator) has no error of its own yet; anything else
@@ -6187,27 +5890,8 @@ pub fn decode_impl_iface_args(encoded: String, instance_tid: Int) -> List[Int]:
     return tids
 
 # Encode a tid list as a comma-separated string, so we can store it in a
-# Map[String, String] (Maps with List values are unreliable today).
-fn encode_tid_list(tids: List[Int]) -> String:
-    mut parts: List[String] := []
-    for tid in tids:
-        parts.push(tid.to_string())
-    return parts.join(",")
-
-# the inverse of encode_tid_list: split a csv of type ids back into a
-# list. this is how a caller reads struct_instance_type_args and
-# impl_interface_args, which hold their tid lists as strings because
-# pith Maps cannot carry List values reliably. an empty string decodes
-# to an empty list, so an entry recorded for a type with no arguments
-# round-trips cleanly.
 pub fn decode_tid_list(s: String) -> List[Int]:
-    mut tids: List[Int] := []
-    if s.len() == 0:
-        return tids
-    parts := s.split(",")
-    for part in parts:
-        tids.push(parse_integer_string(part))
-    return tids
+    return ct.decode_tid_list(s)
 
 # After arg-based inference has bound some type params to concrete types, walk
 # the function's interface bounds: if a bound param `T` is already concrete `C`
@@ -6323,7 +6007,7 @@ fn infer_generic_subst_from_type_text(type_name: String, actual_tid: Int, generi
     trimmed := trim_type_text(type_name)
     for gp in generic_params:
         normalized_gp := trim_type_text(gp)
-        if strings_equal(normalized_gp, trimmed):
+        if normalized_gp == trimmed:
             return bind_inferred_generic_type(normalized_gp, actual_tid)
 
     actual_info := get_type_info(actual_tid)
@@ -6398,7 +6082,7 @@ fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generic_pa
     if node.kind == "generic_type":
         for gp in generic_params:
             normalized_gp := trim_type_text(gp)
-            if strings_equal(normalized_gp, trim_type_text(node.value)):
+            if normalized_gp == trim_type_text(node.value):
                 return bind_inferred_generic_type(normalized_gp, actual_tid)
         if node.value == "List":
             if actual_info.kind == "list" and node.children.len() > 0:
@@ -6769,8 +6453,8 @@ fn refine_empty_literal_binding(name: String, method: String, args: List[Int], s
         return TID_ERR
     set_binding_type_at(binding_index, refined)
     open_empty_literal_bindings.remove(binding_index)
-    expression_type_cache.insert(literal_idx, refined)
-    expression_type_cache.insert(recv_idx, refined)
+    c_set_expr_type(literal_idx, refined)
+    c_set_expr_type(recv_idx, refined)
     return refined
 
 # whether an enum declaration carries a variant of this name. used to tell
@@ -6779,7 +6463,7 @@ fn refine_empty_literal_binding(name: String, method: String, args: List[Int], s
 fn enum_decl_has_variant(decl: Node, name: String) -> Bool:
     for child in decl.children:
         cn := get_node(child)
-        if cn.kind == "variant" and strings_equal(cn.value, name):
+        if cn.kind == "variant" and cn.value == name:
             return true
     return false
 
@@ -6796,11 +6480,11 @@ fn generic_enum_param_binding(payload_idx: Int, param: String, arg_tid: Int) -> 
     if is_error_type(arg_tid) or is_none_type(arg_tid):
         return 0 - 1
     tn := get_node(payload_idx)
-    if tn.kind == "type" and strings_equal(tn.value, param):
+    if tn.kind == "type" and tn.value == param:
         return arg_tid
     if tn.kind == "optional_type" and tn.children.len() > 0:
         inner_n := get_node(tn.children[0])
-        if inner_n.kind == "type" and strings_equal(inner_n.value, param):
+        if inner_n.kind == "type" and inner_n.value == param:
             ainfo := get_type_info(arg_tid)
             if ainfo.kind == "optional":
                 return ainfo.inner
@@ -6900,7 +6584,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     mut payload_nodes: List[Int] := []
     for child in decl.children:
         cn := get_node(child)
-        if cn.kind == "variant" and strings_equal(cn.value, variant_name):
+        if cn.kind == "variant" and cn.value == variant_name:
             for vc in cn.children:
                 payload_nodes.push(vc)
     if arg_indices.len() != payload_nodes.len():
@@ -6911,7 +6595,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     if target >= 0:
         target_info := get_type_info(target)
         for v, vi in target_info.variants:
-            if strings_equal(v, variant_name) and vi < target_info.variant_types.len():
+            if v == variant_name and vi < target_info.variant_types.len():
                 target_payloads = target_info.variant_types[vi]
     mut arg_types: List[Int] := []
     mut arg_exprs: List[Int] := []
@@ -6939,7 +6623,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     info := get_type_info(tid)
     mut vi := 0
     for v in info.variants:
-        if strings_equal(v, variant_name):
+        if v == variant_name:
             if vi < info.variant_types.len():
                 payload_types := info.variant_types[vi]
                 mut pi := 0
@@ -7312,7 +6996,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if recv_info.kind == "struct":
         mut ffi := 0
         while ffi < recv_info.fields.len():
-            if strings_equal(recv_info.fields[ffi], method_name):
+            if recv_info.fields[ffi] == method_name:
                 if ffi < recv_info.field_types.len() and get_type_info(recv_info.field_types[ffi]).kind == "function":
                     return check_callable_type_with_args(recv_info.field_types[ffi], arg_indices, scope_id)
             ffi = ffi + 1
@@ -8006,11 +7690,11 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     if obj_info.kind == "struct":
         mut fidx := 0
         while fidx < obj_info.fields.len():
-            if strings_equal(obj_info.fields[fidx], field_name):
+            if obj_info.fields[fidx] == field_name:
                 check_field_visible(node_idx, obj_type, obj_info, fidx)
-                guard_key := obj_type.to_string() + "." + field_name
-                if struct_field_guards.contains_key(guard_key):
-                    check_guarded_field(node_idx, obj_node_idx, field_name, struct_field_guards[guard_key], scope_id)
+                field_guard := struct_field_guard_of(obj_type, field_name)
+                if field_guard != "":
+                    check_guarded_field(node_idx, obj_node_idx, field_name, field_guard, scope_id)
                 if fidx < obj_info.field_types.len():
                     return obj_info.field_types[fidx]
                 return TID_ERR
@@ -8029,11 +7713,11 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         return obj_info.elements[idx]
     if obj_info.kind == "result":
         tid_bool := lookup_type_id("Bool")
-        if strings_equal(field_name, "is_ok") or strings_equal(field_name, "is_err"):
+        if field_name == "is_ok" or field_name == "is_err":
             return tid_bool
-        if strings_equal(field_name, "ok"):
+        if field_name == "ok":
             return obj_info.inner
-        if strings_equal(field_name, "err"):
+        if field_name == "err":
             return obj_info.value_type
         report_error("E209", "result has no field '" + field_name + "'")
         return TID_ERR
@@ -8048,23 +7732,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
     report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
     return TID_ERR
 
-## the non-negative decimal integer a string spells, or -1 when it is empty
-## or holds anything but digits. a number past the largest Int reads as the
-## largest Int, so a tuple index that long is out of bounds.
 pub fn parse_integer_string(s: String) -> Int:
-    if s.len() == 0:
-        return -1
-    mut result := 0
-    mut i := 0
-    while i < s.len():
-        digit := ord(s[i]) - 48
-        if digit < 0 or digit > 9:
-            return -1
-        if result > (9223372036854775807 - digit) / 10:
-            return 9223372036854775807
-        result = result * 10 + digit
-        i = i + 1
-    return result
+    return ct.parse_integer_string(s)
 
 # ---------------------------------------------------------------
 # index expression
@@ -8620,7 +8289,7 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
     # sub-pattern nested in a payload or a tuple element works on its own
     # slot's type, not the subject's (see c_pattern_type)
     if expected_type >= 0:
-        expression_type_cache.insert(pat_idx, expected_type)
+        c_set_expr_type(pat_idx, expected_type)
     if pat.kind == "pat_wildcard":
         return
     if pat.kind == "pat_binding":
@@ -8821,7 +8490,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
     mut found := false
     mut vidx := 0
     for v in enum_info.variants:
-        if strings_equal(v, variant_name):
+        if v == variant_name:
             found = true
             # check sub-pattern count
             if vidx < enum_info.variant_types.len():
@@ -8866,273 +8535,10 @@ fn check_nested_pattern_match(sub_pat: Int, slot_type: Int, scope_id: Int):
         check_pattern_match(sub_pat, slot_type, scope_id)
         return
     if slot_type >= 0:
-        expression_type_cache.insert(sub_pat, slot_type)
+        c_set_expr_type(sub_pat, slot_type)
     note_nested_binding_name(sub.value, sub_pat, scope_id)
     reject_variant_named_binding(sub_pat, sub.value, slot_type)
     define_binding_at(scope_id, sub.value, slot_type, false, sub_pat)
-
-# ---------------------------------------------------------------
-# exhaustiveness checking
-# ---------------------------------------------------------------
-
-fn collect_arm_pattern_bindings(pat: Node) -> String:
-    if pat.kind == "pat_wildcard":
-        return "_"
-    if pat.kind == "pat_binding":
-        return "_"
-    if pat.kind == "pat_bool":
-        return pat.value
-    if pat.kind == "pat_variant":
-        # extract variant name from "EnumName.VariantName"
-        parts := split_variant_pattern_name(pat.value)
-        if parts.1.len() > 0:
-            return parts.1
-        return parts.0
-    if pat.kind == "pat_int":
-        return pat.value
-    if pat.kind == "pat_string":
-        return pat.value
-    if pat.kind == "pat_tuple":
-        # a tuple of bindings and wildcards matches anything
-        for sub_idx in pat.children:
-            sub := get_node(sub_idx)
-            if sub.kind != "pat_binding" and sub.kind != "pat_wildcard":
-                return ""
-        return "_"
-    if pat.kind == "pat_none":
-        return "None"
-    return ""
-
-# `arm_patterns` holds the pattern of every unguarded arm. the per-variant
-# test below reads only each arm's outer pattern; the nested check after it
-# reads the whole pattern, so an arm whose payload sub-patterns can fail
-# (`Outer.Wrap(Inner.A(n))`, `Shape.Circle(0.0)`) does not cover its variant
-# on its own.
-fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], arm_patterns: List[Int]):
-    # if any wildcard or binding pattern, it's exhaustive
-    for v in arm_values:
-        if v == "_":
-            return
-    # check by type
-    if subject_type == TID_BOOL:
-        check_bool_exhaustiveness(arm_values)
-        return
-    subj_info := get_type_info(subject_type)
-    if subj_info.kind == "enum":
-        if check_enum_exhaustiveness(subj_info, arm_values):
-            check_nested_exhaustiveness(subject_type, arm_patterns)
-        return
-    if subj_info.kind == "tuple":
-        check_nested_exhaustiveness(subject_type, arm_patterns)
-        return
-    if subj_info.kind == "optional":
-        # Optional needs both Some and None patterns (or wildcard)
-        mut has_some := false
-        mut has_none := false
-        for v in arm_values:
-            if v == "Some":
-                has_some = true
-            elif v == "_":
-                has_some = true
-            if v == "None":
-                has_none = true
-            elif v == "_":
-                has_none = true
-        if not has_some:
-            report_error("E204", "non-exhaustive match on Optional: add 'Some' case or wildcard (_)")
-        if not has_none:
-            report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
-        return
-    # infinite domain (Int, String, Float) — need wildcard
-    report_error("E204", "non-exhaustive match: add a wildcard (_) pattern")
-
-fn check_bool_exhaustiveness(arm_values: List[String]):
-    mut has_true := false
-    mut has_false := false
-    for v in arm_values:
-        if v == "true":
-            has_true = true
-        if v == "false":
-            has_false = true
-    if has_true == false:
-        report_error("E204", "non-exhaustive match: missing 'true' case")
-    if has_false == false:
-        report_error("E204", "non-exhaustive match: missing 'false' case")
-
-# true when every variant has an arm; reports the ones without one otherwise.
-fn check_enum_exhaustiveness(info: TypeInfo, arm_values: List[String]) -> Bool:
-    mut missing: List[String] := []
-    for variant in info.variants:
-        mut found := false
-        for v in arm_values:
-            if strings_equal(v, variant):
-                found = true
-        if found == false:
-            missing.push(variant)
-    if missing.len() > 0:
-        report_error("E204", "non-exhaustive match: missing variants: " + missing.join(", "))
-        return false
-    return true
-
-# the exhaustiveness check over whole patterns, nested ones included: reports
-# a value no arm matches, spelled as a pattern.
-fn check_nested_exhaustiveness(subject_type: Int, arm_patterns: List[Int]):
-    mut rows: List[List[Int]] := []
-    for pat in arm_patterns:
-        mut row: List[Int] := [pat]
-        rows.push(row)
-    mut types: List[Int] := [subject_type]
-    gap := uncovered_pattern_values(rows, types)
-    if gap.0 and gap.1.len() > 0:
-        report_error_with_fix("E204", "non-exhaustive match: no arm matches " + gap.1[0], "add an arm for it, or a wildcard (_) arm")
-
-# the usefulness walk behind check_nested_exhaustiveness. each row is one arm,
-# holding one pattern node per column, with -1 for a wildcard the walk filled
-# in; `types` holds each column's type. answers (true, witness) when some value
-# of the column types matches no row, where the witness spells that value as
-# one pattern per column, and (false, []) when the rows cover every value.
-#
-# a column of an enum, Bool or tuple type is split by constructor: the rows
-# that can match one variant (or `true`, or the tuple) go on with that
-# constructor's sub-patterns as new columns. a column no row tests with a
-# constructor, and a column of any other type, is covered only by its wildcard
-# rows. splitting only where a pattern does keeps the walk as deep as the
-# patterns, so a recursive enum ends.
-fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, List[String]):
-    mut witness: List[String] := []
-    if types.len() == 0:
-        return (rows.len() == 0, witness)
-    head := types[0]
-    mut rest: List[Int] := []
-    for t, ti in types:
-        if ti > 0:
-            rest.push(t)
-    info := get_type_info(head)
-    mut form := ""
-    if head == TID_BOOL:
-        form = "bool"
-    elif info.kind == "tuple":
-        form = "tuple"
-    elif info.kind == "enum":
-        form = "variant"
-    if form.len() == 0 or not pattern_column_tests_constructor(rows):
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0), rest)
-        if inner.0:
-            witness.push("_")
-            for w in inner.1:
-                witness.push(w)
-        return (inner.0, witness)
-    mut ctors: List[String] := []
-    mut ctor_types: List[List[Int]] := []
-    mut no_fields: List[Int] := []
-    if form == "bool":
-        ctors = ["true", "false"]
-        ctor_types = [no_fields, no_fields]
-    elif form == "tuple":
-        ctors = [""]
-        ctor_types = [info.elements]
-    else:
-        for v, vi in info.variants:
-            ctors.push(v)
-            if vi < info.variant_types.len():
-                ctor_types.push(info.variant_types[vi])
-            else:
-                ctor_types.push(no_fields)
-    for ctor, ci in ctors:
-        fields := ctor_types[ci]
-        mut sub_types: List[Int] := []
-        for f in fields:
-            sub_types.push(f)
-        for t in rest:
-            sub_types.push(t)
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len()), sub_types)
-        if inner.0:
-            mut args: List[String] := []
-            for w, wi in inner.1:
-                if wi < fields.len():
-                    args.push(w)
-            if form == "bool":
-                witness.push(ctor)
-            elif form == "tuple":
-                witness.push("(" + args.join(", ") + ")")
-            elif args.len() > 0:
-                witness.push(extract_base_type_name(info.name) + "." + ctor + "(" + args.join(", ") + ")")
-            else:
-                witness.push(extract_base_type_name(info.name) + "." + ctor)
-            for w, wi in inner.1:
-                if wi >= fields.len():
-                    witness.push(w)
-            return (true, witness)
-    return (false, witness)
-
-# whether some row's first pattern tests a constructor rather than matching
-# every value
-fn pattern_column_tests_constructor(rows: List[List[Int]]) -> Bool:
-    for row in rows:
-        if pattern_tests_constructor(row[0]):
-            return true
-    return false
-
-fn pattern_tests_constructor(pat_idx: Int) -> Bool:
-    if pat_idx < 0:
-        return false
-    pat := get_node(pat_idx)
-    if pat.kind == "pat_wildcard" or pat.kind == "pat_binding":
-        return false
-    if pat.kind == "pat_or":
-        for alt in pat.children:
-            if pattern_tests_constructor(alt):
-                return true
-        return false
-    return true
-
-# the rows that can match constructor `ctor` of the first column, each with
-# that column replaced by the constructor's `arity` sub-patterns. form is
-# "variant", "bool" or "tuple"; "default" keeps the rows whose first pattern
-# matches every value and drops the column.
-fn specialize_pattern_rows(rows: List[List[Int]], form: String, ctor: String, arity: Int) -> List[List[Int]]:
-    mut out: List[List[Int]] := []
-    for row in rows:
-        specialize_pattern_row(row[0], row, form, ctor, arity, out)
-    return out
-
-fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String, arity: Int, out: List[List[Int]]):
-    mut next: List[Int] := []
-    mut wild := head < 0
-    if head >= 0:
-        pat := get_node(head)
-        if pat.kind == "pat_or":
-            for alt in pat.children:
-                specialize_pattern_row(alt, row, form, ctor, arity, out)
-            return
-        wild = pat.kind == "pat_wildcard" or pat.kind == "pat_binding"
-        if not wild:
-            if form == "default":
-                return
-            if form == "variant":
-                if pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
-                    return
-            elif form == "bool":
-                if pat.kind != "pat_bool" or pat.value != ctor:
-                    return
-            elif pat.kind != "pat_tuple":
-                return
-            # a sub-pattern count the checker already refused reads as all
-            # wildcards, so the rows keep one shape
-            if pat.children.len() == arity:
-                for c in pat.children:
-                    next.push(c)
-            else:
-                wild = true
-    if wild and form != "default":
-        mut k := 0
-        while k < arity:
-            next.push(0 - 1)
-            k = k + 1
-    for c, ci in row:
-        if ci > 0:
-            next.push(c)
-    out.push(next)
 
 # ---------------------------------------------------------------
 # lambda expression
@@ -9193,7 +8599,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
                     if val_node.kind == "list" or val_node.kind == "map" or val_node.kind == "set":
                         if val_node.children.len() == 0 and is_error_type(ret_type):
                             if exp_info.kind == "list" or exp_info.kind == "map" or exp_info.kind == "set":
-                                expression_type_cache.insert(value_idx, declared_return)
+                                c_set_expr_type(value_idx, declared_return)
                                 matched = true
                             elif exp_info.kind == "optional" and exp_info.inner >= 0:
                                 propagate_expected_collection_type(value_idx, declared_return)
@@ -9327,9 +8733,7 @@ fn generic_struct_target(call_idx: Int, decl_idx: Int) -> Int:
         target = get_type_info(target).inner
     if target >= 0 and get_type_info(target).kind == "optional":
         target = get_type_info(target).inner
-    if target < 0 or not struct_instance_decl_idx.contains_key(target):
-        return 0 - 1
-    if struct_instance_decl_idx[target] != decl_idx:
+    if target < 0 or struct_instance_decl_of(target) != decl_idx:
         return 0 - 1
     return target
 
@@ -9346,7 +8750,7 @@ fn check_interface_collection_literal(literal_idx: Int, target_tid: Int, scope_i
     if node.kind == "list" and info.kind == "list" and is_interface_value_type(info.inner):
         for child in node.children:
             check_interface_element(child, info.inner, scope_id)
-        expression_type_cache.insert(literal_idx, target_tid)
+        c_set_expr_type(literal_idx, target_tid)
         return target_tid
     if node.kind == "map" and info.kind == "map" and is_interface_value_type(info.value_type):
         for entry_idx in node.children:
@@ -9356,7 +8760,7 @@ fn check_interface_collection_literal(literal_idx: Int, target_tid: Int, scope_i
                 if is_error_type(kt) == false and types_compatible(kt, info.key_type) == false:
                     report_error_at(entry.children[0], "E223", "map key type mismatch: expected " + get_type_name(info.key_type) + ", got " + get_type_name(kt))
                 check_interface_element(entry.children[1], info.value_type, scope_id)
-        expression_type_cache.insert(literal_idx, target_tid)
+        c_set_expr_type(literal_idx, target_tid)
         return target_tid
     return 0 - 1
 
@@ -9555,10 +8959,9 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
         return TID_ERR
     # a spawned call and its arguments run on the new task, not while holding
     # the spawner's locks, so clear `locked_paths` just as a lambda body does.
-    saved_locked := locked_paths
-    locked_paths = []
+    saved_locked := swap_locked_paths([])
     inner := c_check_expr(node.children[0], scope_id)
-    locked_paths = saved_locked
+    restore_locked_paths(saved_locked)
     if is_error_type(inner):
         return TID_ERR
     # the callee of a plain call is child 0, and a method call's receiver is
@@ -9643,269 +9046,12 @@ fn spawn_arg_shares_collection(expr_idx: Int) -> Bool:
         return false
     return holds_shared_buffer_type(c_get_expr_type(expr_idx))
 
-# the path under a type to a list, a map or a set outside a `guard` block, or
-# "" when it reaches none. the path is "." when the type is a collection or
-# wraps one with no field on the way (an optional list). struct fields,
-# optional elements, tuple elements, enum payloads and the implementers of an
-# interface value are followed, each struct and enum once.
-fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
-    if tid < 0 or is_error_type(tid):
-        return ""
-    info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
-        return "."
-    if info.kind == "optional" and info.inner >= 0:
-        return buffer_path(info.inner, seen)
-    if info.kind == "tuple":
-        for elem, i in info.elements:
-            inner := buffer_path(elem, seen)
-            if inner != "":
-                return join_buffer_path(i.to_string(), inner)
-        return ""
-    if info.kind == "struct" and is_runtime_buffer_type(tid):
-        return "."
-    if (info.kind != "struct" and info.kind != "enum") or seen.contains_key(tid):
-        return ""
-    seen.insert(tid, true)
-    if info.kind == "enum":
-        for payload, i in info.variant_types:
-            for ptid in payload:
-                inner := buffer_path(ptid, seen)
-                if inner != "":
-                    return join_buffer_path(info.variants[i], inner)
-        return ""
-    # an interface value may hold any type that implements it, so it shares a
-    # buffer when any of them does
-    if is_interface_value_type(tid):
-        for impl_tid in interface_implementer_tids(info.name):
-            # a runtime buffer is refused as an interface value, so no value of
-            # the interface holds one
-            if is_runtime_buffer_type(impl_tid):
-                continue
-            inner := buffer_path(impl_tid, seen)
-            if inner != "":
-                return join_buffer_path(get_type_name(impl_tid), inner)
-        return ""
-    for fname, i in info.fields:
-        if struct_field_guards.contains_key(tid.to_string() + "." + fname) or struct_field_frozen.contains_key(tid.to_string() + "." + fname):
-            continue
-        inner := buffer_path(info.field_types[i], seen)
-        if inner != "":
-            return join_buffer_path(fname, inner)
-    return ""
-
 # whether the code being checked is std.bytes, imported or checked as the root
 # file (its own tests run that way)
 fn in_std_bytes() -> Bool:
     if current_checker_module_path == "std.bytes":
         return true
     return current_checker_module_path == "" and checker_current_file_path().ends_with("std/bytes.pith")
-
-# std.bytes's buffers keep runtime memory behind a private Int handle. the
-# handle reads as a plain number, so the two types count as a buffer by name.
-fn is_runtime_buffer_type(tid: Int) -> Bool:
-    name := get_type_info(tid).name
-    return (name == "ByteBuffer" or name == "ByteArray") and struct_declared_module(tid) == "std.bytes"
-
-fn join_buffer_path(head: String, rest: String) -> String:
-    if rest == ".":
-        return head
-    return head + "." + rest
-
-# ---------------------------------------------------------------
-# reassigned fields shared across tasks (E248, E276)
-# ---------------------------------------------------------------
-#
-# a counted value (a string, a struct, an optional, a handle) lives in a field
-# as one pointer. a task that reassigns the field releases the old value while
-# a task reading the field may be taking its own count on it, so two tasks that
-# reach the same struct, one writing a counted field and one reading it, can
-# free a value twice or read freed memory. a field is settled when no code in
-# the program assigns it after its struct is built: it holds its first value
-# for good, the way a `frozen` field does, and any task may read it. a field in
-# a `guard` block is reached under its lock. a scalar field holds no pointer,
-# so a race on one is a logic error, not a memory error, and is allowed.
-#
-# so a value handed to another task, or carried out of a lock, is refused when
-# its fields reach a counted field that is neither settled nor guarded. the
-# writes come from every module, so the sites are recorded while each body is
-# checked and judged by shared_field_errors once the whole program is checked.
-
-struct SharedFieldSite:
-    at: Int
-    tid: Int
-    code: String
-    lead: String
-    file: String
-
-# the key a field write is recorded under: the struct's type id, or the
-# declaration for an instance of a generic struct, so a write through any
-# instance counts for all of them
-pub fn field_write_key(tid: Int, fname: String) -> String:
-    if struct_instance_decl_idx.contains_key(tid):
-        return "d" + struct_instance_decl_idx[tid].to_string() + "." + fname
-    return tid.to_string() + "." + fname
-
-fn note_field_write(receiver_tid: Int, fname: String, at: Int):
-    if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != "struct":
-        return
-    key := field_write_key(receiver_tid, fname)
-    if not struct_field_writes.contains_key(key):
-        struct_field_writes.insert(key, checker_current_file_path() + ":" + get_node(at).line.to_string())
-
-# record a value shared with another task whose type could reach a reassigned
-# field. `lead` starts the message.
-fn note_shared_field_site(at: Int, code: String, lead: String):
-    if not checker_is_reporting():
-        return
-    tid := c_get_expr_type(at)
-    if tid < 0 or is_error_type(tid):
-        return
-    kind := get_type_info(tid).kind
-    if kind != "struct" and kind != "optional" and kind != "enum" and kind != "tuple":
-        return
-    key := at.to_string() + ":" + tid.to_string() + ":" + code
-    if shared_field_site_seen.contains_key(key):
-        return
-    shared_field_site_seen.insert(key, true)
-    shared_field_sites.push(SharedFieldSite(at: at, tid: tid, code: code, lead: lead, file: checker_current_file_path()))
-
-## whether a value of this type is a counted pointer: a string, bytes, a
-## struct, a handle, an optional, a result, a tuple, a function value, a
-## collection, or an enum with a payload. a number, a bool and a tag-only enum
-## are plain values.
-pub fn is_counted_type(tid: Int) -> Bool:
-    if tid < 0 or is_error_type(tid) or is_none_type(tid):
-        return false
-    info := get_type_info(tid)
-    if info.kind == "primitive":
-        return tid == TID_STRING or tid == TID_BYTES
-    if info.kind == "enum":
-        for payload in info.variant_types:
-            if payload.len() > 0:
-                return true
-        return false
-    return true
-
-# the first path under a type to a counted field that some code reassigns and
-# that is neither guarded nor frozen, with the field's write key, or ("", "").
-# struct fields, optional and collection elements, tuple elements, enum
-# payloads and an interface's implementers are followed, each struct once.
-fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
-    none_found := ("", "")
-    if tid < 0 or is_error_type(tid):
-        return none_found
-    info := get_type_info(tid)
-    if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
-        return reassigned_counted_field(info.inner, seen)
-    if info.kind == "map":
-        return reassigned_counted_field(info.value_type, seen)
-    if info.kind == "tuple":
-        for elem, i in info.elements:
-            found := reassigned_counted_field(elem, seen)
-            if found.0 != "":
-                return (i.to_string() + "." + found.0, found.1)
-        return none_found
-    if info.kind != "enum" and info.kind != "struct":
-        return none_found
-    if seen.contains_key(tid):
-        return none_found
-    seen.insert(tid, true)
-    if info.kind == "enum":
-        for payload, i in info.variant_types:
-            for ptid in payload:
-                found := reassigned_counted_field(ptid, seen)
-                if found.0 != "":
-                    return (info.variants[i] + "." + found.0, found.1)
-        return none_found
-    if is_interface_value_type(tid):
-        for impl_tid in interface_implementer_tids(info.name):
-            found := reassigned_counted_field(impl_tid, seen)
-            if found.0 != "":
-                return (get_type_name(impl_tid) + "." + found.0, found.1)
-        return none_found
-    for fname, i in info.fields:
-        fkey := tid.to_string() + "." + fname
-        if struct_field_guards.contains_key(fkey) or struct_field_frozen.contains_key(fkey):
-            continue
-        ftid := info.field_types[i]
-        key := field_write_key(tid, fname)
-        # weak fields themselves are protected by the runtime's field lock when
-        # reassigned across tasks, but upgrading a weak field yields its target
-        # struct whose own unguarded counted fields must still be checked.
-        if not struct_field_weak.contains_key(fkey) and struct_field_writes.contains_key(key) and is_counted_type(ftid):
-            return (fname, key)
-        found := reassigned_counted_field(ftid, seen)
-        if found.0 != "":
-            return (fname + "." + found.0, found.1)
-    return none_found
-
-## the first field under a type that some code reassigns, is counted, and is
-## neither guarded nor frozen, as "path (file:line)" with the first write, or
-## "". see reassigned_counted_field.
-pub fn reassigned_field_of(tid: Int) -> String:
-    mut seen: Map[Int, Bool] := {}
-    found := reassigned_counted_field(tid, seen)
-    if found.0 == "":
-        return ""
-    return "'" + found.0 + "' is reassigned at " + struct_field_writes[found.1]
-
-## why a closure that runs on another task may not capture a value of this
-## type, as a phrase naming the type ("a list", "a Bag whose field ..."), or
-## "" when it may. the capture is held by the scope that made the closure, so
-## it is judged like a held spawn argument: no collection outside a `guard`
-## block, and no counted field that some code reassigns.
-pub fn capture_refusal(tid: Int) -> String:
-    if tid < 0 or is_error_type(tid):
-        return ""
-    kind := get_type_info(tid).kind
-    if kind == "list" or kind == "map" or kind == "set":
-        return "a " + kind
-    mut seen: Map[Int, Bool] := {}
-    path := buffer_path(tid, seen)
-    if path == ".":
-        return "a " + get_type_name(tid) + " holding a collection"
-    if path != "":
-        return "a " + get_type_name(tid) + " whose field '" + path + "' is a collection outside a `guard` block"
-    reassigned := reassigned_field_of(tid)
-    if reassigned != "":
-        return "a " + get_type_name(tid) + " whose field " + reassigned
-    return ""
-
-## whether a struct type's field is declared `frozen`
-pub fn is_frozen_field(tid: Int, fname: String) -> Bool:
-    return struct_field_frozen.contains_key(tid.to_string() + "." + fname)
-
-## whether a struct type's field is declared in a `guard` block
-pub fn is_guarded_field(tid: Int, fname: String) -> Bool:
-    return struct_field_guards.contains_key(tid.to_string() + "." + fname)
-
-## the struct types an interface value type may hold, or [] for any other type
-pub fn interface_value_implementers(tid: Int) -> List[Int]:
-    if tid < 0 or is_error_type(tid) or not is_interface_value_type(tid):
-        mut none_found: List[Int] := []
-        return none_found
-    return interface_implementer_tids(get_type_info(tid).name)
-
-## the E248 and E276 errors for values shared with another task that reach a
-## counted field the program reassigns. run once every module is checked,
-## since a write in any module unsettles a field.
-pub fn shared_field_errors() -> List[Diagnostic]:
-    mut out: List[Diagnostic] := []
-    for site in shared_field_sites:
-        mut seen: Map[Int, Bool] := {}
-        found := reassigned_counted_field(site.tid, seen)
-        if found.0 == "":
-            continue
-        written_at := struct_field_writes[found.1]
-        segments := found.0.split(".")
-        field := segments[segments.len() - 1]
-        node := get_node(site.at)
-        if site.code == "E248":
-            out.push(Diagnostic("error", "E248", site.lead + " this " + get_type_name(site.tid) + ": its field '" + found.0 + "' is reassigned at " + written_at + ", and a write while the other task reads it frees the value being read", site.file, node.line, node.col, "move '" + field + "' into a `guard` block, stop reassigning it once the value is built, or hand over a copy built in the call"))
-        else:
-            out.push(Diagnostic("error", site.code, site.lead + ", and its field '" + found.0 + "' is reassigned at " + written_at + ", so a write under the lock frees the value read after the block", site.file, node.line, node.col, "copy what is needed inside the block, move '" + field + "' into a `guard` block, or stop reassigning it once the value is built"))
-    return out
 
 fn check_await_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 1:
@@ -9963,7 +9109,7 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     struct_instance_type_args.insert(tid, encode_tid_list(type_args))
     struct_instance_base_name.insert(tid, base_name)
     struct_instance_tids.push(tid)
-    struct_instance_decl_idx.insert(tid, decl_idx)
+    register_struct_instance_meta(tid, decl_idx, base_name)
     mut field_names: List[String] := []
     mut field_types: List[Int] := []
     mut field_pub: List[Bool] := []
@@ -9971,13 +9117,13 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "field":
-            fname := extract_field_name(cn.value)
+            fname := binding_name(cn.value)
             is_pub := cn.value.contains(" pub")
             is_mut := cn.value.contains(" mut")
             if cn.value.contains(" frozen"):
-                struct_field_frozen.insert(tid.to_string() + "." + fname, true)
+                register_struct_field_frozen(tid, fname)
             if cn.value.contains(" weak"):
-                struct_field_weak.insert(tid.to_string() + "." + fname, true)
+                register_struct_field_weak(tid, fname)
             field_names.push(fname)
             field_pub.push(is_pub)
             field_mut.push(is_mut)
@@ -10015,7 +9161,7 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     register_type_name(inst_name, tid)
     enum_instance_type_args.insert(tid, encode_tid_list(type_args))
     enum_instance_base_name.insert(tid, base_name)
-    enum_instance_decl_idx.insert(tid, decl_idx)
+    register_enum_instance_decl(tid, decl_idx)
     mut variant_names: List[String] := []
     mut variant_types: List[List[Int]] := []
     for child in decl.children:
@@ -10029,165 +9175,6 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
     generic_type_inst_depth = generic_type_inst_depth - 1
     return tid
-
-# ---------------------------------------------------------------
-# structural equality
-# ---------------------------------------------------------------
-
-fn types_structurally_equal(a: Int, b: Int) -> Bool:
-    if a == b:
-        return true
-    # an error-typed side is a wildcard: either a subexpression whose error was
-    # already reported at its own site (comparing again only cascades noise), or
-    # the wildcard inner of an untargeted `none` element, which any concrete
-    # inner satisfies.
-    if is_error_type(a):
-        return true
-    if is_error_type(b):
-        return true
-    # `none` is not a wildcard. it names the empty case of an optional and
-    # nothing else, so it satisfies an optional target and fails against every
-    # concrete type — which is what makes `takes_int(none)` report.
-    if is_none_type(a):
-        return b >= 0 and get_type_info(b).kind == "optional"
-    if is_none_type(b):
-        return a >= 0 and get_type_info(a).kind == "optional"
-    if a < 0:
-        return false
-    if b < 0:
-        return false
-    ai := get_type_info(a)
-    bi := get_type_info(b)
-    # function type structural equality
-    if ai.kind == "function":
-        if bi.kind == "function":
-            if ai.param_types.len() != bi.param_types.len():
-                return false
-            for ap, i in ai.param_types:
-                if i < bi.param_types.len():
-                    if types_structurally_equal(ap, bi.param_types[i]) == false:
-                        return false
-            if types_structurally_equal(ai.return_type, bi.return_type) == false:
-                return false
-            return true
-    # tuple structural equality
-    if ai.kind == "tuple":
-        if bi.kind == "tuple":
-            if ai.elements.len() != bi.elements.len():
-                return false
-            for ae, i in ai.elements:
-                if i < bi.elements.len():
-                    if types_structurally_equal(ae, bi.elements[i]) == false:
-                        return false
-            return true
-    # result structural equality
-    if ai.kind == "result":
-        if bi.kind == "result":
-            if types_structurally_equal(ai.inner, bi.inner) == false:
-                return false
-            return types_structurally_equal(ai.value_type, bi.value_type)
-    # optional structural equality
-    if ai.kind == "optional":
-        if bi.kind == "optional":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # list structural equality
-    if ai.kind == "list":
-        if bi.kind == "list":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # map structural equality
-    if ai.kind == "map":
-        if bi.kind == "map":
-            if types_structurally_equal(ai.key_type, bi.key_type) == false:
-                return false
-            return types_structurally_equal(ai.value_type, bi.value_type)
-    # set structural equality
-    if ai.kind == "set":
-        if bi.kind == "set":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # task structural equality
-    if ai.kind == "task":
-        if bi.kind == "task":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # channel structural equality
-    if ai.kind == "channel":
-        if bi.kind == "channel":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # struct nominal + structural equality
-    if ai.kind == "struct":
-        if bi.kind == "struct":
-            if struct_instance_decl_idx.contains_key(a) and struct_instance_decl_idx.contains_key(b):
-                if struct_instance_decl_idx[a] != struct_instance_decl_idx[b]:
-                    return false
-            elif ai.name != bi.name:
-                return false
-            if is_interface_type(a) != is_interface_type(b):
-                return false
-            if ai.fields.len() != bi.fields.len():
-                return false
-            pair_key := a.to_string() + ":" + b.to_string()
-            if structural_eq_visiting.contains_key(pair_key):
-                return true
-            if structural_eq_visiting.len() > 64:
-                return false
-            structural_eq_visiting.insert(pair_key, true)
-            mut same := true
-            for field_name, i in ai.fields:
-                if field_name != bi.fields[i]:
-                    same = false
-                    break
-                if is_frozen_field(a, field_name) != is_frozen_field(b, field_name):
-                    same = false
-                    break
-                if is_guarded_field(a, field_name) != is_guarded_field(b, field_name):
-                    same = false
-                    break
-                if struct_field_weak.contains_key(a.to_string() + "." + field_name) != struct_field_weak.contains_key(b.to_string() + "." + field_name):
-                    same = false
-                    break
-                if types_structurally_equal(ai.field_types[i], bi.field_types[i]) == false:
-                    same = false
-                    break
-            structural_eq_visiting.remove(pair_key)
-            return same
-    # enum nominal + structural equality
-    if ai.kind == "enum":
-        if bi.kind == "enum":
-            if enum_instance_decl_idx.contains_key(a) and enum_instance_decl_idx.contains_key(b):
-                if enum_instance_decl_idx[a] != enum_instance_decl_idx[b]:
-                    return false
-            elif ai.name != bi.name:
-                return false
-            if ai.variants.len() != bi.variants.len():
-                return false
-            pair_key := a.to_string() + ":" + b.to_string()
-            if structural_eq_visiting.contains_key(pair_key):
-                return true
-            if structural_eq_visiting.len() > 64:
-                return false
-            structural_eq_visiting.insert(pair_key, true)
-            mut same := true
-            for variant_name, i in ai.variants:
-                if variant_name != bi.variants[i]:
-                    same = false
-                    break
-                # compare variant field types
-                if ai.variant_types[i].len() != bi.variant_types[i].len():
-                    same = false
-                    break
-                for field_type, j in ai.variant_types[i]:
-                    if types_structurally_equal(field_type, bi.variant_types[i][j]) == false:
-                        same = false
-                        break
-                if not same:
-                    break
-            structural_eq_visiting.remove(pair_key)
-            return same
-    return false
-
-fn types_compatible(actual: Int, expected: Int) -> Bool:
-    if actual == expected:
-        return true
-    return types_structurally_equal(actual, expected)
 
 # ---------------------------------------------------------------
 # public API — run checker and return diagnostics as JSON
@@ -10240,13 +9227,6 @@ pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
 # emitting. see docs/generics.md.
 
 # the module a declaration was registered from, or "" for the root file.
-fn declaration_module(decl_idx: Int) -> String:
-    if generic_declaration_modules.contains_key(decl_idx):
-        return generic_declaration_modules[decl_idx]
-    if impl_method_modules.contains_key(decl_idx):
-        return impl_method_modules[decl_idx]
-    return ""
-
 # record what a later walk of this module's generic bodies needs: its root,
 # its file, and its import aliases as they stand once the imports are
 # processed.
@@ -10411,7 +9391,7 @@ fn queue_method_specialization(method_idx: Int, inst_tid: Int):
 # one otherwise. a method with type parameters of its own goes through
 # queue_function_specialization from the same call.
 fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
-    if struct_instance_decl_idx.contains_key(receiver_tid) == false:
+    if struct_instance_decl_of(receiver_tid) < 0:
         return
     if declaration_has_generic_params(get_node(method_idx)):
         return
@@ -10463,9 +9443,10 @@ pub fn c_check_specialization(decl_idx: Int, self_tid: Int, concrete_tids: List[
     mut args: List[Int] := []
     mut suffix := specialization_suffix(decl_node.value, concrete_tids)
     mut assoc: Map[String, Int] := {}
-    if struct_instance_decl_idx.contains_key(self_tid) and struct_instance_base_name.contains_key(self_tid):
+    self_decl := struct_instance_decl_of(self_tid)
+    if self_decl >= 0 and struct_instance_base_name.contains_key(self_tid):
         base := struct_instance_base_name[self_tid]
-        params = collect_generic_parameter_names(get_node(struct_instance_decl_idx[self_tid]))
+        params = collect_generic_parameter_names(get_node(self_decl))
         args = decode_tid_list(struct_instance_type_args[self_tid])
         if params.len() != args.len():
             return
@@ -10518,12 +9499,13 @@ pub fn c_check_method_specialization(method_idx: Int, inst_tid: Int, report: Boo
     method_node := get_node(method_idx)
     if method_node.kind != "fn_decl":
         return
-    if struct_instance_decl_idx.contains_key(inst_tid) == false:
+    inst_decl := struct_instance_decl_of(inst_tid)
+    if inst_decl < 0:
         return
     if struct_instance_base_name.contains_key(inst_tid) == false:
         return
     base := struct_instance_base_name[inst_tid]
-    sdecl := get_node(struct_instance_decl_idx[inst_tid])
+    sdecl := get_node(inst_decl)
     params := collect_generic_parameter_names(sdecl)
     args := decode_tid_list(struct_instance_type_args[inst_tid])
     if params.len() != args.len():
@@ -10587,8 +9569,7 @@ fn check_worklist_entry(entry: String):
 fn drain_generic_body_worklist():
     if generic_body_check_mode == "off":
         return
-    saved_cache := expression_type_cache
-    expression_type_cache = {}
+    saved_cache := ct.swap_expression_type_cache_fresh()
     prev_reporting := checker_set_reporting(generic_body_check_mode != "silent")
     mut prev_severity := ""
     if generic_body_check_mode == "count":
@@ -10609,16 +9590,7 @@ fn drain_generic_body_worklist():
     if generic_body_check_mode == "count":
         checker_set_severity_override(prev_severity)
     checker_set_reporting(prev_reporting)
-    expression_type_cache = saved_cache
-
-# render diagnostics as the machine-readable JSON array editors and
-# tests consume: one object per diagnostic, in the order they were
-# reported, with a trailing newline. nothing is filtered — warnings come
-# through alongside errors, told apart by each object's "severity"
-# field. this only re-exports errors.render_diagnostics_json so a caller
-# that already imports the checker needs no second import.
-pub fn c_diagnostics_to_json(diags: List[Diagnostic]) -> String:
-    return render_diagnostics_json(diags)
+    ct.restore_expression_type_cache(saved_cache)
 
 # ---------------------------------------------------------------
 # snapshots — every table copied, for a run that resumes from it
@@ -10655,6 +9627,8 @@ pub struct CheckerSnapshot:
     pub diagnostics: DiagnosticsSnapshot
     pub methods: MethodsSnapshot
     pub interfaces: List[String]
+    pub tables: CheckerTablesSnapshot
+    pub guards: GuardStateSnapshot
     pub builtin_scope: Int
     pub module_aliases: Map[String, String]
     pub generic_named_import_entries: List[String]
@@ -10674,9 +9648,6 @@ pub struct CheckerSnapshot:
     pub generic_type_inst_depth: Int
     pub generic_drop_decls: Map[Int, Int]
     pub generic_drop_walked: Map[Int, Bool]
-    pub struct_instance_decl_idx: Map[Int, Int]
-    pub impl_method_modules: Map[Int, String]
-    pub struct_decl_modules: Map[Int, String]
     pub signature_alias_tables: Map[String, Map[String, String]]
     pub checker_module_roots: Map[String, Int]
     pub checker_module_files: Map[String, String]
@@ -10691,12 +9662,9 @@ pub struct CheckerSnapshot:
     pub generic_declaration_map: Map[String, Int]
     pub generic_base_first_module: Map[String, String]
     pub ambiguous_generic_bases: Map[String, Bool]
-    pub generic_declaration_modules: Map[Int, String]
     pub module_plain_type_names: Map[String, Bool]
     pub plain_type_first_module: Map[String, String]
     pub checking_test_decl: Bool
-    pub implementation_set: Map[String, Int]
-    pub interface_decl_index: Map[String, Int]
     pub interface_assoc_types: Map[String, String]
     pub assoc_type_binding: Map[String, Int]
     pub assoc_type_binding_node: Map[String, Int]
@@ -10707,15 +9675,9 @@ pub struct CheckerSnapshot:
     pub struct_instance_base_name: Map[Int, String]
     pub enum_instance_type_args: Map[Int, String]
     pub enum_instance_base_name: Map[Int, String]
-    pub enum_instance_decl_idx: Map[Int, Int]
     pub struct_instance_tids: List[Int]
     pub suppress_unknown_type_for: Map[String, Int]
-    pub expression_type_cache: Map[Int, Int]
-    pub definition_of: Map[Int, Int]
     pub local_alias_receivers: Map[Int, Bool]
-    pub locked_paths: List[String]
-    pub guarded_aliases: Map[Int, String]
-    pub returns_parameter_cache: Map[Int, Bool]
     pub generic_node_tids: Map[Int, List[Int]]
     pub recording_generic_types: Bool
     pub optional_widened_arguments: Map[Int, Bool]
@@ -10736,12 +9698,10 @@ pub struct CheckerSnapshot:
     pub checker_lambda_depth: Int
     pub checker_lambda_scope: Int
     pub lambda_inferred_return: Int
-    pub struct_field_guards: Map[String, String]
-    pub struct_field_frozen: Map[String, Bool]
-    pub struct_field_weak: Map[String, Bool]
-    pub struct_field_writes: Map[String, String]
-    pub shared_field_sites: List[SharedFieldSite]
-    pub shared_field_site_seen: Map[String, Bool]
+    pub closure_capture_names: List[String]
+    pub closure_capture_scopes: List[Int]
+    pub closure_rebind_names: List[String]
+    pub closure_rebind_nodes: List[Int]
 
 # copy the checker's state out. the live state keeps changing
 # afterwards; the snapshot does not.
@@ -10752,6 +9712,8 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         diagnostics: take_diagnostics_snapshot(),
         methods: take_methods_snapshot(),
         interfaces: take_interfaces_snapshot(),
+        tables: ct.take_checker_tables_snapshot(),
+        guards: cg.take_guard_snapshot(),
         builtin_scope: builtin_scope_id(),
         module_aliases: copy_map(module_aliases),
         generic_named_import_entries: copy_list(generic_named_import_entries),
@@ -10771,9 +9733,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         generic_type_inst_depth: generic_type_inst_depth,
         generic_drop_decls: copy_map(generic_drop_decls),
         generic_drop_walked: copy_map(generic_drop_walked),
-        struct_instance_decl_idx: copy_map(struct_instance_decl_idx),
-        impl_method_modules: copy_map(impl_method_modules),
-        struct_decl_modules: copy_map(struct_decl_modules),
         signature_alias_tables: copy_nested_string_map(signature_alias_tables),
         checker_module_roots: copy_map(checker_module_roots),
         checker_module_files: copy_map(checker_module_files),
@@ -10788,12 +9747,9 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         generic_declaration_map: copy_map(generic_declaration_map),
         generic_base_first_module: copy_map(generic_base_first_module),
         ambiguous_generic_bases: copy_map(ambiguous_generic_bases),
-        generic_declaration_modules: copy_map(generic_declaration_modules),
         module_plain_type_names: copy_map(module_plain_type_names),
         plain_type_first_module: copy_map(plain_type_first_module),
         checking_test_decl: checking_test_decl,
-        implementation_set: copy_map(implementation_set),
-        interface_decl_index: copy_map(interface_decl_index),
         interface_assoc_types: copy_map(interface_assoc_types),
         assoc_type_binding: copy_map(assoc_type_binding),
         assoc_type_binding_node: copy_map(assoc_type_binding_node),
@@ -10804,15 +9760,9 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         struct_instance_base_name: copy_map(struct_instance_base_name),
         enum_instance_type_args: copy_map(enum_instance_type_args),
         enum_instance_base_name: copy_map(enum_instance_base_name),
-        enum_instance_decl_idx: copy_map(enum_instance_decl_idx),
         struct_instance_tids: copy_list(struct_instance_tids),
         suppress_unknown_type_for: copy_map(suppress_unknown_type_for),
-        expression_type_cache: copy_map(expression_type_cache),
-        definition_of: copy_map(definition_of),
         local_alias_receivers: copy_map(local_alias_receivers),
-        locked_paths: copy_list(locked_paths),
-        guarded_aliases: copy_map(guarded_aliases),
-        returns_parameter_cache: copy_map(returns_parameter_cache),
         generic_node_tids: copy_int_list_map(generic_node_tids),
         recording_generic_types: recording_generic_types,
         optional_widened_arguments: copy_map(optional_widened_arguments),
@@ -10833,12 +9783,10 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         checker_lambda_depth: checker_lambda_depth,
         checker_lambda_scope: checker_lambda_scope,
         lambda_inferred_return: lambda_inferred_return,
-        struct_field_guards: copy_map(struct_field_guards),
-        struct_field_frozen: copy_map(struct_field_frozen),
-        struct_field_weak: copy_map(struct_field_weak),
-        struct_field_writes: copy_map(struct_field_writes),
-        shared_field_sites: copy_list(shared_field_sites),
-        shared_field_site_seen: copy_map(shared_field_site_seen))
+        closure_capture_names: copy_list(closure_capture_names),
+        closure_capture_scopes: copy_list(closure_capture_scopes),
+        closure_rebind_names: copy_list(closure_rebind_names),
+        closure_rebind_nodes: copy_list(closure_rebind_nodes))
 
 # make the live state a copy of the snapshot, leaving the snapshot as
 # it was so it can be restored again after the next run.
@@ -10848,6 +9796,9 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     restore_diagnostics_snapshot(s.diagnostics)
     restore_methods_snapshot(s.methods)
     restore_interfaces_snapshot(s.interfaces)
+    ct.restore_checker_tables_snapshot(s.tables)
+    cg.restore_guard_snapshot(s.guards)
+    reset_equality_state()
     set_builtin_scope_id(s.builtin_scope)
     module_aliases = copy_map(s.module_aliases)
     generic_named_import_entries = copy_list(s.generic_named_import_entries)
@@ -10868,9 +9819,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     generic_type_inst_depth = s.generic_type_inst_depth
     generic_drop_decls = copy_map(s.generic_drop_decls)
     generic_drop_walked = copy_map(s.generic_drop_walked)
-    struct_instance_decl_idx = copy_map(s.struct_instance_decl_idx)
-    impl_method_modules = copy_map(s.impl_method_modules)
-    struct_decl_modules = copy_map(s.struct_decl_modules)
     signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)
     checker_module_roots = copy_map(s.checker_module_roots)
     checker_module_files = copy_map(s.checker_module_files)
@@ -10885,12 +9833,9 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     generic_declaration_map = copy_map(s.generic_declaration_map)
     generic_base_first_module = copy_map(s.generic_base_first_module)
     ambiguous_generic_bases = copy_map(s.ambiguous_generic_bases)
-    generic_declaration_modules = copy_map(s.generic_declaration_modules)
     module_plain_type_names = copy_map(s.module_plain_type_names)
     plain_type_first_module = copy_map(s.plain_type_first_module)
     checking_test_decl = s.checking_test_decl
-    implementation_set = copy_map(s.implementation_set)
-    interface_decl_index = copy_map(s.interface_decl_index)
     interface_assoc_types = copy_map(s.interface_assoc_types)
     assoc_type_binding = copy_map(s.assoc_type_binding)
     assoc_type_binding_node = copy_map(s.assoc_type_binding_node)
@@ -10901,15 +9846,9 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     struct_instance_base_name = copy_map(s.struct_instance_base_name)
     enum_instance_type_args = copy_map(s.enum_instance_type_args)
     enum_instance_base_name = copy_map(s.enum_instance_base_name)
-    enum_instance_decl_idx = copy_map(s.enum_instance_decl_idx)
     struct_instance_tids = copy_list(s.struct_instance_tids)
     suppress_unknown_type_for = copy_map(s.suppress_unknown_type_for)
-    expression_type_cache = copy_map(s.expression_type_cache)
-    definition_of = copy_map(s.definition_of)
     local_alias_receivers = copy_map(s.local_alias_receivers)
-    locked_paths = copy_list(s.locked_paths)
-    guarded_aliases = copy_map(s.guarded_aliases)
-    returns_parameter_cache = copy_map(s.returns_parameter_cache)
     generic_node_tids = copy_int_list_map(s.generic_node_tids)
     recording_generic_types = s.recording_generic_types
     optional_widened_arguments = copy_map(s.optional_widened_arguments)
@@ -10930,438 +9869,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checker_lambda_depth = s.checker_lambda_depth
     checker_lambda_scope = s.checker_lambda_scope
     lambda_inferred_return = s.lambda_inferred_return
-    struct_field_guards = copy_map(s.struct_field_guards)
-    struct_field_frozen = copy_map(s.struct_field_frozen)
-    struct_field_weak = copy_map(s.struct_field_weak)
-    struct_field_writes = copy_map(s.struct_field_writes)
-    shared_field_sites = copy_list(s.shared_field_sites)
-    shared_field_site_seen = copy_map(s.shared_field_site_seen)
-
-# ---------------------------------------------------------------
-# frozen guarded fields (E275) and handles that leave a lock (E276)
-# ---------------------------------------------------------------
-#
-# a guarded collection is safe while it is reached under its lock, and a
-# handle to it read inside `locked` and kept after the block reaches the same
-# buffer with no lock at all. so a guarded field or a guarded global holding
-# a collection, or a struct that reaches one outside a guard block, may not
-# leave its block: not stored in a variable declared outside it, not returned
-# from it, and not captured by a closure made inside it. a binding made inside
-# the block ends with it, so it cannot carry one out.
-#
-# a block that moves the value out and leaves the field holding a new one,
-# `idle = self.idle` then `self.idle = []`, is a take: the guard no longer
-# reaches the buffer, so it is not an escape.
-#
-# a field declared `frozen` is set when its struct is built and never changed
-# after: not reassigned, and not changed in place through any path that runs
-# through it (E275). it needs no lock, and E248 and this rule do not count it
-# as a shared buffer, the way a router built once and then only read is
-# shared by every connection. a write through another name, after the value
-# is copied out of the field, is not seen.
-#
-# both checks run after a body is checked, when every expression has a type.
-
-# the methods that change a list, a map or a set in place
-pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,"
-BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_range,write_word,copy_within,take_bytes,clear,free,"
-
-fn is_frozen_mutator_call(node: Node) -> Bool:
-    if COLLECTION_MUTATORS.contains("," + node.value + ","):
-        return true
-    if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
-        recv_tid := c_get_expr_type(node.children[0])
-        if not is_error_type(recv_tid) and get_type_info(recv_tid).name == "ByteBuffer":
-            return true
-    return false
-
-fn check_guard_rules(body_idx: Int):
-    check_frozen_writes(body_idx)
-    check_lock_escapes(body_idx, body_idx)
-
-# the first frozen field on a path such as `a.b[i].c`, or ""
-fn frozen_field_on_path(idx: Int) -> String:
-    node := get_node(idx)
-    if node.kind == "field_access" and node.children.len() >= 1:
-        tid := c_get_expr_type(node.children[0])
-        if not is_error_type(tid) and struct_field_frozen.contains_key(tid.to_string() + "." + node.value):
-            return node.value
-        return frozen_field_on_path(node.children[0])
-    if node.kind == "index" and node.children.len() >= 1:
-        return frozen_field_on_path(node.children[0])
-    return ""
-
-fn check_frozen_writes(idx: Int):
-    node := get_node(idx)
-    if node.kind == "assignment" and node.children.len() >= 1:
-        frozen := frozen_field_on_path(node.children[0])
-        if frozen != "":
-            report_error_with_fix_at(node.children[0], "E275", "'" + frozen + "' is frozen, so it cannot be changed after its struct is built", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
-    if node.kind == "method_call" and node.children.len() >= 1 and is_frozen_mutator_call(node):
-        frozen := frozen_field_on_path(node.children[0])
-        if frozen != "":
-            report_error_with_fix_at(node.children[0], "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
-    for child in node.children:
-        check_frozen_writes(child)
-
-## whether a value of type `tid` reaches a buffer another task could change:
-## a collection, or a struct, tuple, optional or enum that reaches one outside
-## a guard block
-pub fn holds_shared_buffer_type(tid: Int) -> Bool:
-    if tid < 0 or is_error_type(tid):
-        return false
-    mut seen: Map[Int, Bool] := {}
-    return buffer_path(tid, seen) != ""
-
-# the builtin methods that hand back part of their receiver
-ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,"
-
-# the expressions that can read a guarded value: a path, or a call that hands
-# back part of a guarded argument
-fn reads_through_path(idx: Int) -> Bool:
-    kind := get_node(idx).kind
-    return kind == "ident" or kind == "field_access" or kind == "index" or kind == "method_call" or kind == "call"
-
-# the guarded name a path reads, when the path reads a guarded field or a
-# guarded global and its value holds a shared buffer, or ""
-fn escaping_guarded_read(idx: Int) -> String:
-    if not reads_through_path(idx):
-        return ""
-    if not holds_shared_buffer_type(c_get_expr_type(idx)):
-        return ""
-    return guarded_segment(idx)
-
-## the first guarded field or guarded global a path passes through, or ""
-pub fn guarded_segment(idx: Int) -> String:
-    node := get_node(idx)
-    if node.kind == "ident":
-        if definition_of.contains_key(idx):
-            if guarded_aliases.contains_key(definition_of[idx]):
-                return guarded_aliases[definition_of[idx]]
-            decl := get_node(definition_of[idx])
-            if decl.kind == "binding" and guard_of_value(decl.value) != "":
-                return node.value
-        return ""
-    if node.kind == "method_call" or node.kind == "call":
-        return guarded_call_segment(idx)
-    if node.kind == "field_access" and node.children.len() >= 1:
-        tid := c_get_expr_type(node.children[0])
-        if not is_error_type(tid) and struct_field_guards.contains_key(tid.to_string() + "." + node.value):
-            return node.value
-        return guarded_segment(node.children[0])
-    if node.kind == "index" and node.children.len() >= 1:
-        return guarded_segment(node.children[0])
-    return ""
-
-# the guarded name a call's result reads: a builtin accessor such as `get` or
-# `unwrap` on a guarded receiver, or a function that returns one of its
-# parameters given a guarded argument. a copy (`copy_list`) returns no
-# parameter, so its result is not guarded.
-fn guarded_call_segment(idx: Int) -> String:
-    node := get_node(idx)
-    decl := called_declaration(idx)
-    if decl < 0:
-        if node.kind == "method_call" and node.children.len() > 0 and ELEMENT_ACCESSORS.contains("," + node.value + ","):
-            return guarded_segment(node.children[0])
-        return ""
-    if get_node(decl).kind != "fn_decl" or not returns_parameter(decl):
-        return ""
-    for child, i in node.children:
-        if i == 0 and node.kind == "call":
-            continue
-        mut arg := child
-        if get_node(arg).kind == "arg" and get_node(arg).children.len() > 0:
-            arg = get_node(arg).children[0]
-        found := guarded_segment(arg)
-        if found != "":
-            return found
-    return ""
-
-# whether a function returns a parameter, `self`, or a path through one
-fn returns_parameter(decl: Int) -> Bool:
-    if returns_parameter_cache.contains_key(decl):
-        return returns_parameter_cache[decl]
-    returns_parameter_cache.insert(decl, false)
-    found := returns_parameter_in(get_node(decl), decl)
-    returns_parameter_cache.insert(decl, found)
-    return found
-
-fn returns_parameter_in(node: Node, decl: Int) -> Bool:
-    if node.kind == "lambda":
-        return false
-    if node.kind == "return" and node.children.len() > 0:
-        root := path_root_node(node.children[0])
-        if root >= 0 and definition_of.contains_key(root):
-            target := definition_of[root]
-            if target == decl or get_node(target).kind == "param":
-                return true
-    for child in node.children:
-        if returns_parameter_in(get_node(child), decl):
-            return true
-    return false
-
-# the ident or `self` at the root of `a`, `a.f` or `a[k]`, or -1
-fn path_root_node(idx: Int) -> Int:
-    node := get_node(idx)
-    if node.kind == "ident" or node.kind == "self":
-        return idx
-    if (node.kind == "field_access" or node.kind == "index") and node.children.len() >= 1:
-        return path_root_node(node.children[0])
-    return 0 - 1
-
-# a name bound inside a `locked` block from a guarded value reaches it for the
-# rest of the block: a local bound to it, a loop variable over it, or a
-# pattern binding of it
-fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
-    if node.kind == "binding" and node.children.len() > 0:
-        value := node.children[node.children.len() - 1]
-        name := guarded_segment(value)
-        # a value the block takes out of its guard is no longer guarded
-        if name != "" and not block_replaces(block, value):
-            guarded_aliases.insert(idx, name)
-    elif node.kind == "for_stmt" and node.children.len() >= 3:
-        name := guarded_segment(node.children[0])
-        if name != "":
-            guarded_aliases.insert(node.children[2], name)
-    elif (node.kind == "if_let" or node.kind == "while_let") and node.children.len() >= 2:
-        name := guarded_segment(node.children[1])
-        if name != "":
-            alias_pattern(node.children[0], name)
-
-fn alias_pattern(idx: Int, name: String):
-    guarded_aliases.insert(idx, name)
-    for child in get_node(idx).children:
-        alias_pattern(child, name)
-
-# walk a function body, checking each `locked` block's body for a guarded
-# handle that leaves it
-fn check_lock_escapes(idx: Int, fn_body: Int):
-    node := get_node(idx)
-    if node.kind == "locked_stmt" and node.children.len() == 4:
-        block := node.children[3]
-        mut inner: Map[String, Bool] := {}
-        collect_bound_names(block, inner)
-        check_escape_sites(block, inner, idx, fn_body, block)
-    for child in node.children:
-        check_lock_escapes(child, fn_body)
-
-# the names bound inside a subtree
-fn collect_bound_names(idx: Int, out: Map[String, Bool]):
-    node := get_node(idx)
-    if node.kind == "binding" and node.value != "":
-        out.insert(extract_binding_name(node.value), true)
-    for child in node.children:
-        collect_bound_names(child, out)
-
-fn report_escape(at: Int, name: String, how: String):
-    report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed")
-
-fn check_escape_sites(idx: Int, inner: Map[String, Bool], locked_idx: Int, fn_body: Int, block: Int):
-    node := get_node(idx)
-    note_guarded_alias_at(idx, node, block)
-    if node.kind == "assignment" and node.children.len() >= 2:
-        name := escaping_guarded_read(node.children[1])
-        target := get_node(node.children[0])
-        # storing a guarded value back under the same guard keeps it there
-        source := guarded_segment(node.children[1])
-        stays := source != "" and guarded_segment(node.children[0]) == source
-        if not stays and not block_replaces(block, node.children[1]) and (target.kind != "ident" or not inner.contains_key(target.value)):
-            if name != "":
-                report_escape(node.children[1], name, "this stores its value where it outlives the block")
-            else:
-                note_guarded_escape(node.children[1], "this stores its value where it outlives the block")
-    elif node.kind == "return" and node.children.len() >= 1:
-        name := escaping_guarded_read(node.children[0])
-        if name != "":
-            report_escape(node.children[0], name, "this returns its value out of the block")
-        else:
-            note_guarded_escape(node.children[0], "this returns its value out of the block")
-    elif node.kind == "lambda":
-        captured := first_guarded_read(idx)
-        if captured >= 0:
-            report_escape(captured, escaping_guarded_read(captured), "a closure made inside the block captures it")
-        else:
-            note_captured_guarded_reads(idx)
-        return
-    for child in node.children:
-        check_escape_sites(child, inner, locked_idx, fn_body, block)
-
-## whether a `locked` block unconditionally takes the value read at `read_idx`
-## out of its guard *after* the read: assigning the path a new value, or
-## removing the element read (`v = xs[k]` then `xs.remove(k)`). an assignment
-## before the read or inside a conditional branch does not replace it.
-pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
-    path := locked_path_text(read_idx)
-    if path == "":
-        return false
-    mut remove_base := ""
-    mut remove_key := ""
-    mut remove_key_is_ident := false
-    node := get_node(read_idx)
-    if node.kind == "index" and node.children.len() == 2:
-        key_node := get_node(node.children[1])
-        if key_node.kind == "ident":
-            remove_base = locked_path_text(node.children[0])
-            remove_key = key_node.value
-            remove_key_is_ident = true
-        elif key_node.kind == "int_lit" or key_node.kind == "str_lit":
-            remove_base = locked_path_text(node.children[0])
-            remove_key = key_node.kind + ":" + key_node.value
-    return block_replaces_after_read(block, path, read_idx, remove_base, remove_key, remove_key_is_ident)
-
-fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
-    if idx == target:
-        return true
-    for child in get_node(idx).children:
-        if ast_subtree_contains(child, target):
-            return true
-    return false
-
-fn stmt_may_exit_early(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try" or node.kind == "try_expr":
-        return true
-    if node.kind == "lambda":
-        return false
-    for child in node.children:
-        if stmt_may_exit_early(child):
-            return true
-    return false
-
-fn stmt_mutates_ident(idx: Int, name: String) -> Bool:
-    if name == "":
-        return false
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return false
-    if node.kind == "assignment" and node.children.len() >= 1:
-        lhs := get_node(node.children[0])
-        if lhs.kind == "ident" and lhs.value == name:
-            return true
-    elif node.kind == "assign" and node.value == name:
-        return true
-    for child in node.children:
-        if stmt_mutates_ident(child, name):
-            return true
-    return false
-
-fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) -> Bool:
-    if base == "":
-        return false
-    mut cur := idx
-    if get_node(cur).kind == "expr_stmt" and get_node(cur).children.len() == 1:
-        cur = get_node(cur).children[0]
-    node := get_node(cur)
-    if node.kind == "method_call" and node.value == "remove" and node.children.len() == 2 and locked_path_text(node.children[0]) == base:
-        arg_idx := node.children[1]
-        mut arg := get_node(arg_idx)
-        if arg.kind == "arg" and arg.children.len() > 0:
-            arg = get_node(arg.children[0])
-        if key_is_ident:
-            if arg.kind == "ident" and arg.value == key:
-                return true
-        elif (arg.kind == "int_lit" or arg.kind == "str_lit") and (arg.kind + ":" + arg.value) == key:
-            return true
-    return false
-
-fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool) -> Bool:
-    node := get_node(idx)
-    if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != read_idx:
-        if locked_path_text(node.children[0]) == path and locked_path_text(node.children[1]) != path:
-            return true
-    if stmt_is_remove_call(idx, remove_base, remove_key, remove_key_is_ident):
-        return true
-    if node.kind == "block" or node.kind == "body" or node.kind == "then" or node.kind == "else":
-        mut cur_base := remove_base
-        for child in node.children:
-            if stmt_replaces_unconditionally(child, path, read_idx, cur_base, remove_key, remove_key_is_ident):
-                return true
-            if stmt_may_exit_early(child):
-                return false
-            if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(child, remove_key):
-                cur_base = ""
-        return false
-    if node.kind == "if_stmt" and node.children.len() >= 3:
-        if stmt_may_exit_early(node.children[0]):
-            return false
-        mut branch_base := remove_base
-        if branch_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[0], remove_key):
-            branch_base = ""
-        last_child := get_node(node.children[node.children.len() - 1])
-        if last_child.kind != "else":
-            return false
-        mut ci := 1
-        while ci < node.children.len():
-            branch := get_node(node.children[ci])
-            if branch.kind == "then" or branch.kind == "else":
-                if not stmt_replaces_unconditionally(node.children[ci], path, read_idx, branch_base, remove_key, remove_key_is_ident):
-                    return false
-            elif branch.kind == "elif" and branch.children.len() >= 2:
-                if stmt_may_exit_early(branch.children[0]):
-                    return false
-                if not stmt_replaces_unconditionally(branch.children[1], path, read_idx, branch_base, remove_key, remove_key_is_ident):
-                    return false
-            else:
-                return false
-            ci = ci + 1
-        return true
-    return false
-
-fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool) -> Bool:
-    node := get_node(idx)
-    if node.kind == "block" or node.kind == "body":
-        mut found := 0 - 1
-        for child, i in node.children:
-            if ast_subtree_contains(child, read_idx):
-                found = i
-                break
-        if found < 0:
-            return false
-        if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident):
-            return true
-        if stmt_may_exit_early(node.children[found]):
-            return false
-        mut cur_base := remove_base
-        if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[found], remove_key):
-            cur_base = ""
-        mut j := found + 1
-        while j < node.children.len():
-            stmt := node.children[j]
-            if stmt_replaces_unconditionally(stmt, path, read_idx, cur_base, remove_key, remove_key_is_ident):
-                return true
-            if stmt_may_exit_early(stmt):
-                return false
-            if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(stmt, remove_key):
-                cur_base = ""
-            j = j + 1
-        return false
-    if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
-        for child in node.children:
-            if ast_subtree_contains(child, read_idx):
-                return block_replaces_after_read(child, path, read_idx, remove_base, remove_key, remove_key_is_ident)
-    return false
-
-# a guarded read leaving its block whose value holds no collection may still
-# reach a reassigned field, which shared_field_errors judges later
-fn note_guarded_escape(idx: Int, how: String):
-    if not reads_through_path(idx):
-        return
-    name := guarded_segment(idx)
-    if name != "":
-        note_shared_field_site(idx, "E276", "'" + name + "' is guarded, and " + how)
-
-# every guarded read a closure made inside the block captures
-fn note_captured_guarded_reads(idx: Int):
-    note_guarded_escape(idx, "a closure made inside the block captures it")
-    for child in get_node(idx).children:
-        note_captured_guarded_reads(child)
-
-# the first guarded read under a node, or -1
-fn first_guarded_read(idx: Int) -> Int:
-    if escaping_guarded_read(idx) != "":
-        return idx
-    for child in get_node(idx).children:
-        found := first_guarded_read(child)
-        if found >= 0:
-            return found
-    return 0 - 1
+    closure_capture_names = copy_list(s.closure_capture_names)
+    closure_capture_scopes = copy_list(s.closure_capture_scopes)
+    closure_rebind_names = copy_list(s.closure_rebind_names)
+    closure_rebind_nodes = copy_list(s.closure_rebind_nodes)

@@ -172,13 +172,27 @@ fn same_imports(imports: List[String]) -> Bool:
             return false
     return true
 
+## check every imported module root in dependency order, recording per-module
+## check timings. shared by the cached pipeline, plain pipeline, and ir_driver.
+pub fn check_import_roots(import_roots: List[Int]):
+    for imp_root in import_roots:
+        module_file := get_resolved_module_file(imp_root)
+        set_checker_module_path(get_resolved_module_path(imp_root))
+        set_checker_file_path(module_file)
+        module_started := time.mono_nanos()
+        c_run_module(imp_root)
+        timing_check_files.push(module_file)
+        timing_check_us.push((time.mono_nanos() - module_started) / 1000)
+
 # check the entry file at `root` after the imports, whichever way the
 # imports got there, and finish the outcome.
-fn check_entry(path: String, root: Int, import_roots: List[Int], resolved: Int) -> CheckOutcome:
+fn check_entry(path: String, root: Int, import_roots: List[Int], resolved: Int, run_sharing: Bool) -> CheckOutcome:
     set_checker_module_path("")
     set_checker_file_path(path)
     entry_started := time.mono_nanos()
-    diags := add_sharing_errors(c_run_module(root), root, path, import_roots)
+    mut diags := c_run_module(root)
+    if run_sharing:
+        diags = add_sharing_errors(diags, root, path, import_roots)
     timing_check_files.push(path)
     timing_check_us.push((time.mono_nanos() - entry_started) / 1000)
     timing_check_ms = time.mono_millis() - resolved
@@ -227,7 +241,7 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
         timing_imports_ms = resolved - parsed
         timing_module_count = import_roots.len() + 1
         timing_cache = "hit"
-        return check_entry(path, root, import_roots, resolved)
+        return check_entry(path, root, import_roots, resolved, true)
 
     # a miss: walk the closure from index 0 with the entry's nodes lifted
     # out, then put them back after the imports. the arena no longer holds
@@ -251,14 +265,7 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
     record_entry_node_range(prefix_end, node_count(), path)
 
     initialize_checker(path)
-    for imp_root in import_roots:
-        module_file := get_resolved_module_file(imp_root)
-        set_checker_module_path(get_resolved_module_path(imp_root))
-        set_checker_file_path(module_file)
-        module_started := time.mono_nanos()
-        c_run_module(imp_root)
-        timing_check_files.push(module_file)
-        timing_check_us.push((time.mono_nanos() - module_started) / 1000)
+    check_import_roots(import_roots)
     snapshot_started := time.mono_millis()
     cache_driver = [take_driver_snapshot()]
     cache_checker = [take_checker_snapshot()]
@@ -268,13 +275,22 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
     cache_import_roots = copy_list(import_roots)
     closure_cache_ready = true
     timing_snapshot_ms = time.mono_millis() - snapshot_started
-    return check_entry(path, root, import_roots, resolved)
+    return check_entry(path, root, import_roots, resolved, true)
 
 ## run the whole front end for one entry file. sources are read through
 ## the driver's overlays, so a caller can check unsaved buffers.
 pub fn run_check_pipeline(path: String) -> CheckOutcome!:
     if closure_cache_enabled:
         return run_cached_pipeline(path)!
+    return run_plain_pipeline(path, true)!
+
+## run lex → parse → resolve imports → type check without the whole-program
+## sharing soundness pass. `pith lint` uses this because it runs `lint_module`,
+## `lint_shared_globals`, and `lint_lock_order` directly on the typed AST.
+pub fn run_check_pipeline_without_sharing(path: String) -> CheckOutcome!:
+    return run_plain_pipeline(path, false)!
+
+fn run_plain_pipeline(path: String, run_sharing: Bool) -> CheckOutcome!:
     timing_cache = "off"
     timing_snapshot_ms = 0
     started := time.mono_millis()
@@ -305,22 +321,8 @@ pub fn run_check_pipeline(path: String) -> CheckOutcome!:
         return CheckOutcome(true, false, get_driver_parse_diagnostics(), root, import_roots)
 
     initialize_checker(path)
-    for imp_root in import_roots:
-        module_file := get_resolved_module_file(imp_root)
-        set_checker_module_path(get_resolved_module_path(imp_root))
-        set_checker_file_path(module_file)
-        module_started := time.mono_nanos()
-        c_run_module(imp_root)
-        timing_check_files.push(module_file)
-        timing_check_us.push((time.mono_nanos() - module_started) / 1000)
-    set_checker_module_path("")
-    set_checker_file_path(path)
-    entry_started := time.mono_nanos()
-    diags := add_sharing_errors(c_run_module(root), root, path, import_roots)
-    timing_check_files.push(path)
-    timing_check_us.push((time.mono_nanos() - entry_started) / 1000)
-    timing_check_ms = time.mono_millis() - resolved
-    return CheckOutcome(true, true, diags, root, import_roots)
+    check_import_roots(import_roots)
+    return check_entry(path, root, import_roots, resolved, run_sharing)
 
 ## the checker's use-site -> declaration map rendered by position, one
 ## "useLine:useCol -> defLine:defCol" entry per resolution, sorted so

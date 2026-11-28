@@ -1,6 +1,6 @@
 # package_cli.pith — package manifest and dependency commands
 
-from driver import get_directory, package_root_file, package_dependency_root, package_dependency_names
+from driver import get_directory, join_path, manifest_value_for_key, manifest_dependency_path, package_root_file, package_dependency_root, package_dependency_names
 from docgen import doc_extract, doc_format
 
 # one entry from a manifest's dependency list: the name it is imported
@@ -11,19 +11,6 @@ pub struct PackageDependency:
     name: String
     path: String
 
-fn package_value_for_key(line: String, key: String) -> String:
-    trimmed := line.trim()
-    prefix := key + " "
-    if not trimmed.starts_with(prefix):
-        return ""
-    eq := trimmed.index_of("=")
-    if eq < 0:
-        return ""
-    value := trimmed.substring(eq + 1, trimmed.len()).trim()
-    if value.len() >= 2 and value[0] == chr(34) and value[value.len() - 1] == chr(34):
-        return value.substring(1, value.len() - 1)
-    return value
-
 # the entry source file `pith package check|test|lint|doc` should act on,
 # read from the `root = ` key of ./pith.toml and returned relative to the
 # current directory — so every package subcommand has to be run from the
@@ -32,33 +19,24 @@ fn package_value_for_key(line: String, key: String) -> String:
 # tracked, so the first `root = ` line anywhere in the file wins.
 pub fn package_root_path() -> String!:
     if not file_exists("pith.toml"):
-        print("error: pith.toml not found; run this command from a package root")
+        print_err("error: pith.toml not found; run this command from a package root")
         exit(1)
 
     manifest := read_file("pith.toml")!
     for line in manifest.split(chr(10)):
-        root := package_value_for_key(line, "root")
+        root := manifest_value_for_key(line, "root")
         if root.len() > 0:
             return root
     return "lib.pith"
 
-fn package_join_path(base: String, child: String) -> String:
-    if child.len() == 0:
-        return base
-    if child.starts_with("/"):
-        return child
-    if base == "" or base == ".":
-        return child
-    return base + "/" + child
-
 fn package_manifest_path(package_root: String) -> String:
-    return package_join_path(package_root, "pith.toml")
+    return join_path(package_root, "pith.toml")
 
 fn package_lock_path(package_root: String) -> String:
-    return package_join_path(package_root, "pith.lock")
+    return join_path(package_root, "pith.lock")
 
 fn package_cache_dir(package_root: String) -> String:
-    return package_join_path(package_root, ".pith/packages")
+    return join_path(package_root, ".pith/packages")
 
 fn package_manifest_value(package_root: String, key: String) -> String!:
     manifest_path := package_manifest_path(package_root)
@@ -66,46 +44,9 @@ fn package_manifest_value(package_root: String, key: String) -> String!:
         return ""
     manifest := read_file(manifest_path)!
     for line in manifest.split(chr(10)):
-        value := package_value_for_key(line, key)
+        value := manifest_value_for_key(line, key)
         if value.len() > 0:
             return value
-    return ""
-
-fn package_extract_braced_value(value: String, key: String) -> String:
-    key_pos := value.index_of(key)
-    if key_pos < 0:
-        return ""
-    rest := value.substring(key_pos + key.len(), value.len())
-    eq := rest.index_of("=")
-    if eq < 0:
-        return ""
-    after := rest.substring(eq + 1, rest.len()).trim()
-    if after.len() == 0:
-        return ""
-    if after[0] == chr(34):
-        mut end := 1
-        while end < after.len():
-            if after[end] == chr(34):
-                return after.substring(1, end)
-            end = end + 1
-        return ""
-    mut end := 0
-    while end < after.len():
-        if after[end] == "," or after[end] == chr(125):
-            break
-        end = end + 1
-    return after.substring(0, end).trim()
-
-fn package_dependency_path_value(value: String) -> String:
-    trimmed := value.trim()
-    if trimmed.len() == 0:
-        return ""
-    if trimmed[0] == chr(34):
-        if trimmed.len() >= 2 and trimmed[trimmed.len() - 1] == chr(34):
-            return trimmed.substring(1, trimmed.len() - 1)
-        return ""
-    if trimmed[0] == chr(123):
-        return package_extract_braced_value(trimmed, "path")
     return ""
 
 fn package_manifest_dependencies(package_root: String) -> List[PackageDependency]!:
@@ -127,7 +68,7 @@ fn package_manifest_dependencies(package_root: String) -> List[PackageDependency
             if eq < 0:
                 continue
             name := trimmed.substring(0, eq).trim()
-            dep_path := package_dependency_path_value(trimmed.substring(eq + 1, trimmed.len()))
+            dep_path := manifest_dependency_path(trimmed.substring(eq + 1, trimmed.len()))
             if name.len() > 0 and dep_path.len() > 0:
                 deps.push(PackageDependency(name, dep_path))
     return deps
@@ -145,7 +86,7 @@ fn package_safe_segment(value: String) -> Bool:
 
 fn package_validate_cache_segment(label: String, value: String) -> String:
     if not package_safe_segment(value):
-        print("error: invalid package " + label + " for cache path: " + value)
+        print_err("error: invalid package " + label + " for cache path: " + value)
         exit(1)
     return value
 
@@ -153,13 +94,13 @@ fn package_ensure_dir(path: String) -> Bool:
     if dir_exists(path):
         return true
     if file_exists(path):
-        print("error: path is a file, not a directory: " + path)
+        print_err("error: path is a file, not a directory: " + path)
         exit(1)
     parent := get_directory(path)
     if parent != "." and parent != path:
         package_ensure_dir(parent)
     if not mkdir(path):
-        print("error: could not create directory: " + path)
+        print_err("error: could not create directory: " + path)
         exit(1)
     return true
 
@@ -169,7 +110,7 @@ fn package_copy_tree(from_path: String, to_path: String) -> Bool:
         for entry in list_dir(from_path):
             if entry == ".pith" or entry == ".git" or entry == ".pith-build" or entry == "target" or entry == "zig-out":
                 continue
-            package_copy_tree(package_join_path(from_path, entry), package_join_path(to_path, entry))
+            package_copy_tree(join_path(from_path, entry), join_path(to_path, entry))
         return true
 
     if file_exists(from_path):
@@ -178,37 +119,37 @@ fn package_copy_tree(from_path: String, to_path: String) -> Bool:
             package_ensure_dir(parent)
         data := read_file_bytes(from_path)
         if data.is_err:
-            print("error: could not read dependency file: " + from_path)
+            print_err("error: could not read dependency file: " + from_path)
             exit(1)
         wrote := write_file_bytes(to_path, data.ok)
         if wrote.is_err or not wrote.ok:
-            print("error: could not write cached dependency file: " + to_path)
+            print_err("error: could not write cached dependency file: " + to_path)
             exit(1)
         return true
 
-    print("error: path does not exist: " + from_path)
+    print_err("error: path does not exist: " + from_path)
     exit(1)
     return false
 
 fn package_dependency_version(dep_root: String) -> String!:
     manifest_path := package_manifest_path(dep_root)
     if not file_exists(manifest_path):
-        print("error: dependency manifest not found: " + manifest_path)
+        print_err("error: dependency manifest not found: " + manifest_path)
         exit(1)
     version := package_manifest_value(dep_root, "version")!
     if version.len() == 0:
-        print("error: dependency version missing in: " + manifest_path)
+        print_err("error: dependency version missing in: " + manifest_path)
         exit(1)
     return version
 
 fn package_dependency_manifest_name(dep_root: String) -> String!:
     manifest_path := package_manifest_path(dep_root)
     if not file_exists(manifest_path):
-        print("error: dependency manifest not found: " + manifest_path)
+        print_err("error: dependency manifest not found: " + manifest_path)
         exit(1)
     name := package_manifest_value(dep_root, "name")!
     if name.len() == 0:
-        print("error: dependency name missing in: " + manifest_path)
+        print_err("error: dependency name missing in: " + manifest_path)
         exit(1)
     return name
 
@@ -220,7 +161,7 @@ fn package_lock_text(root: String, deps: List[PackageDependency], use_cache: Boo
     mut out := "# generated by pith package lock" + nl
     out = out + "[dependencies]" + nl
     for dep in deps:
-        dep_root := package_join_path(root, dep.path)
+        dep_root := join_path(root, dep.path)
         package_validate_cache_segment("name", dep.name)
         version := package_dependency_version(dep_root)!
         package_validate_cache_segment("version", version)
@@ -238,7 +179,7 @@ fn package_lock_text(root: String, deps: List[PackageDependency], use_cache: Boo
 
 fn package_current_root() -> String!:
     if not file_exists("pith.toml"):
-        print("error: pith.toml not found; run this command from a package root")
+        print_err("error: pith.toml not found; run this command from a package root")
         exit(1)
     return "."
 
@@ -248,7 +189,7 @@ fn package_target_root(name: String) -> String!:
         return current
     dep_root := package_dependency_root(current, name)
     if dep_root.len() == 0:
-        print("error: package dependency '" + name + "' not found in pith.toml")
+        print_err("error: package dependency '" + name + "' not found in pith.toml")
         exit(1)
     return dep_root
 
@@ -261,7 +202,7 @@ fn package_collect_files(root: String, rel: String, depth: Int) -> List[String]:
     mut files: List[String] := []
     mut dir := root
     if rel.len() > 0:
-        dir = package_join_path(root, rel)
+        dir = join_path(root, rel)
     if not dir_exists(dir):
         return files
     entries := list_dir(dir)
@@ -270,8 +211,8 @@ fn package_collect_files(root: String, rel: String, depth: Int) -> List[String]:
             continue
         mut entry_rel := entry
         if rel.len() > 0:
-            entry_rel = package_join_path(rel, entry)
-        full := package_join_path(root, entry_rel)
+            entry_rel = join_path(rel, entry)
+        full := join_path(root, entry_rel)
         if file_exists(full) and entry.ends_with(".pith"):
             files.push(entry_rel)
         elif depth > 0 and dir_exists(full):
@@ -366,9 +307,9 @@ pub fn cmd_package_install(refresh: Bool) -> String!:
     cache_dir := package_cache_dir(root)
     package_ensure_dir(cache_dir)
     for dep in deps:
-        dep_root := package_join_path(root, dep.path)
+        dep_root := join_path(root, dep.path)
         if not dir_exists(dep_root):
-            print("error: dependency path not found: " + dep.path)
+            print_err("error: dependency path not found: " + dep.path)
             exit(1)
         manifest_name := package_dependency_manifest_name(dep_root)!
         package_validate_cache_segment("name", manifest_name)
@@ -376,17 +317,17 @@ pub fn cmd_package_install(refresh: Bool) -> String!:
         version := package_dependency_version(dep_root)!
         package_validate_cache_segment("version", version)
         cache_rel := package_cache_rel_path(dep, version)
-        cache_root := package_join_path(root, cache_rel)
+        cache_root := join_path(root, cache_rel)
         if dir_exists(cache_root):
             if refresh:
                 if not fs_remove_tree(cache_root):
-                    print("error: could not refresh cached dependency: " + cache_rel)
+                    print_err("error: could not refresh cached dependency: " + cache_rel)
                     exit(1)
             else:
                 print("already installed " + dep.name + " " + version + " -> " + cache_rel)
                 continue
         elif file_exists(cache_root):
-            print("error: cache path is a file, not a directory: " + cache_rel)
+            print_err("error: cache path is a file, not a directory: " + cache_rel)
             exit(1)
         package_copy_tree(dep_root, cache_root)
         print("installed " + dep.name + " " + version + " -> " + cache_rel)
@@ -440,18 +381,17 @@ pub fn cmd_package_context(name: String) -> String!:
 
 # `pith new`: scaffold a package directory named `name` under the current
 # directory, containing pith.toml, AGENTS.md, .gitignore, Makefile,
-# Dockerfile, README.md and a lib.pith holding one function and one test.
+# README.md and a lib.pith holding one function and one test.
 # an existing directory of that name is never overwritten — it prints an
-# error and exits 1. the generated manifest's version is the fixed
-# literal "0.2.3", not the compiler's version.
+# error and exits 1. the generated manifest starts at version "0.1.0".
 pub fn cmd_new(name: String) -> String!:
     nl := chr(10)
     tab := chr(9)
     if not package_safe_segment(name) or name.starts_with("-") or name.starts_with("."):
-        print("error: invalid package name '" + name + "' (use letters, digits, '_', '-', or '.', not starting with '-' or '.')")
+        print_err("error: invalid package name '" + name + "' (use letters, digits, '_', '-', or '.', not starting with '-' or '.')")
         exit(1)
     if dir_exists(name):
-        print("error: directory '" + name + "' already exists")
+        print_err("error: directory '" + name + "' already exists")
         exit(1)
 
     mkdir(name)

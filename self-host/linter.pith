@@ -15,15 +15,16 @@
 #   E310 — a call that parks while a mutex is held
 #   E311 — two mutexes taken in opposite orders (in lock_order.pith,
 #           since it reads the whole program)
+#   E312 — a call while holding a mutex that re-enters the same mutex
+#           (in lock_order.pith, since it reads the whole program)
 #   E270 — a path falls off the end of a body that returns a value (also
 #          a checker error)
 
-from ast import Node, get_node
-from ir_ast_helpers import ir_is_binding_kind
+from ast import Node, get_node, unwrap_pub, binding_name, parse_import_spec
 from errors import Diagnostic
 from std.strings import lines_keep_empty
 from return_paths import missing_return_sites
-from checker import c_get_expr_type, extract_binding_name, type_implements_drop
+from checker import c_get_expr_type, type_implements_drop
 from types import get_type_info, is_error_type, lookup_qualified_type_id
 
 # ---------------------------------------------------------------
@@ -32,6 +33,7 @@ from types import get_type_info, is_error_type, lookup_qualified_type_id
 
 mut l_diagnostics: List[Diagnostic] := []
 mut l_file := ""
+mut l_source_lines: List[String] := []
 
 # the module's struct declarations and the cycles already reported, for
 # the strong-cycle pass at the end of lint_module (E306, below).
@@ -98,6 +100,7 @@ pub fn source_is_generated(source: String) -> Bool:
 pub fn lint_module(root_idx: Int, source: String, file: String) -> List[Diagnostic]:
     l_diagnostics = []
     l_file = file
+    l_source_lines = lines_keep_empty(source)
     l_struct_decls = {}
     l_reported_cycles = []
     l_import_aliases = {}
@@ -110,24 +113,18 @@ pub fn lint_module(root_idx: Int, source: String, file: String) -> List[Diagnost
         l_record_import_alias(child)
         l_record_module_global(child)
     for child in root.children:
-        lint_top_level(child, source)
+        lint_top_level(child)
     lint_strong_cycles()
     return l_diagnostics
 
-fn lint_top_level(node_idx: Int, source: String):
+fn lint_top_level(node_idx: Int):
     node := get_node(node_idx)
-    mut is_pub := false
-    mut inner_idx := node_idx
-
-    if node.kind == "pub":
-        is_pub = true
-        if node.children.len() > 0:
-            inner_idx = node.children[0]
-
+    is_pub := node.kind == "pub"
+    inner_idx := unwrap_pub(node_idx)
     inner := get_node(inner_idx)
 
     if inner.kind == "fn_decl":
-        lint_fn_decl(inner, inner_idx, is_pub, source)
+        lint_fn_decl(inner, inner_idx, is_pub)
     elif inner.kind == "struct_decl":
         check_pascal_case(inner.value, "struct", inner.line, inner.col)
         l_struct_decls.insert(inner.value, inner_idx)
@@ -138,13 +135,13 @@ fn lint_top_level(node_idx: Int, source: String):
     elif inner.kind == "type_alias":
         check_pascal_case(inner.value, "type alias", inner.line, inner.col)
     elif inner.kind == "impl_decl":
-        lint_impl_decl(inner, source)
+        lint_impl_decl(inner)
     elif inner.kind == "binding":
         # a binding at module level is a CONSTANT, and SCREAMING_SNAKE_CASE is
         # how this tree spells one — std, self-host, tools and bench all do.
         # flagging those as non-snake_case was the rule misreading a constant
         # as a variable, and it is why std/ could never be brought under lint.
-        name := extract_binding_name(inner.value)
+        name := binding_name(inner.value)
         if not is_screaming_snake_case(name):
             check_snake_case(name, "constant", inner.line, inner.col)
     elif inner.kind == "test_decl":
@@ -154,7 +151,7 @@ fn lint_top_level(node_idx: Int, source: String):
         at := get_node(site.node)
         report_linter_warning("E270", site.message, at.line, at.col)
 
-fn lint_fn_decl(node: Node, node_idx: Int, is_pub: Bool, source: String):
+fn lint_fn_decl(node: Node, node_idx: Int, is_pub: Bool):
     name := node.value
     # skip generic declarations
     if name.contains("["):
@@ -166,7 +163,7 @@ fn lint_fn_decl(node: Node, node_idx: Int, is_pub: Bool, source: String):
 
     # E304: public function missing doc comment
     if is_pub:
-        check_doc_comment(name, node_idx, source, false)
+        check_doc_comment(name, node_idx)
 
     for child in node.children:
         cn := get_node(child)
@@ -175,20 +172,14 @@ fn lint_fn_decl(node: Node, node_idx: Int, is_pub: Bool, source: String):
             lint_parking_in_locked(child, l_holding_count(node))
     lint_shadowed_globals(node_idx)
 
-fn lint_impl_decl(node: Node, source: String):
+fn lint_impl_decl(node: Node):
     # iterate methods
     for method_idx, i in node.children:
         if i == 0:
             continue
         method := get_node(method_idx)
-        mut is_pub := false
-        mut actual_idx := method_idx
-
-        if method.kind == "pub":
-            is_pub = true
-            if method.children.len() > 0:
-                actual_idx = method.children[0]
-
+        is_pub := method.kind == "pub"
+        actual_idx := unwrap_pub(method_idx)
         actual := get_node(actual_idx)
         if actual.kind == "fn_decl":
             name := actual.value
@@ -196,7 +187,7 @@ fn lint_impl_decl(node: Node, source: String):
             check_snake_case(name, "method", actual.line, actual.col)
             # E304: public method missing doc comment
             if is_pub:
-                check_doc_comment(name, actual_idx, source, true)
+                check_doc_comment(name, actual_idx)
             for child in actual.children:
                 cn := get_node(child)
                 if cn.kind == "body":
@@ -291,45 +282,19 @@ fn is_pascal_case(name: String) -> Bool:
 # E304: public function missing doc comment
 # ---------------------------------------------------------------
 
-# is_method says which declaration we are looking for, and it is load
-# bearing rather than cosmetic. a top-level function and an impl method
-# routinely share a name — std/fs.pith has both `pub fn read(path)` and
-# `FileStream.read(max_bytes)` — and searching the whole file for the
-# name found BOTH, kept the last, and judged the top-level function by
-# the line above the METHOD. every such pair reported the documented
-# function as undocumented. indentation separates them: a top-level
-# declaration starts at column 0, a method never does.
-fn check_doc_comment(name: String, node_idx: Int, source: String, is_method: Bool):
-    # the doc comment lives on the line above the declaration, so the
-    # declaration is found by text search — the node's own position is the
-    # LAST token that formed it, which for a function is somewhere in its
-    # body, not the signature. the blank-preserving split keeps indices
-    # equal to real line numbers; plain split drops empty lines and shifts
-    # everything above a gap.
-    lines := lines_keep_empty(source)
-    search := "fn " + name + "("
-    mut found_line := 0 - 1
-    for line, i in lines:
-        if not line.contains(search):
-            continue
-        if found_line >= 0:
-            continue
-        # a bare `contains` also matches a call site and any comment or
-        # string that happens to name the function, so require the line to
-        # OPEN with this exact declaration.
-        trimmed := line.trim()
-        if not trimmed.starts_with(search) and not trimmed.starts_with("pub " + search):
-            continue
-        if is_line_indented(line, trimmed) != is_method:
-            continue
-        found_line = i
-    if found_line < 0:
+# the doc comment lives on the line immediately above the declaration.
+# parser.pith stamps each fn_decl's `name_line` to its identifier token,
+# so top-level functions and multiple impl methods with the same name
+# each check their own declaring line in O(1) without text scraping.
+fn check_doc_comment(name: String, node_idx: Int):
+    node := get_node(node_idx)
+    found_line := node.name_line - 1
+    if found_line < 0 or found_line >= l_source_lines.len():
         return
-    # the doc comment is the line just above the declaration; a declaration
-    # on the first line has none (#1292)
+    # a declaration on the first line has no doc comment above it (#1292)
     mut documented := false
     if found_line > 0:
-        prev := lines[found_line - 1].trim()
+        prev := l_source_lines[found_line - 1].trim()
         documented = prev.len() > 0 and prev[0] == "#"
     if not documented:
         report_linter_warning("E304", "public function '" + name + "' is missing a doc comment", found_line + 1, 0)
@@ -337,11 +302,6 @@ fn check_doc_comment(name: String, node_idx: Int, source: String, is_method: Boo
 # ---------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------
-
-# a line is indented when trimming it removed something. comparing
-# lengths is enough here and avoids caring which whitespace was used.
-fn is_line_indented(line: String, trimmed: String) -> Bool:
-    return line.len() > trimmed.len()
 
 fn is_lowercase_char(c: Int) -> Bool:
     return c >= 97 and c <= 122
@@ -375,9 +335,6 @@ fn is_alphanumeric_char(c: Int) -> Bool:
 # collection fields (`children: List[Entry]`) is the shape of a tree: a
 # collection cannot be weak, and a tree whose parents own their children
 # never closes a loop unless a node is put inside its own descendants.
-
-fn l_field_name(value: String) -> String:
-    return value.split(" ")[0]
 
 # append the module-local structs a type mentions, skipping function types.
 fn l_type_struct_refs(type_idx: Int, out: List[String]):
@@ -417,7 +374,7 @@ fn l_strong_edges(sname: String) -> List[String]:
             mut flag := "0"
             if target == weakable:
                 flag = "1"
-            edges.push(l_field_name(field.value) + ":" + target + ":" + flag)
+            edges.push(binding_name(field.value) + ":" + target + ":" + flag)
     return edges
 
 # true when a strong path from `cur` reaches `origin`. `seen` holds every
@@ -458,7 +415,7 @@ fn lint_strong_cycles():
             mut col := decl.col
             for child in decl.children:
                 field := get_node(child)
-                if field.kind == "field" and l_field_name(field.value) == fname:
+                if field.kind == "field" and binding_name(field.value) == fname:
                     line = field.line
                     col = field.col
             mut message := ""
@@ -492,15 +449,12 @@ fn lint_strong_cycles():
 # point at the declaration it hides. threadlocal globals count: they have
 # per-thread storage rather than a data slot, but the name is the same.
 fn l_record_module_global(node_idx: Int):
-    node := get_node(node_idx)
-    mut inner := node
-    if node.kind == "pub" and node.children.len() > 0:
-        inner = get_node(node.children[0])
+    mut inner := get_node(unwrap_pub(node_idx))
     if inner.kind == "threadlocal" and inner.children.len() > 0:
         inner = get_node(inner.children[0])
-    if not ir_is_binding_kind(inner.kind):
+    if inner.kind != "binding":
         return
-    name := extract_binding_name(inner.value)
+    name := binding_name(inner.value)
     if name.len() > 0 and not l_module_globals.contains_key(name):
         l_module_globals.insert(name, inner.line)
 
@@ -520,9 +474,9 @@ fn l_report_shadowed_global(name: String, kind: String, line: Int, col: Int):
 fn lint_shadowed_globals(idx: Int):
     node := get_node(idx)
     if node.kind == "param":
-        l_report_shadowed_global(extract_binding_name(node.value), "parameter", node.line, node.col)
-    elif ir_is_binding_kind(node.kind):
-        l_report_shadowed_global(extract_binding_name(node.value), "binding", node.line, node.col)
+        l_report_shadowed_global(binding_name(node.value), "parameter", node.line, node.col)
+    elif node.kind == "binding":
+        l_report_shadowed_global(binding_name(node.value), "binding", node.line, node.col)
     elif node.kind == "pat_binding":
         l_report_shadowed_global(node.value, "pattern binding", node.line, node.col)
     for child in node.children:
@@ -587,18 +541,10 @@ fn l_is_closing_method(name: String) -> Bool:
 # the name it was written under. an import with no alias is referred to by
 # the last segment of its path.
 fn l_record_import_alias(node_idx: Int):
-    node := get_node(node_idx)
-    if node.kind != "import":
+    spec := parse_import_spec(node_idx)
+    if spec.kind != "import" or spec.module_path.len() == 0:
         return
-    parts := node.value.split(" ")
-    if parts.len() == 0:
-        return
-    path := parts[0]
-    segments := path.split(".")
-    mut alias := segments[segments.len() - 1]
-    if parts.len() >= 3 and parts[1] == "as":
-        alias = parts[2]
-    l_import_aliases.insert(alias, path)
+    l_import_aliases.insert(spec.alias, spec.module_path)
 
 # the resource constructor a binding's initializer ultimately calls, seen
 # through `!`, `?` and a chain of builder methods — `tls.client_config()!`
@@ -661,7 +607,7 @@ fn l_collect_resource_bindings(node_idx: Int, body_idx: Int):
         init_idx := node.children[node.children.len() - 1]
         label := l_init_resource_label(init_idx)
         if label.len() > 0 and not type_implements_drop(c_get_expr_type(init_idx)):
-            l_check_resource_binding(extract_binding_name(node.value), label, node.line, node.col, body_idx)
+            l_check_resource_binding(binding_name(node.value), label, node.line, node.col, body_idx)
     for child in node.children:
         l_collect_resource_bindings(child, body_idx)
 

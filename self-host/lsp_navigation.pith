@@ -15,12 +15,12 @@
 # documentSymbol uses, falling back to the raw node position when the
 # scan finds nothing.
 
-from checker import get_definition_of, c_get_expr_type, extract_binding_name
+from checker import get_definition_of, c_get_expr_type
 from checker_methods import all_method_keys
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 from driver import file_for_node, node_range_for_file, dr_read_source
 from types import get_type_name, get_type_info, TID_ERR
-from ast import Node, get_node, node_count
+from ast import Node, get_node, node_count, binding_name, strip_generic_params
 from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line
 from lsp_features import analysis_is_checked, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
 import std.json as json
@@ -125,35 +125,35 @@ fn binding_decl_site(path: String, text: String, node: Node, name: String) -> Si
     return Site(path, 0, 0, 0)
 
 # where a declaration lands for the editor, using already-loaded file text so
-# callers scanning declarations in one file never re-read from disk.
+# callers scanning declarations in one file never re-read from disk. prefers
+# the parser-stamped name_line/name_col when present.
 fn decl_site_with_text(decl_idx: Int, path: String, text: String) -> Site:
     node := get_node(decl_idx)
     if is_named_decl(node.kind):
-        name := bare_symbol_name(node.value)
+        name := strip_generic_params(node.value)
+        if node.name_line > 0:
+            return Site(path, node.name_line, node.name_col, name.len())
         at := find_decl_position(text, node.kind, name)
         if at.line > 0:
             return Site(path, at.line, at.col, name.len())
     elif node.kind == "binding" or node.kind == "param":
-        site := binding_decl_site(path, text, node, extract_binding_name(node.value))
+        name := binding_name(node.value)
+        if name != "" and node.name_line > 0 and word_starts_at(text_line(text, node.name_line - 1), node.name_col, name):
+            return Site(path, node.name_line, node.name_col, name.len())
+        site := binding_decl_site(path, text, node, name)
         if site.line > 0:
             return site
     span := token_length_at(text_line(text, node.line - 1), node.col)
     return Site(path, node.line, node.col, span)
 
-# where a declaration lands for the editor: named declarations scan
-# their file for the declaring line, bindings and parameters scan
-# their declaring line for their identifier, and everything else
-# (loop variables, pattern bindings) uses the node position itself,
-# spanning the token found there.
+# where a declaration lands for the editor: named declarations, bindings,
+# and parameters use their parser-stamped name positions (falling back to
+# line scans), and everything else (loop variables, pattern bindings) uses
+# the node position itself, spanning the token found there.
 fn decl_site(decl_idx: Int) -> Site:
     path := file_for_node(decl_idx)
     return decl_site_with_text(decl_idx, path, file_text(path))
 
-# the definition_of key under the cursor: the use node on the cursor's
-# line, in the cursor's file, whose column is nearest at or before the
-# cursor. call-node entries participate like any other key — a call
-# node sits at its first token, so the cursor resolves a call from the
-# callee or the receiver onward. -1 when the line holds no use.
 # the identifier the cursor sits on, or "" when it sits on anything
 # else. pos_col is the 1-based byte column within the line.
 fn cursor_word(line_text: String, pos_col: Int) -> String:
@@ -170,6 +170,11 @@ fn cursor_word(line_text: String, pos_col: Int) -> String:
         end = end + 1
     return line_text.substring(start, end)
 
+# the definition_of key under the cursor: the use node on the cursor's
+# line, in the cursor's file, whose column is nearest at or before the
+# cursor. call-node entries participate like any other key — a call
+# node sits at its first token, so the cursor resolves a call from the
+# callee or the receiver onward. -1 when the line holds no use.
 fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
     defs := get_definition_of()
     # first choice: a same-line entry whose target declaration is named
@@ -279,7 +284,7 @@ fn decl_node_at(path: String, text: String, pos: PithPos, word: String) -> Int:
         if word != "":
             if is_named_decl(dnode.kind) and bare_symbol_name(dnode.value) != word:
                 continue
-            elif (dnode.kind == "binding" or dnode.kind == "param") and extract_binding_name(dnode.value) != word:
+            elif (dnode.kind == "binding" or dnode.kind == "param") and binding_name(dnode.value) != word:
                 continue
         site := decl_site_with_text(decl_idx, path, text)
         if site.path == path and site.line == pos.line and site.len > 0:

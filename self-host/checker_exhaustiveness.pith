@@ -1,0 +1,273 @@
+# checker_exhaustiveness.pith — match expression exhaustiveness checking
+#
+# verifies that unguarded match arms cover every possible value of Bool,
+# Enum, Optional, and nested Tuple/Enum payload types.
+
+from ast import Node, get_node, strip_generic_params
+from checker_diagnostics import report_error, report_error_with_fix
+from checker_modules import split_variant_pattern_name
+from types import TypeInfo, get_type_info, get_type_name, TID_BOOL
+
+# ---------------------------------------------------------------
+# exhaustiveness checking
+# ---------------------------------------------------------------
+
+pub fn collect_arm_pattern_bindings(pat: Node) -> String:
+    if pat.kind == "pat_wildcard":
+        return "_"
+    if pat.kind == "pat_binding":
+        return "_"
+    if pat.kind == "pat_bool":
+        return pat.value
+    if pat.kind == "pat_variant":
+        # extract variant name from "EnumName.VariantName"
+        parts := split_variant_pattern_name(pat.value)
+        if parts.1.len() > 0:
+            return parts.1
+        return parts.0
+    if pat.kind == "pat_int":
+        return pat.value
+    if pat.kind == "pat_string":
+        return pat.value
+    if pat.kind == "pat_tuple":
+        # a tuple of bindings and wildcards matches anything
+        for sub_idx in pat.children:
+            sub := get_node(sub_idx)
+            if sub.kind != "pat_binding" and sub.kind != "pat_wildcard":
+                return ""
+        return "_"
+    if pat.kind == "pat_none":
+        return "None"
+    return ""
+
+# `arm_patterns` holds the pattern of every unguarded arm. the per-variant
+# test below reads only each arm's outer pattern; the nested check after it
+# reads the whole pattern, so an arm whose payload sub-patterns can fail
+# (`Outer.Wrap(Inner.A(n))`, `Shape.Circle(0.0)`) does not cover its variant
+# on its own.
+pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], arm_patterns: List[Int]):
+    # if any wildcard or binding pattern, it's exhaustive
+    for v in arm_values:
+        if v == "_":
+            return
+    # check by type
+    if subject_type == TID_BOOL:
+        check_bool_exhaustiveness(arm_values)
+        return
+    subj_info := get_type_info(subject_type)
+    if subj_info.kind == "enum":
+        if check_enum_exhaustiveness(subj_info, arm_values):
+            check_nested_exhaustiveness(subject_type, arm_patterns)
+        return
+    if subj_info.kind == "tuple":
+        check_nested_exhaustiveness(subject_type, arm_patterns)
+        return
+    if subj_info.kind == "optional":
+        # Optional needs both Some and None patterns (or wildcard)
+        mut has_some := false
+        mut has_none := false
+        for v in arm_values:
+            if v == "Some":
+                has_some = true
+            elif v == "_":
+                has_some = true
+            if v == "None":
+                has_none = true
+            elif v == "_":
+                has_none = true
+        if not has_some:
+            report_error("E204", "non-exhaustive match on Optional: add 'Some' case or wildcard (_)")
+        if not has_none:
+            report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
+        return
+    # infinite domain (Int, String, Float) — need wildcard
+    report_error("E204", "non-exhaustive match: add a wildcard (_) pattern")
+
+fn check_bool_exhaustiveness(arm_values: List[String]):
+    mut has_true := false
+    mut has_false := false
+    for v in arm_values:
+        if v == "true":
+            has_true = true
+        if v == "false":
+            has_false = true
+    if has_true == false:
+        report_error("E204", "non-exhaustive match: missing 'true' case")
+    if has_false == false:
+        report_error("E204", "non-exhaustive match: missing 'false' case")
+
+# true when every variant has an arm; reports the ones without one otherwise.
+fn check_enum_exhaustiveness(info: TypeInfo, arm_values: List[String]) -> Bool:
+    mut missing: List[String] := []
+    for variant in info.variants:
+        mut found := false
+        for v in arm_values:
+            if v == variant:
+                found = true
+        if found == false:
+            missing.push(variant)
+    if missing.len() > 0:
+        report_error("E204", "non-exhaustive match: missing variants: " + missing.join(", "))
+        return false
+    return true
+
+# the exhaustiveness check over whole patterns, nested ones included: reports
+# a value no arm matches, spelled as a pattern.
+fn check_nested_exhaustiveness(subject_type: Int, arm_patterns: List[Int]):
+    mut rows: List[List[Int]] := []
+    for pat in arm_patterns:
+        mut row: List[Int] := [pat]
+        rows.push(row)
+    mut types: List[Int] := [subject_type]
+    gap := uncovered_pattern_values(rows, types)
+    if gap.0 and gap.1.len() > 0:
+        report_error_with_fix("E204", "non-exhaustive match: no arm matches " + gap.1[0], "add an arm for it, or a wildcard (_) arm")
+
+# the usefulness walk behind check_nested_exhaustiveness. each row is one arm,
+# holding one pattern node per column, with -1 for a wildcard the walk filled
+# in; `types` holds each column's type. answers (true, witness) when some value
+# of the column types matches no row, where the witness spells that value as
+# one pattern per column, and (false, []) when the rows cover every value.
+#
+# a column of an enum, Bool or tuple type is split by constructor: the rows
+# that can match one variant (or `true`, or the tuple) go on with that
+# constructor's sub-patterns as new columns. a column no row tests with a
+# constructor, and a column of any other type, is covered only by its wildcard
+# rows. splitting only where a pattern does keeps the walk as deep as the
+# patterns, so a recursive enum ends.
+fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, List[String]):
+    mut witness: List[String] := []
+    if types.len() == 0:
+        return (rows.len() == 0, witness)
+    head := types[0]
+    mut rest: List[Int] := []
+    for t, ti in types:
+        if ti > 0:
+            rest.push(t)
+    info := get_type_info(head)
+    mut form := ""
+    if head == TID_BOOL:
+        form = "bool"
+    elif info.kind == "tuple":
+        form = "tuple"
+    elif info.kind == "enum":
+        form = "variant"
+    if form.len() == 0 or not pattern_column_tests_constructor(rows):
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0), rest)
+        if inner.0:
+            witness.push("_")
+            for w in inner.1:
+                witness.push(w)
+        return (inner.0, witness)
+    mut ctors: List[String] := []
+    mut ctor_types: List[List[Int]] := []
+    mut no_fields: List[Int] := []
+    if form == "bool":
+        ctors = ["true", "false"]
+        ctor_types = [no_fields, no_fields]
+    elif form == "tuple":
+        ctors = [""]
+        ctor_types = [info.elements]
+    else:
+        for v, vi in info.variants:
+            ctors.push(v)
+            if vi < info.variant_types.len():
+                ctor_types.push(info.variant_types[vi])
+            else:
+                ctor_types.push(no_fields)
+    for ctor, ci in ctors:
+        fields := ctor_types[ci]
+        mut sub_types: List[Int] := []
+        for f in fields:
+            sub_types.push(f)
+        for t in rest:
+            sub_types.push(t)
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len()), sub_types)
+        if inner.0:
+            mut args: List[String] := []
+            for w, wi in inner.1:
+                if wi < fields.len():
+                    args.push(w)
+            if form == "bool":
+                witness.push(ctor)
+            elif form == "tuple":
+                witness.push("(" + args.join(", ") + ")")
+            elif args.len() > 0:
+                witness.push(strip_generic_params(info.name) + "." + ctor + "(" + args.join(", ") + ")")
+            else:
+                witness.push(strip_generic_params(info.name) + "." + ctor)
+            for w, wi in inner.1:
+                if wi >= fields.len():
+                    witness.push(w)
+            return (true, witness)
+    return (false, witness)
+
+# whether some row's first pattern tests a constructor rather than matching
+# every value
+fn pattern_column_tests_constructor(rows: List[List[Int]]) -> Bool:
+    for row in rows:
+        if pattern_tests_constructor(row[0]):
+            return true
+    return false
+
+fn pattern_tests_constructor(pat_idx: Int) -> Bool:
+    if pat_idx < 0:
+        return false
+    pat := get_node(pat_idx)
+    if pat.kind == "pat_wildcard" or pat.kind == "pat_binding":
+        return false
+    if pat.kind == "pat_or":
+        for alt in pat.children:
+            if pattern_tests_constructor(alt):
+                return true
+        return false
+    return true
+
+# the rows that can match constructor `ctor` of the first column, each with
+# that column replaced by the constructor's `arity` sub-patterns. form is
+# "variant", "bool" or "tuple"; "default" keeps the rows whose first pattern
+# matches every value and drops the column.
+fn specialize_pattern_rows(rows: List[List[Int]], form: String, ctor: String, arity: Int) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    for row in rows:
+        specialize_pattern_row(row[0], row, form, ctor, arity, out)
+    return out
+
+fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String, arity: Int, out: List[List[Int]]):
+    mut next: List[Int] := []
+    mut wild := head < 0
+    if head >= 0:
+        pat := get_node(head)
+        if pat.kind == "pat_or":
+            for alt in pat.children:
+                specialize_pattern_row(alt, row, form, ctor, arity, out)
+            return
+        wild = pat.kind == "pat_wildcard" or pat.kind == "pat_binding"
+        if not wild:
+            if form == "default":
+                return
+            if form == "variant":
+                if pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
+                    return
+            elif form == "bool":
+                if pat.kind != "pat_bool" or pat.value != ctor:
+                    return
+            elif pat.kind != "pat_tuple":
+                return
+            # a sub-pattern count the checker already refused reads as all
+            # wildcards, so the rows keep one shape
+            if pat.children.len() == arity:
+                for c in pat.children:
+                    next.push(c)
+            else:
+                wild = true
+    if wild and form != "default":
+        mut k := 0
+        while k < arity:
+            next.push(0 - 1)
+            k = k + 1
+    for c, ci in row:
+        if ci > 0:
+            next.push(c)
+    out.push(next)
+

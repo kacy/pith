@@ -362,3 +362,42 @@ fn with_set_mut_and_ref_handles_self_aliasing_and_distinct_sets() {
         pith_set_release(b);
     }
 }
+
+#[test]
+fn set_copy_clones_independently_for_all_key_flavors() {
+    unsafe {
+        let s_int = pith_set_new(0, 8);
+        pith_set_add_int_handle(s_int.ptr as i64, 1);
+        pith_set_add_int_handle(s_int.ptr as i64, 2);
+        let c_int = pith_set_copy(s_int.ptr as i64);
+        pith_set_clear_handle(s_int.ptr as i64);
+        assert_eq!(pith_set_len_handle(s_int.ptr as i64), 0);
+        assert_eq!(pith_set_len_handle(c_int), 2);
+        assert_eq!(pith_set_contains_int_handle(c_int, 2), 1);
+        pith_set_release(s_int);
+        pith_set_release_handle(c_int);
+
+        let s_str = pith_set_new_default();
+        pith_set_add_cstr(s_str, c"hello".as_ptr());
+        let c_str = pith_set_copy(s_str);
+        pith_set_clear_handle(s_str);
+        assert_eq!(pith_set_contains_cstr(c_str, c"hello".as_ptr()), 1);
+        pith_set_release_handle(s_str);
+        pith_set_release_handle(c_str);
+
+        let s_bytes = pith_set_new_bytes();
+        let bk = crate::bytes::pith_bytes_from_vec(b"xyz".to_vec());
+        pith_set_add_bytes(s_bytes, bk);
+        let c_bytes = pith_set_copy(s_bytes);
+        pith_set_clear_handle(s_bytes);
+        assert_eq!(pith_set_contains_bytes(c_bytes, bk), 1);
+        crate::bytes::pith_bytes_release(bk);
+        pith_set_release_handle(s_bytes);
+        pith_set_release_handle(c_bytes);
+
+        // invalid handle copy returns an empty valid set
+        let bad = pith_set_copy(12345);
+        assert_eq!(pith_set_len_handle(bad), 0);
+        pith_set_release_handle(bad);
+    }
+}

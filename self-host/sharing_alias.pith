@@ -145,7 +145,7 @@ struct AliasSolve:
 REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
 
 # the builtin methods whose result is a part of their receiver or an argument
-PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,remove,take,reduce,pop,pop_front,remove_at,"
+PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,get_or_insert,remove,take,reduce,pop,pop_front,remove_at,"
 
 ## the E248, E275, E276 and E309 errors for buffers a call, a literal or an
 ## alias shares with another task, over the program rooted at `roots` (the
@@ -365,6 +365,10 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event(body, "return", 0 - 1, node.children[0], idx, block, "")
     elif kind == "for_stmt" and node.children.len() >= 3:
         alias_pattern(body, node.children[2], node.children[0], block)
+        if node.children.len() >= 4:
+            iter_tid := c_get_expr_type(node.children[0])
+            if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                alias_pattern(body, node.children[3], node.children[0], block)
     elif (kind == "if_let" or kind == "while_let") and node.children.len() >= 2:
         alias_pattern(body, node.children[0], node.children[1], block)
     elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:

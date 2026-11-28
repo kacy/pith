@@ -37,9 +37,9 @@ is the clearest expression.
 
 ## Collections
 
-Use `for item in items` or `for item, index in items` before reaching for a
-manual `while index < items.len()` loop. When you need an integer index, use
-range-for instead of building a list of integers:
+Use `for item in items`, `for item, index in items`, or `for key, value in map`
+before reaching for a manual `while index < items.len()` loop or `for key in map: value := map[key]`.
+When you need an integer index, use range-for instead of building a list of integers:
 
 ```pith
 for i in 0..items.len():
@@ -113,7 +113,12 @@ types `tasks` as a list of tasks. Annotate when the first store sits far from
 the declaration and a reader would have to hunt for it.
 
 Collections are shared handles. If a function needs to mutate its own top-level
-container, start with `copy_list`, `copy_map`, or `copy_set`.
+container, call `.copy()` (or `copy_list`, `copy_map`, `copy_set` from
+`std.collections`). Lists also support `.pop() -> T?` and `.extend(other)`,
+maps support `.pop(k) -> V?` and `.get_or_insert(k, default) -> V` (handy for
+grouping: `groups.get_or_insert(k, []).push(item)`), and strings support
+`.strip_prefix(p) -> String?`, `.strip_suffix(s) -> String?`, and
+`.split_once(sep) -> (String, String)?`.
 
 A set element or a map key is an `Int`, a `String`, or `Bytes`; the checker
 rejects anything else (E254). A `Set[Bytes]` or `Map[Bytes, V]` compares its

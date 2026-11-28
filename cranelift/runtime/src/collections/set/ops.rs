@@ -338,3 +338,21 @@ pub unsafe extern "C" fn pith_set_is_empty_handle(set_handle: i64) -> i64 {
         .unwrap_or(true);
     i64::from(empty)
 }
+
+fn set_copy_impl(impl_ref: &SetImpl) -> i64 {
+    let cloned = SetImpl {
+        magic: super::SET_MAGIC,
+        rc: std::sync::atomic::AtomicU32::new(1),
+        data: impl_ref.data.clone(),
+        elem_type: impl_ref.elem_type,
+    };
+    Box::into_raw(Box::new(cloned)) as i64
+}
+
+/// Shallow-copy a set directly without rehashing its elements.
+#[no_mangle]
+pub unsafe extern "C" fn pith_set_copy(set_handle: i64) -> i64 {
+    // SAFETY: `with_set_ref_handle` validates `set_handle` before cloning it.
+    unsafe { with_set_ref_handle(set_handle, set_copy_impl) }
+        .unwrap_or_else(|| unsafe { pith_set_new_default() })
+}

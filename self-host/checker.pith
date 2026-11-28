@@ -3907,6 +3907,7 @@ fn check_for_statement(node: Node, scope_id: Int):
     tid_int := lookup_type_id("Int")
     tid_string := lookup_type_id("String")
     mut elem_type := tid_err
+    mut second_type := tid_int
     iter_node := get_node(node.children[0])
     if iter_node.kind == "range":
         # `for i in lo..hi`: the bounds must be Int, and i is bound to Int
@@ -3930,6 +3931,7 @@ fn check_for_statement(node: Node, scope_id: Int):
             elem_type = iter_info.inner
         elif iter_info.kind == "map":
             elem_type = iter_info.key_type
+            second_type = iter_info.value_type
         elif iter_info.kind == "set":
             elem_type = iter_info.inner
         else:
@@ -3954,7 +3956,8 @@ fn check_for_statement(node: Node, scope_id: Int):
         if node.children.len() >= 4:
             idx_name := get_node(node.children[3]).value
             note_fn_binding_name(idx_name, node.children[3])
-            define_binding_at(loop_scope, idx_name, tid_int, false, node.children[3])
+            define_binding_at(loop_scope, idx_name, second_type, false, node.children[3])
+            c_set_expr_type(node.children[3], second_type)
     else:
         binding_names := node.value
         define_binding(loop_scope, binding_names.trim(), elem_type, false)
@@ -7136,6 +7139,12 @@ fn check_string_method_call(method: String, args: List[Int], scope_id: Int) -> I
     if method == "get":
         expect_one_typed_argument(method, args, tid_int, scope_id)
         return add_type_info(ti_optional(tid_string))
+    if method == "strip_prefix" or method == "strip_suffix":
+        expect_one_string_argument(method, args, scope_id)
+        return add_type_info(ti_optional(tid_string))
+    if method == "split_once":
+        expect_one_string_argument(method, args, scope_id)
+        return add_type_info(ti_optional(add_type_info(ti_tuple([tid_string, tid_string]))))
     report_error("E209", "String has no method '" + method + "'")
     return TID_ERR
 
@@ -7332,6 +7341,15 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
     if method == "last":
         expect_no_arguments(method, args)
         return add_type_info(ti_optional(elem))
+    if method == "pop":
+        expect_no_arguments(method, args)
+        return add_type_info(ti_optional(elem))
+    if method == "extend":
+        expect_one_typed_argument(method, args, intern_list_type(elem), scope_id)
+        return tid_void
+    if method == "copy":
+        expect_no_arguments(method, args)
+        return intern_list_type(elem)
     # not a built-in list method
     return -1
 
@@ -7391,6 +7409,19 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
     if method == "values":
         expect_no_arguments(method, args)
         return intern_list_type(val_t)
+    if method == "pop":
+        expect_one_typed_argument(method, args, key_t, scope_id)
+        return add_type_info(ti_optional(val_t))
+    if method == "get_or_insert":
+        if args.len() != 2:
+            report_error("E207", "get_or_insert expects 2 arguments, got " + args.len().to_string())
+            return val_t
+        check_argument_type(args[0], key_t, scope_id)
+        check_widened_argument_type(args[1], val_t, scope_id)
+        return val_t
+    if method == "copy":
+        expect_no_arguments(method, args)
+        return intern_map_type(key_t, val_t)
     return -1
 
 # ---------------------------------------------------------------
@@ -7426,6 +7457,9 @@ fn check_set_method_call(method: String, info: TypeInfo, args: List[Int], scope_
     if method == "remove":
         expect_one_typed_argument(method, args, elem, scope_id)
         return TID_VOID
+    if method == "copy":
+        expect_no_arguments(method, args)
+        return intern_set_type(elem)
     return -1
 
 # ---------------------------------------------------------------

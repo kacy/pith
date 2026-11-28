@@ -1,0 +1,75 @@
+# List.pop, List.extend, and List.copy across scalar, String, and Struct elements,
+# including distinguishing Some(0) from none, self-extend, and shallow independence.
+
+struct Item:
+    name: String
+    id: Int
+
+fn main() -> Int:
+    # List.pop on Int (including 0 vs none)
+    mut nums: List[Int] := [10, 0]
+    if let a = nums.pop():
+        print("pop_int_1: {a}")
+    if let b = nums.pop():
+        print("pop_int_2: {b}")
+    if let c = nums.pop():
+        print("pop_int_3: bad {c}")
+    else:
+        print("pop_int_3: none")
+
+    # List.pop on String with while let drain
+    mut words: List[String] := []
+    words.push("first-" + "1")
+    words.push("second-" + "2")
+    words.push("third-" + "3")
+    mut drained: List[String] := []
+    while let w = words.pop():
+        drained.push(w)
+    print("pop_str: " + drained.join(",") + " left=" + words.len().to_string())
+
+    # List.pop on Struct + discarded List.pop on String
+    mut items: List[Item] := [Item(name: "a", id: 1), Item(name: "b", id: 2)]
+    if let top = items.pop():
+        print("pop_struct: {top.name}:{top.id} left={items.len()}")
+    mut disc_strs: List[String] := ["drop-" + "me"]
+    disc_strs.pop()
+    disc_strs.pop()
+
+    # List.extend on Int, String (including empty dst adopting tag), temp src, and self-extend
+    mut a_int: List[Int] := [1, 2]
+    a_int.extend([3, 4])
+    a_int.extend(a_int)
+    print("ext_int: " + a_int.join(","))
+
+    mut a_str: List[String] := []
+    mut b_str: List[String] := ["x-" + "1", "y-" + "2"]
+    a_str.extend(b_str)
+    a_str.extend(a_str)
+    print("ext_str: " + a_str.join(","))
+
+    mut a_items: List[Item] := [Item(name: "p", id: 10)]
+    a_items.extend([Item(name: "q", id: 20)])
+    a_items.extend(a_items)
+    mut item_names: List[String] := []
+    for it in a_items:
+        item_names.push("{it.name}{it.id}")
+    print("ext_struct: " + item_names.join(","))
+
+    # List.copy independence on Int, String, Struct
+    mut orig_i: List[Int] := [7, 8, 9]
+    mut cp_i := orig_i.copy()
+    cp_i.push(10)
+    orig_i[0] = 99
+    print("copy_int: orig=" + orig_i.join(",") + " cp=" + cp_i.join(","))
+
+    mut orig_s: List[String] := ["one-" + "a", "two-" + "b"]
+    mut cp_s := orig_s.copy()
+    cp_s.push("three-c")
+    orig_s.clear()
+    print("copy_str: orig={orig_s.len()} cp=" + cp_s.join(","))
+
+    mut orig_it: List[Item] := [Item(name: "solo", id: 42)]
+    mut cp_it := orig_it.copy()
+    orig_it.clear()
+    print("copy_struct: orig={orig_it.len()} cp={cp_it[0].name}:{cp_it[0].id}")
+    return 0

@@ -1,0 +1,105 @@
+# Map.pop, Map.get_or_insert, Map.copy, and Set.copy across String, Int, and Bytes keys,
+# with scalar, String, and List values (testing RC ownership, tag adoption, and isolation).
+import std.bytes as bytes
+
+fn main() -> Int:
+    # Map.pop on String -> Int (distinguishing Some(0) from none)
+    mut mi: Map[String, Int] := {"zero": 0, "one": 1}
+    if let v = mi.pop("zero"):
+        print("pop_s_0: {v}")
+    if let v = mi.pop("zero"):
+        print("pop_s_miss: bad {v}")
+    else:
+        print("pop_s_miss: none")
+
+    # Map.pop on Int -> String
+    mut is_map: Map[Int, String] := {}
+    is_map.insert(7, "seven-" + "val")
+    if let sv = is_map.pop(7):
+        print("pop_i_hit: {sv} left={is_map.len()}")
+    if let sv = is_map.pop(7):
+        print("pop_i_miss: bad {sv}")
+    else:
+        print("pop_i_miss: none")
+
+    # Map.pop on Bytes -> List[Int]
+    mut bl: Map[Bytes, List[Int]] := {}
+    bk := bytes.from_string_utf8("key")
+    bl.insert(bk, [10, 20])
+    if let xs = bl.pop(bk):
+        print("pop_b_hit: " + xs.join(",") + " left=" + bl.len().to_string())
+
+    # Map.get_or_insert on String -> Int and Int -> Int (int_values8 fast path)
+    mut counts: Map[String, Int] := {}
+    c1 := counts.get_or_insert("hits", 1)
+    c2 := counts.get_or_insert("hits", 99)
+    print("goi_si: {c1},{c2} len={counts.len()}")
+
+    mut icounts: Map[Int, Int] := {}
+    ic1 := icounts.get_or_insert(42, 7)
+    ic2 := icounts.get_or_insert(42, 88)
+    print("goi_ii: {ic1},{ic2} len={icounts.len()}")
+
+    # Map.get_or_insert on String -> String (borrowed + owned defaults, hit + miss)
+    mut labels: Map[String, String] := {}
+    borrowed_def := "default-" + "borrowed"
+    l1 := labels.get_or_insert("a", borrowed_def)
+    l2 := labels.get_or_insert("a", "unused-" + "temp")
+    l3 := labels.get_or_insert("b", "fresh-" + "owned")
+    print("goi_ss: {l1} | {l2} | {l3} | {borrowed_def}")
+
+    # Map.get_or_insert grouping idiom on empty Map[String, List[Int]] and Map[Int, List[String]]
+    mut groups: Map[String, List[Int]] := {}
+    groups.get_or_insert("odd", []).push(1)
+    groups.get_or_insert("odd", []).push(3)
+    groups.get_or_insert("even", []).push(2)
+    print("goi_groups: odd=" + groups["odd"].join(",") + " even=" + groups["even"].join(","))
+
+    mut igroups: Map[Int, List[String]] := {}
+    igroups.get_or_insert(1, []).push("a-" + "1")
+    igroups.get_or_insert(1, []).push("b-" + "2")
+    print("goi_igroups: " + igroups[1].join(","))
+
+    # Map.get_or_insert with empty Set literal and discarded return value
+    mut set_groups: Map[String, Set[Int]] := {}
+    set_groups.get_or_insert("nums", {}).add(10)
+    set_groups.get_or_insert("nums", {}).add(20)
+    set_groups.get_or_insert("discarded", {})
+    print("goi_sets: len={set_groups.len()} nums={set_groups[\"nums\"].len()} has20={set_groups[\"nums\"].contains(20)}")
+
+    # Map.get_or_insert on Bytes -> String
+    mut bmap: Map[Bytes, String] := {}
+    b1 := bmap.get_or_insert(bk, "first-" + "val")
+    b2 := bmap.get_or_insert(bk, "second-" + "val")
+    print("goi_bs: {b1} | {b2}")
+
+    # Map.copy isolation on String -> String, Int -> Int, Bytes -> List[Int]
+    mut cp_labels := labels.copy()
+    cp_labels.insert("c", "only-in-copy")
+    labels.clear()
+    print("copy_m_ss: orig={labels.len()} cp={cp_labels.len()} a={cp_labels[\"a\"]} c={cp_labels[\"c\"]}")
+
+    mut cp_ic := icounts.copy()
+    cp_ic.insert(99, 100)
+    icounts.clear()
+    print("copy_m_ii: orig={icounts.len()} cp={cp_ic.len()} v42={cp_ic[42]}")
+
+    # Set.copy isolation on String, Int, Bytes
+    mut s_str: Set[String] := {"x", "y"}
+    mut cp_s_str := s_str.copy()
+    cp_s_str.add("z")
+    s_str.clear()
+    print("copy_set_s: orig={s_str.len()} cp={cp_s_str.len()} has_x={cp_s_str.contains(\"x\")}")
+
+    mut s_int: Set[Int] := {1, 2}
+    mut cp_s_int := s_int.copy()
+    cp_s_int.add(3)
+    s_int.clear()
+    print("copy_set_i: orig={s_int.len()} cp={cp_s_int.len()} has_2={cp_s_int.contains(2)}")
+
+    mut s_bytes: Set[Bytes] := {}
+    s_bytes.add(bk)
+    mut cp_s_bytes := s_bytes.copy()
+    s_bytes.clear()
+    print("copy_set_b: orig={s_bytes.len()} cp={cp_s_bytes.len()} has_k={cp_s_bytes.contains(bk)}")
+    return 0

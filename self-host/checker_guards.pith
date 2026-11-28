@@ -492,7 +492,7 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 # both checks run after a body is checked, when every expression has a type.
 
 # the methods that change a list, a map or a set in place
-pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,"
+pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
 BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_range,write_word,copy_within,take_bytes,clear,free,"
 
 fn is_frozen_mutator_call(node: Node) -> Bool:
@@ -544,7 +544,7 @@ pub fn holds_shared_buffer_type(tid: Int) -> Bool:
     return buffer_path(tid, seen) != ""
 
 # the builtin methods that hand back part of their receiver
-ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,"
+ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,get_or_insert,"
 
 # the expressions that can read a guarded value: a path, or a call that hands
 # back part of a guarded argument
@@ -654,6 +654,10 @@ fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
         name := guarded_segment(node.children[0])
         if name != "":
             guarded_aliases.insert(node.children[2], name)
+            if node.children.len() >= 4:
+                iter_tid := c_get_expr_type(node.children[0])
+                if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                    guarded_aliases.insert(node.children[3], name)
     elif (node.kind == "if_let" or node.kind == "while_let") and node.children.len() >= 2:
         name := guarded_segment(node.children[1])
         if name != "":

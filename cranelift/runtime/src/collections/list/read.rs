@@ -131,6 +131,26 @@ pub unsafe extern "C" fn pith_list_pop(list: PithList) -> i64 {
 }
 
 #[inline(always)]
+fn list_pop_opt_impl(impl_ref: &mut ListImpl) -> Option<i64> {
+    if impl_ref.elem_size != 8 {
+        eprintln!("pith: list element size mismatch");
+        return None;
+    }
+    // The list's count transfers into the returned optional shell.
+    impl_ref.pop_value()
+}
+
+/// Pop the last 8-byte element wrapped in an Optional tuple (`Some(value)` or
+/// `none`). Transfers the list's ownership count on a heap element into the
+/// returned optional shell; the caller attaches the payload destructor.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_pop_opt(list: PithList) -> i64 {
+    // SAFETY: `with_list_mut` validates `list` before mutating it.
+    let popped = unsafe { with_list_mut(list, list_pop_opt_impl) }.flatten();
+    optional_from(popped)
+}
+
+#[inline(always)]
 fn list_get_opt_impl(impl_ref: &ListImpl, index: i64) -> Option<i64> {
     if index < 0 || index >= impl_ref.len() as i64 || impl_ref.elem_size != 8 {
         return None;

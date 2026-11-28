@@ -1,7 +1,9 @@
 //! Integer-keyed map CRUD operations (handle-based API with specialized
 //! inline `int_values8` fast path for scalar-valued maps).
 
-use super::ops::{get_keyed, invalid_map_handle_exit, map_adopt_value_tag, strict_miss};
+use super::ops::{
+    get_keyed, get_or_insert_keyed, invalid_map_handle_exit, map_adopt_value_tag, strict_miss,
+};
 use super::{with_map_mut_handle, with_map_ref_handle, KeyRef, MapImpl, MapVal};
 use crate::collections::list::{
     element_tag_from_code, release_element, retain_element, ListTypeTag,
@@ -133,6 +135,62 @@ pub unsafe extern "C" fn pith_map_get_default_ikey(map_handle: i64, key: i64, de
     unsafe { with_map_ref_handle(map_handle, |impl_ref| map_get_ikey_impl(impl_ref, key)) }
         .flatten()
         .unwrap_or(default)
+}
+
+#[inline(always)]
+unsafe fn get_or_insert_ikey_inner(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+    val_tag: Option<i64>,
+) -> i64 {
+    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
+    let run = |impl_ref: &mut MapImpl| {
+        crate::perf_stats!(PERF_MAP_INT_GETS += 1);
+        if let Some(tag) = kind_tag {
+            impl_ref.adopt_value_tag(tag);
+        }
+        if let Some(fast) = &mut impl_ref.int_values8 {
+            crate::perf_count(&crate::PERF_MAP_INT_FAST_GETS, 1);
+            return *fast.entry(key).or_insert(default);
+        }
+        crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_GETS, 1);
+        // SAFETY: Caller passes a value matching `kind_tag` / `impl_ref.val_tag`.
+        unsafe { get_or_insert_keyed(impl_ref, &KeyRef::Int(key), default, kind_tag) }
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(default)
+}
+
+/// Return the existing value under integer `key`, or insert `default` and
+/// return it; see `pith_map_get_or_insert_cstr`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_ikey(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_ikey_inner(map_handle, key, default, None) }
+}
+
+/// Kind-carrying `get_or_insert` for integer keys; see
+/// `pith_map_get_or_insert_cstr_kind`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_ikey_kind(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+    val_tag: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_ikey_inner(map_handle, key, default, Some(val_tag)) }
 }
 
 /// Get an i64 value by integer key (test-only legacy helper; compiled code uses `pith_map_get_ikey_opt*`).

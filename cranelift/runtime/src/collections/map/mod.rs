@@ -48,6 +48,7 @@ pub struct PithMap {
 /// bits, or a handle to a string, list, map, set or struct. In non-test builds
 /// `MapVal` is a single 8-byte word; unit tests additionally exercise the
 /// test-only `Wide` variant for raw multi-byte values.
+#[derive(Clone)]
 pub(super) enum MapVal {
     Word(i64),
     #[cfg(test)]
@@ -179,15 +180,24 @@ impl MapImpl {
     /// copy of the key only on the vacant arm, so an overwrite of a key the map
     /// already holds allocates nothing for the key. An occupied entry keeps the
     /// key it already has, exactly as `HashMap::insert` does.
+    /// Write barrier for storing a word into a map that another task may reach.
+    #[inline(always)]
+    pub(super) fn share_value_if_shared(&self, word: i64) {
+        if self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0
+            && !matches!(self.val_tag, ListTypeTag::Primitive)
+        {
+            // SAFETY: Non-primitive map values match `self.val_tag`.
+            unsafe { crate::share::share_value(word, self.val_tag) };
+        }
+    }
+
     pub(super) fn insert(&mut self, key: &KeyRef<'_>, value: MapVal) -> Option<MapVal> {
         // the write barrier of a store: a value stored into a map other tasks
         // can reach becomes reachable from them too (see `share.rs`)
-        if self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed) & crate::share::CONTAINER_SHARED_FLAG != 0
-            && !matches!(self.val_tag, ListTypeTag::Primitive)
-        {
-            if let Some(word) = value.word() {
-                unsafe { crate::share::share_value(word, self.val_tag) };
-            }
+        if let Some(word) = value.word() {
+            self.share_value_if_shared(word);
         }
         match self.data.entry_ref(key) {
             EntryRef::Occupied(mut entry) => Some(entry.insert(value)),

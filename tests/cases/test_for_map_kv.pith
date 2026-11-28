@@ -1,0 +1,142 @@
+# key-value iteration (`for k, v in map:`) across String, Int, and Bytes keys,
+# scalar/float/heap/struct/list values, early exits, mutation during walk,
+# wildcards, nested loops, and generic functions.
+import std.bytes as bytes
+
+struct Boxed:
+    label: String
+    weight: Int
+
+fn make_temp_map() -> Map[String, String]:
+    mut m: Map[String, String] := {}
+    m.insert("x", "ten")
+    m.insert("y", "twenty")
+    return m
+
+fn find_first_over(m: Map[String, Int], threshold: Int) -> String:
+    for k, v in m:
+        if v > threshold:
+            return "{k}={v}"
+    return "none"
+
+fn sum_values[K](m: Map[K, Int]) -> Int:
+    mut total := 0
+    for _, v in m:
+        total += v
+    return total
+
+fn main() -> Int:
+    # String -> Int
+    mut si: Map[String, Int] := {"a": 1, "b": 2, "c": 3}
+    mut pairs: List[String] := []
+    for k, v in si:
+        pairs.push("{k}:{v}")
+    print("si: " + pairs.sort().join(","))
+
+    # String -> String (heap values + heap keys)
+    mut ss: Map[String, String] := {}
+    ss.insert("k1", "alpha-" + "one")
+    ss.insert("k2", "beta-" + "two")
+    mut ss_pairs: List[String] := []
+    for k, v in ss:
+        ss_pairs.push("{k}={v}")
+    print("ss: " + ss_pairs.sort().join(","))
+
+    # Int -> Int (int_values8 fast path)
+    mut ii: Map[Int, Int] := {10: 100, 20: 200, 30: 300}
+    mut ii_sum := 0
+    for k, v in ii:
+        ii_sum += k + v
+    print("ii_sum: {ii_sum}")
+
+    # Int -> String
+    mut istr: Map[Int, String] := {}
+    istr.insert(1, "one")
+    istr.insert(2, "two")
+    mut istr_pairs: List[String] := []
+    for k, v in istr:
+        istr_pairs.push("{k}:{v}")
+    print("istr: " + istr_pairs.sort().join(","))
+
+    # String -> Float
+    mut sf: Map[String, Float] := {}
+    sf.insert("half", 0.5)
+    sf.insert("two", 2.0)
+    mut fsum := 0.0
+    for _, v in sf:
+        fsum = fsum + v
+    print("fsum: {fsum}")
+
+    # Bytes -> List[Int]
+    mut bl: Map[Bytes, List[Int]] := {}
+    bl.insert(bytes.from_string_utf8("ab"), [1, 2])
+    bl.insert(bytes.from_string_utf8("cd"), [3, 4, 5])
+    mut bl_pairs: List[String] := []
+    for k, v in bl:
+        mut s := 0
+        for n in v:
+            s += n
+        ktxt := k.to_string_utf8() catch ""
+        bl_pairs.push("{ktxt}:{s}")
+    print("bl: " + bl_pairs.sort().join(","))
+
+    # String -> Struct
+    mut sm: Map[String, Boxed] := {}
+    sm.insert("p", Boxed(label: "pen", weight: 5))
+    sm.insert("q", Boxed(label: "cup", weight: 9))
+    mut sm_pairs: List[String] := []
+    for k, v in sm:
+        sm_pairs.push("{k}:{v.label}:{v.weight}")
+    print("sm: " + sm_pairs.sort().join(","))
+
+    # Empty map
+    mut empty: Map[String, Int] := {}
+    mut empty_count := 0
+    for k, v in empty:
+        empty_count += k.len() + v
+    print("empty: {empty_count}")
+
+    # Owned temporary map
+    mut tmp_pairs: List[String] := []
+    for k, v in make_temp_map():
+        tmp_pairs.push("{k}:{v}")
+    print("temp: " + tmp_pairs.sort().join(","))
+
+    # Early return, break, continue
+    print("early: " + find_first_over({"a": 1, "big": 99}, 50))
+    mut kept: List[String] := []
+    for k, v in si:
+        if v == 2:
+            continue
+        kept.push("{k}:{v}")
+    print("continue: " + kept.sort().join(","))
+    mut broke := 0
+    for k, v in si:
+        broke += 1
+        if k.len() > 0 and v > 0:
+            break
+    print("break: {broke}")
+
+    # Mutating original map during iteration stays safe (snapshot semantics)
+    mut mut_m: Map[String, String] := {}
+    mut_m.insert("first", "hello-world-1")
+    mut_m.insert("second", "hello-world-2")
+    mut mut_seen: List[String] := []
+    for k, v in mut_m:
+        mut_m.remove(k)
+        mut_seen.push("{k}={v}")
+    print("mutated: " + mut_seen.sort().join(",") + " left=" + mut_m.len().to_string())
+
+    # Wildcard value and generic caller
+    mut key_chars := 0
+    for k, _ in si:
+        key_chars += k.len()
+    print("wild_val: {key_chars} generic_s: {sum_values(si)} generic_i: {sum_values(ii)}")
+
+    # Nested map KV loops
+    mut nested := 0
+    for _, v1 in si:
+        for _, v2 in ii:
+            nested += v1 * v2
+    print("nested: {nested}")
+    return 0

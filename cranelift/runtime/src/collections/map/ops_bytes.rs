@@ -6,8 +6,8 @@
 //! key-wise when it frees.
 
 use super::ops::{
-    get_keyed, get_keyed_strict, insert_keyed, invalid_map_handle_exit, map_adopt_value_tag,
-    remove_keyed, strict_miss,
+    get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
+    map_adopt_value_tag, remove_keyed, strict_miss,
 };
 use super::{
     require_key_flavor, with_bytes_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
@@ -200,6 +200,61 @@ pub unsafe extern "C" fn pith_map_get_default_bkey(map_handle: i64, key: i64, de
     unsafe { with_map_ref_handle(map_handle, run) }
         .flatten()
         .unwrap_or(default)
+}
+
+#[inline(always)]
+unsafe fn get_or_insert_bkey_inner(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+    val_tag: Option<i64>,
+) -> i64 {
+    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_or_insert_bkey");
+        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+        unsafe {
+            with_bytes_key(key, |map_key| {
+                get_or_insert_keyed(impl_ref, map_key, default, kind_tag)
+            })
+        }
+        .unwrap_or(default)
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
+    unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(default)
+}
+
+/// Return the existing value under bytes `key`, or insert `default` and return
+/// it; see `pith_map_get_or_insert_cstr`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_bkey(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_bkey_inner(map_handle, key, default, None) }
+}
+
+/// Kind-carrying `get_or_insert` for bytes keys; see
+/// `pith_map_get_or_insert_cstr_kind`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `key` must be a bytes handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_or_insert_bkey_kind(
+    map_handle: i64,
+    key: i64,
+    default: i64,
+    val_tag: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { get_or_insert_bkey_inner(map_handle, key, default, Some(val_tag)) }
 }
 
 /// Remove an entry by bytes key.

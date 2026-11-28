@@ -641,11 +641,21 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
 # channel's own drain does for the elements nobody received. this used to
 # leave such an element out, and every received pair, `Int?` or result
 # leaked with everything it carried.
-pub fn ir_runtime_opt_producer_payload_kind(emit_name: String, obj_type: String) -> String:
+pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_type: String) -> String:
     if emit_name == "env_opt" or emit_name == "pith_env_opt":
         return "string"
-    if emit_name == "pith_cstring_char_at_opt":
+    if emit_name == "pith_cstring_char_at_opt" or emit_name == "pith_cstring_strip_prefix" or emit_name == "pith_cstring_strip_suffix":
         return "string"
+    if emit_name == "pith_cstring_split_once":
+        return "tuple"
+    if emit_name == "pith_list_pop_opt" or emit_name == "map_pop_opt" or emit_name == "map_pop_ikey_opt" or emit_name == "map_pop_bkey_opt":
+        if idx >= 0:
+            opt_tid := c_get_expr_type(idx)
+            if opt_tid >= 0 and get_type_info(opt_tid).kind == "optional" and get_type_info(opt_tid).inner >= 0:
+                return ir_rc_kind(ir_type_from_tid(get_type_info(opt_tid).inner))
+        if obj_type == "list_string":
+            return "string"
+        return ""
     if emit_name == "pith_channel_recv" or emit_name == "pith_channel_try_recv":
         if obj_type.starts_with("channel:"):
             return ir_rc_kind(ir_resolve_type_hint(obj_type.substring(8, obj_type.len())))
@@ -1629,7 +1639,11 @@ pub fn ir_release_owned_method_args(node: Node, arg_regs: List[Int], skip_pos: I
 # would free the value in between. that is the shape that made the first
 # attempt at this hand back a recycled handle.
 pub fn ir_method_result_retains_over_args(emit_name: String) -> Bool:
-    return emit_name == "map_get_default" or emit_name == "map_get_default_ikey" or emit_name == "map_get_default_bkey"
+    if emit_name == "map_get_default" or emit_name == "map_get_default_ikey" or emit_name == "map_get_default_bkey":
+        return true
+    if emit_name == "map_get_or_insert" or emit_name == "map_get_or_insert_ikey" or emit_name == "map_get_or_insert_bkey":
+        return true
+    return emit_name == "map_get_or_insert_kind" or emit_name == "map_get_or_insert_ikey_kind" or emit_name == "map_get_or_insert_bkey_kind"
 
 # true for a builtin whose receiver relinquishes its own count into the
 # result: the value leaves the container and the container's count leaves

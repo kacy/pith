@@ -1,0 +1,66 @@
+# String.strip_prefix, String.strip_suffix, and String.split_once:
+# match/miss, empty affixes, UTF-8, option extraction, and repeated-loop RC.
+
+fn parse_pair_opt(line: String) -> (String, String)?:
+    return line.split_once("=")
+
+fn main() -> Int:
+    # strip_prefix
+    if let rest = "https://example.com".strip_prefix("https://"):
+        print("sp1: {rest}")
+    if let rest = "http://example.com".strip_prefix("https://"):
+        print("sp2: bad {rest}")
+    else:
+        print("sp2: none")
+    print("sp3: " + "abc".strip_prefix("").unwrap_or("miss"))
+    print("sp4: [" + "abc".strip_prefix("abc").unwrap_or("miss") + "]")
+    print("sp5: " + "café:latte".strip_prefix("café:").unwrap_or("miss"))
+
+    # strip_suffix
+    if let rest = "archive.tar.gz".strip_suffix(".gz"):
+        print("ss1: {rest}")
+    if let rest = "archive.tar".strip_suffix(".gz"):
+        print("ss2: bad {rest}")
+    else:
+        print("ss2: none")
+    print("ss3: " + "abc".strip_suffix("").unwrap_or("miss"))
+    print("ss4: [" + "abc".strip_suffix("abc").unwrap_or("miss") + "]")
+    print("ss5: " + "hello-π".strip_suffix("-π").unwrap_or("miss"))
+
+    # split_once
+    if let pair = "key=val=extra".split_once("="):
+        print("so1: {pair.0} | {pair.1}")
+    if let pair = "no-delim".split_once("="):
+        print("so2: bad {pair.0}")
+    else:
+        print("so2: none")
+    if let pair = "=rhs".split_once("="):
+        print("so3: [{pair.0}] | [{pair.1}]")
+    if let pair = "lhs=".split_once("="):
+        print("so4: [{pair.0}] | [{pair.1}]")
+    if let pair = "abc".split_once(""):
+        print("so5: [{pair.0}] | [{pair.1}]")
+    if let pair = "héllo→wörld".split_once("→"):
+        print("so6: {pair.0} | {pair.1}")
+
+    # Bound optional tuple + forwarding across function call + discarded results
+    opt := parse_pair_opt("host:8080".replace(":", "="))
+    if let pair = opt:
+        print("so7: {pair.0} | {pair.1}")
+    "prefix-discard".strip_prefix("prefix-")
+    "discard-suffix".strip_suffix("-suffix")
+    "drop=this".split_once("=")
+
+    # Loop RC stress (leak check)
+    mut count := 0
+    mut i := 0
+    while i < 200:
+        line := "prefix-k{i}=v{i}-suffix"
+        if let no_pre = line.strip_prefix("prefix-"):
+            if let core = no_pre.strip_suffix("-suffix"):
+                if let kv = core.split_once("="):
+                    if kv.0 == "k{i}" and kv.1 == "v{i}":
+                        count += 1
+        i += 1
+    print("loop: {count}")
+    return 0

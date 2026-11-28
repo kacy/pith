@@ -17,7 +17,7 @@ from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, 
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop, ir_is_list_runtime_type
 from ir_decode_emit import ir_emit_handle_decode_call, ir_emit_handle_decode_file_call, ir_emit_handle_decode_path_call, ir_emit_index_config_decode_call, ir_emit_json_decode_call, ir_emit_json_decode_file_call, ir_emit_json_decode_object_call, ir_emit_json_decode_path_call, ir_is_handle_decode_callee, ir_is_json_decode_callee
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
-from ir_type_infer import ir_alias_generic_base_identity, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_qualified_enum_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_wrap_to_tid
+from ir_type_infer import ir_alias_generic_base_identity, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_qualified_enum_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_subtree_keeps_storage
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_extraction_retains, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_ident_names_module, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
@@ -49,7 +49,7 @@ fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, 
     else:
         ir_emit_call_text(r, callee.name, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
     if check_free_opt_dtor and closure_slot_kind.len() == 0 and not ir_is_declared_callable(callee.name):
-        free_opt_kind := ir_runtime_opt_producer_payload_kind(callee.name, "")
+        free_opt_kind := ir_runtime_opt_producer_payload_kind(idx, callee.name, "")
         if free_opt_kind.len() > 0:
             ir_emit_optional_attach_dtor(r, free_opt_kind)
     ir_release_owned_args(node, 1, arg_regs)
@@ -942,6 +942,18 @@ fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch:
         store_value_pos = 1
     mut call_name := emit_name
     mut store_tag_r := 0 - 1
+    if not impl_dispatch and store_value_pos < 0 and arg_regs.len() >= 2:
+        goi_kind := ir_map_get_or_insert_kind_name(emit_name)
+        if goi_kind.len() > 0:
+            value_expr := ir_method_call_arg_expr(node, 1)
+            if value_expr >= 0:
+                mut store_kind := ir_rc_kind(ir_infer_type(value_expr))
+                if ir_expr_is_fresh_optional_shell(value_expr):
+                    store_kind = "tuple"
+                if ir_store_learns_kind(store_kind):
+                    call_name = goi_kind
+                    store_tag_r = ir_emit_element_tag_const(store_kind)
+                ir_attach_result_box_dtor(arg_regs[1], value_expr)
     if not impl_dispatch and store_value_pos >= 0 and store_value_pos < arg_regs.len():
         value_expr := ir_method_call_arg_expr(node, store_value_pos)
         if value_expr >= 0:
@@ -972,7 +984,7 @@ fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch:
 # attach payload destructors to optional shells returned by transferring or
 # owned-receiver runtime getters (`pop`, `get`, `recv`, etc.).
 fn ir_attach_method_result_opt_dtor(idx: Int, emit_name: String, call_name: String, obj_type: String, r: Int):
-    runtime_opt_kind := ir_runtime_opt_producer_payload_kind(call_name, obj_type)
+    runtime_opt_kind := ir_runtime_opt_producer_payload_kind(idx, call_name, obj_type)
     if runtime_opt_kind.len() > 0:
         if runtime_opt_kind == "tuple":
             ir_optional_tuple_dtor_needed = true

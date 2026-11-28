@@ -19,7 +19,7 @@ from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_che
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
 from ir_rc_lifecycle import ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_node_is_weak_field_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_alloc
-from ir_synth_helpers import ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_pair_payload_return, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_test_assert_fail_return, ir_try_emit_none_to_none_compare
+from ir_synth_helpers import ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_pair_payload_return, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_test_assert_fail_return, ir_try_emit_none_to_none_compare
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with
 from ir_lower_calls import ir_emit_method_call, ir_emit_static_call
 
@@ -2440,8 +2440,121 @@ fn ir_emit_for_stmt(node: Node):
             return
         ir_emit_for_indexed_stmt(node, names)
 
+fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: String):
+    map_r := ir_expr(node.children[0])
+    entries_r := ir_reg()
+    ir_emit_call1(entries_r, "pith_map_entries", "struct", map_r)
+    if not ir_expr_is_borrowed(node.children[0]):
+        ir_rc_release_reg(map_r, "map")
+    keys_r := ir_reg()
+    ir_emit("field " + keys_r.to_string() + " " + entries_r.to_string() + " 0 list keys")
+    vals_r := ir_reg()
+    ir_emit("field " + vals_r.to_string() + " " + entries_r.to_string() + " 8 list vals")
+    keyed_type := ir_bytes_keyed_type(node.children[0], iter_type)
+    mut key_type := ir_for_iter_item_kind(keyed_type)
+    mut val_type := ""
+    map_tid := c_get_expr_type(node.children[0])
+    if map_tid >= 0:
+        minfo := get_type_info(map_tid)
+        if minfo.kind == "map":
+            if minfo.key_type >= 0:
+                checked_key := ir_substitute_type_name(ir_type_from_tid(minfo.key_type))
+                if checked_key.len() > 0:
+                    key_type = checked_key
+            if minfo.value_type >= 0:
+                val_type = ir_substitute_type_name(ir_type_from_tid(minfo.value_type))
+    if val_type.len() == 0 and node.children.len() >= 4:
+        val_type = ir_substitute_type_name(ir_checked_type(node.children[3]))
+    if val_type.len() == 0:
+        val_type = ir_lookup_map_value_type_for_expr(node.children[0])
+    key_ret := ir_retkind(key_type)
+    val_ret := ir_retkind(val_type)
+    fid := ir_for_count
+    ir_for_count = ir_for_count + 1
+    fi := "__for_idx_" + fid.to_string()
+    fl := "__for_len_" + fid.to_string()
+    ft := "__for_iter_" + fid.to_string()
+    fk := "__for_keys_" + fid.to_string()
+    fv := "__for_vals_" + fid.to_string()
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "pith_list_len", "int", keys_r)
+    idx_r := ir_reg()
+    ir_emit("iconst " + idx_r.to_string() + " 0")
+    ir_emit("store " + fi + " " + idx_r.to_string())
+    ir_emit("store " + fl + " " + len_r.to_string())
+    ir_emit("store " + ft + " " + entries_r.to_string())
+    ir_emit("store " + fk + " " + keys_r.to_string())
+    ir_emit("store " + fv + " " + vals_r.to_string())
+    if ir_count_marks:
+        ir_emit_for_map_kv_marks(fid, names, key_type, val_type)
+    head_l := ir_label()
+    body_l := ir_label()
+    step_l := ir_label()
+    end_l := ir_label()
+    ir_emit_label(head_l)
+    ci := ir_reg()
+    ir_emit("load " + ci.to_string() + " " + fi)
+    cl := ir_reg()
+    ir_emit("load " + cl.to_string() + " " + fl)
+    cmp_r := ir_reg()
+    ir_emit("lt " + cmp_r.to_string() + " " + ci.to_string() + " " + cl.to_string())
+    ir_emit("brif " + cmp_r.to_string() + " " + body_l + " " + end_l)
+    ir_emit_label(body_l)
+    prev_k_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
+    prev_v_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
+    if names.value_name.len() > 0:
+        kl_r := ir_reg()
+        ir_emit("load " + kl_r.to_string() + " " + fk)
+        ki_r := ir_reg()
+        ir_emit("load " + ki_r.to_string() + " " + fi)
+        k_r := ir_reg()
+        ir_emit_call2(k_r, "__list_get_unchecked", key_ret, kl_r, ki_r)
+        ir_var_types.insert(names.value_name, key_type)
+        ir_emit_name_store(names.value_name, k_r)
+    if names.index_name.len() > 0:
+        vl_r := ir_reg()
+        ir_emit("load " + vl_r.to_string() + " " + fv)
+        vi_r := ir_reg()
+        ir_emit("load " + vi_r.to_string() + " " + fi)
+        v_r := ir_reg()
+        ir_emit_call2(v_r, "__list_get_unchecked", val_ret, vl_r, vi_r)
+        mut tracked_val_type := val_type
+        if tracked_val_type.len() == 0:
+            tracked_val_type = "unknown"
+        ir_var_types.insert(names.index_name, tracked_val_type)
+        ir_emit_name_store(names.index_name, v_r)
+    ir_break_stack = ir_push_string(ir_break_stack, end_l)
+    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
+    ir_defer_loop_enter()
+    ir_loop_iter_vars.push(ft)
+    ir_loop_iter_kinds.push("struct")
+    ir_block(node.children[1])
+    ir_loop_iter_vars.remove(ir_loop_iter_vars.len() - 1)
+    ir_loop_iter_kinds.remove(ir_loop_iter_kinds.len() - 1)
+    ir_defer_loop_exit()
+    ir_loop_var_pop(names.index_name, prev_v_slot)
+    ir_loop_var_pop(names.value_name, prev_k_slot)
+    ir_break_stack.remove(ir_break_stack.len() - 1)
+    ir_continue_stack.remove(ir_continue_stack.len() - 1)
+    ir_emit_label(step_l)
+    idx3 := ir_reg()
+    ir_emit("load " + idx3.to_string() + " " + fi)
+    one_r := ir_reg()
+    ir_emit("iconst " + one_r.to_string() + " 1")
+    inc_r := ir_reg()
+    ir_emit("addnsw " + inc_r.to_string() + " " + idx3.to_string() + " " + one_r.to_string())
+    ir_emit("store " + fi + " " + inc_r.to_string())
+    ir_emit("jmp " + head_l)
+    ir_emit_label(end_l)
+    fin_r := ir_reg()
+    ir_emit("load " + fin_r.to_string() + " " + ft)
+    ir_rc_release_reg(fin_r, "struct")
+
 fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     iter_type := ir_infer_type(node.children[0])
+    if (iter_type == "map" or iter_type == "map_int" or iter_type == "map_bytes") and names.index_name.len() > 0:
+        ir_emit_for_map_kv_stmt(node, names, iter_type)
+        return
     mut iter_r := ir_expr(node.children[0])
     # a bytes-keyed set or map converts through its own entry point and
     # yields bytes items; it is released as the plain kind like any other

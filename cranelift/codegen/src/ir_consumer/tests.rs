@@ -65,6 +65,18 @@ fn a_self_append_takes_the_locals_count() {
     let fused = appends(&SELF_APPEND.replace("concat 17 15 16", "concatn 17 3 15 16 20"))
         .expect("a fused chain is rewritten too");
     assert!(fused.contains(&"appendn 17 2 15 16 20".to_string()));
+    // Assignment form loads the old value AFTER `concat`, right before releasing it.
+    let assign_form = "
+        load 58 current
+        load 59 c
+        concat 60 58 59
+        load 61 current
+        call 62 pith_cstring_release void 1 61
+        store current 60
+    ";
+    let assign_fused = appends(assign_form).expect("assignment self-append fuses");
+    assert!(assign_fused.contains(&"appendn 60 1 58 59".to_string()));
+    assert!(!assign_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
 }
 
 #[test]
@@ -624,7 +636,7 @@ fn a_cold_label_marks_its_block_cold() {
     let mut builder = FunctionBuilder::new(&mut func, &mut fb_ctx);
     let body = ["brif 1 L1 L2", "label L1", "ret 0", "label L2 cold", "ret 0"];
     let tokenized: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
-    let (labels, _) = create_label_blocks(&mut builder, &tokenized);
+    let (labels, _) = create_label_blocks(&mut builder, &tokenized, "test").unwrap();
     assert!(!builder.func.layout.is_cold(labels["L1"]));
     assert!(builder.func.layout.is_cold(labels["L2"]));
 }
@@ -1209,4 +1221,125 @@ fn unknown_top_level_directive_and_truncated_call_are_rejected() {
     let bad_call = "func f 2 int\nparam a\nparam b\nload 1 a\nret 1\nendfunc\nfunc main 0 int\niconst 1 7\ncall 2 f int 2 1\nret 2\nendfunc\n";
     let err = compile_err_for_ir(bad_call);
     assert!(err.contains("missing arguments"), "{err}");
+}
+
+#[test]
+fn self_append_refuses_fusion_across_intervening_call_between_concat_and_release() {
+    let unsafe_append = "
+        load 14 s
+        load 15 s
+        strref 16 m0s0
+        concat 17 15 16
+        call 19 inspect_old void 1 14
+        call 24 pith_cstring_release void 1 14
+        store s 17
+    ";
+    assert!(appends(unsafe_append).is_none());
+}
+
+#[test]
+fn malformed_ir_bounds_duplicate_labels_and_arity_return_compile_error() {
+    let dup_label = "func main 0 int\nlabel L1\nlabel L1\niconst 1 0\nret 1\nendfunc\n";
+    assert!(compile_err_for_ir(dup_label).contains("duplicate label"));
+
+    let huge_nparam = "func main 99999999999 int\niconst 1 0\nret 1\nendfunc\n";
+    assert!(compile_err_for_ir(huge_nparam).contains("exceeds limit"));
+
+    let huge_tuple = "func main 0 int\ntuple_stack 1 999999\niconst 2 0\nret 2\nendfunc\n";
+    assert!(compile_err_for_ir(huge_tuple).contains("exceeds limit"));
+
+    let bad_arity = "func f 2 int\nparam a\nparam b\nload 1 a\nret 1\nendfunc\nfunc main 0 int\niconst 1 7\ncall 2 f int 1 1\nret 2\nendfunc\n";
+    assert!(compile_err_for_ir(bad_arity).contains("passes 1 args, expected 2"));
+
+    let bad_ret2 = "func main 0 int\niconst 1 1\niconst 2 2\nret2 1 2\nendfunc\n";
+    assert!(compile_err_for_ir(bad_ret2).contains("requires 2 return values"));
+
+    let overflow_nargs = "func main 0 int\nsalloc 1 Point 18446744073709551615\niconst 2 0\nret 2\nendfunc\n";
+    assert!(compile_err_for_ir(overflow_nargs).contains("overflow"));
+}
+
+#[test]
+fn nonneg_ignores_shadowed_local_or_global_length_calls() {
+    use crate::ir_consumer::passes::nonneg::nonneg_vars;
+    let body = vec![
+        vec!["iconst", "1", "0"],
+        vec!["store", "string_len", "1"],
+        vec!["call", "2", "string_len", "int", "1", "1"],
+        vec!["store", "x", "2"],
+    ];
+    let vars = nonneg_vars(&body, &[], |_| false, |_| false);
+    assert!(!vars.contains("x"), "local-shadowed string_len must not be treated as nonneg");
+
+    let body_global = vec![
+        vec!["iconst", "1", "0"],
+        vec!["call", "2", "bytes_len", "int", "1", "1"],
+        vec!["store", "y", "2"],
+    ];
+    let vars_g = nonneg_vars(&body_global, &[], |n| n == "bytes_len", |_| false);
+    assert!(!vars_g.contains("y"), "global-shadowed bytes_len must not be treated as nonneg");
+}
+
+#[test]
+fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
+    // C-05: loading `old_f` from `f`, reassigning `f = g`, calling `g`, then
+    // calling `old_f` must validate and load distinct fn pointers by SSA Value.
+    let mut codegen = crate::create_codegen().expect("create codegen");
+    let runtime_funcs =
+        crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+            .expect("declare runtime functions");
+    let mut sig = codegen.module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let f_id = codegen
+        .module
+        .declare_function("f_body", Linkage::Local, &sig)
+        .expect("declare f_body");
+    let g_id = codegen
+        .module
+        .declare_function("g_body", Linkage::Local, &sig)
+        .expect("declare g_body");
+    let mut declared_funcs = HashMap::new();
+    declared_funcs.insert("f_body".to_string(), f_id);
+    declared_funcs.insert("g_body".to_string(), g_id);
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+    let lines = vec![
+        "closure_ref 1 f_body",
+        "store f 1",
+        "closure_ref 2 g_body",
+        "load 3 f",
+        "store f 2",
+        "load 4 f",
+        "callc 5 4 int 0",
+        "callc 6 3 int 0",
+        "add 7 5 6",
+        "ret 7",
+    ];
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+        .expect("closure reassignment IR must compile");
+    let clif = func.display().to_string();
+    assert_eq!(clif.matches("call_indirect").count(), 2, "{clif}");
+    let fallback = clif_call(&clif, &runtime_funcs, "pith_closure_get_fn");
+    assert_eq!(
+        clif.matches(&fallback).count(),
+        2,
+        "expected distinct handle validation for both SSA closure values:\n{clif}"
+    );
 }

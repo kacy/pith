@@ -193,6 +193,7 @@ pub fn compile_from_ir_with_options(
                 }
             }
             "func" if parts.len() >= 4 => {
+                const MAX_IR_PARAMS: usize = 256;
                 in_func = true;
                 let name = parts[1];
                 if !declared_funcs.contains_key(name) && is_live(name) {
@@ -202,6 +203,12 @@ pub fn compile_from_ir_with_options(
                             parts[2], name
                         ))
                     })?;
+                    if nparam > MAX_IR_PARAMS {
+                        return Err(CompileError::ModuleError(format!(
+                            "IR consumer: parameter count {} exceeds limit {} in function '{}'",
+                            nparam, MAX_IR_PARAMS, name
+                        )));
+                    }
                     let mut sig = codegen.module.make_signature();
                     for _ in 0..nparam {
                         sig.params.push(AbiParam::new(types::I64));

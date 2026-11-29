@@ -23,8 +23,14 @@ pub(super) fn inline_list_get_value(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let list_is_null = builder.ins().icmp_imm(IntCC::Equal, list, 0);
-    exit_if(builder, list_is_null, done, [zero]);
+    let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
+    exit_unless(builder, addressable, done, [zero]);
+
+    let magic = builder.ins().load(types::I32, MemFlags::new(), list, 0);
+    let magic_bad = builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, magic, LIST_MAGIC as i64);
+    exit_if(builder, magic_bad, done, [zero]);
 
     let index_is_negative = builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
     exit_if(builder, index_is_negative, done, [zero]);
@@ -83,8 +89,8 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
     builder.append_block_param(done, types::I64); // is_some
     builder.append_block_param(done, types::I64); // value
 
-    let list_is_null = builder.ins().icmp_imm(IntCC::Equal, list, 0);
-    exit_if(builder, list_is_null, done, [zero, zero]);
+    let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
+    exit_unless(builder, addressable, done, [zero, zero]);
 
     let magic = builder.ins().load(types::I32, MemFlags::new(), list, 0);
     let magic_bad = builder

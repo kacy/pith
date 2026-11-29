@@ -82,7 +82,7 @@ pub(super) const CALLI_CALLEE: &str = "<calli>";
 /// Instructions that produce a plain (uncounted) register value in the consumer.
 /// Kept strictly in sync with `ir_consumer/lower/mod.rs`.
 pub(super) const PLAIN_OPS: &[&str] = &[
-    "iconst", "fconst", "strref", "funcref", "closure_ref", "optflag",
+    "iconst", "fconst", "strref", "funcref", "optflag",
     "add", "sub", "mul", "div", "mod",
     "addc", "subc", "mulc", "uaddc", "usubc", "umulc", "addnsw",
     "udiv", "urem",

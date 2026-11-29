@@ -192,7 +192,7 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
         let mut stores: HashMap<&str, Vec<&str>> = HashMap::new();
         for ins in &self.f.body {
             let op = ins[0];
-            if PLAIN_OPS.contains(&op) && op != "strref" && op != "closure_ref" && ins.len() > 1 {
+            if PLAIN_OPS.contains(&op) && op != "strref" && ins.len() > 1 {
                 plain_regs.insert(ins[1]);
             } else if matches!(op, "call" | "callc" | "calli") && ins.len() > 3 {
                 if !is_counted(ins[3]) && ins[3] != "unknown" {

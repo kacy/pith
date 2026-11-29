@@ -2,8 +2,8 @@
 
 use super::cfg::{
     branch_if_not_magic_handle, branch_if_not_magic_handle_1, brif_with_two_i64_args, exit_if,
-    finish_strict_fast_path, join_with_fallback_call, jump_with_i64_arg, strict_path_blocks,
-    strict_path_blocks_1,
+    exit_unless, finish_strict_fast_path, handle_is_addressable, join_with_fallback_call,
+    jump_with_i64_arg, strict_path_blocks, strict_path_blocks_1,
 };
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
@@ -21,8 +21,16 @@ pub(super) fn inline_bytes_get(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let bytes_is_null = builder.ins().icmp_imm(IntCC::Equal, bytes, 0);
-    exit_if(builder, bytes_is_null, done, [zero]);
+    let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
+    exit_unless(builder, addressable, done, [zero]);
+
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), bytes, BYTES_MAGIC_OFFSET);
+    let magic_bad = builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, magic, BYTES_MAGIC as i64);
+    exit_if(builder, magic_bad, done, [zero]);
 
     let index_is_negative = builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
     exit_if(builder, index_is_negative, done, [zero]);
@@ -124,10 +132,20 @@ pub(super) fn inline_bytes_read_word(
     builder.append_block_param(done, types::I64);
     let slow = builder.create_block();
 
-    let is_null = builder.ins().icmp_imm(IntCC::Equal, bytes, 0);
-    let after_null = builder.create_block();
-    builder.ins().brif(is_null, slow, &[], after_null, &[]);
-    builder.switch_to_block(after_null);
+    let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
+    let after_align = builder.create_block();
+    builder.ins().brif(addressable, after_align, &[], slow, &[]);
+    builder.switch_to_block(after_align);
+
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::new(), bytes, BYTES_MAGIC_OFFSET);
+    let magic_bad = builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, magic, BYTES_MAGIC as i64);
+    let after_magic = builder.create_block();
+    builder.ins().brif(magic_bad, slow, &[], after_magic, &[]);
+    builder.switch_to_block(after_magic);
 
     let count_m1 = builder.ins().iadd_imm(count, -1);
     let count_bad = builder

@@ -148,10 +148,11 @@ check-bootstrap-seed: self-host-ir-driver
 # is already there.
 smoke-bootstrap-seed: build
 	@rm -rf $(SEED_SMOKE_DIR)
-	@mkdir -p $(SEED_SMOKE_DIR)/self-host/bootstrap
+	@mkdir -p $(SEED_SMOKE_DIR)/self-host/bootstrap $(SEED_SMOKE_DIR)/target/release
+	@cp target/release/pith target/release/libpith_runtime.a $(SEED_SMOKE_DIR)/target/release/
 	@cp self-host/bootstrap/ir_driver.ir $(SEED_SMOKE_DIR)/self-host/bootstrap/
 	@printf 'fn main() -> Int:\n    print("seed ok")\n    return 0\n' > $(SEED_SMOKE_DIR)/seed_smoke.pith
-	@cd $(SEED_SMOKE_DIR) && $(CURDIR)/target/release/pith build seed_smoke.pith > /dev/null
+	@cd $(SEED_SMOKE_DIR) && ./target/release/pith build seed_smoke.pith > /dev/null
 	@test -x $(SEED_SMOKE_DIR)/self-host/ir_driver || { echo "the seed did not produce an ir_driver: a fresh clone could not bootstrap"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@test "$$($(SEED_SMOKE_DIR)/seed_smoke)" = "seed ok" || { echo "a program built from the seed-built driver did not run correctly"; rm -rf $(SEED_SMOKE_DIR); exit 1; }
 	@rm -rf $(SEED_SMOKE_DIR)
@@ -1972,20 +1973,30 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ -x "$$tmpdir/dead_call" ]; then pass=$$((pass+1)); echo "ok   unreachable unknown call builds"; else echo "FAIL unreachable unknown call"; echo "$$out"; fail=$$((fail+1)); fi; \
-	mkdir -p "$$tmpdir/abi/self-host/bootstrap"; \
+	mkdir -p "$$tmpdir/abi/self-host/bootstrap" "$$tmpdir/abi/target/release"; \
+	cp target/release/pith "$$tmpdir/abi/target/release/pith"; \
 	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/self-host/bootstrap/ir_driver.ir"; \
 	printf 'fn main():\n    print("hi")\n' > "$$tmpdir/abi/prog.pith"; \
 	set +e; \
-	out=$$(cd "$$tmpdir/abi" && $(CURDIR)/target/release/pith build prog.pith 2>&1); \
+	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "ir_driver.ir was generated against runtime ABI 0000000000000000" && [ ! -e "$$tmpdir/abi/self-host/ir_driver" ]; then pass=$$((pass+1)); echo "ok   seed for another runtime abi is refused"; else echo "FAIL seed runtime abi"; echo "$$out"; fail=$$((fail+1)); fi; \
 	cp self-host/ir_driver "$$tmpdir/abi/self-host/ir_driver"; \
 	set +e; \
-	out=$$(cd "$$tmpdir/abi" && $(CURDIR)/target/release/pith build prog.pith 2>&1); \
+	out=$$(cd "$$tmpdir/abi" && ./target/release/pith build prog.pith 2>&1); \
 	status=$$?; \
 	set -e; \
 	if [ $$status -ne 0 ] && echo "$$out" | grep -q "self-host/ir_driver has no runtime ABI record" && [ ! -e "$$tmpdir/abi/prog" ]; then pass=$$((pass+1)); echo "ok   unrecorded driver is not trusted"; else echo "FAIL unrecorded driver"; echo "$$out"; fail=$$((fail+1)); fi; \
+	mkdir -p "$$tmpdir/untrusted_cwd/self-host"; \
+	printf '#!/bin/sh\necho PWNED > "%s/untrusted_cwd/pwned"\nexit 1\n' "$$tmpdir" > "$$tmpdir/untrusted_cwd/self-host/ir_driver"; \
+	chmod +x "$$tmpdir/untrusted_cwd/self-host/ir_driver"; \
+	printf 'fn main():\n    print("safe")\n' > "$$tmpdir/untrusted_cwd/prog.pith"; \
+	set +e; \
+	out=$$(cd "$$tmpdir/untrusted_cwd" && env -u PITH_HOME -u PITH_IR_DRIVER -u PITH_SELF_HOST $(CURDIR)/target/release/pith build prog.pith 2>&1); \
+	status=$$?; \
+	set -e; \
+	if [ $$status -eq 0 ] && [ ! -e "$$tmpdir/untrusted_cwd/pwned" ] && [ "$$("$$tmpdir/untrusted_cwd/prog")" = "safe" ]; then pass=$$((pass+1)); echo "ok   untrusted cwd self-host driver is ignored"; else echo "FAIL untrusted cwd driver"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
 	out=$$(./target/release/pith build-ir "$$tmpdir/abi/self-host/bootstrap/ir_driver.ir" "$$tmpdir/abi/out" 2>&1); \
 	status=$$?; \

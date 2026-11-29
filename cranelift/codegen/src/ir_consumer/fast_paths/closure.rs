@@ -74,17 +74,16 @@ pub(super) fn inline_closure_get_env(
 }
 
 /// Look up or validate the function pointer of a closure handle, caching
-/// validated closures in `tested_closures` until the next IR label or store to
-/// that local.
+/// validated closures in `tested_closures` (keyed by Cranelift SSA `Value`)
+/// until the next IR label.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn closure_fn_ptr(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
-    tested_closures: &mut Vec<(String, Value)>,
+    tested_closures: &mut HashMap<Value, Value>,
     closure: Value,
-    local: Option<&str>,
     fast_paths: bool,
 ) -> Value {
     if !fast_paths {
@@ -95,19 +94,11 @@ pub(super) fn closure_fn_ptr(
         let call = builder.ins().call(fref, &[closure]);
         return builder.func.dfg.first_result(call);
     }
-    let key = match local {
-        Some(name) => format!("n:{name}"),
-        None => format!("v:{}", closure.as_u32()),
-    };
-    if let Some(fn_ptr) = tested_closures
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, f)| *f)
-    {
+    if let Some(&fn_ptr) = tested_closures.get(&closure) {
         return fn_ptr;
     }
     let fn_ptr = closure_fn_ptr_tested(codegen, builder, func_ref_cache, runtime_funcs, closure);
-    tested_closures.push((key, fn_ptr));
+    tested_closures.insert(closure, fn_ptr);
     fn_ptr
 }
 
@@ -152,9 +143,8 @@ pub(in crate::ir_consumer) fn emit_closure_call(
     builder: &mut FunctionBuilder<'_>,
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
-    tested_closures: &mut Vec<(String, Value)>,
+    tested_closures: &mut HashMap<Value, Value>,
     closure: Value,
-    local: Option<&str>,
     args: &[Value],
     fast_paths: bool,
 ) -> Value {
@@ -165,7 +155,6 @@ pub(in crate::ir_consumer) fn emit_closure_call(
         runtime_funcs,
         tested_closures,
         closure,
-        local,
         fast_paths,
     );
     let mut sig = codegen.module.make_signature();

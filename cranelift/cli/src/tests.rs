@@ -247,3 +247,9 @@ fn stamp_if_ir_driver_writes_abi_atomically() {
         RUNTIME_ABI
     );
 }
+
+#[test]
+fn self_host_dirs_never_probes_untrusted_relative_cwd_paths() {
+    let dirs = crate::toolchain::self_host_dirs();
+    assert!(!dirs.iter().any(|d| d == "./self-host" || d == "../self-host"), "{dirs:?}");
+}

@@ -26,10 +26,11 @@ const PLATFORM_LINK_ARGS: &[&str] = &[
 #[cfg(not(target_os = "macos"))]
 const PLATFORM_LINK_ARGS: &[&str] = &["-ldl", "-Wl,--gc-sections", "-s"];
 
-/// Prefix relative paths starting with `-` with `./` so the system linker
-/// driver never interprets an output, object, or archive filename as a flag.
+/// Prefix relative paths starting with `-` or `@` with `./` so the system
+/// linker driver never interprets a filename as a CLI flag or GCC/Clang
+/// `@file` response file.
 fn safe_linker_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if path.starts_with('-') {
+    if path.starts_with('-') || path.starts_with('@') {
         std::borrow::Cow::Owned(format!("./{}", path))
     } else {
         std::borrow::Cow::Borrowed(path)
@@ -141,6 +142,11 @@ pub fn get_runtime_lib_path() -> String {
 /// Rebuild the runtime static library if sources are newer than the .a file.
 /// This ensures `pith run` always links against an up-to-date runtime.
 fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
+    // Respect an explicit caller override without invoking cargo against the
+    // checkout's default archive.
+    if std::env::var_os("PITH_RUNTIME_LIB").is_some_and(|v| !v.is_empty()) {
+        return Ok(());
+    }
     // Find the pith executable to determine the workspace root; canonicalize so
     // a symlinked binary still locates its checkout cleanly.
     let exe = std::env::current_exe().map_err(|e| {
@@ -174,19 +180,25 @@ fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
     };
     let runtime_src = runtime_root.join("src");
 
-    // Check if runtime lib is older than any source, build script, or manifest
+    // Check if runtime lib is older than any source, build script, manifest,
+    // or the shared runtime ABI table.
     let lib_mtime = std::fs::metadata(runtime_lib)
         .and_then(|m| m.modified())
         .ok();
 
     let needs_rebuild = if let Some(lib_time) = lib_mtime {
-        let extra_newer = [runtime_root.join("build.rs"), runtime_root.join("Cargo.toml")]
-            .iter()
-            .any(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|mtime| mtime > lib_time)
-            });
+        let extra_newer = [
+            runtime_root.join("build.rs"),
+            runtime_root.join("Cargo.toml"),
+            workspace_root.join("runtime-abi/runtime_functions.txt"),
+            workspace_root.join("cranelift/runtime-abi/runtime_functions.txt"),
+        ]
+        .iter()
+        .any(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime > lib_time)
+        });
         extra_newer || has_rust_source_newer_than(&runtime_src, lib_time)
     } else {
         true // lib doesn't exist, rebuild
@@ -271,7 +283,9 @@ mod tests {
     fn leading_dash_paths_are_prefixed_with_dot_slash() {
         assert_eq!(safe_linker_path("-Wl,--version").as_ref(), "./-Wl,--version");
         assert_eq!(safe_linker_path("-out.o").as_ref(), "./-out.o");
+        assert_eq!(safe_linker_path("@flags.rsp").as_ref(), "./@flags.rsp");
         assert_eq!(safe_linker_path("out.o").as_ref(), "out.o");
         assert_eq!(safe_linker_path("/tmp/-out.o").as_ref(), "/tmp/-out.o");
+        assert_eq!(safe_linker_path("/tmp/@flags.rsp").as_ref(), "/tmp/@flags.rsp");
     }
 }

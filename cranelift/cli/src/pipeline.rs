@@ -33,8 +33,13 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     if emit_tests {
         command.arg("--tests");
     }
+    let safe_path = if path.starts_with('-') {
+        format!("./{}", path)
+    } else {
+        path.to_string()
+    };
     let output = command
-        .arg(path)
+        .arg(&safe_path)
         .output()
         .map_err(|e| format!("run ir_driver: {}", e))?;
     if !output.status.success() {

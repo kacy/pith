@@ -352,33 +352,37 @@ fn handle_request(m: Message):
 fn analyze_now(uri: String):
     write_bodies(run_analysis(uri))
 
-# the document whose syntax the fast lane still owes an answer for, or
-# "" when it is caught up.
-mut syntax_pending := ""
+# the documents whose syntax the fast lane still owes an answer for, in
+# arrival order without duplicates.
+mut syntax_pending: List[String] := []
 
 # a document changed. the fast lane parses it alone and publishes any
 # parse errors long before the closure check that follows can answer,
 # but it fires once per batch of input rather than once per frame: with
 # full-document sync only the newest text matters, so a burst of
-# keystrokes parses once and the latest one wins. under
-# PITH_LSP_NO_DEBOUNCE both lanes run inline, in order, so the
-# transcript tests see the same sequence a client would.
+# keystrokes on one file parses once while distinct files in the same
+# batch are all kept. under PITH_LSP_NO_DEBOUNCE both lanes run inline,
+# in order, so the transcript tests see the same sequence a client would.
 fn note_changed(uri: String):
     if no_debounce:
         write_bodies(syntax_diagnostics(uri))
         analyze_now(uri)
         return
-    syntax_pending = uri
+    if not syntax_pending.contains(uri):
+        syntax_pending.push(uri)
 
-# answer the fast lane's debt, if the document is still open.
+# answer the fast lane's debt for every pending document that is still open.
 fn publish_pending_syntax():
-    uri := syntax_pending
-    syntax_pending = ""
-    if uri == "" or not document_is_open(uri):
+    if syntax_pending.len() == 0:
         return
-    scope := json.open_scope()
-    defer json.close_scope(scope)
-    write_bodies(syntax_diagnostics(uri))
+    pending := syntax_pending.copy()
+    syntax_pending.clear()
+    for uri in pending:
+        if uri == "" or not document_is_open(uri):
+            continue
+        scope := json.open_scope()
+        write_bodies(syntax_diagnostics(uri))
+        json.close_scope(scope)
 
 fn handle_did_open(params: Int):
     if params < 0:
@@ -489,14 +493,15 @@ fn handle_body(body: String):
         return
     # stray responses have nothing waiting on them in v1
 
-# the debounce timeout fired: analyze the document that changed.
+# the debounce timeout fired: analyze every document that changed.
 fn debounced_analysis():
-    uri := take_dirty()
-    if uri == "":
-        return
-    scope := json.open_scope()
-    defer json.close_scope(scope)
-    analyze_now(uri)
+    while has_dirty():
+        uri := take_dirty()
+        if uri == "" or not document_is_open(uri):
+            continue
+        scope := json.open_scope()
+        analyze_now(uri)
+        json.close_scope(scope)
 
 ## run the language server over stdio until the client says exit or
 ## the stream closes. returns the process exit code: 0 after a proper

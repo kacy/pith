@@ -690,6 +690,8 @@ fn ir_shell_producer_transfers(idx: Int) -> Bool:
     if ir_lookup_impl_method_for(node.children[0], recv_type, mname).len() > 0:
         return true
     emit_name := ir_method_emit_name(mname, recv_type)
+    if ir_method_result_retains_over_args(emit_name):
+        return false
     if ir_owned_receiver_getter_payload_kind(idx, emit_name).len() > 0:
         return true
     return not ir_runtime_getter_borrows_payload(emit_name)
@@ -2271,6 +2273,11 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
+    if en.kind == "if_expr" or en.kind == "match_expr" or en.kind == "select_expr":
+        if ir_expr_is_borrowed(expr_idx):
+            return false
+        tid := c_get_expr_type(expr_idx)
+        return tid >= 0 and get_type_info(tid).kind == "optional"
     if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
         return false
     if ir_value_extraction_is_uncounted(expr_idx):
@@ -2437,6 +2444,8 @@ pub fn ir_extraction_operand_class(idx: Int) -> String:
     if node.kind == "call" or node.kind == "method_call" or node.kind == "await":
         return "owned"
     if node.kind == "ident" or node.kind == "field_access" or node.kind == "index":
+        return "borrowed"
+    if (node.kind == "if_expr" or node.kind == "match_expr" or node.kind == "select_expr") and ir_expr_is_borrowed(idx):
         return "borrowed"
     return "opaque"
 
@@ -2661,7 +2670,7 @@ pub fn ir_stmt_discards_owned_value(kind: String) -> Bool:
 # releasing it would take a count its owner still holds.
 pub fn ir_discarded_branch_value_is_owned(idx: Int) -> Bool:
     k := node_kind(idx)
-    if k != "match_expr" and k != "select_expr":
+    if k != "match_expr" and k != "select_expr" and k != "if_expr":
         return false
     return not ir_expr_is_borrowed(idx)
 
@@ -2718,6 +2727,8 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     # `(f() catch none).unwrap_or(d)` left that shell behind.
     if kind == "await" or kind == "catch_expr" or kind == "catch_block" or ir_node_is_weak_field_read(idx):
         return true
+    if kind == "if_expr" or kind == "match_expr" or kind == "select_expr":
+        return not ir_expr_is_borrowed(idx)
     # a `!` over a fresh result box (call, method_call, await) releases the
     # result box and hands out its optional payload owned; a `!` over a
     # borrowed local/field keeps the box and payload with its owner.

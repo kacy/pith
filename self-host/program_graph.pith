@@ -261,14 +261,20 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
 ## whether a call builds a struct: its callee names the struct type it returns.
 pub fn is_struct_literal(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind != "call" or node.children.len() == 0:
+    if node.children.len() == 0:
         return false
     tid := c_get_expr_type(idx)
     if is_error_type(tid) or get_type_info(tid).kind != "struct":
         return false
-    callee := get_node(node.children[0])
     name := strip_generic_params(get_type_name(tid))
-    return name == callee.value or name.ends_with("." + callee.value)
+    if node.kind == "call":
+        callee := get_node(node.children[0])
+        return name == callee.value or name.ends_with("." + callee.value)
+    if node.kind == "method_call":
+        if called_declaration(idx) >= 0 or not is_error_type(c_get_expr_type(node.children[0])):
+            return false
+        return name == node.value or name.ends_with("." + node.value)
+    return false
 
 ## the parameter an argument binds: by name for a named argument, else by
 ## position, or -1.

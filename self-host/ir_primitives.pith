@@ -650,8 +650,13 @@ pub fn ir_emit_struct_result_return(field_regs: List[Int], struct_kind: String):
 pub fn ir_uses_result_abi(result_kind: String) -> Bool:
     return result_kind.len() > 0 and result_kind != "tuple"
 
-## emit an rcall to a pair-returning function and fold (flag, payload) into a result box in `result_reg`.
-pub fn ir_emit_registered_rcall_boxed_into(result_reg: Int, fname: String, arg_count: Int, arg_text: String):
+## register pair `(flag_r, val_r)` returned by an `rcall` instruction.
+pub struct IrRcallPair:
+    pub flag_r: Int
+    pub val_r: Int
+
+## emit an rcall to a registered pair-returning function and return its `(flag_r, val_r)` registers.
+pub fn ir_emit_registered_rcall_pair(fname: String, arg_count: Int, arg_text: String) -> IrRcallPair:
     flag_r := ir_reg()
     val_r := ir_reg()
     mut payload_kind := "int"
@@ -661,17 +666,22 @@ pub fn ir_emit_registered_rcall_boxed_into(result_reg: Int, fname: String, arg_c
     if arg_text.len() > 0:
         line = line + arg_text
     ir_emit(line)
+    return IrRcallPair(flag_r, val_r)
+
+## emit an rcall to a pair-returning function and fold (flag, payload) into a result box in `result_reg`.
+pub fn ir_emit_registered_rcall_boxed_into(result_reg: Int, fname: String, arg_count: Int, arg_text: String):
+    pair := ir_emit_registered_rcall_pair(fname, arg_count, arg_text)
     temp_name := ir_new_temp_name("rreg_box")
     ir_var_types.insert(temp_name, "tuple")
     ok_l := ir_label()
     err_l := ir_label()
     merge_l := ir_label()
-    ir_emit("brif {flag_r} {ok_l} {err_l}")
+    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
     ir_emit("label " + ok_l)
-    ir_emit("store {temp_name} {ir_emit_ok_result_tuple_raw(val_r)}")
+    ir_emit("store {temp_name} {ir_emit_ok_result_tuple_raw(pair.val_r)}")
     ir_emit("jmp " + merge_l)
     ir_emit("label " + err_l)
-    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(val_r)}")
+    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
     ir_emit("label " + merge_l)
     ir_emit("load {result_reg} {temp_name}")
 
@@ -784,4 +794,44 @@ pub fn ir_emit_result_return_error_branch(result_r: Int):
     ir_emit("brif {ok_flag_r} {ok_l} {err_l}")
     ir_emit("label " + err_l)
     ir_emit_ret_known_err_box(result_r)
+    ir_emit("label " + ok_l)
+
+## branch on an rcall pair: on err box `pair.val_r` into `temp_name` and jump to `done_l`; continue on ok.
+pub fn ir_emit_rcall_store_error_branch(pair: IrRcallPair, temp_name: String, done_l: String):
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
+    ir_emit_cold_label(err_l)
+    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
+    ir_emit("jmp " + done_l)
+    ir_emit("label " + ok_l)
+
+## branch on a struct-decode field rcall pair: on err release earlier decoded fields, box `pair.val_r` into `temp_name`, jump to `done_l`.
+pub fn ir_emit_rcall_decode_field_error_branch(pair: IrRcallPair, temp_name: String, done_l: String):
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
+    ir_emit_cold_label(err_l)
+    for held_r, hi in ir_decode_partial_regs:
+        if hi >= ir_decode_partial_floor:
+            ir_rc_release_reg(held_r, ir_decode_partial_kinds[hi])
+    ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(pair.val_r)}")
+    ir_emit("jmp " + done_l)
+    ir_emit("label " + ok_l)
+
+## return a raw error payload register, using ret2 when the current function uses the pair ABI or boxing otherwise.
+pub fn ir_emit_ret_known_err_val(err_r: Int):
+    if ir_result_abi_pair_return:
+        zf_r := ir_zero_reg()
+        ir_emit("ret2 {zf_r} {err_r}")
+    else:
+        ir_emit("ret {ir_emit_err_result_tuple_raw(err_r)}")
+
+## branch on an rcall pair: on err return `pair.val_r` directly (ret2) or boxed; continue on ok.
+pub fn ir_emit_rcall_return_error_branch(pair: IrRcallPair):
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {pair.flag_r} {ok_l} {err_l}")
+    ir_emit_cold_label(err_l)
+    ir_emit_ret_known_err_val(pair.val_r)
     ir_emit("label " + ok_l)

@@ -5,8 +5,12 @@ use super::cfg::{
     join_with_fallback_call, jump_with_i64_arg, jump_with_two_i64_args, strict_path_blocks,
 };
 use crate::ir_consumer::post_passes::loop_hoist;
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{AliasRegion, FuncRef};
 use cranelift::prelude::*;
+
+/// Element loads/stores live in `AliasRegion::Heap` so Cranelift knows they
+/// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
+const ELEM_FLAGS: MemFlags = MemFlags::new().with_alias_region(Some(AliasRegion::Heap));
 use pith_runtime::abi::{
     LIST_HANDLE_ALIGN, LIST_IMPL_ELEM_SIZE_OFFSET, LIST_IMPL_TYPE_TAG_OFFSET,
     LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
@@ -68,9 +72,7 @@ pub(super) fn inline_list_get_value(
 
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-    let value = builder
-        .ins()
-        .load(types::I64, MemFlags::new(), elem_addr, 0);
+    let value = builder.ins().load(types::I64, ELEM_FLAGS, elem_addr, 0);
     jump_with_i64_arg(builder, done, value);
 
     builder.switch_to_block(done);
@@ -205,7 +207,7 @@ fn inline_list_set_fast_path(
     builder.switch_to_block(store_block);
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-    builder.ins().store(MemFlags::new(), value, elem_addr, 0);
+    builder.ins().store(ELEM_FLAGS, value, elem_addr, 0);
     builder.ins().jump(done, &[]);
     slow
 }
@@ -285,9 +287,7 @@ pub(super) fn inline_list_get_value_strict(
 
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-    let value = builder
-        .ins()
-        .load(types::I64, MemFlags::new(), elem_addr, 0);
+    let value = builder.ins().load(types::I64, ELEM_FLAGS, elem_addr, 0);
     jump_with_i64_arg(builder, done, value);
 
     finish_strict_fast_path(builder, slow, done, fallback)

@@ -464,12 +464,13 @@ fn define_with_inlining(
             }
         }
     }
-    for (func_id, func_name, func) in &built {
+    for (func_id, func_name, func) in built {
         let mut ctx = codegen.module.make_context();
-        ctx.func = func.clone();
-        if enabled {
+        ctx.func = func;
+        if enabled && !bodies.is_empty() && calls_any_inline_candidate(&ctx.func, func_id, &bodies)
+        {
             let inliner = SmallFnInliner {
-                caller: *func_id,
+                caller: func_id,
                 bodies: &bodies,
             };
             ctx.inline(inliner).map_err(|e| {
@@ -478,9 +479,33 @@ fn define_with_inlining(
         }
         // after inlining, so a loop whose calls were all inlined counts as call-free
         loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
-        define_built_function(codegen, *func_id, func_name, &mut ctx)?;
+        define_built_function(codegen, func_id, &func_name, &mut ctx)?;
     }
     Ok(())
+}
+
+/// Fast check before invoking Cranelift's inliner: skip functions that declare
+/// no external references to any inlineable candidate body.
+fn calls_any_inline_candidate(
+    func: &Function,
+    caller: FuncId,
+    bodies: &HashMap<FuncId, Function>,
+) -> bool {
+    use cranelift::codegen::ir::ExternalName;
+    for ext in func.dfg.ext_funcs.values() {
+        let ExternalName::User(name_ref) = ext.name else {
+            continue;
+        };
+        let name = &func.params.user_named_funcs()[name_ref];
+        if name.namespace != 0 {
+            continue;
+        }
+        let id = FuncId::from_u32(name.index);
+        if id != caller && bodies.contains_key(&id) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the function refers to a global by symbol: a module global, a

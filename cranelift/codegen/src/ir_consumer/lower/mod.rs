@@ -17,7 +17,9 @@ use super::ir::{
 };
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{keeps_nonneg, nonneg_vars, LENGTH_CALLS};
-use super::passes::scans::{scan_float_vars, scan_unpackable_opt_regs, RegKinds};
+use super::passes::scans::{
+    scan_float_vars, scan_known_closures, scan_unpackable_opt_regs, RegKinds,
+};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function};
 use cranelift::prelude::*;
@@ -42,14 +44,14 @@ pub(super) struct ModuleCtx<'a> {
 }
 
 /// Per-function lowering state.
-pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
+pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) codegen: &'a mut CodeGen,
     pub(super) mctx: &'m ModuleCtx<'m>,
     pub(super) builder: FunctionBuilder<'b>,
     pub(super) func_name: &'ir str,
     pub(super) func_retkind: &'ir str,
     pub(super) body_lines: &'ir [&'ir str],
-    pub(super) tokenized: Vec<Vec<&'ir str>>,
+    pub(super) tokenized: &'t [Vec<&'ir str>],
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
     pub(super) regs: HashMap<usize, Value>,
     pub(super) kinds: RegKinds,
@@ -65,14 +67,11 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
     /// Closures whose handle test has passed since the last IR label, keyed by
     /// immutable Cranelift SSA `Value`.
     pub(super) tested_closures: HashMap<Value, Value>,
+    /// Single-def registers and single-source locals whose closure target
+    /// function name is statically known (`closure_stack` / `closure_ref`).
+    pub(super) known_closure_regs: HashMap<usize, &'ir str>,
+    pub(super) known_closure_vars: HashMap<&'ir str, &'ir str>,
     pub(super) terminated: bool,
-}
-
-/// Normalize an i64 result (`iadd(val, 0)`), working around a Cranelift
-/// register-state issue on struct-from-list and pair returns.
-pub(super) fn normalize_i64_result(builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
-    let zero = builder.ins().iconst(types::I64, 0);
-    builder.ins().iadd(val, zero)
 }
 
 /// A block for each label of a function body, created in stream order, and
@@ -172,6 +171,11 @@ pub(super) fn compile_ir_function(
     } else {
         HashSet::new()
     };
+    let (known_closure_regs, known_closure_vars) = if mctx.fast_paths {
+        scan_known_closures(&tokenized, param_names, mctx.global_data)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
 
     let nonneg_names = nonneg_vars(
         &tokenized,
@@ -187,7 +191,7 @@ pub(super) fn compile_ir_function(
         func_name,
         func_retkind,
         body_lines,
-        tokenized,
+        tokenized: &tokenized,
         func_ref_cache: HashMap::new(),
         regs,
         kinds: RegKinds::default(),
@@ -201,6 +205,8 @@ pub(super) fn compile_ir_function(
         inline_opt_regs,
         virtual_opts: HashMap::new(),
         tested_closures: HashMap::new(),
+        known_closure_regs,
+        known_closure_vars,
         terminated: false,
     };
 
@@ -210,16 +216,16 @@ pub(super) fn compile_ir_function(
     Ok(ctx.func)
 }
 
-impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
+impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     fn lower_body(&mut self, nonneg_names: &HashSet<String>) -> Result<(), CompileError> {
         let mut nonneg_values: HashSet<Value> = HashSet::new();
 
         for line_idx in 0..self.tokenized.len() {
             let line = self.body_lines[line_idx];
-            if self.tokenized[line_idx].is_empty() || self.tokenized[line_idx][0].starts_with(';') {
+            let parts: &[&'ir str] = &self.tokenized[line_idx];
+            if parts.is_empty() || parts[0].starts_with(';') {
                 continue;
             }
-            let parts: Vec<&'ir str> = self.tokenized[line_idx].clone();
             let value_nonneg = |token: &str| {
                 token
                     .parse::<usize>()
@@ -285,7 +291,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
                 None
             };
 
-            self.lower_inst(line_idx, line, &parts, operands_nonneg)?;
+            self.lower_inst(line_idx, line, parts, operands_nonneg)?;
 
             if let Some((reg, before)) = dst_before {
                 if let Some(&v) = self.regs.get(&reg) {

@@ -1343,3 +1343,63 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         "expected distinct handle validation for both SSA closure values:\n{clif}"
     );
 }
+
+#[test]
+fn single_def_closure_callc_devirtualizes_to_direct_call() {
+    let mut codegen = crate::create_codegen().expect("create codegen");
+    let runtime_funcs =
+        crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+            .expect("declare runtime functions");
+    let mut sig = codegen.module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let f_id = codegen
+        .module
+        .declare_function("f_body", Linkage::Local, &sig)
+        .expect("declare f_body");
+    let mut declared_funcs = HashMap::new();
+    declared_funcs.insert("f_body".to_string(), f_id);
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+    let lines = vec![
+        "closure_stack 1 f_body",
+        "store f 1",
+        "iconst 2 41",
+        "load 3 f",
+        "callc 4 3 int 1 2",
+        "ret 4",
+    ];
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+        .expect("single-def closure IR must compile");
+    let clif = func.display().to_string();
+    assert!(
+        !clif.contains("call_indirect"),
+        "expected direct call devirtualization for single-def closure:\n{clif}"
+    );
+    assert!(
+        clif.contains(&format!("u0:{} ", f_id.as_u32())),
+        "expected direct call to f_body:\n{clif}"
+    );
+    assert!(
+        clif.contains(" = call fn"),
+        "expected direct call instruction:\n{clif}"
+    );
+}

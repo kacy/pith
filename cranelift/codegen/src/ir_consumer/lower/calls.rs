@@ -1,7 +1,7 @@
 //! Call, closure-call (`callc`), struct-allocation (`salloc`), indirect-call
 //! (`calli`), register-pair (`rcall`), and string-join lowering.
 
-use super::{normalize_i64_result, FuncLowerer};
+use super::FuncLowerer;
 use crate::ir_consumer::arith::emit_bits_op;
 use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_list_get_opt, inline_list_set_value_branch,
@@ -19,7 +19,52 @@ use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
 use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
 
-impl FuncLowerer<'_, '_, '_, '_> {
+impl FuncLowerer<'_, '_, '_, '_, '_> {
+    /// Emit a direct call to a statically known closure target when `fast_paths`
+    /// is enabled and the target's signature matches `(closure, args...) -> i64`;
+    /// otherwise fall back to `emit_closure_call`.
+    fn emit_closure_call_or_direct(
+        &mut self,
+        known_target: Option<&str>,
+        closure_handle: Value,
+        args: &[Value],
+    ) -> Value {
+        if self.mctx.fast_paths {
+            if let Some(target_name) = known_target {
+                if let Some(&fid) = self.mctx.declared_funcs.get(target_name) {
+                    let fref = cached_func_ref(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        fid,
+                    );
+                    let sig_ref = self.builder.func.dfg.ext_funcs[fref].signature;
+                    let sig = &self.builder.func.dfg.signatures[sig_ref];
+                    let sig_matches = sig.params.len() == 1 + args.len()
+                        && sig.returns.len() == 1
+                        && sig.params.iter().all(|p| p.value_type == types::I64)
+                        && sig.returns[0].value_type == types::I64;
+                    if sig_matches {
+                        let mut direct_args = Vec::with_capacity(1 + args.len());
+                        direct_args.push(closure_handle);
+                        direct_args.extend_from_slice(args);
+                        let call = self.builder.ins().call(fref, &direct_args);
+                        return self.builder.func.dfg.first_result(call);
+                    }
+                }
+            }
+        }
+        emit_closure_call(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            self.mctx.runtime_funcs,
+            &mut self.tested_closures,
+            closure_handle,
+            args,
+            self.mctx.fast_paths,
+        )
+    }
     /// Shared helper for `pith_concat_cstr(a, b)` used by both `concat` and
     /// legacy string-typed `add`.
     pub(super) fn emit_concat_cstr(&mut self, a: Value, b: Value) -> Value {
@@ -200,6 +245,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
     /// Explicit closure call: `callc REG CLOSURE_REG RETKIND NARGS ARG0 ...`
     pub(super) fn lower_callc(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
+        let closure_reg = parse_reg(parts[2], line, self.func_name)?;
         let closure_handle = get_reg(&self.regs, parts[2])?;
         let retkind = parts[3];
         let nargs: usize = parts[4].parse().map_err(|_| {
@@ -209,16 +255,8 @@ impl FuncLowerer<'_, '_, '_, '_> {
             ))
         })?;
         let args = self.collect_call_args("callc", line, parts, 5, nargs)?;
-        let result = emit_closure_call(
-            self.codegen,
-            &mut self.builder,
-            &mut self.func_ref_cache,
-            self.mctx.runtime_funcs,
-            &mut self.tested_closures,
-            closure_handle,
-            &args,
-            self.mctx.fast_paths,
-        );
+        let known_target = self.known_closure_regs.get(&closure_reg).copied();
+        let result = self.emit_closure_call_or_direct(known_target, closure_handle, &args);
         self.regs.insert(reg, result);
         self.kinds.set(reg, retkind);
         Ok(())
@@ -277,8 +315,7 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 fname, self.func_name
             )));
         };
-        let flag_norm = normalize_i64_result(&mut self.builder, flag_v);
-        self.regs.insert(flag_reg, flag_norm);
+        self.regs.insert(flag_reg, flag_v);
         // Inspect the actual Cranelift payload type so `result_reg_f` bitcasts
         // F64 -> I64 even when the IR payload_kind is not literally `"float"`.
         let payload_is_f64 = self.builder.func.dfg.value_type(payload_v) == types::F64;
@@ -288,11 +325,8 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 .ins()
                 .bitcast(types::I64, MemFlags::new(), payload_v);
             self.regs.insert(val_reg, cast);
-        } else if payload_kind == "float" {
-            self.regs.insert(val_reg, payload_v);
         } else {
-            let payload_norm = normalize_i64_result(&mut self.builder, payload_v);
-            self.regs.insert(val_reg, payload_norm);
+            self.regs.insert(val_reg, payload_v);
         }
         self.kinds.clear(flag_reg);
         self.kinds.set(val_reg, payload_kind);
@@ -428,10 +462,11 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.regs.insert(reg, cast);
                 returns_float = true;
             } else {
-                let mut normalized = normalize_i64_result(&mut self.builder, result);
-                if runtime_call {
-                    normalized = normalize_runtime_result(&mut self.builder, normalized, retkind);
-                }
+                let normalized = if runtime_call {
+                    normalize_runtime_result(&mut self.builder, result, retkind)
+                } else {
+                    result
+                };
                 self.regs.insert(reg, normalized);
             }
         } else {
@@ -595,16 +630,8 @@ impl FuncLowerer<'_, '_, '_, '_> {
         } else if let Some(&var) = self.named_vars.get(fname) {
             // Legacy local-slot closure call (superseded by explicit `callc`).
             let closure_handle = self.builder.use_var(var);
-            let result = emit_closure_call(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                &mut self.tested_closures,
-                closure_handle,
-                &args,
-                self.mctx.fast_paths,
-            );
+            let known_target = self.known_closure_vars.get(fname).copied();
+            let result = self.emit_closure_call_or_direct(known_target, closure_handle, &args);
             self.regs.insert(reg, result);
             self.kinds.set(reg, retkind);
             Ok(())

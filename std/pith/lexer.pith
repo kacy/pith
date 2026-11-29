@@ -59,10 +59,6 @@ pub struct Token:
     pub offset: Int
     pub len: Int
 
-# the words the lexer turns into "kw_<word>" tokens, matched with the commas
-# around them
-KEYWORDS := ",fn,if,elif,else,for,in,while,match,select,default,timeout,return,fail,break,continue,spawn,await,struct,enum,interface,impl,type,pub,mut,ref,weak,import,from,as,self,true,false,none,and,or,not,catch,test,let,threadlocal,defer,errdefer,"
-
 # a brace inside a string literal starts an interpolation, so the brace
 # tokens' values are built with chr() instead of written as literals
 LBRACE := chr(123)
@@ -92,7 +88,7 @@ pub fn lex_interpolation(src: String, keep_comments: Bool) -> List[Token]:
 
 fn lex_source(src: String, keep_comments: Bool, in_group: Bool) -> List[Token]:
     group_depth := if in_group: 1 else: 0
-    mut lx := Scanner(src, keep_comments, 0, 1, 0, true, false, [0], group_depth, 0, [], [], [], [], 0, "", "", 0, 0, 0, 0, 1, 1, 0)
+    mut lx := Scanner(src, src.len(), keep_comments, 0, 1, 0, true, false, [0], group_depth, 0, [], [], [], [], 0, "", "", 0, 0, 0, 0, 1, 1, 0)
     mut tokens: List[Token] := []
     mut keep_going := true
     while keep_going:
@@ -103,97 +99,134 @@ fn lex_source(src: String, keep_comments: Bool, in_group: Bool) -> List[Token]:
     return tokens
 
 # ---------------------------------------------------------------
-# character classes
+# character classes (ASCII byte values — zero heap allocations)
 # ---------------------------------------------------------------
 
-fn is_alpha(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    code := ord(character)
-    if code >= 97:
-        if code <= 122:
-            return true
-    if code >= 65:
-        if code <= 90:
-            return true
-    if character == "_":
-        return true
-    return false
+fn is_alpha_byte(code: Int) -> Bool:
+    return (code >= 97 and code <= 122) or (code >= 65 and code <= 90) or code == 95
 
-fn is_digit(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    code := ord(character)
-    if code >= 48:
-        if code <= 57:
-            return true
-    return false
+fn is_digit_byte(code: Int) -> Bool:
+    return code >= 48 and code <= 57
 
-fn is_alnum(character: String) -> Bool:
-    return is_alpha(character) or is_digit(character)
+fn is_alnum_byte(code: Int) -> Bool:
+    return is_alpha_byte(code) or is_digit_byte(code)
 
-fn is_hex_digit(character: String) -> Bool:
-    if is_digit(character):
-        return true
-    if character.len() == 0:
-        return false
-    code := ord(character)
-    if code >= 97:
-        if code <= 102:
-            return true
-    if code >= 65:
-        if code <= 70:
-            return true
-    return false
+fn is_hex_digit_byte(code: Int) -> Bool:
+    return (code >= 48 and code <= 57) or (code >= 97 and code <= 102) or (code >= 65 and code <= 70)
 
-fn is_octal_char(c: String) -> Bool:
-    if c == "_":
-        return true
-    if c.len() == 0:
-        return false
-    code := ord(c)
-    if code >= 48:
-        if code <= 55:
-            return true
-    return false
-
-fn is_lbrace(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    return ord(character) == 123
-
-fn is_rbrace(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    return ord(character) == 125
-
-fn is_quote(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    return ord(character) == 34
-
-fn is_backslash(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    return ord(character) == 92
+fn is_octal_byte(code: Int) -> Bool:
+    return (code >= 48 and code <= 55) or code == 95
 
 # the escapes a string literal may hold, by the byte after the backslash:
 # \n, \r, \t and \0, a backslash, a quote, and a brace, which \{ and \}
 # write without opening or closing an interpolation
-fn is_known_escape(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    c := ord(character)
+fn is_known_escape_byte(c: Int) -> Bool:
     return c == 110 or c == 114 or c == 116 or c == 48 or c == 92 or c == 34 or c == 123 or c == 125
 
-fn is_newline_char(character: String) -> Bool:
-    if character.len() == 0:
-        return false
-    return ord(character) == 10
-
 fn keyword_token_kind(word: String) -> String:
-    if KEYWORDS.contains("," + word + ","):
-        return "kw_" + word
+    n := word.len()
+    if n == 2:
+        if word == "fn":
+            return "kw_fn"
+        if word == "if":
+            return "kw_if"
+        if word == "in":
+            return "kw_in"
+        if word == "as":
+            return "kw_as"
+        if word == "or":
+            return "kw_or"
+        return "identifier"
+    if n == 3:
+        if word == "for":
+            return "kw_for"
+        if word == "pub":
+            return "kw_pub"
+        if word == "mut":
+            return "kw_mut"
+        if word == "ref":
+            return "kw_ref"
+        if word == "and":
+            return "kw_and"
+        if word == "not":
+            return "kw_not"
+        if word == "let":
+            return "kw_let"
+        return "identifier"
+    if n == 4:
+        if word == "elif":
+            return "kw_elif"
+        if word == "else":
+            return "kw_else"
+        if word == "enum":
+            return "kw_enum"
+        if word == "impl":
+            return "kw_impl"
+        if word == "type":
+            return "kw_type"
+        if word == "weak":
+            return "kw_weak"
+        if word == "from":
+            return "kw_from"
+        if word == "self":
+            return "kw_self"
+        if word == "true":
+            return "kw_true"
+        if word == "none":
+            return "kw_none"
+        if word == "fail":
+            return "kw_fail"
+        if word == "test":
+            return "kw_test"
+        return "identifier"
+    if n == 5:
+        if word == "while":
+            return "kw_while"
+        if word == "match":
+            return "kw_match"
+        if word == "break":
+            return "kw_break"
+        if word == "spawn":
+            return "kw_spawn"
+        if word == "await":
+            return "kw_await"
+        if word == "false":
+            return "kw_false"
+        if word == "catch":
+            return "kw_catch"
+        if word == "defer":
+            return "kw_defer"
+        return "identifier"
+    if n == 6:
+        if word == "select":
+            return "kw_select"
+        if word == "return":
+            return "kw_return"
+        if word == "struct":
+            return "kw_struct"
+        if word == "import":
+            return "kw_import"
+        return "identifier"
+    if n == 7:
+        if word == "default":
+            return "kw_default"
+        if word == "timeout":
+            return "kw_timeout"
+        return "identifier"
+    if n == 8:
+        if word == "continue":
+            return "kw_continue"
+        if word == "errdefer":
+            return "kw_errdefer"
+        return "identifier"
+    if n == 9:
+        if word == "interface":
+            return "kw_interface"
+        return "identifier"
+    if n == 11:
+        if word == "threadlocal":
+            return "kw_threadlocal"
+        return "identifier"
     return "identifier"
 
 # drop `_` digit separators from a numeric literal's text. the scanner consumes
@@ -212,6 +245,7 @@ fn strip_digit_separators(text: String) -> String:
 # holds it, so concurrent scans never share state.
 struct Scanner:
     source: String
+    source_len: Int
     # whether a comment alone on its line comes back as a token
     keep_comments: Bool
     mut current_position: Int
@@ -259,62 +293,53 @@ struct Scanner:
     mut token_start_offset: Int
 
 impl Scanner:
-    fn peek() -> String:
-        if self.current_position >= self.source.len():
-            return ""
-        return self.source_char(self.current_position)
+    fn peek_byte() -> Int:
+        if self.current_position >= self.source_len:
+            return -1
+        return ord(self.source[self.current_position])
 
-    fn source_char(pos: Int) -> String:
-        if pos < 0:
-            return ""
-        if pos >= self.source.len():
-            return ""
-        return self.source[pos]
+    fn source_byte(pos: Int) -> Int:
+        if pos < 0 or pos >= self.source_len:
+            return -1
+        return ord(self.source[pos])
 
-    fn advance() -> String:
-        character := self.source_char(self.current_position)
+    fn advance_byte() -> Int:
+        b := self.peek_byte()
         self.current_position += 1
-        if is_newline_char(character):
+        if b == 10:
             self.current_line += 1
             self.current_column = 0
         else:
             self.current_column += 1
-        return character
+        return b
 
     fn is_blank_line() -> Bool:
         mut i := self.current_position
-        while i < self.source.len():
-            character := self.source_char(i)
-            if is_newline_char(character):
+        while i < self.source_len:
+            b := ord(self.source[i])
+            if b == 10 or b == 35:
                 return true
-            if character == "#":
-                return true
-            if character != " ":
-                if character != "\t":
-                    return false
+            if b != 32 and b != 9:
+                return false
             i += 1
         return true
 
     fn skip_to_next_line():
-        while self.current_position < self.source.len():
-            character := self.source_char(self.current_position)
+        while self.current_position < self.source_len:
+            b := ord(self.source[self.current_position])
             self.current_position += 1
-            if is_newline_char(character):
+            if b == 10:
                 self.current_line += 1
                 self.current_column = 0
                 return
-            else:
-                self.current_column += 1
+            self.current_column += 1
 
     fn measure_indent() -> Int:
         mut level := 0
         mut i := self.current_position
-        while i < self.source.len():
-            character := self.source_char(i)
-            if character == " ":
-                level += 1
-                i += 1
-            elif character == "\t":
+        while i < self.source_len:
+            b := ord(self.source[i])
+            if b == 32 or b == 9:
                 level += 1
                 i += 1
             else:
@@ -322,8 +347,8 @@ impl Scanner:
         return level
 
     fn skip_spaces():
-        while self.current_position < self.source.len():
-            if self.source_char(self.current_position) == " ":
+        while self.current_position < self.source_len:
+            if ord(self.source[self.current_position]) == 32:
                 self.current_position += 1
                 self.current_column += 1
             else:
@@ -437,7 +462,7 @@ impl Scanner:
             return true
 
         # step 3: handle eof
-        if self.current_position >= self.source.len():
+        if self.current_position >= self.source_len:
             if not self.done:
                 if self.indent_stack.len() > 1:
                     remaining := self.indent_stack.len() - 1
@@ -503,17 +528,17 @@ impl Scanner:
         self.skip_spaces()
 
         # step 6: re-check eof after skipping spaces
-        if self.current_position >= self.source.len():
+        if self.current_position >= self.source_len:
             return false
 
         # the real token starts here, after any leading spaces
         self.mark_token_start()
-        character := self.peek()
+        b := ord(self.source[self.current_position])
 
-        # step 7: dispatch on the character
+        # step 7: dispatch on the byte
 
         # newline
-        if is_newline_char(character):
+        if b == 10:
             self.current_position += 1
             self.current_line += 1
             self.current_column = 0
@@ -523,23 +548,23 @@ impl Scanner:
             self.emit("newline", "")
             return true
 
-        # comment
-        if character == "#":
+        # comment ('#')
+        if b == 35:
             self.scan_comment()
             return true
 
-        # string
-        if is_quote(character):
+        # string ('"')
+        if b == 34:
             self.scan_string()
             return true
 
         # number
-        if is_digit(character):
+        if is_digit_byte(b):
             self.scan_number()
             return true
 
         # identifier or keyword
-        if is_alpha(character):
+        if is_alpha_byte(b):
             self.scan_identifier()
             return true
 
@@ -550,8 +575,8 @@ impl Scanner:
     # a comment from the `#` under the scanner to the end of its line
     fn scan_comment():
         start := self.current_position
-        while self.current_position < self.source.len():
-            if is_newline_char(self.source_char(self.current_position)):
+        while self.current_position < self.source_len:
+            if ord(self.source[self.current_position]) == 10:
                 break
             self.current_position += 1
             self.current_column += 1
@@ -563,9 +588,12 @@ impl Scanner:
     # are without comments. false when the line holds no comment.
     fn scan_line_comment() -> Bool:
         mut i := self.current_position
-        while i < self.source.len() and (self.source_char(i) == " " or self.source_char(i) == "\t"):
+        while i < self.source_len:
+            b := ord(self.source[i])
+            if b != 32 and b != 9:
+                break
             i += 1
-        if self.source_char(i) != "#":
+        if self.source_byte(i) != 35:
             return false
         self.current_column = self.current_column + i - self.current_position
         self.current_position = i
@@ -577,23 +605,19 @@ impl Scanner:
 
     fn scan_identifier():
         start := self.current_position
-        while self.current_position < self.source.len():
-            if not is_alnum(self.source_char(self.current_position)):
+        while self.current_position < self.source_len:
+            if not is_alnum_byte(ord(self.source[self.current_position])):
                 break
             self.current_position += 1
             self.current_column += 1
         word := self.source.substring(start, self.current_position)
 
         # check for a lone underscore
-        if word == "_":
+        if word.len() == 1 and ord(word[0]) == 95:
             self.emit("underscore", "_")
             return
 
-        # check if it's a keyword
-        if KEYWORDS.contains("," + word + ","):
-            self.emit(keyword_token_kind(word), word)
-        else:
-            self.emit("identifier", word)
+        self.emit(keyword_token_kind(word), word)
 
     # a `0x`, `0b` or `0o` literal's token. a prefix with no digits after it
     # is an error here, since it names no value and the backend would refuse
@@ -607,9 +631,9 @@ impl Scanner:
 
     # consume the digits of a `0x` literal after its prefix
     fn skip_hex_digits():
-        while self.current_position < self.source.len():
-            scan_char := self.source_char(self.current_position)
-            if is_hex_digit(scan_char) or scan_char == "_":
+        while self.current_position < self.source_len:
+            b := ord(self.source[self.current_position])
+            if is_hex_digit_byte(b) or b == 95:
                 self.current_position += 1
                 self.current_column += 1
             else:
@@ -617,9 +641,9 @@ impl Scanner:
 
     # consume the digits of a `0b` literal after its prefix
     fn skip_binary_digits():
-        while self.current_position < self.source.len():
-            scan_char := self.source_char(self.current_position)
-            if scan_char == "0" or scan_char == "1" or scan_char == "_":
+        while self.current_position < self.source_len:
+            b := ord(self.source[self.current_position])
+            if b == 48 or b == 49 or b == 95:
                 self.current_position += 1
                 self.current_column += 1
             else:
@@ -627,17 +651,17 @@ impl Scanner:
 
     # consume the digits of a `0o` literal after its prefix
     fn skip_octal_digits():
-        while self.current_position < self.source.len():
-            if not is_octal_char(self.source_char(self.current_position)):
+        while self.current_position < self.source_len:
+            if not is_octal_byte(ord(self.source[self.current_position])):
                 return
             self.current_position += 1
             self.current_column += 1
 
     # consume decimal digits and `_` separators
     fn skip_decimal_digits():
-        while self.current_position < self.source.len():
-            scan_char := self.source_char(self.current_position)
-            if is_digit(scan_char) or scan_char == "_":
+        while self.current_position < self.source_len:
+            b := ord(self.source[self.current_position])
+            if is_digit_byte(b) or b == 95:
                 self.current_position += 1
                 self.current_column += 1
             else:
@@ -649,28 +673,28 @@ impl Scanner:
         # a number right after a dot is a tuple index, so `pair.0.1` reads as
         # two indexes rather than an index followed by the float `0.1`
         if self.current_token_kind == "dot":
-            while self.current_position < self.source.len() and is_digit(self.source_char(self.current_position)):
+            while self.current_position < self.source_len and is_digit_byte(ord(self.source[self.current_position])):
                 self.current_position += 1
                 self.current_column += 1
             self.emit("int_lit", self.source.substring(start, self.current_position))
             return
 
         # check for hex, binary and octal prefixes
-        if self.source_char(self.current_position) == "0" and self.current_position + 1 < self.source.len():
-            next_char := self.source_char(self.current_position + 1)
-            if next_char == "x" or next_char == "X":
+        if ord(self.source[self.current_position]) == 48 and self.current_position + 1 < self.source_len:
+            next_b := ord(self.source[self.current_position + 1])
+            if next_b == 120 or next_b == 88:
                 self.current_position = self.current_position + 2
                 self.current_column = self.current_column + 2
                 self.skip_hex_digits()
                 self.emit_radix_literal(start)
                 return
-            if next_char == "b" or next_char == "B":
+            if next_b == 98 or next_b == 66:
                 self.current_position = self.current_position + 2
                 self.current_column = self.current_column + 2
                 self.skip_binary_digits()
                 self.emit_radix_literal(start)
                 return
-            if next_char == "o" or next_char == "O":
+            if next_b == 111 or next_b == 79:
                 self.current_position = self.current_position + 2
                 self.current_column = self.current_column + 2
                 self.skip_octal_digits()
@@ -682,22 +706,22 @@ impl Scanner:
 
         # check for a decimal point, which must be followed by a digit
         mut is_float := false
-        if self.current_position + 1 < self.source.len() and self.source_char(self.current_position) == "." and is_digit(self.source_char(self.current_position + 1)):
+        if self.current_position + 1 < self.source_len and ord(self.source[self.current_position]) == 46 and is_digit_byte(ord(self.source[self.current_position + 1])):
             is_float = true
             self.current_position += 1
             self.current_column += 1
             self.skip_decimal_digits()
 
         # check for an exponent
-        if self.current_position < self.source.len():
-            exp_char := self.source_char(self.current_position)
-            if exp_char == "e" or exp_char == "E":
+        if self.current_position < self.source_len:
+            exp_b := ord(self.source[self.current_position])
+            if exp_b == 101 or exp_b == 69:
                 is_float = true
                 self.current_position += 1
                 self.current_column += 1
-                if self.current_position < self.source.len():
-                    sign := self.source_char(self.current_position)
-                    if sign == "+" or sign == "-":
+                if self.current_position < self.source_len:
+                    sign_b := ord(self.source[self.current_position])
+                    if sign_b == 43 or sign_b == 45:
                         self.current_position += 1
                         self.current_column += 1
                 self.skip_decimal_digits()
@@ -716,46 +740,44 @@ impl Scanner:
         mut has_interpolation := false
         mut i := self.current_position
         mut found_string_boundary := false
-        while i < self.source.len():
+        while i < self.source_len:
             if found_string_boundary:
                 break
-            scan_char := self.source_char(i)
-            if is_backslash(scan_char):
-                if i + 1 >= self.source.len():
+            sb := ord(self.source[i])
+            if sb == 92:
+                if i + 1 >= self.source_len:
                     found_string_boundary = true
                 else:
                     i = i + 2
-            elif is_lbrace(scan_char):
-                if i + 1 < self.source.len() and is_lbrace(self.source_char(i + 1)):
+            elif sb == 123:
+                if i + 1 < self.source_len and ord(self.source[i + 1]) == 123:
                     # `{{` is an escaped literal brace, not interpolation
                     i = i + 2
                 else:
                     has_interpolation = true
                     found_string_boundary = true
-            elif is_quote(scan_char):
-                found_string_boundary = true
-            elif is_newline_char(scan_char):
+            elif sb == 34 or sb == 10:
                 found_string_boundary = true
             else:
                 i += 1
 
         if not has_interpolation:
             # simple string
-            while self.current_position < self.source.len():
-                scan_char := self.source_char(self.current_position)
-                if is_backslash(scan_char):
-                    if self.current_position + 1 >= self.source.len():
+            while self.current_position < self.source_len:
+                sb := ord(self.source[self.current_position])
+                if sb == 92:
+                    if self.current_position + 1 >= self.source_len:
                         self.emit("err", "unterminated escape sequence")
                         return
                     self.check_escape()
                     self.current_position = self.current_position + 2
                     self.current_column = self.current_column + 2
-                elif is_quote(scan_char):
+                elif sb == 34:
                     self.current_position += 1
                     self.current_column += 1
                     self.emit("string_lit", self.source.substring(start, self.current_position))
                     return
-                elif is_newline_char(scan_char):
+                elif sb == 10:
                     self.emit("err", "newline in string literal")
                     return
                 else:
@@ -766,27 +788,25 @@ impl Scanner:
 
         # interpolated string: scan to the first {
         mut found_interp_start := false
-        while self.current_position < self.source.len():
+        while self.current_position < self.source_len:
             if found_interp_start:
                 break
-            scan_char := self.source_char(self.current_position)
-            if is_backslash(scan_char):
-                if self.current_position + 1 >= self.source.len():
+            sb := ord(self.source[self.current_position])
+            if sb == 92:
+                if self.current_position + 1 >= self.source_len:
                     self.emit("err", "unterminated escape sequence in string interpolation")
                     return
                 self.check_escape()
                 self.current_position = self.current_position + 2
                 self.current_column = self.current_column + 2
-            elif is_lbrace(scan_char):
-                if self.current_position + 1 < self.source.len() and is_lbrace(self.source_char(self.current_position + 1)):
+            elif sb == 123:
+                if self.current_position + 1 < self.source_len and ord(self.source[self.current_position + 1]) == 123:
                     # `{{` is an escaped literal brace; keep scanning for a real `{`
                     self.current_position = self.current_position + 2
                     self.current_column = self.current_column + 2
                 else:
                     found_interp_start = true
-            elif is_quote(scan_char):
-                found_interp_start = true
-            elif is_newline_char(scan_char):
+            elif sb == 34 or sb == 10:
                 found_interp_start = true
             else:
                 self.current_position += 1
@@ -804,13 +824,12 @@ impl Scanner:
     # escape. one the language does not define queues a "bad_escape" token
     # over the backslash and the byte after it; see Token.
     fn check_escape():
-        next := self.source_char(self.current_position + 1)
-        if is_known_escape(next):
+        c := self.source_byte(self.current_position + 1)
+        if is_known_escape_byte(c):
             return
         mut message := "unknown escape sequence in a string literal"
-        c := ord(next)
         if c > 32 and c < 127:
-            message = "unknown escape sequence '" + "\\" + next + "' in a string literal"
+            message = "unknown escape sequence '" + "\\" + self.source[self.current_position + 1] + "' in a string literal"
         self.pending.push(Token("bad_escape", message, self.current_line, self.current_column + 1, self.current_position, 2))
 
     # queue one piece of an interpolated string with the source span it was
@@ -819,8 +838,8 @@ impl Scanner:
         self.pending.push(Token(kind, value, line, column, offset, length))
 
     fn scan_interpolation_parts():
-        while self.current_position < self.source.len():
-            if not is_lbrace(self.source_char(self.current_position)):
+        while self.current_position < self.source_len:
+            if ord(self.source[self.current_position]) != 123:
                 return
 
             # skip the {
@@ -835,21 +854,21 @@ impl Scanner:
             expression_line := self.current_line
             expression_column := self.current_column + 1
             mut found_expr_end := false
-            while self.current_position < self.source.len():
+            while self.current_position < self.source_len:
                 if found_expr_end:
                     break
-                input_char := self.source_char(self.current_position)
-                if is_backslash(input_char) and self.current_position + 1 < self.source.len():
+                ib := ord(self.source[self.current_position])
+                if ib == 92 and self.current_position + 1 < self.source_len:
                     # skip an escaped char so a `\"` or `\}` inside the
                     # expression (e.g. a string argument's quotes) doesn't
                     # throw off the brace matching
                     self.current_position = self.current_position + 2
                     self.current_column = self.current_column + 2
-                elif is_lbrace(input_char):
+                elif ib == 123:
                     brace_depth += 1
                     self.current_position += 1
                     self.current_column += 1
-                elif is_rbrace(input_char):
+                elif ib == 125:
                     brace_depth -= 1
                     if brace_depth == 0:
                         found_expr_end = true
@@ -867,7 +886,7 @@ impl Scanner:
             if expr_text.len() > 0:
                 self.queue_interpolation_token("interpolation_expr", expr_text, expression_line, expression_column, expression_start, expr_text.len())
 
-            if self.current_position >= self.source.len():
+            if self.current_position >= self.source_len:
                 return
 
             # skip the }
@@ -879,140 +898,140 @@ impl Scanner:
             middle_line := self.current_line
             middle_column := self.current_column + 1
             mut found_middle_end := false
-            while self.current_position < self.source.len():
+            while self.current_position < self.source_len:
                 if found_middle_end:
                     break
-                scan_char := self.source_char(self.current_position)
-                if is_backslash(scan_char):
-                    if self.current_position + 1 >= self.source.len():
+                sb := ord(self.source[self.current_position])
+                if sb == 92:
+                    if self.current_position + 1 >= self.source_len:
                         return
                     self.check_escape()
                     self.current_position = self.current_position + 2
                     self.current_column = self.current_column + 2
-                elif is_lbrace(scan_char):
-                    if self.current_position + 1 < self.source.len() and is_lbrace(self.source_char(self.current_position + 1)):
+                elif sb == 123:
+                    if self.current_position + 1 < self.source_len and ord(self.source[self.current_position + 1]) == 123:
                         # `{{` is an escaped literal brace inside the trailing segment
                         self.current_position = self.current_position + 2
                         self.current_column = self.current_column + 2
                     else:
                         found_middle_end = true
-                elif is_quote(scan_char):
-                    found_middle_end = true
-                elif is_newline_char(scan_char):
+                elif sb == 34 or sb == 10:
                     found_middle_end = true
                 else:
                     self.current_position += 1
                     self.current_column += 1
 
-            if self.current_position >= self.source.len():
+            if self.current_position >= self.source_len:
                 return
 
-            if is_quote(self.source_char(self.current_position)):
+            end_b := ord(self.source[self.current_position])
+            if end_b == 34:
                 end_text := self.source.substring(middle_start, self.current_position)
                 self.current_position += 1
                 self.current_column += 1
                 self.queue_interpolation_token("string_end", end_text, middle_line, middle_column, middle_start, end_text.len())
                 return
 
-            if is_newline_char(self.source_char(self.current_position)):
+            if end_b == 10:
                 return
 
             # another {: queue a string_mid and continue
             mid_text := self.source.substring(middle_start, self.current_position)
             self.queue_interpolation_token("string_mid", mid_text, middle_line, middle_column, middle_start, mid_text.len())
 
-    # take one more character when it is `next`, for the two-character
+    # take one more byte when it equals `expected`, for the two-character
     # operators. true when it was taken.
-    fn take_if(next: String) -> Bool:
-        if self.current_position < self.source.len() and self.source_char(self.current_position) == next:
+    fn take_if_byte(expected: Int) -> Bool:
+        if self.current_position < self.source_len and ord(self.source[self.current_position]) == expected:
             self.current_position += 1
             self.current_column += 1
             return true
         return false
 
     fn scan_operator():
-        character := self.advance()
+        pos := self.current_position
+        b := self.advance_byte()
 
-        if character == "+":
-            if self.take_if("="):
+        if b == 43:
+            if self.take_if_byte(61):
                 self.emit("plus_eq", "+=")
                 return
             self.emit("plus", "+")
             return
 
-        if character == "-":
-            if self.take_if(">"):
+        if b == 45:
+            if self.take_if_byte(62):
                 self.emit("arrow", "->")
                 return
-            if self.take_if("="):
+            if self.take_if_byte(61):
                 self.emit("minus_eq", "-=")
                 return
             self.emit("minus", "-")
             return
 
-        if character == "*":
-            if self.take_if("="):
+        if b == 42:
+            if self.take_if_byte(61):
                 self.emit("star_eq", "*=")
                 return
             self.emit("star", "*")
             return
 
-        if character == "/":
-            if self.take_if("="):
+        if b == 47:
+            if self.take_if_byte(61):
                 self.emit("slash_eq", "/=")
                 return
             self.emit("slash", "/")
             return
 
-        if character == "%":
+        if b == 37:
             self.emit("percent", "%")
             return
 
-        if character == "=":
-            if self.take_if("="):
+        if b == 61:
+            if self.take_if_byte(61):
                 self.emit("eq_eq", "==")
                 return
-            if self.take_if(">"):
+            if self.take_if_byte(62):
                 self.emit("fat_arrow", "=>")
                 return
             self.emit("eq", "=")
             return
 
-        if character == "!":
-            if self.take_if("="):
+        if b == 33:
+            if self.take_if_byte(61):
                 self.emit("bang_eq", "!=")
                 return
             self.emit("bang", "!")
             return
 
-        if character == "<":
-            if self.take_if("="):
+        if b == 60:
+            if self.take_if_byte(61):
                 self.emit("less_eq", "<=")
                 return
             self.emit("less", "<")
             return
 
-        if character == ">":
-            if self.take_if("="):
+        if b == 62:
+            if self.take_if_byte(61):
                 self.emit("greater_eq", ">=")
                 return
             self.emit("greater", ">")
             return
 
-        if character == ":":
-            if self.take_if("="):
+        if b == 58:
+            if self.take_if_byte(61):
                 self.emit("colon_eq", ":=")
                 return
             self.emit("colon", ":")
             return
 
-        if character == "?":
+        if b == 63:
             self.emit("question", "?")
             return
 
-        if character == ".":
-            if self.take_if("."):
-                if self.take_if("="):
+        if b == 46:
+            if self.take_if_byte(46):
+                if self.take_if_byte(61):
                     self.emit("dotdoteq", "..=")
                     return
                 self.emit("dotdot", "..")
@@ -1020,48 +1039,48 @@ impl Scanner:
             self.emit("dot", ".")
             return
 
-        if character == ",":
+        if b == 44:
             self.emit("comma", ",")
             return
 
-        if character == "(":
+        if b == 40:
             self.group_depth += 1
             self.emit("lparen", "(")
             return
 
-        if character == ")":
+        if b == 41:
             if self.group_depth > 0:
                 self.group_depth -= 1
             self.emit("rparen", ")")
             return
 
-        if character == "[":
+        if b == 91:
             self.group_depth += 1
             self.emit("lbracket", "[")
             return
 
-        if character == "]":
+        if b == 93:
             if self.group_depth > 0:
                 self.group_depth -= 1
             self.emit("rbracket", "]")
             return
 
-        if is_lbrace(character):
+        if b == 123:
             self.group_depth += 1
             self.emit("lbrace", LBRACE)
             return
 
-        if is_rbrace(character):
+        if b == 125:
             if self.group_depth > 0:
                 self.group_depth -= 1
             self.emit("rbrace", RBRACE)
             return
 
-        if character == "|":
+        if b == 124:
             self.emit("pipe", "|")
             return
 
-        self.emit("err", character)
+        self.emit("err", self.source[pos])
 
 # ---------------------------------------------------------------
 # string interpolation

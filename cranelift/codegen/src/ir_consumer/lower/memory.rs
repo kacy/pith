@@ -4,7 +4,7 @@
 //! `sstore` (with quarantine + sanitizer checks), `optflag`/`optval`,
 //! `funcref`/`closure_ref`, and stack-framed `closure_stack`/`tuple_stack`.
 
-use super::{normalize_i64_result, FuncLowerer};
+use super::FuncLowerer;
 use crate::ir_consumer::fast_paths::jump_with_i64_arg;
 use crate::ir_consumer::instrumentation::{
     cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
@@ -20,7 +20,7 @@ use pith_runtime::abi::{
     STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
 };
 
-impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
+impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     /// Load a module global slot with sanitizer read instrumentation.
     pub(super) fn load_global_value(&mut self, data_id: DataId) -> Value {
         let gv = self
@@ -241,8 +241,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
             .builder
             .ins()
             .load(types::I64, MemFlags::new(), obj, offset);
-        let v = normalize_i64_result(&mut self.builder, raw);
-        self.regs.insert(reg, v);
+        self.regs.insert(reg, raw);
         self.kinds.set(reg, field_kind);
         Ok(())
     }

@@ -97,7 +97,13 @@ pub(super) fn closure_fn_ptr(
     if let Some(&fn_ptr) = tested_closures.get(&closure) {
         return fn_ptr;
     }
-    let fn_ptr = closure_fn_ptr_tested(codegen, builder, func_ref_cache, runtime_funcs, closure);
+    let fn_ptr = if is_stack_built(builder.func, closure) {
+        builder
+            .ins()
+            .load(types::I64, MemFlags::trusted(), closure, CLOSURE_FUNC_PTR_OFFSET)
+    } else {
+        closure_fn_ptr_tested(codegen, builder, func_ref_cache, runtime_funcs, closure)
+    };
     tested_closures.insert(closure, fn_ptr);
     fn_ptr
 }

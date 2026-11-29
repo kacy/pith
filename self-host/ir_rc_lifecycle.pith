@@ -16,7 +16,7 @@ from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, 
 from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name
-from ir_analysis import ir_collect_lambda_parts, ir_count_direct_calls, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_value_mentions_name
+from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_value_mentions_name
 
 # release an in-flight register by the kind it went in with. `result:TID` is a
 # result box this frame owns: it has no destructor, so its payload is dropped
@@ -1208,25 +1208,25 @@ pub fn ir_untrack_rc_locals(names: List[String]):
 # a binding of a threadlocal string global, `input := parser_input`, also
 # qualifies under the same rules, except that loops are allowed: the value
 # lives in this task's own slot, which nothing outside the range can reach.
-fn ir_borrowed_element_binds(body_idx: Int) -> List[String]:
+fn ir_borrowed_element_binds(body_idx: Int, stats: IrBodyNameStats) -> List[String]:
     mut names: List[String] := []
     if body_idx >= 0:
-        ir_collect_borrowed_element_binds(body_idx, body_idx, names)
+        ir_collect_borrowed_element_binds(body_idx, stats, names)
     return names
 
-fn ir_collect_borrowed_element_binds(idx: Int, body_idx: Int, names: List[String]):
+fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, names: List[String]):
     node := get_node(idx)
     for i in 0..node.children.len():
         child := node.children[i]
-        if ir_bind_can_borrow_element(node, i, body_idx):
+        if ir_bind_can_borrow_element(node, i, stats):
             names.push(ir_collect_bind_parts(get_node(child)).name)
-        ir_collect_borrowed_element_binds(child, body_idx, names)
+        ir_collect_borrowed_element_binds(child, stats, names)
 
 # true when the binding at `block.children[pos]` qualifies under the rules
 # listed at ir_borrowed_element_binds. the closing count is what proves the
 # name is used only in its own block's later statements: every mention of it
 # in the body is either the binding itself or inside that range.
-fn ir_bind_can_borrow_element(block: Node, pos: Int, body_idx: Int) -> Bool:
+fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> Bool:
     bind := get_node(block.children[pos])
     if not ir_is_binding_kind(bind.kind) or bind.value.contains(" "):
         return false
@@ -1256,7 +1256,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, body_idx: Int) -> Bool:
             return false
     if ir_count_name_nodes(parts.val_idx, name) > 0:
         return false
-    if ir_subtree_assigns_name(body_idx, name):
+    if stats.assigned.contains_key(name):
         return false
     mut in_range := 0
     mut j := pos + 1
@@ -1265,7 +1265,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, body_idx: Int) -> Bool:
             return false
         in_range = in_range + ir_count_name_nodes(block.children[j], name)
         j += 1
-    return ir_count_name_nodes(body_idx, name) == ir_count_name_nodes(block.children[pos], name) + in_range
+    return stats.name_counts.get_default(name, 0) == ir_count_name_nodes(block.children[pos], name) + in_range
 
 fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
     node := get_node(idx)
@@ -1321,10 +1321,10 @@ fn ir_borrow_method_is_safe(idx: Int) -> Bool:
 #     f is never stored, passed, returned or captured
 #   - nothing the lambda reads carries a count (ir_lambda_reads_uncounted), so
 #     the closure owns nothing it would have to release
-fn ir_stack_closure_binds(body_idx: Int) -> List[String]:
+fn ir_stack_closure_binds(body_idx: Int, stats: IrBodyNameStats) -> List[String]:
     mut names: List[String] := []
     if body_idx >= 0:
-        ir_collect_stack_closure_binds(body_idx, body_idx, names)
+        ir_collect_stack_closure_binds(body_idx, stats, names)
     return names
 
 # true when `ir_emit_lambda` is guaranteed to emit `closure_stack` rather than
@@ -1345,16 +1345,16 @@ fn ir_lambda_can_stack_bind(lambda_idx: Int) -> Bool:
             return false
     return true
 
-fn ir_collect_stack_closure_binds(idx: Int, body_idx: Int, names: List[String]):
+fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[String]):
     node := get_node(idx)
     if ir_is_binding_kind(node.kind) and not node.value.contains(" "):
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and node_kind(parts.val_idx) == "lambda" and ir_rc_local_kind(parts.name) == "closure":
             name := parts.name
-            if not ir_subtree_assigns_name(body_idx, name) and ir_count_name_nodes(body_idx, name) == 1 + ir_count_direct_calls(body_idx, name) and ir_lambda_can_stack_bind(parts.val_idx):
+            if not stats.assigned.contains_key(name) and stats.name_counts.get_default(name, 0) == 1 + stats.direct_calls.get_default(name, 0) and ir_lambda_can_stack_bind(parts.val_idx):
                 names.push(name)
     for child in node.children:
-        ir_collect_stack_closure_binds(child, body_idx, names)
+        ir_collect_stack_closure_binds(child, stats, names)
 
 # the owned-local prologue: collect the body's rc locals, zero-store each one
 # and retain reassigned params (params are locals under the same rule, so the
@@ -1396,9 +1396,24 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
         ir_untracked_rc_binds = poisoned
     # with the final tracked set known, decide which tuple locals may cascade
     # their payload at cleanup (all uses provably safe); the rest stay shell-only
-    ir_untrack_rc_locals(ir_borrowed_element_binds(body_idx))
-    ir_stack_closure_names = ir_stack_closure_binds(body_idx)
-    ir_untrack_rc_locals(ir_stack_closure_names)
+    mut has_string_local := false
+    mut has_closure_local := false
+    for lk in ir_rc_local_kinds:
+        if lk == "string":
+            has_string_local = true
+        elif lk == "closure":
+            has_closure_local = true
+    if has_string_local or has_closure_local:
+        body_name_stats := ir_collect_body_name_stats(body_idx)
+        if has_string_local:
+            ir_untrack_rc_locals(ir_borrowed_element_binds(body_idx, body_name_stats))
+        if has_closure_local:
+            ir_stack_closure_names = ir_stack_closure_binds(body_idx, body_name_stats)
+            ir_untrack_rc_locals(ir_stack_closure_names)
+        else:
+            ir_stack_closure_names = []
+    else:
+        ir_stack_closure_names = []
     ir_stack_closure_regs = []
     ir_fn_arg_lambda_symbols = {}
     ir_tuple_cascade_scan(body_idx)

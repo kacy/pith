@@ -1,0 +1,77 @@
+fn make_str_map() -> Map[String, String]:
+    mut m: Map[String, String] := {}
+    m.insert("a", "alpha")
+    m.insert("b", "beta")
+    m.insert("c", "gamma")
+    return m
+
+fn make_strings() -> List[String]:
+    return ["one", "two", "three"]
+
+fn find_val_early(m: Map[String, String], needle: String) -> String:
+    for _, v in m:
+        if v == needle:
+            return v
+    return ""
+
+fn main():
+    m := make_str_map()
+
+    # keys-only wildcard map iteration
+    mut key_len_sum := 0
+    for k, _ in m:
+        key_len_sum += k.len()
+    assert_eq(key_len_sum, 3)
+
+    # values-only wildcard map iteration (borrowed map, RC values)
+    mut val_len_sum := 0
+    for _, v in m:
+        val_len_sum += v.len()
+    assert_eq(val_len_sum, 14)
+
+    # values-only wildcard map iteration (owned temporary map + break)
+    mut seen := 0
+    for _, v in make_str_map():
+        if v.len() > 0:
+            seen += 1
+        if seen == 2:
+            break
+    assert_eq(seen, 2)
+
+    # values-only wildcard map iteration with early return
+    assert_eq(find_val_early(m, "beta"), "beta")
+    assert_eq(find_val_early(m, "missing"), "")
+
+    # int-keyed map wildcard iterations
+    mut im: Map[Int, Int] := {}
+    im.insert(10, 1)
+    im.insert(20, 2)
+    im.insert(30, 3)
+    mut ksum := 0
+    for k, _ in im:
+        ksum += k
+    assert_eq(ksum, 60)
+    mut vsum := 0
+    for _, v in im:
+        vsum += v
+    assert_eq(vsum, 6)
+
+    # discarded list.pop() on non-empty and empty scalar/RC/temporary lists
+    mut nums: List[Int] := [1, 2, 3]
+    nums.pop()
+    assert_eq(nums.len(), 2)
+    nums.pop()
+    nums.pop()
+    nums.pop()
+    assert_eq(nums.len(), 0)
+
+    mut words := make_strings()
+    words.pop()
+    assert_eq(words.len(), 2)
+    words.pop()
+    words.pop()
+    words.pop()
+    assert_eq(words.len(), 0)
+
+    make_strings().pop()
+    print("ok")

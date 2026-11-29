@@ -140,7 +140,13 @@ impl FuncLowerer<'_, '_, '_, '_> {
         arg_start: usize,
         nargs: usize,
     ) -> Result<Vec<Value>, CompileError> {
-        if parts.len() < arg_start + nargs {
+        let Some(end) = arg_start.checked_add(nargs) else {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: {op} argument count overflow in {}: {}",
+                self.func_name, line
+            )));
+        };
+        if parts.len() < end {
             return Err(CompileError::ModuleError(format!(
                 "ir consumer: {op} is missing arguments in {}: {}",
                 self.func_name, line
@@ -194,7 +200,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
     /// Explicit closure call: `callc REG CLOSURE_REG RETKIND NARGS ARG0 ...`
     pub(super) fn lower_callc(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let closure_reg = parse_reg(parts[2], line, self.func_name)?;
         let closure_handle = get_reg(&self.regs, parts[2])?;
         let retkind = parts[3];
         let nargs: usize = parts[4].parse().map_err(|_| {
@@ -204,7 +209,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
             ))
         })?;
         let args = self.collect_call_args("callc", line, parts, 5, nargs)?;
-        let local_name = self.reg_local.get(&closure_reg).copied();
         let result = emit_closure_call(
             self.codegen,
             &mut self.builder,
@@ -212,7 +216,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
             self.mctx.runtime_funcs,
             &mut self.tested_closures,
             closure_handle,
-            local_name,
             &args,
             self.mctx.fast_paths,
         );
@@ -252,6 +255,19 @@ impl FuncLowerer<'_, '_, '_, '_> {
             &mut self.func_ref_cache,
             fid,
         );
+        let expected_params = self.builder.func.dfg.signatures
+            [self.builder.func.dfg.ext_funcs[fref].signature]
+            .params
+            .len();
+        if args.len() != expected_params {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: rcall to '{}' in {} passes {} args, expected {}",
+                fname,
+                self.func_name,
+                args.len(),
+                expected_params
+            )));
+        }
         bitcast_float_args(&mut self.builder, fref, &mut args);
         let call = self.builder.ins().call(fref, &args);
         let results = self.builder.func.dfg.inst_results(call);
@@ -369,6 +385,15 @@ impl FuncLowerer<'_, '_, '_, '_> {
             return Err(CompileError::ModuleError(format!(
                 "ir consumer: call to '{}' in {} must be an rcall: it returns a register pair",
                 fname, self.func_name
+            )));
+        }
+        if args.len() != sig.params.len() {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: call to '{}' in {} passes {} args, expected {}",
+                fname,
+                self.func_name,
+                args.len(),
+                sig.params.len()
             )));
         }
         bitcast_float_args(&mut self.builder, fref, &mut args);
@@ -494,33 +519,47 @@ impl FuncLowerer<'_, '_, '_, '_> {
         }
 
         // Fused checked list store + immediately following `brif`.
+        // Only fuse when neither target is a back-edge (preserving preemption
+        // safepoints) and `reg` is not read after the `brif`.
         if self.mctx.fast_paths && !name_is_shadowed && args.len() == 3 {
             let next_tokens = self.tokenized.get(line_idx + 1).map(Vec::as_slice);
             if let Some((stored, missed)) = checked_store_branch(fname, reg, next_tokens) {
-                let fallback = runtime_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    self.mctx.runtime_funcs,
-                    fname,
-                )?;
-                let anchor = runtime_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    self.mctx.runtime_funcs,
-                    "pith_list_len",
-                )?;
-                inline_list_set_value_branch(
-                    &mut self.builder,
-                    [args[0], args[1], args[2]],
-                    fallback,
-                    anchor,
-                    get_label(&self.labels, stored, self.func_name)?,
-                    get_label(&self.labels, missed, self.func_name)?,
-                );
-                self.terminated = true;
-                return Ok(());
+                let has_back_edge = self.defined_labels.contains(stored)
+                    || self.defined_labels.contains(missed);
+                let reg_tok = parts[1];
+                let reg_used_later = self
+                    .tokenized
+                    .get(line_idx + 2..)
+                    .is_some_and(|rest| {
+                        rest.iter()
+                            .any(|t| t.iter().skip(1).any(|&tok| tok == reg_tok))
+                    });
+                if !has_back_edge && !reg_used_later {
+                    let fallback = runtime_func_ref(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        self.mctx.runtime_funcs,
+                        fname,
+                    )?;
+                    let anchor = runtime_func_ref(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        self.mctx.runtime_funcs,
+                        "pith_list_len",
+                    )?;
+                    inline_list_set_value_branch(
+                        &mut self.builder,
+                        [args[0], args[1], args[2]],
+                        fallback,
+                        anchor,
+                        get_label(&self.labels, stored, self.func_name)?,
+                        get_label(&self.labels, missed, self.func_name)?,
+                    );
+                    self.terminated = true;
+                    return Ok(());
+                }
             }
         }
 
@@ -563,7 +602,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.mctx.runtime_funcs,
                 &mut self.tested_closures,
                 closure_handle,
-                Some(fname),
                 &args,
                 self.mctx.fast_paths,
             );
@@ -580,7 +618,6 @@ impl FuncLowerer<'_, '_, '_, '_> {
                 self.mctx.runtime_funcs,
                 &mut self.tested_closures,
                 closure_handle,
-                None,
                 &args,
                 self.mctx.fast_paths,
             );

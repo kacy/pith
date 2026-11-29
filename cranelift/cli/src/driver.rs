@@ -108,6 +108,18 @@ pub(crate) fn find_ir_driver(source: &str) -> Result<Option<String>, String> {
         ));
     }
     if let Some(path) = installed_lib("ir_driver") {
+        // Verify an installed driver's `.abi` stamp when present so a mismatched
+        // install fails loudly instead of emitting incompatible IR.
+        if let Ok(abi) = fs::read_to_string(driver_abi_path(&path)) {
+            if abi.trim() != RUNTIME_ABI {
+                return Err(format!(
+                    "{} was built against runtime ABI {}, and this pith has {}",
+                    path,
+                    abi.trim(),
+                    RUNTIME_ABI
+                ));
+            }
+        }
         return Ok(Some(path));
     }
 
@@ -192,11 +204,16 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         let linked = write_object_and_link(&bytes, &obj_path, &tmp);
         let _ = fs::remove_file(&obj_path);
         linked.map_err(|e| format!("seed build link failed: {}", e))?;
+        // Unlink any stale binary and stamp `.abi` before renaming the newly
+        // linked driver into place so a parallel `pith` process never observes
+        // either an old binary paired with the new ABI or the new binary before
+        // its matching `.abi` record exists.
+        let _ = fs::remove_file(&exe_path);
+        stamp_if_ir_driver(&exe_path);
         if let Err(e) = fs::rename(&tmp, &exe_path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("seed install failed: {}", e));
         }
-        stamp_if_ir_driver(&exe_path);
         return Ok(exe_path);
     }
     Err(format!(

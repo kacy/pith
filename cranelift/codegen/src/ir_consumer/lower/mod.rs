@@ -52,9 +52,6 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
     pub(super) tokenized: Vec<Vec<&'ir str>>,
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
     pub(super) regs: HashMap<usize, Value>,
-    /// Tracks which local variable a register was loaded from so `callc`
-    /// shares the same `tested_closures` cache as legacy named-slot calls.
-    pub(super) reg_local: HashMap<usize, &'ir str>,
     pub(super) kinds: RegKinds,
     pub(super) string_vars: HashSet<String>,
     pub(super) float_vars: HashSet<String>,
@@ -65,8 +62,9 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 'ir> {
     pub(super) loop_exits: HashSet<&'ir str>,
     pub(super) inline_opt_regs: HashSet<usize>,
     pub(super) virtual_opts: HashMap<usize, (Value, Value)>,
-    /// Closures whose handle test has passed since the last IR label or store.
-    pub(super) tested_closures: Vec<(String, Value)>,
+    /// Closures whose handle test has passed since the last IR label, keyed by
+    /// immutable Cranelift SSA `Value`.
+    pub(super) tested_closures: HashMap<Value, Value>,
     pub(super) terminated: bool,
 }
 
@@ -83,12 +81,19 @@ pub(super) fn normalize_i64_result(builder: &mut FunctionBuilder<'_>, val: Value
 pub(super) fn create_label_blocks<'a>(
     builder: &mut FunctionBuilder<'_>,
     tokenized: &[Vec<&'a str>],
-) -> (HashMap<String, Block>, HashSet<&'a str>) {
+    func_name: &str,
+) -> Result<(HashMap<String, Block>, HashSet<&'a str>), CompileError> {
     let mut labels: HashMap<String, Block> = HashMap::new();
     let mut loop_exits: HashSet<&'a str> = HashSet::new();
     let mut after_back_edge = false;
     for parts in tokenized {
         if !parts.is_empty() && parts[0] == "label" && parts.len() >= 2 {
+            if labels.contains_key(parts[1]) {
+                return Err(CompileError::ModuleError(format!(
+                    "ir consumer: duplicate label '{}' in {}",
+                    parts[1], func_name
+                )));
+            }
             let block = builder.create_block();
             labels.insert(parts[1].to_string(), block);
             if parts.get(2) == Some(&"cold") {
@@ -103,7 +108,7 @@ pub(super) fn create_label_blocks<'a>(
                 .get(1)
                 .is_some_and(|target| labels.contains_key(*target));
     }
-    (labels, loop_exits)
+    Ok((labels, loop_exits))
 }
 
 pub(super) fn compile_ir_function(
@@ -115,6 +120,15 @@ pub(super) fn compile_ir_function(
     param_kinds: &[String],
     body_lines: &[&str],
 ) -> Result<Function, CompileError> {
+    const MAX_IR_PARAMS: usize = 256;
+    if param_names.len() > MAX_IR_PARAMS {
+        return Err(CompileError::ModuleError(format!(
+            "ir consumer: parameter count {} exceeds limit {} in {}",
+            param_names.len(),
+            MAX_IR_PARAMS,
+            func_name
+        )));
+    }
     let mut ctx = codegen.module.make_context();
 
     for _ in param_names {
@@ -152,7 +166,7 @@ pub(super) fn compile_ir_function(
     }
 
     let float_vars = scan_float_vars(param_names, param_kinds, &tokenized);
-    let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized);
+    let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
     let inline_opt_regs = if mctx.fast_paths {
         scan_unpackable_opt_regs(&tokenized)
     } else {
@@ -176,7 +190,6 @@ pub(super) fn compile_ir_function(
         tokenized,
         func_ref_cache: HashMap::new(),
         regs,
-        reg_local: HashMap::new(),
         kinds: RegKinds::default(),
         string_vars: HashSet::new(),
         float_vars,
@@ -187,7 +200,7 @@ pub(super) fn compile_ir_function(
         loop_exits,
         inline_opt_regs,
         virtual_opts: HashMap::new(),
-        tested_closures: Vec::new(),
+        tested_closures: HashMap::new(),
         terminated: false,
     };
 
@@ -228,7 +241,10 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
                         && !self.string_vars.contains(*name)
                 }),
                 "call" => parts.get(2).is_some_and(|f| {
-                    LENGTH_CALLS.contains(f) && !self.mctx.declared_funcs.contains_key(*f)
+                    LENGTH_CALLS.contains(f)
+                        && !self.mctx.declared_funcs.contains_key(*f)
+                        && !self.named_vars.contains_key(*f)
+                        && !self.mctx.global_data.contains_key(*f)
                 }),
                 op if keeps_nonneg(op) && parts.len() >= 4 => {
                     value_nonneg(parts[2]) && value_nonneg(parts[3])
@@ -253,7 +269,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
 
             if self.terminated {
                 if parts[0] == "label" && parts.len() >= 2 {
-                    let block = self.labels[parts[1]];
+                    let block = get_label(&self.labels, parts[1], self.func_name)?;
                     self.builder.switch_to_block(block);
                     self.terminated = false;
                 }
@@ -462,6 +478,13 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
             "sstore" if parts.len() >= 4 => self.lower_sstore(line, parts)?,
 
             "ret" if parts.len() >= 2 => {
+                if self.builder.func.signature.returns.len() != 1 {
+                    return Err(CompileError::ModuleError(format!(
+                        "ir consumer: ret in {} requires 1 return value, signature expects {}",
+                        self.func_name,
+                        self.builder.func.signature.returns.len()
+                    )));
+                }
                 if self.func_name == "main" {
                     if self.func_retkind == "int" {
                         let val = get_reg(&self.regs, parts[1])?;
@@ -478,6 +501,13 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
             }
 
             "ret2" if parts.len() >= 3 => {
+                if self.builder.func.signature.returns.len() != 2 {
+                    return Err(CompileError::ModuleError(format!(
+                        "ir consumer: ret2 in {} requires 2 return values, signature expects {}",
+                        self.func_name,
+                        self.builder.func.signature.returns.len()
+                    )));
+                }
                 let flag = get_reg(&self.regs, parts[1])?;
                 let mut payload = get_reg(&self.regs, parts[2])?;
                 if self.func_retkind == "result_reg_f" {
@@ -542,7 +572,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
             }
 
             "label" if parts.len() >= 2 => {
-                let block = self.labels[parts[1]];
+                let block = get_label(&self.labels, parts[1], self.func_name)?;
                 if !self.terminated {
                     self.builder.ins().jump(block, &[]);
                 }

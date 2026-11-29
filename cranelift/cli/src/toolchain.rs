@@ -25,12 +25,16 @@ pub(crate) fn install_home() -> Option<PathBuf> {
         .then(|| home.to_path_buf())
 }
 
-/// The checkout a cargo build of this binary sits in: `<root>/target/release/pith`
-/// with `<root>/self-host` beside `target`. None for an install.
+/// The checkout a cargo build of this binary sits in: an ancestor directory of
+/// this binary holding `self-host/` (e.g. `<root>/target/release/pith` or
+/// `<root>/target/debug/deps/pith-...`). None for an install.
 pub(crate) fn checkout_root() -> Option<PathBuf> {
     let exe = fs::canonicalize(env::current_exe().ok()?).ok()?;
-    let root = exe.parent()?.parent()?.parent()?;
-    root.join("self-host").is_dir().then(|| root.to_path_buf())
+    exe.ancestors()
+        .skip(1)
+        .take(5)
+        .find(|dir| dir.join("self-host").is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// Resolve `PITH_HOME` for child processes without mutating this process's
@@ -45,13 +49,12 @@ pub(crate) fn apply_pith_home(command: &mut Command) {
     }
 }
 
-/// The self-host directories that may hold the ir driver, the self-hosted
-/// compiler and the seed: the working directory's checkout first, so the
-/// in-repo workflow and a directory with its own seed behave as before, then
-/// the checkout this binary was built in, so a source build works from any
-/// directory.
+/// The trusted self-host directories that may hold the ir driver, the
+/// self-hosted compiler and the seed: only the checkout this binary was built
+/// in (never untrusted CWD `./self-host` or `../self-host`). Callers that need
+/// an explicit override use `PITH_IR_DRIVER`, `PITH_SELF_HOST`, or `PITH_HOME`.
 pub(crate) fn self_host_dirs() -> Vec<String> {
-    let mut dirs = vec!["./self-host".to_string(), "../self-host".to_string()];
+    let mut dirs = Vec::new();
     if let Some(root) = checkout_root() {
         dirs.push(root.join("self-host").to_string_lossy().into_owned());
     }
@@ -79,11 +82,10 @@ pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
         return Ok(path);
     }
 
-    let mut candidates: Vec<String> = self_host_dirs()
+    let candidates: Vec<String> = self_host_dirs()
         .iter()
         .map(|dir| format!("{}/pith_main", dir))
         .collect();
-    candidates.push("./pith_main".to_string());
     if let Some(found) = candidates.iter().find(|c| Path::new(c).exists()) {
         return Ok(found.clone());
     }

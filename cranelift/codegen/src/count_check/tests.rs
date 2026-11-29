@@ -1740,3 +1740,43 @@ fn zero_arg_retain_does_not_panic() {
     assert_eq!(report.passed, 1);
     assert_eq!(report.failed, 0);
 }
+
+#[test]
+fn closure_ref_allocates_counted_closure_and_detects_leaks_and_double_frees() {
+    let balanced = "
+        func ok_closure_ref 0 void
+        mark kind f closure
+        closure_ref 1 helper
+        store f 1
+        load 2 f
+        call 3 pith_closure_release void 1 2
+        ret
+        endfunc
+    ";
+    let r = check(balanced);
+    assert_eq!((r.passed, r.failed, r.undecided), (1, 0, 0), "{r:?}");
+
+    let leaked = "
+        func leak_closure_ref 0 void
+        mark kind f closure
+        closure_ref 1 helper
+        store f 1
+        ret
+        endfunc
+    ";
+    assert_eq!(check(leaked).failed, 1);
+
+    let double_free = "
+        func df_closure_ref 0 void
+        mark kind f closure
+        closure_ref 1 helper
+        store f 1
+        load 2 f
+        call 3 pith_closure_release void 1 2
+        load 4 f
+        call 5 pith_closure_release void 1 4
+        ret
+        endfunc
+    ";
+    assert_eq!(check(double_free).failed, 1);
+}

@@ -42,8 +42,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
 
     pub(super) fn lower_store(&mut self, parts: &[&str]) -> Result<(), CompileError> {
         let name = parts[1].to_string();
-        let stored = format!("n:{name}");
-        self.tested_closures.retain(|(k, _)| *k != stored);
         let val = get_reg(&self.regs, parts[2])?;
         if let Ok(src_reg) = parts[2].parse::<usize>() {
             if self.kinds.strings.contains(&src_reg) {
@@ -89,14 +87,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
     pub(super) fn lower_load(&mut self, line: &str, parts: &[&'ir str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let name = parts[2];
-        self.reg_local.remove(&reg);
         if let Some(&data_id) = self.mctx.global_data.get(name) {
             let val = self.load_global_value(data_id);
             self.regs.insert(reg, val);
         } else if let Some(&var) = self.named_vars.get(name) {
             let val = self.builder.use_var(var);
             self.regs.insert(reg, val);
-            self.reg_local.insert(reg, name);
         } else if self.mctx.struct_names.contains(name) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);
@@ -374,12 +370,19 @@ impl<'ir> FuncLowerer<'_, '_, '_, 'ir> {
         parts: &[&str],
     ) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
+        const MAX_TUPLE_STACK_FIELDS: u32 = 4096;
         let fields: u32 = parts[2].parse().map_err(|_| {
             CompileError::ModuleError(format!(
                 "ir consumer: bad field count in '{}' in {}",
                 line, self.func_name
             ))
         })?;
+        if fields > MAX_TUPLE_STACK_FIELDS {
+            return Err(CompileError::ModuleError(format!(
+                "ir consumer: tuple_stack field count {} exceeds limit {} in {}: {}",
+                fields, MAX_TUPLE_STACK_FIELDS, self.func_name, line
+            )));
+        }
         let header = STRUCT_HEADER as u32;
         let payload_bytes = fields.checked_mul(8).ok_or_else(|| {
             CompileError::ModuleError(format!(

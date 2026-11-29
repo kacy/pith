@@ -310,6 +310,12 @@ impl FuncCheck<'_, '_> {
                 st.regs.insert(ins[1].to_string(), Val::Obj(o));
                 Ok(false)
             }
+            "closure_ref" if ins.len() >= 2 => {
+                // `lower_closure_ref` allocates a fresh heap closure via `pith_closure_new`.
+                let o = self.new_obj(st, 1);
+                st.regs.insert(ins[1].to_string(), Val::Obj(o));
+                Ok(false)
+            }
             "concat" | "concatn" if ins.len() >= 2 => {
                 let o = self.new_obj(st, 1);
                 st.regs.insert(ins[1].to_string(), Val::Obj(o));

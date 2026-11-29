@@ -13,7 +13,7 @@ from ir_builder import ir_emit, ir_reg, ir_str, ir_str_interned, ir_label, ir_ne
 from ir_state import IrDecodeHooks, ir_local_sym, ir_var_types, ir_module_aliases, ir_active_generic_params, ir_active_generic_concrete_types, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_names, ir_decode_last_args, ir_decode_partial_push, ir_decode_partial_begin, ir_decode_partial_end
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_resolve_type_hint, ir_struct_base_name, ir_struct_field_count, ir_struct_field_default_node, ir_struct_field_name_at, ir_struct_has_default_fields, ir_struct_needs_dtor, ir_struct_field_tid_at
 from ir_symbols import ir_param_name_at, ir_module_alias_member_name, ir_generic_preferred_name, ir_json_generic_name, ir_config_generic_name, ir_handle_generic_name, ir_queue_generic_specialization, ir_resolve_generic_module_call_name, ir_specialize_type_name
-from ir_primitives import ir_emit_call_text, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_rc_release_reg, ir_string_release_reg, ir_emit_json_field_ok, ir_emit_result_value_field, ir_emit_result_flag_field, ir_emit_result_ok_field_typed, ir_emit_registered_rcall_boxed_into, ir_emit_result_return_error_branch, ir_emit_result_store_error_branch, ir_emit_decode_field_error_branch, ir_emit_ok_result_tuple_raw, ir_emit_err_result_tuple_raw, ir_emit_struct_result_return, ir_emit_struct_result_store
+from ir_primitives import ir_emit_call_text, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_rc_release_reg, ir_string_release_reg, ir_emit_json_field_ok, ir_emit_result_value_field, ir_emit_result_flag_field, ir_emit_registered_rcall_boxed_into, ir_emit_registered_rcall_pair, ir_emit_rcall_store_error_branch, ir_emit_rcall_decode_field_error_branch, ir_emit_rcall_return_error_branch, ir_emit_result_return_error_branch, ir_emit_result_store_error_branch, ir_emit_decode_field_error_branch, ir_emit_ok_result_tuple_raw, ir_emit_err_result_tuple_raw, ir_emit_struct_result_return, ir_emit_struct_result_store
 from ir_collections_ops import ir_emit_dotted_path_lookup, ir_emit_dotted_path_lookup_or_return
 from ir_json_fill_emit import JsonFillField, ir_emit_json_fill_flat
 
@@ -322,11 +322,28 @@ fn ir_emit_decode_result_call2(result_reg: Int, fname: String, arg0: Int, arg1: 
         return
     ir_emit_call2(result_reg, fname, "tuple", arg0, arg1)
 
-fn ir_emit_decode_result_call3(result_reg: Int, fname: String, arg0: Int, arg1: Int, arg2: Int):
+# unboxed pair-ABI decode helpers: when `fname` returns a register pair, branch
+# on `flag_r` directly and box `val_r` only on the cold error path so the ok
+# path never allocates or releases a three-slot result box.
+fn ir_emit_decode_call1_or_store_err(fname: String, arg0: Int, ok_tid: Int, temp_name: String, done_l: String) -> Int:
     if ir_result_reg_funcs.contains_key(fname):
-        ir_emit_registered_rcall_boxed_into(result_reg, fname, 3, " {arg0} {arg1} {arg2}")
-        return
-    ir_emit_call3(result_reg, fname, "tuple", arg0, arg1, arg2)
+        pair := ir_emit_registered_rcall_pair(fname, 1, " {arg0}")
+        ir_emit_rcall_store_error_branch(pair, temp_name, done_l)
+        return pair.val_r
+    result_r := ir_reg()
+    ir_emit_call1(result_r, fname, "tuple", arg0)
+    ir_emit_result_store_error_branch(result_r, temp_name, done_l)
+    return ir_take_result_ok(result_r, ok_tid)
+
+fn ir_emit_decode_call2_or_store_err(fname: String, arg0: Int, arg1: Int, ok_tid: Int, temp_name: String, done_l: String) -> Int:
+    if ir_result_reg_funcs.contains_key(fname):
+        pair := ir_emit_registered_rcall_pair(fname, 2, " {arg0} {arg1}")
+        ir_emit_rcall_store_error_branch(pair, temp_name, done_l)
+        return pair.val_r
+    result_r := ir_reg()
+    ir_emit_call2(result_r, fname, "tuple", arg0, arg1)
+    ir_emit_result_store_error_branch(result_r, temp_name, done_l)
+    return ir_take_result_ok(result_r, ok_tid)
 
 # the concrete struct tid a decode call targets, or -1 when there is none.
 # at a plain call site the checker already knows the result is User!; inside
@@ -398,11 +415,6 @@ fn ir_take_json_ok(result_r: Int, field_tid: Int) -> Int:
 
 fn ir_take_result_ok(result_r: Int, tid: Int) -> Int:
     ok_r := ir_emit_result_value_field(result_r, tid, "ok")
-    ir_emit_call1(ir_reg(), "pith_struct_release", "void", result_r)
-    return ok_r
-
-fn ir_take_result_ok_typed(result_r: Int, type_name: String) -> Int:
-    ok_r := ir_emit_result_ok_field_typed(result_r, type_name)
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", result_r)
     return ok_r
 
@@ -519,13 +531,10 @@ fn ir_emit_decode_field_error(site: IrDecodeSite, field_result_r: Int):
         ir_emit_decode_field_error_branch(field_result_r, site.temp_name, site.done_l)
 
 fn ir_emit_nested_decode_path(parent_handle_r: Int, key_r: Int, target_tid: Int, require_name: String, decode_name: String, temp_prefix: String) -> Int:
-    child_result_r := ir_reg()
-    ir_emit_decode_result_call2(child_result_r, require_name, parent_handle_r, key_r)
     done_l := ir_label()
     temp_name := ir_new_temp_name(temp_prefix)
     ir_var_types.insert(temp_name, "tuple")
-    ir_emit_result_store_error_branch(child_result_r, temp_name, done_l)
-    child_handle_r := ir_take_result_ok(child_result_r, lookup_type_id("Int"))
+    child_handle_r := ir_emit_decode_call2_or_store_err(require_name, parent_handle_r, key_r, lookup_type_id("Int"), temp_name, done_l)
     decode_result_r := ir_reg()
     ir_emit_decode_result_call1(decode_result_r, ir_queue_generic_specialization(decode_name, [ir_type_from_tid(target_tid)], "tuple"), child_handle_r)
     ir_emit("store {temp_name} {decode_result_r}")
@@ -641,10 +650,8 @@ fn ir_emit_json_struct_list_field(handle_r: Int, key_r: Int, elem_tid: Int, help
     ir_var_types.insert(arr_name, "int")
     done_l := ir_label()
 
-    arr_result_r := ir_reg()
-    ir_emit_decode_result_call2(arr_result_r, helpers.require_array, handle_r, key_r)
-    ir_emit_result_store_error_branch(arr_result_r, temp_name, done_l)
-    ir_emit("store " + arr_name + " " + ir_take_result_ok(arr_result_r, lookup_type_id("Int")).to_string())
+    arr_val_r := ir_emit_decode_call2_or_store_err(helpers.require_array, handle_r, key_r, lookup_type_id("Int"), temp_name, done_l)
+    ir_emit("store {arr_name} {arr_val_r}")
     list_r := ir_reg()
     ir_emit_call0(list_r, "__list_new_struct", "list")
     ir_emit("store {list_name} {list_r}")
@@ -668,20 +675,31 @@ fn ir_emit_json_struct_list_field(handle_r: Int, key_r: Int, elem_tid: Int, help
     ir_emit("load {body_arr_r} {arr_name}")
     body_idx_r := ir_reg()
     ir_emit("load {body_idx_r} {idx_name}")
-    elem_result_r := ir_reg()
-    ir_emit_decode_result_call3(elem_result_r, helpers.require_element, body_arr_r, key_r, body_idx_r)
-    elem_ok_r := ir_emit_result_flag_field(elem_result_r, "is_ok")
+    elem_is_rcall := ir_result_reg_funcs.contains_key(helpers.require_element)
     elem_ok_l := ir_label()
-    ir_emit("brif {elem_ok_r} {elem_ok_l} {fail_l}")
-    ir_emit_label(elem_ok_l)
-    elem_r := ir_take_result_ok(elem_result_r, lookup_type_id("Int"))
+    mut elem_r := 0
+    mut elem_err_r := 0
+    if elem_is_rcall:
+        elem_pair := ir_emit_registered_rcall_pair(helpers.require_element, 3, " {body_arr_r} {key_r} {body_idx_r}")
+        ir_emit("brif {elem_pair.flag_r} {elem_ok_l} {fail_l}")
+        ir_emit_label(elem_ok_l)
+        elem_r = elem_pair.val_r
+        elem_err_r = elem_pair.val_r
+    else:
+        elem_result_r := ir_reg()
+        ir_emit_call3(elem_result_r, helpers.require_element, "tuple", body_arr_r, key_r, body_idx_r)
+        elem_ok_r := ir_emit_result_flag_field(elem_result_r, "is_ok")
+        ir_emit("brif {elem_ok_r} {elem_ok_l} {fail_l}")
+        ir_emit_label(elem_ok_l)
+        elem_r = ir_take_result_ok(elem_result_r, lookup_type_id("Int"))
+        elem_err_r = elem_result_r
     decode_result_r := ir_reg()
     ir_emit_decode_result_call1(decode_result_r, ir_queue_generic_specialization(helpers.decode_object, [ir_type_from_tid(elem_tid)], "tuple"), elem_r)
     decode_ok_r := ir_emit_result_flag_field(decode_result_r, "is_ok")
     decode_ok_l := ir_label()
     decode_err_l := ir_label()
     ir_emit("brif {decode_ok_r} {decode_ok_l} {decode_err_l}")
-    ir_emit_label(decode_err_l)
+    ir_emit_cold_label(decode_err_l)
     inner_err_r := ir_reg()
     ir_emit("field {inner_err_r} {decode_result_r} 16 struct:JsonDecodeError err")
     wrapped_r := ir_reg()
@@ -701,8 +719,11 @@ fn ir_emit_json_struct_list_field(handle_r: Int, key_r: Int, elem_tid: Int, help
     ir_emit_call2(ir_reg(), "pith_list_push_value_owned", "void", push_list_r, value_r)
     ir_emit_decode_loop_step(idx_name, loop_l)
 
-    ir_emit_label(fail_l)
-    ir_emit("store {temp_name} {elem_result_r}")
+    ir_emit_cold_label(fail_l)
+    if elem_is_rcall:
+        ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(elem_err_r)}")
+    else:
+        ir_emit("store {temp_name} {elem_err_r}")
     fail_list_r := ir_reg()
     ir_emit("load {fail_list_r} {list_name}")
     ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", fail_list_r)
@@ -757,13 +778,8 @@ fn ir_emit_json_node_value(node_r: Int, path_r: Int, tid: Int, helpers: IrJsonNo
     temp_name := ir_new_temp_name("json_node_value")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    container_result_r := ir_reg()
-    if info.kind == "list":
-        ir_emit_decode_result_call2(container_result_r, helpers.node_array, node_r, path_r)
-    else:
-        ir_emit_decode_result_call2(container_result_r, helpers.node_map, node_r, path_r)
-    ir_emit_result_store_error_branch(container_result_r, temp_name, done_l)
-    container_r := ir_take_result_ok(container_result_r, lookup_type_id("Int"))
+    container_fn := if info.kind == "list": helpers.node_array else: helpers.node_map
+    container_r := ir_emit_decode_call2_or_store_err(container_fn, node_r, path_r, lookup_type_id("Int"), temp_name, done_l)
     mut built_r := 0
     if info.kind == "list":
         built_r = ir_emit_json_node_list_from_array(container_r, path_r, tid, helpers)
@@ -779,10 +795,7 @@ fn ir_emit_json_node_struct(node_r: Int, path_r: Int, tid: Int, helpers: IrJsonN
     temp_name := ir_new_temp_name("json_node_struct")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    obj_result_r := ir_reg()
-    ir_emit_decode_result_call2(obj_result_r, helpers.node_object, node_r, path_r)
-    ir_emit_result_store_error_branch(obj_result_r, temp_name, done_l)
-    obj_r := ir_take_result_ok(obj_result_r, lookup_type_id("Int"))
+    obj_r := ir_emit_decode_call2_or_store_err(helpers.node_object, node_r, path_r, lookup_type_id("Int"), temp_name, done_l)
     decode_result_r := ir_reg()
     ir_emit_decode_result_call1(decode_result_r, ir_queue_generic_specialization(helpers.decode_object, [ir_type_from_tid(tid)], "tuple"), obj_r)
     ok_r := ir_emit_result_flag_field(decode_result_r, "is_ok")
@@ -848,18 +861,33 @@ fn ir_emit_json_node_list_from_array(arr_r: Int, path_r: Int, tid: Int, helpers:
     ir_emit_call2(elem_node_r, helpers.array_get, "int", body_arr_r, body_idx_r)
     elem_path_r := ir_reg()
     ir_emit_call2(elem_path_r, helpers.element_path, "string", path_r, body_idx_r)
-    elem_result_r := ir_emit_json_node_value(elem_node_r, elem_path_r, elem_tid, helpers)
-    ir_string_release_reg(elem_path_r)
-    elem_ok_r := ir_emit_result_flag_field(elem_result_r, "is_ok")
-    ir_emit("brif {elem_ok_r} {ok_l} {fail_l}")
-    ir_emit_label(fail_l)
-    ir_emit("store {temp_name} {elem_result_r}")
-    fail_list_r := ir_reg()
-    ir_emit("load {fail_list_r} {list_name}")
-    ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", fail_list_r)
-    ir_emit("jmp " + done_l)
-    ir_emit_label(ok_l)
-    value_r := ir_take_json_ok(elem_result_r, elem_tid)
+    elem_info := get_type_info(elem_tid)
+    mut value_r := 0
+    if elem_info.kind == "primitive" and ir_result_reg_funcs.contains_key(ir_json_node_scalar_helper(helpers, elem_info)):
+        elem_pair := ir_emit_registered_rcall_pair(ir_json_node_scalar_helper(helpers, elem_info), 2, " {elem_node_r} {elem_path_r}")
+        ir_string_release_reg(elem_path_r)
+        ir_emit("brif {elem_pair.flag_r} {ok_l} {fail_l}")
+        ir_emit_cold_label(fail_l)
+        ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(elem_pair.val_r)}")
+        fail_list_r := ir_reg()
+        ir_emit("load {fail_list_r} {list_name}")
+        ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", fail_list_r)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(ok_l)
+        value_r = elem_pair.val_r
+    else:
+        elem_result_r := ir_emit_json_node_value(elem_node_r, elem_path_r, elem_tid, helpers)
+        ir_string_release_reg(elem_path_r)
+        elem_ok_r := ir_emit_result_flag_field(elem_result_r, "is_ok")
+        ir_emit("brif {elem_ok_r} {ok_l} {fail_l}")
+        ir_emit_cold_label(fail_l)
+        ir_emit("store {temp_name} {elem_result_r}")
+        fail_list_r := ir_reg()
+        ir_emit("load {fail_list_r} {list_name}")
+        ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", fail_list_r)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(ok_l)
+        value_r = ir_take_json_ok(elem_result_r, elem_tid)
     push_list_r := ir_reg()
     ir_emit("load {push_list_r} {list_name}")
     if elem_ownership.len() > 0:
@@ -914,19 +942,35 @@ fn ir_emit_json_node_map_from_object(obj_r: Int, path_r: Int, tid: Int, helpers:
     ir_emit_call2(val_node_r, helpers.object_get, "int", body_obj_r, key_r)
     member_path_r := ir_reg()
     ir_emit_call2(member_path_r, helpers.member_path, "string", path_r, key_r)
-    val_result_r := ir_emit_json_node_value(val_node_r, member_path_r, val_tid, helpers)
-    ir_string_release_reg(member_path_r)
-    val_ok_r := ir_emit_result_flag_field(val_result_r, "is_ok")
-    ir_emit("brif {val_ok_r} {ok_l} {fail_l}")
-    ir_emit_label(fail_l)
-    ir_string_release_reg(key_r)
-    ir_emit("store {temp_name} {val_result_r}")
-    fail_map_r := ir_reg()
-    ir_emit("load {fail_map_r} {map_name}")
-    ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", fail_map_r)
-    ir_emit("jmp " + done_l)
-    ir_emit_label(ok_l)
-    value_r := ir_take_json_ok(val_result_r, val_tid)
+    val_info := get_type_info(val_tid)
+    mut value_r := 0
+    if val_info.kind == "primitive" and ir_result_reg_funcs.contains_key(ir_json_node_scalar_helper(helpers, val_info)):
+        val_pair := ir_emit_registered_rcall_pair(ir_json_node_scalar_helper(helpers, val_info), 2, " {val_node_r} {member_path_r}")
+        ir_string_release_reg(member_path_r)
+        ir_emit("brif {val_pair.flag_r} {ok_l} {fail_l}")
+        ir_emit_cold_label(fail_l)
+        ir_string_release_reg(key_r)
+        ir_emit("store {temp_name} {ir_emit_err_result_tuple_raw(val_pair.val_r)}")
+        fail_map_r := ir_reg()
+        ir_emit("load {fail_map_r} {map_name}")
+        ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", fail_map_r)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(ok_l)
+        value_r = val_pair.val_r
+    else:
+        val_result_r := ir_emit_json_node_value(val_node_r, member_path_r, val_tid, helpers)
+        ir_string_release_reg(member_path_r)
+        val_ok_r := ir_emit_result_flag_field(val_result_r, "is_ok")
+        ir_emit("brif {val_ok_r} {ok_l} {fail_l}")
+        ir_emit_cold_label(fail_l)
+        ir_string_release_reg(key_r)
+        ir_emit("store {temp_name} {val_result_r}")
+        fail_map_r := ir_reg()
+        ir_emit("load {fail_map_r} {map_name}")
+        ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", fail_map_r)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(ok_l)
+        value_r = ir_take_json_ok(val_result_r, val_tid)
     store_map_r := ir_reg()
     ir_emit("load {store_map_r} {map_name}")
     if val_ownership.len() > 0:
@@ -943,14 +987,9 @@ fn ir_emit_json_node_collection_field(handle_r: Int, key_r: Int, field_tid: Int,
     temp_name := ir_new_temp_name("json_node_field")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    container_result_r := ir_reg()
     is_map := ir_json_map_value_tid(field_tid) >= 0
-    if is_map:
-        ir_emit_decode_result_call2(container_result_r, helpers.require_map, handle_r, key_r)
-    else:
-        ir_emit_decode_result_call2(container_result_r, helpers.require_array, handle_r, key_r)
-    ir_emit_result_store_error_branch(container_result_r, temp_name, done_l)
-    container_r := ir_take_result_ok(container_result_r, lookup_type_id("Int"))
+    container_fn := if is_map: helpers.require_map else: helpers.require_array
+    container_r := ir_emit_decode_call2_or_store_err(container_fn, handle_r, key_r, lookup_type_id("Int"), temp_name, done_l)
     mut built_r := 0
     if is_map:
         built_r = ir_emit_json_node_map_from_object(container_r, key_r, field_tid, helpers)
@@ -982,6 +1021,18 @@ fn ir_emit_decode_present_result(site: IrDecodeSite, decode_kind: String, contai
     ir_emit_decode_result_call2(field_result_r, decode_helper, container_r, key_r)
     return field_result_r
 
+fn ir_emit_decode_present_ok(site: IrDecodeSite, decode_kind: String, container_r: Int, key_r: Int, target_tid: Int, decode_helper: String, value_tid: Int) -> Int:
+    if decode_kind == "scalar" and ir_result_reg_funcs.contains_key(decode_helper):
+        pair := ir_emit_registered_rcall_pair(decode_helper, 2, " {container_r} {key_r}")
+        if site.done_l.len() == 0:
+            ir_emit_rcall_return_error_branch(pair)
+        else:
+            ir_emit_rcall_decode_field_error_branch(pair, site.temp_name, site.done_l)
+        return pair.val_r
+    field_result_r := ir_emit_decode_present_result(site, decode_kind, container_r, key_r, target_tid, decode_helper)
+    ir_emit_decode_field_error(site, field_result_r)
+    return ir_take_json_ok(field_result_r, value_tid)
+
 # emit optional, defaulted, or required decoding for one struct field.
 # handles both specialization return-on-error (site.done_l == "") and inline
 # call store-error-and-branch (site.done_l != "") uniformly.
@@ -995,9 +1046,8 @@ fn ir_emit_decode_field_checked(site: IrDecodeSite, container_r: Int, key_r: Int
         else:
             ir_decode_field_store_and_merge(branch, ir_emit_optional_none_value())
         ir_emit_label(branch.present_l)
-        field_result_r := ir_emit_decode_present_result(site, decode_kind, container_r, key_r, target_tid, decode_helper)
-        ir_emit_decode_field_error(site, field_result_r)
-        ir_decode_field_store_and_merge(branch, ir_decode_optional_some(ir_take_json_ok(field_result_r, optional_inner_tid), optional_inner_tid))
+        ok_r := ir_emit_decode_present_ok(site, decode_kind, container_r, key_r, target_tid, decode_helper, optional_inner_tid)
+        ir_decode_field_store_and_merge(branch, ir_decode_optional_some(ok_r, optional_inner_tid))
         return ir_decode_field_load_after_merge(branch)
     if default_idx >= 0:
         has_r := ir_reg()
@@ -1006,13 +1056,10 @@ fn ir_emit_decode_field_checked(site: IrDecodeSite, container_r: Int, key_r: Int
         branch := ir_begin_decode_field_branch(has_r, temp_prefix, field_type)
         ir_decode_field_store_and_merge(branch, hooks.emit_value_for_target(default_idx, field_type))
         ir_emit_label(branch.present_l)
-        field_result_r := ir_emit_decode_present_result(site, decode_kind, container_r, key_r, target_tid, decode_helper)
-        ir_emit_decode_field_error(site, field_result_r)
-        ir_decode_field_store_and_merge(branch, ir_take_json_ok(field_result_r, field_tid))
+        ok_r := ir_emit_decode_present_ok(site, decode_kind, container_r, key_r, target_tid, decode_helper, field_tid)
+        ir_decode_field_store_and_merge(branch, ok_r)
         return ir_decode_field_load_after_merge(branch)
-    field_result_r := ir_emit_decode_present_result(site, decode_kind, container_r, key_r, target_tid, decode_helper)
-    ir_emit_decode_field_error(site, field_result_r)
-    return ir_take_json_ok(field_result_r, field_tid)
+    return ir_emit_decode_present_ok(site, decode_kind, container_r, key_r, target_tid, decode_helper, field_tid)
 
 fn ir_emit_kv_field_key(site: IrDecodeSite, field_name: String, prefix_r: Int) -> Int:
     key_r := ir_reg()
@@ -1191,8 +1238,8 @@ pub fn ir_emit_config_decode_call(idx: Int, node: Node, prefixed: Bool, hooks: I
     return r
 
 ## emit a std.config loader+decode call (`from_toml_file_typed`, `from_json_typed_prefix`, etc.).
-## cfg_temp is zero-initialized and unconditionally released at done_l so the
-## loaded Config struct is never leaked on either success or decode error.
+## the loaded Config struct is released at cfg_done_l on both decode success
+## and field decode error, and skipped when the loader itself fails.
 pub fn ir_emit_config_loader_decode_call(idx: Int, node: Node, loader_name: String, prefixed: Bool, hooks: IrDecodeHooks) -> Int:
     arg_regs := ir_decode_collect_arg_regs(node, 1, hooks)
     if arg_regs.len() == 0:
@@ -1210,23 +1257,14 @@ pub fn ir_emit_config_loader_decode_call(idx: Int, node: Node, loader_name: Stri
 
     temp_name := ir_new_temp_name("config_loader_decode")
     ir_var_types.insert(temp_name, "tuple")
-    cfg_temp := ir_new_temp_name("config_loader_cfg")
-    ir_var_types.insert(cfg_temp, "int")
-    zero_cfg_r := ir_reg()
-    ir_emit("iconst {zero_cfg_r} 0")
-    ir_emit("store {cfg_temp} {zero_cfg_r}")
     done_l := ir_label()
-    load_result_r := ir_reg()
-    ir_emit_decode_result_call1(load_result_r, ir_resolve_decode_call_name(node.children[0], loader_name), input_r)
-    ir_emit_result_store_error_branch(load_result_r, temp_name, done_l)
-    cfg_r := ir_take_result_ok(load_result_r, lookup_type_id("Config"))
-    ir_emit("store {cfg_temp} {cfg_r}")
-    site := IrDecodeSite("config", false, node.children[0], "", temp_name, done_l)
+    cfg_r := ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], loader_name), input_r, lookup_type_id("Config"), temp_name, done_l)
+    cfg_done_l := ir_label()
+    site := IrDecodeSite("config", false, node.children[0], "", temp_name, cfg_done_l)
     ir_emit_kv_decode_struct(site, target_info.name, cfg_r, prefix_r, true, target_info, hooks)
+    ir_emit_label(cfg_done_l)
+    ir_emit_call1(ir_reg(), "pith_struct_release", "void", cfg_r)
     ir_emit_label(done_l)
-    cfg_end_r := ir_reg()
-    ir_emit("load {cfg_end_r} {cfg_temp}")
-    ir_emit_call1(ir_reg(), "pith_struct_release", "void", cfg_end_r)
     r := ir_reg()
     ir_emit("load {r} {temp_name}")
     return r
@@ -1285,10 +1323,7 @@ fn ir_emit_handle_decode_text_spec_body(module_path: String, concrete_types: Lis
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
     mark := ir_emit_handle_pool_mark(ir_resolve_generic_module_call_name(module_path, "pool_mark_node_id"), ir_resolve_generic_module_call_name(module_path, "pool_mark_table_len"), ir_resolve_generic_module_call_name(module_path, "pool_mark_array_len"))
-    parse_result_r := ir_reg()
-    ir_emit_decode_result_call1(parse_result_r, ir_resolve_generic_module_call_name(module_path, "parse_required"), input_r)
-    ir_emit_result_store_error_branch(parse_result_r, temp_name, done_l)
-    root_r := ir_take_result_ok_typed(parse_result_r, "Int")
+    root_r := ir_emit_decode_call1_or_store_err(ir_resolve_generic_module_call_name(module_path, "parse_required"), input_r, lookup_type_id("Int"), temp_name, done_l)
     decode_result_r := ir_reg()
     if with_path:
         path_r := ir_reg()
@@ -1318,10 +1353,7 @@ fn ir_emit_handle_call_pool_mark(index_idx: Int) -> IrHandlePoolMark:
     return ir_emit_handle_pool_mark(ir_resolve_decode_call_name(index_idx, "pool_mark_node_id"), ir_resolve_decode_call_name(index_idx, "pool_mark_table_len"), ir_resolve_decode_call_name(index_idx, "pool_mark_array_len"))
 
 fn ir_emit_handle_call_parse(index_idx: Int, parse_member: String, input_r: Int, temp_name: String, done_l: String) -> Int:
-    parse_result_r := ir_reg()
-    ir_emit_decode_result_call1(parse_result_r, ir_resolve_decode_call_name(index_idx, parse_member), input_r)
-    ir_emit_result_store_error_branch(parse_result_r, temp_name, done_l)
-    return ir_take_result_ok(parse_result_r, lookup_type_id("Int"))
+    return ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(index_idx, parse_member), input_r, lookup_type_id("Int"), temp_name, done_l)
 
 ## emit an inline handle-pool `decode[T]` or `decode_text[T]` call.
 pub fn ir_emit_handle_decode_call(idx: Int, node: Node, text_input: Bool, hooks: IrDecodeHooks) -> Int:
@@ -1749,10 +1781,7 @@ fn ir_emit_json_decode_map_call(input_r: Int, target_info: TypeInfo, hooks: IrDe
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
 
-    scan_r := ir_reg()
-    ir_emit_decode_result_call1(scan_r, "std_json_decode_scalars_bytes", input_r)
-    ir_emit_result_store_error_branch(scan_r, temp_name, done_l)
-    fields_r := ir_take_result_ok(scan_r, -1)
+    fields_r := ir_emit_decode_call1_or_store_err("std_json_decode_scalars_bytes", input_r, -1, temp_name, done_l)
     fields_done_l := ir_label()
 
     site := IrDecodeSite("json_scalar", false, -1, "", temp_name, fields_done_l)
@@ -1827,14 +1856,8 @@ pub fn ir_emit_json_decode_call(idx: Int, node: Node, text_input: Bool, hooks: I
             ir_emit_call1(parsed_r, ir_resolve_decode_call_name(node.children[0], "parse"), "int", input_r)
             handle_r = parsed_r
         else:
-            parse_result_r := ir_reg()
-            ir_emit_decode_result_call1(parse_result_r, ir_resolve_decode_call_name(node.children[0], "parse_bytes_required"), input_r)
-            ir_emit_result_store_error_branch(parse_result_r, temp_name, done_l)
-            handle_r = ir_take_result_ok(parse_result_r, lookup_type_id("Int"))
-        checked_r := ir_reg()
-        ir_emit_decode_result_call1(checked_r, ir_resolve_decode_call_name(node.children[0], "require_object_handle"), handle_r)
-        ir_emit_result_store_error_branch(checked_r, temp_name, done_l)
-        object_r := ir_take_result_ok(checked_r, lookup_type_id("Int"))
+            handle_r = ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], "parse_bytes_required"), input_r, lookup_type_id("Int"), temp_name, done_l)
+        object_r := ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], "require_object_handle"), handle_r, lookup_type_id("Int"), temp_name, done_l)
         site := IrDecodeSite("json_object", false, node.children[0], "", temp_name, done_l)
         ir_emit_json_object_fields(site, target_info.name, object_r, true, target_info, hooks)
         ir_emit_label(done_l)
@@ -1879,10 +1902,15 @@ pub fn ir_emit_json_decode_call(idx: Int, node: Node, text_input: Bool, hooks: I
             continue
         key_r := ir_reg()
         ir_emit("strref {key_r} {ir_str(field_name)}")
-        field_result_r := ir_reg()
-        ir_emit_decode_result_call2(field_result_r, helper_name, input_r, key_r)
-        ir_emit_decode_field_error_branch(field_result_r, temp_name, done_l)
-        field_regs.push(ir_take_json_ok(field_result_r, field_tid))
+        if ir_result_reg_funcs.contains_key(helper_name):
+            pair := ir_emit_registered_rcall_pair(helper_name, 2, " {input_r} {key_r}")
+            ir_emit_rcall_decode_field_error_branch(pair, temp_name, done_l)
+            field_regs.push(pair.val_r)
+        else:
+            field_result_r := ir_reg()
+            ir_emit_call2(field_result_r, helper_name, "tuple", input_r, key_r)
+            ir_emit_decode_field_error_branch(field_result_r, temp_name, done_l)
+            field_regs.push(ir_take_json_ok(field_result_r, field_tid))
         ir_decode_partial_push(field_regs[field_regs.len() - 1], ir_decode_held_kind(field_tid))
     ir_decode_partial_end(held)
     ir_emit_struct_result_store(field_regs, "struct:" + target_info.name, temp_name)
@@ -1930,14 +1958,8 @@ pub fn ir_emit_json_decode_specialization_body(struct_name: String, module_path:
         ir_emit_call1(parsed_r, ir_resolve_generic_module_call_name(module_path, "parse"), "int", input_r)
         handle_r = parsed_r
     else:
-        parse_result_r := ir_reg()
-        ir_emit_decode_result_call1(parse_result_r, ir_resolve_generic_module_call_name(module_path, "parse_bytes_required"), input_r)
-        ir_emit_result_store_error_branch(parse_result_r, temp_name, done_l)
-        handle_r = ir_take_result_ok(parse_result_r, 0)
-    checked_r := ir_reg()
-    ir_emit_decode_result_call1(checked_r, ir_resolve_generic_module_call_name(module_path, "require_object_handle"), handle_r)
-    ir_emit_result_store_error_branch(checked_r, temp_name, done_l)
-    object_r := ir_take_result_ok(checked_r, 0)
+        handle_r = ir_emit_decode_call1_or_store_err(ir_resolve_generic_module_call_name(module_path, "parse_bytes_required"), input_r, 0, temp_name, done_l)
+    object_r := ir_emit_decode_call1_or_store_err(ir_resolve_generic_module_call_name(module_path, "require_object_handle"), handle_r, 0, temp_name, done_l)
     site := IrDecodeSite("json_object", true, -1, module_path, temp_name, done_l)
     ir_emit_json_object_fields(site, struct_name, object_r, false, get_type_info(0), hooks)
     ir_emit_label(done_l)
@@ -1954,13 +1976,10 @@ pub fn ir_emit_json_decode_path_specialization_body(struct_name: String, module_
         return
     handle_r := ir_reg()
     ir_emit("load {handle_r} handle")
-    root_result_r := ir_reg()
-    ir_emit_decode_result_call1(root_result_r, ir_resolve_generic_module_call_name(module_path, "require_object_handle"), handle_r)
     temp_name := ir_new_temp_name("json_decode_path")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    ir_emit_result_store_error_branch(root_result_r, temp_name, done_l)
-    root_r := ir_take_result_ok(root_result_r, 0)
+    root_r := ir_emit_decode_call1_or_store_err(ir_resolve_generic_module_call_name(module_path, "require_object_handle"), handle_r, 0, temp_name, done_l)
     dotted_path_r := ir_reg()
     ir_emit("load {dotted_path_r} dotted_path")
     final_handle_r := ir_emit_decode_dotted_path(root_r, dotted_path_r, ir_resolve_generic_module_call_name(module_path, "object_require_object"), 0, "json", temp_name, done_l)
@@ -1984,10 +2003,7 @@ pub fn ir_emit_json_decode_object_call(idx: Int, node: Node, hooks: IrDecodeHook
     temp_name := ir_new_temp_name("json_decode_object")
     ir_var_types.insert(temp_name, "tuple")
     done_l := ir_label()
-    checked_r := ir_reg()
-    ir_emit_decode_result_call1(checked_r, ir_resolve_decode_call_name(node.children[0], "require_object_handle"), arg_regs[0])
-    ir_emit_result_store_error_branch(checked_r, temp_name, done_l)
-    object_r := ir_take_result_ok(checked_r, lookup_type_id("Int"))
+    object_r := ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], "require_object_handle"), arg_regs[0], lookup_type_id("Int"), temp_name, done_l)
     site := IrDecodeSite("json_object", false, node.children[0], "", temp_name, done_l)
     ir_emit_json_object_fields(site, target_info.name, object_r, true, target_info, hooks)
     ir_emit_label(done_l)
@@ -2015,10 +2031,7 @@ pub fn ir_emit_json_decode_path_call(idx: Int, node: Node, text_input: Bool, hoo
         parsed_r := ir_reg()
         ir_emit_call1(parsed_r, ir_resolve_decode_call_name(node.children[0], "parse"), "int", handle_r)
         handle_r = parsed_r
-    root_result_r := ir_reg()
-    ir_emit_decode_result_call1(root_result_r, ir_resolve_decode_call_name(node.children[0], "require_object_handle"), handle_r)
-    ir_emit_result_store_error_branch(root_result_r, temp_name, done_l)
-    root_r := ir_take_result_ok(root_result_r, lookup_type_id("Int"))
+    root_r := ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], "require_object_handle"), handle_r, lookup_type_id("Int"), temp_name, done_l)
     final_handle_r := ir_emit_decode_dotted_path(root_r, dotted_path_r, ir_resolve_decode_call_name(node.children[0], "object_require_object"), lookup_type_id("Int"), "json", temp_name, done_l)
     site := IrDecodeSite("json_object", false, node.children[0], "", temp_name, done_l)
     ir_emit_json_object_fields(site, target_info.name, final_handle_r, true, target_info, hooks)
@@ -2048,10 +2061,7 @@ pub fn ir_emit_json_decode_file_call(idx: Int, node: Node, path_input: Bool, hoo
     mark := ir_emit_json_pool_mark(ir_resolve_decode_call_name(node.children[0], "pool_mark_node_id"), ir_resolve_decode_call_name(node.children[0], "pool_mark_array_len"))
     parsed_r := ir_reg()
     ir_emit_call1(parsed_r, ir_resolve_decode_call_name(node.children[0], "parse_file"), "int", arg_regs[0])
-    checked_r := ir_reg()
-    ir_emit_decode_result_call1(checked_r, ir_resolve_decode_call_name(node.children[0], "require_object_handle"), parsed_r)
-    ir_emit_result_store_error_branch(checked_r, temp_name, done_l)
-    mut object_r := ir_take_result_ok(checked_r, lookup_type_id("Int"))
+    mut object_r := ir_emit_decode_call1_or_store_err(ir_resolve_decode_call_name(node.children[0], "require_object_handle"), parsed_r, lookup_type_id("Int"), temp_name, done_l)
     if path_input:
         object_r = ir_emit_decode_dotted_path(object_r, arg_regs[1], ir_resolve_decode_call_name(node.children[0], "object_require_object"), lookup_type_id("Int"), "json_file", temp_name, done_l)
     site := IrDecodeSite("json_object", false, node.children[0], "", temp_name, done_l)

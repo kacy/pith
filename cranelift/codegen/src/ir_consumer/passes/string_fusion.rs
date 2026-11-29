@@ -48,10 +48,10 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
 ) -> Option<Vec<String>> {
-    let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
-    if !parsed.iter().any(|p| p.first() == Some(&"concat")) {
+    if !body.iter().any(|l| l.trim_start().starts_with("concat ")) {
         return None;
     }
+    let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
     let is_concat = |p: &[&str]| p.len() == 4 && p[0] == "concat";
     let release_of = |p: &[&str]| -> Option<usize> {
         if p.len() == 6 && p[0] == "call" && p[2] == "pith_cstring_release" && p[4] == "1" {
@@ -234,11 +234,14 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
     body: &[&str],
     global_data: &HashMap<String, DataId>,
 ) -> Option<Vec<String>> {
-    let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
-    let is_join = |p: &[&str]| (p.len() == 4 && p[0] == "concat") || (p.len() >= 5 && p[0] == "concatn");
-    if !parsed.iter().any(|p| is_join(p)) {
+    if !body.iter().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("concat ") || t.starts_with("concatn ")
+    }) {
         return None;
     }
+    let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+    let is_join = |p: &[&str]| (p.len() == 4 && p[0] == "concat") || (p.len() >= 5 && p[0] == "concatn");
     let mut mentions: HashMap<&str, usize> = HashMap::new();
     let mut load_of: HashMap<&str, (usize, &str)> = HashMap::new();
     let mut join_line: HashMap<&str, usize> = HashMap::new();
@@ -356,6 +359,14 @@ pub(in crate::ir_consumer) fn fuse_int_parts(
     if declared_funcs.contains_key("int_to_string")
         || global_data.contains_key("int_to_string")
         || param_names.iter().any(|n| n == "int_to_string")
+    {
+        return None;
+    }
+    if !body.iter().any(|l| l.contains("int_to_string"))
+        || !body.iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("concat ") || t.starts_with("concatn ") || t.starts_with("appendn ")
+        })
     {
         return None;
     }

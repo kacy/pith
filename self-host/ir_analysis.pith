@@ -1168,6 +1168,46 @@ pub fn ir_assign_targets_global_slot(name: String) -> Bool:
 pub fn ir_result_unshare_helper_name(sig: String) -> String:
     return ir_local_sym("__result_unshare_" + sig + "_m" + ir_module_count.to_string())
 
+## single-pass per-name AST statistics over a function body for RC prologue analyses.
+pub struct IrBodyNameStats:
+    pub name_counts: Map[String, Int]
+    pub direct_calls: Map[String, Int]
+    pub assigned: Map[String, Bool]
+
+fn ir_mark_subtree_idents_assigned(idx: Int, assigned: Map[String, Bool]):
+    node := get_node(idx)
+    if node.kind == "ident":
+        assigned.insert(node.value, true)
+    for child_idx in node.children:
+        ir_mark_subtree_idents_assigned(child_idx, assigned)
+
+fn ir_collect_body_name_stats_walk(idx: Int, in_nested: Bool, stats: IrBodyNameStats):
+    node := get_node(idx)
+    kind := node.kind
+    if node.value.len() > 0 and kind != "binary" and kind != "unary":
+        stats.name_counts.insert(node.value, stats.name_counts.get_default(node.value, 0) + 1)
+    if kind == "assign":
+        if node.value.len() > 0:
+            stats.assigned.insert(node.value, true)
+        if node.children.len() >= 2:
+            ir_mark_subtree_idents_assigned(node.children[0], stats.assigned)
+    elif kind == "assignment" and node.children.len() > 0:
+        ir_mark_subtree_idents_assigned(node.children[0], stats.assigned)
+    next_nested := in_nested or kind == "lambda" or kind == "spawn"
+    if not next_nested and kind == "call" and node.children.len() > 0:
+        callee := get_node(node.children[0])
+        if callee.kind == "ident":
+            stats.direct_calls.insert(callee.value, stats.direct_calls.get_default(callee.value, 0) + 1)
+    for child_idx in node.children:
+        ir_collect_body_name_stats_walk(child_idx, next_nested, stats)
+
+## collect per-name node counts, direct calls outside lambdas/spawns, and assignment targets in one pass.
+pub fn ir_collect_body_name_stats(body_idx: Int) -> IrBodyNameStats:
+    stats := IrBodyNameStats({}, {}, {})
+    if body_idx >= 0:
+        ir_collect_body_name_stats_walk(body_idx, false, stats)
+    return stats
+
 # every node whose value is the name: idents, bindings, loop variables and
 # pattern bindings alike. a method that happens to share the name counts
 # too, which can only make the caller more cautious.

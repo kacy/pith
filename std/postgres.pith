@@ -489,18 +489,27 @@ fn read_response(conn: Conn) -> QueryResult!:
     mut oids: List[Int] := []
     mut rows: List[sql.Row] := []
     mut affected := 0
+    mut err_msg := ""
     while true:
         msg := conn.read_message()!
+        plen := bytes.len(msg.payload)
         if msg.mtype == 69:
-            fail "postgres: {error_text(msg.payload)}"
+            # Record ErrorResponse and keep draining through ReadyForQuery ('Z')
+            # so the connection stays synchronized for subsequent queries.
+            if err_msg == "":
+                err_msg = error_text(msg.payload)
         elif msg.mtype == 84:
             # RowDescription: field count, then a descriptor per field.
+            if plen < 2:
+                fail "postgres: truncated RowDescription message"
             count := read_be(msg.payload, 0, 2)
             mut off := 2
             for f in 0..count:
                 start := off
-                while bytes.get(msg.payload, off) != 0:
+                while off < plen and bytes.get(msg.payload, off) != 0:
                     off += 1
+                if off >= plen or off + 19 > plen:
+                    fail "postgres: truncated RowDescription field"
                 names.push(bytes.to_string_utf8(bytes.slice(msg.payload, start, off))!)
                 # skip null + table_oid(4) + col(2), then read type_oid(4)
                 oids.push(read_be(msg.payload, off + 7, 4))
@@ -508,10 +517,14 @@ fn read_response(conn: Conn) -> QueryResult!:
                 off = off + 1 + 18
         elif msg.mtype == 68:
             # DataRow: field count, then length-prefixed values (text format).
+            if plen < 2:
+                fail "postgres: truncated DataRow message"
             count := read_be(msg.payload, 0, 2)
             mut values: List[sql.Value] := []
             mut off := 2
             for c in 0..count:
+                if off + 4 > plen:
+                    fail "postgres: truncated DataRow field length"
                 vlen := read_be(msg.payload, off, 4)
                 off = off + 4
                 if vlen == bits.mask32(-1):
@@ -520,7 +533,7 @@ fn read_response(conn: Conn) -> QueryResult!:
                     # any length other than the NULL sentinel must fit inside
                     # the message; a forged one would swallow the rest of the
                     # row or push `off` out of range.
-                    if off + vlen > bytes.len(msg.payload):
+                    if vlen < 0 or vlen > plen - off:
                         fail "postgres: DataRow field length {vlen} overruns the message"
                     raw := bytes.to_string_utf8(bytes.slice(msg.payload, off, off + vlen))!
                     # a hostile/buggy server can send a DataRow with more fields
@@ -537,6 +550,8 @@ fn read_response(conn: Conn) -> QueryResult!:
             affected = command_affected(msg.payload)
         elif msg.mtype == 90:
             # ReadyForQuery
+            if err_msg != "":
+                fail "postgres: {err_msg}"
             return QueryResult(rows: rows, affected: affected)
         else:
             # ParseComplete (49), BindComplete (50), notices, etc. — ignore.

@@ -145,18 +145,20 @@ TLS_SIG_RSA_PKCS1_SHA512 := 1537
 TLS_SIG_ECDSA_SECP256R1_SHA256 := 1027
 OID_EC_PUBLIC_KEY := "1.2.840.10045.2.1"
 OID_RSA_ENCRYPTION := "1.2.840.113549.1.1.1"
+OID_ED25519 := "1.3.101.112"
 
 # whether a signature scheme is one the peer certificate's key type can carry:
 # the rsa_pss_rsae and rsa_pkcs1 code points demand an rsaEncryption key (an
 # id-RSASSA-PSS certificate has its own rsa_pss_pss code points, which this
-# stack does not speak), and the ecdsa points demand an ec key. the signature
-# would often verify anyway — the key material is the same rsa key — which is
-# exactly why the type must be checked rather than trusted to fail.
+# stack does not speak), ecdsa points demand an ec key, and ed25519 demands
+# an id-Ed25519 key. the signature would often verify anyway — the key
+# material is the same rsa key — which is exactly why the type must be
+# checked rather than trusted to fail.
 fn scheme_matches_certificate_key(scheme: Int, key_algorithm: String) -> Bool:
     if scheme == TLS_SIG_ECDSA_SECP256R1_SHA256 or scheme == tls13.SIG_ECDSA_SECP384R1_SHA384:
         return key_algorithm == OID_EC_PUBLIC_KEY
     if scheme == tls13.SIG_ED25519:
-        return true
+        return key_algorithm == OID_ED25519
     return key_algorithm == OID_RSA_ENCRYPTION
 TLS_GROUP_X25519 := 29
 TLS_GROUP_SECP256R1 := 23
@@ -1929,7 +1931,7 @@ fn native_client_handshake_tls12(stream: TcpStream, server_name: String, config:
     # application record in each direction is sequence 1.
     return allocate_native_conn(stream, TLS_VERSION_12, cipher, server_keys, client_keys, server_finished.records_read, 1, "", bytes.empty(), state, bytes.empty(), bytes.empty(), false)
 
-fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: String, config: Config, client_random: Bytes, session_id: Bytes, keypair: ecdh.X25519KeyPair, p256pair: ecdh.X25519KeyPair, mut p384pair: ecdh.X25519KeyPair, cached_session: CachedSession, offering_psk: Bool, cache_key: String, transcript: ByteBuffer) -> Conn!:
+fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: String, config: Config, client_random: Bytes, session_id: Bytes, keypair: ecdh.X25519KeyPair, p256pair: ecdh.X25519KeyPair, mut p384pair: ecdh.X25519KeyPair, cached_session: CachedSession, mut offering_psk: Bool, cache_key: String, transcript: ByteBuffer) -> Conn!:
     mut transcript_buf := transcript
     alpn_protocols := config_alpn_protocols(config)
     mut peer := empty_peer_identity()
@@ -2007,6 +2009,7 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             mut hello1 := transcript_buf.bytes()
             if offering_psk:
                 hello1 = tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, bytes.empty(), 0, bytes.empty())!
+                offering_psk = false
             mut client_hello2 := hello1
             if hrr.selected_group == TLS_GROUP_SECP384R1:
                 p384pair = ecdh.p384_keypair()!
@@ -3116,13 +3119,15 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         if client_finished_seen and client_flight_pending.len() != 0:
             fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_UNEXPECTED_MESSAGE, "excess data after tls client finished")
 
+    # Run verify_connection BEFORE minting/sending any NewSessionTicket so a
+    # rejected peer never receives a valid cached resumption ticket.
+    state := connection_state_from_peer(TLS_VERSION_13, cipher, selected_alpn, did_resume, peer, client_cert_requested, client_cert_seen and client_cert_verify_seen)
+    run_verify_connection_hook(handshake_config, state)!
     # rfc 8446 §4.6.1: a ticket is only useful to a client that offered the
     # psk_dhe_ke mode; one that did not gets none.
     mut initial_write_seq := 0
     if client_hello.psk_mode_dhe:
         initial_write_seq = send_new_session_ticket_if_enabled(stream, handshake_config, client_cert_requested, cipher, selected_alpn, master_secret, transcript, server_app_keys)!
-    state := connection_state_from_peer(TLS_VERSION_13, cipher, selected_alpn, did_resume, peer, client_cert_requested, client_cert_seen and client_cert_verify_seen)
-    run_verify_connection_hook(handshake_config, state)!
     return allocate_native_conn(stream, TLS_VERSION_13, cipher, client_app_keys, server_app_keys, 0, initial_write_seq, "", bytes.empty(), state, client_app_secret, server_app_secret, true)
 
 fn record_bytes(record: tls13.Record) -> Bytes!:
@@ -4697,7 +4702,8 @@ test "tls handshake bounds pre-ServerHello CCS/warnings, handles encrypted alert
     while ci < MAX_HANDSHAKE_CHANGE_CIPHER_SPEC + 2:
         ccs_flood.write(valid_ccs)!
         ci += 1
-    spawn tls_test_raw_server_send(l6, ccs_flood.bytes(), d6)
+    ccs_payload := ccs_flood.bytes()
+    spawn tls_test_raw_server_send(l6, ccs_payload, d6)
     r6 := dial_with_config("127.0.0.1", 18956, "localhost", cli_cfg)
     assert(r6.is_err)
     assert(r6.err.contains("too many tls change cipher spec"))
@@ -4714,7 +4720,8 @@ test "tls handshake bounds pre-ServerHello CCS/warnings, handles encrypted alert
     while wi < MAX_HANDSHAKE_WARNING_ALERTS + 2:
         warn_flood.write(warn_rec)!
         wi += 1
-    spawn tls_test_raw_server_send(l7, warn_flood.bytes(), d7)
+    warn_payload := warn_flood.bytes()
+    spawn tls_test_raw_server_send(l7, warn_payload, d7)
     r7 := dial_with_config("127.0.0.1", 18957, "localhost", cli_cfg)
     assert(r7.is_err)
     assert(r7.err.contains("too many tls warning alerts"))
@@ -4794,3 +4801,8 @@ test "tls handshake bounds pre-ServerHello CCS/warnings, handles encrypted alert
     assert(r10.is_err)
     assert(r10.err.contains("duplicate or out-of-order tls 1.2 server certificate"))
     d10.recv()
+
+test "scheme_matches_certificate_key requires Ed25519 OID for SIG_ED25519":
+    assert(scheme_matches_certificate_key(tls13.SIG_ED25519, OID_ED25519))
+    assert(not scheme_matches_certificate_key(tls13.SIG_ED25519, OID_RSA_ENCRYPTION))
+    assert(not scheme_matches_certificate_key(tls13.SIG_ED25519, OID_EC_PUBLIC_KEY))

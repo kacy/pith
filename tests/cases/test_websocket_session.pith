@@ -27,13 +27,21 @@ fn inbound_frames() -> Bytes!:
     write_fragment(wire, 0, true, binary.slice(128, binary.len()))!
     wire.write(websocket.close_frame(1000, "done")!)!
     return wire.bytes()
+fn outbound_payload() -> Bytes!:
+    buf := bytes.buffer_with_capacity(32790)
+    defer buf.free()
+    mut i := 0
+    while i < 32790:
+        buf.write_byte(65 + (i % 26))!
+        i = i + 1
+    return buf.bytes()
 fn main() -> Int!:
     outbound := io.memory_writer()
     ws := websocket.from_buffered(io.bytes_reader(inbound_frames()!).buffered_chunked(7), outbound.buffered_chunked(5), true)
     text := ws.recv_text()!
     binary := ws.recv()!
     ws.send_text("echo:" + text)!
-    ws.send(binary)!
+    ws.send(outbound_payload()!)!
     close_result := ws.recv()
     print(text)
     print(binary.len().to_string())

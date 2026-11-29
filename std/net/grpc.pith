@@ -600,33 +600,108 @@ fn limit_responses(client: http2.Client):
     client.set_max_response_body_bytes(MAX_MESSAGE_BYTES + 5)
 
 # a grpc message deframer: incoming DATA chunks arrive on arbitrary boundaries,
-# so it accumulates bytes and hands back complete length-prefixed messages
-# ([1-byte compression flag][4-byte big-endian length][message]) one at a time.
-# a chunk may hold zero, one, or many messages, and a message may span chunks.
+# so it accumulates chunks in a queue and hands back complete length-prefixed
+# messages ([1-byte compression flag][4-byte big-endian length][message]) one
+# at a time in amortized O(N) time.
 pub struct Deframer:
-    mut buf: Bytes
+    mut chunks: List[Bytes]
+    mut head: Int
     mut pos: Int
+    mut buffered: Int
 
 # a fresh, empty deframer.
 pub fn new_deframer() -> Deframer:
-    return Deframer(bytes.empty(), 0)
+    return Deframer([], 0, 0, 0)
 
 impl Deframer:
-    # add a chunk of received bytes. drops the already-consumed prefix first so
-    # the buffer stays bounded across a long stream.
+    # add a chunk of received bytes in O(1).
     pub fn push(chunk: Bytes):
-        if self.pos > 0:
-            self.buf = self.buf.slice(self.pos, self.buf.len())
-            self.pos = 0
         if chunk.len() > 0:
-            self.buf = bytes.concat(self.buf, chunk)
+            self.chunks.push(chunk)
+            self.buffered = self.buffered + chunk.len()
+
+    # read the byte at logical `offset` from the front of the unread queue.
+    fn byte_at(offset: Int) -> Int:
+        mut idx := self.head
+        mut rem := self.pos + offset
+        while idx < self.chunks.len():
+            c := self.chunks[idx]
+            if rem < c.len():
+                return c[rem]
+            rem = rem - c.len()
+            idx += 1
+        return 0
+
+    # advance the read cursor by `count` bytes and compact consumed chunks.
+    fn discard(count: Int):
+        mut left := count
+        while left > 0 and self.head < self.chunks.len():
+            c := self.chunks[self.head]
+            avail := c.len() - self.pos
+            if left < avail:
+                self.pos = self.pos + left
+                self.buffered = self.buffered - left
+                return
+            left = left - avail
+            self.buffered = self.buffered - avail
+            self.head += 1
+            self.pos = 0
+        if self.head >= self.chunks.len():
+            self.chunks = []
+            self.head = 0
+            self.pos = 0
+        elif self.head >= 32 and self.head * 2 >= self.chunks.len():
+            self.chunks = self.chunks.slice(self.head, self.chunks.len())
+            self.head = 0
+
+    # take `count` bytes starting from the current cursor in O(count).
+    fn take(count: Int) -> Bytes:
+        if count <= 0:
+            return bytes.empty()
+        first := self.chunks[self.head]
+        if self.pos + count <= first.len():
+            out := first.slice(self.pos, self.pos + count)
+            self.discard(count)
+            return out
+        buf := bytes.buffer_with_capacity(count)
+        defer buf.free()
+        mut left := count
+        while left > 0 and self.head < self.chunks.len():
+            c := self.chunks[self.head]
+            avail := c.len() - self.pos
+            if left < avail:
+                buf.write(c.slice(self.pos, self.pos + left)) catch 0
+                self.pos = self.pos + left
+                self.buffered = self.buffered - left
+                left = 0
+            else:
+                if self.pos == 0:
+                    buf.write(c) catch 0
+                else:
+                    buf.write(c.slice(self.pos, c.len())) catch 0
+                left = left - avail
+                self.buffered = self.buffered - avail
+                self.head += 1
+                self.pos = 0
+        if self.head >= self.chunks.len():
+            self.chunks = []
+            self.head = 0
+            self.pos = 0
+        elif self.head >= 32 and self.head * 2 >= self.chunks.len():
+            self.chunks = self.chunks.slice(self.head, self.chunks.len())
+            self.head = 0
+        return buf.bytes()
 
     # the message length from the buffered header, or -1 if the header is not
     # complete yet.
     fn header_length() -> Int:
-        if self.buf.len() - self.pos < 5:
+        if self.buffered < 5:
             return -1
-        return read_u32(self.buf, self.pos + 1)
+        b0 := self.byte_at(1)
+        b1 := self.byte_at(2)
+        b2 := self.byte_at(3)
+        b3 := self.byte_at(4)
+        return b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
 
     # whether next() can be called: either a complete message is buffered, or
     # the header declares one too large to accept. an over-limit message counts
@@ -638,13 +713,13 @@ impl Deframer:
             return false
         if length > MAX_MESSAGE_BYTES:
             return true
-        return self.buf.len() - self.pos >= 5 + length
+        return self.buffered >= 5 + length
 
     # bytes buffered but not yet consumed. after draining every ready() message,
     # a non-zero remainder is a partial frame — the sender either truncated the
     # body or framed it wrong, which callers reject rather than silently drop.
     pub fn remaining() -> Int:
-        return self.buf.len() - self.pos
+        return self.buffered
 
     # take the next complete message and advance past it. precondition: ready().
     # fails if the message is larger than MAX_MESSAGE_BYTES, or if it is flagged
@@ -657,11 +732,10 @@ impl Deframer:
         length := self.header_length()
         if length > MAX_MESSAGE_BYTES:
             fail GrpcError(GRPC_RESOURCE_EXHAUSTED, "grpc: message of {length} bytes exceeds the {MAX_MESSAGE_BYTES}-byte receive limit")
-        if self.buf[self.pos] != 0:
+        if self.byte_at(0) != 0:
             fail GrpcError(GRPC_UNIMPLEMENTED, "grpc message compression is not supported")
-        msg := self.buf.slice(self.pos + 5, self.pos + 5 + length)
-        self.pos = self.pos + 5 + length
-        return msg
+        self.discard(5)
+        return self.take(length)
 
 # one step of a streaming read: `done` is false with the next response `message`,
 # or true (with an empty message) once the server has finished the stream.
@@ -775,7 +849,7 @@ fn half_close_stream(stream: http2.Stream) -> Int:
 # open the http/2 stream for a streaming rpc on `conn`, request side left open.
 # the headers carry the current trace context and `extra_headers` as metadata.
 fn open_call_stream(conn: Conn, full_method: String, extra_headers: List[String]) -> http2.Stream!GrpcError:
-    opened := conn.client.open_stream("POST", conn.authority, full_method, with_metadata(stream_headers(), extra_headers), false)
+    opened := conn.client.open_stream("POST", conn.authority, full_method, with_metadata(stream_headers(), conn.call_metadata(extra_headers)), false)
     if opened.is_err:
         fail GrpcError(GRPC_UNAVAILABLE, "grpc: cannot open stream: {opened.err}")
     return opened.ok
@@ -1238,13 +1312,21 @@ impl PoolConn:
 # dial a pool of n grpc channels to host:port (each its own http/2 connection
 # over tls, alpn "h2"). issue concurrent rpcs across it to use multiple cores;
 # n above the core count gives no further gain. close() shuts them all down.
+fn close_all_conns(conns: List[Conn]):
+    for c in conns:
+        c.close()
+
 pub fn dial_pool(host: String, port: Int, n: Int) -> PoolConn!:
     if n < 1:
         fail "grpc pool needs at least one channel, got {n}"
     mut conns: List[Conn] := []
     for i in 0..n:
-        conns.push(dial(host, port)!)
-    return PoolConn(conns: conns, next: 0)
+        opened := dial(host, port)
+        if opened.is_err:
+            close_all_conns(conns)
+            fail opened.err
+        conns.push(opened.ok)
+    return PoolConn(conns: conns.copy(), next: 0)
 
 # like dial_pool but dialing each channel with the caller's tls `config` (which
 # must offer alpn "h2") — e.g. one trusting a private ca.
@@ -1253,8 +1335,12 @@ pub fn dial_pool_with_config(host: String, port: Int, n: Int, config: tls.Config
         fail "grpc pool needs at least one channel, got {n}"
     mut conns: List[Conn] := []
     for i in 0..n:
-        conns.push(dial_with_config(host, port, config)!)
-    return PoolConn(conns: conns, next: 0)
+        opened := dial_with_config(host, port, config)
+        if opened.is_err:
+            close_all_conns(conns)
+            fail opened.err
+        conns.push(opened.ok)
+    return PoolConn(conns: conns.copy(), next: 0)
 
 # --- server ---
 #

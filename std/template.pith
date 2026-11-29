@@ -128,6 +128,8 @@ NODE_END := 6
 NODE_MARKDOWN := 7
 NODE_URL_START := 8
 NODE_URL_END := 9
+NODE_UNQUOTED_START := 10
+NODE_UNQUOTED_END := 11
 
 # how a `<%= %>` value is written out
 MODE_TEXT := 0
@@ -555,11 +557,12 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 prefix = ""
                 known = true
                 value_from = i
+                if i > seg_start:
+                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
+                nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, offset + i, MODE_UNQUOTED))
                 if is_url_attr(attr):
-                    if i > seg_start:
-                        nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
                     nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, offset + i, MODE_UNQUOTED_URL))
-                    seg_start = i
+                seg_start = i
         elif kind == H_DOUBLE or kind == H_SINGLE:
             if (byte == 34 and kind == H_DOUBLE) or (byte == 39 and kind == H_SINGLE):
                 if is_url_attr(attr):
@@ -571,19 +574,21 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
                 prefix = ""
         elif kind == H_UNQUOTED:
             if is_space(byte):
+                if i > seg_start:
+                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
                 if is_url_attr(attr):
-                    if i > seg_start:
-                        nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
                     nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                    seg_start = i
+                nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
+                seg_start = i
                 kind = H_IN_TAG
                 prefix = ""
             elif byte == 62:
+                if i > seg_start:
+                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
                 if is_url_attr(attr):
-                    if i > seg_start:
-                        nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
                     nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                    seg_start = i
+                nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
+                seg_start = i
                 ended = true
         elif kind == H_COMMENT:
             if byte == 62 and i >= 2 and ord(text[i - 2]) == 45 and ord(text[i - 1]) == 45:
@@ -861,13 +866,17 @@ pub fn compile(source: String) -> Template!TemplateError:
                 then_states.push(state)
             elif node.kind == NODE_ESCAPED:
                 mode := escape_mode(state, open)!
-                if state.kind == H_BEFORE_VALUE and is_url_attr(state.attr):
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
+                if state.kind == H_BEFORE_VALUE:
+                    nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED))
+                    if is_url_attr(state.attr):
+                        nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
                 nodes.push(Node(NODE_ESCAPED, "", node.path, "", false, -1, -1, open, mode))
                 state = after_value(state)
             elif node.kind == NODE_RAW:
-                if state.kind == H_BEFORE_VALUE and is_url_attr(state.attr):
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
+                if state.kind == H_BEFORE_VALUE:
+                    nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED))
+                    if is_url_attr(state.attr):
+                        nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
                 nodes.push(node)
                 state = after_value(state)
             elif node.kind == NODE_MARKDOWN:
@@ -883,6 +892,8 @@ pub fn compile(source: String) -> Template!TemplateError:
         fail TemplateError("missing 'end'", nodes[open_blocks[open_blocks.len() - 1]].offset)
     if is_url_value_state(state.kind, state.attr):
         nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, source.len(), MODE_TEXT))
+    if state.kind == H_UNQUOTED:
+        nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, source.len(), MODE_TEXT))
     return Template(nodes)
 
 impl Template:
@@ -1048,6 +1059,8 @@ struct RenderOut:
     mut url_has_escaped: Bool
     mut url_rendered: List[String]
     mut url_raw: List[String]
+    mut unquoted_active: Bool
+    mut unquoted_nonempty: Bool
 
 fn add_rendered_bytes(out: RenderOut, piece_len: Int, offset: Int) -> Bool!TemplateError:
     out.total = out.total + piece_len
@@ -1065,8 +1078,13 @@ fn flush_url_attr(out: RenderOut):
             keep = false
     if keep:
         for i in 0..out.url_rendered.len():
-            out.parts.push(out.url_rendered[i])
+            piece := out.url_rendered[i]
+            if out.unquoted_active and piece.len() > 0:
+                out.unquoted_nonempty = true
+            out.parts.push(piece)
     elif out.url_unquoted:
+        if out.unquoted_active:
+            out.unquoted_nonempty = true
         out.parts.push(escape_unquoted("about:blank"))
     else:
         out.parts.push("about:blank")
@@ -1075,6 +1093,20 @@ fn flush_url_attr(out: RenderOut):
     out.url_has_escaped = false
     out.url_rendered = []
     out.url_raw = []
+
+fn flush_unquoted_attr(out: RenderOut, offset: Int) -> Bool!TemplateError:
+    if not out.unquoted_active:
+        return true
+    if not out.unquoted_nonempty:
+        # HTML5 parsers treat `alt= next="x"` as `alt='next="x"'`, swallowing
+        # the following attribute name and turning its value into raw
+        # attributes/event handlers. Emit `""` when an unquoted attribute
+        # resolves to empty.
+        add_rendered_bytes(out, 2, offset)!
+        out.parts.push("\"\"")
+    out.unquoted_active = false
+    out.unquoted_nonempty = false
+    return true
 
 fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[String], values: List[Int], out: RenderOut) -> Bool!TemplateError:
     # collect rendered pieces in `out.parts` and join once at the end so nested
@@ -1085,7 +1117,14 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
     mut index := start
     while index < stop:
         node := t.nodes[index]
-        if node.kind == NODE_URL_START:
+        if node.kind == NODE_UNQUOTED_START:
+            out.unquoted_active = true
+            out.unquoted_nonempty = false
+            index += 1
+        elif node.kind == NODE_UNQUOTED_END:
+            flush_unquoted_attr(out, node.offset)!
+            index += 1
+        elif node.kind == NODE_URL_START:
             out.url_active = true
             out.url_unquoted = node.mode == MODE_UNQUOTED_URL
             out.url_has_escaped = false
@@ -1101,6 +1140,8 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_rendered.push(node.text)
                 out.url_raw.push(decode_html_entities_for_url(node.text))
             else:
+                if out.unquoted_active and node.text.len() > 0:
+                    out.unquoted_nonempty = true
                 out.parts.push(node.text)
             index += 1
         elif node.kind == NODE_ESCAPED:
@@ -1112,6 +1153,8 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_rendered.push(piece)
                 out.url_raw.push(raw_val)
             else:
+                if out.unquoted_active and piece.len() > 0:
+                    out.unquoted_nonempty = true
                 out.parts.push(piece)
             index += 1
         elif node.kind == NODE_RAW:
@@ -1121,6 +1164,8 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 out.url_rendered.push(piece)
                 out.url_raw.push(decode_html_entities_for_url(piece))
             else:
+                if out.unquoted_active and piece.len() > 0:
+                    out.unquoted_nonempty = true
                 out.parts.push(piece)
             index += 1
         elif node.kind == NODE_MARKDOWN:
@@ -1164,9 +1209,10 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
 pub fn render(t: Template, data: Ctx) -> String!TemplateError:
     mut names: List[String] := []
     mut values: List[Int] := []
-    out := RenderOut(0, [], false, false, false, [], [])
+    out := RenderOut(0, [], false, false, false, [], [], false, false)
     render_range(t, 0, t.nodes.len(), data.node, names, values, out)!
     flush_url_attr(out)
+    flush_unquoted_attr(out, 0)!
     return out.parts.join("")
 
 # Compiles `source` and renders it in one step.
@@ -1467,6 +1513,12 @@ test "an unquoted attribute value cannot end the attribute":
 
     assert_eq(render_string("<p title=<%= v %>>", ctx)!, "<p title=x&#32;onmouseover&#61;alert&#40;1&#41;>")
     assert_eq(render_string("<p title=<%= v %> class=a>", context().set("v", "café-1.2_x"))!, "<p title=café-1.2_x class=a>")
+    # H-01: empty unquoted attribute values must emit `""` so the browser does
+    # not swallow the following attribute name as this attribute's value.
+    assert_eq(render_string("<img alt=<%= a %> title=\"<%= b %>\">", context().set("a", "").set("b", "x onerror=alert(1)"))!, "<img alt=\"\" title=\"x onerror=alert(1)\">")
+    assert_eq(render_string("<a href=<%= u %> title=\"ok\">", context().set("u", ""))!, "<a href=\"\" title=\"ok\">")
+    assert_eq(render_string("<img alt=<%= a %><%= b %> title=\"ok\">", context().set("a", "").set("b", "hi"))!, "<img alt=hi title=\"ok\">")
+    assert_eq(render_string("<img alt=<%= a %><%= b %> title=\"ok\">", context().set("a", "").set("b", ""))!, "<img alt=\"\" title=\"ok\">")
 
 test "compile refuses a value where escaping cannot make it safe":
     assert_eq(compile_rejects("<a onclick=\"go('<%= x %>')\">"), true)

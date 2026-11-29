@@ -955,19 +955,35 @@ impl Pool:
 
 # open a pool of n http/2 connections to host:port over tls (alpn "h2"), trusting
 # the system roots. reuse it for many concurrent requests; close() when done.
+fn close_all_clients(clients: List[Client]):
+    for c in clients:
+        c.close()
+
 pub fn open_pool(host: String, port: Int, n: Int) -> Pool!:
+    if n < 1:
+        fail "http2 pool needs at least one connection, got {n}"
     mut clients: List[Client] := []
     for i in 0..n:
-        clients.push(open(host, port)!)
-    return Pool(clients: clients, next: 0)
+        opened := open(host, port)
+        if opened.is_err:
+            close_all_clients(clients)
+            fail opened.err
+        clients.push(opened.ok)
+    return Pool(clients: clients.copy(), next: 0)
 
 # like open_pool but dialing each connection with the caller's tls `config`
 # (which must offer alpn "h2") — e.g. one trusting a private ca.
 pub fn open_pool_with_config(host: String, port: Int, n: Int, config: tls.Config) -> Pool!:
+    if n < 1:
+        fail "http2 pool needs at least one connection, got {n}"
     mut clients: List[Client] := []
     for i in 0..n:
-        clients.push(open_with_config(host, port, config)!)
-    return Pool(clients: clients, next: 0)
+        opened := open_with_config(host, port, config)
+        if opened.is_err:
+            close_all_clients(clients)
+            fail opened.err
+        clients.push(opened.ok)
+    return Pool(clients: clients.copy(), next: 0)
 
 # drop `target` from an id list, returning the remaining ids.
 fn list_remove_int(items: List[Int], target: Int) -> List[Int]:
@@ -1165,6 +1181,8 @@ fn handle_frame(client: Client, frame: frames.Frame, accums: Map[Int, UnaryAccum
         rs := frames.parse_rst_stream(frame)!
         # drop any half-built unary accumulator; the reset ends the stream.
         accums.remove(rs.stream_id)
+        # Wake any upload sender task blocked on flow-control credit.
+        client.close_send_credit(rs.stream_id)
         if let inbox = inbox_for(client, rs.stream_id):
             inbox.send(reset_event(rs.error_code))
         # a reset is terminal: close() must not answer it with a reset of ours.
@@ -1400,6 +1418,7 @@ fn apply_settings(client: Client, settings: List[frames.Setting]) -> Bool!:
                 fail "http2: invalid SETTINGS_HEADER_TABLE_SIZE"
     mut admit_more := false
     mut overflow := false
+    mut credit_waiters: List[Channel[Int]] := []
     locked client.mu:
         for s in settings:
             if s.id == SETTINGS_HEADER_TABLE_SIZE:
@@ -1425,11 +1444,15 @@ fn apply_settings(client: Client, settings: List[frames.Setting]) -> Bool!:
                     for sid in client.active:
                         if client.send_windows.contains_key(sid):
                             client.send_windows.insert(sid, client.send_windows[sid] + delta)
+                            if delta > 0 and client.credit.contains_key(sid):
+                                credit_waiters.push(client.credit[sid])
             elif s.id == SETTINGS_MAX_CONCURRENT_STREAMS:
                 client.max_concurrent = s.value
                 admit_more = true
     if overflow:
         fail FLOW_CONTROL_OVERFLOW
+    for ch in credit_waiters:
+        ch.try_send(1)
     # a raised (or first-seen) limit may let a queued request() proceed.
     if admit_more:
         client.slot_free.try_send(1)
@@ -1642,6 +1665,20 @@ impl Client:
                 self.finished.insert(stream_id, true)
 
     # remove a finished stream from the table and its flow-control state, then
+    # close only a stream's send-credit channel and drop its send window so a
+    # body sender task blocked in await_credit() wakes immediately on RST_STREAM
+    # or an early complete response from the server.
+    fn close_send_credit(stream_id: Int):
+        locked self.mu:
+            self.send_windows.remove(stream_id)
+            if self.credit.contains_key(stream_id):
+                credit_ch := self.credit[stream_id]
+                mut drained := credit_ch.try_recv()
+                while drained != none:
+                    drained = credit_ch.try_recv()
+                credit_ch.close()
+                self.credit.remove(stream_id)
+
     # free a concurrency slot so a request queued behind the peer's limit can go.
     fn forget(stream_id: Int):
         locked self.mu:
@@ -1916,10 +1953,15 @@ impl Client:
             me := self
             sender := spawn send_stream_data(me, stream_id, body, true)
             attempt := assemble_response(stream.inbox)
+            if attempt.is_err:
+                stream.close()
+                await sender
+                fail attempt.err
+            # Unblock sender if the server sent a complete early response
+            # (e.g. 413/401) without granting window credit for the full upload.
+            self.close_send_credit(stream_id)
             await sender
             stream.finish()
-            if attempt.is_err:
-                fail attempt.err
             return attempt.ok
         # no body: END_STREAM already rode on the HEADERS frame.
         attempt := assemble_response(stream.inbox)
@@ -1974,6 +2016,7 @@ impl Client:
                 stream.close()
                 await sender
                 fail attempt.err
+            self.close_send_credit(stream_id)
             await sender
             stream.finish()
             return attempt.ok
@@ -3083,3 +3126,23 @@ test "connect_tls leaves non-h2 session open for fallback and accepts h2":
     conn.close()
     assert_eq(preface.len(), 24)
     assert_eq(encoding.to_hex(preface), PREFACE_HEX)
+
+test "RST_STREAM closes send-credit channel and SETTINGS_INITIAL_WINDOW_SIZE increase pokes waiters":
+    client := offline_client(connection_from_frames(bytes.empty()))
+    stream := client.open_stream_with_fields([hpack.header_field(":method", "POST"), hpack.header_field(":scheme", "http"), hpack.header_field(":authority", "localhost"), hpack.header_field(":path", "/")], false, false)!
+    # Exhaust stream send window to 0, then grow via SETTINGS_INITIAL_WINDOW_SIZE
+    mut drained := 0
+    while true:
+        g := client.reserve_send(stream.id, DEFAULT_INITIAL_WINDOW)
+        if g <= 0:
+            break
+        drained += g
+    assert_eq(drained, DEFAULT_INITIAL_WINDOW)
+    assert(apply_settings(client, [frames.setting(SETTINGS_INITIAL_WINDOW_SIZE, DEFAULT_INITIAL_WINDOW + 1024)])!)
+    # Credit channel must already have a poke buffered
+    assert(client.await_credit(stream.id))
+    # Now RST_STREAM must close credit so await_credit returns false immediately
+    mut accums: Map[Int, UnaryAccum] := {}
+    assert(handle_frame(client, frames.rst_stream_frame(stream.id, frames.ERROR_CANCEL)!, accums)!)
+    assert(not client.await_credit(stream.id))
+    stream.finish()

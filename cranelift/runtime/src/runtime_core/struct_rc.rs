@@ -2,21 +2,39 @@
 //! cycle-collector hooks). Weak references and striped weak-field locks live in
 //! `struct_weak.rs`.
 
-use super::pool::{struct_pool_return, struct_pool_take};
+use super::pool::{struct_pool_return, struct_pool_take_raw};
 use super::pith_layout;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+#[cold]
+#[inline(never)]
+fn struct_invalid_layout_exit() -> ! {
+    eprintln!("pith runtime error: invalid allocation layout");
+    // panic-guard: struct byte size overflows usize.
+    std::process::exit(1);
+}
+
+#[cold]
+#[inline(never)]
+fn struct_alloc_cold(total: usize) -> *mut u8 {
+    let layout = pith_layout(total, 8);
+    // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
+    let allocated = unsafe { std::alloc::alloc_zeroed(layout) };
+    if allocated.is_null() {
+        eprintln!("pith runtime error: allocation failed");
+        // panic-guard: out of memory.
+        std::process::exit(1);
+    }
+    allocated
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
-    use std::alloc::alloc_zeroed;
-
     if crate::switches::any(crate::switches::PERF_STATS | crate::switches::ALLOC_SITES) {
         struct_alloc_diagnostics(num_fields);
     }
     let Some(size) = (num_fields.max(0) as usize).checked_mul(8) else {
-        eprintln!("pith runtime error: invalid allocation layout");
-        // panic-guard: struct byte size overflows usize.
-        std::process::exit(1);
+        struct_invalid_layout_exit();
     };
     if size == 0 {
         return 0;
@@ -34,31 +52,28 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     // whether the target is still alive. dtor is a compiled destructor's
     // address (0 = none).
     let Some(total) = size.checked_add(STRUCT_HEADER) else {
-        eprintln!("pith runtime error: invalid allocation layout");
-        // panic-guard: struct total allocation size overflows usize.
-        std::process::exit(1);
+        struct_invalid_layout_exit();
     };
-    let base = struct_pool_take(total);
-    let base = if base.is_null() {
-        let layout = pith_layout(total, 8);
-        // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
-        let allocated = unsafe { alloc_zeroed(layout) };
-        if allocated.is_null() {
-            eprintln!("pith runtime error: allocation failed");
-            // panic-guard: out of memory.
-            std::process::exit(1);
-        }
-        allocated
+    let pooled = struct_pool_take_raw(total);
+    let base = if !pooled.is_null() {
+        // Zero only the field slots; the 32-byte header is fully initialized
+        // below without double-zeroing it.
+        // SAFETY: `pooled` is an unowned recycled allocation of `total = STRUCT_HEADER + size` bytes.
+        unsafe { std::ptr::write_bytes(pooled.add(STRUCT_HEADER), 0, size) };
+        pooled
     } else {
-        base
+        struct_alloc_cold(total)
     };
-    // SAFETY: `base` is a freshly zeroed 8-aligned allocation of `total >= STRUCT_HEADER` bytes.
+    // SAFETY: `base` is an 8-aligned allocation of `total >= STRUCT_HEADER` bytes
+    // whose field bytes `[STRUCT_HEADER..total]` are already zeroed.
     let ptr = unsafe {
         (base as *mut u32).write(STRUCT_MAGIC);
         (base.add(STRUCT_OFF_STRONG) as *mut u32).write(1);
         // the implicit weak unit the strong refs hold together
         (base.add(STRUCT_OFF_WEAK) as *mut u32).write(1);
+        (base.add(STRUCT_OFF_DEAD) as *mut u32).write(0);
         (base.add(STRUCT_OFF_SIZE) as *mut u64).write(size as u64);
+        (base.add(STRUCT_OFF_DTOR) as *mut u64).write(0);
         base.add(STRUCT_HEADER) as i64
     };
     crate::share::note_owner(ptr);
@@ -197,9 +212,11 @@ impl StructHeader {
     /// the header. The caller frees the header after the `&StructHeader` borrow
     /// ends so magic scrubbing and deallocation never alias a live reference.
     #[inline(always)]
-    pub(super) fn drop_weak_count(&self, ptr: i64, switches: u8) -> bool {
+    pub(super) fn drop_weak_count_for<const HOOKED: bool>(&self, ptr: i64, switches: u8) -> bool {
         if self.is_local(switches) {
-            crate::share::check_local(switches, ptr, "weak release");
+            if HOOKED {
+                crate::share::check_local(switches, ptr, "weak release");
+            }
             return count_down(&self.weak, true) == 1;
         }
         // a count of one is ours alone: a new weak reference is made only from a
@@ -214,13 +231,18 @@ impl StructHeader {
         }
         true
     }
+
+    #[inline(always)]
+    pub(super) fn drop_weak_count(&self, ptr: i64, switches: u8) -> bool {
+        self.drop_weak_count_for::<true>(ptr, switches)
+    }
 }
 
 /// Validate `ptr` as a struct handle for `op` and borrow its header for the
 /// duration of `f`. A count path that already knows quarantine is off passes
 /// `REPORT = false` and skips the freed-magic test.
 #[inline(always)]
-unsafe fn with_struct_header_for<const REPORT: bool, R>(
+pub(super) unsafe fn with_struct_header_for<const REPORT: bool, R>(
     ptr: i64,
     op: crate::quarantine::Op,
     f: impl FnOnce(&StructHeader) -> R,
@@ -293,7 +315,7 @@ unsafe fn struct_free_header_quarantined(ptr: i64) {
 }
 
 #[inline(always)]
-unsafe fn free_struct_header_if<const HOOKED: bool>(ptr: i64, switches: u8) {
+pub(super) unsafe fn free_struct_header_if<const HOOKED: bool>(ptr: i64, switches: u8) {
     if HOOKED {
         // SAFETY: Preconditions forwarded from caller.
         unsafe { struct_free_header_for(ptr, switches) };

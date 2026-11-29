@@ -152,14 +152,6 @@ thread_local! {
     /// `worker_loop` and never by a thread that only poses as a worker.
     static CACHE_OWNER: Cell<Option<usize>> = const { Cell::new(None) };
 
-    /// raw pointer to the `tls` map of the task this worker is currently
-    /// resuming, or null when no green task is running on this thread (between
-    /// tasks, or on a non-worker thread). set immediately before `resume` and
-    /// restored immediately after, both inside `run_task`. the runtime's
-    /// `threadlocal` FFI reads it (via `current_task_tls`) to route accesses to
-    /// the running task's own storage instead of the shared per-OS-thread map.
-    static CURRENT_TLS: Cell<*mut TlsMap> = const { Cell::new(ptr::null_mut()) };
-
     /// the id of the green task running on this thread, or `None` between
     /// tasks and on any other thread. installed around `resume` in
     /// `run_task`. a blocking primitive reads it (via `current_task`) to
@@ -263,24 +255,24 @@ fn set_current_worker(index: Option<usize>) {
 }
 
 /// install a task's identity on this thread for the duration of a resume,
-/// returning what was there before. the two cells are always written
-/// together, which is what lets `pith_tls_get_or_init` take the per-task map
-/// branch for every green task: a coroutine never runs with `CURRENT_TASK`
-/// set and `CURRENT_TLS` null.
+/// returning what was there before. `CURRENT_TASK` and `ACTIVE_TLS` are always
+/// swapped together so `pith_tls_get_or_init*` reads the active map in a single
+/// TLS load while `current_task_tls` distinguishes a green task's map from an
+/// OS thread's `TLS_GLOBALS`.
 #[inline]
 fn swap_task_identity(
     task: Option<TaskId>,
     tls: *mut TlsMap,
 ) -> (Option<TaskId>, *mut TlsMap) {
     let prev_task = CURRENT_TASK.with(|c| c.replace(task));
-    let prev_tls = CURRENT_TLS.with(|c| c.replace(tls));
+    let prev_tls = crate::runtime_core::tls::swap_active_tls(tls);
     (prev_task, prev_tls)
 }
 
 /// the `tls` map of the green task currently running on this thread, or `None`
-/// when no green task is active here. the runtime's `threadlocal` FFI consults
-/// this so that, under the green backend, each task reads and writes its own
-/// thread-local globals rather than sharing the worker OS thread's map.
+/// when no green task is active here. the runtime's `threadlocal` slow path
+/// and failure isolation consult this so that, under the green backend, each
+/// task uses its own storage rather than sharing the worker OS thread's map.
 ///
 /// the returned pointer is task-owned: it targets the map in the task's
 /// `SyncBlock`, which never moves and which only the running task touches.
@@ -290,7 +282,10 @@ fn swap_task_identity(
 #[cfg_attr(any(pith_asan, pith_tsan), inline(never))]
 #[cfg_attr(not(any(pith_asan, pith_tsan)), inline)]
 pub(crate) fn current_task_tls() -> Option<*mut TlsMap> {
-    let ptr = CURRENT_TLS.with(|c| c.get());
+    if CURRENT_TASK.with(|c| c.get()).is_none() {
+        return None;
+    }
+    let ptr = crate::runtime_core::tls::active_tls_map();
     if ptr.is_null() {
         None
     } else {
@@ -319,8 +314,10 @@ fn scheduler() -> &'static Scheduler {
             .map(|_| Worker {
                 local: StealQueue::default(),
                 pinned: Mutex::new(PinnedQueue::default()),
+                pinned_total: AtomicUsize::new(0),
                 pinned_fifo: AtomicUsize::new(0),
                 deferred: Mutex::new(VecDeque::new()),
+                deferred_len: AtomicUsize::new(0),
                 cache: OwnerOnly::default(),
                 parked: AtomicBool::new(false),
                 search_token: AtomicBool::new(false),
@@ -460,6 +457,24 @@ pub(crate) fn green_await(task_handle: i64) -> i64 {
         return 0;
     };
     let me = current_task();
+    // An OS-thread awaiter (`main` awaiting short fan-out or churn tasks) can
+    // often observe completion within `PARK_SPIN` (10us) without paying a
+    // condvar/futex round-trip on both threads. Paced with 32-pause bursts so
+    // the spin does not hammer the `SyncBlock` cache line while the worker runs.
+    if me.is_none() && !block.join_done.load(AtomicOrdering::Acquire) {
+        let deadline = Instant::now() + PARK_SPIN;
+        loop {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            if block.join_done.load(AtomicOrdering::Acquire) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
     let mut join = lock_join(&block.join);
     loop {
         if !join.holds(generation) {

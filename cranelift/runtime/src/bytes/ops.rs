@@ -138,7 +138,13 @@ pub unsafe extern "C" fn pith_store_u64(ptr: i64, off: i64, value: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_from_raw(ptr: i64, len: i64) -> i64 {
     if len <= 0 {
-        return crate::pith_copy_bytes_to_cstring(&[]) as i64;
+        return crate::pith_cstring_empty() as i64;
+    }
+    if len == 1 {
+        // SAFETY: Caller guarantees 1 byte at `ptr` is readable.
+        let b = unsafe { *(ptr as *const u8) };
+        // SAFETY: `pith_chr_cstr` returns a static 1-byte string.
+        return unsafe { crate::pith_chr_cstr(b as i64) as i64 };
     }
     // SAFETY: Caller guarantees `len` bytes at `ptr` are readable.
     let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
@@ -166,14 +172,28 @@ pub unsafe extern "C" fn pith_bytes_get(handle: i64, idx: i64) -> i64 {
     unsafe { with_bytes(handle, |data| bytes_get_impl(data, idx)) }.unwrap_or(0)
 }
 
+#[cold]
+#[inline(never)]
+fn bytes_index_oob_fail(idx: i64, len: i64) -> ! {
+    crate::failure::fail(format!(
+        "bytes index out of bounds: {} for bytes of length {}",
+        idx, len
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_bytes_handle_exit() -> ! {
+    eprintln!("pith runtime error: bytes indexing on invalid bytes handle");
+    // panic-guard: strict bytes indexing on an invalid handle is a program bug with no value to return.
+    std::process::exit(1)
+}
+
 #[inline(always)]
 fn bytes_get_strict_impl(data: &[u8], idx: i64) -> i64 {
     let len = data.len() as i64;
     if idx < 0 || idx >= len {
-        crate::failure::fail(format!(
-            "bytes index out of bounds: {} for bytes of length {}",
-            idx, len
-        ));
+        bytes_index_oob_fail(idx, len);
     }
     data[idx as usize] as i64
 }
@@ -183,12 +203,10 @@ fn bytes_get_strict_impl(data: &[u8], idx: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_bytes_get_strict(handle: i64, idx: i64) -> i64 {
     // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
-    let Some(byte) = (unsafe { with_bytes(handle, |data| bytes_get_strict_impl(data, idx)) }) else {
-        eprintln!("pith runtime error: bytes indexing on invalid bytes handle");
-        // panic-guard: strict bytes indexing on an invalid handle is a program bug with no value to return.
-        std::process::exit(1);
-    };
-    byte
+    match unsafe { with_bytes(handle, |data| bytes_get_strict_impl(data, idx)) } {
+        Some(byte) => byte,
+        None => invalid_bytes_handle_exit(),
+    }
 }
 
 enum SliceOutcome {

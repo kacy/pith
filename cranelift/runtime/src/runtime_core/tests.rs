@@ -639,3 +639,75 @@ fn recycled_closure_clears_tags_without_zeroing_env() {
         pith_struct_release(s);
     }
 }
+
+#[test]
+fn one_byte_string_ops_return_static_char_and_empty_slices_return_static_empty() {
+    unsafe {
+        let s = pith_copy_bytes_to_cstring(b"abc");
+        let c0 = string::pith_cstring_char_at(s, 0);
+        let c1 = string::pith_cstring_char_at_strict(s, 1);
+        let sub1 = string::pith_cstring_substring(s, 2, 3);
+        let sub0 = string::pith_cstring_substring(s, 1, 1);
+
+        assert_eq!(c0 as *const i8, pith_chr_cstr(b'a' as i64));
+        assert_eq!(c1 as *const i8, pith_chr_cstr(b'b' as i64));
+        assert_eq!(sub1 as *const i8, pith_chr_cstr(b'c' as i64));
+        assert_eq!(sub0 as *const i8, pith_cstring_empty());
+        assert!(cstring_base(c0).is_none());
+        assert!(cstring_base(c1).is_none());
+        assert!(cstring_base(sub1).is_none());
+        assert!(cstring_base(sub0).is_none());
+
+        // Retaining/releasing static results must be harmless no-ops.
+        for ptr in [c0, c1, sub1, sub0] {
+            pith_cstring_retain(ptr);
+            pith_cstring_release(ptr);
+            pith_cstring_release(ptr);
+        }
+        pith_cstring_release(s);
+    }
+}
+
+#[test]
+fn central_pool_transfers_closures_and_lists_across_threads() {
+    use crate::collections::list::{
+        pith_list_len, pith_list_new_default, pith_list_push_value, pith_list_release_handle,
+    };
+
+    // Producer allocates closures and lists; a consumer thread releases them
+    // (exceeding one batch so central donation triggers), then producer allocates
+    // again and verifies every recycled handle works cleanly.
+    const N: usize = 160;
+    let closures: Vec<i64> = (0..N).map(|i| pith_closure_new(i as i64 + 1)).collect();
+    let lists: Vec<i64> = (0..N)
+        .map(|i| unsafe {
+            let l = pith_list_new_default();
+            pith_list_push_value(l, i as i64);
+            l.ptr as i64
+        })
+        .collect();
+
+    let consumer = std::thread::spawn(move || unsafe {
+        for h in closures {
+            pith_closure_release(h);
+        }
+        for h in lists {
+            pith_list_release_handle(h);
+        }
+    });
+    consumer.join().unwrap();
+
+    unsafe {
+        for i in 0..N {
+            let c = pith_closure_new(1000 + i as i64);
+            assert_eq!(pith_closure_get_fn(c), 1000 + i as i64);
+            pith_closure_release(c);
+
+            let l = pith_list_new_default();
+            assert_eq!(pith_list_len(l), 0);
+            pith_list_push_value(l, 42);
+            assert_eq!(pith_list_len(l), 1);
+            pith_list_release_handle(l.ptr as i64);
+        }
+    }
+}

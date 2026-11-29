@@ -67,6 +67,9 @@ pub(super) struct Worker {
     /// slot before refilling it, so displacement alone never fires for it). one
     /// mutex covers both so the displace-and-push is a single atomic step.
     pub(super) pinned: Mutex<PinnedQueue>,
+    /// total tasks in `pinned` (`next` + `queue.len()`), mirrored so `find_work`
+    /// and `has_any_work` skip locking `pinned` when it is empty.
+    pub(super) pinned_total: AtomicUsize,
     /// the length of `pinned`'s fifo, mirrored so an idle peer can pass over a
     /// worker with nothing to steal without taking its lock.
     pub(super) pinned_fifo: AtomicUsize,
@@ -77,6 +80,9 @@ pub(super) struct Worker {
     /// re-selected, right back into the loop that got it preempted. only the
     /// owner drains it; `steal_pinned` never looks here.
     pub(super) deferred: Mutex<VecDeque<TaskId>>,
+    /// length of `deferred`, mirrored so `pop_deferred` and `has_any_work`
+    /// skip locking `deferred` when it is empty.
+    pub(super) deferred_len: AtomicUsize,
     /// free stacks and task ids for this worker's own use (see
     /// `with_own_cache`).
     pub(super) cache: OwnerOnly<WorkerCache>,
@@ -182,11 +188,17 @@ pub(super) fn find_work(
     }
 
     // pinned first: these are woken tasks this worker must resume itself.
-    {
-        let worker = &sched.workers[index];
+    let worker = &sched.workers[index];
+    if worker.pinned_total.load(AtomicOrdering::Acquire) != 0 {
         let mut pinned = crate::sync::lock(&worker.pinned);
-        if let Some(id) = pinned.pop() {
-            worker.pinned_fifo.store(pinned.queue.len(), AtomicOrdering::Relaxed);
+        let popped = pinned.pop();
+        worker
+            .pinned_total
+            .store(pinned.total_len(), AtomicOrdering::Release);
+        worker
+            .pinned_fifo
+            .store(pinned.queue.len(), AtomicOrdering::Relaxed);
+        if let Some(id) = popped {
             return Some(id);
         }
     }
@@ -315,7 +327,12 @@ pub(super) fn steal_pinned(victim: usize, thief: usize, watch: &mut PinWatch) ->
     let id = {
         let mut pinned = crate::sync::lock(&worker.pinned);
         let id = pinned.queue.pop_front()?;
-        worker.pinned_fifo.store(pinned.queue.len(), AtomicOrdering::Relaxed);
+        worker
+            .pinned_total
+            .store(pinned.total_len(), AtomicOrdering::Release);
+        worker
+            .pinned_fifo
+            .store(pinned.queue.len(), AtomicOrdering::Relaxed);
         id
     };
     if let Some(block) = sync_block(id) {
@@ -338,7 +355,16 @@ pub(super) fn steal_pinned(victim: usize, thief: usize, watch: &mut PinWatch) ->
 
 /// take the oldest preempted task off worker `index`'s deferred queue.
 pub(super) fn pop_deferred(index: usize) -> Option<TaskId> {
-    crate::sync::lock(&scheduler().workers[index].deferred).pop_front()
+    let worker = &scheduler().workers[index];
+    if worker.deferred_len.load(AtomicOrdering::Acquire) == 0 {
+        return None;
+    }
+    let mut deferred = crate::sync::lock(&worker.deferred);
+    let id = deferred.pop_front();
+    worker
+        .deferred_len
+        .store(deferred.len(), AtomicOrdering::Release);
+    id
 }
 
 /// cheap per-thread rotating start index for steal victim selection. it needs
@@ -447,8 +473,9 @@ pub(super) fn spin_for_work(index: usize) -> bool {
 /// pass through `find_work` before it parks.
 pub(super) fn has_any_work(index: usize) -> bool {
     let sched = scheduler();
+    let worker = &sched.workers[index];
     // own pinned first: the woken work this worker must resume itself.
-    if !crate::sync::lock(&sched.workers[index].pinned).is_empty() {
+    if worker.pinned_total.load(AtomicOrdering::SeqCst) != 0 {
         return true;
     }
     // the injector and any worker's local queue are stealable (own or a
@@ -458,7 +485,7 @@ pub(super) fn has_any_work(index: usize) -> bool {
     }
     // own deferred (preempted) work is reachable only by this worker, so like the
     // pinned queue it must count here or the worker would park on a task it owns.
-    !crate::sync::lock(&sched.workers[index].deferred).is_empty()
+    worker.deferred_len.load(AtomicOrdering::SeqCst) != 0
 }
 
 /// the worker thread body: take work, run it, park when there is none.

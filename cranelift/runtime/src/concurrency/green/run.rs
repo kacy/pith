@@ -67,6 +67,7 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
         let mut join = lock_join(&block.join);
         join.done = true;
         join.result = result;
+        block.join_done.store(true, AtomicOrdering::Release);
         if join.blocked > 0 {
             block.joined.notify_all();
         }

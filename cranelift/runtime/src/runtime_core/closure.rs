@@ -1,7 +1,7 @@
 //! Heap- and stack-allocated closure environments (`PithClosure`).
 
 use super::cstring::pith_cstring_release;
-use super::pool::{closure_pool_take, pool_slot, struct_pool_enabled};
+use super::pool::{closure_pool_return, closure_pool_take};
 use super::struct_rc::pith_struct_release;
 use super::struct_weak::pith_struct_weak_release;
 use crate::child_kind::{
@@ -342,12 +342,8 @@ unsafe fn closure_free_shell(handle: i64) {
     if unsafe { crate::quarantine::bury(ptr as *mut u8, size, ptr as *mut u32, crate::quarantine::Kind::Closure) } {
         return;
     }
-    if struct_pool_enabled() {
-        let slot = pool_slot();
-        // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-        if !slot.is_null() && unsafe { (*slot).try_push_closure(ptr as *mut u8) } {
-            return;
-        }
+    if closure_pool_return(ptr as *mut u8) {
+        return;
     }
     // SAFETY: `ptr` was originally allocated via `Box::new(PithClosure { .. })`.
     unsafe { std::alloc::dealloc(ptr as *mut u8, std::alloc::Layout::new::<PithClosure>()) };

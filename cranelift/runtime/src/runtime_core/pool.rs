@@ -1,6 +1,69 @@
-//! Per-thread recyclable freelists for small structs and closure shells.
+//! Per-thread recyclable freelists for small structs, closure shells, and list
+//! shells, backed by bounded central batch transfer pools so producer-consumer
+//! workloads (`main` spawning closures/structs that workers free) recycle
+//! instead of starving into cross-thread `malloc`/`free`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+struct RawBatch(Vec<*mut u8>);
+// SAFETY: Pointers in a `RawBatch` are unowned, exclusively held heap
+// allocations with their magic scrubbed; moving ownership across threads is
+// identical to moving a `Box`.
+unsafe impl Send for RawBatch {}
+
+struct CentralBatches {
+    batches: Mutex<Vec<RawBatch>>,
+    len: AtomicUsize,
+}
+
+impl CentralBatches {
+    const fn new() -> Self {
+        CentralBatches {
+            batches: Mutex::new(Vec::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn approx_len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_batch(&self) -> Option<Vec<*mut u8>> {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut guard = crate::sync::lock(&self.batches);
+        let batch = guard.pop().map(|b| b.0);
+        self.len.store(guard.len(), Ordering::Relaxed);
+        batch
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_from(
+        &self,
+        local: &mut Vec<*mut u8>,
+        batch_size: usize,
+        max_batches: usize,
+    ) -> bool {
+        if self.len.load(Ordering::Relaxed) >= max_batches || local.len() < batch_size {
+            return false;
+        }
+        let mut guard = crate::sync::lock(&self.batches);
+        if guard.len() >= max_batches {
+            return false;
+        }
+        let split_at = local.len() - batch_size;
+        let batch = local.split_off(split_at);
+        guard.push(RawBatch(batch));
+        self.len.store(guard.len(), Ordering::Relaxed);
+        true
+    }
+}
 
 // A dead closure's block, kept for the next construction. Fixed size, so a
 // single stack rather than the struct pool's size buckets, and a stack of its
@@ -9,6 +72,11 @@ use std::sync::atomic::Ordering;
 // with it off every block goes back to the allocator, which is what lets
 // valgrind see a use after free.
 pub(super) const CLOSURE_POOL_CAP: usize = 512;
+const CLOSURE_BATCH: usize = 64;
+const CENTRAL_CLOSURE_MAX_BATCHES: usize = 64;
+const CENTRAL_LOW_WATER: usize = 4;
+
+static CENTRAL_CLOSURES: CentralBatches = CentralBatches::new();
 
 pub(super) fn closure_pool_take() -> *mut u8 {
     if !struct_pool_enabled() {
@@ -19,24 +87,146 @@ pub(super) fn closure_pool_take() -> *mut u8 {
         return std::ptr::null_mut();
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    unsafe { (*slot).closures.pop() }.unwrap_or(std::ptr::null_mut())
+    let slot_ref = unsafe { &mut *slot };
+    if let Some(ptr) = slot_ref.closures.pop() {
+        return ptr;
+    }
+    if CENTRAL_CLOSURES.approx_len() != 0 {
+        if let Some(mut batch) = CENTRAL_CLOSURES.pop_batch() {
+            if let Some(ptr) = batch.pop() {
+                slot_ref.closures.extend(batch);
+                return ptr;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub(super) fn closure_pool_return(ptr: *mut u8) -> bool {
+    if !struct_pool_enabled() {
+        return false;
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return false;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    // Donate a batch proactively when central is running dry so a producer
+    // thread (`main` in fan-out workloads) starts recycling immediately.
+    if slot_ref.closures.len() >= CLOSURE_BATCH && CENTRAL_CLOSURES.approx_len() < CENTRAL_LOW_WATER
+    {
+        CENTRAL_CLOSURES.spill_from(
+            &mut slot_ref.closures,
+            CLOSURE_BATCH,
+            CENTRAL_CLOSURE_MAX_BATCHES,
+        );
+    }
+    if slot_ref.closures.len() < CLOSURE_POOL_CAP {
+        slot_ref.closures.push(ptr);
+        return true;
+    }
+    if CENTRAL_CLOSURES.spill_from(
+        &mut slot_ref.closures,
+        CLOSURE_BATCH,
+        CENTRAL_CLOSURE_MAX_BATCHES,
+    ) {
+        slot_ref.closures.push(ptr);
+        return true;
+    }
+    false
+}
+
+// Recycled `ListImpl` shells (96 bytes each). Short-lived lists (e.g., JSON
+// object/array walks) allocate and drop shells constantly; keeping a dedicated
+// fixed-size pool mirrors closures and honours `PITH_STRUCT_FREELIST=0`.
+pub(super) const LIST_POOL_CAP: usize = 512;
+const LIST_BATCH: usize = 64;
+const CENTRAL_LIST_MAX_BATCHES: usize = 32;
+
+static CENTRAL_LISTS: CentralBatches = CentralBatches::new();
+
+pub(crate) fn list_pool_take() -> *mut u8 {
+    if !struct_pool_enabled() {
+        return std::ptr::null_mut();
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if let Some(ptr) = slot_ref.lists.pop() {
+        return ptr;
+    }
+    if CENTRAL_LISTS.approx_len() != 0 {
+        if let Some(mut batch) = CENTRAL_LISTS.pop_batch() {
+            if let Some(ptr) = batch.pop() {
+                slot_ref.lists.extend(batch);
+                return ptr;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+pub(crate) fn list_pool_return(ptr: *mut u8) -> bool {
+    if !struct_pool_enabled() {
+        return false;
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return false;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if slot_ref.lists.len() < LIST_POOL_CAP {
+        slot_ref.lists.push(ptr);
+        return true;
+    }
+    list_pool_spill_full(slot_ref, ptr)
+}
+
+#[cold]
+#[inline(never)]
+fn list_pool_spill_full(slot_ref: &mut PoolSlot, ptr: *mut u8) -> bool {
+    if CENTRAL_LISTS.approx_len() >= CENTRAL_LIST_MAX_BATCHES {
+        return false;
+    }
+    let mut guard = crate::sync::lock(&CENTRAL_LISTS.batches);
+    if guard.len() >= CENTRAL_LIST_MAX_BATCHES {
+        return false;
+    }
+    let split_at = slot_ref.lists.len().saturating_sub(LIST_BATCH);
+    let batch = slot_ref.lists.split_off(split_at);
+    guard.push(RawBatch(batch));
+    CENTRAL_LISTS.len.store(guard.len(), Ordering::Relaxed);
+    drop(guard);
+    slot_ref.lists.push(ptr);
+    true
 }
 
 // Small structs are allocated and freed constantly (the result box built for
 // every `T!` return is the worst offender), and the malloc/free round-trip for
 // each one shows up plainly in profiles. These keep a per-thread freelist of
 // dead blocks, bucketed by total byte size, so a fresh struct of a common size
-// reuses a recycled block instead of hitting the global allocator. A reused
-// block is re-zeroed, so it is indistinguishable from an alloc_zeroed one.
+// reuses a recycled block instead of hitting the global allocator.
 //
 // Per-thread means no locking and no cross-thread races on the fast path: a
-// block freed on another thread simply lands in that thread's pool.
+// block freed on another thread simply lands in that thread's pool, and spills
+// in batches to `CENTRAL_STRUCTS` when a bucket fills up.
 //
 // The pool is disabled when PITH_STRUCT_FREELIST=0 so `make memcheck` runs see
 // every real free: valgrind can only track use-after-free if the block is
 // actually handed back to the allocator.
 pub(super) const STRUCT_POOL_MAX_TOTAL: usize = 256; // total bytes incl the 32-byte header
+pub(super) const STRUCT_POOL_BUCKETS: usize = STRUCT_POOL_MAX_TOTAL / 8 + 1;
 pub(super) const STRUCT_POOL_CAP: usize = 512; // max retained blocks per size bucket
+const STRUCT_BATCH: usize = 32;
+const CENTRAL_STRUCT_MAX_BATCHES: usize = 8;
+
+static CENTRAL_STRUCTS: [CentralBatches; STRUCT_POOL_BUCKETS] =
+    [const { CentralBatches::new() }; STRUCT_POOL_BUCKETS];
 
 /// What one pool slot may hold in recycled struct blocks, in bytes.
 ///
@@ -54,8 +244,8 @@ pub(super) fn struct_pool_enabled() -> bool {
     crate::switches::any(crate::switches::STRUCT_POOL)
 }
 
-/// The recycled blocks one thread is using: struct blocks by size bucket, and
-/// closure shells as a single stack. Both pools live in one slot so a thread
+/// The recycled blocks one thread is using: struct blocks by size bucket,
+/// closure shells, and list shells. All pools live in one slot so a thread
 /// adopts once.
 ///
 /// A slot is owned by one thread at a time and is **released at thread exit,
@@ -74,42 +264,89 @@ pub(super) struct PoolSlot {
     /// bytes held across every struct bucket, against STRUCT_POOL_MAX_BYTES.
     struct_bytes: usize,
     closures: Vec<*mut u8>,
+    lists: Vec<*mut u8>,
     owned: std::sync::atomic::AtomicBool,
 }
 
 impl PoolSlot {
     #[inline(always)]
-    pub(super) fn try_push_closure(&mut self, ptr: *mut u8) -> bool {
-        if self.closures.len() < CLOSURE_POOL_CAP {
-            self.closures.push(ptr);
-            true
-        } else {
-            false
+    fn pop_struct(&mut self, bucket: usize, total: usize) -> Option<*mut u8> {
+        if let Some(stack) = self.struct_buckets.get_mut(bucket) {
+            if let Some(ptr) = stack.pop() {
+                self.struct_bytes -= total;
+                return Some(ptr);
+            }
         }
+        if CENTRAL_STRUCTS[bucket].approx_len() != 0 {
+            return self.refill_struct_bucket(bucket, total);
+        }
+        None
     }
 
-    #[inline(always)]
-    fn pop_struct(&mut self, bucket: usize, total: usize) -> Option<*mut u8> {
-        let ptr = self.struct_buckets.get_mut(bucket)?.pop()?;
-        self.struct_bytes -= total;
+    #[cold]
+    #[inline(never)]
+    fn refill_struct_bucket(&mut self, bucket: usize, total: usize) -> Option<*mut u8> {
+        let mut batch = CENTRAL_STRUCTS[bucket].pop_batch()?;
+        let ptr = batch.pop()?;
+        if !batch.is_empty() {
+            if self.struct_buckets.len() <= bucket {
+                self.struct_buckets.resize(bucket + 1, Vec::new());
+            }
+            let added = batch.len() * total;
+            self.struct_buckets[bucket].extend(batch);
+            self.struct_bytes += added;
+        }
         Some(ptr)
     }
 
     #[inline(always)]
     fn push_struct(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
         if self.struct_bytes + total > STRUCT_POOL_MAX_BYTES {
-            return false;
+            return self.spill_struct_bucket(bucket, base, total);
         }
         if self.struct_buckets.len() <= bucket {
             self.struct_buckets.resize(bucket + 1, Vec::new());
         }
         let stack = &mut self.struct_buckets[bucket];
         if stack.len() >= STRUCT_POOL_CAP {
-            return false;
+            return self.spill_struct_bucket(bucket, base, total);
         }
         stack.push(base);
         self.struct_bytes += total;
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_struct_bucket(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
+        let central = &CENTRAL_STRUCTS[bucket];
+        if central.approx_len() >= CENTRAL_STRUCT_MAX_BATCHES {
+            return false;
+        }
+        let Some(stack) = self.struct_buckets.get_mut(bucket) else {
+            return false;
+        };
+        if stack.len() < STRUCT_BATCH {
+            return false;
+        }
+        let mut guard = crate::sync::lock(&central.batches);
+        if guard.len() >= CENTRAL_STRUCT_MAX_BATCHES {
+            return false;
+        }
+        let split_at = stack.len() - STRUCT_BATCH;
+        let batch = stack.split_off(split_at);
+        let freed_bytes = batch.len() * total;
+        guard.push(RawBatch(batch));
+        central.len.store(guard.len(), Ordering::Relaxed);
+        drop(guard);
+        self.struct_bytes -= freed_bytes;
+        if self.struct_bytes + total <= STRUCT_POOL_MAX_BYTES && stack.len() < STRUCT_POOL_CAP {
+            stack.push(base);
+            self.struct_bytes += total;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -187,6 +424,7 @@ fn adopt_pool_slot() -> *mut PoolSlot {
         struct_buckets: Vec::new(),
         struct_bytes: 0,
         closures: Vec::new(),
+        lists: Vec::new(),
         owned: std::sync::atomic::AtomicBool::new(true),
     }));
     registry.slots.push(slot);
@@ -243,9 +481,10 @@ pub(super) fn struct_pool_bucket(total: usize) -> Option<usize> {
     Some(total / 8)
 }
 
-/// Reuse a recycled block of exactly `total` bytes, re-zeroed like alloc_zeroed.
-/// Returns null on a pool miss (the caller then allocates fresh).
-pub(super) fn struct_pool_take(total: usize) -> *mut u8 {
+/// Reuse a recycled block of exactly `total` bytes WITHOUT zeroing it; caller
+/// initializes the header and zeroes the field bytes. Returns null on miss.
+#[inline]
+pub(super) fn struct_pool_take_raw(total: usize) -> *mut u8 {
     if !struct_pool_enabled() {
         return std::ptr::null_mut();
     }
@@ -257,12 +496,7 @@ pub(super) fn struct_pool_take(total: usize) -> *mut u8 {
         return std::ptr::null_mut();
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let Some(ptr) = (unsafe { (*slot).pop_struct(bucket, total) }) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `ptr` is an unowned recycled struct allocation of exactly `total` bytes.
-    unsafe { std::ptr::write_bytes(ptr, 0, total) };
-    ptr
+    unsafe { (*slot).pop_struct(bucket, total) }.unwrap_or(std::ptr::null_mut())
 }
 
 /// Hand a dead block back to this thread's pool. Returns false (caller should

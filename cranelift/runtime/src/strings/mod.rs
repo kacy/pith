@@ -86,6 +86,8 @@ fn splits_a_character(bytes: &[u8], index: usize) -> bool {
 
 /// Abort with a diagnostic naming the cut that would have corrupted a
 /// character.
+#[cold]
+#[inline(never)]
 fn report_split(bytes: &[u8], index: usize, start: i64, end: i64) -> ! {
     let mut lead = index;
     while lead > 0 && (bytes[lead] & 0xC0) == 0x80 {
@@ -136,6 +138,10 @@ fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
     if hi - lo == 0 {
         return crate::pith_cstring_empty();
     }
+    if hi - lo == 1 {
+        // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
+        return unsafe { crate::pith_chr_cstr(bytes[lo] as i64) };
+    }
 
     crate::pith_copy_bytes_to_cstring(&bytes[lo..hi])
 }
@@ -176,8 +182,16 @@ fn split_impl(s_slice: &[u8], delim_slice: &[u8], keep_empty: bool) -> PithList 
         if !keep_empty && part.is_empty() {
             return;
         }
-        // the fresh part's one count moves into the list
-        let part_ptr = crate::pith_copy_bytes_to_cstring(part);
+        // the fresh part's one count moves into the list (static 0/1-byte
+        // parts carry CSTRING_STATIC_MAGIC, so retain/release are no-ops).
+        let part_ptr = if part.is_empty() {
+            crate::pith_cstring_empty()
+        } else if part.len() == 1 {
+            // SAFETY: `pith_chr_cstr` returns a static 1-byte string.
+            unsafe { crate::pith_chr_cstr(part[0] as i64) }
+        } else {
+            crate::pith_copy_bytes_to_cstring(part)
+        };
         // SAFETY: `list` is freshly allocated and `part_ptr` transfers its single count.
         unsafe { pith_list_push_value_owned(list, part_ptr as i64) };
     };
@@ -237,7 +251,15 @@ fn trim_impl(slice: &[u8]) -> *mut i8 {
         end -= 1;
     }
 
-    crate::pith_copy_bytes_to_cstring(&slice[start..end])
+    let trimmed = &slice[start..end];
+    if trimmed.is_empty() {
+        return crate::pith_cstring_empty();
+    }
+    if trimmed.len() == 1 {
+        // SAFETY: `pith_chr_cstr` returns a static 1-byte string.
+        return unsafe { crate::pith_chr_cstr(trimmed[0] as i64) };
+    }
+    crate::pith_copy_bytes_to_cstring(trimmed)
 }
 
 /// Trim ASCII whitespace from both ends of a C string.
@@ -247,16 +269,34 @@ pub unsafe extern "C" fn pith_cstring_trim(s: *const i8) -> *mut i8 {
     unsafe { with_cstr_bytes(s, trim_impl) }.unwrap_or(std::ptr::null_mut())
 }
 
+#[cold]
+#[inline(never)]
+fn string_index_oob_fail(index: i64, len: i64) -> ! {
+    crate::failure::fail(format!(
+        "string index out of bounds: {} for string of length {} (use .get(i) for Optional access)",
+        index, len
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_string_handle_exit() -> ! {
+    eprintln!("pith runtime error: string indexing on invalid string handle");
+    // panic-guard: strict string indexing on an invalid handle is a program bug with no value to return.
+    std::process::exit(1)
+}
+
 #[inline(always)]
 fn char_at_impl(bytes: &[u8], index: i64) -> *mut i8 {
     if index < 0 || index as usize >= bytes.len() {
         return crate::pith_cstring_empty();
     }
-    crate::pith_copy_bytes_to_cstring(&[bytes[index as usize]])
+    // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
+    unsafe { crate::pith_chr_cstr(bytes[index as usize] as i64) }
 }
 
-/// Get a single character from a C string at index as a new C string.
-/// Returns a newly allocated 1-character string (or empty string if out of bounds)
+/// Get a single character from a C string at index as a C string.
+/// Returns a static 1-byte string (or empty string if out of bounds) with no heap allocation.
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_char_at(s: *const i8, index: i64) -> *mut i8 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
@@ -268,12 +308,10 @@ pub unsafe extern "C" fn pith_cstring_char_at(s: *const i8, index: i64) -> *mut 
 fn char_at_strict_impl(bytes: &[u8], index: i64) -> *mut i8 {
     let len = bytes.len() as i64;
     if index < 0 || index >= len {
-        crate::failure::fail(format!(
-            "string index out of bounds: {} for string of length {} (use .get(i) for Optional access)",
-            index, len
-        ));
+        string_index_oob_fail(index, len);
     }
-    crate::pith_copy_bytes_to_cstring(&[bytes[index as usize]])
+    // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
+    unsafe { crate::pith_chr_cstr(bytes[index as usize] as i64) }
 }
 
 /// Strict indexed character access for `s[i]` on a String. Aborts with a
@@ -282,12 +320,10 @@ fn char_at_strict_impl(bytes: &[u8], index: i64) -> *mut i8 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_char_at_strict(s: *const i8, index: i64) -> *mut i8 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    let Some(ptr) = (unsafe { with_cstr_bytes(s, |bytes| char_at_strict_impl(bytes, index)) }) else {
-        eprintln!("pith runtime error: string indexing on invalid string handle");
-        // panic-guard: strict string indexing on an invalid handle is a program bug with no value to return.
-        std::process::exit(1);
-    };
-    ptr
+    match unsafe { with_cstr_bytes(s, |bytes| char_at_strict_impl(bytes, index)) } {
+        Some(ptr) => ptr,
+        None => invalid_string_handle_exit(),
+    }
 }
 
 #[inline(always)]
@@ -295,7 +331,8 @@ fn char_at_opt_impl(bytes: &[u8], index: i64) -> i64 {
     if index < 0 || index as usize >= bytes.len() {
         return optional_tuple(false, 0);
     }
-    let ptr = crate::pith_copy_bytes_to_cstring(&[bytes[index as usize]]);
+    // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
+    let ptr = unsafe { crate::pith_chr_cstr(bytes[index as usize] as i64) };
     optional_tuple(true, ptr as i64)
 }
 

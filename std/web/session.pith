@@ -638,12 +638,22 @@ fn run(store: Store, next: fn(web.Request) -> http.HttpResponse, req: web.Reques
     presented := opened_cookie(store.secret, offered)
 
     mut carried := ""
+    mut extended := false
     locked session_mu:
         now := time.unix()
         if presented.len() > 0 and live(now, session_key(store.handle, presented)):
-            # slide the idle window forward: this session is being used.
+            # slide the idle window forward once a meaningful fraction of the
+            # TTL has elapsed, and re-emit Set-Cookie so the browser's Max-Age
+            # stays synchronized with the server-side sliding expiry without
+            # spamming Set-Cookie on every immediate request.
             key := session_key(store.handle, presented)
-            session_expiry.insert(key, now + ttl_for(key, store.ttl_v))
+            ttl := ttl_for(key, store.ttl_v)
+            new_expiry := now + ttl
+            old_expiry := session_expiry.get_default(key, 0)
+            threshold := if ttl >= 4: ttl / 4 else: 1
+            if new_expiry - old_expiry >= threshold:
+                session_expiry.insert(key, new_expiry)
+                extended = true
             carried = presented
 
     scoped := req.with_value(ID_KEY, carried).with_value(FRESH_KEY, fresh)
@@ -660,7 +670,7 @@ fn run(store: Store, next: fn(web.Request) -> http.HttpResponse, req: web.Reques
         if offered.len() == 0:
             return resp
         return resp.set_cookie(cleared_cookie(store))
-    if after == carried:
+    if after == carried and not extended:
         return resp
     return resp.set_cookie(session_cookie(store, after))
 
@@ -1034,3 +1044,14 @@ test "the eviction queue stays bounded by the provisional sessions it holds":
         i += 1
     locked session_mu:
         assert(provisional_queue.len() - provisional_head <= 2 * session_provisional.len() + 1025)
+
+test "sliding window re-emits Set-Cookie once refresh threshold elapses":
+    sessions := store(test_secret())!.ttl(4)
+    guard := middleware(sessions)
+    first := guard(writer_for(sessions), request_with_cookie(""))
+    line := cookie_pair(set_cookie_for(first, DEFAULT_COOKIE))
+    sleep(1100)
+    reader := fn(req: web.Request) => http.text(200, sessions.get(req, "user"))
+    refreshed := guard(reader, request_with_cookie(line))
+    assert_eq(refreshed.body_text()!, "ada")
+    assert(set_cookie_for(refreshed, DEFAULT_COOKIE).contains("Max-Age=4"))

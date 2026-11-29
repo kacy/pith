@@ -23,24 +23,27 @@ WINDOW_UNSET := 1099511627776
 # shifts, rather than walking bit by bit: a huffman symbol costs one of these
 # and used to cost eleven loop iterations, each with a divide and a modulo.
 # bytes past the end of the data read as zero.
-fn extract(data: Bytes, at: Int, n: Int) -> Int:
+fn extract_bounded(data: Bytes, at: Int, n: Int, end_byte: Int) -> Int:
     first := at / 8
     shift := at % 8
     need := (shift + n + 7) / 8
     # the in-bounds span is one word read; the byte loop survives only for
-    # the tail, where bytes past the end must read as zero
-    if first + need <= data.len():
+    # the tail, where bytes past `end_byte` must read as zero
+    if first + need <= end_byte:
         return bits.band(bits.shr(bytes.read_word(data, first, need), shift), bits.shl(1, n) - 1)
     mut word := 0
     mut k := need - 1
     while k >= 0:
         idx := first + k
         mut b := 0
-        if idx < data.len():
+        if idx < end_byte:
             b = data[idx]
         word = bits.bor(bits.shl(word, 8), b)
         k -= 1
     return bits.band(bits.shr(word, shift), bits.shl(1, n) - 1)
+
+fn extract(data: Bytes, at: Int, n: Int) -> Int:
+    return extract_bounded(data, at, n, data.len())
 
 # ---------------------------------------------------------------
 # backward reader
@@ -51,6 +54,7 @@ fn extract(data: Bytes, at: Int, n: Int) -> Int:
 pub struct BackReader:
     data: Bytes
     pub start_bit: Int
+    pub end_byte: Int
     pub pos: Int
     pub ok: Bool
     # a cached 64-bit window over the data, so a field read is a shift and a
@@ -63,14 +67,14 @@ pub struct BackReader:
 ## it. an all-zero final byte has no sentinel and marks the stream corrupt.
 pub fn back_reader(data: Bytes, start: Int, end: Int) -> BackReader:
     if end <= start or end > data.len():
-        return BackReader(data, 0, 0, false, 0, WINDOW_UNSET)
+        return BackReader(data, 0, 0, 0, false, 0, WINDOW_UNSET)
     last := data[end - 1]
     if last == 0:
-        return BackReader(data, 0, 0, false, 0, WINDOW_UNSET)
+        return BackReader(data, 0, 0, 0, false, 0, WINDOW_UNSET)
     mut top := 7
     while bits.band(bits.shr(last, top), 1) == 0:
         top -= 1
-    return BackReader(data, start * 8, (end - 1) * 8 + top, true, 0, WINDOW_UNSET)
+    return BackReader(data, start * 8, end, (end - 1) * 8 + top, true, 0, WINDOW_UNSET)
 
 impl BackReader:
     ## how many readable bits remain.
@@ -97,7 +101,7 @@ impl BackReader:
         available := at + n - self.start_bit
         if available <= 0:
             return 0
-        return bits.shl(extract(self.data, self.start_bit, available), self.start_bit - at)
+        return bits.shl(extract_bounded(self.data, self.start_bit, available, self.end_byte), self.start_bit - at)
 
     # reload the window so [at, at+n) sits at its top, leaving the rest of
     # the sixty-four bits below for the reads that follow.
@@ -106,9 +110,9 @@ impl BackReader:
         if byte_index < 0:
             byte_index = 0
         self.window_base = byte_index * 8
-        # one word read when the window sits fully inside the data; the
+        # one word read when the window sits fully inside [0, end_byte); the
         # byte loop remains for the tail, whose missing bytes read as zero
-        if byte_index + 8 <= self.data.len():
+        if byte_index + 8 <= self.end_byte:
             self.window = bytes.read_word(self.data, byte_index, 8)
             return
         mut word := 0
@@ -116,7 +120,7 @@ impl BackReader:
         while k >= 0:
             idx := byte_index + k
             mut b := 0
-            if idx < self.data.len():
+            if idx < self.end_byte:
                 b = self.data[idx]
             word = bits.bor(bits.shl(word, 8), b)
             k -= 1

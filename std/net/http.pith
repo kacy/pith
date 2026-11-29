@@ -2106,28 +2106,37 @@ fn read_until_including_from_tls(conn: tls.Conn, sep: Bytes, cap: Int) -> Bytes!
     # how far back from the end of what arrived a separator can start
     mut overlap := sep.len() - 1
     if sep.is_empty():
-        overlap = 2
-    mut seen := bytes.empty()
-    # bytes of `seen` already known to start no match, so each chunk is scanned
-    # once rather than the whole buffer being rescanned.
-    mut scanned := 0
+        overlap = 3
+    if overlap < 0:
+        overlap = 0
+    seen := bytes.buffer()
+    errdefer seen.free()
+    # carry only the last `overlap` bytes from prior chunks so each new chunk
+    # is scanned once in O(chunk.len()) without re-copying the accumulated head.
+    mut prev_tail := bytes.empty()
     while true:
-        end := sep_end_from(seen, scanned, sep)
-        if end >= 0:
-            conn.unread_bytes(seen.slice(end, seen.len()))
-            return seen.slice(0, end)
-        if seen.len() > overlap:
-            scanned = seen.len() - overlap
         if cap > 0 and seen.len() > cap:
             fail "read_until exceeded {cap} bytes without the separator"
         chunk := conn.read_bytes(TLS_READ_CHUNK)!
         if chunk.is_empty():
             # the peer stopped before the separator; hand back what arrived, as
             # the buffered reader does at end of stream.
-
-            return seen
-        seen = seen.concat(chunk)
-    return seen
+            return seen.take_bytes()
+        window := if prev_tail.is_empty(): chunk else: prev_tail.concat(chunk)
+        end_rel := sep_end_from(window, 0, sep)
+        base := seen.len() - prev_tail.len()
+        seen.write(chunk)!
+        if end_rel >= 0:
+            end := base + end_rel
+            all := seen.take_bytes()
+            conn.unread_bytes(all.slice(end, all.len()))
+            return all.slice(0, end)
+        if overlap > 0:
+            if window.len() > overlap:
+                prev_tail = window.slice(window.len() - overlap, window.len())
+            else:
+                prev_tail = window
+    return seen.take_bytes()
 
 fn stream_exact_bytes_from_reader(reader: BufferedBytesReader, writer: BufferedBytesWriter, count: Int) -> Int!:
     mut remaining := count

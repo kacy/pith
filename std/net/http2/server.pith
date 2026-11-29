@@ -263,7 +263,12 @@ impl ServerConn:
 
     fn decode_block(block: Bytes) -> List[hpack.HeaderField]!:
         locked self.hpack_mu:
-            return self.decoder.decode(block)!
+            return self.decoder.decode_bounded(block, MAX_HEADER_LIST_BYTES, MAX_HEADER_COUNT)!
+
+    fn decode_block_bounded(block: Bytes, max_bytes: Int) -> List[hpack.HeaderField]!:
+        limit := if max_bytes > 0: max_bytes else: MAX_HEADER_LIST_BYTES
+        locked self.hpack_mu:
+            return self.decoder.decode_bounded(block, limit, MAX_HEADER_COUNT)!
 
     fn set_encoder_table_size(size: Int):
         locked self.hpack_mu:
@@ -432,15 +437,28 @@ struct Handlers:
     handler: fn(http.HttpRequestBytes) -> http.HttpResponse
     streaming: Bool
     stream_handler: fn(ServerStream) -> Int
+    max_header_bytes: Int
+    max_body_bytes: Int
+    conn_timeout_ms: Int
 
 # the handlers of a buffered server
 fn buffered(handler: fn(http.HttpRequestBytes) -> http.HttpResponse) -> Handlers:
-    return Handlers(handler: handler, streaming: false, stream_handler: stream_handler_unset)
+    return Handlers(handler: handler, streaming: false, stream_handler: stream_handler_unset, max_header_bytes: MAX_HEADER_LIST_BYTES, max_body_bytes: http.MAX_REQUEST_BODY, conn_timeout_ms: CONNECTION_TIMEOUT_MS)
+
+fn buffered_with_config(handler: fn(http.HttpRequestBytes) -> http.HttpResponse, config: http.ServerConfig) -> Handlers:
+    max_hdr := if config.max_header_bytes > 0: config.max_header_bytes else: MAX_HEADER_LIST_BYTES
+    max_body := if config.max_body_bytes > 0: config.max_body_bytes else: http.MAX_REQUEST_BODY
+    mut timeout_ms := CONNECTION_TIMEOUT_MS
+    if config.idle_timeout_ms > 0:
+        timeout_ms = config.idle_timeout_ms
+    elif config.read_timeout_ms > 0:
+        timeout_ms = config.read_timeout_ms
+    return Handlers(handler: handler, streaming: false, stream_handler: stream_handler_unset, max_header_bytes: max_hdr, max_body_bytes: max_body, conn_timeout_ms: timeout_ms)
 
 # the handlers of a streaming server. its buffered slot is never called
 # (handle_stream routes to the streaming path first).
 fn streaming_handlers(handler: fn(ServerStream) -> Int) -> Handlers:
-    return Handlers(handler: streaming_unused_handler, streaming: true, stream_handler: handler)
+    return Handlers(handler: streaming_unused_handler, streaming: true, stream_handler: handler, max_header_bytes: MAX_HEADER_LIST_BYTES, max_body_bytes: http.MAX_REQUEST_BODY, conn_timeout_ms: CONNECTION_TIMEOUT_MS)
 
 # the state one connection's tasks share. the reader and handler tasks receive
 # the whole Server; the writer receives only `conn`, `outbound`, and `closed`
@@ -522,6 +540,16 @@ impl Server:
                 self.credit[stream_id].close()
                 self.credit.remove(stream_id)
             self.active = list_remove_int(self.active, stream_id)
+
+    # close only a stream's send-credit channel and drop its send window so a
+    # handler task already past assemble_request and blocked in await_credit()
+    # wakes immediately on RST_STREAM.
+    fn close_send_credit(stream_id: Int):
+        locked self.mu:
+            self.send_windows.remove(stream_id)
+            if self.credit.contains_key(stream_id):
+                self.credit[stream_id].close()
+                self.credit.remove(stream_id)
 
     # how many streams are currently open, for the concurrency cap.
     fn active_count() -> Int:
@@ -990,11 +1018,15 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
 # closed inbox abandons the request. a header block that arrives after the body
 # has begun is trailers, which the buffered path ignores.
 fn assemble_request(inbox: Channel[StreamEvent]) -> http.HttpRequestBytes!:
+    return assemble_request_with_limit(inbox, http.MAX_REQUEST_BODY)!
+
+fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int) -> http.HttpRequestBytes!:
     body := bytes.buffer()
     defer body.free()
     mut fields: List[hpack.HeaderField] := []
     mut got_headers := false
     mut received := 0
+    limit := if max_body_bytes > 0: max_body_bytes else: http.MAX_REQUEST_BODY
     while true:
         opt := inbox.recv()
         if opt == none:
@@ -1012,7 +1044,7 @@ fn assemble_request(inbox: Channel[StreamEvent]) -> http.HttpRequestBytes!:
             # cap the accumulated body so an endless DATA stream cannot exhaust
             # memory; the handler answers this with a stream reset.
             received = received + event.data.len()
-            if received > http.MAX_REQUEST_BODY:
+            if received > limit:
                 fail BODY_TOO_LARGE
             body.write(event.data)!
             if event.end:
@@ -1066,7 +1098,7 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     if server.handlers.streaming:
         handle_streaming_stream(server, stream_id, inbox)
         return
-    result := assemble_request(inbox)
+    result := assemble_request_with_limit(inbox, server.handlers.max_body_bytes)
     if result.is_err:
         # a body that outgrew the size cap gets an explicit stream reset so the
         # client stops sending; any other failure (the client reset the stream, or
@@ -1153,8 +1185,9 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             fail "http2: HEADERS frame on stream 0"
         block := server.conn.read_header_block(hf)!
         # decode in receive order to keep the single hpack decoder in step, even
-        # for a stream we are about to refuse.
-        fields := server.conn.decode_block(block)!
+        # for a stream we are about to refuse, while capping decoded output at
+        # the configured header limit before buffering.
+        fields := server.conn.decode_block_bounded(block, server.handlers.max_header_bytes)!
         open_stream(server, hf, fields)!
         return true
     if t == frames.FRAME_DATA:
@@ -1207,6 +1240,10 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
                 too_many_resets = true
         if too_many_resets:
             fail RAPID_RESET_ERROR
+        # Always close the stream's send-credit channel on RST_STREAM so a
+        # handler already past assemble_request() and blocked in await_credit()
+        # unblocks immediately instead of wedging forever.
+        server.close_send_credit(rs.stream_id)
         if let inbox = server.inbox_for(rs.stream_id):
             if not try_deliver(inbox, reset_event(rs.error_code)):
                 server.forget(rs.stream_id)
@@ -1232,6 +1269,7 @@ fn apply_peer_settings(server: Server, settings: List[frames.Setting]) -> Bool!:
             if s.value < 0:
                 fail "http2: invalid SETTINGS_HEADER_TABLE_SIZE"
     mut overflow := false
+    mut waiters: List[Channel[Int]] := []
     locked server.mu:
         for s in settings:
             if s.id == SETTINGS_HEADER_TABLE_SIZE:
@@ -1253,8 +1291,12 @@ fn apply_peer_settings(server: Server, settings: List[frames.Setting]) -> Bool!:
                     for sid in server.active:
                         if server.send_windows.contains_key(sid):
                             server.send_windows.insert(sid, server.send_windows[sid] + delta)
+                            if delta > 0 and server.credit.contains_key(sid):
+                                waiters.push(server.credit[sid])
     if overflow:
         fail FLOW_CONTROL_OVERFLOW
+    for ch in waiters:
+        ch.try_send(1)
     return true
 
 # whether `b` is an RFC 9110 token character (tchar):
@@ -1704,6 +1746,10 @@ fn listen_h2c_loop(host: String, port: Int, handlers: Handlers) -> Int!:
 pub fn serve_h2_tls_connection(tls_conn: tls.Conn, handler: fn(http.HttpRequestBytes) -> http.HttpResponse):
     serve_h2_tls_session(tls_conn, buffered(handler))
 
+# like serve_h2_tls_connection, applying ServerConfig header, body, and timeout bounds.
+pub fn serve_h2_tls_connection_with(tls_conn: tls.Conn, handler: fn(http.HttpRequestBytes) -> http.HttpResponse, config: http.ServerConfig):
+    serve_h2_tls_session(tls_conn, buffered_with_config(handler, config))
+
 # serve one tls session on the buffered or the streaming path. the shared body
 # of serve_h2_tls_connection and serve_h2_tls_streaming_connection.
 fn serve_h2_tls_session(tls_conn: tls.Conn, handlers: Handlers):
@@ -1711,7 +1757,8 @@ fn serve_h2_tls_session(tls_conn: tls.Conn, handlers: Handlers):
         tls_conn.close()
         return
     if tls_conn.socket() > 0:
-        tcp_set_timeout(tls_conn.socket(), CONNECTION_TIMEOUT_MS)
+        timeout_ms := if handlers.conn_timeout_ms > 0: handlers.conn_timeout_ms else: CONNECTION_TIMEOUT_MS
+        tcp_set_timeout(tls_conn.socket(), timeout_ms)
     conn := new_tls_server_conn(tls_conn)
     run_connection(conn, handlers) catch false
     conn.close()
@@ -2544,3 +2591,13 @@ test "send_headers_bounded splits large response headers into HEADERS and CONTIN
     decoded := dec.decode(assembled.bytes())!
     assert_eq(decoded.len(), big_fields.len())
     assert_eq(find_status(decoded), 200)
+
+test "RST_STREAM closes send-credit channel to unblock active response senders":
+    server := test_server(server_conn_from_bytes(bytes.empty()))
+    inbox := Channel[StreamEvent](4)
+    server.register(1, inbox)
+    rst := frames.rst_stream_frame(1, frames.ERROR_CANCEL)!
+    assert(handle_frame(server, rst)!)
+    # await_credit must immediately return false instead of blocking forever
+    assert(not server.await_credit(1))
+    server.forget(1)

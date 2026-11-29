@@ -87,6 +87,9 @@ threadlocal mut table_values: List[List[Int]] := []
 # every assignment's lookups made parsing quadratic in the number of keys.
 threadlocal mut table_index: List[Map[String, Int]] := []
 threadlocal mut array_items: List[List[Int]] := []
+threadlocal mut array_only_tables: List[Bool] := []
+MAX_PARSE_TABLES := 500000
+threadlocal mut parse_table_count: Int := 0
 
 # ids are dense except where a reclaim left a gap: a scope gives back the
 # newest nodes but not their ids, so the next node's id is past the gap. each
@@ -116,6 +119,10 @@ fn new_string_node(text: String) -> Int:
     return new_node(TomlKind.String, node_strings.len() - 1)
 
 fn new_table_node() -> Int:
+    parse_table_count += 1
+    if parse_table_count > MAX_PARSE_TABLES:
+        parser_error = true
+        return -1
     mut keys: List[String] := []
     mut values: List[Int] := []
     mut index: Map[String, Int] := {}
@@ -127,6 +134,7 @@ fn new_table_node() -> Int:
 fn new_array_node() -> Int:
     mut items: List[Int] := []
     array_items.push(items)
+    array_only_tables.push(true)
     return new_node(TomlKind.Array, array_items.len() - 1)
 
 # the slot of a live node, or -1 for a handle that is not one.
@@ -216,6 +224,8 @@ fn push_array_element(handle: Int, val: Int):
     if entry < 0:
         parser_error = true
         return
+    if node_kind(val) != "table":
+        array_only_tables[entry] = false
     array_items[entry].push(val)
 
 # ===============================================================
@@ -272,6 +282,7 @@ fn toml_restore_to(node_id_mark: Int, table_flat_mark: Int, array_flat_mark: Int
         truncate_list(table_index, tables_cut)
     if arrays_cut >= 0:
         truncate_list(array_items, arrays_cut)
+        truncate_list(array_only_tables, arrays_cut)
     truncate_list(node_kinds, cut)
     truncate_list(node_payloads, cut)
 
@@ -630,12 +641,10 @@ fn append_table_at_path(root: Int, path: String) -> Int:
     return table
 
 fn array_holds_only_tables(array: Int) -> Bool:
-    mut i := 0
-    while i < array_count(array):
-        if node_kind(array_item(array, i)) != "table":
-            return false
-        i += 1
-    return true
+    entry := array_entry(array)
+    if entry < 0:
+        return false
+    return array_only_tables[entry]
 
 # ===============================================================
 # Public API — Parsing
@@ -655,6 +664,7 @@ fn toml_parse(input: String) -> Int:
     parser_position = 0
     parser_error = false
     parser_depth = 0
+    parse_table_count = 0
     root := new_table_node()
     mut current_table := root
 

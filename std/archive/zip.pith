@@ -69,6 +69,10 @@ fn zip_read_u32(data: Bytes, offset: Int) -> Int!:
 fn zip_safe_name(name: String) -> String!:
     if name == "" or path.is_abs(name):
         fail "unsafe zip path"
+    raw := bytes.from_string_utf8(name)
+    for i in 0..raw.len():
+        if raw[i] == 0:
+            fail "unsafe zip path"
     cleaned := path.clean(name)
     if cleaned == ".":
         fail "unsafe zip path"
@@ -155,6 +159,31 @@ struct ZipSpan:
     start: Int
     end: Int
 
+fn merge_sort_spans(spans: List[ZipSpan]) -> List[ZipSpan]:
+    n := spans.len()
+    if n <= 1:
+        return spans
+    mid := n / 2
+    left := merge_sort_spans(spans.slice(0, mid))
+    right := merge_sort_spans(spans.slice(mid, n))
+    mut out: List[ZipSpan] := []
+    mut i := 0
+    mut j := 0
+    while i < left.len() and j < right.len():
+        if left[i].start <= right[j].start:
+            out.push(left[i])
+            i += 1
+        else:
+            out.push(right[j])
+            j += 1
+    while i < left.len():
+        out.push(left[i])
+        i += 1
+    while j < right.len():
+        out.push(right[j])
+        j += 1
+    return out
+
 fn zip_check_no_overlaps(data: Bytes, records: List[ZipRecord], central_offset: Int) -> Bool!:
     mut seen_names: Map[String, Bool] := {}
     mut spans: List[ZipSpan] := []
@@ -167,19 +196,12 @@ fn zip_check_no_overlaps(data: Bytes, records: List[ZipRecord], central_offset: 
         if span_end > central_offset:
             fail "zip entry overlaps central directory"
         spans.push(ZipSpan(record.local_offset, span_end))
-    # sort spans by start offset (insertion sort: O(N) on normal archives)
-    mut i := 1
-    while i < spans.len():
-        cur := spans[i]
-        mut j := i - 1
-        while j >= 0 and spans[j].start > cur.start:
-            spans[j + 1] = spans[j]
-            j -= 1
-        spans[j + 1] = cur
-        i += 1
+    # sort spans by start offset in O(N log N) so hostile reversed archives
+    # cannot trigger quadratic CPU DoS.
+    sorted := merge_sort_spans(spans)
     mut k := 1
-    while k < spans.len():
-        if spans[k - 1].end > spans[k].start:
+    while k < sorted.len():
+        if sorted[k - 1].end > sorted[k].start:
             fail "overlapping zip entries"
         k += 1
     return true
@@ -458,3 +480,15 @@ test "zip extracts directory entries and rejects overlapping entry bombs":
     bc_size := bomb.len() - bc_off
     zip_write_eocd(bomb, 2, bc_size, bc_off)!
     assert(list(bomb.bytes()).is_err)
+
+test "zip rejects nul bytes in entry paths and sorts reversed spans in O(N log N)":
+    assert(zip_safe_name("dir/file\0.txt").is_err)
+    mut spans: List[ZipSpan] := []
+    mut i := 200
+    while i > 0:
+        spans.push(ZipSpan(i * 10, i * 10 + 5))
+        i -= 1
+    sorted := merge_sort_spans(spans)
+    assert_eq(sorted.len(), 200)
+    assert_eq(sorted[0].start, 10)
+    assert_eq(sorted[199].start, 2000)

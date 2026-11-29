@@ -161,7 +161,7 @@ fn build_for_mode(mode: Int, data: Bytes, pos: Int, end: Int, default_table: fse
     if mode == MODE_PREDEFINED:
         return (default_table, 0, -1)
     if mode == MODE_RLE:
-        if pos >= data.len():
+        if pos >= end or pos >= data.len():
             fail "zstd: truncated rle symbol"
         # an offset code is a shift count, so one past the table must not
         # reach the decode loop
@@ -179,7 +179,7 @@ fn build_for_mode(mode: Int, data: Bytes, pos: Int, end: Int, default_table: fse
 
 ## parse the modes byte and the table descriptions that follow it.
 pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTables]) -> (SequenceTables, Int)!:
-    if off >= data.len():
+    if off >= end or off >= data.len():
         fail "zstd: truncated sequence modes"
     modes := data[off]
     if bits.band(modes, 3) != 0:
@@ -279,6 +279,8 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
         of_state = reader.read(tables.of.log)
     if tables.ml_rle < 0:
         ml_state = reader.read(tables.ml.log)
+    if reader.pos < reader.start_bit:
+        fail "zstd: truncated sequence bitstream"
 
     # this loop is the decoder's hottest path — six to nine reader reads and
     # as many table indexes per sequence — so the table entry lists, the rle
@@ -324,44 +326,41 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
         ll_packed := ll_c[ll_code]
 
         pos = pos - of_code
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut of_extra := 0
-        if pos >= start_bit:
+        if of_code > 0:
             if pos < window_base or pos + of_code > window_base + 64:
                 reader.refill(pos, of_code)
                 window = reader.window
                 window_base = reader.window_base
             of_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, of_code) - 1)
-        else:
-            reader.pos = pos + of_code
-            of_extra = reader.read(of_code)
         offset_value := bits.shl(1, of_code) + of_extra
 
         ml_bits := bits.band(ml_packed, 255)
         pos = pos - ml_bits
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut ml_extra := 0
-        if pos >= start_bit:
+        if ml_bits > 0:
             if pos < window_base or pos + ml_bits > window_base + 64:
                 reader.refill(pos, ml_bits)
                 window = reader.window
                 window_base = reader.window_base
             ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
-        else:
-            reader.pos = pos + ml_bits
-            ml_extra = reader.read(ml_bits)
         match_length := bits.shr(ml_packed, 8) + ml_extra
 
         ll_bits := bits.band(ll_packed, 255)
         pos = pos - ll_bits
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut ll_extra := 0
-        if pos >= start_bit:
+        if ll_bits > 0:
             if pos < window_base or pos + ll_bits > window_base + 64:
                 reader.refill(pos, ll_bits)
                 window = reader.window
                 window_base = reader.window_base
             ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
-        else:
-            reader.pos = pos + ll_bits
-            ll_extra = reader.read(ll_bits)
         literal_length := bits.shr(ll_packed, 8) + ll_extra
 
         # the repeat history lives for the whole frame, not the block; it is
@@ -405,46 +404,43 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
                 entry := ll_entries[ll_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 ll_state = bits.shr(entry, 16) + extra
             if ml_rle < 0:
                 entry := ml_entries[ml_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 ml_state = bits.shr(entry, 16) + extra
             if of_rle < 0:
                 entry := of_entries[of_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 of_state = bits.shr(entry, 16) + extra
 
     reader.pos = pos
@@ -479,6 +475,8 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
         of_state = reader.read(tables.of.log)
     if tables.ml_rle < 0:
         ml_state = reader.read(tables.ml.log)
+    if reader.pos < reader.start_bit:
+        fail "zstd: truncated sequence bitstream"
 
     ll_rle := tables.ll_rle
     ml_rle := tables.ml_rle
@@ -520,44 +518,41 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
         ll_packed := ll_c[ll_code]
 
         pos = pos - of_code
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut of_extra := 0
-        if pos >= start_bit:
+        if of_code > 0:
             if pos < window_base or pos + of_code > window_base + 64:
                 reader.refill(pos, of_code)
                 window = reader.window
                 window_base = reader.window_base
             of_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, of_code) - 1)
-        else:
-            reader.pos = pos + of_code
-            of_extra = reader.read(of_code)
         offset_value := bits.shl(1, of_code) + of_extra
 
         ml_bits := bits.band(ml_packed, 255)
         pos = pos - ml_bits
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut ml_extra := 0
-        if pos >= start_bit:
+        if ml_bits > 0:
             if pos < window_base or pos + ml_bits > window_base + 64:
                 reader.refill(pos, ml_bits)
                 window = reader.window
                 window_base = reader.window_base
             ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
-        else:
-            reader.pos = pos + ml_bits
-            ml_extra = reader.read(ml_bits)
         match_length := bits.shr(ml_packed, 8) + ml_extra
 
         ll_bits := bits.band(ll_packed, 255)
         pos = pos - ll_bits
+        if pos < start_bit:
+            fail "zstd: truncated sequence bitstream"
         mut ll_extra := 0
-        if pos >= start_bit:
+        if ll_bits > 0:
             if pos < window_base or pos + ll_bits > window_base + 64:
                 reader.refill(pos, ll_bits)
                 window = reader.window
                 window_base = reader.window_base
             ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
-        else:
-            reader.pos = pos + ll_bits
-            ll_extra = reader.read(ll_bits)
         literal_length := bits.shr(ll_packed, 8) + ll_extra
 
         mut offset := 0
@@ -613,46 +608,43 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
                 entry := ll_entries[ll_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 ll_state = bits.shr(entry, 16) + extra
             if ml_rle < 0:
                 entry := ml_entries[ml_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 ml_state = bits.shr(entry, 16) + extra
             if of_rle < 0:
                 entry := of_entries[of_state]
                 nb := bits.band(bits.shr(entry, 8), 255)
                 pos = pos - nb
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
                 mut extra := 0
-                if pos >= start_bit:
+                if nb > 0:
                     if pos < window_base or pos + nb > window_base + 64:
                         reader.refill(pos, nb)
                         window = reader.window
                         window_base = reader.window_base
                     extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                else:
-                    reader.pos = pos + nb
-                    extra = reader.read(nb)
                 of_state = bits.shr(entry, 16) + extra
 
     reader.pos = pos

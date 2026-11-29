@@ -33,7 +33,7 @@ OP_PING := 9 # Ping frame
 OP_PONG := 10 # Pong frame
 OP_CONTINUATION := 0
 WS_VERSION := "13"
-DEFAULT_MESSAGE_FRAGMENT_SIZE := 64
+DEFAULT_MESSAGE_FRAGMENT_SIZE := 16384
 DEFAULT_READ_CHUNK_SIZE := 1024
 MAX_CONTROL_PAYLOAD := 125
 # the largest reassembled message the receiver will buffer. a message may span many
@@ -467,9 +467,11 @@ fn frame_extended_length_size(second_byte: Int) -> Int!:
     if length_code == 126:
         return 2
     if length_code == 127:
-        fail "64-bit websocket lengths not supported yet"
+        return 8
     return 0
 fn append_frame_length(buf: ByteBuffer, payload_len: Int, masked: Bool) -> Int!:
+    if payload_len < 0:
+        fail "websocket payload length cannot be negative"
     mut len_byte := payload_len
     if masked:
         len_byte = bits.bor(len_byte, 128)
@@ -485,7 +487,19 @@ fn append_frame_length(buf: ByteBuffer, payload_len: Int, masked: Bool) -> Int!:
         if wrote.is_err:
             fail wrote.err.message
         return 3
-    fail "websocket payload too large"
+    mut ext64_marker := 127
+    if masked:
+        ext64_marker = bits.bor(ext64_marker, 128)
+    buf.write_byte(ext64_marker)!
+    hi := bits.shr(payload_len, 32)
+    lo := bits.band(payload_len, 4294967295)
+    wrote_hi := bin.write_u32_be(buf, hi)
+    if wrote_hi.is_err:
+        fail wrote_hi.err.message
+    wrote_lo := bin.write_u32_be(buf, lo)
+    if wrote_lo.is_err:
+        fail wrote_lo.err.message
+    return 9
 fn frame_header_size(data: Bytes) -> Int!:
     if data.len() < 2:
         fail "websocket frame too short"
@@ -506,9 +520,21 @@ fn frame_payload_length(data: Bytes) -> Int!:
         if value.is_err:
             fail value.err.message
         return value.ok
-    # length code 127 announces a 64-bit length, which this reader rejects.
-    frame_extended_length_size(data[1])!
-    return 0
+    if data.len() < 10:
+        fail "websocket frame missing extended length"
+    # RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.
+    if bits.band(data[2], 128) != 0:
+        fail "websocket 64-bit length has invalid high bit"
+    hi := bin.read_u32_be_at(data, 2)
+    if hi.is_err:
+        fail hi.err.message
+    lo := bin.read_u32_be_at(data, 6)
+    if lo.is_err:
+        fail lo.err.message
+    # Reject lengths above MAX_MESSAGE_BYTES early (and guard Int overflow).
+    if hi.ok > 0 or lo.ok > MAX_MESSAGE_BYTES:
+        fail "websocket frame exceeds the maximum size"
+    return lo.ok
 fn apply_mask(payload: Bytes, mask_key: Bytes) -> Bytes!:
     if mask_key.len() != 4:
         fail "websocket mask key must be 4 bytes"
@@ -598,7 +624,7 @@ pub fn parse_frame(data: Bytes) -> WebSocketFrame!:
 pub fn frame_bytes(opcode: Int, payload: Bytes) -> Bytes!:
     return frame_bytes_with_fin(opcode, payload, true)
 fn frame_bytes_with_fin(opcode: Int, payload: Bytes, fin: Bool) -> Bytes!:
-    buf := bytes.buffer_with_capacity(payload.len() + 10)
+    buf := bytes.buffer_with_capacity(payload.len() + 14)
     defer buf.free()
     append_frame(buf, opcode, payload, fin, bytes.empty())!
     return buf.bytes()
@@ -687,6 +713,8 @@ pub fn read_frame_buffered(reader: BytesReader) -> WebSocketFrame!:
         extra_header = extra_header + 4
     header := start.concat(read_exact_bytes(reader, extra_header)!)
     payload_len := frame_payload_length(header)!
+    if payload_len > MAX_MESSAGE_BYTES:
+        fail "websocket frame exceeds the maximum size"
     payload := read_exact_bytes(reader, payload_len)!
     return parse_frame(header.concat(payload))
 # append one frame of this session's: a client masks each frame with a fresh
@@ -782,7 +810,7 @@ fn send_message(ws: WebSocket, opcode: Int, payload: Bytes) -> Int!:
     if payload.len() <= DEFAULT_MESSAGE_FRAGMENT_SIZE:
         return send_frame(ws, opcode, payload, true)
     fragments := (payload.len() + DEFAULT_MESSAGE_FRAGMENT_SIZE - 1) / DEFAULT_MESSAGE_FRAGMENT_SIZE
-    buf := bytes.buffer_with_capacity(payload.len() + fragments * 8)
+    buf := bytes.buffer_with_capacity(payload.len() + fragments * 14)
     defer buf.free()
     mut offset := 0
     mut frame_opcode := opcode
@@ -978,3 +1006,23 @@ test "websocket client_request rejects crlf injection in host, path, and headers
     assert(client_request("example.com", "/ws", {"X-Ok": "a" + crlf + "X-Evil: b"}).is_err)
     assert(client_request("example.com", "/ws", {"Bad Name": "v"}).is_err)
     assert(client_request("example.com", "/ws", {"X-Ok": "clean"}).is_ok)
+
+test "websocket supports 64-bit extended frame lengths and rejects invalid high-bit or oversized lengths":
+    big := bytes.from_string_utf8("a".repeat(70000))
+    wire := frame_bytes(OP_BINARY, big)!
+    assert_eq(frame_length_code(wire[1]), 127)
+    parsed := parse_frame(wire)!
+    assert_eq(parsed.payload.len(), 70000)
+    assert(bytes.eq(parsed.payload, big))
+    # 64-bit length with MSB set (RFC 6455 §5.2 violation)
+    bad_msb_buf := bytes.buffer()
+    defer bad_msb_buf.free()
+    for b in [130, 127, 128, 0, 0, 0, 0, 0, 0, 1]:
+        bad_msb_buf.write_byte(b)!
+    assert(parse_frame_header(bad_msb_buf.bytes()).is_err)
+    # 64-bit length above MAX_MESSAGE_BYTES
+    too_big_buf := bytes.buffer()
+    defer too_big_buf.free()
+    for b in [130, 127, 0, 0, 0, 1, 0, 0, 0, 0]:
+        too_big_buf.write_byte(b)!
+    assert(parse_frame_header(too_big_buf.bytes()).is_err)

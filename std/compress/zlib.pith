@@ -69,13 +69,13 @@ fn zlib_parse_header(data: Bytes) -> Int!:
 
 fn zlib_decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
     start := zlib_parse_header(data)!
-    payload := inflate.inflate_bounded(data, start, max_output)!
-    if data.len() < 4:
+    inflated := inflate.inflate_with_end_bounded(data, start, max_output)!
+    if inflated.next_pos + 4 != data.len():
         fail zlib_invalid()
-    expected := zlib_read_u32_be_at(data, data.len() - 4)!
-    if checksum.adler32(payload) != expected:
+    expected := zlib_read_u32_be_at(data, inflated.next_pos)!
+    if checksum.adler32(inflated.payload) != expected:
         fail "zlib: adler32 mismatch"
-    return payload
+    return inflated.payload
 
 fn zlib_compress_result(data: Bytes) -> Bytes!:
     out := bytes.buffer_with_capacity(2 + data.len() + 4)
@@ -200,3 +200,11 @@ test "zlib handles empty large and file round trips":
     assert(decompress_file(archive, output)!)
     assert_eq(fs.read(output)!, "archive-data")
     assert(fs.remove_tree(root))
+
+test "zlib rejects trailing smuggled bytes between deflate stream and adler32":
+    valid := compress(bytes.from_string_utf8("hello zlib"))
+    deflate_part := valid.slice(0, valid.len() - 4)
+    adler_part := valid.slice(valid.len() - 4, valid.len())
+    smuggled := deflate_part.concat(bytes.from_string_utf8("SMUGGLED")).concat(adler_part)
+    assert(decompress(smuggled).is_err)
+    assert_eq(decompress(valid)!.to_string_utf8()!, "hello zlib")

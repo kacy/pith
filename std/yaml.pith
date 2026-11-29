@@ -1302,24 +1302,34 @@ fn begin_parse(input: String) -> Bool:
 ## last_error() carries the reason. when the input holds several documents this
 ## returns the first one; use parse_all for the rest.
 pub fn parse(input: String) -> Int:
+    node_mark := pool_mark_node_id()
+    map_mark := pool_mark_table_len()
+    seq_mark := pool_mark_array_len()
     if not begin_parse(input):
         release_line_table()
+        yaml_restore_to(node_mark, map_mark, seq_mark)
         return -1
     roots := parse_documents()
     release_line_table()
     if parser_error or roots.len() == 0:
+        yaml_restore_to(node_mark, map_mark, seq_mark)
         return -1
     return roots[0]
 
 ## parses every document in the input and returns a sequence handle holding one
 ## root per document. returns -1 on failure.
 pub fn parse_all(input: String) -> Int:
+    node_mark := pool_mark_node_id()
+    map_mark := pool_mark_table_len()
+    seq_mark := pool_mark_array_len()
     if not begin_parse(input):
         release_line_table()
+        yaml_restore_to(node_mark, map_mark, seq_mark)
         return -1
     roots := parse_documents()
     release_line_table()
     if parser_error:
+        yaml_restore_to(node_mark, map_mark, seq_mark)
         return -1
     return finish_seq(roots)
 
@@ -1431,6 +1441,23 @@ fn scan_word(data: Bytes, pos: Int, word: String, stop: Int) -> Bool:
             return false
     return scan_value_ends(data, pos + w.len(), stop)
 
+fn plain_scalar_is_non_string(text: String) -> Bool:
+    if text == "~" or text == "null" or text == "Null" or text == "NULL":
+        return true
+    if text == "True" or text == "TRUE" or text == "False" or text == "FALSE":
+        return true
+    if looks_like_float(text):
+        return true
+    # hex (0x...) or octal (0o...) integer literals belong to parse()
+    sign := split_sign(text)
+    if text.len() >= sign.start + 2 and text[sign.start] == "0":
+        tag := text[sign.start + 1]
+        if tag == "x" or tag == "X":
+            return all_digits_in_base(text, sign.start + 2, 16)
+        if tag == "o" or tag == "O":
+            return all_digits_in_base(text, sign.start + 2, 8)
+    return false
+
 ## scan a flat yaml mapping's scalar fields in one pass. see the note above for
 ## what "flat" means and why anything else reports `ok: false`.
 pub fn scan_scalars(input: String) -> YamlScalars:
@@ -1441,12 +1468,16 @@ pub fn scan_scalars(input: String) -> YamlScalars:
         # a leading space means the document nests, which this scanner does not
         # claim to read
         if data[pos] == 32 or data[pos] == 9:
-            if scan_skip_blanks(data, pos) < scan_line_end(data, pos):
+            line_end := scan_line_end(data, pos)
+            mut content_end := line_end
+            if content_end > pos and data[content_end - 1] == 13:
+                content_end -= 1
+            if scan_skip_blanks(data, pos) < content_end:
                 return empty_yaml_scalars(false)
-            pos = scan_line_end(data, pos) + 1
+            pos = line_end + 1
             continue
         b := data[pos]
-        if b == 10:
+        if b == 10 or b == 13:
             pos += 1
             continue
         if b == 35:
@@ -1465,7 +1496,10 @@ pub fn scan_scalars(input: String) -> YamlScalars:
         if key.len() == 0:
             return empty_yaml_scalars(false)
 
-        stop := scan_line_end(data, pos)
+        line_end := scan_line_end(data, pos)
+        mut stop := line_end
+        if stop > pos and data[stop - 1] == 13:
+            stop -= 1
         pos = scan_skip_blanks(data, pos + 1)
         # `key:` with nothing after it opens a nested block
         if pos >= stop:
@@ -1515,10 +1549,10 @@ pub fn scan_scalars(input: String) -> YamlScalars:
                 while last > pos and (data[last - 1] == 32 or data[last - 1] == 9):
                     last -= 1
                 text := data.slice(pos, last).to_string_utf8() catch ""
-                if text.len() == 0:
+                if text.len() == 0 or plain_scalar_is_non_string(text):
                     return empty_yaml_scalars(false)
                 out.strings.insert(key, text)
-        pos = stop + 1
+        pos = line_end + 1
     return out
 
 ## scan a flat yaml mapping's scalars, or fail with a typed error when it is
@@ -1966,3 +2000,16 @@ test "yaml rejects UTF-16 surrogate escapes in double-quoted scalars":
     assert(last_error().contains("surrogate"))
     ok := parse("good: " + dq + bs + "u00E9" + dq)
     assert(ok >= 0)
+
+test "yaml parse reclaims pool nodes on failure and scan_scalars handles CRLF and rejects floats":
+    before_nodes := node_kinds.len()
+    assert(parse("good: 1\n\tbad_tab: 2\n") < 0)
+    assert_eq(node_kinds.len(), before_nodes)
+    crlf := "\r\n"
+    sc := scan_scalars("port: 8080" + crlf + "host: localhost" + crlf + "enabled: true" + crlf)
+    assert(sc.ok)
+    assert_eq(sc.ints["port"], 8080)
+    assert_eq(sc.strings["host"], "localhost")
+    assert(sc.bools["enabled"])
+    assert(not scan_scalars("ratio: 3.14\n").ok)
+    assert(not scan_scalars("empty: null\n").ok)

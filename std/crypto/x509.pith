@@ -342,7 +342,10 @@ fn parse_basic_constraints(data: Bytes, extn_value: DerValue) -> BasicConstraint
     if is_ca and pos < seq.value_end:
         next := read_value_in(inner, pos, seq.value_end)!
         if next.tag == TAG_INTEGER:
-            return BasicConstraints(true, true, der_small_int(value_bytes(inner, next)))
+            plen_body := value_bytes(inner, next)
+            if plen_body.len() == 0 or bits.band(plen_body[0], 128) != 0:
+                fail "negative basic constraints path length"
+            return BasicConstraints(true, true, der_small_int(plen_body))
     return BasicConstraints(is_ca, false, 0)
 
 fn parse_eku(data: Bytes, extn_value: DerValue, eku_oids: List[String]) -> Bool!:
@@ -401,31 +404,37 @@ fn parse_name_constraints(data: Bytes, extn_value: DerValue, permitted_dns: List
         pos = field.next
     return true
 
-# whether the keyUsage extension asserts keyCertSign (bit 5). a BIT STRING is
-# [unused-bit-count][bits...], MSB first, so keyCertSign sits in bit 2 of the
-# first content byte. an absent keyUsage extension permits every usage.
-fn parse_key_usage_cert_sign(data: Bytes, extn_value: DerValue) -> Bool!:
+# validate a DER BIT STRING carrying keyUsage and return whether bit `bit_idx`
+# (0 = MSB of first content byte, e.g. 0 = digitalSignature, 5 = keyCertSign)
+# is set within the valid (non-padding) bits.
+fn parse_key_usage_bit(data: Bytes, extn_value: DerValue, bit_idx: Int) -> Bool!:
     inner := value_bytes(data, extn_value)
     bit_str := expect_tag_in(inner, 0, inner.len(), TAG_BIT_STRING)!
     if bit_str.next != inner.len():
         fail "trailing bytes in key usage"
     body := value_bytes(inner, bit_str)
+    if body.len() < 1:
+        fail "empty key usage bit string"
+    unused := body[0]
+    if unused > 7 or (body.len() == 1 and unused != 0):
+        fail "invalid key usage unused bits"
     if body.len() < 2:
         return false
-    return bits.band(bits.shr(body[1], 2), 1) == 1
+    last := body[body.len() - 1]
+    if unused > 0 and bits.band(last, bits.shl(1, unused) - 1) != 0:
+        fail "non-zero padding bits in key usage"
+    total_bits := (body.len() - 1) * 8 - unused
+    if bit_idx >= total_bits:
+        return false
+    byte_idx := 1 + bit_idx / 8
+    shift := 7 - (bit_idx % 8)
+    return bits.band(bits.shr(body[byte_idx], shift), 1) == 1
 
-# whether the keyUsage extension asserts digitalSignature (bit 0), the usage a
-# tls peer certificate must carry: every suite this stack speaks authenticates
-# the handshake with a signature from the leaf key.
+fn parse_key_usage_cert_sign(data: Bytes, extn_value: DerValue) -> Bool!:
+    return parse_key_usage_bit(data, extn_value, 5)!
+
 fn parse_key_usage_digital_signature(data: Bytes, extn_value: DerValue) -> Bool!:
-    inner := value_bytes(data, extn_value)
-    bit_str := expect_tag_in(inner, 0, inner.len(), TAG_BIT_STRING)!
-    if bit_str.next != inner.len():
-        fail "trailing bytes in key usage"
-    body := value_bytes(inner, bit_str)
-    if body.len() < 2:
-        return false
-    return bits.band(bits.shr(body[1], 7), 1) == 1
+    return parse_key_usage_bit(data, extn_value, 0)!
 
 # extension data gathered in one pass over the certificate's extensions.
 struct ParsedExtensions:
@@ -448,11 +457,17 @@ fn parse_extensions(data: Bytes, value: DerValue, dns_names: List[String], ip_ad
     mut digital_signature := false
     mut has_path_len := false
     mut path_len := 0
+    mut seen_oids: Map[String, Bool] := {}
     mut pos := extensions.value_start
     while pos < extensions.value_end:
         ext := expect_tag_in(data, pos, extensions.value_end, TAG_SEQUENCE)!
         oid_value := expect_tag_in(data, ext.value_start, ext.value_end, TAG_OBJECT_ID)!
         oid := read_oid_value(data, oid_value)!
+        # RFC 5280 §4.2: a certificate MUST NOT include more than one instance
+        # of a particular extension OID.
+        if seen_oids.contains_key(oid):
+            fail "duplicate certificate extension: " + oid
+        seen_oids.insert(oid, true)
         mut child_pos := oid_value.next
         mut is_critical := false
         mut child := read_value_in(data, child_pos, ext.value_end)!
@@ -1031,6 +1046,51 @@ fn check_issuer_hop(leaf: Certificate, current: Certificate, issuer: Certificate
         return VerificationResult(false, hostname_ok, true, root_ca_ok, signature_verified, NAME_CONSTRAINT_REASON)
     return VerificationResult(true, hostname_ok, true, true, true, "ok")
 
+fn verify_chain_dfs(leaf: Certificate, current: Certificate, chain: List[Certificate], trusted_roots: List[Certificate], used: List[Bool], steps: List[Int], now_ms: Int, intermediates_used: Int, hostname_ok: Bool, required_eku: String) -> VerificationResult:
+    if intermediates_used > 10 or intermediates_used > chain.len():
+        return VerificationResult(false, hostname_ok, false, false, false, "certificate chain is too deep")
+    steps[0] = steps[0] + 1
+    if steps[0] > 64:
+        return VerificationResult(false, hostname_ok, false, false, false, "certificate chain search limit exceeded")
+    # try every trusted root whose subject DN matches `current.issuer_dn`
+    # first: reaching a trust anchor finishes the walk immediately even if
+    # the peer appended an old/untrusted root or out-of-order certs.
+    mut matched_any_root := false
+    mut root_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+    for root in trusted_roots:
+        if not issuer_matches(current, root):
+            continue
+        matched_any_root = true
+        res := check_issuer_hop(leaf, current, root, now_ms, intermediates_used, hostname_ok, required_eku)
+        if res.ok:
+            return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
+        root_failure = res
+    # otherwise DFS with backtracking across unused intermediates in `chain`,
+    # so cross-signed chains (e.g. an expired cross-sign alongside a valid
+    # anchor path) try every candidate branch before failing.
+    mut matched_any_chain := false
+    mut chain_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+    mut i := 1
+    while i < chain.len():
+        if not used[i] and issuer_matches(current, chain[i]):
+            matched_any_chain = true
+            hop := check_issuer_hop(leaf, current, chain[i], now_ms, intermediates_used, hostname_ok, required_eku)
+            if hop.ok:
+                used[i] = true
+                sub := verify_chain_dfs(leaf, chain[i], chain, trusted_roots, used, steps, now_ms, intermediates_used + 1, hostname_ok, required_eku)
+                used[i] = false
+                if sub.ok or (sub.issuer_ok and sub.root_ca_ok and sub.signature_verified):
+                    return sub
+                chain_failure = sub
+            else:
+                chain_failure = hop
+        i += 1
+    if matched_any_chain:
+        return chain_failure
+    if matched_any_root:
+        return root_failure
+    return VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+
 fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificate], hostname_ok: Bool, required_eku: String) -> VerificationResult:
     # one clock read for the whole walk so every certificate is judged against
     # the same instant.
@@ -1047,53 +1107,13 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
     for root in trusted_roots:
         if bytes.eq(root.der, leaf.der):
             return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
-    # track visited chain entries so out-of-order intermediates are discovered
-    # regardless of wire order and no certificate is ever matched twice.
+    # track visited chain entries so out-of-order and cross-signed
+    # intermediates are explored with backtracking and no cert is reused.
     mut used: List[Bool] := []
     for k in 0..chain.len():
         used.push(k == 0)
-    mut current := leaf
-    mut intermediates_used := 0
-    while intermediates_used <= chain.len():
-        # try every trusted root whose subject DN matches `current.issuer_dn`
-        # first: reaching a trust anchor finishes the walk immediately even if
-        # the peer appended an old/untrusted root or out-of-order certs.
-        mut matched_any_root := false
-        mut root_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
-        for root in trusted_roots:
-            if not issuer_matches(current, root):
-                continue
-            matched_any_root = true
-            res := check_issuer_hop(leaf, current, root, now_ms, intermediates_used, hostname_ok, required_eku)
-            if res.ok:
-                return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
-            root_failure = res
-        # otherwise walk through any unused intermediate in `chain` (in any
-        # position, handling out-of-order and cross-signed chains).
-        mut matched_any_chain := false
-        mut chain_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
-        mut advanced := false
-        mut i := 1
-        while i < chain.len():
-            if not used[i] and issuer_matches(current, chain[i]):
-                matched_any_chain = true
-                res := check_issuer_hop(leaf, current, chain[i], now_ms, intermediates_used, hostname_ok, required_eku)
-                if res.ok:
-                    used[i] = true
-                    current = chain[i]
-                    intermediates_used += 1
-                    advanced = true
-                    break
-                chain_failure = res
-            i += 1
-        if advanced:
-            continue
-        if matched_any_chain:
-            return chain_failure
-        if matched_any_root:
-            return root_failure
-        return VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
-    return VerificationResult(false, hostname_ok, false, false, false, "certificate chain is too deep")
+    mut steps: List[Int] := [0]
+    return verify_chain_dfs(leaf, leaf, chain, trusted_roots, used, steps, now_ms, 0, hostname_ok, required_eku)
 
 # check the server name against the certificate san list.
 pub fn verify_hostname(cert: Certificate, host: String) -> VerificationResult:
@@ -1559,3 +1579,27 @@ test "x509 enforces preflight name constraints, keyCertSign, intermediate EKU, o
         else:
             tampered.write_byte(cert_der[pos])!
     assert(parse_der(tampered.bytes()).is_err)
+
+test "x509 rejects negative pathLenConstraint, invalid keyUsage padding, and duplicate extensions":
+    # BasicConstraints with cA=TRUE and negative pathLenConstraint (-1 = 02 01 FF)
+    neg_bc := encoding.from_hex("30060101ff0201ff")!
+    assert(parse_basic_constraints(neg_bc, DerValue(TAG_OCTET_STRING, 0, 0, neg_bc.len(), neg_bc.len(), false)).is_err)
+    # keyUsage BIT STRING with unused=8 (invalid > 7) and non-zero padding bit (unused=3, byte=0x81)
+    bad_unused := encoding.from_hex("03020880")!
+    assert(parse_key_usage_cert_sign(bad_unused, DerValue(TAG_OCTET_STRING, 0, 0, bad_unused.len(), bad_unused.len(), false)).is_err)
+    bad_pad := encoding.from_hex("03020381")!
+    assert(parse_key_usage_digital_signature(bad_pad, DerValue(TAG_OCTET_STRING, 0, 0, bad_pad.len(), bad_pad.len(), false)).is_err)
+    # keyUsage with valid unused=6, byte=0x80 (only bit 0 digitalSignature set, bit 5 is in unused bits)
+    valid_ku := encoding.from_hex("03020680")!
+    assert(parse_key_usage_digital_signature(valid_ku, DerValue(TAG_OCTET_STRING, 0, 0, valid_ku.len(), valid_ku.len(), false))!)
+    assert(not parse_key_usage_cert_sign(valid_ku, DerValue(TAG_OCTET_STRING, 0, 0, valid_ku.len(), valid_ku.len(), false))!)
+    # Duplicate BasicConstraints extension OID (2.5.29.19 = 06 03 55 1d 13) inside Extensions SEQUENCE
+    dup_ext := encoding.from_hex("3018300a0603551d130403300100300a0603551d130403300100")!
+    mut dns: List[String] := []
+    mut ips: List[String] := []
+    mut ekus: List[String] := []
+    mut pd: List[String] := []
+    mut ed: List[String] := []
+    mut pi: List[Bytes] := []
+    mut ei: List[Bytes] := []
+    assert(parse_extensions(dup_ext, DerValue(163, 0, 0, dup_ext.len(), dup_ext.len(), true), dns, ips, ekus, pd, ed, pi, ei).is_err)

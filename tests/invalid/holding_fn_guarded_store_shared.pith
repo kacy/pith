@@ -1,0 +1,19 @@
+# storing a shared local into a guarded collection inside a `holding` function must report E276
+guard mu:
+    mut items: List[List[Int]] := []
+
+fn store_locked(xs: List[Int]) holding mu:
+    items.push(xs)
+
+fn reader() -> Int:
+    locked mu:
+        return items.len()
+
+fn main() -> Int!:
+    t := spawn reader()
+    mut local := [1, 2, 3]
+    locked mu:
+        store_locked(local)
+    local.push(4)
+    print("{await t}")
+    return 0

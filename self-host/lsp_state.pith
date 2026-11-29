@@ -25,10 +25,14 @@ mut doc_versions: Map[String, Int] := {}
 # without re-encoding.
 mut uri_by_path: Map[String, String] := {}
 
-# the uri of the document that changed since the last analysis, or ""
-# when nothing is waiting. v1 analyzes one document at a time — the
-# most recently changed one.
-mut dirty_uri := ""
+# the uris of documents that changed since the last analysis, in arrival
+# order without duplicates, so rapid multi-file opens/edits within the
+# debounce window are never silently dropped.
+mut dirty_uris: List[String] := []
+
+fn mark_dirty(uri: String):
+    if not dirty_uris.contains(uri):
+        dirty_uris.push(uri)
 
 # the negotiated position encoding: "utf-16" unless the client offered
 # "utf-8" during initialize.
@@ -98,21 +102,21 @@ pub fn lsp_open_document(uri: String, text: String, version: Int):
     doc_versions.insert(uri, version)
     uri_by_path.insert(uri_to_path(uri), uri)
     set_source_overlay(uri_to_path(uri), text)
-    dirty_uri = uri
+    mark_dirty(uri)
 
 ## replace a document's text after a change.
 pub fn lsp_change_document(uri: String, text: String, version: Int):
     open_docs.insert(uri, text)
     doc_versions.insert(uri, version)
     set_source_overlay(uri_to_path(uri), text)
-    dirty_uri = uri
+    mark_dirty(uri)
 
 ## note a save; when the client included text, adopt it.
 pub fn lsp_save_document(uri: String, text: String, has_text: Bool):
     if has_text:
         open_docs.insert(uri, text)
         set_source_overlay(uri_to_path(uri), text)
-    dirty_uri = uri
+    mark_dirty(uri)
 
 ## forget a closed document and drop its overlay.
 pub fn lsp_close_document(uri: String):
@@ -120,8 +124,7 @@ pub fn lsp_close_document(uri: String):
     doc_versions.remove(uri)
     uri_by_path.remove(uri_to_path(uri))
     clear_source_overlay(uri_to_path(uri))
-    if dirty_uri == uri:
-        dirty_uri = ""
+    clear_dirty_if(uri)
 
 ## whether the client currently holds this uri open.
 pub fn document_is_open(uri: String) -> Bool:
@@ -137,25 +140,31 @@ pub fn document_text(uri: String) -> String:
 pub fn open_document_uris() -> List[String]:
     return open_docs.keys().sort()
 
-## the uri waiting for analysis, cleared by the caller; "" when clean.
+## the next uri waiting for analysis, removed from the queue; "" when clean.
 pub fn take_dirty() -> String:
-    uri := dirty_uri
-    dirty_uri = ""
+    if dirty_uris.len() == 0:
+        return ""
+    uri := dirty_uris[0]
+    dirty_uris.remove(0)
     return uri
 
-## whether a document changed since the last analysis.
+## whether any document changed since the last analysis.
 pub fn has_dirty() -> Bool:
-    return dirty_uri != ""
+    return dirty_uris.len() > 0
 
-## whether this particular document is the one waiting for analysis.
+## whether this particular document is waiting for analysis.
 pub fn dirty_is(uri: String) -> Bool:
-    return dirty_uri == uri
+    return dirty_uris.contains(uri)
 
-## clear the dirty marker when it points at this document, leaving a
-## different document's pending analysis alone.
+## clear the dirty marker for this document, leaving other pending
+## documents intact.
 pub fn clear_dirty_if(uri: String):
-    if dirty_uri == uri:
-        dirty_uri = ""
+    mut i := 0
+    while i < dirty_uris.len():
+        if dirty_uris[i] == uri:
+            dirty_uris.remove(i)
+            return
+        i += 1
 
 # ---------------------------------------------------------------
 # position conversion
@@ -437,3 +446,24 @@ test "document lifecycle tracks text, dirtiness, and uris":
     lsp_close_document(uri)
     assert(not document_is_open(uri))
     assert(not has_dirty())
+
+test "multi-file edits preserve all dirty uris without dropping earlier files":
+    uri_a := "file:///tmp/lsp_state_multi_a.pith"
+    uri_b := "file:///tmp/lsp_state_multi_b.pith"
+    uri_c := "file:///tmp/lsp_state_multi_c.pith"
+    lsp_open_document(uri_a, "fn a():\n    pass\n", 1)
+    lsp_open_document(uri_b, "fn b():\n    pass\n", 1)
+    lsp_change_document(uri_a, "fn a():\n    print(\"1\")\n", 2)
+    lsp_open_document(uri_c, "fn c():\n    pass\n", 1)
+    assert(dirty_is(uri_a))
+    assert(dirty_is(uri_b))
+    assert(dirty_is(uri_c))
+    # closing b removes only b from the queue
+    lsp_close_document(uri_b)
+    assert(not dirty_is(uri_b))
+    assert_eq(take_dirty(), uri_a)
+    assert_eq(take_dirty(), uri_c)
+    assert_eq(take_dirty(), "")
+    assert(not has_dirty())
+    lsp_close_document(uri_a)
+    lsp_close_document(uri_c)

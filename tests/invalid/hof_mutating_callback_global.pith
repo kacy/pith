@@ -1,0 +1,25 @@
+# passing a mutating callback to a higher-order function (`sort_by_key`) over a
+# global-backed list must still report E309
+import std.algo as algo
+
+struct Item:
+    name: String
+    tags: List[String]
+
+GLOBAL_ITEMS: List[Item] := [Item(name: "b", tags: []), Item(name: "a", tags: [])]
+
+fn reader() -> Int:
+    return GLOBAL_ITEMS.len()
+
+fn mutate_key(it: Item) -> String:
+    it.tags.push("race")
+    return it.name
+
+fn main() -> Int!:
+    t := spawn reader()
+    mut hits: List[Item] := []
+    for it in GLOBAL_ITEMS:
+        hits.push(it)
+    sorted := algo.sort_by_key(hits, mutate_key)
+    print("{sorted.len()} {await t}")
+    return 0

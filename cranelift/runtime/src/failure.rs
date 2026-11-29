@@ -112,10 +112,12 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
             set_head(self.prev);
         }
     }
-    // every access below goes through `fp`, so the compiler reloads the frame
-    // after the call: a failure writes it from another function.
-    let fp: *mut Frame = &mut frame;
+    // Read `frame.prev` before creating the raw pointer `fp` so no shared
+    // reference to `frame` invalidates `fp` under Stacked Borrows.
+    // Every access after `fp` goes through `fp`, so the compiler reloads the
+    // frame after the call: a failure writes it from another function.
     let head_guard = HeadGuard { prev: frame.prev };
+    let fp: *mut Frame = std::ptr::addr_of_mut!(frame);
     set_head(fp);
     // SAFETY: `fp` points to our live stack frame and `func`/`closure` form a valid pith closure.
     unsafe { run(fp, func, closure) };

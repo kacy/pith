@@ -17,8 +17,8 @@ mod tests;
 
 use buffered::{buffered_recv, buffered_send};
 use handle::{
-    channel_bytes, with_channel, ChannelInner, ChannelState, ParkCount, PendingValue, Role,
-    TaggedChannel, CHANNEL_MAGIC, MAX_CHANNEL_CAPACITY,
+    channel_bytes, with_channel, with_channel_ptr, ChannelInner, ChannelState, ParkCount,
+    PendingValue, Role, TaggedChannel, CHANNEL_MAGIC, MAX_CHANNEL_CAPACITY,
 };
 use park::{block_on_channel, lock_state, wake_green, wake_parked, wake_receivers, wake_senders};
 use ring::{EnqueueStatus, Ring};
@@ -74,14 +74,26 @@ pub extern "C" fn pith_channel_new(capacity: i64, payload_tag: i64) -> i64 {
     ptr as i64
 }
 #[inline(always)]
-fn channel_send_impl(t: &TaggedChannel, value: i64) -> i64 {
-    // declared first so it drops last (see `ParkCount`).
-    let park = ParkCount::new(t);
+unsafe fn channel_send_ptr(ptr: *const TaggedChannel, value: i64) -> i64 {
+    // Declared before any `&TaggedChannel` borrow so `park` drops last, never
+    // freeing the channel behind a live `&TaggedChannel`.
+    let park = ParkCount::new(ptr);
+    // SAFETY: `ptr` was validated by `with_channel_ptr` and is kept alive by
+    // caller count or `park` until `park` drops after this block ends.
+    let result = {
+        let t = unsafe { &*ptr };
+        channel_send_impl(&park, t, value)
+    };
+    result
+}
+
+#[inline(always)]
+fn channel_send_impl(park: &ParkCount, t: &TaggedChannel, value: i64) -> i64 {
     let inner = &t.inner;
     // a buffered channel's values live in the lock-free ring; the mutex is only
     // the parking lot. an unbuffered channel is the mutex rendezvous below.
     if let Some(ring) = &inner.ring {
-        return buffered_send(&park, inner, ring, value);
+        return buffered_send(park, inner, ring, value);
     }
     // is this send running inside a green task? if so it parks the task on a
     // would-block instead of blocking the worker; if not (main thread,
@@ -108,7 +120,7 @@ fn channel_send_impl(t: &TaggedChannel, value: i64) -> i64 {
             // never be notified (a hang on the rendezvous handshake).
             state.sender_waiting += 1;
             while !state.closed && state.deliveries == handoffs_before {
-                state = block_on_channel(&park, inner, state, green_task, Role::Sender);
+                state = block_on_channel(park, inner, state, green_task, Role::Sender);
             }
             state.sender_waiting -= 1;
             // delivered is the authority, not `closed`: a receiver may have
@@ -118,7 +130,7 @@ fn channel_send_impl(t: &TaggedChannel, value: i64) -> i64 {
             return if delivered { 1 } else { 0 };
         }
         state.sender_waiting += 1;
-        state = block_on_channel(&park, inner, state, green_task, Role::Sender);
+        state = block_on_channel(park, inner, state, green_task, Role::Sender);
         state.sender_waiting -= 1;
     }
 
@@ -129,8 +141,9 @@ fn channel_send_impl(t: &TaggedChannel, value: i64) -> i64 {
 pub unsafe extern "C" fn pith_channel_send(handle: i64, value: i64) -> i64 {
     // an unknown or freed handle gets the closed channel's answer: the send is
     // refused.
-    // SAFETY: `handle` is validated by `with_channel` before borrowing the channel.
-    unsafe { with_channel(handle, |t| channel_send_impl(t, value)) }.unwrap_or(0)
+    // SAFETY: `handle` is validated by `with_channel_ptr`; `channel_send_ptr`
+    // scopes `&TaggedChannel` strictly inside the lifetime of its `ParkCount`.
+    unsafe { with_channel_ptr(handle, |ptr| channel_send_ptr(ptr, value)) }.unwrap_or(0)
 }
 
 #[inline(always)]
@@ -166,12 +179,24 @@ pub unsafe extern "C" fn pith_channel_try_send(handle: i64, value: i64) -> i64 {
 }
 
 #[inline(always)]
-fn channel_recv_impl(t: &TaggedChannel) -> Option<i64> {
-    // declared first so it drops last (see `ParkCount`).
-    let park = ParkCount::new(t);
+unsafe fn channel_recv_ptr(ptr: *const TaggedChannel) -> Option<i64> {
+    // Declared before any `&TaggedChannel` borrow so `park` drops last, never
+    // freeing the channel behind a live `&TaggedChannel`.
+    let park = ParkCount::new(ptr);
+    // SAFETY: `ptr` was validated by `with_channel_ptr` and is kept alive by
+    // caller count or `park` until `park` drops after this block ends.
+    let result = {
+        let t = unsafe { &*ptr };
+        channel_recv_impl(&park, t)
+    };
+    result
+}
+
+#[inline(always)]
+fn channel_recv_impl(park: &ParkCount, t: &TaggedChannel) -> Option<i64> {
     let inner = &t.inner;
     if let Some(ring) = &inner.ring {
-        return buffered_recv(&park, inner, ring);
+        return buffered_recv(park, inner, ring);
     }
     let green_task = green::current_task();
     let mut state = lock_state(&inner.state);
@@ -194,7 +219,7 @@ fn channel_recv_impl(t: &TaggedChannel) -> Option<i64> {
         // sibling receiver here is exactly what caused the single-worker livelock.
         state.receiver_waiting += 1;
         wake_senders(inner, &mut state);
-        state = block_on_channel(&park, inner, state, green_task, Role::Receiver);
+        state = block_on_channel(park, inner, state, green_task, Role::Receiver);
         state.receiver_waiting -= 1;
     }
 }
@@ -203,8 +228,9 @@ fn channel_recv_impl(t: &TaggedChannel) -> Option<i64> {
 unsafe fn channel_recv(handle: i64) -> Option<i64> {
     // an unknown or freed handle yields the empty optional, exactly what a
     // closed and drained channel yields.
-    // SAFETY: `handle` is validated by `with_channel` before borrowing the channel.
-    unsafe { with_channel(handle, channel_recv_impl) }.flatten()
+    // SAFETY: `handle` is validated by `with_channel_ptr`; `channel_recv_ptr`
+    // scopes `&TaggedChannel` strictly inside the lifetime of its `ParkCount`.
+    unsafe { with_channel_ptr(handle, |ptr| channel_recv_ptr(ptr)) }.flatten()
 }
 
 #[inline(always)]

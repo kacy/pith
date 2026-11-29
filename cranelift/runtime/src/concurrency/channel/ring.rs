@@ -160,6 +160,7 @@ impl Ring {
     #[inline(always)]
     pub(super) fn try_dequeue(&self) -> Option<i64> {
         let mut pos = self.dequeue_pos.0.load(Ordering::Relaxed);
+        let mut in_flight_spins = 0u32;
         loop {
             let slot = &self.buffer[pos & self.mask];
             let seq = slot.sequence.load(Ordering::Acquire);
@@ -182,6 +183,21 @@ impl Ring {
                     Err(actual) => pos = actual,
                 }
             } else if seq <= pos {
+                // If `close()` sealed the ring after an enqueuer already claimed `pos`
+                // (`pos < sealed_end`) but before it published `slot.sequence = pos + 1`,
+                // wait for that 2-instruction commit so a closed drain never drops a
+                // committed send or leaks its payload.
+                let enq = self.enqueue_pos.0.load(Ordering::Acquire);
+                if enq & CLOSED_BIT != 0 && pos < (enq & !CLOSED_BIT) {
+                    in_flight_spins = in_flight_spins.saturating_add(1);
+                    if in_flight_spins <= 64 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    pos = self.dequeue_pos.0.load(Ordering::Relaxed);
+                    continue;
+                }
                 // the slot is still awaiting its enqueuer: empty.
                 return None;
             } else {

@@ -159,8 +159,15 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
     elif kind == "for_stmt" and node.children.len() >= 3:
         add_flow(flow, "n{node.children[2]}", node.children[0])
         if node.children.len() >= 4:
+            mut is_map := false
             iter_tid := c_get_expr_type(node.children[0])
-            if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+            if not is_error_type(iter_tid):
+                is_map = get_type_info(iter_tid).kind == "map"
+            else:
+                for t in c_generic_node_tids(node.children[0]):
+                    if get_type_info(t).kind == "map":
+                        is_map = true
+            if is_map:
                 add_flow(flow, "n{node.children[3]}", node.children[0])
     elif (kind == "if_let" or kind == "while_let") and node.children.len() >= 2:
         bind_pattern(flow, node.children[0], node.children[1])

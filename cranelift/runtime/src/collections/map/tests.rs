@@ -1341,3 +1341,36 @@ fn map_pop_get_or_insert_entries_and_copy() {
         pith_map_release_handle(bmap);
     }
 }
+
+#[test]
+fn get_or_insert_ikey_kind_retains_and_shares_on_non_empty_untagged_int_map() {
+    unsafe {
+        // Non-empty untagged int map keeps `int_values8 == Some` and cannot adopt.
+        let imap = pith_map_new_int().ptr as i64;
+        pith_map_insert_ikey(imap, 1, 42);
+        crate::share::pith_share(imap, ListTypeTag::Map as i64);
+        let s = crate::pith_copy_bytes_to_cstring(b"unadopted_int_map_val");
+        let rc_before = crate::runtime_core::cstring_refcount_for_tests(s).unwrap();
+        let got = pith_map_get_or_insert_ikey_kind(imap, 2, s as i64, 1);
+        assert_eq!(got, s as i64);
+        // Must retain under `val_tag` on miss even though `adopt_value_tag` returned false.
+        let rc_after = crate::runtime_core::cstring_refcount_for_tests(s).unwrap();
+        assert_eq!(rc_after, rc_before + 1);
+        // Hit must not retain again.
+        let s2 = crate::pith_copy_bytes_to_cstring(b"unused_default");
+        let rc2_before = crate::runtime_core::cstring_refcount_for_tests(s2).unwrap();
+        assert_eq!(
+            pith_map_get_or_insert_ikey_kind(imap, 2, s2 as i64, 1),
+            s as i64
+        );
+        assert_eq!(
+            crate::runtime_core::cstring_refcount_for_tests(s2).unwrap(),
+            rc2_before
+        );
+        // Clean up caller counts (plus the intentional unadopted fallback count).
+        crate::pith_cstring_release(s);
+        crate::pith_cstring_release(s);
+        crate::pith_cstring_release(s2);
+        pith_map_release_handle(imap);
+    }
+}

@@ -1,0 +1,23 @@
+# a local stored into a frozen field inside a wrapper returned to the caller
+# must stay tainted with `z<tid>.<field>` so caller mutation reports E275
+struct FrozenBox:
+    frozen buf: List[Int]
+
+struct Pair:
+    box: FrozenBox
+    wrap: List[List[Int]]
+
+fn make_pair() -> Pair:
+    xs := [1, 2]
+    b := FrozenBox(buf: xs)
+    return Pair(box: b, wrap: [xs])
+
+fn worker() -> Int:
+    return 1
+
+fn main() -> Int!:
+    p := make_pair()
+    t := spawn worker()
+    p.wrap[0].push(3)
+    print("{p.box.buf.len()} {await t}")
+    return 0

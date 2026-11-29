@@ -1,0 +1,82 @@
+# Wave 1A RC/lifecycle regression tests (C-01, C-02, H-20)
+
+fn make_ok(msg: String) -> String!:
+    return msg
+
+fn make_opt(v: String, present: Bool) -> String?:
+    if present:
+        return v
+    return none
+
+# C-01: Map.get_or_insert / Map.get_default on Map[String, String?] & Map[String, Int!]
+fn test_map_shell_getters() -> String:
+    mut opt_map: Map[String, String?] := {}
+    a := opt_map.get_or_insert("k1", make_opt("alpha", true))
+    b := opt_map.get_or_insert("k1", make_opt("beta", true))
+    c := opt_map.get_default("k1", make_opt("fallback", true))
+    d := opt_map.get_default("missing", make_opt("defval", true))
+    s_a := a.unwrap_or("none")
+    s_b := b.unwrap_or("none")
+    s_c := c.unwrap_or("none")
+    s_d := d.unwrap_or("none")
+    # Re-read from map after earlier bindings exited/used to catch C-01 UAF/zeroing
+    again := opt_map["k1"].unwrap_or("CORRUPT")
+    mut res_map: Map[String, String!] := {}
+    r1 := res_map.get_or_insert("r", make_ok("ok_one"))
+    r2 := res_map.get_or_insert("r", make_ok("ok_two"))
+    r3 := res_map.get_default("r", make_ok("ok_def"))
+    v1 := r1 catch "err"
+    v2 := r2 catch "err"
+    v3 := r3 catch "err"
+    v4 := res_map["r"] catch "CORRUPT"
+    return "{s_a},{s_b},{s_c},{s_d},{again}|{v1},{v2},{v3},{v4}"
+
+# C-02: `!` and `catch` on borrowed if_expr / match_expr returning Result locals
+fn test_borrowed_branch_try(cond: Bool, pick: Int) -> String!:
+    res_a := make_ok("left_val")
+    res_b := make_ok("right_val")
+    got_try := (if cond: res_a else: res_b)!
+    got_catch := (if not cond: res_a else: res_b) catch "fallback"
+    got_match := (if pick == 0: res_a else: res_b)!
+    # Both borrowed locals must remain live and intact after try/catch
+    still_a := res_a!
+    still_b := res_b!
+    return "{got_try}|{got_catch}|{got_match}|{still_a}|{still_b}"
+
+# H-20: `if let` else early exit on split_once + boxed enum + owned if_expr optional temps
+enum BoxedVal:
+    Text(String)
+    Empty
+
+fn make_boxed(s: String, empty: Bool) -> BoxedVal:
+    if empty:
+        return BoxedVal.Empty
+    return BoxedVal.Text(s)
+
+fn unwrap_boxed_early(s: String, empty: Bool) -> String:
+    if let BoxedVal.Text(v) = make_boxed(s, empty):
+        return v
+    else:
+        return "was_empty"
+
+fn split_early(s: String) -> String:
+    if let parts = s.split_once(":"):
+        return "{parts.0}={parts.1}"
+    else:
+        return "no_sep"
+
+fn test_if_expr_optional(flag: Bool) -> String:
+    # Discarded owned if_expr optional temporary
+    (if flag: make_opt("tmp_a", true) else: make_opt("tmp_b", true))
+    # Consumed via unwrap_or
+    u1 := (if flag: make_opt("chosen", true) else: none).unwrap_or("fb")
+    u2 := (if not flag: make_opt("chosen", true) else: none).unwrap_or("fb")
+    b1 := unwrap_boxed_early("hello", false)
+    b2 := unwrap_boxed_early("hello", true)
+    return "{split_early("a:b")}|{split_early("plain")}|{u1}|{u2}|{b1}|{b2}"
+
+fn main() -> Int!:
+    print(test_map_shell_getters())
+    print(test_borrowed_branch_try(true, 1)!)
+    print(test_if_expr_optional(true))
+    return 0

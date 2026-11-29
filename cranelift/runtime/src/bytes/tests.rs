@@ -279,3 +279,14 @@ fn secure_random_rejects_negative_and_oversized_counts() {
         pith_bytes_release(ok);
     }
 }
+
+#[test]
+fn byte_buffer_copy_within_rejects_overflow_without_panicking() {
+    unsafe {
+        let buf = pith_byte_buffer_new();
+        assert_eq!(pith_byte_buffer_write_byte(buf, b'a' as i64), 1);
+        assert_eq!(pith_byte_buffer_copy_within(buf, 0, i64::MAX), 0);
+        assert_eq!(pith_byte_buffer_len(buf), 1);
+        pith_byte_buffer_free(buf);
+    }
+}

@@ -1,0 +1,25 @@
+# storing a container with duplicate internal aliases (`[xs, xs]`) into a
+# guarded collection means `pop()` does not yield a fresh handle, so returning
+# or escaping the popped element must report E276
+guard mu:
+    mut q: List[List[Int]] := []
+
+fn reader() -> Int:
+    locked mu:
+        return q.len()
+
+fn take_aliased() -> List[Int]:
+    mut xs: List[Int] := [1, 2]
+    locked mu:
+        q.extend([xs, xs])
+    locked mu:
+        if let v = q.pop():
+            return v
+    return []
+
+fn main() -> Int!:
+    t := spawn reader()
+    v := take_aliased()
+    v.push(3)
+    print("{await t}")
+    return 0

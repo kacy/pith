@@ -81,8 +81,7 @@ fn try_acquire(m: &PithMutex) -> bool {
 /// os-thread lock path: spin briefly, then yield. a waiter that has spun
 /// long enough to yield takes a count for the rest of its wait (see
 /// `sync_handle`); the spin itself takes none.
-fn lock_os(m: &PithMutex) {
-    let block = BlockCount::new(&m.header);
+fn lock_os(m: &PithMutex, block: &BlockCount) {
     let mut spins = 0u32;
     loop {
         if m
@@ -111,8 +110,7 @@ fn lock_os(m: &PithMutex) {
 /// green lock path: try once, and on contention register + suspend rather than
 /// spin, so the worker is freed to run the holder. see the register/park race
 /// note in the module header for why the re-check happens under the waiter lock.
-fn lock_green(m: &PithMutex, id: usize) {
-    let block = BlockCount::new(&m.header);
+fn lock_green(m: &PithMutex, id: usize, block: &BlockCount) {
     loop {
         if try_acquire(m) {
             return;
@@ -155,12 +153,12 @@ pub extern "C" fn pith_mutex_new() -> *mut PithMutexHandle {
 
 #[cold]
 #[inline(never)]
-fn lock_contended(m: &PithMutex) {
+fn lock_contended(m: &PithMutex, block: &BlockCount) {
     // inside a green task, park on contention. otherwise (main thread,
     // os-thread backend) spin, then yield the thread.
     match green::current_task() {
-        Some(id) => lock_green(m, id),
-        None => lock_os(m),
+        Some(id) => lock_green(m, id, block),
+        None => lock_os(m, block),
     }
 }
 
@@ -174,9 +172,20 @@ fn unlock_wake_waiters(m: &PithMutex) {
 }
 
 #[inline(always)]
-fn lock_mutex(m: &PithMutex, handle_addr: usize) {
-    if !try_acquire(m) {
-        lock_contended(m);
+unsafe fn lock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
+    // Declared outside the `&PithMutex` scope and kept alive across
+    // `failure::note_lock` so:
+    // 1. no `&PithMutex` borrow is live if `BlockCount::drop` frees the mutex,
+    // 2. `failure::note_lock` (which calls `pith_sync_retain`) cannot race
+    //    against the final release freeing `PithMutex` when `lock_contended` returns.
+    let block = BlockCount::new(ptr as *const SyncHeader);
+    {
+        // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive by the
+        // caller's count (uncontended) or `block` (contended) for this inner scope.
+        let m = unsafe { &*ptr };
+        if !try_acquire(m) {
+            lock_contended(m, &block);
+        }
     }
     // an isolated call that fails while holding the lock gives it back.
     crate::failure::note_lock(handle_addr);
@@ -201,13 +210,14 @@ fn unlock_mutex(m: &PithMutex, handle_addr: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_mutex_lock(handle: *mut PithMutexHandle) {
     let addr = handle as usize;
-    // SAFETY: `handle` is validated by `with_sync_ref` before borrowing `PithMutex`.
+    // SAFETY: `handle` is validated by `with_sync_ptr`; `lock_mutex_ptr` scopes
+    // `&PithMutex` strictly inside the lifetime of its `BlockCount`.
     unsafe {
-        sync_handle::with_sync_ref(
+        sync_handle::with_sync_ptr::<PithMutex, _>(
             handle as *const (),
             MUTEX_MAGIC,
             crate::quarantine::Op::Use,
-            |m| lock_mutex(m, addr),
+            |ptr| lock_mutex_ptr(ptr, addr),
         )
     };
 }

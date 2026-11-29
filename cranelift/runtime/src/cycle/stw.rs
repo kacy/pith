@@ -471,8 +471,20 @@ pub(crate) fn with_world_stopped<F: FnOnce() -> R, R>(f: F) -> Option<R> {
     if !cycle_gc_enabled() {
         return None;
     }
+    // If the caller is already a registered mutator, mark it `native` while
+    // waiting on `STOPPER` so an active stopper does not time out waiting for
+    // this thread to hit a safepoint. Keep the dedicated collector thread
+    // unregistered by querying `existing_mutator_slot()` rather than calling
+    // `native_bracket()`.
+    let own = existing_mutator_slot();
+    if let Some(slot) = &own {
+        slot.state.store(MUTATOR_NATIVE, Ordering::SeqCst);
+    }
     let _one_stopper = crate::sync::lock(&STOPPER);
     if !pith_cycle_stop_the_world() {
+        if let Some(slot) = &own {
+            slot.state.store(MUTATOR_RUNNING, Ordering::SeqCst);
+        }
         return None;
     }
     struct ResumeOnDrop;

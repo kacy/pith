@@ -93,12 +93,14 @@ interface TextTarget:
     fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError
 
 # a buffered bytes reader's state: the source a fill reads from, how much it
-# asks for at a time, and what it has read and not handed out yet. a reader
-# keeps all of it in one entry, so an operation finds it with one lookup.
+# asks for at a time, what it has read and not handed out yet, and the read
+# cursor into `cache`. consuming advances `cursor` in O(1) instead of copying
+# the unconsumed suffix on every small read; the prefix is dropped on refill.
 struct BufferedBytesReaderState:
     source: BytesReader
     chunk_size: Int
     cache: Bytes
+    cursor: Int
 
 # a buffered bytes writer's state: its target, how much it holds before it
 # flushes, and what it holds.
@@ -395,13 +397,12 @@ impl BufferedBytesReader:
     # are: it waits for the first byte of whatever comes next. 0 means end of
     # stream.
     fn wait_bytes() -> Int!:
-        if not buffered_bytes_readers.contains_key(self.handle):
-            return 0
-        state := buffered_bytes_readers[self.handle]
-        cached := state.cache.len()
-        if cached > 0:
-            return cached
-        return buffered_bytes_reader_fill(state)
+        if let state = buffered_bytes_readers.get(self.handle):
+            cached := state.cache.len() - state.cursor
+            if cached > 0:
+                return cached
+            return buffered_bytes_reader_fill(state)
+        return 0
 
     fn read_all_bytes() -> Bytes!:
         return read_all_bytes_from(self, DEFAULT_CHUNK_SIZE)
@@ -411,9 +412,9 @@ impl BufferedBytesReader:
 
     # how many bytes this reader holds that nothing has read yet.
     fn cached_len() -> Int:
-        if not buffered_bytes_readers.contains_key(self.handle):
-            return 0
-        return buffered_bytes_readers[self.handle].cache.len()
+        if let state = buffered_bytes_readers.get(self.handle):
+            return state.cache.len() - state.cursor
+        return 0
 
     fn free():
         free_buffered_bytes_reader(self)
@@ -429,18 +430,24 @@ impl Drop for BufferedBytesReader:
 # `max_bytes`. empty at end of input. unlike read_bytes this does not wait for
 # `max_bytes` to arrive, which is what a stream of small pieces needs.
 pub fn buffered_read_available(reader: BufferedBytesReader, max_bytes: Int) -> Bytes!:
-    if max_bytes <= 0 or not buffered_bytes_readers.contains_key(reader.handle):
+    if max_bytes <= 0:
         return bytes.empty()
-    state := buffered_bytes_readers[reader.handle]
-    if state.cache.is_empty():
-        if buffered_bytes_reader_fill(state)! <= 0:
-            return bytes.empty()
-    cached := state.cache
-    if cached.len() <= max_bytes:
-        state.cache = bytes.empty()
-        return cached
-    state.cache = cached.slice(max_bytes, cached.len())
-    return cached.slice(0, max_bytes)
+    if let state = buffered_bytes_readers.get(reader.handle):
+        if state.cursor >= state.cache.len():
+            if buffered_bytes_reader_fill(state)! <= 0:
+                return bytes.empty()
+        cached := state.cache
+        cursor := state.cursor
+        avail := cached.len() - cursor
+        if avail <= max_bytes:
+            state.cache = bytes.empty()
+            state.cursor = 0
+            if cursor == 0:
+                return cached
+            return cached.slice(cursor, cached.len())
+        state.cursor = cursor + max_bytes
+        return cached.slice(cursor, cursor + max_bytes)
+    return bytes.empty()
 
 impl BytesReader for BufferedBytesReader:
     fn read_bytes(max_bytes: Int) -> Bytes!:
@@ -497,7 +504,7 @@ pub fn bytes_reader(data: Bytes) -> BytesCursor:
 # time, or the default chunk size when that is 0 or less.
 pub fn buffered_bytes_reader(source: BytesReader, chunk_size: Int) -> BufferedBytesReader:
     handle := next_io_handle()
-    buffered_bytes_readers.insert(handle, BufferedBytesReaderState(source, normalized_chunk_size(chunk_size), bytes.empty()))
+    buffered_bytes_readers.insert(handle, BufferedBytesReaderState(source, normalized_chunk_size(chunk_size), bytes.empty(), 0))
     return BufferedBytesReader(handle)
 
 # a buffered writer over any bytes target. it flushes once it holds
@@ -1106,9 +1113,6 @@ fn find_sep_from(data: String, sep: String, start: Int) -> Int:
         i += 1
     return -1
 
-fn find_bytes_sep(data: Bytes, sep: Bytes) -> Int:
-    return bytes.index_of(data, sep)
-
 # drain a source to end-of-stream.
 #
 # the bytes are gathered and decoded once at the end. decoding each chunk as it
@@ -1621,27 +1625,60 @@ fn read_exact_process_stderr_bytes_ctx(reader: ProcessStderr, ctx: Context, coun
             fail blocking_failed(wrote.err)
     return buf.take_bytes()
 
+fn find_bytes_sep_from(data: Bytes, start: Int, sep: Bytes) -> Int:
+    sep_len := sep.len()
+    data_len := data.len()
+    if sep_len == 0 or start < 0 or start + sep_len > data_len:
+        return -1
+    first := sep[0]
+    limit := data_len - sep_len
+    mut i := start
+    while i <= limit:
+        if data[i] == first:
+            mut j := 1
+            while j < sep_len and data[i + j] == sep[j]:
+                j += 1
+            if j == sep_len:
+                return i
+        i += 1
+    return -1
+
 fn buffered_bytes_reader_read_internal(reader: BufferedBytesReader, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
         return bytes.empty()
-    if not buffered_bytes_readers.contains_key(reader.handle):
-        return bytes.empty()
-    state := buffered_bytes_readers[reader.handle]
+    if let state = buffered_bytes_readers.get(reader.handle):
+        avail := state.cache.len() - state.cursor
+        if avail >= max_bytes:
+            cached := state.cache
+            cursor := state.cursor
+            end := cursor + max_bytes
+            if end >= cached.len():
+                state.cache = bytes.empty()
+                state.cursor = 0
+                if cursor == 0:
+                    return cached
+            else:
+                state.cursor = end
+            return cached.slice(cursor, end)
 
-    buf := bytes.buffer_with_capacity(capped_read_size(max_bytes))
-    errdefer buf.free()
-    while buf.len() < max_bytes:
-        if state.cache.is_empty():
-            filled := buffered_bytes_reader_fill(state)!
-            if filled <= 0:
-                return buf.take_bytes()
-        cached := state.cache
-        mut take := max_bytes - buf.len()
-        if take > cached.len():
-            take = cached.len()
-        buf.write(cached.slice(0, take))!
-        buffered_bytes_reader_consume(state, take)
-    return buf.take_bytes()
+        buf := bytes.buffer_with_capacity(capped_read_size(max_bytes))
+        errdefer buf.free()
+        while buf.len() < max_bytes:
+            if state.cursor >= state.cache.len():
+                filled := buffered_bytes_reader_fill(state)!
+                if filled <= 0:
+                    return buf.take_bytes()
+            cached := state.cache
+            cursor := state.cursor
+            rem := cached.len() - cursor
+            mut take := max_bytes - buf.len()
+            if take > rem:
+                take = rem
+            if not buf.write_range(cached, cursor, take):
+                fail "buffered bytes read failed"
+            buffered_bytes_reader_consume(state, take)
+        return buf.take_bytes()
+    return bytes.empty()
 
 fn buffered_bytes_reader_read_until_internal(reader: BufferedBytesReader, sep: Bytes) -> Bytes!:
     return buffered_bytes_reader_read_until_with_sep_internal(reader, sep, false, 0)
@@ -1667,36 +1704,47 @@ pub fn is_read_until_limit_error(message: String) -> Bool:
 fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReader, sep: Bytes, include_sep: Bool, cap: Int) -> Bytes!:
     if sep.is_empty():
         fail "empty separator"
-    if not buffered_bytes_readers.contains_key(reader.handle):
-        return bytes.empty()
-    state := buffered_bytes_readers[reader.handle]
+    if let state = buffered_bytes_readers.get(reader.handle):
+        cached0 := state.cache
+        cursor0 := state.cursor
+        sep0 := find_bytes_sep_from(cached0, cursor0, sep)
+        if sep0 >= 0:
+            end := if include_sep: sep0 + sep.len() else: sep0
+            buffered_bytes_reader_consume(state, (sep0 + sep.len()) - cursor0)
+            return cached0.slice(cursor0, end)
 
-    buf := bytes.buffer()
-    # the buffer is a handle with no destructor: the cap failure below and
-    # a failed fill both have to give it back by hand
-    errdefer buf.free()
-    while true:
-        if cap > 0 and buf.len() > cap:
-            fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
-        cached := state.cache
-        sep_pos := find_bytes_sep(cached, sep)
-        if sep_pos >= 0:
-            if sep_pos > 0:
-                buf.write(cached.slice(0, sep_pos))!
-            if include_sep:
-                buf.write(sep)!
-            buffered_bytes_reader_consume(state, sep_pos + sep.len())
-            return buf.take_bytes()
-        keep := sep.len() - 1
-        if cached.len() > keep:
-            flush_len := cached.len() - keep
-            buf.write(cached.slice(0, flush_len))!
-            buffered_bytes_reader_consume(state, flush_len)
-        filled := buffered_bytes_reader_fill(state)!
-        if filled <= 0:
-            buffered_bytes_reader_drain_into(state, buf)!
-            return buf.take_bytes()
-    return buf.take_bytes()
+        buf := bytes.buffer()
+        # the buffer is a handle with no destructor: the cap failure below and
+        # a failed fill both have to give it back by hand
+        errdefer buf.free()
+        while true:
+            if cap > 0 and buf.len() > cap:
+                fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
+            cached := state.cache
+            cursor := state.cursor
+            sep_pos := find_bytes_sep_from(cached, cursor, sep)
+            if sep_pos >= 0:
+                prefix_len := sep_pos - cursor
+                if prefix_len > 0:
+                    if not buf.write_range(cached, cursor, prefix_len):
+                        fail "buffered bytes read_until failed"
+                if include_sep:
+                    buf.write(sep)!
+                buffered_bytes_reader_consume(state, prefix_len + sep.len())
+                return buf.take_bytes()
+            keep := sep.len() - 1
+            avail := cached.len() - cursor
+            if avail > keep:
+                flush_len := avail - keep
+                if not buf.write_range(cached, cursor, flush_len):
+                    fail "buffered bytes read_until failed"
+                buffered_bytes_reader_consume(state, flush_len)
+            filled := buffered_bytes_reader_fill(state)!
+            if filled <= 0:
+                buffered_bytes_reader_drain_into(state, buf)!
+                return buf.take_bytes()
+        return buf.take_bytes()
+    return bytes.empty()
 
 ## the offset just past the empty line that ends an http-style head in
 ## `data`, or -1 when it holds no complete head yet. a line ends in LF or in
@@ -1722,56 +1770,81 @@ pub fn head_end(data: Bytes, start: Int) -> Int:
 HEAD_END_OVERLAP := 2
 
 fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: Int) -> Bytes!:
-    if not buffered_bytes_readers.contains_key(reader.handle):
-        return bytes.empty()
-    state := buffered_bytes_readers[reader.handle]
-    # the common case: the whole head is already cached, so it comes back as
-    # one slice with no staging buffer
-    mut cached := state.cache
-    mut end := head_end(cached, 0)
-    if end >= 0:
-        buffered_bytes_reader_consume(state, end)
-        return cached.slice(0, end)
-    buf := bytes.buffer()
-    # as in the read_until loop, the buffer has no destructor
-    errdefer buf.free()
-    while true:
-        if cached.len() > HEAD_END_OVERLAP:
-            flush_len := cached.len() - HEAD_END_OVERLAP
-            buf.write(cached.slice(0, flush_len))!
-            buffered_bytes_reader_consume(state, flush_len)
-        if cap > 0 and buf.len() > cap:
-            fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
-        filled := buffered_bytes_reader_fill(state)!
-        if filled <= 0:
-            buffered_bytes_reader_drain_into(state, buf)!
-            return buf.take_bytes()
-        cached = state.cache
-        end = head_end(cached, 0)
+    if let state = buffered_bytes_readers.get(reader.handle):
+        # the common case: the whole head is already cached, so it comes back as
+        # one slice with no staging buffer and an O(1) cursor advance
+        mut cached := state.cache
+        mut cursor := state.cursor
+        mut end := head_end(cached, cursor)
         if end >= 0:
-            buf.write(cached.slice(0, end))!
-            buffered_bytes_reader_consume(state, end)
-            return buf.take_bytes()
-    return buf.take_bytes()
+            buffered_bytes_reader_consume(state, end - cursor)
+            return cached.slice(cursor, end)
+        buf := bytes.buffer()
+        # as in the read_until loop, the buffer has no destructor
+        errdefer buf.free()
+        while true:
+            avail := cached.len() - cursor
+            if avail > HEAD_END_OVERLAP:
+                flush_len := avail - HEAD_END_OVERLAP
+                if not buf.write_range(cached, cursor, flush_len):
+                    fail "buffered bytes read_head failed"
+                buffered_bytes_reader_consume(state, flush_len)
+            if cap > 0 and buf.len() > cap:
+                fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
+            filled := buffered_bytes_reader_fill(state)!
+            if filled <= 0:
+                buffered_bytes_reader_drain_into(state, buf)!
+                return buf.take_bytes()
+            cached = state.cache
+            cursor = state.cursor
+            end = head_end(cached, cursor)
+            if end >= 0:
+                if not buf.write_range(cached, cursor, end - cursor):
+                    fail "buffered bytes read_head failed"
+                buffered_bytes_reader_consume(state, end - cursor)
+                return buf.take_bytes()
+        return buf.take_bytes()
+    return bytes.empty()
 
 # read one chunk from the reader's source onto what it has cached, returning
-# the count read; 0 at end of stream.
+# the count read; 0 at end of stream. compacts any consumed prefix in one step.
 fn buffered_bytes_reader_fill(state: BufferedBytesReaderState) -> Int!:
     chunk := state.source.read_bytes(state.chunk_size)!
-    state.cache = state.cache.concat(chunk)
+    if chunk.is_empty():
+        return 0
+    if state.cursor >= state.cache.len():
+        state.cache = chunk
+        state.cursor = 0
+    elif state.cursor == 0:
+        state.cache = state.cache.concat(chunk)
+    else:
+        state.cache = state.cache.slice(state.cursor, state.cache.len()).concat(chunk)
+        state.cursor = 0
     return chunk.len()
 
-# drop the first `consumed` cached bytes of a reader.
+# advance past `consumed` cached bytes of a reader in O(1), dropping the
+# backing buffer once fully drained.
 fn buffered_bytes_reader_consume(state: BufferedBytesReaderState, consumed: Int):
-    state.cache = state.cache.slice(consumed, state.cache.len())
+    next := state.cursor + consumed
+    if next >= state.cache.len():
+        state.cache = bytes.empty()
+        state.cursor = 0
+    else:
+        state.cursor = next
 
 # move whatever a reader has cached to `buf`, at end of stream.
 fn buffered_bytes_reader_drain_into(state: BufferedBytesReaderState, buf: ByteBuffer) -> Int!:
     cached := state.cache
+    cursor := state.cursor
+    avail := cached.len() - cursor
     state.cache = bytes.empty()
-    if not cached.is_empty():
-        buf.write(cached)!
-    return cached.len()
+    state.cursor = 0
+    if avail > 0:
+        if cursor == 0:
+            buf.write(cached)!
+        elif not buf.write_range(cached, cursor, avail):
+            fail "buffered bytes drain failed"
+    return avail
 
 fn buffered_bytes_writer_write_internal(writer: BufferedBytesWriter, data: Bytes) -> Int!:
     if not buffered_bytes_writers.contains_key(writer.handle):

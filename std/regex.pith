@@ -702,26 +702,29 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
 # the instructions that consume input or match, reachable from pc 0
 # through control instructions. a new start whose every one of these
 # already holds a thread would only be dropped as a duplicate.
+# walks iteratively so long control chains up to MAX_PROGRAM_LEN cannot
+# overflow the native stack.
 fn entry_pcs(re: Regex) -> List[Int]:
     mut out: List[Int] := []
     mut visited: Set[Int] := {}
-    collect_entry(re, 0, visited, out)
+    mut stack: List[Int] := [0]
+    while stack.len() > 0:
+        pc := stack[stack.len() - 1]
+        stack.pop()
+        if visited.contains(pc):
+            continue
+        visited.add(pc)
+        inst := re.insts[pc]
+        if inst.op == OP_JMP:
+            stack.push(inst.a)
+        elif inst.op == OP_SPLIT:
+            stack.push(inst.b)
+            stack.push(inst.a)
+        elif inst.op == OP_SAVE or inst.op == OP_BOL or inst.op == OP_EOL:
+            stack.push(pc + 1)
+        else:
+            out.push(pc)
     return out
-
-fn collect_entry(re: Regex, pc: Int, visited: Set[Int], out: List[Int]):
-    if visited.contains(pc):
-        return
-    visited.add(pc)
-    inst := re.insts[pc]
-    if inst.op == OP_JMP:
-        collect_entry(re, inst.a, visited, out)
-    elif inst.op == OP_SPLIT:
-        collect_entry(re, inst.a, visited, out)
-        collect_entry(re, inst.b, visited, out)
-    elif inst.op == OP_SAVE or inst.op == OP_BOL or inst.op == OP_EOL:
-        collect_entry(re, pc + 1, visited, out)
-    else:
-        out.push(pc)
 
 fn all_seen(seen: Set[Int], pcs: List[Int]) -> Bool:
     for pc in pcs:
@@ -925,36 +928,66 @@ fn new_scan(re: Regex, input: String) -> Scan:
         pos -= 1
     return Scan(re, input, leaf_of, words, next_inner, next_end, entry, live, zeros(re.insts.len()), 0)
 
+# maximum Int words the scan table (live or next_inner + next_end) may allocate
+# (~16 MiB per table). inputs/patterns past this budget fall back to the
+# linear-memory Pike VM search loop instead of blowing up memory.
+MAX_SCAN_WORDS := 2097152
+
+fn can_use_scan(re: Regex, input_len: Int) -> Bool:
+    mut leaf_count := 0
+    for pc in 0..re.insts.len():
+        op := re.insts[pc].op
+        if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
+            leaf_count += 1
+    if leaf_count == 0:
+        return true
+    words := (leaf_count + LEAF_BITS - 1) / LEAF_BITS
+    if input_len + 1 > MAX_SCAN_WORDS / words:
+        return false
+    if leaf_count > MAX_SCAN_WORDS / (words * 2):
+        return false
+    return true
+
 # follow control instructions from pc at pos in priority order and return
 # the first leaf that can still finish, or -1. the save instructions on
 # the way to that leaf record pos into slots.
+# walks iteratively using an explicit work stack and active-save trail so
+# long control chains up to MAX_PROGRAM_LEN cannot overflow the native stack.
 fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
-    if s.mark[pc] == s.step:
-        return -1
-    s.mark[pc] = s.step
-    inst := s.re.insts[pc]
-    if inst.op == OP_JMP:
-        return pick(s, inst.a, pos, slots)
-    if inst.op == OP_SPLIT:
-        first := pick(s, inst.a, pos, slots)
-        if first >= 0:
-            return first
-        return pick(s, inst.b, pos, slots)
-    if inst.op == OP_SAVE:
-        leaf := pick(s, pc + 1, pos, slots)
-        if leaf >= 0:
-            slots[inst.a] = pos
-        return leaf
-    if inst.op == OP_BOL:
-        if pos != 0:
-            return -1
-        return pick(s, pc + 1, pos, slots)
-    if inst.op == OP_EOL:
-        if pos != s.input.len():
-            return -1
-        return pick(s, pc + 1, pos, slots)
-    if has_bit(s.live, pos * s.words, s.leaf_of[pc]):
-        return pc
+    mut work: List[Int] := [pc]
+    mut active_saves: List[Int] := []
+    input_len := s.input.len()
+    row_base := pos * s.words
+    while work.len() > 0:
+        cur := work[work.len() - 1]
+        work.pop()
+        if cur < 0:
+            active_saves.pop()
+            continue
+        if s.mark[cur] == s.step:
+            continue
+        s.mark[cur] = s.step
+        inst := s.re.insts[cur]
+        if inst.op == OP_JMP:
+            work.push(inst.a)
+        elif inst.op == OP_SPLIT:
+            # push secondary first so primary pops first (greedy priority)
+            work.push(inst.b)
+            work.push(inst.a)
+        elif inst.op == OP_SAVE:
+            active_saves.push(inst.a)
+            work.push(-1)
+            work.push(cur + 1)
+        elif inst.op == OP_BOL:
+            if pos == 0:
+                work.push(cur + 1)
+        elif inst.op == OP_EOL:
+            if pos == input_len:
+                work.push(cur + 1)
+        elif has_bit(s.live, row_base, s.leaf_of[cur]):
+            for slot in active_saves:
+                slots[slot] = pos
+            return cur
     return -1
 
 # the match that starts at `start`, as capture slots, or an empty list.
@@ -998,7 +1031,30 @@ fn scan_search(s: Scan, start: Int) -> List[Int]:
 # search starts where it ended. an empty match moves the search one
 # character on, and an empty match right where the previous match ended
 # is dropped, as in go: `a*` over "baaac" yields 0-0, 1-4 and 5-5.
+fn match_spans_via_search(re: Regex, input: String) -> List[Int]:
+    mut out: List[Int] := []
+    mut pos := 0
+    mut prev_end := -1
+    while pos <= input.len():
+        slots := search(re, input, pos)
+        if slots.len() < 2:
+            return out
+        mut accept := true
+        if slots[1] == pos:
+            if slots[0] == prev_end:
+                accept = false
+            pos += 1
+        else:
+            pos = slots[1]
+        prev_end = slots[1]
+        if accept:
+            out.push(slots[0])
+            out.push(slots[1])
+    return out
+
 fn match_spans(re: Regex, input: String) -> List[Int]:
+    if not can_use_scan(re, input.len()):
+        return match_spans_via_search(re, input)
     s := new_scan(re, input)
     mut out: List[Int] := []
     mut pos := 0
@@ -1279,7 +1335,20 @@ test "find_all reports every match a search that outlives its match finds":
 test "deeply nested groups fail cleanly and long control chains do not overflow":
     deep := "(".repeat(200) + "a" + ")".repeat(200)
     assert(compile_error(deep).contains("group nesting too deep"))
-    # Long alternation/optional control chain exercises iterative add_thread.
+    # Long alternation/optional control chain exercises iterative add_thread,
+    # entry_pcs, and pick up near MAX_PROGRAM_LEN without overflowing the stack.
     re := compile("(?:a?){{200}}b")!
     assert(re.is_match("b"))
     assert(re.is_match("a".repeat(50) + "b"))
+    long_pat := "(?:a?){{1000}}(?:a?){{1000}}(?:a?){{1000}}(?:a?){{1000}}b"
+    long_re := compile(long_pat)!
+    assert(long_re.is_match("b"))
+    assert_eq(long_re.find_all("b ab").len(), 2)
+
+test "scan fallback matches scan table results on large budgets":
+    re := compile("a*|b")!
+    assert_eq(match_spans_via_search(re, "baaac"), match_spans(re, "baaac"))
+    re2 := compile(".*y|x")!
+    assert_eq(match_spans_via_search(re2, "xxyx"), match_spans(re2, "xxyx"))
+    big := compile("a{{1000}}a{{1000}}a{{1000}}a{{1000}}")!
+    assert(not can_use_scan(big, 100000))

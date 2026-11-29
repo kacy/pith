@@ -144,15 +144,33 @@ impl JsonKind:
 # the pool keeps nodes in parallel lists, one slot per live node in id
 # order. a node is its kind and one Int payload: the value of an int, 0 or
 # 1 for a bool, the bits of a float, or for a string, array or object the
-# index of its entry in node_strings, array_items or object_key_lists
-# and object_value_lists. a node used to take an entry in seven maps, which cost
-# hundreds of bytes per node: a 2 MB array of small ints peaked at 446 MB.
+# index of its entry in node_strings, array metadata or object metadata.
+# parsed arrays and objects pack their elements/entries into flat arena lists
+# (`flat_arr_items`, `flat_obj_keys`, `flat_obj_vals`) using scratch stacks
+# during recursive parsing so parsing a document allocates zero per-node Lists.
+# nodes created dynamically via make_array()/make_object() or mutated after
+# parsing via array_push()/object_set() carry `start == -1` and store their
+# dynamic list in the `*_overrides` maps keyed by their array/object index.
 threadlocal mut node_kinds: List[JsonKind] := []
 threadlocal mut node_payloads: List[Int] := []
 threadlocal mut node_strings: List[String] := []
-threadlocal mut array_items: List[List[Int]] := []
-threadlocal mut object_key_lists: List[List[String]] := []
-threadlocal mut object_value_lists: List[List[Int]] := []
+
+threadlocal mut array_starts: List[Int] := []
+threadlocal mut array_lens: List[Int] := []
+threadlocal mut array_flat_marks: List[Int] := []
+threadlocal mut flat_arr_items: List[Int] := []
+threadlocal mut scratch_arr_items: List[Int] := []
+threadlocal mut array_overrides: Map[Int, List[Int]] := {}
+
+threadlocal mut object_starts: List[Int] := []
+threadlocal mut object_lens: List[Int] := []
+threadlocal mut object_flat_marks: List[Int] := []
+threadlocal mut flat_obj_keys: List[String] := []
+threadlocal mut flat_obj_vals: List[Int] := []
+threadlocal mut scratch_obj_keys: List[String] := []
+threadlocal mut scratch_obj_vals: List[Int] := []
+threadlocal mut object_key_overrides: Map[Int, List[String]] := {}
+threadlocal mut object_val_overrides: Map[Int, List[Int]] := {}
 
 # ids are dense except where a reclaim left a gap: a scope gives back the
 # newest nodes but not their ids, so the next node's id is past the gap.
@@ -184,17 +202,39 @@ fn new_string_node(text: String) -> Int:
     node_strings.push(text)
     return new_node(JsonKind.String, node_strings.len() - 1)
 
+fn new_flat_array_node() -> Int:
+    idx := array_starts.len()
+    array_starts.push(0)
+    array_lens.push(0)
+    array_flat_marks.push(flat_arr_items.len())
+    return new_node(JsonKind.Array, idx)
+
 fn new_array_node() -> Int:
+    idx := array_starts.len()
+    array_starts.push(-1)
+    array_lens.push(0)
+    array_flat_marks.push(flat_arr_items.len())
     mut items: List[Int] := []
-    array_items.push(items)
-    return new_node(JsonKind.Array, array_items.len() - 1)
+    array_overrides.insert(idx, items)
+    return new_node(JsonKind.Array, idx)
+
+fn new_flat_object_node() -> Int:
+    idx := object_starts.len()
+    object_starts.push(0)
+    object_lens.push(0)
+    object_flat_marks.push(flat_obj_keys.len())
+    return new_node(JsonKind.Object, idx)
 
 fn new_object_node() -> Int:
+    idx := object_starts.len()
+    object_starts.push(-1)
+    object_lens.push(0)
+    object_flat_marks.push(flat_obj_keys.len())
     mut keys: List[String] := []
     mut values: List[Int] := []
-    object_key_lists.push(keys)
-    object_value_lists.push(values)
-    return new_node(JsonKind.Object, object_key_lists.len() - 1)
+    object_key_overrides.insert(idx, keys)
+    object_val_overrides.insert(idx, values)
+    return new_node(JsonKind.Object, idx)
 
 fn new_bool_node(value: Bool) -> Int:
     if value:
@@ -204,7 +244,17 @@ fn new_bool_node(value: Bool) -> Int:
 # the slot of a live node, or -1 for a handle that is not one.
 fn node_slot(handle: Int) -> Int:
     count := segment_ids.len()
-    if count == 0 or handle < segment_ids[0]:
+    if count == 0:
+        return -1
+    if count == 1:
+        base_id := segment_ids[0]
+        if handle < base_id:
+            return -1
+        slot := segment_slots[0] + (handle - base_id)
+        if slot >= node_kinds.len():
+            return -1
+        return slot
+    if handle < segment_ids[0]:
         return -1
     # the newest segment holds the handle in the common case
     mut seg := count - 1
@@ -243,21 +293,37 @@ fn node_float(handle: Int) -> Float:
 fn node_string(handle: Int) -> String:
     return node_strings[node_payload(handle)]
 
-# the children of an array node and the keys of an object node. a handle
-# of another kind reads as empty.
-fn array_children(handle: Int) -> List[Int]:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Array:
-        mut none_items: List[Int] := []
-        return none_items
-    return array_items[node_payloads[slot]]
+fn promote_array_to_dynamic(index: Int) -> List[Int]:
+    start := array_starts[index]
+    if start < 0:
+        return array_overrides[index]
+    count := array_lens[index]
+    mut items: List[Int] := []
+    mut i := 0
+    while i < count:
+        items.push(flat_arr_items[start + i])
+        i += 1
+    array_starts[index] = -1
+    array_lens[index] = 0
+    array_overrides.insert(index, items)
+    return items
 
-fn object_entry_keys(handle: Int) -> List[String]:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
-        mut none_keys: List[String] := []
-        return none_keys
-    return object_key_lists[node_payloads[slot]]
+fn promote_object_to_dynamic(index: Int):
+    start := object_starts[index]
+    if start < 0:
+        return
+    count := object_lens[index]
+    mut keys: List[String] := []
+    mut values: List[Int] := []
+    mut i := 0
+    while i < count:
+        keys.push(flat_obj_keys[start + i])
+        values.push(flat_obj_vals[start + i])
+        i += 1
+    object_starts[index] = -1
+    object_lens[index] = 0
+    object_key_overrides.insert(index, keys)
+    object_val_overrides.insert(index, values)
 
 # Sets a key-value pair on an object node; ignored on any other handle.
 fn set_object_property(handle: Int, key: String, value: Int):
@@ -265,25 +331,26 @@ fn set_object_property(handle: Int, key: String, value: Int):
     if slot < 0 or node_kinds[slot] != JsonKind.Object:
         return
     index := node_payloads[slot]
-    object_key_lists[index].push(key)
-    object_value_lists[index].push(value)
+    if object_starts[index] >= 0:
+        promote_object_to_dynamic(index)
+    object_key_overrides[index].push(key)
+    object_val_overrides[index].push(value)
 
 # Appends a value to an array node; ignored on any other handle.
 fn push_array_element(handle: Int, value: Int):
     slot := node_slot(handle)
     if slot < 0 or node_kinds[slot] != JsonKind.Array:
         return
-    array_items[node_payloads[slot]].push(value)
+    index := node_payloads[slot]
+    promote_array_to_dynamic(index).push(value)
 
 # ===============================================================
 # Parser (Internal)
 # ===============================================================
 
 # Parser state
-threadlocal mut parser_input: String := ""
 threadlocal mut parser_position: Int := 0
 threadlocal mut parser_error: Bool := false
-threadlocal mut parser_depth: Int := 0
 
 # Maximum value-nesting depth. Deep enough for any real document,
 # shallow enough that the recursive value parser can't overflow the native
@@ -302,33 +369,6 @@ pub MAX_NODES := 4194304
 # the pool size when the running parse started, to count its nodes.
 threadlocal mut parse_start_nodes: Int := 0
 
-# the byte at position, or -1 past the end. ord of an index reads the byte
-# without building a one-character string.
-fn byte_at(position: Int) -> Int:
-    input := parser_input
-    if position >= input.len():
-        return -1
-    return ord(input[position])
-
-# true when `word` sits at `at` in the input.
-#
-# the comparison is byte by byte rather than against a slice. len() counts
-# bytes and substring() takes byte offsets, so slicing `word.len()` bytes out
-# of the input to compare them would cut through whatever character happens to
-# straddle that offset, and a cut through a character stops the process outright
-# — no catch can intercept it. the literal probes below run on any value
-# position, before anything has established that the bytes there are ascii, so
-# a document with a multi-byte character in the wrong place used to end the
-# process instead of failing to parse. indexing reads one byte and never cuts
-# anything, so it is safe wherever a slice is not.
-fn literal_at(at: Int, word: String) -> Bool:
-    if at + word.len() > parser_input.len():
-        return false
-    for i in 0..word.len():
-        if ord(parser_input[at + i]) != ord(word[i]):
-            return false
-    return true
-
 # Returns true if a node handle points at a node that is still allocated.
 # node ids are never reused, so a handle left over from a reclaimed scope is
 # simply absent from the pool rather than aliasing some later document's node.
@@ -343,17 +383,6 @@ fn handle_has_type(handle: Int, kind: JsonKind) -> Bool:
 # the kind of a node already known to be live.
 fn node_kind(handle: Int) -> JsonKind:
     return node_kinds[node_slot(handle)]
-
-# Skips whitespace characters (space, tab, newline, carriage return)
-fn skip_whitespace():
-    input := parser_input
-    mut pos := parser_position
-    while pos < input.len():
-        b := ord(input[pos])
-        if b != 32 and b != 9 and b != 10 and b != 13:
-            break
-        pos += 1
-    parser_position = pos
 
 fn scan_whitespace(c: String) -> Bool:
     return c == " " or c == "\t" or c == "\n" or c == "\r"
@@ -492,12 +521,18 @@ fn json_byte_skip_whitespace(input: Bytes, pos: Int) -> Int:
         i += 1
     return i
 
+# the byte at `position` in `text`, or -1 past the end.
+fn byte_at(text: String, position: Int) -> Int:
+    if position >= text.len():
+        return -1
+    return ord(text[position])
+
 # the four hex digits at `at` in `text` as a code unit, or -1.
 fn json_text_hex4(text: String, at: Int) -> Int:
     mut code := 0
     mut d := 0
     while d < 4:
-        digit := json_fill_hex_digit(ord(text[at + d]))
+        digit := json_fill_hex_digit(byte_at(text, at + d))
         if digit < 0:
             return -1
         code = code * 16 + digit
@@ -884,26 +919,36 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
         return json_scalar_object(false)
     return json_scalar_object(false)
 
-# Parses a JSON string value (double-quoted)
-fn parse_string_raw() -> String:
-    # skip opening quote
-    input := parser_input
+fn skip_ws_from(input: String, n: Int, start: Int) -> Int:
+    mut pos := start
+    while pos < n:
+        b := ord(input[pos])
+        if b > 32 or (b != 32 and b != 9 and b != 10 and b != 13):
+            break
+        pos += 1
+    return pos
+
+# Parses a JSON string value (double-quoted) starting at `parser_position`
+fn parse_string_raw_in(input: String, n: Int) -> String:
     start := parser_position + 1
     mut pos := start
     mut had_escape := false
-    while pos < input.len() and ord(input[pos]) != 34:
-        if ord(input[pos]) == 92:
+    while pos < n:
+        b := ord(input[pos])
+        if b == 34:
+            break
+        if b == 92:
             had_escape = true
             pos += 1
         pos += 1
     parser_position = pos
-    if pos >= input.len():
+    if pos >= n:
         # ran off the end without a closing quote — a truncated body is not
         # valid json, so reject it rather than accept the partial string.
         parser_error = true
         return ""
-    val := parser_input.substring(start, parser_position)
-    parser_position += 1
+    val := input.substring(start, pos)
+    parser_position = pos + 1
     if not had_escape:
         return val
     # the raw slice kept the backslashes; hand back the decoded text. this
@@ -918,26 +963,22 @@ fn parse_string_raw() -> String:
 # Main recursive value parser - handles all JSON types.
 # Guards nesting depth so a pathological "[[[[..." or "{\"a\":{..." body
 # fails cleanly instead of crashing the process with a stack overflow.
-fn parse_value() -> Int:
+fn parse_value_in(input: String, n: Int, depth: Int) -> Int:
     # every value is one node
     if node_kinds.len() - parse_start_nodes >= MAX_NODES:
         parser_error = true
         return -1
-    parser_depth += 1
-    if parser_depth > MAX_PARSE_DEPTH:
-        parser_error = true
-        parser_depth -= 1
-        return -1
-    result := parse_value_node()
-    parser_depth -= 1
-    return result
-
-fn parse_value_node() -> Int:
-    skip_whitespace()
-    if parser_position >= parser_input.len():
+    if depth >= MAX_PARSE_DEPTH:
         parser_error = true
         return -1
-    c := byte_at(parser_position)
+    mut pos := parser_position
+    if pos < n and ord(input[pos]) <= 32:
+        pos = skip_ws_from(input, n, pos)
+        parser_position = pos
+    if pos >= n:
+        parser_error = true
+        return -1
+    c := ord(input[pos])
 
     # string. the decoded text has its own name on purpose: `val` below is
     # an Int (a child node handle) in the array and object branches, and a
@@ -945,100 +986,171 @@ fn parse_value_node() -> Int:
     # cannot release at exit (ir_prepass_track_or_poison), so a `val` here
     # stranded every string value the parser ever read (#1108).
     if c == 34:
-        text := parse_string_raw()
+        text := parse_string_raw_in(input, n)
         return new_string_node(text)
 
-    # boolean true
-    if literal_at(parser_position, "true"):
-        parser_position = parser_position + 4
-        return new_bool_node(true)
-
-    # boolean false
-    if literal_at(parser_position, "false"):
-        parser_position = parser_position + 5
-        return new_bool_node(false)
-
-    # null
-    if literal_at(parser_position, "null"):
-        parser_position = parser_position + 4
-        return new_node(JsonKind.Null, 0)
+    # object. each member is a string key, a colon and a value, followed by a
+    # comma or the closing brace, with the same failure rule as arrays.
+    if c == 123:
+        pos += 1
+        obj_idx := object_starts.len()
+        obj := new_flat_object_node()
+        if pos < n and ord(input[pos]) <= 32:
+            pos = skip_ws_from(input, n, pos)
+        if pos < n and ord(input[pos]) == 125:
+            parser_position = pos + 1
+            return obj
+        base := scratch_obj_keys.len()
+        next_depth := depth + 1
+        while true:
+            if pos < n and ord(input[pos]) <= 32:
+                pos = skip_ws_from(input, n, pos)
+            parser_position = pos
+            if pos >= n or ord(input[pos]) != 34:
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                parser_error = true
+                return -1
+            key := parse_string_raw_in(input, n)
+            if parser_error:
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                return -1
+            pos = parser_position
+            if pos < n and ord(input[pos]) <= 32:
+                pos = skip_ws_from(input, n, pos)
+            if pos >= n or ord(input[pos]) != 58:
+                parser_position = pos
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                parser_error = true
+                return -1
+            parser_position = pos + 1
+            val := parse_value_in(input, n, next_depth)
+            if parser_error:
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                return -1
+            scratch_obj_keys.push(key)
+            scratch_obj_vals.push(val)
+            pos = parser_position
+            if pos < n and ord(input[pos]) <= 32:
+                pos = skip_ws_from(input, n, pos)
+            if pos >= n:
+                parser_position = pos
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                parser_error = true
+                return -1
+            sep := ord(input[pos])
+            if sep == 125:
+                parser_position = pos + 1
+                count := scratch_obj_keys.len() - base
+                start := flat_obj_keys.len()
+                mut i := 0
+                while i < count:
+                    flat_obj_keys.push(scratch_obj_keys[base + i])
+                    flat_obj_vals.push(scratch_obj_vals[base + i])
+                    i += 1
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                object_starts[obj_idx] = start
+                object_lens[obj_idx] = count
+                return obj
+            if sep != 44:
+                parser_position = pos
+                truncate_list(scratch_obj_keys, base)
+                truncate_list(scratch_obj_vals, base)
+                parser_error = true
+                return -1
+            pos += 1
 
     # array. after each element the next byte must be a comma or the closing
     # bracket; anything else, the end of the input included, fails the parse
     # with parser_position on that byte. a comma before the bracket (`[1,]`)
     # fails too, because the value parser then finds `]`.
     if c == 91:
-        parser_position += 1
-        arr := new_array_node()
-        skip_whitespace()
-        if byte_at(parser_position) == 93:
-            parser_position += 1
+        pos += 1
+        arr_idx := array_starts.len()
+        arr := new_flat_array_node()
+        if pos < n and ord(input[pos]) <= 32:
+            pos = skip_ws_from(input, n, pos)
+        if pos < n and ord(input[pos]) == 93:
+            parser_position = pos + 1
             return arr
+        base := scratch_arr_items.len()
+        next_depth := depth + 1
         while true:
-            val := parse_value()
+            parser_position = pos
+            val := parse_value_in(input, n, next_depth)
             if parser_error:
+                truncate_list(scratch_arr_items, base)
                 return -1
-            push_array_element(arr, val)
-            skip_whitespace()
-            sep := byte_at(parser_position)
+            scratch_arr_items.push(val)
+            pos = parser_position
+            if pos < n and ord(input[pos]) <= 32:
+                pos = skip_ws_from(input, n, pos)
+            if pos >= n:
+                parser_position = pos
+                truncate_list(scratch_arr_items, base)
+                parser_error = true
+                return -1
+            sep := ord(input[pos])
             if sep == 93:
-                parser_position += 1
+                parser_position = pos + 1
+                count := scratch_arr_items.len() - base
+                start := flat_arr_items.len()
+                mut i := 0
+                while i < count:
+                    flat_arr_items.push(scratch_arr_items[base + i])
+                    i += 1
+                truncate_list(scratch_arr_items, base)
+                array_starts[arr_idx] = start
+                array_lens[arr_idx] = count
                 return arr
             if sep != 44:
+                parser_position = pos
+                truncate_list(scratch_arr_items, base)
                 parser_error = true
                 return -1
-            parser_position += 1
+            pos += 1
 
-    # object. each member is a string key, a colon and a value, followed by a
-    # comma or the closing brace, with the same failure rule as arrays.
-    if c == 123:
-        parser_position += 1
-        obj := new_object_node()
-        skip_whitespace()
-        if byte_at(parser_position) == 125:
-            parser_position += 1
-            return obj
-        while true:
-            skip_whitespace()
-            if byte_at(parser_position) != 34:
-                parser_error = true
-                return -1
-            key := parse_string_raw()
-            if parser_error:
-                return -1
-            skip_whitespace()
-            if byte_at(parser_position) != 58:
-                parser_error = true
-                return -1
-            parser_position += 1
-            val := parse_value()
-            if parser_error:
-                return -1
-            set_object_property(obj, key, val)
-            skip_whitespace()
-            sep := byte_at(parser_position)
-            if sep == 125:
-                parser_position += 1
-                return obj
-            if sep != 44:
-                parser_error = true
-                return -1
-            parser_position += 1
-
-    # number (int or float)
+    # number (int or float). accumulate <= 18-digit decimal integers directly
+    # without allocating a substring; fall back to substring + parse_int /
+    # json_float_of_text for floats, leading '+', >18 digits, or malformed spans.
     if (c >= 48 and c <= 57) or c == 45 or c == 43:
-        input := parser_input
-        start := parser_position
-        mut pos := start
+        start := pos
         mut is_float := false
+        mut fast_int := c != 43
+        neg := c == 45
+        mut acc := 0
+        mut digits := 0
         if c == 45 or c == 43:
             pos += 1
-        while pos < input.len() and json_byte_is_number_char(ord(input[pos])):
+        while pos < n:
             d := ord(input[pos])
-            if d == 46 or d == 101 or d == 69:
+            if d >= 48 and d <= 57:
+                if fast_int:
+                    if digits < 18:
+                        acc = acc * 10 + (d - 48)
+                    else:
+                        fast_int = false
+                digits += 1
+                pos += 1
+            elif d == 46 or d == 101 or d == 69:
                 is_float = true
-            pos += 1
+                fast_int = false
+                pos += 1
+            elif d == 45 or d == 43:
+                fast_int = false
+                pos += 1
+            else:
+                break
         parser_position = pos
+        if fast_int and digits > 0:
+            if neg:
+                return new_node(JsonKind.Int, 0 - acc)
+            return new_node(JsonKind.Int, acc)
         num_str := input.substring(start, pos)
         if is_float:
             # the runtime's conversion, so a float node holds the same
@@ -1049,11 +1161,25 @@ fn parse_value_node() -> Int:
                 parser_error = true
                 return -1
             return new_node(JsonKind.Float, float_to_bits(value.value))
-        if not is_float:
-            parsed := parse_int(num_str) catch:
-                parser_error = true
-                return -1
-            return new_node(JsonKind.Int, parsed)
+        parsed := parse_int(num_str) catch:
+            parser_error = true
+            return -1
+        return new_node(JsonKind.Int, parsed)
+
+    # boolean true
+    if c == 116 and pos + 4 <= n and ord(input[pos + 1]) == 114 and ord(input[pos + 2]) == 117 and ord(input[pos + 3]) == 101:
+        parser_position = pos + 4
+        return new_bool_node(true)
+
+    # boolean false
+    if c == 102 and pos + 5 <= n and ord(input[pos + 1]) == 97 and ord(input[pos + 2]) == 108 and ord(input[pos + 3]) == 115 and ord(input[pos + 4]) == 101:
+        parser_position = pos + 5
+        return new_bool_node(false)
+
+    # null
+    if c == 110 and pos + 4 <= n and ord(input[pos + 1]) == 117 and ord(input[pos + 2]) == 108 and ord(input[pos + 3]) == 108:
+        parser_position = pos + 4
+        return new_node(JsonKind.Null, 0)
 
     parser_error = true
     return -1
@@ -1068,26 +1194,27 @@ pub fn parse(input: String) -> Int:
     return json_parse(input)
 
 fn json_parse(input: String) -> Int:
-    parser_input = input
     parser_position = 0
     parser_error = false
-    parser_depth = 0
     parse_start_nodes = node_kinds.len()
     start_id := next_node_id
-    result := parse_value()
+    scratch_arr_base := scratch_arr_items.len()
+    scratch_obj_base := scratch_obj_keys.len()
+    n := input.len()
+    result := parse_value_in(input, n, 0)
     if parser_error:
+        truncate_list(scratch_arr_items, scratch_arr_base)
+        truncate_list(scratch_obj_keys, scratch_obj_base)
+        truncate_list(scratch_obj_vals, scratch_obj_base)
         # nothing can reach the nodes of a failed parse, so give them back
         json_restore_to(start_id, 0)
         return -1
     # skip trailing whitespace and verify no garbage remains
-    while parser_position < parser_input.len():
-        c := parser_input[parser_position]
-        if c == " " or c == "\t" or c == "\n" or c == "\r":
-            parser_position += 1
-        else:
-            # trailing non-whitespace characters = error
-            json_restore_to(start_id, 0)
-            return -1
+    tail := skip_ws_from(input, n, parser_position)
+    parser_position = tail
+    if tail < n:
+        json_restore_to(start_id, 0)
+        return -1
     return result
 
  # parses json from a file with the default chunk size.
@@ -1493,14 +1620,20 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!JsonDecodeError:
 
  # parses json text and decodes a nested object selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!JsonDecodeError:
+    mark := pool_mark_node_id()
+    defer pool_restore(mark, 0)
     return decode_path[T](parse(input), dotted_path)!
 
 # loads a json file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!JsonDecodeError:
+    mark := pool_mark_node_id()
+    defer pool_restore(mark, 0)
     return decode_object[T](parse_file(file_path))!
 
 # loads a json file and decodes a nested object selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!JsonDecodeError:
+    mark := pool_mark_node_id()
+    defer pool_restore(mark, 0)
     return decode_path[T](parse_file(file_path), dotted_path)!
 
 # opens a node-pool scope. every node parsed between here and the matching
@@ -1594,10 +1727,31 @@ fn json_restore_to(node_id_mark: Int, array_len_mark: Int):
     if strings_cut >= 0:
         truncate_list(node_strings, strings_cut)
     if arrays_cut >= 0:
-        truncate_list(array_items, arrays_cut)
+        flat_arr_cut := array_flat_marks[arrays_cut]
+        if not array_overrides.is_empty():
+            mut idx := arrays_cut
+            while idx < array_starts.len():
+                if array_starts[idx] < 0:
+                    array_overrides.remove(idx)
+                idx += 1
+        truncate_list(flat_arr_items, flat_arr_cut)
+        truncate_list(array_starts, arrays_cut)
+        truncate_list(array_lens, arrays_cut)
+        truncate_list(array_flat_marks, arrays_cut)
     if objects_cut >= 0:
-        truncate_list(object_key_lists, objects_cut)
-        truncate_list(object_value_lists, objects_cut)
+        flat_obj_cut := object_flat_marks[objects_cut]
+        if not object_key_overrides.is_empty():
+            mut idx := objects_cut
+            while idx < object_starts.len():
+                if object_starts[idx] < 0:
+                    object_key_overrides.remove(idx)
+                    object_val_overrides.remove(idx)
+                idx += 1
+        truncate_list(flat_obj_keys, flat_obj_cut)
+        truncate_list(flat_obj_vals, flat_obj_cut)
+        truncate_list(object_starts, objects_cut)
+        truncate_list(object_lens, objects_cut)
+        truncate_list(object_flat_marks, objects_cut)
     truncate_list(node_kinds, cut)
     truncate_list(node_payloads, cut)
 
@@ -1644,17 +1798,19 @@ pub fn get_bool(handle: Int) -> Bool:
     return json_get_bool(handle)
 
 fn json_get_bool(handle: Int) -> Bool:
-    if not handle_has_type(handle, JsonKind.Bool):
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Bool:
         return false
-    return node_bool(handle)
+    return node_payloads[slot] != 0
 
 # Returns the integer value from a node. Returns 0 if not an integer.
 pub fn get_int(handle: Int) -> Int:
     return json_get_int(handle)
 
 fn json_get_int(handle: Int) -> Int:
-    if handle_has_type(handle, JsonKind.Int):
-        return node_int(handle)
+    slot := node_slot(handle)
+    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
+        return node_payloads[slot]
     return 0
 
 # Returns the float value from a node. Returns 0.0 if not a float.
@@ -1662,18 +1818,20 @@ pub fn get_float(handle: Int) -> Float:
     return json_get_float(handle)
 
 fn json_get_float(handle: Int) -> Float:
-    if handle_has_type(handle, JsonKind.Float):
-        return node_float(handle)
-    return 0.0
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Float:
+        return 0.0
+    return float_from_bits(node_payloads[slot])
 
 # Returns the string value from a node. Returns empty string if not a string.
 pub fn get_string(handle: Int) -> String:
     return json_get_string(handle)
 
 fn json_get_string(handle: Int) -> String:
-    if not handle_has_type(handle, JsonKind.String):
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.String:
         return ""
-    return node_string(handle)
+    return node_strings[node_payloads[slot]]
 
 # ===============================================================
 # Public API — Array Operations
@@ -1684,15 +1842,32 @@ pub fn array_len(handle: Int) -> Int:
     return json_array_len(handle)
 
 fn json_array_len(handle: Int) -> Int:
-    return array_children(handle).len()
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Array:
+        return 0
+    index := node_payloads[slot]
+    if array_starts[index] >= 0:
+        return array_lens[index]
+    return array_overrides[index].len()
 
 # Returns the handle of an array element by index. Returns -1 if out of bounds.
 pub fn array_get(handle: Int, index: Int) -> Int:
     return json_array_get(handle, index)
 
 fn json_array_get(handle: Int, index: Int) -> Int:
-    items := array_children(handle)
-    if index < 0 or index >= items.len():
+    if index < 0:
+        return -1
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Array:
+        return -1
+    arr_idx := node_payloads[slot]
+    start := array_starts[arr_idx]
+    if start >= 0:
+        if index >= array_lens[arr_idx]:
+            return -1
+        return flat_arr_items[start + index]
+    items := array_overrides[arr_idx]
+    if index >= items.len():
         return -1
     return items[index]
 
@@ -1710,12 +1885,20 @@ fn json_object_get(handle: Int, key: String) -> Int:
     if slot < 0 or node_kinds[slot] != JsonKind.Object:
         return -1
     index := node_payloads[slot]
-    keys := object_key_lists[index]
+    start := object_starts[index]
+    if start >= 0:
+        mut i := object_lens[index] - 1
+        while i >= 0:
+            if flat_obj_keys[start + i] == key:
+                return flat_obj_vals[start + i]
+            i -= 1
+        return -1
+    keys := object_key_overrides[index]
     # scan from end for latest value (handles duplicate keys from object_set)
     mut i := keys.len() - 1
     while i >= 0:
         if keys[i] == key:
-            return object_value_lists[index][i]
+            return object_val_overrides[index][i]
         i -= 1
     return -1
 
@@ -1739,18 +1922,20 @@ pub fn object_get_string(handle: Int, key: String) -> String:
 # gets a required string value by key from an object.
 pub fn object_require_string(handle: Int, key: String) -> String!JsonDecodeError:
     value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.String):
-        return node_string(value)
     if value < 0:
         fail json_missing_field_error("string", key)
+    slot := node_slot(value)
+    if slot >= 0 and node_kinds[slot] == JsonKind.String:
+        return node_strings[node_payloads[slot]]
     fail json_wrong_field_error("string", key)
 
 # Gets a string value by key from an object with a fallback.
 pub fn object_get_string_or(handle: Int, key: String, default_value: String) -> String:
     value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.String):
+    slot := node_slot(value)
+    if slot < 0 or node_kinds[slot] != JsonKind.String:
         return default_value
-    return node_string(value)
+    return node_strings[node_payloads[slot]]
 
 # Gets an int value by key from an object. Returns 0 if missing or wrong type.
 pub fn object_get_int(handle: Int, key: String) -> Int:
@@ -1759,18 +1944,20 @@ pub fn object_get_int(handle: Int, key: String) -> Int:
 # gets a required int value by key from an object.
 pub fn object_require_int(handle: Int, key: String) -> Int!JsonDecodeError:
     value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Int):
-        return node_int(value)
     if value < 0:
         fail json_missing_field_error("int", key)
+    slot := node_slot(value)
+    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
+        return node_payloads[slot]
     fail json_wrong_field_error("int", key)
 
 # Gets an int value by key from an object with a fallback.
 pub fn object_get_int_or(handle: Int, key: String, default_value: Int) -> Int:
     value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.Int):
+    slot := node_slot(value)
+    if slot < 0 or node_kinds[slot] != JsonKind.Int:
         return default_value
-    return node_int(value)
+    return node_payloads[slot]
 
 # Gets a float value by key from an object. Returns 0.0 if missing or wrong type.
 pub fn object_get_float(handle: Int, key: String) -> Float:
@@ -1781,20 +1968,24 @@ pub fn object_get_float(handle: Int, key: String) -> Float:
 # array or object under the key is a wrong-type error.
 pub fn object_require_float(handle: Int, key: String) -> Float!JsonDecodeError:
     value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Float):
-        return node_float(value)
-    if handle_has_type(value, JsonKind.Int):
-        return node_int(value).to_float()
     if value < 0:
         fail json_missing_field_error("float", key)
+    slot := node_slot(value)
+    if slot >= 0:
+        kind := node_kinds[slot]
+        if kind == JsonKind.Float:
+            return float_from_bits(node_payloads[slot])
+        if kind == JsonKind.Int:
+            return node_payloads[slot].to_float()
     fail json_wrong_field_error("float", key)
 
 # Gets a float value by key from an object with a fallback.
 pub fn object_get_float_or(handle: Int, key: String, default_value: Float) -> Float:
     value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.Float):
+    slot := node_slot(value)
+    if slot < 0 or node_kinds[slot] != JsonKind.Float:
         return default_value
-    return node_float(value)
+    return float_from_bits(node_payloads[slot])
 
 # Gets a bool value by key from an object. Returns false if missing or wrong type.
 pub fn object_get_bool(handle: Int, key: String) -> Bool:
@@ -1803,18 +1994,20 @@ pub fn object_get_bool(handle: Int, key: String) -> Bool:
 # gets a required bool value by key from an object.
 pub fn object_require_bool(handle: Int, key: String) -> Bool!JsonDecodeError:
     value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Bool):
-        return node_bool(value)
     if value < 0:
         fail json_missing_field_error("bool", key)
+    slot := node_slot(value)
+    if slot >= 0 and node_kinds[slot] == JsonKind.Bool:
+        return node_payloads[slot] != 0
     fail json_wrong_field_error("bool", key)
 
 # Gets a bool value by key from an object with a fallback.
 pub fn object_get_bool_or(handle: Int, key: String, default_value: Bool) -> Bool:
     value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.Bool):
+    slot := node_slot(value)
+    if slot < 0 or node_kinds[slot] != JsonKind.Bool:
         return default_value
-    return node_bool(value)
+    return node_payloads[slot] != 0
 
 # Gets an array handle by key from an object. Returns -1 if missing or wrong type.
 pub fn object_get_array(handle: Int, key: String) -> Int:
@@ -1951,14 +2144,31 @@ pub fn object_require_map(handle: Int, key: String) -> Int!JsonDecodeError:
 # object_member_key this walks an object whose keys the caller does not
 # know, the way a `Map[String, T]` field is read.
 pub fn object_member_count(handle: Int) -> Int:
-    return object_entry_keys(handle).len()
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+        return 0
+    index := node_payloads[slot]
+    if object_starts[index] >= 0:
+        return object_lens[index]
+    return object_key_overrides[index].len()
 
 # the key in slot `index` of an object node, in document order; "" past
 # the end. object_get on that key reads the value the accessors read,
 # the last one under the key when it repeats.
 pub fn object_member_key(handle: Int, index: Int) -> String:
-    keys := object_entry_keys(handle)
-    if index < 0 or index >= keys.len():
+    if index < 0:
+        return ""
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+        return ""
+    obj_idx := node_payloads[slot]
+    start := object_starts[obj_idx]
+    if start >= 0:
+        if index >= object_lens[obj_idx]:
+            return ""
+        return flat_obj_keys[start + index]
+    keys := object_key_overrides[obj_idx]
+    if index >= keys.len():
         return ""
     return keys[index]
 
@@ -1973,29 +2183,35 @@ fn json_kind_error_at(kind: String, path: String) -> JsonDecodeError:
 # the general node builder of the typed decode lowering reads a list
 # element or a map value through these node_require accessors.
 pub fn node_require_int(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Int):
-        return node_int(node)
+    slot := node_slot(node)
+    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
+        return node_payloads[slot]
     fail json_kind_error_at("int", path)
 
 # the node at `path`, which must be a string: its value, or the kind error.
 pub fn node_require_string(node: Int, path: String) -> String!JsonDecodeError:
-    if handle_has_type(node, JsonKind.String):
-        return node_string(node)
+    slot := node_slot(node)
+    if slot >= 0 and node_kinds[slot] == JsonKind.String:
+        return node_strings[node_payloads[slot]]
     fail json_kind_error_at("string", path)
 
 # the node at `path`, which must be a bool: its value, or the kind error.
 pub fn node_require_bool(node: Int, path: String) -> Bool!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Bool):
-        return json_get_bool(node)
+    slot := node_slot(node)
+    if slot >= 0 and node_kinds[slot] == JsonKind.Bool:
+        return node_payloads[slot] != 0
     fail json_kind_error_at("bool", path)
 
 # the node at `path`, which must be a number: its value as a Float, an
 # integer widened (`3` reads 3.0), or the kind error.
 pub fn node_require_float(node: Int, path: String) -> Float!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Float):
-        return node_float(node)
-    if handle_has_type(node, JsonKind.Int):
-        return node_int(node).to_float()
+    slot := node_slot(node)
+    if slot >= 0:
+        kind := node_kinds[slot]
+        if kind == JsonKind.Float:
+            return float_from_bits(node_payloads[slot])
+        if kind == JsonKind.Int:
+            return node_payloads[slot].to_float()
     fail json_kind_error_at("float", path)
 
 # the node at `path`, which must be an object to decode a struct from:
@@ -2040,19 +2256,30 @@ pub fn object_keys(handle: Int) -> List[String]:
 
 fn json_object_keys(handle: Int) -> List[String]:
     mut result: List[String] := []
-    keys := object_entry_keys(handle)
-    count := keys.len()
-    for i in 0..count:
+    slot := node_slot(handle)
+    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+        return result
+    obj_idx := node_payloads[slot]
+    start := object_starts[obj_idx]
+    mut seen: Set[String] := {}
+    if start >= 0:
+        count := object_lens[obj_idx]
+        mut i := 0
+        while i < count:
+            key := flat_obj_keys[start + i]
+            if not seen.contains(key):
+                seen.add(key)
+                result.push(key)
+            i += 1
+        return result
+    keys := object_key_overrides[obj_idx]
+    mut i := 0
+    while i < keys.len():
         key := keys[i]
-        # skip duplicates — keep first occurrence only
-        mut is_dup := false
-        mut j := 0
-        while j < i:
-            if keys[j] == key:
-                is_dup = true
-            j += 1
-        if not is_dup:
+        if not seen.contains(key):
+            seen.add(key)
             result.push(key)
+        i += 1
     return result
 
 # ===============================================================
@@ -2203,26 +2430,103 @@ fn json_write(out: StringBuffer, handle: Int) -> Int!:
         return write_escaped_string(out, node_string(handle))
     if kind == JsonKind.Array:
         mut total := out.write_all("[")!
-        items := array_children(handle)
-        cnt := items.len()
-        mut i := 0
-        while i < cnt:
-            if i > 0:
-                total = total + out.write_all(",")!
-            total = total + json_write(out, items[i])!
-            i += 1
+        arr_idx := node_payload(handle)
+        start := array_starts[arr_idx]
+        if start >= 0:
+            cnt := array_lens[arr_idx]
+            mut i := 0
+            while i < cnt:
+                if i > 0:
+                    total = total + out.write_all(",")!
+                total = total + json_write(out, flat_arr_items[start + i])!
+                i += 1
+        else:
+            items := array_overrides[arr_idx]
+            cnt := items.len()
+            mut i := 0
+            while i < cnt:
+                if i > 0:
+                    total = total + out.write_all(",")!
+                total = total + json_write(out, items[i])!
+                i += 1
         total = total + out.write_all("]")!
         return total
     if kind == JsonKind.Object:
         mut total := out.write_all(chr(123))!
-        keys := json_object_keys(handle)
-        for i in 0..keys.len():
-            if i > 0:
-                total = total + out.write_all(",")!
-            key := keys[i]
-            total = total + write_escaped_string(out, key)!
-            total = total + out.write_all(":")!
-            total = total + json_write(out, json_object_get(handle, key))!
+        obj_idx := node_payload(handle)
+        start := object_starts[obj_idx]
+        if start >= 0:
+            cnt := object_lens[obj_idx]
+            mut last_idx: Map[String, Int] := {}
+            mut has_dups := false
+            mut i := 0
+            while i < cnt:
+                k := flat_obj_keys[start + i]
+                if last_idx.contains_key(k):
+                    has_dups = true
+                last_idx.insert(k, i)
+                i += 1
+            if not has_dups:
+                i = 0
+                while i < cnt:
+                    if i > 0:
+                        total = total + out.write_all(",")!
+                    total = total + write_escaped_string(out, flat_obj_keys[start + i])!
+                    total = total + out.write_all(":")!
+                    total = total + json_write(out, flat_obj_vals[start + i])!
+                    i += 1
+            else:
+                mut seen: Set[String] := {}
+                mut emitted := 0
+                i = 0
+                while i < cnt:
+                    k := flat_obj_keys[start + i]
+                    if not seen.contains(k):
+                        seen.add(k)
+                        if emitted > 0:
+                            total = total + out.write_all(",")!
+                        total = total + write_escaped_string(out, k)!
+                        total = total + out.write_all(":")!
+                        total = total + json_write(out, flat_obj_vals[start + last_idx[k]])!
+                        emitted += 1
+                    i += 1
+        else:
+            keys := object_key_overrides[obj_idx]
+            vals := object_val_overrides[obj_idx]
+            cnt := keys.len()
+            mut last_idx: Map[String, Int] := {}
+            mut has_dups := false
+            mut i := 0
+            while i < cnt:
+                k := keys[i]
+                if last_idx.contains_key(k):
+                    has_dups = true
+                last_idx.insert(k, i)
+                i += 1
+            if not has_dups:
+                i = 0
+                while i < cnt:
+                    if i > 0:
+                        total = total + out.write_all(",")!
+                    total = total + write_escaped_string(out, keys[i])!
+                    total = total + out.write_all(":")!
+                    total = total + json_write(out, vals[i])!
+                    i += 1
+            else:
+                mut seen: Set[String] := {}
+                mut emitted := 0
+                i = 0
+                while i < cnt:
+                    k := keys[i]
+                    if not seen.contains(k):
+                        seen.add(k)
+                        if emitted > 0:
+                            total = total + out.write_all(",")!
+                        total = total + write_escaped_string(out, k)!
+                        total = total + out.write_all(":")!
+                        total = total + json_write(out, vals[last_idx[k]])!
+                        emitted += 1
+                    i += 1
         total = total + out.write_all(chr(125))!
         return total
     return out.write_all("null")
@@ -2271,26 +2575,103 @@ fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
         return write_escaped_bytes(out, node_string(handle))
     if kind == JsonKind.Array:
         mut total := out.write_byte(91)!
-        items := array_children(handle)
-        cnt := items.len()
-        mut i := 0
-        while i < cnt:
-            if i > 0:
-                total = total + out.write_byte(44)!
-            total = total + json_write_bytes(out, items[i])!
-            i += 1
+        arr_idx := node_payload(handle)
+        start := array_starts[arr_idx]
+        if start >= 0:
+            cnt := array_lens[arr_idx]
+            mut i := 0
+            while i < cnt:
+                if i > 0:
+                    total = total + out.write_byte(44)!
+                total = total + json_write_bytes(out, flat_arr_items[start + i])!
+                i += 1
+        else:
+            items := array_overrides[arr_idx]
+            cnt := items.len()
+            mut i := 0
+            while i < cnt:
+                if i > 0:
+                    total = total + out.write_byte(44)!
+                total = total + json_write_bytes(out, items[i])!
+                i += 1
         total = total + out.write_byte(93)!
         return total
     if kind == JsonKind.Object:
         mut total := out.write_byte(123)!
-        keys := json_object_keys(handle)
-        for i in 0..keys.len():
-            if i > 0:
-                total = total + out.write_byte(44)!
-            key := keys[i]
-            total = total + write_escaped_bytes(out, key)!
-            total = total + out.write_byte(58)!
-            total = total + json_write_bytes(out, json_object_get(handle, key))!
+        obj_idx := node_payload(handle)
+        start := object_starts[obj_idx]
+        if start >= 0:
+            cnt := object_lens[obj_idx]
+            mut last_idx: Map[String, Int] := {}
+            mut has_dups := false
+            mut i := 0
+            while i < cnt:
+                k := flat_obj_keys[start + i]
+                if last_idx.contains_key(k):
+                    has_dups = true
+                last_idx.insert(k, i)
+                i += 1
+            if not has_dups:
+                i = 0
+                while i < cnt:
+                    if i > 0:
+                        total = total + out.write_byte(44)!
+                    total = total + write_escaped_bytes(out, flat_obj_keys[start + i])!
+                    total = total + out.write_byte(58)!
+                    total = total + json_write_bytes(out, flat_obj_vals[start + i])!
+                    i += 1
+            else:
+                mut seen: Set[String] := {}
+                mut emitted := 0
+                i = 0
+                while i < cnt:
+                    k := flat_obj_keys[start + i]
+                    if not seen.contains(k):
+                        seen.add(k)
+                        if emitted > 0:
+                            total = total + out.write_byte(44)!
+                        total = total + write_escaped_bytes(out, k)!
+                        total = total + out.write_byte(58)!
+                        total = total + json_write_bytes(out, flat_obj_vals[start + last_idx[k]])!
+                        emitted += 1
+                    i += 1
+        else:
+            keys := object_key_overrides[obj_idx]
+            vals := object_val_overrides[obj_idx]
+            cnt := keys.len()
+            mut last_idx: Map[String, Int] := {}
+            mut has_dups := false
+            mut i := 0
+            while i < cnt:
+                k := keys[i]
+                if last_idx.contains_key(k):
+                    has_dups = true
+                last_idx.insert(k, i)
+                i += 1
+            if not has_dups:
+                i = 0
+                while i < cnt:
+                    if i > 0:
+                        total = total + out.write_byte(44)!
+                    total = total + write_escaped_bytes(out, keys[i])!
+                    total = total + out.write_byte(58)!
+                    total = total + json_write_bytes(out, vals[i])!
+                    i += 1
+            else:
+                mut seen: Set[String] := {}
+                mut emitted := 0
+                i = 0
+                while i < cnt:
+                    k := keys[i]
+                    if not seen.contains(k):
+                        seen.add(k)
+                        if emitted > 0:
+                            total = total + out.write_byte(44)!
+                        total = total + write_escaped_bytes(out, k)!
+                        total = total + out.write_byte(58)!
+                        total = total + json_write_bytes(out, vals[last_idx[k]])!
+                        emitted += 1
+                    i += 1
         total = total + out.write_byte(125)!
         return total
     return out.write_string_utf8("null")
@@ -2833,3 +3214,50 @@ test "json accepts 127 nested containers and refuses 128":
     assert_eq(type_of(parse(nested_arrays(127))), "array")
     assert_eq(type_of(parse(nested_arrays(128))), "invalid")
     close_scope(scope)
+
+test "json flat arena promotion survives inner scope close":
+    outer := open_scope()
+    arr := parse("[1,2]")
+    obj := parse("{{\"a\":10,\"b\":20}}")
+    v3 := make_int(3)
+    v11 := make_int(11)
+    v30 := make_int(30)
+    inner := open_scope()
+    extra := parse("[99]")
+    array_push(arr, v3)
+    object_set(obj, "a", v11)
+    object_set(obj, "c", v30)
+    assert_eq(array_len(extra), 1)
+    close_scope(inner)
+    # outer promoted overrides remain intact; inner node handles are gone
+    assert_eq(type_of(extra), "invalid")
+    assert_eq(array_len(arr), 3)
+    assert_eq(get_int(array_get(arr, 0)), 1)
+    assert_eq(get_int(array_get(arr, 1)), 2)
+    assert_eq(get_int(array_get(arr, 2)), 3)
+    assert_eq(object_get_int(obj, "a"), 11)
+    assert_eq(object_get_int(obj, "b"), 20)
+    assert_eq(object_get_int(obj, "c"), 30)
+    assert_eq(object_keys(obj).len(), 3)
+    close_scope(outer)
+
+test "json object_keys and encode handle many and duplicate keys linearly":
+    scope := open_scope()
+    defer close_scope(scope)
+    mut parts: List[String] := []
+    mut i := 0
+    while i < 1500:
+        parts.push("\"k" + i.to_string() + "\":" + i.to_string())
+        i += 1
+    parts.push("\"k0\":9999")
+    doc := chr(123) + parts.join(",") + chr(125)
+    root := parse(doc)
+    keys := object_keys(root)
+    assert_eq(keys.len(), 1500)
+    assert_eq(keys[0], "k0")
+    assert_eq(keys[1499], "k1499")
+    assert_eq(object_get_int(root, "k0"), 9999)
+    encoded := encode(root)
+    assert(encoded.starts_with(chr(123) + "\"k0\":9999,\"k1\":1,"))
+    encoded_b := encode_bytes(root)!
+    assert_eq(encoded_b.to_string_utf8()!, encoded)

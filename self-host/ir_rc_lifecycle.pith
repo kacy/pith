@@ -1327,13 +1327,31 @@ fn ir_stack_closure_binds(body_idx: Int) -> List[String]:
         ir_collect_stack_closure_binds(body_idx, body_idx, names)
     return names
 
+# true when `ir_emit_lambda` is guaranteed to emit `closure_stack` rather than
+# falling back to heap `closure_ref`. untracking a local that later falls back
+# to `closure_ref` leaks the allocated closure.
+fn ir_lambda_can_stack_bind(lambda_idx: Int) -> Bool:
+    if not ir_lambda_reads_uncounted(lambda_idx):
+        return false
+    lparts := ir_collect_lambda_parts(lambda_idx)
+    if lparts.captures.len() > 16:
+        return false
+    for cap in lparts.captures:
+        if ir_name_is_weak_read(cap):
+            return false
+        if ir_rc_local_kind(cap).len() > 0 or ir_kinded_rc_binds.contains(cap):
+            return false
+        if ir_rc_kind(ir_lookup_name_type(cap)).len() > 0:
+            return false
+    return true
+
 fn ir_collect_stack_closure_binds(idx: Int, body_idx: Int, names: List[String]):
     node := get_node(idx)
     if ir_is_binding_kind(node.kind) and not node.value.contains(" "):
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and node_kind(parts.val_idx) == "lambda" and ir_rc_local_kind(parts.name) == "closure":
             name := parts.name
-            if not ir_subtree_assigns_name(body_idx, name) and ir_count_name_nodes(body_idx, name) == 1 + ir_count_direct_calls(body_idx, name) and ir_lambda_reads_uncounted(parts.val_idx):
+            if not ir_subtree_assigns_name(body_idx, name) and ir_count_name_nodes(body_idx, name) == 1 + ir_count_direct_calls(body_idx, name) and ir_lambda_can_stack_bind(parts.val_idx):
                 names.push(name)
     for child in node.children:
         ir_collect_stack_closure_binds(child, body_idx, names)

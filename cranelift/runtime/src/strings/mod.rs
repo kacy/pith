@@ -330,28 +330,52 @@ fn format_pad_impl(bytes: &[u8], width: i64, align: i64, fill: i64) -> i64 {
         return crate::runtime_core::pith_copy_bytes_to_cstring(text.as_bytes()) as i64;
     }
     let pad = width - char_count;
-    let out = match align as u8 {
-        b'<' => format!("{}{}", text, fill_ch.to_string().repeat(pad)),
+    let mut fill_buf = [0u8; 4];
+    let fill_bytes = fill_ch.encode_utf8(&mut fill_buf).as_bytes();
+    let Some(pad_bytes) = pad.checked_mul(fill_bytes.len()) else {
+        crate::failure::fail_static("format padding width overflow");
+    };
+    let Some(total_bytes) = text.len().checked_add(pad_bytes) else {
+        crate::failure::fail_static("format padding width overflow");
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total_bytes).is_err() {
+        crate::failure::fail_static("format padding allocation failed");
+    }
+    let push_pad = |buf: &mut Vec<u8>, count: usize| {
+        if fill_bytes.len() == 1 {
+            buf.resize(buf.len() + count, fill_bytes[0]);
+        } else {
+            for _ in 0..count {
+                buf.extend_from_slice(fill_bytes);
+            }
+        }
+    };
+    match align as u8 {
+        b'<' => {
+            out.extend_from_slice(text.as_bytes());
+            push_pad(&mut out, pad);
+        }
         b'^' => {
             let left = pad / 2;
             let right = pad - left;
-            format!(
-                "{}{}{}",
-                fill_ch.to_string().repeat(left),
-                text,
-                fill_ch.to_string().repeat(right)
-            )
+            push_pad(&mut out, left);
+            out.extend_from_slice(text.as_bytes());
+            push_pad(&mut out, right);
         }
         _ => {
             // right alignment; zero-fill tucks behind a leading sign
             if fill_ch == '0' && (text.starts_with('-') || text.starts_with('+')) {
-                format!("{}{}{}", &text[..1], "0".repeat(pad), &text[1..])
+                out.push(text.as_bytes()[0]);
+                push_pad(&mut out, pad);
+                out.extend_from_slice(&text.as_bytes()[1..]);
             } else {
-                format!("{}{}", fill_ch.to_string().repeat(pad), text)
+                push_pad(&mut out, pad);
+                out.extend_from_slice(text.as_bytes());
             }
         }
-    };
-    crate::runtime_core::pith_copy_bytes_to_cstring(out.as_bytes()) as i64
+    }
+    crate::runtime_core::pith_copy_bytes_to_cstring(&out) as i64
 }
 
 /// Pad a string to a width: align is '<', '>', or '^' as a byte, fill

@@ -150,7 +150,7 @@ pub(super) fn cloexec_nonblocking(fd: RawFd) -> RawFd {
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        fdio::set_nonblocking(fd);
+        crate::fdio::set_nonblocking(fd);
     }
     fd
 }

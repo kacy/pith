@@ -80,8 +80,12 @@ pub extern "C" fn pith_byte_buffer_new() -> i64 {
 pub extern "C" fn pith_byte_buffer_with_capacity(capacity: i64) -> i64 {
     let cap = if capacity > 0 { capacity as usize } else { 0 };
     crate::perf_stats!(PERF_BYTE_BUFFER_NEWS += 1);
+    let mut data = Vec::new();
+    if cap > 0 && data.try_reserve(cap).is_err() {
+        crate::failure::fail_static("byte buffer capacity allocation failed");
+    }
     let ptr = Box::into_raw(Box::new(PithByteBuffer {
-        data: Vec::with_capacity(cap),
+        data,
         magic: BYTE_BUFFER_MAGIC,
     }));
     ptr as i64
@@ -177,14 +181,16 @@ fn byte_buffer_copy_within_impl(buffer: &mut PithByteBuffer, src: i64, len: i64)
     }
     let src = src as usize;
     let len = len as usize;
+    if buffer.data.try_reserve(len).is_err() {
+        return 0;
+    }
     crate::perf_stats!(PERF_BYTE_BUFFER_WRITES += 1, PERF_BYTE_BUFFER_WRITE_BYTES += len);
-    buffer.data.reserve(len);
     // a non-overlapping range is a straight extend. an overlapping range
     // means the output repeats with period (len - src): each chunk copied
     // from src is a whole number of periods, so the region already written
     // feeds the next chunk and the chunk size doubles. a byte-long run
     // costs a logarithmic number of memcpys instead of a byte loop.
-    if src + len <= buffer.data.len() {
+    if src.checked_add(len).is_some_and(|end| end <= buffer.data.len()) {
         buffer.data.extend_from_within(src..src + len);
     } else {
         let mut remaining = len;

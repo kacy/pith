@@ -680,3 +680,32 @@ fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
         pith_list_release(nums);
     }
 }
+
+#[test]
+fn list_extend_into_non_empty_untagged_list_retains_src_heap_elements() {
+    unsafe {
+        let dst = pith_list_new(8, 0);
+        pith_list_push_value(dst, 7); // non-empty untagged list cannot adopt
+        crate::share::pith_share(dst.ptr as i64, ListTypeTag::List as i64);
+
+        let src = pith_list_new(8, 1); // String
+        let s = crate::pith_copy_bytes_to_cstring(b"extended_into_untagged");
+        pith_list_push_value(src, s as i64);
+        let rc_before = crate::runtime_core::cstring_refcount_for_tests(s).unwrap();
+
+        pith_list_extend(dst, src);
+        assert_eq!(pith_list_len(dst), 2);
+        assert_eq!(pith_list_get_value(dst, 1), s as i64);
+        // Must retain under `src.type_tag` even when `dst` could not adopt.
+        assert_eq!(
+            crate::runtime_core::cstring_refcount_for_tests(s).unwrap(),
+            rc_before + 1
+        );
+
+        pith_list_release(src);
+        pith_list_release(dst);
+        // Release caller's count + the intentional unadopted fallback count.
+        crate::pith_cstring_release(s);
+        crate::pith_cstring_release(s);
+    }
+}

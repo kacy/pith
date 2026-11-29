@@ -234,7 +234,7 @@ pub unsafe extern "C" fn pith_cstring_strip_suffix(s: *const i8, suffix: *const 
     optional_from(found)
 }
 
-unsafe extern "C" fn pith_string_pair_dtor(ptr: *mut u8) {
+unsafe extern "C" fn pith_string_pair_dtor(ptr: i64) {
     // SAFETY: `ptr` points to a 2-slot `(String, String)` tuple allocated by `pith_cstring_split_once`.
     let fields = ptr as *const i64;
     unsafe {

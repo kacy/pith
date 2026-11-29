@@ -215,9 +215,43 @@ fn install_handler(sig: libc::c_int) -> bool {
 /// arming a signal replaces its default disposition. after this call SIGTERM no
 /// longer terminates the process on its own: something must wait for it and
 /// act. that is the point, and it is also the footgun; `std.signal` documents it.
+/// Synchronous fault / uncatchable signals that must never be hijacked by
+/// `pith_signal_notify`: overwriting `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`
+/// clobbers the runtime's trap and stack-guard handlers and turns any fault
+/// into an infinite re-delivery loop.
+fn is_forbidden_signal(sig: libc::c_int) -> bool {
+    matches!(
+        sig,
+        libc::SIGKILL
+            | libc::SIGSTOP
+            | libc::SIGSEGV
+            | libc::SIGBUS
+            | libc::SIGILL
+            | libc::SIGFPE
+            | libc::SIGABRT
+            | libc::SIGTRAP
+            | libc::SIGSYS
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn pith_signal_notify(mask: i64) -> i64 {
     if mask <= 0 {
+        return -1;
+    }
+    // Validate the entire mask before installing any handler so an invalid or
+    // forbidden signal never leaves a subset partially armed.
+    let mut requested = 0;
+    for sig in 1..=MAX_SIGNAL {
+        if mask & (1 << sig) == 0 {
+            continue;
+        }
+        if is_forbidden_signal(sig as libc::c_int) {
+            return -1;
+        }
+        requested += 1;
+    }
+    if requested == 0 {
         return -1;
     }
     if !ensure_pipe() {
@@ -232,9 +266,6 @@ pub extern "C" fn pith_signal_notify(mask: i64) -> i64 {
             return -1;
         }
         armed += 1;
-    }
-    if armed == 0 {
-        return -1;
     }
     armed
 }
@@ -342,6 +373,14 @@ mod tests {
     #[test]
     fn notify_rejects_an_uncatchable_signal() {
         assert_eq!(pith_signal_notify(1 << libc::SIGKILL), -1);
+        assert_eq!(pith_signal_notify(1 << libc::SIGSEGV), -1);
+        assert_eq!(pith_signal_notify(1 << libc::SIGILL), -1);
+        assert_eq!(pith_signal_notify(1 << libc::SIGBUS), -1);
+        assert_eq!(pith_signal_notify(1 << libc::SIGFPE), -1);
+        assert_eq!(
+            pith_signal_notify((1 << libc::SIGUSR1) | (1 << libc::SIGSEGV)),
+            -1
+        );
     }
 
     // out-of-range signal numbers are rejected before reaching `kill`.

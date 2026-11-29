@@ -177,9 +177,18 @@ unsafe fn borrowed_store_retains(impl_ref: &mut ListImpl, value: i64, elem_tag: 
     let owns = impl_ref.adopt_element_tag(tag);
     // SAFETY: Caller passes a value matching `tag` (and `impl_ref.type_tag` if adopted).
     unsafe { retain_element(impl_ref.type_tag, value) };
-    if !owns {
+    if !owns && tag != ListTypeTag::Primitive {
         // SAFETY: Caller passes a value matching `tag`.
         unsafe { retain_element(tag, value) };
+        if impl_ref
+            .cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0
+        {
+            // SAFETY: Caller passes a value matching `tag`.
+            unsafe { crate::share::share_value(value, tag) };
+        }
     }
 }
 
@@ -600,20 +609,35 @@ unsafe fn list_extend_distinct_impl(dst: &mut ListImpl, src: &ListImpl) {
         return;
     }
     if dst.uses_value_storage() {
-        dst.adopt_element_tag(src.type_tag);
+        let _ = dst.adopt_element_tag(src.type_tag);
         let n = src.values8.len();
         if n == 0 {
             return;
         }
         crate::perf_stats!(PERF_LIST_PUSHES += n);
         dst.values8.reserve(n);
-        let tag = dst.type_tag;
+        // If `dst` could not adopt `src.type_tag` (e.g. non-empty untagged list),
+        // still retain and share under `src.type_tag` so copied heap elements
+        // never dangle or race (leak rather than UAF).
+        let retain_tag = if dst.type_tag != ListTypeTag::Primitive {
+            dst.type_tag
+        } else {
+            src.type_tag
+        };
+        let is_shared = dst
+            .cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0;
         for &val in &src.values8 {
-            if tag != ListTypeTag::Primitive {
-                // SAFETY: Elements in `src` match `dst.type_tag`.
-                unsafe { retain_element(tag, val) };
+            if retain_tag != ListTypeTag::Primitive {
+                // SAFETY: Elements in `src` match `retain_tag`.
+                unsafe { retain_element(retain_tag, val) };
+                if is_shared {
+                    // SAFETY: Elements in `src` match `retain_tag`.
+                    unsafe { crate::share::share_value(val, retain_tag) };
+                }
             }
-            dst.share_stored(val);
             dst.values8.push(val);
         }
         dst.sync_value_view();

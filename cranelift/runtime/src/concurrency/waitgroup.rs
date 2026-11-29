@@ -156,17 +156,22 @@ fn done_waitgroup(wg: &PithWaitGroup) {
 }
 
 #[inline(always)]
-fn wait_waitgroup(wg: &PithWaitGroup) {
-    // declared before the guard so its count is given back after the guard
-    // is dropped.
-    let block = BlockCount::new(&wg.header);
-    // computed once: whether we run inside a green task does not change across a
-    // suspend/resume. None means an os-thread caller, which condvar-waits.
-    let green_task = green::current_task();
-    let mut guard = lock_state(&wg.lock);
-    while guard.count > 0 {
-        block.take();
-        guard = block_on_wait(&wg.lock, &wg.cvar, guard, green_task);
+unsafe fn wait_waitgroup_ptr(ptr: *const PithWaitGroup) {
+    // Declared before any `&PithWaitGroup` borrow so `block` drops after the
+    // borrow and guard end, never freeing memory behind a live `&PithWaitGroup`.
+    let block = BlockCount::new(ptr as *const SyncHeader);
+    {
+        // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive by the
+        // caller's count or `block` for the duration of this inner scope.
+        let wg = unsafe { &*ptr };
+        // computed once: whether we run inside a green task does not change across a
+        // suspend/resume. None means an os-thread caller, which condvar-waits.
+        let green_task = green::current_task();
+        let mut guard = lock_state(&wg.lock);
+        while guard.count > 0 {
+            block.take();
+            guard = block_on_wait(&wg.lock, &wg.cvar, guard, green_task);
+        }
     }
 }
 
@@ -210,13 +215,14 @@ pub unsafe extern "C" fn pith_waitgroup_done(handle: *mut PithWaitGroupHandle) {
 /// handle must be a valid waitgroup handle
 #[no_mangle]
 pub unsafe extern "C" fn pith_waitgroup_wait(handle: *mut PithWaitGroupHandle) {
-    // SAFETY: `handle` is validated by `with_sync_ref` before borrowing `PithWaitGroup`.
+    // SAFETY: `handle` is validated by `with_sync_ptr`; `wait_waitgroup_ptr`
+    // scopes `&PithWaitGroup` strictly inside the lifetime of its `BlockCount`.
     unsafe {
-        sync_handle::with_sync_ref(
+        sync_handle::with_sync_ptr::<PithWaitGroup, _>(
             handle as *const (),
             WAITGROUP_MAGIC,
             crate::quarantine::Op::Use,
-            wait_waitgroup,
+            |ptr| wait_waitgroup_ptr(ptr),
         )
     };
 }

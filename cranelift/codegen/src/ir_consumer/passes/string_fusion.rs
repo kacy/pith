@@ -299,11 +299,12 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
             let stores_var = i != k && q.len() == 3 && q[0] == "store" && q[1] == var;
             let loads_var = q.len() == 3 && q[0] == "load" && q[2] == var && i != o && i != a;
             // Between the join (`c`) and the store back (`k`), `appendn` has already
-            // consumed/mutated `base` (`var`'s old value). Only pure string-temporary
-            // releases (`pith_cstring_release`) and count `mark`s may sit in `(c + 1..k)`:
+            // consumed/mutated `base` (`var`'s old value). Only the dead old-value
+            // load (`o`), its dropped release (`r`), pure string-temporary releases
+            // (`pith_cstring_release`), and count `mark`s may sit in `(c + 1..k)`:
             // any other call, `callc`/`calli`/`rcall`, or `sstore` could observe a
             // borrowed alias of old `var` or unwind via `isolate_call` before `store`.
-            let post_join_unsafe = if i > c && i < k && i != r {
+            let post_join_unsafe = if i > c && i < k && i != r && i != o {
                 let is_cstr_release = q.len() == 6
                     && q[0] == "call"
                     && q[2] == "pith_cstring_release"

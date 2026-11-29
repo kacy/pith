@@ -65,6 +65,18 @@ fn a_self_append_takes_the_locals_count() {
     let fused = appends(&SELF_APPEND.replace("concat 17 15 16", "concatn 17 3 15 16 20"))
         .expect("a fused chain is rewritten too");
     assert!(fused.contains(&"appendn 17 2 15 16 20".to_string()));
+    // Assignment form loads the old value AFTER `concat`, right before releasing it.
+    let assign_form = "
+        load 58 current
+        load 59 c
+        concat 60 58 59
+        load 61 current
+        call 62 pith_cstring_release void 1 61
+        store current 60
+    ";
+    let assign_fused = appends(assign_form).expect("assignment self-append fuses");
+    assert!(assign_fused.contains(&"appendn 60 1 58 59".to_string()));
+    assert!(!assign_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
 }
 
 #[test]

@@ -7,13 +7,19 @@ use crate::handle_registry;
 fn list_new_impl(elem_size: i64, type_tag: i32) -> PithList {
     let tag = element_tag_from_code(type_tag);
 
-    // written straight into the allocation. building the struct on the
-    // stack and moving it into a box copies it in 16-byte pieces, each read
-    // back while the field stores it covers are still in flight.
-    let slot = Box::into_raw(Box::<ListImpl>::new_uninit()) as *mut ListImpl;
+    // written straight into the allocation (reusing a pooled shell when one is
+    // available). building the struct on the stack and moving it into a box
+    // copies it in 16-byte pieces, each read back while the field stores it
+    // covers are still in flight.
+    let pooled = crate::runtime_core::pool::list_pool_take();
+    let slot = if !pooled.is_null() {
+        pooled as *mut ListImpl
+    } else {
+        Box::into_raw(Box::<ListImpl>::new_uninit()) as *mut ListImpl
+    };
     let ptr = slot as *mut ();
     let id = identity_tag(ptr);
-    // SAFETY: `slot` is freshly allocated and exclusively owned; writing initializes it.
+    // SAFETY: `slot` is freshly allocated or recycled and exclusively owned; writing initializes it.
     unsafe {
         slot.write(ListImpl::new(elem_size as usize, tag));
         (*slot).identity = id;

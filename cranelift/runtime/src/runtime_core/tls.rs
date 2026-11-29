@@ -12,9 +12,18 @@
 // in a vector indexed by slot. std.json reads its parser state from
 // threadlocals on every byte, and a hash probe per read was a quarter of a
 // node-pool parse.
+#[derive(Clone, Copy, Default)]
+struct TlsSlot {
+    value: i64,
+    tag: u8,
+    init: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<TlsSlot>() == 16);
+
 #[derive(Default)]
 pub(crate) struct TlsMap {
-    values: Vec<Option<(i64, u8)>>,
+    values: Vec<TlsSlot>,
     /// the innermost failure-isolation frame of the task that owns the map
     /// (see `failure`), or 0. only a green task's map uses it.
     pub(crate) isolation: usize,
@@ -28,27 +37,47 @@ impl TlsMap {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get(&self, slot: &i64) -> Option<i64> {
-        self.values.get(*slot as usize)?.map(|(value, _)| value)
+        let entry = self.values.get(*slot as usize)?;
+        if entry.init {
+            Some(entry.value)
+        } else {
+            None
+        }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_slots(&mut self, len: usize) {
+        self.values.resize(len, TlsSlot::default());
+    }
+
+    #[inline]
     pub(crate) fn insert(&mut self, slot: i64, value: i64, tag: i64) {
         let i = slot as usize;
         if i >= self.values.len() {
-            self.values.resize(i + 1, None);
+            self.grow_slots(i + 1);
         }
-        self.values[i] = Some((value, tag.clamp(0, 255) as u8));
+        self.values[i] = TlsSlot {
+            value,
+            tag: tag.clamp(0, 255) as u8,
+            init: true,
+        };
     }
 
     /// Every value, with its tag, leaving the map empty.
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.iter().all(Option::is_none)
+        self.values.iter().all(|s| !s.init)
     }
 
     pub(crate) fn take_values(&mut self) -> Vec<(i64, u8)> {
         self.isolation = 0;
-        std::mem::take(&mut self.values).into_iter().flatten().collect()
+        std::mem::take(&mut self.values)
+            .into_iter()
+            .filter(|s| s.init)
+            .map(|s| (s.value, s.tag))
+            .collect()
     }
 }
 
@@ -88,25 +117,28 @@ thread_local! {
 }
 
 thread_local! {
-    /// The address of this thread's `TLS_GLOBALS` map once the thread has
-    /// used it, null before. A plain cell, so a read is one `%fs:`-relative
-    /// load: the fast paths below reach the map without the accessor call
-    /// and the `RefCell` bookkeeping. It is read afresh on every access and
-    /// never kept across pith code, so a task that resumes on another thread
-    /// reads that thread's cell.
-    static THREAD_TLS: std::cell::Cell<*mut TlsMap> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// The active `TlsMap` on this OS thread right now: the currently running
+    /// green task's map (installed by `green::run_task` via `swap_active_tls`),
+    /// or this OS thread's `TLS_GLOBALS` map once `thread_tls_install` has
+    /// recorded it, or null before first use. A single plain cell so every
+    /// `pith_tls_get_or_init*` and `pith_tls_set*` fast path pays one
+    /// `%fs:`-relative load with no branch on `CURRENT_TASK` and no `RefCell`
+    /// bookkeeping. Read afresh on every access and never kept across pith
+    /// code, so a task that resumes on another thread reads that thread's cell.
+    static ACTIVE_TLS: std::cell::Cell<*mut TlsMap> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-/// The map a threadlocal access goes to right now: the running green task's,
-/// or this thread's own once `thread_tls_install` has recorded it, or null.
-/// `CURRENT_TLS` is only ever set by the green scheduler, so there is no
-/// backend test here.
+/// Swap the active `TlsMap` pointer for the calling OS thread, returning the
+/// previous pointer. Used by the green scheduler around coroutine `resume`.
+#[inline]
+pub(crate) fn swap_active_tls(next: *mut TlsMap) -> *mut TlsMap {
+    ACTIVE_TLS.with(|c| c.replace(next))
+}
+
+/// The map a threadlocal access goes to right now: one `%fs:`-relative load.
 #[inline(always)]
-fn active_tls_map() -> *mut TlsMap {
-    match crate::concurrency::green::current_task_tls() {
-        Some(map) => map,
-        None => THREAD_TLS.with(|c| c.get()),
-    }
+pub(crate) fn active_tls_map() -> *mut TlsMap {
+    ACTIVE_TLS.with(|c| c.get())
 }
 
 /// Record this thread's map for `active_tls_map`. The address of
@@ -115,7 +147,7 @@ fn active_tls_map() -> *mut TlsMap {
 #[inline(never)]
 fn thread_tls_install() {
     let map = TLS_GLOBALS.with(|t| t.as_ptr());
-    THREAD_TLS.with(|c| c.set(map));
+    ACTIVE_TLS.with(|c| c.set(map));
 }
 
 /// Under the green backend, the map backing the currently-running task's

@@ -8,26 +8,39 @@
 use crate::concurrency::sync_handle::{self, SyncHeader, ATOMIC_INT_MAGIC};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+/// Cache-line-aligned atomic value so `value` sits on its own 64-byte line,
+/// isolated from both `SyncHeader::refs` (avoiding retain/release vs fetch_add
+/// bouncing) and adjacent `AtomicInt` allocations (e.g. histogram buckets).
+#[repr(C, align(64))]
+struct PaddedAtomicI64(AtomicI64);
+
 /// A cell is validated by its magic word, the way lists and maps are, rather
 /// than by a registry lookup. The registry took a lock on every load and
 /// store, which made the one primitive meant to avoid a lock take one. A
 /// cell is owned by its count (see `sync_handle`) and freed at the last
 /// release, which scrubs the magic.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct Cell {
     header: SyncHeader,
-    value: AtomicI64,
+    value: PaddedAtomicI64,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(Cell, header) == 0);
+    assert!(std::mem::offset_of!(Cell, value) == 64);
+    assert!(std::mem::size_of::<Cell>() == 128);
+    assert!(std::mem::align_of::<Cell>() == 64);
+};
 
 #[inline(always)]
 unsafe fn with_cell<R>(handle: i64, f: impl FnOnce(&AtomicI64) -> R) -> Option<R> {
-    // SAFETY: `Cell` is `#[repr(C)]` starting with `SyncHeader` tagged `ATOMIC_INT_MAGIC`.
+    // SAFETY: `Cell` is `#[repr(C, align(64))]` starting with `SyncHeader` tagged `ATOMIC_INT_MAGIC`.
     unsafe {
         sync_handle::with_sync_ref(
             handle as *const (),
             ATOMIC_INT_MAGIC,
             crate::quarantine::Op::Use,
-            |c: &Cell| f(&c.value),
+            |c: &Cell| f(&c.value.0),
         )
     }
 }
@@ -71,7 +84,7 @@ fn cell_fetch_sub(cell: &AtomicI64, delta: i64) -> i64 {
 pub extern "C" fn pith_atomic_int_new(initial: i64) -> i64 {
     let ptr = Box::into_raw(Box::new(Cell {
         header: SyncHeader::new(ATOMIC_INT_MAGIC),
-        value: AtomicI64::new(initial),
+        value: PaddedAtomicI64(AtomicI64::new(initial)),
     }));
     ptr as i64
 }

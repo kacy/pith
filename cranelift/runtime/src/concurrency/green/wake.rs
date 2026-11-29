@@ -350,7 +350,12 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
         } else {
             pinned.push(id);
         }
-        sched.workers[owner].pinned_fifo.store(pinned.queue.len(), AtomicOrdering::Relaxed);
+        sched.workers[owner]
+            .pinned_total
+            .store(pinned.total_len(), AtomicOrdering::SeqCst);
+        sched.workers[owner]
+            .pinned_fifo
+            .store(pinned.queue.len(), AtomicOrdering::Relaxed);
     }
     // nudge only the owner. a peer steals from a pinned queue only once the
     // owner has been stuck in one task, so waking a peer here would mostly
@@ -369,7 +374,14 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
 /// re-select the same hog.
 pub(super) fn enqueue_preempted(owner: usize, id: TaskId) {
     let sched = scheduler();
-    crate::sync::lock(&sched.workers[owner].deferred).push_back(id);
+    {
+        let worker = &sched.workers[owner];
+        let mut deferred = crate::sync::lock(&worker.deferred);
+        deferred.push_back(id);
+        worker
+            .deferred_len
+            .store(deferred.len(), AtomicOrdering::SeqCst);
+    }
     note_notify();
     wake_worker(owner);
 }

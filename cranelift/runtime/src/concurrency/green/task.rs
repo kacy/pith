@@ -129,6 +129,10 @@ pub(super) struct SyncBlock {
     pub(super) handoff: UnsafeCell<Option<i64>>,
     /// the task's completion, shared with whoever awaits it.
     pub(super) join: Mutex<Join>,
+    /// mirrors `join.done`, set under `join` when the result is ready and
+    /// cleared in `arm`, so an OS-thread awaiter can spin briefly without
+    /// contending on `join` or waking up early between `S_DONE` and `join.done`.
+    pub(super) join_done: AtomicBool,
     /// os-thread awaiters wait here for `finish_task` to record the result.
     pub(super) joined: Condvar,
     /// what the sanitizers need to follow the task's stack switches; empty
@@ -158,6 +162,7 @@ impl SyncBlock {
             closure: UnsafeCell::new(0),
             handoff: UnsafeCell::new(None),
             join: Mutex::new(Join::default()),
+            join_done: AtomicBool::new(false),
             joined: Condvar::new(),
             fiber: Fiber::new(),
             stack_bottom: AtomicUsize::new(0),
@@ -186,6 +191,7 @@ impl SyncBlock {
             let mut join = lock_join(&self.join);
             join.live = true;
             join.done = false;
+            self.join_done.store(false, AtomicOrdering::Relaxed);
             join.result = 0;
             join.detached = false;
             join.generation
@@ -285,20 +291,42 @@ pub(super) fn sync_block(id: TaskId) -> Option<&'static SyncBlock> {
 /// up, uses the shared pool here. when both are empty a spawn claims a fresh
 /// run of `ARENA_CHUNK` ids.
 pub(super) static SHARED_IDS: CacheLine<Mutex<Vec<TaskId>>> = CacheLine(Mutex::new(Vec::new()));
+static SHARED_IDS_LEN: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 pub(super) static NEXT_ID_CHUNK: AtomicUsize = AtomicUsize::new(0);
 
 /// how many free ids a worker keeps before it hands the rest to the shared
 /// pool. a worker that retires more tasks than it spawns (a consumer of
 /// detached tasks) would otherwise hold ids its peers need.
 pub(super) const WORKER_IDS_MAX: usize = 2 * ARENA_CHUNK;
+const SHARED_IDS_LOW_WATER: usize = 64;
+const WORKER_IDS_REFILL: usize = 32;
 
 /// an id for a new task.
 pub(super) fn alloc_id() -> TaskId {
     if let Some(Some(id)) = with_own_cache(|cache| cache.ids.pop()) {
         return id;
     }
-    if let Some(id) = lock_ids().pop() {
-        return id;
+    if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) > 0 {
+        let mut extra: Vec<TaskId> = Vec::new();
+        let taken = {
+            let mut shared = lock_ids();
+            let first = shared.pop();
+            if first.is_some() && CACHE_OWNER.with(|c| c.get()).is_some() {
+                let want = (WORKER_IDS_REFILL - 1).min(shared.len());
+                if want > 0 {
+                    let split_at = shared.len() - want;
+                    extra = shared.split_off(split_at);
+                }
+            }
+            SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
+            first
+        };
+        if !extra.is_empty() {
+            with_own_cache(|cache| cache.ids.extend(extra));
+        }
+        if let Some(id) = taken {
+            return id;
+        }
     }
     let chunk = NEXT_ID_CHUNK.fetch_add(1, AtomicOrdering::Relaxed);
     let first = chunk * ARENA_CHUNK;
@@ -307,23 +335,44 @@ pub(super) fn alloc_id() -> TaskId {
     // reversed, so the lowest id is handed out first.
     let rest = (first + 1..first + ARENA_CHUNK).rev();
     if with_own_cache(|cache| cache.ids.extend(rest.clone())).is_none() {
-        lock_ids().extend(rest);
+        let mut shared = lock_ids();
+        shared.extend(rest);
+        SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
     }
     first
 }
 
 /// give a retired task's id back for reuse.
 pub(super) fn free_id(id: TaskId) {
+    let mut spilled: Vec<TaskId> = Vec::new();
     let kept = with_own_cache(|cache| {
-        if cache.ids.len() < WORKER_IDS_MAX {
+        if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) < SHARED_IDS_LOW_WATER
+            && cache.ids.len() >= 16
+        {
+            let split_at = cache.ids.len() / 2;
+            spilled = cache.ids.split_off(split_at);
+            spilled.push(id);
+            true
+        } else if cache.ids.len() < WORKER_IDS_MAX {
             cache.ids.push(id);
             true
         } else {
-            false
+            let split_at = cache.ids.len().saturating_sub(ARENA_CHUNK);
+            spilled = cache.ids.split_off(split_at);
+            cache.ids.push(id);
+            true
         }
     });
+    if !spilled.is_empty() {
+        let mut shared = lock_ids();
+        shared.extend(spilled);
+        SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
+        return;
+    }
     if kept != Some(true) {
-        lock_ids().push(id);
+        let mut shared = lock_ids();
+        shared.push(id);
+        SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
     }
 }
 

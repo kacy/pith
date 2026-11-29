@@ -7,18 +7,41 @@
 //! using [`WEAK_FIELD_LOCKS`].
 
 use super::struct_rc::{
-    count_up, struct_free_header_for, with_struct_header, StructHeader, STRUCT_DEAD_BIT,
+    count_up, free_struct_header_if, with_struct_header_for, StructHeader, STRUCT_DEAD_BIT,
     STRUCT_DTOR_GUARD, STRUCT_SHARED_BIT,
 };
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+const STRUCT_WEAK_HOOKS: u8 =
+    crate::switches::PERF_STATS | crate::switches::RC_CHECK | crate::switches::QUARANTINE;
+
 #[inline(always)]
-fn struct_weak_retain_impl(h: &StructHeader, ptr: i64, switches: u8) {
+fn struct_weak_retain_impl<const HOOKED: bool>(h: &StructHeader, ptr: i64, switches: u8) {
     let local = h.is_local(switches);
-    if local {
+    if HOOKED && local {
         crate::share::check_local(switches, ptr, "weak retain");
     }
     count_up(&h.weak, local);
+}
+
+#[inline(always)]
+unsafe fn struct_weak_retain<const HOOKED: bool>(ptr: i64, switches: u8) {
+    if HOOKED {
+        crate::perf::count_rc_op(switches, crate::perf::RC_WEAK_RETAIN);
+    }
+    // SAFETY: `ptr` is validated by `with_struct_header_for` before bumping its weak count.
+    unsafe {
+        with_struct_header_for::<HOOKED, _>(ptr, crate::quarantine::Op::Retain, |h| {
+            struct_weak_retain_impl::<HOOKED>(h, ptr, switches)
+        })
+    };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_weak_retain_hooked(ptr: i64, switches: u8) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_retain::<true>(ptr, switches) };
 }
 
 /// One more weak (non-owning) reference to this struct. Does not affect the
@@ -29,9 +52,36 @@ fn struct_weak_retain_impl(h: &StructHeader, ptr: i64, switches: u8) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_weak_retain(ptr: i64) {
     let switches = crate::switches::get();
-    crate::perf::count_rc_op(switches, crate::perf::RC_WEAK_RETAIN);
-    // SAFETY: `ptr` is validated by `with_struct_header` before bumping its weak count.
-    unsafe { with_struct_header(ptr, |h| struct_weak_retain_impl(h, ptr, switches)) };
+    if switches & STRUCT_WEAK_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_weak_retain_hooked(ptr, switches) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_retain::<false>(ptr, switches) };
+}
+
+#[inline(always)]
+unsafe fn struct_weak_release<const HOOKED: bool>(ptr: i64, switches: u8) {
+    if HOOKED {
+        crate::perf::count_rc_op(switches, crate::perf::RC_WEAK_RELEASE);
+    }
+    // SAFETY: `ptr` is validated by `with_struct_header_for` before dropping its weak count.
+    let should_free = unsafe {
+        with_struct_header_for::<HOOKED, _>(ptr, crate::quarantine::Op::Release, |h| {
+            h.drop_weak_count_for::<HOOKED>(ptr, switches)
+        })
+    };
+    if should_free == Some(true) {
+        // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+        unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_weak_release_hooked(ptr: i64, switches: u8) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_release::<true>(ptr, switches) };
 }
 
 /// Drop one weak reference; frees the header if this was the last hold on it.
@@ -41,18 +91,16 @@ pub unsafe extern "C" fn pith_struct_weak_retain(ptr: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_weak_release(ptr: i64) {
     let switches = crate::switches::get();
-    crate::perf::count_rc_op(switches, crate::perf::RC_WEAK_RELEASE);
-    // SAFETY: `ptr` is validated by `with_struct_header` before dropping its weak count.
-    let should_free = unsafe { with_struct_header(ptr, |h| h.drop_weak_count(ptr, switches)) };
-    if should_free == Some(true) {
-        // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
-        unsafe { struct_free_header_for(ptr, switches) };
+    if switches & STRUCT_WEAK_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_weak_release_hooked(ptr, switches) };
     }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_release::<false>(ptr, switches) };
 }
 
 #[inline(always)]
-fn struct_weak_upgrade_impl(h: &StructHeader) -> bool {
-    let switches = crate::switches::get();
+fn struct_weak_upgrade_impl(h: &StructHeader, switches: u8) -> bool {
     if h.is_local(switches) {
         // only the task that built it can reach a local struct, so nothing
         // can release it between this check and the increment.
@@ -69,6 +117,29 @@ fn struct_weak_upgrade_impl(h: &StructHeader) -> bool {
     }
 }
 
+#[inline(always)]
+unsafe fn struct_weak_upgrade<const HOOKED: bool>(ptr: i64, switches: u8) -> i64 {
+    // SAFETY: `ptr` is validated by `with_struct_header_for` before upgrading.
+    let upgraded = unsafe {
+        with_struct_header_for::<HOOKED, _>(ptr, crate::quarantine::Op::Use, |h| {
+            struct_weak_upgrade_impl(h, switches)
+        })
+    }
+    .unwrap_or(false);
+    if upgraded {
+        ptr
+    } else {
+        0
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_weak_upgrade_hooked(ptr: i64, switches: u8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_upgrade::<true>(ptr, switches) }
+}
+
 /// Upgrade a weak reference: one more strong owner of the struct if it is
 /// still alive, returned to the caller, or 0 once its last owner is gone.
 /// The count is the caller's to release. Never dereferences dead field data:
@@ -83,13 +154,13 @@ fn struct_weak_upgrade_impl(h: &StructHeader) -> bool {
 /// ptr must be a pith_struct_alloc result, 0, or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_weak_upgrade(ptr: i64) -> i64 {
-    // SAFETY: `ptr` is validated by `with_struct_header` before upgrading.
-    let upgraded = unsafe { with_struct_header(ptr, struct_weak_upgrade_impl) }.unwrap_or(false);
-    if upgraded {
-        ptr
-    } else {
-        0
+    let switches = crate::switches::get();
+    if switches & STRUCT_WEAK_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_weak_upgrade_hooked(ptr, switches) };
     }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_upgrade::<false>(ptr, switches) }
 }
 
 /// Striped locks that pair a weak field's read with a store into the same
@@ -104,8 +175,21 @@ static WEAK_FIELD_LOCKS: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 6
 pub(super) struct WeakFieldGuard(&'static AtomicBool);
 
 impl WeakFieldGuard {
+    #[inline]
     pub(super) fn lock(slot: i64) -> Self {
         let lock = &WEAK_FIELD_LOCKS[((slot as u64 >> 3) % 64) as usize];
+        if lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            Self::lock_contended(lock);
+        }
+        WeakFieldGuard(lock)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended(lock: &AtomicBool) {
         let mut spins = 0u32;
         while lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -118,7 +202,6 @@ impl WeakFieldGuard {
                 std::thread::yield_now();
             }
         }
-        WeakFieldGuard(lock)
     }
 }
 
@@ -140,18 +223,51 @@ impl Drop for WeakFieldGuard {
 /// function is the path for a build without fast paths. A pointer that is
 /// not a live struct header takes the lock.
 #[inline(always)]
-pub(super) unsafe fn weak_holder_is_local(holder: i64, op: &str) -> bool {
+pub(super) unsafe fn weak_holder_is_local_for<const HOOKED: bool>(
+    holder: i64,
+    switches: u8,
+    op: &str,
+) -> bool {
     // SAFETY: Caller guarantees `holder` is a live struct.
     let local = unsafe {
-        with_struct_header(holder, |h| {
+        with_struct_header_for::<HOOKED, _>(holder, crate::quarantine::Op::Use, |h| {
             h.flags.load(Ordering::Relaxed) & STRUCT_SHARED_BIT == 0
         })
     }
     .unwrap_or(false);
-    if local {
-        crate::share::check_local(crate::switches::get(), holder, op);
+    if HOOKED && local {
+        crate::share::check_local(switches, holder, op);
     }
     local
+}
+
+#[inline(always)]
+unsafe fn struct_weak_load_field<const HOOKED: bool>(
+    holder: i64,
+    offset: i64,
+    switches: u8,
+) -> i64 {
+    let slot = holder + offset;
+    // SAFETY: Caller guarantees `holder + offset` points to an aligned `AtomicI64` weak field.
+    let field = unsafe { &*(slot as *const AtomicI64) };
+    // SAFETY: Caller guarantees `holder` is a live struct.
+    if unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field read") } {
+        // no other task can store into the field, so the field's weak count
+        // keeps the target's header allocated through the upgrade
+        // SAFETY: The field's weak count keeps `target`'s header allocated.
+        return unsafe { struct_weak_upgrade::<HOOKED>(field.load(Ordering::Relaxed), switches) };
+    }
+    let _guard = WeakFieldGuard::lock(slot);
+    let target = field.load(Ordering::Acquire);
+    // SAFETY: Guard keeps the field's weak count alive while upgrading `target`.
+    unsafe { struct_weak_upgrade::<HOOKED>(target, switches) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_weak_load_field_hooked(holder: i64, offset: i64, switches: u8) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_load_field::<true>(holder, offset, switches) }
 }
 
 /// Read a weak field of the struct at `holder`, `offset` bytes into it, and
@@ -162,36 +278,28 @@ pub(super) unsafe fn weak_holder_is_local(holder: i64, op: &str) -> bool {
 /// holder must be a live struct with a weak field at offset.
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_weak_load_field(holder: i64, offset: i64) -> i64 {
-    let slot = holder + offset;
-    // SAFETY: Caller guarantees `holder + offset` points to an aligned `AtomicI64` weak field.
-    let field = unsafe { &*(slot as *const AtomicI64) };
-    // SAFETY: Caller guarantees `holder` is a live struct.
-    if unsafe { weak_holder_is_local(holder, "weak field read") } {
-        // no other task can store into the field, so the field's weak count
-        // keeps the target's header allocated through the upgrade
-        // SAFETY: The field's weak count keeps `target`'s header allocated.
-        return unsafe { pith_struct_weak_upgrade(field.load(Ordering::Relaxed)) };
+    let switches = crate::switches::get();
+    if switches & STRUCT_WEAK_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_weak_load_field_hooked(holder, offset, switches) };
     }
-    let _guard = WeakFieldGuard::lock(slot);
-    let target = field.load(Ordering::Acquire);
-    // SAFETY: Guard keeps the field's weak count alive while upgrading `target`.
-    unsafe { pith_struct_weak_upgrade(target) }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_load_field::<false>(holder, offset, switches) }
 }
 
-/// Store `target`, on which the caller took a weak count, into the weak field
-/// of the struct at `holder`, `offset` bytes into it, and drop the weak count
-/// the field held on its old target.
-///
-/// # Safety
-/// holder must be a live struct with a weak field at offset; target a struct
-/// or 0.
-#[no_mangle]
-pub unsafe extern "C" fn pith_struct_weak_store_field(holder: i64, offset: i64, target: i64) {
+#[inline(always)]
+unsafe fn struct_weak_store_field<const HOOKED: bool>(
+    holder: i64,
+    offset: i64,
+    target: i64,
+    switches: u8,
+) {
     let slot = holder + offset;
     // SAFETY: Caller guarantees `holder + offset` points to an aligned `AtomicI64` weak field.
     let field = unsafe { &*(slot as *const AtomicI64) };
     // SAFETY: Caller guarantees `holder` is a live struct.
-    let old = if unsafe { weak_holder_is_local(holder, "weak field store") } {
+    let old = if unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field store") }
+    {
         // no reader in another task can sit between its load and its
         // upgrade, so the swap needs neither the lock nor a locked
         // instruction
@@ -203,7 +311,32 @@ pub unsafe extern "C" fn pith_struct_weak_store_field(holder: i64, offset: i64, 
         field.swap(target, Ordering::AcqRel)
     };
     // SAFETY: The field previously owned one weak count on `old`.
-    unsafe { pith_struct_weak_release(old) };
+    unsafe { struct_weak_release::<HOOKED>(old, switches) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_weak_store_field_hooked(holder: i64, offset: i64, target: i64, switches: u8) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_store_field::<true>(holder, offset, target, switches) };
+}
+
+/// Store `target`, on which the caller took a weak count, into the weak field
+/// of the struct at `holder`, `offset` bytes into it, and drop the weak count
+/// the field held on its old target.
+///
+/// # Safety
+/// holder must be a live struct with a weak field at offset; target a struct
+/// or 0.
+#[no_mangle]
+pub unsafe extern "C" fn pith_struct_weak_store_field(holder: i64, offset: i64, target: i64) {
+    let switches = crate::switches::get();
+    if switches & STRUCT_WEAK_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_weak_store_field_hooked(holder, offset, target, switches) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_weak_store_field::<false>(holder, offset, target, switches) };
 }
 
 /// The upgrade itself, on a struct's strong count and flag word: add one to

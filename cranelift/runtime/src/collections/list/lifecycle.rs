@@ -221,12 +221,26 @@ pub(crate) unsafe fn cycle_drop_list_shell(ptr: usize) {
     unsafe { drop_list_shell(ptr as *mut ListImpl) };
 }
 
-/// Free a dead list's box, or quarantine it.
+/// Free a dead list's box, recycle its shell into the per-thread pool, or
+/// quarantine it.
 unsafe fn drop_list_shell(ptr: *mut ListImpl) {
-    // SAFETY: Caller passes a valid `Box::into_raw` `ListImpl` pointer to free or quarantine.
+    // SAFETY: Caller passes a valid, solely owned `ListImpl` pointer whose
+    // magic is already scrubbed and whose elements have been detached/cleared.
     unsafe {
+        std::ptr::drop_in_place(ptr);
         let magic = std::ptr::addr_of_mut!((*ptr).magic);
-        crate::quarantine::free_box(ptr, magic, crate::quarantine::Kind::List);
+        if crate::quarantine::bury(
+            ptr as *mut u8,
+            std::mem::size_of::<ListImpl>(),
+            magic,
+            crate::quarantine::Kind::List,
+        ) {
+            return;
+        }
+        if crate::runtime_core::pool::list_pool_return(ptr as *mut u8) {
+            return;
+        }
+        std::alloc::dealloc(ptr as *mut u8, std::alloc::Layout::new::<ListImpl>());
     }
 }
 

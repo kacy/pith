@@ -148,6 +148,45 @@ pub(super) fn block_on_channel<'a>(
         }
     }
 }
+/// Like [`block_on_channel`], for buffered receivers: a green receiver woken
+/// via [`green::wake_with`] already has its entry popped from `green_receivers`
+/// and its dequeued value waiting in `handoff`, so it can return the value
+/// immediately without re-locking `inner.state`.
+pub(super) fn block_on_buffered_recv<'a>(
+    park: &ParkCount,
+    inner: &'a ChannelInner,
+    mut state: MutexGuard<'a, ChannelState>,
+    green_task: Option<usize>,
+) -> Option<i64> {
+    park.take();
+    match green_task {
+        None => {
+            state.os_receivers_waiting += 1;
+            let mut state = crate::sync::wait_native(&inner.receivers, state);
+            state.os_receivers_waiting -= 1;
+            drop(state);
+            None
+        }
+        Some(id) => {
+            state.green_receivers.push(id);
+            drop(state);
+            green::park_current(id);
+            // `wake_parked` sets `handoff` only after popping `id` from
+            // `green_receivers`, so a present handoff guarantees `id` is
+            // already off the waiter list — skip re-locking `inner.state`.
+            if let Some(value) = green::take_handoff(id) {
+                return Some(value);
+            }
+            let mut state = lock_state(&inner.state);
+            if let Some(pos) = state.green_receivers.iter().rposition(|&waiter| waiter == id) {
+                state.green_receivers.remove(pos);
+            }
+            drop(state);
+            None
+        }
+    }
+}
+
 /// after a successful ring op, wake one parked waiter of the opposite `role` if
 /// the gate says any exist. the seq-cst fence orders our ring release-store
 /// before the gate load, pairing with the fence a parking waiter issues between

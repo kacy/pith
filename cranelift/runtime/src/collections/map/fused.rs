@@ -34,6 +34,32 @@ fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64>, key: i64, init: i6
 
 #[cold]
 #[inline(never)]
+fn data_insert_vacant(
+    data: &mut hashbrown::HashMap<super::MapKey, MapVal>,
+    key: &KeyRef<'_>,
+    init: i64,
+) -> i64 {
+    match data.entry_ref(key) {
+        EntryRef::Occupied(mut entry) => match entry.get_mut() {
+            MapVal::Word(word) => *word,
+            #[cfg(test)]
+            MapVal::Wide(_) => {
+                eprintln!(
+                    "pith runtime error: map update on a map whose values are not word-sized"
+                );
+                // panic-guard: the fused update is emitted only for an integer-valued map, so a wide value here is a compiler bug with no correct answer.
+                std::process::exit(1);
+            }
+        },
+        EntryRef::Vacant(entry) => {
+            entry.insert(MapVal::Word(init));
+            init
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn add_or_insert_ikey_fallback(impl_ref: &mut MapImpl, key: i64, delta: i64, init: i64) -> i64 {
     impl_ref.add_or_insert(&KeyRef::Int(key), delta, init)
 }
@@ -105,8 +131,8 @@ impl MapImpl {
                 return int_insert_vacant(data, *n, init);
             }
         }
-        match self.data.entry_ref(key) {
-            EntryRef::Occupied(mut entry) => match entry.get_mut() {
+        if let Some(val) = self.data.get_mut(key) {
+            return match val {
                 MapVal::Word(word) => {
                     *word = Self::checked_word_add(*word, delta);
                     *word
@@ -119,12 +145,9 @@ impl MapImpl {
                     // panic-guard: the fused update is emitted only for an integer-valued map, so a wide value here is a compiler bug with no correct answer.
                     std::process::exit(1);
                 }
-            },
-            EntryRef::Vacant(entry) => {
-                entry.insert(MapVal::Word(init));
-                init
-            }
+            };
         }
+        data_insert_vacant(&mut self.data, key, init)
     }
 }
 

@@ -55,6 +55,12 @@ impl PinnedQueue {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn total_len(&self) -> usize {
+        self.queue.len() + usize::from(self.next.is_some())
+    }
+
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.next.is_none() && self.queue.is_empty()
     }
@@ -84,7 +90,7 @@ impl StealQueue {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.len.load(AtomicOrdering::SeqCst) == 0
+        self.len.load(AtomicOrdering::Acquire) == 0
     }
 
     pub(super) fn push(&self, id: TaskId) {
@@ -99,7 +105,7 @@ impl StealQueue {
         }
         let mut q = self.lock();
         let id = q.pop_front();
-        self.len.store(q.len(), AtomicOrdering::SeqCst);
+        self.len.store(q.len(), AtomicOrdering::Release);
         id
     }
 
@@ -114,7 +120,7 @@ impl StealQueue {
         }
         let mut q = self.queue.try_lock().ok()?;
         let id = q.pop_front();
-        self.len.store(q.len(), AtomicOrdering::SeqCst);
+        self.len.store(q.len(), AtomicOrdering::Release);
         id
     }
 
@@ -133,7 +139,7 @@ impl StealQueue {
             for (slot, stolen) in batch.iter_mut().zip(q.drain(..taken)) {
                 *slot = stolen;
             }
-            self.len.store(q.len(), AtomicOrdering::SeqCst);
+            self.len.store(q.len(), AtomicOrdering::Release);
             (id, taken)
         };
         if taken > 0 {

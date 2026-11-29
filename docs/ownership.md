@@ -18,7 +18,7 @@ values that tasks share are listed in docs/concurrency.md.
 ## The model
 
 Heap strings carry a refcount in their header
-(`cranelift/runtime/src/runtime_core.rs`). Retain and release are
+(`cranelift/runtime/src/runtime_core/cstring.rs`). Retain and release are
 no-ops for string literals and null, so emitted code never needs to
 know where a string came from: it can retain or release any string
 register safely.
@@ -433,34 +433,38 @@ keys are strings, and `map.values()` when the values are heap values.
 ## Where the code lives
 
 - The variable rules: statement lowering in
-  `self-host/ir_emitter_core.pith` (binds, assigns, returns).
+  `self-host/ir_lower.pith` (binds, assigns, returns) and
+  `self-host/ir_rc_lifecycle.pith`.
 - The argument rules: `ir_release_owned_method_args`,
-  `ir_release_owned_args` and the call paths near them. The
+  `ir_release_owned_args` and the call paths near them in
+  `self-host/ir_rc_lifecycle.pith` and `self-host/ir_lower_calls.pith`. The
   kinds they release are `ir_owned_arg_kind_releases`, the position
   they must not release is the container store's, the callees that
   take a count on their own result instead are
   `ir_method_result_retains_over_args`, and the one whose receiver
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
-- The element tags: `ListTypeTag` and the `pith_list_new_*`
-  constructors in `cranelift/runtime/src/collections/list.rs`, the
-  entries for them in `cranelift/runtime-abi/runtime_functions.txt`,
+- The element tags: `ListTypeTag` in `cranelift/runtime/src/abi.rs` and the
+  `pith_list_new_*` constructors in `cranelift/runtime/src/collections/list/ctor.rs`,
+  the entries for them in `cranelift/runtime-abi/runtime_functions.txt`,
   the name mapping in `self-host/ir_metadata.pith`, and the
-  kind-to-constructor table `ir_list_ctor_for_elem_kind`. Adding a tag
-  means changing all four.
+  kind-to-constructor table `ir_list_ctor_for_elem_kind` in
+  `self-host/ir_type_infer.pith`. Adding a tag means changing all four.
 - The map value tag: `MapImpl.val_tag` and `adopt_value_tag` in
-  `cranelift/runtime/src/collections/map.rs`, which reuse `ListTypeTag`
+  `cranelift/runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
   and its `retain_element`/`release_element` pair so a map and a list
   can never disagree about what a kind means.
 - The kind-carrying stores: `ListImpl::adopt_element_tag` and the
-  `pith_list_*_value_kind` entry points in `collections/list.rs`, and
-  `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
-  `collections/map.rs`. The emitter side is `ir_store_learns_kind`,
-  `ir_list_kind_store_name`, `ir_map_kind_store_name` and
-  `ir_element_tag_code`. That last one writes the wire codes, which are
-  part of the IR contract and must not be renumbered.
-- The runtime counts: `cranelift/runtime/src/runtime_core.rs` and the
-  per-type files under `collections/`.
+  `pith_list_*_value_kind` entry points in `cranelift/runtime/src/collections/list/write.rs`,
+  and `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
+  `cranelift/runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
+  The emitter side is `ir_store_learns_kind`, `ir_list_kind_store_name`,
+  `ir_map_kind_store_name` (`self-host/ir_type_infer.pith`) and
+  `ir_element_tag_code` (`self-host/ir_storage_emit.pith`). That last one
+  writes the wire codes, which are part of the IR contract and must not be
+  renumbered.
+- The runtime counts: `cranelift/runtime/src/runtime_core/` and the
+  per-type files under `cranelift/runtime/src/collections/`.
 
 If you are adding a statement or call shape, decide explicitly which
 of the rules above applies to every string that flows through it.
@@ -1016,8 +1020,8 @@ struct is built, unless the field is in a `guard` block. A field no code
 reassigns is settled and behaves like a `frozen` one. A field holding a
 number or a flag is exempt. A send hands over the handle, so the value sent
 must be one the sender does not keep: built in the call, a local the sender
-does not use again, or an independent copy (`std.collections.copy_list` and
-friends). A spawn evaluates its arguments on the new task, so a copy made in
+does not use again, or an independent copy (`.copy()`, or
+`std.collections.copy_list` and friends). A spawn evaluates its arguments on the new task, so a copy made in
 a spawn's arguments reads the original there. Make the copy before the spawn.
 
 ### Frozen fields

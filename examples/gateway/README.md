@@ -1,6 +1,6 @@
 # API gateway
 
-An API gateway in about 980 lines of Pith, with no dependencies, that builds to
+An API gateway in about 1,030 lines of Pith, with no dependencies, that builds to
 one static binary. The TLS, HTTP/2, gRPC, JWT and metrics code it runs on is all
 standard library code that you can read.
 
@@ -63,35 +63,35 @@ path than the gateway checked.
 `bench/gateway_bench.sh` compares it with `bench/gateway.go`, the same gateway
 written with Go's `net/http`. The gateway gets 16 hardware threads, and wrk and
 the backends get the rest. These are medians of 3 interleaved 8-second runs,
-from the 2026-11-12 suite run, on one machine over loopback.
+from the 2026-11-28 suite run, on one machine over loopback.
 
 | Scenario | Connections | | OK req/s | p50 | p99 | Failed | Peak memory |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Plain | 64 | Pith | 473k | 130 us | 0.25 ms | 0 | 13 MB |
-| | | Go | 283k | 193 us | 0.90 ms | 0 | 27 MB |
-| Plain | 256 | Pith | 490k | 516 us | 0.96 ms | 0 | 17 MB |
-| | | Go | 398k | 652 us | 4.25 ms | 0 | 44 MB |
-| Plain | 1024 | Pith | 474k | 2.08 ms | 3.69 ms | 0 | 31 MB |
-| | | Go | 346k | 3.50 ms | 20.9 ms | 0 | 108 MB |
-| Bearer token | 64 | Pith | 154k | 406 us | 0.76 ms | 0 | 18 MB |
-| | | Go | 89k | 619 us | 3.33 ms | 0 | 31 MB |
-| Bearer token | 256 | Pith | 156k | 1.62 ms | 2.95 ms | 0 | 22 MB |
-| | | Go | 157k | 1.52 ms | 6.59 ms | 0 | 44 MB |
-| Bearer token | 1024 | Pith | 151k | 6.79 ms | 11.3 ms | 0 | 42 MB |
-| | | Go | 148k | 6.59 ms | 19.9 ms | 0 | 111 MB |
-| Backend killed mid-run | 64 | Pith | 425k | 150 us | 0.28 ms | 0 | 13 MB |
-| | | Go | 273k | 205 us | 0.79 ms | 0 | 27 MB |
-| Backend killed mid-run | 256 | Pith | 430k | 605 us | 1.14 ms | 0 | 18 MB |
-| | | Go | 393k | 621 us | 3.53 ms | 0 | 44 MB |
-| Backend killed mid-run | 1024 | Pith | 407k | 2.63 ms | 3.94 ms | 0 | 36 MB |
-| | | Go | 339k | 3.59 ms | 21.5 ms | 0 | 101 MB |
+| Plain | 64 | Pith | 432k | 138 us | 0.35 ms | 0 | 12 MB |
+| | | Go | 290k | 195 us | 0.88 ms | 0 | 29 MB |
+| Plain | 256 | Pith | 444k | 540 us | 1.45 ms | 0 | 16 MB |
+| | | Go | 413k | 640 us | 4.25 ms | 0 | 43 MB |
+| Plain | 1024 | Pith | 422k | 2.33 ms | 4.36 ms | 0 | 31 MB |
+| | | Go | 360k | 3.37 ms | 20.5 ms | 0 | 103 MB |
+| Bearer token | 64 | Pith | 149k | 417 us | 0.83 ms | 0 | 17 MB |
+| | | Go | 94k | 593 us | 3.24 ms | 0 | 30 MB |
+| Bearer token | 256 | Pith | 153k | 1.65 ms | 3.05 ms | 0 | 20 MB |
+| | | Go | 160k | 1.49 ms | 6.17 ms | 0 | 43 MB |
+| Bearer token | 1024 | Pith | 148k | 6.54 ms | 15.9 ms | 0 | 38 MB |
+| | | Go | 151k | 6.43 ms | 19.7 ms | 0 | 112 MB |
+| Backend killed mid-run | 64 | Pith | 413k | 148 us | 0.34 ms | 0 | 12 MB |
+| | | Go | 278k | 204 us | 0.79 ms | 0 | 27 MB |
+| Backend killed mid-run | 256 | Pith | 424k | 593 us | 1.14 ms | 0 | 17 MB |
+| | | Go | 403k | 626 us | 3.61 ms | 0 | 47 MB |
+| Backend killed mid-run | 1024 | Pith | 396k | 2.53 ms | 4.03 ms | 0 | 36 MB |
+| | | Go | 351k | 3.47 ms | 20.7 ms | 0 | 104 MB |
 
-Pith forwards plain requests 1.7x as fast as Go at 64 connections, 1.2x at 256
-and 1.4x at 1024, with a p99 3.6 to 5.7x lower. With a token to check, where most
-of the time goes to ES256 verification, Pith is 1.7x ahead at 64 connections and
-the two are level at 256 and 1024. Go's p50 is a little lower at 256 and 1024,
-and Pith's p99 is lower at all three. Pith uses 40 to 70% less memory
-throughout. Neither lost a request when a backend died.
+Pith forwards plain requests 1.5x as fast as Go at 64 connections, 1.07x at 256
+and 1.17x at 1024, with a p99 2.5 to 4.7x lower. With a token to check, where
+most of the time goes to ES256 verification, Pith is 1.6x ahead at 64
+connections and within 5% of Go at 256 and 1024. Go's p50 is a little lower at
+256 and 1024, and Pith's p99 is lower at all three. Pith uses 44 to 69% less
+memory throughout. Neither lost a request when a backend died.
 
 The 2026-11-04 run had Pith at 118k, 230k and 352k req/s on plain forwarding, so
 Go was 2.4x ahead at 64 connections. These changes closed that gap:

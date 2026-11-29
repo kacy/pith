@@ -147,12 +147,12 @@ style, and `pith lsp` speaks the Language Server Protocol to Neovim or
 VS Code ([docs/editors.md](docs/editors.md)).
 
 **Builds are fast.** On the benchmark machine below, hello world
-compiles in about 40 ms, the HTTP benchmark server in about 1.6
-seconds, and the entire self-hosted compiler in about 1.3.
+compiles in about 38 ms, the HTTP benchmark server in about 0.9
+seconds, and the entire self-hosted compiler in about 1.75 seconds.
 
 ## The numbers
 
-These numbers were measured on 2026-11-12 on a Ryzen 9 9950X, with every
+These numbers were measured on 2026-11-28 on a Ryzen 9 9950X, with every
 language pinned to the same eight cores. The Go 1.27 and Rust 1.99 ports
 do the same work and print the same checksums. The full tables, one row per benchmark, are in
 [bench/README.md](bench/README.md). The history and the profiling behind
@@ -160,33 +160,34 @@ them are in [docs/performance.md](docs/performance.md).
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | **710 ms** | 3523 ms | 1118 ms |
-| Substring search | **45 ms** | 221 ms | 220 ms |
-| Channel fan-out, 1M messages | **40 ms** | 49 ms | 465 ms |
-| Event ledger, 200k events (JSON, collections, crypto) | 65 ms | 95 ms | 51 ms |
-| Sort 100k ints, 30 rounds | 300 ms | 504 ms | 59 ms |
-| CSV encode | 224 ms | 309 ms | 131 ms |
-| Error handling through closures | 289 ms | 182 ms | 163 ms |
-| SHA-256, 256 MB | 110 ms | 95 ms | 97 ms |
-| HTTP server at 256 connections, req/s | 1.92M | 2.23M (minimal), 1.00M (net/http) | 1.74M (hyper) |
-| API gateway, plain forwarding at 64 / 1024 connections, req/s | **473k / 474k** | 283k / 346k (net/http) | No port |
+| JSON decode, 20M small objects | **675 ms** | 3523 ms | 1123 ms |
+| Substring search | **39 ms** | 220 ms | 221 ms |
+| Channel fan-out, 1M messages | **40 ms** | 49 ms | 467 ms |
+| Map updates, 100M int keys | **300 ms** | 671 ms | 703 ms |
+| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 96 ms | 51 ms |
+| Sort 100k ints, 30 rounds | 302 ms | 504 ms | 59 ms |
+| CSV encode | 218 ms | 307 ms | 129 ms |
+| Error handling through closures | 281 ms | 181 ms | 163 ms |
+| SHA-256, 256 MB | 109 ms | 94 ms | 96 ms |
+| HTTP server at 256 connections, req/s | 2.02M | 2.28M (minimal), 1.03M (net/http) | 1.83M (hyper) |
+| API gateway, plain forwarding at 64 / 1024 connections, req/s | **432k / 422k** | 290k / 360k (net/http) | No port |
 
 - Pith is faster than Go on JSON decoding, text search, the event ledger
   and catalog workloads, CSV encoding, map updates, int sorting, channels,
   spawning and parallel compute. It is faster than Rust on half the JSON
-  shapes, text search, channels, task churn and gRPC calls. Its HTTP server
-  handles more requests per second than hyper up to 256 connections, and
-  has the lowest p99 latency of every Go and Rust server measured at every
-  connection count.
+  shapes, text search, string and int map updates, channels, task churn and
+  gRPC calls. Its HTTP server handles more requests per second than hyper
+  up to 256 connections, and has the lowest p99 latency of every Go and
+  Rust server measured at every connection count.
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
-  breaker, forwards 1.2 to 1.7x as many requests per second as the same
-  gateway in Go's net/http, with a p99 3.6 to 5.7x lower and 40 to 70% less
-  memory. With ES256 tokens to check, the two are level at 256 and 1024
-  connections.
+  breaker, forwards 1.1 to 1.5x as many requests per second as the same
+  gateway in Go's net/http, with a p99 2.5 to 4.7x lower and 61 to 69% less
+  memory. With ES256 tokens to check, Pith is 1.6x ahead at 64 connections
+  and within 5% of Go at 256 and 1024 connections.
 - Go is ahead on closures, reference cycles, task scheduling, concurrent
   gRPC calls and raw HTTP throughput against a minimal server.
-- Rust is ahead on most single-threaded compute, mostly by 1.3x to 5.6x.
-  The outlier is walking decoded JSON (6.0x).
+- Rust is ahead on most single-threaded compute, mostly by 1.3x to 5.7x.
+  The outlier is walking decoded JSON (5.6x).
 
 These numbers come from one machine, with clients and servers on the same
 box over loopback. The gateway has no Rust port. One change behind its

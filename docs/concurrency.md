@@ -201,7 +201,7 @@ that buffer.
 Pass data between tasks through a channel rather than sharing a
 mutable collection. A channel hands over the handle, so the sender must not
 keep one: send a value built in the call, a local it does not use again, or
-an independent copy (`std.collections.copy_list` and friends). The checker
+an independent copy (`.copy()`, or `std.collections.copy_list` and friends). The checker
 enforces this for a `spawn` argument and for a channel `send` or `try_send`
 (E248). A value crosses when nothing else holds what it holds: it is built
 from fresh parts, or it is a local that nothing else holds and that the scope
@@ -219,10 +219,10 @@ hide the buffer from these checks (E248); `io.memory_writer()` is the
 in-memory `BytesWriter` that several tasks may share, since its bytes sit
 behind a lock.
 
-A spawn evaluates its arguments on the new task. So `spawn total(copy_list(xs))`
+A spawn evaluates its arguments on the new task. So `spawn total(xs.copy())`
 copies `xs` there, while this task may still be pushing to it, and it is
 refused unless the scope does not use `xs` again. Make the copy first and
-hand it over: `own := copy_list(xs)` then `spawn total(own)`.
+hand it over: `own := xs.copy()` then `spawn total(own)`.
 
 A struct field that holds a string, a struct, an optional or another counted
 value is one pointer, and a task that reassigns it frees the old value while

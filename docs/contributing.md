@@ -56,7 +56,7 @@ make bootstrap
 - Avoid long chains of `"..." + value.to_string()` in user-facing examples unless interpolation would be awkward
 - Inside a `test` block, use the built-in `assert(...)` / `assert_eq(...)`. A failing `std.testing` check also fails the test, but the built-ins read better (see [docs/testing.md](testing.md))
 - Prefer `std.os.process.command(...)` for child processes; use `std.io` when you specifically need lower-level stream types
-- Remember that collections are shared handles; reach for `std.collections.copy_list(...)`, `copy_map(...)`, or `copy_set(...)` when an example wants an independent top-level container
+- Remember that collections are shared handles; call `.copy()` (or the legacy `std.collections.copy_list(...)`, `copy_map(...)`, `copy_set(...)` wrappers) when an example wants an independent top-level container
 - Prefer typed results like `T!E` when callers need to inspect the error payload; keep bare `T!` for simpler string-error paths
 - Use `catch`, `unwrap_or(...)`, and `or_else(...)` in examples when they make recovery intent clearer than manual `is_err` branching
 

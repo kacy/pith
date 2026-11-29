@@ -36,7 +36,7 @@ taking a slice at a position inside a multi-byte character is a runtime abort.
 ```pith
 import std.text.scanner as scanner
 
-source := "name: pith" + chr(10) + "version: 1"
+source := "name: pith\nversion: 1"
 key := scanner.take_until(scanner.new(source), ":")
 line := scanner.take_line(scanner.new(source))
 

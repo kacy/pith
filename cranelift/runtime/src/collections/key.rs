@@ -132,9 +132,29 @@ impl KeyFlavor {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn flavor_mismatch_exit(
+    container_noun: &str,
+    field_noun: &str,
+    actual: KeyFlavor,
+    wanted: KeyFlavor,
+    entry: &str,
+) -> ! {
+    runtime_fatal!(
+        "{} called on a {} whose {} are {:?}, not {:?}",
+        entry,
+        container_noun,
+        field_noun,
+        actual,
+        wanted
+    );
+}
+
 /// Guard against reaching a bytes-flavored container through a non-bytes entry
 /// point (or the reverse): mixing those flavors would reinterpret a bytes
 /// handle as a c-string or vice versa (E254, issues #920 and #955).
+#[inline(always)]
 pub(crate) fn require_flavor(
     container_noun: &str,
     field_noun: &str,
@@ -145,14 +165,7 @@ pub(crate) fn require_flavor(
     if actual == wanted || (actual != KeyFlavor::Bytes && wanted != KeyFlavor::Bytes) {
         return;
     }
-    runtime_fatal!(
-        "{} called on a {} whose {} are {:?}, not {:?}",
-        entry,
-        container_noun,
-        field_noun,
-        actual,
-        wanted
-    );
+    flavor_mismatch_exit(container_noun, field_noun, actual, wanted, entry);
 }
 
 #[cfg(test)]

@@ -223,7 +223,7 @@ with one quiet run's absolute figures for scale:
 |--------------------------------|---------|--------|-----------|---------|-------|
 | tests/lsp/fixtures/clean.pith  |       1 |   1 ms |      0 ms |    0 ms |  1 ms |
 | self-host/lsp_state.pith       |      23 | 360 ms |      3 ms |  224 ms | 129 ms|
-| self-host/ir_emitter_core.pith |      50 |1300 ms |    137 ms |  299 ms | 864 ms|
+| self-host/ir_emitter_core.pith *(pre-#1525 10k-line file)* |      50 |1300 ms |    137 ms |  299 ms | 864 ms|
 
 What the split says:
 

@@ -669,8 +669,8 @@ with GFM on and lists the 11 whose HTML the extensions change.
 spec and cmark-gfm's extension tests (see `tests/markdown/README.md`) with GFM
 on and raw HTML and every URL allowed, and prints `gfm: 54/54 passed`.
 
-`bench/markdown_render.pith` renders the repository's docs, repeated to 10 MB,
-and reports throughput: about 64 MB/s with GFM on and 73 MB/s with it off on
+`bench/markdown_render.pith` renders the repository's docs, repeated to 10+ MB,
+and reports throughput: about 62 MB/s with GFM on and 70 MB/s with it off on
 the development machine. The docs hold many tables, and each table cell is
 parsed on its own.
 

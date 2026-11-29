@@ -15,21 +15,35 @@ a user typed), counting, slicing and truncating belong in `std.text`. See
 
 ## Text helpers
 
-`std.strings` already had the lower-level pieces like `split_lines`,
-`partition`, and trimming helpers. The newer surface is meant for the more
-common "read a blob, break it up, shape it, move on" flow.
+`String` itself carries built-in methods for the most common prefix, suffix,
+and single-split checks, all returning optionals with no import needed:
+
+```pith
+if let rest = "struct:User".strip_prefix("struct:"):
+    print(rest)
+
+if let base = "report.pith".strip_suffix(".pith"):
+    print(base)
+
+if let pair = "name=pith".split_once("="):
+    print("{pair.0} -> {pair.1}")
+```
+
+`std.strings` adds the rest of the text-shaping surface: `split_lines`,
+`partition`, trimming helpers, and the "read a blob, break it up, shape it,
+move on" helpers:
 
 Use these for the usual cases:
 - `lines(text)` for read-style line splitting
 - `lines_keep_empty(text)` when exact empty segments matter
 - `words(text)` for whitespace tokenization
-- `split_once(text, sep)` and `rsplit_once(text, sep)` for one split from the
-  left or right
+- `split_once(text, sep)` and `rsplit_once(text, sep)` when you want a
+  `SplitPair` struct or a split from the right
 - `before(...)`, `after(...)`, `before_last(...)`, `after_last(...)` when you
   only want one side
 - `join_lines(...)` to stitch lines back together with `\n`
 
-`split_once` and `rsplit_once` return a small struct:
+`strings.split_once` and `strings.rsplit_once` return a small struct:
 
 ```pith
 pair := strings.split_once("name=pith", "=")

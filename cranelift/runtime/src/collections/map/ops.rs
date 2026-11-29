@@ -280,11 +280,16 @@ pub(super) unsafe fn get_or_insert_keyed(
                 }
             }
             if let Some(tag) = kind_tag {
-                if !owns {
-                    // Fallback when a non-empty untagged map cannot adopt: retain under
-                    // `tag` so the stored value never dangles (leak rather than UAF).
+                if !owns && tag != ListTypeTag::Primitive {
+                    // Fallback when a non-empty untagged map cannot adopt: retain and
+                    // share under `tag` so the stored value never dangles or races
+                    // (leak rather than UAF).
                     // SAFETY: Caller passes a handle matching `tag`.
                     unsafe { retain_element(tag, default) };
+                    if is_shared {
+                        // SAFETY: Caller passes a handle matching `tag`.
+                        unsafe { crate::share::share_value(default, tag) };
+                    }
                 }
             }
             entry.insert(MapVal::Word(default));
@@ -299,12 +304,40 @@ pub(super) fn map_trace_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var("PITH_MAP_TRACE").is_ok())
 }
 
-/// Let a map learn the heap kind of the values being stored into it.
-/// Returns true when the map owns a count on that kind afterwards.
-pub(super) unsafe fn map_adopt_value_tag(map_handle: i64, val_tag: i64) -> Option<bool> {
+/// Let a map learn the heap kind of the value being stored into it. When the
+/// map cannot adopt the kind (e.g. a non-empty untagged map), retains `value`
+/// under `val_tag` (when `retain_if_unadopted`) and runs the shared write
+/// barrier if the map is already shared, so the stored value never dangles or
+/// races. Returns `None` when `map_handle` is invalid.
+pub(super) unsafe fn map_prepare_kind_store(
+    map_handle: i64,
+    value: i64,
+    val_tag: i64,
+    retain_if_unadopted: bool,
+) -> Option<bool> {
     let tag = element_tag_from_code(val_tag as i32);
     // SAFETY: `with_map_mut_handle` validates `map_handle` before updating its tag.
-    unsafe { with_map_mut_handle(map_handle, |impl_ref| impl_ref.adopt_value_tag(tag)) }
+    unsafe {
+        with_map_mut_handle(map_handle, |impl_ref| {
+            let owns = impl_ref.adopt_value_tag(tag);
+            if !owns && tag != ListTypeTag::Primitive {
+                if retain_if_unadopted {
+                    // SAFETY: Caller passes a value matching `tag`.
+                    retain_element(tag, value);
+                }
+                if impl_ref
+                    .cycle_flags
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    & crate::share::CONTAINER_SHARED_FLAG
+                    != 0
+                {
+                    // SAFETY: Caller passes a value matching `tag`.
+                    crate::share::share_value(value, tag);
+                }
+            }
+            owns
+        })
+    }
 }
 
 /// Store `value` under `map_key`. The map retains the incoming value when it

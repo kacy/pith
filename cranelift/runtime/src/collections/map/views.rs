@@ -177,7 +177,7 @@ pub unsafe extern "C" fn pith_map_values_handle(map_handle: i64) -> i64 {
         .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
 }
 
-unsafe extern "C" fn pith_map_entries_pair_dtor(ptr: *mut u8) {
+unsafe extern "C" fn pith_map_entries_pair_dtor(ptr: i64) {
     // SAFETY: `ptr` points to a 2-slot struct holding `[keys_list, vals_list]`.
     let fields = ptr as *const i64;
     let keys = unsafe { *fields };

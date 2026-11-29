@@ -2,13 +2,13 @@
 
 use super::ops::{
     get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
-    map_adopt_value_tag, map_trace_enabled, null_map_key_exit, remove_keyed,
+    map_prepare_kind_store, map_trace_enabled, null_map_key_exit, remove_keyed,
 };
 use super::{
     require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
     MapImpl,
 };
-use crate::collections::list::{element_tag_from_code, release_element, retain_element};
+use crate::collections::list::{element_tag_from_code, release_element};
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
 
@@ -55,13 +55,9 @@ pub unsafe extern "C" fn pith_map_insert_cstr_kind(
     value: i64,
     val_tag: i64,
 ) {
-    // SAFETY: `map_adopt_value_tag` validates `map_handle`.
-    let Some(owns) = (unsafe { map_adopt_value_tag(map_handle, val_tag) }) else {
+    // SAFETY: `map_prepare_kind_store` validates `map_handle` and retains/shares on fallback.
+    if unsafe { map_prepare_kind_store(map_handle, value, val_tag, true) }.is_none() {
         return;
-    };
-    if !owns {
-        // SAFETY: Caller passes a value matching `val_tag`.
-        unsafe { retain_element(element_tag_from_code(val_tag as i32), value) };
     }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { insert_cstr_inner(map_handle, key, value, false) };
@@ -83,7 +79,9 @@ pub unsafe extern "C" fn pith_map_insert_cstr_owned_kind(
 ) {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        map_adopt_value_tag(map_handle, val_tag);
+        if map_prepare_kind_store(map_handle, value, val_tag, false).is_none() {
+            return;
+        }
         insert_cstr_inner(map_handle, key, value, true);
     }
 }

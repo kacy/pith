@@ -137,19 +137,24 @@ pub extern "C" fn pith_semaphore_new(initial: i64) -> *mut PithSemaphoreHandle {
 }
 
 #[inline(always)]
-fn acquire_semaphore(sem: &PithSemaphore) {
-    // declared before the guard so its count is given back after the guard
-    // is dropped.
-    let block = BlockCount::new(&sem.header);
-    // computed once: whether we run inside a green task does not change across a
-    // suspend/resume. None means an os-thread caller, which condvar-waits.
-    let green_task = green::current_task();
-    let mut guard = lock_state(&sem.lock);
-    while guard.count == 0 {
-        block.take();
-        guard = block_on_acquire(&sem.lock, &sem.cvar, guard, green_task);
+unsafe fn acquire_semaphore_ptr(ptr: *const PithSemaphore) {
+    // Declared before any `&PithSemaphore` borrow so `block` drops after the
+    // borrow and guard end, never freeing memory behind a live `&PithSemaphore`.
+    let block = BlockCount::new(ptr as *const SyncHeader);
+    {
+        // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive by the
+        // caller's count or `block` for the duration of this inner scope.
+        let sem = unsafe { &*ptr };
+        // computed once: whether we run inside a green task does not change across a
+        // suspend/resume. None means an os-thread caller, which condvar-waits.
+        let green_task = green::current_task();
+        let mut guard = lock_state(&sem.lock);
+        while guard.count == 0 {
+            block.take();
+            guard = block_on_acquire(&sem.lock, &sem.cvar, guard, green_task);
+        }
+        guard.count -= 1;
     }
-    guard.count -= 1;
 }
 
 #[inline(always)]
@@ -172,13 +177,14 @@ fn release_semaphore(sem: &PithSemaphore) {
 /// handle must be a valid semaphore handle
 #[no_mangle]
 pub unsafe extern "C" fn pith_semaphore_acquire(handle: *mut PithSemaphoreHandle) {
-    // SAFETY: `handle` is validated by `with_sync_ref` before borrowing `PithSemaphore`.
+    // SAFETY: `handle` is validated by `with_sync_ptr`; `acquire_semaphore_ptr`
+    // scopes `&PithSemaphore` strictly inside the lifetime of its `BlockCount`.
     unsafe {
-        sync_handle::with_sync_ref(
+        sync_handle::with_sync_ptr::<PithSemaphore, _>(
             handle as *const (),
             SEMAPHORE_MAGIC,
             crate::quarantine::Op::Use,
-            acquire_semaphore,
+            |ptr| acquire_semaphore_ptr(ptr),
         )
     };
 }

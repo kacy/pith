@@ -2,7 +2,7 @@
 //! inline `int_values8` fast path for scalar-valued maps).
 
 use super::ops::{
-    get_keyed, get_or_insert_keyed, invalid_map_handle_exit, map_adopt_value_tag, strict_miss,
+    get_keyed, get_or_insert_keyed, invalid_map_handle_exit, map_prepare_kind_store, strict_miss,
 };
 use super::{with_map_mut_handle, with_map_ref_handle, KeyRef, MapImpl, MapVal};
 use crate::collections::list::{
@@ -10,6 +10,7 @@ use crate::collections::list::{
 };
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
+use hashbrown::hash_map::Entry;
 
 /// Insert an i64 value with an integer key (handle-based API).
 ///
@@ -45,13 +46,9 @@ pub unsafe extern "C" fn pith_map_insert_ikey_kind(
     value: i64,
     val_tag: i64,
 ) {
-    // SAFETY: `map_adopt_value_tag` validates `map_handle`.
-    let Some(owns) = (unsafe { map_adopt_value_tag(map_handle, val_tag) }) else {
+    // SAFETY: `map_prepare_kind_store` validates `map_handle` and retains/shares on fallback.
+    if unsafe { map_prepare_kind_store(map_handle, value, val_tag, true) }.is_none() {
         return;
-    };
-    if !owns {
-        // SAFETY: Caller passes a value matching `val_tag`.
-        unsafe { retain_element(element_tag_from_code(val_tag as i32), value) };
     }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { insert_ikey_inner(map_handle, key, value, false) };
@@ -71,7 +68,9 @@ pub unsafe extern "C" fn pith_map_insert_ikey_owned_kind(
 ) {
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
-        map_adopt_value_tag(map_handle, val_tag);
+        if map_prepare_kind_store(map_handle, value, val_tag, false).is_none() {
+            return;
+        }
         insert_ikey_inner(map_handle, key, value, true);
     }
 }
@@ -147,12 +146,37 @@ unsafe fn get_or_insert_ikey_inner(
     let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
     let run = |impl_ref: &mut MapImpl| {
         crate::perf_stats!(PERF_MAP_INT_GETS += 1);
-        if let Some(tag) = kind_tag {
-            impl_ref.adopt_value_tag(tag);
-        }
+        let owns = match kind_tag {
+            Some(tag) => impl_ref.adopt_value_tag(tag),
+            None => true,
+        };
         if let Some(fast) = &mut impl_ref.int_values8 {
             crate::perf_count(&crate::PERF_MAP_INT_FAST_GETS, 1);
-            return *fast.entry(key).or_insert(default);
+            return match fast.entry(key) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    if let Some(tag) = kind_tag {
+                        if !owns && tag != ListTypeTag::Primitive {
+                            // Fallback when a non-empty untagged int map cannot adopt:
+                            // retain and share under `tag` so the stored value never
+                            // dangles or races (leak rather than UAF).
+                            // SAFETY: Caller passes a handle matching `tag`.
+                            unsafe { retain_element(tag, default) };
+                            if impl_ref
+                                .cycle_flags
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                & crate::share::CONTAINER_SHARED_FLAG
+                                != 0
+                            {
+                                // SAFETY: Caller passes a handle matching `tag`.
+                                unsafe { crate::share::share_value(default, tag) };
+                            }
+                        }
+                    }
+                    entry.insert(default);
+                    default
+                }
+            };
         }
         crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_GETS, 1);
         // SAFETY: Caller passes a value matching `kind_tag` / `impl_ref.val_tag`.

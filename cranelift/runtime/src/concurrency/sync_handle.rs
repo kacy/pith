@@ -66,6 +66,32 @@ fn is_sync_magic(word: u32) -> bool {
 }
 
 /// Validate `ptr` as a `#[repr(C)]` sync primitive `T` starting with `SyncHeader`
+/// carrying `magic`, and pass `*const T` to `f` without holding a `&T` borrow
+/// across operations that may drop the final [`BlockCount`] and free `T`.
+///
+/// # Safety
+/// `T` must be `#[repr(C)]` with `SyncHeader` at offset 0. `ptr` must be a live
+/// allocation of `T` (kept alive until all borrows inside `f` end) or garbage
+/// rejected by alignment/magic.
+#[inline(always)]
+pub(crate) unsafe fn with_sync_ptr<T, R>(
+    ptr: *const (),
+    magic: u32,
+    op: Op,
+    f: impl FnOnce(*const T) -> R,
+) -> Option<R> {
+    if !handle_registry::plausibly_aligned::<T>(ptr) {
+        return None;
+    }
+    let header = ptr as *const SyncHeader;
+    // SAFETY: Alignment verified; `magic_is` validates the magic word before exposing `T`.
+    if !unsafe { quarantine::magic_is(std::ptr::addr_of!((*header).magic), magic, op) } {
+        return None;
+    }
+    Some(f(ptr as *const T))
+}
+
+/// Validate `ptr` as a `#[repr(C)]` sync primitive `T` starting with `SyncHeader`
 /// carrying `magic`, and borrow `&T` for the duration of `f`.
 ///
 /// # Safety
@@ -78,17 +104,8 @@ pub(crate) unsafe fn with_sync_ref<T, R>(
     op: Op,
     f: impl FnOnce(&T) -> R,
 ) -> Option<R> {
-    if !handle_registry::plausibly_aligned::<T>(ptr) {
-        return None;
-    }
-    let header = ptr as *const SyncHeader;
-    // SAFETY: Alignment verified; `magic_is` validates the magic word before dereferencing `T`.
-    if !unsafe { quarantine::magic_is(std::ptr::addr_of!((*header).magic), magic, op) } {
-        return None;
-    }
-    // SAFETY: `T` is `#[repr(C)]` starting with `SyncHeader` and its magic matched `magic`.
-    let value = unsafe { &*(ptr as *const T) };
-    Some(f(value))
+    // SAFETY: `with_sync_ptr` validates alignment and magic; `T` stays live for `f`.
+    unsafe { with_sync_ptr::<T, R>(ptr, magic, op, |p| f(&*p)) }
 }
 
 /// Validate `handle` as any sync primitive and borrow its `SyncHeader` for the duration of `f`.
@@ -216,9 +233,9 @@ pub(crate) struct BlockCount {
 }
 
 impl BlockCount {
-    pub(crate) fn new(h: &SyncHeader) -> BlockCount {
+    pub(crate) fn new(h: *const SyncHeader) -> BlockCount {
         BlockCount {
-            h: h as *const SyncHeader,
+            h,
             taken: Cell::new(false),
         }
     }
@@ -297,17 +314,39 @@ mod tests {
     fn a_blocked_count_keeps_the_primitive_alive() {
         let h = super::super::mutex::pith_mutex_new() as i64;
         unsafe {
-            let header = &*(h as *const SyncHeader);
+            let header = h as *const SyncHeader;
             let block = BlockCount::new(header);
             block.take();
             block.take();
-            assert_eq!(header.refs_for_tests(), 2);
+            assert_eq!((*header).refs_for_tests(), 2);
             // the language's last owner goes while the operation is in flight
             pith_sync_release(h);
-            assert_eq!(header.refs_for_tests(), 1);
-            assert_eq!(header.magic, MUTEX_MAGIC);
+            assert_eq!((*header).refs_for_tests(), 1);
+            assert_eq!((*header).magic, MUTEX_MAGIC);
             // the operation's own count is the last, and frees
             drop(block);
+        }
+    }
+
+    #[test]
+    fn contended_mutex_lock_survives_concurrent_last_release() {
+        let m = super::super::mutex::pith_mutex_new();
+        let addr = m as usize;
+        unsafe {
+            super::super::mutex::pith_mutex_lock(m);
+            let waiter = std::thread::spawn(move || {
+                super::super::mutex::pith_mutex_lock(addr as *mut super::super::mutex::PithMutexHandle);
+            });
+            // Wait until the waiter takes its BlockCount (refs goes 1 -> 2).
+            let header = m as *const SyncHeader;
+            while (*header).refs_for_tests() < 2 {
+                std::thread::yield_now();
+            }
+            // Drop the last language owner before unlocking so BlockCount is
+            // the sole remaining count keeping the mutex alive across lock + note_lock.
+            pith_sync_release(m as i64);
+            super::super::mutex::pith_mutex_unlock(m);
+            waiter.join().unwrap();
         }
     }
 }

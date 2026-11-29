@@ -164,6 +164,47 @@ pub(super) struct TaggedChannel {
     pub(super) inner: ChannelInner,
 }
 
+/// Validate `handle` as a `TaggedChannel` for `op` and pass `*const TaggedChannel`
+/// to `f` without holding a `&TaggedChannel` borrow across a [`ParkCount`] drop
+/// that may free the channel.
+///
+/// # Safety
+/// `handle` must be a live channel handle (kept alive until all borrows inside
+/// `f` end) or garbage rejected by alignment/magic.
+#[inline(always)]
+pub(super) unsafe fn with_channel_ptr_for<R>(
+    handle: i64,
+    op: crate::quarantine::Op,
+    f: impl FnOnce(*const TaggedChannel) -> R,
+) -> Option<R> {
+    let ptr = handle as *const TaggedChannel;
+    if !handle_registry::plausibly_aligned::<TaggedChannel>(ptr as *const ()) {
+        return None;
+    }
+    // SAFETY: Alignment verified; `magic_is` validates the magic word before exposing `ptr`.
+    let valid = unsafe {
+        crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), CHANNEL_MAGIC, op)
+    };
+    if !valid {
+        return None;
+    }
+    Some(f(ptr))
+}
+
+/// Validate `handle` as a `TaggedChannel` for ordinary blocking use and pass
+/// `*const TaggedChannel` to `f`.
+///
+/// # Safety
+/// Same requirements as [`with_channel_ptr_for`].
+#[inline(always)]
+pub(super) unsafe fn with_channel_ptr<R>(
+    handle: i64,
+    f: impl FnOnce(*const TaggedChannel) -> R,
+) -> Option<R> {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_channel_ptr_for(handle, crate::quarantine::Op::Use, f) }
+}
+
 /// Validate `handle` as a `TaggedChannel` for `op` and borrow it for the
 /// duration of `f`. An aligned pointer whose first word is `CHANNEL_MAGIC` is
 /// accepted; a freed channel had its magic scrubbed, so a stale handle is
@@ -178,20 +219,8 @@ pub(super) unsafe fn with_channel_for<R>(
     op: crate::quarantine::Op,
     f: impl FnOnce(&TaggedChannel) -> R,
 ) -> Option<R> {
-    let ptr = handle as *const TaggedChannel;
-    if !handle_registry::plausibly_aligned::<TaggedChannel>(ptr as *const ()) {
-        return None;
-    }
-    // SAFETY: Alignment verified; `magic_is` validates the magic word before dereferencing.
-    let valid = unsafe {
-        crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), CHANNEL_MAGIC, op)
-    };
-    if !valid {
-        return None;
-    }
-    // SAFETY: Magic word matched `CHANNEL_MAGIC`; handle stays live for `f`.
-    let channel = unsafe { &*ptr };
-    Some(f(channel))
+    // SAFETY: `with_channel_ptr_for` validates alignment and magic; channel stays live for `f`.
+    unsafe { with_channel_ptr_for(handle, op, |ptr| f(&*ptr)) }
 }
 
 /// Validate `handle` as a `TaggedChannel` for ordinary use and borrow it for
@@ -222,9 +251,9 @@ pub(super) struct ParkCount {
 }
 
 impl ParkCount {
-    pub(super) fn new(t: &TaggedChannel) -> ParkCount {
+    pub(super) fn new(t: *const TaggedChannel) -> ParkCount {
         ParkCount {
-            t: t as *const TaggedChannel,
+            t,
             taken: Cell::new(false),
         }
     }

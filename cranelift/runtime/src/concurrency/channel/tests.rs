@@ -597,3 +597,36 @@ fn unbuffered_multi_sender_rendezvous_does_not_deadlock() {
         pith_channel_release(ch);
     }
 }
+
+#[test]
+fn buffered_close_race_drains_every_committed_send() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    for _ in 0..40 {
+        let ch = pith_channel_new(16, 0);
+        unsafe { pith_channel_retain(ch) };
+        let sent_sum = Arc::new(AtomicI64::new(0));
+        let sent_sum_c = Arc::clone(&sent_sum);
+        let sender = std::thread::spawn(move || {
+            for v in 1..=200i64 {
+                if unsafe { pith_channel_try_send(ch, v) } == 1 {
+                    sent_sum_c.fetch_add(v, Ordering::Relaxed);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            unsafe { pith_channel_release(ch) };
+        });
+        // Close while sender is racing `try_enqueue`, then drain every value.
+        std::thread::yield_now();
+        unsafe { pith_channel_close(ch) };
+        let mut recv_sum = 0i64;
+        while let Some(v) = unsafe { channel_recv(ch) } {
+            recv_sum += v;
+        }
+        sender.join().unwrap();
+        assert_eq!(recv_sum, sent_sum.load(Ordering::Relaxed));
+        unsafe { pith_channel_release(ch) };
+    }
+}

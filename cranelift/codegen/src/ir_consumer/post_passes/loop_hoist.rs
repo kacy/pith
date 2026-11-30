@@ -34,6 +34,14 @@ pub(crate) const HEADER_FLAGS: MemFlags = MemFlags::new()
     .with_can_move()
     .with_alias_region(Some(AliasRegion::Table));
 
+/// The flags the codegen puts on an immutable `Bytes` header read. Marking them
+/// `readonly + can_move` lets Cranelift hoist them even across mutating calls,
+/// and recognizing them here also lifts them off loop-invariant block params.
+pub(crate) const BYTES_HEADER_FLAGS: MemFlags = MemFlags::new()
+    .with_notrap()
+    .with_readonly()
+    .with_can_move();
+
 /// Hoist the list header reads in `func`'s loops that call nothing outside
 /// `keep_calls`, the module indexes of runtime functions that never change a
 /// list header.
@@ -210,11 +218,12 @@ fn calls_out(func: &Function, block: Block, keep_calls: &[u32]) -> bool {
     })
 }
 
-/// Whether `inst` is a list header read the codegen marked for this pass.
+/// Whether `inst` is a list or bytes header read the codegen marked for this pass.
 fn is_header_read(func: &Function, inst: Inst) -> bool {
     matches!(
         func.dfg.insts[inst],
-        InstructionData::Load { opcode: Opcode::Load, flags, .. } if flags == HEADER_FLAGS
+        InstructionData::Load { opcode: Opcode::Load, flags, .. }
+            if flags == HEADER_FLAGS || flags == BYTES_HEADER_FLAGS
     )
 }
 
@@ -388,6 +397,26 @@ mod tests {
     fn allows_hoist_when_loop_calls_only_keep_calls() {
         let (mut func, entry, header) = build_loop_fn(true, Some(42));
         hoist_list_headers(&mut func, &[42]);
+        assert_eq!(count_header_loads(&func, entry), 1);
+        assert_eq!(count_header_loads(&func, header), 0);
+    }
+
+    #[test]
+    fn hoists_bytes_header_load_of_invariant_phi_to_preheader() {
+        let (mut func, entry, header) = build_loop_fn(false, None);
+        // Flip the loop header load from HEADER_FLAGS to BYTES_HEADER_FLAGS.
+        for inst in func.layout.block_insts(header).collect::<Vec<_>>() {
+            if let InstructionData::Load { flags, .. } = &mut func.dfg.insts[inst] {
+                if *flags == HEADER_FLAGS {
+                    *flags = BYTES_HEADER_FLAGS;
+                }
+            }
+        }
+        assert_eq!(count_header_loads(&func, entry), 0);
+        assert_eq!(count_header_loads(&func, header), 1);
+
+        hoist_list_headers(&mut func, &[]);
+
         assert_eq!(count_header_loads(&func, entry), 1);
         assert_eq!(count_header_loads(&func, header), 0);
     }

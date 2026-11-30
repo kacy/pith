@@ -721,3 +721,41 @@ fn a_green_wait_without_a_pidfd_keeps_the_process_lock_free() {
     assert_eq!(killed, 1, "the kill reached the running child");
     assert_ne!(code.load(AtomicOrdering::Relaxed), 0, "a killed child is no clean exit");
 }
+
+#[test]
+fn worker_stack_cache_keeps_local_floor_before_donating_to_shared_pool() {
+    let mut cache = WorkerCache::default();
+    let mut shared_checked = 0usize;
+    let new_stack = || corosensei::stack::DefaultStack::new(64 * 1024).expect("stack");
+
+    // Below WORKER_STACK_MIN, stacks stay local without even reading STACK_POOL_LEN.
+    for expected in 1..=WORKER_STACK_MIN {
+        let mut s = Some(new_stack());
+        let spilled = recycle_into_cache(&mut cache, &mut s, || {
+            shared_checked += 1;
+            0
+        });
+        assert!(s.is_none(), "stack should stay in local cache below floor");
+        assert!(spilled.is_empty());
+        assert_eq!(cache.stacks.len(), expected);
+        assert_eq!(shared_checked, 0);
+    }
+
+    // Once at the local floor and the shared pool is low, donate directly.
+    let mut s = Some(new_stack());
+    let spilled = recycle_into_cache(&mut cache, &mut s, || {
+        shared_checked += 1;
+        STACK_POOL_LOW_WATER - 1
+    });
+    assert!(s.is_some(), "stack should be returned for shared pool donation");
+    assert!(spilled.is_empty());
+    assert_eq!(cache.stacks.len(), WORKER_STACK_MIN);
+    assert_eq!(shared_checked, 1);
+
+    // When the shared pool is healthy, keep locally up to WORKER_STACK_MAX.
+    let mut s = Some(new_stack());
+    let spilled = recycle_into_cache(&mut cache, &mut s, || STACK_POOL_LOW_WATER);
+    assert!(s.is_none());
+    assert!(spilled.is_empty());
+    assert_eq!(cache.stacks.len(), WORKER_STACK_MIN + 1);
+}

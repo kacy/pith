@@ -93,6 +93,13 @@ impl StealQueue {
         self.len.load(AtomicOrdering::Acquire) == 0
     }
 
+    /// Sequentially consistent emptiness check for Dekker park/searcher
+    /// handshakes (`has_any_work`, `stop_searching`), pairing with the
+    /// `SeqCst` stores in `push` and `steal_half`.
+    pub(super) fn is_empty_seqcst(&self) -> bool {
+        self.len.load(AtomicOrdering::SeqCst) == 0
+    }
+
     pub(super) fn push(&self, id: TaskId) {
         let mut q = self.lock();
         q.push_back(id);

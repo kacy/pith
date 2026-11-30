@@ -10,37 +10,48 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-11-28 suite run in
+The current numbers are the 2026-11-29 suite run in
 [bench/README.md](../bench/README.md): every benchmark against Go 1.27 and
 Rust 1.99 ports on a Ryzen 9 9950X, pinned to one CCD, with every runner on
-one build (`cb547dd6`, after #1526-#1528 and the fused int-map inlining fix).
+one build (`5f649e19`, after #1530-#1538 security, reliability, and
+performance sweeps).
 A few rows from it, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 675 ms | 3523 ms | 1123 ms |
-| Event ledger, 200k events | 64 ms | 96 ms | 51 ms |
-| Channel fan-out, 1M messages | 40 ms | 49 ms | 467 ms |
-| Map updates, 100M int keys | 300 ms | 671 ms | 703 ms |
-| Closure error handling, 2M calls | 281 ms | 181 ms | 163 ms |
-| Green fan-out, 2M tasks from main | 651 ms | 242 ms | 391 ms |
-| sha512, 256 MB | 242 ms | 188 ms | 209 ms |
-| HTTP server at 256 connections | 2.02M req/s, p99 186 µs | 1.03M (net/http), 2.28M (minimal) | 1.83M (hyper), p99 263 µs |
-| API gateway, plain forwarding at 64 connections | 432k req/s, p99 349 µs | 290k (net/http), p99 880 µs | No port |
+| JSON decode, 20M small objects | 667 ms | 3506 ms | 1091 ms |
+| JSON walk (`list_walk`), 32 × 5k | 81 ms | 50 ms | 28 ms |
+| HTTP head parsing, 1M requests | 444 ms | 483 ms | 115 ms |
+| Event ledger, 200k events | 64 ms | 97 ms | 50 ms |
+| Channel fan-out, 1M messages | 40 ms | 49 ms | 468 ms |
+| Map updates, 100M int keys | 306 ms | 695 ms | 702 ms |
+| Closure error handling, 2M calls | 272 ms | 182 ms | 161 ms |
+| Green fan-out, 2M tasks from main | 468 ms | 241 ms | 392 ms |
+| sha512, 256 MB | 242 ms | 187 ms | 209 ms |
+| HTTP server at 256 connections | 2.04M req/s, p99 197 µs | 1.04M (net/http), 2.26M (minimal) | 1.82M (hyper), p99 262 µs |
+| API gateway, plain forwarding at 64 connections | 444k req/s, p99 342 µs | 286k (net/http), p99 940 µs | No port |
 
-Pith is ahead of Go on JSON decoding, substring search, the event ledger and
-catalog workloads, CSV encoding, map updates, channels, spawning inside
-tasks, HTTP latency and the API gateway. #1511 moved sha512 onto a native
-block kernel, bringing it from 435 ms (2.30x Go) to 242 ms (1.29x Go, 1.16x
-Rust). The fused-map inlining and cold-error-path fixes took `map_update/int`
-from 358 ms to 300 ms (0.45x Go, 0.43x Rust), `map_update/string` from 442 ms
-to 387 ms (0.76x Go, 0.82x Rust), and `map_update/bytes` from 680 ms to 642 ms
-(0.51x Go). Compiler check/build times also dropped 11-17% across #1526-#1528
-(`pith check std/net/http.pith` 450 → 374 ms; `pith build self-host/pith_main.pith`
-2.06 → 1.75 s). Pith remains behind Go on closures, reference cycles, spawning
-from main and concurrent gRPC calls, and behind Rust on most single-threaded
-compute. The list of the largest gaps, with their causes, is under "Where
-Pith stands" in bench/README.md.
+Pith is ahead of Go on JSON decoding, substring search, HTTP head parsing,
+the event ledger and catalog workloads, `std_pipeline`, CSV encoding, map
+updates, channels, spawning inside tasks, filtered logging, labeled and
+histogram metrics, HTTP latency and the API gateway (including ES256 auth at
+all connection counts). Across #1530-#1538, flat-arena JSON indexing and
+codegen fast-path hoisting took `json_decode_shapes/list_walk` from 157 ms
+to 81 ms (-48%), lazy `HttpRequestBytes` caches and hoistable `Bytes` header
+reads took `http_head_read` from 652 ms to 444 ms (0.92x Go) and lifted the
+HTTP server at 32 connections from 1.24M to 1.31M req/s, runtime stack/ID/pool
+batching and padded `AtomicInt` cells took `green_fanout` from 651 ms to
+468 ms (-28%), `task_churn` from 985 ms to 873 ms (-11%), `lock_sweep/spawn`
+from 47 ms to 35 ms (0.44x Go), and `metrics_contention/histogram` from
+566 ms to 503 ms (0.76x Go, 0.98x Rust), and direct integer-rank filtering in
+`std.log` took `lock_sweep/log` from 55 ms to 23 ms (0.51x Go). Compiler
+check/build times also dropped another 5–10% (`pith check std/net/http.pith`
+374 → 338 ms; `pith build self-host/pith_main.pith` 1.75 → 1.65 s;
+`pith build self-host/ir_driver.pith` 1.97 → 1.81 s). Pith remains behind Go
+on closures, reference cycles, main-thread spawning and concurrent gRPC
+calls, and behind Rust on most single-threaded compute. The list of the
+largest gaps, with their causes, is under "Where Pith stands" in
+bench/README.md.
 
 The 2026-11-05 run before this one followed #1315 to #1319, which took the
 API gateway's plain forwarding at 64 connections from 118k to 472k req/s,

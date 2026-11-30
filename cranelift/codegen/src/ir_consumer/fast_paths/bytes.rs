@@ -17,10 +17,12 @@ use pith_runtime::abi::{
 /// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
 const ELEM_FLAGS: MemFlags = MemFlags::new().with_alias_region(Some(AliasRegion::Heap));
 
-/// Read an immutable `PithBytes` header without a branch, returning
-/// `(valid, len, data_ptr)`. Uses `anchor`'s mapped code address as a safe
-/// stand-in for invalid handles so the loads carry `BYTES_HEADER_FLAGS`
-/// (`notrap + readonly + can_move`) and hoist cleanly out of loops.
+/// Read a `PithBytes` header without a branch, returning `(valid, len,
+/// data_ptr)`. Uses `anchor`'s mapped code address as a safe stand-in for
+/// invalid handles so the loads carry `loop_hoist::HEADER_FLAGS` (`notrap +
+/// can_move + AliasRegion::Table`): call-free loops (and `LOOP_KEEP_CALLS`
+/// loops) hoist them to the preheader while calls like `pith_bytes_release`
+/// still invalidate cached magic words on stale handles.
 fn bytes_header(
     builder: &mut FunctionBuilder<'_>,
     bytes: Value,
@@ -29,7 +31,7 @@ fn bytes_header(
     let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
     let anchor_code = builder.ins().func_addr(types::I64, anchor);
     let base = builder.ins().select(addressable, bytes, anchor_code);
-    let flags = loop_hoist::BYTES_HEADER_FLAGS;
+    let flags = loop_hoist::HEADER_FLAGS;
     let magic = builder
         .ins()
         .load(types::I32, flags, base, BYTES_MAGIC_OFFSET);

@@ -1455,7 +1455,11 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         "bytes_read_word wrapper must remain under INLINE_MAX_INSTS:\n{clif}"
     );
     assert!(
-        clif.contains("notrap readonly can_move"),
-        "bytes_read_word header loads must carry BYTES_HEADER_FLAGS:\n{clif}"
+        clif.contains("notrap can_move table"),
+        "bytes_read_word header loads must carry HEADER_FLAGS (table, not readonly):\n{clif}"
+    );
+    assert!(
+        !clif.contains("readonly"),
+        "bytes_read_word header loads must not be readonly (stale handles must re-check magic after release):\n{clif}"
     );
 }

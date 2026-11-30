@@ -73,20 +73,22 @@ fn csv_parse_int_bytes(data: Bytes, start: Int, end: Int) -> Int:
     if pos >= trimmed_end:
         return 0
     mut value := 0
-    max_last := if sign < 0: 8 else: 7
     while pos < trimmed_end:
         digit := data[pos]
         if digit < 48 or digit > 57:
             return 0
         d := digit - 48
         # guard against i64 overflow (INT64_MAX = 9223372036854775807,
-        # INT64_MIN = -9223372036854775808) without truncating valid 19-digit ints
-        if value > 922337203685477580 or (value == 922337203685477580 and d > max_last):
-            return 0
-        if value == 922337203685477580 and sign < 0 and d == 8:
-            if pos + 1 < trimmed_end:
+        # INT64_MIN = -9223372036854775808) with one common-case compare
+        if value >= 922337203685477580:
+            if value > 922337203685477580:
                 return 0
-            return -9223372036854775807 - 1
+            if sign < 0 and d == 8:
+                if pos + 1 < trimmed_end:
+                    return 0
+                return -9223372036854775807 - 1
+            if d > 7:
+                return 0
         value = value * 10 + d
         pos += 1
     return value * sign
@@ -295,22 +297,26 @@ pub fn fold_bytes[T](data: Bytes, init: T, reducer: fn(T, Row, Int) -> T) -> T:
     mut row_index := 0
     mut line_start := 0
     mut in_quotes := false
+    n := data.len()
     mut i := 0
-    while i < data.len():
+    while i < n:
         c := data[i]
-        if c == CSV_QUOTE:
-            in_quotes = not in_quotes
-        elif c == CSV_LF and not in_quotes:
-            mut line_end := i
-            if line_end > line_start and data[line_end - 1] == CSV_CR:
-                line_end -= 1
-            if csv_line_has_content(data, line_start, line_end):
-                acc = reducer(acc, csv_row_from_bytes(data, line_start, line_end), row_index)
-                row_index += 1
-            line_start = i + 1
+        # ASCII quotes (34) and LF (10) are both <= CSV_QUOTE; most CSV bytes
+        # (letters, digits, commas, slashes) skip both checks in one compare.
+        if c <= CSV_QUOTE:
+            if c == CSV_QUOTE:
+                in_quotes = not in_quotes
+            elif c == CSV_LF and not in_quotes:
+                mut line_end := i
+                if line_end > line_start and data[line_end - 1] == CSV_CR:
+                    line_end -= 1
+                if csv_line_has_content(data, line_start, line_end):
+                    acc = reducer(acc, csv_row_from_bytes(data, line_start, line_end), row_index)
+                    row_index += 1
+                line_start = i + 1
         i += 1
-    if line_start < data.len() and csv_line_has_content(data, line_start, data.len()):
-        mut tail_end := data.len()
+    if line_start < n and csv_line_has_content(data, line_start, n):
+        mut tail_end := n
         if tail_end > line_start and data[tail_end - 1] == CSV_CR:
             tail_end -= 1
         acc = reducer(acc, csv_row_from_bytes(data, line_start, tail_end), row_index)

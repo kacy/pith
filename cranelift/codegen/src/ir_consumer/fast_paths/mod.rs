@@ -12,7 +12,7 @@ mod cstring;
 mod list;
 
 use self::bytes::{
-    inline_bytes_get, inline_bytes_get_strict, inline_bytes_read_word, inline_handle_field,
+    inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_read_word,
 };
 use self::cfg::{join_with_fallback_call, struct_shared_mark};
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
@@ -26,10 +26,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_runtime::abi::{
-    BYTES_DATA_LEN_OFFSET, BYTES_DATA_PTR_OFFSET, BYTES_HANDLE_ALIGN, BYTES_MAGIC,
-    BYTES_MAGIC_OFFSET, CSTRING_HEADER_SIZE,
-};
+use pith_runtime::abi::CSTRING_HEADER_SIZE;
 use std::collections::{HashMap, HashSet};
 
 pub(super) use self::cfg::jump_with_i64_arg;
@@ -194,22 +191,19 @@ pub(super) fn inline_runtime_call(
             inline_closure_set_env(builder, args[0], args[1], args[2], fallback);
             builder.ins().iconst(types::I64, 0)
         }
-        ("bytes_get", 2) => inline_bytes_get(builder, args[0], args[1]),
+        ("bytes_get", 2) => {
+            let anchor = runtime_ref(builder, "bytes_read_word")?;
+            inline_bytes_get(builder, args[0], args[1], anchor)
+        }
         ("bytes_get_strict", 2) => {
             let fallback = runtime_ref(builder, "bytes_get_strict")?;
-            inline_bytes_get_strict(builder, args[0], args[1], fallback)
+            let anchor = runtime_ref(builder, "bytes_read_word")?;
+            inline_bytes_get_strict(builder, args[0], args[1], fallback, anchor)
         }
         ("pith_bytes_data_ptr", 1) => {
             let fallback = runtime_ref(builder, fname)?;
-            inline_handle_field(
-                builder,
-                args[0],
-                BYTES_HANDLE_ALIGN,
-                BYTES_MAGIC_OFFSET,
-                BYTES_MAGIC,
-                BYTES_DATA_PTR_OFFSET,
-                fallback,
-            )
+            let anchor = runtime_ref(builder, "bytes_read_word")?;
+            inline_bytes_field(builder, args[0], false, fallback, anchor)
         }
         ("pith_store_u64", 3) => {
             let addr = builder.ins().iadd(args[0], args[1]);
@@ -246,15 +240,8 @@ pub(super) fn inline_runtime_call(
         }
         ("bytes_len", 1) => {
             let fallback = runtime_ref(builder, fname)?;
-            inline_handle_field(
-                builder,
-                args[0],
-                BYTES_HANDLE_ALIGN,
-                BYTES_MAGIC_OFFSET,
-                BYTES_MAGIC,
-                BYTES_DATA_LEN_OFFSET,
-                fallback,
-            )
+            let anchor = runtime_ref(builder, "bytes_read_word")?;
+            inline_bytes_field(builder, args[0], true, fallback, anchor)
         }
         ("pith_list_len", 1) => {
             let fallback = runtime_ref(builder, fname)?;
@@ -297,7 +284,14 @@ pub(super) fn inline_runtime_call(
             inline_cstring_len(builder, args[0], fallback)
         }
         ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {
-            inline_list_get_value(builder, args[0], args[1], fname == "pith_list_get_value")
+            let anchor = runtime_ref(builder, "pith_list_len")?;
+            inline_list_get_value(
+                builder,
+                args[0],
+                args[1],
+                fname == "pith_list_get_value",
+                anchor,
+            )
         }
         _ => return Ok(None),
     };

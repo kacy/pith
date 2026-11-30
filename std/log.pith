@@ -493,101 +493,85 @@ fn emit_record(logger: Logger, level: Int, msg: String, fields: List[Field]):
         line = render_console(logger, ts, level, msg, all_fields)
     emit_line_to(logger.sink_path, line)
 
-fn log_line(level: String, msg: String):
-    rank := level_num(level)
-    if rank < min_level_cell.load():
-        return
+fn log_emit_plain(rank: Int, msg: String):
     emit_record(root(), rank, msg, [])
 
-fn log_kv(level: String, msg: String, fields: String):
-    rank := level_num(level)
-    if rank < min_level_cell.load():
-        return
+fn log_emit_kv(rank: Int, msg: String, fields: String):
     emit_record(root(), rank, msg, [raw_fields(fields)])
 
 # log a trace message.
 pub fn trace(msg: String):
-    log_trace(msg)
-
-fn log_trace(msg: String):
-    log_line("TRACE", msg)
+    rank := trace_rank()
+    if rank < min_level_cell.load():
+        return
+    log_emit_plain(rank, msg)
 
 # log a debug message.
 pub fn debug(msg: String):
-    log_debug(msg)
-
-fn log_debug(msg: String):
-    log_line("DEBUG", msg)
+    if LEVEL_DEBUG < min_level_cell.load():
+        return
+    log_emit_plain(LEVEL_DEBUG, msg)
 
 # log an info message.
 pub fn info(msg: String):
-    log_info(msg)
-
-fn log_info(msg: String):
-    log_line("INFO", msg)
+    if LEVEL_INFO < min_level_cell.load():
+        return
+    log_emit_plain(LEVEL_INFO, msg)
 
 # log a warning message.
 pub fn warn(msg: String):
-    log_warn(msg)
-
-fn log_warn(msg: String):
-    log_line("WARN", msg)
+    if LEVEL_WARN < min_level_cell.load():
+        return
+    log_emit_plain(LEVEL_WARN, msg)
 
 # log an error message.
 pub fn error(msg: String):
-    log_error(msg)
-
-fn log_error(msg: String):
-    log_line("ERROR", msg)
+    if LEVEL_ERROR < min_level_cell.load():
+        return
+    log_emit_plain(LEVEL_ERROR, msg)
 
 # log a fatal message. this does not exit.
 pub fn fatal(msg: String):
-    log_fatal(msg)
-
-fn log_fatal(msg: String):
-    log_line("FATAL", msg)
+    if LEVEL_FATAL < min_level_cell.load():
+        return
+    log_emit_plain(LEVEL_FATAL, msg)
 
 # log with key=value fields: error("failed", "host=db port=5432")
 pub fn trace_kv(msg: String, fields: String):
-    log_trace_kv(msg, fields)
-
-fn log_trace_kv(msg: String, fields: String):
-    log_kv("TRACE", msg, fields)
+    rank := trace_rank()
+    if rank < min_level_cell.load():
+        return
+    log_emit_kv(rank, msg, fields)
 
 # log a debug message with key=value fields.
 pub fn debug_kv(msg: String, fields: String):
-    log_debug_kv(msg, fields)
-
-fn log_debug_kv(msg: String, fields: String):
-    log_kv("DEBUG", msg, fields)
+    if LEVEL_DEBUG < min_level_cell.load():
+        return
+    log_emit_kv(LEVEL_DEBUG, msg, fields)
 
 # log an info message with key=value fields.
 pub fn info_kv(msg: String, fields: String):
-    log_info_kv(msg, fields)
-
-fn log_info_kv(msg: String, fields: String):
-    log_kv("INFO", msg, fields)
+    if LEVEL_INFO < min_level_cell.load():
+        return
+    log_emit_kv(LEVEL_INFO, msg, fields)
 
 # log a warning message with key=value fields.
 pub fn warn_kv(msg: String, fields: String):
-    log_warn_kv(msg, fields)
-
-fn log_warn_kv(msg: String, fields: String):
-    log_kv("WARN", msg, fields)
+    if LEVEL_WARN < min_level_cell.load():
+        return
+    log_emit_kv(LEVEL_WARN, msg, fields)
 
 # log an error message with key=value fields.
 pub fn error_kv(msg: String, fields: String):
-    log_error_kv(msg, fields)
-
-fn log_error_kv(msg: String, fields: String):
-    log_kv("ERROR", msg, fields)
+    if LEVEL_ERROR < min_level_cell.load():
+        return
+    log_emit_kv(LEVEL_ERROR, msg, fields)
 
 # log a fatal message with key=value fields.
 pub fn fatal_kv(msg: String, fields: String):
-    log_fatal_kv(msg, fields)
-
-fn log_fatal_kv(msg: String, fields: String):
-    log_kv("FATAL", msg, fields)
+    if LEVEL_FATAL < min_level_cell.load():
+        return
+    log_emit_kv(LEVEL_FATAL, msg, fields)
 
 test "log levels map to ranks and severity numbers":
     assert_eq(level_num("TRACE"), trace_level())

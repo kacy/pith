@@ -22,53 +22,42 @@ pub(super) fn inline_list_get_value(
     list: Value,
     index: Value,
     checked: bool,
+    anchor: FuncRef,
 ) -> Value {
     let zero = builder.ins().iconst(types::I64, 0);
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
-    exit_unless(builder, addressable, done, [zero]);
-
-    let magic = builder.ins().load(types::I32, MemFlags::new(), list, 0);
-    let magic_bad = builder
-        .ins()
-        .icmp_imm(IntCC::NotEqual, magic, LIST_MAGIC as i64);
-    exit_if(builder, magic_bad, done, [zero]);
-
-    let index_is_negative = builder.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
-    exit_if(builder, index_is_negative, done, [zero]);
-
+    let (live, base) = list_header(builder, list, anchor);
     let elem_size = builder.ins().load(
         types::I64,
-        MemFlags::new(),
-        list,
+        loop_hoist::HEADER_FLAGS,
+        base,
         LIST_IMPL_ELEM_SIZE_OFFSET,
     );
     let is_eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
-    exit_unless(builder, is_eight, done, [zero]);
+    let usable = builder.ins().band(live, is_eight);
 
-    if checked {
-        let len = builder.ins().load(
-            types::I64,
-            MemFlags::new(),
-            list,
-            LIST_IMPL_VALUES8_LEN_OFFSET,
-        );
-        let out_of_bounds = builder
+    let data_ptr = if checked {
+        let (in_bounds, data_ptr) = list_index_in_bounds(builder, usable, base, index);
+        exit_unless(builder, in_bounds, done, [zero]);
+        data_ptr
+    } else {
+        let index_nonneg = builder
             .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
-        exit_if(builder, out_of_bounds, done, [zero]);
-    }
-
-    let data_ptr = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        list,
-        LIST_IMPL_VALUES8_PTR_OFFSET,
-    );
-    let data_is_null = builder.ins().icmp_imm(IntCC::Equal, data_ptr, 0);
-    exit_if(builder, data_is_null, done, [zero]);
+            .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
+        let data_ptr = builder.ins().load(
+            types::I64,
+            loop_hoist::HEADER_FLAGS,
+            base,
+            LIST_IMPL_VALUES8_PTR_OFFSET,
+        );
+        let data_nonnull = builder.ins().icmp_imm(IntCC::NotEqual, data_ptr, 0);
+        let ok = builder.ins().band(usable, index_nonneg);
+        let ok = builder.ins().band(ok, data_nonnull);
+        exit_unless(builder, ok, done, [zero]);
+        data_ptr
+    };
 
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);

@@ -26,9 +26,10 @@ use cranelift::codegen::ir::{
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet};
 
-/// The flags the codegen puts on a list header read, and the mark this pass
-/// looks for. The table region keeps Cranelift's redundant-load pass from
-/// treating element stores as writes to a header.
+/// The flags the codegen puts on a list or bytes header read, and the mark
+/// this pass looks for. The table region keeps Cranelift's redundant-load pass
+/// from treating element stores as writes to a header while still letting
+/// releasing calls (`pith_bytes_release`, etc.) invalidate stale handles.
 pub(crate) const HEADER_FLAGS: MemFlags = MemFlags::new()
     .with_notrap()
     .with_can_move()
@@ -210,7 +211,7 @@ fn calls_out(func: &Function, block: Block, keep_calls: &[u32]) -> bool {
     })
 }
 
-/// Whether `inst` is a list header read the codegen marked for this pass.
+/// Whether `inst` is a list or bytes header read the codegen marked for this pass.
 fn is_header_read(func: &Function, inst: Inst) -> bool {
     matches!(
         func.dfg.insts[inst],

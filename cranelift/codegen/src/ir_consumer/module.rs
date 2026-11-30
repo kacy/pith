@@ -424,7 +424,9 @@ pub(super) fn emit_main_prologue(
 }
 
 /// Callees with more instructions than this keep their call.
-const INLINE_MAX_INSTS: usize = 24;
+/// Sized to keep one-line std wrappers around magic-checked fast paths
+/// (such as `std.bytes.read_word`) eligible for inlining.
+const INLINE_MAX_INSTS: usize = 36;
 
 /// Runtime functions a loop may call and still have its list header reads hoisted.
 pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
@@ -434,6 +436,10 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_list_set_scalar",
     "pith_list_set_scalar_strict",
     "pith_list_set_scalar_checked",
+    "bytes_read_word",
+    "bytes_get_strict",
+    "bytes_len",
+    "pith_bytes_data_ptr",
     "byte_at",
     "string_len",
     "pith_cstring_eq",
@@ -524,7 +530,7 @@ fn names_data(func: &Function) -> bool {
 
 /// Whether calls to this function may be inlined: small, and not one of the
 /// entry points the runtime calls by name.
-fn is_inline_candidate(name: &str, func: &Function) -> bool {
+pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     if name == "main" || name.starts_with(INIT_GLOBALS) {
         return false;
     }

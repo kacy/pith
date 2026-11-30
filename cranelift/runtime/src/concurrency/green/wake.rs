@@ -315,7 +315,7 @@ pub(super) fn stop_searching() {
 /// only the queues' atomic lengths.
 pub(super) fn any_stealable() -> bool {
     let sched = scheduler();
-    !sched.injector.is_empty() || sched.workers.iter().any(|w| !w.local.is_empty())
+    !sched.injector.is_empty_seqcst() || sched.workers.iter().any(|w| !w.local.is_empty_seqcst())
 }
 
 /// re-enqueue a *woken started* task onto its owner worker's pinned queue and

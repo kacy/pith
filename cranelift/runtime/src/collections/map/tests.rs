@@ -199,22 +199,43 @@ fn an_owned_value_hands_its_count_to_the_map() {
 }
 
 #[test]
-fn an_int_keyed_map_leaves_the_scalar_fast_path_to_hold_handles() {
+fn an_int_keyed_map_keeps_the_fast_path_for_handles_and_manages_refcounts() {
     unsafe {
         use crate::collections::list::pith_list_release_handle;
 
         let handle = pith_map_new_int().ptr as i64;
         assert!(with_map_ref_handle(handle, MapImpl::uses_int_values8).unwrap());
-        let list = one_element_list();
-        pith_map_insert_ikey_kind(handle, 7, list, ListTypeTag::List as i64);
-        assert!(!with_map_ref_handle(handle, MapImpl::uses_int_values8).unwrap());
-        assert_eq!(pith_map_get_ikey(handle, 7), list);
+        let list1 = one_element_list();
+        let list2 = one_element_list();
+        pith_map_insert_ikey_kind(handle, 7, list1, ListTypeTag::List as i64);
+        assert!(with_map_ref_handle(handle, MapImpl::uses_int_values8).unwrap());
+        assert_eq!(pith_map_get_ikey(handle, 7), list1);
         assert_eq!(pith_map_len_handle(handle), 1);
 
-        pith_list_release_handle(list);
-        assert!(list_is_alive(list));
+        // Overwrite releases displaced handle; copy retains live handle; cycle children visit it.
+        pith_list_release_handle(list1);
+        assert!(list_is_alive(list1));
+        pith_map_insert_ikey_kind(handle, 7, list2, ListTypeTag::List as i64);
+        assert!(!list_is_alive(list1));
+
+        let mut children = Vec::new();
+        super::cycle_map_children(handle, &mut |raw, code| children.push((raw, code)));
+        assert_eq!(
+            children,
+            vec![(
+                list2,
+                crate::collections::list::cycle_child_code(ListTypeTag::List).unwrap()
+            )]
+        );
+
+        let copied = super::pith_map_copy(handle);
+        pith_list_release_handle(list2);
+        assert!(list_is_alive(list2));
+
         pith_map_release_handle(handle);
-        assert!(!list_is_alive(list));
+        assert!(list_is_alive(list2));
+        pith_map_release_handle(copied);
+        assert!(!list_is_alive(list2));
     }
 }
 

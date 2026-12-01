@@ -253,11 +253,14 @@ fn pop_fresh(index: usize) -> Option<TaskId> {
         debug_assert_stealable(id);
         return Some(id);
     }
-    // one at a time from the injector, unlike a peer steal. the injector holds
-    // what `main` spawned, often a handful of tasks that talk to each other;
-    // taking half of them packed them onto one worker and made the channel
-    // fan-out benchmark about twice as slow.
-    let id = sched.injector.try_pop()?;
+    // proportional batch from the injector: when fewer than `workers.len()`
+    // tasks wait (e.g. channel pipelines), this takes exactly 1 task so tasks
+    // spread evenly; when a large fan-out sits queued, each worker takes a
+    // fair share `remaining / workers.len()` into its stealable `local` queue,
+    // amortizing the injector lock without starving peers.
+    let id = sched
+        .injector
+        .try_pop_fair_batch(&sched.workers[index].local, sched.workers.len())?;
     debug_assert_stealable(id);
     Some(id)
 }
@@ -393,15 +396,18 @@ pub(super) fn steal_start(n: usize) -> usize {
 /// ~2,000 failing futex calls per second doing nothing. returns whether
 /// the wait timed out (true) or was cut short by a notify (false).
 pub(super) fn park(index: usize, timeout: Duration) -> bool {
-    let worker = &scheduler().workers[index];
-    // publish the flag BEFORE the final work re-check. an enqueuer publishes
-    // its work before reading the flag (wake_worker's fast path), so either it
-    // sees us parked and pays the notify, or our re-check below sees its task
-    // and we never sleep. flipping this order would let both sides miss each
-    // other and cost a full park timeout per task.
+    let sched = scheduler();
+    let worker = &sched.workers[index];
+    // publish `parked` and increment `parked_workers` BEFORE the final work
+    // re-check. an enqueuer publishes its work (`SeqCst`) before reading
+    // `parked_workers` / `worker.parked` (`SeqCst`), so either it sees us
+    // parked and pays the notify, or our re-check below sees its task and we
+    // never sleep.
     worker.parked.store(true, AtomicOrdering::SeqCst);
+    sched.parked_workers.fetch_add(1, AtomicOrdering::SeqCst);
     // one last check: if work appeared, don't sleep.
     if has_any_work(index) {
+        sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
         worker.parked.store(false, AtomicOrdering::SeqCst);
         return false;
     }
@@ -412,6 +418,7 @@ pub(super) fn park(index: usize, timeout: Duration) -> bool {
         C_PARKS.fetch_add(1, AtomicOrdering::Relaxed);
     }
     let timed_out = crate::netpoll::idle_wait(index, timeout);
+    sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
     worker.parked.store(false, AtomicOrdering::SeqCst);
     if stats_on() {
         PARKED_WORKERS.fetch_sub(1, AtomicOrdering::Relaxed);

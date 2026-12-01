@@ -265,6 +265,11 @@ pub(super) struct PoolSlot {
     struct_bytes: usize,
     closures: Vec<*mut u8>,
     lists: Vec<*mut u8>,
+    /// per-OS-thread cache of recycled green task ids and coroutine stacks for
+    /// non-worker spawners/awaiters (such as `main`). flushed back to the
+    /// shared pools on thread exit so exited threads never strand stacks.
+    green_ids: Vec<usize>,
+    green_stacks: Vec<corosensei::stack::DefaultStack>,
     owned: std::sync::atomic::AtomicBool,
 }
 
@@ -378,11 +383,17 @@ impl Drop for PoolHandle {
         // it released turns every later pool access on this thread into an
         // allocator call.
         let _ = POOL_SLOT_FAST.try_with(|c| c.set(POOL_SLOT_RELEASED));
-        // SAFETY: `self.0` is a leaked `'static` `PoolSlot` owned exclusively by this thread.
+        // SAFETY: `self.0` is a leaked `'static` `PoolSlot` owned exclusively by
+        // this thread until `owned.store(false, Release)` below.
         unsafe {
-            (*self.0)
-                .owned
-                .store(false, Ordering::Release);
+            let slot = &mut *self.0;
+            if !slot.green_ids.is_empty() || !slot.green_stacks.is_empty() {
+                crate::concurrency::green::flush_os_cache(
+                    &mut slot.green_ids,
+                    &mut slot.green_stacks,
+                );
+            }
+            slot.owned.store(false, Ordering::Release);
         }
     }
 }
@@ -425,6 +436,8 @@ fn adopt_pool_slot() -> *mut PoolSlot {
         struct_bytes: 0,
         closures: Vec::new(),
         lists: Vec::new(),
+        green_ids: Vec::new(),
+        green_stacks: Vec::new(),
         owned: std::sync::atomic::AtomicBool::new(true),
     }));
     registry.slots.push(slot);
@@ -515,4 +528,20 @@ pub(super) unsafe fn struct_pool_return(base: *mut u8, total: usize) -> bool {
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
     unsafe { (*slot).push_struct(bucket, base, total) }
+}
+
+/// Access this non-worker OS thread's cached green task ids and coroutine
+/// stacks via the already-adopted `PoolSlot` (zero extra TLS machinery).
+#[inline]
+pub(crate) fn with_os_green_cache<R>(
+    f: impl FnOnce(&mut Vec<usize>, &mut Vec<corosensei::stack::DefaultStack>) -> R,
+) -> Option<R> {
+    let slot = pool_slot();
+    if slot.is_null() {
+        return None;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active;
+    // callers do not re-enter `with_os_green_cache` from `f`.
+    let slot_ref = unsafe { &mut *slot };
+    Some(f(&mut slot_ref.green_ids, &mut slot_ref.green_stacks))
 }

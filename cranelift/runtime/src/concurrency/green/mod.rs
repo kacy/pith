@@ -55,7 +55,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -114,6 +114,10 @@ struct Scheduler {
     /// fan-out across the pool one worker at a time. this is go's spinning-M
     /// protocol.
     searching: CacheLine<AtomicUsize>,
+    /// number of workers currently parked (or in the Dekker park check before
+    /// `idle_wait`). checked with `SeqCst` in `wake_searcher` so spawns skip
+    /// the `searching` CAS and worker scan whenever every worker is already awake.
+    parked_workers: CacheLine<AtomicUsize>,
     /// a worker that wakes a task parked on another worker takes it over (see
     /// `claim_parked`); `PITH_GREEN_MIGRATE=0` turns that off. read once,
     /// here, so the wake path pays one load to consult it.
@@ -331,6 +335,7 @@ fn scheduler() -> &'static Scheduler {
             workers,
             injector: CacheLine::default(),
             searching: CacheLine(AtomicUsize::new(0)),
+            parked_workers: CacheLine(AtomicUsize::new(0)),
             migrate: migration_on(),
             wake_stats: stats_on() || crate::perf_stats_enabled(),
         }
@@ -449,6 +454,48 @@ pub(crate) unsafe fn green_spawn(closure_handle: i64) -> i64 {
 /// await consumes the handle: the first awaiter to see the result retires the
 /// task, and any later await of the same handle returns 0. garbage handles
 /// resolve to no task and return 0.
+/// Return a non-worker OS thread's cached task ids and coroutine stacks to
+/// the shared pools when that thread exits (`PoolHandle::drop`).
+pub(crate) fn flush_os_cache(
+    ids: &mut Vec<usize>,
+    stacks: &mut Vec<corosensei::stack::DefaultStack>,
+) {
+    if !ids.is_empty() {
+        return_ids_to_shared(ids.drain(..));
+    }
+    return_stacks_to_shared(stacks);
+}
+
+enum ClaimOutcome {
+    Done(i64),
+    Stale,
+    Pending,
+}
+
+#[inline]
+fn try_claim_done(block: &SyncBlock, expected_gen: u64) -> ClaimOutcome {
+    let mut state = block.join_state.load(AtomicOrdering::Acquire);
+    loop {
+        if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+            return ClaimOutcome::Stale;
+        }
+        if state & J_DONE == 0 {
+            return ClaimOutcome::Pending;
+        }
+        let result = block.join_result.load(AtomicOrdering::Relaxed);
+        let next = next_join_gen_bits(state);
+        match block.join_state.compare_exchange_weak(
+            state,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return ClaimOutcome::Done(result),
+            Err(observed) => state = observed,
+        }
+    }
+}
+
 pub(crate) fn green_await(task_handle: i64) -> i64 {
     let Some((id, generation)) = split_handle(task_handle) else {
         return 0;
@@ -456,60 +503,121 @@ pub(crate) fn green_await(task_handle: i64) -> i64 {
     let Some(block) = sync_block(id) else {
         return 0;
     };
+    let expected_gen = join_gen_bits(generation);
+    match try_claim_done(block, expected_gen) {
+        ClaimOutcome::Done(result) => {
+            free_id(id);
+            return result;
+        }
+        ClaimOutcome::Stale => return 0,
+        ClaimOutcome::Pending => {}
+    }
+
     let me = current_task();
     // An OS-thread awaiter (`main` awaiting short fan-out or churn tasks) can
     // often observe completion within `PARK_SPIN` (10us) without paying a
-    // condvar/futex round-trip on both threads. Paced with 32-pause bursts so
-    // the spin does not hammer the `SyncBlock` cache line while the worker runs.
-    if me.is_none() && !block.join_done.load(AtomicOrdering::Acquire) {
+    // condvar/futex round-trip on both threads. Do two quick pause bursts
+    // before reading the monotonic clock so sub-microsecond tasks avoid vDSO
+    // `clock_gettime` too.
+    if me.is_none() {
+        for _ in 0..2 {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            match try_claim_done(block, expected_gen) {
+                ClaimOutcome::Done(result) => {
+                    free_id(id);
+                    return result;
+                }
+                ClaimOutcome::Stale => return 0,
+                ClaimOutcome::Pending => {}
+            }
+        }
         let deadline = Instant::now() + PARK_SPIN;
         loop {
             for _ in 0..32 {
                 std::hint::spin_loop();
             }
-            if block.join_done.load(AtomicOrdering::Acquire) {
-                break;
+            let state = block.join_state.load(AtomicOrdering::Acquire);
+            if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) || (state & J_DONE) != 0
+            {
+                match try_claim_done(block, expected_gen) {
+                    ClaimOutcome::Done(result) => {
+                        free_id(id);
+                        return result;
+                    }
+                    ClaimOutcome::Stale => return 0,
+                    ClaimOutcome::Pending => {}
+                }
             }
             if Instant::now() >= deadline {
                 break;
             }
         }
     }
-    let mut join = lock_join(&block.join);
+
+    let mut waiters = lock_join(&block.join);
     loop {
-        if !join.holds(generation) {
-            return 0;
-        }
-        if join.done {
-            break;
+        // Publish `J_WAITERS` while holding `block.join` so `finish_task`
+        // cannot publish `J_DONE` without acquiring `block.join` and waking us.
+        let mut state = block.join_state.load(AtomicOrdering::Acquire);
+        let ready = loop {
+            if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+                return 0;
+            }
+            if state & J_DONE != 0 {
+                let result = block.join_result.load(AtomicOrdering::Relaxed);
+                let next = next_join_gen_bits(state);
+                match block.join_state.compare_exchange_weak(
+                    state,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => break Some(result),
+                    Err(observed) => state = observed,
+                }
+            } else if state & J_WAITERS != 0 {
+                break None;
+            } else {
+                match block.join_state.compare_exchange_weak(
+                    state,
+                    state | J_WAITERS,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => break None,
+                    Err(observed) => state = observed,
+                }
+            }
+        };
+        if let Some(result) = ready {
+            drop(waiters);
+            free_id(id);
+            return result;
         }
         match me {
             None => {
-                join.blocked += 1;
+                waiters.blocked += 1;
                 // the wait is a native window for the cycle collector: an
                 // os-thread awaiter reads no heap handle until the condvar
                 // hands the join lock back.
-                join = crate::sync::wait_native(&block.joined, join);
-                join.blocked -= 1;
+                waiters = crate::sync::wait_native(&block.joined, waiters);
+                waiters.blocked -= 1;
             }
             Some(me) => {
-                join.awaiters.push(me);
-                drop(join);
+                waiters.awaiters.push(me);
+                drop(waiters);
                 park_current(me);
-                join = lock_join(&block.join);
-                if !join.done {
-                    if let Some(pos) = join.awaiters.iter().rposition(|&w| w == me) {
-                        join.awaiters.swap_remove(pos);
+                waiters = lock_join(&block.join);
+                if block.join_state.load(AtomicOrdering::Acquire) & J_DONE == 0 {
+                    if let Some(pos) = waiters.awaiters.iter().rposition(|&w| w == me) {
+                        waiters.awaiters.swap_remove(pos);
                     }
                 }
             }
         }
     }
-    let result = join.result;
-    join.retire();
-    drop(join);
-    free_id(id);
-    result
 }
 
 /// is this green task finished? mirrors the os-thread `pith_task_is_done`.
@@ -520,8 +628,9 @@ pub(crate) fn green_is_done(task_handle: i64) -> i64 {
     let Some(block) = sync_block(id) else {
         return 0;
     };
-    let join = lock_join(&block.join);
-    i64::from(join.holds(generation) && join.done)
+    let expected = join_gen_bits(generation) | J_LIVE | J_DONE;
+    let state = block.join_state.load(AtomicOrdering::Acquire);
+    i64::from((state & (J_GEN_MASK | J_LIVE | J_DONE)) == expected)
 }
 
 /// detach a green task: a promise that no one will await it, so it is retired
@@ -535,16 +644,40 @@ pub(crate) fn green_detach(task_handle: i64) {
     let Some(block) = sync_block(id) else {
         return;
     };
-    let mut join = lock_join(&block.join);
-    if !join.holds(generation) {
-        return;
-    }
-    if join.done {
-        join.retire();
-        drop(join);
-        free_id(id);
-    } else {
-        join.detached = true;
+    let expected_gen = join_gen_bits(generation);
+    let mut state = block.join_state.load(AtomicOrdering::Acquire);
+    loop {
+        if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+            return;
+        }
+        if state & J_DONE != 0 {
+            let next = next_join_gen_bits(state);
+            match block.join_state.compare_exchange_weak(
+                state,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => {
+                    free_id(id);
+                    return;
+                }
+                Err(observed) => state = observed,
+            }
+            continue;
+        }
+        if state & J_DETACHED != 0 {
+            return;
+        }
+        match block.join_state.compare_exchange_weak(
+            state,
+            state | J_DETACHED,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(observed) => state = observed,
+        }
     }
 }
 

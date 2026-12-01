@@ -103,6 +103,29 @@ pub(crate) fn owner_bits(worker: usize) -> u64 {
 /// on claim), so the cell writes of the previous holder are visible to the
 /// next; the run-queue mutex between an enqueue and the owner's dequeue adds
 /// its own ordering on top.
+/// join-state bit layout in `SyncBlock::join_state`:
+/// - bits 32..63: generation (`u32 & GEN_MASK`)
+/// - bit 0 (`J_LIVE`): a live task currently owns this block
+/// - bit 1 (`J_DONE`): `finish_task` has published `join_result`
+/// - bit 2 (`J_DETACHED`): detached; `finish_task` retires on completion
+/// - bit 3 (`J_WAITERS`): slow-path waiters are registered/entering under `join`
+pub(super) const J_LIVE: u64 = 1 << 0;
+pub(super) const J_DONE: u64 = 1 << 1;
+pub(super) const J_DETACHED: u64 = 1 << 2;
+pub(super) const J_WAITERS: u64 = 1 << 3;
+pub(super) const J_GEN_MASK: u64 = (GEN_MASK as u64) << 32;
+
+#[inline(always)]
+pub(super) fn join_gen_bits(generation: u32) -> u64 {
+    ((generation & GEN_MASK) as u64) << 32
+}
+
+#[inline(always)]
+pub(super) fn next_join_gen_bits(state: u64) -> u64 {
+    let next = (((state >> 32) as u32).wrapping_add(1)) & GEN_MASK;
+    (next as u64) << 32
+}
+
 #[repr(align(64))]
 pub(super) struct SyncBlock {
     pub(super) word: AtomicU64,
@@ -127,12 +150,16 @@ pub(super) struct SyncBlock {
     /// the waker right after it claims the task (the Parked -> Ready CAS),
     /// taken by the task itself once it resumes.
     pub(super) handoff: UnsafeCell<Option<i64>>,
-    /// the task's completion, shared with whoever awaits it.
-    pub(super) join: Mutex<Join>,
-    /// mirrors `join.done`, set under `join` when the result is ready and
-    /// cleared in `arm`, so an OS-thread awaiter can spin briefly without
-    /// contending on `join` or waking up early between `S_DONE` and `join.done`.
-    pub(super) join_done: AtomicBool,
+    /// lock-free completion state word (generation + live/done/detached/waiters).
+    /// uncontended arm, finish, await, is_done, and detach never lock `join`.
+    pub(super) join_state: AtomicU64,
+    /// task return value, written relaxed before `J_DONE` is published with
+    /// release and read relaxed after `J_DONE` is observed with acquire.
+    /// atomic so a racing stale-handle awaiter's discarded read cannot race a
+    /// subsequent `arm()` under TSan.
+    pub(super) join_result: AtomicI64,
+    /// slow-path waiter lists, touched only when a green or OS awaiter blocks.
+    pub(super) join: Mutex<JoinWaiters>,
     /// os-thread awaiters wait here for `finish_task` to record the result.
     pub(super) joined: Condvar,
     /// what the sanitizers need to follow the task's stack switches; empty
@@ -161,8 +188,9 @@ impl SyncBlock {
             tls: UnsafeCell::new(TlsMap::new()),
             closure: UnsafeCell::new(0),
             handoff: UnsafeCell::new(None),
-            join: Mutex::new(Join::default()),
-            join_done: AtomicBool::new(false),
+            join_state: AtomicU64::new(0),
+            join_result: AtomicI64::new(0),
+            join: Mutex::new(JoinWaiters::default()),
             joined: Condvar::new(),
             fiber: Fiber::new(),
             stack_bottom: AtomicUsize::new(0),
@@ -187,17 +215,35 @@ impl SyncBlock {
         }
         self.stack_bottom.store(stack.bottom, AtomicOrdering::Relaxed);
         self.fiber.arm(stack);
-        let generation = {
-            let mut join = lock_join(&self.join);
-            join.live = true;
-            join.done = false;
-            self.join_done.store(false, AtomicOrdering::Relaxed);
-            join.result = 0;
-            join.detached = false;
-            join.generation
-        };
+        // The block was retired before its id returned to the free pool, so
+        // `J_LIVE` is clear and no live handle matches `generation`.
+        let prev = self.join_state.load(AtomicOrdering::Relaxed);
+        debug_assert_eq!(prev & J_LIVE, 0, "armed a sync block still marked live");
+        let generation = ((prev >> 32) as u32) & GEN_MASK;
+        self.join_result.store(0, AtomicOrdering::Relaxed);
+        self.join_state
+            .store(join_gen_bits(generation) | J_LIVE, AtomicOrdering::Release);
         self.word.store(S_READY, AtomicOrdering::Release);
         generation
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_live(&self) -> bool {
+        self.join_state.load(AtomicOrdering::Acquire) & J_LIVE != 0
+    }
+
+    pub(super) fn is_done_with_result(&self) -> Option<i64> {
+        let state = self.join_state.load(AtomicOrdering::Acquire);
+        if state & (J_LIVE | J_DONE) == (J_LIVE | J_DONE) {
+            Some(self.join_result.load(AtomicOrdering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u32 {
+        ((self.join_state.load(AtomicOrdering::Acquire) >> 32) as u32) & GEN_MASK
     }
 }
 
@@ -301,17 +347,33 @@ pub(super) const WORKER_IDS_MAX: usize = 2 * ARENA_CHUNK;
 const SHARED_IDS_LOW_WATER: usize = 64;
 const WORKER_IDS_REFILL: usize = 32;
 
+const OS_IDS_MAX: usize = 128;
+
+#[inline]
+fn is_os_thread_cache_eligible() -> bool {
+    CACHE_OWNER.with(|c| c.get()).is_none() && current_worker().is_none()
+}
+
 /// an id for a new task.
 pub(super) fn alloc_id() -> TaskId {
     if let Some(Some(id)) = with_own_cache(|cache| cache.ids.pop()) {
         return id;
     }
+    let os_eligible = is_os_thread_cache_eligible();
+    if os_eligible {
+        if let Some(Some(id)) =
+            crate::runtime_core::pool::with_os_green_cache(|ids, _| ids.pop())
+        {
+            return id;
+        }
+    }
     if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) > 0 {
         let mut extra: Vec<TaskId> = Vec::new();
+        let can_cache = CACHE_OWNER.with(|c| c.get()).is_some() || os_eligible;
         let taken = {
             let mut shared = lock_ids();
             let first = shared.pop();
-            if first.is_some() && CACHE_OWNER.with(|c| c.get()).is_some() {
+            if first.is_some() && can_cache {
                 let want = (WORKER_IDS_REFILL - 1).min(shared.len());
                 if want > 0 {
                     let split_at = shared.len() - want;
@@ -322,7 +384,11 @@ pub(super) fn alloc_id() -> TaskId {
             first
         };
         if !extra.is_empty() {
-            with_own_cache(|cache| cache.ids.extend(extra));
+            if with_own_cache(|cache| cache.ids.extend(extra.iter().copied())).is_none()
+                && os_eligible
+            {
+                crate::runtime_core::pool::with_os_green_cache(|ids, _| ids.extend(extra));
+            }
         }
         if let Some(id) = taken {
             return id;
@@ -364,16 +430,41 @@ pub(super) fn free_id(id: TaskId) {
         }
     });
     if !spilled.is_empty() {
-        let mut shared = lock_ids();
-        shared.extend(spilled);
-        SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
+        return_ids_to_shared(spilled);
         return;
     }
-    if kept != Some(true) {
-        let mut shared = lock_ids();
-        shared.push(id);
-        SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
+    if kept == Some(true) {
+        return;
     }
+    if is_os_thread_cache_eligible() {
+        let kept_os = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+            if ids.len() < OS_IDS_MAX {
+                ids.push(id);
+                true
+            } else {
+                let split_at = ids.len() / 2;
+                spilled = ids.split_off(split_at);
+                ids.push(id);
+                true
+            }
+        });
+        if !spilled.is_empty() {
+            return_ids_to_shared(spilled);
+            return;
+        }
+        if kept_os == Some(true) {
+            return;
+        }
+    }
+    let mut shared = lock_ids();
+    shared.push(id);
+    SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
+}
+
+pub(super) fn return_ids_to_shared(ids: impl IntoIterator<Item = TaskId>) {
+    let mut shared = lock_ids();
+    shared.extend(ids);
+    SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
 }
 
 pub(super) fn lock_ids() -> MutexGuard<'static, Vec<TaskId>> {
@@ -422,25 +513,12 @@ pub(super) struct SendCoroutine(pub(super) TaskCoroutine);
 // (see the type doc and the accessor block above `current_task`).
 unsafe impl Send for SendCoroutine {}
 
-/// a task's completion, shared between the worker that finishes it and
-/// whoever awaits it. it lives in the task's sync block, which is reused by
-/// later tasks, so `generation` tells them apart: a handle carries the
-/// generation its task was spawned under, and retiring the task bumps it.
-///
-/// an os-thread awaiter (the main thread, or code off the green backend)
-/// blocks on the block's `joined` condvar. a green awaiter must not block its
-/// worker, so it adds its id to `awaiters` and parks; `finish_task` wakes
-/// both kinds.
+/// slow-path join waiter queues: touched only when a green awaiter must park
+/// or an OS-thread awaiter must block on `joined`. completion metadata
+/// (`generation`, `live`, `done`, `detached`, `result`) lives lock-free on
+/// `SyncBlock::join_state` and `SyncBlock::join_result`.
 #[derive(Default)]
-pub(super) struct Join {
-    pub(super) generation: u32,
-    /// a task holds the block: from spawn until it is retired. a handle to a
-    /// block that is not live, or of another generation, finds nothing.
-    pub(super) live: bool,
-    pub(super) done: bool,
-    pub(super) result: i64,
-    /// no one will await the task, so `finish_task` retires it on completion.
-    pub(super) detached: bool,
+pub(super) struct JoinWaiters {
     /// green tasks parked in `green_await` on this one.
     pub(super) awaiters: Vec<TaskId>,
     /// os-thread awaiters blocked on `joined`. completion signals the condvar
@@ -448,21 +526,7 @@ pub(super) struct Join {
     pub(super) blocked: u32,
 }
 
-impl Join {
-    /// whether `generation` names the task that holds this block.
-    pub(super) fn holds(&self, generation: u32) -> bool {
-        self.live && self.generation == generation
-    }
-
-    /// end the task's hold on its block. its handle stops resolving, and the
-    /// caller gives the id back with `free_id` once the join lock is released.
-    pub(super) fn retire(&mut self) {
-        self.live = false;
-        self.generation = self.generation.wrapping_add(1) & GEN_MASK;
-    }
-}
-
-pub(super) fn lock_join(lock: &Mutex<Join>) -> MutexGuard<'_, Join> {
+pub(super) fn lock_join(lock: &Mutex<JoinWaiters>) -> MutexGuard<'_, JoinWaiters> {
     crate::sync::lock(lock)
 }
 

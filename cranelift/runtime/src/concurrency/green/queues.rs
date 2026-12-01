@@ -116,19 +116,33 @@ impl StealQueue {
         id
     }
 
-    /// pop the front task, unless another thread holds the queue. idle
-    /// workers all look at the injector, and when they blocked on its lock
-    /// they spent their time in the kernel instead of finding work elsewhere.
-    /// a miss loses nothing: the queue's length still reads non-zero, so the
-    /// caller looks again before it parks.
-    pub(super) fn try_pop(&self) -> Option<TaskId> {
+    /// pop the front task from the injector and, when a backlog larger than the
+    /// worker pool is queued, pull a fair share (`remaining / num_workers`,
+    /// capped by `STEAL_MAX`) into `into` so large off-worker fan-outs amortize
+    /// the injector lock while small bursts (`len < num_workers`, e.g. channel
+    /// pipelines) still take one task per worker without packing.
+    pub(super) fn try_pop_fair_batch(&self, into: &StealQueue, num_workers: usize) -> Option<TaskId> {
         if self.is_empty() {
             return None;
         }
-        let mut q = self.queue.try_lock().ok()?;
-        let id = q.pop_front();
-        self.len.store(q.len(), AtomicOrdering::Release);
-        id
+        let mut batch = [0; STEAL_MAX];
+        let (id, taken) = {
+            let mut q = self.queue.try_lock().ok()?;
+            let id = q.pop_front()?;
+            let workers = num_workers.max(1);
+            let taken = (q.len() / workers).min(STEAL_MAX);
+            for (slot, task) in batch.iter_mut().zip(q.drain(..taken)) {
+                *slot = task;
+            }
+            self.len.store(q.len(), AtomicOrdering::Release);
+            (id, taken)
+        };
+        if taken > 0 {
+            let mut q = into.lock();
+            q.extend(&batch[..taken]);
+            into.len.store(q.len(), AtomicOrdering::SeqCst);
+        }
+        Some(id)
     }
 
     /// take the front task to run and move up to half of the rest onto

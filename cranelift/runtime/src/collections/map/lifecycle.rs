@@ -15,8 +15,11 @@ impl MapImpl {
             return (ListTypeTag::Primitive, Vec::new());
         }
         let tag = self.val_tag;
+        if let Some(fast) = &mut self.int_values8 {
+            let vals: Vec<i64> = fast.drain().map(|(_, v)| v).collect();
+            return (tag, vals);
+        }
         let data = std::mem::take(&mut self.data);
-        self.int_values8 = None;
         let vals: Vec<i64> = data.into_values().filter_map(|v| v.word()).collect();
         (tag, vals)
     }
@@ -170,6 +173,14 @@ fn visit_map_children(impl_ref: &MapImpl, f: &mut dyn FnMut(i64, u8)) {
     let Some(code) = crate::collections::list::cycle_child_code(impl_ref.val_tag) else {
         return;
     };
+    if let Some(fast) = &impl_ref.int_values8 {
+        for &raw in fast.values() {
+            if raw != 0 {
+                f(raw, code);
+            }
+        }
+        return;
+    }
     for val in impl_ref.data.values() {
         match val.word() {
             Some(raw) if raw != 0 => f(raw, code),

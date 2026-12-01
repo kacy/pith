@@ -116,8 +116,7 @@ pub struct MapImpl {
 impl MapImpl {
     pub(super) fn new(key_type: KeyType, val_size: usize, val_tag: ListTypeTag) -> Self {
         crate::alloc_sites::record("map");
-        let val_is_heap = val_tag != ListTypeTag::Primitive;
-        let int_values8 = if matches!(key_type, KeyType::Int) && val_size == 8 && !val_is_heap {
+        let int_values8 = if matches!(key_type, KeyType::Int) && val_size == 8 {
             Some(HashMap::new())
         } else {
             None
@@ -159,9 +158,6 @@ impl MapImpl {
         }
         if self.val_tag == ListTypeTag::Primitive && self.len() == 0 {
             self.val_tag = tag;
-            // heap values never live in the scalar fast path, which stores
-            // raw i64s and skips every retain and release.
-            self.int_values8 = None;
             return true;
         }
         false
@@ -257,6 +253,7 @@ impl MapImpl {
     }
 
     pub(super) fn insert_int_value(&mut self, key: i64, value: i64) -> Option<i64> {
+        self.share_value_if_shared(value);
         match &mut self.int_values8 {
             Some(data) => data.insert(key, value),
             None => None,
@@ -298,6 +295,15 @@ impl MapImpl {
             return None;
         }
         val.word().map(|raw| (self.val_tag, raw))
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub(super) fn displaced_word_handle(&self, raw: i64) -> Option<(ListTypeTag, i64)> {
+        if !self.val_is_heap() {
+            return None;
+        }
+        Some((self.val_tag, raw))
     }
 
     /// Take the map's count on a value being stored.

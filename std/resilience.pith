@@ -156,6 +156,10 @@ impl Limiter:
 pub struct Breaker:
     threshold: Int
     reset_ms: Int
+    # 1 when closed with zero consecutive failures, 0 otherwise. lets the
+    # healthy hot path skip the mutex completely while keeping transitions
+    # serialized under `mu`.
+    fast_closed: AtomicInt
     guard mu:
         failures: Int
         open: Bool
@@ -165,13 +169,15 @@ pub struct Breaker:
 # build a breaker that trips after `failures` consecutive failures and
 # allows its half-open probe once `reset_ms` has passed.
 pub fn circuit_breaker(failures: Int, reset_ms: Int) -> Breaker:
-    return Breaker(threshold: failures, reset_ms: reset_ms, failures: 0, open: false, opened_at: 0, probing: false)
+    return Breaker(threshold: failures, reset_ms: reset_ms, fast_closed: AtomicInt(1), failures: 0, open: false, opened_at: 0, probing: false)
 
 impl Breaker:
     # true when the call may proceed. while open, every caller is refused
     # until reset_ms has passed; then exactly one caller gets through as the
     # probe and must report back through success() or failure().
     fn allow() -> Bool:
+        if self.fast_closed.load() == 1:
+            return true
         locked self.mu:
             mut allowed := true
             # the open flag is explicit state rather than a timestamp sentinel:
@@ -187,16 +193,20 @@ impl Breaker:
 
     # report a success: the circuit closes and the failure count resets.
     fn success():
+        if self.fast_closed.load() == 1:
+            return
         locked self.mu:
             self.failures = 0
             self.open = false
             self.probing = false
+            self.fast_closed.store(1)
 
     # report a failure: closed, it counts toward the threshold and trips the
     # circuit when reached; half-open, the probe failed and the circuit
     # re-opens for another reset_ms.
     fn failure():
         locked self.mu:
+            self.fast_closed.store(0)
             if self.open:
                 self.opened_at = time.mono_millis()
                 self.probing = false
@@ -211,6 +221,8 @@ impl Breaker:
     # "closed", "open", or "half_open" — for logs and dashboards; decisions
     # belong to allow().
     fn state() -> String:
+        if self.fast_closed.load() == 1:
+            return "closed"
         locked self.mu:
             mut current := "closed"
             if self.open:

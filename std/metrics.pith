@@ -48,6 +48,18 @@
 # count of anything this runs on, which is what matters: the point is that two
 # writers resolving different names rarely queue behind each other.
 REGISTRY_SHARDS := 8
+# per-series stripes for hot atomic cells (each AtomicInt is 64-byte aligned in
+# the runtime), so concurrent workers bumping the same counter, gauge, or
+# histogram bucket hit independent cache lines via hardware fetch_add.
+CELL_STRIPES := 16
+
+mut next_metric_stripe := AtomicInt(0)
+threadlocal mut task_metric_stripe: Int := -1
+
+fn metric_stripe() -> Int:
+    if task_metric_stripe < 0:
+        task_metric_stripe = bit_and(next_metric_stripe.fetch_add(1), CELL_STRIPES - 1)
+    return task_metric_stripe
 
 # the ieee-754 bit patterns of +inf and -inf, used as the empty min/max
 # sentinels. every real observation compares below +inf and above -inf, so the
@@ -61,50 +73,53 @@ NEGATIVE_INFINITY_BITS := 0 - 4503599627370496
 pub struct Counter:
     pub name: String
     bare: String
-    cell: AtomicInt
+    frozen int_stripes: List[AtomicInt]
+    frac: AtomicInt
 
 # a point-in-time integer value.
 pub struct Gauge:
     pub name: String
     bare: String
-    cell: AtomicInt
+    frozen int_stripes: List[AtomicInt]
+    frac: AtomicInt
 
 # a histogram with fixed buckets and integer observations.
 pub struct Histogram:
     pub name: String
     bare: String
     frozen pairs: List[String]
-    sum: AtomicInt
+    frozen sum_int_stripes: List[AtomicInt]
+    sum_frac: AtomicInt
     lo: AtomicInt
     hi: AtomicInt
     frozen bounds: List[Float]
-    frozen buckets: List[AtomicInt]
-    overflow: AtomicInt
+    # flat striped counts: stripe * (bounds.len() + 1) + bucket_idx, where
+    # bucket_idx == bounds.len() is the +Inf overflow bucket.
+    frozen bucket_stripes: List[AtomicInt]
 
-# the registry entry for one counter or gauge series: its identity plus the one
-# cell its writers hit. `cell` holds the value's ieee-754 bits, because an
-# AtomicInt is the only lock-free cell the runtime has and a counter is a Float.
+# the registry entry for one counter or gauge series: its identity plus the
+# striped integer cells and fallback float cell its writers hit.
 struct Series:
     key: String
     bare: String
     frozen pairs: List[String]
-    cell: AtomicInt
+    frozen int_stripes: List[AtomicInt]
+    frac: AtomicInt
 
-# the registry entry for one histogram series. `bounds` and `buckets` are
-# index-aligned: buckets[i] counts the observations that landed in bounds[i],
-# not the ones at or below it, and `overflow` counts the ones above every
-# boundary. a series' count is the sum of all of them, which is why there is no
-# separate count cell to keep in step. sum, lo and hi hold ieee-754 bits.
+# the registry entry for one histogram series. `bounds` and each stripe slice
+# of `bucket_stripes` are index-aligned, with slot `bounds.len()` holding
+# overflow. sum_int_stripes holds whole-integer observations per stripe and
+# sum_frac holds fractional float bits.
 struct HistSeries:
     key: String
     bare: String
     frozen pairs: List[String]
-    sum: AtomicInt
+    frozen sum_int_stripes: List[AtomicInt]
+    sum_frac: AtomicInt
     lo: AtomicInt
     hi: AtomicInt
     frozen bounds: List[Float]
-    frozen buckets: List[AtomicInt]
-    overflow: AtomicInt
+    frozen bucket_stripes: List[AtomicInt]
 
 # the registry, sharded. shard_mu[i] guards entry i of every map list below;
 # nothing reads or writes those maps without it, and no path holds two shard
@@ -159,11 +174,27 @@ fn atomic_add_float(cell: AtomicInt, delta: Float):
         if cell.compare_set(current, float_to_bits(float_from_bits(current) + delta)):
             return
 
-fn atomic_add_int(cell: AtomicInt, delta: Int):
-    while true:
-        current := cell.load()
-        if cell.compare_set(current, current + delta):
+fn striped_add_float(stripes: List[AtomicInt], frac: AtomicInt, delta: Float):
+    if delta == 1.0:
+        stripes[metric_stripe()].fetch_add(1)
+        return
+    if delta == -1.0:
+        stripes[metric_stripe()].fetch_sub(1)
+        return
+    if delta == 0.0:
+        return
+    if delta >= -4503599627370496.0 and delta <= 4503599627370496.0:
+        whole := delta.to_int()
+        if whole.to_float() == delta:
+            stripes[metric_stripe()].fetch_add(whole)
             return
+    atomic_add_float(frac, delta)
+
+fn striped_sum_float(stripes: List[AtomicInt], frac: AtomicInt) -> Float:
+    mut total := 0
+    for i in 0..CELL_STRIPES:
+        total = total + stripes[i].load()
+    return total.to_float() + float_from_bits(frac.load())
 
 fn atomic_min_float(cell: AtomicInt, value: Float):
     while true:
@@ -349,34 +380,42 @@ fn normalize_metric_name(name: String) -> String:
 
 # --- registry ------------------------------------------------------------
 
-fn new_series(key: String, bare: String, pairs: List[String]) -> Series:
-    return Series(key, bare, pairs, AtomicInt(float_to_bits(0.0)))
-
-fn new_bucket_cells(count: Int) -> List[AtomicInt]:
+fn new_atomic_cells(count: Int) -> List[AtomicInt]:
     mut cells: List[AtomicInt] := []
     for i in 0..count:
         cells.push(AtomicInt(0))
     return cells
 
+fn new_series(key: String, bare: String, pairs: List[String]) -> Series:
+    return Series(key, bare, pairs, new_atomic_cells(CELL_STRIPES), AtomicInt(float_to_bits(0.0)))
+
 fn new_hist_series(key: String, bare: String, pairs: List[String], bounds: List[Float]) -> HistSeries:
-    return HistSeries(key, bare, pairs, AtomicInt(float_to_bits(0.0)), AtomicInt(POSITIVE_INFINITY_BITS), AtomicInt(NEGATIVE_INFINITY_BITS), bounds, new_bucket_cells(bounds.len()), AtomicInt(0))
+    return HistSeries(key, bare, pairs, new_atomic_cells(CELL_STRIPES), AtomicInt(float_to_bits(0.0)), AtomicInt(POSITIVE_INFINITY_BITS), AtomicInt(NEGATIVE_INFINITY_BITS), bounds, new_atomic_cells(CELL_STRIPES * (bounds.len() + 1)))
 
 fn counter_instrument(found: Series) -> Counter:
-    return Counter(found.key, found.bare, found.cell)
+    return Counter(found.key, found.bare, found.int_stripes, found.frac)
 
 fn gauge_instrument(found: Series) -> Gauge:
-    return Gauge(found.key, found.bare, found.cell)
+    return Gauge(found.key, found.bare, found.int_stripes, found.frac)
 
 fn histogram_instrument(found: HistSeries) -> Histogram:
-    return Histogram(found.key, found.bare, found.pairs, found.sum, found.lo, found.hi, found.bounds, found.buckets, found.overflow)
+    return Histogram(found.key, found.bare, found.pairs, found.sum_int_stripes, found.sum_frac, found.lo, found.hi, found.bounds, found.bucket_stripes)
 
-# how many observations a histogram has taken: its per-boundary counts plus its
-# overflow, which is also what the exposition renders as the +Inf bucket and the
-# _count line.
-fn observed_total(buckets: List[AtomicInt], overflow: AtomicInt) -> Int:
-    mut total := overflow.load()
-    for i in 0..buckets.len():
-        total = total + buckets[i].load()
+# sum one bucket across every stripe.
+fn bucket_total(bucket_stripes: List[AtomicInt], stride: Int, idx: Int) -> Int:
+    mut total := 0
+    mut s := 0
+    while s < CELL_STRIPES:
+        total = total + bucket_stripes[s * stride + idx].load()
+        s += 1
+    return total
+
+# how many observations a histogram has taken: all bucket counts across every
+# stripe, which is also what the exposition renders as the +Inf bucket and _count.
+fn observed_total(bucket_stripes: List[AtomicInt]) -> Int:
+    mut total := 0
+    for i in 0..bucket_stripes.len():
+        total = total + bucket_stripes[i].load()
     return total
 
 # find or create a counter series and hand back an instrument bound to its cell.
@@ -607,6 +646,10 @@ fn view_unit(view: RegistryView, bare: String) -> String:
 pub fn reset():
     walk_all_shards(0, WALK_RESET, RegistryView([], {}, {}, {}, {}, {}))
 
+# monotonic counter bumped on every reset(), for downstream instrument caches.
+pub fn reset_epoch() -> Int:
+    return registry_epoch.load()
+
 fn clear_registry() holding shard_mu:
     for shard in 0..REGISTRY_SHARDS:
         counter_series[shard].clear()
@@ -649,13 +692,13 @@ pub fn histogram(name: String) -> Histogram:
 
 impl Counter:
     fn inc():
-        self.add(1.0)
+        self.int_stripes[metric_stripe()].fetch_add(1)
 
     fn add(delta: Float):
-        atomic_add_float(self.cell, delta)
+        striped_add_float(self.int_stripes, self.frac, delta)
 
     fn value() -> Float:
-        return float_from_bits(self.cell.load())
+        return striped_sum_float(self.int_stripes, self.frac)
 
     # a counter for this metric with the given label set. pairs is [k1,v1,k2,v2,
     # ...]; each distinct set is its own series. requests.labels(["route","/api"]).
@@ -680,13 +723,15 @@ impl Counter:
 
 impl Gauge:
     fn set(value: Float):
-        self.cell.store(float_to_bits(value))
+        for i in 0..CELL_STRIPES:
+            self.int_stripes[i].store(0)
+        self.frac.store(float_to_bits(value))
 
     fn add(delta: Float):
-        atomic_add_float(self.cell, delta)
+        striped_add_float(self.int_stripes, self.frac, delta)
 
     fn value() -> Float:
-        return float_from_bits(self.cell.load())
+        return striped_sum_float(self.int_stripes, self.frac)
 
     # a gauge for this metric with the given label set (see Counter.labels).
     fn labels(pairs: List[String]) -> Gauge:
@@ -719,14 +764,26 @@ impl Histogram:
     # is what makes a non-zero count imply that this observation's min and max
     # are already visible to it.
     fn observe(value: Float):
-        atomic_add_float(self.sum, value)
+        s := metric_stripe()
+        if value != 0.0:
+            if value >= -4503599627370496.0 and value <= 4503599627370496.0:
+                whole := value.to_int()
+                if whole.to_float() == value:
+                    self.sum_int_stripes[s].fetch_add(whole)
+                else:
+                    atomic_add_float(self.sum_frac, value)
+            else:
+                atomic_add_float(self.sum_frac, value)
         atomic_min_float(self.lo, value)
         atomic_max_float(self.hi, value)
-        for i in 0..self.bounds.len():
+        n := self.bounds.len()
+        stride := n + 1
+        mut idx := n
+        for i in 0..n:
             if value <= self.bounds[i]:
-                atomic_add_int(self.buckets[i], 1)
-                return
-        atomic_add_int(self.overflow, 1)
+                idx = i
+                break
+        self.bucket_stripes[s * stride + idx].fetch_add(1)
 
     # choose this histogram's bucket boundaries (upper bounds, ascending). set it
     # before the first observe; the first call for a metric wins, and a later
@@ -756,10 +813,10 @@ impl Histogram:
         return histogram_instrument(found)
 
     fn count() -> Int:
-        return observed_total(self.buckets, self.overflow)
+        return observed_total(self.bucket_stripes)
 
     fn sum() -> Float:
-        return float_from_bits(self.sum.load())
+        return striped_sum_float(self.sum_int_stripes, self.sum_frac)
 
     fn min() -> Float:
         if self.count() == 0:
@@ -807,17 +864,19 @@ fn append_pair(pairs: List[String], k: String, v: String) -> List[String]:
 # two reads that have to agree.
 fn render_histogram_lines(h: HistSeries) -> List[String]:
     mut lines: List[String] := []
+    n := h.bounds.len()
+    stride := n + 1
     mut running := 0
-    for i in 0..h.bounds.len():
-        running = running + h.buckets[i].load()
+    for i in 0..n:
+        running = running + bucket_total(h.bucket_stripes, stride, i)
         le := append_pair(h.pairs, "le", render_value(h.bounds[i]))
         lines.push("{h.bare}_bucket{label_suffix(le)} {running}")
-    observed := running + h.overflow.load()
+    observed := running + bucket_total(h.bucket_stripes, stride, n)
     inf := append_pair(h.pairs, "le", "+Inf")
     lines.push("{h.bare}_bucket{label_suffix(inf)} {observed}")
     suffix := label_suffix(h.pairs)
     lines.push("{h.bare}_count{suffix} {observed}")
-    lines.push(h.bare + "_sum" + suffix + " " + render_value(float_from_bits(h.sum.load())))
+    lines.push(h.bare + "_sum" + suffix + " " + render_value(striped_sum_float(h.sum_int_stripes, h.sum_frac)))
     if observed > 0:
         lines.push(h.bare + "_min" + suffix + " " + render_value(float_from_bits(h.lo.load())))
         lines.push(h.bare + "_max" + suffix + " " + render_value(float_from_bits(h.hi.load())))
@@ -828,10 +887,12 @@ fn render_histogram_lines(h: HistSeries) -> List[String]:
 fn render_series_lines(view: RegistryView, key: String, kind: String) -> List[String]:
     mut lines: List[String] := []
     if kind == "counter":
-        lines.push(key + " " + render_value(float_from_bits(view.counters[key].cell.load())))
+        s := view.counters[key]
+        lines.push(key + " " + render_value(striped_sum_float(s.int_stripes, s.frac)))
         return lines
     if kind == "gauge":
-        lines.push(key + " " + render_value(float_from_bits(view.gauges[key].cell.load())))
+        s := view.gauges[key]
+        lines.push(key + " " + render_value(striped_sum_float(s.int_stripes, s.frac)))
         return lines
     if not view.histograms.contains_key(key):
         return lines
@@ -877,15 +938,18 @@ pub struct MetricSample:
 # render_histogram_lines builds, kept as a list.
 fn cumulative_buckets(h: HistSeries) -> List[Int]:
     mut out: List[Int] := []
+    n := h.bounds.len()
+    stride := n + 1
     mut running := 0
-    for i in 0..h.bounds.len():
-        running = running + h.buckets[i].load()
+    for i in 0..n:
+        running = running + bucket_total(h.bucket_stripes, stride, i)
         out.push(running)
     return out
 
 fn histogram_sample(h: HistSeries, desc: String, unit: String) -> MetricSample:
     cumulative := cumulative_buckets(h)
-    mut observed := h.overflow.load()
+    n := h.bounds.len()
+    mut observed := bucket_total(h.bucket_stripes, n + 1, n)
     if cumulative.len() > 0:
         observed = observed + cumulative[cumulative.len() - 1]
     mut lo := 0.0
@@ -893,7 +957,7 @@ fn histogram_sample(h: HistSeries, desc: String, unit: String) -> MetricSample:
     if observed > 0:
         lo = float_from_bits(h.lo.load())
         hi = float_from_bits(h.hi.load())
-    return MetricSample(h.bare, "histogram", h.pairs, observed.to_float(), float_from_bits(h.sum.load()), desc, unit, h.bounds, cumulative, lo, hi)
+    return MetricSample(h.bare, "histogram", h.pairs, observed.to_float(), striped_sum_float(h.sum_int_stripes, h.sum_frac), desc, unit, h.bounds, cumulative, lo, hi)
 
 # a structured snapshot of every series, one MetricSample each. gives an OTLP
 # exporter typed name/labels/value without parsing the prometheus text.
@@ -906,9 +970,11 @@ pub fn snapshot() -> List[MetricSample]:
         desc := view_description(view, bare)
         unit := view_unit(view, bare)
         if kind == "counter":
-            out.push(MetricSample(bare, kind, view_pairs(view, key), float_from_bits(view.counters[key].cell.load()), 0.0, desc, unit, [], [], 0.0, 0.0))
+            s := view.counters[key]
+            out.push(MetricSample(bare, kind, view_pairs(view, key), striped_sum_float(s.int_stripes, s.frac), 0.0, desc, unit, [], [], 0.0, 0.0))
         elif kind == "gauge":
-            out.push(MetricSample(bare, kind, view_pairs(view, key), float_from_bits(view.gauges[key].cell.load()), 0.0, desc, unit, [], [], 0.0, 0.0))
+            s := view.gauges[key]
+            out.push(MetricSample(bare, kind, view_pairs(view, key), striped_sum_float(s.int_stripes, s.frac), 0.0, desc, unit, [], [], 0.0, 0.0))
         elif view.histograms.contains_key(key):
             out.push(histogram_sample(view.histograms[key], desc, unit))
     return out

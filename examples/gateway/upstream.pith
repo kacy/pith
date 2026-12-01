@@ -42,6 +42,8 @@ pub fn new_pool(route: config.Route) -> Pool!:
         upstreams.push(Upstream(address, parts.host, parts.port, parts.use_tls, resilience.circuit_breaker(route.breaker_failures, route.breaker_reset_ms), AtomicInt(1)))
     return Pool(route.name, upstreams, AtomicInt(0))
 
+threadlocal mut task_rr_cursor: Int := -1
+
 impl Pool:
     # the index of the upstream that takes the next attempt, or -1 when every
     # one is excluded, unhealthy or behind an open breaker. `tried` marks the
@@ -51,13 +53,30 @@ impl Pool:
     # report back, so the caller owes that upstream's breaker a result.
     fn pick(tried: List[Bool]) -> Int:
         n := self.upstreams.len()
-        # a lost compare_set means another task advanced the counter, which is
-        # all this needs, so there is no retry.
-        start := self.next.load()
-        self.next.compare_set(start, start + 1)
+        if task_rr_cursor < 0:
+            task_rr_cursor = self.next.fetch_add(1)
+        start := task_rr_cursor
+        task_rr_cursor += 1
         for i in 0..n:
             index := (start + i) % n
             if tried[index]:
+                continue
+            candidate := self.upstreams[index]
+            if candidate.healthy.load() == 1 and candidate.breaker.allow():
+                return index
+        return -1
+
+    # bitmask form of pick() for pools with up to 62 upstreams, avoiding a
+    # per-request List[Bool] allocation on the hot path.
+    fn pick_mask(tried_mask: Int) -> Int:
+        n := self.upstreams.len()
+        if task_rr_cursor < 0:
+            task_rr_cursor = self.next.fetch_add(1)
+        start := task_rr_cursor
+        task_rr_cursor += 1
+        for i in 0..n:
+            index := (start + i) % n
+            if bit_and(tried_mask, bit_shl(1, index)) != 0:
                 continue
             candidate := self.upstreams[index]
             if candidate.healthy.load() == 1 and candidate.breaker.allow():

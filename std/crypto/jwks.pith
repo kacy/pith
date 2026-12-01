@@ -312,6 +312,9 @@ fn token_kid(token: String) -> String:
     text := decoded.ok.to_string_utf8() catch ""
     if text.len() == 0:
         return ""
+    # fast skip when the header contains neither "kid" nor a backslash escape.
+    if not text.contains("kid") and not text.contains("\\"):
+        return ""
     scope := json.open_scope()
     defer json.close_scope(scope)
     node := json.parse(text)
@@ -389,6 +392,16 @@ impl KeySet:
 struct StoredKeys:
     frozen set: KeySet
 
+# per-task cached view of a handle's frozen StoredKeys, invalidated whenever
+# `jwks_gen` advances (any store_document) or the entry's ttl elapses.
+struct LocalCachedKeys:
+    gen: Int
+    cached_at: Int
+    stored: StoredKeys
+
+mut jwks_gen := AtomicInt(0)
+threadlocal mut local_jwks_cache: Map[Int, LocalCachedKeys] := {}
+
 guard jwks_mu:
     mut next_cache_handle := 1
     mut cached_document: Map[Int, String] := {}
@@ -414,6 +427,7 @@ fn store_document(handle: Int, text: String):
         cached_document.insert(handle, text)
         cached_at.insert(handle, time.unix())
         parsed_keys.remove(handle)
+        jwks_gen.fetch_add(1)
 
 # a cache over the key set published at `url`. https is what an issuer
 # publishes over and what you want: the document is the root of trust for
@@ -461,15 +475,35 @@ impl Cache:
     # the key set every verify reads. `keys` hands callers a copy, so nothing
     # outside this module can change what later verifies accept.
     fn shared_keys() -> StoredKeys!:
+        gen := jwks_gen.load()
+        now := time.unix()
+        if let local = local_jwks_cache.get(self.handle):
+            if local.gen == gen and now - local.cached_at < self.ttl_v:
+                return local.stored
+        mut found: StoredKeys? := none
+        mut found_at := 0
+        mut found_gen := 0
         locked jwks_mu:
-            if parsed_keys.contains_key(self.handle) and time.unix() - cached_at[self.handle] < self.ttl_v:
-                held := parsed_keys[self.handle]
-                return held
+            if parsed_keys.contains_key(self.handle) and now - cached_at[self.handle] < self.ttl_v:
+                found = parsed_keys[self.handle]
+                found_at = cached_at[self.handle]
+                found_gen = jwks_gen.load()
+        if let held = found:
+            local_jwks_cache.insert(self.handle, LocalCachedKeys(found_gen, found_at, held))
+            return held
         text := self.document(false)!
         stored := StoredKeys(parse(text)!)
+        mut stored_at := 0
+        mut stored_gen := 0
+        mut cacheable := false
         locked jwks_mu:
             if cached_document.contains_key(self.handle) and cached_document[self.handle] == text:
                 parsed_keys.insert(self.handle, stored)
+                stored_at = cached_at[self.handle]
+                stored_gen = jwks_gen.load()
+                cacheable = true
+        if cacheable:
+            local_jwks_cache.insert(self.handle, LocalCachedKeys(stored_gen, stored_at, stored))
         return stored
 
     # fetch now, whatever the ttl says, and return what came back. reach for
@@ -770,6 +804,7 @@ test "a cached key set does not outlive the document's ttl":
     assert(keys.keys()!.has("ec-1"))
     locked jwks_mu:
         cached_at.insert(keys.handle, time.unix() - DEFAULT_TTL - 1)
+        jwks_gen.fetch_add(1)
     # stale, so it has to fetch, and the issuer is not answering.
     assert(keys.keys().is_err)
 

@@ -10,49 +10,84 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-11-30 suite run in
+The current numbers are the 2026-12-01 suite run in
 [bench/README.md](../bench/README.md): every benchmark against Go 1.27 and
-Rust 1.99 ports on a Ryzen 9 9950X, pinned to one CCD, with every runner on
-one build (`318d54f5`, following the next performance sprint after #1539).
+Rust 1.99 ports on a Ryzen 9 9950X, pinned to one CCD, on build `8be8cae5` /
+`a8946a82` (following the exposed-slow-spots sprint on top of `318d54f5`).
 A few rows from it, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 636 ms | 3402 ms | 1133 ms |
-| JSON walk (`list_walk`), 32 × 5k | 47 ms | 50 ms | 29 ms |
-| HTTP head parsing, 1M requests | 287 ms | 489 ms | 113 ms |
-| Sort 100k ints, 30 rounds | 98 ms | 503 ms | 60 ms |
-| Sort 100k strings, 30 rounds | 192 ms | 649 ms | 316 ms |
-| Event ledger, 200k events | 66 ms | 99 ms | 51 ms |
-| Channel fan-out, 1M messages | 39 ms | 49 ms | 474 ms |
-| Map updates, 100M int keys | 306 ms | 696 ms | 705 ms |
-| Closure error handling, 2M calls | 253 ms | 183 ms | 167 ms |
-| Green fan-out, 2M tasks from main | 408 ms | 242 ms | 390 ms |
-| sha512, 256 MB | 243 ms | 188 ms | 209 ms |
+| JSON decode, 20M small objects | 582 ms | 3423 ms | 1110 ms |
+| JSON walk (`list_walk`), 32 × 5k | 47 ms | 49 ms | 30 ms |
+| JSON encode, writer / DOM | 123 / 112 ms | 143 / 180 ms | 59 / 59 ms |
+| Regex matching, logs / search | 85 / 45 ms | 202 / 218 ms | 27 / 14.5 ms |
+| Gzip codec, encode / decode | 33 / 34.5 ms | 27 / 34.7 ms | 41 / 13.0 ms |
+| HTTP head parsing, 1M requests | 280 ms | 493 ms | 113 ms |
+| Sort 100k ints, 30 rounds | 95 ms | 504 ms | 61 ms |
+| Sort 100k strings, 30 rounds | 193 ms | 653 ms | 320 ms |
+| Event ledger, 200k events | 64 ms | 99 ms | 51 ms |
+| Channel fan-out, 1M messages | 39 ms | 50 ms | 480 ms |
+| Map updates, 100M int / 50M string keys | 308 / 354 ms | 679 / 529 ms | 716 / 470 ms |
+| Closure error handling, 2M calls | 253 ms | 183 ms | 162 ms |
+| Green fan-out, 2M tasks from main | 410 ms | 244 ms | 393 ms |
+| sha512, 256 MB | 244 ms | 190 ms | 210 ms |
 | HTTP server at 256 connections | 2.11M req/s, p99 195 µs | 1.04M (net/http), 2.18M (minimal) | 1.82M (hyper), p99 261 µs |
-| API gateway, plain forwarding at 64 connections | 440k req/s, p99 361 µs | 289k (net/http), p99 940 µs | 545k (hyper), p99 691 µs |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 624k / 680k / 641k req/s (p99 191 µs at 64) | 296k / 410k / 357k (net/http) | 551k / 802k / 964k (hyper, p99 704 µs at 64) |
 
 On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
 (`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness
-fixes in `tight_loop.rs` and `closure_calls.rs`. Highlights:
-- **TLS 1.3 (`tls_bench`)**: Pith beats Go's `crypto/tls` on both 200 full
-  ECDSA P-256 TLS 1.3 handshakes (77 ms vs 80 ms, Rust `rustls` 37 ms) and
-  256 MiB encrypted loopback bulk streams (61 ms vs 63 ms, Rust 51 ms).
-- **Newly exposed targets for future sprints**: `regex_match` (17.7-35.7x Go /
-  86-156x Rust — pure-Pith Pike VM with no prefilter or DFA), `gzip_codec`
-  (4.7-13.8x Go / 9.3-12.6x Rust), `protobuf_codec` (4.4-5.1x Go / 3.8-7.5x
-  Rust), `ast_eval` recursive enum trees (2.85x Go / 1.97x Rust),
-  `json_encode/writer` (1.61x Go / 4.05x Rust), large heap-valued `map_churn`
-  (1.25-1.62x Go / 1.18-1.32x Rust), and API gateway scaling against Rust
-  `hyper` at 256-1024 connections (456k/428k vs 792k/952k req/s, while Pith
-  uses half the peak memory and 5.2x lower failover p99 at 1024 connections).
+fixes in `tight_loop.rs` and `closure_calls.rs`. A five-batch optimization
+sprint (`9488cc98`..`a8946a82`) then targeted every major slow spot the
+expanded suite exposed:
+
+- **Regex engine (`std/regex.pith`, `9488cc98`, `8be8cae5`)**: precompiled
+  leftmost-first DFA, one-pass capture fast paths, and literal prefilters
+  (with UTF-8 boundary enforcement and Pike VM fallback, 0/32,000 mismatches on
+  `test_regex_differential`) sped `regex_match/logs` up ~79x and `search` up
+  ~61x — turning `17.7-35.7x` slower than Go's RE2 into **2.4-4.8x faster than
+  Go** (`85` vs `202 ms` and `45` vs `218 ms`, now `3.1-3.2x` Rust instead of
+  `86-156x`).
+- **Gzip/DEFLATE (`std/compress/{deflate,inflate,gzip}.pith`, `3b01651b`)**:
+  precomputed deflate tables, 9-bit inflate LUT, and zero-copy gzip fast paths
+  took `gzip_codec/encode` from `381` to `33 ms` (**11.4x faster**, beating
+  pure-Rust `miniz_oxide` at `41 ms`) and `decode` from `160` to `34.5 ms`
+  (**4.6x faster**, level with Go's `34.7 ms`).
+- **JSON & protobuf codecs (`std/json.pith`, `std/protobuf.pith`, `2225fbc1`)**:
+  zero-alloc byte encoders, recycled DOM node/map slots, and fast wire paths
+  took `json_encode/writer` from `231` to `123 ms` (0.86x Go), `dom` from `186`
+  to `112 ms` (0.62x Go), `protobuf_codec/encode` from `267` to `78 ms` (3.4x
+  faster, 1.30x Go), and `decode` from `327` to `212 ms` (1.54x faster).
+- **Runtime & Cranelift codegen (`766363cf`)**: inline Cranelift struct
+  retain/release and `write_word` fast paths, intrusive per-thread struct
+  freelist, and 24-byte `OwnedKey` with 22-byte SSO took `ast_eval` from `254`
+  to `196 ms` (1.52x Rust), `cyclic_graph` from `243` to `207 ms`, `task_churn`
+  from `868` to `753 ms` (0.32x Rust), `map_churn/string_struct` from `209` to
+  `176 ms` (1.01x Rust), `map_update/string` from `391` to `354 ms` (fastest of
+  all five languages, ahead of C and C++), and `json_decode_shapes/map` from
+  `602` to `446 ms` (0.76x Rust — Pith now beats or ties `serde_json` on all
+  six decode shapes).
+- **API gateway, HTTP, web, metrics & auth (`910ebc32`, `a8946a82`)**:
+  16-shard `ConnPool` (`PoolShard`), 16-stripe cache-line-aligned metrics
+  cells with hardware `fetch_add`, lock-free `Breaker.fast_closed` and per-task
+  JWKS cache, canonical base64url decode without triple re-encode, cached
+  per-task observability instruments and zero-alloc middleware dispatch, direct
+  socket writes, reusable per-task TCP reader slots, and zero-map raw header
+  relay lifted API gateway plain forwarding from `440k/456k/428k` to
+  **`624k/680k/641k` req/s** (+42-50%, beating Rust `hyper` at 64 conns with
+  3.7x lower p99), lifted ES256 auth from `160k/164k/156k` to
+  **`199k/201k/193k` req/s** (lower p99 than Rust at 64 and 1024 conns), cut
+  `lock_sweep/breaker` from `69` to `21 ms` (0.33x Go & Rust), and cut
+  `metrics_contention/{counter,histogram,labels}` to `9.0 / 29 / 58 ms`.
 
 Pith is ahead of Go on every JSON decoding shape (including walking parsed
-JSON), substring search, HTTP head parsing, generic int and string sorting,
-the event ledger and catalog workloads, `std_pipeline`, CSV encoding, map
-updates, channels, spawning inside tasks, filtered logging, labeled and
-histogram metrics, file reads, gRPC at concurrency 1, HTTP latency and the API
-gateway (including ES256 auth at all connection counts).
+JSON), both JSON encoding modes, substring search, regex matching, gzip
+decompression, HTTP head parsing, full TLS 1.3 handshakes, generic int and
+string sorting, the event ledger and catalog workloads, `std_pipeline`, CSV
+encoding, hot-set map updates, channels, spawning inside tasks, filtered
+logging, circuit breaker checks, counter, labeled and histogram metrics, file
+reads, gRPC at concurrency 1, HTTP latency and the API gateway (including ES256
+auth at all connection counts).
 
 In the 2026-11-30 performance sprint (`318d54f5`):
 - **Green scheduler & `Map[Int, T]`**: lock-free atomic green join state,

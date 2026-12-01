@@ -1,11 +1,11 @@
 //! Immutable `Bytes` operations, raw codegen word loads/stores, and RNG helpers.
 
-use super::{pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
+use super::{pith_bytes_from_slice, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
 use crate::ffi_util::with_cstr_bytes;
 
 #[inline(always)]
 fn bytes_from_slice(bytes: &[u8]) -> i64 {
-    pith_bytes_from_vec(bytes.to_vec())
+    pith_bytes_from_slice(bytes)
 }
 
 #[no_mangle]
@@ -224,8 +224,8 @@ fn bytes_slice_impl(data: &[u8], start: i64, end: i64) -> SliceOutcome {
     if start_idx == 0 && end_idx == len {
         return SliceOutcome::ShareWhole;
     }
-    SliceOutcome::Owned(pith_bytes_from_vec(
-        data[start_idx as usize..end_idx as usize].to_vec(),
+    SliceOutcome::Owned(pith_bytes_from_slice(
+        &data[start_idx as usize..end_idx as usize],
     ))
 }
 

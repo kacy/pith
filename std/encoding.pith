@@ -98,7 +98,6 @@ fn b64_encode_with(input: Bytes, table: String, padded: Bool) -> String:
     alphabet := bytes.from_string_utf8(table)
     count := input.len()
     out := bytes.buffer_with_capacity((count + 2) / 3 * 4)
-    defer out.free()
     mut i := 0
     while i + 2 < count:
         a := input[i]
@@ -120,64 +119,106 @@ fn b64_encode_with(input: Bytes, table: String, padded: Bool) -> String:
     # every byte written above came from an ascii alphabet or is "=", so the
     # decode cannot fail; an empty result would be a visible total failure
     # rather than a silently wrong encoding.
-    return out.bytes().to_string_utf8() catch ""
+    return out.take_bytes().to_string_utf8() catch ""
 
 fn b64_decode_with(input: String, table: String, padded: Bool, ignore_ws: Bool) -> Bytes!:
-    cleaned := clean_encoded(input, ignore_ws)!
-    mut text := cleaned
+    text := clean_encoded(input, ignore_ws)!
+    n := text.len()
     if padded:
-        if text.len() % 4 != 0:
+        if n % 4 != 0:
             fail "invalid base64: length not multiple of 4"
     else:
         if text.contains("="):
             fail "invalid base64 padding"
-        if text.len() % 4 == 1:
+        if n % 4 == 1:
             fail "invalid base64: invalid length"
-        text = append_padding(text, 4)
+    if n == 0:
+        return bytes.empty()
 
     char62 := ord(table[62])
     char63 := ord(table[63])
-    buf := bytes.buffer_with_capacity(text.len())
-    defer buf.free()
+    buf := bytes.buffer_with_capacity((n / 4) * 3 + 3)
+    errdefer buf.free()
+    mut full := (n / 4) * 4
+    if padded and full >= 4:
+        full = full - 4
     mut i := 0
-    while i < text.len():
-        a := b64_char_val(ord(text[i]), char62, char63)
-        b := b64_char_val(ord(text[i + 1]), char62, char63)
+    while i < full:
+        c0 := ord(text[i])
+        c1 := ord(text[i + 1])
+        c2 := ord(text[i + 2])
+        c3 := ord(text[i + 3])
+        if c0 == PAD_BYTE or c1 == PAD_BYTE or c2 == PAD_BYTE or c3 == PAD_BYTE:
+            fail "invalid base64 padding"
+        a := b64_char_val(c0, char62, char63)
+        b := b64_char_val(c1, char62, char63)
+        c := b64_char_val(c2, char62, char63)
+        d := b64_char_val(c3, char62, char63)
+        if a < 0 or b < 0 or c < 0 or d < 0:
+            fail "invalid base64 character"
+        b0 := a * 4 + b / 16
+        b1 := (b % 16) * 16 + c / 4
+        b2 := (c % 4) * 64 + d
+        buf.write_word(b0 + b1 * 256 + b2 * 65536, 3)
+        i = i + 4
+
+    if padded:
+        a := b64_char_val(ord(text[full]), char62, char63)
+        b := b64_char_val(ord(text[full + 1]), char62, char63)
         if a < 0 or b < 0:
             fail "invalid base64 character"
-
-        c_pad := ord(text[i + 2]) == PAD_BYTE
-        d_pad := ord(text[i + 3]) == PAD_BYTE
+        c_pad := ord(text[full + 2]) == PAD_BYTE
+        d_pad := ord(text[full + 3]) == PAD_BYTE
         if c_pad and not d_pad:
             fail "invalid base64 padding"
-        if (c_pad or d_pad) and i + 4 != text.len():
-            fail "invalid base64 padding"
-
         mut c := 0
         if not c_pad:
-            c = b64_char_val(ord(text[i + 2]), char62, char63)
+            c = b64_char_val(ord(text[full + 2]), char62, char63)
             if c < 0:
                 fail "invalid base64 character"
         mut d := 0
         if not d_pad:
-            d = b64_char_val(ord(text[i + 3]), char62, char63)
+            d = b64_char_val(ord(text[full + 3]), char62, char63)
             if d < 0:
                 fail "invalid base64 character"
-
         # RFC 4648 §3.5: unused trailing bits in a padded final quantum must be
         # zero so every byte sequence has a single canonical encoding.
         if c_pad and b % 16 != 0:
             fail "invalid base64: non-zero trailing bits"
         if d_pad and not c_pad and c % 4 != 0:
             fail "invalid base64: non-zero trailing bits"
-
-        buf.write_byte(a * 4 + b / 16)!
-        if not c_pad:
-            buf.write_byte((b % 16) * 16 + c / 4)!
-        if not d_pad:
-            buf.write_byte((c % 4) * 64 + d)!
-        i = i + 4
-    return buf.bytes()
+        b0 := a * 4 + b / 16
+        if c_pad:
+            buf.write_word(b0, 1)
+        elif d_pad:
+            b1 := (b % 16) * 16 + c / 4
+            buf.write_word(b0 + b1 * 256, 2)
+        else:
+            b1 := (b % 16) * 16 + c / 4
+            b2 := (c % 4) * 64 + d
+            buf.write_word(b0 + b1 * 256 + b2 * 65536, 3)
+    else:
+        rem := n - full
+        if rem == 2:
+            a := b64_char_val(ord(text[full]), char62, char63)
+            b := b64_char_val(ord(text[full + 1]), char62, char63)
+            if a < 0 or b < 0:
+                fail "invalid base64 character"
+            if b % 16 != 0:
+                fail "invalid base64: non-zero trailing bits"
+            buf.write_word(a * 4 + b / 16, 1)
+        elif rem == 3:
+            a := b64_char_val(ord(text[full]), char62, char63)
+            b := b64_char_val(ord(text[full + 1]), char62, char63)
+            c := b64_char_val(ord(text[full + 2]), char62, char63)
+            if a < 0 or b < 0 or c < 0:
+                fail "invalid base64 character"
+            if c % 4 != 0:
+                fail "invalid base64: non-zero trailing bits"
+            b0 := a * 4 + b / 16
+            b1 := (b % 16) * 16 + c / 4
+            buf.write_word(b0 + b1 * 256, 2)
+    return buf.take_bytes()
 
 # encode bytes as padded standard base64.
 pub fn b64_encode(input: Bytes) -> String:

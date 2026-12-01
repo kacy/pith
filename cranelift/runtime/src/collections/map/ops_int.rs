@@ -2,7 +2,7 @@
 //! inline `int_values8` fast path for scalar-valued maps).
 
 use super::ops::{
-    get_keyed, get_or_insert_keyed, invalid_map_handle_exit, map_prepare_kind_store, strict_miss,
+    get_keyed, get_or_insert_keyed, invalid_map_handle_exit, prepare_kind_store_in, strict_miss,
 };
 use super::{with_map_mut_handle, with_map_ref_handle, KeyRef, MapImpl, MapVal};
 use crate::collections::list::{
@@ -46,12 +46,18 @@ pub unsafe extern "C" fn pith_map_insert_ikey_kind(
     value: i64,
     val_tag: i64,
 ) {
-    // SAFETY: `map_prepare_kind_store` validates `map_handle` and retains/shares on fallback.
-    if unsafe { map_prepare_kind_store(map_handle, value, val_tag, true) }.is_none() {
-        return;
+    // SAFETY: Single handle validation; displaced value released after `&mut MapImpl` borrow ends.
+    let displaced = unsafe {
+        with_map_mut_handle(map_handle, |impl_ref| {
+            prepare_kind_store_in(impl_ref, value, val_tag, true);
+            insert_ikey_impl(impl_ref, key, value, false)
+        })
     }
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { insert_ikey_inner(map_handle, key, value, false) };
+    .flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
+    }
 }
 
 /// Int-keyed owned store of a named heap kind; see
@@ -66,12 +72,17 @@ pub unsafe extern "C" fn pith_map_insert_ikey_owned_kind(
     value: i64,
     val_tag: i64,
 ) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        if map_prepare_kind_store(map_handle, value, val_tag, false).is_none() {
-            return;
-        }
-        insert_ikey_inner(map_handle, key, value, true);
+    // SAFETY: Single handle validation; displaced value released after `&mut MapImpl` borrow ends.
+    let displaced = unsafe {
+        with_map_mut_handle(map_handle, |impl_ref| {
+            prepare_kind_store_in(impl_ref, value, val_tag, false);
+            insert_ikey_impl(impl_ref, key, value, true)
+        })
+    }
+    .flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
     }
 }
 

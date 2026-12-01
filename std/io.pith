@@ -110,6 +110,8 @@ struct BufferedBytesWriterState:
     cache: Bytes
 
 threadlocal mut buffered_bytes_readers: Map[Int, BufferedBytesReaderState] := {}
+threadlocal mut pooled_tcp_reader: BufferedBytesReader? := none
+threadlocal mut pooled_tcp_reader_in_use: Bool := false
 
 threadlocal mut buffered_bytes_writers: Map[Int, BufferedBytesWriterState] := {}
 
@@ -506,6 +508,42 @@ pub fn buffered_bytes_reader(source: BytesReader, chunk_size: Int) -> BufferedBy
     handle := next_io_handle()
     buffered_bytes_readers.insert(handle, BufferedBytesReaderState(source, normalized_chunk_size(chunk_size), bytes.empty(), 0))
     return BufferedBytesReader(handle)
+
+# acquire a per-task reusable buffered reader bound to `stream`, avoiding
+# per-request registry map insert/remove churn on pooled client connections.
+# pair with `release_tcp_bytes_reader`.
+pub fn acquire_tcp_bytes_reader(stream: TcpStream, chunk_size: Int) -> BufferedBytesReader:
+    size := normalized_chunk_size(chunk_size)
+    if not pooled_tcp_reader_in_use:
+        if let existing = pooled_tcp_reader:
+            if let state = buffered_bytes_readers.get(existing.handle):
+                state.source = stream
+                state.chunk_size = size
+                state.cache = bytes.empty()
+                state.cursor = 0
+                pooled_tcp_reader_in_use = true
+                return existing
+        created := buffered_bytes_reader(stream, size)
+        pooled_tcp_reader = created
+        pooled_tcp_reader_in_use = true
+        return created
+    return buffered_bytes_reader(stream, size)
+
+# return a reader from `acquire_tcp_bytes_reader` to this task's reusable slot,
+# or free it normally if it was a spill reader.
+pub fn release_tcp_bytes_reader(reader: BufferedBytesReader):
+    if reader.handle <= 0:
+        return
+    if let existing = pooled_tcp_reader:
+        if reader.handle == existing.handle:
+            if pooled_tcp_reader_in_use:
+                if let state = buffered_bytes_readers.get(reader.handle):
+                    state.source = TcpStream(0)
+                    state.cache = bytes.empty()
+                    state.cursor = 0
+                pooled_tcp_reader_in_use = false
+            return
+    buffered_bytes_readers.remove(reader.handle)
 
 # a buffered writer over any bytes target. it flushes once it holds
 # `chunk_size` bytes, or the default chunk size when that is 0 or less.
@@ -984,11 +1022,18 @@ fn allocate_bytes_reader_handle(data: Bytes) -> Int:
 ## must free readers when the stream is done, or every request's
 ## buffers stay reachable forever.
 pub fn free_buffered_bytes_reader(reader: BufferedBytesReader):
+    if reader.handle <= 0:
+        return
+    if let existing = pooled_tcp_reader:
+        if reader.handle == existing.handle:
+            return
     buffered_bytes_readers.remove(reader.handle)
 
 ## drop a buffered writer's registry entries; the counterpart of
 ## free_buffered_bytes_reader for the write side.
 pub fn free_buffered_bytes_writer(writer: BufferedBytesWriter):
+    if writer.handle <= 0:
+        return
     buffered_bytes_writers.remove(writer.handle)
 
 # --- deregistration ---------------------------------------------------------

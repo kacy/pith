@@ -166,10 +166,11 @@ fn lock_owners() -> std::sync::MutexGuard<'static, Option<HashMap<usize, u64>>> 
     crate::sync::lock(&OWNERS)
 }
 
-/// A struct was just built: it belongs to the running task.
+/// A struct was just built: it belongs to the running task, reusing the
+/// caller's already-loaded switch byte.
 #[inline(always)]
-pub(crate) fn note_owner(ptr: i64) {
-    if check_on() {
+pub(crate) fn note_owner_for(ptr: i64, switches: u8) {
+    if switches & crate::switches::RC_CHECK != 0 {
         note_owner_slow(ptr);
     }
 }

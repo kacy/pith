@@ -1,0 +1,133 @@
+# map_churn — large working-set map churn with heap-valued struct entries.
+#
+# inserts n distinct scattered keys, looks up and replaces every entry
+# alongside n missing lookups, deletes half the map, re-inserts new entries
+# through the deleted slots, and iterates all remaining values. exercises
+# growth, rehashing, cache misses, tombstones and struct values beyond L1/L2.
+#
+# usage: map_churn <flavor: int_struct|string_struct> <keys> <rounds>
+
+struct Record:
+    id: Int
+    score: Int
+    count: Int
+    tag: String
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn make_tags() -> List[String]:
+    mut tags: List[String] := []
+    mut i := 0
+    while i < 16:
+        tags.push("region-" + i.to_string() + "-zone")
+        i = i + 1
+    return tags
+
+fn int_key(i: Int) -> Int:
+    return (i * 104729 + 13) % 1000000007
+
+fn run_int_struct(n: Int, rounds: Int) -> Int:
+    tags := make_tags()
+    mut checksum := 0
+    mut r := 0
+    while r < rounds:
+        mut m: Map[Int, Record] := {}
+        mut i := 0
+        while i < n:
+            k := int_key(i)
+            m.insert(k, Record(i, (i * 7 + r) % 1000, 1, tags[i % 16]))
+            i = i + 1
+        mut misses := 0
+        i = 0
+        while i < n:
+            k := int_key(i)
+            if let rec = m.get(k):
+                m.insert(k, Record(rec.id, rec.score + (i % 7) + 1, rec.count + 1, tags[(i + r) % 16]))
+            miss_k := int_key(n + i)
+            if not m.contains_key(miss_k):
+                misses = misses + 1
+            i = i + 1
+        i = 0
+        while i < n:
+            m.remove(int_key(i))
+            i = i + 2
+        half := n / 2
+        i = 0
+        while i < half:
+            k := int_key(n + i)
+            m.insert(k, Record(n + i, (i * 11 + r) % 1000, 3, tags[(i + 3) % 16]))
+            i = i + 1
+        mut round_sum := 0
+        for _, rec in m:
+            round_sum = round_sum + rec.id * 3 + rec.score * 5 + rec.count * 7 + rec.tag.len()
+        checksum = checksum + round_sum + misses + m.len()
+        r = r + 1
+    return checksum
+
+fn run_string_struct(n: Int, rounds: Int) -> Int:
+    tags := make_tags()
+    mut keys: List[String] := []
+    mut i := 0
+    total_keys := 2 * n
+    while i < total_keys:
+        keys.push("svc-" + int_key(i).to_string() + "-item")
+        i = i + 1
+    mut checksum := 0
+    mut r := 0
+    while r < rounds:
+        mut m: Map[String, Record] := {}
+        i = 0
+        while i < n:
+            k := keys[i]
+            m.insert(k, Record(i, (i * 7 + r) % 1000, 1, tags[i % 16]))
+            i = i + 1
+        mut misses := 0
+        i = 0
+        while i < n:
+            k := keys[i]
+            if let rec = m.get(k):
+                m.insert(k, Record(rec.id, rec.score + (i % 7) + 1, rec.count + 1, tags[(i + r) % 16]))
+            if not m.contains_key(keys[n + i]):
+                misses = misses + 1
+            i = i + 1
+        i = 0
+        while i < n:
+            m.remove(keys[i])
+            i = i + 2
+        half := n / 2
+        i = 0
+        while i < half:
+            k := keys[n + i]
+            m.insert(k, Record(n + i, (i * 11 + r) % 1000, 3, tags[(i + 3) % 16]))
+            i = i + 1
+        mut round_sum := 0
+        for _, rec in m:
+            round_sum = round_sum + rec.id * 3 + rec.score * 5 + rec.count * 7 + rec.tag.len()
+        checksum = checksum + round_sum + misses + m.len()
+        r = r + 1
+    return checksum
+
+fn main() -> Int:
+    flavor := arg_text(1, "int_struct")
+    n := arg_int(2, 100000)
+    rounds := arg_int(3, 4)
+    mut checksum := 0
+    if flavor == "string_struct":
+        checksum = run_string_struct(n, rounds)
+    else:
+        checksum = run_int_struct(n, rounds)
+    print("map_churn flavor={flavor} keys={n} rounds={rounds}")
+    print("checksum={checksum}")
+    return 0

@@ -100,13 +100,17 @@ fn gzip_parse_header_at(data: Bytes, base: Int) -> Int!:
     return pos
 
 fn gzip_compress_result(data: Bytes) -> Bytes!:
-    out := bytes.buffer_with_capacity(10 + data.len() + 5 + 8)
-    defer out.free()
-    gzip_write_header(out)!
-    out.write(deflate.deflate(data)!)!
-    gzip_write_u32_le(out, checksum.crc32(data))!
-    gzip_write_u32_le(out, bits.mask32(data.len()))!
-    return out.bytes()
+    deflated := deflate.deflate(data)!
+    out := bytes.buffer_with_capacity(18 + deflated.len())
+    errdefer out.free()
+    # fixed 10-byte RFC 1952 header: 1f 8b 08 00 00 00 00 00 | 00 ff
+    out.write_word(559903, 8)
+    out.write_word(65280, 2)
+    out.write(deflated)!
+    crc := bits.mask32(checksum.crc32(data))
+    isize := bits.mask32(data.len())
+    out.write_word(bit_or(crc, bit_shl(isize, 32)), 8)
+    return out.take_bytes()
 
 # compress bytes into a gzip stream.
 pub fn compress(data: Bytes) -> Bytes:
@@ -124,20 +128,38 @@ pub fn decompress(data: Bytes) -> Bytes!:
 ## untrusted input (an upload, a `Content-Encoding: gzip` body) to bound the
 ## damage a decompression bomb can do.
 pub fn decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
-    if data.len() < 18:
+    n := data.len()
+    if n < 18:
         fail gzip_invalid()
-    out := bytes.buffer()
+    # fast zero-copy path for the common single-member gzip stream
+    start0 := gzip_parse_header_at(data, 0)!
+    res0 := inflate.inflate_with_end_bounded(data, start0, max_output)!
+    payload0 := res0.payload
+    trailer0 := res0.next_pos
+    if trailer0 + 8 > n:
+        fail "gzip: truncated trailer"
+    expected_crc0 := bytes.read_word(data, trailer0, 4)
+    expected_len0 := bytes.read_word(data, trailer0 + 4, 4)
+    if bits.mask32(payload0.len()) != expected_len0:
+        fail "gzip: length trailer mismatch"
+    if checksum.crc32(payload0) != expected_crc0:
+        fail "gzip: crc mismatch"
+    mut pos := trailer0 + 8
+    if pos == n:
+        return payload0
+
+    out := bytes.buffer_with_capacity(payload0.len() * 2)
     errdefer out.free()
-    mut pos := 0
-    while pos < data.len():
+    out.write(payload0)!
+    while pos < n:
         start := gzip_parse_header_at(data, pos)!
         result := inflate.inflate_with_end_bounded(data, start, max_output - out.len())!
         payload := result.payload
         trailer := result.next_pos
-        if trailer + 8 > data.len():
+        if trailer + 8 > n:
             fail "gzip: truncated trailer"
-        expected_crc := gzip_read_u32_le_at(data, trailer)!
-        expected_len := gzip_read_u32_le_at(data, trailer + 4)!
+        expected_crc := bytes.read_word(data, trailer, 4)
+        expected_len := bytes.read_word(data, trailer + 4, 4)
         if bits.mask32(payload.len()) != expected_len:
             fail "gzip: length trailer mismatch"
         if checksum.crc32(payload) != expected_crc:

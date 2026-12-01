@@ -54,14 +54,23 @@ fn path_is_ambiguous(path: String) -> Bool:
 fn upstream_path(path: String, query: String, skip_segments: Int) -> String:
     mut target := path
     if skip_segments > 0:
-        parts := path.split("/")
-        target = ""
-        mut i := skip_segments
-        while i < parts.len():
-            target = target + "/" + parts[i]
-            i += 1
-        if target == "" or path.ends_with("/"):
-            target = target + "/"
+        n := path.len()
+        mut skipped := 0
+        mut pos := 0
+        while pos < n and skipped < skip_segments:
+            while pos < n and ord(path[pos]) == 47:
+                pos += 1
+            if pos >= n:
+                break
+            while pos < n and ord(path[pos]) != 47:
+                pos += 1
+            skipped += 1
+        if pos >= n:
+            target = "/"
+        else:
+            target = path.substring(pos, n)
+            if ord(target[0]) != 47:
+                target = "/" + target
     if query != "":
         return target + "?" + query
     return target
@@ -75,16 +84,22 @@ fn count_segments(prefix: String) -> Int:
 
 fn outbound_headers(req: web.Request, scheme: String, trust_forwarded_for: Bool) -> Map[String, String]:
     fields := req.raw.header_fields()
-    mut named: List[String] := []
-    if fields.contains_key("connection"):
-        named = connection_tokens(fields["connection"])
     mut out: Map[String, String] := {}
-    for name, val in fields:
-        if is_hop_by_hop(name) or is_gateway_owned(name) or named.contains(name):
-            continue
-        if name == "host" or name == "content-length" or name.starts_with(":"):
-            continue
-        out.insert(name, val)
+    if fields.contains_key("connection"):
+        named := connection_tokens(fields["connection"])
+        for name, val in fields:
+            if is_hop_by_hop(name) or is_gateway_owned(name) or named.contains(name):
+                continue
+            if name == "host" or name == "content-length" or name.starts_with(":"):
+                continue
+            out.insert(name, val)
+    else:
+        for name, val in fields:
+            if is_hop_by_hop(name) or is_gateway_owned(name):
+                continue
+            if name == "host" or name == "content-length" or name.starts_with(":"):
+                continue
+            out.insert(name, val)
     if fields.contains_key("host"):
         out.insert("x-forwarded-host", fields["host"])
     out.insert("x-forwarded-proto", scheme)
@@ -99,25 +114,33 @@ fn outbound_headers(req: web.Request, scheme: String, trust_forwarded_for: Bool)
 
 # what crosses back from an upstream's answer: its headers, minus those about the
 # connection. a body read whole gets its length from the server that sends it.
-fn relayed_headers(answer: http.OpenResponse, keep_length: Bool) -> Map[String, String]:
-    mut named: List[String] := []
-    for name, val in answer.headers:
-        if name.to_lower() == "connection":
-            named = connection_tokens(val)
-    mut headers: Map[String, String] := {}
-    for name, val in answer.headers:
-        lower := name.to_lower()
-        # the cookies travel in set_cookie_headers, and the map repeats the last
-        if is_hop_by_hop(lower) or named.contains(lower) or lower == "set-cookie":
+fn relayed_raw_headers(answer: http.OpenResponse, keep_length: Bool) -> List[http.HeaderField]:
+    mut out: List[http.HeaderField] := []
+    mut conn_val := ""
+    for item in answer.raw_headers:
+        lower := item.name.to_lower()
+        if lower == "connection":
+            conn_val = item.value
+            continue
+        # content-type and set-cookie travel in their dedicated fields.
+        if is_hop_by_hop(lower) or lower == "set-cookie" or lower == "content-type":
             continue
         if lower == "content-length" and not keep_length:
             continue
-        headers.insert(name, val)
-    return headers
+        out.push(item)
+    if conn_val != "":
+        named := connection_tokens(conn_val)
+        mut filtered: List[http.HeaderField] := []
+        for item in out:
+            if not named.contains(item.name.to_lower()):
+                filtered.push(item)
+        return filtered
+    return out
 
 fn relayed_head(answer: http.OpenResponse, body: Bytes, keep_length: Bool) -> http.HttpResponse:
+    empty_headers: Map[String, String] := {}
     no_trailers: Map[String, String] := {}
-    return http.HttpResponse(answer.status, answer.content_type, relayed_headers(answer, keep_length), body, answer.set_cookie_headers, no_trailers)
+    return http.HttpResponse(answer.status, answer.content_type, empty_headers, body, answer.set_cookie_headers, no_trailers, relayed_raw_headers(answer, keep_length))
 
 # copy an upstream's body to the client as it arrives, ending once a shutdown has
 # used up its grace for streams.
@@ -213,13 +236,47 @@ impl Forwarder:
         if tunnel.wants_websocket(req):
             return self.upgrade(target, headers)
         n := self.pool.upstreams.len()
-        mut tried: List[Bool] := []
-        for i in 0..n:
-            tried.push(false)
         mut attempts := 1
         if can_repeat(method):
             attempts = self.route.retries + 1
-        mut last := http.response(503).text_body("no upstream available")
+        if n <= 62:
+            mut tried_mask := 0
+            mut last: http.HttpResponse? := none
+            for attempt in 0..attempts:
+                index := self.pool.pick_mask(tried_mask)
+                if index < 0:
+                    break
+                tried_mask = bit_or(tried_mask, bit_shl(1, index))
+                chosen := self.pool.upstreams[index]
+                instruments := self.instruments[index]
+                if attempt > 0:
+                    metrics.counter("gateway_retries_total").labels(["route", self.route.name]).inc()
+                started := time.mono_millis()
+                outbound := http.ClientRequest(method, chosen.host, chosen.port, target, headers, req.raw.body, chosen.use_tls, self.route.timeout_ms, 0, 0)
+                opened := self.client.open(outbound)
+                if opened.is_err:
+                    chosen.breaker.failure()
+                    record(instruments.error, instruments.duration, started)
+                    last = failure_response(opened.err)
+                elif upstream_failed(opened.ok.status):
+                    chosen.breaker.failure()
+                    record(instruments.failed, instruments.duration, started)
+                    last = read_whole(opened.ok, method)
+                else:
+                    chosen.breaker.success()
+                    record(instruments.ok, instruments.duration, started)
+                    answer := opened.ok
+                    if answer.content_length >= 0 and answer.content_length <= READ_WHOLE_BYTES or method == "HEAD":
+                        return read_whole(answer, method)
+                    return relay_as_it_comes(answer)
+            if let resp = last:
+                return resp
+            return http.response(503).text_body("no upstream available")
+
+        mut tried: List[Bool] := []
+        for i in 0..n:
+            tried.push(false)
+        mut last: http.HttpResponse? := none
         for attempt in 0..attempts:
             index := self.pool.pick(tried)
             if index < 0:
@@ -247,7 +304,9 @@ impl Forwarder:
                 if answer.content_length >= 0 and answer.content_length <= READ_WHOLE_BYTES or method == "HEAD":
                     return read_whole(answer, method)
                 return relay_as_it_comes(answer)
-        return last
+        if let resp = last:
+            return resp
+        return http.response(503).text_body("no upstream available")
 
     # a websocket upgrade goes to one upstream through a tunnel: it can't be
     # retried once bytes flow, so a failure here is the client's to retry.

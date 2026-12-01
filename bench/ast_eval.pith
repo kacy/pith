@@ -1,0 +1,190 @@
+# ast_eval — recursive enum AST construction, simplification and evaluation.
+#
+# builds a deep expression tree using a recursive enum, runs a constant-folding
+# and algebraic-simplification rewrite pass that allocates new nodes and reuses
+# surviving subtrees, counts nodes, and evaluates across multiple environments.
+# exercises recursive enum allocation, pattern matching, and refcount drop
+# cascades.
+#
+# usage: ast_eval <depth> <rounds>
+
+MOD := 1000000007
+
+enum Expr:
+    Lit(Int)
+    Var(Int)
+    Neg(Expr)
+    Add(Expr, Expr)
+    Sub(Expr, Expr)
+    Mul(Expr, Expr)
+    Cond(Expr, Expr, Expr)
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn build_expr(depth: Int, seed: Int) -> Expr:
+    if depth <= 0:
+        if seed % 3 == 0:
+            return Expr.Var(seed % 4)
+        if seed % 5 == 0:
+            return Expr.Lit(0)
+        if seed % 7 == 0:
+            return Expr.Lit(1)
+        return Expr.Lit((seed % 23) - 11)
+    s1 := (seed * 1103515245 + 12345) % 2147483647
+    s2 := (s1 * 1103515245 + 12345) % 2147483647
+    kind := seed % 10
+    if kind == 0:
+        return Expr.Neg(build_expr(depth - 1, s1))
+    if kind <= 3:
+        return Expr.Add(build_expr(depth - 1, s1), build_expr(depth - 1, s2))
+    if kind <= 5:
+        return Expr.Sub(build_expr(depth - 1, s1), build_expr(depth - 1, s2))
+    if kind <= 8:
+        return Expr.Mul(build_expr(depth - 1, s1), build_expr(depth - 1, s2))
+    s3 := (s2 * 1103515245 + 12345) % 2147483647
+    mut cond_depth := depth - 2
+    if cond_depth < 0:
+        cond_depth = 0
+    return Expr.Cond(build_expr(cond_depth, s1), build_expr(depth - 1, s2), build_expr(depth - 1, s3))
+
+fn simplify_neg(inner: Expr) -> Expr:
+    s := simplify(inner)
+    match s:
+        Expr.Lit(v) => return Expr.Lit(-v)
+        Expr.Neg(x) => return x
+        _ => return Expr.Neg(s)
+
+fn simplify_add(l: Expr, r: Expr) -> Expr:
+    sl := simplify(l)
+    sr := simplify(r)
+    match sl:
+        Expr.Lit(a) =>
+            match sr:
+                Expr.Lit(b) => return Expr.Lit((a + b) % MOD)
+                _ =>
+                    if a == 0:
+                        return sr
+                    return Expr.Add(sl, sr)
+        _ =>
+            match sr:
+                Expr.Lit(b) =>
+                    if b == 0:
+                        return sl
+                    return Expr.Add(sl, sr)
+                _ => return Expr.Add(sl, sr)
+
+fn simplify_sub(l: Expr, r: Expr) -> Expr:
+    sl := simplify(l)
+    sr := simplify(r)
+    match sl:
+        Expr.Lit(a) =>
+            match sr:
+                Expr.Lit(b) => return Expr.Lit((a - b) % MOD)
+                _ => return Expr.Sub(sl, sr)
+        _ =>
+            match sr:
+                Expr.Lit(b) =>
+                    if b == 0:
+                        return sl
+                    return Expr.Sub(sl, sr)
+                _ => return Expr.Sub(sl, sr)
+
+fn simplify_mul(l: Expr, r: Expr) -> Expr:
+    sl := simplify(l)
+    sr := simplify(r)
+    match sl:
+        Expr.Lit(a) =>
+            match sr:
+                Expr.Lit(b) => return Expr.Lit((a * b) % MOD)
+                _ =>
+                    if a == 0:
+                        return Expr.Lit(0)
+                    if a == 1:
+                        return sr
+                    return Expr.Mul(sl, sr)
+        _ =>
+            match sr:
+                Expr.Lit(b) =>
+                    if b == 0:
+                        return Expr.Lit(0)
+                    if b == 1:
+                        return sl
+                    return Expr.Mul(sl, sr)
+                _ => return Expr.Mul(sl, sr)
+
+fn simplify_cond(c: Expr, t: Expr, f: Expr) -> Expr:
+    sc := simplify(c)
+    st := simplify(t)
+    sf := simplify(f)
+    match sc:
+        Expr.Lit(cv) =>
+            if cv > 0:
+                return st
+            return sf
+        _ => return Expr.Cond(sc, st, sf)
+
+fn simplify(e: Expr) -> Expr:
+    match e:
+        Expr.Lit(v) => return e
+        Expr.Var(idx) => return e
+        Expr.Neg(inner) => return simplify_neg(inner)
+        Expr.Add(l, r) => return simplify_add(l, r)
+        Expr.Sub(l, r) => return simplify_sub(l, r)
+        Expr.Mul(l, r) => return simplify_mul(l, r)
+        Expr.Cond(c, t, f) => return simplify_cond(c, t, f)
+
+fn count_nodes(e: Expr) -> Int:
+    match e:
+        Expr.Lit(_) => return 1
+        Expr.Var(_) => return 1
+        Expr.Neg(inner) => return 1 + count_nodes(inner)
+        Expr.Add(l, r) => return 1 + count_nodes(l) + count_nodes(r)
+        Expr.Sub(l, r) => return 1 + count_nodes(l) + count_nodes(r)
+        Expr.Mul(l, r) => return 1 + count_nodes(l) + count_nodes(r)
+        Expr.Cond(c, t, f) => return 1 + count_nodes(c) + count_nodes(t) + count_nodes(f)
+
+fn eval(e: Expr, v0: Int, v1: Int, v2: Int, v3: Int) -> Int:
+    match e:
+        Expr.Lit(v) => return v
+        Expr.Var(idx) =>
+            if idx == 0:
+                return v0
+            if idx == 1:
+                return v1
+            if idx == 2:
+                return v2
+            return v3
+        Expr.Neg(inner) => return -eval(inner, v0, v1, v2, v3)
+        Expr.Add(l, r) => return (eval(l, v0, v1, v2, v3) + eval(r, v0, v1, v2, v3)) % MOD
+        Expr.Sub(l, r) => return (eval(l, v0, v1, v2, v3) - eval(r, v0, v1, v2, v3)) % MOD
+        Expr.Mul(l, r) => return (eval(l, v0, v1, v2, v3) * eval(r, v0, v1, v2, v3)) % MOD
+        Expr.Cond(c, t, f) =>
+            if eval(c, v0, v1, v2, v3) > 0:
+                return eval(t, v0, v1, v2, v3)
+            return eval(f, v0, v1, v2, v3)
+
+fn main() -> Int:
+    depth := arg_int(1, 12)
+    rounds := arg_int(2, 200)
+    mut total_nodes := 0
+    mut checksum := 0
+    mut r := 0
+    while r < rounds:
+        raw := build_expr(depth, r * 97 + 17)
+        opt := simplify(raw)
+        total_nodes = total_nodes + count_nodes(opt)
+        mut e := 0
+        while e < 8:
+            v := eval(opt, e - 3, e * 2 - 5, (e * 7) % 11 - 4, (r % 9) - 4)
+            checksum = (checksum + v) % MOD
+            e = e + 1
+        r = r + 1
+    print("ast_eval depth={depth} rounds={rounds} nodes={total_nodes}")
+    print("checksum={checksum}")
+    return 0

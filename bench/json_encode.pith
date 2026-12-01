@@ -1,0 +1,147 @@
+# json_encode — structured JSON serialization benchmark.
+#
+# encodes a batch of 32 realistic OrderEvent structs (including strings with
+# quotes, backslashes and newlines that require escaping, booleans, ints and
+# int arrays) into a JSON array across two modes:
+#
+#   writer  direct streaming ByteBuffer encoding via std.json.write_*_bytes
+#   dom     dynamic JSON arena tree construction (make_object/make_array) +
+#           json.encode_bytes inside a checkpoint/restore frame
+#
+# usage: json_encode <writer|dom> <rounds>
+
+import std.bytes as bytes
+import std.json as json
+
+struct OrderEvent:
+    active: Bool
+    buckets: List[Int]
+    id: Int
+    latency_us: Int
+    message: String
+    region: String
+    service: String
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn make_batch() -> List[OrderEvent]:
+    services := ["gateway", "ledger", "billing", "catalog"]
+    regions := ["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"]
+    nl := chr(10)
+    qt := chr(34)
+    bs := chr(92)
+    messages := [
+        "request completed cleanly",
+        "retried upstream " + qt + "node-2" + qt + " after timeout",
+        "path C:" + bs + "logs" + bs + "api" + nl + "line 2",
+        "cache hit ratio nominal for shard 7"
+    ]
+    mut batch: List[OrderEvent] := []
+    mut i := 0
+    while i < 32:
+        b := [10 + i, 25 + i * 2, 100 + i * 5, 500 + i * 11]
+        batch.push(OrderEvent(
+            i % 3 != 0,
+            b,
+            10000 + i,
+            120 + (i * 37) % 900,
+            messages[i % 4],
+            regions[i % 4],
+            services[i % 4]
+        ))
+        i = i + 1
+    return batch
+
+fn hash_bytes(data: Bytes) -> Int:
+    mut h := 1469598103
+    mut i := 0
+    n := data.len()
+    while i < n:
+        h = (h * 131 + data[i]) % 1000000007
+        i = i + 1
+    return h
+
+fn encode_writer_round(batch: List[OrderEvent]) -> Bytes!:
+    out := bytes.buffer()
+    json.write_array_start_bytes(out)!
+    mut i := 0
+    n := batch.len()
+    while i < n:
+        if i > 0:
+            out.write_byte(44)!
+        ev := batch[i]
+        json.write_object_start_bytes(out)!
+        mut first := true
+        first = json.write_object_bool_field_bytes(out, first, "active", ev.active)!
+        first = json.write_object_int_array_field_bytes(out, first, "buckets", ev.buckets)!
+        first = json.write_object_int_field_bytes(out, first, "id", ev.id)!
+        first = json.write_object_int_field_bytes(out, first, "latency_us", ev.latency_us)!
+        first = json.write_object_string_field_bytes(out, first, "message", ev.message)!
+        first = json.write_object_string_field_bytes(out, first, "region", ev.region)!
+        first = json.write_object_string_field_bytes(out, first, "service", ev.service)!
+        json.write_object_end_bytes(out)!
+        i = i + 1
+    json.write_array_end_bytes(out)!
+    return out.bytes()
+
+fn encode_dom_round(batch: List[OrderEvent]) -> Bytes!:
+    mark := json.checkpoint()
+    arr := json.make_array()
+    mut i := 0
+    n := batch.len()
+    while i < n:
+        ev := batch[i]
+        obj := json.make_object()
+        json.object_set(obj, "active", json.make_bool(ev.active))
+        b_arr := json.make_array()
+        mut j := 0
+        while j < ev.buckets.len():
+            json.array_push(b_arr, json.make_int(ev.buckets[j]))
+            j = j + 1
+        json.object_set(obj, "buckets", b_arr)
+        json.object_set(obj, "id", json.make_int(ev.id))
+        json.object_set(obj, "latency_us", json.make_int(ev.latency_us))
+        json.object_set(obj, "message", json.make_string(ev.message))
+        json.object_set(obj, "region", json.make_string(ev.region))
+        json.object_set(obj, "service", json.make_string(ev.service))
+        json.array_push(arr, obj)
+        i = i + 1
+    raw := json.encode_bytes(arr)!
+    json.restore(mark)
+    return raw
+
+fn main() -> Int!:
+    mode := arg_text(1, "writer")
+    rounds := arg_int(2, 20000)
+    batch := make_batch()
+    mut total_bytes := 0
+    mut first_hash := 0
+    mut sample_sum := 0
+    mut r := 0
+    while r < rounds:
+        mut raw := bytes.empty()
+        if mode == "dom":
+            raw = encode_dom_round(batch)!
+        else:
+            raw = encode_writer_round(batch)!
+        n := raw.len()
+        total_bytes = total_bytes + n
+        if r == 0:
+            first_hash = hash_bytes(raw)
+        sample_sum = sample_sum + raw[0] + raw[n / 2] + raw[n - 1]
+        r = r + 1
+    print("json_encode mode={mode} rounds={rounds} bytes={total_bytes}")
+    print("checksum={first_hash}:{total_bytes}:{sample_sum}")
+    return 0

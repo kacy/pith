@@ -1,0 +1,151 @@
+# regex_match — regular expression matching, captures, search and replace.
+#
+# exercises std.regex (pure-pith Pike VM) across two workloads:
+#
+#   logs    256 realistic HTTP access log lines scanned across `rounds` rounds
+#           with alternation (is_match), 4-group captures, and find_all
+#   search  16 KB mixed text corpus scanned for email addresses (find_all),
+#           linear-time backtracking-trap matching (a?^20 a^20), and
+#           replace_all token redaction
+#
+# usage: regex_match <logs|search> <rounds>
+
+import std.regex as regex
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn hex8(v: Int) -> String:
+    digits := "0123456789abcdef"
+    mut out := ""
+    mut x := v
+    mut i := 0
+    while i < 8:
+        d := x % 16
+        out = digits.substring(d, d + 1) + out
+        x = x / 16
+        i = i + 1
+    return out
+
+fn make_log_lines() -> List[String]:
+    levels := ["INFO", "INFO", "WARN", "INFO", "ERROR", "INFO", "DEBUG", "CRITICAL"]
+    methods := ["GET", "POST", "PUT", "DELETE"]
+    paths := ["/api/v1/items/42", "/api/v1/orders/99", "/health", "/auth/token"]
+    codes := [200, 201, 404, 502, 200]
+    mut lines: List[String] := []
+    mut i := 0
+    while i < 256:
+        mm := 10 + (i % 50)
+        ss := 10 + ((i * 7) % 50)
+        id := hex8(1000000 + i * 7919)
+        line := "2026-12-01T12:" + mm.to_string() + ":" + ss.to_string() + "Z " + levels[i % 8] + " req-" + id + " " + methods[i % 4] + " " + paths[i % 4] + " status=" + codes[i % 5].to_string() + " ms=" + ((i * 13 + 5) % 450).to_string() + " user=u" + (1000 + i).to_string()
+        lines.push(line)
+        i = i + 1
+    return lines
+
+fn run_logs(rounds: Int) -> Int!:
+    lines := make_log_lines()
+    re_level := regex.compile("ERROR|WARN|CRITICAL")!
+    re_req := regex.compile("([A-Z]+) (/[^ ]+) status=([0-9]+) ms=([0-9]+)")!
+    re_id := regex.compile("req-[0-9a-f]{{8}}")!
+
+    mut matched_levels := 0
+    mut cap_sum := 0
+    mut id_sum := 0
+    mut r := 0
+    while r < rounds:
+        mut i := 0
+        while i < lines.len():
+            line := lines[i]
+            if re_level.is_match(line):
+                matched_levels = matched_levels + 1
+            if let caps = re_req.captures(line):
+                cap_sum = cap_sum + caps[1].len() + caps[2].len() + caps[3].len() + caps[4].len()
+            ids := re_id.find_all(line)
+            mut j := 0
+            while j < ids.len():
+                m := ids[j]
+                id_sum = id_sum + m.start + m.stop
+                j = j + 1
+            i = i + 1
+        r = r + 1
+    return (matched_levels * 7 + cap_sum * 3 + id_sum) % 1000000007
+
+fn make_corpus() -> String:
+    users := ["alice.smith", "bob_jones", "carol-9", "dave.k"]
+    domains := ["service-1.example.com", "eu.corp.org", "mail.dev.io", "ops.test.net"]
+    mut parts: List[String] := []
+    mut i := 0
+    while i < 128:
+        mut line := "entry " + i.to_string() + " contact=" + users[i % 4] + (i % 10).to_string() + "@" + domains[i % 4]
+        line = line + " token=" + (100000 + i * 37).to_string() + " note=regular service status ok"
+        if i % 3 == 0:
+            line = line + " cc=" + users[(i + 1) % 4] + "@" + domains[(i + 2) % 4]
+        parts.push(line)
+        i = i + 1
+    return parts.join("\n")
+
+fn make_redact_text() -> String:
+    mut parts: List[String] := []
+    mut i := 0
+    while i < 64:
+        parts.push("row=" + i.to_string() + " token=" + (50000 + i * 19).to_string() + " status=ok")
+        i = i + 1
+    return parts.join(" ")
+
+fn run_search(rounds: Int) -> Int!:
+    corpus := make_corpus()
+    redact_text := make_redact_text()
+    re_email := regex.compile("[a-z0-9._-]+@[a-z0-9.-]+\\.[a-z]{{2,4}}")!
+    re_trap := regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa")!
+    re_tok := regex.compile("token=[0-9]+")!
+    trap_yes := "aaaaaaaaaaaaaaaaaaaa"
+    trap_no := "aaaaaaaaaaaaaaaaaaab"
+
+    mut email_count := 0
+    mut email_span := 0
+    mut trap_hits := 0
+    mut redact_len := 0
+    mut r := 0
+    while r < rounds:
+        emails := re_email.find_all(corpus)
+        email_count = email_count + emails.len()
+        mut i := 0
+        while i < emails.len():
+            m := emails[i]
+            email_span = (email_span + m.start + m.stop) % 1000000007
+            i = i + 1
+        mut t := 0
+        while t < 20:
+            if re_trap.is_match(trap_yes):
+                trap_hits = trap_hits + 1
+            if re_trap.is_match(trap_no):
+                trap_hits = trap_hits + 100
+            t = t + 1
+        replaced := re_tok.replace_all(redact_text, "token=REDACTED")
+        redact_len = redact_len + replaced.len()
+        r = r + 1
+    return (email_count * 13 + email_span + trap_hits * 17 + redact_len) % 1000000007
+
+fn main() -> Int!:
+    mode := arg_text(1, "logs")
+    rounds := arg_int(2, 20)
+    mut checksum := 0
+    if mode == "search":
+        checksum = run_search(rounds)!
+    else:
+        checksum = run_logs(rounds)!
+    print("regex_match mode={mode} rounds={rounds}")
+    print("checksum={checksum}")
+    return 0

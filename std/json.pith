@@ -149,8 +149,8 @@ impl JsonKind:
 # the flat arena when no nested container of the same kind intervenes and
 # spilling to scratch stacks only when nesting interleaves them. Nodes created
 # dynamically via make_array()/make_object() or mutated after parsing via
-# array_push()/object_set() carry `start == -1` and store their dynamic list
-# in the `*_overrides` maps keyed by their array/object index.
+# array_push()/object_set() carry `start < 0` encoding their slot `-1 - start`
+# in the recycled dynamic lists (`dyn_arrays`, `dyn_obj_keys`, `dyn_obj_vals`).
 #
 # Ids are dense except where a reclaim left a gap: each run of consecutive ids
 # is a segment, the id of its first node and the slot that node sits in.
@@ -165,7 +165,9 @@ struct JsonPool:
     array_flat_marks: List[Int]
     flat_arr_items: List[Int]
     scratch_arr_items: List[Int]
-    array_overrides: Map[Int, List[Int]]
+    dyn_arrays: List[List[Int]]
+    dyn_arr_next: Int
+    free_arr_slots: List[Int]
 
     object_starts: List[Int]
     object_lens: List[Int]
@@ -174,8 +176,10 @@ struct JsonPool:
     flat_obj_vals: List[Int]
     scratch_obj_keys: List[String]
     scratch_obj_vals: List[Int]
-    object_key_overrides: Map[Int, List[String]]
-    object_val_overrides: Map[Int, List[Int]]
+    dyn_obj_keys: List[List[String]]
+    dyn_obj_vals: List[List[Int]]
+    dyn_obj_next: Int
+    free_obj_slots: List[Int]
 
     segment_ids: List[Int]
     segment_slots: List[Int]
@@ -199,7 +203,8 @@ fn new_json_pool() -> JsonPool:
     mut arr_marks: List[Int] := []
     mut flat_arr: List[Int] := []
     mut scratch_arr: List[Int] := []
-    mut arr_ovr: Map[Int, List[Int]] := {}
+    mut dyn_arrs: List[List[Int]] := []
+    mut free_arrs: List[Int] := []
     mut obj_starts: List[Int] := []
     mut obj_lens: List[Int] := []
     mut obj_marks: List[Int] := []
@@ -207,8 +212,9 @@ fn new_json_pool() -> JsonPool:
     mut flat_vals: List[Int] := []
     mut scratch_keys: List[String] := []
     mut scratch_vals: List[Int] := []
-    mut obj_k_ovr: Map[Int, List[String]] := {}
-    mut obj_v_ovr: Map[Int, List[Int]] := {}
+    mut dyn_okeys: List[List[String]] := []
+    mut dyn_ovals: List[List[Int]] := []
+    mut free_objs: List[Int] := []
     mut seg_ids: List[Int] := []
     mut seg_slots: List[Int] := []
     mut kc_hashes: List[Int] := []
@@ -228,7 +234,9 @@ fn new_json_pool() -> JsonPool:
         arr_marks,
         flat_arr,
         scratch_arr,
-        arr_ovr,
+        dyn_arrs,
+        0,
+        free_arrs,
         obj_starts,
         obj_lens,
         obj_marks,
@@ -236,8 +244,10 @@ fn new_json_pool() -> JsonPool:
         flat_vals,
         scratch_keys,
         scratch_vals,
-        obj_k_ovr,
-        obj_v_ovr,
+        dyn_okeys,
+        dyn_ovals,
+        0,
+        free_objs,
         seg_ids,
         seg_slots,
         0,
@@ -302,13 +312,44 @@ fn new_flat_array_node_in(pool: JsonPool) -> Int:
     pool.array_flat_marks.push(pool.flat_arr_items.len())
     return new_node_in(pool, JsonKind.Array, idx)
 
+fn alloc_dyn_arr_slot_in(pool: JsonPool) -> Int:
+    flen := pool.free_arr_slots.len()
+    if flen > 0:
+        slot := pool.free_arr_slots[flen - 1]
+        pool.free_arr_slots.pop()
+        return slot
+    next := pool.dyn_arr_next
+    if next < pool.dyn_arrays.len():
+        pool.dyn_arr_next = next + 1
+        return next
+    mut items: List[Int] := []
+    pool.dyn_arrays.push(items)
+    pool.dyn_arr_next = next + 1
+    return next
+
+fn alloc_dyn_obj_slot_in(pool: JsonPool) -> Int:
+    flen := pool.free_obj_slots.len()
+    if flen > 0:
+        slot := pool.free_obj_slots[flen - 1]
+        pool.free_obj_slots.pop()
+        return slot
+    next := pool.dyn_obj_next
+    if next < pool.dyn_obj_keys.len():
+        pool.dyn_obj_next = next + 1
+        return next
+    mut keys: List[String] := []
+    mut values: List[Int] := []
+    pool.dyn_obj_keys.push(keys)
+    pool.dyn_obj_vals.push(values)
+    pool.dyn_obj_next = next + 1
+    return next
+
 fn new_array_node_in(pool: JsonPool) -> Int:
     idx := pool.array_starts.len()
-    pool.array_starts.push(-1)
+    dyn_slot := alloc_dyn_arr_slot_in(pool)
+    pool.array_starts.push(-1 - dyn_slot)
     pool.array_lens.push(0)
     pool.array_flat_marks.push(pool.flat_arr_items.len())
-    mut items: List[Int] := []
-    pool.array_overrides.insert(idx, items)
     return new_node_in(pool, JsonKind.Array, idx)
 
 fn new_flat_object_node_in(pool: JsonPool) -> Int:
@@ -320,13 +361,10 @@ fn new_flat_object_node_in(pool: JsonPool) -> Int:
 
 fn new_object_node_in(pool: JsonPool) -> Int:
     idx := pool.object_starts.len()
-    pool.object_starts.push(-1)
+    dyn_slot := alloc_dyn_obj_slot_in(pool)
+    pool.object_starts.push(-1 - dyn_slot)
     pool.object_lens.push(0)
     pool.object_flat_marks.push(pool.flat_obj_keys.len())
-    mut keys: List[String] := []
-    mut values: List[Int] := []
-    pool.object_key_overrides.insert(idx, keys)
-    pool.object_val_overrides.insert(idx, values)
     return new_node_in(pool, JsonKind.Object, idx)
 
 fn new_bool_node_in(pool: JsonPool, value: Bool) -> Int:
@@ -372,37 +410,37 @@ fn node_slot_in(pool: JsonPool, handle: Int) -> Int:
 fn promote_array_to_dynamic_in(pool: JsonPool, index: Int) -> List[Int]:
     start := pool.array_starts[index]
     if start < 0:
-        return pool.array_overrides[index]
+        return pool.dyn_arrays[-1 - start]
     count := pool.array_lens[index]
     flat := pool.flat_arr_items
-    mut items: List[Int] := []
+    dyn_slot := alloc_dyn_arr_slot_in(pool)
+    items := pool.dyn_arrays[dyn_slot]
     mut i := 0
     while i < count:
         items.push(flat[start + i])
         i += 1
-    pool.array_starts[index] = -1
+    pool.array_starts[index] = -1 - dyn_slot
     pool.array_lens[index] = 0
-    pool.array_overrides.insert(index, items)
     return items
 
-fn promote_object_to_dynamic_in(pool: JsonPool, index: Int):
+fn promote_object_to_dynamic_in(pool: JsonPool, index: Int) -> Int:
     start := pool.object_starts[index]
     if start < 0:
-        return
+        return -1 - start
     count := pool.object_lens[index]
     flat_keys := pool.flat_obj_keys
     flat_vals := pool.flat_obj_vals
-    mut keys: List[String] := []
-    mut values: List[Int] := []
+    dyn_slot := alloc_dyn_obj_slot_in(pool)
+    keys := pool.dyn_obj_keys[dyn_slot]
+    values := pool.dyn_obj_vals[dyn_slot]
     mut i := 0
     while i < count:
         keys.push(flat_keys[start + i])
         values.push(flat_vals[start + i])
         i += 1
-    pool.object_starts[index] = -1
+    pool.object_starts[index] = -1 - dyn_slot
     pool.object_lens[index] = 0
-    pool.object_key_overrides.insert(index, keys)
-    pool.object_val_overrides.insert(index, values)
+    return dyn_slot
 
 # Sets a key-value pair on an object node; ignored on any other handle.
 fn set_object_property(handle: Int, key: String, value: Int):
@@ -411,10 +449,10 @@ fn set_object_property(handle: Int, key: String, value: Int):
     if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return
     index := pool.node_payloads[slot]
-    if pool.object_starts[index] >= 0:
-        promote_object_to_dynamic_in(pool, index)
-    pool.object_key_overrides[index].push(key)
-    pool.object_val_overrides[index].push(value)
+    start := pool.object_starts[index]
+    dyn_slot := if start < 0: -1 - start else: promote_object_to_dynamic_in(pool, index)
+    pool.dyn_obj_keys[dyn_slot].push(key)
+    pool.dyn_obj_vals[dyn_slot].push(value)
 
 # Appends a value to an array node; ignored on any other handle.
 fn push_array_element(handle: Int, value: Int):
@@ -1901,17 +1939,38 @@ fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
         return
     if cut == 0:
         # Fast full-reset path (the common case when closing a top-level scope
-        # or finishing a typed decode): O(1) clears instead of per-element pops.
+        # or finishing a typed decode): O(1) clears and recycled dynamic lists.
         pool.node_strings.clear()
-        if not pool.array_overrides.is_empty():
-            pool.array_overrides.clear()
+        if pool.dyn_arr_next > 0:
+            while pool.dyn_arrays.len() > 256:
+                pool.dyn_arrays.pop()
+            mut lim := pool.dyn_arr_next
+            if lim > pool.dyn_arrays.len():
+                lim = pool.dyn_arrays.len()
+            mut i := 0
+            while i < lim:
+                pool.dyn_arrays[i].clear()
+                i += 1
+            pool.dyn_arr_next = 0
+            pool.free_arr_slots.clear()
         pool.flat_arr_items.clear()
         pool.array_starts.clear()
         pool.array_lens.clear()
         pool.array_flat_marks.clear()
-        if not pool.object_key_overrides.is_empty():
-            pool.object_key_overrides.clear()
-            pool.object_val_overrides.clear()
+        if pool.dyn_obj_next > 0:
+            while pool.dyn_obj_keys.len() > 256:
+                pool.dyn_obj_keys.pop()
+                pool.dyn_obj_vals.pop()
+            mut lim := pool.dyn_obj_next
+            if lim > pool.dyn_obj_keys.len():
+                lim = pool.dyn_obj_keys.len()
+            mut i := 0
+            while i < lim:
+                pool.dyn_obj_keys[i].clear()
+                pool.dyn_obj_vals[i].clear()
+                i += 1
+            pool.dyn_obj_next = 0
+            pool.free_obj_slots.clear()
         pool.flat_obj_keys.clear()
         pool.flat_obj_vals.clear()
         pool.object_starts.clear()
@@ -1939,11 +1998,14 @@ fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
         truncate_strings(pool.node_strings, strings_cut)
     if arrays_cut >= 0:
         flat_arr_cut := pool.array_flat_marks[arrays_cut]
-        if not pool.array_overrides.is_empty():
+        if pool.dyn_arr_next > 0:
             mut idx := arrays_cut
             while idx < pool.array_starts.len():
-                if pool.array_starts[idx] < 0:
-                    pool.array_overrides.remove(idx)
+                st := pool.array_starts[idx]
+                if st < 0:
+                    dslot := -1 - st
+                    pool.dyn_arrays[dslot].clear()
+                    pool.free_arr_slots.push(dslot)
                 idx += 1
         truncate_ints(pool.flat_arr_items, flat_arr_cut)
         truncate_ints(pool.array_starts, arrays_cut)
@@ -1951,12 +2013,15 @@ fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
         truncate_ints(pool.array_flat_marks, arrays_cut)
     if objects_cut >= 0:
         flat_obj_cut := pool.object_flat_marks[objects_cut]
-        if not pool.object_key_overrides.is_empty():
+        if pool.dyn_obj_next > 0:
             mut idx := objects_cut
             while idx < pool.object_starts.len():
-                if pool.object_starts[idx] < 0:
-                    pool.object_key_overrides.remove(idx)
-                    pool.object_val_overrides.remove(idx)
+                st := pool.object_starts[idx]
+                if st < 0:
+                    dslot := -1 - st
+                    pool.dyn_obj_keys[dslot].clear()
+                    pool.dyn_obj_vals[dslot].clear()
+                    pool.free_obj_slots.push(dslot)
                 idx += 1
         truncate_strings(pool.flat_obj_keys, flat_obj_cut)
         truncate_ints(pool.flat_obj_vals, flat_obj_cut)
@@ -2062,9 +2127,10 @@ fn json_array_len_in(pool: JsonPool, handle: Int) -> Int:
     if slot < 0 or pool.node_kinds[slot] != JsonKind.Array:
         return 0
     index := pool.node_payloads[slot]
-    if pool.array_starts[index] >= 0:
+    start := pool.array_starts[index]
+    if start >= 0:
         return pool.array_lens[index]
-    return pool.array_overrides[index].len()
+    return pool.dyn_arrays[-1 - start].len()
 
 fn json_array_len(handle: Int) -> Int:
     return json_array_len_in(json_pool, handle)
@@ -2085,7 +2151,7 @@ fn json_array_get_in(pool: JsonPool, handle: Int, index: Int) -> Int:
         if index >= pool.array_lens[arr_idx]:
             return -1
         return pool.flat_arr_items[start + index]
-    items := pool.array_overrides[arr_idx]
+    items := pool.dyn_arrays[-1 - start]
     if index >= items.len():
         return -1
     return items[index]
@@ -2112,12 +2178,13 @@ fn json_object_get_in(pool: JsonPool, handle: Int, key: String) -> Int:
                 return pool.flat_obj_vals[start + i]
             i -= 1
         return -1
-    keys := pool.object_key_overrides[index]
+    dyn_slot := -1 - start
+    keys := pool.dyn_obj_keys[dyn_slot]
     # scan from end for latest value (handles duplicate keys from object_set)
     mut i := keys.len() - 1
     while i >= 0:
         if keys[i] == key:
-            return pool.object_val_overrides[index][i]
+            return pool.dyn_obj_vals[dyn_slot][i]
         i -= 1
     return -1
 
@@ -2450,9 +2517,10 @@ pub fn object_member_count(handle: Int) -> Int:
     if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return 0
     index := pool.node_payloads[slot]
-    if pool.object_starts[index] >= 0:
+    start := pool.object_starts[index]
+    if start >= 0:
         return pool.object_lens[index]
-    return pool.object_key_overrides[index].len()
+    return pool.dyn_obj_keys[-1 - start].len()
 
 # the key in slot `index` of an object node, in document order; "" past
 # the end. object_get on that key reads the value the accessors read,
@@ -2470,7 +2538,7 @@ pub fn object_member_key(handle: Int, index: Int) -> String:
         if index >= pool.object_lens[obj_idx]:
             return ""
         return pool.flat_obj_keys[start + index]
-    keys := pool.object_key_overrides[obj_idx]
+    keys := pool.dyn_obj_keys[-1 - start]
     if index >= keys.len():
         return ""
     return keys[index]
@@ -2581,7 +2649,7 @@ fn json_object_keys(handle: Int) -> List[String]:
                 result.push(key)
             i += 1
         return result
-    keys := pool.object_key_overrides[obj_idx]
+    keys := pool.dyn_obj_keys[-1 - start]
     mut i := 0
     while i < keys.len():
         key := keys[i]
@@ -2693,7 +2761,10 @@ fn write_escaped_string(out: StringBuffer, s: String) -> Int!:
             run_start = i + 1
         i += 1
     if i > run_start:
-        total = total + out.write_all(s.substring(run_start, i))!
+        if run_start == 0:
+            total = total + out.write_all(s)!
+        else:
+            total = total + out.write_all(s.substring(run_start, i))!
     total = total + out.write_all("\"")!
     return total
 
@@ -2728,7 +2799,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                 total = total + json_write_in(pool, out, flat[start + i])!
                 i += 1
         else:
-            items := pool.array_overrides[arr_idx]
+            items := pool.dyn_arrays[-1 - start]
             cnt := items.len()
             mut i := 0
             while i < cnt:
@@ -2780,8 +2851,9 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                         emitted += 1
                     i += 1
         else:
-            keys := pool.object_key_overrides[obj_idx]
-            vals := pool.object_val_overrides[obj_idx]
+            dyn_slot := -1 - start
+            keys := pool.dyn_obj_keys[dyn_slot]
+            vals := pool.dyn_obj_vals[dyn_slot]
             cnt := keys.len()
             mut last_idx: Map[String, Int] := {}
             mut has_dups := false
@@ -2831,43 +2903,213 @@ fn json_encode_result(handle: Int) -> String!:
     json_write_in(json_pool, out, handle)!
     return out.string()
 
-# the byte-buffer twin of write_escaped_string, kept in the same shape.
-fn write_escaped_bytes(out: ByteBuffer, s: String) -> Int!:
-    mut total := out.write_byte(34)!
-    mut run_start := 0
+# zero-allocation decimal integer formatting directly into a ByteBuffer.
+# packs up to 8 ASCII digits per write_word call, avoiding Int.to_string().
+fn write_int_bytes(out: ByteBuffer, value: Int) -> Int:
+    if value >= 0:
+        if value < 10:
+            out.write_word(48 + value, 1)
+            return 1
+        if value < 100:
+            d0 := 48 + value / 10
+            d1 := 48 + value % 10
+            out.write_word(bit_or(d0, bit_shl(d1, 8)), 2)
+            return 2
+        if value < 100000000:
+            mut v := value
+            mut w := 0
+            mut cnt := 0
+            while v > 0:
+                w = bit_or(bit_shl(w, 8), 48 + v % 10)
+                v = v / 10
+                cnt += 1
+            out.write_word(w, cnt)
+            return cnt
+        # 9..19 digits: split into up to 3 chunks of <= 8 digits
+        hi := value / 100000000
+        lo := value % 100000000
+        wrote := write_int_bytes(out, hi)
+        mut w := 0
+        mut v := lo
+        mut k := 0
+        while k < 8:
+            w = bit_or(bit_shl(w, 8), 48 + v % 10)
+            v = v / 10
+            k += 1
+        out.write_word(w, 8)
+        return wrote + 8
+    # INT64_MIN cannot be negated without overflow
+    if value == -9223372036854775807 - 1:
+        out.write_string_utf8("-9223372036854775808") catch 0
+        return 20
+    out.write_word(45, 1)
+    return 1 + write_int_bytes(out, 0 - value)
+
+fn write_string_slice_bytes(out: ByteBuffer, s: String, start: Int, end: Int):
+    mut p := start
+    while p + 8 <= end:
+        w := bit_or(
+            bit_or(
+                bit_or(ord(s[p]), bit_shl(ord(s[p + 1]), 8)),
+                bit_or(bit_shl(ord(s[p + 2]), 16), bit_shl(ord(s[p + 3]), 24))
+            ),
+            bit_or(
+                bit_or(bit_shl(ord(s[p + 4]), 32), bit_shl(ord(s[p + 5]), 40)),
+                bit_or(bit_shl(ord(s[p + 6]), 48), bit_shl(ord(s[p + 7]), 56))
+            )
+        )
+        out.write_word(w, 8)
+        p += 8
+    if p < end:
+        mut w := 0
+        mut shift := 0
+        while p < end:
+            w = bit_or(w, bit_shl(ord(s[p]), shift))
+            shift += 8
+            p += 1
+        out.write_word(w, shift / 8)
+
+fn write_json_escape_byte(out: ByteBuffer, b: Int) -> Int:
+    if b == 34:
+        out.write_word(8796, 2)
+        return 2
+    if b == 92:
+        out.write_word(23644, 2)
+        return 2
+    if b == 10:
+        out.write_word(28252, 2)
+        return 2
+    if b == 13:
+        out.write_word(29276, 2)
+        return 2
+    if b == 9:
+        out.write_word(29788, 2)
+        return 2
+    hi := b / 16
+    lo := b % 16
+    h0 := if hi < 10: 48 + hi else: 87 + hi
+    h1 := if lo < 10: 48 + lo else: 87 + lo
+    esc6 := bit_or(808482140, bit_or(bit_shl(h0, 32), bit_shl(h1, 40)))
+    out.write_word(esc6, 6)
+    return 6
+
+# Zero-allocation JSON string escaping into a ByteBuffer with optional leading
+# and trailing ASCII framing. Fast-scans strings with a single <= 92 check for
+# lowercase ASCII and UTF-8 bytes; unescaped strings write in a single memcpy,
+# while escaped strings stream unescaped runs via 8-byte write_word batches
+# without allocating substring temporaries. Returns bytes written or -1 on bad handle.
+fn write_escaped_framed_bytes(
+    out: ByteBuffer,
+    s: String,
+    lead_word: Int,
+    lead_len: Int,
+    trail_word: Int,
+    trail_len: Int
+) -> Int:
+    n := s.len()
     mut i := 0
-    while i < s.len():
+    while i < n:
         b := ord(s[i])
-        if b >= 0 and json_needs_escape(b):
+        if b <= 92 and (b < 32 or b == 34 or b == 92):
+            break
+        i += 1
+    if i == n:
+        if lead_len + n + trail_len <= 8:
+            mut w := lead_word
+            mut shift := lead_len * 8
+            mut p := 0
+            while p < n:
+                w = bit_or(w, bit_shl(ord(s[p]), shift))
+                shift += 8
+                p += 1
+            if trail_len > 0:
+                w = bit_or(w, bit_shl(trail_word, shift))
+            total := lead_len + n + trail_len
+            if total > 0 and not out.write_word(w, total):
+                return -1
+            return total
+        if lead_len > 0:
+            if not out.write_word(lead_word, lead_len):
+                return -1
+        if n > 0:
+            wrote := out.write_string_utf8(s)
+            if wrote.is_err:
+                return -1
+        if trail_len > 0:
+            if not out.write_word(trail_word, trail_len):
+                return -1
+        return lead_len + n + trail_len
+    if lead_len > 0:
+        if not out.write_word(lead_word, lead_len):
+            return -1
+    mut total := lead_len
+    if i > 0:
+        write_string_slice_bytes(out, s, 0, i)
+        total += i
+    total += write_json_escape_byte(out, ord(s[i]))
+    mut run_start := i + 1
+    i += 1
+    while i < n:
+        b := ord(s[i])
+        if b <= 92 and (b < 32 or b == 34 or b == 92):
             if i > run_start:
-                total = total + out.write_string_utf8(s.substring(run_start, i))!
-            total = total + out.write_string_utf8(json_escape_form(b))!
+                write_string_slice_bytes(out, s, run_start, i)
+                total += i - run_start
+            total += write_json_escape_byte(out, b)
             run_start = i + 1
         i += 1
     if i > run_start:
-        total = total + out.write_string_utf8(s.substring(run_start, i))!
-    total = total + out.write_byte(34)!
+        write_string_slice_bytes(out, s, run_start, i)
+        total += i - run_start
+    if trail_len > 0:
+        if not out.write_word(trail_word, trail_len):
+            return -1
+        total += trail_len
     return total
+
+# the byte-buffer twin of write_escaped_string, kept in the same shape.
+fn write_escaped_bytes(out: ByteBuffer, s: String) -> Int!:
+    wrote := write_escaped_framed_bytes(out, s, 34, 1, 34, 1)
+    if wrote < 0:
+        fail "invalid buffer handle"
+    return wrote
+
+fn has_dup_keys_slice(keys: List[String], start: Int, cnt: Int) -> Bool:
+    mut i := 1
+    while i < cnt:
+        ki := keys[start + i]
+        mut j := 0
+        while j < i:
+            if keys[start + j] == ki:
+                return true
+            j += 1
+        i += 1
+    return false
 
 fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
     slot := node_slot_in(pool, handle)
     if slot < 0:
-        return out.write_string_utf8("null")
+        out.write_word(1819047278, 4)
+        return 4
     kind := pool.node_kinds[slot]
     if kind == JsonKind.Null:
-        return out.write_string_utf8("null")
+        out.write_word(1819047278, 4)
+        return 4
     if kind == JsonKind.Bool:
         if pool.node_payloads[slot] != 0:
-            return out.write_string_utf8("true")
-        return out.write_string_utf8("false")
+            out.write_word(1702195828, 4)
+            return 4
+        out.write_word(435728179558, 5)
+        return 5
     if kind == JsonKind.Int:
-        return out.write_string_utf8(pool.node_payloads[slot].to_string())
+        return write_int_bytes(out, pool.node_payloads[slot])
     if kind == JsonKind.Float:
         return out.write_string_utf8(float_from_bits(pool.node_payloads[slot]).to_string())
     if kind == JsonKind.String:
         return write_escaped_bytes(out, pool.node_strings[pool.node_payloads[slot]])
     if kind == JsonKind.Array:
-        mut total := out.write_byte(91)!
+        out.write_word(91, 1)
+        mut total := 1
         arr_idx := pool.node_payloads[slot]
         start := pool.array_starts[arr_idx]
         if start >= 0:
@@ -2876,107 +3118,132 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
             mut i := 0
             while i < cnt:
                 if i > 0:
-                    total = total + out.write_byte(44)!
+                    out.write_word(44, 1)
+                    total += 1
                 total = total + json_write_bytes_in(pool, out, flat[start + i])!
                 i += 1
         else:
-            items := pool.array_overrides[arr_idx]
+            items := pool.dyn_arrays[-1 - start]
             cnt := items.len()
             mut i := 0
             while i < cnt:
                 if i > 0:
-                    total = total + out.write_byte(44)!
+                    out.write_word(44, 1)
+                    total += 1
                 total = total + json_write_bytes_in(pool, out, items[i])!
                 i += 1
-        total = total + out.write_byte(93)!
-        return total
+        out.write_word(93, 1)
+        return total + 1
     if kind == JsonKind.Object:
-        mut total := out.write_byte(123)!
+        out.write_word(123, 1)
+        mut total := 1
         obj_idx := pool.node_payloads[slot]
         start := pool.object_starts[obj_idx]
         if start >= 0:
             cnt := pool.object_lens[obj_idx]
             flat_keys := pool.flat_obj_keys
             flat_vals := pool.flat_obj_vals
-            mut last_idx: Map[String, Int] := {}
-            mut has_dups := false
-            mut i := 0
-            while i < cnt:
-                k := flat_keys[start + i]
-                if last_idx.contains_key(k):
-                    has_dups = true
-                last_idx.insert(k, i)
-                i += 1
-            if not has_dups:
-                i = 0
+            if cnt <= 16 and not has_dup_keys_slice(flat_keys, start, cnt):
+                mut i := 0
                 while i < cnt:
                     if i > 0:
-                        total = total + out.write_byte(44)!
-                    total = total + write_escaped_bytes(out, flat_keys[start + i])!
-                    total = total + out.write_byte(58)!
+                        total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 8748, 2, 14882, 2)
+                    else:
+                        total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 34, 1, 14882, 2)
                     total = total + json_write_bytes_in(pool, out, flat_vals[start + i])!
                     i += 1
             else:
-                mut seen: Set[String] := {}
-                mut emitted := 0
-                i = 0
+                mut last_idx: Map[String, Int] := {}
+                mut has_dups := false
+                mut i := 0
                 while i < cnt:
                     k := flat_keys[start + i]
-                    if not seen.contains(k):
-                        seen.add(k)
-                        if emitted > 0:
-                            total = total + out.write_byte(44)!
-                        total = total + write_escaped_bytes(out, k)!
-                        total = total + out.write_byte(58)!
-                        total = total + json_write_bytes_in(pool, out, flat_vals[start + last_idx[k]])!
-                        emitted += 1
+                    if last_idx.contains_key(k):
+                        has_dups = true
+                    last_idx.insert(k, i)
                     i += 1
+                if not has_dups:
+                    i = 0
+                    while i < cnt:
+                        if i > 0:
+                            total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 8748, 2, 14882, 2)
+                        else:
+                            total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 34, 1, 14882, 2)
+                        total = total + json_write_bytes_in(pool, out, flat_vals[start + i])!
+                        i += 1
+                else:
+                    mut seen: Set[String] := {}
+                    mut emitted := 0
+                    i = 0
+                    while i < cnt:
+                        k := flat_keys[start + i]
+                        if not seen.contains(k):
+                            seen.add(k)
+                            if emitted > 0:
+                                total = total + write_escaped_framed_bytes(out, k, 8748, 2, 14882, 2)
+                            else:
+                                total = total + write_escaped_framed_bytes(out, k, 34, 1, 14882, 2)
+                            total = total + json_write_bytes_in(pool, out, flat_vals[start + last_idx[k]])!
+                            emitted += 1
+                        i += 1
         else:
-            keys := pool.object_key_overrides[obj_idx]
-            vals := pool.object_val_overrides[obj_idx]
+            dyn_slot := -1 - start
+            keys := pool.dyn_obj_keys[dyn_slot]
+            vals := pool.dyn_obj_vals[dyn_slot]
             cnt := keys.len()
-            mut last_idx: Map[String, Int] := {}
-            mut has_dups := false
-            mut i := 0
-            while i < cnt:
-                k := keys[i]
-                if last_idx.contains_key(k):
-                    has_dups = true
-                last_idx.insert(k, i)
-                i += 1
-            if not has_dups:
-                i = 0
+            if cnt <= 16 and not has_dup_keys_slice(keys, 0, cnt):
+                mut i := 0
                 while i < cnt:
                     if i > 0:
-                        total = total + out.write_byte(44)!
-                    total = total + write_escaped_bytes(out, keys[i])!
-                    total = total + out.write_byte(58)!
+                        total = total + write_escaped_framed_bytes(out, keys[i], 8748, 2, 14882, 2)
+                    else:
+                        total = total + write_escaped_framed_bytes(out, keys[i], 34, 1, 14882, 2)
                     total = total + json_write_bytes_in(pool, out, vals[i])!
                     i += 1
             else:
-                mut seen: Set[String] := {}
-                mut emitted := 0
-                i = 0
+                mut last_idx: Map[String, Int] := {}
+                mut has_dups := false
+                mut i := 0
                 while i < cnt:
                     k := keys[i]
-                    if not seen.contains(k):
-                        seen.add(k)
-                        if emitted > 0:
-                            total = total + out.write_byte(44)!
-                        total = total + write_escaped_bytes(out, k)!
-                        total = total + out.write_byte(58)!
-                        total = total + json_write_bytes_in(pool, out, vals[last_idx[k]])!
-                        emitted += 1
+                    if last_idx.contains_key(k):
+                        has_dups = true
+                    last_idx.insert(k, i)
                     i += 1
-        total = total + out.write_byte(125)!
-        return total
-    return out.write_string_utf8("null")
+                if not has_dups:
+                    i = 0
+                    while i < cnt:
+                        if i > 0:
+                            total = total + write_escaped_framed_bytes(out, keys[i], 8748, 2, 14882, 2)
+                        else:
+                            total = total + write_escaped_framed_bytes(out, keys[i], 34, 1, 14882, 2)
+                        total = total + json_write_bytes_in(pool, out, vals[i])!
+                        i += 1
+                else:
+                    mut seen: Set[String] := {}
+                    mut emitted := 0
+                    i = 0
+                    while i < cnt:
+                        k := keys[i]
+                        if not seen.contains(k):
+                            seen.add(k)
+                            if emitted > 0:
+                                total = total + write_escaped_framed_bytes(out, k, 8748, 2, 14882, 2)
+                            else:
+                                total = total + write_escaped_framed_bytes(out, k, 34, 1, 14882, 2)
+                            total = total + json_write_bytes_in(pool, out, vals[last_idx[k]])!
+                            emitted += 1
+                        i += 1
+        out.write_word(125, 1)
+        return total + 1
+    out.write_word(1819047278, 4)
+    return 4
 
 fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
     return json_write_bytes_in(json_pool, out, handle)
 
 fn json_encode_bytes_result(handle: Int) -> Bytes!:
-    out := bytes.buffer()
+    out := bytes.buffer_with_capacity(256)
     errdefer out.free()
     json_write_bytes_in(json_pool, out, handle)!
     return out.take_bytes()
@@ -3064,63 +3331,88 @@ pub fn write_object_int_array_field(out: StringBuffer, is_first: Bool, key: Stri
 
 # writes `{` to a byte buffer.
 pub fn write_object_start_bytes(out: ByteBuffer) -> Int!:
-    return out.write_byte(123)
+    if not out.write_word(123, 1):
+        fail "invalid buffer handle"
+    return 1
 
 # writes `}` to a byte buffer.
 pub fn write_object_end_bytes(out: ByteBuffer) -> Int!:
-    return out.write_byte(125)
+    if not out.write_word(125, 1):
+        fail "invalid buffer handle"
+    return 1
 
 # writes `[` to a byte buffer.
 pub fn write_array_start_bytes(out: ByteBuffer) -> Int!:
-    return out.write_byte(91)
+    if not out.write_word(91, 1):
+        fail "invalid buffer handle"
+    return 1
 
 # writes `]` to a byte buffer.
 pub fn write_array_end_bytes(out: ByteBuffer) -> Int!:
-    return out.write_byte(93)
-
-fn write_object_field_prefix_bytes(out: ByteBuffer, is_first: Bool, key: String) -> Int!:
-    mut total := 0
-    if not is_first:
-        total = total + out.write_byte(44)!
-    total = total + write_escaped_bytes(out, key)!
-    total = total + out.write_byte(58)!
-    return total
+    if not out.write_word(93, 1):
+        fail "invalid buffer handle"
+    return 1
 
 # writes one string field into a byte buffer object.
 pub fn write_object_string_field_bytes(out: ByteBuffer, is_first: Bool, key: String, value: String) -> Bool!:
-    write_object_field_prefix_bytes(out, is_first, key)!
-    write_escaped_bytes(out, value)!
+    lead := if is_first: 34 else: 8748
+    lead_len := if is_first: 1 else: 2
+    if write_escaped_framed_bytes(out, key, lead, lead_len, 2243106, 3) < 0:
+        fail "invalid buffer handle"
+    if write_escaped_framed_bytes(out, value, 0, 0, 34, 1) < 0:
+        fail "invalid buffer handle"
     return false
 
 # writes one int field into a byte buffer object.
 pub fn write_object_int_field_bytes(out: ByteBuffer, is_first: Bool, key: String, value: Int) -> Bool!:
-    write_object_field_prefix_bytes(out, is_first, key)!
-    out.write_string_utf8(value.to_string())!
+    lead := if is_first: 34 else: 8748
+    lead_len := if is_first: 1 else: 2
+    if write_escaped_framed_bytes(out, key, lead, lead_len, 14882, 2) < 0:
+        fail "invalid buffer handle"
+    write_int_bytes(out, value)
     return false
 
 # writes one bool field into a byte buffer object.
 pub fn write_object_bool_field_bytes(out: ByteBuffer, is_first: Bool, key: String, value: Bool) -> Bool!:
-    write_object_field_prefix_bytes(out, is_first, key)!
-    if value:
-        out.write_string_utf8("true")!
-    else:
-        out.write_string_utf8("false")!
+    lead := if is_first: 34 else: 8748
+    lead_len := if is_first: 1 else: 2
+    # '":true' (6 bytes) or '":false' (7 bytes), little-endian packed ASCII
+    trail := if value: 111555105798690 else: 28555881975527970
+    trail_len := if value: 6 else: 7
+    if write_escaped_framed_bytes(out, key, lead, lead_len, trail, trail_len) < 0:
+        fail "invalid buffer handle"
     return false
 
 # writes an int array into a byte buffer.
 pub fn write_int_array_bytes(out: ByteBuffer, values: List[Int]) -> Int!:
-    mut total := write_array_start_bytes(out)!
-    for i in 0..values.len():
+    if not out.write_word(91, 1):
+        fail "invalid buffer handle"
+    mut total := 1
+    n := values.len()
+    mut i := 0
+    while i < n:
         if i > 0:
-            total = total + out.write_byte(44)!
-        total = total + out.write_string_utf8(values[i].to_string())!
-    total = total + write_array_end_bytes(out)!
-    return total
+            out.write_word(44, 1)
+            total += 1
+        total = total + write_int_bytes(out, values[i])
+        i += 1
+    out.write_word(93, 1)
+    return total + 1
 
 # writes one int-array field into a byte buffer object.
 pub fn write_object_int_array_field_bytes(out: ByteBuffer, is_first: Bool, key: String, values: List[Int]) -> Bool!:
-    write_object_field_prefix_bytes(out, is_first, key)!
-    write_int_array_bytes(out, values)!
+    lead := if is_first: 34 else: 8748
+    lead_len := if is_first: 1 else: 2
+    if write_escaped_framed_bytes(out, key, lead, lead_len, 5978658, 3) < 0:
+        fail "invalid buffer handle"
+    n := values.len()
+    mut i := 0
+    while i < n:
+        if i > 0:
+            out.write_word(44, 1)
+        write_int_bytes(out, values[i])
+        i += 1
+    out.write_word(93, 1)
     return false
 
 # encodes a json value and saves it to a file.
@@ -3597,3 +3889,52 @@ test "json key cache and direct flat append handle collisions, long keys, empty 
     assert_eq(parse(lb + dq + "a" + dq + ":1," + dq + "b" + dq + ":" + lb + dq + "c" + dq + ":2" + rb + ",bad"), -1)
     ok_after := parse(lb + dq + "a" + dq + ":42" + rb)
     assert_eq(object_get_int(ok_after, "a"), 42)
+
+test "json byte encoder preserves utf8, escapes controls, and recycles dynamic pool slots":
+    scope := open_scope()
+    defer close_scope(scope)
+    # Escapes across 8-byte boundaries + control bytes + raw multi-byte UTF-8
+    sample := "café \"q\" \\ \n\r\t" + chr(1) + chr(31) + "end"
+    obj := make_object()
+    object_set(obj, "msg", make_string(sample))
+    object_set(obj, "neg", make_int(-123456789012))
+    object_set(obj, "zero", make_int(0))
+    object_set(obj, "flag_t", make_bool(true))
+    object_set(obj, "flag_f", make_bool(false))
+    encoded_s := encode(obj)
+    encoded_b := encode_bytes(obj)!
+    assert_eq(encoded_b.to_string_utf8()!, encoded_s)
+
+    # Writer byte helpers must match DOM encode_bytes
+    buf := bytes.buffer()
+    write_object_start_bytes(buf)!
+    mut first := true
+    first = write_object_string_field_bytes(buf, first, "msg", sample)!
+    first = write_object_int_field_bytes(buf, first, "neg", -123456789012)!
+    first = write_object_int_field_bytes(buf, first, "zero", 0)!
+    first = write_object_bool_field_bytes(buf, first, "flag_t", true)!
+    first = write_object_bool_field_bytes(buf, first, "flag_f", false)!
+    write_object_end_bytes(buf)!
+    assert_eq(buf.bytes().to_string_utf8()!, encoded_s)
+
+    # Partial checkpoint/restore with promoted flat containers + dynamic containers
+    base := parse("[1,2]")
+    three := make_int(3)
+    mark := checkpoint()
+    tmp_arr := make_array()
+    array_push(tmp_arr, make_int(99))
+    tmp_obj := make_object()
+    object_set(tmp_obj, "k", make_int(7))
+    # Promote pre-checkpoint flat array after creating post-checkpoint dynamic array
+    array_push(base, three)
+    restore(mark)
+    assert_eq(array_len(base), 3)
+    assert_eq(get_int(array_get(base, 0)), 1)
+    assert_eq(get_int(array_get(base, 1)), 2)
+    assert_eq(get_int(array_get(base, 2)), 3)
+    # Reallocate dynamic slots after partial rollback
+    fresh := make_array()
+    array_push(fresh, make_int(42))
+    assert_eq(array_len(fresh), 1)
+    assert_eq(get_int(array_get(fresh, 0)), 42)
+    assert_eq(array_len(base), 3)

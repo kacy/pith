@@ -3,19 +3,17 @@
 use super::{require_key_flavor, with_map_ref_handle, KeyType, MapImpl, MapKey};
 
 fn map_keys_bkey_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
+    use crate::collections::list::{list_from_words, ListTypeTag};
 
     require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_keys_bkey");
-    // SAFETY: Allocates a fresh bytes-tagged list.
-    let list = unsafe { pith_list_new(8, 5) };
-    for key in impl_ref.keys() {
-        if let MapKey::Bytes(bytes) = key {
-            let handle = crate::bytes::pith_bytes_from_vec(bytes);
-            // SAFETY: `list` is freshly allocated and `handle` is an owned bytes handle.
-            unsafe { pith_list_push_value_owned(list, handle) };
+    let mut words = Vec::with_capacity(impl_ref.len());
+    for key in impl_ref.stored_keys() {
+        if let Some(bytes) = key.as_bytes_slice() {
+            words.push(crate::bytes::pith_bytes_from_vec(bytes.to_vec()));
         }
     }
-    list.ptr as i64
+    // SAFETY: Every word is a freshly allocated owned `PithBytes` handle (`retain = false`).
+    unsafe { list_from_words(words, ListTypeTag::Bytes, false) }.ptr as i64
 }
 
 /// Return all bytes keys as a bytes-tagged list of fresh bytes objects the
@@ -44,8 +42,10 @@ unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, out
         for (k, val) in &impl_ref.data {
             let key_text = match k {
                 MapKey::Int(n) => n.to_string(),
-                MapKey::String(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                MapKey::Bytes(_) => k.display(),
+                _ if k.as_string_bytes().is_some() => {
+                    String::from_utf8_lossy(k.as_string_bytes().unwrap_or(&[])).into_owned()
+                }
+                _ => k.display(),
             };
             entries.push((key_text, val.word().unwrap_or(0)));
         }
@@ -82,25 +82,17 @@ pub unsafe extern "C" fn pith_display_map(handle: i64, key_kind: i64, val_kind: 
     crate::pith_copy_bytes_to_cstring(out.as_bytes()) as i64
 }
 fn map_keys_cstr_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
+    use crate::collections::list::{list_from_words, ListTypeTag};
 
     require_key_flavor(impl_ref.key_type, KeyType::String, "map_keys");
-    // string-tagged: the list owns the freshly copied key strings
-    // SAFETY: Allocates a fresh string-tagged list.
-    let list = unsafe { pith_list_new(8, 1) };
-
+    let mut words = Vec::with_capacity(impl_ref.len());
     for key in impl_ref.stored_keys() {
-        if let MapKey::String(bytes) = key {
-            let ptr = crate::pith_copy_bytes_to_cstring(bytes);
-            // SAFETY: `list` and `ptr` are freshly allocated handles.
-            unsafe {
-                pith_list_push_value(list, ptr as i64);
-                crate::pith_cstring_release(ptr as *const i8);
-            }
+        if let Some(bytes) = key.as_string_bytes() {
+            words.push(crate::pith_copy_bytes_to_cstring(bytes) as i64);
         }
     }
-
-    list.ptr as i64
+    // SAFETY: Every word is a freshly allocated owned cstring (`retain = false`).
+    unsafe { list_from_words(words, ListTypeTag::String, false) }.ptr as i64
 }
 
 /// Return all keys as a PithList of C-string pointers (each element is an i64
@@ -117,20 +109,20 @@ pub unsafe extern "C" fn pith_map_keys_cstr(map_handle: i64) -> i64 {
 }
 
 fn map_keys_ikey_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
+    use crate::collections::list::{list_from_words, ListTypeTag};
 
-    // int-tagged: 8-byte, non-heap values, matching pith_map_values_handle
-    // SAFETY: Allocates a fresh primitive list.
-    let list = unsafe { pith_list_new(8, 0) };
-
-    for key in impl_ref.keys() {
-        if let MapKey::Int(k) = key {
-            // SAFETY: `list` is freshly allocated and primitive-tagged.
-            unsafe { pith_list_push_value(list, k) };
-        }
-    }
-
-    list.ptr as i64
+    let words: Vec<i64> = match &impl_ref.int_values8 {
+        Some(data) => data.keys().copied().collect(),
+        None => impl_ref
+            .stored_keys()
+            .filter_map(|k| match k {
+                MapKey::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect(),
+    };
+    // SAFETY: Primitive i64 keys need no retain.
+    unsafe { list_from_words(words, ListTypeTag::Primitive, false) }.ptr as i64
 }
 
 /// Return all int keys as a PithList of i64 values (each element is a raw
@@ -147,22 +139,13 @@ pub unsafe extern "C" fn pith_map_keys_ikey(map_handle: i64) -> i64 {
         .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
 }
 fn map_values_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::{pith_list_new, pith_list_push_value};
+    use crate::collections::list::list_from_words;
 
-    // a heap-valued map hands out its stored handles, so the list has to
-    // carry the map's own value tag: push takes a count of its own and the
-    // list's free cascades it back. an untagged list would leave the caller
-    // holding raw pointers the map is free to evict and release out from
-    // under.
-    // SAFETY: Allocates a fresh list tagged with `impl_ref.val_tag`.
-    let list = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
-
-    for v in impl_ref.value_words() {
-        // SAFETY: `list` is freshly allocated and `v` matches `impl_ref.val_tag`.
-        unsafe { pith_list_push_value(list, v) };
-    }
-
-    list.ptr as i64
+    // a heap-valued map hands out its stored handles, so the list carries the
+    // map's own value tag and retains every element in one contiguous pass.
+    let words = impl_ref.value_words();
+    // SAFETY: Every word comes from `impl_ref` and matches `impl_ref.val_tag`.
+    unsafe { list_from_words(words, impl_ref.val_tag, true) }.ptr as i64
 }
 
 /// Return all values as a PithList (handle-based API). The PithList pointer
@@ -238,21 +221,17 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
     let vals = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
 
     for (k, v) in &impl_ref.data {
-        match k {
-            MapKey::Int(n) => {
-                // SAFETY: `keys` is primitive-tagged.
-                unsafe { pith_list_push_value(keys, *n) };
-            }
-            MapKey::String(bytes) => {
-                let ptr = crate::pith_copy_bytes_to_cstring(bytes);
-                // SAFETY: `keys` is string-tagged and takes ownership of the fresh string.
-                unsafe { pith_list_push_value_owned(keys, ptr as i64) };
-            }
-            MapKey::Bytes(bytes) => {
-                let handle = crate::bytes::pith_bytes_from_vec(bytes.clone());
-                // SAFETY: `keys` is bytes-tagged and takes ownership of the fresh bytes object.
-                unsafe { pith_list_push_value_owned(keys, handle) };
-            }
+        if let MapKey::Int(n) = k {
+            // SAFETY: `keys` is primitive-tagged.
+            unsafe { pith_list_push_value(keys, *n) };
+        } else if let Some(bytes) = k.as_string_bytes() {
+            let ptr = crate::pith_copy_bytes_to_cstring(bytes);
+            // SAFETY: `keys` is string-tagged and takes ownership of the fresh string.
+            unsafe { pith_list_push_value_owned(keys, ptr as i64) };
+        } else if let Some(bytes) = k.as_bytes_slice() {
+            let handle = crate::bytes::pith_bytes_from_vec(bytes.to_vec());
+            // SAFETY: `keys` is bytes-tagged and takes ownership of the fresh bytes object.
+            unsafe { pith_list_push_value_owned(keys, handle) };
         }
         // SAFETY: `vals` carries `impl_ref.val_tag` and retains each heap value.
         unsafe { pith_list_push_value(vals, v.word().unwrap_or(0)) };

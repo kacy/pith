@@ -162,8 +162,9 @@ out of date, and a fix to it is welcome.
 - **Regex is deliberately small**. `std.regex` covers literals, `.`, classes,
   `\d \w \s` and their negations, greedy `* + ?`, counted repeats `{n}`,
   `{n,}` and `{n,m}` up to 1000, alternation, capturing groups, `(?:...)`
-  groups and `^ $`. Matching uses a Pike VM and is linear in the input, and
-  `find_all` and `replace_all` are linear in the input too. Compile refuses
+  groups and `^ $`. Matching uses a precompiled DFA (with literal prefilters
+  and one-pass capture fast paths) plus a Pike VM fallback, and is linear in
+  the input; `find_all` and `replace_all` are linear in the input too. Compile refuses
   lazy and possessive quantifiers, backreferences, lookaround, atomic and
   named groups, inline flags, `\b`, POSIX classes and other escaped letters,
   with an error that names the feature. A `{` that does not start a counted

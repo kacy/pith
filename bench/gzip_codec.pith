@@ -1,0 +1,86 @@
+# gzip_codec — gzip (RFC 1952 / DEFLATE) encode and decode benchmark.
+#
+# compresses and decompresses a deterministic ~64 KB structured JSON log corpus
+# (repetitive keys with high-cardinality trace IDs, realistic ~3-4:1 ratio).
+#
+#   encode  compresses the corpus `rounds` times and verifies round-trip integrity
+#   decode  decompresses a pre-compressed corpus `rounds` times
+#
+# usage: gzip_codec <encode|decode> <rounds>
+
+import std.bytes as bytes
+import std.compress.gzip as gzip
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn synth_logs(count: Int) -> Bytes!:
+    levels := ["INFO", "WARN", "ERROR", "DEBUG"]
+    paths := ["/api/v1/users", "/api/v1/orders", "/health", "/metrics"]
+    buf := bytes.buffer_with_capacity(count * 144)
+    defer buf.free()
+    mut i := 0
+    while i < count:
+        trace := ((i * 2654435761 + 1013904223) % 2147483647).to_string()
+        line := "{{\"ts\":\"2026-12-01T18:{10 + (i % 50)}:{10 + ((i * 7) % 50)}Z\",\"level\":\"" + levels[i % 4] + "\",\"svc\":\"checkout\",\"trace\":\"" + trace + "\",\"path\":\"" + paths[i % 4] + "\",\"status\":{200 + (i % 5) * 76},\"ms\":{i % 250}}}\n"
+        buf.write(bytes.from_string_utf8(line))!
+        i = i + 1
+    return buf.bytes()
+
+fn hash_bytes(data: Bytes) -> Int:
+    mut h := 1469598103
+    mut i := 0
+    n := data.len()
+    while i < n:
+        h = (h * 131 + data[i]) % 1000000007
+        i = i + 1
+    return h
+
+fn main() -> Int!:
+    mode := arg_text(1, "encode")
+    rounds := arg_int(2, 40)
+    raw := synth_logs(480)!
+    raw_len := raw.len()
+    raw_hash := hash_bytes(raw)
+
+    if mode == "decode":
+        frame := gzip.compress(raw)
+        mut total_out := 0
+        mut first_hash := 0
+        mut r := 0
+        while r < rounds:
+            out := gzip.decompress(frame)!
+            total_out = total_out + out.len()
+            if r == 0:
+                first_hash = hash_bytes(out)
+            r = r + 1
+        print("gzip_codec mode={mode} rounds={rounds} raw={raw_len} comp={frame.len()}")
+        print("checksum={first_hash}:{total_out}")
+        return 0
+
+    mut last_comp := 0
+    mut rt_hash := 0
+    mut r := 0
+    while r < rounds:
+        frame := gzip.compress(raw)
+        last_comp = frame.len()
+        if r == 0:
+            rt := gzip.decompress(frame)!
+            rt_hash = hash_bytes(rt)
+        r = r + 1
+    if rt_hash != raw_hash:
+        fail "gzip round-trip mismatch"
+    print("gzip_codec mode={mode} rounds={rounds} raw={raw_len} comp={last_comp}")
+    print("checksum={rt_hash}:{raw_len}:{rounds}")
+    return 0

@@ -9,13 +9,14 @@
 //
 // a rust closure is an unboxed value whose call is static and usually
 // inlined, so these phases measure what rust does with the idiomatic form.
-// a Box<dyn Fn> per iteration would be the closer analogue of a heap
-// closure with dynamic dispatch, and is not what a rust developer writes
-// here.
+// std::hint::black_box on the accumulator prevents llvm from folding the
+// call and direct loops into closed-form sums without changing closure
+// representation or dispatch.
 //
 // build: rustc -O -o bench/closure_calls_rust bench/closure_calls.rs
 // run:   ./bench/closure_calls_rust 50000000
 
+use std::hint::black_box;
 use std::time::Instant;
 
 fn direct_add(base: i64, x: i64) -> i64 {
@@ -28,7 +29,7 @@ fn bench_build(n: i64) -> i64 {
     while i < n {
         let base = i % 13;
         let f = move |x: i64| base + x;
-        total += f(i);
+        total = black_box(total + f(i));
         i += 1;
     }
     total
@@ -40,7 +41,7 @@ fn bench_call(n: i64) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < n {
-        total += f(i);
+        total = black_box(total + f(i));
         i += 1;
     }
     total
@@ -50,7 +51,7 @@ fn bench_direct(n: i64) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < n {
-        total += direct_add(7, i);
+        total = black_box(total + direct_add(7, i));
         i += 1;
     }
     total

@@ -231,13 +231,6 @@ impl MapImpl {
         self.data.keys()
     }
 
-    fn keys(&self) -> Vec<MapKey> {
-        match &self.int_values8 {
-            Some(data) => data.keys().map(|key| MapKey::Int(*key)).collect(),
-            None => self.data.keys().cloned().collect(),
-        }
-    }
-
     /// Every stored value as the word it carries, for the callers that hand
     /// the values out. A value too short to carry one is skipped rather than
     /// reported as zero, which is what the readers did with a short box.

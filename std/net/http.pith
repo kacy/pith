@@ -559,10 +559,21 @@ fn header_key_matches(left: String, right: String) -> Bool:
     return true
 
 fn header_lookup(headers: Map[String, String], name: String) -> String:
-    for key, val in headers:
+    if headers.len() == 0:
+        return ""
+    if let exact = headers.get(name):
+        return exact
+    for key in headers:
         if header_key_matches(key, name):
-            return val
+            return headers[key]
     return ""
+
+fn raw_header_lookup_last(items: List[HeaderField], name: String) -> String:
+    mut found := ""
+    for item in items:
+        if header_key_matches(item.name, name):
+            found = item.value
+    return found
 
 fn header_without(headers: Map[String, String], name: String) -> Map[String, String]:
     mut copied: Map[String, String] := {}
@@ -597,10 +608,17 @@ fn form_encode_fields(fields: Map[String, String]) -> String:
 # splitting happens on the raw "/" only, so an encoded slash ("%2F") stays
 # inside its segment, and segment_matches decodes a segment when it compares.
 pub fn path_segments(path: String) -> List[String]:
+    p := normalize_path(path)
+    n := p.len()
     mut parts: List[String] := []
-    for part in normalize_path(path).split("/"):
-        if part != "":
-            parts.push(part)
+    mut start := 0
+    mut i := 0
+    while i <= n:
+        if i == n or ord(p[i]) == 47:
+            if i > start:
+                parts.push(p.substring(start, i))
+            start = i + 1
+        i += 1
     return parts
 
 # true when the raw path segment `segment` names `literal` once
@@ -616,10 +634,13 @@ pub fn segment_matches(segment: String, literal: String) -> Bool:
 fn dot_width(path: String, at: Int, end: Int) -> Int:
     if at >= end:
         return 0
-    if path[at] == ".":
+    b := ord(path[at])
+    if b == 46:
         return 1
-    if at + 3 <= end and path[at] == "%" and path[at + 1] == "2" and (path[at + 2] == "e" or path[at + 2] == "E"):
-        return 3
+    if b == 37 and at + 3 <= end and ord(path[at + 1]) == 50:
+        b2 := ord(path[at + 2])
+        if b2 == 101 or b2 == 69:
+            return 3
     return 0
 
 # how many dots the segment path[start:end] is made of, when it is a dot
@@ -642,12 +663,12 @@ fn dot_segment_dots(path: String, start: Int, end: Int) -> Int:
 # or not. it reads the path in place, so a clean path costs no allocation.
 pub fn path_is_clean(path: String) -> Bool:
     n := path.len()
-    if n == 0 or path[0] != "/":
+    if n == 0 or ord(path[0]) != 47:
         return false
     mut start := 1
     mut i := 1
     while i <= n:
-        if i == n or path[i] == "/":
+        if i == n or ord(path[i]) == 47:
             if i == start and i < n:
                 return false
             if dot_segment_dots(path, start, i) > 0:
@@ -722,6 +743,13 @@ pub fn segment_param(path_parts: List[String], pattern_parts: List[String], name
             if pat.starts_with(":") and i < path_parts.len():
                 return url_mod.decode_path(path_parts[i])
             if pat.starts_with("*"):
+                if i >= path_parts.len():
+                    return ""
+                if i + 1 == path_parts.len():
+                    seg := path_parts[i]
+                    if seg.index_of("%") < 0:
+                        return seg
+                    return url_mod.decode_path(seg)
                 mut rest: List[String] := []
                 mut j := i
                 while j < path_parts.len():
@@ -970,18 +998,25 @@ fn request_line_end(raw_head: Bytes) -> Int:
             return i
         i += 1
     return raw_head.len()
-fn headers_block_bounds(raw_head: Bytes) -> List[Int]:
+fn headers_block_start(raw_head: Bytes) -> Int:
+    n := raw_head.len()
     mut start := request_line_end(raw_head)
-    if start < raw_head.len():
+    if start < n:
         start += 1
-        if start < raw_head.len() and byte_eq(raw_head, start, 10):
+        if start < n and raw_head[start] == 10:
             start += 1
+    return start
+
+fn headers_block_end(raw_head: Bytes) -> Int:
     mut end := raw_head.len()
-    if end >= 2 and byte_eq(raw_head, end - 2, 13) and byte_eq(raw_head, end - 1, 10):
+    if end >= 2 and raw_head[end - 2] == 13 and raw_head[end - 1] == 10:
         end = end - 2
-    elif end >= 1 and byte_eq(raw_head, end - 1, 10):
+    elif end >= 1 and raw_head[end - 1] == 10:
         end -= 1
-    return [start, end]
+    return end
+
+fn headers_block_bounds(raw_head: Bytes) -> List[Int]:
+    return [headers_block_start(raw_head), headers_block_end(raw_head)]
 fn request_line_field_bytes(raw_head: Bytes, field_index: Int) -> Bytes:
     line_end := request_line_end(raw_head)
     mut field_start := 0
@@ -1014,10 +1049,11 @@ fn request_target_query_bytes(raw_head: Bytes) -> Bytes:
         return target.slice(query_pos + 1, target.len())
     return bytes.empty()
 fn headers_bytes(raw_head: Bytes) -> Bytes:
-    bounds := headers_block_bounds(raw_head)
-    if bounds[0] >= bounds[1]:
+    start := headers_block_start(raw_head)
+    end := headers_block_end(raw_head)
+    if start >= end:
         return bytes.empty()
-    return raw_head.slice(bounds[0], bounds[1])
+    return raw_head.slice(start, end)
 fn header_value_bounds(line: Bytes, line_start: Int, line_end: Int, name: String) -> List[Int]:
     colon := find_byte(line, line_start, 58)
     if colon <= line_start or colon >= line_end:
@@ -1053,53 +1089,64 @@ fn header_value_bytes(raw_head: Bytes, name: String) -> Bytes:
 # each call instead of being decoded into a map up front, since most handlers
 # read only a few fields.
 fn head_header_value(raw_head: Bytes, name: String) -> String:
-    hdrs := headers_bytes(raw_head)
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
     mut first_start := -1
     mut first_end := 0
     mut joined := ""
     mut combined := false
-    mut line_start := 0
-    while line_start < hdrs.len():
-        mut nl := find_byte(hdrs, line_start, 10)
-        if nl < 0:
-            nl = hdrs.len()
-        line_end := trim_trailing_cr(hdrs, line_start, nl)
-        colon := line_start + name.len()
-        if colon < line_end and hdrs[colon] == 58 and header_name_matches(hdrs, line_start, colon, name):
-            value_start := trim_ascii_start(hdrs, colon + 1, line_end)
-            value_end := trim_ascii_end(hdrs, value_start, line_end)
+    nlen := name.len()
+    while line_start < hend:
+        mut nl := find_byte(raw_head, line_start, 10)
+        if nl < 0 or nl > hend:
+            nl = hend
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := line_start + nlen
+        if colon < line_end and raw_head[colon] == 58 and header_name_matches(raw_head, line_start, colon, name):
+            value_start := trim_ascii_start(raw_head, colon + 1, line_end)
+            value_end := trim_ascii_end(raw_head, value_start, line_end)
             if first_start < 0:
                 first_start = value_start
                 first_end = value_end
             elif not header_key_matches(name, "Set-Cookie"):
                 if not combined:
-                    joined = decode_utf8(hdrs.slice(first_start, first_end)) catch ""
+                    joined = bytes.substring_utf8(raw_head, first_start, first_end) catch ""
                     combined = true
                 separator := if header_key_matches(name, "Cookie"): "; " else: ", "
-                joined = joined + separator + (decode_utf8(hdrs.slice(value_start, value_end)) catch "")
+                joined = joined + separator + (bytes.substring_utf8(raw_head, value_start, value_end) catch "")
         line_start = nl + 1
     if combined:
         return joined
     if first_start < 0:
         return ""
-    return decode_utf8(hdrs.slice(first_start, first_end)) catch ""
+    return bytes.substring_utf8(raw_head, first_start, first_end) catch ""
 
 # every field in a request head as a map, with lowercase names and repeated
-# fields combined as head_header_value does.
+# fields combined in one linear pass, matching head_header_value.
 fn head_header_fields(raw_head: Bytes) -> Map[String, String]:
     mut result: Map[String, String] := {}
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    while line_start < hdrs.len():
-        mut nl := find_byte(hdrs, line_start, 10)
-        if nl < 0:
-            nl = hdrs.len()
-        line_end := trim_trailing_cr(hdrs, line_start, nl)
-        colon := find_byte(hdrs, line_start, 58)
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        mut nl := find_byte(raw_head, line_start, 10)
+        if nl < 0 or nl > hend:
+            nl = hend
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := find_byte(raw_head, line_start, 58)
         if colon > line_start and colon < line_end:
-            key := (decode_utf8(hdrs.slice(line_start, colon)) catch "").trim().to_lower()
-            if key != "" and not result.contains_key(key):
-                result.insert(key, head_header_value(raw_head, key))
+            name_s := trim_ascii_start(raw_head, line_start, colon)
+            name_e := trim_ascii_end(raw_head, name_s, colon)
+            if name_e > name_s:
+                key := ascii_lower_if_needed(bytes.substring_utf8(raw_head, name_s, name_e) catch "")
+                val_s := trim_ascii_start(raw_head, colon + 1, line_end)
+                val_e := trim_ascii_end(raw_head, val_s, line_end)
+                val := if val_e > val_s: (bytes.substring_utf8(raw_head, val_s, val_e) catch "") else: ""
+                if let existing = result.get(key):
+                    if key != "set-cookie":
+                        sep := if key == "cookie": "; " else: ", "
+                        result.insert(key, existing + sep + val)
+                else:
+                    result.insert(key, val)
         line_start = nl + 1
     return result
 
@@ -2453,15 +2500,66 @@ fn stream_response_body_raw(src: ByteSource, parsed: ResponseHead, writer: Buffe
             writer.flush()!
             return 0
 
+# one-pass header extraction for response heads, avoiding four separate scans
+# and duplicate map/string allocations on every client exchange.
+struct ParsedResponseHeaders:
+    content_type: String
+    headers: Map[String, String]
+    set_cookies: List[String]
+    raw_headers: List[HeaderField]
+
+fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
+    mut headers: Map[String, String] := {}
+    mut names: List[String] := []
+    mut set_cookies: List[String] := []
+    mut raw_headers: List[HeaderField] := []
+    mut content_type := ""
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        mut nl := find_byte(raw_head, line_start, 10)
+        if nl < 0 or nl > hend:
+            nl = hend
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        if line_end > line_start:
+            colon := find_byte(raw_head, line_start, 58)
+            if colon > line_start and colon < line_end:
+                name_s := trim_ascii_start(raw_head, line_start, colon)
+                name_e := trim_ascii_end(raw_head, name_s, colon)
+                if name_e > name_s:
+                    name := bytes.substring_utf8(raw_head, name_s, name_e) catch ""
+                    val_s := trim_ascii_start(raw_head, colon + 1, line_end)
+                    val_e := trim_ascii_end(raw_head, val_s, line_end)
+                    val := if val_e > val_s: (bytes.substring_utf8(raw_head, val_s, val_e) catch "") else: ""
+                    raw_headers.push(HeaderField(name, val))
+                    name_len := name_e - name_s
+                    if name_len == 12 and header_name_matches(raw_head, name_s, name_e, "Content-Type"):
+                        content_type = val
+                    else:
+                        if name_len == 10 and header_name_matches(raw_head, name_s, name_e, "Set-Cookie"):
+                            set_cookies.push(val)
+                        if headers.contains_key(name):
+                            headers.insert(name, val)
+                        else:
+                            mut i := 0
+                            while i < names.len() and not header_key_matches(names[i], name):
+                                i += 1
+                            if i < names.len():
+                                headers.remove(names[i])
+                                names[i] = name
+                            else:
+                                names.push(name)
+                            headers.insert(name, val)
+        line_start = nl + 1
+    return ParsedResponseHeaders(content_type, headers, set_cookies, raw_headers)
+
 fn response_from_parsed(parsed: ResponseHead, body: Bytes, trailers: Map[String, String]) -> HttpResponse:
-    headers := response_headers_map(parsed.head)
-    content_type := header_lookup(headers, "Content-Type")
-    return HttpResponse(parsed.status, content_type, header_without(headers, "Content-Type"), body, response_set_cookie_headers(parsed.head), trailers, head_raw_headers(parsed.head))
+    h := parse_response_headers_all(parsed.head)
+    return HttpResponse(parsed.status, h.content_type, h.headers, body, h.set_cookies, trailers, h.raw_headers)
 
 fn streamed_response_from_parsed(parsed: ResponseHead, body_size: Int) -> StreamedHttpResponse:
-    headers := response_headers_map(parsed.head)
-    content_type := header_lookup(headers, "Content-Type")
-    return StreamedHttpResponse(parsed.status, content_type, header_without(headers, "Content-Type"), response_set_cookie_headers(parsed.head), body_size, head_raw_headers(parsed.head))
+    h := parse_response_headers_all(parsed.head)
+    return StreamedHttpResponse(parsed.status, h.content_type, h.headers, h.set_cookies, body_size, h.raw_headers)
 
 # read one whole response from `src`: the head and the body it frames, the body
 # at most `limit` bytes.
@@ -2895,6 +2993,8 @@ impl HttpResponse:
         if header_key_matches(name, "Content-Type"):
             if self.content_type != "":
                 return self.content_type
+        if self.headers.len() == 0 and self.raw_headers.len() > 0:
+            return raw_header_lookup_last(self.raw_headers, name)
         return header_lookup(self.headers, name)
 
     # every value for `name` in wire order (case-insensitive).
@@ -2960,12 +3060,19 @@ fn strip_header_controls(text: String) -> String:
 fn response_head_bytes(response: HttpResponse, content_length: Int, use_chunked: Bool) -> Bytes!:
     return build_response_head(response, content_length, use_chunked, standalone_connection(response, ""), "", false)
 
+fn response_header_lookup(resp: HttpResponse, name: String) -> String:
+    if resp.headers.len() > 0:
+        return header_lookup(resp.headers, name)
+    if resp.raw_headers.len() > 0:
+        return raw_header_lookup_last(resp.raw_headers, name)
+    return ""
+
 # the Connection value a response written outside a keep-alive serve loop
 # carries: the one asked for, else the handler's, else close.
 fn standalone_connection(response: HttpResponse, connection: String) -> String:
     if connection != "":
         return connection
-    existing := header_lookup(response.headers, "Connection")
+    existing := response_header_lookup(response, "Connection")
     if existing != "":
         return existing
     return "close"
@@ -2991,6 +3098,22 @@ fn is_decimal_text(text: String) -> Bool:
 #     set that disagrees is replaced, so the framing always matches the bytes
 #     on the wire, and a Transfer-Encoding the handler set is dropped, so the
 #     two are never sent together.
+# write a non-negative integer in decimal directly to `out` without allocating
+# a temporary string.
+fn write_decimal_int(out: ByteBuffer, value: Int):
+    if value < 10:
+        out.write_word(48 + value, 1)
+        return
+    if value < 100:
+        out.write_word((48 + value / 10) + (48 + value % 10) * 256, 2)
+        return
+    if value < 1000:
+        d0 := value / 100
+        r := value % 100
+        out.write_word((48 + d0) + (48 + r / 10) * 256 + (48 + r % 10) * 65536, 3)
+        return
+    out.write_string_utf8(value.to_string()) catch 0
+
 fn write_framing_field(out: ByteBuffer, status: Int, body_length: Int, use_chunked: Bool, explicit_length: String, head_request: Bool) -> Int!:
     if status < 200 or status == 204:
         return 0
@@ -3000,14 +3123,17 @@ fn write_framing_field(out: ByteBuffer, status: Int, body_length: Int, use_chunk
         return 0
     if use_chunked:
         return out.write_string_utf8("Transfer-Encoding: chunked\r\n")
-    return write_field(out, "Content-Length", body_length.to_string())
+    out.write_string_utf8("Content-Length: ")!
+    write_decimal_int(out, body_length)
+    out.write_word(2573, 2)
+    return 1
 
 # write `name: value` and its CRLF to `out`.
 fn write_field(out: ByteBuffer, name: String, value: String) -> Int!:
     out.write_string_utf8(name)!
-    out.write_string_utf8(": ")!
+    out.write_word(8250, 2)
     out.write_string_utf8(value)!
-    out.write_string_utf8("\r\n")!
+    out.write_word(2573, 2)
     return 1
 
 # serialize a response head. `body_length` is the length of the body that
@@ -3084,6 +3210,8 @@ impl StreamedHttpResponse:
         if header_key_matches(name, "Content-Type"):
             if self.content_type != "":
                 return self.content_type
+        if self.headers.len() == 0 and self.raw_headers.len() > 0:
+            return raw_header_lookup_last(self.raw_headers, name)
         return header_lookup(self.headers, name)
 
     # every value for `name` in wire order (case-insensitive).
@@ -3400,7 +3528,7 @@ impl io.BytesWriter for StreamedBodyWriter:
 fn streamed_head_bytes(resp: HttpResponse, chunked: Bool, connection: String, is_head: Bool) -> Bytes!:
     # the framing field takes the body's length from here, and a sized stream has
     # declared one
-    declared := parse_int(header_lookup(resp.headers, "Content-Length").trim()) catch 0
+    declared := parse_int(response_header_lookup(resp, "Content-Length").trim()) catch 0
     return build_response_head(resp, declared, chunked, connection, current_date_field(), is_head)
 
 # send a streamed response on an http/1.1 connection: the head, then what the
@@ -3409,7 +3537,7 @@ fn streamed_head_bytes(resp: HttpResponse, chunked: Bool, connection: String, is
 fn write_streamed_response(src: ByteSource, writer: BufferedBytesWriter, req: HttpRequestBytes, resp: HttpResponse, connection: String) -> Bool!:
     producer := take_response_producer()
     is_head := req.method_text == "HEAD"
-    sized := header_lookup(resp.headers, "Content-Length") != ""
+    sized := response_header_lookup(resp, "Content-Length") != ""
     chunked := not sized and req.version_text != "HTTP/1.0"
     # without a length or chunks only the close can end the body
     closing := if not sized and not chunked: "close" else: connection
@@ -3423,11 +3551,18 @@ fn write_streamed_response(src: ByteSource, writer: BufferedBytesWriter, req: Ht
 
 # the socket of the connection this task is serving, for
 # request_peer_address. a connection, and each http/2 stream, has its own task.
+# cache the formatted peer address per socket so keep-alive connections avoid
+# calling getpeername(2) on every request.
 threadlocal mut request_socket: Int := 0
+threadlocal mut request_peer_addr_fd: Int := 0
+threadlocal mut request_peer_addr_cached: String := ""
 
 # note the socket this task's requests arrive on. the server entry points call it.
 pub fn set_request_socket(fd: Int):
     request_socket = fd
+    if fd != request_peer_addr_fd:
+        request_peer_addr_fd = 0
+        request_peer_addr_cached = ""
 
 # the address of the client this task's request came from, as `ip:port`
 # (`[ip]:port` for ipv6). it is "" outside a handler's own task, including in a
@@ -3435,7 +3570,12 @@ pub fn set_request_socket(fd: Int):
 pub fn request_peer_address() -> String:
     if request_socket <= 0:
         return ""
-    return tcp_peer_address(request_socket)
+    if request_peer_addr_fd == request_socket:
+        return request_peer_addr_cached
+    addr := tcp_peer_address(request_socket)
+    request_peer_addr_fd = request_socket
+    request_peer_addr_cached = addr
+    return addr
 
 # how an http/1.1 server connection behaves, modeled on net/http's Server
 # fields. a timeout of 0 means none. server_config() gives the defaults the
@@ -3615,7 +3755,7 @@ fn request_prefers_close(req: HttpRequestBytes) -> Bool:
 fn connection_value(wants_close: Bool, http10: Bool, resp: HttpResponse) -> String:
     if wants_close:
         return "close"
-    existing := header_lookup(resp.headers, "Connection")
+    existing := response_header_lookup(resp, "Connection")
     if existing != "":
         value := bytes.from_string_utf8(existing)
         if list_has_token(value, 0, value.len(), "close"):
@@ -5180,69 +5320,127 @@ fn method_expects_body(method: String) -> Bool:
 # the body. an empty Host or Connection counts as not named and writes no line
 # of its own. an empty Accept-Encoding is kept, since it asks for no encoding
 # (rfc 9110 12.5.3). a field name that is not a token fails the request.
-fn request_head_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
-    crlf := "\r" + "\n"
-    out := bytes.buffer()
-    errdefer out.free()
-    # one pass over the names for everything the head asks about them, since
-    # listing a map's keys copies them. it also rejects a bad name before any
-    # line is written. an empty Host or Connection counts as not naming the
-    # field, as it does for `header_lookup`, but an empty Accept-Encoding still
-    # names it.
-    names := req.headers.keys()
+# write the head of `req` for `target` directly into `out`. returns bit flags:
+# bit 0 = request body must be sent chunked, bit 1 = request's own Connection
+# header asks to close.
+fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Int!:
     mut has_host := false
     mut has_connection := false
     mut has_accept_encoding := false
-    for key in names:
-        if not is_field_name(key):
-            fail "invalid header field name: " + strip_header_controls(key)
-        if header_key_matches(key, "Host"):
-            has_host = has_host or req.headers[key] != ""
-        elif header_key_matches(key, "Connection"):
-            has_connection = has_connection or req.headers[key] != ""
-        elif header_key_matches(key, "Accept-Encoding"):
-            has_accept_encoding = true
-    for item in req.extra_headers:
-        if not is_field_name(item.name):
-            fail "invalid header field name: " + strip_header_controls(item.name)
-        if header_key_matches(item.name, "Host"):
-            has_host = has_host or item.value != ""
-        elif header_key_matches(item.name, "Connection"):
-            has_connection = has_connection or item.value != ""
-        elif header_key_matches(item.name, "Accept-Encoding"):
-            has_accept_encoding = true
-    mut line := strip_header_controls(req.method) + " " + strip_header_controls(target) + " HTTP/1.1" + crlf
-    if not has_host:
-        line = line + "Host: " + strip_header_controls(host_header_value(req.host, req.port, req.use_tls)) + crlf
-    out.write(bytes.from_string_utf8(line)) catch 0
-    for key in names:
-        if header_key_matches(key, "Content-Length") or header_key_matches(key, "Transfer-Encoding"):
-            continue
-        if req.headers[key] == "" and (header_key_matches(key, "Host") or header_key_matches(key, "Connection")):
-            continue
-        # strip CR/LF/NUL so an untrusted value reflected into a header
-        # (.bearer, .cookie, .header with attacker input) cannot inject a
-        # second header or splice a whole request into the outbound
-        # stream. the response path applies the same guard.
-        out.write(bytes.from_string_utf8(strip_header_controls(key) + ": " + strip_header_controls(req.headers[key]) + crlf)) catch 0
+    mut req_wants_close := false
+    mut te := ""
+    has_map := req.headers.len() > 0
+    if has_map:
+        names := req.headers.keys()
+        for key in names:
+            if not is_field_name(key):
+                fail "invalid header field name: " + strip_header_controls(key)
+            if header_key_matches(key, "Host"):
+                has_host = has_host or req.headers[key] != ""
+            elif header_key_matches(key, "Connection"):
+                cv := req.headers[key]
+                if cv != "":
+                    has_connection = true
+                    cb := bytes.from_string_utf8(cv)
+                    if list_has_token(cb, 0, cb.len(), "close"):
+                        req_wants_close = true
+            elif header_key_matches(key, "Accept-Encoding"):
+                has_accept_encoding = true
+            elif header_key_matches(key, "Transfer-Encoding"):
+                te = req.headers[key]
+        for item in req.extra_headers:
+            if not is_field_name(item.name):
+                fail "invalid header field name: " + strip_header_controls(item.name)
+            if header_key_matches(item.name, "Host"):
+                has_host = has_host or item.value != ""
+            elif header_key_matches(item.name, "Connection"):
+                if item.value != "":
+                    has_connection = true
+                    cb := bytes.from_string_utf8(item.value)
+                    if list_has_token(cb, 0, cb.len(), "close"):
+                        req_wants_close = true
+            elif header_key_matches(item.name, "Accept-Encoding"):
+                has_accept_encoding = true
+            elif header_key_matches(item.name, "Transfer-Encoding"):
+                te = item.value
+
+        out.write_string_utf8(strip_header_controls(req.method)) catch 0
+        out.write_word(32, 1)
+        out.write_string_utf8(strip_header_controls(target)) catch 0
+        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
+        if not has_host:
+            out.write_string_utf8("Host: ") catch 0
+            out.write_string_utf8(strip_header_controls(host_header_value(req.host, req.port, req.use_tls))) catch 0
+            out.write_word(2573, 2)
+        for key in names:
+            if header_key_matches(key, "Content-Length") or header_key_matches(key, "Transfer-Encoding"):
+                continue
+            val := req.headers[key]
+            if val == "" and (header_key_matches(key, "Host") or header_key_matches(key, "Connection")):
+                continue
+            out.write_string_utf8(key) catch 0
+            out.write_word(8250, 2)
+            out.write_string_utf8(strip_header_controls(val)) catch 0
+            out.write_word(2573, 2)
+    else:
+        for item in req.extra_headers:
+            if not is_field_name(item.name):
+                fail "invalid header field name: " + strip_header_controls(item.name)
+            if header_key_matches(item.name, "Host"):
+                has_host = has_host or item.value != ""
+            elif header_key_matches(item.name, "Connection"):
+                if item.value != "":
+                    has_connection = true
+                    cb := bytes.from_string_utf8(item.value)
+                    if list_has_token(cb, 0, cb.len(), "close"):
+                        req_wants_close = true
+            elif header_key_matches(item.name, "Accept-Encoding"):
+                has_accept_encoding = true
+            elif header_key_matches(item.name, "Transfer-Encoding"):
+                te = item.value
+
+        out.write_string_utf8(strip_header_controls(req.method)) catch 0
+        out.write_word(32, 1)
+        out.write_string_utf8(strip_header_controls(target)) catch 0
+        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
+        if not has_host:
+            out.write_string_utf8("Host: ") catch 0
+            out.write_string_utf8(strip_header_controls(host_header_value(req.host, req.port, req.use_tls))) catch 0
+            out.write_word(2573, 2)
     for item in req.extra_headers:
         if header_key_matches(item.name, "Content-Length") or header_key_matches(item.name, "Transfer-Encoding"):
             continue
         if item.value == "" and (header_key_matches(item.name, "Host") or header_key_matches(item.name, "Connection")):
             continue
-        out.write(bytes.from_string_utf8(strip_header_controls(item.name) + ": " + strip_header_controls(item.value) + crlf)) catch 0
-    mut tail := ""
+        out.write_string_utf8(item.name) catch 0
+        out.write_word(8250, 2)
+        out.write_string_utf8(strip_header_controls(item.value)) catch 0
+        out.write_word(2573, 2)
     if connection != "" and not has_connection:
-        tail = tail + "Connection: " + connection + crlf
+        out.write_string_utf8("Connection: ") catch 0
+        out.write_string_utf8(connection) catch 0
+        out.write_word(2573, 2)
     if accept_gzip and not has_accept_encoding:
-        tail = tail + "Accept-Encoding: gzip" + crlf
-    # the framing has one answer, shared with `request_body_bytes`: a head and a
-    # body that disagree about it are a request smuggling bug.
-    if request_sends_chunked(req):
-        tail = tail + "Transfer-Encoding: chunked" + crlf
+        out.write_string_utf8("Accept-Encoding: gzip\r\n") catch 0
+    chunked := te != "" and te.trim().to_lower() == "chunked"
+    if chunked:
+        out.write_string_utf8("Transfer-Encoding: chunked\r\n") catch 0
     elif not req.body.is_empty() or method_expects_body(req.method):
-        tail = "{tail}Content-Length: {req.body.len()}{crlf}"
-    out.write(bytes.from_string_utf8(tail + crlf)) catch 0
+        out.write_string_utf8("Content-Length: ") catch 0
+        out.write_string_utf8(req.body.len().to_string()) catch 0
+        out.write_word(2573, 2)
+    out.write_word(2573, 2)
+    mut flags := 0
+    if chunked:
+        flags = flags + 1
+    if req_wants_close:
+        flags = flags + 2
+    return flags
+
+fn request_head_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
+    out := bytes.buffer_with_capacity(512)
+    errdefer out.free()
+    write_request_head_into(out, req, target, connection, accept_gzip)!
     return out.take_bytes()
 
 # the body of `req` as it goes on the wire: as it is, or as one chunk and the
@@ -5250,22 +5448,39 @@ fn request_head_bytes(req: ClientRequest, target: String, connection: String, ac
 fn request_body_bytes(req: ClientRequest) -> Bytes:
     if not request_sends_chunked(req):
         return req.body
-    crlf := "\r" + "\n"
     if req.body.is_empty():
-        return bytes.from_string_utf8("0" + crlf + crlf)
+        return bytes.from_string_utf8("0\r\n\r\n")
     out := bytes.buffer_with_capacity(req.body.len() + 32)
-    out.write(bytes.from_string_utf8(lower_hex_int(req.body.len()) + crlf)) catch 0
+    out.write_string_utf8(lower_hex_int(req.body.len())) catch 0
+    out.write_word(2573, 2)
     out.write(req.body) catch 0
-    out.write(bytes.from_string_utf8(crlf + "0" + crlf + crlf)) catch 0
+    out.write_string_utf8("\r\n0\r\n\r\n") catch 0
     return out.take_bytes()
 
-# the whole request, head and body.
+# the whole request, head and body, assembled in one buffer, plus whether the
+# request's own Connection header asked to close.
+fn request_wire_with_close(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> (Bytes, Bool)!:
+    out := bytes.buffer_with_capacity(512 + req.body.len())
+    errdefer out.free()
+    flags := write_request_head_into(out, req, target, connection, accept_gzip)!
+    chunked := bit_and(flags, 1) != 0
+    req_wants_close := bit_and(flags, 2) != 0
+    if chunked:
+        if req.body.is_empty():
+            out.write_string_utf8("0\r\n\r\n") catch 0
+        else:
+            out.write_string_utf8(lower_hex_int(req.body.len())) catch 0
+            out.write_word(2573, 2)
+            out.write(req.body) catch 0
+            out.write_string_utf8("\r\n0\r\n\r\n") catch 0
+    elif not req.body.is_empty():
+        out.write(req.body) catch 0
+    return (out.take_bytes(), req_wants_close)
+
+# the whole request, head and body, assembled in one buffer.
 fn request_wire_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
-    head := request_head_bytes(req, target, connection, accept_gzip)!
-    body := request_body_bytes(req)
-    if body.is_empty():
-        return head
-    return head.concat(body)
+    built := request_wire_with_close(req, target, connection, accept_gzip)!
+    return built.0
 
 fn client_conn_from_stream(stream: TcpStream) -> ClientConn:
     return ClientConn(stream, stream.buffered_bytes_reader_chunked(512), stream.buffered_bytes_writer())
@@ -5377,14 +5592,13 @@ fn redirect_request(req: ClientRequest, resp: HttpResponse) -> ClientRequest!:
         next_sni = ""
     return ClientRequest(next_method, next_host, next_port, normalize_path(next_path), next_headers, next_body, next_use_tls, req.timeout_ms, req.redirect_limit, req.max_response_body_bytes, next_sni, next_extra)
 
-# one http/1.1 client connection: a plain socket with its buffered reader and
-# writer, or a tls session over the socket. `key` names the origin it was
-# dialed for, `idle_since` is when it last went idle on the mono_millis clock,
-# and `reused` is whether it has carried an exchange before the current one.
+# one http/1.1 client connection: a plain socket with its buffered reader,
+# or a tls session over the socket. `key` names the origin it was dialed for,
+# `idle_since` is when it last went idle on the mono_millis clock, and `reused`
+# is whether it has carried an exchange before the current one.
 struct WireConn:
     stream: TcpStream
     reader: BufferedBytesReader
-    writer: BufferedBytesWriter
     tls_conn: tls.Conn
     use_tls: Bool
     key: String
@@ -5398,7 +5612,7 @@ fn no_tls_config() -> tls.Config:
     return tls.Config(-1)
 
 fn plain_wire(stream: TcpStream, key: String) -> WireConn:
-    return WireConn(stream, stream.buffered_bytes_reader_chunked(4096), stream.buffered_bytes_writer(), tls.no_conn(), false, key, 0, false)
+    return WireConn(stream, io.acquire_tcp_bytes_reader(stream, 4096), tls.no_conn(), false, key, 0, false)
 
 # run the tls handshake over `stream`. the stream is closed when it fails.
 fn tls_wire(stream: TcpStream, server_name: String, config: tls.Config, key: String) -> WireConn!:
@@ -5406,7 +5620,7 @@ fn tls_wire(stream: TcpStream, server_name: String, config: tls.Config, key: Str
     if conn.is_err:
         stream.close()
         fail conn.err
-    return WireConn(stream, BufferedBytesReader(0), BufferedBytesWriter(0), conn!, true, key, 0, false)
+    return WireConn(stream, BufferedBytesReader(0), conn!, true, key, 0, false)
 
 fn wire_source(c: WireConn) -> ByteSource:
     return ByteSource(c.reader, c.tls_conn, c.use_tls, c.stream.fd)
@@ -5414,18 +5628,14 @@ fn wire_source(c: WireConn) -> ByteSource:
 fn wire_write(c: WireConn, data: Bytes) -> Int!:
     if c.use_tls:
         return c.tls_conn.write_all_bytes(data)
-    written := c.writer.write_all_bytes(data)!
-    c.writer.flush()!
-    return written
+    return c.stream.write_all_bytes(data)
 
-# close the connection and give back the reader's and writer's registry
-# entries.
+# close the connection and give back the reader's registry entry.
 fn wire_close(c: WireConn):
     if c.use_tls:
         c.tls_conn.close()
         return
-    c.reader.free()
-    c.writer.free()
+    io.release_tcp_bytes_reader(c.reader)
     c.stream.close()
 
 # dial the request's origin for a single exchange. `with_timeout` on the
@@ -5893,24 +6103,48 @@ impl TlsClientConn:
 # Client
 # ===============================================================
 
-# the idle connections of a client, by origin. every copy of a Client shares
-# one pool, and the pool owns what is in it: a connection goes in by moving
-# its values in (put_idle) and comes out the same way (conn_for), so the
-# request that handed one in can end without closing it.
-struct ConnPool:
+# the idle connections of a client, sharded across POOL_SHARDS independent
+# stripes so concurrent tasks hitting the same upstream do not serialize on a
+# single mutex. each stripe tracks its own idle count in O(1) and only scans
+# for eviction when at capacity.
+POOL_SHARDS := 16
+
+mut next_pool_stripe := AtomicInt(0)
+threadlocal mut task_pool_stripe: Int := -1
+
+fn client_pool_stripe() -> Int:
+    s := task_pool_stripe
+    if s >= 0:
+        return s
+    chosen := bit_and(next_pool_stripe.fetch_add(1), POOL_SHARDS - 1)
+    task_pool_stripe = chosen
+    return chosen
+
+struct PoolShard:
     guard mu:
         mut idle: Map[String, List[WireConn]]
+        mut count: Int
+
+struct ConnPool:
+    frozen shards: List[PoolShard]
+
+fn new_conn_pool() -> ConnPool:
+    mut shards: List[PoolShard] := []
+    for _ in 0..POOL_SHARDS:
+        shards.push(PoolShard({}, 0))
+    return ConnPool(shards)
 
 # when the last client sharing the pool goes away, its idle plain sockets are
 # closed here. an idle tls connection needs nothing: its tls.Conn dies with
 # the map and releases itself. no close_notify is sent either way.
 impl Drop for ConnPool:
     fn drop():
-        locked self.mu:
-            for _, val in self.idle:
-                for c in val:
-                    if not c.use_tls:
-                        tcp_close(c.stream.fd)
+        for shard in self.shards:
+            locked shard.mu:
+                for _, val in shard.idle:
+                    for c in val:
+                        if not c.use_tls:
+                            tcp_close(c.stream.fd)
 
 # an http/1.1 client in the shape of net/http's Client and Transport: it keeps
 # connections alive and reuses them per origin, follows redirects, and bounds
@@ -6018,7 +6252,7 @@ DEFAULT_EXPECT_CONTINUE_TIMEOUT_MS := 1000
 # origin kept for 90 seconds, up to 10 redirects, gzip asked for and decoded,
 # and a 1 second wait for 100 Continue.
 pub fn client() -> Client:
-    return Client(0, 0, 0, DEFAULT_MAX_IDLE_CONNS_PER_HOST, DEFAULT_IDLE_CONN_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS, true, true, DEFAULT_EXPECT_CONTINUE_TIMEOUT_MS, "", false, no_tls_config(), MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_BODY, ConnPool({}))
+    return Client(0, 0, 0, DEFAULT_MAX_IDLE_CONNS_PER_HOST, DEFAULT_IDLE_CONN_TIMEOUT_MS, DEFAULT_MAX_REDIRECTS, true, true, DEFAULT_EXPECT_CONTINUE_TIMEOUT_MS, "", false, no_tls_config(), MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_BODY, new_conn_pool())
 
 # a request for `method` and an absolute http or https url, as net/http's
 # NewRequest builds one.
@@ -6042,11 +6276,19 @@ pub fn new_request(method: String, raw_url: String) -> ClientRequest!:
         target = target + "?" + query_text
     return ClientRequest(method, host, port, normalize_path(target), {}, bytes.empty(), use_tls, -1, 0, 0, "")
 
+fn ascii_lower_if_needed(text: String) -> String:
+    for i in 0..text.len():
+        b := ord(text[i])
+        if b >= 65 and b <= 90:
+            return text.to_lower()
+    return text
+
 # the pool key of an origin.
 fn origin_key(use_tls: Bool, host: String, port: Int) -> String:
+    h := ascii_lower_if_needed(host)
     if use_tls:
-        return "https://{host.to_lower()}:{port}"
-    return "http://{host.to_lower()}:{port}"
+        return "https://{h}:{port}"
+    return "http://{h}:{port}"
 
 # whether an idle connection can carry another request: it has not been idle
 # too long, and nothing is waiting to be read on it. an idle connection with
@@ -6385,21 +6627,24 @@ impl Client:
 
     # close every idle connection. connections in use are not touched.
     fn close_idle_connections():
-        mut idle: Map[String, List[WireConn]] := {}
-        locked self.pool.mu:
-            idle = self.pool.idle
-            self.pool.idle = {}
-        for _, val in idle:
-            for c in val:
-                wire_close(c)
+        for shard in self.pool.shards:
+            mut idle: Map[String, List[WireConn]] := {}
+            locked shard.mu:
+                if shard.count > 0:
+                    idle = shard.idle
+                    shard.idle = {}
+                    shard.count = 0
+            for _, val in idle:
+                for c in val:
+                    wire_close(c)
 
     # how many idle connections the client holds.
     fn idle_connections() -> Int:
-        locked self.pool.mu:
-            mut total := 0
-            for _, val in self.pool.idle:
-                total = total + val.len()
-            return total
+        mut total := 0
+        for shard in self.pool.shards:
+            locked shard.mu:
+                total = total + shard.count
+        return total
 
     # send `req` and return as soon as the response head arrives, leaving the body
     # to read() on what comes back. redirects are not followed, and the body is not
@@ -6433,13 +6678,15 @@ impl Client:
             c := self.conn_for(req, route, deadline)!
             head := self.send_for_head(c, req, route, deadline)
             if head.is_ok:
-                parsed := head.ok
+                got := head.ok
+                parsed := got.0
+                req_wants_close := got.1
                 # the time limit was for the head
                 arm_deadline_at(c.stream.fd, 0, true)
-                resp := response_from_parsed(parsed, bytes.empty(), {})
+                h := parse_response_headers_all(parsed.head)
                 length := if parsed.kind == BodyFraming.Exact: parsed.content_length else: -1
-                reusable := self.keep_alives and not parsed.wants_close and parsed.status != 101 and not request_prefers_close_header(req)
-                return OpenResponse(status: resp.status, content_type: resp.content_type, headers: resp.headers, set_cookie_headers: resp.set_cookie_headers, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: false, closed: false, raw_headers: resp.raw_headers)
+                reusable := self.keep_alives and not parsed.wants_close and parsed.status != 101 and not req_wants_close
+                return OpenResponse(status: parsed.status, content_type: h.content_type, headers: h.headers, set_cookie_headers: h.set_cookies, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: false, closed: false, raw_headers: h.raw_headers)
             wire_close(c)
             if retried or not c.reused or head.err != NO_RESPONSE_MESSAGE or not request_replayable(req):
                 fail head.err
@@ -6448,7 +6695,7 @@ impl Client:
 
     # write `req` on `c` and read the response head. Expect: 100-continue is not
     # waited for here: the body goes with the head.
-    fn send_for_head(c: WireConn, req: ClientRequest, route: ClientRoute, deadline: Int) -> ResponseHead!:
+    fn send_for_head(c: WireConn, req: ClientRequest, route: ClientRoute, deadline: Int) -> (ResponseHead, Bool)!:
         fd := c.stream.fd
         connection := if not self.keep_alives: "close" else: ""
         mut target := normalize_path(req.path)
@@ -6457,8 +6704,9 @@ impl Client:
                 target = "/" + target
             target = "http://" + host_header_value(req.host, req.port, false) + target
         wire_req := apply_route_proxy_auth(req, route)
+        built := request_wire_with_close(wire_req, target, connection, false)!
         arm_deadline_at(fd, deadline, false)
-        client_write(c, request_wire_bytes(wire_req, target, connection, false)!, deadline)!
+        client_write(c, built.0, deadline)!
         src := wire_source(c)
         mut header_due := 0
         if self.response_header_timeout_ms > 0:
@@ -6470,7 +6718,7 @@ impl Client:
         head := read_response_head_from(src, req.method, self.max_response_header_bytes)
         if head.is_err:
             fail client_timeout_failure(head.err, deadline, header_due)
-        return head!
+        return (head!, built.1)
 
     fn send_untraced(req: ClientRequest) -> HttpResponse!:
         result := self.follow(req, BufferedBytesWriter(0), false)!
@@ -6559,27 +6807,36 @@ impl Client:
     # an idle connection for `route` that can carry a request, or a new one.
     fn conn_for(req: ClientRequest, route: ClientRoute, deadline: Int) -> WireConn!:
         key := route.key
+        sharded := self.max_idle_conns_per_host >= POOL_SHARDS
+        start_shard := if sharded: client_pool_stripe() else: 0
+        probes := if sharded: POOL_SHARDS else: 1
         while true:
             mut found := false
-            mut c := WireConn(TcpStream(0), BufferedBytesReader(0), BufferedBytesWriter(0), tls.no_conn(), false, key, 0, false)
-            locked self.pool.mu:
-                if self.pool.idle.contains_key(key):
-                    list := self.pool.idle[key]
-                    n := list.len()
-                    if n > 0:
-                        c = list[n - 1]
-                        list.remove(n - 1)
-                        if list.len() == 0:
-                            self.pool.idle.remove(key)
-                        found = true
+            mut c := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, key, 0, false)
+            mut p := 0
+            while p < probes:
+                idx := bit_and(start_shard + p, POOL_SHARDS - 1)
+                shard := self.pool.shards[idx]
+                locked shard.mu:
+                    if shard.count > 0:
+                        if let list = shard.idle.get(key):
+                            n := list.len()
+                            if n > 0:
+                                c = list[n - 1]
+                                list.remove(n - 1)
+                                shard.count = shard.count - 1
+                                found = true
+                if found:
+                    break
+                p += 1
             if not found:
                 return self.dial(req, route, deadline)
             if idle_conn_usable(c, self.idle_conn_timeout_ms):
                 if c.use_tls:
                     c.reused = true
                     return c
-                # see put_idle: buffered readers and writers belong to the task
-                # that built them, so this task builds its own.
+                # see put_idle: buffered readers belong to the task that built
+                # them, so this task acquires its own reusable reader slot.
                 checked_out := plain_wire(c.stream, key)
                 checked_out.reused = true
                 return checked_out
@@ -6642,6 +6899,9 @@ impl Client:
     # bytes left over after a complete response belong to no request. reusing
     # the connection would hand them to the next caller as its response.
     fn put_idle(c: WireConn):
+        if self.max_idle_conns_per_host <= 0:
+            wire_close(c)
+            return
         if c.use_tls:
             if c.tls_conn.pending_len() > 0:
                 wire_close(c)
@@ -6653,50 +6913,63 @@ impl Client:
         tcp_set_write_deadline(c.stream.fd, 0)
         mut idle := c
         if not c.use_tls:
-            c.reader.free()
-            c.writer.free()
-            idle = WireConn(c.stream, BufferedBytesReader(0), BufferedBytesWriter(0), c.tls_conn, false, c.key, 0, false)
+            io.release_tcp_bytes_reader(c.reader)
+            idle = WireConn(c.stream, BufferedBytesReader(0), c.tls_conn, false, c.key, 0, false)
         idle.idle_since = time_mod.mono_millis()
         key := c.key
+        mut max_total := self.max_idle_conns_per_host * 4
+        if max_total < 100:
+            max_total = 100
+        sharded := self.max_idle_conns_per_host >= POOL_SHARDS
+        base_s := if sharded: client_pool_stripe() else: 0
+        probes := if sharded: 4 else: 1
         mut stored := false
         mut has_evicted := false
-        mut evicted := WireConn(TcpStream(0), BufferedBytesReader(0), BufferedBytesWriter(0), tls.no_conn(), false, "", 0, false)
+        mut evicted := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "", 0, false)
         # once the connection is in the pool another task may take it, so
-        # nothing here touches it after the push. cap total idle sockets across
-        # all hosts (100, matching Go's DefaultTransport.MaxIdleConns) by
-        # evicting the oldest idle connection when full.
-        locked self.pool.mu:
-            mut list: List[WireConn] := []
-            if self.pool.idle.contains_key(key):
-                list = self.pool.idle[key]
-            if list.len() < self.max_idle_conns_per_host:
-                mut total := 0
-                mut oldest_key := ""
-                mut oldest_idx := 0
-                mut oldest_since := 9223372036854775807
-                for k, bucket in self.pool.idle:
-                    total = total + bucket.len()
-                    mut bi := 0
-                    while bi < bucket.len():
-                        if bucket[bi].idle_since < oldest_since:
-                            oldest_since = bucket[bi].idle_since
-                            oldest_key = k
-                            oldest_idx = bi
-                        bi += 1
-                if total >= 100 and oldest_key != "":
-                    ob := self.pool.idle[oldest_key]
-                    evicted = ob[oldest_idx]
-                    ob.remove(oldest_idx)
-                    if ob.len() == 0:
-                        self.pool.idle.remove(oldest_key)
-                    has_evicted = true
-                if self.pool.idle.contains_key(key):
-                    list = self.pool.idle[key]
-                else:
-                    list = []
-                list.push(idle)
-                self.pool.idle[key] = list
-                stored = true
+        # nothing here touches it after the push. total idle sockets are capped
+        # at max(100, max_idle_conns_per_host * 4), evicting the oldest idle
+        # socket in the chosen stripe only when full.
+        mut p := 0
+        while p < probes and not stored:
+            s := bit_and(base_s + p, POOL_SHARDS - 1)
+            mut host_cap := self.max_idle_conns_per_host
+            mut total_cap := max_total
+            if sharded:
+                host_cap = self.max_idle_conns_per_host / POOL_SHARDS
+                if s < self.max_idle_conns_per_host % POOL_SHARDS:
+                    host_cap += 1
+                total_cap = max_total / POOL_SHARDS
+                if s < max_total % POOL_SHARDS:
+                    total_cap += 1
+            shard := self.pool.shards[s]
+            locked shard.mu:
+                if not shard.idle.contains_key(key):
+                    shard.idle.insert(key, [])
+                list := shard.idle[key]
+                if list.len() < host_cap:
+                    if shard.count >= total_cap:
+                        mut oldest_key := ""
+                        mut oldest_idx := 0
+                        mut oldest_since := 9223372036854775807
+                        for k, bucket in shard.idle:
+                            mut bi := 0
+                            while bi < bucket.len():
+                                if bucket[bi].idle_since < oldest_since:
+                                    oldest_since = bucket[bi].idle_since
+                                    oldest_key = k
+                                    oldest_idx = bi
+                                bi += 1
+                        if oldest_key != "":
+                            ob := shard.idle[oldest_key]
+                            evicted = ob[oldest_idx]
+                            ob.remove(oldest_idx)
+                            shard.count = shard.count - 1
+                            has_evicted = true
+                    list.push(idle)
+                    shard.count = shard.count + 1
+                    stored = true
+            p += 1
         if has_evicted:
             wire_close(evicted)
         if not stored:
@@ -6721,7 +6994,7 @@ impl Client:
                 target = "/" + target
             target = "http://" + host_header_value(req.host, req.port, false) + target
         wire_req := apply_route_proxy_auth(req, route)
-        expect := self.expect_continue_timeout_ms > 0 and request_expects_continue(wire_req) and not wire_req.body.is_empty()
+        expect := self.expect_continue_timeout_ms > 0 and not wire_req.body.is_empty() and request_expects_continue(wire_req)
         mut wire := bytes.empty()
         if expect:
             wire = request_head_bytes(wire_req, target, connection, accept_gzip)!
@@ -6973,8 +7246,14 @@ impl OpenResponse:
 
     # the rest of the body in one piece, failing past `limit` bytes.
     fn read_all(limit: Int) -> Bytes!:
-        out := bytes.buffer()
+        first := self.read()!
+        if first.len() > limit:
+            fail "http: response body exceeds the limit"
+        if self.finished or first.is_empty():
+            return first
+        out := bytes.buffer_with_capacity(first.len() * 2)
         errdefer out.free()
+        out.write(first)!
         while true:
             piece := self.read()!
             if piece.is_empty():

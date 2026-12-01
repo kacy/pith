@@ -2,7 +2,7 @@
 //! cycle-collector hooks). Weak references and striped weak-field locks live in
 //! `struct_weak.rs`.
 
-use super::pool::{struct_pool_return, struct_pool_take_raw};
+use super::pool::{struct_pool_return_for, struct_pool_take_raw_for};
 use super::pith_layout;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -30,7 +30,8 @@ fn struct_alloc_cold(total: usize) -> *mut u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
-    if crate::switches::any(crate::switches::PERF_STATS | crate::switches::ALLOC_SITES) {
+    let switches = crate::switches::get();
+    if switches & (crate::switches::PERF_STATS | crate::switches::ALLOC_SITES) != 0 {
         struct_alloc_diagnostics(num_fields);
     }
     let Some(size) = (num_fields.max(0) as usize).checked_mul(8) else {
@@ -54,12 +55,33 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     let Some(total) = size.checked_add(STRUCT_HEADER) else {
         struct_invalid_layout_exit();
     };
-    let pooled = struct_pool_take_raw(total);
+    let pooled = struct_pool_take_raw_for(total, switches);
     let base = if !pooled.is_null() {
-        // Zero only the field slots; the 32-byte header is fully initialized
-        // below without double-zeroing it.
+        // Zero only the field slots; unroll 1..=4 fields to avoid dynamic memset calls
+        // for the common small-struct shapes (Tag, Reader, SpanMeta, Expr, Record, Option).
         // SAFETY: `pooled` is an unowned recycled allocation of `total = STRUCT_HEADER + size` bytes.
-        unsafe { std::ptr::write_bytes(pooled.add(STRUCT_HEADER), 0, size) };
+        unsafe {
+            let fields = pooled.add(STRUCT_HEADER) as *mut u64;
+            match size {
+                8 => fields.write(0),
+                16 => {
+                    fields.write(0);
+                    fields.add(1).write(0);
+                }
+                24 => {
+                    fields.write(0);
+                    fields.add(1).write(0);
+                    fields.add(2).write(0);
+                }
+                32 => {
+                    fields.write(0);
+                    fields.add(1).write(0);
+                    fields.add(2).write(0);
+                    fields.add(3).write(0);
+                }
+                _ => std::ptr::write_bytes(pooled.add(STRUCT_HEADER), 0, size),
+            }
+        }
         pooled
     } else {
         struct_alloc_cold(total)
@@ -76,7 +98,7 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
         (base.add(STRUCT_OFF_DTOR) as *mut u64).write(0);
         base.add(STRUCT_HEADER) as i64
     };
-    crate::share::note_owner(ptr);
+    crate::share::note_owner_for(ptr, switches);
     ptr
 }
 
@@ -155,10 +177,13 @@ pub(crate) const STRUCT_BUFFERED_BIT: u32 = 2;
 /// Set once the struct can be reached from more than one task (see
 /// `share.rs`); until then its counts are updated with plain loads and stores.
 pub(crate) const STRUCT_SHARED_BIT: u32 = 4;
-/// Where codegen finds a struct's flag word, from the pointer it holds, and
-/// the shared mark in it: a field store's write barrier tests the holder's
-/// mark inline and calls `pith_share_into` only for a shared one.
+/// Where codegen finds a struct's header words, from the pointer it holds:
+/// magic (`-32`), strong count (`-28`), flags (`-20`), and destructor (`-8`).
+/// Inline fast paths test magic/flags/strong directly before falling back.
+pub const STRUCT_MAGIC_FROM_DATA: i32 = -(STRUCT_HEADER as i32);
+pub const STRUCT_STRONG_FROM_DATA: i32 = STRUCT_OFF_STRONG as i32 - STRUCT_HEADER as i32;
 pub const STRUCT_FLAGS_FROM_DATA: i32 = STRUCT_OFF_DEAD as i32 - STRUCT_HEADER as i32;
+pub const STRUCT_DTOR_FROM_DATA: i32 = STRUCT_OFF_DTOR as i32 - STRUCT_HEADER as i32;
 pub const STRUCT_SHARED_MASK: u32 = STRUCT_SHARED_BIT;
 /// The dead bit in the same word, which a quarantine build tests before a
 /// field read (see `quarantine.rs`).
@@ -303,7 +328,7 @@ pub(super) unsafe fn struct_free_header_for(ptr: i64, switches: u8) {
         unsafe { struct_free_header_quarantined(ptr) };
     } else {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe { struct_free_header::<false>(ptr) };
+        unsafe { struct_free_header::<false>(ptr, switches) };
     }
 }
 
@@ -311,7 +336,7 @@ pub(super) unsafe fn struct_free_header_for(ptr: i64, switches: u8) {
 #[inline(never)]
 unsafe fn struct_free_header_quarantined(ptr: i64) {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { struct_free_header::<true>(ptr) };
+    unsafe { struct_free_header::<true>(ptr, crate::switches::QUARANTINE) };
 }
 
 #[inline(always)]
@@ -321,15 +346,18 @@ pub(super) unsafe fn free_struct_header_if<const HOOKED: bool>(ptr: i64, switche
         unsafe { struct_free_header_for(ptr, switches) };
     } else {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe { struct_free_header::<false>(ptr) };
+        unsafe { struct_free_header::<false>(ptr, switches) };
     }
 }
 
 /// Scrub and free (or pool) a struct header nothing references any more, or
 /// keep it poisoned under quarantine. A release that knows quarantine is off
 /// takes the `false` copy and pays nothing for it.
-unsafe fn struct_free_header<const QUARANTINE: bool>(ptr: i64) {
-    crate::share::forget_owner(ptr);
+#[inline(always)]
+unsafe fn struct_free_header<const QUARANTINE: bool>(ptr: i64, switches: u8) {
+    if QUARANTINE || switches & crate::switches::RC_CHECK != 0 {
+        crate::share::forget_owner(ptr);
+    }
     let base = (ptr as usize - STRUCT_HEADER) as *mut u8;
     // SAFETY: Sole owner of `base`; read the recorded field byte size.
     let size = unsafe { (base.add(STRUCT_OFF_SIZE) as *const u64).read() as usize };
@@ -344,7 +372,7 @@ unsafe fn struct_free_header<const QUARANTINE: bool>(ptr: i64) {
     unsafe { (base as *mut u32).write(0) };
     // keep the block on the per-thread freelist when it fits; otherwise free it.
     // SAFETY: Sole owner; `base` was allocated with `pith_layout(total, 8)`.
-    if !unsafe { struct_pool_return(base, total) } {
+    if !unsafe { struct_pool_return_for(base, total, switches) } {
         // SAFETY: Matches the allocation layout from `pith_struct_alloc`.
         unsafe { std::alloc::dealloc(base, pith_layout(total, 8)) };
     }
@@ -582,6 +610,10 @@ unsafe fn struct_release_step<const HOOKED: bool>(
         // the release store pairs with the acquire loads in `weak_upgrade`.
         h.strong.store(STRUCT_DTOR_GUARD, Ordering::Release);
         return StructReleaseStep::RunDtor(dtor);
+    }
+    if !HOOKED && sole {
+        // `sole` already proved local && strong == 1 && weak == 1, with no dtor.
+        return StructReleaseStep::FreeNow;
     }
     // SAFETY: Last strong release on `ptr`, matching `h`, with no destructor.
     if unsafe { struct_release_finish::<HOOKED>(h, ptr, switches) } {

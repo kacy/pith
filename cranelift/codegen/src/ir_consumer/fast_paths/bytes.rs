@@ -10,7 +10,9 @@ use cranelift::codegen::ir::{AliasRegion, FuncRef};
 use cranelift::prelude::*;
 use pith_runtime::abi::{
     BYTES_DATA_LEN_OFFSET, BYTES_DATA_PTR_OFFSET, BYTES_HANDLE_ALIGN, BYTES_MAGIC,
-    BYTES_MAGIC_OFFSET,
+    BYTES_MAGIC_OFFSET, BYTE_BUFFER_DATA_CAP_OFFSET, BYTE_BUFFER_DATA_LEN_OFFSET,
+    BYTE_BUFFER_DATA_PTR_OFFSET, BYTE_BUFFER_HANDLE_ALIGN, BYTE_BUFFER_MAGIC,
+    BYTE_BUFFER_MAGIC_OFFSET,
 };
 
 /// Byte/word payload loads live in `AliasRegion::Heap` so Cranelift knows they
@@ -167,4 +169,79 @@ pub(super) fn inline_bytes_read_word(
     jump_with_i64_arg(builder, done, value);
 
     join_with_fallback_call(builder, slow, done, fallback, &[bytes, off, count])
+}
+
+/// Inline `byte_buffer_write_word(handle, word, count)` for the common case
+/// (`count` in `1..=8` with `cap - len >= 8`): one unaligned 8-byte store and
+/// length increment, falling back to `pith_byte_buffer_write_word` when growth
+/// or error reporting is needed. Kept under `INLINE_MAX_INSTS` with no data
+/// globals so `std.bytes.ByteBuffer.write_word` inlines into callers.
+pub(super) fn inline_byte_buffer_write_word(
+    builder: &mut FunctionBuilder<'_>,
+    handle: Value,
+    word: Value,
+    count: Value,
+    fallback: FuncRef,
+) -> Value {
+    let addressable = handle_is_addressable(builder, handle, BYTE_BUFFER_HANDLE_ALIGN);
+    let count_m1 = builder.ins().iadd_imm(count, -1);
+    let count_ok = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThan, count_m1, 8);
+    let pre_ok = builder.ins().band(addressable, count_ok);
+
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let check_hdr = builder.create_block();
+    let write = builder.create_block();
+    let slow = builder.create_block();
+    builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
+
+    builder.switch_to_block(check_hdr);
+    let magic =
+        builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), handle, BYTE_BUFFER_MAGIC_OFFSET);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, BYTE_BUFFER_MAGIC as i64);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_LEN_OFFSET,
+    );
+    let cap = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_CAP_OFFSET,
+    );
+    let spare = builder.ins().isub(cap, len);
+    let has_room = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, spare, 8);
+    let fast_ok = builder.ins().band(magic_ok, has_room);
+    builder.ins().brif(fast_ok, write, &[], slow, &[]);
+
+    builder.switch_to_block(write);
+    let data_ptr = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_PTR_OFFSET,
+    );
+    let dst = builder.ins().iadd(data_ptr, len);
+    builder.ins().store(MemFlags::trusted(), word, dst, 0);
+    let new_len = builder.ins().iadd(len, count);
+    builder.ins().store(
+        MemFlags::trusted(),
+        new_len,
+        handle,
+        BYTE_BUFFER_DATA_LEN_OFFSET,
+    );
+    let one = builder.ins().iconst(types::I64, 1);
+    jump_with_i64_arg(builder, done, one);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[handle, word, count])
 }

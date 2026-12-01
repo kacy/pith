@@ -1,0 +1,151 @@
+# tls_bench — TLS 1.3 loopback handshake and encrypted bulk stream benchmark.
+#
+# uses the repo's ECDSA P-256 localhost fixture (full TLS 1.3 handshakes,
+# session resumption disabled) across two modes:
+#
+#   handshake <count>   `count` full TLS 1.3 handshakes + 16-byte echo ping/pong
+#   bulk <mb>           one TLS 1.3 connection streaming `mb` MiB in 16 KiB
+#                       chunks (isolates AEAD record seal/open + framing)
+#
+# usage: tls_bench <handshake|bulk> <count_or_mb>
+
+import std.bytes as bytes
+import std.net.tls as tls
+
+CERT_PATH := "tests/live/fixtures/localhost-ecdsa.crt"
+KEY_PATH := "tests/live/fixtures/localhost-ecdsa.key"
+CA_PATH := "tests/live/fixtures/localhost-ecdsa-ca.crt"
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn choose_port(start: Int) -> Int!:
+    mut port := start
+    while port < start + 500:
+        probe := tcp_listen("127.0.0.1", port)
+        if probe.is_ok:
+            tcp_close(probe.ok)
+            return port
+        port = port + 1
+    fail "no free tcp port"
+
+fn read_exact_sum(conn: tls.Conn, expected: Int) -> Int!:
+    mut remaining := expected
+    mut first_byte := -1
+    mut last_byte := 0
+    while remaining > 0:
+        mut want := remaining
+        if want > 16384:
+            want = 16384
+        chunk := conn.read_bytes(want)!
+        n := chunk.len()
+        if n == 0:
+            fail "unexpected eof"
+        if first_byte < 0:
+            first_byte = chunk[0]
+        last_byte = chunk[n - 1]
+        remaining = remaining - n
+    return expected + first_byte * 7 + last_byte * 13
+
+fn handshake_server(listener: tls.Listener, count: Int) -> Int!:
+    pong := bytes.from_string_utf8("pith-tls-pong-01")
+    mut i := 0
+    while i < count:
+        conn := listener.accept()!
+        read_exact_sum(conn, 16)!
+        conn.write_all_bytes(pong)!
+        conn.close()
+        i = i + 1
+    listener.close()
+    return 0
+
+fn run_handshake(count: Int) -> Int!:
+    port := choose_port(19400)!
+    server_cfg := tls.server_config(CERT_PATH, KEY_PATH)!.require_tls13()
+    listener := tls.listen("127.0.0.1", port, server_cfg)!
+    srv := spawn handshake_server(listener, count)
+
+    client_cfg := tls.client_config_with_ca_file(CA_PATH)!.require_tls13()
+    ping := bytes.from_string_utf8("pith-tls-ping-01")
+    mut checksum := 0
+    mut i := 0
+    while i < count:
+        conn := tls.dial_with_config("127.0.0.1", port, "localhost", client_cfg)!
+        conn.write_all_bytes(ping)!
+        checksum = checksum + read_exact_sum(conn, 16)!
+        conn.close()
+        i = i + 1
+
+    await srv
+    client_cfg.close()
+    server_cfg.close()
+    return checksum
+
+fn bulk_server(listener: tls.Listener, total_bytes: Int) -> Int!:
+    conn := listener.accept()!
+    sum := read_exact_sum(conn, total_bytes)!
+    ack := bytes.from_string_utf8("ok:" + sum.to_string())
+    conn.write_all_bytes(ack)!
+    conn.close()
+    listener.close()
+    return sum
+
+fn make_chunks() -> List[Bytes]:
+    mut chunks: List[Bytes] := []
+    mut c := 0
+    while c < 16:
+        buf := bytes.array()
+        mut j := 0
+        while j < 16384:
+            buf.push((c * 31 + j * 13 + 7) % 251)
+            j = j + 1
+        chunks.push(buf.bytes())
+        c = c + 1
+    return chunks
+
+fn run_bulk(mb: Int) -> Int!:
+    total_chunks := mb * 64
+    total_bytes := total_chunks * 16384
+    chunks := make_chunks()
+    port := choose_port(19900)!
+    server_cfg := tls.server_config(CERT_PATH, KEY_PATH)!.require_tls13()
+    listener := tls.listen("127.0.0.1", port, server_cfg)!
+    srv := spawn bulk_server(listener, total_bytes)
+
+    client_cfg := tls.client_config_with_ca_file(CA_PATH)!.require_tls13()
+    conn := tls.dial_with_config("127.0.0.1", port, "localhost", client_cfg)!
+    mut i := 0
+    while i < total_chunks:
+        conn.write_all_bytes(chunks[i % 16])!
+        i = i + 1
+    ack := conn.read_bytes(64)!
+    if ack.len() < 3:
+        fail "missing server ack"
+    conn.close()
+    srv_sum := (await srv)!
+    client_cfg.close()
+    server_cfg.close()
+    return srv_sum
+
+fn main() -> Int!:
+    mode := arg_text(1, "handshake")
+    n := arg_int(2, 16)
+    mut checksum := 0
+    if mode == "bulk":
+        checksum = run_bulk(n)!
+    else:
+        checksum = run_handshake(n)!
+    print("tls_bench mode={mode} n={n}")
+    print("checksum={checksum}")
+    return 0

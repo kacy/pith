@@ -54,6 +54,7 @@ import std.prometheus as prometheus
 import std.time as time_mod
 import std.log as log
 import std.shutdown as shutdown
+import std.trace as trace
 
 # the time limits a new App starts with, in milliseconds: the request head has
 # this long, and a keep-alive connection may sit idle this long between
@@ -243,6 +244,11 @@ fn refuse_tls_conn(fd: Int):
     tcp_close(fd)
     metrics.counter(OBS_CONNECTIONS_REFUSED).inc()
 
+# per-task 1-slot cache for peer_ip(): keep-alive connections serve thousands
+# of requests from the same peer address without changing sockets.
+threadlocal mut cached_peer_addr: String := ""
+threadlocal mut cached_peer_ip: String := ""
+
 # an incoming request, handed to every route handler. `raw` is the underlying
 # std.net.http request if you need headers, cookies, or the body as bytes;
 # `params` holds the path parameters the router pulled out of the pattern; and
@@ -274,12 +280,16 @@ impl Request:
     # the client's address without its port or ipv6 brackets.
     fn peer_ip() -> String:
         address := http.request_peer_address()
+        if address == cached_peer_addr:
+            return cached_peer_ip
         colon := address.last_index_of(":")
-        if colon < 0:
-            return address
-        ip := address.substring(0, colon)
-        if ip.starts_with("["):
-            return ip.substring(1, ip.len() - 1)
+        mut ip := address
+        if colon >= 0:
+            ip = address.substring(0, colon)
+            if ip.starts_with("["):
+                ip = ip.substring(1, ip.len() - 1)
+        cached_peer_addr = address
+        cached_peer_ip = ip
         return ip
 
     # a value an earlier middleware attached, or "" when nothing did.
@@ -357,9 +367,17 @@ struct Route:
     pattern: String
     segments: List[String]
     handler: fn(Request) -> http.HttpResponse
+    has_params: Bool
+
+fn segments_have_params(segs: List[String]) -> Bool:
+    for seg in segs:
+        if seg.starts_with(":") or seg.starts_with("*"):
+            return true
+    return false
 
 fn make_route(method: String, pattern: String, handler: fn(Request) -> http.HttpResponse) -> Route:
-    return Route(method, pattern, http.path_segments(pattern), handler)
+    segs := http.path_segments(pattern)
+    return Route(method, pattern, segs, handler, segments_have_params(segs))
 
 # a middleware bound to a path prefix by group(): it only wraps requests
 # whose path lives under that prefix. the fn-type is written out longhand
@@ -455,6 +473,21 @@ fn wrap_middleware(middleware: List[fn(fn(Request) -> http.HttpResponse, Request
     chain := Chain(middleware, handler)
     return fn(req: Request) => run_chain(chain, 0, req)
 
+# execute `handler` wrapped by `middleware` directly, avoiding wrapper closures
+# and Chain structs for the common 0-, 1-, and 2-middleware cases.
+fn invoke_middleware(middleware: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse], handler: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
+    n := middleware.len()
+    if n == 0:
+        return handler(req)
+    if n == 1:
+        mw := middleware[0]
+        return mw(handler, req)
+    if n == 2:
+        mw0 := middleware[0]
+        mw1 := middleware[1]
+        return mw0(fn(r: Request) => mw1(handler, r), req)
+    return run_chain(Chain(middleware, handler), 0, req)
+
 # the metric names the observability middleware records. they follow the RED
 # convention — a request counter (errors show up in the status label), an
 # in-flight gauge, and a duration histogram — and match the names
@@ -463,6 +496,49 @@ fn wrap_middleware(middleware: List[fn(fn(Request) -> http.HttpResponse, Request
 OBS_REQUESTS_TOTAL := "http_server_requests_total"
 OBS_IN_FLIGHT := "http_server_requests_in_flight"
 OBS_DURATION_MS := "http_server_duration_ms"
+
+# pre-resolved RED instruments for one (route, method) pair, cached per task so
+# `observe` does not allocate label lists or join strings on every request.
+struct ObserveInstruments:
+    inflight: metrics.Gauge
+    duration: metrics.Histogram
+    mut ok_200: metrics.Counter?
+
+threadlocal mut observe_epoch: Int := -1
+threadlocal mut observe_cache: Map[String, Map[String, ObserveInstruments]] := {}
+
+fn observe_instruments(route: String, method: String) -> ObserveInstruments:
+    ep := metrics.reset_epoch()
+    if ep != observe_epoch:
+        observe_cache.clear()
+        observe_epoch = ep
+    if let by_method = observe_cache.get(route):
+        if let found = by_method.get(method):
+            return found
+        labels := ["method", method, "route", route]
+        inst := ObserveInstruments(
+            metrics.gauge(OBS_IN_FLIGHT).labels(labels),
+            metrics.histogram(OBS_DURATION_MS).labels(labels),
+            none
+        )
+        by_method.insert(method, inst)
+        return inst
+    labels := ["method", method, "route", route]
+    inst := ObserveInstruments(
+        metrics.gauge(OBS_IN_FLIGHT).labels(labels),
+        metrics.histogram(OBS_DURATION_MS).labels(labels),
+        none
+    )
+    mut by_method: Map[String, ObserveInstruments] := {}
+    by_method.insert(method, inst)
+    observe_cache.insert(route, by_method)
+    return inst
+
+fn observe_traced(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
+    span := http.begin_server_span(req.raw)
+    resp := next(req)
+    http.finish_server_span(span, resp.status)
+    return resp
 
 # the built-in observability middleware new() installs on every app. it records
 # in-memory RED metrics for each request — labeled by method and route pattern so
@@ -473,20 +549,23 @@ OBS_DURATION_MS := "http_server_duration_ms"
 fn observe(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
     method := req.method()
     route := req.pattern
-    labels := ["method", method, "route", route]
-    started := time_mod.now()
-    inflight := metrics.gauge(OBS_IN_FLIGHT).labels(labels)
-    inflight.add(1.0)
-    span := http.begin_server_span(req.raw)
+    inst := observe_instruments(route, method)
+    started := time_mod.mono_millis()
+    inst.inflight.add(1.0)
+    resp := if trace.is_active(): observe_traced(next, req) else: next(req)
 
-    resp := next(req)
-
-    http.finish_server_span(span, resp.status)
-    inflight.add(0.0 - 1.0)
-    elapsed := time_mod.now() - started
-    status_label := resp.status.to_string()
-    metrics.counter(OBS_REQUESTS_TOTAL).labels(["method", method, "route", route, "status", status_label]).inc()
-    metrics.histogram(OBS_DURATION_MS).labels(labels).observe(elapsed.to_float())
+    inst.inflight.add(0.0 - 1.0)
+    elapsed := time_mod.mono_millis() - started
+    if resp.status == 200:
+        if let c = inst.ok_200:
+            c.inc()
+        else:
+            c := metrics.counter(OBS_REQUESTS_TOTAL).labels(["method", method, "route", route, "status", "200"])
+            inst.ok_200 = c
+            c.inc()
+    else:
+        metrics.counter(OBS_REQUESTS_TOTAL).labels(["method", method, "route", route, "status", resp.status.to_string()]).inc()
+    inst.duration.observe(elapsed.to_float())
     return resp
 
 # a built-in access-log middleware. opt in with app.use_mw(web.access_log): it
@@ -586,6 +665,8 @@ pub fn max_body(limit: Int) -> fn(fn(Request) -> http.HttpResponse, Request) -> 
 # them by name. each value is percent-decoded.
 fn params_for(route: Route, parts: List[String]) -> Map[String, String]:
     mut params: Map[String, String] := {}
+    if not route.has_params:
+        return params
     for segment in route.segments:
         if segment.starts_with(":") or segment.starts_with("*"):
             name := segment.substring(1, segment.len())
@@ -672,8 +753,25 @@ fn asterisk_options_handler(options: Options) -> fn(Request) -> http.HttpRespons
 # run `route`'s handler inside the middleware onion for the path.
 fn run_route(router: Router, route: Route, req: http.HttpRequestBytes, parts: List[String]) -> http.HttpResponse:
     empty_values: Map[String, String] := {}
-    handler := wrap_middleware(chain_for(router, parts), route.handler)
-    return handler(Request(req, params_for(route, parts), route.pattern, empty_values))
+    web_req := Request(req, params_for(route, parts), route.pattern, empty_values)
+    # fast path for the common 1 app-wide + 0 or 1 matching scoped middleware
+    # (e.g. web.new() with a group auth guard), avoiding List copying and Chain.
+    if router.middleware.len() == 1:
+        mut matched_idx := -1
+        mut matched_count := 0
+        for i in 0..router.scoped.len():
+            if path_in_scope(parts, router.scoped[i].segments):
+                matched_idx = i
+                matched_count += 1
+        if matched_count == 0:
+            mw0 := router.middleware[0]
+            return mw0(route.handler, web_req)
+        if matched_count == 1:
+            mw0 := router.middleware[0]
+            mw1 := router.scoped[matched_idx].mw
+            h := route.handler
+            return mw0(fn(r: Request) => mw1(h, r), web_req)
+    return invoke_middleware(chain_for(router, parts), route.handler, web_req)
 
 # the 301 a path that is not in canonical form gets (see http.clean_path),
 # with the query kept. cleaning collapses repeated slashes, and checking
@@ -727,10 +825,11 @@ fn dispatch(router: Router, req: http.HttpRequestBytes) -> http.HttpResponse:
     mut get_index := -1
     for i in 0..router.routes.len():
         route := router.routes[i]
-        if http.segments_match(parts, route.segments):
-            if route.method == method:
+        if route.method == method:
+            if http.segments_match(parts, route.segments):
                 return run_route(router, route, req, parts)
-            if is_head and get_index < 0 and route.method == "GET":
+        elif is_head and get_index < 0 and route.method == "GET":
+            if http.segments_match(parts, route.segments):
                 get_index = i
     if get_index >= 0:
         return run_route(router, router.routes[get_index], req, parts)

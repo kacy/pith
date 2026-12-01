@@ -153,13 +153,13 @@ fn elem_ref_hashes_like_set_element() {
     for bytes in hash_probe_inputs() {
         assert_eq!(
             hash_with(&state, &ElemRef::Str(&bytes)),
-            hash_with(&state, &SetElement::String(bytes.clone())),
+            hash_with(&state, &SetElement::string(&bytes)),
             "string flavor, {} bytes",
             bytes.len()
         );
         assert_eq!(
             hash_with(&state, &ElemRef::Bytes(&bytes)),
-            hash_with(&state, &SetElement::Bytes(bytes.clone())),
+            hash_with(&state, &SetElement::bytes(&bytes)),
             "bytes flavor, {} bytes",
             bytes.len()
         );
@@ -169,22 +169,22 @@ fn elem_ref_hashes_like_set_element() {
             "flavors must not collide, {} bytes",
             bytes.len()
         );
-        assert!(ElemRef::Str(&bytes).equivalent(&SetElement::String(bytes.clone())));
-        assert!(ElemRef::Bytes(&bytes).equivalent(&SetElement::Bytes(bytes.clone())));
-        assert!(!ElemRef::Str(&bytes).equivalent(&SetElement::Bytes(bytes.clone())));
+        assert!(ElemRef::Str(&bytes).equivalent(&SetElement::string(&bytes)));
+        assert!(ElemRef::Bytes(&bytes).equivalent(&SetElement::bytes(&bytes)));
+        assert!(!ElemRef::Str(&bytes).equivalent(&SetElement::bytes(&bytes)));
         assert_eq!(
             SetElement::from(&ElemRef::Str(&bytes)),
-            SetElement::String(bytes.clone())
+            SetElement::string(&bytes)
         );
         assert_eq!(
             SetElement::from(&ElemRef::Bytes(&bytes)),
-            SetElement::Bytes(bytes.clone())
+            SetElement::bytes(&bytes)
         );
 
         // and through the table rather than the hasher
         let mut table: HashMap<SetElement, ()> = HashMap::new();
-        table.insert(SetElement::String(bytes.clone()), ());
-        table.insert(SetElement::Bytes(bytes.clone()), ());
+        table.insert(SetElement::string(&bytes), ());
+        table.insert(SetElement::bytes(&bytes), ());
         assert!(table.contains_key(&ElemRef::Str(&bytes)));
         assert!(table.contains_key(&ElemRef::Bytes(&bytes)));
     }

@@ -48,6 +48,8 @@ P256_COORDINATE_LEN := 32
 pub struct Verified:
     pub header: String
     pub claims: String
+    sub_loaded: Bool = false
+    sub_value: String = ""
 
 impl Verified:
     # a string claim by name, or "" when it is absent or not a string.
@@ -72,6 +74,8 @@ impl Verified:
 
     # who the token is about — the `sub` claim, or "" when it carries none.
     fn subject() -> String:
+        if self.sub_loaded:
+            return self.sub_value
         return self.claim("sub")
 
 # a claims object under construction. build one with `claims()`, describe it
@@ -236,18 +240,13 @@ struct Parts:
     signature: Bytes
 
 fn decode_b64url(text: String, what: String) -> Bytes!:
+    # b64_url_raw_decode enforces RFC 4648 §3.5 canonical unpadded base64url:
+    # it rejects padding, whitespace, invalid lengths, non-alphabet characters,
+    # and non-zero trailing spare bits, so every accepted input is already
+    # canonical without re-encoding.
     decoded := encoding.b64_url_raw_decode(text)
     if decoded.is_err:
         fail what + " is not valid base64url"
-    # reject NON-CANONICAL base64url (RFC 7515 §2). the last character of an
-    # unpadded encoding carries spare bits a decoder discards, so a token has
-    # up to 16 equivalent string forms that all decode to the same bytes and
-    # all verify — which defeats anything keyed on the raw token string:
-    # replay caches, jti dedup, revocation blocklists, one-time links. a
-    # conformant issuer emits canonical form, so re-encoding the decoded bytes
-    # reproduces the input exactly; if it differs, the input was malleable.
-    if encoding.b64_url_raw_encode(decoded.ok) != text:
-        fail what + " is not canonical base64url"
     return decoded.ok
 
 fn decode_b64url_text(text: String, what: String) -> String!:
@@ -267,7 +266,7 @@ fn header_algorithm(header: String) -> String!:
     root := json.parse(header)
     if json.type_of(root) != "object":
         fail "token header is not a json object"
-    if json.object_keys(root).len() > MAX_HEADER_PARAMS:
+    if json.object_member_count(root) > MAX_HEADER_PARAMS:
         fail "token header has too many parameters"
     # rfc 7515 section 4.1.11: a verifier that does not understand every
     # extension listed in `crit` has to reject the token rather than ignore it.
@@ -289,23 +288,39 @@ fn header_algorithm(header: String) -> String!:
 # token as HS256 using an rsa public key as the hmac secret, and a verifier
 # that dispatches on the header hands them a valid token.
 fn open_token(token: String, expected_alg: String) -> Parts!:
-    if token.len() == 0 or token.len() > MAX_TOKEN_LEN:
+    tlen := token.len()
+    if tlen == 0 or tlen > MAX_TOKEN_LEN:
         fail "token is empty or longer than {MAX_TOKEN_LEN} bytes"
 
-    fields := strings.split_n(token, ".", MAX_FIELDS)
-    if fields.len() != 3:
+    mut dot1 := -1
+    mut dot2 := -1
+    mut i := 0
+    while i < tlen:
+        if ord(token[i]) == 46:
+            if dot1 < 0:
+                dot1 = i
+            elif dot2 < 0:
+                dot2 = i
+            else:
+                fail "a compact jws has three dot-separated fields"
+        i += 1
+    if dot1 < 0 or dot2 < 0:
         fail "a compact jws has three dot-separated fields"
-    if fields[0].len() == 0 or fields[1].len() == 0 or fields[2].len() == 0:
+    if dot1 == 0 or dot2 == dot1 + 1 or dot2 + 1 >= tlen:
         fail "a compact jws field is empty"
 
-    header := decode_b64url_text(fields[0], "token header")!
+    header_b64 := token.substring(0, dot1)
+    payload_b64 := token.substring(dot1 + 1, dot2)
+    sig_b64 := token.substring(dot2 + 1, tlen)
+
+    header := decode_b64url_text(header_b64, "token header")!
     alg := header_algorithm(header)!
     if alg != expected_alg:
         fail "token is signed with " + alg + ", expected " + expected_alg
 
-    sig := decode_b64url(fields[2], "token signature")!
-    signing_input := bytes.from_string_utf8(fields[0] + "." + fields[1])
-    return Parts(header, signing_input, fields[1], sig)
+    sig := decode_b64url(sig_b64, "token signature")!
+    signing_input := bytes.from_string_utf8(token.substring(0, dot2))
+    return Parts(header, signing_input, payload_b64, sig)
 
 fn require_signature(matched: Bool) -> Bool!:
     if not matched:
@@ -317,8 +332,8 @@ fn require_signature(matched: Bool) -> Bool!:
 # point is about the token's contents rather than its authenticity.
 fn finish(parts: Parts, options: Options) -> Verified!:
     claims := decode_b64url_text(parts.payload_b64, "token payload")!
-    check_claims(claims, options)!
-    return Verified(parts.header, claims)
+    sub := check_claims(claims, options)!
+    return Verified(parts.header, claims, true, sub)
 
 fn resolved_now(options: Options) -> Int:
     if options.now > 0:
@@ -359,14 +374,14 @@ fn audience_matches(root: Int, wanted: String) -> Bool!:
             return true
     return false
 
-fn check_claims(claims: String, options: Options) -> Bool!:
+fn check_claims(claims: String, options: Options) -> String!:
     scope := json.open_scope()
     defer json.close_scope(scope)
 
     root := json.parse(claims)
     if json.type_of(root) != "object":
         fail "token payload is not a json object"
-    if json.object_keys(root).len() > MAX_CLAIMS:
+    if json.object_member_count(root) > MAX_CLAIMS:
         fail "token payload has too many claims"
 
     now := resolved_now(options)
@@ -388,11 +403,13 @@ fn check_claims(claims: String, options: Options) -> Bool!:
 
     if options.issuer.len() > 0 and json.object_get_string(root, "iss") != options.issuer:
         fail "token issuer does not match"
-    if options.subject.len() > 0 and json.object_get_string(root, "sub") != options.subject:
+    sub_node := json.object_get(root, "sub")
+    sub := if json.type_of(sub_node) == "string": json.get_string(sub_node) else: ""
+    if options.subject.len() > 0 and sub != options.subject:
         fail "token subject does not match"
     if options.audience.len() > 0 and not audience_matches(root, options.audience)!:
         fail "token audience does not match"
-    return true
+    return sub
 
 # check that a claims document is an object of a sane size before signing it.
 # minting a token nobody can verify is a bug worth catching at the source.
@@ -503,45 +520,41 @@ pub fn verify_eddsa(token: String, public_key: Bytes, options: Options) -> Verif
     require_signature(signature.verify_ed25519(public_key, parts.signing_input, parts.signature))!
     return finish(parts, options)!
 
-# one asn.1 der INTEGER holding a big-endian unsigned value. der wants the
-# shortest form, and a leading bit of 1 would read as negative, so a zero byte
-# goes in front of it.
-fn der_unsigned_integer(value: Bytes) -> Bytes:
-    mut start := 0
-    while start + 1 < value.len() and value[start] == 0:
-        start += 1
-    body := value.slice(start, value.len())
-    pad := body[0] >= 128
-
-    out := bytes.buffer_with_capacity(body.len() + 3)
-    defer out.free()
-    out.write_byte(2) catch 0
-    if pad:
-        out.write_byte(body.len() + 1) catch 0
-        out.write_byte(0) catch 0
-    else:
-        out.write_byte(body.len()) catch 0
-    out.write(body) catch 0
-    return out.bytes()
-
 # jws carries an ecdsa signature as r and s glued together at a fixed width
 # (rfc 7518 section 3.4); the runtime verifier reads the asn.1 der encoding, so
-# the two have to be re-wrapped.
+# the two integers are wrapped directly into one buffer.
 fn ecdsa_der_signature(raw: Bytes, half: Int) -> Bytes!:
     if raw.len() != half * 2:
         fail "an ecdsa jws signature must be {half * 2} bytes"
-    body := der_unsigned_integer(raw.slice(0, half)).concat(der_unsigned_integer(raw.slice(half, raw.len())))
-    # two p-256 integers never reach the 128 bytes that would need der's long
-    # length form, so the single-byte length below is always enough.
-    if body.len() > 127:
+    mut r_start := 0
+    while r_start + 1 < half and raw[r_start] == 0:
+        r_start += 1
+    r_len := half - r_start
+    r_pad := if raw[r_start] >= 128: 1 else: 0
+
+    mut s_start := half
+    end := half * 2
+    while s_start + 1 < end and raw[s_start] == 0:
+        s_start += 1
+    s_len := end - s_start
+    s_pad := if raw[s_start] >= 128: 1 else: 0
+
+    body_len := 2 + r_pad + r_len + 2 + s_pad + s_len
+    if body_len > 127:
         fail "ecdsa signature is out of range"
 
-    out := bytes.buffer_with_capacity(body.len() + 2)
-    defer out.free()
-    out.write_byte(48) catch 0
-    out.write_byte(body.len()) catch 0
-    out.write(body) catch 0
-    return out.bytes()
+    out := bytes.buffer_with_capacity(body_len + 2)
+    errdefer out.free()
+    out.write_word(48 + body_len * 256, 2)
+    out.write_word(2 + (r_len + r_pad) * 256, 2)
+    if r_pad == 1:
+        out.write_word(0, 1)
+    out.write_range(raw, r_start, r_len)
+    out.write_word(2 + (s_len + s_pad) * 256, 2)
+    if s_pad == 1:
+        out.write_word(0, 1)
+    out.write_range(raw, s_start, s_len)
+    return out.take_bytes()
 
 # verify an ES256 token issued elsewhere. `public_key` is the uncompressed
 # p-256 point: 0x04 followed by x and y. to issue an ES256 token, use

@@ -603,6 +603,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             &mut self.builder,
             &mut self.func_ref_cache,
             self.mctx.runtime_funcs,
+            self.mctx.runtime_switches,
             fname,
             retkind,
             &args,

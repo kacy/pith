@@ -168,6 +168,12 @@ const LIST_BUF_POOL_CAP: usize = 64;
 const LIST_BUF_MIN_CAP: usize = 8;
 const LIST_BUF_MAX_CAP: usize = 64;
 
+// Recycled `PithByteBuffer` allocations (retaining backing `Vec<u8>` up to
+// 4 KiB) and `PithBytes` shells (empty `Vec<u8>`), avoiding per-message
+// malloc/free in protobuf, json, gzip, and HTTP pipelines.
+const BYTE_BUFFER_POOL_CAP: usize = 64;
+const BYTES_SHELL_POOL_CAP: usize = 128;
+
 #[inline(always)]
 fn cstring_pool_bucket(size: usize) -> Option<usize> {
     if !(CSTRING_POOL_MIN_SIZE..=CSTRING_POOL_MAX_SIZE).contains(&size) {
@@ -276,6 +282,68 @@ pub(crate) fn list_buf_pool_return(mut buf: Vec<i64>) {
     }
 }
 
+#[inline(always)]
+pub(crate) fn byte_buffer_pool_take() -> *mut u8 {
+    if !struct_pool_enabled() {
+        return std::ptr::null_mut();
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    unsafe { (*slot).byte_buffers.pop() }.unwrap_or(std::ptr::null_mut())
+}
+
+#[inline(always)]
+pub(crate) fn byte_buffer_pool_return(ptr: *mut u8) -> bool {
+    if !struct_pool_enabled() {
+        return false;
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return false;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if slot_ref.byte_buffers.len() < BYTE_BUFFER_POOL_CAP {
+        slot_ref.byte_buffers.push(ptr);
+        return true;
+    }
+    false
+}
+
+#[inline(always)]
+pub(crate) fn bytes_shell_pool_take() -> *mut u8 {
+    if !struct_pool_enabled() {
+        return std::ptr::null_mut();
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    unsafe { (*slot).bytes_shells.pop() }.unwrap_or(std::ptr::null_mut())
+}
+
+#[inline(always)]
+pub(crate) fn bytes_shell_pool_return(ptr: *mut u8) -> bool {
+    if !struct_pool_enabled() {
+        return false;
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return false;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if slot_ref.bytes_shells.len() < BYTES_SHELL_POOL_CAP {
+        slot_ref.bytes_shells.push(ptr);
+        return true;
+    }
+    false
+}
+
 pub(crate) fn list_pool_take() -> *mut u8 {
     if !struct_pool_enabled() {
         return std::ptr::null_mut();
@@ -351,23 +419,24 @@ fn list_pool_spill_full(slot_ref: &mut PoolSlot, ptr: *mut u8) -> bool {
 // actually handed back to the allocator.
 pub(super) const STRUCT_POOL_MAX_TOTAL: usize = 256; // total bytes incl the 32-byte header
 pub(super) const STRUCT_POOL_BUCKETS: usize = STRUCT_POOL_MAX_TOTAL / 8 + 1;
-pub(super) const STRUCT_POOL_CAP: usize = 512; // max retained blocks per size bucket
-const STRUCT_BATCH: usize = 32;
-const CENTRAL_STRUCT_MAX_BATCHES: usize = 8;
+pub(super) const STRUCT_POOL_CAP: usize = 8192; // max retained blocks per size bucket
+const STRUCT_BATCH: usize = 64;
+const CENTRAL_STRUCT_MAX_BATCHES: usize = 16;
 
 static CENTRAL_STRUCTS: [CentralBatches; STRUCT_POOL_BUCKETS] =
     [const { CentralBatches::new() }; STRUCT_POOL_BUCKETS];
 
-/// What one pool slot may hold in recycled struct blocks, in bytes.
+/// What one pool slot may hold in recycled struct blocks, in bytes (1 MiB).
 ///
-/// The per-bucket cap alone does not state the bound a reader wants: with 32
-/// size buckets each allowed 512 blocks, "512" meant about 2.1 MiB per slot.
-/// A single hot size still gets its full 512 blocks (256 bytes × 512 is half
-/// of this), while a program cycling through many shapes is held to a number
-/// stated in the unit that matters. Retention across the process is this
-/// times the peak number of concurrently live threads, because slots are
-/// adopted, not created, once the peak has passed.
-pub(super) const STRUCT_POOL_MAX_BYTES: usize = 256 * 1024;
+/// A thread-local intrusive singly-linked freelist stores each next pointer
+/// inside the dead block itself (at byte offset 8, leaving the scrubbed magic
+/// word at offset 0 untouched), avoiding any Vec-of-Vec indirection or per-push
+/// capacity checks while accommodating recursive tree workloads without spilling.
+pub(super) const STRUCT_POOL_MAX_BYTES: usize = 1024 * 1024;
+
+/// Byte offset inside a dead struct block where the intrusive next pointer lives.
+/// Leaves offset 0..4 (`magic == 0`) untouched.
+const INTRUSIVE_NEXT_OFFSET: usize = 8;
 
 #[inline(always)]
 pub(super) fn struct_pool_enabled() -> bool {
@@ -389,14 +458,18 @@ pub(super) fn struct_pool_enabled() -> bool {
 /// task's first allocation is a reuse. `concurrency/channel/` and `cycle/` keep their
 /// per-thread slots the same way for the same reasons.
 pub(super) struct PoolSlot {
-    /// indexed by total_size / 8; each entry is a stack of reusable blocks.
-    struct_buckets: Vec<Vec<*mut u8>>,
+    /// Intrusive singly-linked freelist heads indexed by `total_size / 8`.
+    struct_heads: [*mut u8; STRUCT_POOL_BUCKETS],
+    /// Number of blocks currently linked in each size bucket.
+    struct_counts: [u16; STRUCT_POOL_BUCKETS],
     /// bytes held across every struct bucket, against STRUCT_POOL_MAX_BYTES.
     struct_bytes: usize,
     closures: Vec<*mut u8>,
     lists: Vec<*mut u8>,
     cstrings: [Vec<*mut u8>; CSTRING_POOL_CLASSES],
     list_bufs: Vec<Vec<i64>>,
+    byte_buffers: Vec<*mut u8>,
+    bytes_shells: Vec<*mut u8>,
     /// per-OS-thread cache of recycled green task ids and coroutine stacks for
     /// non-worker spawners/awaiters (such as `main`). flushed back to the
     /// shared pools on thread exit so exited threads never strand stacks.
@@ -407,78 +480,105 @@ pub(super) struct PoolSlot {
 
 impl PoolSlot {
     #[inline(always)]
-    fn pop_struct(&mut self, bucket: usize, total: usize) -> Option<*mut u8> {
-        if let Some(stack) = self.struct_buckets.get_mut(bucket) {
-            if let Some(ptr) = stack.pop() {
-                self.struct_bytes -= total;
-                return Some(ptr);
-            }
+    unsafe fn pop_struct(&mut self, bucket: usize, total: usize) -> *mut u8 {
+        let head = self.struct_heads[bucket];
+        if !head.is_null() {
+            // SAFETY: `head` is an unowned dead struct block (`>= 40` bytes, 8-aligned)
+            // whose offset 8 holds the next pointer written by `push_struct`.
+            self.struct_heads[bucket] =
+                unsafe { (head.add(INTRUSIVE_NEXT_OFFSET) as *const *mut u8).read() };
+            self.struct_counts[bucket] -= 1;
+            self.struct_bytes -= total;
+            return head;
         }
         if CENTRAL_STRUCTS[bucket].approx_len() != 0 {
-            return self.refill_struct_bucket(bucket, total);
+            // SAFETY: Caller guarantees `bucket` matches `total`.
+            return unsafe { self.refill_struct_bucket(bucket, total) };
         }
-        None
+        std::ptr::null_mut()
     }
 
     #[cold]
     #[inline(never)]
-    fn refill_struct_bucket(&mut self, bucket: usize, total: usize) -> Option<*mut u8> {
-        let mut batch = CENTRAL_STRUCTS[bucket].pop_batch()?;
-        let ptr = batch.pop()?;
-        if !batch.is_empty() {
-            if self.struct_buckets.len() <= bucket {
-                self.struct_buckets.resize(bucket + 1, Vec::new());
-            }
-            let added = batch.len() * total;
-            self.struct_buckets[bucket].extend(batch);
-            self.struct_bytes += added;
+    unsafe fn refill_struct_bucket(&mut self, bucket: usize, total: usize) -> *mut u8 {
+        let Some(mut batch) = CENTRAL_STRUCTS[bucket].pop_batch() else {
+            return std::ptr::null_mut();
+        };
+        let Some(first) = batch.pop() else {
+            return std::ptr::null_mut();
+        };
+        let mut head = self.struct_heads[bucket];
+        let mut added_count = 0u16;
+        for ptr in batch {
+            // SAFETY: Each `ptr` in `batch` is a dead struct block (`>= 40` bytes, 8-aligned).
+            unsafe { (ptr.add(INTRUSIVE_NEXT_OFFSET) as *mut *mut u8).write(head) };
+            head = ptr;
+            added_count += 1;
         }
-        Some(ptr)
+        self.struct_heads[bucket] = head;
+        self.struct_counts[bucket] += added_count;
+        self.struct_bytes += (added_count as usize) * total;
+        first
     }
 
     #[inline(always)]
-    fn push_struct(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
-        if self.struct_bytes + total > STRUCT_POOL_MAX_BYTES {
-            return self.spill_struct_bucket(bucket, base, total);
+    unsafe fn push_struct(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
+        if self.struct_bytes + total > STRUCT_POOL_MAX_BYTES
+            || (self.struct_counts[bucket] as usize) >= STRUCT_POOL_CAP
+        {
+            // SAFETY: Preconditions forwarded from caller.
+            return unsafe { self.spill_struct_bucket(bucket, base, total) };
         }
-        if self.struct_buckets.len() <= bucket {
-            self.struct_buckets.resize(bucket + 1, Vec::new());
-        }
-        let stack = &mut self.struct_buckets[bucket];
-        if stack.len() >= STRUCT_POOL_CAP {
-            return self.spill_struct_bucket(bucket, base, total);
-        }
-        stack.push(base);
+        let prev = self.struct_heads[bucket];
+        // SAFETY: `base` is an unowned dead struct block (`>= 40` bytes, 8-aligned)
+        // with magic already scrubbed at offset 0.
+        unsafe { (base.add(INTRUSIVE_NEXT_OFFSET) as *mut *mut u8).write(prev) };
+        self.struct_heads[bucket] = base;
+        self.struct_counts[bucket] += 1;
         self.struct_bytes += total;
         true
     }
 
     #[cold]
     #[inline(never)]
-    fn spill_struct_bucket(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
+    unsafe fn spill_struct_bucket(&mut self, bucket: usize, base: *mut u8, total: usize) -> bool {
         let central = &CENTRAL_STRUCTS[bucket];
         if central.approx_len() >= CENTRAL_STRUCT_MAX_BATCHES {
             return false;
         }
-        let Some(stack) = self.struct_buckets.get_mut(bucket) else {
-            return false;
-        };
-        if stack.len() < STRUCT_BATCH {
+        if (self.struct_counts[bucket] as usize) < STRUCT_BATCH {
             return false;
         }
         let mut guard = crate::sync::lock(&central.batches);
         if guard.len() >= CENTRAL_STRUCT_MAX_BATCHES {
             return false;
         }
-        let split_at = stack.len() - STRUCT_BATCH;
-        let batch = stack.split_off(split_at);
-        let freed_bytes = batch.len() * total;
+        let mut batch = Vec::with_capacity(STRUCT_BATCH);
+        let mut head = self.struct_heads[bucket];
+        for _ in 0..STRUCT_BATCH {
+            if head.is_null() {
+                break;
+            }
+            // SAFETY: `head` is an unowned dead struct block in this bucket's freelist.
+            let next = unsafe { (head.add(INTRUSIVE_NEXT_OFFSET) as *const *mut u8).read() };
+            batch.push(head);
+            head = next;
+        }
+        self.struct_heads[bucket] = head;
+        let spilled = batch.len();
+        self.struct_counts[bucket] -= spilled as u16;
+        self.struct_bytes -= spilled * total;
         guard.push(RawBatch(batch));
         central.len.store(guard.len(), Ordering::Relaxed);
         drop(guard);
-        self.struct_bytes -= freed_bytes;
-        if self.struct_bytes + total <= STRUCT_POOL_MAX_BYTES && stack.len() < STRUCT_POOL_CAP {
-            stack.push(base);
+        if self.struct_bytes + total <= STRUCT_POOL_MAX_BYTES
+            && (self.struct_counts[bucket] as usize) < STRUCT_POOL_CAP
+        {
+            let prev = self.struct_heads[bucket];
+            // SAFETY: `base` is an unowned dead struct block (`>= 40` bytes, 8-aligned).
+            unsafe { (base.add(INTRUSIVE_NEXT_OFFSET) as *mut *mut u8).write(prev) };
+            self.struct_heads[bucket] = base;
+            self.struct_counts[bucket] += 1;
             self.struct_bytes += total;
             true
         } else {
@@ -564,12 +664,15 @@ fn adopt_pool_slot() -> *mut PoolSlot {
         }
     }
     let slot = Box::into_raw(Box::new(PoolSlot {
-        struct_buckets: Vec::new(),
+        struct_heads: [std::ptr::null_mut(); STRUCT_POOL_BUCKETS],
+        struct_counts: [0; STRUCT_POOL_BUCKETS],
         struct_bytes: 0,
         closures: Vec::new(),
         lists: Vec::new(),
         cstrings: [const { Vec::new() }; CSTRING_POOL_CLASSES],
         list_bufs: Vec::new(),
+        byte_buffers: Vec::new(),
+        bytes_shells: Vec::new(),
         green_ids: Vec::new(),
         green_stacks: Vec::new(),
         owned: std::sync::atomic::AtomicBool::new(true),
@@ -630,9 +733,9 @@ pub(super) fn struct_pool_bucket(total: usize) -> Option<usize> {
 
 /// Reuse a recycled block of exactly `total` bytes WITHOUT zeroing it; caller
 /// initializes the header and zeroes the field bytes. Returns null on miss.
-#[inline]
-pub(super) fn struct_pool_take_raw(total: usize) -> *mut u8 {
-    if !struct_pool_enabled() {
+#[inline(always)]
+pub(super) fn struct_pool_take_raw_for(total: usize, switches: u8) -> *mut u8 {
+    if switches & crate::switches::STRUCT_POOL == 0 {
         return std::ptr::null_mut();
     }
     let Some(bucket) = struct_pool_bucket(total) else {
@@ -643,14 +746,15 @@ pub(super) fn struct_pool_take_raw(total: usize) -> *mut u8 {
         return std::ptr::null_mut();
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    unsafe { (*slot).pop_struct(bucket, total) }.unwrap_or(std::ptr::null_mut())
+    unsafe { (*slot).pop_struct(bucket, total) }
 }
 
 /// Hand a dead block back to this thread's pool. Returns false (caller should
 /// dealloc) when the block is too large, the bucket is full, or the slot has
 /// reached its byte budget.
-pub(super) unsafe fn struct_pool_return(base: *mut u8, total: usize) -> bool {
-    if !struct_pool_enabled() {
+#[inline(always)]
+pub(super) unsafe fn struct_pool_return_for(base: *mut u8, total: usize, switches: u8) -> bool {
+    if switches & crate::switches::STRUCT_POOL == 0 {
         return false;
     }
     let Some(bucket) = struct_pool_bucket(total) else {
@@ -662,6 +766,20 @@ pub(super) unsafe fn struct_pool_return(base: *mut u8, total: usize) -> bool {
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
     unsafe { (*slot).push_struct(bucket, base, total) }
+}
+
+/// Reuse a recycled block of exactly `total` bytes WITHOUT zeroing it.
+#[inline]
+#[allow(dead_code)]
+pub(super) fn struct_pool_take_raw(total: usize) -> *mut u8 {
+    struct_pool_take_raw_for(total, crate::switches::get())
+}
+
+/// Hand a dead block back to this thread's pool.
+#[allow(dead_code)]
+pub(super) unsafe fn struct_pool_return(base: *mut u8, total: usize) -> bool {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_pool_return_for(base, total, crate::switches::get()) }
 }
 
 /// Access this non-worker OS thread's cached green task ids and coroutine

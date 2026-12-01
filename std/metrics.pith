@@ -57,9 +57,12 @@ mut next_metric_stripe := AtomicInt(0)
 threadlocal mut task_metric_stripe: Int := -1
 
 fn metric_stripe() -> Int:
-    if task_metric_stripe < 0:
-        task_metric_stripe = bit_and(next_metric_stripe.fetch_add(1), CELL_STRIPES - 1)
-    return task_metric_stripe
+    s := task_metric_stripe
+    if s >= 0:
+        return s
+    chosen := bit_and(next_metric_stripe.fetch_add(1), CELL_STRIPES - 1)
+    task_metric_stripe = chosen
+    return chosen
 
 # the ieee-754 bit patterns of +inf and -inf, used as the empty min/max
 # sentinels. every real observation compares below +inf and above -inf, so the
@@ -176,17 +179,20 @@ fn atomic_add_float(cell: AtomicInt, delta: Float):
 
 fn striped_add_float(stripes: List[AtomicInt], frac: AtomicInt, delta: Float):
     if delta == 1.0:
-        stripes[metric_stripe()].fetch_add(1)
+        s := metric_stripe()
+        stripes[s].fetch_add(1)
         return
     if delta == -1.0:
-        stripes[metric_stripe()].fetch_sub(1)
+        s := metric_stripe()
+        stripes[s].fetch_sub(1)
         return
     if delta == 0.0:
         return
     if delta >= -4503599627370496.0 and delta <= 4503599627370496.0:
         whole := delta.to_int()
         if whole.to_float() == delta:
-            stripes[metric_stripe()].fetch_add(whole)
+            s := metric_stripe()
+            stripes[s].fetch_add(whole)
             return
     atomic_add_float(frac, delta)
 
@@ -692,7 +698,8 @@ pub fn histogram(name: String) -> Histogram:
 
 impl Counter:
     fn inc():
-        self.int_stripes[metric_stripe()].fetch_add(1)
+        s := metric_stripe()
+        self.int_stripes[s].fetch_add(1)
 
     fn add(delta: Float):
         striped_add_float(self.int_stripes, self.frac, delta)

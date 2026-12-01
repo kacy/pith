@@ -6113,9 +6113,12 @@ mut next_pool_stripe := AtomicInt(0)
 threadlocal mut task_pool_stripe: Int := -1
 
 fn client_pool_stripe() -> Int:
-    if task_pool_stripe < 0:
-        task_pool_stripe = bit_and(next_pool_stripe.fetch_add(1), POOL_SHARDS - 1)
-    return task_pool_stripe
+    s := task_pool_stripe
+    if s >= 0:
+        return s
+    chosen := bit_and(next_pool_stripe.fetch_add(1), POOL_SHARDS - 1)
+    task_pool_stripe = chosen
+    return chosen
 
 struct PoolShard:
     guard mu:
@@ -6812,7 +6815,8 @@ impl Client:
             mut c := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, key, 0, false)
             mut p := 0
             while p < probes:
-                shard := self.pool.shards[bit_and(start_shard + p, POOL_SHARDS - 1)]
+                idx := bit_and(start_shard + p, POOL_SHARDS - 1)
+                shard := self.pool.shards[idx]
                 locked shard.mu:
                     if shard.count > 0:
                         if let list = shard.idle.get(key):

@@ -45,8 +45,9 @@
 //!   [  0] data_ptr: *const u8   [  8] data_len: usize
 //!   [ 16] data: Vec<u8>         [ ..] rc: AtomicU32, magic: u32 ("PBYT")
 //!
-//! PithByteBuffer (`#[repr(C)]`, single-owner mutable buffer):
-//!   [  0] data: Vec<u8>         [ ..] magic: u32 ("PBUF")
+//! PithByteBuffer (`#[repr(C)]`, single-owner mutable buffer; inline `write_word`):
+//!   [  0] data_ptr: *mut u8     [  8] data_len: usize
+//!   [ 16] data_cap: usize       [ 24] magic: u32 ("PBUF")
 //!
 //! SyncHeader / TaggedChannel (ptr points to header):
 //!   [  0] magic: u32, rc: AtomicUsize, payload
@@ -72,6 +73,9 @@
 //!
 //! - `PITH_PREEMPT_REQUESTED: AtomicU8` (`concurrency::green::preempt`): polled
 //!   at loop back-edges by generated code when green preemption is enabled.
+//! - `PITH_RUNTIME_SWITCHES: AtomicU8` (`switches`): settled once before `main`;
+//!   read by generated inline struct retain/release fast paths to verify
+//!   `LOCAL_COUNTS` is enabled and no diagnostic/GC hook is active.
 //! - `pith_runtime_start` (`stack_guard`): emitted at the start of `main` to
 //!   arm stack-overflow guards and signal handlers.
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
@@ -106,7 +110,9 @@
 
 pub use crate::bytes::{
     BYTES_DATA_LEN_OFFSET, BYTES_DATA_PTR_OFFSET, BYTES_HANDLE_ALIGN, BYTES_MAGIC,
-    BYTES_MAGIC_OFFSET,
+    BYTES_MAGIC_OFFSET, BYTE_BUFFER_DATA_CAP_OFFSET, BYTE_BUFFER_DATA_LEN_OFFSET,
+    BYTE_BUFFER_DATA_PTR_OFFSET, BYTE_BUFFER_HANDLE_ALIGN, BYTE_BUFFER_MAGIC,
+    BYTE_BUFFER_MAGIC_OFFSET,
 };
 pub use crate::child_kind;
 pub use crate::collections::list::{
@@ -121,9 +127,14 @@ pub use crate::runtime_core::{
     CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_LEN_OFFSET, CSTRING_MAGIC, CSTRING_MAGIC_OFFSET,
     CSTRING_STATIC_MAGIC, ERR_ALLOC_FAILED, ERR_DIV_OVERFLOW, ERR_DIV_ZERO, ERR_INT_OVERFLOW,
     ERR_INVALID_LAYOUT, ERR_UNRESOLVED_CALL, ERR_VALUE_ON_NONE, JOIN_INT_SHIFT,
-    PITH_CLOSURE_ENV_SLOTS, STRUCT_DEAD_MASK, STRUCT_DEAD_OFFSET, STRUCT_DTOR_OFFSET,
-    STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET,
+    PITH_CLOSURE_ENV_SLOTS, STRUCT_DEAD_MASK, STRUCT_DEAD_OFFSET, STRUCT_DTOR_FROM_DATA,
+    STRUCT_DTOR_OFFSET, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
+    STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
     STRUCT_STRONG_OFFSET, STRUCT_WEAK_OFFSET,
+};
+pub use crate::switches::{
+    LOCAL_COUNTS as SWITCH_LOCAL_COUNTS, STRUCT_RELEASE_FAST_MASK as SWITCH_STRUCT_RELEASE_FAST_MASK,
+    STRUCT_RETAIN_FAST_MASK as SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
 
 #[cfg(test)]
@@ -186,6 +197,15 @@ mod tests {
             let mut i = 0;
             while i < lines.len() {
                 if lines[i].trim() == "#[no_mangle]" {
+                    // Skip `#[no_mangle] pub static ...` exports (non-function data symbols).
+                    let next_item = lines[i + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"));
+                    if next_item.is_some_and(|l| l.starts_with("pub static ") || l.starts_with("static ")) {
+                        i += 1;
+                        continue;
+                    }
                     // Join enough lines to cover multi-line signatures.
                     let end = (i + 20).min(lines.len());
                     let joined = lines[i + 1..end].join(" ");

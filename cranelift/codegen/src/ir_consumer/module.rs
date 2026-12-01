@@ -118,6 +118,16 @@ pub fn compile_from_ir_with_options(
     let sanitize = declare_sanitize_hooks(codegen, options.sanitize_hooks)?;
     let quarantine = options.quarantine;
     let fast_paths = options.fast_paths();
+    let runtime_switches = if fast_paths {
+        Some(
+            codegen
+                .module
+                .declare_data("PITH_RUNTIME_SWITCHES", Linkage::Import, false, false)
+                .map_err(|e| CompileError::ModuleError(e.to_string()))?,
+        )
+    } else {
+        None
+    };
 
     // Pass 1: collect string data and declare globals & functions
     let mut in_func = false;
@@ -287,6 +297,7 @@ pub fn compile_from_ir_with_options(
         str_globals: &str_globals,
         string_global_names: &string_global_names,
         preempt_flag,
+        runtime_switches,
         sanitize,
         quarantine,
         fast_paths,

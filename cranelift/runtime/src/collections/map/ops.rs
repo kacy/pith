@@ -307,6 +307,37 @@ pub(super) fn map_trace_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var("PITH_MAP_TRACE").is_ok())
 }
 
+/// In-place kind-tag adoption for an already-validated `&mut MapImpl`.
+/// Avoids validating `map_handle` twice on `*_kind` inserts.
+#[inline(always)]
+pub(super) unsafe fn prepare_kind_store_in(
+    impl_ref: &mut MapImpl,
+    value: i64,
+    val_tag: i64,
+    retain_if_unadopted: bool,
+) {
+    let tag = element_tag_from_code(val_tag as i32);
+    if impl_ref.val_tag == tag || tag == ListTypeTag::Primitive {
+        return;
+    }
+    let owns = impl_ref.adopt_value_tag(tag);
+    if !owns {
+        if retain_if_unadopted {
+            // SAFETY: Caller passes a value matching `tag`.
+            unsafe { retain_element(tag, value) };
+        }
+        if impl_ref
+            .cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0
+        {
+            // SAFETY: Caller passes a value matching `tag`.
+            unsafe { crate::share::share_value(value, tag) };
+        }
+    }
+}
+
 /// Let a map learn the heap kind of the value being stored into it. When the
 /// map cannot adopt the kind (e.g. a non-empty untagged map), retains `value`
 /// under `val_tag` (when `retain_if_unadopted`) and runs the shared write

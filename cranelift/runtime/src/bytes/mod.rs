@@ -120,9 +120,58 @@ pub(crate) unsafe fn with_bytes4<R>(
     }
     .flatten()
 }
+/// Maximum `Vec<u8>` capacity retained inside a pooled `PithBytes` shell.
+const BYTES_POOL_MAX_CAP: usize = 4096;
+
 pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
     crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += data.len());
     crate::alloc_sites::record("bytes");
+    let data_ptr = data.as_ptr();
+    let data_len = data.len();
+    let pooled = crate::runtime_core::pool::bytes_shell_pool_take();
+    if !pooled.is_null() {
+        let ptr = pooled as *mut PithBytes;
+        // SAFETY: `pooled` is an unowned recycled `PithBytes` box.
+        unsafe {
+            (*ptr).data_ptr = data_ptr;
+            (*ptr).data_len = data_len;
+            (*ptr).data = data;
+            (*ptr).rc = std::sync::atomic::AtomicU32::new(1);
+            (*ptr).magic = BYTES_MAGIC;
+        }
+        return ptr as i64;
+    }
+    let ptr = Box::into_raw(Box::new(PithBytes {
+        data_ptr,
+        data_len,
+        data,
+        rc: std::sync::atomic::AtomicU32::new(1),
+        magic: BYTES_MAGIC,
+    }));
+    ptr as i64
+}
+
+/// Build an immutable `PithBytes` copying from `slice`, reusing both a pooled
+/// shell and its backing `Vec<u8>` allocation when available.
+pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
+    crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += slice.len());
+    crate::alloc_sites::record("bytes");
+    let pooled = crate::runtime_core::pool::bytes_shell_pool_take();
+    if !pooled.is_null() {
+        let ptr = pooled as *mut PithBytes;
+        // SAFETY: `pooled` is an unowned recycled `PithBytes` box.
+        unsafe {
+            let b = &mut *ptr;
+            b.data.clear();
+            b.data.extend_from_slice(slice);
+            b.data_ptr = b.data.as_ptr();
+            b.data_len = b.data.len();
+            b.rc = std::sync::atomic::AtomicU32::new(1);
+            b.magic = BYTES_MAGIC;
+        }
+        return ptr as i64;
+    }
+    let data = slice.to_vec();
     let data_ptr = data.as_ptr();
     let data_len = data.len();
     let ptr = Box::into_raw(Box::new(PithBytes {
@@ -189,6 +238,18 @@ pub unsafe extern "C" fn pith_bytes_release(handle: i64) {
     unsafe {
         // scrub the magic so stale handles fail the validity check
         (*ptr).magic = 0;
+        if !crate::quarantine::on() {
+            if (*ptr).data.capacity() > BYTES_POOL_MAX_CAP {
+                (*ptr).data = Vec::new();
+            } else {
+                (*ptr).data.clear();
+            }
+            (*ptr).data_ptr = std::ptr::null();
+            (*ptr).data_len = 0;
+            if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
+                return;
+            }
+        }
         crate::quarantine::free_box(
             ptr,
             std::ptr::addr_of_mut!((*ptr).magic),

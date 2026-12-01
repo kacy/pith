@@ -364,19 +364,18 @@ impl Reader:
     # read a base-128 varint. a 64-bit value is at most ten bytes; a payload
     # that runs past bit 63 is rejected rather than silently truncated.
     pub fn read_varint() -> Int!ProtoError:
-        data := self.data
-        n := data.len()
+        n := self.data.len()
         mut pos := self.pos
         if pos >= n:
             fail proto_fail("unexpected end of buffer")
-        b0 := data[pos]
+        b0 := self.data[pos]
         if b0 < 128:
             self.pos = pos + 1
             return b0
         pos += 1
         if pos >= n:
             fail proto_fail("unexpected end of buffer")
-        b1 := data[pos]
+        b1 := self.data[pos]
         if b1 < 128:
             self.pos = pos + 1
             return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
@@ -386,7 +385,7 @@ impl Reader:
         while shift <= 63:
             if pos >= n:
                 fail proto_fail("unexpected end of buffer")
-            b := data[pos]
+            b := self.data[pos]
             pos += 1
             chunk := bit_and(b, 127)
             if shift == 63 and chunk > 1:
@@ -400,10 +399,9 @@ impl Reader:
 
     # read a field key into its field number and wire type.
     pub fn read_tag() -> Tag!ProtoError:
-        data := self.data
         pos := self.pos
-        if pos < data.len():
-            b := data[pos]
+        if pos < self.data.len():
+            b := self.data[pos]
             if b < 128:
                 self.pos = pos + 1
                 return Tag(field: bit_shr(b, 3), wire: bit_and(b, 7))
@@ -513,14 +511,13 @@ impl Reader:
         length := self.read_varint()!
         if length < 0:
             fail proto_fail("negative length")
-        data := self.data
         mut pos := self.pos
-        if length > data.len() - pos:
+        if length > self.data.len() - pos:
             fail proto_fail("unexpected end of buffer")
         end := pos + length
         mut out: List[Int] := []
         while pos < end:
-            b0 := data[pos]
+            b0 := self.data[pos]
             if b0 < 128:
                 out.push(b0)
                 pos += 1
@@ -528,7 +525,7 @@ impl Reader:
                 pos += 1
                 if pos >= end:
                     fail proto_fail("unexpected end of buffer")
-                b1 := data[pos]
+                b1 := self.data[pos]
                 if b1 < 128:
                     out.push(bit_or(bit_and(b0, 127), bit_shl(b1, 7)))
                     pos += 1
@@ -540,7 +537,7 @@ impl Reader:
                     while shift <= 63:
                         if pos >= end:
                             fail proto_fail("unexpected end of buffer")
-                        b := data[pos]
+                        b := self.data[pos]
                         pos += 1
                         chunk := bit_and(b, 127)
                         if shift == 63 and chunk > 1:

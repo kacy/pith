@@ -167,3 +167,30 @@ pub unsafe extern "C" fn pith_list_of(
     impl_ref.sync_value_view();
     list
 }
+
+/// Build an 8-byte `PithList` directly from a pre-populated `Vec<i64>`,
+/// avoiding per-element handle checks and reallocations (used by map/set views).
+/// When `retain` is true and `type_tag != Primitive`, retains every element so
+/// the new list owns its own count on each stored heap handle.
+///
+/// # Safety
+/// Every word in `words` must match `type_tag`.
+pub(crate) unsafe fn list_from_words(
+    words: Vec<i64>,
+    type_tag: super::ListTypeTag,
+    retain: bool,
+) -> PithList {
+    let list = list_new_impl(8, type_tag as i32);
+    crate::perf_stats!(PERF_LIST_PUSHES += words.len());
+    if retain && type_tag != super::ListTypeTag::Primitive {
+        for &w in &words {
+            // SAFETY: Caller guarantees every word in `words` matches `type_tag`.
+            unsafe { super::retain_element(type_tag, w) };
+        }
+    }
+    // SAFETY: `list` was freshly allocated above and is exclusively owned.
+    let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
+    impl_ref.values8 = words;
+    impl_ref.sync_value_view();
+    list
+}

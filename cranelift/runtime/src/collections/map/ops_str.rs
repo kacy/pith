@@ -2,7 +2,7 @@
 
 use super::ops::{
     get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
-    map_prepare_kind_store, map_trace_enabled, null_map_key_exit, remove_keyed,
+    map_trace_enabled, null_map_key_exit, prepare_kind_store_in, remove_keyed,
 };
 use super::{
     require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
@@ -55,12 +55,8 @@ pub unsafe extern "C" fn pith_map_insert_cstr_kind(
     value: i64,
     val_tag: i64,
 ) {
-    // SAFETY: `map_prepare_kind_store` validates `map_handle` and retains/shares on fallback.
-    if unsafe { map_prepare_kind_store(map_handle, value, val_tag, true) }.is_none() {
-        return;
-    }
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { insert_cstr_inner(map_handle, key, value, false) };
+    unsafe { insert_cstr_kind_inner(map_handle, key, value, val_tag, false) };
 }
 
 /// Insert an owned value of a named heap kind: the map takes the caller's
@@ -78,11 +74,37 @@ pub unsafe extern "C" fn pith_map_insert_cstr_owned_kind(
     val_tag: i64,
 ) {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        if map_prepare_kind_store(map_handle, value, val_tag, false).is_none() {
-            return;
+    unsafe { insert_cstr_kind_inner(map_handle, key, value, val_tag, true) };
+}
+
+#[inline(always)]
+unsafe fn insert_cstr_kind_inner(
+    map_handle: i64,
+    key: *const i8,
+    value: i64,
+    val_tag: i64,
+    takes_caller_count: bool,
+) {
+    let run = |impl_ref: &mut MapImpl| {
+        // SAFETY: Caller passes a value matching `val_tag`.
+        unsafe { prepare_kind_store_in(impl_ref, value, val_tag, !takes_caller_count) };
+        if key.is_null() {
+            return None;
         }
-        insert_cstr_inner(map_handle, key, value, true);
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
+        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+        let do_insert = |map_key: &KeyRef<'_>| {
+            // SAFETY: Caller passes a value matching the map's value kind.
+            unsafe { insert_keyed(impl_ref, map_key, value, takes_caller_count) }
+        };
+        // SAFETY: `key` is non-null and a valid C string per caller contract.
+        unsafe { with_cstr_key(key, do_insert) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
+    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
     }
 }
 

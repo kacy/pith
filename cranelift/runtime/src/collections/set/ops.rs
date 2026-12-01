@@ -89,7 +89,7 @@ fn set_to_list_string_impl(impl_ref: &SetImpl) -> crate::collections::list::Pith
     let list = unsafe { pith_list_new(8, 1) };
 
     for elem in impl_ref.iter() {
-        if let SetElement::String(bytes) = elem {
+        if let Some(bytes) = elem.as_string_bytes() {
             let ptr = crate::pith_copy_bytes_to_cstring(bytes);
             // SAFETY: `list` and `ptr` are freshly allocated handles.
             unsafe {
@@ -297,8 +297,8 @@ fn set_to_list_bytes_impl(impl_ref: &SetImpl) -> i64 {
     // SAFETY: Allocates a fresh bytes-tagged list.
     let list = unsafe { pith_list_new(8, 5) };
     for elem in impl_ref.iter() {
-        if let SetElement::Bytes(bytes) = elem {
-            let handle = crate::bytes::pith_bytes_from_vec(bytes.clone());
+        if let Some(bytes) = elem.as_bytes_slice() {
+            let handle = crate::bytes::pith_bytes_from_vec(bytes.to_vec());
             // SAFETY: `list` is freshly allocated and `handle` is an owned bytes handle.
             unsafe { pith_list_push_value_owned(list, handle) };
         }

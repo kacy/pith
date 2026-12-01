@@ -518,13 +518,13 @@ fn key_ref_hashes_like_map_key() {
     for bytes in hash_probe_inputs() {
         assert_eq!(
             hash_with(&state, &KeyRef::Str(&bytes)),
-            hash_with(&state, &MapKey::String(bytes.clone())),
+            hash_with(&state, &MapKey::string(&bytes)),
             "string flavor, {} bytes",
             bytes.len()
         );
         assert_eq!(
             hash_with(&state, &KeyRef::Bytes(&bytes)),
-            hash_with(&state, &MapKey::Bytes(bytes.clone())),
+            hash_with(&state, &MapKey::bytes(&bytes)),
             "bytes flavor, {} bytes",
             bytes.len()
         );
@@ -536,17 +536,17 @@ fn key_ref_hashes_like_map_key() {
             "flavors must not collide, {} bytes",
             bytes.len()
         );
-        assert!(KeyRef::Str(&bytes).equivalent(&MapKey::String(bytes.clone())));
-        assert!(KeyRef::Bytes(&bytes).equivalent(&MapKey::Bytes(bytes.clone())));
-        assert!(!KeyRef::Str(&bytes).equivalent(&MapKey::Bytes(bytes.clone())));
-        assert!(!KeyRef::Bytes(&bytes).equivalent(&MapKey::String(bytes.clone())));
+        assert!(KeyRef::Str(&bytes).equivalent(&MapKey::string(&bytes)));
+        assert!(KeyRef::Bytes(&bytes).equivalent(&MapKey::bytes(&bytes)));
+        assert!(!KeyRef::Str(&bytes).equivalent(&MapKey::bytes(&bytes)));
+        assert!(!KeyRef::Bytes(&bytes).equivalent(&MapKey::string(&bytes)));
         assert_eq!(
             MapKey::from(&KeyRef::Str(&bytes)),
-            MapKey::String(bytes.clone())
+            MapKey::string(&bytes)
         );
         assert_eq!(
             MapKey::from(&KeyRef::Bytes(&bytes)),
-            MapKey::Bytes(bytes.clone())
+            MapKey::bytes(&bytes)
         );
     }
     // a prefix must not hash like the longer key it is a prefix of
@@ -570,8 +570,8 @@ fn key_ref_hashes_like_map_key() {
 fn a_stored_key_is_found_by_its_borrowed_form() {
     for bytes in hash_probe_inputs() {
         let mut table: HashMap<MapKey, Vec<u8>> = HashMap::new();
-        table.insert(MapKey::String(bytes.clone()), vec![1]);
-        table.insert(MapKey::Bytes(bytes.clone()), vec![2]);
+        table.insert(MapKey::string(&bytes), vec![1]);
+        table.insert(MapKey::bytes(&bytes), vec![2]);
         assert_eq!(table.get(&KeyRef::Str(&bytes)), Some(&vec![1]));
         assert_eq!(table.get(&KeyRef::Bytes(&bytes)), Some(&vec![2]));
     }
@@ -764,15 +764,26 @@ fn bytes_key_hits_allocate_nothing_for_the_key() {
             0
         );
         assert_eq!(pith_map_get_bkey(map, key), 2);
-        // a key the map has never seen: one allocation, the map's own
-        // copy of the content, and nothing for the value
+        // a short key (<= 22 bytes) the map has never seen stays inline: zero allocations
         assert_eq!(
             allocations_during(|| {
                 pith_map_insert_bkey(map, absent, 9);
             }),
-            1
+            0
         );
         assert_eq!(pith_map_get_bkey(map, absent), 9);
+        // a key longer than INLINE_KEY_MAX (22 bytes) allocates once for its heap box
+        let long_absent =
+            crate::bytes::pith_bytes_from_vec(b"key-longer-than-twenty-two-bytes-heap".to_vec());
+        assert_eq!(
+            allocations_during(|| {
+                pith_map_insert_bkey(map, long_absent, 11);
+            }),
+            1
+        );
+        assert_eq!(pith_map_get_bkey(map, long_absent), 11);
+        pith_map_remove_bkey(map, long_absent);
+        crate::bytes::pith_bytes_release(long_absent);
         assert_eq!(
             allocations_during(|| {
                 pith_map_remove_bkey(map, key);
@@ -946,16 +957,21 @@ fn a_counting_update_allocates_only_for_a_new_key() {
         assert_eq!(allocations_during(|| { pith_map_add_or_insert_ikey(imap, 7, 1, 1); }), 0);
         pith_map_release_handle(imap);
 
-        // the first key also allocates the table, so one goes in first
+        // the first key also allocates the table, so one goes in first.
+        // short keys (<= 22 bytes) stay inline (0 allocs); long keys allocate once.
         let bfirst = crate::bytes::pith_bytes_from_vec(b"user-999-region".to_vec());
         let bkey = crate::bytes::pith_bytes_from_vec(b"user-1000-region".to_vec());
+        let blong = crate::bytes::pith_bytes_from_vec(b"user-1000-region-extended-key".to_vec());
         let bmap = pith_map_new_bytes().ptr as i64;
         pith_map_add_or_insert_bkey(bmap, bfirst, 1, 1);
-        assert_eq!(allocations_during(|| { pith_map_add_or_insert_bkey(bmap, bkey, 1, 1); }), 1);
         assert_eq!(allocations_during(|| { pith_map_add_or_insert_bkey(bmap, bkey, 1, 1); }), 0);
+        assert_eq!(allocations_during(|| { pith_map_add_or_insert_bkey(bmap, bkey, 1, 1); }), 0);
+        assert_eq!(allocations_during(|| { pith_map_add_or_insert_bkey(bmap, blong, 1, 1); }), 1);
+        assert_eq!(allocations_during(|| { pith_map_add_or_insert_bkey(bmap, blong, 1, 1); }), 0);
         pith_map_release_handle(bmap);
         crate::bytes::pith_bytes_release(bfirst);
         crate::bytes::pith_bytes_release(bkey);
+        crate::bytes::pith_bytes_release(blong);
     }
 }
 

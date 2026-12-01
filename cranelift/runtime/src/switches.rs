@@ -35,7 +35,19 @@ pub const QUARANTINE: u8 = 64;
 /// Clear (off) is the safe fallback if the pre-main constructor never ran.
 pub const STRUCT_POOL: u8 = 128;
 
-static SWITCHES: AtomicU8 = AtomicU8::new(0);
+/// Bitmask tested by generated code's inline `pith_struct_retain` fast path:
+/// the plain non-atomic increment is valid iff `(switches & MASK) == LOCAL_COUNTS`.
+pub const STRUCT_RETAIN_FAST_MASK: u8 = LOCAL_COUNTS | PERF_STATS | RC_CHECK | QUARANTINE;
+
+/// Bitmask tested by generated code's inline `pith_struct_release` fast path:
+/// the plain non-atomic decrement (`strong > 1`) is valid iff `(switches & MASK) == LOCAL_COUNTS`.
+pub const STRUCT_RELEASE_FAST_MASK: u8 =
+    LOCAL_COUNTS | PERF_STATS | RC_CHECK | CYCLE_GC | QUARANTINE;
+
+/// Process-global settled runtime switch byte, exported so Cranelift inline
+/// fast paths can test `LOCAL_COUNTS` and diagnostic hooks with a single byte load.
+#[no_mangle]
+pub static PITH_RUNTIME_SWITCHES: AtomicU8 = AtomicU8::new(0);
 
 // runs before main, the way a C constructor would, so the first allocation
 // already sees the settled byte
@@ -49,7 +61,7 @@ extern "C" fn settle() {
     if crate::alloc_sites::start() {
         bits |= ALLOC_SITES;
     }
-    SWITCHES.store(bits, Ordering::Relaxed);
+    PITH_RUNTIME_SWITCHES.store(bits, Ordering::Relaxed);
     crate::cycle::register_main_mutator();
 }
 
@@ -91,7 +103,7 @@ fn from_env(var: impl Fn(&str) -> Option<String>) -> u8 {
 /// once and tests the bits on the copy.
 #[inline(always)]
 pub fn get() -> u8 {
-    SWITCHES.load(Ordering::Relaxed)
+    PITH_RUNTIME_SWITCHES.load(Ordering::Relaxed)
 }
 
 /// Whether any of the switches in `bits` is on.
@@ -106,7 +118,7 @@ pub fn any(bits: u8) -> bool {
 pub(crate) fn set_cycle_gc_for_tests(enabled: bool) {
     let rest = get() & !(CYCLE_GC | LOCAL_COUNTS | RC_CHECK);
     let mode = if enabled { CYCLE_GC } else { LOCAL_COUNTS };
-    SWITCHES.store(rest | mode, Ordering::Relaxed);
+    PITH_RUNTIME_SWITCHES.store(rest | mode, Ordering::Relaxed);
 }
 
 #[cfg(test)]

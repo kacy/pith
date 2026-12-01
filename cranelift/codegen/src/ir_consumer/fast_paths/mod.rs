@@ -10,9 +10,11 @@ mod cfg;
 mod closure;
 mod cstring;
 mod list;
+mod structs;
 
 use self::bytes::{
-    inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_read_word,
+    inline_byte_buffer_write_word, inline_bytes_field, inline_bytes_get, inline_bytes_get_strict,
+    inline_bytes_read_word,
 };
 use self::cfg::{join_with_fallback_call, struct_shared_mark};
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
@@ -20,6 +22,7 @@ use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
 use self::list::{
     inline_list_get_value, inline_list_get_value_strict, inline_list_len, inline_list_set_value,
 };
+use self::structs::{inline_struct_release, inline_struct_retain, inline_struct_set_dtor};
 use super::arith::{emit_int_fit, iconst_of};
 use super::instrumentation::runtime_func_ref;
 use crate::{CodeGen, CompileError};
@@ -96,6 +99,7 @@ pub(super) fn inline_runtime_call(
     builder: &mut FunctionBuilder<'_>,
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
+    runtime_switches: Option<DataId>,
     fname: &str,
     retkind: &str,
     args: &[Value],
@@ -103,6 +107,24 @@ pub(super) fn inline_runtime_call(
 ) -> Result<Option<Value>, CompileError> {
     if disabled {
         return Ok(None);
+    }
+    if fname == "pith_struct_set_dtor" && args.len() == 2 {
+        inline_struct_set_dtor(builder, args[0], args[1]);
+        return Ok(Some(builder.ins().iconst(types::I64, 0)));
+    }
+    if let Some(switches_data) = runtime_switches {
+        if fname == "pith_struct_retain" && args.len() == 1 {
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_struct_retain(codegen, builder, switches_data, args[0], fallback);
+            return Ok(Some(builder.ins().iconst(types::I64, 0)));
+        }
+        if fname == "pith_struct_release" && args.len() == 1 {
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_struct_release(codegen, builder, switches_data, args[0], fallback);
+            return Ok(Some(builder.ins().iconst(types::I64, 0)));
+        }
     }
     let mut runtime_ref = |builder: &mut FunctionBuilder<'_>, name: &str| {
         runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, name)
@@ -232,6 +254,10 @@ pub(super) fn inline_runtime_call(
         ("bytes_read_word", 3) => {
             let fallback = runtime_ref(builder, "bytes_read_word")?;
             inline_bytes_read_word(builder, args[0], args[1], args[2], fallback)
+        }
+        ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => {
+            let fallback = runtime_ref(builder, "byte_buffer_write_word")?;
+            inline_byte_buffer_write_word(builder, args[0], args[1], args[2], fallback)
         }
         ("byte_at" | "pith_cstring_byte_at", 2) => {
             let fallback = runtime_ref(builder, "byte_at")?;

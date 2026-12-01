@@ -1622,6 +1622,21 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         return -1
     return pack_span(best_start, last_end)
 
+fn slice_is_ascii(input: String, lo: Int, hi: Int) -> Bool:
+    mut i := lo
+    while i < hi:
+        if ord(input[i]) >= 128:
+            return false
+        i += 1
+    return true
+
+fn span_utf8_safe(re: Regex, input: String, s0: Int, s1: Int) -> Bool:
+    if not on_boundary(input, s0) or not on_boundary(input, s1):
+        return false
+    if re.can_split_utf8 and re.ngroups > 1:
+        return slice_is_ascii(input, s0, s1)
+    return true
+
 # fast boolean is_match via forward DFA (stops at first accepting byte).
 fn dfa_is_match(re: Regex, input: String) -> Bool:
     if re.prefix_exact and not re.bol_anchored and not re.has_eol:
@@ -1632,14 +1647,14 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
         stop := dfa_anch_run(re, input, 0, 1)
         if stop < 0:
             return false
-        if not re.can_split_utf8 or on_boundary(input, stop):
+        if not re.can_split_utf8 or span_utf8_safe(re, input, 0, stop):
             return true
         return search(re, input, 0).len() >= 2
     if re.prefix_bytes.len() > 0:
         sp := dfa_find_span(re, input, 0)
         if sp < 0:
             return false
-        if not re.can_split_utf8 or (on_boundary(input, span_start(sp)) and on_boundary(input, span_stop(sp))):
+        if not re.can_split_utf8 or span_utf8_safe(re, input, span_start(sp), span_stop(sp)):
             return true
         return search(re, input, 0).len() >= 2
 
@@ -2222,16 +2237,15 @@ fn match_spans(re: Regex, input: String) -> List[Int]:
         mut prev_end := -1
         n := input.len()
         while pos <= n:
-            if re.can_split_utf8:
-                while pos < n and not on_boundary(input, pos):
-                    pos += 1
+            while pos < n and not on_boundary(input, pos):
+                pos += 1
             regex_scratch.scan_end = pos
             sp := dfa_find_span(re, input, pos)
             if sp < 0:
                 return out
             s0 := span_start(sp)
             s1 := span_stop(sp)
-            if re.can_split_utf8 and (not on_boundary(input, s0) or not on_boundary(input, s1)):
+            if not span_utf8_safe(re, input, s0, s1):
                 return match_spans_scan(re, input)
             se := regex_scratch.scan_end
             if se > s1 + 64:
@@ -2292,7 +2306,7 @@ impl Regex:
                 return none
             s0 := span_start(sp)
             s1 := span_stop(sp)
-            if not self.can_split_utf8 or (on_boundary(input, s0) and on_boundary(input, s1)):
+            if span_utf8_safe(self, input, s0, s1):
                 return Match(s0, s1, input.substring(s0, s1))
         slots := search(self, input, 0)
         if slots.len() < 2:
@@ -2365,16 +2379,15 @@ impl Regex:
             mut prev_end := -1
             n := input.len()
             while pos <= n:
-                if self.can_split_utf8:
-                    while pos < n and not on_boundary(input, pos):
-                        pos += 1
+                while pos < n and not on_boundary(input, pos):
+                    pos += 1
                 regex_scratch.scan_end = pos
                 sp := dfa_find_span(self, input, pos)
                 if sp < 0:
                     return out
                 s0 := span_start(sp)
                 s1 := span_stop(sp)
-                if self.can_split_utf8 and (not on_boundary(input, s0) or not on_boundary(input, s1)):
+                if not span_utf8_safe(self, input, s0, s1):
                     return find_all_from_spans(match_spans_scan(self, input), input)
                 se := regex_scratch.scan_end
                 if se > s1 + 64:

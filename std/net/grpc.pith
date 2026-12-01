@@ -156,6 +156,8 @@ fn no_credentials() -> List[String]:
     out: List[String] := []
     return out
 
+NO_METADATA := no_credentials()
+
 impl Conn:
     ## send `metadata` — flat key, value, key, value — on every call over this
     ## channel, so a credential is attached once at dial instead of threaded
@@ -192,8 +194,7 @@ impl Conn:
     # are the serialized response message. fails with a GrpcError on a non-OK
     # grpc-status, a malformed response, or a transport error.
     pub fn unary(full_method: String, request: Bytes) -> Bytes!GrpcError:
-        no_metadata: List[String] := []
-        return self.unary_with_headers_and_deadline(full_method, request, no_metadata, 0)!
+        return self.unary_with_headers_and_deadline(full_method, request, NO_METADATA, 0)!
 
     # like unary, but retried under `policy` when the failure is one worth
     # retrying: UNAVAILABLE (the transport-error code, and what a server says
@@ -226,8 +227,7 @@ impl Conn:
     # gives up after `timeout_ms` milliseconds, failing with
     # GRPC_DEADLINE_EXCEEDED. a timeout of zero (or less) means no deadline.
     pub fn unary_with_deadline(full_method: String, request: Bytes, timeout_ms: Int) -> Bytes!GrpcError:
-        no_metadata: List[String] := []
-        return self.unary_with_headers_and_deadline(full_method, request, no_metadata, timeout_ms)!
+        return self.unary_with_headers_and_deadline(full_method, request, NO_METADATA, timeout_ms)!
 
     # the full unary form: metadata and a deadline together. the other unary
     # methods are shorthands for this one.
@@ -429,18 +429,16 @@ fn finish_client_span(span: trace.Span, full_method: String, status: Int, start_
 # written directly rather than through an intermediate list. writes to a fresh
 # in-memory buffer cannot fail, so their results are discarded.
 fn frame_message(message: Bytes) -> Bytes:
-    buf := bytes.buffer()
     n := message.len()
+    buf := bytes.buffer_with_capacity(5 + n)
     buf.write_byte(0) catch 0
-    buf.write_byte(bits.band(bits.shr(n, 24), 255)) catch 0
-    buf.write_byte(bits.band(bits.shr(n, 16), 255)) catch 0
-    buf.write_byte(bits.band(bits.shr(n, 8), 255)) catch 0
-    buf.write_byte(bits.band(n, 255)) catch 0
+    buf.write_byte(bit_and(bit_shr(n, 24), 255)) catch 0
+    buf.write_byte(bit_and(bit_shr(n, 16), 255)) catch 0
+    buf.write_byte(bit_and(bit_shr(n, 8), 255)) catch 0
+    buf.write_byte(bit_and(n, 255)) catch 0
     if n > 0:
         buf.write(message) catch 0
-    out := buf.bytes()
-    buf.free()
-    return out
+    return buf.take_bytes()
 
 # read one length-prefixed message out of a response body: skip the flag, read
 # the big-endian length, and return the message bytes. compression is rejected.
@@ -477,10 +475,12 @@ fn grpc_result(http_status: Int, headers: List[hpack.HeaderField], trailers: Lis
 # trailers-only error response), else derived from the http status (grpc
 # requires 200, so anything else is an error).
 fn status_from(headers: List[hpack.HeaderField], trailers: List[hpack.HeaderField], http_status: Int) -> Int:
-    if has_header(trailers, "grpc-status"):
-        return parse_status(find_header(trailers, "grpc-status"))
-    if has_header(headers, "grpc-status"):
-        return parse_status(find_header(headers, "grpc-status"))
+    for f in trailers:
+        if f.name == "grpc-status":
+            return parse_status(f.value)
+    for f in headers:
+        if f.name == "grpc-status":
+            return parse_status(f.value)
     if http_status != 200:
         return GRPC_UNKNOWN
     return GRPC_OK
@@ -559,16 +559,20 @@ fn percent_nibble(c: String) -> Int:
 # parse a decimal grpc-status value; an empty or non-numeric value reads as 0.
 # an absurdly large value that would overflow i64 reads as UNKNOWN (2).
 fn parse_status(text: String) -> Int:
-    digits := bytes.from_string_utf8(text)
+    if text == "0":
+        return 0
+    n := text.len()
     mut value := 0
-    for i in 0..digits.len():
-        c := digits[i]
+    mut i := 0
+    while i < n:
+        c := ord(text[i])
         if c < 48 or c > 57:
             return value
         digit := c - 48
         if value > (9223372036854775807 - digit) / 10:
             return 2
         value = (value * 10) + digit
+        i += 1
     return value
 
 # the value of a header field by name, or "" when absent.

@@ -1747,6 +1747,10 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
     return bytes.empty()
 
 ## the offset just past the empty line that ends an http-style head in
+SWAR_LO := 72340172838076673
+SWAR_HI := bit_shl(72340172838076673, 7)
+SWAR_NL := 723401728380766730
+
 ## `data`, or -1 when it holds no complete head yet. a line ends in LF or in
 ## CRLF, so the head ends at the first LF that another LF or a CRLF follows.
 ## the scan starts at `start`, which lets a caller skip bytes it has already
@@ -1754,6 +1758,22 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
 pub fn head_end(data: Bytes, start: Int) -> Int:
     n := data.len()
     mut i := start
+    # SWAR: test 8 bytes per step for LF (0x0a), dropping to exact checks only
+    # for words that contain at least one LF.
+    while i >= 0 and i + 8 < n:
+        x := bit_xor(bytes_read_word(data, i, 8), SWAR_NL)
+        if bit_and(bit_and(x.wrapping_sub(SWAR_LO), bit_not(x)), SWAR_HI) != 0:
+            mut j := i
+            limit := i + 8
+            while j < limit:
+                if data[j] == 10:
+                    next := data[j + 1]
+                    if next == 10:
+                        return j + 2
+                    if next == 13 and j + 2 < n and data[j + 2] == 10:
+                        return j + 3
+                j += 1
+        i += 8
     while i + 1 < n:
         if data[i] == 10:
             next := data[i + 1]
@@ -1777,7 +1797,11 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
         mut cursor := state.cursor
         mut end := head_end(cached, cursor)
         if end >= 0:
-            buffered_bytes_reader_consume(state, end - cursor)
+            if end >= cached.len():
+                state.cache = bytes.empty()
+                state.cursor = 0
+            else:
+                state.cursor = end
             return cached.slice(cursor, end)
         buf := bytes.buffer()
         # as in the read_until loop, the buffer has no destructor

@@ -236,16 +236,21 @@ fn strip_padding(payload: Bytes, pad_length: Int, already_read: Int) -> Bytes!:
 
 # --- raw frame read/write ---
 
+# write a raw frame (9-byte header + payload) directly into an existing buffer.
+pub fn write_frame_into(out: bytes.ByteBuffer, frame_type: Int, flags: Int, stream_id: Int, payload: Bytes) -> Int!:
+    checked_write(binary.write_u24_be(out, payload.len()))!
+    checked_write(binary.write_u8(out, frame_type))!
+    checked_write(binary.write_u8(out, flags))!
+    checked_write(binary.write_u32_be(out, bits.band(stream_id, STREAM_ID_MASK)))!
+    out.write(payload)!
+    return 9 + payload.len()
+
 # serialize a frame (9-byte header + payload) to bytes.
 pub fn frame_bytes(frame: Frame) -> Bytes!:
-    out := bytes.buffer()
-    defer out.free()
-    checked_write(binary.write_u24_be(out, frame.payload.len()))!
-    checked_write(binary.write_u8(out, frame.header.frame_type))!
-    checked_write(binary.write_u8(out, frame.header.flags))!
-    checked_write(binary.write_u32_be(out, bits.band(frame.header.stream_id, STREAM_ID_MASK)))!
-    out.write(frame.payload)!
-    return out.bytes()
+    out := bytes.buffer_with_capacity(9 + frame.payload.len())
+    errdefer out.free()
+    write_frame_into(out, frame.header.frame_type, frame.header.flags, frame.header.stream_id, frame.payload)!
+    return out.take_bytes()
 
 # the failure for a frame longer than the receiver's max frame size. a
 # connection matches it to answer with a FRAME_SIZE_ERROR GOAWAY (RFC 9113 §4.2).

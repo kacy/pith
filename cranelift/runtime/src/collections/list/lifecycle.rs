@@ -23,9 +23,7 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
         // SAFETY: Caller still holds a strong count so `list` stays live across the hook.
         unsafe { maybe_suspect_list(impl_ref, list.ptr as usize) };
     }
-    let prev = impl_ref
-        .rc
-        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    let prev = crate::runtime_core::count_release(&impl_ref.rc);
     if prev > 1 {
         return;
     }
@@ -49,13 +47,21 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
             != 0;
     // SAFETY: Last strong count observed with acquire; `&ListImpl` borrow above
     // has ended so exclusive `&mut ListImpl` access cannot alias.
-    let (tag, elems) = unsafe {
+    let (tag, elems, prim_buf) = unsafe {
         let impl_mut = &mut *(list.ptr as *mut ListImpl);
-        let taken = take_elements_for_release(impl_mut);
+        let (tag, elems) = take_elements_for_release(impl_mut);
+        let prim_buf = if matches!(tag, ListTypeTag::Primitive) && impl_mut.values8.capacity() > 0 {
+            Some(std::mem::take(&mut impl_mut.values8))
+        } else {
+            None
+        };
         impl_mut.magic = 0;
         retire_identity(list.ptr);
-        taken
+        (tag, elems, prim_buf)
     };
+    if let Some(buf) = prim_buf {
+        crate::runtime_core::pool::list_buf_pool_return(buf);
+    }
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered {
         crate::cycle::graveyard_defer(list.ptr as usize, crate::cycle::CYCLE_KIND_LIST);

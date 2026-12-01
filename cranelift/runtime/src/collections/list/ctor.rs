@@ -146,7 +146,7 @@ pub unsafe extern "C" fn pith_list_of(
     let count = (count.max(0) as usize).min(LIST_OF_MAX);
     let list = list_new_impl(8, type_tag as i32);
     crate::perf_stats!(PERF_LIST_PUSHES += count);
-    let mut values: Vec<i64> = Vec::with_capacity(count);
+    let mut values: Vec<i64> = crate::runtime_core::pool::list_buf_pool_take(count);
     // one store per value, from the register it arrived in. gathering them
     // into an array and copying that reads the array back in wider pieces
     // than it was written in, which stalls on every literal.

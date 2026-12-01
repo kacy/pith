@@ -30,10 +30,11 @@ pub(crate) const LENGTH_CALLS: &[&str] = &[
 ];
 
 /// Whether `op`'s result is at least zero when both operands are: a checked
-/// add or multiply, which stops the program rather than wrap, and an add the
-/// front end proved exact.
+/// add or multiply (which stops the program rather than wrap), an exact add,
+/// or signed division/remainder (where non-negative operands yield a
+/// non-negative quotient and remainder, and divisor zero traps).
 pub(crate) fn keeps_nonneg(op: &str) -> bool {
-    matches!(op, "addc" | "mulc" | "addnsw")
+    matches!(op, "addc" | "mulc" | "addnsw" | "div" | "mod")
 }
 
 /// How a register gets its value, as far as its sign goes.
@@ -328,5 +329,26 @@ mod tests {
             store slen 2
         ";
         assert_eq!(vars(body, &[]), ["blen", "slen"]);
+    }
+
+    #[test]
+    fn div_and_mod_preserve_nonneg_for_nonneg_operands() {
+        let body = "
+            iconst 1 0
+            store i 1
+            load 2 i
+            iconst 3 13
+            mod 4 2 3
+            store r 4
+            load 5 i
+            iconst 6 7
+            div 7 5 6
+            store q 7
+            load 8 i
+            iconst 9 -5
+            mod 10 8 9
+            store neg_div 10
+        ";
+        assert_eq!(vars(body, &[]), ["i", "q", "r"]);
     }
 }

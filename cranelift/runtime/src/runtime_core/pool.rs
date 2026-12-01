@@ -146,6 +146,136 @@ const CENTRAL_LIST_MAX_BATCHES: usize = 32;
 
 static CENTRAL_LISTS: CentralBatches = CentralBatches::new();
 
+// Recycled small heap C-string blocks across the 8 fixed size classes
+// (`24, 40, 56, 72, 88, 104, 120, 136` bytes — `data_len <= 119`). Short
+// temporaries (`"value-" + n`, error strings, decoded JSON strings) recycle
+// per-thread without hitting global malloc/free. Honours `PITH_STRUCT_FREELIST=0`.
+const CSTRING_POOL_CLASSES: usize = 8;
+const CSTRING_POOL_MIN_SIZE: usize = 24;
+const CSTRING_POOL_MAX_SIZE: usize = 136;
+const CSTRING_POOL_STEP: usize = 16;
+const CSTRING_POOL_CAP: usize = 64;
+const CSTRING_BATCH: usize = 32;
+const CENTRAL_CSTRING_MAX_BATCHES: usize = 16;
+
+static CENTRAL_CSTRINGS: [CentralBatches; CSTRING_POOL_CLASSES] =
+    [const { CentralBatches::new() }; CSTRING_POOL_CLASSES];
+
+// Recycled small backing `Vec<i64>` buffers for 8-byte lists (`cap` in 8..=64).
+// Every buffer stored here has `len == 0` and `capacity >= 8`, so `pith_list_of`
+// (at most 8 elements) and a fresh list's first push pop in O(1) without malloc.
+const LIST_BUF_POOL_CAP: usize = 64;
+const LIST_BUF_MIN_CAP: usize = 8;
+const LIST_BUF_MAX_CAP: usize = 64;
+
+#[inline(always)]
+fn cstring_pool_bucket(size: usize) -> Option<usize> {
+    if !(CSTRING_POOL_MIN_SIZE..=CSTRING_POOL_MAX_SIZE).contains(&size) {
+        return None;
+    }
+    let off = size - CSTRING_POOL_MIN_SIZE;
+    if off % CSTRING_POOL_STEP != 0 {
+        return None;
+    }
+    Some(off / CSTRING_POOL_STEP)
+}
+
+#[inline(always)]
+pub(super) fn cstring_pool_take(size: usize) -> *mut u8 {
+    if !struct_pool_enabled() {
+        return std::ptr::null_mut();
+    }
+    let Some(bucket) = cstring_pool_bucket(size) else {
+        return std::ptr::null_mut();
+    };
+    let slot = pool_slot();
+    if slot.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if let Some(stack) = slot_ref.cstrings.get_mut(bucket) {
+        if let Some(ptr) = stack.pop() {
+            return ptr;
+        }
+    }
+    if let Some(central) = CENTRAL_CSTRINGS.get(bucket) {
+        if central.approx_len() != 0 {
+            if let Some(mut batch) = central.pop_batch() {
+                if let Some(ptr) = batch.pop() {
+                    if let Some(stack) = slot_ref.cstrings.get_mut(bucket) {
+                        stack.extend(batch);
+                    }
+                    return ptr;
+                }
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[inline(always)]
+pub(super) fn cstring_pool_return(ptr: *mut u8, size: usize) -> bool {
+    if !struct_pool_enabled() {
+        return false;
+    }
+    let Some(bucket) = cstring_pool_bucket(size) else {
+        return false;
+    };
+    let slot = pool_slot();
+    if slot.is_null() {
+        return false;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    let Some(stack) = slot_ref.cstrings.get_mut(bucket) else {
+        return false;
+    };
+    if stack.len() < CSTRING_POOL_CAP {
+        stack.push(ptr);
+        return true;
+    }
+    if let Some(central) = CENTRAL_CSTRINGS.get(bucket) {
+        if central.spill_from(stack, CSTRING_BATCH, CENTRAL_CSTRING_MAX_BATCHES) {
+            stack.push(ptr);
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+pub(crate) fn list_buf_pool_take(min_cap: usize) -> Vec<i64> {
+    if min_cap <= LIST_BUF_MIN_CAP && struct_pool_enabled() {
+        let slot = pool_slot();
+        if !slot.is_null() {
+            // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+            if let Some(buf) = unsafe { (*slot).list_bufs.pop() } {
+                return buf;
+            }
+        }
+    }
+    Vec::with_capacity(min_cap.max(LIST_BUF_MIN_CAP))
+}
+
+#[inline(always)]
+pub(crate) fn list_buf_pool_return(mut buf: Vec<i64>) {
+    let cap = buf.capacity();
+    if !(LIST_BUF_MIN_CAP..=LIST_BUF_MAX_CAP).contains(&cap) || !struct_pool_enabled() {
+        return;
+    }
+    let slot = pool_slot();
+    if slot.is_null() {
+        return;
+    }
+    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
+    let slot_ref = unsafe { &mut *slot };
+    if slot_ref.list_bufs.len() < LIST_BUF_POOL_CAP {
+        buf.clear();
+        slot_ref.list_bufs.push(buf);
+    }
+}
+
 pub(crate) fn list_pool_take() -> *mut u8 {
     if !struct_pool_enabled() {
         return std::ptr::null_mut();
@@ -265,6 +395,8 @@ pub(super) struct PoolSlot {
     struct_bytes: usize,
     closures: Vec<*mut u8>,
     lists: Vec<*mut u8>,
+    cstrings: [Vec<*mut u8>; CSTRING_POOL_CLASSES],
+    list_bufs: Vec<Vec<i64>>,
     /// per-OS-thread cache of recycled green task ids and coroutine stacks for
     /// non-worker spawners/awaiters (such as `main`). flushed back to the
     /// shared pools on thread exit so exited threads never strand stacks.
@@ -436,6 +568,8 @@ fn adopt_pool_slot() -> *mut PoolSlot {
         struct_bytes: 0,
         closures: Vec::new(),
         lists: Vec::new(),
+        cstrings: [const { Vec::new() }; CSTRING_POOL_CLASSES],
+        list_bufs: Vec::new(),
         green_ids: Vec::new(),
         green_stacks: Vec::new(),
         owned: std::sync::atomic::AtomicBool::new(true),

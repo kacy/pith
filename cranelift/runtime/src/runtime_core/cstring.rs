@@ -233,11 +233,16 @@ fn alloc_cstring<const HOOKED: bool>(data_len: usize) -> *mut i8 {
         crate::alloc_sites::record("string");
         crate::perf_count(&crate::PERF_CSTRING_ALLOCS, 1);
     }
-    let layout = cstring_layout(data_len);
-    // SAFETY: `layout` has non-zero size `>= CSTRING_HEADER_SIZE + data_len + 1` and
-    // alignment `CSTRING_ALIGN` (8); initialize header fields and trailing NUL.
+    let size = cstring_alloc_size(data_len);
+    // SAFETY: `base` points to an 8-aligned writable block of `size >= CSTRING_HEADER_SIZE + data_len + 1`
+    // bytes from either the per-thread cstring pool or `pith_alloc`; initialize header and trailing NUL.
     let data = unsafe {
-        let base = pith_alloc(layout);
+        let pooled = super::pool::cstring_pool_take(size);
+        let base = if !pooled.is_null() {
+            pooled
+        } else {
+            pith_alloc(super::pith_layout(size, CSTRING_ALIGN))
+        };
         (base as *mut u32).write(CSTRING_MAGIC);
         (base.add(4) as *mut u32).write(1);
         (base.add(8) as *mut u64).write(data_len as u64);
@@ -429,11 +434,14 @@ unsafe fn cstring_release<const HOOKED: bool>(s: *const i8) {
                 return;
             }
         }
-        let layout = cstring_layout(data_len);
-        // SAFETY: Sole owner; scrub magic and deallocate with the layout used to allocate `base`.
+        let size = cstring_alloc_size(data_len);
+        // SAFETY: Sole owner; scrub magic before recycling into the per-thread pool
+        // or deallocating with the exact layout used to allocate `base`.
         unsafe {
             (base as *mut u32).write(0);
-            std::alloc::dealloc(base, layout);
+            if !super::pool::cstring_pool_return(base, size) {
+                std::alloc::dealloc(base, super::pith_layout(size, CSTRING_ALIGN));
+            }
         }
     }
 }

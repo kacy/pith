@@ -15,7 +15,6 @@ import std.fs as fs
 import std.os.path as os_path
 import std.bits as bits
 from std.bytes import ByteBuffer
-from std.collections import truncate_list
 
 JSON_FILE_CHUNK_SIZE := 4096
 
@@ -112,12 +111,6 @@ fn json_span_equals(input: Bytes, start: Int, end: Int, target: Bytes) -> Bool:
 # Node Pool
 # ===============================================================
 
-# Node ids come from a counter that only ever goes up, even across a
-# reclaim. Reusing ids would make a handle held past its scope silently read
-# whatever document landed on that id next; leaving the counter alone costs
-# nothing and turns that mistake into a plain "invalid handle".
-threadlocal mut next_node_id: Int := 0
-
 # the kind of a node, as stored in node_kinds. it has no payloads, so it is
 # a plain integer at run time.
 enum JsonKind:
@@ -141,216 +134,300 @@ impl JsonKind:
             JsonKind.Array => "array"
             JsonKind.Object => "object"
 
-# the pool keeps nodes in parallel lists, one slot per live node in id
-# order. a node is its kind and one Int payload: the value of an int, 0 or
-# 1 for a bool, the bits of a float, or for a string, array or object the
-# index of its entry in node_strings, array metadata or object metadata.
-# parsed arrays and objects pack their elements/entries into flat arena lists
-# (`flat_arr_items`, `flat_obj_keys`, `flat_obj_vals`) using scratch stacks
-# during recursive parsing so parsing a document allocates zero per-node Lists.
-# nodes created dynamically via make_array()/make_object() or mutated after
-# parsing via array_push()/object_set() carry `start == -1` and store their
-# dynamic list in the `*_overrides` maps keyed by their array/object index.
-threadlocal mut node_kinds: List[JsonKind] := []
-threadlocal mut node_payloads: List[Int] := []
-threadlocal mut node_strings: List[String] := []
+# All per-task node pool and parser state packed into a single threadlocal
+# struct so parsing or walking a document takes one TLS lookup instead of
+# dozens per node.
+#
+# Node ids come from a counter that only ever goes up, even across a reclaim.
+# Reusing ids would make a handle held past its scope silently read whatever
+# document landed on that id next; leaving the counter alone costs nothing and
+# turns that mistake into a plain "invalid handle".
+#
+# The pool keeps nodes in parallel lists, one slot per live node in id order.
+# Parsed arrays and objects pack their elements/entries into flat arena lists
+# (`flat_arr_items`, `flat_obj_keys`, `flat_obj_vals`), writing straight into
+# the flat arena when no nested container of the same kind intervenes and
+# spilling to scratch stacks only when nesting interleaves them. Nodes created
+# dynamically via make_array()/make_object() or mutated after parsing via
+# array_push()/object_set() carry `start == -1` and store their dynamic list
+# in the `*_overrides` maps keyed by their array/object index.
+#
+# Ids are dense except where a reclaim left a gap: each run of consecutive ids
+# is a segment, the id of its first node and the slot that node sits in.
+struct JsonPool:
+    next_node_id: Int
+    node_kinds: List[JsonKind]
+    node_payloads: List[Int]
+    node_strings: List[String]
 
-threadlocal mut array_starts: List[Int] := []
-threadlocal mut array_lens: List[Int] := []
-threadlocal mut array_flat_marks: List[Int] := []
-threadlocal mut flat_arr_items: List[Int] := []
-threadlocal mut scratch_arr_items: List[Int] := []
-threadlocal mut array_overrides: Map[Int, List[Int]] := {}
+    array_starts: List[Int]
+    array_lens: List[Int]
+    array_flat_marks: List[Int]
+    flat_arr_items: List[Int]
+    scratch_arr_items: List[Int]
+    array_overrides: Map[Int, List[Int]]
 
-threadlocal mut object_starts: List[Int] := []
-threadlocal mut object_lens: List[Int] := []
-threadlocal mut object_flat_marks: List[Int] := []
-threadlocal mut flat_obj_keys: List[String] := []
-threadlocal mut flat_obj_vals: List[Int] := []
-threadlocal mut scratch_obj_keys: List[String] := []
-threadlocal mut scratch_obj_vals: List[Int] := []
-threadlocal mut object_key_overrides: Map[Int, List[String]] := {}
-threadlocal mut object_val_overrides: Map[Int, List[Int]] := {}
+    object_starts: List[Int]
+    object_lens: List[Int]
+    object_flat_marks: List[Int]
+    flat_obj_keys: List[String]
+    flat_obj_vals: List[Int]
+    scratch_obj_keys: List[String]
+    scratch_obj_vals: List[Int]
+    object_key_overrides: Map[Int, List[String]]
+    object_val_overrides: Map[Int, List[Int]]
 
-# ids are dense except where a reclaim left a gap: a scope gives back the
-# newest nodes but not their ids, so the next node's id is past the gap.
-# each run of consecutive ids is a segment, the id of its first node and
-# the slot that node sits in. a reclaim only ever drops a suffix of the
-# slots, so there are rarely more than a couple of segments.
-threadlocal mut segment_ids: List[Int] := []
-threadlocal mut segment_slots: List[Int] := []
+    segment_ids: List[Int]
+    segment_slots: List[Int]
+    seg_count: Int
+    seg0_id: Int
+    last_seg_delta: Int
 
-# How many scopes open_scope() has handed out and not yet reclaimed. A scope
-# knows its own depth, which is how close_scope() tells "already closed" from
-# "close me and anything opened inside me".
-threadlocal mut open_scope_depth: Int := 0
+    open_scope_depth: Int
+    parser_position: Int
+    parser_error: Bool
+    parse_start_nodes: Int
+    key_cache_hashes: List[Int]
+    key_cache_strs: List[String]
+
+fn new_json_pool() -> JsonPool:
+    mut kinds: List[JsonKind] := []
+    mut payloads: List[Int] := []
+    mut strings: List[String] := []
+    mut arr_starts: List[Int] := []
+    mut arr_lens: List[Int] := []
+    mut arr_marks: List[Int] := []
+    mut flat_arr: List[Int] := []
+    mut scratch_arr: List[Int] := []
+    mut arr_ovr: Map[Int, List[Int]] := {}
+    mut obj_starts: List[Int] := []
+    mut obj_lens: List[Int] := []
+    mut obj_marks: List[Int] := []
+    mut flat_keys: List[String] := []
+    mut flat_vals: List[Int] := []
+    mut scratch_keys: List[String] := []
+    mut scratch_vals: List[Int] := []
+    mut obj_k_ovr: Map[Int, List[String]] := {}
+    mut obj_v_ovr: Map[Int, List[Int]] := {}
+    mut seg_ids: List[Int] := []
+    mut seg_slots: List[Int] := []
+    mut kc_hashes: List[Int] := []
+    mut kc_strs: List[String] := []
+    mut kci := 0
+    while kci < 64:
+        kc_hashes.push(0)
+        kc_strs.push("")
+        kci += 1
+    return JsonPool(
+        0,
+        kinds,
+        payloads,
+        strings,
+        arr_starts,
+        arr_lens,
+        arr_marks,
+        flat_arr,
+        scratch_arr,
+        arr_ovr,
+        obj_starts,
+        obj_lens,
+        obj_marks,
+        flat_keys,
+        flat_vals,
+        scratch_keys,
+        scratch_vals,
+        obj_k_ovr,
+        obj_v_ovr,
+        seg_ids,
+        seg_slots,
+        0,
+        0,
+        0,
+        0,
+        0,
+        false,
+        0,
+        kc_hashes,
+        kc_strs,
+    )
+
+threadlocal mut json_pool: JsonPool := new_json_pool()
+
+fn truncate_ints(items: List[Int], target: Int):
+    if target == 0:
+        items.clear()
+        return
+    while items.len() > target:
+        items.pop()
+
+fn truncate_strings(items: List[String], target: Int):
+    if target == 0:
+        items.clear()
+        return
+    while items.len() > target:
+        items.pop()
+
+fn truncate_kinds(items: List[JsonKind], target: Int):
+    if target == 0:
+        items.clear()
+        return
+    while items.len() > target:
+        items.pop()
 
 # appends a node and returns its id.
-fn new_node(kind: JsonKind, payload: Int) -> Int:
-    node_id := next_node_id
-    next_node_id += 1
-    slot := node_kinds.len()
-    last := segment_ids.len() - 1
-    if last < 0 or segment_ids[last] + (slot - segment_slots[last]) != node_id:
-        segment_ids.push(node_id)
-        segment_slots.push(slot)
-    node_kinds.push(kind)
-    node_payloads.push(payload)
+fn new_node_in(pool: JsonPool, kind: JsonKind, payload: Int) -> Int:
+    node_id := pool.next_node_id
+    pool.next_node_id = node_id + 1
+    slot := pool.node_kinds.len()
+    if pool.seg_count == 0 or node_id - slot != pool.last_seg_delta:
+        pool.segment_ids.push(node_id)
+        pool.segment_slots.push(slot)
+        if pool.seg_count == 0:
+            pool.seg0_id = node_id
+        pool.seg_count = pool.seg_count + 1
+        pool.last_seg_delta = node_id - slot
+    pool.node_kinds.push(kind)
+    pool.node_payloads.push(payload)
     return node_id
 
-fn new_string_node(text: String) -> Int:
-    node_strings.push(text)
-    return new_node(JsonKind.String, node_strings.len() - 1)
+fn new_string_node_in(pool: JsonPool, text: String) -> Int:
+    idx := pool.node_strings.len()
+    pool.node_strings.push(text)
+    return new_node_in(pool, JsonKind.String, idx)
 
-fn new_flat_array_node() -> Int:
-    idx := array_starts.len()
-    array_starts.push(0)
-    array_lens.push(0)
-    array_flat_marks.push(flat_arr_items.len())
-    return new_node(JsonKind.Array, idx)
+fn new_flat_array_node_in(pool: JsonPool) -> Int:
+    idx := pool.array_starts.len()
+    pool.array_starts.push(0)
+    pool.array_lens.push(0)
+    pool.array_flat_marks.push(pool.flat_arr_items.len())
+    return new_node_in(pool, JsonKind.Array, idx)
 
-fn new_array_node() -> Int:
-    idx := array_starts.len()
-    array_starts.push(-1)
-    array_lens.push(0)
-    array_flat_marks.push(flat_arr_items.len())
+fn new_array_node_in(pool: JsonPool) -> Int:
+    idx := pool.array_starts.len()
+    pool.array_starts.push(-1)
+    pool.array_lens.push(0)
+    pool.array_flat_marks.push(pool.flat_arr_items.len())
     mut items: List[Int] := []
-    array_overrides.insert(idx, items)
-    return new_node(JsonKind.Array, idx)
+    pool.array_overrides.insert(idx, items)
+    return new_node_in(pool, JsonKind.Array, idx)
 
-fn new_flat_object_node() -> Int:
-    idx := object_starts.len()
-    object_starts.push(0)
-    object_lens.push(0)
-    object_flat_marks.push(flat_obj_keys.len())
-    return new_node(JsonKind.Object, idx)
+fn new_flat_object_node_in(pool: JsonPool) -> Int:
+    idx := pool.object_starts.len()
+    pool.object_starts.push(0)
+    pool.object_lens.push(0)
+    pool.object_flat_marks.push(pool.flat_obj_keys.len())
+    return new_node_in(pool, JsonKind.Object, idx)
 
-fn new_object_node() -> Int:
-    idx := object_starts.len()
-    object_starts.push(-1)
-    object_lens.push(0)
-    object_flat_marks.push(flat_obj_keys.len())
+fn new_object_node_in(pool: JsonPool) -> Int:
+    idx := pool.object_starts.len()
+    pool.object_starts.push(-1)
+    pool.object_lens.push(0)
+    pool.object_flat_marks.push(pool.flat_obj_keys.len())
     mut keys: List[String] := []
     mut values: List[Int] := []
-    object_key_overrides.insert(idx, keys)
-    object_val_overrides.insert(idx, values)
-    return new_node(JsonKind.Object, idx)
+    pool.object_key_overrides.insert(idx, keys)
+    pool.object_val_overrides.insert(idx, values)
+    return new_node_in(pool, JsonKind.Object, idx)
 
-fn new_bool_node(value: Bool) -> Int:
+fn new_bool_node_in(pool: JsonPool, value: Bool) -> Int:
     if value:
-        return new_node(JsonKind.Bool, 1)
-    return new_node(JsonKind.Bool, 0)
+        return new_node_in(pool, JsonKind.Bool, 1)
+    return new_node_in(pool, JsonKind.Bool, 0)
 
 # the slot of a live node, or -1 for a handle that is not one.
-fn node_slot(handle: Int) -> Int:
-    count := segment_ids.len()
+fn node_slot_in(pool: JsonPool, handle: Int) -> Int:
+    count := pool.seg_count
+    if count == 1:
+        slot := handle - pool.seg0_id
+        if slot >= 0 and slot < pool.node_kinds.len():
+            return slot
+        return -1
     if count == 0:
         return -1
-    if count == 1:
-        base_id := segment_ids[0]
-        if handle < base_id:
-            return -1
-        slot := segment_slots[0] + (handle - base_id)
-        if slot >= node_kinds.len():
-            return -1
-        return slot
-    if handle < segment_ids[0]:
+    seg_ids := pool.segment_ids
+    if handle < seg_ids[0]:
         return -1
     # the newest segment holds the handle in the common case
     mut seg := count - 1
-    if handle < segment_ids[seg]:
+    if handle < seg_ids[seg]:
         # the last segment starting at or before the handle
         mut lo := 0
         mut hi := count - 1
         while lo < hi:
             mid := (lo + hi + 1) / 2
-            if segment_ids[mid] <= handle:
+            if seg_ids[mid] <= handle:
                 lo = mid
             else:
                 hi = mid - 1
         seg = lo
-    slot := segment_slots[seg] + (handle - segment_ids[seg])
-    mut end := node_kinds.len()
+    seg_slots := pool.segment_slots
+    slot := seg_slots[seg] + (handle - seg_ids[seg])
+    mut end := pool.node_kinds.len()
     if seg + 1 < count:
-        end = segment_slots[seg + 1]
+        end = seg_slots[seg + 1]
     if slot >= end:
         return -1
     return slot
 
-# the payload of a node already known to be live.
-fn node_payload(handle: Int) -> Int:
-    return node_payloads[node_slot(handle)]
-
-fn node_bool(handle: Int) -> Bool:
-    return node_payload(handle) != 0
-
-fn node_int(handle: Int) -> Int:
-    return node_payload(handle)
-
-fn node_float(handle: Int) -> Float:
-    return float_from_bits(node_payload(handle))
-
-fn node_string(handle: Int) -> String:
-    return node_strings[node_payload(handle)]
-
-fn promote_array_to_dynamic(index: Int) -> List[Int]:
-    start := array_starts[index]
+fn promote_array_to_dynamic_in(pool: JsonPool, index: Int) -> List[Int]:
+    start := pool.array_starts[index]
     if start < 0:
-        return array_overrides[index]
-    count := array_lens[index]
+        return pool.array_overrides[index]
+    count := pool.array_lens[index]
+    flat := pool.flat_arr_items
     mut items: List[Int] := []
     mut i := 0
     while i < count:
-        items.push(flat_arr_items[start + i])
+        items.push(flat[start + i])
         i += 1
-    array_starts[index] = -1
-    array_lens[index] = 0
-    array_overrides.insert(index, items)
+    pool.array_starts[index] = -1
+    pool.array_lens[index] = 0
+    pool.array_overrides.insert(index, items)
     return items
 
-fn promote_object_to_dynamic(index: Int):
-    start := object_starts[index]
+fn promote_object_to_dynamic_in(pool: JsonPool, index: Int):
+    start := pool.object_starts[index]
     if start < 0:
         return
-    count := object_lens[index]
+    count := pool.object_lens[index]
+    flat_keys := pool.flat_obj_keys
+    flat_vals := pool.flat_obj_vals
     mut keys: List[String] := []
     mut values: List[Int] := []
     mut i := 0
     while i < count:
-        keys.push(flat_obj_keys[start + i])
-        values.push(flat_obj_vals[start + i])
+        keys.push(flat_keys[start + i])
+        values.push(flat_vals[start + i])
         i += 1
-    object_starts[index] = -1
-    object_lens[index] = 0
-    object_key_overrides.insert(index, keys)
-    object_val_overrides.insert(index, values)
+    pool.object_starts[index] = -1
+    pool.object_lens[index] = 0
+    pool.object_key_overrides.insert(index, keys)
+    pool.object_val_overrides.insert(index, values)
 
 # Sets a key-value pair on an object node; ignored on any other handle.
 fn set_object_property(handle: Int, key: String, value: Int):
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return
-    index := node_payloads[slot]
-    if object_starts[index] >= 0:
-        promote_object_to_dynamic(index)
-    object_key_overrides[index].push(key)
-    object_val_overrides[index].push(value)
+    index := pool.node_payloads[slot]
+    if pool.object_starts[index] >= 0:
+        promote_object_to_dynamic_in(pool, index)
+    pool.object_key_overrides[index].push(key)
+    pool.object_val_overrides[index].push(value)
 
 # Appends a value to an array node; ignored on any other handle.
 fn push_array_element(handle: Int, value: Int):
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Array:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Array:
         return
-    index := node_payloads[slot]
-    promote_array_to_dynamic(index).push(value)
+    index := pool.node_payloads[slot]
+    promote_array_to_dynamic_in(pool, index).push(value)
 
 # ===============================================================
 # Parser (Internal)
 # ===============================================================
-
-# Parser state
-threadlocal mut parser_position: Int := 0
-threadlocal mut parser_error: Bool := false
 
 # Maximum value-nesting depth. Deep enough for any real document,
 # shallow enough that the recursive value parser can't overflow the native
@@ -366,23 +443,10 @@ MAX_PARSE_DEPTH := 128
 ## parse that would pass the cap fails like any other malformed input.
 pub MAX_NODES := 4194304
 
-# the pool size when the running parse started, to count its nodes.
-threadlocal mut parse_start_nodes: Int := 0
-
-# Returns true if a node handle points at a node that is still allocated.
-# node ids are never reused, so a handle left over from a reclaimed scope is
-# simply absent from the pool rather than aliasing some later document's node.
-fn is_valid_handle(handle: Int) -> Bool:
-    return node_slot(handle) >= 0
-
 # Returns true if a handle is valid and has the requested node kind.
-fn handle_has_type(handle: Int, kind: JsonKind) -> Bool:
-    slot := node_slot(handle)
-    return slot >= 0 and node_kinds[slot] == kind
-
-# the kind of a node already known to be live.
-fn node_kind(handle: Int) -> JsonKind:
-    return node_kinds[node_slot(handle)]
+fn handle_has_type_in(pool: JsonPool, handle: Int, kind: JsonKind) -> Bool:
+    slot := node_slot_in(pool, handle)
+    return slot >= 0 and pool.node_kinds[slot] == kind
 
 fn scan_whitespace(c: String) -> Bool:
     return c == " " or c == "\t" or c == "\n" or c == "\r"
@@ -928,9 +992,61 @@ fn skip_ws_from(input: String, n: Int, start: Int) -> Int:
         pos += 1
     return pos
 
-# Parses a JSON string value (double-quoted) starting at `parser_position`
-fn parse_string_raw_in(input: String, n: Int) -> String:
-    start := parser_position + 1
+# Parses a JSON object key (double-quoted) starting at `pool.parser_position`,
+# reusing cached short unescaped keys from the per-pool 64-slot cache to avoid
+# allocating a fresh String for every repeated field name.
+fn parse_key_in(pool: JsonPool, input: String, n: Int) -> String:
+    start := pool.parser_position + 1
+    mut pos := start
+    mut had_escape := false
+    mut h := 2166136261
+    while pos < n:
+        b := ord(input[pos])
+        if b == 34:
+            break
+        if b == 92:
+            had_escape = true
+            pos += 1
+        else:
+            h = bit_xor(h, b).wrapping_mul(16777619)
+        pos += 1
+    pool.parser_position = pos
+    if pos >= n:
+        pool.parser_error = true
+        return ""
+    pool.parser_position = pos + 1
+    klen := pos - start
+    if not had_escape and klen > 0 and klen <= 32:
+        tag := bit_or(h, 1)
+        slot := bit_and(h, 63)
+        if pool.key_cache_hashes[slot] == tag:
+            cached := pool.key_cache_strs[slot]
+            if cached.len() == klen:
+                mut same := true
+                mut j := 0
+                while j < klen:
+                    if ord(cached[j]) != ord(input[start + j]):
+                        same = false
+                        break
+                    j += 1
+                if same:
+                    return cached
+        val := input.substring(start, pos)
+        pool.key_cache_hashes[slot] = tag
+        pool.key_cache_strs[slot] = val
+        return val
+    raw := input.substring(start, pos)
+    if not had_escape:
+        return raw
+    decoded := json_unescape_text(raw)
+    if not decoded.1:
+        pool.parser_error = true
+        return ""
+    return decoded.0
+
+# Parses a JSON string value (double-quoted) starting at `pool.parser_position`
+fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
+    start := pool.parser_position + 1
     mut pos := start
     mut had_escape := false
     while pos < n:
@@ -941,14 +1057,14 @@ fn parse_string_raw_in(input: String, n: Int) -> String:
             had_escape = true
             pos += 1
         pos += 1
-    parser_position = pos
+    pool.parser_position = pos
     if pos >= n:
         # ran off the end without a closing quote — a truncated body is not
         # valid json, so reject it rather than accept the partial string.
-        parser_error = true
+        pool.parser_error = true
         return ""
     val := input.substring(start, pos)
-    parser_position = pos + 1
+    pool.parser_position = pos + 1
     if not had_escape:
         return val
     # the raw slice kept the backslashes; hand back the decoded text. this
@@ -956,27 +1072,27 @@ fn parse_string_raw_in(input: String, n: Int) -> String:
     # backslash or \u in it survived encode but came back wrong from parse.
     decoded := json_unescape_text(val)
     if not decoded.1:
-        parser_error = true
+        pool.parser_error = true
         return ""
     return decoded.0
 
 # Main recursive value parser - handles all JSON types.
 # Guards nesting depth so a pathological "[[[[..." or "{\"a\":{..." body
 # fails cleanly instead of crashing the process with a stack overflow.
-fn parse_value_in(input: String, n: Int, depth: Int) -> Int:
+fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
     # every value is one node
-    if node_kinds.len() - parse_start_nodes >= MAX_NODES:
-        parser_error = true
+    if pool.node_kinds.len() - pool.parse_start_nodes >= MAX_NODES:
+        pool.parser_error = true
         return -1
     if depth >= MAX_PARSE_DEPTH:
-        parser_error = true
+        pool.parser_error = true
         return -1
-    mut pos := parser_position
+    mut pos := pool.parser_position
     if pos < n and ord(input[pos]) <= 32:
         pos = skip_ws_from(input, n, pos)
-        parser_position = pos
+        pool.parser_position = pos
     if pos >= n:
-        parser_error = true
+        pool.parser_error = true
         return -1
     c := ord(input[pos])
 
@@ -986,82 +1102,118 @@ fn parse_value_in(input: String, n: Int, depth: Int) -> Int:
     # cannot release at exit (ir_prepass_track_or_poison), so a `val` here
     # stranded every string value the parser ever read (#1108).
     if c == 34:
-        text := parse_string_raw_in(input, n)
-        return new_string_node(text)
+        text := parse_string_raw_in(pool, input, n)
+        return new_string_node_in(pool, text)
 
     # object. each member is a string key, a colon and a value, followed by a
     # comma or the closing brace, with the same failure rule as arrays.
+    # entries append straight to flat_obj_{keys,vals} while no nested object
+    # intervenes, spilling to scratch_obj_{keys,vals} only when nesting does.
     if c == 123:
         pos += 1
-        obj_idx := object_starts.len()
-        obj := new_flat_object_node()
+        obj_idx := pool.object_starts.len()
+        obj := new_flat_object_node_in(pool)
         if pos < n and ord(input[pos]) <= 32:
             pos = skip_ws_from(input, n, pos)
         if pos < n and ord(input[pos]) == 125:
-            parser_position = pos + 1
+            pool.parser_position = pos + 1
             return obj
-        base := scratch_obj_keys.len()
-        next_depth := depth + 1
+        mut obj_flat_start := pool.flat_obj_keys.len()
+        mut obj_direct := true
+        mut obj_direct_count := 0
+        obj_scratch_base := pool.scratch_obj_keys.len()
+        obj_next_depth := depth + 1
         while true:
             if pos < n and ord(input[pos]) <= 32:
                 pos = skip_ws_from(input, n, pos)
-            parser_position = pos
+            pool.parser_position = pos
             if pos >= n or ord(input[pos]) != 34:
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
-                parser_error = true
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
                 return -1
-            key := parse_string_raw_in(input, n)
-            if parser_error:
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
+            key := parse_key_in(pool, input, n)
+            if pool.parser_error:
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
                 return -1
-            pos = parser_position
+            pos = pool.parser_position
             if pos < n and ord(input[pos]) <= 32:
                 pos = skip_ws_from(input, n, pos)
             if pos >= n or ord(input[pos]) != 58:
-                parser_position = pos
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
-                parser_error = true
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
                 return -1
-            parser_position = pos + 1
-            val := parse_value_in(input, n, next_depth)
-            if parser_error:
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
+            pool.parser_position = pos + 1
+            before_obj_flat := pool.flat_obj_keys.len()
+            obj_val := parse_value_in(pool, input, n, obj_next_depth)
+            if pool.parser_error:
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
                 return -1
-            scratch_obj_keys.push(key)
-            scratch_obj_vals.push(val)
-            pos = parser_position
+            if obj_direct:
+                if pool.flat_obj_keys.len() == before_obj_flat:
+                    pool.flat_obj_keys.push(key)
+                    pool.flat_obj_vals.push(obj_val)
+                    obj_direct_count += 1
+                elif obj_direct_count == 0:
+                    obj_flat_start = pool.flat_obj_keys.len()
+                    pool.flat_obj_keys.push(key)
+                    pool.flat_obj_vals.push(obj_val)
+                    obj_direct_count = 1
+                else:
+                    obj_direct = false
+                    mut spill_i := 0
+                    while spill_i < obj_direct_count:
+                        pool.scratch_obj_keys.push(pool.flat_obj_keys[obj_flat_start + spill_i])
+                        pool.scratch_obj_vals.push(pool.flat_obj_vals[obj_flat_start + spill_i])
+                        spill_i += 1
+                    pool.scratch_obj_keys.push(key)
+                    pool.scratch_obj_vals.push(obj_val)
+            else:
+                pool.scratch_obj_keys.push(key)
+                pool.scratch_obj_vals.push(obj_val)
+            pos = pool.parser_position
             if pos < n and ord(input[pos]) <= 32:
                 pos = skip_ws_from(input, n, pos)
             if pos >= n:
-                parser_position = pos
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
-                parser_error = true
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
                 return -1
-            sep := ord(input[pos])
-            if sep == 125:
-                parser_position = pos + 1
-                count := scratch_obj_keys.len() - base
-                start := flat_obj_keys.len()
-                mut i := 0
-                while i < count:
-                    flat_obj_keys.push(scratch_obj_keys[base + i])
-                    flat_obj_vals.push(scratch_obj_vals[base + i])
-                    i += 1
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
-                object_starts[obj_idx] = start
-                object_lens[obj_idx] = count
+            obj_sep := ord(input[pos])
+            if obj_sep == 125:
+                pool.parser_position = pos + 1
+                if obj_direct:
+                    pool.object_starts[obj_idx] = obj_flat_start
+                    pool.object_lens[obj_idx] = obj_direct_count
+                    return obj
+                obj_count := pool.scratch_obj_keys.len() - obj_scratch_base
+                obj_start := pool.flat_obj_keys.len()
+                mut flush_i := 0
+                while flush_i < obj_count:
+                    pool.flat_obj_keys.push(pool.scratch_obj_keys[obj_scratch_base + flush_i])
+                    pool.flat_obj_vals.push(pool.scratch_obj_vals[obj_scratch_base + flush_i])
+                    flush_i += 1
+                truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.object_starts[obj_idx] = obj_start
+                pool.object_lens[obj_idx] = obj_count
                 return obj
-            if sep != 44:
-                parser_position = pos
-                truncate_list(scratch_obj_keys, base)
-                truncate_list(scratch_obj_vals, base)
-                parser_error = true
+            if obj_sep != 44:
+                pool.parser_position = pos
+                if not obj_direct:
+                    truncate_strings(pool.scratch_obj_keys, obj_scratch_base)
+                    truncate_ints(pool.scratch_obj_vals, obj_scratch_base)
+                pool.parser_error = true
                 return -1
             pos += 1
 
@@ -1071,47 +1223,74 @@ fn parse_value_in(input: String, n: Int, depth: Int) -> Int:
     # fails too, because the value parser then finds `]`.
     if c == 91:
         pos += 1
-        arr_idx := array_starts.len()
-        arr := new_flat_array_node()
+        arr_idx := pool.array_starts.len()
+        arr := new_flat_array_node_in(pool)
         if pos < n and ord(input[pos]) <= 32:
             pos = skip_ws_from(input, n, pos)
         if pos < n and ord(input[pos]) == 93:
-            parser_position = pos + 1
+            pool.parser_position = pos + 1
             return arr
-        base := scratch_arr_items.len()
-        next_depth := depth + 1
+        mut arr_flat_start := pool.flat_arr_items.len()
+        mut arr_direct := true
+        mut arr_direct_count := 0
+        arr_scratch_base := pool.scratch_arr_items.len()
+        arr_next_depth := depth + 1
         while true:
-            parser_position = pos
-            val := parse_value_in(input, n, next_depth)
-            if parser_error:
-                truncate_list(scratch_arr_items, base)
+            pool.parser_position = pos
+            before_arr_flat := pool.flat_arr_items.len()
+            arr_val := parse_value_in(pool, input, n, arr_next_depth)
+            if pool.parser_error:
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
                 return -1
-            scratch_arr_items.push(val)
-            pos = parser_position
+            if arr_direct:
+                if pool.flat_arr_items.len() == before_arr_flat:
+                    pool.flat_arr_items.push(arr_val)
+                    arr_direct_count += 1
+                elif arr_direct_count == 0:
+                    arr_flat_start = pool.flat_arr_items.len()
+                    pool.flat_arr_items.push(arr_val)
+                    arr_direct_count = 1
+                else:
+                    arr_direct = false
+                    mut arr_spill := 0
+                    while arr_spill < arr_direct_count:
+                        pool.scratch_arr_items.push(pool.flat_arr_items[arr_flat_start + arr_spill])
+                        arr_spill += 1
+                    pool.scratch_arr_items.push(arr_val)
+            else:
+                pool.scratch_arr_items.push(arr_val)
+            pos = pool.parser_position
             if pos < n and ord(input[pos]) <= 32:
                 pos = skip_ws_from(input, n, pos)
             if pos >= n:
-                parser_position = pos
-                truncate_list(scratch_arr_items, base)
-                parser_error = true
+                pool.parser_position = pos
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.parser_error = true
                 return -1
-            sep := ord(input[pos])
-            if sep == 93:
-                parser_position = pos + 1
-                count := scratch_arr_items.len() - base
-                start := flat_arr_items.len()
-                mut i := 0
-                while i < count:
-                    flat_arr_items.push(scratch_arr_items[base + i])
-                    i += 1
-                truncate_list(scratch_arr_items, base)
-                array_starts[arr_idx] = start
-                array_lens[arr_idx] = count
+            arr_sep := ord(input[pos])
+            if arr_sep == 93:
+                pool.parser_position = pos + 1
+                if arr_direct:
+                    pool.array_starts[arr_idx] = arr_flat_start
+                    pool.array_lens[arr_idx] = arr_direct_count
+                    return arr
+                arr_count := pool.scratch_arr_items.len() - arr_scratch_base
+                arr_start := pool.flat_arr_items.len()
+                mut arr_flush := 0
+                while arr_flush < arr_count:
+                    pool.flat_arr_items.push(pool.scratch_arr_items[arr_scratch_base + arr_flush])
+                    arr_flush += 1
+                truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.array_starts[arr_idx] = arr_start
+                pool.array_lens[arr_idx] = arr_count
                 return arr
-            if sep != 44:
-                parser_position = pos
-                truncate_list(scratch_arr_items, base)
-                parser_error = true
+            if arr_sep != 44:
+                pool.parser_position = pos
+                if not arr_direct:
+                    truncate_ints(pool.scratch_arr_items, arr_scratch_base)
+                pool.parser_error = true
                 return -1
             pos += 1
 
@@ -1146,42 +1325,42 @@ fn parse_value_in(input: String, n: Int, depth: Int) -> Int:
                 pos += 1
             else:
                 break
-        parser_position = pos
+        pool.parser_position = pos
         if fast_int and digits > 0:
             if neg:
-                return new_node(JsonKind.Int, 0 - acc)
-            return new_node(JsonKind.Int, acc)
+                return new_node_in(pool, JsonKind.Int, 0 - acc)
+            return new_node_in(pool, JsonKind.Int, acc)
         num_str := input.substring(start, pos)
         if is_float:
             # the runtime's conversion, so a float node holds the same
             # value the typed fillers write for the same text; a span that
             # is not a finite number fails the parse.
-            value := json_float_of_text(num_str)
-            if not value.ok:
-                parser_error = true
+            fval := json_float_of_text(num_str)
+            if not fval.ok:
+                pool.parser_error = true
                 return -1
-            return new_node(JsonKind.Float, float_to_bits(value.value))
+            return new_node_in(pool, JsonKind.Float, float_to_bits(fval.value))
         parsed := parse_int(num_str) catch:
-            parser_error = true
+            pool.parser_error = true
             return -1
-        return new_node(JsonKind.Int, parsed)
+        return new_node_in(pool, JsonKind.Int, parsed)
 
     # boolean true
     if c == 116 and pos + 4 <= n and ord(input[pos + 1]) == 114 and ord(input[pos + 2]) == 117 and ord(input[pos + 3]) == 101:
-        parser_position = pos + 4
-        return new_bool_node(true)
+        pool.parser_position = pos + 4
+        return new_bool_node_in(pool, true)
 
     # boolean false
     if c == 102 and pos + 5 <= n and ord(input[pos + 1]) == 97 and ord(input[pos + 2]) == 108 and ord(input[pos + 3]) == 115 and ord(input[pos + 4]) == 101:
-        parser_position = pos + 5
-        return new_bool_node(false)
+        pool.parser_position = pos + 5
+        return new_bool_node_in(pool, false)
 
     # null
     if c == 110 and pos + 4 <= n and ord(input[pos + 1]) == 117 and ord(input[pos + 2]) == 108 and ord(input[pos + 3]) == 108:
-        parser_position = pos + 4
-        return new_node(JsonKind.Null, 0)
+        pool.parser_position = pos + 4
+        return new_node_in(pool, JsonKind.Null, 0)
 
-    parser_error = true
+    pool.parser_error = true
     return -1
 
 # ===============================================================
@@ -1194,26 +1373,27 @@ pub fn parse(input: String) -> Int:
     return json_parse(input)
 
 fn json_parse(input: String) -> Int:
-    parser_position = 0
-    parser_error = false
-    parse_start_nodes = node_kinds.len()
-    start_id := next_node_id
-    scratch_arr_base := scratch_arr_items.len()
-    scratch_obj_base := scratch_obj_keys.len()
+    pool := json_pool
+    pool.parser_position = 0
+    pool.parser_error = false
+    pool.parse_start_nodes = pool.node_kinds.len()
+    start_id := pool.next_node_id
+    scratch_arr_base := pool.scratch_arr_items.len()
+    scratch_obj_base := pool.scratch_obj_keys.len()
     n := input.len()
-    result := parse_value_in(input, n, 0)
-    if parser_error:
-        truncate_list(scratch_arr_items, scratch_arr_base)
-        truncate_list(scratch_obj_keys, scratch_obj_base)
-        truncate_list(scratch_obj_vals, scratch_obj_base)
+    result := parse_value_in(pool, input, n, 0)
+    if pool.parser_error:
+        truncate_ints(pool.scratch_arr_items, scratch_arr_base)
+        truncate_strings(pool.scratch_obj_keys, scratch_obj_base)
+        truncate_ints(pool.scratch_obj_vals, scratch_obj_base)
         # nothing can reach the nodes of a failed parse, so give them back
-        json_restore_to(start_id, 0)
+        json_restore_to_in(pool, start_id, 0)
         return -1
     # skip trailing whitespace and verify no garbage remains
-    tail := skip_ws_from(input, n, parser_position)
-    parser_position = tail
+    tail := skip_ws_from(input, n, pool.parser_position)
+    pool.parser_position = tail
     if tail < n:
-        json_restore_to(start_id, 0)
+        json_restore_to_in(pool, start_id, 0)
         return -1
     return result
 
@@ -1574,12 +1754,13 @@ pub fn fill_malformed_error(input: Bytes, pos: Int) -> JsonDecodeError:
     text := bytes.decode_utf8(input)
     if text.is_err:
         return JsonDecodeError("invalid json: " + text.err.message)
-    mark := pool_mark_node_id()
+    pool := json_pool
+    mark := pool.next_node_id
     root := json_parse(text.ok)
     if root < 0:
-        return JsonDecodeError("invalid json at byte {parser_position}")
+        return JsonDecodeError("invalid json at byte {pool.parser_position}")
     kind := type_of(root)
-    json_restore_to(mark, 0)
+    json_restore_to_in(pool, mark, 0)
     if kind != "object":
         return JsonDecodeError("expected a json object, got {kind}")
     return JsonDecodeError("invalid json object at byte {pos}")
@@ -1601,7 +1782,7 @@ pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
         fail JsonDecodeError(text.err.message)
     root := parse(text.ok)
     if root < 0:
-        fail JsonDecodeError("invalid json at byte {parser_position}")
+        fail JsonDecodeError("invalid json at byte {json_pool.parser_position}")
     return root
 
  # decodes a parsed json object handle into a concrete struct.
@@ -1649,8 +1830,10 @@ pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!JsonDeco
 # std's http and http/2 servers already open a scope around each request, so a
 # handler that parses a body and answers from it needs nothing extra.
 pub fn open_scope() -> JsonScope:
-    open_scope_depth += 1
-    return JsonScope(open_scope_depth, next_node_id, 0)
+    pool := json_pool
+    depth := pool.open_scope_depth + 1
+    pool.open_scope_depth = depth
+    return JsonScope(depth, pool.next_node_id, 0)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -1661,29 +1844,30 @@ pub fn open_scope() -> JsonScope:
 # node ids are never reused, so reading one reports "invalid" rather than some
 # later document's value.
 pub fn close_scope(scope: JsonScope):
-    if scope.depth > open_scope_depth:
+    pool := json_pool
+    if scope.depth > pool.open_scope_depth:
         return
-    json_restore_to(scope.node_mark, scope.array_mark)
-    open_scope_depth = scope.depth - 1
+    json_restore_to_in(pool, scope.node_mark, scope.array_mark)
+    pool.open_scope_depth = scope.depth - 1
 
 # how many nodes the pool currently holds. useful for asserting in a test that
 # a parse loop gives its nodes back.
 pub fn pool_live_nodes() -> Int:
-    return node_kinds.len()
+    return json_pool.node_kinds.len()
 
  # captures the current parser state.
 pub fn checkpoint() -> JsonCheckpoint:
     return json_checkpoint()
 
 fn json_checkpoint() -> JsonCheckpoint:
-    return JsonCheckpoint(next_node_id, 0, 0)
+    return JsonCheckpoint(json_pool.next_node_id, 0, 0)
 
  # restores parser state captured by checkpoint().
 pub fn restore(mark: JsonCheckpoint):
     json_restore(mark)
 
 fn json_restore(mark: JsonCheckpoint):
-    json_restore_to(mark.next_node_id, mark.array_item_len)
+    json_restore_to_in(json_pool, mark.next_node_id, mark.array_item_len)
 
 # reclaims every node allocated since the (node_id, array_len) mark. this is
 # the integer-based core so a caller can roll the pool back without first
@@ -1692,22 +1876,49 @@ fn json_restore(mark: JsonCheckpoint):
 # the id counter is deliberately left where it is. an inner reclaim can already
 # have dropped part of the range, and a repeated restore to the same mark finds
 # nothing past it and does nothing.
-fn json_restore_to(node_id_mark: Int, array_len_mark: Int):
+fn json_restore_to_in(pool: JsonPool, node_id_mark: Int, array_len_mark: Int):
     # find the first slot whose id is at or past the mark, dropping the
     # segments that lie wholly past it
-    mut cut := node_kinds.len()
-    while segment_ids.len() > 0:
-        last := segment_ids.len() - 1
-        if segment_ids[last] >= node_id_mark:
-            cut = segment_slots[last]
-            truncate_list(segment_ids, last)
-            truncate_list(segment_slots, last)
+    live := pool.node_kinds.len()
+    mut cut := live
+    while pool.segment_ids.len() > 0:
+        last := pool.segment_ids.len() - 1
+        if pool.segment_ids[last] >= node_id_mark:
+            cut = pool.segment_slots[last]
+            pool.segment_ids.pop()
+            pool.segment_slots.pop()
         else:
-            within := segment_slots[last] + (node_id_mark - segment_ids[last])
+            within := pool.segment_slots[last] + (node_id_mark - pool.segment_ids[last])
             if within < cut:
                 cut = within
             break
-    if cut >= node_kinds.len():
+    new_seg_count := pool.segment_ids.len()
+    pool.seg_count = new_seg_count
+    if new_seg_count > 0:
+        pool.seg0_id = pool.segment_ids[0]
+        pool.last_seg_delta = pool.segment_ids[new_seg_count - 1] - pool.segment_slots[new_seg_count - 1]
+    if cut >= live:
+        return
+    if cut == 0:
+        # Fast full-reset path (the common case when closing a top-level scope
+        # or finishing a typed decode): O(1) clears instead of per-element pops.
+        pool.node_strings.clear()
+        if not pool.array_overrides.is_empty():
+            pool.array_overrides.clear()
+        pool.flat_arr_items.clear()
+        pool.array_starts.clear()
+        pool.array_lens.clear()
+        pool.array_flat_marks.clear()
+        if not pool.object_key_overrides.is_empty():
+            pool.object_key_overrides.clear()
+            pool.object_val_overrides.clear()
+        pool.flat_obj_keys.clear()
+        pool.flat_obj_vals.clear()
+        pool.object_starts.clear()
+        pool.object_lens.clear()
+        pool.object_flat_marks.clear()
+        pool.node_kinds.clear()
+        pool.node_payloads.clear()
         return
     # entries in the side lists were appended in node order, so the first
     # dropped node of each kind marks where that list is cut
@@ -1715,45 +1926,45 @@ fn json_restore_to(node_id_mark: Int, array_len_mark: Int):
     mut arrays_cut := -1
     mut objects_cut := -1
     mut slot := cut
-    while slot < node_kinds.len() and (strings_cut < 0 or arrays_cut < 0 or objects_cut < 0):
-        kind := node_kinds[slot]
+    while slot < live and (strings_cut < 0 or arrays_cut < 0 or objects_cut < 0):
+        kind := pool.node_kinds[slot]
         if kind == JsonKind.String and strings_cut < 0:
-            strings_cut = node_payloads[slot]
+            strings_cut = pool.node_payloads[slot]
         elif kind == JsonKind.Array and arrays_cut < 0:
-            arrays_cut = node_payloads[slot]
+            arrays_cut = pool.node_payloads[slot]
         elif kind == JsonKind.Object and objects_cut < 0:
-            objects_cut = node_payloads[slot]
+            objects_cut = pool.node_payloads[slot]
         slot += 1
     if strings_cut >= 0:
-        truncate_list(node_strings, strings_cut)
+        truncate_strings(pool.node_strings, strings_cut)
     if arrays_cut >= 0:
-        flat_arr_cut := array_flat_marks[arrays_cut]
-        if not array_overrides.is_empty():
+        flat_arr_cut := pool.array_flat_marks[arrays_cut]
+        if not pool.array_overrides.is_empty():
             mut idx := arrays_cut
-            while idx < array_starts.len():
-                if array_starts[idx] < 0:
-                    array_overrides.remove(idx)
+            while idx < pool.array_starts.len():
+                if pool.array_starts[idx] < 0:
+                    pool.array_overrides.remove(idx)
                 idx += 1
-        truncate_list(flat_arr_items, flat_arr_cut)
-        truncate_list(array_starts, arrays_cut)
-        truncate_list(array_lens, arrays_cut)
-        truncate_list(array_flat_marks, arrays_cut)
+        truncate_ints(pool.flat_arr_items, flat_arr_cut)
+        truncate_ints(pool.array_starts, arrays_cut)
+        truncate_ints(pool.array_lens, arrays_cut)
+        truncate_ints(pool.array_flat_marks, arrays_cut)
     if objects_cut >= 0:
-        flat_obj_cut := object_flat_marks[objects_cut]
-        if not object_key_overrides.is_empty():
+        flat_obj_cut := pool.object_flat_marks[objects_cut]
+        if not pool.object_key_overrides.is_empty():
             mut idx := objects_cut
-            while idx < object_starts.len():
-                if object_starts[idx] < 0:
-                    object_key_overrides.remove(idx)
-                    object_val_overrides.remove(idx)
+            while idx < pool.object_starts.len():
+                if pool.object_starts[idx] < 0:
+                    pool.object_key_overrides.remove(idx)
+                    pool.object_val_overrides.remove(idx)
                 idx += 1
-        truncate_list(flat_obj_keys, flat_obj_cut)
-        truncate_list(flat_obj_vals, flat_obj_cut)
-        truncate_list(object_starts, objects_cut)
-        truncate_list(object_lens, objects_cut)
-        truncate_list(object_flat_marks, objects_cut)
-    truncate_list(node_kinds, cut)
-    truncate_list(node_payloads, cut)
+        truncate_strings(pool.flat_obj_keys, flat_obj_cut)
+        truncate_ints(pool.flat_obj_vals, flat_obj_cut)
+        truncate_ints(pool.object_starts, objects_cut)
+        truncate_ints(pool.object_lens, objects_cut)
+        truncate_ints(pool.object_flat_marks, objects_cut)
+    truncate_kinds(pool.node_kinds, cut)
+    truncate_ints(pool.node_payloads, cut)
 
 # the typed decoders (decode[T], decode_text[T], ...) own the parse that fills
 # the node pool, then copy scalars and strings out into a concrete struct. once
@@ -1764,7 +1975,7 @@ fn json_restore_to(node_id_mark: Int, array_len_mark: Int):
 
 # node-pool position a compiler-lowered typed decode rolls back to.
 pub fn pool_mark_node_id() -> Int:
-    return next_node_id
+    return json_pool.next_node_id
 
 # retained for the compiler's decode-lowering ABI: it still passes this mark
 # to pool_restore, but arrays now reclaim per node (clear_array_entries in
@@ -1776,7 +1987,7 @@ pub fn pool_mark_array_len() -> Int:
 # the concrete struct is built: its string fields are independent heap copies
 # taken out of node_strings, not references back into the pool.
 pub fn pool_restore(node_id_mark: Int, array_len_mark: Int):
-    json_restore_to(node_id_mark, array_len_mark)
+    json_restore_to_in(json_pool, node_id_mark, array_len_mark)
 
 # ===============================================================
 # Public API — Type and Value Accessors
@@ -1788,29 +1999,32 @@ pub fn type_of(handle: Int) -> String:
     return json_type_of(handle)
 
 fn json_type_of(handle: Int) -> String:
-    slot := node_slot(handle)
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
     if slot < 0:
         return "invalid"
-    return node_kinds[slot].name()
+    return pool.node_kinds[slot].name()
 
 # Returns the boolean value from a node. Returns false if not a boolean.
 pub fn get_bool(handle: Int) -> Bool:
     return json_get_bool(handle)
 
 fn json_get_bool(handle: Int) -> Bool:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Bool:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Bool:
         return false
-    return node_payloads[slot] != 0
+    return pool.node_payloads[slot] != 0
 
 # Returns the integer value from a node. Returns 0 if not an integer.
 pub fn get_int(handle: Int) -> Int:
     return json_get_int(handle)
 
 fn json_get_int(handle: Int) -> Int:
-    slot := node_slot(handle)
-    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
-        return node_payloads[slot]
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
+        return pool.node_payloads[slot]
     return 0
 
 # Returns the float value from a node. Returns 0.0 if not a float.
@@ -1818,20 +2032,22 @@ pub fn get_float(handle: Int) -> Float:
     return json_get_float(handle)
 
 fn json_get_float(handle: Int) -> Float:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Float:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Float:
         return 0.0
-    return float_from_bits(node_payloads[slot])
+    return float_from_bits(pool.node_payloads[slot])
 
 # Returns the string value from a node. Returns empty string if not a string.
 pub fn get_string(handle: Int) -> String:
     return json_get_string(handle)
 
 fn json_get_string(handle: Int) -> String:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.String:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.String:
         return ""
-    return node_strings[node_payloads[slot]]
+    return pool.node_strings[pool.node_payloads[slot]]
 
 # ===============================================================
 # Public API — Array Operations
@@ -1841,32 +2057,35 @@ fn json_get_string(handle: Int) -> String:
 pub fn array_len(handle: Int) -> Int:
     return json_array_len(handle)
 
-fn json_array_len(handle: Int) -> Int:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Array:
+fn json_array_len_in(pool: JsonPool, handle: Int) -> Int:
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Array:
         return 0
-    index := node_payloads[slot]
-    if array_starts[index] >= 0:
-        return array_lens[index]
-    return array_overrides[index].len()
+    index := pool.node_payloads[slot]
+    if pool.array_starts[index] >= 0:
+        return pool.array_lens[index]
+    return pool.array_overrides[index].len()
+
+fn json_array_len(handle: Int) -> Int:
+    return json_array_len_in(json_pool, handle)
 
 # Returns the handle of an array element by index. Returns -1 if out of bounds.
 pub fn array_get(handle: Int, index: Int) -> Int:
-    return json_array_get(handle, index)
+    return json_array_get_in(json_pool, handle, index)
 
-fn json_array_get(handle: Int, index: Int) -> Int:
+fn json_array_get_in(pool: JsonPool, handle: Int, index: Int) -> Int:
     if index < 0:
         return -1
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Array:
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Array:
         return -1
-    arr_idx := node_payloads[slot]
-    start := array_starts[arr_idx]
+    arr_idx := pool.node_payloads[slot]
+    start := pool.array_starts[arr_idx]
     if start >= 0:
-        if index >= array_lens[arr_idx]:
+        if index >= pool.array_lens[arr_idx]:
             return -1
-        return flat_arr_items[start + index]
-    items := array_overrides[arr_idx]
+        return pool.flat_arr_items[start + index]
+    items := pool.array_overrides[arr_idx]
     if index >= items.len():
         return -1
     return items[index]
@@ -1878,155 +2097,207 @@ fn json_array_get(handle: Int, index: Int) -> Int:
 # Returns the handle of an object value by key. Returns -1 if key not found.
 # Scans from end for latest value (handles duplicate keys).
 pub fn object_get(handle: Int, key: String) -> Int:
-    return json_object_get(handle, key)
+    return json_object_get_in(json_pool, handle, key)
 
-fn json_object_get(handle: Int, key: String) -> Int:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+fn json_object_get_in(pool: JsonPool, handle: Int, key: String) -> Int:
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return -1
-    index := node_payloads[slot]
-    start := object_starts[index]
+    index := pool.node_payloads[slot]
+    start := pool.object_starts[index]
     if start >= 0:
-        mut i := object_lens[index] - 1
+        mut i := pool.object_lens[index] - 1
         while i >= 0:
-            if flat_obj_keys[start + i] == key:
-                return flat_obj_vals[start + i]
+            if pool.flat_obj_keys[start + i] == key:
+                return pool.flat_obj_vals[start + i]
             i -= 1
         return -1
-    keys := object_key_overrides[index]
+    keys := pool.object_key_overrides[index]
     # scan from end for latest value (handles duplicate keys from object_set)
     mut i := keys.len() - 1
     while i >= 0:
         if keys[i] == key:
-            return object_val_overrides[index][i]
+            return pool.object_val_overrides[index][i]
         i -= 1
     return -1
 
 # Returns true if an object contains the specified key.
 pub fn object_has(handle: Int, key: String) -> Bool:
-    return json_object_has(handle, key)
-
-fn json_object_has(handle: Int, key: String) -> Bool:
-    return json_object_get(handle, key) >= 0
+    return json_object_get_in(json_pool, handle, key) >= 0
 
 # requires an object handle or returns a typed decode error.
 pub fn require_object_handle(handle: Int) -> Int!JsonDecodeError:
-    if handle_has_type(handle, JsonKind.Object):
+    if handle_has_type_in(json_pool, handle, JsonKind.Object):
         return handle
     fail json_invalid_object_error()
 
 # Gets a string value by key from an object. Returns empty string if missing or wrong type.
+fn object_get_string_in(pool: JsonPool, handle: Int, key: String) -> String:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.String:
+        return ""
+    return pool.node_strings[pool.node_payloads[slot]]
+
 pub fn object_get_string(handle: Int, key: String) -> String:
-    return json_get_string(json_object_get(handle, key))
+    return object_get_string_in(json_pool, handle, key)
 
 # gets a required string value by key from an object.
-pub fn object_require_string(handle: Int, key: String) -> String!JsonDecodeError:
-    value := json_object_get(handle, key)
+fn object_require_string_in(pool: JsonPool, handle: Int, key: String) -> String!JsonDecodeError:
+    value := json_object_get_in(pool, handle, key)
     if value < 0:
         fail json_missing_field_error("string", key)
-    slot := node_slot(value)
-    if slot >= 0 and node_kinds[slot] == JsonKind.String:
-        return node_strings[node_payloads[slot]]
+    slot := node_slot_in(pool, value)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.String:
+        return pool.node_strings[pool.node_payloads[slot]]
     fail json_wrong_field_error("string", key)
 
+pub fn object_require_string(handle: Int, key: String) -> String!JsonDecodeError:
+    return object_require_string_in(json_pool, handle, key)
+
 # Gets a string value by key from an object with a fallback.
-pub fn object_get_string_or(handle: Int, key: String, default_value: String) -> String:
-    value := json_object_get(handle, key)
-    slot := node_slot(value)
-    if slot < 0 or node_kinds[slot] != JsonKind.String:
+fn object_get_string_or_in(pool: JsonPool, handle: Int, key: String, default_value: String) -> String:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.String:
         return default_value
-    return node_strings[node_payloads[slot]]
+    return pool.node_strings[pool.node_payloads[slot]]
+
+pub fn object_get_string_or(handle: Int, key: String, default_value: String) -> String:
+    return object_get_string_or_in(json_pool, handle, key, default_value)
 
 # Gets an int value by key from an object. Returns 0 if missing or wrong type.
+fn object_get_int_in(pool: JsonPool, handle: Int, key: String) -> Int:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
+        return pool.node_payloads[slot]
+    return 0
+
 pub fn object_get_int(handle: Int, key: String) -> Int:
-    return json_get_int(json_object_get(handle, key))
+    return object_get_int_in(json_pool, handle, key)
 
 # gets a required int value by key from an object.
-pub fn object_require_int(handle: Int, key: String) -> Int!JsonDecodeError:
-    value := json_object_get(handle, key)
+fn object_require_int_in(pool: JsonPool, handle: Int, key: String) -> Int!JsonDecodeError:
+    value := json_object_get_in(pool, handle, key)
     if value < 0:
         fail json_missing_field_error("int", key)
-    slot := node_slot(value)
-    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
-        return node_payloads[slot]
+    slot := node_slot_in(pool, value)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
+        return pool.node_payloads[slot]
     fail json_wrong_field_error("int", key)
 
+pub fn object_require_int(handle: Int, key: String) -> Int!JsonDecodeError:
+    return object_require_int_in(json_pool, handle, key)
+
 # Gets an int value by key from an object with a fallback.
-pub fn object_get_int_or(handle: Int, key: String, default_value: Int) -> Int:
-    value := json_object_get(handle, key)
-    slot := node_slot(value)
-    if slot < 0 or node_kinds[slot] != JsonKind.Int:
+fn object_get_int_or_in(pool: JsonPool, handle: Int, key: String, default_value: Int) -> Int:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Int:
         return default_value
-    return node_payloads[slot]
+    return pool.node_payloads[slot]
+
+pub fn object_get_int_or(handle: Int, key: String, default_value: Int) -> Int:
+    return object_get_int_or_in(json_pool, handle, key, default_value)
 
 # Gets a float value by key from an object. Returns 0.0 if missing or wrong type.
+fn object_get_float_in(pool: JsonPool, handle: Int, key: String) -> Float:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Float:
+        return 0.0
+    return float_from_bits(pool.node_payloads[slot])
+
 pub fn object_get_float(handle: Int, key: String) -> Float:
-    return json_get_float(json_object_get(handle, key))
+    return object_get_float_in(json_pool, handle, key)
 
 # gets a required float value by key from an object. a number node the
 # parser typed as an int widens (`3` reads 3.0); a string, bool, null,
 # array or object under the key is a wrong-type error.
-pub fn object_require_float(handle: Int, key: String) -> Float!JsonDecodeError:
-    value := json_object_get(handle, key)
+fn object_require_float_in(pool: JsonPool, handle: Int, key: String) -> Float!JsonDecodeError:
+    value := json_object_get_in(pool, handle, key)
     if value < 0:
         fail json_missing_field_error("float", key)
-    slot := node_slot(value)
+    slot := node_slot_in(pool, value)
     if slot >= 0:
-        kind := node_kinds[slot]
+        kind := pool.node_kinds[slot]
         if kind == JsonKind.Float:
-            return float_from_bits(node_payloads[slot])
+            return float_from_bits(pool.node_payloads[slot])
         if kind == JsonKind.Int:
-            return node_payloads[slot].to_float()
+            return pool.node_payloads[slot].to_float()
     fail json_wrong_field_error("float", key)
 
+pub fn object_require_float(handle: Int, key: String) -> Float!JsonDecodeError:
+    return object_require_float_in(json_pool, handle, key)
+
 # Gets a float value by key from an object with a fallback.
-pub fn object_get_float_or(handle: Int, key: String, default_value: Float) -> Float:
-    value := json_object_get(handle, key)
-    slot := node_slot(value)
-    if slot < 0 or node_kinds[slot] != JsonKind.Float:
+fn object_get_float_or_in(pool: JsonPool, handle: Int, key: String, default_value: Float) -> Float:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Float:
         return default_value
-    return float_from_bits(node_payloads[slot])
+    return float_from_bits(pool.node_payloads[slot])
+
+pub fn object_get_float_or(handle: Int, key: String, default_value: Float) -> Float:
+    return object_get_float_or_in(json_pool, handle, key, default_value)
 
 # Gets a bool value by key from an object. Returns false if missing or wrong type.
+fn object_get_bool_in(pool: JsonPool, handle: Int, key: String) -> Bool:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Bool:
+        return false
+    return pool.node_payloads[slot] != 0
+
 pub fn object_get_bool(handle: Int, key: String) -> Bool:
-    return json_get_bool(json_object_get(handle, key))
+    return object_get_bool_in(json_pool, handle, key)
 
 # gets a required bool value by key from an object.
-pub fn object_require_bool(handle: Int, key: String) -> Bool!JsonDecodeError:
-    value := json_object_get(handle, key)
+fn object_require_bool_in(pool: JsonPool, handle: Int, key: String) -> Bool!JsonDecodeError:
+    value := json_object_get_in(pool, handle, key)
     if value < 0:
         fail json_missing_field_error("bool", key)
-    slot := node_slot(value)
-    if slot >= 0 and node_kinds[slot] == JsonKind.Bool:
-        return node_payloads[slot] != 0
+    slot := node_slot_in(pool, value)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Bool:
+        return pool.node_payloads[slot] != 0
     fail json_wrong_field_error("bool", key)
 
+pub fn object_require_bool(handle: Int, key: String) -> Bool!JsonDecodeError:
+    return object_require_bool_in(json_pool, handle, key)
+
 # Gets a bool value by key from an object with a fallback.
-pub fn object_get_bool_or(handle: Int, key: String, default_value: Bool) -> Bool:
-    value := json_object_get(handle, key)
-    slot := node_slot(value)
-    if slot < 0 or node_kinds[slot] != JsonKind.Bool:
+fn object_get_bool_or_in(pool: JsonPool, handle: Int, key: String, default_value: Bool) -> Bool:
+    value := json_object_get_in(pool, handle, key)
+    slot := node_slot_in(pool, value)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Bool:
         return default_value
-    return node_payloads[slot] != 0
+    return pool.node_payloads[slot] != 0
+
+pub fn object_get_bool_or(handle: Int, key: String, default_value: Bool) -> Bool:
+    return object_get_bool_or_in(json_pool, handle, key, default_value)
 
 # Gets an array handle by key from an object. Returns -1 if missing or wrong type.
 pub fn object_get_array(handle: Int, key: String) -> Int:
-    value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.Array):
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, value, JsonKind.Array):
         return -1
     return value
 
 # Gets an object handle by key from an object. Returns -1 if missing or wrong type.
 pub fn object_get_object(handle: Int, key: String) -> Int:
-    value := json_object_get(handle, key)
-    if not handle_has_type(value, JsonKind.Object):
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, value, JsonKind.Object):
         return -1
     return value
 
 # gets a required object handle by key from an object.
 pub fn object_require_object(handle: Int, key: String) -> Int!JsonDecodeError:
-    value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Object):
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if handle_has_type_in(pool, value, JsonKind.Object):
         return value
     if value < 0:
         fail json_missing_field_error("object", key)
@@ -2036,8 +2307,9 @@ pub fn object_require_object(handle: Int, key: String) -> Int!JsonDecodeError:
 # field: tags" when the key is absent, "expected list field: tags" when
 # it holds anything but an array.
 pub fn object_require_array(handle: Int, key: String) -> Int!JsonDecodeError:
-    value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Array):
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if handle_has_type_in(pool, value, JsonKind.Array):
         return value
     if value < 0:
         fail json_missing_field_error("list", key)
@@ -2062,8 +2334,9 @@ pub fn element_decode_error(key: String, index: Int, err: JsonDecodeError) -> Js
 # else. the typed decode lowering calls this per element of a `List[T]`
 # field of structs on the node-pool path, before decode_object.
 pub fn require_object_element(arr: Int, key: String, index: Int) -> Int!JsonDecodeError:
-    elem := json_array_get(arr, index)
-    if handle_has_type(elem, JsonKind.Object):
+    pool := json_pool
+    elem := json_array_get_in(pool, arr, index)
+    if handle_has_type_in(pool, elem, JsonKind.Object):
         return elem
     fail json_element_error("object", key, index)
 
@@ -2072,57 +2345,84 @@ pub fn require_object_element(arr: Int, key: String, index: Int) -> Int!JsonDeco
 # error json_element_error describes. the accessor a typed decode uses
 # for a `List[Int]` field when the target takes the node-pool path.
 pub fn object_require_int_list(handle: Int, key: String) -> List[Int]!JsonDecodeError:
-    arr := object_require_array(handle, key)!
+    pool := json_pool
+    arr := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, arr, JsonKind.Array):
+        if arr < 0:
+            fail json_missing_field_error("list", key)
+        fail json_wrong_field_error("list", key)
     mut out: List[Int] := []
-    n := json_array_len(arr)
+    n := json_array_len_in(pool, arr)
     for i in 0..n:
-        elem := json_array_get(arr, i)
-        if not handle_has_type(elem, JsonKind.Int):
+        elem := json_array_get_in(pool, arr, i)
+        eslot := node_slot_in(pool, elem)
+        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.Int:
             fail json_element_error("int", key, i)
-        out.push(node_int(elem))
+        out.push(pool.node_payloads[eslot])
     return out
 
 # gets a required array of strings by key from an object, as a
 # List[String]; an element of any other kind is an error.
 pub fn object_require_string_list(handle: Int, key: String) -> List[String]!JsonDecodeError:
-    arr := object_require_array(handle, key)!
+    pool := json_pool
+    arr := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, arr, JsonKind.Array):
+        if arr < 0:
+            fail json_missing_field_error("list", key)
+        fail json_wrong_field_error("list", key)
     mut out: List[String] := []
-    n := json_array_len(arr)
+    n := json_array_len_in(pool, arr)
     for i in 0..n:
-        elem := json_array_get(arr, i)
-        if not handle_has_type(elem, JsonKind.String):
+        elem := json_array_get_in(pool, arr, i)
+        eslot := node_slot_in(pool, elem)
+        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.String:
             fail json_element_error("string", key, i)
-        out.push(node_string(elem))
+        out.push(pool.node_strings[pool.node_payloads[eslot]])
     return out
 
 # gets a required array of bools by key from an object, as a List[Bool];
 # an element of any other kind is an error.
 pub fn object_require_bool_list(handle: Int, key: String) -> List[Bool]!JsonDecodeError:
-    arr := object_require_array(handle, key)!
+    pool := json_pool
+    arr := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, arr, JsonKind.Array):
+        if arr < 0:
+            fail json_missing_field_error("list", key)
+        fail json_wrong_field_error("list", key)
     mut out: List[Bool] := []
-    n := json_array_len(arr)
+    n := json_array_len_in(pool, arr)
     for i in 0..n:
-        elem := json_array_get(arr, i)
-        if not handle_has_type(elem, JsonKind.Bool):
+        elem := json_array_get_in(pool, arr, i)
+        eslot := node_slot_in(pool, elem)
+        if eslot < 0 or pool.node_kinds[eslot] != JsonKind.Bool:
             fail json_element_error("bool", key, i)
-        out.push(json_get_bool(elem))
+        out.push(pool.node_payloads[eslot] != 0)
     return out
 
 # gets a required array of numbers by key from an object, as a
 # List[Float]. an element the parser typed as an int widens (`3` reads
 # 3.0), the way a `Float` field does; any other kind is an error.
 pub fn object_require_float_list(handle: Int, key: String) -> List[Float]!JsonDecodeError:
-    arr := object_require_array(handle, key)!
+    pool := json_pool
+    arr := json_object_get_in(pool, handle, key)
+    if not handle_has_type_in(pool, arr, JsonKind.Array):
+        if arr < 0:
+            fail json_missing_field_error("list", key)
+        fail json_wrong_field_error("list", key)
     mut out: List[Float] := []
-    n := json_array_len(arr)
+    n := json_array_len_in(pool, arr)
     for i in 0..n:
-        elem := json_array_get(arr, i)
-        if handle_has_type(elem, JsonKind.Float):
-            out.push(node_float(elem))
-        elif handle_has_type(elem, JsonKind.Int):
-            out.push(node_int(elem).to_float())
-        else:
-            fail json_element_error("float", key, i)
+        elem := json_array_get_in(pool, arr, i)
+        eslot := node_slot_in(pool, elem)
+        if eslot >= 0:
+            ekind := pool.node_kinds[eslot]
+            if ekind == JsonKind.Float:
+                out.push(float_from_bits(pool.node_payloads[eslot]))
+                continue
+            if ekind == JsonKind.Int:
+                out.push(pool.node_payloads[eslot].to_float())
+                continue
+        fail json_element_error("float", key, i)
     return out
 
 # gets a required object handle by key from an object, for a
@@ -2132,8 +2432,9 @@ pub fn object_require_float_list(handle: Int, key: String) -> List[Float]!JsonDe
 # node-pool path, then reads the members through object_member_count,
 # object_member_key and object_get.
 pub fn object_require_map(handle: Int, key: String) -> Int!JsonDecodeError:
-    value := json_object_get(handle, key)
-    if handle_has_type(value, JsonKind.Object):
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if handle_has_type_in(pool, value, JsonKind.Object):
         return value
     if value < 0:
         fail json_missing_field_error("map", key)
@@ -2144,13 +2445,14 @@ pub fn object_require_map(handle: Int, key: String) -> Int!JsonDecodeError:
 # object_member_key this walks an object whose keys the caller does not
 # know, the way a `Map[String, T]` field is read.
 pub fn object_member_count(handle: Int) -> Int:
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return 0
-    index := node_payloads[slot]
-    if object_starts[index] >= 0:
-        return object_lens[index]
-    return object_key_overrides[index].len()
+    index := pool.node_payloads[slot]
+    if pool.object_starts[index] >= 0:
+        return pool.object_lens[index]
+    return pool.object_key_overrides[index].len()
 
 # the key in slot `index` of an object node, in document order; "" past
 # the end. object_get on that key reads the value the accessors read,
@@ -2158,16 +2460,17 @@ pub fn object_member_count(handle: Int) -> Int:
 pub fn object_member_key(handle: Int, index: Int) -> String:
     if index < 0:
         return ""
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return ""
-    obj_idx := node_payloads[slot]
-    start := object_starts[obj_idx]
+    obj_idx := pool.node_payloads[slot]
+    start := pool.object_starts[obj_idx]
     if start >= 0:
-        if index >= object_lens[obj_idx]:
+        if index >= pool.object_lens[obj_idx]:
             return ""
-        return flat_obj_keys[start + index]
-    keys := object_key_overrides[obj_idx]
+        return pool.flat_obj_keys[start + index]
+    keys := pool.object_key_overrides[obj_idx]
     if index >= keys.len():
         return ""
     return keys[index]
@@ -2183,55 +2486,59 @@ fn json_kind_error_at(kind: String, path: String) -> JsonDecodeError:
 # the general node builder of the typed decode lowering reads a list
 # element or a map value through these node_require accessors.
 pub fn node_require_int(node: Int, path: String) -> Int!JsonDecodeError:
-    slot := node_slot(node)
-    if slot >= 0 and node_kinds[slot] == JsonKind.Int:
-        return node_payloads[slot]
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
+        return pool.node_payloads[slot]
     fail json_kind_error_at("int", path)
 
 # the node at `path`, which must be a string: its value, or the kind error.
 pub fn node_require_string(node: Int, path: String) -> String!JsonDecodeError:
-    slot := node_slot(node)
-    if slot >= 0 and node_kinds[slot] == JsonKind.String:
-        return node_strings[node_payloads[slot]]
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.String:
+        return pool.node_strings[pool.node_payloads[slot]]
     fail json_kind_error_at("string", path)
 
 # the node at `path`, which must be a bool: its value, or the kind error.
 pub fn node_require_bool(node: Int, path: String) -> Bool!JsonDecodeError:
-    slot := node_slot(node)
-    if slot >= 0 and node_kinds[slot] == JsonKind.Bool:
-        return node_payloads[slot] != 0
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0 and pool.node_kinds[slot] == JsonKind.Bool:
+        return pool.node_payloads[slot] != 0
     fail json_kind_error_at("bool", path)
 
 # the node at `path`, which must be a number: its value as a Float, an
 # integer widened (`3` reads 3.0), or the kind error.
 pub fn node_require_float(node: Int, path: String) -> Float!JsonDecodeError:
-    slot := node_slot(node)
+    pool := json_pool
+    slot := node_slot_in(pool, node)
     if slot >= 0:
-        kind := node_kinds[slot]
+        kind := pool.node_kinds[slot]
         if kind == JsonKind.Float:
-            return float_from_bits(node_payloads[slot])
+            return float_from_bits(pool.node_payloads[slot])
         if kind == JsonKind.Int:
-            return node_payloads[slot].to_float()
+            return pool.node_payloads[slot].to_float()
     fail json_kind_error_at("float", path)
 
 # the node at `path`, which must be an object to decode a struct from:
 # the handle, or "expected object element: <path>".
 pub fn node_require_object(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Object):
+    if handle_has_type_in(json_pool, node, JsonKind.Object):
         return node
     fail json_kind_error_at("object", path)
 
 # the node at `path`, which must be an array to build a list from: the
 # handle, or "expected list element: <path>".
 pub fn node_require_array(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Array):
+    if handle_has_type_in(json_pool, node, JsonKind.Array):
         return node
     fail json_kind_error_at("list", path)
 
 # the node at `path`, which must be an object to build a map from: the
 # handle, or "expected map element: <path>".
 pub fn node_require_map(node: Int, path: String) -> Int!JsonDecodeError:
-    if handle_has_type(node, JsonKind.Object):
+    if handle_has_type_in(json_pool, node, JsonKind.Object):
         return node
     fail json_kind_error_at("map", path)
 
@@ -2256,23 +2563,25 @@ pub fn object_keys(handle: Int) -> List[String]:
 
 fn json_object_keys(handle: Int) -> List[String]:
     mut result: List[String] := []
-    slot := node_slot(handle)
-    if slot < 0 or node_kinds[slot] != JsonKind.Object:
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
         return result
-    obj_idx := node_payloads[slot]
-    start := object_starts[obj_idx]
+    obj_idx := pool.node_payloads[slot]
+    start := pool.object_starts[obj_idx]
     mut seen: Set[String] := {}
     if start >= 0:
-        count := object_lens[obj_idx]
+        flat_keys := pool.flat_obj_keys
+        count := pool.object_lens[obj_idx]
         mut i := 0
         while i < count:
-            key := flat_obj_keys[start + i]
+            key := flat_keys[start + i]
             if not seen.contains(key):
                 seen.add(key)
                 result.push(key)
             i += 1
         return result
-    keys := object_key_overrides[obj_idx]
+    keys := pool.object_key_overrides[obj_idx]
     mut i := 0
     while i < keys.len():
         key := keys[i]
@@ -2288,81 +2597,57 @@ fn json_object_keys(handle: Int) -> List[String]:
 
 # Creates a JSON null node.
 pub fn make_null() -> Int:
-    return json_make_null()
-
-fn json_make_null() -> Int:
-    return new_node(JsonKind.Null, 0)
+    return new_node_in(json_pool, JsonKind.Null, 0)
 
 # Creates a JSON boolean node with the given value.
 pub fn make_bool(val: Bool) -> Int:
-    return json_make_bool(val)
-
-fn json_make_bool(val: Bool) -> Int:
-    return new_bool_node(val)
+    return new_bool_node_in(json_pool, val)
 
 # Creates a JSON integer node with the given value.
 pub fn make_int(val: Int) -> Int:
-    return json_make_int(val)
-
-fn json_make_int(val: Int) -> Int:
-    return new_node(JsonKind.Int, val)
+    return new_node_in(json_pool, JsonKind.Int, val)
 
 # Creates a JSON float node with the given value.
 pub fn make_float(val: Float) -> Int:
-    return json_make_float(val)
-
-fn json_make_float(val: Float) -> Int:
-    return new_node(JsonKind.Float, float_to_bits(val))
+    return new_node_in(json_pool, JsonKind.Float, float_to_bits(val))
 
 # Creates a JSON string node with the given value.
 pub fn make_string(val: String) -> Int:
-    return json_make_string(val)
-
-fn json_make_string(val: String) -> Int:
-    return new_string_node(val)
+    return new_string_node_in(json_pool, val)
 
 # Creates an empty JSON array node.
 pub fn make_array() -> Int:
-    return json_make_array()
-
-fn json_make_array() -> Int:
-    return new_array_node()
+    return new_array_node_in(json_pool)
 
 # Appends a value handle to an array node.
 pub fn array_push(arr: Int, val: Int):
-    json_array_push(arr, val)
-
-fn json_array_push(arr: Int, val: Int):
     push_array_element(arr, val)
 
 # Creates an empty JSON object node.
 pub fn make_object() -> Int:
-    return json_make_object()
-
-fn json_make_object() -> Int:
-    return new_object_node()
+    return new_object_node_in(json_pool)
 
 # Sets a key-value pair on an object node (key is string, val is node handle).
 pub fn object_set(obj: Int, key: String, val: Int):
-    json_object_set(obj, key, val)
+    set_object_property(obj, key, val)
 
 # A one-pair object in a single call: `json.of("token", token)`. The common
 # shape for a small response body, which otherwise takes a make_object and an
 # object_set per field.
 pub fn of(key: String, value: String) -> Int:
-    obj := json_make_object()
-    json_object_set(obj, key, make_string(value))
+    pool := json_pool
+    obj := new_object_node_in(pool)
+    val := new_string_node_in(pool, value)
+    set_object_property(obj, key, val)
     return obj
 
 # An object from a string map: `json.of_map({"username": u, "password": p})`.
 pub fn of_map(pairs: Map[String, String]) -> Int:
-    obj := json_make_object()
+    pool := json_pool
+    obj := new_object_node_in(pool)
     for key, val in pairs:
-        json_object_set(obj, key, make_string(val))
+        set_object_property(obj, key, new_string_node_in(pool, val))
     return obj
-
-fn json_object_set(obj: Int, key: String, val: Int):
-    set_object_property(obj, key, val)
 
 # ===============================================================
 # Public API — Encoder
@@ -2412,56 +2697,60 @@ fn write_escaped_string(out: StringBuffer, s: String) -> Int!:
     total = total + out.write_all("\"")!
     return total
 
-fn json_write(out: StringBuffer, handle: Int) -> Int!:
-    if not is_valid_handle(handle):
+fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
+    slot := node_slot_in(pool, handle)
+    if slot < 0:
         return out.write_all("null")
-    kind := node_kind(handle)
+    kind := pool.node_kinds[slot]
     if kind == JsonKind.Null:
         return out.write_all("null")
     if kind == JsonKind.Bool:
-        if node_bool(handle):
+        if pool.node_payloads[slot] != 0:
             return out.write_all("true")
         return out.write_all("false")
     if kind == JsonKind.Int:
-        return out.write_all(node_int(handle).to_string())
+        return out.write_all(pool.node_payloads[slot].to_string())
     if kind == JsonKind.Float:
-        return out.write_all(node_float(handle).to_string())
+        return out.write_all(float_from_bits(pool.node_payloads[slot]).to_string())
     if kind == JsonKind.String:
-        return write_escaped_string(out, node_string(handle))
+        return write_escaped_string(out, pool.node_strings[pool.node_payloads[slot]])
     if kind == JsonKind.Array:
         mut total := out.write_all("[")!
-        arr_idx := node_payload(handle)
-        start := array_starts[arr_idx]
+        arr_idx := pool.node_payloads[slot]
+        start := pool.array_starts[arr_idx]
         if start >= 0:
-            cnt := array_lens[arr_idx]
+            cnt := pool.array_lens[arr_idx]
+            flat := pool.flat_arr_items
             mut i := 0
             while i < cnt:
                 if i > 0:
                     total = total + out.write_all(",")!
-                total = total + json_write(out, flat_arr_items[start + i])!
+                total = total + json_write_in(pool, out, flat[start + i])!
                 i += 1
         else:
-            items := array_overrides[arr_idx]
+            items := pool.array_overrides[arr_idx]
             cnt := items.len()
             mut i := 0
             while i < cnt:
                 if i > 0:
                     total = total + out.write_all(",")!
-                total = total + json_write(out, items[i])!
+                total = total + json_write_in(pool, out, items[i])!
                 i += 1
         total = total + out.write_all("]")!
         return total
     if kind == JsonKind.Object:
         mut total := out.write_all(chr(123))!
-        obj_idx := node_payload(handle)
-        start := object_starts[obj_idx]
+        obj_idx := pool.node_payloads[slot]
+        start := pool.object_starts[obj_idx]
         if start >= 0:
-            cnt := object_lens[obj_idx]
+            cnt := pool.object_lens[obj_idx]
+            flat_keys := pool.flat_obj_keys
+            flat_vals := pool.flat_obj_vals
             mut last_idx: Map[String, Int] := {}
             mut has_dups := false
             mut i := 0
             while i < cnt:
-                k := flat_obj_keys[start + i]
+                k := flat_keys[start + i]
                 if last_idx.contains_key(k):
                     has_dups = true
                 last_idx.insert(k, i)
@@ -2471,28 +2760,28 @@ fn json_write(out: StringBuffer, handle: Int) -> Int!:
                 while i < cnt:
                     if i > 0:
                         total = total + out.write_all(",")!
-                    total = total + write_escaped_string(out, flat_obj_keys[start + i])!
+                    total = total + write_escaped_string(out, flat_keys[start + i])!
                     total = total + out.write_all(":")!
-                    total = total + json_write(out, flat_obj_vals[start + i])!
+                    total = total + json_write_in(pool, out, flat_vals[start + i])!
                     i += 1
             else:
                 mut seen: Set[String] := {}
                 mut emitted := 0
                 i = 0
                 while i < cnt:
-                    k := flat_obj_keys[start + i]
+                    k := flat_keys[start + i]
                     if not seen.contains(k):
                         seen.add(k)
                         if emitted > 0:
                             total = total + out.write_all(",")!
                         total = total + write_escaped_string(out, k)!
                         total = total + out.write_all(":")!
-                        total = total + json_write(out, flat_obj_vals[start + last_idx[k]])!
+                        total = total + json_write_in(pool, out, flat_vals[start + last_idx[k]])!
                         emitted += 1
                     i += 1
         else:
-            keys := object_key_overrides[obj_idx]
-            vals := object_val_overrides[obj_idx]
+            keys := pool.object_key_overrides[obj_idx]
+            vals := pool.object_val_overrides[obj_idx]
             cnt := keys.len()
             mut last_idx: Map[String, Int] := {}
             mut has_dups := false
@@ -2510,7 +2799,7 @@ fn json_write(out: StringBuffer, handle: Int) -> Int!:
                         total = total + out.write_all(",")!
                     total = total + write_escaped_string(out, keys[i])!
                     total = total + out.write_all(":")!
-                    total = total + json_write(out, vals[i])!
+                    total = total + json_write_in(pool, out, vals[i])!
                     i += 1
             else:
                 mut seen: Set[String] := {}
@@ -2524,19 +2813,22 @@ fn json_write(out: StringBuffer, handle: Int) -> Int!:
                             total = total + out.write_all(",")!
                         total = total + write_escaped_string(out, k)!
                         total = total + out.write_all(":")!
-                        total = total + json_write(out, vals[last_idx[k]])!
+                        total = total + json_write_in(pool, out, vals[last_idx[k]])!
                         emitted += 1
                     i += 1
         total = total + out.write_all(chr(125))!
         return total
     return out.write_all("null")
 
+fn json_write(out: StringBuffer, handle: Int) -> Int!:
+    return json_write_in(json_pool, out, handle)
+
 fn json_encode_result(handle: Int) -> String!:
     out := io.string_buffer()
     # the buffer is a registry-backed resource; give its entries back on
     # every exit now that string buffers close.
     defer out.close()
-    json_write(out, handle)!
+    json_write_in(json_pool, out, handle)!
     return out.string()
 
 # the byte-buffer twin of write_escaped_string, kept in the same shape.
@@ -2557,56 +2849,60 @@ fn write_escaped_bytes(out: ByteBuffer, s: String) -> Int!:
     total = total + out.write_byte(34)!
     return total
 
-fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
-    if not is_valid_handle(handle):
+fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
+    slot := node_slot_in(pool, handle)
+    if slot < 0:
         return out.write_string_utf8("null")
-    kind := node_kind(handle)
+    kind := pool.node_kinds[slot]
     if kind == JsonKind.Null:
         return out.write_string_utf8("null")
     if kind == JsonKind.Bool:
-        if node_bool(handle):
+        if pool.node_payloads[slot] != 0:
             return out.write_string_utf8("true")
         return out.write_string_utf8("false")
     if kind == JsonKind.Int:
-        return out.write_string_utf8(node_int(handle).to_string())
+        return out.write_string_utf8(pool.node_payloads[slot].to_string())
     if kind == JsonKind.Float:
-        return out.write_string_utf8(node_float(handle).to_string())
+        return out.write_string_utf8(float_from_bits(pool.node_payloads[slot]).to_string())
     if kind == JsonKind.String:
-        return write_escaped_bytes(out, node_string(handle))
+        return write_escaped_bytes(out, pool.node_strings[pool.node_payloads[slot]])
     if kind == JsonKind.Array:
         mut total := out.write_byte(91)!
-        arr_idx := node_payload(handle)
-        start := array_starts[arr_idx]
+        arr_idx := pool.node_payloads[slot]
+        start := pool.array_starts[arr_idx]
         if start >= 0:
-            cnt := array_lens[arr_idx]
+            cnt := pool.array_lens[arr_idx]
+            flat := pool.flat_arr_items
             mut i := 0
             while i < cnt:
                 if i > 0:
                     total = total + out.write_byte(44)!
-                total = total + json_write_bytes(out, flat_arr_items[start + i])!
+                total = total + json_write_bytes_in(pool, out, flat[start + i])!
                 i += 1
         else:
-            items := array_overrides[arr_idx]
+            items := pool.array_overrides[arr_idx]
             cnt := items.len()
             mut i := 0
             while i < cnt:
                 if i > 0:
                     total = total + out.write_byte(44)!
-                total = total + json_write_bytes(out, items[i])!
+                total = total + json_write_bytes_in(pool, out, items[i])!
                 i += 1
         total = total + out.write_byte(93)!
         return total
     if kind == JsonKind.Object:
         mut total := out.write_byte(123)!
-        obj_idx := node_payload(handle)
-        start := object_starts[obj_idx]
+        obj_idx := pool.node_payloads[slot]
+        start := pool.object_starts[obj_idx]
         if start >= 0:
-            cnt := object_lens[obj_idx]
+            cnt := pool.object_lens[obj_idx]
+            flat_keys := pool.flat_obj_keys
+            flat_vals := pool.flat_obj_vals
             mut last_idx: Map[String, Int] := {}
             mut has_dups := false
             mut i := 0
             while i < cnt:
-                k := flat_obj_keys[start + i]
+                k := flat_keys[start + i]
                 if last_idx.contains_key(k):
                     has_dups = true
                 last_idx.insert(k, i)
@@ -2616,28 +2912,28 @@ fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
                 while i < cnt:
                     if i > 0:
                         total = total + out.write_byte(44)!
-                    total = total + write_escaped_bytes(out, flat_obj_keys[start + i])!
+                    total = total + write_escaped_bytes(out, flat_keys[start + i])!
                     total = total + out.write_byte(58)!
-                    total = total + json_write_bytes(out, flat_obj_vals[start + i])!
+                    total = total + json_write_bytes_in(pool, out, flat_vals[start + i])!
                     i += 1
             else:
                 mut seen: Set[String] := {}
                 mut emitted := 0
                 i = 0
                 while i < cnt:
-                    k := flat_obj_keys[start + i]
+                    k := flat_keys[start + i]
                     if not seen.contains(k):
                         seen.add(k)
                         if emitted > 0:
                             total = total + out.write_byte(44)!
                         total = total + write_escaped_bytes(out, k)!
                         total = total + out.write_byte(58)!
-                        total = total + json_write_bytes(out, flat_obj_vals[start + last_idx[k]])!
+                        total = total + json_write_bytes_in(pool, out, flat_vals[start + last_idx[k]])!
                         emitted += 1
                     i += 1
         else:
-            keys := object_key_overrides[obj_idx]
-            vals := object_val_overrides[obj_idx]
+            keys := pool.object_key_overrides[obj_idx]
+            vals := pool.object_val_overrides[obj_idx]
             cnt := keys.len()
             mut last_idx: Map[String, Int] := {}
             mut has_dups := false
@@ -2655,7 +2951,7 @@ fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
                         total = total + out.write_byte(44)!
                     total = total + write_escaped_bytes(out, keys[i])!
                     total = total + out.write_byte(58)!
-                    total = total + json_write_bytes(out, vals[i])!
+                    total = total + json_write_bytes_in(pool, out, vals[i])!
                     i += 1
             else:
                 mut seen: Set[String] := {}
@@ -2669,17 +2965,20 @@ fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
                             total = total + out.write_byte(44)!
                         total = total + write_escaped_bytes(out, k)!
                         total = total + out.write_byte(58)!
-                        total = total + json_write_bytes(out, vals[last_idx[k]])!
+                        total = total + json_write_bytes_in(pool, out, vals[last_idx[k]])!
                         emitted += 1
                     i += 1
         total = total + out.write_byte(125)!
         return total
     return out.write_string_utf8("null")
 
+fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
+    return json_write_bytes_in(json_pool, out, handle)
+
 fn json_encode_bytes_result(handle: Int) -> Bytes!:
     out := bytes.buffer()
     errdefer out.free()
-    json_write_bytes(out, handle)!
+    json_write_bytes_in(json_pool, out, handle)!
     return out.take_bytes()
 
 # Serializes a node tree to a JSON string.
@@ -3261,3 +3560,40 @@ test "json object_keys and encode handle many and duplicate keys linearly":
     assert(encoded.starts_with(chr(123) + "\"k0\":9999,\"k1\":1,"))
     encoded_b := encode_bytes(root)!
     assert_eq(encoded_b.to_string_utf8()!, encoded)
+
+test "json key cache and direct flat append handle collisions, long keys, empty keys, and mixed nesting":
+    scope := open_scope()
+    defer close_scope(scope)
+    dq := "\""
+    lb := chr(123)
+    rb := chr(125)
+    long_key := "k_0123456789_0123456789_0123456789_long"
+    # Mixed nesting: scalar -> nested object -> array of objects -> nested array -> scalar
+    # plus empty key, long key (>32 bytes), and escaped key
+    doc := lb + dq + dq + ":1," + dq + "a" + dq + ":2," + dq + "nested" + dq + ":" + lb + dq + "x" + dq + ":10," + dq + "y" + dq + ":20" + rb + "," + dq + "arr" + dq + ":[1,[2,3],4]," + dq + long_key + dq + ":99," + dq + "esc\\nkey" + dq + ":7" + rb
+    root := parse(doc)
+    assert_eq(object_get_int(root, ""), 1)
+    assert_eq(object_get_int(root, "a"), 2)
+    nested := object_get_object(root, "nested")
+    assert_eq(object_get_int(nested, "x"), 10)
+    assert_eq(object_get_int(nested, "y"), 20)
+    arr := object_get_array(root, "arr")
+    assert_eq(array_len(arr), 3)
+    assert_eq(get_int(array_get(arr, 0)), 1)
+    inner := array_get(arr, 1)
+    assert_eq(array_len(inner), 2)
+    assert_eq(get_int(array_get(inner, 0)), 2)
+    assert_eq(get_int(array_get(inner, 1)), 3)
+    assert_eq(get_int(array_get(arr, 2)), 4)
+    assert_eq(object_get_int(root, long_key), 99)
+    assert_eq(object_get_int(root, "esc\nkey"), 7)
+
+    # First-field nested container followed by sibling scalar (direct_count == 0 path)
+    first_nested := parse(lb + dq + "items" + dq + ":[" + lb + dq + "id" + dq + ":1" + rb + "]," + dq + "tail" + dq + ":5" + rb)
+    assert_eq(object_get_int(first_nested, "tail"), 5)
+    assert_eq(object_get_int(array_get(object_get_array(first_nested, "items"), 0), "id"), 1)
+
+    # Error after direct-appended fields must reclaim cleanly without poisoning next parse
+    assert_eq(parse(lb + dq + "a" + dq + ":1," + dq + "b" + dq + ":" + lb + dq + "c" + dq + ":2" + rb + ",bad"), -1)
+    ok_after := parse(lb + dq + "a" + dq + ":42" + rb)
+    assert_eq(object_get_int(ok_after, "a"), 42)

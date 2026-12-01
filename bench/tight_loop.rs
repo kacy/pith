@@ -4,11 +4,14 @@
 // the checksum. the loop does no allocation, no call and no channel work, so
 // it prices the bare loop. rust threads have no safe-point at all.
 //
-// llvm is free to vectorize this loop or replace it with a closed form; that
-// is what an optimizing compiler does with it, and it is left alone here.
+// std::hint::black_box keeps the accumulator in a register while stopping
+// llvm from replacing the loop with a closed-form arithmetic series, so all
+// arms actually execute the n-iteration loop.
 //
 // build: rustc -O -o bench/tight_loop_rust bench/tight_loop.rs
 // run:   ./bench/tight_loop_rust 2000000000
+
+use std::hint::black_box;
 
 fn iterations_from_args() -> i64 {
     if let Some(arg) = std::env::args().nth(1) {
@@ -26,7 +29,7 @@ fn run(n: i64) -> i64 {
     let mut sum: i64 = 0;
     let mut i: i64 = 0;
     while i < n {
-        sum += i * 3;
+        sum = black_box(sum + i * 3);
         i += 1;
     }
     sum

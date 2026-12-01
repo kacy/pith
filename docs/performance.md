@@ -30,7 +30,22 @@ A few rows from it, as median wall time:
 | Green fan-out, 2M tasks from main | 408 ms | 242 ms | 390 ms |
 | sha512, 256 MB | 243 ms | 188 ms | 209 ms |
 | HTTP server at 256 connections | 2.11M req/s, p99 195 µs | 1.04M (net/http), 2.18M (minimal) | 1.82M (hyper), p99 261 µs |
-| API gateway, plain forwarding at 64 connections | 455k req/s, p99 338 µs | 287k (net/http), p99 920 µs | No port |
+| API gateway, plain forwarding at 64 connections | 440k req/s, p99 361 µs | 289k (net/http), p99 940 µs | 545k (hyper), p99 691 µs |
+
+On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
+(`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness
+fixes in `tight_loop.rs` and `closure_calls.rs`. Highlights:
+- **TLS 1.3 (`tls_bench`)**: Pith beats Go's `crypto/tls` on both 200 full
+  ECDSA P-256 TLS 1.3 handshakes (77 ms vs 80 ms, Rust `rustls` 37 ms) and
+  256 MiB encrypted loopback bulk streams (61 ms vs 63 ms, Rust 51 ms).
+- **Newly exposed targets for future sprints**: `regex_match` (17.7-35.7x Go /
+  86-156x Rust — pure-Pith Pike VM with no prefilter or DFA), `gzip_codec`
+  (4.7-13.8x Go / 9.3-12.6x Rust), `protobuf_codec` (4.4-5.1x Go / 3.8-7.5x
+  Rust), `ast_eval` recursive enum trees (2.85x Go / 1.97x Rust),
+  `json_encode/writer` (1.61x Go / 4.05x Rust), large heap-valued `map_churn`
+  (1.25-1.62x Go / 1.18-1.32x Rust), and API gateway scaling against Rust
+  `hyper` at 256-1024 connections (456k/428k vs 792k/952k req/s, while Pith
+  uses half the peak memory and 5.2x lower failover p99 at 1024 connections).
 
 Pith is ahead of Go on every JSON decoding shape (including walking parsed
 JSON), substring search, HTTP head parsing, generic int and string sorting,

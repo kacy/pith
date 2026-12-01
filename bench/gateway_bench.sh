@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# compare the gateway in examples/gateway with its go counterpart, bench/gateway.go,
-# and print one table of median req/s, latency and memory. req/s counts successful
-# responses only, so a request refused quickly does not read as throughput.
+# compare the gateway in examples/gateway with its go (bench/gateway.go) and
+# rust (bench/gateway_rust) counterparts, and print one table of median req/s,
+# latency and memory. req/s counts successful responses only, so a request
+# refused quickly does not read as throughput.
 #
 #   bench/gateway_bench.sh
 #
@@ -16,12 +17,12 @@
 #
 # settings, all from the environment:
 #   PITH         pith compiler (default: ./target/release/pith)
-#   ARMS         arms to run (default: "pith go")
+#   ARMS         arms to run (default: "pith go rust")
 #   SCENARIOS    scenarios to run (default: "plain auth failure")
 #   CONNS        wrk connection counts (default: "64 256 1024")
 #   TRIALS       trials per arm and scenario; the median is reported (default: 3)
 #   DURATION     seconds per measured run (default: 8)
-#   WORKERS      PITH_GREEN_WORKERS and GOMAXPROCS for the gateway (default: 16)
+#   WORKERS      PITH_GREEN_WORKERS, GOMAXPROCS and TOKIO_WORKERS (default: 16)
 #   GATEWAY_CPUS taskset list for the gateway (default: 0-7,16-23)
 #   WRK_CPUS     taskset list for wrk (default: 8-11,24-27)
 #   BACKEND_CPUS taskset lists for the two backends (default: 12-13,28-29 14-15,30-31)
@@ -31,7 +32,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
 pith=${PITH:-./target/release/pith}
-arms=${ARMS:-pith go}
+arms=${ARMS:-pith go rust}
 scenarios=${SCENARIOS:-plain auth failure}
 conns_list=${CONNS:-64 256 1024}
 trials=${TRIALS:-3}
@@ -61,6 +62,10 @@ trap 'stop_all; rm -rf "$work"' EXIT
 "$pith" build examples/gateway/main.pith -o "$work/gateway_pith" >/dev/null || exit 1
 "$pith" build examples/gateway/demo_fixture.pith -o "$work/fixture" >/dev/null || exit 1
 go build -o "$work/gateway_go" bench/gateway.go || exit 1
+if [[ " $arms " == *" rust "* ]]; then
+    cargo build -q --release --manifest-path bench/gateway_rust/Cargo.toml || exit 1
+    cp bench/gateway_rust/target/release/gateway_rust "$work/gateway_rust"
+fi
 
 cat >"$work/gateway.toml" <<TOML
 [server]
@@ -133,6 +138,8 @@ run_once() {
     wait_for "$BACKEND_B_PORT" /health || return 1
     if [ "$arm" = pith ]; then
         PITH_GREEN_WORKERS=$workers taskset -c "$gateway_cpus" "$work/gateway_pith" "$work/gateway.toml" >/dev/null 2>&1 &
+    elif [ "$arm" = rust ]; then
+        TOKIO_WORKERS=$workers taskset -c "$gateway_cpus" "$work/gateway_rust" "$GATEWAY_PORT" "http://127.0.0.1:$IDENTITY_PORT/keys" "127.0.0.1:$BACKEND_A_PORT" "127.0.0.1:$BACKEND_B_PORT" >/dev/null 2>&1 &
     else
         GOMAXPROCS=$workers taskset -c "$gateway_cpus" "$work/gateway_go" "$GATEWAY_PORT" "http://127.0.0.1:$IDENTITY_PORT/keys" "127.0.0.1:$BACKEND_A_PORT" "127.0.0.1:$BACKEND_B_PORT" >/dev/null 2>&1 &
     fi
@@ -167,12 +174,10 @@ echo "|---|---:|---|---:|---:|---:|---:|---:|"
 for scenario in $scenarios; do
     for conns in $conns_list; do
         declare -A rates=() p50s=() p99s=() fails=() rsss=()
+        read -ra arm_list <<<"$arms"
         for trial in $(seq 1 "$trials"); do
-            ordered=$arms
-            if [ $((trial % 2)) = 0 ]; then
-                ordered=$(echo "$arms" | tr ' ' '\n' | tac | tr '\n' ' ')
-            fi
-            for arm in $ordered; do
+            for i in "${!arm_list[@]}"; do
+                arm=${arm_list[$(((i + trial - 1) % ${#arm_list[@]}))]}
                 read -r rate p50 p99 failed rss <<<"$(run_once "$arm" "$scenario" "$conns")"
                 rates[$arm]+=" $rate"
                 p50s[$arm]+=" $p50"

@@ -1,0 +1,230 @@
+# protobuf_codec — protobuf wire-format encode and decode benchmark.
+#
+# exercises varints, zigzag sint64, fixed64, IEEE-754 double, strings, bytes,
+# packed repeated int64, and an embedded submessage across 64 distinct
+# TelemetrySpan records:
+#
+#   encode  serializes rounds messages to proto3 wire bytes
+#   decode  deserializes rounds pre-encoded wire messages into structs
+#
+# usage: protobuf_codec <encode|decode> <rounds>
+
+import std.bytes as bytes
+import std.protobuf as protobuf
+
+struct SpanMeta:
+    key: String
+    value: String
+    version: Int
+
+struct TelemetrySpan:
+    id: Int
+    trace_id: String
+    service: String
+    timestamp_ns: Int
+    delta: Int
+    ok: Bool
+    score: Float
+    payload: Bytes
+    samples: List[Int]
+    meta: SpanMeta
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn make_payload(seed: Int) -> Bytes:
+    buf := bytes.array()
+    mut j := 0
+    while j < 64:
+        buf.push((seed + j * 17) % 251)
+        j = j + 1
+    return buf.bytes()
+
+fn make_spans() -> List[TelemetrySpan]:
+    services := ["gateway", "ledger", "billing", "catalog"]
+    meta_keys := ["env", "shard", "tier", "region"]
+    meta_vals := ["prod-us", "shard-04", "tier-1", "eu-west"]
+    mut spans: List[TelemetrySpan] := []
+    mut i := 0
+    while i < 64:
+        mut delta := i * 13 + 5
+        if i % 2 == 1:
+            delta = 0 - delta
+        samples := [
+            10 + i,
+            200 + i * 3,
+            4096 + i * 7,
+            131072 + i * 11,
+            1 + (i % 5),
+            50 + i * 2,
+            999 + i * 5,
+            65536 + i * 9
+        ]
+        meta := SpanMeta(meta_keys[i % 4], meta_vals[i % 4], (i % 9) + 1)
+        spans.push(TelemetrySpan(
+            100000 + i,
+            "trace-0000" + (1000 + i).to_string() + "-abcdef",
+            services[i % 4],
+            1700000000000000000 + i * 1337,
+            delta,
+            i % 3 != 0,
+            ((i % 100) + 1).to_float() * 0.25,
+            make_payload(i),
+            samples,
+            meta
+        ))
+        i = i + 1
+    return spans
+
+fn encode_span(s: TelemetrySpan) -> Bytes!protobuf.ProtoError:
+    mw := protobuf.writer()
+    mw.write_string(1, s.meta.key)!
+    mw.write_string(2, s.meta.value)!
+    mw.write_int64(3, s.meta.version)!
+    meta_bytes := mw.bytes()
+    mw.free()
+
+    w := protobuf.writer()
+    w.write_int64(1, s.id)!
+    w.write_string(2, s.trace_id)!
+    w.write_string(3, s.service)!
+    w.write_fixed64(4, s.timestamp_ns)!
+    w.write_sint64(5, s.delta)!
+    if s.ok:
+        w.write_bool(6, true)!
+    w.write_double(7, s.score)!
+    w.write_bytes(8, s.payload)!
+    w.write_packed_varints(9, s.samples)!
+    w.write_message(10, meta_bytes)!
+    out := w.bytes()
+    w.free()
+    return out
+
+fn decode_meta(data: Bytes) -> SpanMeta!protobuf.ProtoError:
+    r := protobuf.reader(data)
+    mut key := ""
+    mut value := ""
+    mut version := 0
+    while not r.at_end():
+        tag := r.read_tag()!
+        if tag.field == 1 and tag.wire == protobuf.WIRE_LEN:
+            key = r.read_string()!
+        elif tag.field == 2 and tag.wire == protobuf.WIRE_LEN:
+            value = r.read_string()!
+        elif tag.field == 3 and tag.wire == protobuf.WIRE_VARINT:
+            version = r.read_int64()!
+        else:
+            r.skip(tag.wire)!
+    return SpanMeta(key, value, version)
+
+fn decode_span(data: Bytes) -> TelemetrySpan!protobuf.ProtoError:
+    r := protobuf.reader(data)
+    mut id := 0
+    mut trace_id := ""
+    mut service := ""
+    mut timestamp_ns := 0
+    mut delta := 0
+    mut ok := false
+    mut score := 0.0
+    mut payload := bytes.empty()
+    mut samples: List[Int] := []
+    mut meta := SpanMeta("", "", 0)
+    while not r.at_end():
+        tag := r.read_tag()!
+        if tag.field == 1 and tag.wire == protobuf.WIRE_VARINT:
+            id = r.read_int64()!
+        elif tag.field == 2 and tag.wire == protobuf.WIRE_LEN:
+            trace_id = r.read_string()!
+        elif tag.field == 3 and tag.wire == protobuf.WIRE_LEN:
+            service = r.read_string()!
+        elif tag.field == 4 and tag.wire == protobuf.WIRE_I64:
+            timestamp_ns = r.read_fixed64()!
+        elif tag.field == 5 and tag.wire == protobuf.WIRE_VARINT:
+            delta = r.read_sint64()!
+        elif tag.field == 6 and tag.wire == protobuf.WIRE_VARINT:
+            ok = r.read_bool()!
+        elif tag.field == 7 and tag.wire == protobuf.WIRE_I64:
+            score = r.read_double()!
+        elif tag.field == 8 and tag.wire == protobuf.WIRE_LEN:
+            payload = r.read_bytes()!
+        elif tag.field == 9 and tag.wire == protobuf.WIRE_LEN:
+            samples = r.read_packed_varints()!
+        elif tag.field == 10 and tag.wire == protobuf.WIRE_LEN:
+            meta_raw := r.read_message()!
+            meta = decode_meta(meta_raw)!
+        else:
+            r.skip(tag.wire)!
+    return TelemetrySpan(id, trace_id, service, timestamp_ns, delta, ok, score, payload, samples, meta)
+
+fn hash_bytes(data: Bytes) -> Int:
+    mut h := 1469598103
+    mut i := 0
+    n := data.len()
+    while i < n:
+        h = (h * 131 + data[i]) % 1000000007
+        i = i + 1
+    return h
+
+fn span_checksum(s: TelemetrySpan) -> Int:
+    mut sample_sum := 0
+    mut i := 0
+    while i < s.samples.len():
+        sample_sum = sample_sum + s.samples[i]
+        i = i + 1
+    mut ok_v := 0
+    if s.ok:
+        ok_v = 1
+    score_q := (s.score * 4.0).to_int()
+    mut psum := 0
+    if s.payload.len() > 0:
+        psum = s.payload[0] + s.payload[s.payload.len() - 1]
+    return (s.id + s.trace_id.len() * 3 + s.service.len() * 5 + (s.timestamp_ns % 100000) + s.delta + ok_v * 11 + score_q * 13 + psum + sample_sum + s.meta.key.len() + s.meta.value.len() + s.meta.version * 17) % 1000000007
+
+fn run_bench(mode: String, rounds: Int) -> Int!protobuf.ProtoError:
+    spans := make_spans()
+    if mode == "decode":
+        mut encoded: List[Bytes] := []
+        mut i := 0
+        while i < spans.len():
+            encoded.push(encode_span(spans[i])!)
+            i = i + 1
+        mut checksum := 0
+        mut r := 0
+        while r < rounds:
+            s := decode_span(encoded[r % 64])!
+            checksum = (checksum + span_checksum(s)) % 1000000007
+            r = r + 1
+        print("protobuf_codec mode={mode} rounds={rounds}")
+        print("checksum={checksum}")
+        return 0
+    mut total_bytes := 0
+    mut first_hash := 0
+    mut r := 0
+    while r < rounds:
+        raw := encode_span(spans[r % 64])!
+        total_bytes = total_bytes + raw.len()
+        if r == 0:
+            first_hash = hash_bytes(raw)
+        r = r + 1
+    print("protobuf_codec mode={mode} rounds={rounds} bytes={total_bytes}")
+    print("checksum={first_hash}:{total_bytes}")
+    return 0
+
+fn main() -> Int!:
+    mode := arg_text(1, "encode")
+    rounds := arg_int(2, 200000)
+    res := run_bench(mode, rounds)
+    if res.is_err:
+        fail res.err.message
+    return 0

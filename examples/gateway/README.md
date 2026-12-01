@@ -60,38 +60,52 @@ path than the gateway checked.
 
 ## How it compares
 
-`bench/gateway_bench.sh` compares it with `bench/gateway.go`, the same gateway
-written with Go's `net/http`. The gateway gets 16 hardware threads, and wrk and
-the backends get the rest. These are medians of 3 interleaved 8-second runs,
-from the 2026-11-30 suite run (`318d54f5`), on one machine over loopback.
+`bench/gateway_bench.sh` compares it with `bench/gateway.go` (Go's `net/http`)
+and `bench/gateway_rust` (Rust `hyper` 1.x on `tokio` + `ring` for ES256). The
+gateway gets 16 hardware threads, and wrk and the backends get the rest. These
+are medians of 3 rotated 8-second runs, from the 2026-12-01 suite run
+(`318d54f5`), on one machine over loopback.
 
 | Scenario | Connections | | OK req/s | p50 | p99 | Failed | Peak memory |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Plain | 64 | Pith | 455k | 131 us | 0.34 ms | 0 | 12 MB |
-| | | Go | 287k | 193 us | 0.92 ms | 0 | 29 MB |
-| Plain | 256 | Pith | 466k | 522 us | 1.28 ms | 0 | 18 MB |
-| | | Go | 413k | 648 us | 4.25 ms | 0 | 44 MB |
-| Plain | 1024 | Pith | 446k | 2.19 ms | 4.75 ms | 0 | 33 MB |
-| | | Go | 359k | 3.40 ms | 20.5 ms | 0 | 104 MB |
-| Bearer token | 64 | Pith | 162k | 383 us | 0.75 ms | 0 | 18 MB |
-| | | Go | 87k | 641 us | 3.42 ms | 0 | 29 MB |
-| Bearer token | 256 | Pith | 166k | 1.52 ms | 2.83 ms | 0 | 21 MB |
-| | | Go | 160k | 1.48 ms | 6.33 ms | 0 | 44 MB |
-| Bearer token | 1024 | Pith | 158k | 6.25 ms | 12.8 ms | 0 | 41 MB |
-| | | Go | 153k | 6.36 ms | 20.9 ms | 0 | 106 MB |
-| Backend killed mid-run | 64 | Pith | 432k | 141 us | 0.31 ms | 0 | 12 MB |
-| | | Go | 283k | 194 us | 0.83 ms | 0 | 27 MB |
-| Backend killed mid-run | 256 | Pith | 440k | 588 us | 1.09 ms | 0 | 18 MB |
-| | | Go | 402k | 645 us | 3.74 ms | 0 | 43 MB |
-| Backend killed mid-run | 1024 | Pith | 406k | 2.53 ms | 4.08 ms | 0 | 39 MB |
-| | | Go | 356k | 3.44 ms | 20.6 ms | 0 | 101 MB |
+| Plain | 64 | Pith | 440k | 135 us | 0.36 ms | 0 | 12 MB |
+| | | Go | 289k | 193 us | 0.94 ms | 0 | 28 MB |
+| | | Rust | 545k | 109 us | 0.69 ms | 0 | 17 MB |
+| Plain | 256 | Pith | 456k | 536 us | 1.37 ms | 0 | 18 MB |
+| | | Go | 412k | 657 us | 4.36 ms | 0 | 45 MB |
+| | | Rust | 792k | 310 us | 0.56 ms | 0 | 25 MB |
+| Plain | 1024 | Pith | 428k | 2.34 ms | 4.37 ms | 0 | 34 MB |
+| | | Go | 356k | 3.45 ms | 20.6 ms | 0 | 100 MB |
+| | | Rust | 952k | 0.98 ms | 2.47 ms | 0 | 68 MB |
+| Bearer token | 64 | Pith | 160k | 389 us | 0.77 ms | 0 | 18 MB |
+| | | Go | 96k | 581 us | 3.24 ms | 0 | 29 MB |
+| | | Rust | 235k | 264 us | 0.68 ms | 0 | 12 MB |
+| Bearer token | 256 | Pith | 164k | 1.54 ms | 2.81 ms | 0 | 20 MB |
+| | | Go | 160k | 1.48 ms | 6.26 ms | 0 | 44 MB |
+| | | Rust | 249k | 1.00 ms | 1.84 ms | 0 | 21 MB |
+| Bearer token | 1024 | Pith | 156k | 6.22 ms | 12.6 ms | 0 | 41 MB |
+| | | Go | 151k | 6.44 ms | 19.5 ms | 0 | 110 MB |
+| | | Rust | 251k | 3.65 ms | 9.87 ms | 0 | 50 MB |
+| Backend killed mid-run | 64 | Pith | 426k | 143 us | 0.34 ms | 0 | 12 MB |
+| | | Go | 283k | 197 us | 0.79 ms | 0 | 27 MB |
+| | | Rust | 518k | 116 us | 0.61 ms | 0 | 15 MB |
+| Backend killed mid-run | 256 | Pith | 434k | 582 us | 1.15 ms | 0 | 18 MB |
+| | | Go | 400k | 645 us | 3.69 ms | 0 | 44 MB |
+| | | Rust | 603k | 450 us | 0.95 ms | 0 | 28 MB |
+| Backend killed mid-run | 1024 | Pith | 411k | 2.55 ms | 4.48 ms | 0 | 38 MB |
+| | | Go | 353k | 3.48 ms | 20.7 ms | 0 | 102 MB |
+| | | Rust | 612k | 1.78 ms | 23.4 ms | 0 | 90 MB |
 
-Pith forwards plain requests 1.59x as fast as Go at 64 connections, 1.13x at
-256 and 1.24x at 1024, with a p99 2.7 to 4.3x lower. With a token to check,
-where most of the time goes to ES256 verification, Pith is 1.86x ahead at 64
-connections and ahead of Go at 256 and 1024, with a p99 1.6 to 4.6x lower at
-all three. Pith uses 38 to 69% less memory throughout. Neither lost a request
-when a backend died.
+Against Go, Pith forwards plain requests 1.52x as fast at 64 connections,
+1.11x at 256 and 1.20x at 1024, with a p99 2.6 to 4.7x lower and 55 to 66%
+less memory. With a token to check, where most of the time goes to ES256
+verification, Pith is 1.67x ahead of Go at 64 connections and ahead at 256 and
+1024, with a p99 1.5 to 4.2x lower. Against Rust (`hyper` + `ring`), Rust
+scales further in raw throughput (545k to 952k req/s plain and 235k to 251k
+with ES256 auth, while Pith plateaus around 440-456k plain), whereas Pith uses
+26 to 50% less memory on plain forwarding, has 1.9x lower p99 at 64
+connections, and keeps failover p99 at 4.48 ms vs Rust's 23.4 ms at 1024
+connections. None of the three lost a request when a backend died.
 
 The 2026-11-04 run had Pith at 118k, 230k and 352k req/s on plain forwarding, so
 Go was 2.4x ahead at 64 connections. These changes closed that gap:

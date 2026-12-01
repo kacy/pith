@@ -76,13 +76,100 @@ pub struct Writer:
 
 # start a new, empty writer.
 pub fn writer() -> Writer:
-    return Writer(bytes.buffer())
+    return Writer(bytes.buffer_with_capacity(128))
+
+fn varint_encoded_len(value: Int) -> Int:
+    if value >= 0:
+        if value < 128:
+            return 1
+        if value < 16384:
+            return 2
+        if value < 2097152:
+            return 3
+        if value < 268435456:
+            return 4
+        mut v := bit_shr(value, 28)
+        mut n := 4
+        while v != 0:
+            n += 1
+            v = bit_shr(v, 7)
+        return n
+    return 10
+
+fn buf_write_varint(buf: ByteBuffer, value: Int):
+    if value >= 0:
+        if value < 128:
+            buf.write_word(value, 1)
+            return
+        if value < 16384:
+            w := bit_or(bit_or(bit_and(value, 127), 128), bit_shl(bit_shr(value, 7), 8))
+            buf.write_word(w, 2)
+            return
+        mut v := value
+        mut word := 0
+        mut cnt := 0
+        while v >= 128:
+            b := bit_or(bit_and(v, 127), 128)
+            word = bit_or(word, bit_shl(b, cnt * 8))
+            cnt += 1
+            v = bit_shr(v, 7)
+            if cnt == 8:
+                buf.write_word(word, 8)
+                word = 0
+                cnt = 0
+        word = bit_or(word, bit_shl(v, cnt * 8))
+        buf.write_word(word, cnt + 1)
+        return
+    # negative 64-bit signed int: always 10 varint bytes (full two's complement)
+    mut v := value
+    mut w0 := 0
+    mut i := 0
+    while i < 8:
+        b := bit_or(bit_and(v, 127), 128)
+        w0 = bit_or(w0, bit_shl(b, i * 8))
+        v = bit_shr(v, 7)
+        i += 1
+    buf.write_word(w0, 8)
+    b8 := bit_or(bit_and(v, 127), 128)
+    b9 := bit_and(bit_shr(v, 7), 1)
+    buf.write_word(bit_or(b8, bit_shl(b9, 8)), 2)
+
+fn buf_write_tag_and_varint(buf: ByteBuffer, field: Int, wire: Int, value: Int):
+    if field > 0 and field <= 15:
+        tag := bit_or(bit_shl(field, 3), wire)
+        if value >= 0:
+            if value < 128:
+                buf.write_word(bit_or(tag, bit_shl(value, 8)), 2)
+                return
+            if value < 16384:
+                b1 := bit_or(bit_and(value, 127), 128)
+                b2 := bit_shr(value, 7)
+                buf.write_word(bit_or(tag, bit_or(bit_shl(b1, 8), bit_shl(b2, 16))), 3)
+                return
+            mut v := value
+            mut word := tag
+            mut cnt := 1
+            while v >= 128:
+                b := bit_or(bit_and(v, 127), 128)
+                word = bit_or(word, bit_shl(b, cnt * 8))
+                cnt += 1
+                v = bit_shr(v, 7)
+                if cnt == 8:
+                    buf.write_word(word, 8)
+                    word = 0
+                    cnt = 0
+            word = bit_or(word, bit_shl(v, cnt * 8))
+            buf.write_word(word, cnt + 1)
+            return
+        buf.write_word(tag, 1)
+        buf_write_varint(buf, value)
+        return
+    buf_write_varint(buf, bit_or(bit_shl(field, 3), wire))
+    buf_write_varint(buf, value)
 
 impl Writer:
     fn put(value: Int) -> Bool!ProtoError:
-        wrote := self.buf.write_byte(bits.mask8(value))
-        if wrote.is_err:
-            fail proto_fail(wrote.err)
+        self.buf.write_word(bit_and(value, 255), 1)
         return true
 
     fn put_bytes(data: Bytes) -> Bool!ProtoError:
@@ -97,63 +184,64 @@ impl Writer:
     # ints are encoded as their full two's-complement width, matching how
     # protobuf sign-extends an int32/int64.
     pub fn write_varint(value: Int) -> Bool!ProtoError:
-        mut v := value
-        mut i := 0
-        while i < 10:
-            low := bits.band(v, 127)
-            v = bits.shr(v, 7)
-            if v == 0:
-                self.put(low)!
-                return true
-            self.put(bits.bor(low, 128))!
-            i += 1
-        fail proto_fail("varint encoding overflow")
+        buf_write_varint(self.buf, value)
+        return true
 
     # write a field key: (field_number << 3) | wire_type.
     pub fn write_tag(field: Int, wire: Int) -> Bool!ProtoError:
-        return self.write_varint(bits.bor(bits.shl(field, 3), wire))
+        buf_write_varint(self.buf, bit_or(bit_shl(field, 3), wire))
+        return true
 
     # write an int32/int64/uint32/uint64/enum field (a varint).
     pub fn write_int32(field: Int, value: Int) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_VARINT)!
-        return self.write_varint(value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+        return true
 
     # write an int64 field (a varint; same wire form as int32).
     pub fn write_int64(field: Int, value: Int) -> Bool!ProtoError:
-        return self.write_int32(field, value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+        return true
 
     # write a uint32 field (a varint).
     pub fn write_uint32(field: Int, value: Int) -> Bool!ProtoError:
-        return self.write_int32(field, value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+        return true
 
     # write a uint64 field (a varint).
     pub fn write_uint64(field: Int, value: Int) -> Bool!ProtoError:
-        return self.write_int32(field, value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+        return true
 
     # write an enum field (a varint).
     pub fn write_enum(field: Int, value: Int) -> Bool!ProtoError:
-        return self.write_int32(field, value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+        return true
 
     # write a bool field (varint 0 or 1).
     pub fn write_bool(field: Int, value: Bool) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_VARINT)!
-        if value:
-            return self.write_varint(1)
-        return self.write_varint(0)
+        v := if value: 1 else: 0
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, v)
+        return true
 
     # write a sint32/sint64 field, zigzag-encoded so small negatives stay small.
     pub fn write_sint32(field: Int, value: Int) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_VARINT)!
-        return self.write_varint(zigzag_encode(value))
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
+        return true
 
     # write a sint64 field, zigzag-encoded.
     pub fn write_sint64(field: Int, value: Int) -> Bool!ProtoError:
-        return self.write_sint32(field, value)
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
+        return true
 
     # write a fixed32 field (little-endian 32-bit).
     pub fn write_fixed32(field: Int, value: Int) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_I32)!
-        return self.put_fixed32(value)
+        if field > 0 and field <= 15:
+            tag := bit_or(bit_shl(field, 3), WIRE_I32)
+            self.buf.write_word(bit_or(tag, bit_shl(bit_and(value, 4294967295), 8)), 5)
+            return true
+        buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I32))
+        self.buf.write_word(value, 4)
+        return true
 
     # write an sfixed32 field (little-endian 32-bit).
     pub fn write_sfixed32(field: Int, value: Int) -> Bool!ProtoError:
@@ -161,8 +249,12 @@ impl Writer:
 
     # write a fixed64 field (little-endian 64-bit).
     pub fn write_fixed64(field: Int, value: Int) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_I64)!
-        return self.put_fixed64(value)
+        if field > 0 and field <= 15:
+            self.buf.write_word(bit_or(bit_shl(field, 3), WIRE_I64), 1)
+        else:
+            buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I64))
+        self.buf.write_word(value, 8)
+        return true
 
     # write an sfixed64 field (little-endian 64-bit).
     pub fn write_sfixed64(field: Int, value: Int) -> Bool!ProtoError:
@@ -176,43 +268,50 @@ impl Writer:
     # 64-bit double, so the value narrows to the nearest f32 first (ties to
     # even), the same rounding a c `(float)` cast does.
     pub fn write_float(field: Int, value: Float) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_I32)!
-        return self.put_fixed32(float32_bits(value))
+        return self.write_fixed32(field, float32_bits(value))
 
     fn put_fixed32(value: Int) -> Bool!ProtoError:
-        self.put(bits.band(value, 255))!
-        self.put(bits.band(bits.shr(value, 8), 255))!
-        self.put(bits.band(bits.shr(value, 16), 255))!
-        self.put(bits.band(bits.shr(value, 24), 255))!
+        self.buf.write_word(value, 4)
         return true
 
     fn put_fixed64(value: Int) -> Bool!ProtoError:
-        self.put_fixed32(value)!
-        return self.put_fixed32(bits.shr(value, 32))
+        self.buf.write_word(value, 8)
+        return true
 
-    # write a utf8 string field (length-delimited).
+    # write a utf8 string field (length-delimited), avoiding an intermediate Bytes copy.
     pub fn write_string(field: Int, text: String) -> Bool!ProtoError:
-        return self.write_bytes(field, bytes.from_string_utf8(text))
+        tlen := text.len()
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, tlen)
+        if tlen > 0:
+            wrote := self.buf.write_string_utf8(text)
+            if wrote.is_err:
+                fail proto_fail(wrote.err)
+        return true
 
     # write a bytes field (length-delimited).
     pub fn write_bytes(field: Int, data: Bytes) -> Bool!ProtoError:
-        self.write_tag(field, WIRE_LEN)!
-        self.write_varint(data.len())!
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, data.len())
         return self.put_bytes(data)
 
     # write an embedded message field: its own encoded bytes, length-prefixed.
     pub fn write_message(field: Int, message: Bytes) -> Bool!ProtoError:
-        return self.write_bytes(field, message)
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, message.len())
+        return self.put_bytes(message)
 
-    # write a packed repeated varint field (proto3's default for repeated
-    # scalars): all the varints back to back inside one length-delimited field.
+    # write a packed repeated varint field directly into self.buf without
+    # allocating an intermediate Writer or Bytes buffer.
     pub fn write_packed_varints(field: Int, values: List[Int]) -> Bool!ProtoError:
-        inner := writer()
-        for value in values:
-            inner.write_varint(value)!
-        payload := inner.bytes()
-        self.write_bytes(field, payload)!
-        inner.free()
+        n := values.len()
+        mut total_len := 0
+        mut i := 0
+        while i < n:
+            total_len += varint_encoded_len(values[i])
+            i += 1
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, total_len)
+        i = 0
+        while i < n:
+            buf_write_varint(self.buf, values[i])
+            i += 1
         return true
 
     # the encoded bytes so far. the writer is still usable after this.
@@ -256,10 +355,6 @@ impl Reader:
     fn read_raw(count: Int) -> Bytes!ProtoError:
         if count < 0:
             fail proto_fail("negative length")
-        # compare against what is LEFT rather than summing: a length near the
-        # 64-bit ceiling makes `pos + count` wrap negative, which passes a
-        # `pos + count > len` test and then walks the cursor off the buffer.
-        # the subtraction cannot overflow — pos is never past len.
         if count > self.data.len() - self.pos:
             fail proto_fail("unexpected end of buffer")
         out := self.data.slice(self.pos, self.pos + count)
@@ -267,32 +362,53 @@ impl Reader:
         return out
 
     # read a base-128 varint. a 64-bit value is at most ten bytes; a payload
-    # that runs past bit 63 is rejected rather than silently truncated. callers
-    # that use the result as a length re-check it against the buffer, since a
-    # negative int64 is a legitimate varint but never a legitimate size.
+    # that runs past bit 63 is rejected rather than silently truncated.
     pub fn read_varint() -> Int!ProtoError:
-        mut result := 0
-        mut shift := 0
-        mut count := 0
-        while count < 10:
-            b := self.read_byte()!
-            chunk := bits.band(b, 127)
-            # the tenth byte carries only bit 63, so a payload above bit 0 there
-            # is a value wider than 64 bits, not a large negative. (a negative
-            # int64 is legitimately ten bytes, ending in 0x01.)
+        data := self.data
+        n := data.len()
+        mut pos := self.pos
+        if pos >= n:
+            fail proto_fail("unexpected end of buffer")
+        b0 := data[pos]
+        if b0 < 128:
+            self.pos = pos + 1
+            return b0
+        pos += 1
+        if pos >= n:
+            fail proto_fail("unexpected end of buffer")
+        b1 := data[pos]
+        if b1 < 128:
+            self.pos = pos + 1
+            return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
+        mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+        mut shift := 14
+        pos += 1
+        while shift <= 63:
+            if pos >= n:
+                fail proto_fail("unexpected end of buffer")
+            b := data[pos]
+            pos += 1
+            chunk := bit_and(b, 127)
             if shift == 63 and chunk > 1:
                 fail proto_fail("varint out of range")
-            result = bits.bor(result, bits.shl(chunk, shift))
-            count += 1
-            if bits.band(b, 128) == 0:
+            result = bit_or(result, bit_shl(chunk, shift))
+            if b < 128:
+                self.pos = pos
                 return result
-            shift = shift + 7
+            shift += 7
         fail proto_fail("varint too long")
 
     # read a field key into its field number and wire type.
     pub fn read_tag() -> Tag!ProtoError:
+        data := self.data
+        pos := self.pos
+        if pos < data.len():
+            b := data[pos]
+            if b < 128:
+                self.pos = pos + 1
+                return Tag(field: bit_shr(b, 3), wire: bit_and(b, 7))
         key := self.read_varint()!
-        return Tag(field: bits.shr(key, 3), wire: bits.band(key, 7))
+        return Tag(field: bit_shr(key, 3), wire: bit_and(key, 7))
 
     # read an int32/int64/uint field (a varint); negatives come back as
     # sign-extended ints.
@@ -329,17 +445,21 @@ impl Reader:
 
     # read a little-endian 32-bit fixed field (unsigned).
     pub fn read_fixed32() -> Int!ProtoError:
-        b0 := self.read_byte()!
-        b1 := self.read_byte()!
-        b2 := self.read_byte()!
-        b3 := self.read_byte()!
-        return bits.bor(bits.bor(b0, bits.shl(b1, 8)), bits.bor(bits.shl(b2, 16), bits.shl(b3, 24)))
+        pos := self.pos
+        if 4 > self.data.len() - pos:
+            fail proto_fail("unexpected end of buffer")
+        v := bytes.read_word(self.data, pos, 4)
+        self.pos = pos + 4
+        return v
 
     # read a little-endian 64-bit fixed field (raw bits).
     pub fn read_fixed64() -> Int!ProtoError:
-        low := self.read_fixed32()!
-        high := self.read_fixed32()!
-        return bits.bor(low, bits.shl(high, 32))
+        pos := self.pos
+        if 8 > self.data.len() - pos:
+            fail proto_fail("unexpected end of buffer")
+        v := bytes.read_word(self.data, pos, 8)
+        self.pos = pos + 8
+        return v
 
     # read a signed little-endian 32-bit fixed field (sign-extended).
     pub fn read_sfixed32() -> Int!ProtoError:
@@ -369,38 +489,96 @@ impl Reader:
     pub fn read_message() -> Bytes!ProtoError:
         return self.read_bytes()
 
-    # read a length-delimited field as a utf8 string.
+    # read a length-delimited field as a utf8 string directly without an
+    # intermediate Bytes slice allocation.
     pub fn read_string() -> String!ProtoError:
-        raw := self.read_bytes()!
-        decoded := bytes.decode_utf8(raw)
+        length := self.read_varint()!
+        if length < 0:
+            fail proto_fail("negative length")
+        pos := self.pos
+        if length > self.data.len() - pos:
+            fail proto_fail("unexpected end of buffer")
+        end := pos + length
+        self.pos = end
+        if length == 0:
+            return ""
+        decoded := bytes.substring_utf8(self.data, pos, end)
         if decoded.is_err:
             fail proto_fail("field is not valid utf8")
         return decoded.ok
 
-    # read a packed repeated varint field into a list.
+    # read a packed repeated varint field directly in-place without slicing
+    # or constructing a sub-Reader.
     pub fn read_packed_varints() -> List[Int]!ProtoError:
-        payload := self.read_bytes()!
-        sub := reader(payload)
-        out: List[Int] := []
-        while not sub.at_end():
-            out.push(sub.read_varint()!)
+        length := self.read_varint()!
+        if length < 0:
+            fail proto_fail("negative length")
+        data := self.data
+        mut pos := self.pos
+        if length > data.len() - pos:
+            fail proto_fail("unexpected end of buffer")
+        end := pos + length
+        mut out: List[Int] := []
+        while pos < end:
+            b0 := data[pos]
+            if b0 < 128:
+                out.push(b0)
+                pos += 1
+            else:
+                pos += 1
+                if pos >= end:
+                    fail proto_fail("unexpected end of buffer")
+                b1 := data[pos]
+                if b1 < 128:
+                    out.push(bit_or(bit_and(b0, 127), bit_shl(b1, 7)))
+                    pos += 1
+                else:
+                    mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+                    mut shift := 14
+                    pos += 1
+                    mut done := false
+                    while shift <= 63:
+                        if pos >= end:
+                            fail proto_fail("unexpected end of buffer")
+                        b := data[pos]
+                        pos += 1
+                        chunk := bit_and(b, 127)
+                        if shift == 63 and chunk > 1:
+                            fail proto_fail("varint out of range")
+                        result = bit_or(result, bit_shl(chunk, shift))
+                        if b < 128:
+                            out.push(result)
+                            done = true
+                            break
+                        shift += 7
+                    if not done:
+                        fail proto_fail("varint too long")
+        self.pos = end
         return out
 
-    # skip an unknown field of the given wire type, leaving the cursor on the
-    # next field. this is what keeps a decoder forward-compatible.
+    # skip an unknown field of the given wire type, advancing the cursor
+    # directly without allocating a discarded slice.
     pub fn skip(wire: Int) -> Bool!ProtoError:
         if wire == WIRE_VARINT:
             self.read_varint()!
             return true
         if wire == WIRE_I64:
-            self.read_raw(8)!
+            if 8 > self.data.len() - self.pos:
+                fail proto_fail("unexpected end of buffer")
+            self.pos += 8
             return true
         if wire == WIRE_LEN:
             length := self.read_varint()!
-            self.read_raw(length)!
+            if length < 0:
+                fail proto_fail("negative length")
+            if length > self.data.len() - self.pos:
+                fail proto_fail("unexpected end of buffer")
+            self.pos += length
             return true
         if wire == WIRE_I32:
-            self.read_raw(4)!
+            if 4 > self.data.len() - self.pos:
+                fail proto_fail("unexpected end of buffer")
+            self.pos += 4
             return true
         fail proto_fail("unknown wire type")
 

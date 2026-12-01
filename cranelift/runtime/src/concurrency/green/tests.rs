@@ -166,8 +166,7 @@ fn spawn_unqueued(coro: TaskCoroutine) -> (TaskId, i64) {
 
 // the result a finished task recorded, or `None` while it has not finished.
 fn completion(id: TaskId) -> Option<i64> {
-    let join = lock_join(&sync_block(id).unwrap().join);
-    join.done.then_some(join.result)
+    sync_block(id).unwrap().is_done_with_result()
 }
 
 // a task whose body returns `value` straight away.
@@ -241,9 +240,9 @@ fn await_retires_the_task_and_its_handle() {
     assert_eq!(green_is_done(handle), 0, "a retired handle names no task");
     assert_eq!(green_await(handle), 0, "await consumes the handle");
 
-    let join = lock_join(&sync_block(id).unwrap().join);
-    assert!(!join.live);
-    assert_ne!(Some((id, join.generation)), split_handle(handle));
+    let block = sync_block(id).unwrap();
+    assert!(!block.is_live());
+    assert_ne!(Some((id, block.generation())), split_handle(handle));
 }
 
 // a handle of another generation finds nothing and never blocks.
@@ -264,9 +263,9 @@ fn a_stale_generation_resolves_to_no_task() {
 fn a_detached_task_retires_when_it_finishes() {
     let (id, handle) = spawn_unqueued(returning(3));
     green_detach(handle);
-    assert!(lock_join(&sync_block(id).unwrap().join).live, "still running");
+    assert!(sync_block(id).unwrap().is_live(), "still running");
     run_task(id);
-    assert!(!lock_join(&sync_block(id).unwrap().join).live);
+    assert!(!sync_block(id).unwrap().is_live());
     assert_eq!(green_await(handle), 0);
 }
 
@@ -276,7 +275,7 @@ fn detaching_a_finished_task_retires_it_at_once() {
     let (id, handle) = spawn_unqueued(returning(3));
     run_task(id);
     green_detach(handle);
-    assert!(!lock_join(&sync_block(id).unwrap().join).live);
+    assert!(!sync_block(id).unwrap().is_live());
     green_detach(handle);
 }
 

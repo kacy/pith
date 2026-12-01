@@ -273,6 +273,17 @@ pub(super) fn enqueue_fresh(id: TaskId) {
 /// (`worker_loop`), so one side always sees the other.
 pub(super) fn wake_searcher() {
     let sched = scheduler();
+    // Fast-path read-only checks before taking a locked CAS on `searching`:
+    // if every worker is already awake (parked_workers == 0) or a searcher is
+    // already looking for work, no wake is needed. Both loads are `SeqCst`,
+    // pairing with `park()`'s `parked_workers.fetch_add(1, SeqCst)` before
+    // `has_any_work()` and `worker_loop()`'s `searching.fetch_sub(1, SeqCst)`
+    // before `any_stealable()`.
+    if sched.parked_workers.load(AtomicOrdering::SeqCst) == 0
+        || sched.searching.load(AtomicOrdering::SeqCst) != 0
+    {
+        return;
+    }
     if sched
         .searching
         .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)

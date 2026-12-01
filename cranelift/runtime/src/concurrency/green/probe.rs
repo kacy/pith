@@ -111,9 +111,9 @@ pub extern "C" fn pith_green_cross_thread_probe() -> i64 {
             set_current_worker(Some(second));
             run_task(id);
             set_current_worker(None);
-            match sync_block(id) {
-                Some(block) if lock_join(&block.join).done => lock_join(&block.join).result,
-                _ => encode_probe(n, None, None, false),
+            match sync_block(id).and_then(SyncBlock::is_done_with_result) {
+                Some(result) => result,
+                None => encode_probe(n, None, None, false),
             }
         });
     let result = match resumed {

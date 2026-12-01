@@ -63,23 +63,58 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
     }
     crate::runtime_core::release_finished_tls(tls_values);
 
-    let retired = {
-        let mut join = lock_join(&block.join);
-        join.done = true;
-        join.result = result;
-        block.join_done.store(true, AtomicOrdering::Release);
-        if join.blocked > 0 {
-            block.joined.notify_all();
+    block.join_result.store(result, AtomicOrdering::Relaxed);
+    let mut state = block.join_state.load(AtomicOrdering::Acquire);
+    let retired = loop {
+        if state & J_LIVE == 0 {
+            break false;
         }
-        // `wake` takes only the scheduling word and a run-queue lock, never a
-        // join lock, so waking under this one cannot deadlock.
-        for waiter in join.awaiters.drain(..) {
-            wake(waiter);
+        if state & J_WAITERS != 0 {
+            let mut waiters = lock_join(&block.join);
+            let mut cur = block.join_state.load(AtomicOrdering::Acquire);
+            let retired = loop {
+                if cur & J_LIVE == 0 {
+                    break false;
+                }
+                let (next, ret) = if cur & J_DETACHED != 0 {
+                    (next_join_gen_bits(cur), true)
+                } else {
+                    ((cur & !J_WAITERS) | J_DONE, false)
+                };
+                match block.join_state.compare_exchange_weak(
+                    cur,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => break ret,
+                    Err(observed) => cur = observed,
+                }
+            };
+            if waiters.blocked > 0 {
+                block.joined.notify_all();
+            }
+            // `wake` takes only the scheduling word and a run-queue lock, never a
+            // join lock, so waking under this one cannot deadlock.
+            for waiter in waiters.awaiters.drain(..) {
+                wake(waiter);
+            }
+            break retired;
         }
-        if join.detached {
-            join.retire();
+        let (next, ret) = if state & J_DETACHED != 0 {
+            (next_join_gen_bits(state), true)
+        } else {
+            (state | J_DONE, false)
+        };
+        match block.join_state.compare_exchange_weak(
+            state,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => break ret,
+            Err(observed) => state = observed,
         }
-        !join.live
     };
     if retired {
         free_id(id);

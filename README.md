@@ -152,7 +152,7 @@ seconds, and the entire self-hosted compiler in about 1.65 seconds.
 
 ## The numbers
 
-These numbers were measured on 2026-11-29 on a Ryzen 9 9950X, with every
+These numbers were measured on 2026-11-30 on a Ryzen 9 9950X, with every
 language pinned to the same eight cores. The Go 1.27 and Rust 1.99 ports
 do the same work and print the same checksums. The full tables, one row per benchmark, are in
 [bench/README.md](bench/README.md). The history and the profiling behind
@@ -160,35 +160,40 @@ them are in [docs/performance.md](docs/performance.md).
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | **667 ms** | 3506 ms | 1091 ms |
-| Substring search | **38 ms** | 220 ms | 221 ms |
-| Channel fan-out, 1M messages | **40 ms** | 49 ms | 468 ms |
-| Map updates, 100M int keys | **306 ms** | 695 ms | 702 ms |
-| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 97 ms | 50 ms |
-| Sort 100k ints, 30 rounds | 302 ms | 498 ms | 60 ms |
-| CSV encode | 222 ms | 310 ms | 130 ms |
-| Error handling through closures | 272 ms | 182 ms | 161 ms |
-| SHA-256, 256 MB | 109 ms | 95 ms | 96 ms |
-| HTTP server at 256 connections, req/s | 2.04M | 2.26M (minimal), 1.04M (net/http) | 1.82M (hyper) |
-| API gateway, plain forwarding at 64 / 1024 connections, req/s | **444k / 430k** | 286k / 358k (net/http) | No port |
+| JSON decode, 20M small objects | **636 ms** | 3402 ms | 1133 ms |
+| Substring search | **38 ms** | 220 ms | 156 ms |
+| Channel fan-out, 1M messages | **39 ms** | 49 ms | 474 ms |
+| Map updates, 100M int keys | **306 ms** | 696 ms | 705 ms |
+| Event ledger, 200k events (JSON, collections, crypto) | 66 ms | 99 ms | 51 ms |
+| Sort 100k ints, 30 rounds | 98 ms | 503 ms | 60 ms |
+| Sort 100k strings, 30 rounds | **192 ms** | 649 ms | 316 ms |
+| HTTP head parsing, 1M requests | 287 ms | 489 ms | 113 ms |
+| CSV encode | 223 ms | 301 ms | 130 ms |
+| Error handling through closures | 253 ms | 183 ms | 167 ms |
+| SHA-256, 256 MB | 109 ms | 94 ms | 96 ms |
+| HTTP server at 256 connections, req/s | 2.11M | 2.18M (minimal), 1.04M (net/http) | 1.82M (hyper) |
+| API gateway, plain forwarding at 64 / 1024 connections, req/s | **455k / 446k** | 287k / 359k (net/http) | No port |
 
-- Pith is faster than Go on JSON decoding, text search, HTTP head parsing,
-  the event ledger and catalog workloads, `std_pipeline`, CSV encoding, map
-  updates, int sorting, channels, spawning inside tasks, filtered logging,
-  labeled metrics and parallel compute. It is faster than Rust on half the
-  JSON shapes, text search, string and int map updates, channels, task churn,
-  labeled/histogram metrics and gRPC calls. Its HTTP server handles more
-  requests per second than hyper up to 256 connections, and has the lowest
-  p99 latency of every Go and Rust server measured at every connection count.
+- Pith is faster than Go on every JSON decoding shape (including walking parsed
+  JSON), text search, HTTP head parsing, the event ledger and catalog workloads,
+  `std_pipeline`, CSV encoding, map updates, generic int and string sorting,
+  channels, spawning inside tasks, filtered logging, labeled and histogram
+  metrics, file reads, gRPC at concurrency 1, and parallel compute. It is faster
+  than Rust on generic string sorting, text search, half the JSON shapes (with
+  the rest within 1-5% of `serde_json`), string and int map updates, channels,
+  task churn, spawning, file reads, labeled/histogram metrics and gRPC calls.
+  Its HTTP server handles more requests per second than hyper up to 256
+  connections, and has the lowest p99 latency of every Go and Rust server
+  measured at every connection count.
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
-  breaker, forwards 1.1 to 1.6x as many requests per second as the same
-  gateway in Go's net/http, with a p99 2.7 to 4.4x lower and 58 to 70% less
-  memory. With ES256 tokens to check, Pith is 2.0x ahead at 64 connections
-  and slightly ahead of Go at 256 and 1024 connections.
+  breaker, forwards 1.13 to 1.59x as many requests per second as the same
+  gateway in Go's net/http, with a p99 2.7 to 4.3x lower and 57 to 69% less
+  memory. With ES256 tokens to check, Pith is 1.86x ahead at 64 connections
+  and ahead of Go at 256 and 1024 connections.
 - Go is ahead on closures, reference cycles, main-thread task scheduling,
-  concurrent gRPC calls and raw HTTP throughput against a minimal server.
-- Rust is ahead on most single-threaded compute, mostly by 1.3x to 3.9x,
-  with generic int sorting at 5.1x.
+  concurrent gRPC calls (by 7-10% at concurrency 8) and raw HTTP throughput
+  against a minimal server.
+- Rust is ahead on most single-threaded compute, mostly by 1.2x to 2.9x.
 
 These numbers come from one machine, with clients and servers on the same
 box over loopback. The gateway has no Rust port. One change behind its

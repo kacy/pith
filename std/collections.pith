@@ -556,11 +556,7 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
         # sort was the scan
         return src
 
-    mut dst: List[Int] := []
-    i = 0
-    while i < n:
-        dst.push(0)
-        i += 1
+    mut dst := src.copy()
     # merge neighbouring runs pairwise until one is left, rewriting the run
     # boundaries in place as it goes: a pass never produces more runs than it
     # consumed, so the boundary it writes always lands on an index it has
@@ -578,29 +574,45 @@ pub fn sorted_positions[T](items: List[T], less: fn(T, T) -> Bool) -> List[Int]:
             if boundary + 2 < count:
                 mid := runs[boundary + 1]
                 hi := runs[boundary + 2]
-                mut left := lo
-                mut right := mid
-                mut out := lo
-                while left < mid and right < hi:
-                    # both positions are read once and reused for the store, so a
-                    # merge step costs two index loads on src rather than four.
-                    left_pos := src[left]
-                    right_pos := src[right]
-                    if less(items[right_pos], items[left_pos]):
-                        dst[out] = right_pos
-                        right += 1
-                    else:
-                        dst[out] = left_pos
+                if not less(items[src[mid]], items[src[mid - 1]]):
+                    mut k := lo
+                    while k < hi:
+                        dst[k] = src[k]
+                        k += 1
+                else:
+                    mut left := lo
+                    mut right := mid
+                    mut out := lo
+                    if left < mid and right < hi:
+                        mut left_pos := src[left]
+                        mut left_val := items[left_pos]
+                        mut right_pos := src[right]
+                        mut right_val := items[right_pos]
+                        while true:
+                            if less(right_val, left_val):
+                                dst[out] = right_pos
+                                out += 1
+                                right += 1
+                                if right >= hi:
+                                    break
+                                right_pos = src[right]
+                                right_val = items[right_pos]
+                            else:
+                                dst[out] = left_pos
+                                out += 1
+                                left += 1
+                                if left >= mid:
+                                    break
+                                left_pos = src[left]
+                                left_val = items[left_pos]
+                    while left < mid:
+                        dst[out] = src[left]
                         left += 1
-                    out += 1
-                while left < mid:
-                    dst[out] = src[left]
-                    left += 1
-                    out += 1
-                while right < hi:
-                    dst[out] = src[right]
-                    right += 1
-                    out += 1
+                        out += 1
+                    while right < hi:
+                        dst[out] = src[right]
+                        right += 1
+                        out += 1
                 lo = hi
                 boundary = boundary + 2
             else:
@@ -661,43 +673,77 @@ fn detect_runs[T](items: List[T], less: fn(T, T) -> Bool, n: Int) -> List[Int]:
     starts.push(n)
     return starts
 
-# the plain bottom-up merge: every element starts as its own run and the run
-# width doubles each pass. this is what the sort was in full before run
-# detection, and it is what an input with no runs worth finding still gets.
+# the plain bottom-up merge: insertion-sort blocks of 16 first (eliminating the
+# first four merge passes), then double the run width each pass while carrying
+# the head element of each side so the unchanged side is never reloaded.
 fn bottom_up_positions[T](items: List[T], less: fn(T, T) -> Bool, positions: List[Int], n: Int) -> List[Int]:
     mut src := positions
-    mut dst: List[Int] := []
-    for i in 0..n:
-        dst.push(0)
-    mut width := 1
+    mut block := 0
+    while block < n:
+        end := min_int(block + 16, n)
+        mut i := block + 1
+        while i < end:
+            p := src[i]
+            val := items[p]
+            mut j := i
+            while j > block:
+                prev_p := src[j - 1]
+                if less(val, items[prev_p]):
+                    src[j] = prev_p
+                    j -= 1
+                else:
+                    break
+            src[j] = p
+            i += 1
+        block = end
+    if n <= 16:
+        return src
+
+    mut dst := src.copy()
+    mut width := 16
     while width < n:
         mut lo := 0
         while lo < n:
             mid := min_int(lo + width, n)
             hi := min_int(lo + width + width, n)
-            mut left := lo
-            mut right := mid
-            mut out := lo
-            while left < mid and right < hi:
-                # both positions are read once and reused for the store, so a
-                # merge step costs two index loads on src rather than four.
-                left_pos := src[left]
-                right_pos := src[right]
-                if less(items[right_pos], items[left_pos]):
-                    dst[out] = right_pos
-                    right += 1
-                else:
-                    dst[out] = left_pos
+            if mid >= hi or not less(items[src[mid]], items[src[mid - 1]]):
+                mut k := lo
+                while k < hi:
+                    dst[k] = src[k]
+                    k += 1
+            else:
+                mut left := lo
+                mut right := mid
+                mut out := lo
+                mut left_pos := src[left]
+                mut left_val := items[left_pos]
+                mut right_pos := src[right]
+                mut right_val := items[right_pos]
+                while true:
+                    if less(right_val, left_val):
+                        dst[out] = right_pos
+                        out += 1
+                        right += 1
+                        if right >= hi:
+                            break
+                        right_pos = src[right]
+                        right_val = items[right_pos]
+                    else:
+                        dst[out] = left_pos
+                        out += 1
+                        left += 1
+                        if left >= mid:
+                            break
+                        left_pos = src[left]
+                        left_val = items[left_pos]
+                while left < mid:
+                    dst[out] = src[left]
                     left += 1
-                out += 1
-            while left < mid:
-                dst[out] = src[left]
-                left += 1
-                out += 1
-            while right < hi:
-                dst[out] = src[right]
-                right += 1
-                out += 1
+                    out += 1
+                while right < hi:
+                    dst[out] = src[right]
+                    right += 1
+                    out += 1
             lo = hi
         # the pass just written becomes the next pass's input, and the buffer
         # it read from becomes the next pass's scratch.
@@ -706,6 +752,479 @@ fn bottom_up_positions[T](items: List[T], less: fn(T, T) -> Bool, positions: Lis
         dst = carry
         width = width + width
     return src
+
+# sorted unsigned 64-bit keys paired with their original indices.
+pub struct RadixU64Result:
+    pub keys: List[Int]
+    pub positions: List[Int]
+
+fn identity_positions(n: Int) -> List[Int]:
+    mut pos: List[Int] := []
+    mut i := 0
+    while i < n:
+        pos.push(i)
+        i += 1
+    return pos
+
+fn reversed_positions(n: Int) -> List[Int]:
+    mut pos: List[Int] := []
+    mut i := n - 1
+    while i >= 0:
+        pos.push(i)
+        i -= 1
+    return pos
+
+fn int_insertion_positions(keys: List[Int], pos: List[Int], lo: Int, hi: Int):
+    mut i := lo + 1
+    while i < hi:
+        p := pos[i]
+        k := keys[p]
+        mut j := i
+        while j > lo:
+            prev_p := pos[j - 1]
+            if k < keys[prev_p]:
+                pos[j] = prev_p
+                j -= 1
+            else:
+                break
+        pos[j] = p
+        i += 1
+
+fn int_small_positions(keys: List[Int], n: Int) -> List[Int]:
+    mut src := identity_positions(n)
+    if n <= 32:
+        int_insertion_positions(keys, src, 0, n)
+        return src
+    mut block := 0
+    while block < n:
+        end := min_int(block + 16, n)
+        int_insertion_positions(keys, src, block, end)
+        block = end
+    mut dst := src.copy()
+    mut width := 16
+    while width < n:
+        mut lo := 0
+        while lo < n:
+            mid := min_int(lo + width, n)
+            hi := min_int(lo + width + width, n)
+            if mid >= hi or keys[src[mid - 1]] <= keys[src[mid]]:
+                mut k := lo
+                while k < hi:
+                    dst[k] = src[k]
+                    k += 1
+            else:
+                mut left := lo
+                mut right := mid
+                mut out := lo
+                mut left_pos := src[left]
+                mut left_key := keys[left_pos]
+                mut right_pos := src[right]
+                mut right_key := keys[right_pos]
+                while true:
+                    if right_key < left_key:
+                        dst[out] = right_pos
+                        out += 1
+                        right += 1
+                        if right >= hi:
+                            break
+                        right_pos = src[right]
+                        right_key = keys[right_pos]
+                    else:
+                        dst[out] = left_pos
+                        out += 1
+                        left += 1
+                        if left >= mid:
+                            break
+                        left_pos = src[left]
+                        left_key = keys[left_pos]
+                while left < mid:
+                    dst[out] = src[left]
+                    left += 1
+                    out += 1
+                while right < hi:
+                    dst[out] = src[right]
+                    right += 1
+                    out += 1
+            lo = hi
+        carry := src
+        src = dst
+        dst = carry
+        width = width + width
+    return src
+
+# build the list of active LSB-to-MSB radix shifts covering all bits set in diff.
+# constant bit positions (0 in diff) are skipped without needing a pass.
+fn radix_active_shifts(diff: Int, bits: Int) -> List[Int]:
+    mut shifts: List[Int] := []
+    mut s := 0
+    while s < 64:
+        if bit_and(bit_shr(diff, s), 1) == 0:
+            s += 1
+        else:
+            shifts.push(s)
+            s += bits
+    return shifts
+
+# stable LSD radix sort of unsigned 64-bit keys returning sorted positions.
+# `diff` must have a 1 at every bit position where any two keys differ.
+# may reuse `u_keys` as scratch space.
+pub fn radix_sort_u64_positions_mut(u_keys: List[Int], diff: Int) -> List[Int]:
+    n := u_keys.len()
+    if n < 2 or diff == 0:
+        return identity_positions(n)
+    mut bits := 11
+    mut buckets := 2048
+    mut mask := 2047
+    if n < 4096:
+        bits = 8
+        buckets = 256
+        mask = 255
+    shifts := radix_active_shifts(diff, bits)
+    num_passes := shifts.len()
+    if num_passes == 0:
+        return identity_positions(n)
+
+    mut counts: List[Int] := []
+    mut b := 0
+    while b < buckets:
+        counts.push(0)
+        b += 1
+
+    # single pass: scatter index i directly without allocating dst_u.
+    if num_passes == 1:
+        shift0 := shifts[0]
+        mut i := 0
+        while i < n:
+            d := bit_and(bit_shr(u_keys[i], shift0), mask)
+            counts[d] = counts[d] + 1
+            i += 1
+        mut total := 0
+        b = 0
+        while b < buckets:
+            c := counts[b]
+            counts[b] = total
+            total += c
+            b += 1
+        mut out_pos := u_keys.copy()
+        i = 0
+        while i < n:
+            d := bit_and(bit_shr(u_keys[i], shift0), mask)
+            idx := counts[d]
+            counts[d] = idx + 1
+            out_pos[idx] = i
+            i += 1
+        return out_pos
+
+    # multi-pass: pass 0 scatters (u, i) into (dst_u, dst_pos).
+    mut cur_u := u_keys
+    mut dst_u := u_keys.copy()
+    mut dst_pos := u_keys.copy()
+    mut cur_pos := u_keys.copy()
+
+    shift0 := shifts[0]
+    mut i := 0
+    while i < n:
+        d := bit_and(bit_shr(cur_u[i], shift0), mask)
+        counts[d] = counts[d] + 1
+        i += 1
+    mut total := 0
+    b = 0
+    while b < buckets:
+        c := counts[b]
+        counts[b] = total
+        total += c
+        b += 1
+    i = 0
+    while i < n:
+        u := cur_u[i]
+        d := bit_and(bit_shr(u, shift0), mask)
+        idx := counts[d]
+        counts[d] = idx + 1
+        dst_u[idx] = u
+        dst_pos[idx] = i
+        i += 1
+    tmp_u := cur_u
+    cur_u = dst_u
+    dst_u = tmp_u
+    tmp_p := cur_pos
+    cur_pos = dst_pos
+    dst_pos = tmp_p
+
+    # middle passes scatter both u and pos.
+    mut pass := 1
+    while pass + 1 < num_passes:
+        shift := shifts[pass]
+        b = 0
+        while b < buckets:
+            counts[b] = 0
+            b += 1
+        i = 0
+        while i < n:
+            d := bit_and(bit_shr(cur_u[i], shift), mask)
+            counts[d] = counts[d] + 1
+            i += 1
+        total = 0
+        b = 0
+        while b < buckets:
+            c := counts[b]
+            counts[b] = total
+            total += c
+            b += 1
+        i = 0
+        while i < n:
+            u := cur_u[i]
+            d := bit_and(bit_shr(u, shift), mask)
+            idx := counts[d]
+            counts[d] = idx + 1
+            dst_u[idx] = u
+            dst_pos[idx] = cur_pos[i]
+            i += 1
+        swap_u := cur_u
+        cur_u = dst_u
+        dst_u = swap_u
+        swap_p := cur_pos
+        cur_pos = dst_pos
+        dst_pos = swap_p
+        pass += 1
+
+    # final pass scatters positions only.
+    last_shift := shifts[num_passes - 1]
+    b = 0
+    while b < buckets:
+        counts[b] = 0
+        b += 1
+    i = 0
+    while i < n:
+        d := bit_and(bit_shr(cur_u[i], last_shift), mask)
+        counts[d] = counts[d] + 1
+        i += 1
+    total = 0
+    b = 0
+    while b < buckets:
+        c := counts[b]
+        counts[b] = total
+        total += c
+        b += 1
+    i = 0
+    while i < n:
+        d := bit_and(bit_shr(cur_u[i], last_shift), mask)
+        idx := counts[d]
+        counts[d] = idx + 1
+        dst_pos[idx] = cur_pos[i]
+        i += 1
+    return dst_pos
+
+# stable LSD radix sort of unsigned 64-bit keys returning both sorted keys and
+# positions (used when callers refine ties after a prefix radix pass).
+# may reuse `u_keys` as scratch space.
+pub fn radix_sort_u64_with_keys_mut(u_keys: List[Int], diff: Int) -> RadixU64Result:
+    n := u_keys.len()
+    if n < 2 or diff == 0:
+        return RadixU64Result(u_keys, identity_positions(n))
+    mut bits := 11
+    mut buckets := 2048
+    mut mask := 2047
+    if n < 4096:
+        bits = 8
+        buckets = 256
+        mask = 255
+    shifts := radix_active_shifts(diff, bits)
+    num_passes := shifts.len()
+    if num_passes == 0:
+        return RadixU64Result(u_keys, identity_positions(n))
+
+    mut counts: List[Int] := []
+    mut b := 0
+    while b < buckets:
+        counts.push(0)
+        b += 1
+
+    mut cur_u := u_keys
+    mut dst_u := u_keys.copy()
+    mut dst_pos := u_keys.copy()
+
+    # pass 0: source position is i.
+    shift0 := shifts[0]
+    mut i := 0
+    while i < n:
+        d := bit_and(bit_shr(cur_u[i], shift0), mask)
+        counts[d] = counts[d] + 1
+        i += 1
+    mut total := 0
+    b = 0
+    while b < buckets:
+        c := counts[b]
+        counts[b] = total
+        total += c
+        b += 1
+    i = 0
+    while i < n:
+        u := cur_u[i]
+        d := bit_and(bit_shr(u, shift0), mask)
+        idx := counts[d]
+        counts[d] = idx + 1
+        dst_u[idx] = u
+        dst_pos[idx] = i
+        i += 1
+    if num_passes == 1:
+        return RadixU64Result(dst_u, dst_pos)
+
+    mut cur_pos := dst_pos
+    dst_pos = u_keys.copy()
+    tmp_u := cur_u
+    cur_u = dst_u
+    dst_u = tmp_u
+
+    mut pass := 1
+    while pass < num_passes:
+        shift := shifts[pass]
+        b = 0
+        while b < buckets:
+            counts[b] = 0
+            b += 1
+        i = 0
+        while i < n:
+            d := bit_and(bit_shr(cur_u[i], shift), mask)
+            counts[d] = counts[d] + 1
+            i += 1
+        total = 0
+        b = 0
+        while b < buckets:
+            c := counts[b]
+            counts[b] = total
+            total += c
+            b += 1
+        i = 0
+        while i < n:
+            u := cur_u[i]
+            d := bit_and(bit_shr(u, shift), mask)
+            idx := counts[d]
+            counts[d] = idx + 1
+            dst_u[idx] = u
+            dst_pos[idx] = cur_pos[i]
+            i += 1
+        swap_u := cur_u
+        cur_u = dst_u
+        dst_u = swap_u
+        swap_p := cur_pos
+        cur_pos = dst_pos
+        dst_pos = swap_p
+        pass += 1
+    return RadixU64Result(cur_u, cur_pos)
+
+# stable LSD radix sort of unsigned 64-bit keys paired with an explicit initial
+# position list (used for recursive tie-group refinement).
+# may reuse `u_keys` and `init_pos` as scratch space.
+pub fn radix_sort_u64_slice_mut(u_keys: List[Int], init_pos: List[Int], diff: Int) -> RadixU64Result:
+    n := u_keys.len()
+    if n < 2 or diff == 0:
+        return RadixU64Result(u_keys, init_pos)
+    mut bits := 11
+    mut buckets := 2048
+    mut mask := 2047
+    if n < 4096:
+        bits = 8
+        buckets = 256
+        mask = 255
+    shifts := radix_active_shifts(diff, bits)
+    num_passes := shifts.len()
+    if num_passes == 0:
+        return RadixU64Result(u_keys, init_pos)
+
+    mut counts: List[Int] := []
+    mut b := 0
+    while b < buckets:
+        counts.push(0)
+        b += 1
+
+    mut cur_u := u_keys
+    mut dst_u := u_keys.copy()
+    mut cur_pos := init_pos
+    mut dst_pos := init_pos.copy()
+
+    mut pass := 0
+    while pass < num_passes:
+        shift := shifts[pass]
+        if pass > 0:
+            b = 0
+            while b < buckets:
+                counts[b] = 0
+                b += 1
+        mut i := 0
+        while i < n:
+            d := bit_and(bit_shr(cur_u[i], shift), mask)
+            counts[d] = counts[d] + 1
+            i += 1
+        mut total := 0
+        b = 0
+        while b < buckets:
+            c := counts[b]
+            counts[b] = total
+            total += c
+            b += 1
+        i = 0
+        while i < n:
+            u := cur_u[i]
+            d := bit_and(bit_shr(u, shift), mask)
+            idx := counts[d]
+            counts[d] = idx + 1
+            dst_u[idx] = u
+            dst_pos[idx] = cur_pos[i]
+            i += 1
+        swap_u := cur_u
+        cur_u = dst_u
+        dst_u = swap_u
+        swap_p := cur_pos
+        cur_pos = dst_pos
+        dst_pos = swap_p
+        pass += 1
+    return RadixU64Result(cur_u, cur_pos)
+
+# stable position sort for integer keys: O(n) check for sorted or strictly
+# descending inputs, concrete insertion/merge sort for small inputs, and
+# stable LSD radix sort (flipping the sign bit into unsigned order and skipping
+# constant bit positions) for larger inputs.
+pub fn sorted_int_positions(keys: List[Int]) -> List[Int]:
+    n := keys.len()
+    if n < 2:
+        return identity_positions(n)
+
+    mut asc := true
+    mut desc := true
+    mut prev := keys[0]
+    mut i := 1
+    while i < n:
+        cur := keys[i]
+        if cur < prev:
+            asc = false
+            if not desc:
+                break
+        else:
+            desc = false
+            if not asc:
+                break
+        prev = cur
+        i += 1
+    if asc:
+        return identity_positions(n)
+    if desc:
+        return reversed_positions(n)
+
+    if n < 256:
+        return int_small_positions(keys, n)
+
+    sign_bit := bit_shl(1, 63)
+    mut u_keys := keys.copy()
+    base_u := bit_xor(u_keys[0], sign_bit)
+    u_keys[0] = base_u
+    mut diff := 0
+    i = 1
+    while i < n:
+        u := bit_xor(u_keys[i], sign_bit)
+        u_keys[i] = u
+        diff = bit_or(diff, bit_xor(u, base_u))
+        i += 1
+    return radix_sort_u64_positions_mut(u_keys, diff)
 
 # gather items into a fresh list in the given position order. the companion to
 # sorted_positions: sorted_positions decides the order without touching an
@@ -741,10 +1260,7 @@ pub fn sort_by_key[T](items: List[T], key_fn: fn(T) -> Int) -> List[T]:
     mut keys: List[Int] := []
     for item in items:
         keys.push(key_fn(item))
-    return gather_positions(items, sorted_positions(keys, int_less))
-
-fn int_less(left: Int, right: Int) -> Bool:
-    return left < right
+    return gather_positions(items, sorted_int_positions(keys))
 
 # return the item with the smallest integer key.
 pub fn min_by[T](items: List[T], key_fn: fn(T) -> Int) -> T!CollectionError:
@@ -1054,3 +1570,97 @@ test "collection string pipeline helpers compose":
     long_words := filter_strings(loud_words, fn(part: String) => part.len() >= 4)
 
     assert_eq(long_words.join(","), "HELLO,THERE,PITH")
+
+struct IntSortCheckItem:
+    pub key: Int
+    pub seq: Int
+
+test "sorted_int_positions handles extremes, negative keys, radix sizes, and stability":
+    min_i64 := bit_shl(1, 63)
+    max_i64 := bit_not(min_i64)
+    extremes := [0, max_i64, -1, min_i64, 1, -2, min_i64 + 1, max_i64 - 1, -1, 0]
+    mut items: List[IntSortCheckItem] := []
+    for k, idx in extremes:
+        items.push(IntSortCheckItem(k, idx))
+    ranked := sort_by_key(items, fn(x: IntSortCheckItem) => x.key)
+    assert_eq(ranked[0].key, min_i64)
+    assert_eq(ranked[1].key, min_i64 + 1)
+    assert_eq(ranked[2].key, -2)
+    assert_eq(ranked[3].key, -1)
+    assert_eq(ranked[3].seq, 2)
+    assert_eq(ranked[4].key, -1)
+    assert_eq(ranked[4].seq, 8)
+    assert_eq(ranked[5].key, 0)
+    assert_eq(ranked[5].seq, 0)
+    assert_eq(ranked[6].key, 0)
+    assert_eq(ranked[6].seq, 9)
+    assert_eq(ranked[7].key, 1)
+    assert_eq(ranked[8].key, max_i64 - 1)
+    assert_eq(ranked[9].key, max_i64)
+
+    # non-strictly descending with ties must stay stable (not blindly reversed)
+    mut desc_tied: List[IntSortCheckItem] := []
+    desc_tied.push(IntSortCheckItem(5, 0))
+    desc_tied.push(IntSortCheckItem(3, 1))
+    desc_tied.push(IntSortCheckItem(3, 2))
+    desc_tied.push(IntSortCheckItem(1, 3))
+    desc_ranked := sort_by_key(desc_tied, fn(x: IntSortCheckItem) => x.key)
+    assert_eq(desc_ranked[0].seq, 3)
+    assert_eq(desc_ranked[1].seq, 1)
+    assert_eq(desc_ranked[2].seq, 2)
+    assert_eq(desc_ranked[3].seq, 0)
+
+    # 8-bit radix path (n = 512) with negative, extreme, and duplicate keys
+    mut med: List[IntSortCheckItem] := []
+    mut state := 1234567
+    mut i := 0
+    while i < 512:
+        state = (state * 1103515245 + 12345) % 2147483648
+        mut k := (state % 64) - 32
+        if i == 17:
+            k = min_i64
+        elif i == 211:
+            k = max_i64
+        med.push(IntSortCheckItem(k, i))
+        i += 1
+    med_sorted := sort_by_key(med, fn(x: IntSortCheckItem) => x.key)
+    assert_eq(med_sorted.len(), 512)
+    assert_eq(med_sorted[0].key, min_i64)
+    assert_eq(med_sorted[511].key, max_i64)
+    i = 1
+    while i < 512:
+        prev := med_sorted[i - 1]
+        cur := med_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1
+
+    # 11-bit radix path (n = 5000) with wide range and duplicates
+    mut big: List[IntSortCheckItem] := []
+    i = 0
+    while i < 5000:
+        state = (state * 1103515245 + 12345) % 2147483648
+        big.push(IntSortCheckItem((state % 500000) - 250000, i))
+        i += 1
+    big_sorted := sort_by_key(big, fn(x: IntSortCheckItem) => x.key)
+    assert_eq(big_sorted.len(), 5000)
+    i = 1
+    while i < 5000:
+        prev := big_sorted[i - 1]
+        cur := big_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1
+
+    # large strictly-reversed and constant inputs
+    mut rev_in: List[Int] := []
+    mut eq_in: List[IntSortCheckItem] := []
+    i = 0
+    while i < 600:
+        rev_in.push(600 - i)
+        eq_in.push(IntSortCheckItem(42, i))
+        i += 1
+    rev_out := sort_by_key(rev_in, fn(v: Int) => v)
+    assert_eq(rev_out[0], 1)
+    assert_eq(rev_out[599], 600)
+    eq_out := sort_by_key(eq_in, fn(x: IntSortCheckItem) => x.key)
+    assert_eq(eq_out[0].seq, 0)
+    assert_eq(eq_out[599].seq, 599)

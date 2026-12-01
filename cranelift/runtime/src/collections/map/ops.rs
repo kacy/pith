@@ -70,8 +70,11 @@ unsafe fn map_insert_int_impl(
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_INSERTS, 1);
         let int_value = i64::from_le_bytes(val_slice[..8].try_into().unwrap_or([0u8; 8]));
-        impl_ref.insert_int_value(key, int_value);
-        return None;
+        // SAFETY: Caller passes a handle matching `impl_ref.val_tag` when heap-valued.
+        unsafe { impl_ref.retain_value(int_value) };
+        return impl_ref
+            .insert_int_value(key, int_value)
+            .and_then(|old| impl_ref.displaced_word_handle(old));
     }
     crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_INSERTS, 1);
     // the only caller that can supply a value that is not one word, so the

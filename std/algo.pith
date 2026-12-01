@@ -5,51 +5,25 @@
 #
 #   from std.algo import sort, sort_desc, sort_strings, binary_search, strcmp
 
-from std.collections import reversed, reversed_strings, sorted_positions, gather_positions
+from std.collections import reversed, reversed_strings, sorted_positions, sorted_int_positions, gather_positions, radix_sort_u64_with_keys_mut, radix_sort_u64_slice_mut
 
 # ===============================================================
 # Sorting
 # ===============================================================
 
-# Merge sort on integers (stable, ascending)
+fn min_int(left: Int, right: Int) -> Int:
+    if left < right:
+        return left
+    return right
+
+# Stable ascending sort on integers.
 pub fn sort(list: List[Int]) -> List[Int]:
     n := list.len()
     if n <= 1:
-        return list
-    mid := n / 2
-    mut left: List[Int] := []
-    mut right: List[Int] := []
-    for item, i in list:
-        if i < mid:
-            left.push(item)
-        else:
-            right.push(item)
-    left = sort(left)
-    right = sort(right)
-    return merge(left, right)
+        return list.copy()
+    return gather_positions(list, sorted_int_positions(list))
 
-fn merge(a: List[Int], b: List[Int]) -> List[Int]:
-    mut result: List[Int] := []
-    na := a.len()
-    nb := b.len()
-    mut i := 0
-    mut j := 0
-    while i < na and j < nb:
-        if a[i] <= b[j]:
-            result.push(a[i])
-            i += 1
-        else:
-            result.push(b[j])
-            j += 1
-    while i < na:
-        result.push(a[i])
-        i += 1
-    while j < nb:
-        result.push(b[j])
-        j += 1
-    return result
-
-# Merge sort descending
+# Stable descending sort on integers.
 pub fn sort_desc(list: List[Int]) -> List[Int]:
     sorted := sort(list)
     return reversed(sorted)
@@ -74,49 +48,424 @@ pub fn strcmp(a: String, b: String) -> Int:
         return 1
     return 0
 
-# Merge sort on strings (stable, lexicographic)
+# Pack up to 8 bytes of s starting at off into an unsigned 64-bit big-endian
+# integer (zero-padded on the right when fewer than 8 bytes remain).
+# Unsigned ordering of these words matches lexicographic byte order for any
+# pair of strings that agree on bytes 0..off, with ties refined only where
+# words are equal.
+fn string_word_be(s: String, off: Int) -> Int:
+    slen := s.len()
+    if off >= slen:
+        return 0
+    rem := slen - off
+    if rem >= 8:
+        return bit_or(
+            bit_or(
+                bit_or(bit_shl(ord(s[off]), 56), bit_shl(ord(s[off + 1]), 48)),
+                bit_or(bit_shl(ord(s[off + 2]), 40), bit_shl(ord(s[off + 3]), 32)),
+            ),
+            bit_or(
+                bit_or(bit_shl(ord(s[off + 4]), 24), bit_shl(ord(s[off + 5]), 16)),
+                bit_or(bit_shl(ord(s[off + 6]), 8), ord(s[off + 7])),
+            ),
+        )
+    mut w := 0
+    mut shift := 56
+    mut i := off
+    while i < slen:
+        w = bit_or(w, bit_shl(ord(s[i]), shift))
+        shift -= 8
+        i += 1
+    return w
+
+fn string_identity_positions(n: Int) -> List[Int]:
+    mut pos: List[Int] := []
+    mut i := 0
+    while i < n:
+        pos.push(i)
+        i += 1
+    return pos
+
+fn string_reversed_positions(n: Int) -> List[Int]:
+    mut pos: List[Int] := []
+    mut i := n - 1
+    while i >= 0:
+        pos.push(i)
+        i -= 1
+    return pos
+
+fn string_insertion_positions(keys: List[String], pos: List[Int], lo: Int, hi: Int):
+    mut i := lo + 1
+    while i < hi:
+        p := pos[i]
+        k := keys[p]
+        mut j := i
+        while j > lo:
+            prev_p := pos[j - 1]
+            if k < keys[prev_p]:
+                pos[j] = prev_p
+                j -= 1
+            else:
+                break
+        pos[j] = p
+        i += 1
+
+fn string_merge_positions(keys: List[String], init_src: List[Int]) -> List[Int]:
+    n := init_src.len()
+    mut src := init_src
+    if n <= 32:
+        string_insertion_positions(keys, src, 0, n)
+        return src
+    mut block := 0
+    while block < n:
+        end := min_int(block + 16, n)
+        string_insertion_positions(keys, src, block, end)
+        block = end
+    mut dst := src.copy()
+    mut width := 16
+    while width < n:
+        mut lo := 0
+        while lo < n:
+            mid := min_int(lo + width, n)
+            hi := min_int(lo + width + width, n)
+            if mid >= hi or not (keys[src[mid]] < keys[src[mid - 1]]):
+                mut k := lo
+                while k < hi:
+                    dst[k] = src[k]
+                    k += 1
+            else:
+                mut left := lo
+                mut right := mid
+                mut out := lo
+                mut left_pos := src[left]
+                mut left_key := keys[left_pos]
+                mut right_pos := src[right]
+                mut right_key := keys[right_pos]
+                while true:
+                    if right_key < left_key:
+                        dst[out] = right_pos
+                        out += 1
+                        right += 1
+                        if right >= hi:
+                            break
+                        right_pos = src[right]
+                        right_key = keys[right_pos]
+                    else:
+                        dst[out] = left_pos
+                        out += 1
+                        left += 1
+                        if left >= mid:
+                            break
+                        left_pos = src[left]
+                        left_key = keys[left_pos]
+                while left < mid:
+                    dst[out] = src[left]
+                    left += 1
+                    out += 1
+                while right < hi:
+                    dst[out] = src[right]
+                    right += 1
+                    out += 1
+            lo = hi
+        carry := src
+        src = dst
+        dst = carry
+        width = width + width
+    return src
+
+fn string_merge_range_positions(keys: List[String], pos: List[Int], lo: Int, hi: Int):
+    glen := hi - lo
+    if glen <= 32:
+        string_insertion_positions(keys, pos, lo, hi)
+        return
+    mut slice: List[Int] := []
+    mut i := lo
+    while i < hi:
+        slice.push(pos[i])
+        i += 1
+    sorted := string_merge_positions(keys, slice)
+    mut r := 0
+    while r < glen:
+        pos[lo + r] = sorted[r]
+        r += 1
+
+# Shrink candidate common prefix length `off` (already >= base_off) against s.
+fn shrink_lcp(first: String, s: String, base_off: Int, cur_off: Int) -> Int:
+    slen := s.len()
+    mut off := cur_off
+    if slen <= base_off:
+        return base_off
+    if slen < off:
+        off = slen
+    mut k := base_off
+    while k < off:
+        if ord(s[k]) != ord(first[k]):
+            return k
+        k += 1
+    return off
+
+# Refine a tie-group pos[lo..hi] whose keys already share prefix 0..base_off.
+fn sort_string_range(keys: List[String], pos: List[Int], lo: Int, hi: Int, base_off: Int):
+    glen := hi - lo
+    if glen <= 32:
+        string_insertion_positions(keys, pos, lo, hi)
+        return
+    if glen < 256:
+        string_merge_range_positions(keys, pos, lo, hi)
+        return
+
+    # Quick check if the tie-group is already in order.
+    mut already := true
+    mut prev := keys[pos[lo]]
+    mut idx := lo + 1
+    while idx < hi:
+        cur := keys[pos[idx]]
+        if cur < prev:
+            already = false
+            break
+        prev = cur
+        idx += 1
+    if already:
+        return
+
+    # Estimate local common prefix starting at base_off using 16 samples.
+    first := keys[pos[lo]]
+    first_len := first.len()
+    mut off := base_off
+    if first_len > base_off:
+        off = first_len
+        mut step := glen / 16
+        if step < 1:
+            step = 1
+        mut s_idx := lo + step
+        while s_idx < hi and off > base_off:
+            off = shrink_lcp(first, keys[pos[s_idx]], base_off, off)
+            s_idx += step
+        if off > base_off:
+            off = shrink_lcp(first, keys[pos[hi - 1]], base_off, off)
+
+    # Single pass: verify off, extract 8-byte words at off, and collect slice.
+    mut u_keys: List[Int] := []
+    mut init_pos: List[Int] := []
+    mut base_u := string_word_be(first, off)
+    mut diff := 0
+    mut min_len := first_len
+    mut max_len := first_len
+    mut shrunk := false
+    mut r := 0
+    while r < glen:
+        p := pos[lo + r]
+        init_pos.push(p)
+        s := keys[p]
+        slen := s.len()
+        if slen < min_len:
+            min_len = slen
+        if slen > max_len:
+            max_len = slen
+        if off > base_off:
+            next_off := shrink_lcp(first, s, base_off, off)
+            if next_off < off:
+                off = next_off
+                shrunk = true
+                # Finish shrinking off against the remaining elements before re-extracting.
+                mut rem_r := r + 1
+                while rem_r < glen:
+                    rp := pos[lo + rem_r]
+                    init_pos.push(rp)
+                    rs := keys[rp]
+                    rlen := rs.len()
+                    if rlen < min_len:
+                        min_len = rlen
+                    if rlen > max_len:
+                        max_len = rlen
+                    if off > base_off:
+                        off = shrink_lcp(first, rs, base_off, off)
+                    rem_r += 1
+                break
+        u := string_word_be(s, off)
+        u_keys.push(u)
+        diff = bit_or(diff, bit_xor(u, base_u))
+        r += 1
+
+    if shrunk:
+        u_keys = []
+        base_u = string_word_be(first, off)
+        diff = 0
+        r = 0
+        while r < glen:
+            u := string_word_be(keys[init_pos[r]], off)
+            u_keys.push(u)
+            diff = bit_or(diff, bit_xor(u, base_u))
+            r += 1
+
+    if diff == 0:
+        if max_len <= off + 8 and min_len == max_len:
+            return
+        string_merge_range_positions(keys, pos, lo, hi)
+        return
+
+    res := radix_sort_u64_slice_mut(u_keys, init_pos, diff)
+    sorted_u := res.keys
+    sorted_p := res.positions
+    r = 0
+    while r < glen:
+        pos[lo + r] = sorted_p[r]
+        r += 1
+
+    if max_len <= off + 8 and min_len == max_len:
+        return
+
+    mut g_lo := 0
+    while g_lo + 1 < glen:
+        key_u := sorted_u[g_lo]
+        mut g_hi := g_lo + 1
+        while g_hi < glen and sorted_u[g_hi] == key_u:
+            g_hi += 1
+        sub_len := g_hi - g_lo
+        if sub_len >= 2:
+            if sub_len <= 32:
+                string_insertion_positions(keys, pos, lo + g_lo, lo + g_hi)
+            elif sub_len < 256 or max_len <= off + 8:
+                string_merge_range_positions(keys, pos, lo + g_lo, lo + g_hi)
+            else:
+                sort_string_range(keys, pos, lo + g_lo, lo + g_hi, off + 8)
+        g_lo = g_hi
+
+# Stable position sort for string keys: O(n) check for sorted or strictly
+# descending inputs, concrete insertion/merge sort for small inputs, and
+# LCP-aware 8-byte word LSD radix sort with tie-group refinement for larger inputs.
+pub fn sorted_string_positions(keys: List[String]) -> List[Int]:
+    n := keys.len()
+    if n < 2:
+        return string_identity_positions(n)
+
+    mut asc := true
+    mut desc := true
+    mut prev := keys[0]
+    mut i := 1
+    while i < n:
+        cur := keys[i]
+        if cur < prev:
+            asc = false
+            if not desc:
+                break
+        else:
+            desc = false
+            if not asc:
+                break
+        prev = cur
+        i += 1
+    if asc:
+        return string_identity_positions(n)
+    if desc:
+        return string_reversed_positions(n)
+
+    if n < 256:
+        return string_merge_positions(keys, string_identity_positions(n))
+
+    # Estimate global common prefix using 16 samples so random strings drop to
+    # lcp = 0 in O(1) while prefixed datasets skip their shared prefix in one pass.
+    first := keys[0]
+    first_len := first.len()
+    mut lcp := first_len
+    if lcp > 0:
+        mut step := n / 16
+        if step < 1:
+            step = 1
+        mut s_idx := step
+        while s_idx < n and lcp > 0:
+            lcp = shrink_lcp(first, keys[s_idx], 0, lcp)
+            s_idx += step
+        if lcp > 0:
+            lcp = shrink_lcp(first, keys[n - 1], 0, lcp)
+
+    mut u_keys: List[Int] := []
+    mut base_u := string_word_be(first, lcp)
+    mut diff := 0
+    mut min_len := first_len
+    mut max_len := first_len
+    mut shrunk := false
+    i = 0
+    while i < n:
+        s := keys[i]
+        slen := s.len()
+        if slen < min_len:
+            min_len = slen
+        if slen > max_len:
+            max_len = slen
+        if lcp > 0:
+            next_lcp := shrink_lcp(first, s, 0, lcp)
+            if next_lcp < lcp:
+                lcp = next_lcp
+                shrunk = true
+                mut rem_i := i + 1
+                while rem_i < n:
+                    rs := keys[rem_i]
+                    rlen := rs.len()
+                    if rlen < min_len:
+                        min_len = rlen
+                    if rlen > max_len:
+                        max_len = rlen
+                    if lcp > 0:
+                        lcp = shrink_lcp(first, rs, 0, lcp)
+                    rem_i += 1
+                break
+        u := string_word_be(s, lcp)
+        u_keys.push(u)
+        diff = bit_or(diff, bit_xor(u, base_u))
+        i += 1
+
+    if shrunk:
+        u_keys = []
+        base_u = string_word_be(first, lcp)
+        diff = 0
+        i = 0
+        while i < n:
+            u := string_word_be(keys[i], lcp)
+            u_keys.push(u)
+            diff = bit_or(diff, bit_xor(u, base_u))
+            i += 1
+
+    if diff == 0:
+        if max_len <= lcp + 8 and min_len == max_len:
+            return string_identity_positions(n)
+        return string_merge_positions(keys, string_identity_positions(n))
+
+    res := radix_sort_u64_with_keys_mut(u_keys, diff)
+    sorted_u := res.keys
+    pos := res.positions
+
+    if max_len <= lcp + 8 and min_len == max_len:
+        return pos
+
+    mut g_lo := 0
+    while g_lo + 1 < n:
+        key_u := sorted_u[g_lo]
+        mut g_hi := g_lo + 1
+        while g_hi < n and sorted_u[g_hi] == key_u:
+            g_hi += 1
+        sub_len := g_hi - g_lo
+        if sub_len >= 2:
+            if sub_len <= 32:
+                string_insertion_positions(keys, pos, g_lo, g_hi)
+            elif sub_len < 256 or max_len <= lcp + 8:
+                string_merge_range_positions(keys, pos, g_lo, g_hi)
+            else:
+                sort_string_range(keys, pos, g_lo, g_hi, lcp + 8)
+        g_lo = g_hi
+    return pos
+
+# Stable lexicographic sort on strings.
 pub fn sort_strings(list: List[String]) -> List[String]:
     n := list.len()
     if n <= 1:
-        return list
-    mid := n / 2
-    mut left: List[String] := []
-    mut right: List[String] := []
-    for item, i in list:
-        if i < mid:
-            left.push(item)
-        else:
-            right.push(item)
-    left = sort_strings(left)
-    right = sort_strings(right)
-    return merge_strings(left, right)
-
-fn merge_strings(a: List[String], b: List[String]) -> List[String]:
-    mut result: List[String] := []
-    na := a.len()
-    nb := b.len()
-    mut i := 0
-    mut j := 0
-    while i < na and j < nb:
-        if strcmp(a[i], b[j]) <= 0:
-            result.push(a[i])
-            i += 1
-        else:
-            result.push(b[j])
-            j += 1
-    while i < na:
-        result.push(a[i])
-        i += 1
-    while j < nb:
-        result.push(b[j])
-        j += 1
-    return result
+        return list.copy()
+    return gather_positions(list, sorted_string_positions(list))
 
 # ===============================================================
 # Searching
 # ===============================================================
 
-# Binary search on a sorted list. Returns index or -1.
 ## sort a list by a string key drawn from each element, ascending.
 ## ties keep their input order (the sort is stable), so sorting by a
 ## secondary key first gives a compound order.
@@ -124,20 +473,13 @@ fn merge_strings(a: List[String], b: List[String]) -> List[String]:
 ## `key` is called exactly once per element, in input order, before any
 ## comparison happens; the sort then runs against the cached keys. a key
 ## function with side effects therefore sees each element once and no more.
-## the earlier insertion sort re-read the key of every element it probed,
-## which was O(n^2) calls.
 ##
-## the sort itself is std.collections.sorted_positions, so this shares one
-## merge sort with the comparator-based and integer-keyed sorts there.
 ## `items` is not modified.
 pub fn sort_by_key[T](items: List[T], key: fn(T) -> String) -> List[T]:
     mut keys: List[String] := []
     for item in items:
         keys.push(key(item))
-    return gather_positions(items, sorted_positions(keys, string_less))
-
-fn string_less(left: String, right: String) -> Bool:
-    return left < right
+    return gather_positions(items, sorted_string_positions(keys))
 
 ## sort by a string key, descending: the reverse of sort_by_key.
 ##
@@ -235,3 +577,102 @@ test "algo binary search finds sorted values":
     assert_eq(binary_search(nums, 1).unwrap_or(-1), 0)
     assert_eq(binary_search(nums, 7).unwrap_or(-1), 3)
     assert(binary_search(nums, 2) == none)
+
+struct StringSortCheckItem:
+    pub key: String
+    pub seq: Int
+
+test "sorted_string_positions handles prefixes, ties, empty strings, utf8, and recursive refinement":
+    # Mixed lengths, empty strings, UTF-8 high bytes, and shared prefixes > 8 bytes
+    mut small: List[StringSortCheckItem] := []
+    samples := ["", "b", "a", "", "café", "cafe", "prefix-00000000-z", "prefix-00000000-a", "prefix-00000000-", "a"]
+    for s, idx in samples:
+        small.push(StringSortCheckItem(s, idx))
+    small_sorted := sort_by_key(small, fn(x: StringSortCheckItem) => x.key)
+    assert_eq(small_sorted[0].key, "")
+    assert_eq(small_sorted[0].seq, 0)
+    assert_eq(small_sorted[1].key, "")
+    assert_eq(small_sorted[1].seq, 3)
+    assert_eq(small_sorted[2].key, "a")
+    assert_eq(small_sorted[2].seq, 2)
+    assert_eq(small_sorted[3].key, "a")
+    assert_eq(small_sorted[3].seq, 9)
+    mut i := 1
+    while i < small_sorted.len():
+        prev := small_sorted[i - 1]
+        cur := small_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1
+
+    # Large input (> 256) with:
+    # - two huge groups (> 256 each) forcing recursive sort_string_range at off = 8
+    # - a long shared prefix within each group (> 20 bytes)
+    # - one adversarial element at an unsampled index that shrinks global lcp
+    # - duplicate keys verifying stability
+    mut big: List[StringSortCheckItem] := []
+    mut state := 9876543
+    i = 0
+    while i < 800:
+        state = (state * 1103515245 + 12345) % 2147483648
+        suffix := state % 50
+        padded := "000" + suffix.to_string()
+        tail := padded.substring(padded.len() - 3, padded.len())
+        if i == 777:
+            big.push(StringSortCheckItem("z-outlier", i))
+        elif i % 2 == 0:
+            big.push(StringSortCheckItem("groupA-0000000000000000-" + tail, i))
+        else:
+            big.push(StringSortCheckItem("groupB-0000000000000000-" + tail, i))
+        i += 1
+    big_sorted := sort_by_key(big, fn(x: StringSortCheckItem) => x.key)
+    assert_eq(big_sorted.len(), 800)
+    assert_eq(big_sorted[799].key, "z-outlier")
+    i = 1
+    while i < 800:
+        prev := big_sorted[i - 1]
+        cur := big_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1
+
+    # Variable-length strings sharing first 8 bytes (no global lcp shortcut)
+    mut varlen: List[StringSortCheckItem] := []
+    i = 0
+    while i < 400:
+        state = (state * 1103515245 + 12345) % 2147483648
+        m := state % 5
+        if m == 0:
+            varlen.push(StringSortCheckItem("", i))
+        elif m == 1:
+            varlen.push(StringSortCheckItem("abcdefgh", i))
+        elif m == 2:
+            varlen.push(StringSortCheckItem("abcdefgh" + (state % 10).to_string(), i))
+        elif m == 3:
+            varlen.push(StringSortCheckItem("abcdefgh00000000" + (state % 20).to_string(), i))
+        else:
+            varlen.push(StringSortCheckItem("café-" + (state % 15).to_string(), i))
+        i += 1
+    var_sorted := sort_by_key(varlen, fn(x: StringSortCheckItem) => x.key)
+    assert_eq(var_sorted.len(), 400)
+    i = 1
+    while i < 400:
+        prev := var_sorted[i - 1]
+        cur := var_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1
+
+    # Fixed-length prefixed strings (> 4096 exercising 11-bit radix + exact-identity shortcut)
+    mut fixed: List[StringSortCheckItem] := []
+    i = 0
+    while i < 4500:
+        state = (state * 1103515245 + 12345) % 2147483648
+        p := "0000000" + (state % 10000).to_string()
+        fixed.push(StringSortCheckItem("row-" + p.substring(p.len() - 7, p.len()), i))
+        i += 1
+    fixed_sorted := sort_by_key(fixed, fn(x: StringSortCheckItem) => x.key)
+    assert_eq(fixed_sorted.len(), 4500)
+    i = 1
+    while i < 4500:
+        prev := fixed_sorted[i - 1]
+        cur := fixed_sorted[i]
+        assert(prev.key < cur.key or (prev.key == cur.key and prev.seq < cur.seq))
+        i += 1

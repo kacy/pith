@@ -11,7 +11,7 @@ use super::ir::{
 use super::lower::{compile_ir_function, ModuleCtx};
 use super::passes::scans::detect_bits_wrapper;
 use super::passes::string_fusion::{fuse_concat_chains, fuse_int_parts, fuse_self_appends};
-use super::post_passes::loop_hoist;
+use super::post_passes::{loop_hoist, stack_slot_elim};
 use crate::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
 };
@@ -483,7 +483,9 @@ fn define_with_inlining(
                 CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
             })?;
         }
-        // after inlining, so a loop whose calls were all inlined counts as call-free
+        // after inlining, eliminate dead header/env stores on non-escaping
+        // stack closures/tuples and hoist loop-invariant list header reads
+        stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
         loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
     }

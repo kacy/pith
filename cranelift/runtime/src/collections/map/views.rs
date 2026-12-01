@@ -215,11 +215,11 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
     use crate::collections::list::{pith_list_new, pith_list_push_value, pith_list_push_value_owned};
 
     if let Some(fast) = &impl_ref.int_values8 {
-        // SAFETY: Allocates two fresh primitive lists for int keys and scalar values.
+        // SAFETY: Allocates key list (int) and value list matching `impl_ref.val_tag`.
         let keys = unsafe { pith_list_new(8, 0) };
-        let vals = unsafe { pith_list_new(8, 0) };
+        let vals = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
         for (&k, &v) in fast {
-            // SAFETY: Both lists are freshly allocated and primitive-tagged.
+            // SAFETY: Both lists are freshly allocated and `vals` retains each heap value.
             unsafe {
                 pith_list_push_value(keys, k);
                 pith_list_push_value(vals, v);
@@ -291,10 +291,17 @@ fn map_copy_impl(impl_ref: &MapImpl) -> i64 {
         cycle_flags: std::sync::atomic::AtomicU8::new(0),
     };
     if cloned.val_is_heap() {
-        for v in cloned.data.values() {
-            if let Some(raw) = v.word() {
+        if let Some(fast) = &cloned.int_values8 {
+            for &raw in fast.values() {
                 // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
                 unsafe { cloned.retain_value(raw) };
+            }
+        } else {
+            for v in cloned.data.values() {
+                if let Some(raw) = v.word() {
+                    // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
+                    unsafe { cloned.retain_value(raw) };
+                }
             }
         }
     }

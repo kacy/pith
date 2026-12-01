@@ -234,6 +234,9 @@ impl ListImpl {
     pub(super) fn push_value(&mut self, value: i64) {
         self.share_stored(value);
         if self.uses_value_storage() {
+            if self.values8.capacity() == 0 {
+                self.values8 = crate::runtime_core::pool::list_buf_pool_take(8);
+            }
             self.values8.push(value);
             // the view after a push is never empty, so this is
             // sync_value_view without its branches
@@ -409,13 +412,24 @@ pub(super) fn take_elements_for_release(impl_ref: &mut ListImpl) -> (ListTypeTag
 /// Every handle in `elems` must hold one count of kind `tag`.
 pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
     if matches!(tag, ListTypeTag::Primitive) {
+        crate::runtime_core::pool::list_buf_pool_return(elems);
         return;
     }
-    for raw in elems {
+    if matches!(tag, ListTypeTag::String) {
+        for &raw in &elems {
+            crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, 1);
+            // SAFETY: List owned one cstring count per element.
+            unsafe { crate::pith_cstring_release(raw as *const i8) };
+        }
+        crate::runtime_core::pool::list_buf_pool_return(elems);
+        return;
+    }
+    for &raw in &elems {
         crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, 1);
         // SAFETY: List owned one count per detached heap element.
         unsafe { release_element(tag, raw) };
     }
+    crate::runtime_core::pool::list_buf_pool_return(elems);
 }
 
 pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {

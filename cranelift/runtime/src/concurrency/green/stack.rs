@@ -54,8 +54,9 @@ static STACK_POOL_LEN: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 /// directly to `STACK_POOL` so producers never fall back to `mmap`/`munmap`.
 pub(super) const WORKER_STACK_MAX: usize = 16;
 pub(super) const WORKER_STACK_MIN: usize = 2;
-pub(super) const STACK_POOL_LOW_WATER: usize = 32;
+pub(super) const STACK_POOL_LOW_WATER: usize = 64;
 const WORKER_STACK_REFILL: usize = 4;
+const OS_STACK_REFILL: usize = 8;
 const WORKER_STACK_SPILL: usize = 8;
 
 /// Decide whether a worker keeps a recycled stack locally, donates it directly
@@ -73,6 +74,19 @@ pub(super) fn recycle_into_cache(
         return Vec::new();
     }
     if shared_len() < STACK_POOL_LOW_WATER {
+        // Donate in pairs once the worker already holds `WORKER_STACK_MIN`,
+        // halving `STACK_POOL` lock traffic when workers feed an off-worker
+        // spawner (`main`).
+        if cache.stacks.len() > WORKER_STACK_MIN {
+            let mut donated = Vec::with_capacity(2);
+            if let Some(extra) = cache.stacks.pop() {
+                donated.push(extra);
+            }
+            if let Some(cur) = stack.take() {
+                donated.push(cur);
+            }
+            return donated;
+        }
         return Vec::new();
     }
     if cache.stacks.len() < WORKER_STACK_MAX {
@@ -85,19 +99,35 @@ pub(super) fn recycle_into_cache(
     spilled
 }
 
-/// a pooled stack if one is free (this worker's own first, then the shared
-/// pool), otherwise a fresh allocation.
+/// a pooled stack if one is free (this worker's own first, then a non-worker
+/// OS thread's local cache, then the shared pool), otherwise a fresh allocation.
 pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
     if let Some(Some(stack)) = with_own_cache(|cache| cache.stacks.pop()) {
         return stack;
     }
+    let os_eligible = CACHE_OWNER.with(|c| c.get()).is_none() && current_worker().is_none();
+    if os_eligible {
+        if let Some(Some(stack)) =
+            crate::runtime_core::pool::with_os_green_cache(|_, stacks| stacks.pop())
+        {
+            return stack;
+        }
+    }
     if STACK_POOL_LEN.load(AtomicOrdering::Relaxed) > 0 {
         let mut extra: Vec<corosensei::stack::DefaultStack> = Vec::new();
+        let is_worker = CACHE_OWNER.with(|c| c.get()).is_some();
+        let refill = if is_worker {
+            WORKER_STACK_REFILL
+        } else if os_eligible {
+            OS_STACK_REFILL
+        } else {
+            1
+        };
         let taken = {
             let mut pool = crate::sync::lock(&STACK_POOL);
             let first = pool.pop();
-            if first.is_some() && CACHE_OWNER.with(|c| c.get()).is_some() {
-                let want = (WORKER_STACK_REFILL - 1).min(pool.len());
+            if first.is_some() && refill > 1 {
+                let want = (refill - 1).min(pool.len());
                 if want > 0 {
                     let split_at = pool.len() - want;
                     extra = pool.split_off(split_at);
@@ -107,7 +137,11 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
             first
         };
         if !extra.is_empty() {
-            with_own_cache(|cache| cache.stacks.extend(extra));
+            if is_worker {
+                with_own_cache(|cache| cache.stacks.extend(extra));
+            } else if os_eligible {
+                crate::runtime_core::pool::with_os_green_cache(|_, stacks| stacks.extend(extra));
+            }
         }
         if let Some(stack) = taken {
             return stack;
@@ -120,6 +154,25 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
             runtime_fatal!("could not allocate a {size}-byte green task stack: {err}")
         }
     }
+}
+
+/// Return stacks held by an exiting OS thread back to `STACK_POOL`, dropping
+/// any excess past `STACK_POOL_MAX` outside the lock.
+pub(super) fn return_stacks_to_shared(stacks: &mut Vec<corosensei::stack::DefaultStack>) {
+    if stacks.is_empty() {
+        return;
+    }
+    let mut returned = std::mem::take(stacks);
+    {
+        let mut pool = crate::sync::lock(&STACK_POOL);
+        let room = STACK_POOL_MAX.saturating_sub(pool.len());
+        if room > 0 {
+            let take = room.min(returned.len());
+            pool.extend(returned.drain(..take));
+            STACK_POOL_LEN.store(pool.len(), AtomicOrdering::Relaxed);
+        }
+    }
+    drop(returned);
 }
 
 /// recycle a finished coroutine's stack. `into_stack` requires the coroutine to

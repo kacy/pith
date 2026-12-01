@@ -86,8 +86,13 @@ unsafe fn insert_ikey_impl(
     crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_INSERTS, 1);
-        impl_ref.insert_int_value(key, value);
-        None
+        if !takes_caller_count {
+            // SAFETY: Caller passes a handle matching `impl_ref.val_tag`.
+            unsafe { impl_ref.retain_value(value) };
+        }
+        impl_ref
+            .insert_int_value(key, value)
+            .and_then(|old| impl_ref.displaced_word_handle(old))
     } else {
         crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_INSERTS, 1);
         if !takes_caller_count {
@@ -150,11 +155,25 @@ unsafe fn get_or_insert_ikey_inner(
             Some(tag) => impl_ref.adopt_value_tag(tag),
             None => true,
         };
+        let map_val_tag = impl_ref.val_tag;
+        let is_shared = impl_ref
+            .cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0;
         if let Some(fast) = &mut impl_ref.int_values8 {
             crate::perf_count(&crate::PERF_MAP_INT_FAST_GETS, 1);
             return match fast.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
+                    if map_val_tag != ListTypeTag::Primitive {
+                        // SAFETY: Caller passes a handle matching `map_val_tag`.
+                        unsafe { retain_element(map_val_tag, default) };
+                        if is_shared {
+                            // SAFETY: Non-primitive map values match `map_val_tag`.
+                            unsafe { crate::share::share_value(default, map_val_tag) };
+                        }
+                    }
                     if let Some(tag) = kind_tag {
                         if !owns && tag != ListTypeTag::Primitive {
                             // Fallback when a non-empty untagged int map cannot adopt:
@@ -162,12 +181,7 @@ unsafe fn get_or_insert_ikey_inner(
                             // dangles or races (leak rather than UAF).
                             // SAFETY: Caller passes a handle matching `tag`.
                             unsafe { retain_element(tag, default) };
-                            if impl_ref
-                                .cycle_flags
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                & crate::share::CONTAINER_SHARED_FLAG
-                                != 0
-                            {
+                            if is_shared {
                                 // SAFETY: Caller passes a handle matching `tag`.
                                 unsafe { crate::share::share_value(default, tag) };
                             }
@@ -301,8 +315,9 @@ fn map_remove_ikey_impl(impl_ref: &mut MapImpl, key: i64) -> Option<(ListTypeTag
     crate::perf_stats!(PERF_MAP_INT_REMOVES += 1);
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_REMOVES, 1);
-        impl_ref.remove_int_value(key);
-        None
+        impl_ref
+            .remove_int_value(key)
+            .and_then(|old| impl_ref.displaced_word_handle(old))
     } else {
         crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_REMOVES, 1);
         impl_ref

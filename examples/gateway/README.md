@@ -63,35 +63,35 @@ path than the gateway checked.
 `bench/gateway_bench.sh` compares it with `bench/gateway.go`, the same gateway
 written with Go's `net/http`. The gateway gets 16 hardware threads, and wrk and
 the backends get the rest. These are medians of 3 interleaved 8-second runs,
-from the 2026-11-29 suite run (`5f649e19`), on one machine over loopback.
+from the 2026-11-30 suite run (`318d54f5`), on one machine over loopback.
 
 | Scenario | Connections | | OK req/s | p50 | p99 | Failed | Peak memory |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Plain | 64 | Pith | 444k | 134 us | 0.34 ms | 0 | 12 MB |
-| | | Go | 286k | 197 us | 0.94 ms | 0 | 29 MB |
-| Plain | 256 | Pith | 456k | 526 us | 1.46 ms | 0 | 17 MB |
-| | | Go | 412k | 645 us | 4.28 ms | 0 | 44 MB |
-| Plain | 1024 | Pith | 430k | 2.27 ms | 4.53 ms | 0 | 30 MB |
-| | | Go | 358k | 3.34 ms | 20.1 ms | 0 | 99 MB |
-| Bearer token | 64 | Pith | 156k | 398 us | 0.79 ms | 0 | 17 MB |
-| | | Go | 78k | 737 us | 3.55 ms | 0 | 29 MB |
-| Bearer token | 256 | Pith | 161k | 1.57 ms | 2.89 ms | 0 | 20 MB |
-| | | Go | 160k | 1.49 ms | 6.21 ms | 0 | 44 MB |
-| Bearer token | 1024 | Pith | 153k | 6.37 ms | 12.5 ms | 0 | 39 MB |
-| | | Go | 152k | 6.42 ms | 19.2 ms | 0 | 110 MB |
-| Backend killed mid-run | 64 | Pith | 419k | 147 us | 0.34 ms | 0 | 12 MB |
-| | | Go | 282k | 194 us | 0.79 ms | 0 | 28 MB |
-| Backend killed mid-run | 256 | Pith | 434k | 600 us | 1.14 ms | 0 | 17 MB |
-| | | Go | 403k | 621 us | 3.52 ms | 0 | 46 MB |
-| Backend killed mid-run | 1024 | Pith | 432k | 2.32 ms | 4.52 ms | 0 | 32 MB |
-| | | Go | 354k | 3.44 ms | 20.7 ms | 0 | 104 MB |
+| Plain | 64 | Pith | 455k | 131 us | 0.34 ms | 0 | 12 MB |
+| | | Go | 287k | 193 us | 0.92 ms | 0 | 29 MB |
+| Plain | 256 | Pith | 466k | 522 us | 1.28 ms | 0 | 18 MB |
+| | | Go | 413k | 648 us | 4.25 ms | 0 | 44 MB |
+| Plain | 1024 | Pith | 446k | 2.19 ms | 4.75 ms | 0 | 33 MB |
+| | | Go | 359k | 3.40 ms | 20.5 ms | 0 | 104 MB |
+| Bearer token | 64 | Pith | 162k | 383 us | 0.75 ms | 0 | 18 MB |
+| | | Go | 87k | 641 us | 3.42 ms | 0 | 29 MB |
+| Bearer token | 256 | Pith | 166k | 1.52 ms | 2.83 ms | 0 | 21 MB |
+| | | Go | 160k | 1.48 ms | 6.33 ms | 0 | 44 MB |
+| Bearer token | 1024 | Pith | 158k | 6.25 ms | 12.8 ms | 0 | 41 MB |
+| | | Go | 153k | 6.36 ms | 20.9 ms | 0 | 106 MB |
+| Backend killed mid-run | 64 | Pith | 432k | 141 us | 0.31 ms | 0 | 12 MB |
+| | | Go | 283k | 194 us | 0.83 ms | 0 | 27 MB |
+| Backend killed mid-run | 256 | Pith | 440k | 588 us | 1.09 ms | 0 | 18 MB |
+| | | Go | 402k | 645 us | 3.74 ms | 0 | 43 MB |
+| Backend killed mid-run | 1024 | Pith | 406k | 2.53 ms | 4.08 ms | 0 | 39 MB |
+| | | Go | 356k | 3.44 ms | 20.6 ms | 0 | 101 MB |
 
-Pith forwards plain requests 1.55x as fast as Go at 64 connections, 1.11x at
-256 and 1.20x at 1024, with a p99 2.7 to 4.4x lower. With a token to check,
-where most of the time goes to ES256 verification, Pith is 2.0x ahead at 64
-connections and slightly ahead of Go at 256 and 1024, with a p99 1.5 to 4.5x
-lower at all three. Pith uses 41 to 70% less memory throughout. Neither lost a
-request when a backend died.
+Pith forwards plain requests 1.59x as fast as Go at 64 connections, 1.13x at
+256 and 1.24x at 1024, with a p99 2.7 to 4.3x lower. With a token to check,
+where most of the time goes to ES256 verification, Pith is 1.86x ahead at 64
+connections and ahead of Go at 256 and 1024, with a p99 1.6 to 4.6x lower at
+all three. Pith uses 38 to 69% less memory throughout. Neither lost a request
+when a backend died.
 
 The 2026-11-04 run had Pith at 118k, 230k and 352k req/s on plain forwarding, so
 Go was 2.4x ahead at 64 connections. These changes closed that gap:

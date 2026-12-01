@@ -711,3 +711,29 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
         }
     }
 }
+
+#[test]
+fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
+    use crate::collections::list::{pith_list_len, pith_list_of, pith_list_release_handle};
+    unsafe {
+        // Same size class recycles the exact block after release and scrubs magic in between.
+        let s1 = pith_copy_bytes_to_cstring(b"value-12345");
+        let base1 = (s1 as *const u8).sub(CSTRING_HEADER_SIZE);
+        pith_cstring_release(s1);
+        assert_eq!((base1 as *const u32).read(), 0);
+
+        let s2 = pith_copy_bytes_to_cstring(b"value-67890");
+        assert_eq!(s2, s1);
+        assert_eq!(crate::pith_cstring_len(s2), 11);
+
+        // `pith_list_of` with string elements recycles both the ListImpl shell and Vec<i64> buffer.
+        for _ in 0..128 {
+            let l = pith_list_of(1, 2, s2 as i64, s2 as i64, 0, 0, 0, 0, 0, 0);
+            pith_cstring_retain(s2);
+            pith_cstring_retain(s2);
+            assert_eq!(pith_list_len(l), 2);
+            pith_list_release_handle(l.ptr as i64);
+        }
+        pith_cstring_release(s2);
+    }
+}

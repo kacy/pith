@@ -237,8 +237,9 @@ struct ServerConn:
         mut pos: Int
     guard sent_mu:
         mut sent: Bytes
-    guard hpack_mu:
+    guard enc_mu:
         mut encoder: hpack.Encoder
+    guard dec_mu:
         mut decoder: hpack.Decoder
 
 # build a live server connection over an accepted cleartext tcp socket (h2c).
@@ -255,23 +256,23 @@ fn server_conn_from_bytes(data: Bytes) -> ServerConn:
     return ServerConn(fd: 0, tls_conn: tls.no_conn(), transport: TRANSPORT_OFFLINE, buf: data, pos: 0, sent: bytes.empty(), encoder: hpack.new_encoder(hpack.DEFAULT_HEADER_TABLE_SIZE, false), decoder: hpack.new_decoder(hpack.DEFAULT_HEADER_TABLE_SIZE))
 
 impl ServerConn:
-    # the hpack encoder and decoder, under hpack_mu: the reader decodes, and
-    # the writer and a settings frame from the reader both use the encoder.
+    # the hpack encoder and decoder sit under separate locks so reader decoding
+    # never contends with writer encoding.
     fn encode_block(fields: List[hpack.HeaderField]) -> Bytes:
-        locked self.hpack_mu:
+        locked self.enc_mu:
             return self.encoder.encode(fields)
 
     fn decode_block(block: Bytes) -> List[hpack.HeaderField]!:
-        locked self.hpack_mu:
+        locked self.dec_mu:
             return self.decoder.decode_bounded(block, MAX_HEADER_LIST_BYTES, MAX_HEADER_COUNT)!
 
     fn decode_block_bounded(block: Bytes, max_bytes: Int) -> List[hpack.HeaderField]!:
         limit := if max_bytes > 0: max_bytes else: MAX_HEADER_LIST_BYTES
-        locked self.hpack_mu:
+        locked self.dec_mu:
             return self.decoder.decode_bounded(block, limit, MAX_HEADER_COUNT)!
 
     fn set_encoder_table_size(size: Int):
-        locked self.hpack_mu:
+        locked self.enc_mu:
             self.encoder.set_max_table_size(size)
 
     # the connection's socket, whichever transport it runs over.
@@ -828,27 +829,40 @@ fn response_trailer_fields(response: http.HttpResponse) -> List[hpack.HeaderFiel
             fields.push(hpack.header_field(name, val))
     return fields
 
-# encode and send a response's HEADERS on `stream_id`, splitting the hpack
-# block across HEADERS + CONTINUATION frames whenever it exceeds `max_frame_size`
-# (RFC 9113 §4.2, §6.10). runs only on the writer task, the sole owner of the
-# encoder and the socket, so no other frame can interleave between fragments.
-fn send_headers_bounded(conn: ServerConn, stream_id: Int, fields: List[hpack.HeaderField], end_stream: Bool, max_frame_size: Int) -> Int!:
+# write an encoded HEADERS (+ optional CONTINUATION) block directly into `out`.
+fn write_headers_into(conn: ServerConn, out: bytes.ByteBuffer, stream_id: Int, fields: List[hpack.HeaderField], end_stream: Bool, max_frame_size: Int) -> Int!:
     block := conn.encode_block(fields)
     mut limit := max_frame_size
     if limit < MIN_MAX_FRAME_SIZE:
         limit = MIN_MAX_FRAME_SIZE
+    mut base_flags := 0
+    if end_stream:
+        base_flags = frames.FLAG_END_STREAM
     if block.len() <= limit:
-        conn.send_frame(frames.headers_frame(stream_id, block, end_stream, true))!
+        frames.write_frame_into(out, frames.FRAME_HEADERS, base_flags + frames.FLAG_END_HEADERS, stream_id, block)!
         return 0
-    conn.send_frame(frames.headers_frame(stream_id, block.slice(0, limit), end_stream, false))!
+    frames.write_frame_into(out, frames.FRAME_HEADERS, base_flags, stream_id, block.slice(0, limit))!
     mut off := limit
     while off < block.len():
         mut stop := off + limit
         if stop > block.len():
             stop = block.len()
-        is_last := stop == block.len()
-        conn.send_frame(frames.continuation_frame(stream_id, block.slice(off, stop), is_last))!
+        mut cflags := 0
+        if stop == block.len():
+            cflags = frames.FLAG_END_HEADERS
+        frames.write_frame_into(out, frames.FRAME_CONTINUATION, cflags, stream_id, block.slice(off, stop))!
         off = stop
+    return 0
+
+# encode and send a response's HEADERS on `stream_id`, splitting the hpack
+# block across HEADERS + CONTINUATION frames whenever it exceeds `max_frame_size`
+# (RFC 9113 §4.2, §6.10). runs only on the writer task, the sole owner of the
+# encoder and the socket, so no other frame can interleave between fragments.
+fn send_headers_bounded(conn: ServerConn, stream_id: Int, fields: List[hpack.HeaderField], end_stream: Bool, max_frame_size: Int) -> Int!:
+    out := bytes.buffer_with_capacity(256)
+    errdefer out.free()
+    write_headers_into(conn, out, stream_id, fields, end_stream, max_frame_size)!
+    conn.send(out.take_bytes())!
     return 0
 
 fn send_headers(conn: ServerConn, stream_id: Int, fields: List[hpack.HeaderField], end_stream: Bool) -> Int!:
@@ -979,14 +993,22 @@ fn send_stream_data(server: Server, stream_id: Int, data: Bytes, end_stream: Boo
 
 # --- the writer task ---
 
+# max bytes coalesced into one write before flushing so a continuous burst
+# still streams promptly without unbounded buffering.
+WRITER_COALESCE_MAX_BYTES := 65536
+
+fn append_outbound_item(conn: ServerConn, out: bytes.ByteBuffer, item: Outbound, max_frame: Int) -> Int!:
+    if item.kind == OUT_RAW:
+        out.write(item.raw)!
+        return 0
+    return write_headers_into(conn, out, item.stream_id, item.fields, item.end_stream, max_frame)
+
 # drain the outbound queue and write to the socket in order. it owns the send
 # direction — the socket and the hpack encoder — so no other task ever writes a
-# byte or encodes a header. a closed queue (connection winding down) ends the
-# loop after its buffered items flush, so a final GOAWAY still goes out. a write
-# failure marks the connection closed, and from then on the loop discards what
-# it receives: the reader and the handlers send into the bounded queue with a
-# blocking send, so a writer that stopped receiving would leave them parked on
-# a full queue for good.
+# byte or encodes a header. frames already queued behind the first recv() are
+# coalesced into one buffer and flushed in a single transport write, preserving
+# FIFO order so hpack/DATA wire ordering is unchanged while collapsing per-frame
+# syscalls (HEADERS + DATA + TRAILERS and concurrent streams).
 fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt, peer_max_frame: AtomicInt) -> Int:
     mut failed := false
     while true:
@@ -994,21 +1016,43 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
         if opt == none:
             return 0
         # already handled none above; the default is never reached.
-        item := opt.unwrap_or(raw_item(bytes.empty()))
+        first := opt.unwrap_or(raw_item(bytes.empty()))
         if failed:
             continue
-        if item.kind == OUT_RAW:
-            sent := conn.send(item.raw)
-            if sent.is_err:
-                closed.store(1)
-                failed = true
-        else:
-            # OUT_RESPONSE is headers only; the body follows as OUT_RAW DATA frames
-            # the handler already gated against the client's send window.
-            sent := send_headers_bounded(conn, item.stream_id, item.fields, item.end_stream, peer_max_frame.load())
-            if sent.is_err:
-                closed.store(1)
-                failed = true
+        next := outbound.try_recv()
+        if next == none:
+            if first.kind == OUT_RAW:
+                sent := conn.send(first.raw)
+                if sent.is_err:
+                    closed.store(1)
+                    failed = true
+            else:
+                sent := send_headers_bounded(conn, first.stream_id, first.fields, first.end_stream, peer_max_frame.load())
+                if sent.is_err:
+                    closed.store(1)
+                    failed = true
+            continue
+        buf := bytes.buffer_with_capacity(1024)
+        max_frame := peer_max_frame.load()
+        mut build_err := append_outbound_item(conn, buf, first, max_frame).is_err
+        mut more := next
+        while more != none:
+            item := more.unwrap_or(raw_item(bytes.empty()))
+            if not build_err:
+                if append_outbound_item(conn, buf, item, max_frame).is_err:
+                    build_err = true
+            if buf.len() >= WRITER_COALESCE_MAX_BYTES:
+                break
+            more = outbound.try_recv()
+        if build_err:
+            buf.free()
+            closed.store(1)
+            failed = true
+            continue
+        sent := conn.send(buf.take_bytes())
+        if sent.is_err:
+            closed.store(1)
+            failed = true
 
 # --- the handler task (one per stream) ---
 
@@ -1299,57 +1343,70 @@ fn apply_peer_settings(server: Server, settings: List[frames.Setting]) -> Bool!:
         ch.try_send(1)
     return true
 
+H2_TCHAR_LO := 288068722172624896
+H2_TCHAR_HI := 6341068274398134270
+
 # whether `b` is an RFC 9110 token character (tchar):
 # ! # $ % & ' * + - . ^ _ ` | ~ or DIGIT / ALPHA.
 fn is_tchar(b: Int) -> Bool:
-    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
-        return true
-    return b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+    if b >= 64:
+        if b < 128:
+            return bit_and(bit_shr(H2_TCHAR_HI, b - 64), 1) != 0
+        return false
+    return b >= 0 and bit_and(bit_shr(H2_TCHAR_LO, b), 1) != 0
 
 # RFC 9113 §8.2.1: regular HTTP/2 header names must be non-empty lowercase
 # tokens (no uppercase A-Z, no ':', no spaces, no CTLs).
 fn is_h2_header_name(name: String) -> Bool:
-    data := bytes.from_string_utf8(name)
-    if data.len() == 0:
+    n := name.len()
+    if n == 0:
         return false
-    for i in 0..data.len():
-        b := data[i]
+    mut i := 0
+    while i < n:
+        b := ord(name[i])
         if b >= 65 and b <= 90:
             return false
         if not is_tchar(b):
             return false
+        i += 1
     return true
 
 # RFC 9110 §9.1: :method must be a non-empty token (no spaces or CTLs so it
 # cannot split into method + path when bridged to HTTP/1.1).
 fn is_http_token(text: String) -> Bool:
-    data := bytes.from_string_utf8(text)
-    if data.len() == 0:
+    n := text.len()
+    if n == 0:
         return false
-    for i in 0..data.len():
-        if not is_tchar(data[i]):
+    mut i := 0
+    while i < n:
+        if not is_tchar(ord(text[i])):
             return false
+        i += 1
     return true
 
 # RFC 9113 §8.2.1: a field value must not contain NUL, CR, LF, or other CTLs
 # (HTAB is permitted).
 fn field_value_is_clean(text: String) -> Bool:
-    data := bytes.from_string_utf8(text)
-    for i in 0..data.len():
-        b := data[i]
+    n := text.len()
+    mut i := 0
+    while i < n:
+        b := ord(text[i])
         if (b < 32 and b != 9) or b == 127:
             return false
+        i += 1
     return true
 
 # pseudo-header values like :path and :authority must carry no whitespace or
 # CTLs so bridging `method + " " + path + " HTTP/1.1"` can never spoof the
 # request target or inject headers.
 fn pseudo_value_no_space_or_ctl(text: String) -> Bool:
-    data := bytes.from_string_utf8(text)
-    for i in 0..data.len():
-        b := data[i]
+    n := text.len()
+    mut i := 0
+    while i < n:
+        b := ord(text[i])
         if b <= 32 or b == 127:
             return false
+        i += 1
     return true
 
 # whether a decoded header name or value is free of the octets that MUST NOT
@@ -1358,11 +1415,13 @@ fn pseudo_value_no_space_or_ctl(text: String) -> Bool:
 # carrying one as malformed), so a request that contains one is refused before it
 # is ever assembled.
 fn field_text_is_clean(text: String) -> Bool:
-    data := bytes.from_string_utf8(text)
-    for i in 0..data.len():
-        b := data[i]
+    n := text.len()
+    mut i := 0
+    while i < n:
+        b := ord(text[i])
         if b == 0 or b == 10 or b == 13:
             return false
+        i += 1
     return true
 
 # validate a decoded HTTP/2 request header or trailer block against RFC 9113

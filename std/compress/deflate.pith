@@ -3,98 +3,141 @@
 #
 # a hash chain over 3-byte prefixes finds back-references (longest
 # match wins, up to 258 bytes within a 32k window); the token stream
-# encodes with the fixed huffman tables, so no tree serialization is
-# needed. dynamic huffman would shave a few more percent; the fixed
-# tables already give real compression that any inflate implementation
-# reads.
+# encodes with precomputed fixed huffman tables and batches output into
+# 64-bit words via ByteBuffer.write_word.
 import std.bits as bits
 import std.bytes as bytes
 
-## bit writer state: bits accumulate lsb-first into an output list.
+## bit writer state: kept for compatibility; internal encoding streams
+## directly into a ByteBuffer via a 64-bit bit accumulator.
 pub struct BitWriter:
     out: List[Int]
     acc: Int
     nbits: Int
 
-fn bw_write_bits(w: BitWriter, value: Int, n: Int):
-    w.acc = bits.bor(w.acc, bits.shl(value, w.nbits))
-    w.nbits = w.nbits + n
-    while w.nbits >= 8:
-        w.out.push(bits.band(w.acc, 255))
-        w.acc = bits.shr(w.acc, 8)
-        w.nbits = w.nbits - 8
-
-fn bw_flush(w: BitWriter):
-    if w.nbits > 0:
-        w.out.push(bits.band(w.acc, 255))
-        w.acc = 0
-        w.nbits = 0
-
 # huffman codes transmit most-significant-bit first; the writer is
-# lsb-first, so codes are stored pre-reversed
+# lsb-first, so codes are stored pre-reversed.
 fn reverse_bits(value: Int, n: Int) -> Int:
     mut v := value
     mut r := 0
     for i in 0..n:
-        r = bits.bor(bits.shl(r, 1), bits.band(v, 1))
-        v = bits.shr(v, 1)
+        r = bit_or(bit_shl(r, 1), bit_and(v, 1))
+        v = bit_shr(v, 1)
     return r
 
-fn write_literal(w: BitWriter, sym: Int):
-    if sym < 144:
-        bw_write_bits(w, reverse_bits(48 + sym, 8), 8)
-    elif sym < 256:
-        bw_write_bits(w, reverse_bits(400 + (sym - 144), 9), 9)
-    elif sym < 280:
-        bw_write_bits(w, reverse_bits(sym - 256, 7), 7)
-    else:
-        bw_write_bits(w, reverse_bits(192 + (sym - 280), 8), 8)
+fn build_fixed_lit_codes() -> List[Int]:
+    mut out: List[Int] := []
+    mut sym := 0
+    while sym < 288:
+        if sym < 144:
+            out.push(reverse_bits(48 + sym, 8))
+        elif sym < 256:
+            out.push(reverse_bits(400 + (sym - 144), 9))
+        elif sym < 280:
+            out.push(reverse_bits(sym - 256, 7))
+        else:
+            out.push(reverse_bits(192 + (sym - 280), 8))
+        sym += 1
+    return out
 
-fn length_symbol(length: Int) -> Int:
-    base := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-    mut sym := 28
-    while sym > 0 and base[sym] > length:
-        sym -= 1
-    return 257 + sym
+fn build_fixed_lit_lens() -> List[Int]:
+    mut out: List[Int] := []
+    mut sym := 0
+    while sym < 288:
+        if sym < 144:
+            out.push(8)
+        elif sym < 256:
+            out.push(9)
+        elif sym < 280:
+            out.push(7)
+        else:
+            out.push(8)
+        sym += 1
+    return out
 
-fn length_extra_bits(sym: Int) -> Int:
-    table := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
-    return table[sym - 257]
+fn build_dist_rev5() -> List[Int]:
+    mut out: List[Int] := []
+    mut sym := 0
+    while sym < 30:
+        out.push(reverse_bits(sym, 5))
+        sym += 1
+    return out
 
-fn length_symbol_base(sym: Int) -> Int:
-    base := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-    return base[sym - 257]
+LEN_BASE_TBL := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+LEN_EXTRA_TBL := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+DIST_BASE_TBL := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+DIST_EXTRA_TBL := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 
-fn distance_symbol(distance: Int) -> Int:
-    base := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
-    mut sym := 29
-    while sym > 0 and base[sym] > distance:
-        sym -= 1
-    return sym
+fn build_len_sym_tbl() -> List[Int]:
+    mut out: List[Int] := [0, 0, 0]
+    mut length := 3
+    while length <= 258:
+        mut sym := 28
+        while sym > 0 and LEN_BASE_TBL[sym] > length:
+            sym -= 1
+        out.push(257 + sym)
+        length += 1
+    return out
 
-fn distance_extra_bits(sym: Int) -> Int:
-    table := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
-    return table[sym]
+fn build_dist_sym_lo() -> List[Int]:
+    mut out: List[Int] := [0]
+    mut d := 1
+    while d <= 256:
+        mut sym := 15
+        while sym > 0 and DIST_BASE_TBL[sym] > d:
+            sym -= 1
+        out.push(sym)
+        d += 1
+    return out
 
-fn distance_symbol_base(sym: Int) -> Int:
-    base := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
-    return base[sym]
+fn build_dist_sym_hi() -> List[Int]:
+    mut out: List[Int] := []
+    mut idx := 0
+    while idx < 256:
+        d := idx * 128 + 1
+        mut sym := 29
+        while sym > 0 and DIST_BASE_TBL[sym] > d:
+            sym -= 1
+        out.push(sym)
+        idx += 1
+    return out
 
-fn write_match(w: BitWriter, length: Int, distance: Int):
-    lsym := length_symbol(length)
-    write_literal(w, lsym)
-    lextra := length_extra_bits(lsym)
-    if lextra > 0:
-        bw_write_bits(w, length - length_symbol_base(lsym), lextra)
-    dsym := distance_symbol(distance)
-    bw_write_bits(w, reverse_bits(dsym, 5), 5)
-    dextra := distance_extra_bits(dsym)
-    if dextra > 0:
-        bw_write_bits(w, distance - distance_symbol_base(dsym), dextra)
+FIXED_LIT_CODES := build_fixed_lit_codes()
+FIXED_LIT_LENS := build_fixed_lit_lens()
+DIST_REV5 := build_dist_rev5()
+LEN_SYM_TBL := build_len_sym_tbl()
+DIST_SYM_LO := build_dist_sym_lo()
+DIST_SYM_HI := build_dist_sym_hi()
 
-# hash a 3-byte prefix into one of the 32768 chain heads
-fn hash3(a: Int, b: Int, c: Int) -> Int:
-    return bits.band(a * 2654435 + b * 40503 + c * 809, 32767)
+# reusable per-thread hash table & 32K ring chain; epoch_base advances each
+# call so stale entries expire in O(1) without zeroing 32768 slots.
+struct DeflateScratch:
+    mut heads: List[Int]
+    mut chain: List[Int]
+    mut epoch_base: Int
+
+threadlocal mut deflate_scratch: DeflateScratch := DeflateScratch([], [], 1)
+
+fn ensure_deflate_scratch(s: DeflateScratch, n: Int) -> Int:
+    if s.heads.len() == 0:
+        mut i := 0
+        while i < 32768:
+            s.heads.push(0)
+            s.chain.push(0)
+            i += 1
+        s.epoch_base = 1
+        return 1
+    base := s.epoch_base
+    # guard against approaching 2^50 (practically never triggers)
+    if base > 1125899906842624 - n - 65536:
+        mut i := 0
+        while i < 32768:
+            s.heads[i] = 0
+            s.chain[i] = 0
+            i += 1
+        s.epoch_base = 1
+        return 1
+    return base
 
 # stored blocks cost 5 framing bytes per 65535-byte chunk — the
 # fallback for data fixed huffman would expand (full-range random
@@ -104,22 +147,18 @@ fn deflate_stored(data: Bytes) -> Bytes!:
     errdefer out.free()
     mut offset := 0
     mut wrote_any := false
-    while offset < data.len() or not wrote_any:
+    n := data.len()
+    while offset < n or not wrote_any:
         mut end := offset + 65535
-        if end > data.len():
-            end = data.len()
+        if end > n:
+            end = n
         chunk_len := end - offset
-        final_flag := if end == data.len(): 1 else: 0
-        out.write_byte(final_flag)!
-        out.write_byte(bits.band(chunk_len, 255))!
-        out.write_byte(bits.band(bits.shr(chunk_len, 8), 255))!
-        nlen := bits.band(bits.invert(chunk_len), 65535)
-        out.write_byte(bits.band(nlen, 255))!
-        out.write_byte(bits.band(bits.shr(nlen, 8), 255))!
-        mut i := offset
-        while i < end:
-            out.write_byte(bytes.get(data, i))!
-            i += 1
+        final_flag := if end == n: 1 else: 0
+        nlen := bit_and(bit_not(chunk_len), 65535)
+        hdr := bit_or(final_flag, bit_or(bit_shl(chunk_len, 8), bit_shl(nlen, 24)))
+        out.write_word(hdr, 5)
+        if chunk_len > 0:
+            out.write_range(data, offset, chunk_len)
         offset = end
         wrote_any = true
     return out.take_bytes()
@@ -133,71 +172,126 @@ pub fn deflate(data: Bytes) -> Bytes!:
     return packed
 
 fn deflate_huffman(data: Bytes) -> Bytes!:
-    w := BitWriter([], 0, 0)
-    # final block, fixed huffman
-    bw_write_bits(w, 1, 1)
-    bw_write_bits(w, 1, 2)
-
     n := data.len()
-    # hash heads and chains over 3-byte prefixes; -1 marks empty
-    mut heads: List[Int] := []
-    mut i := 0
-    while i < 32768:
-        heads.push(-1)
-        i += 1
-    mut chain: List[Int] := []
-    i = 0
-    while i < n:
-        chain.push(-1)
-        i += 1
+    mut cap_hint := n / 2 + 64
+    if cap_hint < 256:
+        cap_hint = 256
+    out := bytes.buffer_with_capacity(cap_hint)
+    errdefer out.free()
+
+    lit_codes := FIXED_LIT_CODES
+    lit_lens := FIXED_LIT_LENS
+    len_syms := LEN_SYM_TBL
+    len_base := LEN_BASE_TBL
+    len_extra := LEN_EXTRA_TBL
+    dist_lo := DIST_SYM_LO
+    dist_hi := DIST_SYM_HI
+    dist_base := DIST_BASE_TBL
+    dist_extra := DIST_EXTRA_TBL
+    dist_rev5 := DIST_REV5
+
+    # final block (1), fixed huffman (01 -> 1 in 2 bits): total 3 bits = 0b011 = 3
+    mut acc := 3
+    mut nbits := 3
+
+    base := ensure_deflate_scratch(deflate_scratch, n)
+    heads := deflate_scratch.heads
+    chain := deflate_scratch.chain
 
     mut pos := 0
     while pos < n:
         mut best_len := 0
         mut best_dist := 0
         if pos + 2 < n:
-            h := hash3(bytes.get(data, pos), bytes.get(data, pos + 1), bytes.get(data, pos + 2))
-            mut cand := heads[h]
+            w3 := bytes.read_word(data, pos, 3)
+            h := bit_and(bit_shr(w3 * 506832829, 17), 32767)
+            mut cand_tagged := heads[h]
+            chain[bit_and(pos, 32767)] = cand_tagged
+            heads[h] = pos + base
+
+            mut limit := n - pos
+            if limit > 258:
+                limit = 258
+            mut best_end_byte := data[pos]
             mut tries := 0
-            while cand >= 0 and tries < 32:
+            while cand_tagged >= base and tries < 16:
+                cand := cand_tagged - base
                 dist := pos - cand
-                if dist > 32768:
-                    cand = -1
-                else:
-                    mut match_len := 0
-                    limit := n - pos
-                    mut cap := 258
-                    if limit < cap:
-                        cap = limit
-                    while match_len < cap and bytes.get(data, cand + match_len) == bytes.get(data, pos + match_len):
-                        match_len += 1
-                    if match_len > best_len:
-                        best_len = match_len
+                if dist <= 0 or dist > 32768:
+                    break
+                # quick reject on best_len byte and 3-byte prefix before scanning
+                if (best_len == 0 or data[cand + best_len] == best_end_byte) and bytes.read_word(data, cand, 3) == w3:
+                    mut mlen := 3
+                    while mlen + 8 <= limit and bytes.read_word(data, cand + mlen, 8) == bytes.read_word(data, pos + mlen, 8):
+                        mlen += 8
+                    while mlen < limit and data[cand + mlen] == data[pos + mlen]:
+                        mlen += 1
+                    if mlen > best_len:
+                        best_len = mlen
                         best_dist = dist
-                    cand = chain[cand]
+                        if best_len >= 64 or best_len == limit:
+                            break
+                        best_end_byte = data[pos + best_len]
+                cand_tagged = chain[bit_and(cand, 32767)]
                 tries += 1
-            chain[pos] = heads[h]
-            heads[h] = pos
+
         if best_len >= 3:
-            write_match(w, best_len, best_dist)
-            # insert hash entries for the skipped positions so later
-            # matches can reference into this run
-            mut j := pos + 1
-            stop := pos + best_len
-            while j < stop and j + 2 < n:
-                hj := hash3(bytes.get(data, j), bytes.get(data, j + 1), bytes.get(data, j + 2))
-                chain[j] = heads[hj]
-                heads[hj] = j
-                j += 1
+            lsym := len_syms[best_len]
+            li := lsym - 257
+            acc = bit_or(acc, bit_shl(lit_codes[lsym], nbits))
+            nbits += lit_lens[lsym]
+            lex := len_extra[li]
+            if lex > 0:
+                acc = bit_or(acc, bit_shl(best_len - len_base[li], nbits))
+                nbits += lex
+            dsym := if best_dist <= 256: dist_lo[best_dist] else: dist_hi[bit_shr(best_dist - 1, 7)]
+            acc = bit_or(acc, bit_shl(dist_rev5[dsym], nbits))
+            nbits += 5
+            dex := dist_extra[dsym]
+            if dex > 0:
+                acc = bit_or(acc, bit_shl(best_dist - dist_base[dsym], nbits))
+                nbits += dex
+            if nbits >= 24:
+                out.write_word(acc, 3)
+                acc = bit_shr(acc, 24)
+                nbits -= 24
+                if nbits >= 24:
+                    out.write_word(acc, 3)
+                    acc = bit_shr(acc, 24)
+                    nbits -= 24
+
+            # insert hash entries for skipped positions (capped for long runs)
+            if best_len <= 24:
+                mut j := pos + 1
+                stop := pos + best_len
+                limit_j := n - 2
+                while j < stop and j < limit_j:
+                    wj := bytes.read_word(data, j, 3)
+                    hj := bit_and(bit_shr(wj * 506832829, 17), 32767)
+                    chain[bit_and(j, 32767)] = heads[hj]
+                    heads[hj] = j + base
+                    j += 1
             pos = pos + best_len
         else:
-            write_literal(w, bytes.get(data, pos))
+            sym := data[pos]
+            acc = bit_or(acc, bit_shl(lit_codes[sym], nbits))
+            nbits += lit_lens[sym]
+            if nbits >= 24:
+                out.write_word(acc, 3)
+                acc = bit_shr(acc, 24)
+                nbits -= 24
             pos += 1
 
-    write_literal(w, 256)
-    bw_flush(w)
-    buf := bytes.buffer_with_capacity(w.out.len())
-    errdefer buf.free()
-    for b in w.out:
-        buf.write_byte(b)!
-    return buf.take_bytes()
+    # advance epoch so next deflate call starts with an O(1)-cleared table
+    deflate_scratch.epoch_base = base + n + 32769
+
+    # end-of-block symbol (256)
+    acc = bit_or(acc, bit_shl(lit_codes[256], nbits))
+    nbits += lit_lens[256]
+    while nbits >= 8:
+        out.write_word(acc, 1)
+        acc = bit_shr(acc, 8)
+        nbits -= 8
+    if nbits > 0:
+        out.write_word(acc, 1)
+    return out.take_bytes()

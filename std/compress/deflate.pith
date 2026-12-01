@@ -260,7 +260,9 @@ fn deflate_huffman(data: Bytes) -> Bytes!:
                     acc = bit_shr(acc, 24)
                     nbits -= 24
 
-            # insert hash entries for skipped positions (capped for long runs)
+            # insert hash entries for skipped positions (capped for long runs;
+            # on long periodic matches, seed the single repeat anchor
+            # `pos + best_len - best_dist` so the next chunk stays at short dist)
             if best_len <= 24:
                 mut j := pos + 1
                 stop := pos + best_len
@@ -271,6 +273,13 @@ fn deflate_huffman(data: Bytes) -> Bytes!:
                     chain[bit_and(j, 32767)] = heads[hj]
                     heads[hj] = j + base
                     j += 1
+            elif best_dist < best_len:
+                anchor := pos + best_len - best_dist
+                if anchor > pos and anchor + 2 < n:
+                    wa := bytes.read_word(data, anchor, 3)
+                    ha := bit_and(bit_shr(wa * 506832829, 17), 32767)
+                    chain[bit_and(anchor, 32767)] = heads[ha]
+                    heads[ha] = anchor + base
             pos = pos + best_len
         else:
             sym := data[pos]

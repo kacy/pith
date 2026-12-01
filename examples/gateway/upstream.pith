@@ -29,10 +29,23 @@ pub struct Upstream:
     # 1 while the health check says this upstream is up.
     pub healthy: AtomicInt
 
+RR_STRIPES := 16
+
+mut next_rr_stripe := AtomicInt(0)
+threadlocal mut task_rr_stripe: Int := -1
+
+fn rr_stripe() -> Int:
+    s := task_rr_stripe
+    if s >= 0:
+        return s
+    chosen := bit_and(next_rr_stripe.fetch_add(1), RR_STRIPES - 1)
+    task_rr_stripe = chosen
+    return chosen
+
 pub struct Pool:
     pub route: String
     pub upstreams: List[Upstream]
-    next: AtomicInt
+    frozen rr_stripes: List[AtomicInt]
 
 # the pool of upstreams a route names.
 pub fn new_pool(route: config.Route) -> Pool!:
@@ -40,9 +53,10 @@ pub fn new_pool(route: config.Route) -> Pool!:
     for address in route.upstreams:
         parts := config.split_address(address)!
         upstreams.push(Upstream(address, parts.host, parts.port, parts.use_tls, resilience.circuit_breaker(route.breaker_failures, route.breaker_reset_ms), AtomicInt(1)))
-    return Pool(route.name, upstreams, AtomicInt(0))
-
-threadlocal mut task_rr_cursor: Int := -1
+    mut stripes: List[AtomicInt] := []
+    for i in 0..RR_STRIPES:
+        stripes.push(AtomicInt(0))
+    return Pool(route.name, upstreams, stripes)
 
 impl Pool:
     # the index of the upstream that takes the next attempt, or -1 when every
@@ -53,10 +67,17 @@ impl Pool:
     # report back, so the caller owes that upstream's breaker a result.
     fn pick(tried: List[Bool]) -> Int:
         n := self.upstreams.len()
-        if task_rr_cursor < 0:
-            task_rr_cursor = self.next.fetch_add(1)
-        start := task_rr_cursor
-        task_rr_cursor += 1
+        if n == 0:
+            return -1
+        if n == 1:
+            if tried[0]:
+                return -1
+            candidate := self.upstreams[0]
+            if candidate.healthy.load() == 1 and candidate.breaker.allow():
+                return 0
+            return -1
+        s := rr_stripe()
+        start := self.rr_stripes[s].fetch_add(1)
         for i in 0..n:
             index := (start + i) % n
             if tried[index]:
@@ -70,10 +91,17 @@ impl Pool:
     # per-request List[Bool] allocation on the hot path.
     fn pick_mask(tried_mask: Int) -> Int:
         n := self.upstreams.len()
-        if task_rr_cursor < 0:
-            task_rr_cursor = self.next.fetch_add(1)
-        start := task_rr_cursor
-        task_rr_cursor += 1
+        if n == 0:
+            return -1
+        if n == 1:
+            if bit_and(tried_mask, 1) != 0:
+                return -1
+            candidate := self.upstreams[0]
+            if candidate.healthy.load() == 1 and candidate.breaker.allow():
+                return 0
+            return -1
+        s := rr_stripe()
+        start := self.rr_stripes[s].fetch_add(1)
         for i in 0..n:
             index := (start + i) % n
             if bit_and(tried_mask, bit_shl(1, index)) != 0:

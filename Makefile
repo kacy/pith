@@ -1421,14 +1421,15 @@ verify-osthread-corpus-only:
 # values handed across a real thread), so those run again with PITH_GREEN=0 —
 # otherwise the flip would quietly stop testing the code they were written for.
 #
-# MEMCHECK_VALGRIND caps the stack valgrind records for each allocation at eight
-# frames. valgrind 3.25 cannot follow the link from a green task's root frame to
-# the stack that resumed it (corosensei describes that link with a cfa
-# expression): it steps to a bad frame, and the step after that reads unmapped
-# memory and kills valgrind itself. test_tls_server_config_release reaches that
-# frame within the default depth of twelve. the valgrind 3.22 on the ci runners
-# passes it at that depth. error reports keep eight frames.
-MEMCHECK_VALGRIND := valgrind --error-exitcode=99 --leak-check=no --errors-for-leak-kinds=none --num-callers=8 -q
+# MEMCHECK_VALGRIND disables allocation-time stack capture (--keep-stacktraces=none)
+# and caps error reports at eight frames. valgrind 3.25/3.26 cannot follow the
+# link from a green task's root frame to the stack that resumed it (corosensei
+# describes that link with a cfa expression): it steps to a bad frame, and the
+# step after that reads unmapped memory and kills valgrind itself. capturing a
+# trace on every malloc/free hits that frame whenever a green task's call stack
+# is <= 8 frames deep (as in test_tls_server_config_release and test_web_pages).
+# memcheck still checks every read, write, allocation, and free in full.
+MEMCHECK_VALGRIND := valgrind --error-exitcode=99 --leak-check=no --errors-for-leak-kinds=none --keep-stacktraces=none --num-callers=8 -q
 
 MEMCHECK_OSTHREAD_CASES := \
 	tests/cases/test_os_thread_spawn_reclaim tests/cases/test_await_ownership \

@@ -9,13 +9,12 @@ checks, the known limits, and how to report a problem.
 
 The compiler inserts every retain and release itself. A program that
 compiles never reads freed memory, frees a value twice, or writes past
-a buffer, including when several tasks run at once. Three cases fall
+a buffer, including when several tasks run at once. Two cases fall
 outside that guarantee:
 
 - A strong reference cycle with no `weak` edge leaks.
 - Some runtime errors stop the process, such as an index out of range
   outside a `T!` function or a stack overflow.
-- A channel send that races a close can lose its value.
 
 The compiler refuses programs that would share mutable state between
 tasks, or reach runtime memory they do not own:
@@ -85,13 +84,14 @@ or fails with its diagnostic.
 
 ## Runtime failures in servers
 
-A runtime error inside an HTTP or gRPC handler fails that one request,
-and the server keeps running. HTTP returns 500 and gRPC returns
-`INTERNAL`. This covers an index out of range, a missing map key,
-division by zero, integer overflow and `.value()` on `none`. Two cases
-still end the process: a stack overflow, and a runtime error inside a
-task the handler spawned. See
-[docs/failure_isolation.md](docs/failure_isolation.md).
+A runtime error inside an HTTP or gRPC handler, a streamed response
+producer, a connection takeover (such as a WebSocket loop), or a TLS
+handshake callback fails only that request or connection, and the server
+keeps running. HTTP returns 500 and gRPC returns `INTERNAL`. This covers
+an index out of range, a missing map key, division by zero, integer
+overflow and `.value()` on `none`. Two cases still end the process: a
+stack overflow, and a runtime error inside a task the handler spawned.
+See [docs/failure_isolation.md](docs/failure_isolation.md).
 
 ## Standard library defaults
 

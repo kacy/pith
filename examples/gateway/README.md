@@ -1,9 +1,9 @@
 # API gateway
 
-An API gateway in about 1,135 lines of Pith, with no dependencies, that builds
-to one self-contained native binary (statically linking the Pith runtime against
-system libc). The TLS, HTTP/2, gRPC, JWT and metrics code it runs on is all
-standard library code that you can read.
+An API gateway in about 1,015 lines of Pith (excluding comments and blank lines),
+with no dependencies, that builds to one self-contained native binary (statically
+linking the Pith runtime against system libc). The TLS, HTTP/2, gRPC, JWT and
+metrics code it runs on is all standard library code that you can read.
 
 ```
 pith build examples/gateway/main.pith -o gateway

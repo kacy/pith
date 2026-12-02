@@ -69,13 +69,13 @@ lower layer needs to invoke expression lowering:
 ### 3. Rust Cranelift backend & CLI (`cranelift/codegen/`, `cranelift/cli/`)
 
 - **Shared contract modules**: `cranelift/codegen/src/ir_symbols.rs` (all `__*` IR naming conventions), `cranelift/codegen/src/options.rs` (centralized `PITH_*` env knobs), `cranelift/codegen/src/runtime_imports.rs` & `runtime_ownership.rs` (generated from `cranelift/runtime-abi/*.txt` with O(log N) binary lookup)
-- **IR consumer (`cranelift/codegen/src/ir_consumer/`)**: `ir.rs` (text IR parser & structural validator), `module.rs` (reachability pruning, data/func declarations, startup prologue), `lower/{mod,calls,memory}.rs`, `arith.rs`, `dce.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list}.rs`, `passes/{mod,nonneg,scans,string_fusion}.rs`, `post_passes/{mod,loop_hoist}.rs`, `instrumentation.rs`
+- **IR consumer (`cranelift/codegen/src/ir_consumer/`)**: `ir.rs` (text IR parser & structural validator), `module.rs` (reachability pruning, data/func declarations, startup prologue), `lower/{mod,calls,memory}.rs`, `arith.rs`, `dce.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans,string_fusion}.rs`, `post_passes/{mod,loop_hoist,stack_slot_elim}.rs`, `instrumentation.rs`
 - **Static count checker (`cranelift/codegen/src/count_check/`)**: `ir.rs`, `cfg.rs`, `domain.rs`, `balance/{mod,canon,transfer}.rs`, `loop_borrows.rs`, `untagged_stores.rs`
 - **Native CLI (`cranelift/cli/src/`)**: `main.rs`, `args.rs`, `commands.rs`, `driver.rs` (`ir_driver` discovery, ABI staleness & bootstrap seed handling), `pipeline.rs` (object emission & linking), `toolchain.rs`, `temp_run.rs`
 
 ### 4. Rust runtime & ABI (`cranelift/runtime/`, `cranelift/runtime-abi/`)
 
-- **ABI single source of truth**: `cranelift/runtime/src/abi.rs` (header layouts, magic values, `ListTypeTag`, `PithByteBuffer` layout — imported directly by `pith-codegen`), `cranelift/runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `cranelift/runtime-abi/runtime_functions.txt`, `cranelift/runtime-abi/runtime_ownership.txt`
+- **ABI single source of truth**: `cranelift/runtime/src/abi.rs` (header layouts, magic values, `ListTypeTag`, and `PithByteBuffer` layout, imported directly by `pith-codegen`), `cranelift/runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `cranelift/runtime-abi/runtime_functions.txt`, `cranelift/runtime-abi/runtime_ownership.txt`
 - **Core memory, RC & values**: `runtime_core/` (`struct_rc.rs`, `struct_weak.rs`, `pool.rs`, `closure.rs`, `cstring.rs`, `cstring_ops.rs`, `primitives.rs`, `tls.rs`), `cycle/` (concurrent cycle collector & tracer table), `share.rs`, `strings/`, `bytes/`, `json/`
 - **Collections**: `collections/` (`list/`, `map/`, `set/`, `key.rs`)
 - **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel/`, `task.rs`, `mutex.rs`, `semaphore.rs`, `waitgroup.rs`, `atomic_int.rs`, `blocking.rs`, `scheduler.rs`), `netpoll/`, `network/`, `host_fs/`, `fdio/`, `process/`, `crypto.rs`, `encoding.rs`, `zstd_codec.rs`, `loom_models/`

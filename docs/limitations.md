@@ -49,9 +49,9 @@ out of date, and a fix to it is welcome.
   optional map *value* is allowed.
 - **Some runtime errors stop the process**. `xs[i]` and `xs[i] = v` out of
   range, `m[k]` on a missing key and `.value()` on a `none` print
-  `pith runtime error: ...` and exit, except inside a `T!` function, where
-  they propagate as an error. Division by zero and integer overflow exit in
-  either case.
+  `pith runtime error: ...` and exit, except inside a `T!` or `T!String`
+  function, where they propagate as an error. Division by zero and integer
+  overflow exit in either case.
   `xs.get(i)` and `m.get(k)` return an optional, and `if let`, `match` and
   `unwrap_or` handle a `none` without stopping.
 
@@ -221,10 +221,10 @@ out of date, and a fix to it is welcome.
   module's structs as E306. An experimental cycle collector runs behind
   `PITH_CYCLE_GC=1`, off by default, with `std.concurrent.gc_collect()` to force
   a pass.
-- **Closing a channel can race a send**. A send that passes its closed check
-  as another task closes the channel can enqueue a value nobody reads, and the
-  send reports success. A channel costs about 448 bytes plus 16 bytes per
-  buffered slot (rounded up to a power of two) for as long as it lives.
+- **Channels allocate their buffer eagerly**. A channel costs about 448 bytes
+  plus 16 bytes per buffered slot (rounded up to a power of two) for as long as
+  it lives. Closing seals the ring atomically so every accepted send is still
+  drained before `recv` returns `none`.
 
 ## Concurrency
 

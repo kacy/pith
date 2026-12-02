@@ -607,8 +607,8 @@ green backend cut internal context switches from about five per gRPC call to
 well under one and raised throughput on a two-core box (see the gRPC section
 of `docs/performance.md`). On the channel fan-out benchmark, eight tasks
 trading a million messages through one bounded channel, it runs well ahead of
-the OS-thread backend, and at 40 ms median it is ahead of Go (49 ms) on the
-2026-11-12 suite run. See the headline table in `docs/performance.md`. It does
+the OS-thread backend, and at 39 ms median it is ahead of Go (49 ms) on the
+2026-12-01/02 suite run. See the headline table in `docs/performance.md`. It does
 the least for tasks that are already CPU-bound and rarely wait, since those
 never hit the handoffs green makes cheap.
 

@@ -8,12 +8,11 @@ of them being broken somewhere.
 ## What is guaranteed
 
 A program that compiles never reads freed memory, frees a value twice, or
-writes past a buffer, including when several tasks run at once. Three
+writes past a buffer, including when several tasks run at once. Two
 things fall outside that guarantee: a strong cycle with no `weak` edge
-leaks, some runtime errors (an index out of range outside a `T!`
-function, a stack overflow) stop the process, and a send that races a
-channel close can lose its value. The rules the compiler enforces on
-values that tasks share are listed in docs/concurrency.md.
+leaks, and some runtime errors (an index out of range outside a `T!`
+function, a stack overflow) stop the process. The rules the compiler
+enforces on values that tasks share are listed in docs/concurrency.md.
 
 ## The model
 

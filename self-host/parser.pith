@@ -1731,8 +1731,12 @@ fn parse_statement() -> Int:
 # the sole child. the emitter re-emits it at each scope-exit edge, so the
 # node itself carries no extra state.
 fn parse_defer_stmt() -> Int:
+    if not enter_nesting():
+        advance_token()
+        return add_leaf_with_position("error", "max recursion_depth exceeded")
     advance_token()
     inner := parse_statement()
+    recursion_depth -= 1
     mut children: List[Int] := [inner]
     return add_node_with_position("defer", "", children)
 
@@ -1758,8 +1762,12 @@ fn parse_locked_stmt() -> Int:
 # the error-exit edges (fail / `!`-propagation), never on a normal return or
 # fall-through. the node carries the inner statement as its sole child.
 fn parse_errdefer_stmt() -> Int:
+    if not enter_nesting():
+        advance_token()
+        return add_leaf_with_position("error", "max recursion_depth exceeded")
     advance_token()
     inner := parse_statement()
+    recursion_depth -= 1
     mut children: List[Int] := [inner]
     return add_node_with_position("errdefer", "", children)
 

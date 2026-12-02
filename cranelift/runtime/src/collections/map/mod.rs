@@ -5,7 +5,7 @@
 //! an owned one.
 
 pub use crate::collections::key::{KeyFlavor as KeyType, KeyRef, OwnedKey as MapKey};
-use crate::collections::key::require_flavor;
+use crate::collections::key::flavor_mismatch_exit;
 use crate::collections::list::{element_tag_from_code, retain_element, ListTypeTag};
 use crate::handle_registry;
 use hashbrown::hash_map::EntryRef;
@@ -31,7 +31,9 @@ pub use views::*;
 
 #[inline(always)]
 pub(super) fn require_key_flavor(actual: KeyType, wanted: KeyType, entry: &str) {
-    require_flavor("map", "keys", actual, wanted, entry);
+    if actual != wanted {
+        flavor_mismatch_exit("map", "keys", actual, wanted, entry);
+    }
 }
 
 /// FFI-compatible map handle
@@ -243,6 +245,37 @@ impl MapImpl {
 
     pub(super) fn uses_int_values8(&self) -> bool {
         self.int_values8.is_some()
+    }
+
+    /// Enforce strict key flavor on a mutating op, allowing an empty default
+    /// (`KeyType::String`, `len() == 0`) map to adopt `KeyType::Int` (and its
+    /// `int_values8` fast path) on its first integer-key write.
+    #[inline(always)]
+    pub(super) fn adopt_or_require_key_flavor(&mut self, wanted: KeyType, entry: &str) {
+        if self.key_type == wanted {
+            return;
+        }
+        if self.key_type == KeyType::String && wanted == KeyType::Int && self.len() == 0 {
+            self.key_type = KeyType::Int;
+            if self.val_size == 8 && self.int_values8.is_none() {
+                self.int_values8 = Some(HashMap::new());
+            }
+            return;
+        }
+        flavor_mismatch_exit("map", "keys", self.key_type, wanted, entry);
+    }
+
+    /// Enforce strict key flavor on a read/remove op, tolerating an empty
+    /// default (`KeyType::String`, `len() == 0`) map probed with an `Int` key.
+    #[inline(always)]
+    pub(super) fn require_key_flavor_read(&self, wanted: KeyType, entry: &str) {
+        if self.key_type == wanted {
+            return;
+        }
+        if self.key_type == KeyType::String && wanted == KeyType::Int && self.len() == 0 {
+            return;
+        }
+        flavor_mismatch_exit("map", "keys", self.key_type, wanted, entry);
     }
 
     pub(super) fn insert_int_value(&mut self, key: i64, value: i64) -> Option<i64> {

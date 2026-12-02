@@ -22,14 +22,20 @@ use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
 use self::list::{
     inline_list_get_value, inline_list_get_value_strict, inline_list_len, inline_list_set_value,
 };
-use self::structs::{inline_struct_release, inline_struct_retain, inline_struct_set_dtor};
+use self::structs::{
+    inline_struct_release, inline_struct_retain, inline_struct_set_dtor, ptr_is_struct_addressable,
+    switches_allow_local_fast,
+};
 use super::arith::{emit_int_fit, iconst_of};
 use super::instrumentation::runtime_func_ref;
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::{FuncRef, Function};
+use cranelift::codegen::ir::{Endianness, FuncRef, Function};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_runtime::abi::CSTRING_HEADER_SIZE;
+use pith_runtime::abi::{
+    CSTRING_HEADER_SIZE, STRUCT_DEAD_MASK, STRUCT_FLAGS_FROM_DATA, STRUCT_MAGIC,
+    STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, SWITCH_STRUCT_RETAIN_FAST_MASK,
+};
 use std::collections::{HashMap, HashSet};
 
 pub(super) use self::cfg::jump_with_i64_arg;
@@ -100,6 +106,7 @@ pub(super) fn inline_runtime_call(
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
     runtime_switches: Option<DataId>,
+    invalid_sentinel: Option<DataId>,
     fname: &str,
     retkind: &str,
     args: &[Value],
@@ -126,9 +133,6 @@ pub(super) fn inline_runtime_call(
             return Ok(Some(builder.ins().iconst(types::I64, 0)));
         }
     }
-    let mut runtime_ref = |builder: &mut FunctionBuilder<'_>, name: &str| {
-        runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, name)
-    };
     let value = match (fname, args.len()) {
         (
             "pith_list_set_value"
@@ -139,42 +143,107 @@ pub(super) fn inline_runtime_call(
             | "pith_list_set_scalar_strict",
             3,
         ) => {
-            let fallback = runtime_ref(builder, fname)?;
-            let anchor = runtime_ref(builder, "pith_list_len")?;
-            inline_list_set_value(builder, args[0], args[1], args[2], fallback, anchor);
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_list_set_value(codegen, builder, sentinel, args[0], args[1], args[2], fallback);
             builder.ins().iconst(types::I64, 0)
         }
         ("pith_list_get_value_strict", 2)
             if retkind != "result_int" && retkind != "result_bool" =>
         {
-            let fallback = runtime_ref(builder, "pith_list_get_value_strict")?;
-            let anchor = runtime_ref(builder, "pith_list_len")?;
-            inline_list_get_value_strict(builder, args[0], args[1], fallback, anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_list_get_value_strict",
+            )?;
+            inline_list_get_value_strict(codegen, builder, sentinel, args[0], args[1], fallback)
         }
-        // Field-store write barrier: only a holder already marked shared needs the call.
+        // Field-store write barrier: validate handle addressability + magic,
+        // then only call into the runtime when the holder is already shared.
         ("pith_share_into", 3) => {
-            let fallback = runtime_ref(builder, "pith_share_into")?;
-            let shared = struct_shared_mark(builder, args[0]);
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_share_into",
+            )?;
+            let addressable = ptr_is_struct_addressable(builder, args[0]);
+            let check_hdr = builder.create_block();
             let call_block = builder.create_block();
             let done = builder.create_block();
             builder.set_cold_block(call_block);
-            builder.ins().brif(shared, call_block, &[], done, &[]);
+            builder.ins().brif(addressable, check_hdr, &[], done, &[]);
+            builder.switch_to_block(check_hdr);
+            let magic = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
+            let magic_ok = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+            let shared = struct_shared_mark(builder, args[0]);
+            let is_shared = builder.ins().icmp_imm(IntCC::NotEqual, shared, 0);
+            let needs_call = builder.ins().band(magic_ok, is_shared);
+            builder.ins().brif(needs_call, call_block, &[], done, &[]);
             builder.switch_to_block(call_block);
             builder.ins().call(fallback, &[args[0], args[1], args[2]]);
             builder.ins().jump(done, &[]);
             builder.switch_to_block(done);
             builder.ins().iconst(types::I64, 0)
         }
-        // Weak field load/store take striped locks only when the holder is shared.
+        // Weak field load/store take striped locks when shared or when
+        // diagnostic/RC_CHECK hooks are enabled via PITH_RUNTIME_SWITCHES.
         ("pith_struct_weak_load_field", 2) => {
-            let locked = runtime_ref(builder, fname)?;
-            let upgrade = runtime_ref(builder, "pith_struct_weak_upgrade")?;
-            let shared = struct_shared_mark(builder, args[0]);
+            let Some(switches_data) = runtime_switches else {
+                return Ok(None);
+            };
+            let locked =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            let upgrade = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_struct_weak_upgrade",
+            )?;
+            let addressable = ptr_is_struct_addressable(builder, args[0]);
+            let switches_ok = switches_allow_local_fast(
+                codegen,
+                builder,
+                switches_data,
+                SWITCH_STRUCT_RETAIN_FAST_MASK,
+            );
+            let pre_ok = builder.ins().band(addressable, switches_ok);
+            let check_hdr = builder.create_block();
             let local = builder.create_block();
             let slow = builder.create_block();
             let done = builder.create_block();
             builder.append_block_param(done, types::I64);
-            builder.ins().brif(shared, slow, &[], local, &[]);
+            builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
+            builder.switch_to_block(check_hdr);
+            let magic = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
+            let magic_ok = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+            let flags = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_FLAGS_FROM_DATA);
+            let bad_flags = builder
+                .ins()
+                .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+            let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
+            let hdr_ok = builder.ins().band(magic_ok, local_alive);
+            builder.ins().brif(hdr_ok, local, &[], slow, &[]);
             builder.switch_to_block(local);
             let slot = builder.ins().iadd(args[0], args[1]);
             let target = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
@@ -184,14 +253,48 @@ pub(super) fn inline_runtime_call(
             join_with_fallback_call(builder, slow, done, locked, &[args[0], args[1]])
         }
         ("pith_struct_weak_store_field", 3) => {
-            let locked = runtime_ref(builder, fname)?;
-            let release = runtime_ref(builder, "pith_struct_weak_release")?;
-            let shared = struct_shared_mark(builder, args[0]);
+            let Some(switches_data) = runtime_switches else {
+                return Ok(None);
+            };
+            let locked =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            let release = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_struct_weak_release",
+            )?;
+            let addressable = ptr_is_struct_addressable(builder, args[0]);
+            let switches_ok = switches_allow_local_fast(
+                codegen,
+                builder,
+                switches_data,
+                SWITCH_STRUCT_RETAIN_FAST_MASK,
+            );
+            let pre_ok = builder.ins().band(addressable, switches_ok);
+            let check_hdr = builder.create_block();
             let local = builder.create_block();
             let slow = builder.create_block();
             let done = builder.create_block();
             builder.set_cold_block(slow);
-            builder.ins().brif(shared, slow, &[], local, &[]);
+            builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
+            builder.switch_to_block(check_hdr);
+            let magic = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
+            let magic_ok = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+            let flags = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_FLAGS_FROM_DATA);
+            let bad_flags = builder
+                .ins()
+                .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+            let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
+            let hdr_ok = builder.ins().band(magic_ok, local_alive);
+            builder.ins().brif(hdr_ok, local, &[], slow, &[]);
             builder.switch_to_block(local);
             let slot = builder.ins().iadd(args[0], args[1]);
             let old = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
@@ -205,33 +308,59 @@ pub(super) fn inline_runtime_call(
             builder.ins().iconst(types::I64, 0)
         }
         ("pith_closure_get_env", 2) => {
-            let fallback = runtime_ref(builder, "pith_closure_get_env")?;
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_closure_get_env",
+            )?;
             inline_closure_get_env(builder, args[0], args[1], fallback)
         }
         ("pith_closure_set_env", 3) => {
-            let fallback = runtime_ref(builder, "pith_closure_set_env")?;
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_closure_set_env",
+            )?;
             inline_closure_set_env(builder, args[0], args[1], args[2], fallback);
             builder.ins().iconst(types::I64, 0)
         }
         ("bytes_get", 2) => {
-            let anchor = runtime_ref(builder, "bytes_read_word")?;
-            inline_bytes_get(builder, args[0], args[1], anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            inline_bytes_get(codegen, builder, sentinel, args[0], args[1])
         }
         ("bytes_get_strict", 2) => {
-            let fallback = runtime_ref(builder, "bytes_get_strict")?;
-            let anchor = runtime_ref(builder, "bytes_read_word")?;
-            inline_bytes_get_strict(builder, args[0], args[1], fallback, anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "bytes_get_strict",
+            )?;
+            inline_bytes_get_strict(codegen, builder, sentinel, args[0], args[1], fallback)
         }
         ("pith_bytes_data_ptr", 1) => {
-            let fallback = runtime_ref(builder, fname)?;
-            let anchor = runtime_ref(builder, "bytes_read_word")?;
-            inline_bytes_field(builder, args[0], false, fallback, anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_bytes_field(codegen, builder, sentinel, args[0], false, fallback)
         }
         ("pith_store_u64", 3) => {
             let addr = builder.ins().iadd(args[0], args[1]);
-            builder
-                .ins()
-                .store(MemFlags::new().with_notrap(), args[2], addr, 0);
+            let flags = MemFlags::new()
+                .with_notrap()
+                .with_endianness(Endianness::Little);
+            builder.ins().store(flags, args[2], addr, 0);
             builder.ins().iconst(types::I64, 0)
         }
         ("pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64", 2) => {
@@ -242,9 +371,10 @@ pub(super) fn inline_runtime_call(
                 _ => types::I64,
             };
             let addr = builder.ins().iadd(args[0], args[1]);
-            let word = builder
-                .ins()
-                .load(ty, MemFlags::new().with_notrap(), addr, 0);
+            let flags = MemFlags::new()
+                .with_notrap()
+                .with_endianness(Endianness::Little);
+            let word = builder.ins().load(ty, flags, addr, 0);
             if ty == types::I64 {
                 word
             } else {
@@ -252,26 +382,51 @@ pub(super) fn inline_runtime_call(
             }
         }
         ("bytes_read_word", 3) => {
-            let fallback = runtime_ref(builder, "bytes_read_word")?;
-            inline_bytes_read_word(builder, args[0], args[1], args[2], fallback)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "bytes_read_word",
+            )?;
+            inline_bytes_read_word(codegen, builder, sentinel, args[0], args[1], args[2], fallback)
         }
         ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => {
-            let fallback = runtime_ref(builder, "byte_buffer_write_word")?;
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "byte_buffer_write_word",
+            )?;
             inline_byte_buffer_write_word(builder, args[0], args[1], args[2], fallback)
         }
         ("byte_at" | "pith_cstring_byte_at", 2) => {
-            let fallback = runtime_ref(builder, "byte_at")?;
-            let anchor = runtime_ref(builder, "string_len")?;
-            inline_cstring_byte_at(builder, args[0], args[1], fallback, anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "byte_at")?;
+            inline_cstring_byte_at(codegen, builder, sentinel, args[0], args[1], fallback)
         }
         ("bytes_len", 1) => {
-            let fallback = runtime_ref(builder, fname)?;
-            let anchor = runtime_ref(builder, "bytes_read_word")?;
-            inline_bytes_field(builder, args[0], true, fallback, anchor)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_bytes_field(codegen, builder, sentinel, args[0], true, fallback)
         }
         ("pith_list_len", 1) => {
-            let fallback = runtime_ref(builder, fname)?;
-            inline_list_len(builder, args[0], fallback)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
+            inline_list_len(codegen, builder, sentinel, args[0], fallback)
         }
         ("Int8", 1) => emit_int_fit(builder, args[0], i8::MIN as i64, i8::MAX as i64),
         ("Int16", 1) => emit_int_fit(builder, args[0], i16::MIN as i64, i16::MAX as i64),
@@ -306,17 +461,24 @@ pub(super) fn inline_runtime_call(
             builder.ins().uextend(types::I64, low)
         }
         ("string_len" | "pith_cstring_len", 1) => {
-            let fallback = runtime_ref(builder, "string_len")?;
-            inline_cstring_len(builder, args[0], fallback)
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "string_len")?;
+            inline_cstring_len(codegen, builder, sentinel, args[0], fallback)
         }
         ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {
-            let anchor = runtime_ref(builder, "pith_list_len")?;
+            let Some(sentinel) = invalid_sentinel else {
+                return Ok(None);
+            };
             inline_list_get_value(
+                codegen,
                 builder,
+                sentinel,
                 args[0],
                 args[1],
                 fname == "pith_list_get_value",
-                anchor,
             )
         }
         _ => return Ok(None),

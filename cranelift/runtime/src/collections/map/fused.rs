@@ -207,6 +207,7 @@ pub unsafe extern "C" fn pith_map_upsert_add_cstr(
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_upsert_add_ikey(map_handle: i64, key: i64, delta: i64) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
+        impl_ref.require_key_flavor_read(KeyType::Int, "map_upsert_add_ikey");
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
         if impl_ref.val_is_heap() {
             fused_heap_value_exit();
@@ -306,6 +307,7 @@ pub unsafe extern "C" fn pith_map_try_upsert_add_ikey(
     delta: i64,
 ) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
+        impl_ref.require_key_flavor_read(KeyType::Int, "map_try_upsert_add_ikey");
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
         if impl_ref.val_is_heap() {
             fused_heap_value_exit();
@@ -406,6 +408,7 @@ pub unsafe extern "C" fn pith_map_add_or_insert_ikey(
     init: i64,
 ) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
+        impl_ref.adopt_or_require_key_flavor(KeyType::Int, "map_add_or_insert_ikey");
         crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
         if impl_ref.val_is_heap() {
             fused_heap_value_exit();

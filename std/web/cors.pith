@@ -138,7 +138,8 @@ fn joined(values: List[String]) -> String:
 # handed to the next origin that asks, which is a cache poisoning bug rather
 # than a cors one, so the merge matters.
 fn vary_with(resp: http.HttpResponse, name: String) -> http.HttpResponse:
-    existing := resp.header_value(VARY)
+    existing_values := resp.header_values(VARY)
+    existing := joined(existing_values)
     if existing.len() == 0:
         return resp.header(VARY, name)
     for part in existing.split(","):
@@ -346,3 +347,21 @@ test "an origin is matched whole, not by prefix or suffix":
         case("another port", "https://app.example.com:8443"),
         case("a subdomain", "https://sub.app.example.com"),
 ], fn(spoofed: String) => guard(ok_handler, cross_origin("GET", spoofed)).header_value(ALLOW_ORIGIN) == "")
+
+test "cors preserves multiple Vary fields from raw_headers alongside Origin":
+    guard := middleware(origins(["https://app.example.com"]))
+    relayed := http.HttpResponse(
+        200,
+        "text/plain",
+        {},
+        bytes.from_string_utf8("ok"),
+        [],
+        {},
+        [http.HeaderField("Vary", "Cookie"), http.HeaderField("Vary", "Accept-Encoding"), http.HeaderField("X-Upstream", "yes")]
+    )
+    resp := guard(fn(req: web.Request) => relayed, cross_origin("GET", "https://app.example.com"))
+    vary := resp.header_value(VARY)
+    assert(vary.contains("Cookie"))
+    assert(vary.contains("Accept-Encoding"))
+    assert(vary.contains("Origin"))
+    assert_eq(resp.header_value("X-Upstream"), "yes")

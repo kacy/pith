@@ -151,8 +151,16 @@ fn parse_alt(c: Compiler):
         c.pos += 1
         # close the previous branch with a jmp-to-end placeholder
         jmp_slots.push(c_emit(c, OP_JMP, -1, 0))
+        if c.insts.len() + jmp_slots.len() > MAX_PROGRAM_LEN:
+            c_fail(c, TOO_LARGE)
+            return
         branch_starts.push(c.insts.len())
         parse_concat(c)
+    if c.error != "":
+        return
+    if c.insts.len() + branch_starts.len() > MAX_PROGRAM_LEN:
+        c_fail(c, TOO_LARGE)
+        return
     # the branches were emitted one after another with no splits between
     # them. insert them now: before each branch except the last, a split
     # offers "this branch or the next one". the splits go in last to
@@ -667,9 +675,9 @@ fn build_class_bits(classes: List[ClassDef]) -> List[Int]:
 
 # find the longest contiguous run of ASCII OP_CHAR instructions on the
 # mandatory backbone (visited by every path from pc 0 to OP_MATCH).
-fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int]) -> String:
+fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: Int) -> String:
     n := ops.len()
-    mut pc := 0
+    mut pc := start_pc
     mut best := ""
     mut cur := ""
     mut steps := 0
@@ -931,10 +939,16 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         probe_end += 1
     prefix_exact := prefix_bytes.len() > 0 and probe_end < n_insts and ops[probe_end] == OP_MATCH and not has_eol
 
-    # extract required inner literal when there is no literal prefix
+    # extract required literal: longest literal starting after the prefix when
+    # a prefix exists (catching trailing literals like `b` in `a+b` or ` HTTP`
+    # in `GET .* HTTP`), otherwise longest required literal anywhere.
     mut req_lit := ""
     if prefix_lit.len() == 0:
-        req_lit = extract_req_literal(ops, ia, ib)
+        req_lit = extract_req_literal(ops, ia, ib, 0)
+    elif not prefix_exact:
+        req_lit = extract_req_literal(ops, ia, ib, pref_pc)
+        if req_lit == prefix_lit:
+            req_lit = ""
 
     # precompute entry_pcs for the Pike VM fallback
     mut entry_pcs_cache: List[Int] := []
@@ -1173,8 +1187,8 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
                     cls += 1
                 si += 1
 
-            # 4. Reverse Anchored DFA (only needed when prefix_lit == "")
-            if dfa_ok and prefix_lit.len() == 0:
+            # 4. Reverse Anchored DFA (needed whenever the unanchored fallback may run)
+            if dfa_ok and not prefix_exact:
                 mut entry_mask := 0
                 mut li := 0
                 while li < init_leaves.len():
@@ -1540,6 +1554,43 @@ fn find_prefix_from(re: Regex, input: String, start_at: Int) -> Int:
         pos += 1
     return -1
 
+# run the anchored leftmost-first DFA starting at `pos0` in state `init_state`,
+# stopping early if more than `max_steps` bytes are scanned without terminating.
+# returns match stop offset (>= 0), -1 if definitively dead, or -2 if budget exhausted.
+# records bytes scanned in `regex_scratch.scan_end`.
+fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, max_steps: Int) -> Int:
+    n := input.len()
+    nc := re.num_classes
+    bc := re.byte_class
+    trans := re.anch_trans
+    acc := re.anch_accept
+    mut s := init_state
+    mut last_end := -1
+    if s == 0:
+        regex_scratch.scan_end = 0
+        return -1
+    a0 := acc[s]
+    if a0 == 1 or (a0 == 2 and pos0 == n):
+        last_end = pos0
+    mut limit := pos0 + max_steps
+    if limit > n:
+        limit = n
+    mut pos := pos0
+    while pos < limit:
+        s = trans[s * nc + bc[ord(input[pos])]]
+        if s == 0:
+            regex_scratch.scan_end = pos - pos0 + 1
+            return last_end
+        pos += 1
+        a := acc[s]
+        if a == 1 or (a == 2 and pos == n):
+            last_end = pos
+    regex_scratch.scan_end = pos - pos0
+    if pos < n:
+        # still alive past step budget: let caller fall back to linear unanchored DFA
+        return -2
+    return last_end
+
 # find leftmost-first span at or after `start_at` using prefilter + DFA.
 # returns packed (start << 32) | stop, or -1 if no match.
 # records the furthest scanned position in threadlocal regex_scratch.scan_end.
@@ -1555,10 +1606,17 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             return -1
         return pack_span(0, stop)
 
-    # prefix-literal accelerated path: jump straight to prefix, then run anchored DFA
+    # prefix-literal accelerated path: jump straight to prefix, then run a
+    # step-budgeted anchored DFA probe. if a probe stays alive past 64 bytes or
+    # cumulative failed probe steps exceed 4x input advance, fall back to the
+    # single-pass linear unanchored DFA so pathological inputs like `a+b` on
+    # `"a".repeat(N)` stay strictly O(N).
+    mut dfa_start := start_at
     if re.prefix_bytes.len() > 0:
         plen := re.prefix_bytes.len()
         mut pos := start_at
+        mut total_probe_steps := 0
+        mut fallback := false
         while pos <= n:
             hit := find_prefix_from(re, input, pos)
             if hit < 0:
@@ -1566,12 +1624,23 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             if re.prefix_exact:
                 regex_scratch.scan_end = hit + plen
                 return pack_span(hit, hit + plen)
-            stop := dfa_anch_run(re, input, hit + plen, re.prefix_after_state)
+            stop := dfa_anch_run_budgeted(re, input, hit + plen, re.prefix_after_state, 64)
+            steps := regex_scratch.scan_end
             if stop >= 0:
                 regex_scratch.scan_end = stop
                 return pack_span(hit, stop)
+            if stop == -2:
+                dfa_start = hit
+                fallback = true
+                break
+            total_probe_steps += steps + 1
+            if total_probe_steps > 256 and total_probe_steps > (hit - start_at + 1) * 4:
+                dfa_start = hit + 1
+                fallback = true
+                break
             pos = hit + 1
-        return -1
+        if not fallback:
+            return -1
 
     # general unanchored leftmost-first forward DFA + reverse anchored DFA
     nc := re.num_classes
@@ -1584,8 +1653,8 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
     mut s := 1
     mut last_end := -1
     if facc[1] != 0:
-        last_end = start_at
-    mut pos := start_at
+        last_end = dfa_start
+    mut pos := dfa_start
     while pos < n:
         if s == 1 and has_sf:
             while pos < n and sbo[ord(input[pos])] == 0:
@@ -1603,7 +1672,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
     if last_end < 0:
         return -1
 
-    # reverse DFA from last_end down to `start_at` finds the leftmost start
+    # reverse DFA from last_end down to `dfa_start` finds the leftmost start
     mut best_start := -1
     if re.rev_nullable:
         best_start = last_end
@@ -1611,7 +1680,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
     racc := re.rev_accept
     mut rs := 1
     mut rpos := last_end - 1
-    while rpos >= start_at:
+    while rpos >= dfa_start:
         rs = rtrans[rs * nc + bc[ord(input[rpos])]]
         if rs == 0:
             break
@@ -2664,3 +2733,12 @@ test "dfa leftmost-first priority, ambiguous captures, and utf8 boundaries":
     assert(compile("(.)(.)")!.captures("é") == none)
     assert(compile("[^a]")!.find("é") == none)
     assert_eq(compile(".")!.find("éx").value().text, "x")
+
+test "regex prefix fallback stays linear and enforces alternation budget":
+    re := compile("a+b")!
+    long_a := "a".repeat(65536)
+    assert(re.find(long_a) == none)
+    hit := re.find(long_a + "b").value()
+    assert_eq(hit.start, 0)
+    assert_eq(hit.stop, 65537)
+    assert(compile("|".repeat(20000)).is_err)

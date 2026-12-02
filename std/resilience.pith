@@ -165,16 +165,19 @@ pub struct Breaker:
         open: Bool
         opened_at: Int
         probing: Bool
+        probe_started_at: Int
 
 # build a breaker that trips after `failures` consecutive failures and
 # allows its half-open probe once `reset_ms` has passed.
 pub fn circuit_breaker(failures: Int, reset_ms: Int) -> Breaker:
-    return Breaker(threshold: failures, reset_ms: reset_ms, fast_closed: AtomicInt(1), failures: 0, open: false, opened_at: 0, probing: false)
+    return Breaker(threshold: failures, reset_ms: reset_ms, fast_closed: AtomicInt(1), failures: 0, open: false, opened_at: 0, probing: false, probe_started_at: 0)
 
 impl Breaker:
     # true when the call may proceed. while open, every caller is refused
     # until reset_ms has passed; then exactly one caller gets through as the
-    # probe and must report back through success() or failure().
+    # probe and must report back through success() or failure(). if a probe
+    # never reports back within the reset window (e.g. a caller trapped),
+    # the half-open slot expires so the breaker cannot wedge permanently.
     fn allow() -> Bool:
         if self.fast_closed.load() == 1:
             return true
@@ -185,9 +188,14 @@ impl Breaker:
             # is a perfectly real moment.
             if self.open:
                 allowed = false
-                waited := time.mono_millis() - self.opened_at
+                now := time.mono_millis()
+                waited := now - self.opened_at
+                probe_timeout := if self.reset_ms > 0: self.reset_ms else: 1000
+                if self.probing and now - self.probe_started_at >= probe_timeout:
+                    self.probing = false
                 if waited >= self.reset_ms and not self.probing:
                     self.probing = true
+                    self.probe_started_at = now
                     allowed = true
             return allowed
 
@@ -329,3 +337,16 @@ test "a failed probe re-opens the circuit":
     breaker.failure()
     assert_eq(breaker.state(), "open")
     assert(not breaker.allow())
+
+test "a stalled half-open probe expires instead of wedging the breaker":
+    breaker := circuit_breaker(1, 30)
+    breaker.failure()
+    assert(not breaker.allow())
+    sleep(40)
+    assert(breaker.allow())
+    assert(not breaker.allow())
+    # never call success() or failure(); after reset_ms a fresh probe is allowed
+    sleep(40)
+    assert(breaker.allow())
+    breaker.success()
+    assert_eq(breaker.state(), "closed")

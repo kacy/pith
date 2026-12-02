@@ -11,40 +11,201 @@
 import std.bytes as bytes
 import std.io as io
 import std.net.http as http
+import std.resilience as resilience
 import std.web as web
 
 # how much one copy step reads.
 TUNNEL_READ_BYTES := 65536
+# cap on the upstream's 101 handshake response head.
+MAX_UPGRADE_HEAD_BYTES := 16384
+# default timeout for dialing and receiving the upstream's 101 response.
+DEFAULT_UPGRADE_TIMEOUT_MS := 5000
 
-# whether `req` asks to become a websocket.
+fn has_token(header_val: String, wanted: String) -> Bool:
+    for part in header_val.split(","):
+        if part.trim().to_lower() == wanted:
+            return true
+    return false
+
+fn strip_controls(text: String) -> String:
+    if text.index_of("\r") < 0 and text.index_of("\n") < 0 and text.index_of(chr(0)) < 0:
+        return text
+    out := bytes.buffer()
+    for i in 0..text.len():
+        b := ord(text[i])
+        if b != 13 and b != 10 and b != 0:
+            out.write_byte(b) catch 0
+    return out.take_bytes().to_string_utf8() catch ""
+
+fn valid_header_name(name: String) -> Bool:
+    if name.len() == 0:
+        return false
+    for i in 0..name.len():
+        b := ord(name[i])
+        if b <= 32 or b >= 127 or b == 58:
+            return false
+    return true
+
+# whether `req` asks to become a websocket (RFC 6455 §4.1).
 pub fn wants_websocket(req: web.Request) -> Bool:
-    return req.method() == "GET" and req.header("Upgrade").to_lower() == "websocket"
+    if req.method() != "GET":
+        return false
+    if req.header("Upgrade").to_lower().trim() != "websocket":
+        return false
+    if not has_token(req.header("Connection"), "upgrade"):
+        return false
+    return req.header("Sec-WebSocket-Key").trim() != ""
 
-# the request head the upstream gets: the client's end-to-end fields from
-# `headers`, plus the two hop-by-hop fields an upgrade needs.
+# the request head the upstream gets: sanitized target, host, and end-to-end
+# fields from `headers`, plus the two hop-by-hop fields an upgrade needs.
 fn upgrade_head(host: String, target: String, headers: Map[String, String]) -> Bytes:
-    mut head := "GET {target} HTTP/1.1\r\nHost: {host}\r\n"
+    clean_target := strip_controls(target)
+    clean_host := strip_controls(host)
+    mut head := "GET {clean_target} HTTP/1.1\r\nHost: {clean_host}\r\n"
     for name in headers:
-        head = head + name + ": " + headers[name] + "\r\n"
+        if not valid_header_name(name):
+            continue
+        head = head + name + ": " + strip_controls(headers[name]) + "\r\n"
     head = head + "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
     return bytes.from_string_utf8(head)
 
-# open the upstream connection and send the upgrade request. the answer to the
-# client comes from the upstream, through the tunnel.
-pub fn open(host: String, port: Int, target: String, headers: Map[String, String]) -> http.HttpResponse:
+fn dial_worker(host: String, port: Int, out: Channel[Int]) -> Int:
     fd := tcp_connect(host, port) catch 0
-    if fd <= 0:
-        return http.response(502).text_body("upstream unavailable")
-    sent := tcp_write_bytes(fd, upgrade_head(host, target, headers))
-    if sent.is_err:
+    if not out.send(fd) and fd > 0:
         tcp_close(fd)
-        return http.response(502).text_body("upstream unavailable")
-    upstream := io.from_fd(fd)
-    return http.take_connection(fn(client: io.BytesReader, reply: io.BytesWriter) -> Int! => carry(upstream, client, reply))
+    return 0
 
-# copy client to upstream on this task and upstream to client on another, until
-# the client closes; closing the upstream then ends the other direction.
-fn carry(upstream: io.TcpStream, client: io.BytesReader, reply: io.BytesWriter) -> Int!:
+fn dial_upstream_timeout(host: String, port: Int, timeout_ms: Int) -> Int:
+    wait := if timeout_ms > 0: timeout_ms else: DEFAULT_UPGRADE_TIMEOUT_MS
+    out := Channel[Int](1)
+    spawn dial_worker(host, port, out)
+    picked := select:
+        value := out.recv() => (1, value)
+        timeout wait => (0, none)
+    if picked.0 == 0:
+        out.close()
+        late := out.try_recv()
+        if let fd = late:
+            if fd > 0:
+                tcp_close(fd)
+        return 0
+    if let fd = picked.1:
+        return fd
+    return 0
+
+fn write_all_fd(fd: Int, data: Bytes) -> Bool:
+    mut pos := 0
+    while pos < data.len():
+        wrote := tcp_write_bytes(fd, data.slice(pos, data.len())) catch 0
+        if wrote <= 0:
+            return false
+        pos = pos + wrote
+    return true
+
+fn find_head_end(buf: Bytes) -> Int:
+    n := buf.len()
+    mut i := 0
+    while i + 3 < n:
+        if bytes.get(buf, i) == 13 and bytes.get(buf, i + 1) == 10 and bytes.get(buf, i + 2) == 13 and bytes.get(buf, i + 3) == 10:
+            return i + 4
+        i += 1
+    return -1
+
+fn read_upgrade_response(fd: Int) -> (Bytes, Int):
+    acc := bytes.buffer_with_capacity(512)
+    defer acc.free()
+    while acc.len() < MAX_UPGRADE_HEAD_BYTES:
+        chunk := tcp_read_bytes(fd, 4096) catch bytes.empty()
+        if chunk.is_empty():
+            return (bytes.empty(), -1)
+        acc.write(chunk) catch 0
+        snapshot := acc.bytes()
+        end := find_head_end(snapshot)
+        if end >= 0:
+            return (snapshot, end)
+    return (bytes.empty(), -1)
+
+# parse status code and verify 101 Switching Protocols + Upgrade: websocket + Connection: upgrade.
+fn verify_upgrade_head(head_text: String) -> (Int, Bool):
+    lines := head_text.split("\r\n")
+    if lines.len() == 0:
+        return (0, false)
+    status_line := lines[0]
+    if not status_line.starts_with("HTTP/1.1 "):
+        return (0, false)
+    rest := status_line.substring(9, status_line.len())
+    if rest.len() < 3:
+        return (0, false)
+    status := parse_int(rest.substring(0, 3)) catch 0
+    if status != 101:
+        return (status, false)
+    mut upgrade_ok := false
+    mut conn_ok := false
+    mut i := 1
+    while i < lines.len():
+        line := lines[i]
+        colon := line.index_of(":")
+        if colon > 0:
+            name := line.substring(0, colon).trim().to_lower()
+            val := line.substring(colon + 1, line.len()).trim()
+            if name == "upgrade" and val.to_lower() == "websocket":
+                upgrade_ok = true
+            elif name == "connection" and has_token(val, "upgrade"):
+                conn_ok = true
+        i += 1
+    return (status, upgrade_ok and conn_ok)
+
+fn write_error_reply(reply: io.BytesWriter, status: Int, body: String):
+    code := if status >= 400 and status <= 599: status else: 502
+    msg := "HTTP/1.1 {code} Error\r\nContent-Type: text/plain\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}"
+    reply.write_bytes(bytes.from_string_utf8(msg)) catch 0
+
+# schedule the websocket upgrade inside take_connection so nothing dials before
+# the server hands over the HTTP/1.1 socket, headers are sanitized, and raw
+# byte piping begins only after the upstream confirms 101 Switching Protocols.
+pub fn open(host: String, port: Int, target: String, headers: Map[String, String], timeout_ms: Int, breaker: resilience.Breaker) -> http.HttpResponse:
+    head := upgrade_head(host, target, headers)
+    return http.take_connection(fn(client: io.BytesReader, reply: io.BytesWriter) -> Int! => carry(host, port, head, timeout_ms, breaker, client, reply))
+
+# dial upstream, verify 101 Switching Protocols, and only then copy bytes both ways.
+fn carry(host: String, port: Int, head: Bytes, timeout_ms: Int, breaker: resilience.Breaker, client: io.BytesReader, reply: io.BytesWriter) -> Int!:
+    fd := dial_upstream_timeout(host, port, timeout_ms)
+    if fd <= 0:
+        breaker.failure()
+        write_error_reply(reply, 502, "upstream unavailable")
+        return 0
+    wait := if timeout_ms > 0: timeout_ms else: DEFAULT_UPGRADE_TIMEOUT_MS
+    tcp_set_timeout(fd, wait)
+    if not write_all_fd(fd, head):
+        breaker.failure()
+        tcp_close(fd)
+        write_error_reply(reply, 502, "upstream unavailable")
+        return 0
+    got := read_upgrade_response(fd)
+    if got.1 < 0:
+        breaker.failure()
+        tcp_close(fd)
+        write_error_reply(reply, 502, "upstream upgrade failed")
+        return 0
+    head_text := got.0.slice(0, got.1).to_string_utf8() catch ""
+    checked := verify_upgrade_head(head_text)
+    if not checked.1:
+        if checked.0 == 0 or checked.0 == 502 or checked.0 == 503 or checked.0 == 504:
+            breaker.failure()
+        else:
+            breaker.success()
+        tcp_close(fd)
+        if checked.0 >= 400 and checked.0 <= 599:
+            write_error_reply(reply, checked.0, "upgrade rejected")
+        else:
+            write_error_reply(reply, 502, "upstream refused websocket upgrade")
+        return 0
+    breaker.success()
+    tcp_set_timeout(fd, 0)
+    if reply.write_bytes(got.0).is_err:
+        tcp_close(fd)
+        return 0
+    upstream := io.from_fd(fd)
     back := spawn pipe(upstream, reply)
     pipe(client, upstream)
     upstream.close()

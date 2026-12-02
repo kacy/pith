@@ -1,0 +1,38 @@
+# P0-7d: taking a guarded field out of a `locked` block requires full atomic
+# replacement — double takes, alias write-backs, and early-exit RHS expressions
+# must all be rejected.
+guard mu:
+    mut items: List[Int] := [1, 2]
+
+fn may_fail() -> List[Int]!:
+    fail "boom"
+
+fn double_take() -> (List[Int], List[Int]):
+    mut a: List[Int] := []
+    mut b: List[Int] := []
+    locked mu:
+        a = items
+        b = items
+        items = []
+    return (a, b)
+
+fn writeback_alias() -> List[Int]:
+    mut out: List[Int] := []
+    locked mu:
+        out = items
+        alias := items
+        items = alias
+    return out
+
+fn early_exit_rhs() -> List[Int]!:
+    mut out: List[Int] := []
+    locked mu:
+        out = items
+        items = may_fail()!
+    return out
+
+fn main():
+    p := double_take()
+    w := writeback_alias()
+    e := early_exit_rhs()
+    print((p.0.len() + w.len() + if e.is_ok: 1 else: 0).to_string())

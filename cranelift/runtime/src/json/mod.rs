@@ -39,6 +39,26 @@ pub unsafe extern "C" fn pith_json_float_bits(ptr: i64, start: i64, end: i64) ->
     }
 }
 
+/// Format an IEEE-754 `f64` (passed as raw bit pattern `i64`) as a valid,
+/// shortest round-trip RFC 8259 JSON number string, or `"null"` for `NaN`/`Inf`.
+#[no_mangle]
+pub extern "C" fn pith_json_format_float(bits: i64) -> *mut i8 {
+    let n = f64::from_bits(bits as u64);
+    if !n.is_finite() {
+        return crate::pith_copy_bytes_to_cstring(b"null");
+    }
+    if n == 0.0 {
+        return crate::pith_copy_bytes_to_cstring(b"0");
+    }
+    let abs = n.abs();
+    let s = if abs < 1e-6 || abs >= 1e15 {
+        format!("{:e}", n)
+    } else {
+        format!("{}", n)
+    };
+    crate::pith_copy_bytes_to_cstring(s.as_bytes())
+}
+
 fn alloc_result(is_ok: i64, ok: i64, err: i64) -> i64 {
     // SAFETY: Allocates a fresh 3-slot struct; null is checked before writing slots 0..3.
     let tuple = unsafe { crate::pith_struct_alloc(3) } as *mut i64;

@@ -237,7 +237,7 @@ impl KeyFlavor {
 
 #[cold]
 #[inline(never)]
-fn flavor_mismatch_exit(
+pub(crate) fn flavor_mismatch_exit(
     container_noun: &str,
     field_noun: &str,
     actual: KeyFlavor,

@@ -67,7 +67,9 @@ app.group("/search", web.rate_limit(limiter))
 A breaker is closed while things work. After `failures` consecutive failures
 it opens and refuses instantly instead of piling onto an overloaded
 dependency. Once `reset_ms` passes it is half-open: exactly one probe goes
-through, and its outcome decides whether the circuit closes.
+through, and its outcome decides whether the circuit closes. If a half-open
+probe never reports `success()` or `failure()`, it expires after `reset_ms` so
+a subsequent request can probe again instead of wedging the breaker.
 
 ```pith
 breaker := resilience.circuit_breaker(5, 10_000)

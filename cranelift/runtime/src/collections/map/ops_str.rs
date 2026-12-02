@@ -85,13 +85,13 @@ unsafe fn insert_cstr_kind_inner(
     val_tag: i64,
     takes_caller_count: bool,
 ) {
+    if key.is_null() {
+        return;
+    }
     let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
         // SAFETY: Caller passes a value matching `val_tag`.
         unsafe { prepare_kind_store_in(impl_ref, value, val_tag, !takes_caller_count) };
-        if key.is_null() {
-            return None;
-        }
-        require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
         crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
         let do_insert = |map_key: &KeyRef<'_>| {
             // SAFETY: Caller passes a value matching the map's value kind.

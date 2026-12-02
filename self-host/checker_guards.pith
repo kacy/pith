@@ -16,6 +16,8 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type, TID
 # `holding` paths first, then the `locked` blocks around the statement,
 # innermost last. a closure or spawn starts its own empty list.
 mut locked_paths: List[String] := []
+# nesting depth inside lambdas so module-level closures still require locks
+mut guard_lambda_depth := 0
 
 # "<struct type id>.<field>" -> the sibling field naming its guard mutex
 mut struct_field_guards: Map[String, String] := {}
@@ -36,6 +38,7 @@ mut returns_parameter_cache: Map[Int, Bool] := {}
 ## snapshot of guard, frozen, weak, and shared-field checker state for rollback.
 pub struct GuardStateSnapshot:
     pub locked_paths: List[String]
+    pub guard_lambda_depth: Int
     pub struct_field_guards: Map[String, String]
     pub struct_field_frozen: Map[String, Bool]
     pub struct_field_weak: Map[String, Bool]
@@ -48,6 +51,7 @@ pub struct GuardStateSnapshot:
 ## reset all concurrency-guard and field-modifier tables in place.
 pub fn reset_guard_state():
     locked_paths.clear()
+    guard_lambda_depth = 0
     struct_field_guards.clear()
     struct_field_frozen.clear()
     struct_field_weak.clear()
@@ -61,6 +65,7 @@ pub fn reset_guard_state():
 pub fn take_guard_snapshot() -> GuardStateSnapshot:
     return GuardStateSnapshot(
         locked_paths: locked_paths.copy(),
+        guard_lambda_depth: guard_lambda_depth,
         struct_field_guards: struct_field_guards.copy(),
         struct_field_frozen: struct_field_frozen.copy(),
         struct_field_weak: struct_field_weak.copy(),
@@ -73,6 +78,7 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
 ## restore guard and field-modifier checker state from a prior snapshot.
 pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     locked_paths = s.locked_paths.copy()
+    guard_lambda_depth = s.guard_lambda_depth
     struct_field_guards = s.struct_field_guards.copy()
     struct_field_frozen = s.struct_field_frozen.copy()
     struct_field_weak = s.struct_field_weak.copy()
@@ -81,6 +87,15 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     shared_field_site_seen = s.shared_field_site_seen.copy()
     guarded_aliases = s.guarded_aliases.copy()
     returns_parameter_cache = s.returns_parameter_cache.copy()
+
+## mark entry into a lambda body so lock checks run even in module initializers.
+pub fn enter_guard_lambda():
+    guard_lambda_depth += 1
+
+## mark exit from a lambda body.
+pub fn leave_guard_lambda():
+    if guard_lambda_depth > 0:
+        guard_lambda_depth -= 1
 
 ## record that `fname` on struct `tid` is guarded by sibling mutex field `guard`.
 pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
@@ -139,9 +154,9 @@ pub fn guard_of_value(value: String) -> String:
 
 # whether a mutex path is held: the path itself, or for a guard that is a
 # list of mutexes, any element of it. module init runs before any task, so
-# code outside a function needs no lock.
+# code outside a function or closure needs no lock.
 pub fn path_is_held(path: String, scope_id: Int) -> Bool:
-    if get_scope_return_type(scope_id) < 0:
+    if get_scope_return_type(scope_id) == -1 and guard_lambda_depth == 0:
         return true
     for held in locked_paths:
         if held == path or held.starts_with(path + "["):
@@ -157,7 +172,7 @@ pub fn require_held(at: Int, what: String, path: String, scope_id: Int):
 # a guarded field read through a path needs that path's guard field held:
 # `self.next` under `guard pick` needs `self.pick`.
 pub fn check_guarded_field(at: Int, base_idx: Int, field: String, guard: String, scope_id: Int):
-    if get_scope_return_type(scope_id) < 0:
+    if get_scope_return_type(scope_id) == -1 and guard_lambda_depth == 0:
         return
     base := locked_path_text(base_idx)
     if base == "":
@@ -237,6 +252,16 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
         return "."
     if info.kind == "optional" and info.inner >= 0:
         return buffer_path(info.inner, seen)
+    if info.kind == "result":
+        if info.inner >= 0:
+            ok_inner := buffer_path(info.inner, seen)
+            if ok_inner != "":
+                return ok_inner
+        if info.value_type >= 0:
+            err_inner := buffer_path(info.value_type, seen)
+            if err_inner != "":
+                return err_inner
+        return ""
     if info.kind == "tuple":
         for elem, i in info.elements:
             inner := buffer_path(elem, seen)
@@ -323,7 +348,7 @@ pub fn note_shared_field_site(at: Int, code: String, lead: String):
     if tid < 0 or is_error_type(tid):
         return
     kind := get_type_info(tid).kind
-    if kind != "struct" and kind != "optional" and kind != "enum" and kind != "tuple":
+    if kind != "struct" and kind != "optional" and kind != "result" and kind != "enum" and kind != "tuple":
         return
     key := "{at}:{tid}:{code}"
     if shared_field_site_seen.contains_key(key):
@@ -359,6 +384,16 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
     info := get_type_info(tid)
     if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
         return reassigned_counted_field(info.inner, seen)
+    if info.kind == "result":
+        if info.inner >= 0:
+            ok_found := reassigned_counted_field(info.inner, seen)
+            if ok_found.0 != "":
+                return ok_found
+        if info.value_type >= 0:
+            err_found := reassigned_counted_field(info.value_type, seen)
+            if err_found.0 != "":
+                return err_found
+        return none_found
     if info.kind == "map":
         return reassigned_counted_field(info.value_type, seen)
     if info.kind == "tuple":
@@ -488,14 +523,15 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
-BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_range,write_word,copy_within,take_bytes,clear,free,"
+## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
+pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_line_utf8,write_range,write_word,copy_within,take_bytes,clear,reset,free,set,push,"
 
 fn is_frozen_mutator_call(node: Node) -> Bool:
     if COLLECTION_MUTATORS.contains("," + node.value + ","):
         return true
     if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
         recv_tid := c_get_expr_type(node.children[0])
-        if not is_error_type(recv_tid) and get_type_info(recv_tid).name == "ByteBuffer":
+        if not is_error_type(recv_tid) and is_runtime_buffer_type(recv_tid):
             return true
     return false
 
@@ -663,15 +699,43 @@ fn alias_pattern(idx: Int, name: String):
     for child in get_node(idx).children:
         alias_pattern(child, name)
 
+## check a single block (such as a `holding` function body or a `locked` body)
+## for guarded handles that escape out of the held lock.
+pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
+    mut inner: Map[String, Bool] := {}
+    collect_bound_names(block, inner)
+    # propagate guarded aliases through inner local bindings and reassignments
+    # (`mut x := []; x = items`) to a fixed point before checking escape sites
+    # so loops and closures cannot read an alias before its reassignment.
+    mut pass := 0
+    while pass < 6:
+        before := guarded_aliases.len()
+        collect_guarded_aliases_in_block(block, inner, block)
+        if guarded_aliases.len() == before:
+            break
+        pass += 1
+    check_escape_sites(block, inner, block, fn_body, block)
+
+fn collect_guarded_aliases_in_block(idx: Int, inner: Map[String, Bool], block: Int):
+    node := get_node(idx)
+    note_guarded_alias_at(idx, node, block)
+    if node.kind == "assignment" and node.children.len() >= 2:
+        target := get_node(node.children[0])
+        if target.kind == "ident" and inner.contains_key(target.value) and definition_of_contains(node.children[0]):
+            source := guarded_segment(node.children[1])
+            if source != "" and not block_replaces(block, node.children[1]):
+                guarded_aliases.insert(definition_of_get(node.children[0]), source)
+    if node.kind == "lambda":
+        return
+    for child in node.children:
+        collect_guarded_aliases_in_block(child, inner, block)
+
 # walk a function body, checking each `locked` block's body for a guarded
 # handle that leaves it
 fn check_lock_escapes(idx: Int, fn_body: Int):
     node := get_node(idx)
     if node.kind == "locked_stmt" and node.children.len() == 4:
-        block := node.children[3]
-        mut inner: Map[String, Bool] := {}
-        collect_bound_names(block, inner)
-        check_escape_sites(block, inner, idx, fn_body, block)
+        check_lock_escapes_in_block(node.children[3], fn_body)
     for child in node.children:
         check_lock_escapes(child, fn_body)
 
@@ -695,7 +759,10 @@ fn check_escape_sites(idx: Int, inner: Map[String, Bool], locked_idx: Int, fn_bo
         # storing a guarded value back under the same guard keeps it there
         source := guarded_segment(node.children[1])
         stays := source != "" and guarded_segment(node.children[0]) == source
-        if not stays and not block_replaces(block, node.children[1]) and (target.kind != "ident" or not inner.contains_key(target.value)):
+        if target.kind == "ident" and inner.contains_key(target.value):
+            if source != "" and not stays and not block_replaces(block, node.children[1]) and definition_of_contains(node.children[0]):
+                guarded_aliases.insert(definition_of_get(node.children[0]), source)
+        elif not stays and not block_replaces(block, node.children[1]):
             if name != "":
                 report_escape(node.children[1], name, "this stores its value where it outlives the block")
             else:
@@ -737,7 +804,64 @@ pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
         elif key_node.kind == "int_lit" or key_node.kind == "string_lit":
             remove_base = locked_path_text(node.children[0])
             remove_key = key_node.kind + ":" + key_node.value
-    return block_replaces_after_read(block, path, read_idx, remove_base, remove_key, remove_key_is_ident)
+    # track every local bound or assigned from any guarded expression inside
+    # `block` (ignoring `block_replaces` itself) so writing an alias back
+    # (`a := items; out = items; items = a`) cannot pass as a fresh replacement.
+    mut tainted: Map[Int, Bool] := {}
+    mut pass := 0
+    while pass < 6:
+        before := tainted.len()
+        collect_tainted_locals(block, path, tainted)
+        if tainted.len() == before:
+            break
+        pass += 1
+    return block_replaces_after_read(block, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)
+
+fn collect_tainted_locals(idx: Int, path: String, tainted: Map[Int, Bool]):
+    node := get_node(idx)
+    if node.kind == "binding" and node.children.len() > 0:
+        rhs := node.children[node.children.len() - 1]
+        if expr_mentions_guarded_or_tainted(rhs, path, tainted):
+            tainted.insert(idx, true)
+    elif node.kind == "assignment" and node.children.len() >= 2:
+        lhs := get_node(node.children[0])
+        if lhs.kind == "ident" and definition_of_contains(node.children[0]):
+            if expr_mentions_guarded_or_tainted(node.children[1], path, tainted):
+                tainted.insert(definition_of_get(node.children[0]), true)
+    for child in node.children:
+        collect_tainted_locals(child, path, tainted)
+
+fn expr_mentions_guarded_or_tainted(idx: Int, path: String, tainted: Map[Int, Bool]) -> Bool:
+    if locked_path_text(idx) == path or guarded_segment(idx) != "":
+        return true
+    node := get_node(idx)
+    if node.kind == "ident" and definition_of_contains(idx) and tainted.contains_key(definition_of_get(idx)):
+        return true
+    for child in node.children:
+        if expr_mentions_guarded_or_tainted(child, path, tainted):
+            return true
+    return false
+
+fn expr_has_other_path_take(idx: Int, path: String, read_idx: Int, parent_idx: Int) -> Bool:
+    if idx == read_idx:
+        return false
+    if locked_path_text(idx) == path:
+        if parent_idx >= 0:
+            parent := get_node(parent_idx)
+            if parent.kind == "assignment" and parent.children.len() >= 1 and parent.children[0] == idx:
+                return false
+            if (parent.kind == "method_call" or parent.kind == "index" or parent.kind == "field_access") and parent.children.len() >= 1 and parent.children[0] == idx:
+                if not holds_shared_buffer_type(c_get_expr_type(parent_idx)):
+                    return false
+            if parent.kind == "for_stmt" and parent.children.len() >= 3 and parent.children[0] == idx:
+                if not holds_shared_buffer_type(c_get_expr_type(parent.children[2])):
+                    if parent.children.len() < 4 or not holds_shared_buffer_type(c_get_expr_type(parent.children[3])):
+                        return false
+        return true
+    for child in get_node(idx).children:
+        if expr_has_other_path_take(child, path, read_idx, idx):
+            return true
+    return false
 
 fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
     if idx == target:
@@ -749,7 +873,7 @@ fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
 
 fn stmt_may_exit_early(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try":
+    if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try" or node.kind == "unwrap":
         return true
     if node.kind == "lambda":
         return false
@@ -792,25 +916,28 @@ fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) 
             return true
     return false
 
-fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool) -> Bool:
+fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
     node := get_node(idx)
     if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != read_idx:
         if locked_path_text(node.children[0]) == path and locked_path_text(node.children[1]) != path:
-            return true
+            if not stmt_may_exit_early(node.children[1]) and not expr_mentions_guarded_or_tainted(node.children[1], path, tainted):
+                return true
     if stmt_is_remove_call(idx, remove_base, remove_key, remove_key_is_ident):
         return true
     if node.kind == "block" or node.kind == "body" or node.kind == "then" or node.kind == "else":
         mut cur_base := remove_base
         for child in node.children:
-            if stmt_replaces_unconditionally(child, path, read_idx, cur_base, remove_key, remove_key_is_ident):
+            if stmt_replaces_unconditionally(child, path, read_idx, cur_base, remove_key, remove_key_is_ident, tainted):
                 return true
+            if expr_has_other_path_take(child, path, read_idx, idx):
+                return false
             if stmt_may_exit_early(child):
                 return false
             if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(child, remove_key):
                 cur_base = ""
         return false
     if node.kind == "if_stmt" and node.children.len() >= 3:
-        if stmt_may_exit_early(node.children[0]):
+        if stmt_may_exit_early(node.children[0]) or expr_has_other_path_take(node.children[0], path, read_idx, idx):
             return false
         mut branch_base := remove_base
         if branch_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[0], remove_key):
@@ -822,12 +949,12 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
         while ci < node.children.len():
             branch := get_node(node.children[ci])
             if branch.kind == "then" or branch.kind == "else":
-                if not stmt_replaces_unconditionally(node.children[ci], path, read_idx, branch_base, remove_key, remove_key_is_ident):
+                if not stmt_replaces_unconditionally(node.children[ci], path, read_idx, branch_base, remove_key, remove_key_is_ident, tainted):
                     return false
             elif branch.kind == "elif" and branch.children.len() >= 2:
-                if stmt_may_exit_early(branch.children[0]):
+                if stmt_may_exit_early(branch.children[0]) or expr_has_other_path_take(branch.children[0], path, read_idx, node.children[ci]):
                     return false
-                if not stmt_replaces_unconditionally(branch.children[1], path, read_idx, branch_base, remove_key, remove_key_is_ident):
+                if not stmt_replaces_unconditionally(branch.children[1], path, read_idx, branch_base, remove_key, remove_key_is_ident, tainted):
                     return false
             else:
                 return false
@@ -835,7 +962,7 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
         return true
     return false
 
-fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool) -> Bool:
+fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
     node := get_node(idx)
     if node.kind == "block" or node.kind == "body":
         mut found := -1
@@ -845,18 +972,32 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
                 break
         if found < 0:
             return false
-        if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident):
+        if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
             return true
         if stmt_may_exit_early(node.children[found]):
             return false
+        # refuse a second take of the same path in the same statement or in
+        # an earlier statement not separated by a replacement (`a = items; b = items; items = []`).
+        if expr_has_other_path_take(node.children[found], path, read_idx, idx):
+            return false
+        mut prev := found - 1
+        while prev >= 0:
+            p_stmt := node.children[prev]
+            if stmt_replaces_unconditionally(p_stmt, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
+                break
+            if expr_has_other_path_take(p_stmt, path, read_idx, idx):
+                return false
+            prev -= 1
         mut cur_base := remove_base
         if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[found], remove_key):
             cur_base = ""
         mut j := found + 1
         while j < node.children.len():
             stmt := node.children[j]
-            if stmt_replaces_unconditionally(stmt, path, read_idx, cur_base, remove_key, remove_key_is_ident):
+            if stmt_replaces_unconditionally(stmt, path, read_idx, cur_base, remove_key, remove_key_is_ident, tainted):
                 return true
+            if expr_has_other_path_take(stmt, path, read_idx, idx):
+                return false
             if stmt_may_exit_early(stmt):
                 return false
             if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(stmt, remove_key):
@@ -866,7 +1007,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
     if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
         for child in node.children:
             if ast_subtree_contains(child, read_idx):
-                return block_replaces_after_read(child, path, read_idx, remove_base, remove_key, remove_key_is_ident)
+                return block_replaces_after_read(child, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)
     return false
 
 # a guarded read leaving its block whose value holds no collection may still

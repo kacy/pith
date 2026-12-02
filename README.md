@@ -34,7 +34,8 @@ negotiates HTTP/2 or HTTP/1.1 over TLS 1.2 and 1.3, and one
 `shutdown.on_signals()` call makes a SIGTERM drain in-flight requests
 before the process exits. Rate limiting, circuit breaking, sessions,
 CSRF and CORS are middleware you add one line at a time. There are no
-dependencies, the program builds to one static binary, and all of it is
+dependencies, the program builds to one self-contained native binary (statically
+linking the Pith runtime against system libc), and all of it is
 standard library code you can read
 ([docs/web.md](docs/web.md), [docs/telemetry.md](docs/telemetry.md)).
 
@@ -85,7 +86,7 @@ counts outside 0 to 63. The `wrapping_*` methods opt out
 ## Why you might want it
 
 **The whole stack is readable.** The standard library is 134 modules
-and 51,000 lines of Pith: the TLS implementation, HTTP/1.1 and HTTP/2,
+and 56,000 lines of Pith: the TLS implementation, HTTP/1.1 and HTTP/2,
 WebSockets, gRPC, the database wire protocols, JSON, TOML, YAML,
 compression, hashing and a linear-time regex engine. When the language
 could not express something well, the project added a language feature
@@ -106,11 +107,12 @@ exit or only on the failing one. See [docs/errors.md](docs/errors.md)
 and [docs/defer.md](docs/defer.md).
 
 **One bad request does not take down the server.** A runtime error
-inside an HTTP or gRPC handler, such as an out-of-range index, a
-missing map key, a division by zero or an integer overflow, fails that
-request with a 500 (`INTERNAL` for gRPC), and the server keeps serving.
-A stack overflow still ends the process, and so does a runtime error
-in a task the handler spawned
+inside an HTTP or gRPC handler, a streamed response producer, a connection
+takeover (such as a WebSocket loop), or a TLS handshake callback — such as
+an out-of-range index, a missing map key, a division by zero or an integer
+overflow — fails only that request or connection (500 for HTTP, `INTERNAL`
+for gRPC), and the server keeps serving. A stack overflow still ends the
+process, and so does a runtime error in a task the handler spawned
 ([docs/failure_isolation.md](docs/failure_isolation.md)).
 
 **Memory is managed at compile time.** The compiler emits retain and
@@ -119,11 +121,12 @@ release pairs under a borrowed-by-default discipline
 no runtime to tune. A struct graph breaks its own cycles with a `weak`
 field. A checker in CI follows every retain and release the compiler
 emits and fails the build when a function's counts do not balance on
-every path. Over the test corpus it proves over 99% of functions
+every path. Over the test corpus it proves over 99.9% of functions
 balanced and leaves the rest undecided
-([docs/ir-contract.md](docs/ir-contract.md)). Valgrind and leak-growth
-checks also run on every merge, and ASan and TSan run nightly
-([docs/testing.md](docs/testing.md)).
+([docs/ir-contract.md](docs/ir-contract.md)). Valgrind, leak-growth
+checks, Loom concurrency model checking, and BoringSSL BoGo TLS
+conformance tests run in CI, and ASan, TSan, and `pithgen` fuzzing run
+nightly ([docs/testing.md](docs/testing.md)).
 
 **Concurrency is structured, and green by default.** Pith has `spawn`
 and `await` with `Task[T]`, channels, `select`, mutexes, wait groups,
@@ -147,8 +150,8 @@ style, and `pith lsp` speaks the Language Server Protocol to Neovim or
 VS Code ([docs/editors.md](docs/editors.md)).
 
 **Builds are fast.** On the benchmark machine below, hello world
-compiles in about 38 ms, the HTTP benchmark server in about 0.85
-seconds, and the entire self-hosted compiler in about 1.65 seconds.
+compiles in about 70 ms, the HTTP benchmark server in about 1.2
+seconds, and the entire self-hosted compiler in about 2.1 seconds.
 
 ## The numbers
 
@@ -160,39 +163,40 @@ them are in [docs/performance.md](docs/performance.md).
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | **582 ms** | 3423 ms | 1110 ms |
-| JSON encode, writer / DOM | 123 / 112 ms | 143 / 180 ms | **59 / 59 ms** |
-| Substring search | **38 ms** | 222 ms | 155 ms |
-| Regex matching, logs / search | 85 / 45 ms | 202 / 218 ms | **27 / 14.5 ms** |
-| Gzip codec, encode / decode | 33 / 34.5 ms | **27** / 34.7 ms | 41 / **13.0 ms** |
-| Channel fan-out, 1M messages | **39 ms** | 50 ms | 480 ms |
-| Map updates, 100M int / 50M string keys | **308 / 354 ms** | 679 / 529 ms | 716 / 470 ms |
-| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 99 ms | **51 ms** |
-| Sort 100k ints, 30 rounds | 95 ms | 504 ms | **61 ms** |
-| Sort 100k strings, 30 rounds | **193 ms** | 653 ms | 320 ms |
-| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 76 / 65 ms | 80 / 64 ms | **37 / 51 ms** |
-| HTTP head parsing, 1M requests | 280 ms | 493 ms | **113 ms** |
-| CSV encode | 240 ms | 303 ms | **132 ms** |
-| Error handling through closures | 253 ms | 183 ms | **162 ms** |
-| SHA-256, 256 MB | 110 ms | **96 ms** | **96 ms** |
+| JSON decode, 20M small objects | **573 ms** | 3414 ms | 1117 ms |
+| JSON encode, writer / DOM | 124 / 117 ms | 141 / 179 ms | **58 / 61 ms** |
+| Substring search | **41 ms** | 223 ms | 155 ms |
+| Regex matching, logs / search | 95 / 47 ms | 201 / 217 ms | **26 / 14 ms** |
+| Gzip codec, encode / decode | 36 / 35 ms | **27** / 33 ms | 40 / **13 ms** |
+| Channel fan-out, 1M messages | **39 ms** | 49 ms | 478 ms |
+| Map updates, 100M int / 50M string keys | **302 / 354 ms** | 659 / 509 ms | 706 / 465 ms |
+| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 98 ms | **50 ms** |
+| Sort 100k ints, 30 rounds | 107 ms | 504 ms | **60 ms** |
+| Sort 100k strings, 30 rounds | **204 ms** | 649 ms | 317 ms |
+| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 77 / 67 ms | 80 / 64 ms | **37 / 51 ms** |
+| HTTP head parsing, 1M requests | 295 ms | 490 ms | **116 ms** |
+| CSV encode | 236 ms | 301 ms | **130 ms** |
+| Error handling through closures | 253 ms | 184 ms | **163 ms** |
+| SHA-256, 256 MB | 163 ms | 145 ms | **144 ms** |
 | HTTP server at 256 connections, req/s | 2.11M | 2.18M (minimal), 1.04M (net/http) | 1.82M (hyper) |
 | API gateway, plain forwarding at 64 / 1024 connections, req/s | **624k** / 641k | 296k / 357k (net/http) | 551k / **964k** (hyper) |
 
-- Pith is faster than Go on every JSON decoding shape (including walking parsed
-  JSON), both JSON encoding modes, text search, regex matching (2.4-4.8x faster
-  than Go's RE2), gzip decompression (level at 0.99x), HTTP head parsing, full
-  TLS 1.3 handshakes, the event ledger and catalog workloads, `std_pipeline`,
-  CSV encoding, hot-set map updates, generic int and string sorting, channels,
-  spawning inside tasks, filtered logging, circuit breaker checks, counter,
-  labeled and histogram metrics, file reads, gRPC at concurrency 1, and
-  parallel compute. It beats or ties Rust on every JSON decoding shape (even on
-  `nested` to 3.0x faster on `wide`), generic string sorting, text search,
-  pure-Pith gzip compression (`0.81x` pure-Rust `miniz_oxide`), string and int
-  map updates (fastest of all five languages on string keys, ahead of C and
-  C++), channels, task churn, spawning, circuit breaker checks, file reads,
-  all three metrics contention modes, and gRPC calls. Its HTTP server handles
-  more requests per second than hyper up to 256 connections, and has the lowest
-  p99 latency of every Go and Rust server measured at every connection count.
+- Pith is faster than Go on every direct JSON decoding shape (and within 3% on
+  node-pool walking `list_walk`), both JSON encoding modes, text search, regex
+  matching (2.1-4.6x faster than Go's RE2), HTTP head parsing, full TLS 1.3
+  handshakes, the event ledger and catalog workloads, `std_pipeline`, CSV
+  encoding, string building, hot-set map updates, generic int and string
+  sorting, channels, spawning inside tasks, filtered logging, circuit breaker
+  checks, counter, labeled and histogram metrics, file reads, gRPC at
+  concurrency 1, and parallel compute. It beats or ties Rust on every direct
+  JSON decoding shape (from ~1.0x on `nested`/`list` to 2.9x faster on `wide`),
+  generic string sorting, text search, pure-Pith gzip compression (`0.90x`
+  pure-Rust `miniz_oxide`), string and int map updates (fastest of all five
+  languages on string keys, ahead of C and C++), channels, task churn,
+  spawning, circuit breaker checks, file reads, all three metrics contention
+  modes, and gRPC calls. Its HTTP server handles more requests per second than
+  hyper up to 256 connections, and has the lowest p99 latency of every Go and
+  Rust server measured at every connection count.
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
   breaker, forwards 1.66 to 2.11x as many plain requests per second as the same
   gateway in Go's net/http (and 1.25 to 2.15x with ES256 auth), with a p99 4.8
@@ -249,7 +253,7 @@ curl -fsSL https://pithlang.com/install.sh | sh
 
 The script installs the toolchain in `~/.pith` and prints the line to add
 to your `PATH`. Set `PITH_HOME` to install somewhere else, or
-`PITH_VERSION` to pin a release such as `v0.2.12`. Prebuilt toolchains
+`PITH_VERSION` to pin a release such as `v0.2.16`. Prebuilt toolchains
 cover Linux and macOS on x86_64 and arm64. Pith links each program with
 the system C compiler, so you also need `cc`: the Xcode command line tools
 on macOS, or GCC or Clang on Linux.
@@ -293,13 +297,14 @@ lists the areas, each with the doc that covers it in the most depth:
 | Networking | tcp, unix, dns, url, http, http2, websocket, tls, sse, grpc, socks5 | [TLS](docs/tls.md), [gRPC](docs/grpc.md), [web](docs/web.md) |
 | Databases | sql, postgres, mysql, redis, and `db` on top | [db](docs/db.md) |
 | Web apps | web: routing, middleware, sessions, CSRF, CORS, Markdown pages | [HTTP apps](docs/http_apps.md) |
-| Data | json, toml, yaml, csv, config, table | [YAML](docs/yaml.md) |
+| Data | json, toml, yaml, csv, protobuf, config, table | [YAML](docs/yaml.md) |
 | Exact numbers | bigint, decimal | [numbers](docs/numbers.md) |
-| Bytes and crypto | hash, checksum, encoding, crypto, bits, binary | [auth](docs/auth.md) |
+| Bytes and crypto | bytes, hash, checksum, encoding, crypto, bits, binary | [auth](docs/auth.md) |
 | Compression | gzip, zlib, zstd, tar, zip | |
 | Text | regex, scanner, fmt, html, template, markdown, text, strings | [Unicode](docs/unicode.md), [HTML](docs/html.md), [Markdown](docs/markdown.md) |
 | i18n | Locales, message catalogs, CLDR plural rules | [i18n](docs/i18n.md) |
-| App plumbing | log, metrics, cli, env, testing, time, datetime, rand, uuid, math | [logging](docs/logging.md) |
+| System & collections | fs, io, os, glob, signal, shutdown, collections, algo | [I/O](docs/io_foundation.md), [signals](docs/signals.md) |
+| App plumbing | log, metrics, cli, args, env, testing, time, datetime, rand, uuid, math | [logging](docs/logging.md) |
 | Resilience | Retry, rate limiting, circuit breaking | [resilience](docs/resilience.md) |
 | Observability | trace, prometheus, otlp, obs | [telemetry](docs/telemetry.md) |
 | Terminals | term: raw mode, input, styling, widgets, an Elm-style runtime | [TUI](docs/tui.md) |
@@ -323,7 +328,7 @@ builds the stdlib reference. They show what non-trivial Pith looks like.
 |---|---|
 | `pith run <file>` | Compile and run |
 | `pith build <file>` | Compile to a native binary |
-| `pith test <file>` | Run `test` blocks; `--filter <substr>` and `--tag <name>` select, `--json` reports records |
+| `pith test <file>` | Run `test` blocks; `--filter <substr>`, `--tag <name>` and `--exclude-tag <name>` select, `--json` reports records |
 | `pith check <file>` | Type check; `--json` for machine output |
 | `pith fmt <file>` | Format; `--check` to verify |
 | `pith lint <file>` | Conventions; `--json` available |

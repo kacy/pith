@@ -15,8 +15,50 @@
 //! faulting instruction and passes anything that is not a trap instruction
 //! to the default action.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Once;
+
+/// Static `.rodata` table of `[func_addr, trap_offset]` pairs emitted by
+/// Cranelift for every Pith integer-overflow trap site, registered once at the
+/// start of `main`. When registered, `on_sigill` only classifies a `SIGILL` as
+/// `"integer overflow"` if its exact faulting `pc` matches a table entry — so
+/// Rust runtime `ud2`/`abort()` traps are never swallowed as integer overflow.
+static TRAP_TABLE_PTR: AtomicPtr<[usize; 2]> = AtomicPtr::new(std::ptr::null_mut());
+static TRAP_TABLE_LEN: AtomicUsize = AtomicUsize::new(0);
+static TRAP_TABLE_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Register the compiled program's exact table of integer-overflow trap PCs.
+///
+/// # Safety
+/// `table` must point to a static/process-lifetime array of `count` `[func_addr, offset]`
+/// pairs (or be null when `count == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn pith_register_overflow_traps(table: i64, count: i64) {
+    let len = usize::try_from(count).unwrap_or(0);
+    TRAP_TABLE_PTR.store(table as *mut [usize; 2], Ordering::Relaxed);
+    TRAP_TABLE_LEN.store(len, Ordering::Relaxed);
+    TRAP_TABLE_REGISTERED.store(true, Ordering::Release);
+}
+
+/// Async-signal-safe lookup of `pc` in the registered overflow-trap table.
+fn pc_in_registered_trap_table(pc: usize) -> Option<bool> {
+    if !TRAP_TABLE_REGISTERED.load(Ordering::Acquire) {
+        return None;
+    }
+    let len = TRAP_TABLE_LEN.load(Ordering::Relaxed);
+    let ptr = TRAP_TABLE_PTR.load(Ordering::Relaxed);
+    if len == 0 || ptr.is_null() {
+        return Some(false);
+    }
+    for i in 0..len {
+        // SAFETY: `pith_register_overflow_traps` was given a static `.rodata` table of `len` pairs.
+        let [func_addr, offset] = unsafe { *ptr.add(i) };
+        if func_addr.wrapping_add(offset) == pc {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
 
 /// Kernel `si_code` values raised by trap instructions (`ud2` / `udf`):
 /// - `1` (`ILL_ILLOPC` on Linux, macOS, BSDs)
@@ -189,12 +231,15 @@ extern "C" fn on_sigill(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
     // `kill(pid, SIGILL)` has `code <= 0` and other SIGILL faults carry
     // distinct `ILL_*` codes.
     let (code, pc) = unsafe { ((*info).si_code, (*info).si_addr() as *const u8) };
-    // SAFETY: see is_trap_instruction; guarded by trap si_code and executable-segment check.
-    if is_trap_si_code(code)
-        && !pc.is_null()
-        && pc_in_main_executable(pc as usize)
-        && unsafe { is_trap_instruction(pc) }
-    {
+    let is_ours = if is_trap_si_code(code) && !pc.is_null() {
+        match pc_in_registered_trap_table(pc as usize) {
+            Some(matched) => matched,
+            None => pc_in_main_executable(pc as usize) && unsafe { is_trap_instruction(pc) },
+        }
+    } else {
+        false
+    };
+    if is_ours {
         // the error path leaves the handler without a sigreturn, so the mask
         // the kernel or a sanitizer set for the handler would stay in force.
         // SA_NODEFER keeps SIGILL out of it in a plain build, but tsan runs

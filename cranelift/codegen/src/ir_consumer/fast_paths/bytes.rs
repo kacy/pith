@@ -2,12 +2,14 @@
 
 use super::cfg::{
     brif_with_i64_arg, brif_with_two_i64_args, exit_unless, finish_strict_fast_path,
-    handle_is_addressable, join_with_fallback_call, jump_with_i64_arg, strict_path_blocks,
-    strict_path_blocks_1,
+    handle_is_addressable, join_with_fallback_call, jump_with_i64_arg, sentinel_addr,
+    strict_path_blocks, strict_path_blocks_1,
 };
 use crate::ir_consumer::post_passes::loop_hoist;
-use cranelift::codegen::ir::{AliasRegion, FuncRef};
+use crate::CodeGen;
+use cranelift::codegen::ir::{AliasRegion, Endianness, FuncRef};
 use cranelift::prelude::*;
+use cranelift_module::DataId;
 use pith_runtime::abi::{
     BYTES_DATA_LEN_OFFSET, BYTES_DATA_PTR_OFFSET, BYTES_HANDLE_ALIGN, BYTES_MAGIC,
     BYTES_MAGIC_OFFSET, BYTE_BUFFER_DATA_CAP_OFFSET, BYTE_BUFFER_DATA_LEN_OFFSET,
@@ -18,49 +20,52 @@ use pith_runtime::abi::{
 /// Byte/word payload loads live in `AliasRegion::Heap` so Cranelift knows they
 /// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
 const ELEM_FLAGS: MemFlags = MemFlags::new().with_alias_region(Some(AliasRegion::Heap));
+const ELEM_LE_FLAGS: MemFlags = ELEM_FLAGS.with_endianness(Endianness::Little);
 
 /// Read a `PithBytes` header without a branch, returning `(valid, len,
-/// data_ptr)`. Uses `anchor`'s mapped code address as a safe stand-in for
-/// invalid handles so the loads carry `loop_hoist::HEADER_FLAGS` (`notrap +
-/// can_move + AliasRegion::Table`): call-free loops (and `LOOP_KEEP_CALLS`
-/// loops) hoist them to the preheader while calls like `pith_bytes_release`
-/// still invalidate cached magic words on stale handles.
+/// data_ptr)`. Uses the zeroed `.rodata` `PITH_INVALID_HANDLE_SENTINEL` as a
+/// guaranteed-readable stand-in for invalid handles so the loads carry
+/// `loop_hoist::HEADER_FLAGS` (`notrap + can_move + AliasRegion::Table`) without
+/// ever touching `.text` or reading past `magic` on non-`PithBytes` pointers.
 fn bytes_header(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     bytes: Value,
-    anchor: FuncRef,
 ) -> (Value, Value, Value) {
     let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
-    let anchor_code = builder.ins().func_addr(types::I64, anchor);
-    let base = builder.ins().select(addressable, bytes, anchor_code);
+    let sentinel = sentinel_addr(codegen, builder, sentinel_data);
+    let magic_base = builder.ins().select(addressable, bytes, sentinel);
     let flags = loop_hoist::HEADER_FLAGS;
     let magic = builder
         .ins()
-        .load(types::I32, flags, base, BYTES_MAGIC_OFFSET);
+        .load(types::I32, flags, magic_base, BYTES_MAGIC_OFFSET);
     let magic_ok = builder
         .ins()
         .icmp_imm(IntCC::Equal, magic, BYTES_MAGIC as i64);
     let valid = builder.ins().band(addressable, magic_ok);
+    let safe_base = builder.ins().select(valid, bytes, sentinel);
     let len = builder
         .ins()
-        .load(types::I64, flags, base, BYTES_DATA_LEN_OFFSET);
+        .load(types::I64, flags, safe_base, BYTES_DATA_LEN_OFFSET);
     let data_ptr = builder
         .ins()
-        .load(types::I64, flags, base, BYTES_DATA_PTR_OFFSET);
+        .load(types::I64, flags, safe_base, BYTES_DATA_PTR_OFFSET);
     (valid, len, data_ptr)
 }
 
 pub(super) fn inline_bytes_get(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     bytes: Value,
     index: Value,
-    anchor: FuncRef,
 ) -> Value {
     let zero = builder.ins().iconst(types::I64, 0);
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let (valid, len, data_ptr) = bytes_header(builder, bytes, anchor);
+    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
     let limit = builder.ins().select(valid, len, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, limit);
     exit_unless(builder, in_bounds, done, [zero]);
@@ -77,14 +82,15 @@ pub(super) fn inline_bytes_get(
 /// Inline strict `bytes[i]` (`pith_bytes_get_strict`) with hoistable header
 /// validation and a single unsigned bounds compare.
 pub(super) fn inline_bytes_get_strict(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     bytes: Value,
     index: Value,
     fallback: FuncRef,
-    anchor: FuncRef,
 ) -> Value {
     let (done, slow) = strict_path_blocks(builder);
-    let (valid, len, data_ptr) = bytes_header(builder, bytes, anchor);
+    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
     let limit = builder.ins().select(valid, len, zero);
     let out_of_bounds = builder
@@ -104,14 +110,15 @@ pub(super) fn inline_bytes_get_strict(
 
 /// Inline `bytes.len()` or `pith_bytes_data_ptr()` via the hoistable `Bytes` header read.
 pub(super) fn inline_bytes_field(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     bytes: Value,
     want_len: bool,
     fallback: FuncRef,
-    anchor: FuncRef,
 ) -> Value {
     let (done, slow) = strict_path_blocks_1(builder);
-    let (valid, len, data_ptr) = bytes_header(builder, bytes, anchor);
+    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
     let invalid = builder.ins().icmp_imm(IntCC::Equal, valid, 0);
     let fast = builder.create_block();
     brif_with_i64_arg(builder, invalid, slow, bytes, fast);
@@ -127,13 +134,15 @@ pub(super) fn inline_bytes_field(
 /// `off + 8 <= len`) as one 8-byte load and mask, with hoistable header checks
 /// and a single unsigned range test on `off`.
 pub(super) fn inline_bytes_read_word(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     bytes: Value,
     off: Value,
     count: Value,
     fallback: FuncRef,
 ) -> Value {
-    let (valid, len, data_ptr) = bytes_header(builder, bytes, fallback);
+    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
     let limit = builder.ins().select(valid, len, zero);
     // Valid offsets satisfy 0 <= off <= limit - 8 (i.e. off <u limit - 7 when
@@ -159,7 +168,7 @@ pub(super) fn inline_bytes_read_word(
 
     builder.switch_to_block(read);
     let addr = builder.ins().iadd(data_ptr, off);
-    let word = builder.ins().load(types::I64, ELEM_FLAGS, addr, 0);
+    let word = builder.ins().load(types::I64, ELEM_LE_FLAGS, addr, 0);
     let eight = builder.ins().iconst(types::I64, 8);
     let spare = builder.ins().isub(eight, count);
     let shift_bits = builder.ins().ishl_imm(spare, 3);
@@ -172,10 +181,9 @@ pub(super) fn inline_bytes_read_word(
 }
 
 /// Inline `byte_buffer_write_word(handle, word, count)` for the common case
-/// (`count` in `1..=8` with `cap - len >= 8`): one unaligned 8-byte store and
-/// length increment, falling back to `pith_byte_buffer_write_word` when growth
-/// or error reporting is needed. Kept under `INLINE_MAX_INSTS` with no data
-/// globals so `std.bytes.ByteBuffer.write_word` inlines into callers.
+/// (`count` in `1..=8` with `cap - len >= 8`): one unaligned 8-byte little-endian
+/// store and length increment, falling back to `pith_byte_buffer_write_word` when
+/// growth or error reporting is needed.
 pub(super) fn inline_byte_buffer_write_word(
     builder: &mut FunctionBuilder<'_>,
     handle: Value,
@@ -192,12 +200,13 @@ pub(super) fn inline_byte_buffer_write_word(
 
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
-    let check_hdr = builder.create_block();
+    let check_magic = builder.create_block();
+    let check_cap = builder.create_block();
     let write = builder.create_block();
     let slow = builder.create_block();
-    builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
+    builder.ins().brif(pre_ok, check_magic, &[], slow, &[]);
 
-    builder.switch_to_block(check_hdr);
+    builder.switch_to_block(check_magic);
     let magic =
         builder
             .ins()
@@ -205,6 +214,9 @@ pub(super) fn inline_byte_buffer_write_word(
     let magic_ok = builder
         .ins()
         .icmp_imm(IntCC::Equal, magic, BYTE_BUFFER_MAGIC as i64);
+    builder.ins().brif(magic_ok, check_cap, &[], slow, &[]);
+
+    builder.switch_to_block(check_cap);
     let len = builder.ins().load(
         types::I64,
         MemFlags::trusted(),
@@ -221,8 +233,7 @@ pub(super) fn inline_byte_buffer_write_word(
     let has_room = builder
         .ins()
         .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, spare, 8);
-    let fast_ok = builder.ins().band(magic_ok, has_room);
-    builder.ins().brif(fast_ok, write, &[], slow, &[]);
+    builder.ins().brif(has_room, write, &[], slow, &[]);
 
     builder.switch_to_block(write);
     let data_ptr = builder.ins().load(
@@ -232,7 +243,11 @@ pub(super) fn inline_byte_buffer_write_word(
         BYTE_BUFFER_DATA_PTR_OFFSET,
     );
     let dst = builder.ins().iadd(data_ptr, len);
-    builder.ins().store(MemFlags::trusted(), word, dst, 0);
+    // `dst` can be at any byte alignment; do not assert alignment via `MemFlags::trusted()`.
+    let unaligned_le = MemFlags::new()
+        .with_notrap()
+        .with_endianness(Endianness::Little);
+    builder.ins().store(unaligned_le, word, dst, 0);
     let new_len = builder.ins().iadd(len, count);
     builder.ins().store(
         MemFlags::trusted(),

@@ -77,6 +77,18 @@ fn a_self_append_takes_the_locals_count() {
     let assign_fused = appends(assign_form).expect("assignment self-append fuses");
     assert!(assign_fused.contains(&"appendn 60 1 58 59".to_string()));
     assert!(!assign_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
+    // Store-before-release assignment form (emitted by self-host ir_emit_slot_assign):
+    let store_first_form = "
+        load 58 current
+        load 59 c
+        concat 60 58 59
+        load 61 current
+        store current 60
+        call 62 pith_cstring_release void 1 61
+    ";
+    let store_first_fused = appends(store_first_form).expect("store-before-release self-append fuses");
+    assert!(store_first_fused.contains(&"appendn 60 1 58 59".to_string()));
+    assert!(!store_first_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
 }
 
 #[test]
@@ -311,6 +323,24 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
     let empty_globals = HashMap::new();
     let empty_str_globals = HashSet::new();
     let empty_bits = HashMap::new();
+    let fast_paths = hooks.is_none();
+    let runtime_switches = fast_paths.then(|| {
+        codegen
+            .module
+            .declare_data("PITH_RUNTIME_SWITCHES", Linkage::Import, false, false)
+            .expect("declare PITH_RUNTIME_SWITCHES")
+    });
+    let invalid_sentinel = fast_paths.then(|| {
+        codegen
+            .module
+            .declare_data(
+                "PITH_INVALID_HANDLE_SENTINEL",
+                Linkage::Import,
+                false,
+                false,
+            )
+            .expect("declare PITH_INVALID_HANDLE_SENTINEL")
+    });
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
@@ -320,10 +350,12 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         str_globals: &[],
         string_global_names: &empty_str_globals,
         preempt_flag: None,
-        runtime_switches: None,
+        runtime_switches,
+        invalid_sentinel,
+        overflow_traps_data: None,
         sanitize: hooks,
         quarantine: false,
-        fast_paths: hooks.is_none(),
+        fast_paths,
         bits_aliases: &empty_bits,
     };
     let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
@@ -348,15 +380,17 @@ fn sanitized_build_checks_fields_and_calls_the_runtime() {
     assert!(!sanitized.contains("can_move"), "{sanitized}");
 }
 
-/// Each branch `clif` takes on a struct's shared mark, in order: the body
-/// of the block it goes to when the mark is set, and of the one it goes
-/// to when it is clear.
+/// Each branch `clif` takes on a struct's shared/dead mark, in order: the body
+/// of the block it goes to when the mark is set (slow/locked path), and of the
+/// one it goes to when it is clear (local fast path).
 fn shared_mark_branches(clif: &str) -> Vec<(String, String)> {
     let mut blocks: HashMap<String, String> = HashMap::new();
     let mut current = String::new();
-    let mut marks = HashSet::new();
+    // Value -> true when truthy means "shared/slow", false when truthy means "local/fast".
+    let mut marks: HashMap<String, bool> = HashMap::new();
     let mut branches = Vec::new();
-    let mask = format!(", {STRUCT_SHARED_MASK}");
+    let shared_mask = format!(", {STRUCT_SHARED_MASK}");
+    let bad_mask = format!(", {}", pith_runtime::abi::STRUCT_DEAD_MASK | STRUCT_SHARED_MASK);
     for line in clif.lines().map(str::trim) {
         if line.starts_with("block") && line.ends_with(':') {
             current = line.split(['(', ' ', ':']).next().unwrap_or_default().to_string();
@@ -364,14 +398,30 @@ fn shared_mark_branches(clif: &str) -> Vec<(String, String)> {
         }
         blocks.entry(current.clone()).or_default().push_str(&format!("{line}\n"));
         if let Some((value, op)) = line.split_once(" = ") {
-            if op.starts_with("band_imm") && op.ends_with(&mask) {
-                marks.insert(value.to_string());
+            if op.starts_with("band_imm") && (op.ends_with(&shared_mask) || op.ends_with(&bad_mask)) {
+                marks.insert(value.to_string(), true);
+            } else if let Some(rest) = op.strip_prefix("icmp_imm eq ") {
+                if let Some((lhs, rhs)) = rest.split_once(", ") {
+                    if rhs == "0" && marks.get(lhs) == Some(&true) {
+                        marks.insert(value.to_string(), false);
+                    }
+                }
+            } else if let Some(rest) = op.strip_prefix("band ") {
+                if let Some((a, b)) = rest.split_once(", ") {
+                    if let Some(&polarity) = marks.get(a).or_else(|| marks.get(b)) {
+                        marks.insert(value.to_string(), polarity);
+                    }
+                }
             }
         }
         let parts: Vec<&str> = line.split([' ', ',']).filter(|p| !p.is_empty()).collect();
-        if let ["brif", cond, set, clear] = parts[..] {
-            if marks.contains(cond) {
-                branches.push((set.to_string(), clear.to_string()));
+        if let ["brif", cond, taken, fallthrough] = parts[..] {
+            if let Some(&truthy_is_slow) = marks.get(cond) {
+                if truthy_is_slow {
+                    branches.push((taken.to_string(), fallthrough.to_string()));
+                } else {
+                    branches.push((fallthrough.to_string(), taken.to_string()));
+                }
             }
         }
     }
@@ -1148,6 +1198,8 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
         sanitize: hooks,
         quarantine: false,
         fast_paths: hooks.is_none(),
@@ -1318,6 +1370,8 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,
@@ -1378,6 +1432,8 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,
@@ -1420,6 +1476,15 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
     let empty_globals = HashMap::new();
     let empty_str_globals = HashSet::new();
     let empty_bits = HashMap::new();
+    let sentinel_id = codegen
+        .module
+        .declare_data(
+            "PITH_INVALID_HANDLE_SENTINEL",
+            Linkage::Import,
+            false,
+            false,
+        )
+        .expect("declare sentinel");
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
@@ -1430,6 +1495,8 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
+        invalid_sentinel: Some(sentinel_id),
+        overflow_traps_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,

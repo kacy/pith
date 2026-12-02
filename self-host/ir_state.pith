@@ -1009,17 +1009,28 @@ pub fn ir_inflight_pop():
 pub fn ir_loop_var_slot(name: String) -> String:
     return ir_loop_var_slots.get_default(name, "")
 
-## bind `name` to a loop variable slot and return the previous mapping.
+## bind `name` to a loop variable slot and return the previous slot and type mapping.
 pub fn ir_loop_var_push(name: String, slot: String) -> String:
     if name.len() == 0:
         return ""
     previous := ir_loop_var_slot(name)
+    had_type := if ir_var_types.contains_key(name): "1" else: "0"
+    prev_type := ir_var_types.get_default(name, "")
     ir_loop_var_slots.insert(name, slot)
-    return previous
+    return "s:" + previous + "\t" + had_type + "\t" + "t:" + prev_type
 
-## restore `name`'s previous loop variable slot mapping.
+## restore `name`'s previous loop variable slot and type mapping.
 pub fn ir_loop_var_pop(name: String, previous: String):
-    if name.len() > 0:
+    if name.len() == 0:
+        return
+    parts := previous.split("\t")
+    if parts.len() >= 3 and parts[0].starts_with("s:") and parts[2].starts_with("t:"):
+        ir_loop_var_slots.insert(name, parts[0].substring(2, parts[0].len()))
+        if parts[1] == "1":
+            ir_var_types.insert(name, parts[2].substring(2, parts[2].len()))
+        elif ir_var_types.contains_key(name):
+            ir_var_types.remove(name)
+    else:
         ir_loop_var_slots.insert(name, previous)
 
 ## the local name a return/fail expression transfers ownership from, or "".

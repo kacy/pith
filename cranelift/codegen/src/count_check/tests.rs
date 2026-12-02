@@ -1780,3 +1780,108 @@ fn closure_ref_allocates_counted_closure_and_detects_leaks_and_double_frees() {
     ";
     assert_eq!(check(double_free).failed, 1);
 }
+
+#[test]
+fn weak_store_field_and_weak_local_require_weak_retain() {
+    let balanced = "
+        func weak_ok 2 void
+        param obj word
+        param target word
+        mark kind obj Box
+        mark kind target Node
+        mark owns w weak
+        iconst 1 0
+        store w 1
+        load 2 obj
+        load 3 target
+        call 4 pith_struct_weak_retain void 1 3
+        iconst 5 8
+        call 6 pith_struct_weak_store_field void 3 2 5 3
+        load 7 target
+        call 8 pith_struct_weak_retain void 1 7
+        store w 7
+        load 9 w
+        call 10 pith_struct_weak_release void 1 9
+        iconst 11 0
+        ret 11
+        endfunc
+    ";
+    let r = check(balanced);
+    assert_eq!((r.passed, r.failed, r.undecided), (1, 0, 0), "{r:?}");
+
+    let missing_field_retain = "
+        func weak_field_missing_retain 2 void
+        param obj word
+        param target word
+        mark kind obj Box
+        mark kind target Node
+        load 2 obj
+        load 3 target
+        iconst 5 8
+        call 6 pith_struct_weak_store_field void 3 2 5 3
+        iconst 7 0
+        ret 7
+        endfunc
+    ";
+    assert_eq!(check(missing_field_retain).failed, 1);
+
+    let missing_local_retain = "
+        func weak_local_missing_retain 1 void
+        param target word
+        mark kind target Node
+        mark owns w weak
+        iconst 1 0
+        store w 1
+        load 2 target
+        store w 2
+        load 3 w
+        call 4 pith_struct_weak_release void 1 3
+        iconst 5 0
+        ret 5
+        endfunc
+    ";
+    assert_eq!(check(missing_local_retain).failed, 1);
+}
+
+#[test]
+fn retained_loop_borrow_returned_after_container_release_is_safe() {
+    let safe_ir = "
+        func __dtor_Item 1 void
+        param p word
+        sstore 0 0 0
+        ret
+        endfunc
+        func find_item 1 Item
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __for_len_1 int
+        mark owns __for_iter_1 list
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_item struct
+        mark borrow __loopvar_1_item __for_iter_1
+        iconst 1 0
+        funcref 2 __dtor_Item
+        call 3 pith_struct_set_dtor void 2 1 2
+        load 4 xs
+        store __for_iter_1 4
+        iconst 5 0
+        store __for_idx_1 5
+        label L0
+        load 6 __for_idx_1
+        load 7 __for_iter_1
+        call 8 pith_list_get_value unknown 2 7 6
+        store __loopvar_1_item 8
+        load 9 __loopvar_1_item
+        call 10 pith_struct_retain void 1 9
+        load 11 __for_iter_1
+        call 12 pith_list_release_handle void 1 11
+        iconst 13 1
+        ret2 13 9
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = safe_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(problems.is_empty(), "expected retained early return to be safe, got: {problems:?}");
+}

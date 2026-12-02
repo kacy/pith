@@ -4,9 +4,11 @@ from ast import get_node, unwrap_pub, binding_name
 from errors import Diagnostic
 from types import get_type_info, is_error_type, is_none_type
 from checker import c_generic_node_tids
-from checker_guards import COLLECTION_MUTATORS, reassigned_field_of, guarded_segment, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
-from checker_tables import c_get_expr_type, parse_integer_string
+from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_tables import c_get_expr_type, is_runtime_buffer_type, parse_integer_string
 from program_graph import ProgramFns, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, arg_value, calls_function_value, is_struct_literal, param_for_arg, collect_subtree, slot_field_name
+
+BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_set,byte_buffer_free,"
 
 # ---------------------------------------------------------------
 # buffers that a call, a literal or another name shares (E248, E275, E276, E309)
@@ -212,6 +214,10 @@ fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
     node := get_node(idx)
     body := AliasBody(decl: idx, module: module, events: [], initial: {}, parents: {})
     body.initial.insert(idx, "s")
+    mut has_holding := false
+    for child in node.children:
+        if get_node(child).kind == "holding":
+            has_holding = true
     mut k := 0
     for child in node.children:
         cn := get_node(child)
@@ -219,7 +225,8 @@ fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
             body.initial.insert(child, "p" + k.to_string())
             k += 1
         elif cn.kind == "body" or cn.kind == "block":
-            alias_collect(af, body, child, false, -1)
+            init_block := if has_holding: child else: -1
+            alias_collect(af, body, child, false, init_block)
     af.bodies.push(body)
 
 # a module's global initializers run once, and each value they build is held
@@ -431,6 +438,8 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event(body, local_take_kind(value, block), af.defs[target], value, idx, block, "")
         elif is_guarded_write(body, target):
             push_guarded_store(af, body, target, value, idx, block)
+        elif (tn.kind == "index" or (tn.kind == "field_access" and not af.defs.contains_key(target))) and tn.children.len() >= 1:
+            push_alias_event(body, "store", tn.children[0], value, idx, block, "")
         else:
             push_alias_event(body, "store", target, value, idx, block, "")
     elif kind == "return" and node.children.len() >= 1:
@@ -523,7 +532,21 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
             elif COLLECTION_MUTATORS.contains("," + node.value + ",") and not guarded:
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
             return
+        if receiver_is_runtime_buffer(receiver):
+            if BYTE_BUFFER_MUTATORS.contains("," + node.value + ",") and not is_guarded_write(body, receiver):
+                push_alias_event(body, "mutate", receiver, -1, idx, block, "")
+            return
         if rkind != "" and BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
+            return
+    if node.kind == "call" and get_node(node.children[0]).kind == "ident":
+        bname := get_node(node.children[0]).value
+        if BYTE_BUFFER_MUTATOR_BUILTINS.contains("," + bname + ",") and node.children.len() >= 2:
+            handle_arg := arg_value(node.children[1])
+            hn := get_node(handle_arg)
+            if hn.kind == "field_access" and hn.children.len() >= 1:
+                recv := hn.children[0]
+                if not is_guarded_write(body, recv):
+                    push_alias_event(body, "mutate", recv, -1, idx, block, "")
             return
     if note_call_targets(af, body, idx):
         # if a named function is passed as a callback argument, re-solve this
@@ -592,6 +615,12 @@ fn receiver_kind(idx: Int) -> String:
             return ""
     return kind
 
+fn receiver_is_runtime_buffer(idx: Int) -> Bool:
+    for t in node_tids(idx):
+        if is_runtime_buffer_type(t):
+            return true
+    return false
+
 # the types the check gave a node: the one it recorded, or for a node of a
 # generic body the one from each specialization it walked
 fn node_tids(idx: Int) -> List[Int]:
@@ -632,6 +661,9 @@ fn content_safe(af: AliasFlow, idx: Int) -> Bool:
         info := get_type_info(t)
         if info.kind == "list" or info.kind == "set" or info.kind == "optional":
             if info.inner >= 0 and type_shares(af, info.inner):
+                return false
+        elif info.kind == "result":
+            if (info.inner >= 0 and type_shares(af, info.inner)) or (info.value_type >= 0 and type_shares(af, info.value_type)):
                 return false
         elif info.kind == "map":
             if type_shares(af, info.key_type) or type_shares(af, info.value_type):
@@ -700,6 +732,14 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
             push_local(r.locals, d)
         return
     if kind == "field_access" and node.children.len() >= 1:
+        if af.defs.contains_key(idx):
+            d := af.defs[idx]
+            if af.globals.contains_key(d):
+                push_source(r.sources, "g" + d.to_string())
+                return
+            if af.opaque.contains_key(d):
+                push_source(r.sources, af.opaque[d] + d.to_string())
+                return
         base := node.children[0]
         for t in node_tids(base):
             if get_type_info(t).kind == "struct":
@@ -975,14 +1015,21 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
             if kind == "method_call":
                 if node.children.len() == 0:
                     return false
-                rkind := receiver_kind(node.children[0])
-                if rkind == "" or not BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
-                    return false
-                if COLLECTION_MUTATORS.contains("," + node.value + ",") or STORING_METHODS.contains("," + node.value + ","):
-                    return false
-                if rkind == "channel" and (node.value == "send" or node.value == "try_send"):
-                    return false
+                if receiver_is_runtime_buffer(node.children[0]):
+                    if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
+                        return false
+                else:
+                    rkind := receiver_kind(node.children[0])
+                    if rkind == "" or not BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
+                        return false
+                    if COLLECTION_MUTATORS.contains("," + node.value + ",") or STORING_METHODS.contains("," + node.value + ","):
+                        return false
+                    if rkind == "channel" and (node.value == "send" or node.value == "try_send"):
+                        return false
             else:
+                if node.children.len() > 0 and get_node(node.children[0]).kind == "ident":
+                    if BYTE_BUFFER_MUTATOR_BUILTINS.contains("," + get_node(node.children[0]).value + ","):
+                        return false
                 for child, i in node.children:
                     if i >= 1 and node_may_share(af, arg_value(child)):
                         return false

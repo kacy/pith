@@ -97,7 +97,9 @@ pub fn link_executable(
 /// Get the path to the runtime static library
 pub fn get_runtime_lib_path() -> String {
     if let Ok(path) = std::env::var("PITH_RUNTIME_LIB") {
-        if std::path::Path::new(&path).exists() {
+        if !path.is_empty() {
+            // Respect an explicit override strictly — never silently fall back
+            // to another archive if the caller-specified path does not exist.
             return path;
         }
     }
@@ -111,7 +113,9 @@ pub fn get_runtime_lib_path() -> String {
     // binary merely behaves like an older runtime. that cost real debugging
     // time (runtime changes appeared to have no effect at all) and could
     // ship a binary built from code nobody has.
-    // an install keeps it in <home>/lib, next to the <home>/bin holding pith
+    // an install keeps it in <home>/lib, next to the <home>/bin holding pith.
+    // Never fall back to CWD-relative paths, which would allow an untrusted
+    // directory to hijack linked code.
     if let Some(dir) = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
@@ -125,18 +129,10 @@ pub fn get_runtime_lib_path() -> String {
                 return beside.to_string_lossy().to_string();
             }
         }
+        return dir.join("libpith_runtime.a").to_string_lossy().to_string();
     }
 
-    for candidate in &[
-        "target/release/libpith_runtime.a",
-        "../target/release/libpith_runtime.a",
-    ] {
-        if std::path::Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-
-    "target/release/libpith_runtime.a".to_string()
+    "libpith_runtime.a".to_string()
 }
 
 /// Rebuild the runtime static library if sources are newer than the .a file.
@@ -206,8 +202,9 @@ fn rebuild_runtime_if_stale(runtime_lib: &str) -> Result<(), CompileError> {
 
     if needs_rebuild {
         let is_debug = std::path::Path::new(runtime_lib)
-            .components()
-            .any(|c| c.as_os_str() == "debug");
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|name| name == "debug");
         let mut args = vec!["build"];
         if !is_debug {
             args.push("--release");

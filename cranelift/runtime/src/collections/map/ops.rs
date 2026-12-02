@@ -128,6 +128,7 @@ pub(super) unsafe fn pith_map_insert_int(
 
 #[inline(always)]
 fn map_take_ikey_impl(impl_ref: &mut MapImpl, key: i64) -> i64 {
+    impl_ref.require_key_flavor_read(KeyType::Int, "map_take_ikey");
     if impl_ref.uses_int_values8() {
         return impl_ref.remove_int_value(key).unwrap_or(0);
     }
@@ -219,6 +220,7 @@ pub unsafe extern "C" fn pith_map_pop_cstr_opt(map_handle: i64, key: *const i8) 
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_pop_ikey_opt(map_handle: i64, key: i64) -> i64 {
     let run = |impl_ref: &mut MapImpl| {
+        impl_ref.require_key_flavor_read(KeyType::Int, "map_pop_ikey");
         if impl_ref.uses_int_values8() {
             impl_ref.remove_int_value(key)
         } else {
@@ -338,41 +340,7 @@ pub(super) unsafe fn prepare_kind_store_in(
     }
 }
 
-/// Let a map learn the heap kind of the value being stored into it. When the
-/// map cannot adopt the kind (e.g. a non-empty untagged map), retains `value`
-/// under `val_tag` (when `retain_if_unadopted`) and runs the shared write
-/// barrier if the map is already shared, so the stored value never dangles or
-/// races. Returns `None` when `map_handle` is invalid.
-pub(super) unsafe fn map_prepare_kind_store(
-    map_handle: i64,
-    value: i64,
-    val_tag: i64,
-    retain_if_unadopted: bool,
-) -> Option<bool> {
-    let tag = element_tag_from_code(val_tag as i32);
-    // SAFETY: `with_map_mut_handle` validates `map_handle` before updating its tag.
-    unsafe {
-        with_map_mut_handle(map_handle, |impl_ref| {
-            let owns = impl_ref.adopt_value_tag(tag);
-            if !owns && tag != ListTypeTag::Primitive {
-                if retain_if_unadopted {
-                    // SAFETY: Caller passes a value matching `tag`.
-                    retain_element(tag, value);
-                }
-                if impl_ref
-                    .cycle_flags
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    & crate::share::CONTAINER_SHARED_FLAG
-                    != 0
-                {
-                    // SAFETY: Caller passes a value matching `tag`.
-                    crate::share::share_value(value, tag);
-                }
-            }
-            owns
-        })
-    }
-}
+/// Ensure a string or bytes key is rejected when null or wrong flavor.
 
 /// Store `value` under `map_key`. The map retains the incoming value when it
 /// owns heap values, and returns whatever that displaces for release after the

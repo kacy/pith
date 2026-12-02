@@ -282,32 +282,65 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
         if a_var != var || a > c || !once(dst) || !once(base) {
             continue;
         }
-        // the release of the old value, between the join and the store
-        let old = (c + 1..k).find_map(|r| {
+        // The release of the old value may sit either between the join and the
+        // store (`(c + 1..k)`) or right after the store (`k + 1..`, since the
+        // emitter stores the new value before releasing the old one so re-entrant
+        // destructors never observe a dying slot). In the post-store case the
+        // old value must have been loaded BEFORE `store var dst` (`o < k`) and
+        // nothing besides pure `pith_cstring_release` / `mark` may sit between
+        // `k` and `r`.
+        let is_old_release = |r: usize| -> Option<(usize, usize)> {
             let rp = &parsed[r];
-            let is_release = rp.len() == 6 && rp[0] == "call" && rp[2] == "pith_cstring_release";
+            let is_release =
+                rp.len() == 6 && rp[0] == "call" && rp[2] == "pith_cstring_release" && rp[4] == "1";
             let reg = if is_release { rp[5] } else { return None };
             match load_of.get(reg) {
-                Some(&(o, v)) if v == var && once(reg) && release_line.get(reg) == Some(&r) => {
+                Some(&(o, v))
+                    if v == var
+                        && o < k
+                        && once(reg)
+                        && release_line.get(reg) == Some(&r) =>
+                {
                     Some((o, r))
                 }
                 _ => None,
             }
+        };
+        let old = (c + 1..k).find_map(is_old_release).or_else(|| {
+            let mut idx = k + 1;
+            while idx < parsed.len() {
+                if let Some(found) = is_old_release(idx) {
+                    return Some(found);
+                }
+                let q = &parsed[idx];
+                let is_cstr_release = q.len() == 6
+                    && q[0] == "call"
+                    && q[2] == "pith_cstring_release"
+                    && q[4] == "1";
+                let is_mark = q.first() == Some(&"mark");
+                if !is_cstr_release && !is_mark {
+                    break;
+                }
+                idx += 1;
+            }
+            None
         });
         let Some((o, r)) = old else { continue };
         let start = o.min(a);
-        let clean = (start..=k).all(|i| {
+        let end = k.max(r);
+        let clean = (start..=end).all(|i| {
             let q = &parsed[i];
             let barrier = matches!(q.first(), Some(&"label" | &"brif" | &"jmp" | &"ret" | &"ret2"));
             let stores_var = i != k && q.len() == 3 && q[0] == "store" && q[1] == var;
             let loads_var = q.len() == 3 && q[0] == "load" && q[2] == var && i != o && i != a;
-            // Between the join (`c`) and the store back (`k`), `appendn` has already
-            // consumed/mutated `base` (`var`'s old value). Only the dead old-value
-            // load (`o`), its dropped release (`r`), pure string-temporary releases
-            // (`pith_cstring_release`), and count `mark`s may sit in `(c + 1..k)`:
-            // any other call, `callc`/`calli`/`rcall`, or `sstore` could observe a
-            // borrowed alias of old `var` or unwind via `isolate_call` before `store`.
-            let post_join_unsafe = if i > c && i < k && i != r && i != o {
+            // Between the join (`c`) and `end`, `appendn` has already
+            // consumed/mutated `base` (`var`'s old value). Only the store (`k`),
+            // the dead old-value load (`o`), its dropped release (`r`), pure
+            // string-temporary releases (`pith_cstring_release`), and count
+            // `mark`s may sit in `(c + 1..=end)`: any other call,
+            // `callc`/`calli`/`rcall`, or `sstore` could observe a borrowed
+            // alias of old `var` or unwind via `isolate_call` before `store`.
+            let post_join_unsafe = if i > c && i != k && i != r && i != o {
                 let is_cstr_release = q.len() == 6
                     && q[0] == "call"
                     && q[2] == "pith_cstring_release"

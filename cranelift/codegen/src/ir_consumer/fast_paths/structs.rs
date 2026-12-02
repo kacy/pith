@@ -11,12 +11,13 @@ use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
 use cranelift_module::{DataId, Module};
 use pith_runtime::abi::{
-    STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC,
-    STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, STRUCT_STRONG_FROM_DATA, SWITCH_LOCAL_COUNTS,
-    SWITCH_STRUCT_RELEASE_FAST_MASK, SWITCH_STRUCT_RETAIN_FAST_MASK,
+    STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_DTOR_GUARD, STRUCT_FLAGS_FROM_DATA,
+    STRUCT_HEADER, STRUCT_MAGIC, STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK,
+    STRUCT_STRONG_FROM_DATA, SWITCH_LOCAL_COUNTS, SWITCH_STRUCT_RELEASE_FAST_MASK,
+    SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
 
-fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
+pub(super) fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
     let big_enough =
         builder
             .ins()
@@ -26,7 +27,7 @@ fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> V
     builder.ins().band(big_enough, aligned)
 }
 
-fn switches_allow_local_fast(
+pub(super) fn switches_allow_local_fast(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     switches_data: DataId,
@@ -118,13 +119,22 @@ pub(super) fn inline_struct_retain(
         .ins()
         .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
     let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
-    let hdr_ok = builder.ins().band(magic_ok, local_alive);
-    builder.ins().brif(hdr_ok, fast_inc, &[], slow, &[]);
-
-    builder.switch_to_block(fast_inc);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
+    // Only fast-increment when `1 <= strong <= STRUCT_DTOR_GUARD - 2`, so zero,
+    // mid-destructor (`>= STRUCT_DTOR_GUARD`), and near-overflow counts fall back.
+    let strong_m1 = builder.ins().iadd_imm(strong, -1);
+    let count_ok = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThan,
+        strong_m1,
+        (STRUCT_DTOR_GUARD - 2) as i64,
+    );
+    let ok0 = builder.ins().band(magic_ok, local_alive);
+    let hdr_ok = builder.ins().band(ok0, count_ok);
+    builder.ins().brif(hdr_ok, fast_inc, &[], slow, &[]);
+
+    builder.switch_to_block(fast_inc);
     let next = builder.ins().iadd_imm(strong, 1);
     builder
         .ins()
@@ -139,9 +149,9 @@ pub(super) fn inline_struct_retain(
 }
 
 /// Inline local-counted non-final `pith_struct_release(ptr)`: skip null
-/// pointers immediately, decrement `strong` in place when `strong > 1` on an
-/// unshared struct with no diagnostic/GC hooks, and fall back to `fallback`
-/// only for final drops (`strong <= 1`), shared structs, or hooked modes.
+/// pointers immediately, decrement `strong` in place when `2 <= strong < STRUCT_DTOR_GUARD`
+/// on a live unshared struct with no diagnostic/GC hooks, and fall back to
+/// `fallback` for final drops, dead/shared structs, mid-dtor guards, or hooked modes.
 pub(super) fn inline_struct_release(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -180,13 +190,22 @@ pub(super) fn inline_struct_release(
     let flags = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
-    let shared = builder.ins().band_imm(flags, STRUCT_SHARED_MASK as i64);
-    let is_local = builder.ins().icmp_imm(IntCC::Equal, shared, 0);
+    let bad_flags = builder
+        .ins()
+        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
-    let not_last = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, strong, 1);
-    let ok0 = builder.ins().band(magic_ok, is_local);
+    // Only fast-decrement when `2 <= strong < STRUCT_DTOR_GUARD`: excludes
+    // over-release (0), final drop (1), and mid-destructor guards (>= 0x8000_0000).
+    let strong_m2 = builder.ins().iadd_imm(strong, -2);
+    let not_last = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThan,
+        strong_m2,
+        (STRUCT_DTOR_GUARD - 2) as i64,
+    );
+    let ok0 = builder.ins().band(magic_ok, local_alive);
     let hdr_ok = builder.ins().band(ok0, not_last);
     builder.ins().brif(hdr_ok, fast_dec, &[], slow, &[]);
 

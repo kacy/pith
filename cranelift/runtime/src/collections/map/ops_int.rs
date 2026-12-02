@@ -4,7 +4,7 @@
 use super::ops::{
     get_keyed, get_or_insert_keyed, invalid_map_handle_exit, prepare_kind_store_in, strict_miss,
 };
-use super::{with_map_mut_handle, with_map_ref_handle, KeyRef, MapImpl, MapVal};
+use super::{with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType, MapImpl, MapVal};
 use crate::collections::list::{
     element_tag_from_code, release_element, retain_element, ListTypeTag,
 };
@@ -49,6 +49,7 @@ pub unsafe extern "C" fn pith_map_insert_ikey_kind(
     // SAFETY: Single handle validation; displaced value released after `&mut MapImpl` borrow ends.
     let displaced = unsafe {
         with_map_mut_handle(map_handle, |impl_ref| {
+            impl_ref.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
             prepare_kind_store_in(impl_ref, value, val_tag, true);
             insert_ikey_impl(impl_ref, key, value, false)
         })
@@ -75,6 +76,7 @@ pub unsafe extern "C" fn pith_map_insert_ikey_owned_kind(
     // SAFETY: Single handle validation; displaced value released after `&mut MapImpl` borrow ends.
     let displaced = unsafe {
         with_map_mut_handle(map_handle, |impl_ref| {
+            impl_ref.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
             prepare_kind_store_in(impl_ref, value, val_tag, false);
             insert_ikey_impl(impl_ref, key, value, true)
         })
@@ -94,6 +96,7 @@ unsafe fn insert_ikey_impl(
     value: i64,
     takes_caller_count: bool,
 ) -> Option<(ListTypeTag, i64)> {
+    impl_ref.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
     crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_INSERTS, 1);
@@ -133,6 +136,7 @@ unsafe fn insert_ikey_inner(map_handle: i64, key: i64, value: i64, takes_caller_
 
 #[inline(always)]
 fn map_get_ikey_impl(impl_ref: &MapImpl, key: i64) -> Option<i64> {
+    impl_ref.require_key_flavor_read(KeyType::Int, "map_get_ikey");
     crate::perf_stats!(PERF_MAP_INT_GETS += 1);
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_GETS, 1);
@@ -161,6 +165,7 @@ unsafe fn get_or_insert_ikey_inner(
 ) -> i64 {
     let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
     let run = |impl_ref: &mut MapImpl| {
+        impl_ref.adopt_or_require_key_flavor(KeyType::Int, "map_get_or_insert_ikey");
         crate::perf_stats!(PERF_MAP_INT_GETS += 1);
         let owns = match kind_tag {
             Some(tag) => impl_ref.adopt_value_tag(tag),
@@ -296,6 +301,7 @@ pub unsafe extern "C" fn pith_map_get_ikey_strict(map_handle: i64, key: i64) -> 
 
 #[inline(always)]
 fn map_contains_ikey_impl(impl_ref: &MapImpl, key: i64) -> i64 {
+    impl_ref.require_key_flavor_read(KeyType::Int, "map_contains_ikey");
     crate::perf_stats!(PERF_MAP_INT_CONTAINS += 1);
 
     let contains = if impl_ref.uses_int_values8() {
@@ -323,6 +329,7 @@ pub unsafe extern "C" fn pith_map_contains_ikey(map_handle: i64, key: i64) -> i6
 #[must_use]
 #[inline(always)]
 fn map_remove_ikey_impl(impl_ref: &mut MapImpl, key: i64) -> Option<(ListTypeTag, i64)> {
+    impl_ref.require_key_flavor_read(KeyType::Int, "map_remove_ikey");
     crate::perf_stats!(PERF_MAP_INT_REMOVES += 1);
     if impl_ref.uses_int_values8() {
         crate::perf_count(&crate::PERF_MAP_INT_FAST_REMOVES, 1);

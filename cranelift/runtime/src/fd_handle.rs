@@ -455,25 +455,40 @@ pub(crate) fn close(handle: i64) -> bool {
         if generation != self::generation(word) || word & LIVE == 0 {
             return false;
         }
-        let next = word & !LIVE;
-        match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                let fd = fd as RawFd;
-                if users(next) == 0 {
-                    finish_close(fd);
-                } else {
+        let current_users = users(word);
+        if current_users == 0 {
+            let next = word & !LIVE;
+            match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    finish_close(fd as RawFd);
+                    return true;
+                }
+                Err(current) => word = current,
+            }
+        } else if current_users < USERS_MASK {
+            // Take a temporary user hold while clearing LIVE so no concurrent
+            // Guard::drop can run finish_close(fd) and let the kernel recycle
+            // the fd number before our shutdown + netpoll::on_close finish.
+            let next = (word & !LIVE) + 1;
+            match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    let raw_fd = fd as RawFd;
                     if next & PIPE == 0 {
-                        // SAFETY: shutdown on an fd a live guard still holds
-                        // open; it frees nothing.
+                        // SAFETY: shutdown on an fd we hold a temporary user count on;
+                        // finish_close cannot run until release() drops our hold below.
                         unsafe {
-                            libc::shutdown(fd, libc::SHUT_RDWR);
+                            libc::shutdown(raw_fd, libc::SHUT_RDWR);
                         }
                     }
-                    netpoll::on_close(fd);
+                    netpoll::on_close(raw_fd);
+                    release(raw_fd, handle);
+                    return true;
                 }
-                return true;
+                Err(current) => word = current,
             }
-            Err(current) => word = current,
+        } else {
+            std::hint::spin_loop();
+            word = slot.load(Ordering::Acquire);
         }
     }
 }

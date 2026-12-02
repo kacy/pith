@@ -287,11 +287,12 @@ struct NativeConnState:
     frozen state: ConnectionState
     version: Int
     is_server: Bool
-    mut failed: Bool
+    failed: AtomicInt
     # whether we already answered an update_requested since our last write
     # (rfc 8446 §4.6.3 lets a receiver coalesce several requests into one
-    # response, and strict peers refuse extra responses).
-    mut key_update_responded: Bool
+    # response, and strict peers refuse extra responses). atomic so concurrent
+    # read_mu and write_mu tasks never race on it.
+    key_update_responded: AtomicInt
     guard read_mu:
         mut read_key: Bytes
         mut read_iv: Bytes
@@ -339,6 +340,15 @@ fn native_conn_register(state: NativeConnState) -> Int:
     locked native_conn_mus[s]:
         native_conn_shards[s].insert(handle, state)
     return handle
+
+# fetch a connection's state struct, or none if concurrently closed.
+fn native_conn_try_get(handle: Int) -> NativeConnState?:
+    s := native_conn_shard(handle)
+    locked native_conn_mus[s]:
+        if native_conn_shards[s].contains_key(handle):
+            state := native_conn_shards[s][handle]
+            return state
+        return none
 
 # fetch a connection's state struct. it is a reference, so mutating its read_seq
 # / write_seq / pending persists; the lock guards only the map lookup.
@@ -1086,6 +1096,23 @@ fn empty_client_hello_info() -> ClientHelloInfo:
 fn copy_client_hello_info(info: ClientHelloInfo) -> ClientHelloInfo:
     return ClientHelloInfo(info.server_name, copy_string_list(info.alpn_protocols))
 
+struct ConfigHookBox:
+    mut result: ConfigHookResult?
+
+fn run_config_hook_isolated(hook: fn(ConfigHookContext) -> ConfigHookResult, ctx: ConfigHookContext, out: ConfigHookBox) -> Int:
+    out.result = hook(ctx)
+    return 1
+
+fn call_config_hook_isolated(hook: fn(ConfigHookContext) -> ConfigHookResult, ctx: ConfigHookContext, label: String) -> ConfigHookResult!:
+    out := ConfigHookBox(none)
+    trap := isolate_call(fn() -> Int => run_config_hook_isolated(hook, ctx, out))
+    if trap != "":
+        print_err("pith runtime error in tls {label}: {trap}")
+        fail "tls {label} failed: {trap}"
+    if let res = out.result:
+        return res
+    fail "tls {label} returned no result"
+
 fn run_verify_connection_hook(config: Config, state: ConnectionState) -> Bool!:
     record := config_record(config.handle)
     if not record.has_verify_connection:
@@ -1093,9 +1120,8 @@ fn run_verify_connection_hook(config: Config, state: ConnectionState) -> Bool!:
     hook := record.verify_connection
     ctx := ConfigHookContext("verify_connection", copy_connection_state(state), empty_client_hello_info())
     # the hook is application code and may do anything, so it runs off the
-    # registry lock. the record is a snapshot, so a close in the meantime
-    # cannot pull the hook out from under it.
-    result := hook(ctx)
+    # registry lock and under isolate_call so a trap only fails this handshake.
+    result := call_config_hook_isolated(hook, ctx, "verify_connection")!
     if result.reason != "":
         fail result.reason
     return true
@@ -1112,8 +1138,8 @@ fn select_server_config_for(config: Config, server_name: String, alpn_protocols:
     selector := record.server_selector
     info := ClientHelloInfo(server_name, copy_string_list(alpn_protocols))
     ctx := ConfigHookContext("select_server_config", empty_connection_state(), copy_client_hello_info(info))
-    # application code again: called off the lock.
-    result := selector(ctx)
+    # application code again: called off the lock and isolated from crashing the server.
+    result := call_config_hook_isolated(selector, ctx, "select_server_config")!
     if result.selected_config == none:
         fail "tls config selector must return a server config"
     selected := result.selected_config.value()
@@ -1320,7 +1346,7 @@ fn lookup_resumable_client_session(cache_key: String) -> CachedSession:
         return session
 
 fn allocate_native_conn(stream: TcpStream, version: Int, cipher: Int, read_keys: tls13.TrafficKeys, write_keys: tls13.TrafficKeys, read_seq: Int, write_seq: Int, cache_key: String, resumption_master_secret: Bytes, state: ConnectionState, read_secret: Bytes, write_secret: Bytes, is_server: Bool) -> Conn:
-    cs := NativeConnState(fd: stream.fd, stream: stream, cipher: cipher, cache_key: cache_key, resumption_master_secret: resumption_master_secret, state: copy_connection_state(state), version: version, is_server: is_server, failed: false, key_update_responded: false, read_key: read_keys.key, read_iv: read_keys.iv, read_seq: read_seq, pending: bytes.empty(), handshake_tail: bytes.empty(), read_secret: read_secret, key_updates_received: 0, write_key: write_keys.key, write_iv: write_keys.iv, write_seq: write_seq, write_secret: write_secret)
+    cs := NativeConnState(fd: stream.fd, stream: stream, cipher: cipher, cache_key: cache_key, resumption_master_secret: resumption_master_secret, state: copy_connection_state(state), version: version, is_server: is_server, failed: AtomicInt(0), key_update_responded: AtomicInt(0), read_key: read_keys.key, read_iv: read_keys.iv, read_seq: read_seq, pending: bytes.empty(), handshake_tail: bytes.empty(), read_secret: read_secret, key_updates_received: 0, write_key: write_keys.key, write_iv: write_keys.iv, write_seq: write_seq, write_secret: write_secret)
     return Conn(native_conn_register(cs))
 
 # write a plaintext fatal alert before tearing a handshake down, so the peer
@@ -2977,6 +3003,7 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
     client_app_keys := traffic_keys_for_cipher(cipher, client_app_secret)!
     mut client_hs_seq := 0
     mut early_data_skipped := 0
+    mut early_data_records := 0
     mut client_certs: List[x509.Certificate] := []
     mut client_cert_seen := false
     mut client_cert_verify_seen := false
@@ -3016,8 +3043,10 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
             # the first record that does open, and never after a retry — a
             # client cannot send early data on its second hello.
             if lenient_hello.early_data_present and hrr_prefix.len() == 0 and client_hs_seq == 0:
-                early_data_skipped = early_data_skipped + record.payload.len()
-                if early_data_skipped > tls13.MAX_PLAINTEXT_RECORD:
+                early_data_records += 1
+                charge := if record.payload.len() > 0: record.payload.len() else: 1
+                early_data_skipped = early_data_skipped + charge
+                if early_data_records > 64 or early_data_skipped > tls13.MAX_PLAINTEXT_RECORD:
                     fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too much skipped tls early data")
                 continue
             # the peer is likely mid-flight (early data after a retry, say);
@@ -3142,7 +3171,10 @@ fn record_bytes(record: tls13.Record) -> Bytes!:
     return out.bytes()
 
 fn remember_client_ticket_from_message(handle: Int, cipher: Int, message: tls13.HandshakeMessage) -> Bool!:
-    cs := native_conn_get(handle)
+    cs_opt := native_conn_try_get(handle)
+    if cs_opt == none:
+        return false
+    cs := cs_opt.value()
     if message.message_type != TLS_HANDSHAKE_NEW_SESSION_TICKET:
         return false
     # the ticket's shape is validated whether or not it will be kept: a
@@ -3168,7 +3200,7 @@ fn remember_client_ticket_from_message(handle: Int, cipher: Int, message: tls13.
 # writer can never reuse the nonce.
 fn send_conn_fatal_alert(cs: NativeConnState, description: Int) -> Int!:
     locked cs.write_mu:
-        if cs.failed:
+        if cs.failed.load() != 0:
             return 0
         alert := bytes.buffer_with_capacity(2)
         defer alert.free()
@@ -3202,28 +3234,30 @@ fn read_conn_record_alerting(cs: NativeConnState, stream: TcpStream, lead: Bytes
 # takes: pending is read-side state that the record loop also writes, so a
 # concurrent reader must not see it half-replaced.
 fn native_conn_unread_bytes(handle: Int, data: Bytes):
-    cs := native_conn_get(handle)
-    locked cs.read_mu:
-        cs.pending = bytes.concat(data, cs.pending)
+    if let cs = native_conn_try_get(handle):
+        locked cs.read_mu:
+            cs.pending = bytes.concat(data, cs.pending)
 
 fn native_conn_pending_len(handle: Int) -> Int:
-    if not native_conn_has(handle):
-        return 0
-    cs := native_conn_get(handle)
-    locked cs.read_mu:
-        return cs.pending.len()
+    if let cs = native_conn_try_get(handle):
+        locked cs.read_mu:
+            return cs.pending.len()
+    return 0
 
 fn native_conn_read_bytes(handle: Int, max_bytes: Int) -> Bytes!:
     mut size := max_bytes
     if size <= 0:
         size = 4096
-    cs := native_conn_get(handle)
+    cs_opt := native_conn_try_get(handle)
+    if cs_opt == none:
+        fail "tls connection is closed"
+    cs := cs_opt.value()
     # serialize the whole read: the pending tail and the record loop both touch
     # cs.pending and cs.read_seq, and read_seq drives the AEAD nonce, so two
     # concurrent readers must not interleave here. write uses a separate mutex,
     # so full-duplex read/write is unaffected.
     locked cs.read_mu:
-        if cs.failed:
+        if cs.failed.load() != 0:
             fail "tls connection is unusable after an earlier record error"
         pending := cs.pending
         if pending.len() > 0:
@@ -3243,7 +3277,7 @@ fn native_conn_read_bytes(handle: Int, max_bytes: Int) -> Bytes!:
     # the record loop of native_conn_read_bytes, from a first record whose header
     # starts with `lead`. any failure here poisons the connection.
 fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -> Bytes! holding cs.read_mu:
-    errdefer cs.failed = true
+    errdefer cs.failed.store(1)
     if lead.is_empty():
         fail "unexpected eof"
     mut next_lead := lead
@@ -3382,14 +3416,17 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
 fn native_conn_write_bytes(handle: Int, data: Bytes) -> Int!:
     if data.len() == 0:
         return 0
-    cs := native_conn_get(handle)
+    cs_opt := native_conn_try_get(handle)
+    if cs_opt == none:
+        fail "tls connection is closed"
+    cs := cs_opt.value()
     # hold the write lock across the whole seal-and-send so a second writer on
     # this connection cannot claim the same sequence number (a reused AEAD
     # nonce) or interleave its record bytes on the wire.
     locked cs.write_mu:
         # any seal or write error poisons the connection.
-        errdefer cs.failed = true
-        if cs.failed:
+        errdefer cs.failed.store(1)
+        if cs.failed.load() != 0:
             fail "tls connection is unusable after an earlier record error"
         stream := cs.stream
         cipher := cs.cipher
@@ -3405,7 +3442,7 @@ fn native_conn_write_bytes(handle: Int, data: Bytes) -> Int!:
         native_write_all(stream, record)!
         # an application write opens a new coalescing window: the next
         # update_requested from the peer earns a fresh KeyUpdate response.
-        cs.key_update_responded = false
+        cs.key_update_responded.store(0)
         return count
 
     # send a close_notify alert, best-effort, before the socket closes. this is
@@ -3416,7 +3453,7 @@ fn native_conn_write_bytes(handle: Int, data: Bytes) -> Int!:
     # to closing the socket.
 fn send_close_notify(cs: NativeConnState) -> Int!:
     locked cs.write_mu:
-        if cs.failed:
+        if cs.failed.load() != 0:
             return 0
         alert := bytes.buffer_with_capacity(2)
         defer alert.free()
@@ -3429,12 +3466,10 @@ fn send_close_notify(cs: NativeConnState) -> Int!:
         return 0
 
 fn native_conn_close(handle: Int):
-    if not native_conn_has(handle):
-        return
-    cs := native_conn_get(handle)
-    send_close_notify(cs) catch 0
-    tcp_close(cs.fd)
-    native_conn_drop(handle)
+    if let cs = native_conn_try_get(handle):
+        send_close_notify(cs) catch 0
+        tcp_close(cs.fd)
+        native_conn_drop(handle)
 
 # release a connection without a word to the peer: close the socket and drop
 # the registry entry. this is what Conn.drop runs, so it does no network i/o
@@ -3442,10 +3477,11 @@ fn native_conn_close(handle: Int):
 # connection already closed or released is not in the map, and this does
 # nothing.
 fn native_conn_release(handle: Int):
-    if handle == 0 or not native_conn_has(handle):
+    if handle == 0:
         return
-    tcp_close(native_conn_get(handle).fd)
-    native_conn_drop(handle)
+    if let cs = native_conn_try_get(handle):
+        tcp_close(cs.fd)
+        native_conn_drop(handle)
 
 # rotate our send keys to the next generation (RFC 8446 §7.2): announce the
 # update under the current keys, then switch. the caller holds no write lock; we
@@ -3455,8 +3491,8 @@ fn rotate_send_keys(cs: NativeConnState, cipher: Int, request_peer_update: Bool)
         # a failure between consuming the sequence and installing the new key
         # leaves the send epoch desynced from the peer; poison the connection
         # rather than keep writing under a half-rotated state.
-        errdefer cs.failed = true
-        if cs.failed:
+        errdefer cs.failed.store(1)
+        if cs.failed.load() != 0:
             return false
         update := tls13.encode_key_update(request_peer_update)!
         seq := cs.write_seq
@@ -3490,19 +3526,20 @@ fn apply_peer_key_update(cs: NativeConnState, cipher: Int, message: tls13.Handsh
     cs.read_iv = keys.iv
     cs.read_seq = 0
     cs.read_secret = next_secret
-    if request_peer_update and not cs.key_update_responded:
+    if request_peer_update and cs.key_update_responded.load() == 0:
         # several requests may arrive before we next write; answer the batch
         # with one KeyUpdate (rfc 8446 §4.6.3) — a strict peer treats a second
         # response as unsolicited.
         rotate_send_keys(cs, cipher, false)!
-        cs.key_update_responded = true
+        cs.key_update_responded.store(1)
     return true
 
 # send a KeyUpdate that asks the peer to rekey too, and rotate our send keys.
 fn native_conn_request_key_update(handle: Int) -> Bool!:
-    if not native_conn_has(handle):
+    cs_opt := native_conn_try_get(handle)
+    if cs_opt == none:
         fail "tls connection is closed"
-    cs := native_conn_get(handle)
+    cs := cs_opt.value()
     mut rekeys := false
     locked cs.write_mu:
         rekeys = cs.version == TLS_VERSION_13 and cs.write_secret.len() > 0
@@ -3885,8 +3922,8 @@ impl Drop for Listener:
 
 impl Conn:
     fn state() -> ConnectionState:
-        if native_conn_has(self.handle):
-            return copy_connection_state(native_conn_get(self.handle).state)
+        if let cs = native_conn_try_get(self.handle):
+            return copy_connection_state(cs.state)
         return empty_connection_state()
 
     fn version() -> Int:
@@ -3914,8 +3951,8 @@ impl Conn:
     # tcp.set_read_deadline. 0 for a conn that is not open. reading or writing
     # it directly would corrupt the session.
     fn socket() -> Int:
-        if native_conn_has(self.handle):
-            return native_conn_get(self.handle).fd
+        if let cs = native_conn_try_get(self.handle):
+            return cs.fd
         return 0
 
     fn did_resume() -> Bool:
@@ -4041,9 +4078,9 @@ impl Conn:
     # alone: the buffered read side may still have plaintext in it, and the
     # writer may still have a final record to flush.
     fn shutdown_transport() -> Bool:
-        if not native_conn_has(self.handle):
-            return false
-        return tcp_shutdown(native_conn_get(self.handle).fd) == 1
+        if let cs = native_conn_try_get(self.handle):
+            return tcp_shutdown(cs.fd) == 1
+        return false
 
     # send close_notify, then close the socket and drop the session state. a
     # second close, or a close on no_conn(), does nothing.

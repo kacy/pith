@@ -172,7 +172,7 @@ pub(crate) const STRUCT_DEAD_BIT: u32 = 1;
 /// the strong count a struct's destructor runs under (see `struct_release`).
 /// far above any real count, so `weak_upgrade` reads it as dying: the
 /// destructor's own balanced retains and releases move it by a few at most.
-pub(crate) const STRUCT_DTOR_GUARD: u32 = 1 << 31;
+pub const STRUCT_DTOR_GUARD: u32 = 1 << 31;
 pub(crate) const STRUCT_BUFFERED_BIT: u32 = 2;
 /// Set once the struct can be reached from more than one task (see
 /// `share.rs`); until then its counts are updated with plain loads and stores.
@@ -447,7 +447,21 @@ fn struct_retain_impl<const HOOKED: bool>(h: &StructHeader, ptr: i64, switches: 
     if HOOKED && local {
         crate::share::check_local(switches, ptr, "retain");
     }
-    count_up(&h.strong, local);
+    let prev = if local {
+        let cur = h.strong.load(Ordering::Relaxed);
+        if cur == STRUCT_DTOR_GUARD - 1 || cur == u32::MAX {
+            runtime_fatal!("struct strong reference count overflow");
+        }
+        h.strong.store(cur + 1, Ordering::Relaxed);
+        cur
+    } else {
+        let cur = h.strong.fetch_add(1, Ordering::Relaxed);
+        if cur == STRUCT_DTOR_GUARD - 1 || cur == u32::MAX {
+            runtime_fatal!("struct strong reference count overflow");
+        }
+        cur
+    };
+    let _ = prev;
 }
 
 #[inline(always)]

@@ -55,14 +55,16 @@ out of date, and a fix to it is welcome.
   `xs.get(i)` and `m.get(k)` return an optional, and `if let`, `match` and
   `unwrap_or` handle a `none` without stopping.
 
-  Inside an HTTP handler (std.net.http, std.web, the HTTP/2 server) or a gRPC
-  method, the same errors fail only that request. The client gets a 500, or
-  gRPC status `INTERNAL`, the message goes to stderr with the request's method
-  and path, and the server keeps serving. What the failed handler held is not
-  freed and its `defer` blocks do not run, though a `Mutex` it held is
-  unlocked. An error in main or in any other task, a stack overflow and a
-  failed allocation still stop the process. docs/failure_isolation.md has the
-  details.
+  Inside an HTTP handler (std.net.http, std.web, the HTTP/2 server), a streamed
+  response producer, a connection takeover (such as a WebSocket loop), a TLS
+  handshake callback, or a gRPC method, the same errors fail only that request
+  or connection. The client gets a 500, or gRPC status `INTERNAL`, or a closed
+  stream/connection, the message goes to stderr with context, and the server
+  keeps serving. What the failed frame held is not freed and its `defer` blocks
+  do not run, though a `Mutex` it held is unlocked (and `std.web`'s `observe`
+  and `circuit` middlewares isolate traps internally). An error in main or in
+  any other task, a stack overflow and a failed allocation still stop the
+  process. docs/failure_isolation.md has the details.
 - **A nested binding cannot shadow a local of the same function**. A function
   has one slot per name, so a `:=`, a `match`, `if let` or `while let` payload,
   a select arm or a `catch` name in a nested block that reuses an enclosing
@@ -152,7 +154,10 @@ out of date, and a fix to it is welcome.
   Two shapes are refused with E219: a map with a non-`String` key, and a list
   or map whose element is an optional (`List[Int?]`). Reach those documents
   through `json.parse` and the node accessors. Documents whose arrays and
-  objects nest 128 levels deep or more are refused.
+  objects nest 128 levels deep or more are refused on parse, and encoding caps
+  nesting at 256 levels (rejecting cyclic DOM graphs instead of overflowing the
+  stack). Non-finite floats (`NaN`, `Infinity`, `-Infinity`) encode as `null`,
+  and finite floats use shortest round-trip decimal/scientific notation.
 - **TOML, YAML and config decode targets are narrower**. `toml.decode`,
   `yaml.decode` and `config.decode` refuse `Float`, `List` and `Map` fields
   (E219). Read those through the parsed document instead.
@@ -163,7 +168,8 @@ out of date, and a fix to it is welcome.
   `\d \w \s` and their negations, greedy `* + ?`, counted repeats `{n}`,
   `{n,}` and `{n,m}` up to 1000, alternation, capturing groups, `(?:...)`
   groups and `^ $`. Matching uses a precompiled DFA (with literal prefilters
-  and one-pass capture fast paths) plus a Pike VM fallback, and is linear in
+  that fall back to the linear unanchored DFA on a step budget, plus one-pass
+  capture fast paths) and a Pike VM fallback, and is linear in
   the input; `find_all` and `replace_all` are linear in the input too. Compile refuses
   lazy and possessive quantifiers, backreferences, lookaround, atomic and
   named groups, inline flags, `\b`, POSIX classes and other escaped letters,

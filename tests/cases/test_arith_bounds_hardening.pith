@@ -1,0 +1,49 @@
+# P0-14: unsigned unary negation traps on non-zero values, nested arithmetic
+# inside exact-int ops keeps overflow checks, custom .len() does not suppress
+# bounds checks, and string indexing keeps bounds checks across reassignment.
+struct FakeLen:
+    n: Int
+
+impl FakeLen:
+    fn len() -> Int:
+        return self.n
+
+fn neg_uint(u: UInt) -> Int:
+    v := -u
+    return v.to_string().len()
+
+fn nested_overflow(a: Int, b: Int) -> Int:
+    # outer addition is safe if inner did not wrap, but inner (a + b) overflows
+    return (a + b) + 1
+
+fn custom_len_oob(xs: List[Int], fake: FakeLen) -> Int:
+    mut total := 0
+    for i in 0..fake.len():
+        total += xs[i]
+    return total
+
+fn string_rebind_oob() -> Int:
+    mut s := "abcdef"
+    mut acc := 0
+    mut i := 0
+    while i < s.len():
+        if i == 1:
+            s = "x"
+        acc += ord(s[i + 2])
+        i += 1
+    return acc
+
+fn show(label: String, failure: String):
+    if failure == "":
+        print("{label}: ok")
+    else:
+        print("{label}: err {failure}")
+
+fn main():
+    show("neg 0u", isolate_call(fn() -> Int => neg_uint(UInt(0))))
+    show("neg 1u", isolate_call(fn() -> Int => neg_uint(UInt(1))))
+    big := 9223372036854775807
+    show("nested overflow", isolate_call(fn() -> Int => nested_overflow(big, 1)))
+    xs := [10, 20]
+    show("custom len oob", isolate_call(fn() -> Int => custom_len_oob(xs, FakeLen(5))))
+    show("string oob", isolate_call(fn() -> Int => string_rebind_oob()))

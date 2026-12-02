@@ -105,3 +105,5 @@ pub(crate) use transfer::{
 pub(crate) use wait::{
     wait_guarded, wait_guarded_level, wait_ready, wait_ready_level, wait_ready_unguarded,
 };
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) use wait::poll_wait_any_fd;

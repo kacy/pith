@@ -387,3 +387,24 @@ pub(crate) fn on_close(fd: RawFd) {
         green::wake(task);
     }
 }
+
+// Keep the non-Linux netpoll fallback compiling and tested on Linux CI so
+// cross-module re-export regressions cannot slip past PR checks.
+#[cfg(test)]
+mod fallback;
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::fallback;
+    use std::time::Duration;
+
+    #[test]
+    fn fallback_surface_matches_and_handles_basic_calls() {
+        assert!(!fallback::poll_ready(0));
+        fallback::sleep_task(0, 0);
+        fallback::on_close(-1);
+        assert_eq!(fallback::wait_io(-1, true, 0, 0, &|| true), -1);
+        fallback::notify(0);
+        assert!(!fallback::idle_wait(0, Duration::from_millis(5)));
+    }
+}

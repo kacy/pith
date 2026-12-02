@@ -107,12 +107,13 @@ exit or only on the failing one. See [docs/errors.md](docs/errors.md)
 and [docs/defer.md](docs/defer.md).
 
 **One bad request does not take down the server.** A runtime error
-inside an HTTP or gRPC handler, a streamed response producer, a connection
-takeover (such as a WebSocket loop), or a TLS handshake callback — such as
-an out-of-range index, a missing map key, a division by zero or an integer
-overflow — fails only that request or connection (500 for HTTP, `INTERNAL`
-for gRPC), and the server keeps serving. A stack overflow still ends the
-process, and so does a runtime error in a task the handler spawned
+(such as an out-of-range index, a missing map key, a division by zero
+or an integer overflow) inside an HTTP or gRPC handler, a streamed
+response producer, a connection takeover (such as a WebSocket loop),
+or a TLS handshake callback fails only that request or connection
+(500 for HTTP, `INTERNAL` for gRPC), and the server keeps serving.
+A stack overflow still ends the process, and so does a runtime error
+in a task the handler spawned
 ([docs/failure_isolation.md](docs/failure_isolation.md)).
 
 **Memory is managed at compile time.** The compiler emits retain and
@@ -124,9 +125,10 @@ emits and fails the build when a function's counts do not balance on
 every path. Over the test corpus it proves over 99.9% of functions
 balanced and leaves the rest undecided
 ([docs/ir-contract.md](docs/ir-contract.md)). Valgrind, leak-growth
-checks, Loom concurrency model checking, and BoringSSL BoGo TLS
-conformance tests run in CI, and ASan, TSan, and `pithgen` fuzzing run
-nightly ([docs/testing.md](docs/testing.md)).
+checks, Loom concurrency model checking, TLS interop suites, and fuzz
+checks run on every merge; ASan, TSan, BoringSSL BoGo TLS conformance
+tests, and a two-hour `pithgen` hunt run nightly
+([docs/testing.md](docs/testing.md)).
 
 **Concurrency is structured, and green by default.** Pith has `spawn`
 and `await` with `Task[T]`, channels, `select`, mutexes, wait groups,
@@ -155,8 +157,8 @@ seconds, and the entire self-hosted compiler in about 2.1 seconds.
 
 ## The numbers
 
-These numbers were measured on 2026-12-01 on a Ryzen 9 9950X, with every
-language pinned to the same eight cores. The Go 1.27 and Rust 1.99 ports
+These numbers were measured on 2026-12-01/02 on a Ryzen 9 9950X, with every
+language pinned to the same eight cores. The Go 1.27 and Rust 1.100 ports
 do the same work and print the same checksums. The full tables, one row per benchmark, are in
 [bench/README.md](bench/README.md). The history and the profiling behind
 them are in [docs/performance.md](docs/performance.md).
@@ -177,7 +179,7 @@ them are in [docs/performance.md](docs/performance.md).
 | HTTP head parsing, 1M requests | 295 ms | 490 ms | **116 ms** |
 | CSV encode | 236 ms | 301 ms | **130 ms** |
 | Error handling through closures | 253 ms | 184 ms | **163 ms** |
-| SHA-256, 256 MB | 163 ms | 145 ms | **144 ms** |
+| SHA-256, 256 MB (hash only) | 108 ms | **95 ms** | **95 ms** |
 | HTTP server at 256 connections, req/s | 2.11M | 2.18M (minimal), 1.04M (net/http) | 1.82M (hyper) |
 | API gateway, plain forwarding at 64 / 1024 connections, req/s | **624k** / 641k | 296k / 357k (net/http) | 551k / **964k** (hyper) |
 
@@ -185,18 +187,18 @@ them are in [docs/performance.md](docs/performance.md).
   node-pool walking `list_walk`), both JSON encoding modes, text search, regex
   matching (2.1-4.6x faster than Go's RE2), HTTP head parsing, full TLS 1.3
   handshakes, the event ledger and catalog workloads, `std_pipeline`, CSV
-  encoding, string building, hot-set map updates, generic int and string
-  sorting, channels, spawning inside tasks, filtered logging, circuit breaker
-  checks, counter, labeled and histogram metrics, file reads, gRPC at
-  concurrency 1, and parallel compute. It beats or ties Rust on every direct
-  JSON decoding shape (from ~1.0x on `nested`/`list` to 2.9x faster on `wide`),
-  generic string sorting, text search, pure-Pith gzip compression (`0.90x`
-  pure-Rust `miniz_oxide`), string and int map updates (fastest of all five
-  languages on string keys, ahead of C and C++), channels, task churn,
-  spawning, circuit breaker checks, file reads, all three metrics contention
-  modes, and gRPC calls. Its HTTP server handles more requests per second than
-  hyper up to 256 connections, and has the lowest p99 latency of every Go and
-  Rust server measured at every connection count.
+  encoding, path cleaning, string building, hot-set map updates, generic int
+  and string sorting, channels, spawning inside tasks, filtered logging,
+  circuit breaker checks, counter, labeled and histogram metrics, file reads,
+  gRPC at concurrency 1, and parallel compute. It beats Rust on five of six
+  direct JSON decoding shapes (up to 2.9x faster on `wide`, and within 3% on
+  `nested`), generic string sorting, text search, pure-Pith gzip compression
+  (`0.90x` pure-Rust `miniz_oxide`), string and int map updates (fastest of
+  all five languages on string keys, ahead of C and C++), channels, task
+  churn, spawning, circuit breaker checks, file reads, all three metrics
+  contention modes, and gRPC calls. Its HTTP server handles more requests per
+  second than hyper up to 256 connections, and has the lowest p99 latency of
+  every Go and Rust server measured at every connection count.
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
   breaker, forwards 1.66 to 2.11x as many plain requests per second as the same
   gateway in Go's net/http (and 1.25 to 2.15x with ES256 auth), with a p99 4.8
@@ -206,14 +208,14 @@ them are in [docs/performance.md](docs/performance.md).
   802k/964k), uses 6 to 42% less memory, has lower p99 on ES256 auth at 64 and
   1024 connections, and keeps failover p99 at 3.13 ms vs 20.3 ms at 1024
   connections.
-- Go is ahead on protobuf wire codecs (1.30x encode, 3.30x decode), recursive
-  enum ASTs (2.18x), large heap-valued map churn (1.19-1.38x), gzip compression
-  (1.23x), closures, reference cycles, main-thread task scheduling, concurrent
-  gRPC calls (by 7-10% at concurrency 8) and raw HTTP throughput against a
-  minimal server.
-- Rust is ahead on most single-threaded compute (1.2x to 3.2x across general,
-  codec, and regex workloads, with `map_churn/string_struct` essentially tied
-  at 1.01x) and on high-concurrency API gateway throughput at 256-1024
+- Go is ahead on protobuf wire codecs (1.34x encode, 3.40x decode), recursive
+  enum ASTs (2.22x), large heap-valued map churn (1.22-1.39x), gzip (1.33x
+  encode, 1.05x decode), closures, reference cycles, main-thread task
+  scheduling, concurrent gRPC calls (by 7-10% at concurrency 8) and raw HTTP
+  throughput against a minimal server.
+- Rust is ahead on most single-threaded compute (1.14x to 3.64x across general,
+  codec, and regex workloads, with `map_churn/string_struct` within 2% at
+  1.02x) and on high-concurrency API gateway throughput at 256-1024
   connections.
 
 These numbers come from one machine, with clients and servers on the same

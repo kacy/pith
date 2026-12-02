@@ -71,13 +71,15 @@ garbage handle does.
 ## What close does
 
 `pith_channel_close` (`cranelift/runtime/src/concurrency/channel/mod.rs`) sets
-`state.closed`, publishes `closed_flag`, clears any rendezvous
-`pending_value`, then `notify_all`s both condvars and drains both green waiter
-lists. A woken caller re-checks and returns a failure or a `none`:
+`state.closed`, seals the lock-free ring atomically with `CLOSED_BIT` on
+`enqueue_pos`, publishes `closed_flag`, clears any blocking rendezvous
+`pending_value` (leaving a detached `try_send` deposit for a receiver or
+drain), then `notify_all`s both condvars and drains both green waiter lists. A
+woken caller re-checks and returns a failure or a `none`:
 
 - A parked buffered receiver takes the `closed_flag` branch in `buffered_recv`,
   drains anything still in the ring, and returns `none`.
-- A parked buffered sender takes the `closed_flag` branch in `buffered_send` and
+- A parked buffered sender takes the `Closed` branch in `buffered_send` and
   returns 0.
 - A parked unbuffered sender compares `state.deliveries` against the count it
   recorded before parking, so a value a receiver already took is reported
@@ -86,10 +88,12 @@ lists. A woken caller re-checks and returns a failure or a `none`:
 A closed channel still yields its buffered values, and a second close is a
 no-op that returns `false` (`tests/cases/test_channel_runtime.pith`).
 
-A send that passes its closed check just as a concurrent close drains the
-channel can enqueue a value nobody will read. The send reports success and the
-value is released with the channel. This is a property of close and does not
-depend on reclamation.
+Because `Ring::close` sets `CLOSED_BIT` on `enqueue_pos` atomically, no
+lock-free `try_enqueue` can claim a slot after close. If a sender had already
+claimed a slot just before close and not yet written its sequence number,
+`Ring::try_dequeue` waits for that commit before reporting the ring empty, so
+every send that reports success is drained before `recv` returns `none`. Any
+values left unread when the last handle drops are released with the channel.
 
 ## Limits
 

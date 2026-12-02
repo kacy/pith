@@ -521,8 +521,8 @@ any calling convention other than System V or Apple aarch64.
 **Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
 IR/runtime boundary for different purposes:
 
-| Code | `ListTypeTag` (`abi.rs` / `ir_element_tag_code`) — container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`) — `pith_cc_visit` & kinded-local release |
-|------|---------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------|
+| Code | `ListTypeTag` (`abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
+|------|--------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
 | `0` | `Plain` (scalar / uncounted) | unused / plain |
 | `1` | `String` | `STRUCT` (struct, boxed enum, tuple) |
 | `2` | `List` | `LIST` |
@@ -533,7 +533,7 @@ IR/runtime boundary for different purposes:
 | `7` | `Set` | `BYTES` (kinded-local release only; leaf to CC) |
 | `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
 | `9` | `Sync` | `CHANNEL` (kinded-local release only) |
-| `10` | — | `SYNC` (kinded-local release only) |
+| `10` | - | `SYNC` (kinded-local release only) |
 
 **Synthesized `__*` symbol conventions.** All magic prefix/name agreements
 between the self-hosted emitter, the Cranelift consumer, and the count checker

@@ -255,7 +255,7 @@ curl -fsSL https://pithlang.com/install.sh | sh
 
 The script installs the toolchain in `~/.pith` and prints the line to add
 to your `PATH`. Set `PITH_HOME` to install somewhere else, or
-`PITH_VERSION` to pin a release such as `v0.2.16`. Prebuilt toolchains
+`PITH_VERSION` to pin a release such as `v0.2.17`. Prebuilt toolchains
 cover Linux and macOS on x86_64 and arm64. Pith links each program with
 the system C compiler, so you also need `cc`: the Xcode command line tools
 on macOS, or GCC or Clang on Linux.

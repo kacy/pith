@@ -612,19 +612,22 @@ fn host_is_ip(host: String) -> Bool:
 fn wildcard_matches(pattern: String, host: String) -> Bool:
     if not pattern.starts_with("*."):
         return false
-    suffix := pattern.substring(1, pattern.len())
-    # the wildcard must sit left of at least two labels: `*.example.com` is
-    # legitimate, `*.com` is a public-suffix-wide certificate no ca should
-    # issue and no client should honor (rfc 9525 §6.3).
-    if suffix.split(".").len() < 2:
+    rest := pattern.substring(2, pattern.len())
+    if rest.len() == 0 or rest.starts_with(".") or rest.ends_with(".") or rest.contains("..") or rest.contains("*"):
         return false
+    # the wildcard must sit left of at least two non-empty labels: `*.example.com`
+    # is legitimate, `*.com` and `*.` are public-suffix-wide certificates no ca
+    # should issue and no client should honor (rfc 9525 §6.3).
+    if rest.split(".").len() < 2:
+        return false
+    suffix := "." + rest
     if not host.ends_with(suffix):
         return false
     prefix_len := host.len() - suffix.len()
     if prefix_len <= 0:
         return false
     # the wildcard replaces exactly one left-most label, so what it stands in
-    # for must be a single label with no embedded dot.
+    # for must be a single non-empty label with no embedded dot.
     return not host.substring(0, prefix_len).contains(".")
 
 # match a hostname or ip address against the certificate's san list.
@@ -1603,3 +1606,15 @@ test "x509 rejects negative pathLenConstraint, invalid keyUsage padding, and dup
     mut pi: List[Bytes] := []
     mut ei: List[Bytes] := []
     assert(parse_extensions(dup_ext, DerValue(163, 0, 0, dup_ext.len(), dup_ext.len(), true), dns, ips, ekus, pd, ed, pi, ei).is_err)
+
+test "x509 wildcard matching requires at least two suffix labels":
+    assert(wildcard_matches("*.example.com", "api.example.com"))
+    assert(wildcard_matches("*.sub.example.com", "api.sub.example.com"))
+    assert(not wildcard_matches("*.example.com", "a.b.example.com"))
+    assert(not wildcard_matches("*.example.com", "example.com"))
+    assert(not wildcard_matches("*.com", "bank.com"))
+    assert(not wildcard_matches("*.", "a."))
+    assert(not wildcard_matches("*..com", "a..com"))
+    assert(not wildcard_matches("*.com.", "bank.com."))
+    assert(not wildcard_matches("*.*.example.com", "a.b.example.com"))
+    assert(not wildcard_matches("a.*.example.com", "a.b.example.com"))

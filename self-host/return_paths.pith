@@ -12,6 +12,7 @@
 # and the linter as a warning under the same code.
 
 from ast import Node, get_node, unwrap_pub
+from checker_tables import definition_of_contains, definition_of_get
 
 ## one path that falls off: the node to report at and what to say
 pub struct MissingReturn:
@@ -33,7 +34,7 @@ pub fn missing_return_sites(decl_idx: Int) -> List[MissingReturn]:
             member := get_node(member_idx)
             if member.kind == "fn_decl":
                 function_sites(member_idx, member, sites)
-    elif decl.kind == "test_decl":
+    elif decl.kind == "test_decl" or decl.kind == "binding" or decl.kind == "threadlocal":
         for child in decl.children:
             closure_sites(child, sites)
     return sites
@@ -42,7 +43,9 @@ fn function_sites(decl_idx: Int, decl: Node, sites: List[MissingReturn]):
     mut declares_value := false
     for child in decl.children:
         cn := get_node(child)
-        if cn.kind == "returns":
+        if cn.kind == "param":
+            closure_sites(child, sites)
+        elif cn.kind == "returns":
             declares_value = returns_node_names_a_value(cn)
         elif cn.kind == "body":
             closure_sites(child, sites)
@@ -156,8 +159,14 @@ pub fn statement_always_leaves(idx: Int) -> Bool:
     if kind == "call":
         if node.children.len() == 0:
             return false
-        callee := get_node(node.children[0])
-        return callee.kind == "ident" and callee.value == "exit"
+        callee_idx := node.children[0]
+        callee := get_node(callee_idx)
+        if callee.kind != "ident" or callee.value != "exit":
+            return false
+        # A user function, parameter, or local shadowing `exit` CAN return.
+        if definition_of_contains(callee_idx) and definition_of_get(callee_idx) >= 0:
+            return false
+        return true
     return false
 
 fn match_always_leaves(node: Node) -> Bool:

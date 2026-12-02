@@ -233,9 +233,12 @@ is.
   `tests/leaks/leak_isolated_failure.pith` holds the machinery itself to zero:
   a failed call whose frames own nothing leaks nothing, and neither do the
   frame, the message or the record of a lock.
-- **`defer` blocks in the skipped frames do not run.** A middleware that
+- **`defer` blocks in the skipped frames do not run.** A custom middleware that
   counts in-flight requests and decrements in a `defer`, or after the handler
-  returns, keeps the failed request counted.
+  returns, keeps the failed request counted. The standard library's built-in
+  `std.web` `observe` and `circuit` middlewares isolate `next(req)` internally,
+  so a handler trap still decrements the in-flight gauge and records a failure
+  on the circuit breaker.
 - **A `Mutex` the handler still held is unlocked**, newest first. The data it
   guards may be half updated, as after a Go panic that runs a deferred
   `Unlock`. A lock the handler took and returned holding is left alone, as
@@ -254,9 +257,12 @@ is.
   handler on the alternate stack, and resuming from there is a separate
   problem.
 - The code 3, 4 and 5 errors and the invalid-handle reports above still exit.
-- Code that runs after the handler returned is outside the frame: a streamed
-  body's producer, a connection taker such as a WebSocket loop, and the
-  server's own framing.
+- The server's own framing runs outside the request frame. Streamed response
+  producers (HTTP/1.1 and HTTP/2), connection takers such as WebSocket loops
+  (`run_connection_taker`), and TLS handshake callbacks (`with_verify_connection`
+  and server config selectors) each run inside their own `isolate_call` frame,
+  so a runtime error there fails only that stream or connection rather than the
+  process.
 - A semaphore permit, a waitgroup count or a channel the handler was in the
   middle of using is not repaired. Only mutexes are.
 - A mutex unlocked by another task while the failed handler's frame still

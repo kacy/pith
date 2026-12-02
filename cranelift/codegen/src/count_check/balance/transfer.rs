@@ -177,6 +177,21 @@ impl FuncCheck<'_, '_> {
             "store" if ins.len() >= 3 => {
                 let slot = ins[1].to_string();
                 let v = self.val(st, ins[2]);
+                if self.f.weak_owns.contains(ins[1]) {
+                    if let Some(c) = st.weak_credits.get_mut(ins[2]) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            st.weak_credits.remove(ins[2]);
+                        }
+                    } else if matches!(v, Val::Obj(_)) {
+                        self.push_problem(
+                            ProblemKind::OverRelease,
+                            format!(
+                                "store into weak slot `{slot}` without a preceding pith_struct_weak_retain"
+                            ),
+                        );
+                    }
+                }
                 match self.class_of(ins[1]) {
                     SlotClass::Scalar => {}
                     SlotClass::Holder => {
@@ -246,15 +261,31 @@ impl FuncCheck<'_, '_> {
                 let field = format!("{}:{}", self.base_key(st, ins[1]), ins[2]);
                 let into_shell =
                     matches!(self.val(st, ins[1]), Val::Obj(ref b) if st.shells.contains(b));
-                let held = match self.val(st, ins[3]) {
-                    Val::Obj(o) => st.counts.get(&o).copied().unwrap_or(0) > 0,
-                    _ => false,
+                let val_obj = match self.val(st, ins[3]) {
+                    Val::Obj(o) => Some(o),
+                    _ => None,
                 };
+                let held = val_obj
+                    .as_ref()
+                    .is_some_and(|o| st.counts.get(o).copied().unwrap_or(0) > 0);
                 if into_shell && !held {
+                    if val_obj.is_some() {
+                        st.borrowed_shell_fields.insert(field.clone());
+                    }
+                    if st.owned_fields.remove(&field) && !st.emptied.remove(&field) {
+                        self.push_problem(
+                            ProblemKind::Other,
+                            format!(
+                                "sstore overwrites owned field `{field}` without releasing previous value (leak)"
+                            ),
+                        );
+                    }
                     return Ok(false);
                 }
+                let was_owned_shell_field = into_shell && st.owned_fields.contains(&field);
                 self.take(st, ins[3], "a struct field store")?;
                 if into_shell {
+                    st.borrowed_shell_fields.remove(&field);
                     st.owned_fields.insert(field.clone());
                 }
                 if !st.emptied.remove(&field) {
@@ -268,6 +299,13 @@ impl FuncCheck<'_, '_> {
                         .map(|(o, _)| o.clone());
                     if let Some(o) = displaced {
                         st.counts.insert(o.clone(), 1);
+                    } else if was_owned_shell_field {
+                        self.push_problem(
+                            ProblemKind::Other,
+                            format!(
+                                "sstore overwrites owned field `{field}` without releasing previous value (leak)"
+                            ),
+                        );
                     }
                     st.field_of.retain(|_, (f, _)| *f != field);
                 }
@@ -282,7 +320,19 @@ impl FuncCheck<'_, '_> {
                 if is_shell {
                     st.shells.insert(o.clone());
                     if nargs == 3 {
-                        st.result_shells.insert(o.clone());
+                        let tag_is_bool = ins
+                            .get(4)
+                            .and_then(|a| self.consts.get(a))
+                            .is_some_and(|c| *c == "0" || *c == "1");
+                        let one_side_empty = ins
+                            .get(5)
+                            .is_some_and(|a| matches!(self.val(st, a), Val::Null | Val::Plain))
+                            || ins
+                                .get(6)
+                                .is_some_and(|a| matches!(self.val(st, a), Val::Null | Val::Plain));
+                        if tag_is_bool && one_side_empty {
+                            st.result_shells.insert(o.clone());
+                        }
                     }
                 }
                 for (idx, arg) in ins.iter().skip(4).take(nargs).enumerate() {
@@ -295,11 +345,15 @@ impl FuncCheck<'_, '_> {
                         }
                         continue;
                     }
+                    let val_is_obj = matches!(self.val(st, arg), Val::Obj(_));
                     let held = match self.val(st, arg) {
                         Val::Obj(ref obj) => st.counts.get(obj).copied().unwrap_or(0) > 0,
                         _ => false,
                     };
                     if is_shell && !held {
+                        if val_is_obj {
+                            st.borrowed_shell_fields.insert(format!("{o}:{idx}"));
+                        }
                         continue;
                     }
                     self.take(st, arg, "salloc")?;
@@ -480,6 +534,7 @@ impl FuncCheck<'_, '_> {
                 let owned = st.owned_fields.contains(&payload);
                 st.owned_fields.retain(|f| !f.starts_with(&prefix));
                 st.shells.remove(&o);
+                let mut rescued_payload = false;
                 if !owned {
                     let reader = st
                         .field_of
@@ -492,7 +547,25 @@ impl FuncCheck<'_, '_> {
                     if let Some(r) = reader {
                         *st.counts.entry(r.clone()).or_insert(0) -= 1;
                         st.counted_reads.remove(&r);
+                        rescued_payload = true;
                     }
+                }
+                let bad_borrowed: Vec<String> = st
+                    .borrowed_shell_fields
+                    .iter()
+                    .filter(|f| {
+                        f.starts_with(&prefix) && !(rescued_payload && f.as_str() == payload)
+                    })
+                    .cloned()
+                    .collect();
+                st.borrowed_shell_fields.retain(|f| !f.starts_with(&prefix));
+                for bf in bad_borrowed {
+                    self.push_problem(
+                        ProblemKind::OverRelease,
+                        format!(
+                            "pith_struct_set_dtor attaches a destructor to shell `{o}` holding borrowed field `{bf}`"
+                        ),
+                    );
                 }
             }
         }
@@ -510,6 +583,33 @@ impl FuncCheck<'_, '_> {
                     *st.weak_credits.entry((*a).to_string()).or_insert(0) += 1;
                 }
             }
+            if callee == "pith_struct_weak_release" {
+                if let Some(a) = args.first() {
+                    if let Some(c) = st.weak_credits.get_mut(*a) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            st.weak_credits.remove(*a);
+                        }
+                    }
+                }
+            }
+            if callee == "pith_struct_weak_store_field" {
+                if let Some(val_reg) = args.get(2) {
+                    if let Some(c) = st.weak_credits.get_mut(*val_reg) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            st.weak_credits.remove(*val_reg);
+                        }
+                    } else if matches!(self.val(st, val_reg), Val::Obj(_)) {
+                        self.push_problem(
+                            ProblemKind::OverRelease,
+                            format!(
+                                "{callee} stores a weak value `{val_reg}` without a preceding pith_struct_weak_retain"
+                            ),
+                        );
+                    }
+                }
+            }
             if callee == "pith_closure_set_env_rc" {
                 let tag_const = args.get(3).and_then(|t| self.consts.get(t)).copied();
                 if tag_const == Some(WEAK_CHILD_KIND_STR) {
@@ -519,6 +619,13 @@ impl FuncCheck<'_, '_> {
                             if *c == 0 {
                                 st.weak_credits.remove(*val_reg);
                             }
+                        } else if matches!(self.val(st, val_reg), Val::Obj(_)) {
+                            self.push_problem(
+                                ProblemKind::OverRelease,
+                                format!(
+                                    "{callee} captures a weak value `{val_reg}` without a preceding pith_struct_weak_retain"
+                                ),
+                            );
                         }
                     }
                 }
@@ -660,6 +767,14 @@ impl FuncCheck<'_, '_> {
                 "releases a field's value and returns without storing a new one (it dangles)"
                     .into(),
             );
+        }
+        for (reg, &n) in &st.weak_credits {
+            if n > 0 {
+                self.push_problem(
+                    ProblemKind::Other,
+                    format!("returns holding {n} weak count(s) on `{reg}` without storing or releasing (leak)"),
+                );
+            }
         }
         let mut counts = st.counts.clone();
         if ins.len() > 1 && (pair || is_counted(self.f.ret_kind) || self.f.ret_kind == "unknown") {

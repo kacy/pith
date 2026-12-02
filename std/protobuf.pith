@@ -659,17 +659,16 @@ fn float32_from_bits(b: Int) -> Float:
 # --- zigzag -----------------------------------------------------------------
 
 # map a signed int onto an unsigned varint so that small magnitudes (either
-# sign) stay short: 0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4.
+# sign) stay short: 0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4. uses non-trapping bitwise
+# ops so the full 64-bit signed range including Int::MIN and Int::MAX round-trips.
 fn zigzag_encode(value: Int) -> Int:
-    if value >= 0:
-        return value * 2
-    return ((0 - value) * 2) - 1
+    sign_mask := if value < 0: -1 else: 0
+    return bits.xor(bits.shl(value, 1), sign_mask)
 
 fn zigzag_decode(value: Int) -> Int:
     half := bits.shr(value, 1)
-    if bits.band(value, 1) == 0:
-        return half
-    return 0 - (half + 1)
+    sign_mask := if bits.band(value, 1) != 0: -1 else: 0
+    return bits.xor(half, sign_mask)
 
 # ----------------------------------------------------------------------------
 
@@ -919,3 +918,27 @@ test "the largest in-range varint still round-trips":
     got := r.read_varint()
     assert(not got.is_err)
     assert_eq(got.ok, 4611686018427387903)
+
+test "sint64 zigzag round-trips Int::MIN and Int::MAX without overflow":
+    min_i64 := -9223372036854775807 - 1
+    max_i64 := 9223372036854775807
+    for v in [0, 1, -1, 2, -2, max_i64, min_i64]:
+        w := writer()
+        w.write_sint64(1, v) catch false
+        data := w.bytes()
+        w.free()
+        r := reader(data)
+        tag := r.read_tag()
+        assert(not tag.is_err)
+        got := r.read_sint64()
+        assert(not got.is_err)
+        assert_eq(got.ok, v)
+    # raw wire varint 0xFFFFFFFFFFFFFFFF decodes to Int::MIN
+    raw_buf := bytes.buffer()
+    for b in [8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]:
+        raw_buf.write_byte(b) catch 0
+    r2 := reader(raw_buf.take_bytes())
+    assert(not r2.read_tag().is_err)
+    got2 := r2.read_sint64()
+    assert(not got2.is_err)
+    assert_eq(got2.ok, min_i64)

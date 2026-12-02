@@ -58,19 +58,38 @@ fn br_align(r: BitReader):
         r.pos += 1
 
 # build a canonical decoder + 9-bit fast lookup table from code lengths
-# (0 = unused symbol).
-fn huffman_from_lengths(lengths: List[Int]) -> Huffman:
+# (0 = unused symbol), validating the Kraft inequality so an oversubscribed
+# dynamic tree cannot corrupt the 9-bit LUT or overflow code tables.
+# `incomplete_mode`: 0 = must be complete (clen tree), 1 = allow single
+# 1-bit symbol (lit/len tree), 2 = allow empty or single 1-bit symbol (dist tree).
+fn huffman_from_lengths(lengths: List[Int], incomplete_mode: Int) -> Huffman!:
     mut counts: List[Int] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for l in lengths:
+        if l < 0 or l > 15:
+            fail "inflate: invalid huffman code length"
         if l > 0:
             counts[l] = counts[l] + 1
     mut offsets: List[Int] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut total := 0
+    mut left := 1
     mut l := 1
     while l < 16:
         offsets[l] = total
         total += counts[l]
+        left = bit_shl(left, 1) - counts[l]
+        if left < 0:
+            fail "inflate: oversubscribed huffman tree"
         l += 1
+    if left > 0:
+        single_one := total == 1 and counts[1] == 1
+        if incomplete_mode == 0:
+            fail "inflate: incomplete huffman tree"
+        elif incomplete_mode == 1:
+            if not single_one:
+                fail "inflate: incomplete huffman tree"
+        else:
+            if total != 0 and not single_one:
+                fail "inflate: incomplete huffman tree"
     mut symbols: List[Int] := []
     mut k := 0
     while k < total:
@@ -172,15 +191,15 @@ fn fixed_literal_huffman() -> Huffman:
         else:
             lengths.push(8)
         i += 1
-    return huffman_from_lengths(lengths)
+    return huffman_from_lengths(lengths, 0) catch Huffman([], [], [])
 
 fn fixed_distance_huffman() -> Huffman:
     mut lengths: List[Int] := []
     mut i := 0
-    while i < 30:
+    while i < 32:
         lengths.push(5)
         i += 1
-    return huffman_from_lengths(lengths)
+    return huffman_from_lengths(lengths, 0) catch Huffman([], [], [])
 
 FIXED_LIT_HUFFMAN := fixed_literal_huffman()
 FIXED_DIST_HUFFMAN := fixed_distance_huffman()
@@ -196,16 +215,21 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
     hlit := br_read_bits(r, 5)! + 257
     hdist := br_read_bits(r, 5)! + 1
     hclen := br_read_bits(r, 4)! + 4
+    if hlit > 286:
+        fail "inflate: invalid literal/length count"
+    if hdist > 30:
+        fail "inflate: invalid distance count"
     mut clen_lengths: List[Int] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut i := 0
     while i < hclen:
         clen_lengths[clen_order(i)] = br_read_bits(r, 3)!
         i += 1
-    clen_tree := huffman_from_lengths(clen_lengths)
+    clen_tree := huffman_from_lengths(clen_lengths, 0)!
 
     # literal and distance lengths share one run-length-coded sequence
+    total_codes := hlit + hdist
     mut lengths: List[Int] := []
-    while lengths.len() < hlit + hdist:
+    while lengths.len() < total_codes:
         sym := huffman_decode(r, clen_tree)!
         if sym < 16:
             lengths.push(sym)
@@ -214,16 +238,22 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
                 fail "inflate: repeat with no previous length"
             prev := lengths[lengths.len() - 1]
             mut rep := br_read_bits(r, 2)! + 3
+            if lengths.len() + rep > total_codes:
+                fail "inflate: code length repeat overflows table"
             while rep > 0:
                 lengths.push(prev)
                 rep -= 1
         elif sym == 17:
             mut rep := br_read_bits(r, 3)! + 3
+            if lengths.len() + rep > total_codes:
+                fail "inflate: code length repeat overflows table"
             while rep > 0:
                 lengths.push(0)
                 rep -= 1
         else:
             mut rep := br_read_bits(r, 7)! + 11
+            if lengths.len() + rep > total_codes:
+                fail "inflate: code length repeat overflows table"
             while rep > 0:
                 lengths.push(0)
                 rep -= 1
@@ -233,10 +263,12 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
     while i < hlit:
         lit_lengths.push(lengths[i])
         i += 1
-    while i < hlit + hdist:
+    while i < total_codes:
         dist_lengths.push(lengths[i])
         i += 1
-    return HuffmanPair(huffman_from_lengths(lit_lengths), huffman_from_lengths(dist_lengths))
+    if lit_lengths.len() <= 256 or lit_lengths[256] == 0:
+        fail "inflate: missing end-of-block symbol"
+    return HuffmanPair(huffman_from_lengths(lit_lengths, 1)!, huffman_from_lengths(dist_lengths, 2)!)
 
 fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max_output: Int) -> Bool!:
     data := r.data
@@ -482,3 +514,16 @@ test "a stored block inflates to its payload":
 test "a stored block cut short is an error, not zeros":
     assert(inflate(stored_block([104, 105], 5), 0).is_err)
     assert(inflate_bounded(stored_block([104, 105, 106], 3), 0, 2).is_err)
+
+test "dynamic huffman blocks reject invalid counts and oversubscribed trees":
+    make_raw := fn(vals: List[Int]) -> Bytes:
+        buf := bytes.buffer()
+        for v in vals:
+            buf.write_byte(v) catch 0
+        return buf.take_bytes()
+    # HLIT = 30 (287 > 286)
+    assert(inflate(make_raw([245, 0, 0, 0, 0, 0]), 0).is_err)
+    # HDIST = 31 (32 > 30)
+    assert(inflate(make_raw([5, 31, 0, 0, 0, 0]), 0).is_err)
+    # Oversubscribed code-length Huffman tree (3 symbols of length 1)
+    assert(inflate(make_raw([5, 0, 146, 0, 0, 0, 0, 0]), 0).is_err)

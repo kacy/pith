@@ -221,17 +221,34 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
     let vals = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
 
     for (k, v) in &impl_ref.data {
-        if let MapKey::Int(n) = k {
-            // SAFETY: `keys` is primitive-tagged.
-            unsafe { pith_list_push_value(keys, *n) };
-        } else if let Some(bytes) = k.as_string_bytes() {
-            let ptr = crate::pith_copy_bytes_to_cstring(bytes);
-            // SAFETY: `keys` is string-tagged and takes ownership of the fresh string.
-            unsafe { pith_list_push_value_owned(keys, ptr as i64) };
-        } else if let Some(bytes) = k.as_bytes_slice() {
-            let handle = crate::bytes::pith_bytes_from_vec(bytes.to_vec());
-            // SAFETY: `keys` is bytes-tagged and takes ownership of the fresh bytes object.
-            unsafe { pith_list_push_value_owned(keys, handle) };
+        match (impl_ref.key_type, k) {
+            (KeyType::Int, MapKey::Int(n)) => {
+                // SAFETY: `keys` is primitive-tagged.
+                unsafe { pith_list_push_value(keys, *n) };
+            }
+            (KeyType::String, _) if k.as_string_bytes().is_some() => {
+                if let Some(bytes) = k.as_string_bytes() {
+                    let ptr = crate::pith_copy_bytes_to_cstring(bytes);
+                    // SAFETY: `keys` is string-tagged and takes ownership of the fresh string.
+                    unsafe { pith_list_push_value_owned(keys, ptr as i64) };
+                }
+            }
+            (KeyType::Bytes, _) if k.as_bytes_slice().is_some() => {
+                if let Some(bytes) = k.as_bytes_slice() {
+                    let handle = crate::bytes::pith_bytes_from_vec(bytes.to_vec());
+                    // SAFETY: `keys` is bytes-tagged and takes ownership of the fresh bytes object.
+                    unsafe { pith_list_push_value_owned(keys, handle) };
+                }
+            }
+            _ => {
+                crate::collections::key::flavor_mismatch_exit(
+                    "map",
+                    "keys",
+                    impl_ref.key_type,
+                    impl_ref.key_type,
+                    "pith_map_entries",
+                );
+            }
         }
         // SAFETY: `vals` carries `impl_ref.val_tag` and retains each heap value.
         unsafe { pith_list_push_value(vals, v.word().unwrap_or(0)) };

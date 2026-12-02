@@ -21,9 +21,9 @@ struct Target:
     use_tls: Bool
     # the certificate authority for a tls target, or "" for the system's.
     ca_file: String
-    mu: Mutex
     # the shared http/2 connection, dialed on first use.
-    mut conn: grpc.Conn?
+    guard mu:
+        mut conn: grpc.Conn?
 
 pub struct Proxy:
     next: AtomicInt
@@ -38,7 +38,7 @@ pub fn proxy(cfg: config.Config) -> Proxy!:
     mut targets: List[Target] := []
     for address in cfg.server.grpc_upstreams:
         parts := config.split_address(address)!
-        targets.push(Target(address, parts.host, parts.port, parts.use_tls, cfg.server.upstream_ca, Mutex(), none))
+        targets.push(Target(address, parts.host, parts.port, parts.use_tls, cfg.server.upstream_ca, none))
     return Proxy(next: AtomicInt(0), check: auth.verifier(cfg.auth), requires_auth: cfg.server.grpc_auth, targets: targets)
 
 impl Target:

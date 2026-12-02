@@ -2,6 +2,7 @@
 //! startup prologue, post-lowering small-function inlining, loop header
 //! hoisting, and verifier error formatting.
 
+use super::arith::OVERFLOW_TRAP_CODE;
 use super::dce::{collect_live_globals_and_strings, filter_tracer_reg_body, live_functions};
 use super::fast_paths::string_lit_addr;
 use super::instrumentation::declare_sanitize_hooks;
@@ -17,9 +18,11 @@ use crate::ir_symbols::{
 };
 use crate::options::{CompileOptions, CountCheckMode};
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::{FuncRef, Function};
+use cranelift::codegen::ir::{
+    ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, TrapCode, UserExternalName,
+};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use std::collections::{HashMap, HashSet};
 
 // the count checker's findings on stderr. the compiler only reports them;
@@ -125,6 +128,34 @@ pub fn compile_from_ir_with_options(
                 .declare_data("PITH_RUNTIME_SWITCHES", Linkage::Import, false, false)
                 .map_err(|e| CompileError::ModuleError(e.to_string()))?,
         )
+    } else {
+        None
+    };
+    let invalid_sentinel = if fast_paths {
+        Some(
+            codegen
+                .module
+                .declare_data(
+                    "PITH_INVALID_HANDLE_SENTINEL",
+                    Linkage::Import,
+                    false,
+                    false,
+                )
+                .map_err(|e| CompileError::ModuleError(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let overflow_traps_data = if runtime_funcs.contains_key("pith_register_overflow_traps") {
+        let table_id = codegen
+            .module
+            .declare_data("__pith_overflow_traps", Linkage::Local, false, false)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        let len_id = codegen
+            .module
+            .declare_data("__pith_overflow_traps_len", Linkage::Local, false, false)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        Some((table_id, len_id))
     } else {
         None
     };
@@ -298,6 +329,8 @@ pub fn compile_from_ir_with_options(
         string_global_names: &string_global_names,
         preempt_flag,
         runtime_switches,
+        invalid_sentinel,
+        overflow_traps_data,
         sanitize,
         quarantine,
         fast_paths,
@@ -360,7 +393,37 @@ pub fn compile_from_ir_with_options(
         .filter_map(|name| runtime_funcs.get(*name))
         .map(|id| id.as_u32())
         .collect();
-    define_with_inlining(codegen, built, &keep_calls, options.inline_small_fns)?;
+    let overflow_traps =
+        define_with_inlining(codegen, built, &keep_calls, options.inline_small_fns)?;
+    if let Some((table_id, len_id)) = overflow_traps_data {
+        let mut table_desc = DataDescription::new();
+        table_desc.set_align(8);
+        if overflow_traps.is_empty() {
+            table_desc.define_zeroinit(16);
+        } else {
+            let mut buf = vec![0u8; overflow_traps.len() * 16];
+            for (i, &(_, offset)) in overflow_traps.iter().enumerate() {
+                buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+            }
+            table_desc.define(buf.into_boxed_slice());
+            for (i, &(func_id, _)) in overflow_traps.iter().enumerate() {
+                let fref = codegen.module.declare_func_in_data(func_id, &mut table_desc);
+                table_desc.write_function_addr((i * 16) as u32, fref);
+            }
+        }
+        codegen
+            .module
+            .define_data(table_id, &table_desc)
+            .map_err(|e| CompileError::ModuleError(format!("overflow trap table: {e}")))?;
+
+        let mut len_desc = DataDescription::new();
+        len_desc.set_align(8);
+        len_desc.define((overflow_traps.len() as u64).to_le_bytes().to_vec().into_boxed_slice());
+        codegen
+            .module
+            .define_data(len_id, &len_desc)
+            .map_err(|e| CompileError::ModuleError(format!("overflow trap len: {e}")))?;
+    }
     Ok(declared_funcs)
 }
 
@@ -379,6 +442,20 @@ pub(super) fn emit_main_prologue(
             .module
             .declare_func_in_func(start_id, builder.func);
         builder.ins().call(start_ref, &[]);
+    }
+    if let (Some((table_id, len_id)), Some(&reg_id)) = (
+        ctx.overflow_traps_data,
+        ctx.runtime_funcs.get("pith_register_overflow_traps"),
+    ) {
+        let table_gv = codegen
+            .module
+            .declare_data_in_func(table_id, builder.func);
+        let table_addr = builder.ins().global_value(types::I64, table_gv);
+        let len_gv = codegen.module.declare_data_in_func(len_id, builder.func);
+        let len_addr = builder.ins().global_value(types::I64, len_gv);
+        let count = builder.ins().load(types::I64, MemFlags::trusted(), len_addr, 0);
+        let reg_ref = codegen.module.declare_func_in_func(reg_id, builder.func);
+        builder.ins().call(reg_ref, &[table_addr, count]);
     }
     // Initialize static str: globals FIRST so any global initializer reading
     // them sees a valid pointer and any `mut` string global keeps writes made
@@ -462,45 +539,93 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
 ];
 
 /// Define every built function, first inlining the small functions it calls,
-/// then hoisting loop-invariant list header reads.
+/// then hoisting loop-invariant list header reads. Returns every `(FuncId, offset)`
+/// where Cranelift emitted an integer-overflow trap instruction.
 fn define_with_inlining(
     codegen: &mut CodeGen,
     built: Vec<(FuncId, String, Function)>,
     keep_calls: &[u32],
     enabled: bool,
-) -> Result<(), CompileError> {
-    let mut bodies: HashMap<FuncId, Function> = HashMap::new();
+) -> Result<Vec<(FuncId, u32)>, CompileError> {
+    let mut bodies: HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)> = HashMap::new();
     if enabled {
         for (id, name, func) in &built {
             if is_inline_candidate(name, func) {
                 let mut ctx = codegen.module.make_context();
                 ctx.func = func.clone();
-                if ctx.legalize(codegen.module.isa()).is_ok() && !names_data(&ctx.func) {
-                    bodies.insert(*id, ctx.func);
+                if ctx.legalize(codegen.module.isa()).is_ok() {
+                    let gv_names: Vec<Option<UserExternalName>> = ctx
+                        .func
+                        .global_values
+                        .values()
+                        .map(|gv| match gv {
+                            GlobalValueData::Symbol {
+                                name: ExternalName::User(uref),
+                                ..
+                            } => Some(ctx.func.params.user_named_funcs()[*uref].clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    bodies.insert(*id, (ctx.func, gv_names));
                 }
             }
         }
     }
+    let overflow_code = TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
+    let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
     for (func_id, func_name, func) in built {
         let mut ctx = codegen.module.make_context();
         ctx.func = func;
         if enabled && !bodies.is_empty() && calls_any_inline_candidate(&ctx.func, func_id, &bodies)
         {
+            let gv_len_before = ctx.func.global_values.len();
+            let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
             let inliner = SmallFnInliner {
                 caller: func_id,
                 bodies: &bodies,
+                inlined_gvs: &mut inlined_gvs,
             };
             ctx.inline(inliner).map_err(|e| {
                 CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
             })?;
+            // Cranelift's inliner clones `GlobalValueData::Symbol` verbatim
+            // without remapping `ExternalName::User` into the caller's user
+            // name table; fix up every newly appended symbol global in order.
+            if !inlined_gvs.is_empty() {
+                let added = ctx.func.global_values.len().saturating_sub(gv_len_before);
+                if added != inlined_gvs.len() {
+                    return Err(CompileError::ModuleError(format!(
+                        "IR consumer: inlined global value count mismatch in {func_name} ({added} != {})",
+                        inlined_gvs.len()
+                    )));
+                }
+                for (offset, maybe_uname) in inlined_gvs.into_iter().enumerate() {
+                    if let Some(uname) = maybe_uname {
+                        let gv = GlobalValue::from_u32((gv_len_before + offset) as u32);
+                        let caller_ref = ctx.func.declare_imported_user_function(uname);
+                        if let GlobalValueData::Symbol { name, .. } =
+                            &mut ctx.func.global_values[gv]
+                        {
+                            *name = ExternalName::User(caller_ref);
+                        }
+                    }
+                }
+            }
         }
         // after inlining, eliminate dead header/env stores on non-escaping
         // stack closures/tuples and hoist loop-invariant list header reads
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
         loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
+        if let Some(code) = ctx.compiled_code() {
+            for trap in code.buffer.traps() {
+                if trap.code == overflow_code {
+                    overflow_traps.push((func_id, trap.offset));
+                }
+            }
+        }
     }
-    Ok(())
+    Ok(overflow_traps)
 }
 
 /// Fast check before invoking Cranelift's inliner: skip functions that declare
@@ -508,9 +633,8 @@ fn define_with_inlining(
 fn calls_any_inline_candidate(
     func: &Function,
     caller: FuncId,
-    bodies: &HashMap<FuncId, Function>,
+    bodies: &HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>,
 ) -> bool {
-    use cranelift::codegen::ir::ExternalName;
     for ext in func.dfg.ext_funcs.values() {
         let ExternalName::User(name_ref) = ext.name else {
             continue;
@@ -525,20 +649,6 @@ fn calls_any_inline_candidate(
         }
     }
     false
-}
-
-/// Whether the function refers to a global by symbol: a module global, a
-/// string constant, the preemption flag.
-fn names_data(func: &Function) -> bool {
-    func.global_values.values().any(|gv| {
-        matches!(
-            gv,
-            cranelift::codegen::ir::GlobalValueData::Symbol {
-                name: cranelift::codegen::ir::ExternalName::User(_),
-                ..
-            }
-        )
-    })
 }
 
 /// Whether calls to this function may be inlined: small, and not one of the
@@ -561,7 +671,8 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
 /// inlined, everything else keeps its call.
 struct SmallFnInliner<'a> {
     caller: FuncId,
-    bodies: &'a HashMap<FuncId, Function>,
+    bodies: &'a HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>,
+    inlined_gvs: &'a mut Vec<Option<UserExternalName>>,
 }
 
 impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
@@ -574,7 +685,6 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
         _call_args: &[Value],
     ) -> cranelift::codegen::inline::InlineCommand<'_> {
         use cranelift::codegen::inline::InlineCommand;
-        use cranelift::codegen::ir::ExternalName;
         let ExternalName::User(name_ref) = caller.dfg.ext_funcs[callee].name else {
             return InlineCommand::KeepCall;
         };
@@ -587,10 +697,13 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
             return InlineCommand::KeepCall;
         }
         match self.bodies.get(&id) {
-            Some(body) => InlineCommand::Inline {
-                callee: std::borrow::Cow::Borrowed(body),
-                visit_callee: false,
-            },
+            Some((body, gv_names)) => {
+                self.inlined_gvs.extend(gv_names.iter().cloned());
+                InlineCommand::Inline {
+                    callee: std::borrow::Cow::Borrowed(body),
+                    visit_callee: false,
+                }
+            }
             None => InlineCommand::KeepCall,
         }
     }

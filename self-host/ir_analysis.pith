@@ -4,7 +4,8 @@
 from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
-from types import get_type_info, get_type_name
+from checker_tables import is_runtime_buffer_type
+from types import get_type_info, get_type_name, is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_is_known_returning_func
@@ -747,7 +748,7 @@ fn ir_is_cas_return(node: Node) -> Bool:
 fn ir_is_pure_builtin(name: String) -> Bool:
     if name.starts_with("byte_buffer_"):
         return true
-    return ["print", "print_err", "ord", "chr", "abs", "min", "max", "clamp", "sqrt", "floor", "ceil", "round", "pow", "fmt_float", "parse_int", "parse_float", "float_to_bits", "float_from_bits", "bit_not", "bit_and", "bit_or", "bit_xor", "bit_shl", "bit_shr", "bit_rotl32", "bit_rotr32", "bit_rotl64", "bit_rotr64", "bytes_eq", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_concat", "bytes_to_string_utf8", "bytes_substring_utf8", "bytes_from_string_utf8", "crypto_constant_time_eq"].contains(name)
+    return ["print", "print_err", "ord", "chr", "abs", "min", "max", "clamp", "sqrt", "floor", "ceil", "round", "pow", "fmt_float", "pith_json_format_float", "parse_int", "parse_float", "float_to_bits", "float_from_bits", "bit_not", "bit_and", "bit_or", "bit_xor", "bit_shl", "bit_shr", "bit_rotl32", "bit_rotr32", "bit_rotl64", "bit_rotr64", "bytes_eq", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_concat", "bytes_to_string_utf8", "bytes_substring_utf8", "bytes_from_string_utf8", "crypto_constant_time_eq"].contains(name)
 
 # true when nothing in the subtree can drop a value that a field, a container
 # element or a global holds: no write to any of them, no container method that
@@ -1598,13 +1599,21 @@ pub fn ir_count_insert_value(stmt_idx: Int, map_idx: Int, key_idx: Int) -> Int:
         return -1
     return value_idx
 
-# whether `idx` is a length: a `.len()` call, or a local bound once to one.
-# a length is far below the largest Int, so `i <= n` bounds i as tightly as
-# `i < n` does for the purpose of one step.
+# whether `idx` is a built-in container/string/bytes `.len()` call, or a local
+# bound once to one. a built-in length is bounded by address space and far below
+# the largest Int, so `i <= n` bounds i as tightly as `i < n` for one step.
+# user-defined structs' `.len()` methods can return Int::MAX, so they are excluded.
 fn ir_is_length_bound(idx: Int) -> Bool:
     n := get_node(idx)
     if n.kind == "method_call":
-        return ir_plain_method_name(n.value) == "len" and n.children.len() == 1
+        if ir_plain_method_name(n.value) != "len" or n.children.len() != 1:
+            return false
+        recv_tid := c_get_expr_type(n.children[0])
+        if is_error_type(recv_tid):
+            return false
+        recv_info := get_type_info(recv_tid)
+        recv_name := get_type_name(recv_tid)
+        return recv_info.kind == "list" or recv_info.kind == "map" or recv_info.kind == "set" or recv_name == "String" or recv_name == "Bytes" or is_runtime_buffer_type(recv_tid)
     if n.kind != "ident":
         return false
     defs := get_definition_of()
@@ -1794,11 +1803,13 @@ pub fn ir_subtree_assigns_name(idx: Int, name: String) -> Bool:
             return true
     return false
 
-# an index `xs[i + 1]` or `xs[i - 1]` into a list, a Bytes or a String, with
-# a constant offset under 2^32, needs no overflow check of its own: a sum that
-# wrapped would land near the far end of the Int range, which the index's
-# bounds check refuses, so the program still stops. a map key has no bounds
-# check, and a wrapped key would read another entry, so it keeps the check.
+# an index `xs[i + 1]` or `xs[i - 1]` into a list or Bytes, with an ident base
+# and a constant offset under 2^32, needs no overflow check of its own: a sum
+# that wrapped would land near the far end of the Int range, which the index's
+# strict bounds check refuses, so the program still stops. a map key has no
+# bounds check, and String indexing inside `ord(s[i + 1])` lowers to
+# `pith_cstring_byte_at` (which returns 0 instead of trapping), so both keep
+# their overflow check.
 # nodes are scanned once, as each parse adds them to the arena, for the shape
 # alone; ir_index_offset_unchecked tests the types.
 pub fn ir_mark_index_offsets():
@@ -1809,8 +1820,9 @@ pub fn ir_mark_index_offsets():
         if n.kind == "index" and n.children.len() == 2:
             offset := get_node(n.children[1])
             if offset.kind == "binary" and (offset.value == "add" or offset.value == "sub") and offset.children.len() == 2:
+                lhs := get_node(offset.children[0])
                 lit := get_node(offset.children[1])
-                if lit.kind == "int_lit" and lit.value.len() < 10:
+                if lhs.kind == "ident" and lit.kind == "int_lit" and lit.value.len() < 10:
                     ir_index_offset_targets.insert(n.children[1], n.children[0])
         idx += 1
     ir_index_offsets_scanned = end
@@ -1821,6 +1833,6 @@ pub fn ir_index_offset_unchecked(idx: Int) -> Bool:
         return false
     target_tid := c_get_expr_type(ir_index_offset_targets[idx])
     target_name := get_type_name(target_tid)
-    if get_type_info(target_tid).kind != "list" and target_name != "Bytes" and target_name != "String":
+    if get_type_info(target_tid).kind != "list" and target_name != "Bytes":
         return false
     return get_type_name(c_get_expr_type(node_child(idx, 0))) == "Int"

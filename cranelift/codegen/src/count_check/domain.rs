@@ -68,6 +68,10 @@ pub(super) struct State {
     pub(super) stack_closures: BTreeSet<String>,
     /// the shell fields, as "shell:index", that hold an owned payload
     pub(super) owned_fields: BTreeSet<String>,
+    /// shell fields ("shell:index") populated with an unowned/borrowed counted
+    /// value; attaching a destructor to `shell` without transferring ownership
+    /// would over-release that field.
+    pub(super) borrowed_shell_fields: BTreeSet<String>,
     /// a register that tests an object against null: test register ->
     /// (object, whether a set test means the object is there)
     pub(super) null_tests: BTreeMap<String, (String, bool)>,
@@ -120,6 +124,7 @@ pub(super) struct Canon {
     pub(super) stack_closures: BTreeSet<String>,
     pub(super) none_is_null: BTreeSet<String>,
     pub(super) owned_fields: BTreeSet<String>,
+    pub(super) borrowed_shell_fields: BTreeSet<String>,
     /// view slots that share an owned slot's value: view -> owned slot
     pub(super) aliases: BTreeMap<String, String>,
     /// pending weak-retain credits per register that hold on both incoming paths
@@ -156,6 +161,11 @@ pub(super) fn join(a: &Canon, b: &Canon, leaks: &mut Vec<String>, mismatches: &m
         // from a receive: an optional of another kind can be a real none shell
         none_is_null: a.none_is_null.intersection(&b.none_is_null).cloned().collect(),
         owned_fields: a.owned_fields.union(&b.owned_fields).cloned().collect(),
+        borrowed_shell_fields: a
+            .borrowed_shell_fields
+            .union(&b.borrowed_shell_fields)
+            .cloned()
+            .collect(),
         // a view only one path pointed at a value is dead past the join
         aliases: a.aliases.iter().filter(|(v, h)| b.aliases.get(*v) == Some(*h)).map(|(v, h)| (v.clone(), h.clone())).collect(),
         weak_credits: a

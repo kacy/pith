@@ -1,9 +1,23 @@
 //! Shared Cranelift CFG, branch, and magic-handle validation builders used
 //! across the inline fast-path modules (`list`, `bytes`, `cstring`, `closure`).
 
+use crate::CodeGen;
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
+use cranelift_module::{DataId, Module};
 use pith_runtime::abi::{STRUCT_FLAGS_FROM_DATA, STRUCT_SHARED_MASK};
+
+/// Address of the zeroed `.rodata` `PITH_INVALID_HANDLE_SENTINEL` block.
+pub(super) fn sentinel_addr(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
+) -> Value {
+    let gv = codegen
+        .module
+        .declare_data_in_func(sentinel_data, builder.func);
+    builder.ins().global_value(types::I64, gv)
+}
 
 /// Block arguments in the form Cranelift's branch builders take.
 pub(super) fn block_args<const N: usize>(

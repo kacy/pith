@@ -136,20 +136,25 @@ pub struct SequenceTables:
     pub ml_rle: Int
     pub of_rle: Int
 
+struct PredefTables:
+    ll: fse.FseTable
+    of: fse.FseTable
+    ml: fse.FseTable
+
 # the predefined tables are fixed by the format, but they were rebuilt from
 # their distributions for every block that named them, a measurable slice of
 # small-frame decode. they are built once, at module init, and shared: an fse
-# table is read-only after construction, so sharing is safe. order: ll, of, ml.
+# table's entries are frozen after construction, so sharing is safe.
 PREDEF_TABLES := build_predefined_tables()
 
-fn build_predefined_tables() -> List[fse.FseTable]:
-    mut tables: List[fse.FseTable] := []
-    tables.push(fse.build_decode_table(ll_default(), LL_DEFAULT_LOG))
-    tables.push(fse.build_decode_table(of_default(), OF_DEFAULT_LOG))
-    tables.push(fse.build_decode_table(ml_default(), ML_DEFAULT_LOG))
-    return tables
+fn build_predefined_tables() -> PredefTables:
+    return PredefTables(
+        fse.build_decode_table(ll_default(), LL_DEFAULT_LOG),
+        fse.build_decode_table(of_default(), OF_DEFAULT_LOG),
+        fse.build_decode_table(ml_default(), ML_DEFAULT_LOG)
+    )
 
-fn predefined_tables() -> List[fse.FseTable]:
+fn predefined_tables() -> PredefTables:
     return PREDEF_TABLES
 
 # build a table for one code stream given its mode, returning the table and
@@ -206,11 +211,11 @@ pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTable
     mut pos := off + 1
     predef := predefined_tables()
     # the descriptions appear in this order regardless of the modes.
-    ll_built := build_for_mode(ll_mode, data, pos, end, predef[0], 35, 9, prev_ll, prev_ll_rle)!
+    ll_built := build_for_mode(ll_mode, data, pos, end, predef.ll, 35, 9, prev_ll, prev_ll_rle)!
     pos = pos + ll_built.1
-    of_built := build_for_mode(of_mode, data, pos, end, predef[1], 31, 8, prev_of, prev_of_rle)!
+    of_built := build_for_mode(of_mode, data, pos, end, predef.of, 31, 8, prev_of, prev_of_rle)!
     pos = pos + of_built.1
-    ml_built := build_for_mode(ml_mode, data, pos, end, predef[2], 52, 9, prev_ml, prev_ml_rle)!
+    ml_built := build_for_mode(ml_mode, data, pos, end, predef.ml, 52, 9, prev_ml, prev_ml_rle)!
     pos = pos + ml_built.1
 
     tables := SequenceTables(ll_built.0, ml_built.0, of_built.0, ll_built.2, ml_built.2, of_built.2)

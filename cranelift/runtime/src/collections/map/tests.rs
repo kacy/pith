@@ -1411,3 +1411,41 @@ fn get_or_insert_ikey_kind_retains_and_shares_on_non_empty_untagged_int_map() {
         pith_map_release_handle(imap);
     }
 }
+
+#[test]
+fn map_rejects_mismatched_key_flavor_without_pointer_dereference() {
+    if std::env::var_os("PITH_TEST_MAP_FLAVOR_MISMATCH_CHILD").is_some() {
+        unsafe {
+            let imap = pith_map_new_int().ptr as i64;
+            pith_map_insert_ikey(imap, 42, 100);
+            let k = crate::pith_copy_bytes_to_cstring(b"hello");
+            // Must terminate cleanly with a flavor-mismatch diagnostic rather than
+            // reinterpreting raw integer key `42` as a C-string pointer.
+            let _ = pith_map_contains_cstr(imap, k);
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let out = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("collections::map::tests::map_rejects_mismatched_key_flavor_without_pointer_dereference")
+        .arg("--nocapture")
+        .env("PITH_TEST_MAP_FLAVOR_MISMATCH_CHILD", "1")
+        .output()
+        .expect("spawn child test");
+    assert_eq!(out.status.code(), Some(1), "expected clean exit(1), got {:?}", out.status);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("whose keys are Int, not String"),
+        "expected key flavor mismatch diagnostic, got: {stderr}"
+    );
+
+    unsafe {
+        // An empty default map can safely adopt int-key flavor on first insert.
+        let m = pith_map_new(0, 8, 0).ptr as i64;
+        pith_map_insert_ikey(m, 7, 77);
+        assert_eq!(pith_map_get_ikey(m, 7), 77);
+        pith_map_release_handle(m);
+    }
+}

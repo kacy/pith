@@ -379,6 +379,12 @@ fn mark_type(flow: TaskFlow, tid: Int, why: String):
     if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
         mark_type(flow, info.inner, why)
         return
+    if info.kind == "result":
+        if info.inner >= 0:
+            mark_type(flow, info.inner, why)
+        if info.value_type >= 0:
+            mark_type(flow, info.value_type, why)
+        return
     if info.kind == "map":
         mark_type(flow, info.value_type, why)
         return
@@ -411,6 +417,8 @@ fn holds_function_type(tid: Int) -> Bool:
         return true
     if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
         return holds_function_type(info.inner)
+    if info.kind == "result":
+        return (info.inner >= 0 and holds_function_type(info.inner)) or (info.value_type >= 0 and holds_function_type(info.value_type))
     if info.kind == "map":
         return holds_function_type(info.value_type)
     if info.kind == "tuple":

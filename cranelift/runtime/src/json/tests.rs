@@ -178,3 +178,31 @@ fn nested_decode_handles_structs_with_more_than_64_fields() {
         crate::pith_struct_release(struct_ptr);
     }
 }
+
+#[test]
+fn pith_json_format_float_handles_specials_and_lossless_roundtrip() {
+    let cases: &[(f64, &str)] = &[
+        (f64::NAN, "null"),
+        (f64::INFINITY, "null"),
+        (f64::NEG_INFINITY, "null"),
+        (0.0, "0"),
+        (-0.0, "0"),
+        (42.0, "42"),
+        (1e-7, "1e-7"),
+        (0.1 + 0.2, "0.30000000000000004"),
+    ];
+    for &(val, expected) in cases {
+        let ptr = super::pith_json_format_float(val.to_bits() as i64);
+        assert!(!ptr.is_null());
+        let got = unsafe { std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned() };
+        unsafe { crate::pith_cstring_release(ptr) };
+        assert_eq!(got, expected, "for float {val:?}");
+    }
+    for val in [f64::MAX, f64::MIN_POSITIVE, -1.2345678901234567e-100, 1e21] {
+        let ptr = super::pith_json_format_float(val.to_bits() as i64);
+        let got = unsafe { std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned() };
+        unsafe { crate::pith_cstring_release(ptr) };
+        let reparsed: f64 = got.parse().expect("valid JSON float");
+        assert_eq!(reparsed.to_bits(), val.to_bits(), "round-trip for {got}");
+    }
+}

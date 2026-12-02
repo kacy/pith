@@ -570,30 +570,26 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                             .any(|t| t.iter().skip(1).any(|&tok| tok == reg_tok))
                     });
                 if !has_back_edge && !reg_used_later {
-                    let fallback = runtime_func_ref(
-                        self.codegen,
-                        &mut self.builder,
-                        &mut self.func_ref_cache,
-                        self.mctx.runtime_funcs,
-                        fname,
-                    )?;
-                    let anchor = runtime_func_ref(
-                        self.codegen,
-                        &mut self.builder,
-                        &mut self.func_ref_cache,
-                        self.mctx.runtime_funcs,
-                        "pith_list_len",
-                    )?;
-                    inline_list_set_value_branch(
-                        &mut self.builder,
-                        [args[0], args[1], args[2]],
-                        fallback,
-                        anchor,
-                        get_label(&self.labels, stored, self.func_name)?,
-                        get_label(&self.labels, missed, self.func_name)?,
-                    );
-                    self.terminated = true;
-                    return Ok(());
+                    if let Some(sentinel) = self.mctx.invalid_sentinel {
+                        let fallback = runtime_func_ref(
+                            self.codegen,
+                            &mut self.builder,
+                            &mut self.func_ref_cache,
+                            self.mctx.runtime_funcs,
+                            fname,
+                        )?;
+                        inline_list_set_value_branch(
+                            self.codegen,
+                            &mut self.builder,
+                            sentinel,
+                            [args[0], args[1], args[2]],
+                            fallback,
+                            get_label(&self.labels, stored, self.func_name)?,
+                            get_label(&self.labels, missed, self.func_name)?,
+                        );
+                        self.terminated = true;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -604,6 +600,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             &mut self.func_ref_cache,
             self.mctx.runtime_funcs,
             self.mctx.runtime_switches,
+            self.mctx.invalid_sentinel,
             fname,
             retkind,
             &args,

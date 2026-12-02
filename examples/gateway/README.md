@@ -1,7 +1,8 @@
 # API gateway
 
-An API gateway in about 1,030 lines of Pith, with no dependencies, that builds to
-one static binary. The TLS, HTTP/2, gRPC, JWT and metrics code it runs on is all
+An API gateway in about 1,135 lines of Pith, with no dependencies, that builds
+to one self-contained native binary (statically linking the Pith runtime against
+system libc). The TLS, HTTP/2, gRPC, JWT and metrics code it runs on is all
 standard library code that you can read.
 
 ```
@@ -38,9 +39,9 @@ covers hop-by-hop headers, anything the `Connection` header names,
 `X-Auth-Subject`, `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`.
 It then sets `X-Forwarded-For` to the client's address, or, with
 `trust_forwarded_for` for a gateway behind a load balancer, adds to the value
-already there. A path with an encoded slash or backslash in a segment gets a
-400, because a backend that decodes before routing could read it as a different
-path than the gateway checked.
+already there. A path with a literal backslash or an encoded slash or backslash
+in a segment gets a 400, because a backend that decodes or normalizes before
+routing could read it as a different path than the gateway checked.
 
 ## The files
 
@@ -155,10 +156,12 @@ this; the gateway does not.
   The standard library can hand a body to the handler as it arrives
   (`ServerConfig.with_stream_request_bodies`), but a streamed body can't be sent
   twice, so the gateway keeps buffering.
-- **WebSockets go to one upstream and are not retried.** `tunnel.pith` sends the
-  upgrade to an upstream and copies bytes both ways once the connection is taken
-  over. A failure there is the client's to retry, and a TLS upstream gets a
-  `501` for an upgrade.
+- **WebSockets go to one upstream and are not retried.** `tunnel.pith` validates
+  HTTP/1.1 `GET` requests carrying `Upgrade: websocket`, `Connection: upgrade`,
+  and `Sec-WebSocket-Key`, forwards a sanitized handshake upstream, and enters
+  bidirectional byte copying only after the upstream replies `101 Switching
+  Protocols` with matching upgrade headers. A failure there is the client's to
+  retry, and a TLS upstream gets a `501` for an upgrade.
 - **An endless response holds a shutdown until its next piece.** A stream checks
   for a drain between pieces, so one whose upstream has gone quiet lasts until
   the grace period ends and is counted as unfinished work.

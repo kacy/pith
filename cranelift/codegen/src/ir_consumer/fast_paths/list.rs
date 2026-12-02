@@ -2,11 +2,14 @@
 
 use super::cfg::{
     brif_with_two_i64_args, exit_if, exit_unless, finish_strict_fast_path, handle_is_addressable,
-    join_with_fallback_call, jump_with_i64_arg, jump_with_two_i64_args, strict_path_blocks,
+    join_with_fallback_call, jump_with_i64_arg, jump_with_two_i64_args, sentinel_addr,
+    strict_path_blocks,
 };
 use crate::ir_consumer::post_passes::loop_hoist;
+use crate::CodeGen;
 use cranelift::codegen::ir::{AliasRegion, FuncRef};
 use cranelift::prelude::*;
+use cranelift_module::DataId;
 
 /// Element loads/stores live in `AliasRegion::Heap` so Cranelift knows they
 /// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
@@ -18,17 +21,18 @@ use pith_runtime::abi::{
 };
 
 pub(super) fn inline_list_get_value(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     list: Value,
     index: Value,
     checked: bool,
-    anchor: FuncRef,
 ) -> Value {
     let zero = builder.ins().iconst(types::I64, 0);
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let (live, base) = list_header(builder, list, anchor);
+    let (live, base) = list_header(codegen, builder, sentinel_data, list);
     let elem_size = builder.ins().load(
         types::I64,
         loop_hoist::HEADER_FLAGS,
@@ -134,15 +138,17 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
 /// Inline `xs[i] = v` on a primitive-element list, falling back to `fallback`
 /// for tagged lists, out-of-bounds indices, or invalid handles.
 pub(super) fn inline_list_set_value(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     list: Value,
     index: Value,
     value: Value,
     fallback: FuncRef,
-    anchor: FuncRef,
 ) {
     let done = builder.create_block();
-    let slow = inline_list_set_fast_path(builder, list, index, value, anchor, done);
+    let slow =
+        inline_list_set_fast_path(codegen, builder, sentinel_data, list, index, value, done);
     builder.switch_to_block(slow);
     builder.ins().call(fallback, &[list, index, value]);
     builder.ins().jump(done, &[]);
@@ -152,15 +158,17 @@ pub(super) fn inline_list_set_value(
 /// Lower a `_checked` store and its immediately following `brif` as one branch.
 /// Leaves the current block terminated.
 pub(in crate::ir_consumer) fn inline_list_set_value_branch(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     args: [Value; 3],
     fallback: FuncRef,
-    anchor: FuncRef,
     stored: Block,
     missed: Block,
 ) {
     let [list, index, value] = args;
-    let slow = inline_list_set_fast_path(builder, list, index, value, anchor, stored);
+    let slow =
+        inline_list_set_fast_path(codegen, builder, sentinel_data, list, index, value, stored);
     builder.switch_to_block(slow);
     let call = builder.ins().call(fallback, &[list, index, value]);
     let did_store = builder.inst_results(call)[0];
@@ -168,14 +176,15 @@ pub(in crate::ir_consumer) fn inline_list_set_value_branch(
 }
 
 fn inline_list_set_fast_path(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     list: Value,
     index: Value,
     value: Value,
-    anchor: FuncRef,
     done: Block,
 ) -> Block {
-    let (live, base) = list_header(builder, list, anchor);
+    let (live, base) = list_header(codegen, builder, sentinel_data, list);
     let tag = builder.ins().load(
         types::I32,
         loop_hoist::HEADER_FLAGS,
@@ -223,18 +232,27 @@ pub(in crate::ir_consumer) fn checked_store_branch<'a>(
 }
 
 /// Read a list's header without a branch, using `loop_hoist::HEADER_FLAGS` so
-/// call-free loops hoist the header loads to the preheader.
-fn list_header(builder: &mut FunctionBuilder<'_>, list: Value, anchor: FuncRef) -> (Value, Value) {
+/// call-free loops hoist the header loads to the preheader. Uses the zeroed
+/// `.rodata` `PITH_INVALID_HANDLE_SENTINEL` stand-in so non-list pointers never
+/// touch `.text` or read past offset 0 (`magic`).
+fn list_header(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
+    list: Value,
+) -> (Value, Value) {
     let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
-    let anchor_code = builder.ins().func_addr(types::I64, anchor);
-    let base = builder.ins().select(addressable, list, anchor_code);
+    let sentinel = sentinel_addr(codegen, builder, sentinel_data);
+    let magic_base = builder.ins().select(addressable, list, sentinel);
     let magic = builder
         .ins()
-        .load(types::I32, loop_hoist::HEADER_FLAGS, base, 0);
+        .load(types::I32, loop_hoist::HEADER_FLAGS, magic_base, 0);
     let magic_ok = builder
         .ins()
         .icmp_imm(IntCC::Equal, magic, LIST_MAGIC as i64);
-    (builder.ins().band(addressable, magic_ok), base)
+    let live = builder.ins().band(addressable, magic_ok);
+    let safe_base = builder.ins().select(live, list, sentinel);
+    (live, safe_base)
 }
 
 fn list_index_in_bounds(
@@ -259,13 +277,14 @@ fn list_index_in_bounds(
 /// Inline strict `xs[i]` (`pith_list_get_value_strict`), falling back to the
 /// runtime on any invalid handle, non-8-byte list, or out-of-bounds index.
 pub(super) fn inline_list_get_value_strict(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     list: Value,
     index: Value,
     fallback: FuncRef,
-    anchor: FuncRef,
 ) -> Value {
-    let (live, base) = list_header(builder, list, anchor);
+    let (live, base) = list_header(codegen, builder, sentinel_data, list);
     let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
 
     let (done, slow) = strict_path_blocks(builder);
@@ -284,11 +303,13 @@ pub(super) fn inline_list_get_value_strict(
 
 /// Inline `xs.len()` (`pith_list_len`) via the hoistable list header read.
 pub(super) fn inline_list_len(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    sentinel_data: DataId,
     list: Value,
     fallback: FuncRef,
 ) -> Value {
-    let (live, base) = list_header(builder, list, fallback);
+    let (live, base) = list_header(codegen, builder, sentinel_data, list);
     let elem_size = builder.ins().load(
         types::I64,
         loop_hoist::HEADER_FLAGS,

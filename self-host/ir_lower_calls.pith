@@ -690,11 +690,13 @@ fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     if slot < 0:
         return -1
     recv_r := hooks.emit_expr(recv_idx)
+    recv_owned := ir_field_receiver_is_owned_temp(recv_idx)
     # the method runs user code that could drop the last other count on the
-    # receiver, so it is pinned for the call, as a closure field is. the pin
-    # is in flight while the arguments run, so a `!` among them that returns
-    # early releases it.
-    ir_rc_retain_reg(recv_r, "struct")
+    # receiver, so it is pinned for the call, as a closure field is. if the
+    # receiver is already an owned temporary, its own count serves as the pin
+    # so an early `!` exit in an argument drops it cleanly without leaking.
+    if not recv_owned:
+        ir_rc_retain_reg(recv_r, "struct")
     ir_inflight_push(recv_r, "struct")
     value_r := ir_reg()
     ir_emit("field {value_r} {recv_r} 8 int value")
@@ -719,8 +721,6 @@ fn ir_emit_interface_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     ir_unpin_args(arg_regs, arg_pins)
     ir_inflight_drop(recv_r)
     ir_rc_release_reg(recv_r, "struct")
-    if ir_field_receiver_is_owned_temp(recv_idx):
-        ir_rc_release_reg(recv_r, "struct")
     return r
 
 # `Shape.Circle(2.5)` parses as a method call on the enum type name but is

@@ -2993,7 +2993,7 @@ impl HttpResponse:
         if header_key_matches(name, "Content-Type"):
             if self.content_type != "":
                 return self.content_type
-        if self.headers.len() == 0 and self.raw_headers.len() > 0:
+        if self.raw_headers.len() > 0:
             return raw_header_lookup_last(self.raw_headers, name)
         return header_lookup(self.headers, name)
 
@@ -3061,10 +3061,10 @@ fn response_head_bytes(response: HttpResponse, content_length: Int, use_chunked:
     return build_response_head(response, content_length, use_chunked, standalone_connection(response, ""), "", false)
 
 fn response_header_lookup(resp: HttpResponse, name: String) -> String:
-    if resp.headers.len() > 0:
-        return header_lookup(resp.headers, name)
     if resp.raw_headers.len() > 0:
         return raw_header_lookup_last(resp.raw_headers, name)
+    if resp.headers.len() > 0:
+        return header_lookup(resp.headers, name)
     return ""
 
 # the Connection value a response written outside a keep-alive serve loop
@@ -3210,7 +3210,7 @@ impl StreamedHttpResponse:
         if header_key_matches(name, "Content-Type"):
             if self.content_type != "":
                 return self.content_type
-        if self.headers.len() == 0 and self.raw_headers.len() > 0:
+        if self.raw_headers.len() > 0:
             return raw_header_lookup_last(self.raw_headers, name)
         return header_lookup(self.headers, name)
 
@@ -3474,15 +3474,22 @@ impl io.BytesWriter for ConnectionWriter:
     fn write_bytes(data: Bytes) -> Int!:
         return write_connection(self.src, data)!
 
+fn run_taker_isolated(taker: ConnectionTaker, src: ByteSource) -> Int:
+    taker.run(ConnectionReader(src), ConnectionWriter(src)) catch 0
+    return 1
+
 # run the taker a handler left on the connection it came in on. the request's
-# body, if it was being streamed, belongs to the taker now.
+# body, if it was being streamed, belongs to the taker now. runs under
+# isolate_call so a trap inside a takeover callback fails only this connection.
 fn run_connection_taker(src: ByteSource) -> Bool:
     if let taker = pending_taker:
         pending_taker = none
         pending_body = none
         tcp_set_read_deadline(src.socket, 0)
         tcp_set_write_deadline(src.socket, 0)
-        taker.run(ConnectionReader(src), ConnectionWriter(src)) catch 0
+        failure := isolate_call(fn() -> Int => run_taker_isolated(taker, src))
+        if failure != "":
+            print_err("pith runtime error in connection taker: {failure}")
         return true
     return false
 
@@ -3511,19 +3518,37 @@ fn chunk_frame(data: Bytes) -> Bytes:
     return out.take_bytes()
 
 # what a producer writes a streamed http/1.1 body through: each piece goes to
-# the connection as it is, or framed as one chunk.
+# the connection as it is, or framed as one chunk. tracks written body bytes so
+# sized streams cannot silently violate their declared Content-Length.
 struct StreamedBodyWriter:
     src: ByteSource
     writer: BufferedBytesWriter
     chunked: Bool
+    declared: Int
+    mut written: Int
 
 impl io.BytesWriter for StreamedBodyWriter:
     fn write_bytes(data: Bytes) -> Int!:
         if data.is_empty():
             return 0
+        if not self.chunked and self.declared >= 0 and self.written + data.len() > self.declared:
+            fail "http: streamed response body exceeds declared Content-Length"
+        mut n := 0
         if self.chunked:
-            return source_write(self.src, self.writer, chunk_frame(data))!
-        return source_write(self.src, self.writer, data)!
+            n = source_write(self.src, self.writer, chunk_frame(data))!
+        else:
+            n = source_write(self.src, self.writer, data)!
+        self.written = self.written + data.len()
+        return n
+
+struct StreamProducerOutcome:
+    mut err: String
+
+fn run_stream_producer_isolated(producer: fn(io.BytesWriter) -> Int!, bw: StreamedBodyWriter, out: StreamProducerOutcome) -> Int:
+    res := producer(bw)
+    if res.is_err:
+        out.err = res.err
+    return 1
 
 fn streamed_head_bytes(resp: HttpResponse, chunked: Bool, connection: String, is_head: Bool) -> Bytes!:
     # the framing field takes the body's length from here, and a sized stream has
@@ -3533,18 +3558,32 @@ fn streamed_head_bytes(resp: HttpResponse, chunked: Bool, connection: String, is
 
 # send a streamed response on an http/1.1 connection: the head, then what the
 # producer writes. the answer is whether the body ended as framed, so the
-# connection can carry another request. HEAD gets the head alone.
+# connection can carry another request. HEAD and no-body statuses (1xx, 204,
+# 304) get the head alone with no body framing.
 fn write_streamed_response(src: ByteSource, writer: BufferedBytesWriter, req: HttpRequestBytes, resp: HttpResponse, connection: String) -> Bool!:
     producer := take_response_producer()
     is_head := req.method_text == "HEAD"
-    sized := response_header_lookup(resp, "Content-Length") != ""
-    chunked := not sized and req.version_text != "HTTP/1.0"
+    no_body_status := resp.status < 200 or resp.status == 204 or resp.status == 304
+    cl_text := response_header_lookup(resp, "Content-Length").trim()
+    sized := cl_text != "" and is_decimal_text(cl_text)
+    declared := if sized: parse_int(cl_text) catch -1 else: -1
+    chunked := not no_body_status and not sized and req.version_text != "HTTP/1.0"
     # without a length or chunks only the close can end the body
-    closing := if not sized and not chunked: "close" else: connection
+    closing := if not no_body_status and not sized and not chunked: "close" else: connection
     source_write(src, writer, streamed_head_bytes(resp, chunked, closing, is_head)!)!
-    if is_head:
+    if is_head or no_body_status:
         return closing != "close"
-    producer(StreamedBodyWriter(src, writer, chunked))!
+    bw := StreamedBodyWriter(src, writer, chunked, declared, 0)
+    outcome := StreamProducerOutcome("")
+    trap := isolate_call(fn() -> Int => run_stream_producer_isolated(producer, bw, outcome))
+    if trap != "":
+        report_handler_failure(req, trap)
+        return false
+    if outcome.err != "":
+        fail outcome.err
+    if sized and bw.written != declared:
+        # short write on a sized stream leaves the connection out of sync
+        return false
     if chunked:
         source_write(src, writer, bytes.from_string_utf8("0\r\n\r\n"))!
     return closing != "close"
@@ -6127,12 +6166,13 @@ struct PoolShard:
 
 struct ConnPool:
     frozen shards: List[PoolShard]
+    sharded_used: AtomicInt
 
 fn new_conn_pool() -> ConnPool:
     mut shards: List[PoolShard] := []
     for _ in 0..POOL_SHARDS:
         shards.push(PoolShard({}, 0))
-    return ConnPool(shards)
+    return ConnPool(shards, AtomicInt(0))
 
 # when the last client sharing the pool goes away, its idle plain sockets are
 # closed here. an idle tls connection needs nothing: its tls.Conn dies with
@@ -6786,8 +6826,13 @@ impl Client:
         if proxy == "" and self.env_proxy:
             proxy = proxy_from_env(req.use_tls, req.host, req.port)
         mut base_key := origin_key(req.use_tls, req.host, req.port)
-        if req.use_tls and req.server_name != "" and req.server_name.to_lower() != req.host.to_lower():
-            base_key = base_key + " sni=" + req.server_name.to_lower()
+        if req.use_tls:
+            if req.server_name != "" and req.server_name.to_lower() != req.host.to_lower():
+                base_key = base_key + " sni=" + req.server_name.to_lower()
+            # isolate idle TLS connections per tls.Config so clients sharing a
+            # pool with different CAs, client certs, or verify flags never reuse
+            # each other's handshaked sessions.
+            base_key = base_key + " tls=" + self.tls_config.handle.to_string()
         if proxy == "":
             return ClientRoute(base_key, req.host, req.port, false, false, "")
         target := parse_proxy_target(proxy)!
@@ -6806,8 +6851,10 @@ impl Client:
 
     # an idle connection for `route` that can carry a request, or a new one.
     fn conn_for(req: ClientRequest, route: ClientRoute, deadline: Int) -> WireConn!:
+        if not self.keep_alives:
+            return self.dial(req, route, deadline)
         key := route.key
-        sharded := self.max_idle_conns_per_host >= POOL_SHARDS
+        sharded := self.max_idle_conns_per_host >= POOL_SHARDS or self.pool.sharded_used.load() != 0
         start_shard := if sharded: client_pool_stripe() else: 0
         probes := if sharded: POOL_SHARDS else: 1
         while true:
@@ -6921,6 +6968,8 @@ impl Client:
         if max_total < 100:
             max_total = 100
         sharded := self.max_idle_conns_per_host >= POOL_SHARDS
+        if sharded:
+            self.pool.sharded_used.store(1)
         base_s := if sharded: client_pool_stripe() else: 0
         probes := if sharded: 4 else: 1
         mut stored := false
@@ -8807,3 +8856,28 @@ test "https pool refuses to reuse a tls connection with pending decrypted bytes"
     r2 := c.send(req2)!
     assert_eq(r2.status, 200)
     assert_eq(r2.body_text()!, "second")
+
+test "http client isolates tls pool keys and keeps raw_headers authoritative":
+    base := client()
+    c1 := base.with_tls_config(tls.client_config_with_ca_file("tests/live/fixtures/localhost-ca.crt")!)
+    c2 := base.with_tls_config(tls.client_config_with_ca_file("tests/live/fixtures/localhost-ca.crt")!)
+    req := https_request_port("GET", "127.0.0.1", 8443, "/")
+    r1 := c1.route_for(req)!
+    r2 := c2.route_for(req)!
+    assert(r1.key != r2.key)
+    c_no_ka := client().with_keep_alives(false)
+    assert(not c_no_ka.keep_alives)
+
+    relayed := HttpResponse(
+        200,
+        "text/plain",
+        {},
+        bytes.from_string_utf8("ok"),
+        [],
+        {},
+        [HeaderField("X-Orig", "1"), HeaderField("Vary", "Cookie")]
+    )
+    updated := relayed.header("X-New", "2")
+    assert_eq(updated.header_value("X-Orig"), "1")
+    assert_eq(updated.header_value("X-New"), "2")
+    assert_eq(updated.header_value("Vary"), "Cookie")

@@ -49,6 +49,17 @@ pub const STRUCT_RELEASE_FAST_MASK: u8 =
 #[no_mangle]
 pub static PITH_RUNTIME_SWITCHES: AtomicU8 = AtomicU8::new(0);
 
+/// Zeroed 192-byte `.rodata` sentinel used by Cranelift inline fast paths as a
+/// guaranteed-mapped stand-in address for non-addressable or invalid handles.
+/// All magic words are 0 (never matching `LIST_MAGIC`, `BYTES_MAGIC`, or
+/// `CSTRING_MAGIC`), and offsets `-32..+160` around `+32` are readable `.rodata`
+/// memory (never `.text`, safe under execute-only memory).
+#[repr(C, align(64))]
+pub struct InvalidHandleSentinel([u64; 24]);
+
+#[no_mangle]
+pub static PITH_INVALID_HANDLE_SENTINEL: InvalidHandleSentinel = InvalidHandleSentinel([0; 24]);
+
 // runs before main, the way a C constructor would, so the first allocation
 // already sees the settled byte
 #[used]

@@ -1,0 +1,59 @@
+# P1-21: store-before-release on slot reassignment, compound field assignment
+# with fresh/aliased receiver, unannotated counted threadlocal, and interface
+# call owned-temp cleanup on early error exit.
+struct Watcher:
+    id: Int
+    tag: String
+
+mut drop_log: List[String] := []
+
+impl Drop for Watcher:
+    fn drop():
+        drop_log.push("drop:" + self.tag)
+
+struct Boxed:
+    mut count: Int
+    mut label: String
+
+fn make_box(seed: Int, label: String) -> Boxed:
+    return Boxed(seed, label)
+
+threadlocal mut tl_label := "initial"
+
+interface Consumer:
+    fn consume(payload: String) -> Int!
+
+struct FailingConsumer:
+    code: Int
+
+impl Consumer for FailingConsumer:
+    fn consume(payload: String) -> Int!:
+        if payload.len() > 0:
+            fail "rejected:" + payload
+        return self.code
+
+fn call_iface_fail(c: Consumer) -> Int!:
+    # owned string temporary passed to interface call that returns Err and exits via !
+    n := c.consume("temp_" + "payload")!
+    return n
+
+fn main():
+    mut w := Watcher(1, "first")
+    w = Watcher(2, "second")
+    print("after rebind: " + w.tag + " drops=" + drop_log.len().to_string())
+
+    mut b := Boxed(10, "hello")
+    b.count += 5
+    b.label = b.label + " world"
+    print("field +=: " + b.count.to_string() + " " + b.label)
+
+    make_box(1, "fresh").count += 2
+    print("fresh field += ok")
+
+    tl_label = "updated_" + "tl"
+    print("threadlocal: " + tl_label)
+
+    c: Consumer := FailingConsumer(7)
+    res := call_iface_fail(c)
+    if res.is_err:
+        print("iface err: " + res.err)

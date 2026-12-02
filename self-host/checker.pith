@@ -26,7 +26,7 @@ from checker_modules import module_generic_target_name, module_default_alias, mo
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_decl, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
-from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, guard_of_value, path_is_held, require_held, check_guarded_field, locked_path_text, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, holds_shared_buffer_type
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, check_guarded_field, locked_path_text, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -266,6 +266,13 @@ mut closure_rebind_nodes: List[Int] := []
 # the sentinel makes the first return record instead of compare.
 TID_LAMBDA_INFER := -2
 mut lambda_inferred_return := -1
+# callee AST index currently being checked as the direct callee of a call expr,
+# so `holding` functions are allowed there and rejected as bare function values.
+mut checking_direct_callee_idx := -1
+# tail match_expr AST index and expected return type for the enclosing body,
+# so inline arms of a tail match undergo full return-type validation.
+mut checking_tail_match_node := -1
+mut checking_tail_match_return_type := -1
 
 # ---------------------------------------------------------------
 # initialization
@@ -355,6 +362,9 @@ pub fn initialize_checker(file_path: String):
     checker_lambda_depth = 0
     checker_lambda_scope = -1
     lambda_inferred_return = -1
+    checking_direct_callee_idx = -1
+    checking_tail_match_node = -1
+    checking_tail_match_return_type = -1
     closure_capture_names.clear()
     closure_capture_scopes.clear()
     closure_rebind_names.clear()
@@ -1242,6 +1252,10 @@ fn register_interface_declaration(node_idx: Int, node: Node):
     register_interface_declaration_name(name)
     # remember the node so impls can find this interface's default methods
     register_interface_decl_node(base_name, node_idx)
+    for child in node.children:
+        cn := get_node(child)
+        if (cn.kind == "fn_decl" or cn.kind == "fn_sig") and fn_decl_has_holding(child):
+            report_error_at(child, "E272", "interface method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
 
 # ---------------------------------------------------------------
 # pass 1 — impl declarations
@@ -2144,6 +2158,8 @@ fn check_implementation_declaration(node: Node):
             method_idx = cn.children[0]
             cn = get_node(method_idx)
         if cn.kind == "fn_decl":
+            if method_start == 2 and fn_decl_has_holding(method_idx):
+                report_error_at(method_idx, "E272", "interface impl method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
             check_method_body(concrete_name, concrete_tid, method_idx, cn)
 
     # type-check any inherited interface defaults against this concrete type,
@@ -2202,9 +2218,11 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
         if skip > 0:
             skip -= 1
             continue
-        mut cn := get_node(child)
+        mut method_idx := child
+        mut cn := get_node(method_idx)
         if cn.kind == "pub":
-            cn = get_node(cn.children[0])
+            method_idx = cn.children[0]
+            cn = get_node(method_idx)
         if cn.kind != "fn_decl":
             continue
         if cn.value != "drop":
@@ -2215,6 +2233,8 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
             report_error("E268", prefix + "drop() takes no parameters")
         elif collect_function_return_type(cn) != TID_VOID:
             report_error("E268", prefix + "drop() returns nothing")
+        elif fn_decl_has_holding(method_idx):
+            report_error_at(method_idx, "E268", prefix + "drop() cannot declare holding")
     if found == false:
         report_error("E268", prefix + "the impl must declare fn drop()")
 
@@ -2588,6 +2608,27 @@ fn defer_body_has_forbidden_node(idx: Int) -> Bool:
             return true
     return false
 
+fn fn_decl_has_holding(decl_idx: Int) -> Bool:
+    if decl_idx < 0:
+        return false
+    decl := get_node(decl_idx)
+    if decl.kind != "fn_decl" and decl.kind != "fn_sig":
+        return false
+    for child in decl.children:
+        if node_kind(child) == "holding":
+            return true
+    return false
+
+fn find_tail_match_node(idx: Int) -> Int:
+    n := get_node(idx)
+    if n.kind == "match_expr":
+        return idx
+    if n.kind == "body" or n.kind == "block" or n.kind == "then" or n.kind == "else":
+        if n.children.len() == 0:
+            return -1
+        return find_tail_match_node(n.children[n.children.len() - 1])
+    return -1
+
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
 fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
@@ -2606,9 +2647,22 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                         report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + get_type_name(t))
                     held.push(text)
     restore_locked_paths(held)
+    expected := get_scope_return_type(scope_id)
+    saved_tail_node := checking_tail_match_node
+    saved_tail_ret := checking_tail_match_return_type
+    if expected >= 0 and expected != TID_VOID and expected != TID_LAMBDA_INFER:
+        checking_tail_match_node = find_tail_match_node(body_idx)
+        checking_tail_match_return_type = expected
+    else:
+        checking_tail_match_node = -1
+        checking_tail_match_return_type = -1
     check_function_body(body_idx, scope_id)
+    checking_tail_match_node = saved_tail_node
+    checking_tail_match_return_type = saved_tail_ret
     restore_locked_paths(saved)
     check_guard_rules(body_idx)
+    if held.len() > 0:
+        check_lock_escapes_in_block(body_idx, body_idx)
     if recording_generic_types:
         record_generic_types(body_idx)
 
@@ -2877,7 +2931,7 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
 fn check_locked_statement(node: Node, scope_id: Int):
     if node.children.len() < 4:
         return
-    if get_scope_return_type(scope_id) < 0:
+    if get_scope_return_type(scope_id) == -1:
         report_error("E272", "a locked block is only allowed inside a function")
         return
     mutex_idx := node.children[0]
@@ -3596,7 +3650,10 @@ fn check_return_statement(node: Node, scope_id: Int):
         return
     note_literal_target(node.children[0], expected)
     actual := c_check_expr(node.children[0], scope_id)
-    actual_node := get_node(node.children[0])
+    check_return_value_against(node.children[0], actual, expected, scope_id)
+
+fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_id: Int):
+    actual_node := get_node(expr_idx)
     exp_info := get_type_info(expected)
     # an empty collection literal in return position takes its type from
     # the declared return type; recording it lets the emitter create the
@@ -3605,15 +3662,15 @@ fn check_return_statement(node: Node, scope_id: Int):
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
         if actual_node.children.len() == 0 and is_error_type(actual):
             if exp_info.kind == "list" or exp_info.kind == "map" or exp_info.kind == "set":
-                c_set_expr_type(node.children[0], expected)
+                c_set_expr_type(expr_idx, expected)
                 return
             # into an optional return the literal builds the inner container
             # and widens into the Some, like any other plain value
             if exp_info.kind == "optional" and exp_info.inner >= 0:
-                propagate_expected_collection_type(node.children[0], expected)
-                literal_tid := c_get_expr_type(node.children[0])
+                propagate_expected_collection_type(expr_idx, expected)
+                literal_tid := c_get_expr_type(expr_idx)
                 if is_error_type(literal_tid) == false:
-                    argument_widens_to_optional(node.children[0], literal_tid, expected)
+                    argument_widens_to_optional(expr_idx, literal_tid, expected)
                 return
     if actual_node.kind == "none_lit":
         if exp_info.kind == "optional":
@@ -3624,7 +3681,7 @@ fn check_return_statement(node: Node, scope_id: Int):
     # no count of the strings stored into it.
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
         literal_target := if exp_info.kind == "result": exp_info.inner else: expected
-        if collection_literal_matches_target(node.children[0], literal_target, scope_id):
+        if collection_literal_matches_target(expr_idx, literal_target, scope_id):
             return
     if is_error_type(actual):
         return
@@ -3641,7 +3698,7 @@ fn check_return_statement(node: Node, scope_id: Int):
         # a plain value as the payload of a `T?!` return widens into the
         # optional first, recorded like any other widening so the emitter
         # builds the some inside the ok box
-        if get_type_info(exp_info.inner).kind == "optional" and argument_widens_to_optional(node.children[0], actual, exp_info.inner):
+        if get_type_info(exp_info.inner).kind == "optional" and argument_widens_to_optional(expr_idx, actual, exp_info.inner):
             return
     # allow returning inner type from optional-returning function. the
     # return is recorded as widening, the same record an argument or a
@@ -3651,15 +3708,15 @@ fn check_return_statement(node: Node, scope_id: Int):
     # still needs its second shell (#1051).
     if exp_info.kind == "optional":
         if actual == exp_info.inner or types_structurally_equal(actual, exp_info.inner):
-            argument_widens_to_optional(node.children[0], actual, expected)
+            argument_widens_to_optional(expr_idx, actual, expected)
             return
     # a concrete value returned as an interface value, plain, optional or as
     # a result's payload
-    if interface_value_accepts(node.children[0], actual, expected):
+    if interface_value_accepts(expr_idx, actual, expected):
         return
-    if exp_info.kind == "optional" and argument_widens_to_optional(node.children[0], actual, expected):
+    if exp_info.kind == "optional" and argument_widens_to_optional(expr_idx, actual, expected):
         return
-    if exp_info.kind == "result" and interface_value_accepts(node.children[0], actual, exp_info.inner):
+    if exp_info.kind == "result" and interface_value_accepts(expr_idx, actual, exp_info.inner):
         return
     # check structural equality (tuples)
     if types_structurally_equal(actual, expected):
@@ -3667,9 +3724,9 @@ fn check_return_statement(node: Node, scope_id: Int):
     # `none` is not a type to widen the signature to; the fix is either an
     # optional return type or a real value.
     if is_none_type(actual):
-        report_error_with_fix_at(node.children[0], "E200", "return type mismatch: expected " + get_type_name(expected) + ", got none", "return a value, or declare the return type " + get_type_name(expected) + "?")
+        report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + get_type_name(expected) + ", got none", "return a value, or declare the return type " + get_type_name(expected) + "?")
         return
-    report_error_with_fix_at(node.children[0], "E200", "return type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(actual), "change the return type to " + get_type_name(actual))
+    report_error_with_fix_at(expr_idx, "E200", "return type mismatch: expected " + get_type_name(expected) + ", got " + get_type_name(actual), "change the return type to " + get_type_name(actual))
 
 # ---------------------------------------------------------------
 # fail statement
@@ -4225,9 +4282,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
             decl_idx := binding_decl_node_at(owned_idx)
             record_definition(node_idx, decl_idx)
             if decl_idx >= 0:
-                guard := guard_of_value(get_node(decl_idx).value)
-                if guard != "" and get_node(decl_idx).kind == "binding":
-                    require_held(node_idx, "'" + name + "' is guarded by " + guard, guard, scope_id)
+                check_module_binding_access(node_idx, name, decl_idx, scope_id)
             return binding_type_at(owned_idx)
         # every binding of the name belongs to another module: it resolves
         # only through an import; the shared global scope would otherwise
@@ -5232,8 +5287,22 @@ fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id:
     type_args.push(inner_tid)
     return resolve_generic_type("Channel", type_args)
 
+fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope_id: Int):
+    if decl_idx < 0:
+        return
+    decl := get_node(decl_idx)
+    if decl.kind == "binding":
+        guard := guard_of_value(decl.value)
+        if guard != "":
+            require_held(node_idx, "'" + name + "' is guarded by " + guard, guard, scope_id)
+    elif name != "self" and node_idx != checking_direct_callee_idx and fn_decl_has_holding(decl_idx):
+        report_error_with_fix_at(node_idx, "E271", "'" + name + "' declares holding and cannot be used as a function value", "call '" + name + "' directly while holding its lock, or wrap the call in a closure that locks it")
+
 fn check_function_call_expression(callee_idx: Int, arg_indices: List[Int], scope_id: Int) -> Int:
+    saved_direct := checking_direct_callee_idx
+    checking_direct_callee_idx = callee_idx
     callee_type := c_check_expr(callee_idx, scope_id)
+    checking_direct_callee_idx = saved_direct
     if is_error_type(callee_type):
         return TID_ERR
     return check_callable_type_with_args(callee_type, arg_indices, scope_id)
@@ -7645,18 +7714,29 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             if not module_function_is_visible(module_path, field_name):
                 report_error("E251", "'" + field_name + "' is not public in module '" + obj_name + "'")
                 return TID_ERR
-            mut func_tid := lookup_binding(scope_id, module_name)
-            if func_tid >= 0:
-                return func_tid
+            mod_bind_idx := lookup_binding_index(scope_id, module_name)
+            if mod_bind_idx >= 0:
+                mod_decl := binding_decl_node_at(mod_bind_idx)
+                if mod_decl >= 0:
+                    record_definition(node_idx, mod_decl)
+                    check_module_binding_access(node_idx, field_name, mod_decl, scope_id)
+                return binding_type_at(mod_bind_idx)
             # the same unqualified lookups as the call path, under the same
             # restriction: neither may answer with a name another module owns.
             if qualified_name != field_name:
-                func_tid = lookup_binding_owned_by(scope_id, qualified_name, module_path)
-                if func_tid >= 0:
-                    return func_tid
-            func_tid = module_owned_binding_type(scope_id, field_name, module_path)
-            if func_tid >= 0:
-                return func_tid
+                q_idx := lookup_binding_index_preferring(scope_id, qualified_name, module_path, [])
+                if q_idx >= 0:
+                    q_decl := binding_decl_node_at(q_idx)
+                    if q_decl >= 0:
+                        record_definition(node_idx, q_decl)
+                        check_module_binding_access(node_idx, field_name, q_decl, scope_id)
+                    return binding_type_at(q_idx)
+            f_idx := lookup_binding_index_preferring(scope_id, field_name, module_path, [])
+            if f_idx >= 0 and binding_decl_node_at(f_idx) >= 0:
+                f_decl := binding_decl_node_at(f_idx)
+                record_definition(node_idx, f_decl)
+                check_module_binding_access(node_idx, field_name, f_decl, scope_id)
+                return binding_type_at(f_idx)
             report_error("E209", "module '" + obj_name + "' has no function '" + field_name + "'")
             return TID_ERR
 
@@ -7838,6 +7918,9 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
         ret_info := get_type_info(ret)
         if ret_info.kind != "result":
             report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
+            return TID_ERR
+        if ret_info.value_type != TID_STRING and not is_error_type(ret_info.value_type):
+            report_error_with_fix("E238", "unwrap (?) produces a String error, which cannot propagate from a function returning " + get_type_name(ret), "match the optional and `fail` with a " + get_type_name(ret_info.value_type) + ", or change the return type to " + get_type_name(ret_info.inner) + "!")
             return TID_ERR
         return info.inner
     if info.kind == "result":
@@ -8163,8 +8246,16 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
     # children[1..] are arm nodes
     if node.children.len() < 2:
         return TID_ERR
+    is_tail_return := node_idx == checking_tail_match_node and checking_tail_match_return_type >= 0
+    tail_expected := if is_tail_return: checking_tail_match_return_type else: -1
+    saved_tail_node := checking_tail_match_node
+    saved_tail_ret := checking_tail_match_return_type
+    checking_tail_match_node = -1
+    checking_tail_match_return_type = -1
     subject_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(subject_type):
+        checking_tail_match_node = saved_tail_node
+        checking_tail_match_return_type = saved_tail_ret
         return TID_ERR
     mut result_type := TID_ERR
     mut arm_values: List[String] := []
@@ -8184,7 +8275,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
             if catch_all_seen:
                 report_error_with_fix_at(child, "E205", "unreachable match arm: an earlier arm without a guard matches every value", "remove this arm, or move it above the catch-all arm")
             variant_binding_rejected = false
-            arm_type := check_match_arm(arm_node, subject_type, scope_id)
+            arm_type := check_match_arm(arm_node, subject_type, scope_id, tail_expected)
             branch_exprs.push(last_branch_value_expr)
             branch_types.push(arm_type)
             # collect pattern values for exhaustiveness; an or-pattern covers
@@ -8211,20 +8302,26 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
                         catch_all_seen = true
                     if pv.len() > 0:
                         arm_values.push(pv)
-            if is_error_type(result_type):
-                result_type = arm_type
-            elif is_error_type(arm_type) == false:
-                if arm_type != result_type:
-                    if arm_type != TID_VOID:
-                        if result_type != TID_VOID:
-                            unified := unify_branch_types(result_type, arm_type)
-                            if unified < 0:
-                                report_error("E225", "match arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
-                            else:
-                                result_type = unified
-    mark_widened_branches(branch_exprs, branch_types, result_type)
+            if not is_tail_return:
+                if is_error_type(result_type):
+                    result_type = arm_type
+                elif is_error_type(arm_type) == false:
+                    if arm_type != result_type:
+                        if arm_type != TID_VOID:
+                            if result_type != TID_VOID:
+                                unified := unify_branch_types(result_type, arm_type)
+                                if unified < 0:
+                                    report_error("E225", "match arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
+                                else:
+                                    result_type = unified
+    if is_tail_return:
+        result_type = tail_expected
+    else:
+        mark_widened_branches(branch_exprs, branch_types, result_type)
     # exhaustiveness checking
     check_match_exhaustiveness(subject_type, arm_values, arm_patterns)
+    checking_tail_match_node = saved_tail_node
+    checking_tail_match_return_type = saved_tail_ret
     return result_type
 
 fn match_arm_has_guard(arm: Node) -> Bool:
@@ -8232,7 +8329,7 @@ fn match_arm_has_guard(arm: Node) -> Bool:
         return false
     return get_node(arm.children[1]).kind == "guard"
 
-fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int) -> Int:
+fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: Int) -> Int:
     # children: [pattern, guard?, body]
     if arm.children.len() < 2:
         return TID_ERR
@@ -8255,11 +8352,19 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int) -> Int:
         return TID_VOID
     body_node := get_node(arm.children[body_idx])
     # an inline `=> expr` arm is wrapped in a "body" node; its type is the
-    # expression's type so the match can be used as a value.
+    # expression's type so the match can be used as a value. when this match is
+    # the tail return of a function, every inline arm must satisfy the
+    # function's return type under the same coercions as `return expr`.
     if body_node.kind == "body":
         if body_node.children.len() > 0:
-            last_branch_value_expr = body_node.children[0]
-            return c_check_expr(body_node.children[0], arm_scope)
+            expr_idx := body_node.children[0]
+            last_branch_value_expr = expr_idx
+            if tail_expected >= 0:
+                note_literal_target(expr_idx, tail_expected)
+                arm_tid := c_check_expr(expr_idx, arm_scope)
+                check_return_value_against(expr_idx, arm_tid, tail_expected, arm_scope)
+                return tail_expected
+            return c_check_expr(expr_idx, arm_scope)
         return TID_VOID
     if body_node.kind == "block":
         check_block_statement(body_node, arm_scope)
@@ -8559,7 +8664,13 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
             body_idx = child
     # check body. the depth counter marks that names resolved in here cross a
     # closure boundary, which is what the weak-capture rejection keys off.
+    # a closure runs later (not inside the enclosing test or locked block), so
+    # clear both `checking_test_decl` and `locked_paths` across its body.
     checker_lambda_depth += 1
+    enter_guard_lambda()
+    saved_checking_test := checking_test_decl
+    checking_test_decl = false
+    saved_locked := swap_locked_paths([])
     saved_lambda_scope := checker_lambda_scope
     checker_lambda_scope = lambda_scope
     saved_capture_names := closure_capture_names
@@ -8632,7 +8743,17 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
             block_scope := create_function_scope(lambda_scope, block_expect)
             saved_infer := lambda_inferred_return
             lambda_inferred_return = -1
+            saved_tail_node := checking_tail_match_node
+            saved_tail_ret := checking_tail_match_return_type
+            if declared_return >= 0 and declared_return != TID_VOID:
+                checking_tail_match_node = find_tail_match_node(body_idx)
+                checking_tail_match_return_type = declared_return
+            else:
+                checking_tail_match_node = -1
+                checking_tail_match_return_type = -1
             check_block_statement(body_node, block_scope)
+            checking_tail_match_node = saved_tail_node
+            checking_tail_match_return_type = saved_tail_ret
             if declared_return >= 0:
                 ret_type = declared_return
             elif lambda_inferred_return >= 0:
@@ -8641,6 +8762,9 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
         else:
             ret_type = c_check_expr(body_idx, lambda_scope)
     finish_closure_captures(saved_lambda_scope, saved_capture_names, saved_capture_scopes, saved_rebind_names, saved_rebind_nodes)
+    restore_locked_paths(saved_locked)
+    checking_test_decl = saved_checking_test
+    leave_guard_lambda()
     checker_lambda_depth -= 1
     checker_lambda_scope = saved_lambda_scope
     return add_type_info(ti_function(params, ret_type))
@@ -9847,6 +9971,9 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checker_lambda_depth = s.checker_lambda_depth
     checker_lambda_scope = s.checker_lambda_scope
     lambda_inferred_return = s.lambda_inferred_return
+    checking_direct_callee_idx = -1
+    checking_tail_match_node = -1
+    checking_tail_match_return_type = -1
     closure_capture_names = s.closure_capture_names.copy()
     closure_capture_scopes = s.closure_capture_scopes.copy()
     closure_rebind_names = s.closure_rebind_names.copy()

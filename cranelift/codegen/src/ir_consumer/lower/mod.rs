@@ -38,6 +38,8 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) string_global_names: &'a HashSet<String>,
     pub(super) preempt_flag: Option<DataId>,
     pub(super) runtime_switches: Option<DataId>,
+    pub(super) invalid_sentinel: Option<DataId>,
+    pub(super) overflow_traps_data: Option<(DataId, DataId)>,
     pub(super) sanitize: Option<SanitizeHooks>,
     pub(super) quarantine: bool,
     pub(super) fast_paths: bool,

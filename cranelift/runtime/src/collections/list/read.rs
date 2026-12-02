@@ -11,12 +11,25 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                total_len += crate::strings::pith_cstring_len(ptr_val) as usize;
+                let raw_len = crate::strings::pith_cstring_len(ptr_val);
+                let Some(len) = usize::try_from(raw_len).ok() else {
+                    runtime_fatal!("list.join encountered negative string length")
+                };
+                let Some(next) = total_len.checked_add(len) else {
+                    runtime_fatal!("list.join total length overflow")
+                };
+                total_len = next;
             }
         }
         if i + 1 < count {
-            total_len += sep.len();
+            let Some(next) = total_len.checked_add(sep.len()) else {
+                runtime_fatal!("list.join total length overflow")
+            };
+            total_len = next;
         }
+    }
+    if !crate::runtime_core::cstring_len_valid(total_len) {
+        runtime_fatal!("list.join total length exceeds maximum string size");
     }
 
     // SAFETY: Allocates a headered C string of `total_len` bytes plus trailing NUL.
@@ -27,7 +40,13 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
         if let Some(raw) = impl_ref.get_value(i) {
             let ptr_val = raw as *const i8;
             if !ptr_val.is_null() {
-                let len = crate::strings::pith_cstring_len(ptr_val) as usize;
+                let len = crate::strings::pith_cstring_len(ptr_val).max(0) as usize;
+                let Some(end) = write.checked_add(len) else {
+                    runtime_fatal!("list.join write offset overflow")
+                };
+                if end > total_len {
+                    runtime_fatal!("list.join string length changed during join");
+                }
                 // SAFETY: `ptr_val` is a readable C string of `len` bytes and `out + write..+len` fits in `total_len`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -36,19 +55,25 @@ unsafe fn list_join_impl(impl_ref: &ListImpl, sep: &[u8]) -> *mut i8 {
                         len,
                     );
                 }
-                write += len;
+                write = end;
             }
         }
         if i + 1 < count && !sep.is_empty() {
+            let Some(end) = write.checked_add(sep.len()) else {
+                runtime_fatal!("list.join separator offset overflow")
+            };
+            if end > total_len {
+                runtime_fatal!("list.join write exceeded allocated length");
+            }
             // SAFETY: `out + write..+sep.len()` fits in `total_len`.
             unsafe {
                 std::ptr::copy_nonoverlapping(sep.as_ptr(), out.add(write) as *mut u8, sep.len());
             }
-            write += sep.len();
+            write = end;
         }
     }
 
-    // SAFETY: `write == total_len` and `pith_alloc_cstring` reserves the trailing NUL byte.
+    // SAFETY: `write <= total_len` and `pith_alloc_cstring` reserves the trailing NUL byte.
     unsafe { *out.add(write) = 0 };
     out
 }

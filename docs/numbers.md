@@ -34,7 +34,8 @@ pith runtime error: integer overflow
 ```
 
 `UInt` and `UInt64` stop the same way when a result leaves 0 to 2^64 - 1, so
-`UInt(3) - UInt(5)` is an error instead of a very large number. The narrow
+`UInt(3) - UInt(5)` and `-UInt(1)` are errors instead of wrapping to large
+numbers (`-UInt(0)` is `0`). The narrow
 types (`Int8`, `Int16`, `Int32`, `UInt8`, `UInt16` and `UInt32`) stop when a
 result of `+`, `-`, `*`, `/` or `-x` leaves the type's range, so
 `Int8(127) + Int8(1)` and `Int8(-128) / Int8(-1)` are errors too.

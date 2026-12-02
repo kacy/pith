@@ -554,6 +554,8 @@ impl Cache:
             return held
 
         fetched := fetch(self.url_v, self.timeout_v, self.max_bytes_v)!
+        # validate before caching so a malformed 200 OK cannot poison the cache
+        parse(fetched)!
         store_document(self.handle, fetched)
         return fetched
 
@@ -919,3 +921,8 @@ test "oversized tokens are rejected before header pre-parsing or cache fetch":
     assert(set.verify(huge, jwt.default_options()).is_err)
     # Cache.verify must fail immediately without touching the unreachable URL.
     assert(cache("https://127.0.0.1:1/jwks.json").verify(huge, jwt.default_options()).is_err)
+
+test "cache document validates fetched json before storing it":
+    # verify parse() rejects garbage; Cache.document calls parse() before caching.
+    assert(parse("not json").is_err)
+    assert(parse("{{\"keys\":[]}}").is_err)

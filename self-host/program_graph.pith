@@ -77,6 +77,13 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
             found := spawn_reached_from(idx, fns, files, visited)
             if found != "":
                 return found
+    # Any `Drop.drop()` destructor in any loaded module can run implicitly on
+    # value release without an explicit `.drop()` call in the AST.
+    if fns.methods_by_name.contains_key("drop"):
+        for drop_idx in fns.methods_by_name["drop"]:
+            found := spawn_reached_from(drop_idx, fns, files, visited)
+            if found != "":
+                return found
     return ""
 
 # where a function reaches a spawn, as "file:line", or "" when it does not or
@@ -115,7 +122,7 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
     if node.kind == "module" or node.kind == "pub":
         for child in node.children:
             collect_functions(child, module, in_impl, fns)
-    if node.kind == "impl_decl":
+    if node.kind == "impl_decl" or node.kind == "interface_decl":
         for child in node.children:
             collect_functions(child, module, true, fns)
 

@@ -2768,7 +2768,11 @@ fn write_escaped_string(out: StringBuffer, s: String) -> Int!:
     total = total + out.write_all("\"")!
     return total
 
-fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
+MAX_ENCODE_DEPTH := 256
+
+fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int, depth: Int) -> Int!:
+    if depth > MAX_ENCODE_DEPTH:
+        fail "json: maximum encoding depth exceeded"
     slot := node_slot_in(pool, handle)
     if slot < 0:
         return out.write_all("null")
@@ -2782,7 +2786,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
     if kind == JsonKind.Int:
         return out.write_all(pool.node_payloads[slot].to_string())
     if kind == JsonKind.Float:
-        return out.write_all(float_from_bits(pool.node_payloads[slot]).to_string())
+        return out.write_all(pith_json_format_float(pool.node_payloads[slot]))
     if kind == JsonKind.String:
         return write_escaped_string(out, pool.node_strings[pool.node_payloads[slot]])
     if kind == JsonKind.Array:
@@ -2796,7 +2800,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
             while i < cnt:
                 if i > 0:
                     total = total + out.write_all(",")!
-                total = total + json_write_in(pool, out, flat[start + i])!
+                total = total + json_write_in(pool, out, flat[start + i], depth + 1)!
                 i += 1
         else:
             items := pool.dyn_arrays[-1 - start]
@@ -2805,7 +2809,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
             while i < cnt:
                 if i > 0:
                     total = total + out.write_all(",")!
-                total = total + json_write_in(pool, out, items[i])!
+                total = total + json_write_in(pool, out, items[i], depth + 1)!
                 i += 1
         total = total + out.write_all("]")!
         return total
@@ -2833,7 +2837,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                         total = total + out.write_all(",")!
                     total = total + write_escaped_string(out, flat_keys[start + i])!
                     total = total + out.write_all(":")!
-                    total = total + json_write_in(pool, out, flat_vals[start + i])!
+                    total = total + json_write_in(pool, out, flat_vals[start + i], depth + 1)!
                     i += 1
             else:
                 mut seen: Set[String] := {}
@@ -2847,7 +2851,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                             total = total + out.write_all(",")!
                         total = total + write_escaped_string(out, k)!
                         total = total + out.write_all(":")!
-                        total = total + json_write_in(pool, out, flat_vals[start + last_idx[k]])!
+                        total = total + json_write_in(pool, out, flat_vals[start + last_idx[k]], depth + 1)!
                         emitted += 1
                     i += 1
         else:
@@ -2871,7 +2875,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                         total = total + out.write_all(",")!
                     total = total + write_escaped_string(out, keys[i])!
                     total = total + out.write_all(":")!
-                    total = total + json_write_in(pool, out, vals[i])!
+                    total = total + json_write_in(pool, out, vals[i], depth + 1)!
                     i += 1
             else:
                 mut seen: Set[String] := {}
@@ -2885,7 +2889,7 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
                             total = total + out.write_all(",")!
                         total = total + write_escaped_string(out, k)!
                         total = total + out.write_all(":")!
-                        total = total + json_write_in(pool, out, vals[last_idx[k]])!
+                        total = total + json_write_in(pool, out, vals[last_idx[k]], depth + 1)!
                         emitted += 1
                     i += 1
         total = total + out.write_all(chr(125))!
@@ -2893,14 +2897,14 @@ fn json_write_in(pool: JsonPool, out: StringBuffer, handle: Int) -> Int!:
     return out.write_all("null")
 
 fn json_write(out: StringBuffer, handle: Int) -> Int!:
-    return json_write_in(json_pool, out, handle)
+    return json_write_in(json_pool, out, handle, 0)
 
 fn json_encode_result(handle: Int) -> String!:
     out := io.string_buffer()
     # the buffer is a registry-backed resource; give its entries back on
     # every exit now that string buffers close.
     defer out.close()
-    json_write_in(json_pool, out, handle)!
+    json_write_in(json_pool, out, handle, 0)!
     return out.string()
 
 # zero-allocation decimal integer formatting directly into a ByteBuffer.
@@ -3086,7 +3090,9 @@ fn has_dup_keys_slice(keys: List[String], start: Int, cnt: Int) -> Bool:
         i += 1
     return false
 
-fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
+fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int, depth: Int) -> Int!:
+    if depth > MAX_ENCODE_DEPTH:
+        fail "json: maximum encoding depth exceeded"
     slot := node_slot_in(pool, handle)
     if slot < 0:
         out.write_word(1819047278, 4)
@@ -3104,7 +3110,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
     if kind == JsonKind.Int:
         return write_int_bytes(out, pool.node_payloads[slot])
     if kind == JsonKind.Float:
-        return out.write_string_utf8(float_from_bits(pool.node_payloads[slot]).to_string())
+        return out.write_string_utf8(pith_json_format_float(pool.node_payloads[slot]))
     if kind == JsonKind.String:
         return write_escaped_bytes(out, pool.node_strings[pool.node_payloads[slot]])
     if kind == JsonKind.Array:
@@ -3120,7 +3126,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                 if i > 0:
                     out.write_word(44, 1)
                     total += 1
-                total = total + json_write_bytes_in(pool, out, flat[start + i])!
+                total = total + json_write_bytes_in(pool, out, flat[start + i], depth + 1)!
                 i += 1
         else:
             items := pool.dyn_arrays[-1 - start]
@@ -3130,7 +3136,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                 if i > 0:
                     out.write_word(44, 1)
                     total += 1
-                total = total + json_write_bytes_in(pool, out, items[i])!
+                total = total + json_write_bytes_in(pool, out, items[i], depth + 1)!
                 i += 1
         out.write_word(93, 1)
         return total + 1
@@ -3150,7 +3156,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                         total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 8748, 2, 14882, 2)
                     else:
                         total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 34, 1, 14882, 2)
-                    total = total + json_write_bytes_in(pool, out, flat_vals[start + i])!
+                    total = total + json_write_bytes_in(pool, out, flat_vals[start + i], depth + 1)!
                     i += 1
             else:
                 mut last_idx: Map[String, Int] := {}
@@ -3169,7 +3175,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                             total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 8748, 2, 14882, 2)
                         else:
                             total = total + write_escaped_framed_bytes(out, flat_keys[start + i], 34, 1, 14882, 2)
-                        total = total + json_write_bytes_in(pool, out, flat_vals[start + i])!
+                        total = total + json_write_bytes_in(pool, out, flat_vals[start + i], depth + 1)!
                         i += 1
                 else:
                     mut seen: Set[String] := {}
@@ -3183,7 +3189,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                                 total = total + write_escaped_framed_bytes(out, k, 8748, 2, 14882, 2)
                             else:
                                 total = total + write_escaped_framed_bytes(out, k, 34, 1, 14882, 2)
-                            total = total + json_write_bytes_in(pool, out, flat_vals[start + last_idx[k]])!
+                            total = total + json_write_bytes_in(pool, out, flat_vals[start + last_idx[k]], depth + 1)!
                             emitted += 1
                         i += 1
         else:
@@ -3198,7 +3204,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                         total = total + write_escaped_framed_bytes(out, keys[i], 8748, 2, 14882, 2)
                     else:
                         total = total + write_escaped_framed_bytes(out, keys[i], 34, 1, 14882, 2)
-                    total = total + json_write_bytes_in(pool, out, vals[i])!
+                    total = total + json_write_bytes_in(pool, out, vals[i], depth + 1)!
                     i += 1
             else:
                 mut last_idx: Map[String, Int] := {}
@@ -3217,7 +3223,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                             total = total + write_escaped_framed_bytes(out, keys[i], 8748, 2, 14882, 2)
                         else:
                             total = total + write_escaped_framed_bytes(out, keys[i], 34, 1, 14882, 2)
-                        total = total + json_write_bytes_in(pool, out, vals[i])!
+                        total = total + json_write_bytes_in(pool, out, vals[i], depth + 1)!
                         i += 1
                 else:
                     mut seen: Set[String] := {}
@@ -3231,7 +3237,7 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
                                 total = total + write_escaped_framed_bytes(out, k, 8748, 2, 14882, 2)
                             else:
                                 total = total + write_escaped_framed_bytes(out, k, 34, 1, 14882, 2)
-                            total = total + json_write_bytes_in(pool, out, vals[last_idx[k]])!
+                            total = total + json_write_bytes_in(pool, out, vals[last_idx[k]], depth + 1)!
                             emitted += 1
                         i += 1
         out.write_word(125, 1)
@@ -3240,12 +3246,12 @@ fn json_write_bytes_in(pool: JsonPool, out: ByteBuffer, handle: Int) -> Int!:
     return 4
 
 fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
-    return json_write_bytes_in(json_pool, out, handle)
+    return json_write_bytes_in(json_pool, out, handle, 0)
 
 fn json_encode_bytes_result(handle: Int) -> Bytes!:
     out := bytes.buffer_with_capacity(256)
     errdefer out.free()
-    json_write_bytes_in(json_pool, out, handle)!
+    json_write_bytes_in(json_pool, out, handle, 0)!
     return out.take_bytes()
 
 # Serializes a node tree to a JSON string.
@@ -3938,3 +3944,17 @@ test "json byte encoder preserves utf8, escapes controls, and recycles dynamic p
     assert_eq(array_len(fresh), 1)
     assert_eq(get_int(array_get(fresh, 0)), 42)
     assert_eq(array_len(base), 3)
+
+test "json float encoding handles non-finite, lossless round-trip, and cyclic depth cap":
+    assert_eq(encode(make_float(0.0 / 0.0)), "null")
+    assert_eq(encode(make_float(1.0 / 0.0)), "null")
+    assert_eq(encode(make_float(-1.0 / 0.0)), "null")
+    assert_eq(encode(make_float(0.0000001)), "1e-7")
+    sum_f := 0.1 + 0.2
+    encoded := encode(make_float(sum_f))
+    parsed := parse(encoded)
+    assert_eq(float_to_bits(get_float(parsed)), float_to_bits(sum_f))
+    cyc := make_array()
+    array_push(cyc, cyc)
+    assert(encode_bytes(cyc).is_err)
+    assert_eq(encode(cyc), "null")

@@ -137,6 +137,12 @@ impl FuncCheck<'_, '_> {
                 out.owned_fields.insert(format!("{k}:{off}"));
             }
         }
+        for field in &st.borrowed_shell_fields {
+            let (base, off) = field.rsplit_once(':').unwrap_or((field.as_str(), ""));
+            if let Some(k) = key_of.get(base) {
+                out.borrowed_shell_fields.insert(format!("{k}:{off}"));
+            }
+        }
         for field in &st.emptied {
             out.emptied.insert(rekey_field(&key_of, field));
         }
@@ -198,6 +204,7 @@ impl FuncCheck<'_, '_> {
         st.stack_closures = canon.stack_closures.clone();
         st.none_is_null = canon.none_is_null.clone();
         st.owned_fields = canon.owned_fields.clone();
+        st.borrowed_shell_fields = canon.borrowed_shell_fields.clone();
         st.weak_credits = canon.weak_credits.clone();
         st.unique_tests = canon.unique_tests.clone();
         st.shared_shells = canon.shared_shells.clone();

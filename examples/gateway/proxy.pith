@@ -43,6 +43,8 @@ fn is_gateway_owned(lower: String) -> Bool:
 # would walk around that route's auth. encoded dot segments never get this far:
 # std.web redirects them to the clean path, which the router then matches again.
 fn path_is_ambiguous(path: String) -> Bool:
+    if path.contains("\\"):
+        return true
     if not path.contains("%"):
         return false
     decoded := url.decode_path(path)
@@ -120,7 +122,7 @@ fn relayed_raw_headers(answer: http.OpenResponse, keep_length: Bool) -> List[htt
     for item in answer.raw_headers:
         lower := item.name.to_lower()
         if lower == "connection":
-            conn_val = item.value
+            conn_val = if conn_val == "": item.value else: conn_val + "," + item.value
             continue
         # content-type and set-cookie travel in their dedicated fields.
         if is_hop_by_hop(lower) or lower == "set-cookie" or lower == "content-type":
@@ -234,6 +236,8 @@ impl Forwarder:
         target := upstream_path(raw_path, req.raw.query() catch "", self.skip_segments)
         headers := outbound_headers(req, self.scheme, self.trust_forwarded_for)
         if tunnel.wants_websocket(req):
+            if req.raw.version_text != "HTTP/1.1":
+                return http.response(501).text_body("websocket upgrade requires HTTP/1.1")
             return self.upgrade(target, headers)
         n := self.pool.upstreams.len()
         mut attempts := 1
@@ -319,6 +323,8 @@ impl Forwarder:
             return http.response(503).text_body("no upstream available")
         chosen := self.pool.upstreams[index]
         if chosen.use_tls:
+            # release any half-open probe slot without penalizing a healthy tls upstream
+            chosen.breaker.success()
             return http.response(501).text_body("websocket to a tls upstream is not supported")
         metrics.counter("gateway_websocket_tunnels_total").labels(["route", self.route.name]).inc()
-        return tunnel.open(chosen.host, chosen.port, target, headers)
+        return tunnel.open(chosen.host, chosen.port, target, headers, self.route.timeout_ms, chosen.breaker)

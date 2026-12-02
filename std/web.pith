@@ -534,11 +534,27 @@ fn observe_instruments(route: String, method: String) -> ObserveInstruments:
     observe_cache.insert(route, by_method)
     return inst
 
+struct WebHandlerBox:
+    mut resp: http.HttpResponse?
+
+fn run_web_next_isolated(next: fn(Request) -> http.HttpResponse, req: Request, out: WebHandlerBox) -> Int:
+    out.resp = next(req)
+    return 1
+
+fn call_web_isolated(next: fn(Request) -> http.HttpResponse, req: Request) -> (http.HttpResponse, Bool):
+    out := WebHandlerBox(none)
+    failure := isolate_call(fn() -> Int => run_web_next_isolated(next, req, out))
+    if failure == "":
+        if let resp = out.resp:
+            return (resp, false)
+    http.report_handler_failure(req.raw, failure)
+    return (http.handler_failed_response(req.raw, failure), true)
+
 fn observe_traced(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
     span := http.begin_server_span(req.raw)
-    resp := next(req)
-    http.finish_server_span(span, resp.status)
-    return resp
+    got := call_web_isolated(next, req)
+    http.finish_server_span(span, got.0.status)
+    return got.0
 
 # the built-in observability middleware new() installs on every app. it records
 # in-memory RED metrics for each request — labeled by method and route pattern so
@@ -552,7 +568,7 @@ fn observe(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpRes
     inst := observe_instruments(route, method)
     started := time_mod.mono_millis()
     inst.inflight.add(1.0)
-    resp := if trace.is_active(): observe_traced(next, req) else: next(req)
+    resp := if trace.is_active(): observe_traced(next, req) else: call_web_isolated(next, req).0
 
     inst.inflight.add(0.0 - 1.0)
     elapsed := time_mod.mono_millis() - started
@@ -610,8 +626,9 @@ pub fn circuit(breaker: resilience.Breaker) -> fn(fn(Request) -> http.HttpRespon
     return fn(next: fn(Request) -> http.HttpResponse, req: Request):
         if not breaker.allow():
             return http.response(503).text_body("temporarily unavailable")
-        resp := next(req)
-        if resp.status >= 500:
+        got := call_web_isolated(next, req)
+        resp := got.0
+        if got.1 or resp.status >= 500:
             breaker.failure()
         else:
             breaker.success()
@@ -1859,3 +1876,20 @@ test "canonical path cleanup refuses backslash open redirects":
     req := http.build_http_request(bytes.from_string_utf8("GET /\\evil.example// HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
     resp := dispatch(app.router, req)
     assert_eq(resp.status, 400)
+
+test "circuit middleware isolates handler traps and records a breaker failure":
+    breaker := resilience.circuit_breaker(1, 1000)
+    mw := circuit(breaker)
+    req := Request(
+        http.HttpRequestBytes(bytes.empty(), bytes.empty(), "GET", "/", "", "HTTP/1.1", "", ""),
+        {},
+        "/",
+        {}
+    )
+    mut zero := 0
+    trapping := fn(r: Request) -> http.HttpResponse:
+        x := 1 / zero
+        return http.text(200, x.to_string())
+    resp := mw(trapping, req)
+    assert_eq(resp.status, 500)
+    assert(not breaker.allow())

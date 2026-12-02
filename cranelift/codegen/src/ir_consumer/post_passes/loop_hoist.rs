@@ -283,7 +283,9 @@ impl Hoist<'_> {
             return true;
         }
         match inst {
-            Some(inst) if is_pure(self.func, inst) => self.try_inst(inst),
+            Some(inst) if is_pure(self.func, inst) || is_header_read(self.func, inst) => {
+                self.try_inst(inst)
+            }
             _ => false,
         }
     }

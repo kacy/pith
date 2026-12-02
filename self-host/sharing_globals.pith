@@ -6,8 +6,8 @@
 # written after module init.
 
 from ast import Node, get_node, unwrap_pub, binding_name, strip_generic_params
-from checker_guards import COLLECTION_MUTATORS, is_counted_type, reassigned_field_of
-from checker_tables import c_get_expr_type
+from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, guarded_segment, holds_shared_buffer_type, is_counted_type, reassigned_field_of
+from checker_tables import c_get_expr_type, get_definition_of, is_runtime_buffer_type
 from driver import get_resolved_module_file
 from errors import Diagnostic
 from program_graph import build_program_fns, program_has_spawn, reached_spawn_with_graph
@@ -29,7 +29,10 @@ pub fn lint_shared_globals_with_spawn(roots: List[Int], files: List[String], spa
             mut holding := "a shared buffer"
             if shared_global_kind(node) != "buffer":
                 holding = "a counted value, which a write releases while another task may be reading it"
-            out.push(Diagnostic("error", "E309", "'" + name + "' is a mut module global holding " + holding + ", written after module init, in a program that spawns tasks (" + spawn_at + ")", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop writing it after init"))
+            mut mut_word := "mut "
+            if not node.value.contains(" mut"):
+                mut_word = ""
+            out.push(Diagnostic("error", "E309", "'" + name + "' is a " + mut_word + "module global holding " + holding + ", written after module init, in a program that spawns tasks (" + spawn_at + ")", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop writing it after init"))
     for found, i in reaching:
         for idx in found:
             node := get_node(idx)
@@ -54,7 +57,7 @@ pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, impor
     mut reaching: List[List[Int]] := []
     mut any := false
     for r in roots:
-        found := written_shared_globals(r)
+        found := written_shared_globals(r, roots)
         through := globals_reaching_reassigned_fields(r, found)
         if found.len() > 0 or through.len() > 0:
             any = true
@@ -66,9 +69,10 @@ pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, impor
     spawn_at := reached_spawn_with_graph(roots, files, fns)
     return lint_shared_globals_with_spawn(roots, files, spawn_at, written, reaching)
 
-## the module's `mut` globals holding a shared buffer or counted value that are
-## neither guarded nor threadlocal and are written after module init.
-pub fn written_shared_globals(root_idx: Int) -> List[Int]:
+## the module's globals (mut holding a shared buffer or counted value, or
+## non-mut holding a shared buffer) that are neither guarded nor threadlocal
+## and are written after module init anywhere in `all_roots`.
+pub fn written_shared_globals(root_idx: Int, all_roots: List[Int]) -> List[Int]:
     root := get_node(root_idx)
     mut reported: List[Int] := []
     mut candidates: List[Int] := []
@@ -77,28 +81,35 @@ pub fn written_shared_globals(root_idx: Int) -> List[Int]:
         idx := unwrap_pub(child)
         node := get_node(idx)
         # a threadlocal global is wrapped, and is one copy per thread
-        if node.kind == "binding" and node.value.contains(" mut") and not node.value.contains(" guard:"):
+        if node.kind == "binding" and not node.value.contains(" guard:"):
             how := shared_global_kind(node)
-            if how != "":
+            if node.value.contains(" mut"):
+                if how != "":
+                    candidates.push(idx)
+                    if how == "handle":
+                        replace_only.insert(idx, true)
+            elif how == "buffer" and node.children.len() > 0 and holds_shared_buffer_type(c_get_expr_type(node.children[node.children.len() - 1])):
                 candidates.push(idx)
-                if how == "handle":
-                    replace_only.insert(idx, true)
     if candidates.len() == 0:
         return reported
-    mut written: Map[String, Bool] := {}
-    mut replaced: Map[String, Bool] := {}
-    for child in root.children:
-        idx := unwrap_pub(child)
-        # a global's own initializer runs at module init, before any task
-        kind := get_node(idx).kind
-        if kind != "binding" and kind != "threadlocal":
-            collect_writes(idx, written, replaced)
+    defs := get_definition_of()
+    mut written_decls: Map[Int, Bool] := {}
+    mut replaced_decls: Map[Int, Bool] := {}
+    for mod_root in all_roots:
+        for child in get_node(mod_root).children:
+            idx := unwrap_pub(child)
+            # a global's own initializer runs at module init, before any task,
+            # though any lambda constructed inside it runs later.
+            kind := get_node(idx).kind
+            if kind == "binding" or kind == "threadlocal":
+                collect_lambda_writes(idx, defs, written_decls, replaced_decls)
+            else:
+                collect_writes(idx, defs, written_decls, replaced_decls)
     for idx in candidates:
-        name := binding_name(get_node(idx).value)
         if replace_only.contains_key(idx):
-            if replaced.contains_key(name):
+            if replaced_decls.contains_key(idx):
                 reported.push(idx)
-        elif written.contains_key(name):
+        elif written_decls.contains_key(idx):
             reported.push(idx)
     return reported
 
@@ -118,12 +129,12 @@ pub fn globals_reaching_reassigned_fields(root_idx: Int, reported: List[Int]) ->
     return out
 
 # how a global's value is shared, read from the type the checker recorded for
-# its initializer: "buffer" for a collection or a struct, which a write changes
-# in place; "handle" for a channel, a task or a synchronizing primitive, which
-# only an assignment of a new handle changes; "value" for any other counted
-# value (a string, an optional, a tuple, an enum with a payload, a function),
-# which a new value replaces and releases while a reader may hold it; "" for a
-# plain number or flag
+# its initializer: "buffer" for a collection, runtime buffer, or a struct, which
+# a write changes in place; "handle" for a channel, a task or a synchronizing
+# primitive, which only an assignment of a new handle changes; "value" for any
+# other counted value (a string, an optional, a tuple, an enum with a payload,
+# a function), which a new value replaces and releases while a reader may hold
+# it; "" for a plain number or flag
 fn shared_global_kind(node: Node) -> String:
     if node.children.len() == 0:
         return ""
@@ -143,33 +154,51 @@ fn shared_global_kind(node: Node) -> String:
         if SELF_SYNCHRONIZED.contains("," + bare + ","):
             return "handle"
         return "buffer"
+    if holds_shared_buffer_type(tid):
+        return "buffer"
     if is_counted_type(tid):
         return "value"
     return ""
 
-# the names of the module globals a subtree writes: an assignment rooted at
-# the name (`g = x`, `g[k] = x`, `g.f = x`) or a mutating method called on it.
-# `replaced` gets the names assigned whole (`g = x`).
-fn collect_writes(idx: Int, written: Map[String, Bool], replaced: Map[String, Bool]):
+fn collect_lambda_writes(idx: Int, defs: Map[Int, Int], written: Map[Int, Bool], replaced: Map[Int, Bool]):
+    node := get_node(idx)
+    if node.kind == "lambda":
+        collect_writes(idx, defs, written, replaced)
+        return
+    for child in node.children:
+        collect_lambda_writes(child, defs, written, replaced)
+
+# the declaration AST indices of the module globals a subtree writes: an
+# assignment rooted at the global (`g = x`, `mod.g = x`, `g[k] = x`, `g.f = x`)
+# or a mutating method called on it. `replaced` gets globals assigned whole.
+fn collect_writes(idx: Int, defs: Map[Int, Int], written: Map[Int, Bool], replaced: Map[Int, Bool]):
     node := get_node(idx)
     if node.kind == "assignment" and node.children.len() >= 1:
-        root := path_root(node.children[0])
-        if root != "":
-            written.insert(root, true)
-        if get_node(node.children[0]).kind == "ident":
-            replaced.insert(get_node(node.children[0]).value, true)
-    if node.kind == "method_call" and node.children.len() >= 1 and COLLECTION_MUTATORS.contains("," + node.value + ","):
-        root := path_root(node.children[0])
-        if root != "":
-            written.insert(root, true)
+        lhs_idx := node.children[0]
+        lhs := get_node(lhs_idx)
+        if (lhs.kind == "ident" or lhs.kind == "field_access") and defs.contains_key(lhs_idx):
+            d := defs[lhs_idx]
+            written.insert(d, true)
+            replaced.insert(d, true)
+        elif guarded_segment(lhs_idx) == "":
+            root_decl := path_root_decl(lhs_idx, defs)
+            if root_decl >= 0:
+                written.insert(root_decl, true)
+    if node.kind == "method_call" and node.children.len() >= 1:
+        recv_idx := node.children[0]
+        is_mut := COLLECTION_MUTATORS.contains("," + node.value + ",") or (BYTE_BUFFER_MUTATORS.contains("," + node.value + ",") and is_runtime_buffer_type(c_get_expr_type(recv_idx)))
+        if is_mut and guarded_segment(recv_idx) == "":
+            root_decl := path_root_decl(recv_idx, defs)
+            if root_decl >= 0:
+                written.insert(root_decl, true)
     for child in node.children:
-        collect_writes(child, written, replaced)
+        collect_writes(child, defs, written, replaced)
 
-# the variable at the root of `g`, `g[k]` or `g.f`, or ""
-fn path_root(idx: Int) -> String:
+# the declaration AST node at the root of `g`, `mod.g`, `g[k]` or `g.f`, or -1
+fn path_root_decl(idx: Int, defs: Map[Int, Int]) -> Int:
     node := get_node(idx)
-    if node.kind == "ident":
-        return node.value
+    if defs.contains_key(idx):
+        return defs[idx]
     if (node.kind == "index" or node.kind == "field_access") and node.children.len() >= 1:
-        return path_root(node.children[0])
-    return ""
+        return path_root_decl(node.children[0], defs)
+    return -1

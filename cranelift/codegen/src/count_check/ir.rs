@@ -9,7 +9,9 @@ pub(super) struct Func<'a> {
     pub(super) ret_kind: &'a str,
     pub(super) params: Vec<&'a str>,
     pub(super) kinds: HashMap<&'a str, &'a str>,
+    pub(super) raw_kinds: HashMap<&'a str, &'a str>,
     pub(super) owns: HashSet<&'a str>,
+    pub(super) weak_owns: HashSet<&'a str>,
     pub(super) mixed: HashSet<&'a str>,
     pub(super) borrows: Vec<(&'a str, &'a str)>,
     pub(super) marked: bool,
@@ -63,7 +65,9 @@ impl<'a> ParsedIr<'a> {
                         ret_kind: parts.get(3).copied().unwrap_or("void"),
                         params: Vec::new(),
                         kinds: HashMap::new(),
+                        raw_kinds: HashMap::new(),
                         owns: HashSet::new(),
+                        weak_owns: HashSet::new(),
                         mixed: HashSet::new(),
                         borrows: Vec::new(),
                         marked: false,
@@ -86,9 +90,13 @@ impl<'a> ParsedIr<'a> {
                                 // `owns` names only the family (`struct`); `kind` the type
                                 "kind" if parts.len() >= 4 => {
                                     f.kinds.insert(parts[2], kind_of_text(parts[3]));
+                                    f.raw_kinds.insert(parts[2], parts[3]);
                                 }
                                 "owns" if parts.len() >= 4 => {
                                     f.owns.insert(parts[2]);
+                                    if parts[3] == "weak" {
+                                        f.weak_owns.insert(parts[2]);
+                                    }
                                     f.kinds.entry(parts[2]).or_insert(kind_of_text(parts[3]));
                                 }
                                 "mixed" => {

@@ -66,6 +66,12 @@ pub fn create_codegen() -> Result<CodeGen, CompileError> {
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    // keep frame pointers in every compiled function so runtime errors,
+    // overflow traps, and stack-overflow signal handlers can walk the call
+    // chain with bounds-checked rbp/x29 loads and zero DWARF tables.
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
     // start every function on a cache line. unaligned, a function's hot loop
     // lands wherever the code before it happens to end, so growing an
     // unrelated function moved tight_loop's loop across a line boundary and

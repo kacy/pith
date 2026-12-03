@@ -57,6 +57,7 @@ extern "C" {
 #[derive(Clone, Copy)]
 pub(super) struct StackBounds {
     pub(super) bottom: usize,
+    pub(super) top: usize,
     #[cfg(pith_asan)]
     size: usize,
 }
@@ -65,6 +66,7 @@ impl StackBounds {
     #[cfg(any(test, pith_asan))]
     pub(super) const UNKNOWN: StackBounds = StackBounds {
         bottom: 0,
+        top: 0,
         #[cfg(pith_asan)]
         size: 0,
     };
@@ -73,10 +75,12 @@ impl StackBounds {
     pub(super) fn of(stack: &corosensei::stack::DefaultStack) -> StackBounds {
         use corosensei::stack::Stack;
         let bottom = stack.limit().get();
+        let top = stack.base().get();
         StackBounds {
             bottom,
+            top,
             #[cfg(pith_asan)]
-            size: stack.base().get() - bottom,
+            size: top - bottom,
         }
     }
 }

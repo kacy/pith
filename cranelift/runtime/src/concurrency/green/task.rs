@@ -166,9 +166,11 @@ pub(super) struct SyncBlock {
     /// in a build without one.
     pub(super) fiber: Fiber,
     /// the lowest address of the task's stack mapping, where its guard page
-    /// starts. written at spawn and read by the stack overflow handler on the
-    /// thread running the task, which the claim protocol already orders.
+    /// starts, and the highest usable address (`base`). written at spawn and
+    /// read by the stack overflow and backtrace handlers on the thread running
+    /// the task, which the claim protocol already orders.
     pub(super) stack_bottom: AtomicUsize,
+    pub(super) stack_top: AtomicUsize,
 }
 
 // SAFETY: `word` is an atomic; the cells are guarded by the claim protocol
@@ -194,6 +196,7 @@ impl SyncBlock {
             joined: Condvar::new(),
             fiber: Fiber::new(),
             stack_bottom: AtomicUsize::new(0),
+            stack_top: AtomicUsize::new(0),
         }
     }
 
@@ -214,6 +217,7 @@ impl SyncBlock {
             debug_assert!((*self.tls.get()).is_empty(), "a retired task left threadlocals");
         }
         self.stack_bottom.store(stack.bottom, AtomicOrdering::Relaxed);
+        self.stack_top.store(stack.top, AtomicOrdering::Relaxed);
         self.fiber.arm(stack);
         // The block was retired before its id returned to the free pool, so
         // `J_LIVE` is clear and no live handle matches `generation`.

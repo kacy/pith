@@ -27,6 +27,9 @@ pub(crate) struct TlsMap {
     /// the innermost failure-isolation frame of the task that owns the map
     /// (see `failure`), or 0. only a green task's map uses it.
     pub(crate) isolation: usize,
+    /// formatted stack trace captured by the most recent trapped
+    /// `pith_isolate_call` on this task (empty on normal return).
+    pub(crate) last_backtrace: String,
 }
 
 impl TlsMap {
@@ -34,6 +37,7 @@ impl TlsMap {
         TlsMap {
             values: Vec::new(),
             isolation: 0,
+            last_backtrace: String::new(),
         }
     }
 
@@ -73,6 +77,7 @@ impl TlsMap {
 
     pub(crate) fn take_values(&mut self) -> Vec<(i64, u8)> {
         self.isolation = 0;
+        self.last_backtrace.clear();
         std::mem::take(&mut self.values)
             .into_iter()
             .filter(|s| s.init)

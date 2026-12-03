@@ -237,8 +237,10 @@ open defects. These are the ones to know before you start:
   full implementation, and `require_tls13()` refuses the fallback.
 - There is no package registry. Dependencies are local paths in
   `pith.toml`, with `lock` and `install` but nothing that fetches.
-- There is no debugger, and a runtime error prints its message without a
-  stack trace.
+- There is no interactive debugger or DWARF debug info yet. Runtime errors
+  and stack overflows print native stack traces with function names and
+  `file:line` locations (disable with `PITH_BACKTRACE=0`, or call
+  `std.debug.backtrace()` directly).
 - `.value()` on a `none` propagates as an error inside a `T!` or `T!String`
   function and stops the program elsewhere. Use `if let`, `match` or
   `unwrap_or` when the optional can be empty.

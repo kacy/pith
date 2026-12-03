@@ -93,6 +93,9 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
     // its uses all show up here, and so does anything that looks like it.
     let mut mentions: HashMap<&str, usize> = HashMap::new();
     for p in &parsed {
+        if p.first() == Some(&"loc") {
+            continue;
+        }
         for t in p.iter().skip(1) {
             *mentions.entry(t).or_insert(0) += 1;
         }
@@ -247,6 +250,9 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
     let mut join_line: HashMap<&str, usize> = HashMap::new();
     let mut release_line: HashMap<&str, usize> = HashMap::new();
     for (i, p) in parsed.iter().enumerate() {
+        if p.first() == Some(&"loc") {
+            continue;
+        }
         for t in p.iter().skip(1) {
             *mentions.entry(t).or_insert(0) += 1;
         }
@@ -317,7 +323,7 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
                     && q[0] == "call"
                     && q[2] == "pith_cstring_release"
                     && q[4] == "1";
-                let is_mark = q.first() == Some(&"mark");
+                let is_mark = matches!(q.first(), Some(&"mark" | &"loc"));
                 if !is_cstr_release && !is_mark {
                     break;
                 }
@@ -345,7 +351,7 @@ pub(in crate::ir_consumer) fn fuse_self_appends(
                     && q[0] == "call"
                     && q[2] == "pith_cstring_release"
                     && q[4] == "1";
-                let is_mark = q.first() == Some(&"mark");
+                let is_mark = matches!(q.first(), Some(&"mark" | &"loc"));
                 !is_cstr_release && !is_mark
             } else {
                 false
@@ -424,8 +430,10 @@ pub(in crate::ir_consumer) fn fuse_int_parts(
     let mut release_lines: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut barriers_before = vec![0usize; parsed.len() + 1];
     for (i, p) in parsed.iter().enumerate() {
-        for t in p.iter().skip(1) {
-            *mentions.entry(t).or_insert(0) += 1;
+        if p.first() != Some(&"loc") {
+            for t in p.iter().skip(1) {
+                *mentions.entry(t).or_insert(0) += 1;
+            }
         }
         if p.len() == 6 && p[0] == "call" && p[2] == "pith_cstring_release" && p[4] == "1" {
             release_lines.entry(p[5]).or_default().push(i);

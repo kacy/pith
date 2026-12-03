@@ -353,6 +353,7 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         runtime_switches,
         invalid_sentinel,
         overflow_traps_data: None,
+        symtab_desc_data: None,
         sanitize: hooks,
         quarantine: false,
         fast_paths,
@@ -1200,6 +1201,7 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
+        symtab_desc_data: None,
         sanitize: hooks,
         quarantine: false,
         fast_paths: hooks.is_none(),
@@ -1372,6 +1374,7 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
+        symtab_desc_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,
@@ -1434,6 +1437,7 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
+        symtab_desc_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,
@@ -1497,6 +1501,7 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         runtime_switches: None,
         invalid_sentinel: Some(sentinel_id),
         overflow_traps_data: None,
+        symtab_desc_data: None,
         sanitize: None,
         quarantine: false,
         fast_paths: true,
@@ -1533,5 +1538,71 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
     assert!(
         !clif.contains("readonly"),
         "bytes_read_word header loads must not be readonly (stale handles must re-check magic after release):\n{clif}"
+    );
+}
+
+#[test]
+fn source_location_directives_compile_and_preserve_passes() {
+    let ir = "\
+file 1 \"app.pith\"
+func_meta main 1 1 \"main\"
+func main 0 int
+loc 2
+iconst 1 7
+loc 3
+ret 1
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let no_runtime = HashMap::new();
+    let funcs =
+        super::compile_from_ir(&mut codegen, ir, &no_runtime).expect("loc directives must compile");
+    assert!(funcs.contains_key("main"));
+
+    // `loc` lines whose line number matches a register ID must not inhibit
+    // bits-wrapper detection, string fusion, or optional shell unpacking.
+    let no_funcs = HashMap::new();
+    let no_globals = HashMap::new();
+    let params = vec!["a".to_string(), "b".to_string()];
+    let bits_body = vec![
+        "loc 1",
+        "load 1 a",
+        "loc 2",
+        "load 2 b",
+        "call 3 bit_and int 2 1 2",
+        "ret 3",
+    ];
+    assert_eq!(
+        super::passes::scans::detect_bits_wrapper(&params, &bits_body, &no_funcs, &no_globals),
+        Some("band")
+    );
+
+    let concat_body = vec![
+        "loc 3",
+        "concat 3 1 2",
+        "loc 4",
+        "concat 4 3 5",
+        "call 6 pith_cstring_release void 1 3",
+    ];
+    let fused = super::passes::string_fusion::fuse_concat_chains(
+        &concat_body,
+        &[],
+        &no_funcs,
+        &no_globals,
+    )
+    .expect("loc 3 must not block concat chain fusion on reg 3");
+    assert!(fused.iter().any(|l| l.starts_with("concatn 4 3 ")));
+
+    let opt_toks: Vec<Vec<&str>> = vec![
+        vec!["loc", "10"],
+        vec!["call", "10", "pith_list_get_opt", "tuple", "2", "1", "2"],
+        vec!["optflag", "11", "10"],
+        vec!["optval", "12", "10", "int", "8"],
+        vec!["call", "13", "pith_struct_release", "void", "1", "10"],
+    ];
+    let unpackable = super::passes::scans::scan_unpackable_opt_regs(&opt_toks);
+    assert!(
+        unpackable.contains(&10),
+        "loc 10 must not disqualify unpackable optional reg 10"
     );
 }

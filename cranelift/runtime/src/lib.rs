@@ -75,6 +75,7 @@ macro_rules! acquire_last_count {
 // --- Core ABI, Memory, ARC, Diagnostics & Traps ---
 pub mod abi;
 pub mod alloc_sites;
+pub mod backtrace;
 pub mod child_kind;
 pub mod cycle;
 pub mod failure;

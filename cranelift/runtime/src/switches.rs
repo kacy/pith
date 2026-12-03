@@ -73,6 +73,7 @@ extern "C" fn settle() {
         bits |= ALLOC_SITES;
     }
     PITH_RUNTIME_SWITCHES.store(bits, Ordering::Relaxed);
+    crate::backtrace::settle_from_env();
     crate::cycle::register_main_mutator();
 }
 

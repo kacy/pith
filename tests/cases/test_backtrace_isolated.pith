@@ -1,0 +1,79 @@
+# Isolated failure stack traces (`isolate_call` + `last_error_backtrace`)
+# across OOB, SIGILL integer overflow, green tasks, and `std.debug.backtrace()`.
+import std.debug
+
+fn leaf_oob(xs: List[Int], i: Int) -> Int:
+    mut s := 0
+    for v in xs:
+        s = s + v
+    if s < 0:
+        print("neg")
+    return xs[i]
+
+fn mid_oob(xs: List[Int]) -> Int:
+    mut s := 0
+    for v in xs:
+        s = s + v * 2
+    if s < 0:
+        print("neg")
+    return leaf_oob(xs, 9) + 1
+
+fn leaf_ovf(xs: List[Int], a: Int, b: Int) -> Int:
+    mut s := 0
+    for v in xs:
+        s = s + v
+    if s < 0:
+        print("neg")
+    return a + b
+
+fn task_isolated(xs: List[Int]) -> String:
+    err := isolate_call(fn() -> Int => mid_oob(xs))
+    bt := last_error_backtrace()
+    if err == "" or not bt.contains("at leaf_oob ("):
+        return "bad_task_bt"
+    if not bt.contains("at mid_oob ("):
+        return "missing_mid"
+    if bt.contains("at main ("):
+        return "leaked_past_isolate"
+    return "task_ok"
+
+fn capture_live(xs: List[Int]) -> String:
+    mut s := 0
+    for v in xs:
+        s = s + v
+    if s < 0:
+        print("neg")
+    return debug.backtrace()
+
+fn main():
+    xs := [1, 2, 3]
+
+    # 1. Isolated OOB captures trace up to the isolation boundary, never beyond it.
+    err1 := isolate_call(fn() -> Int => mid_oob(xs))
+    bt1 := last_error_backtrace()
+    print("oob_err_ok: {err1.starts_with(\"list index out of bounds: 9\")}")
+    print("oob_has_leaf: {bt1.contains(\"at leaf_oob (tests/cases/test_backtrace_isolated.pith:11)\")}")
+    print("oob_has_mid: {bt1.contains(\"at mid_oob (tests/cases/test_backtrace_isolated.pith:19)\")}")
+    print("oob_stops_at_isolate: {not bt1.contains(\"at main (\")}")
+
+    # 2. Isolated SIGILL overflow captures trace with zero heap alloc in handler.
+    big := 9223372036854775807
+    err2 := isolate_call(fn() -> Int => leaf_ovf(xs, big, 1))
+    bt2 := last_error_backtrace()
+    print("ovf_err_ok: {err2 == \"integer overflow\"}")
+    print("ovf_has_leaf: {bt2.contains(\"at leaf_ovf (tests/cases/test_backtrace_isolated.pith:27)\")}")
+    print("ovf_stops_at_isolate: {not bt2.contains(\"at main (\")}")
+
+    # 3. Succeeding isolate_call clears last_error_backtrace().
+    err3 := isolate_call(fn() -> Int => 42)
+    bt3 := last_error_backtrace()
+    print("ok_clears: {err3 == \"\" and bt3 == \"\"}")
+
+    # 4. Isolated failure inside a green task keeps its own task-local trace.
+    t := spawn task_isolated([1, 2, 3])
+    print("green_task: {await t}")
+
+    # 5. Live std.debug.backtrace() captures the active call chain.
+    live := capture_live(xs)
+    print("live_has_helper: {live.contains(\"at capture_live (tests/cases/test_backtrace_isolated.pith:46)\")}")
+    print("live_has_main: {live.contains(\"at main (tests/cases/test_backtrace_isolated.pith:77)\")}")

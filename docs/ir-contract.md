@@ -49,6 +49,11 @@ endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
 global NAME INIT_KIND ...    a module-level global and how to initialize it.
+file ID "path"               registers a 1-based normalized source file path
+                             for stack trace metadata.
+func_meta SYM FILE LINE "display"
+                             attaches a 1-based file ID, definition line, and
+                             human-readable display name to function SYM.
 ```
 
 **A function is lowered as `nparam` i64 parameters returning one i64, except
@@ -277,6 +282,11 @@ label NAME cold             a branch target on a rare path, such as an error
                             exit. the back end lays the block out after the
                             function's other blocks, together with the moves
                             on the branches into it.
+loc LINE                    sets the current 1-based source line for subsequent
+                            instructions in the function body. Emitted sparsely
+                            when the line changes; ignored by optimization and
+                            count-check passes, and lowered to Cranelift
+                            `SourceLoc` entries in the static `.rodata` line table.
 ```
 
 ## Count marks

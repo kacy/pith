@@ -52,6 +52,14 @@ pub mut ir_all_module_paths: List[String] := []
 pub mut ir_entry_root := -1
 ## resolved module path of the module currently being emitted ("" for entry).
 pub mut ir_current_module_path := ""
+## normalized source file path of the module currently being emitted.
+pub mut ir_current_source_file := ""
+## 1-based file table ID for the module currently being emitted (0 if unknown).
+pub mut ir_current_source_file_id := 0
+## resolved module path -> normalized source file path for all modules in the build.
+pub mut ir_module_source_files: Map[String, String] := {}
+## human-readable display name of the function currently being emitted.
+pub mut ir_current_func_display_name := ""
 ## true when emitting a `pith test` module build.
 pub mut ir_emit_tests := false
 ## source file path reported in test output and assertion failures.
@@ -129,6 +137,18 @@ pub fn set_count_marks(enabled: Bool):
 ## set the source file path embedded into generated test binaries.
 pub fn set_test_source_file(path: String):
     ir_test_source_file = path
+
+## set the normalized source file path of the module about to be emitted.
+pub fn set_current_source_file(path: String):
+    ir_current_source_file = path
+
+## record normalized source file paths keyed by resolved module path for the build.
+pub fn set_all_module_files(paths: List[String], files: List[String]):
+    ir_module_source_files = {}
+    mut i := 0
+    while i < paths.len() and i < files.len():
+        ir_module_source_files.insert(paths[i], files[i])
+        i += 1
 
 # ===========================================================================
 # Tier 2 — Per-module registries (reset at emit_ir entry)
@@ -523,6 +543,7 @@ pub struct IrFuncFrame:
     pub decode_partial_regs: List[Int]
     pub decode_partial_kinds: List[String]
     pub decode_partial_floor: Int
+    pub current_func_display_name: String
 
 ## save the entire active function frame and initialize a clean nested frame
 ## (for a lambda body, spawn wrapper, or named function-value wrapper).
@@ -591,7 +612,8 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_count_marks_seeded,
         ir_decode_partial_regs,
         ir_decode_partial_kinds,
-        ir_decode_partial_floor
+        ir_decode_partial_floor,
+        ir_current_func_display_name
     )
     ir_builder_reset_function()
     ir_var_regs = {}
@@ -657,6 +679,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_decode_partial_regs = []
     ir_decode_partial_kinds = []
     ir_decode_partial_floor = 0
+    ir_current_func_display_name = ""
     return saved
 
 ## flush the nested function's emitted lines into ir_lambda_bodies and restore
@@ -727,6 +750,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_decode_partial_regs = saved.decode_partial_regs
     ir_decode_partial_kinds = saved.decode_partial_kinds
     ir_decode_partial_floor = saved.decode_partial_floor
+    ir_current_func_display_name = saved.current_func_display_name
 
 # ===========================================================================
 # Module & function lifecycle helpers

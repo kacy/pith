@@ -3490,6 +3490,9 @@ fn run_connection_taker(src: ByteSource) -> Bool:
         failure := isolate_call(fn() -> Int => run_taker_isolated(taker, src))
         if failure != "":
             print_err("pith runtime error in connection taker: {failure}")
+            bt := last_error_backtrace()
+            if bt != "":
+                print_err(bt)
         return true
     return false
 
@@ -7469,9 +7472,13 @@ fn store_handler_response(out: HandlerResult, handler: fn(HttpRequestBytes) -> H
 pub fn handler_failed_response(req: HttpRequestBytes, failure: String) -> HttpResponse:
     return server_error_response().header("Connection", "close")
 
-# write the stderr line for a runtime error that failed a request.
+# write the stderr line (and captured stack trace, when enabled) for a runtime
+# error that failed a request. never included in client response bodies.
 pub fn report_handler_failure(req: HttpRequestBytes, failure: String):
     print_err("pith runtime error in {req.method_text} {req.path_text}: {failure}")
+    bt := last_error_backtrace()
+    if bt != "":
+        print_err(bt)
 
 # run handler(req). a runtime error inside it is reported and answered with
 # failed(req, message) instead of stopping the process.

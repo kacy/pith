@@ -40,6 +40,7 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) runtime_switches: Option<DataId>,
     pub(super) invalid_sentinel: Option<DataId>,
     pub(super) overflow_traps_data: Option<(DataId, DataId)>,
+    pub(super) symtab_desc_data: Option<DataId>,
     pub(super) sanitize: Option<SanitizeHooks>,
     pub(super) quarantine: bool,
     pub(super) fast_paths: bool,
@@ -53,6 +54,7 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) builder: FunctionBuilder<'b>,
     pub(super) func_name: &'ir str,
     pub(super) func_retkind: &'ir str,
+    pub(super) func_file_id: u32,
     pub(super) body_lines: &'ir [&'ir str],
     pub(super) tokenized: &'t [Vec<&'ir str>],
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
@@ -113,6 +115,7 @@ pub(super) fn create_label_blocks<'a>(
     Ok((labels, loop_exits))
 }
 
+#[cfg(test)]
 pub(super) fn compile_ir_function(
     codegen: &mut CodeGen,
     mctx: &ModuleCtx<'_>,
@@ -121,6 +124,31 @@ pub(super) fn compile_ir_function(
     param_names: &[String],
     param_kinds: &[String],
     body_lines: &[&str],
+) -> Result<Function, CompileError> {
+    compile_ir_function_with_loc(
+        codegen,
+        mctx,
+        func_name,
+        func_retkind,
+        param_names,
+        param_kinds,
+        body_lines,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_ir_function_with_loc(
+    codegen: &mut CodeGen,
+    mctx: &ModuleCtx<'_>,
+    func_name: &str,
+    func_retkind: &str,
+    param_names: &[String],
+    param_kinds: &[String],
+    body_lines: &[&str],
+    func_file_id: u32,
+    func_def_line: u32,
 ) -> Result<Function, CompileError> {
     const MAX_IR_PARAMS: usize = 256;
     if param_names.len() > MAX_IR_PARAMS {
@@ -158,6 +186,11 @@ pub(super) fn compile_ir_function(
         emit_main_prologue(codegen, &mut builder, mctx, &tokenized);
     }
 
+    let initial_loc = pith_runtime::backtrace::pack_loc(func_file_id, func_def_line);
+    if initial_loc != 0 {
+        builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));
+    }
+
     for (i, name) in param_names.iter().enumerate() {
         if i < block_params.len() {
             let var = builder.declare_var(types::I64);
@@ -193,6 +226,7 @@ pub(super) fn compile_ir_function(
         builder,
         func_name,
         func_retkind,
+        func_file_id,
         body_lines,
         tokenized: &tokenized,
         func_ref_cache: HashMap::new(),
@@ -227,6 +261,16 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             let line = self.body_lines[line_idx];
             let parts: &[&'ir str] = &self.tokenized[line_idx];
             if parts.is_empty() || parts[0].starts_with(';') {
+                continue;
+            }
+            if parts[0] == "loc" {
+                if let Some(Ok(line_no)) = parts.get(1).map(|t| t.parse::<u32>()) {
+                    let packed = pith_runtime::backtrace::pack_loc(self.func_file_id, line_no);
+                    if packed != 0 {
+                        self.builder
+                            .set_srcloc(cranelift::codegen::ir::SourceLoc::new(packed));
+                    }
+                }
                 continue;
             }
             let value_nonneg = |token: &str| {

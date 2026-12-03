@@ -25,7 +25,8 @@
 //! is read through the task's map each time, never cached across pith code.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::mem::MaybeUninit;
 
 /// one catch frame. `sp` is the stack pointer `isolate_enter` saved after
 /// pushing the callee-saved registers, and `isolate_resume` restores it.
@@ -41,12 +42,20 @@ struct Frame {
     /// so unwinding can safely unlock it even if the failing code dropped
     /// its last language-level reference to the mutex.
     locks: Vec<usize>,
+    /// raw captured stack trace written on unwind with zero heap allocations
+    /// (safe inside `SIGILL`), symbolized after `isolate_resume` returns.
+    trace: MaybeUninit<crate::backtrace::CapturedTrace>,
+    has_trace: bool,
 }
 
 thread_local! {
     /// the chain head of an os thread: the main thread, and every thread of
     /// the os-thread backend. a green task keeps its head in its own map.
     static THREAD_FRAME: Cell<usize> = const { Cell::new(0) };
+
+    /// formatted backtrace of the most recent trapped `pith_isolate_call` on
+    /// an OS thread (a green task stores this in `TlsMap::last_backtrace`).
+    static THREAD_LAST_BACKTRACE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// the innermost catch frame of the running task or thread, or null.
@@ -81,6 +90,73 @@ fn set_thread_frame(frame: usize) {
     THREAD_FRAME.with(|c| c.set(frame))
 }
 
+#[inline(never)]
+fn set_thread_last_backtrace(bt: String) {
+    THREAD_LAST_BACKTRACE.with(|c| *c.borrow_mut() = bt);
+}
+
+#[inline(never)]
+fn get_thread_last_backtrace() -> String {
+    THREAD_LAST_BACKTRACE.with(|c| c.borrow().clone())
+}
+
+#[inline(never)]
+fn clear_thread_last_backtrace() {
+    THREAD_LAST_BACKTRACE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if !slot.is_empty() {
+            slot.clear();
+        }
+    });
+}
+
+fn set_last_backtrace(bt: String) {
+    match crate::concurrency::green::current_task_tls() {
+        // SAFETY: the running task's own map, which only it touches.
+        Some(map) => unsafe { (*map).last_backtrace = bt },
+        None => set_thread_last_backtrace(bt),
+    }
+}
+
+fn clear_last_backtrace() {
+    match crate::concurrency::green::current_task_tls() {
+        // SAFETY: as in `set_last_backtrace`.
+        Some(map) => {
+            let slot = unsafe { &mut (*map).last_backtrace };
+            if !slot.is_empty() {
+                slot.clear();
+            }
+        }
+        None => clear_thread_last_backtrace(),
+    }
+}
+
+/// Return the formatted stack trace captured by the most recent trapped
+/// `pith_isolate_call` on the current task or thread, or `""` when the last
+/// isolated call succeeded or backtraces are disabled.
+#[no_mangle]
+pub extern "C" fn pith_last_error_backtrace() -> *mut i8 {
+    match crate::concurrency::green::current_task_tls() {
+        // SAFETY: the running task's own map, which only it touches.
+        Some(map) => {
+            let bt = unsafe { &(*map).last_backtrace };
+            if bt.is_empty() {
+                crate::runtime_core::pith_cstring_empty()
+            } else {
+                crate::runtime_core::pith_strdup_string(bt)
+            }
+        }
+        None => {
+            let bt = get_thread_last_backtrace();
+            if bt.is_empty() {
+                crate::runtime_core::pith_cstring_empty()
+            } else {
+                crate::runtime_core::pith_strdup_string(&bt)
+            }
+        }
+    }
+}
+
 /// Run the closure `closure` (a pith `fn() -> Int`) behind a catch frame.
 /// Returns the empty string when it returned, or the message of the runtime
 /// error that stopped it, as an owned string.
@@ -100,6 +176,8 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
         prev: head(),
         message: None,
         locks: Vec::new(),
+        trace: MaybeUninit::uninit(),
+        has_trace: false,
     };
     // Restore the previous isolation frame head even if `run` unwinds via a
     // Rust panic, so neither `THREAD_FRAME` nor a recycled green task's
@@ -127,9 +205,21 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
     drop(head_guard);
     set_head(prev);
     // SAFETY: `fp` is unlinked from the catch chain and uniquely owned by this stack frame.
-    let (locks, message) = unsafe { (std::mem::take(&mut (*fp).locks), (*fp).message.take()) };
+    let (locks, message, captured_trace) = unsafe {
+        let trace = if (*fp).has_trace {
+            Some((*fp).trace.assume_init_read())
+        } else {
+            None
+        };
+        (
+            std::mem::take(&mut (*fp).locks),
+            (*fp).message.take(),
+            trace,
+        )
+    };
     match message {
         None => {
+            clear_last_backtrace();
             // a call that returned holding a lock leaves it held, as any
             // function may. an enclosing frame takes the entries (and their
             // retained counts) over, so a failure further out still finds them.
@@ -152,6 +242,13 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
                     crate::concurrency::sync_handle::pith_sync_release(handle as i64);
                 }
             }
+            if let Some(trace) = captured_trace {
+                let formatted = crate::backtrace::format_trace(&trace);
+                let trimmed = formatted.trim_end_matches('\n');
+                set_last_backtrace(trimmed.to_string());
+            } else {
+                clear_last_backtrace();
+            }
             crate::runtime_core::pith_strdup_string(&message)
         }
     }
@@ -170,7 +267,7 @@ const CATCHES: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
 
 /// Write all bytes to stderr using async-signal-safe `libc::write` (no Rust
 /// stdio locks, no heap allocations).
-fn write_stderr_raw(bytes: &[u8]) {
+pub(crate) fn write_stderr_raw(bytes: &[u8]) {
     let mut written = 0;
     while written < bytes.len() {
         // SAFETY: writing a valid borrowed byte slice to STDERR_FILENO.
@@ -196,11 +293,30 @@ fn write_stderr_raw(bytes: &[u8]) {
 #[cold]
 #[inline(never)]
 pub(crate) fn fail_static(message: &'static str) -> ! {
+    fail_static_with_context(message, std::ptr::null())
+}
+
+/// Same as [`fail_static`], accepting an optional signal `ucontext_t` pointer
+/// so a `SIGILL` handler unwinds from the faulting instruction and frame.
+#[cold]
+#[inline(never)]
+pub(crate) fn fail_static_with_context(message: &'static str, ctx: *const libc::c_void) -> ! {
     let frame = head();
     if frame.is_null() || !CATCHES {
         write_stderr_raw(b"pith runtime error: ");
         write_stderr_raw(message.as_bytes());
         write_stderr_raw(b"\n");
+        if crate::backtrace::is_enabled() {
+            // SAFETY: `ctx` is either null or the kernel `ucontext_t` from `on_sigill`.
+            let (initial_pc, initial_fp) = match unsafe { crate::backtrace::extract_ucontext_pc_fp(ctx) }
+            {
+                Some((pc, fp)) => (Some(pc), fp),
+                None => (None, crate::backtrace::current_fp()),
+            };
+            let bounds = crate::backtrace::active_stack_bounds(ctx.is_null());
+            let trace = crate::backtrace::capture_frames(initial_pc, initial_fp, bounds, 0);
+            crate::backtrace::write_backtrace_raw(&trace);
+        }
         // SAFETY: `_exit` is async-signal-safe and avoids atexit/stdio mutex deadlocks.
         unsafe { libc::_exit(1) };
     }
@@ -208,6 +324,21 @@ pub(crate) fn fail_static(message: &'static str) -> ! {
     // still running below us on this same stack.
     unsafe {
         (*frame).message = Some(Cow::Borrowed(message));
+        if crate::backtrace::is_enabled() {
+            let (initial_pc, initial_fp) = match crate::backtrace::extract_ucontext_pc_fp(ctx) {
+                Some((pc, fp)) => (Some(pc), fp),
+                None => (None, crate::backtrace::current_fp()),
+            };
+            let stop_sp = if crate::backtrace::is_full() {
+                0
+            } else {
+                (*frame).sp
+            };
+            let bounds = crate::backtrace::active_stack_bounds(ctx.is_null());
+            let trace = crate::backtrace::capture_frames(initial_pc, initial_fp, bounds, stop_sp);
+            (*frame).trace.write(trace);
+            (*frame).has_trace = true;
+        }
         #[cfg(pith_asan)]
         __asan_handle_no_return();
         isolate_resume((*frame).sp)
@@ -222,8 +353,14 @@ pub(crate) fn fail_static(message: &'static str) -> ! {
 #[inline(never)]
 pub(crate) fn fail(message: String) -> ! {
     let frame = head();
+    let fp = crate::backtrace::current_fp();
     if frame.is_null() || !CATCHES {
         eprintln!("pith runtime error: {message}");
+        if crate::backtrace::is_enabled() {
+            let bounds = crate::backtrace::active_stack_bounds(true);
+            let trace = crate::backtrace::capture_frames(None, fp, bounds, 0);
+            crate::backtrace::write_backtrace_raw(&trace);
+        }
         // panic-guard: a runtime error outside an isolated call stops the program.
         std::process::exit(1);
     }
@@ -231,6 +368,17 @@ pub(crate) fn fail(message: String) -> ! {
     // still running below us on this same stack.
     unsafe {
         (*frame).message = Some(Cow::Owned(message));
+        if crate::backtrace::is_enabled() {
+            let stop_sp = if crate::backtrace::is_full() {
+                0
+            } else {
+                (*frame).sp
+            };
+            let bounds = crate::backtrace::active_stack_bounds(true);
+            let trace = crate::backtrace::capture_frames(None, fp, bounds, stop_sp);
+            (*frame).trace.write(trace);
+            (*frame).has_trace = true;
+        }
         #[cfg(pith_asan)]
         __asan_handle_no_return();
         isolate_resume((*frame).sp)
@@ -428,6 +576,8 @@ mod tests {
             prev: fp,
             message: None,
             locks: Vec::new(),
+            trace: MaybeUninit::uninit(),
+            has_trace: false,
         };
         let ip: *mut Frame = &mut inner;
         set_head(ip);
@@ -443,6 +593,8 @@ mod tests {
             prev: head(),
             message: None,
             locks: Vec::new(),
+            trace: MaybeUninit::uninit(),
+            has_trace: false,
         };
         let fp: *mut Frame = &mut frame;
         set_head(fp);

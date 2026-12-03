@@ -257,7 +257,7 @@ extern "C" fn on_sigill(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
         }
         // Zero-allocation static failure path: avoids heap allocation and
         // stdio/atexit locks inside the signal handler.
-        crate::failure::fail_static("integer overflow");
+        crate::failure::fail_static_with_context("integer overflow", ctx);
     }
     // not ours: restore the default action and let the process die of SIGILL
     // as it would have. a fault re-raises itself when the instruction runs

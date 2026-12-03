@@ -220,13 +220,15 @@ fn an_empty_write_succeeds_and_a_failed_one_names_the_error() {
         );
         pith_file_close(input);
 
-        let full = pith_file_open_write(c"/dev/full".as_ptr());
-        assert_ne!(full, 0);
-        assert_eq!(
-            unbox_result(pith_file_write(full, data.as_ptr())),
-            Err("file_write failed: No space left on device (os error 28)".to_string())
-        );
-        pith_file_close(full);
+        if std::path::Path::new("/dev/full").exists() {
+            let full = pith_file_open_write(c"/dev/full".as_ptr());
+            assert_ne!(full, 0);
+            assert_eq!(
+                unbox_result(pith_file_write(full, data.as_ptr())),
+                Err("file_write failed: No space left on device (os error 28)".to_string())
+            );
+            pith_file_close(full);
+        }
     }
 }
 

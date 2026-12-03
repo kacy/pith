@@ -42,8 +42,8 @@ fn socket_pair() -> (RawFd, RawFd) {
 /// open a read-only fd on a regular file, a stand-in for the descriptor the
 /// kernel hands to the next `open` after a socket number is freed.
 fn open_a_file() -> RawFd {
-    let path = c"/etc/hostname";
-    // SAFETY: opening a path that exists on every linux host, read-only.
+    let path = c"/etc/hosts";
+    // SAFETY: opening a path that exists on every unix host, read-only.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
     assert!(fd >= 0);
     fd
@@ -393,17 +393,20 @@ fn a_drip_fed_read_gives_up_at_the_deadline_on_both_paths() {
             set_nonblocking(a);
         }
         let handle = fd_handle::open(a, FdKind::Socket);
-        crate::network::pith_tcp_set_timeout(handle, 200);
-        crate::network::pith_tcp_set_read_deadline(handle, 300);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
+            let _ = tx.send(());
             for _ in 0..40 {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(40));
                 if send_byte_nosigpipe(b) != 1 {
                     break;
                 }
             }
             close(b);
         });
+        let _ = rx.recv();
+        crate::network::pith_tcp_set_timeout(handle, 200);
+        crate::network::pith_tcp_set_read_deadline(handle, 350);
         let start = Instant::now();
         let mut got = 0;
         loop {

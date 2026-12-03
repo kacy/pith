@@ -319,7 +319,9 @@ mod tests {
         assert_eq!(pith_term_restore(slave as i64), 1);
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
         unsafe { assert_eq!(libc::tcgetattr(slave, &mut after), 0) };
-        assert_eq!(after.c_lflag, before.c_lflag);
+        // macOS/BSD kernels may set kernel-managed PENDIN when switching back
+        // from non-canonical to canonical mode; compare all user-controlled bits.
+        assert_eq!(after.c_lflag & !libc::PENDIN, before.c_lflag & !libc::PENDIN);
         // restoring again with nothing saved is a clean no-op.
         assert_eq!(pith_term_restore(slave as i64), 1);
         close_pair(master, slave);
@@ -424,7 +426,11 @@ mod tests {
         // proves the pty path yields a real device name.
         let (master, slave) = open_pty();
         let name = pty_name(master);
-        assert!(name.to_string_lossy().starts_with("/dev/pts/"));
+        let text = name.to_string_lossy();
+        assert!(
+            text.starts_with("/dev/pts/") || text.starts_with("/dev/ttys"),
+            "unexpected pty path: {text}"
+        );
         close_pair(master, slave);
     }
 }

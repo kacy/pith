@@ -8,9 +8,9 @@
 //!     ├──► `count_check`          optional static RC balance, loop-borrow & untagged-store analysis
 //!     ├──► `ir_consumer::ir`      wire contract validation (`validate_combined_ir_contract`) & parsing
 //!     ├──► `ir_consumer::dce`     reachability from `main` / startup inits; dead fn/global/string pruning
-//!     ├──► `ir_consumer::passes`  string concat/append/int fusion, float/opt/bits scans, `nonneg`
+//!     ├──► `ir_consumer::passes`  closure inlining/promotion/devirt, string fusion, float/opt/bits scans, `nonneg`
 //!     ├──► `ir_consumer::lower`   Cranelift lowering (`fast_paths`, `arith`, `instrumentation`)
-//!     ├──► `ir_consumer::post_passes`  small-function inlining & loop-invariant list header hoisting
+//!     ├──► `ir_consumer::post_passes`  small-function inlining, jump-chain merging, stack-slot elimination & loop header hoisting
 //!     └──► `linker`               links `.o` with `libpith_runtime.a` into a native executable
 //! ```
 //!

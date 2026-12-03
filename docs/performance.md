@@ -126,6 +126,20 @@ In the 2026-11-30 performance sprint (`318d54f5`):
   `std_pipeline`, and `string_buffer/build` with no compile-time regression
   (`pith check std/net/http.pith` 0.36 s; `pith build self-host/pith_main.pith`
   1.73 s; `pith build self-host/ir_driver.pith` 1.86 s).
+- **Closure optimization & per-worker preemption clearing (#986, #1089)**:
+  pre-lowering closure factory/combinator inlining, non-escaping uncounted
+  `closure_ref` stack promotion, CFG-aware `callc` devirtualization,
+  stack-closure scalar replacement (`closure_opt`), trivial loop-invariant
+  `StackAddr` block-parameter folding, and post-inlining single-predecessor
+  jump merging took `closure_error` (2,000,000 iterations) `closure_ms` from
+  66 ms to 15 ms (14-15 ms, matching hand-written zero-closure Pith at 14 ms;
+  `total_ms` 257 ms to 207 ms vs Go's 187 ms; heap closure releases from
+  2,000,001 to 0). Tracking per-worker preemption arming state on `Worker`
+  behind an `AtomicU32` doorbell (low 31 bits armed-worker count, bit 31
+  reserved for cycle-GC stop-the-world) and clearing immediately on yield or
+  task exit cut preemption slow-path calls on a 4-worker compute-hog + 2M
+  channel message probe from 2,050,654 to 9 (wall time 73 ms to 71 ms,
+  matching `PITH_GREEN_PREEMPT=0` at 70 ms).
 
 Earlier, across #1530-#1538, flat-arena JSON indexing and codegen fast-path
 hoisting took `json_decode_shapes/list_walk` from 157 ms to 81 ms, lazy
@@ -464,7 +478,9 @@ check that it is the task which actually overran turns almost all of them
 away. `PITH_PERF_STATS=1` now counts both: at one worker that run makes
 1,169,107 slow-path calls and preempts 3 times, and at two workers it makes
 1,724,997 calls and 16 preemptions. A per-worker request would collapse
-that, and is the obvious next step here. Under callgrind the same run reads
+that, and is the obvious next step here. (Later resolved in #1089 via
+per-worker arming state and immediate doorbell clearing on yield or task
+exit.) Under callgrind the same run reads
 +9.1%, which overstates it: the monitor ticks on wall time while the program
 runs ~50x slower, so the flag is set for a far larger share of the program's
 back-edges than it would be natively.

@@ -250,8 +250,12 @@ out of date, and a fix to it is welcome.
 - **Preemption costs a check per loop back-edge**. Compute-bound tasks are
   preempted at safe-points so a spinning loop cannot starve the tasks that
   share its worker. Building with `PITH_GREEN_PREEMPT=0` removes the check,
-  and with it the guarantee. The preemption request flag is process-global, so
-  every running task takes a slow path when any one task overruns (#1089).
+  and with it the guarantee. Each worker tracks its own arming state and
+  clears the shared `PITH_PREEMPT_REQUESTED` doorbell immediately on yield or
+  task exit, so sibling workers do not stay on the slow path for the rest of
+  a monitor tick once the overrunning task yields. While an overrunning worker
+  is blocked inside a long native runtime call without hitting a Pith
+  back-edge, the doorbell stays raised until it returns and yields.
 - **A call through a function value is followed to every closure**. The
   sharing rules (E248, E276) send its arguments to any closure parameter and
   take its result from any closure result, not from the one closure it

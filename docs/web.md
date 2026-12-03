@@ -997,7 +997,7 @@ default `/healthz` route: no observability middleware and no `/metrics`.
 run on OS threads or on the green runtime:
 
 ```
-./your_server              # green on linux, os threads elsewhere
+./your_server              # green on linux, macos, and bsds; os threads elsewhere
 PITH_GREEN=0 ./your_server # one os thread per connection, anywhere
 ```
 

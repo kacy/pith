@@ -7,7 +7,11 @@ use std::collections::BinaryHeap;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Platform-neutral readiness/armed direction bits shared by epoll and kqueue.
+pub(super) const READY_READ: u8 = 1 << 0;
+pub(super) const READY_WRITE: u8 = 1 << 1;
 
 /// which readiness a task waits for on an fd. one fd can carry a read waiter and
 /// a write waiter at once.
@@ -18,13 +22,23 @@ pub(super) enum Interest {
 }
 
 impl Interest {
-    /// the epoll event bit for this interest, also its bit in `FdReg::ready`.
-    pub(super) fn epoll_bit(self) -> u32 {
+    /// the direction bit for this interest in `FdReg::ready` and `FdReg::armed`.
+    pub(super) const fn ready_bit(self) -> u8 {
         match self {
-            Interest::Read => libc::EPOLLIN as u32,
-            Interest::Write => libc::EPOLLOUT as u32,
+            Interest::Read => READY_READ,
+            Interest::Write => READY_WRITE,
         }
     }
+}
+
+/// outcome of registering an I/O wait on the reactor backend.
+pub(super) enum RegisterOutcome {
+    /// A buffered edge already satisfied this wait; caller retries immediately.
+    Ready,
+    /// Waiter registered with sequence number `seq` and outcome cell; caller must park.
+    Parked(u64, Arc<AtomicI32>),
+    /// The reactor refused the fd (e.g. EBADF/EPERM/EINVAL/ENOMEM); caller must NOT park.
+    Failed,
 }
 
 // outcome of a wait, shared between the waiting task and the poller via an
@@ -38,10 +52,6 @@ pub(super) const TIMED_OUT: i32 = 2;
 /// woken task reports it as an I/O error so its read/write unwinds cleanly
 /// instead of hanging or retrying a syscall on a dead fd.
 pub(super) const CLOSED: i32 = 3;
-
-/// the epoll token used for the eventfd. real fds are stored as their own value
-/// in `epoll_event.u64`; `u64::MAX` can never collide with a real fd.
-pub(super) const EVENTFD_TOKEN: u64 = u64::MAX;
 
 /// one blocked task waiting on an (fd, interest).
 pub(super) struct Waiter {
@@ -108,16 +118,16 @@ impl PartialOrd for Deadline {
     }
 }
 
-/// the events every fd is registered for, once, on its first wait: both
-/// directions and a peer hangup, edge-triggered.
-pub(super) const FD_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
-
-/// one fd in a poller's epoll set. an fd is present in `Inner::fds` while it is
-/// in the set. `ready` holds the interest bits (`Interest::epoll_bit`) of edges
-/// that arrived while no task waited in that direction; the next wait in that
-/// direction consumes its bit instead of parking.
+/// one fd in a poller's reactor set. an fd is present in `Inner::fds` while it
+/// is armed in the reactor. `ready` holds the direction bits (`READY_READ` /
+/// `READY_WRITE`) of edges that arrived while no task waited in that direction;
+/// the next wait in that direction consumes its bit instead of parking. `armed`
+/// tracks which directions have been added to the kernel reactor (both at once
+/// on epoll; lazily per direction on kqueue).
 pub(super) struct FdReg {
-    pub(super) ready: u32,
+    pub(super) ready: u8,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(super) armed: u8,
 }
 
 /// one poller's registry, behind its mutex. the maps are keyed by fd numbers
@@ -248,6 +258,17 @@ pub(super) fn register_timer(poller: &Poller, at: Instant, task: usize, outcome:
     });
     inner.publish(&poller.busy);
 }
+
+/// the reactor wait duration for one poll: `cap`, or less if a deadline is due
+/// sooner (`Duration::ZERO` if one is already due).
+pub(super) fn next_wait_duration(poller: &Poller, cap: Duration) -> Duration {
+    let inner = lock_inner(poller);
+    match inner.deadlines.peek() {
+        None => cap,
+        Some(top) => cap.min(top.0.at.saturating_duration_since(Instant::now())),
+    }
+}
+
 /// take all waiters for `(fd, interest)`, mark each ready, and queue it to wake.
 /// returns whether there were any. the emptied list stays in the map, so the
 /// next wait on the fd, which on a keep-alive connection comes a request later,

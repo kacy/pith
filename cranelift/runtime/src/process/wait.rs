@@ -5,7 +5,7 @@ use crate::blocking;
 use crate::fdio;
 use crate::netpoll;
 use std::os::unix::io::RawFd;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use std::sync::atomic::Ordering;
 
 /// what a first, non-blocking look at a child found.

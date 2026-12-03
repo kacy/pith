@@ -1,4 +1,4 @@
-use super::epoll::*;
+use super::backend::*;
 use super::registry::*;
 use super::*;
 use std::collections::BinaryHeap;
@@ -52,7 +52,13 @@ fn on_close_wakes_parked_waiter_with_closed_outcome() {
                 outcome: outcome.clone(),
             },
         );
-        inner.fds.insert(fd, FdReg { ready: 0 });
+        inner.fds.insert(
+            fd,
+            FdReg {
+                ready: 0,
+                armed: READY_READ,
+            },
+        );
     }
 
     on_close(fd);
@@ -200,16 +206,7 @@ fn add_read_waiter(inner: &mut Inner, fd: RawFd) {
 /// what a poll does, minus the wait: collect the events queued on
 /// `poller` and hand each fd's to `take_event`, returning the tasks to wake.
 fn harvest(poller: &Poller, inner: &mut Inner) -> Vec<usize> {
-    let mut ev = [libc::epoll_event { events: 0, u64: 0 }; 8];
-    // SAFETY: a zero-timeout wait on our own epoll fd into a local buffer.
-    let n = unsafe { libc::epoll_wait(poller.epfd, ev.as_mut_ptr(), 8, 0) };
-    let mut to_wake = Vec::new();
-    for e in &ev[..n.max(0) as usize] {
-        if e.u64 != EVENTFD_TOKEN {
-            take_event(inner, e.u64 as RawFd, e.events, &mut to_wake);
-        }
-    }
-    to_wake
+    harvest_for_test(poller, inner)
 }
 
 /// register a wait by task id; returns whether the task would park.
@@ -277,12 +274,80 @@ fn a_reader_and_a_writer_share_an_fd() {
 
     send_byte(b);
     assert_eq!(harvest(&poller, &mut inner), vec![1]);
-    // that edge also reported the socket writable, with no writer waiting.
-    let write_bit = Interest::Write.epoll_bit();
-    assert_eq!(inner.fds.get(&a).map(|reg| reg.ready & write_bit), Some(write_bit));
-    assert!(!wait(&poller, &mut inner, a, Interest::Write, 2));
+    // On epoll, a single event reports all currently ready directions (so
+    // EPOLLOUT is also set with no writer waiting). On kqueue, EVFILT_READ and
+    // EVFILT_WRITE are separate edge filters so a read edge does not re-emit
+    // EVFILT_WRITE.
+    #[cfg(target_os = "linux")]
+    {
+        let write_bit = Interest::Write.ready_bit();
+        assert_eq!(
+            inner.fds.get(&a).map(|reg| reg.ready & write_bit),
+            Some(write_bit)
+        );
+        assert!(!wait(&poller, &mut inner, a, Interest::Write, 2));
+    }
     drop(inner);
     close_fds(&[a, b]);
+}
+
+#[test]
+fn pipe_read_end_registers_wakes_on_write_and_eof() {
+    let poller = Poller::new();
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two fds into our local array.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (read_end, write_end) = (fds[0], fds[1]);
+
+    let mut inner = lock_inner(&poller);
+    // Registering a read-only pipe end for Read must succeed on both epoll and
+    // kqueue (kqueue arms EVFILT_READ lazily without attempting EVFILT_WRITE).
+    assert!(wait(&poller, &mut inner, read_end, Interest::Read, 10));
+    send_byte(write_end);
+    assert_eq!(harvest(&poller, &mut inner), vec![10]);
+
+    // Drain the byte so the next wait blocks until EOF.
+    let mut byte = 0u8;
+    // SAFETY: reading one byte from our open pipe read end.
+    assert_eq!(unsafe { libc::read(read_end, &mut byte as *mut u8 as *mut libc::c_void, 1) }, 1);
+    assert!(wait(&poller, &mut inner, read_end, Interest::Read, 11));
+
+    // Closing the write end delivers hangup / EV_EOF and wakes the reader.
+    close_fds(&[write_end]);
+    assert_eq!(harvest(&poller, &mut inner), vec![11]);
+    drop(inner);
+    close_fds(&[read_end]);
+}
+
+#[test]
+fn reactor_notify_wakes_blocking_poll() {
+    let _guard = TIMER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let poller = poller(0);
+    // Park a dummy timer far in the future so `idle_wait` enters the OS reactor
+    // (`WAIT_REACTOR`: epoll_wait / kevent) rather than the condvar fast path.
+    let outcome = Arc::new(AtomicI32::new(PENDING));
+    let far = Instant::now() + Duration::from_secs(60);
+    register_timer(poller, far, usize::MAX, &outcome);
+
+    let notifier = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(25));
+        notify(0);
+    });
+    let start = Instant::now();
+    let timed_out = idle_wait(0, Duration::from_secs(5));
+    let elapsed = start.elapsed();
+    notifier.join().expect("notifier panicked");
+
+    assert!(!timed_out, "expected notify() to wake reactor before timeout");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "reactor wake took too long: {elapsed:?}"
+    );
+
+    // Clean up our dummy timer so later tests do not see it.
+    let mut inner = lock_inner(poller);
+    inner.timers.retain(|_, w| !Arc::ptr_eq(&w.outcome, &outcome));
+    inner.publish(&poller.busy);
 }
 
 // a close wakes the fd's waiters and takes it out of the set, with any
@@ -322,7 +387,7 @@ fn a_closed_fd_number_is_registered_again() {
 }
 
 #[test]
-fn failed_epoll_add_returns_failed_without_parking_waiter() {
+fn failed_add_returns_failed_without_parking_waiter() {
     let poller = Poller::new();
     let mut inner = lock_inner(&poller);
     let reg = register_io(&poller, &mut inner, -1, Interest::Read, None, 99);

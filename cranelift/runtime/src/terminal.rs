@@ -256,13 +256,23 @@ mod tests {
         (master, slave)
     }
 
-    /// the slave device path for a pty master. uses ptsname_r because
-    /// ptsname returns a static buffer that parallel tests overwrite.
+    /// the slave device path for a pty master. uses ptsname_r on Linux and a
+    /// mutex-serialized ptsname on macOS/BSDs where ptsname_r is unavailable.
+    #[cfg(target_os = "linux")]
     fn pty_name(master: i32) -> CString {
         let mut buf = [0 as libc::c_char; 128];
         let rc = unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(rc, 0, "ptsname_r failed");
         unsafe { CStr::from_ptr(buf.as_ptr()) }.to_owned()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn pty_name(master: i32) -> CString {
+        static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = unsafe { libc::ptsname(master) };
+        assert!(!ptr.is_null(), "ptsname failed");
+        unsafe { CStr::from_ptr(ptr) }.to_owned()
     }
 
     fn close_pair(master: i32, slave: i32) {
@@ -309,7 +319,9 @@ mod tests {
         assert_eq!(pith_term_restore(slave as i64), 1);
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
         unsafe { assert_eq!(libc::tcgetattr(slave, &mut after), 0) };
-        assert_eq!(after.c_lflag, before.c_lflag);
+        // macOS/BSD kernels may set kernel-managed PENDIN when switching back
+        // from non-canonical to canonical mode; compare all user-controlled bits.
+        assert_eq!(after.c_lflag & !libc::PENDIN, before.c_lflag & !libc::PENDIN);
         // restoring again with nothing saved is a clean no-op.
         assert_eq!(pith_term_restore(slave as i64), 1);
         close_pair(master, slave);
@@ -414,7 +426,11 @@ mod tests {
         // proves the pty path yields a real device name.
         let (master, slave) = open_pty();
         let name = pty_name(master);
-        assert!(name.to_string_lossy().starts_with("/dev/pts/"));
+        let text = name.to_string_lossy();
+        assert!(
+            text.starts_with("/dev/pts/") || text.starts_with("/dev/ttys"),
+            "unexpected pty path: {text}"
+        );
         close_pair(master, slave);
     }
 }

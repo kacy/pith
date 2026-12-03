@@ -105,13 +105,27 @@ pub mod concurrency;
 pub mod fd_handle;
 pub mod fdio;
 pub mod host_fs;
-// the netpoller is epoll-based, so it only builds on linux. everywhere else a
-// fallback with the same entry points keeps `network` compiling, at the cost
-// of green tasks parking their worker on socket i/o. see `netpoll/fallback.rs`
-// for what that means in practice.
-#[cfg(target_os = "linux")]
+// the netpoller builds on Linux (epoll) and macOS/BSDs (kqueue). everywhere
+// else a fallback with the same entry points keeps `network` compiling, at the
+// cost of green tasks parking their worker on socket i/o. see
+// `netpoll/fallback.rs` for what that means in practice.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
 pub mod netpoll;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+)))]
 #[path = "netpoll/fallback.rs"]
 pub mod netpoll;
 pub mod network;

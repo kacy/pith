@@ -6,6 +6,9 @@
 # `FAIL <name>`, which left a ci-only failure (#1092) with nothing to go on.
 EXPLAIN_CASE_FAILURE := sh tooling/explain_case_failure.sh
 
+# GNU timeout on Linux, or Homebrew's gtimeout on macOS.
+TIMEOUT := $(shell command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo timeout)
+
 # scratch paths for the bootstrap seed checks; both are removed by their targets
 SEED_CHECK_TMP := target/seed-check.ir
 SEED_SMOKE_DIR := target/seed-smoke
@@ -1181,7 +1184,7 @@ green-echo: build
 green-pool-wake: build
 	@echo "--- green-thread blocking-pool wakes (32 workers, 32 tasks reading files) ---"
 	@for i in 1 2 3; do \
-		out=$$(timeout 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=32 ./target/release/pith run tests/green/pool_wake.pith 2>/dev/null); \
+		out=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=32 ./target/release/pith run tests/green/pool_wake.pith 2>/dev/null); \
 		if [ "$$out" != "reads: 320000" ]; then \
 			echo "FAIL run $$i: expected 'reads: 320000', got '$$out' (a hang shows as empty)"; \
 			exit 1; \
@@ -1191,9 +1194,9 @@ green-pool-wake: build
 
 green-starvation: build
 	@echo "--- green-thread cooperative preemption (byte-identical off vs on, 1 and default workers) ---"
-	@off=$$(timeout 60 env PITH_GREEN=0 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
-	on1=$$(timeout 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
-	onN=$$(timeout 60 env PITH_GREEN=1 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
+	@off=$$($(TIMEOUT) 60 env PITH_GREEN=0 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
+	on1=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
+	onN=$$($(TIMEOUT) 60 env PITH_GREEN=1 ./target/release/pith run tests/green/starvation.pith 2>/dev/null); \
 	if [ "$$off" = "$$on1" ] && [ "$$off" = "$$onN" ] && [ -n "$$off" ]; then \
 		echo "ok   identical output at 1 and default workers: $$on1"; \
 	else \
@@ -1203,7 +1206,7 @@ green-starvation: build
 		echo "  green default:    $$onN"; \
 		exit 1; \
 	fi
-	@rc=0; timeout 20 env PITH_GREEN_PREEMPT=0 PITH_GREEN=1 PITH_GREEN_WORKERS=1 \
+	@rc=0; $(TIMEOUT) 20 env PITH_GREEN_PREEMPT=0 PITH_GREEN=1 PITH_GREEN_WORKERS=1 \
 		./target/release/pith run tests/green/starvation.pith >/dev/null 2>&1 || rc=$$?; \
 	if [ "$$rc" = 124 ]; then \
 		echo "ok   the same case does not finish when built PITH_GREEN_PREEMPT=0"; \
@@ -1240,9 +1243,9 @@ green-pinned-fairness: build
 # forever: at a single worker this case then hangs instead of printing.
 green-preempted-fairness: build
 	@echo "--- green-thread preempted-task fairness (byte-identical off vs on, 1 and default workers) ---"
-	@off=$$(timeout 60 env PITH_GREEN=0 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
-	on1=$$(timeout 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
-	onN=$$(timeout 60 env PITH_GREEN=1 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
+	@off=$$($(TIMEOUT) 60 env PITH_GREEN=0 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
+	on1=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
+	onN=$$($(TIMEOUT) 60 env PITH_GREEN=1 ./target/release/pith run tests/green/preempted_fairness.pith 2>/dev/null); \
 	if [ "$$off" = "$$on1" ] && [ "$$off" = "$$onN" ] && [ -n "$$off" ]; then \
 		echo "ok   identical output at 1 and default workers: $$on1"; \
 	else \
@@ -1259,9 +1262,9 @@ green-preempted-fairness: build
 # connection's handler never starts: at a single worker this case then hangs.
 green-fresh-fairness: build
 	@echo "--- green-thread fresh-task fairness (byte-identical off vs on, 1 and default workers) ---"
-	@off=$$(timeout 60 env PITH_GREEN=0 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
-	on1=$$(timeout 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
-	onN=$$(timeout 60 env PITH_GREEN=1 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
+	@off=$$($(TIMEOUT) 60 env PITH_GREEN=0 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
+	on1=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
+	onN=$$($(TIMEOUT) 60 env PITH_GREEN=1 ./target/release/pith run tests/green/fresh_fairness.pith 2>/dev/null); \
 	if [ "$$off" = "$$on1" ] && [ "$$off" = "$$onN" ] && [ -n "$$off" ]; then \
 		echo "ok   identical output at 1 and default workers: $$on1"; \
 	else \
@@ -1279,9 +1282,9 @@ green-fresh-fairness: build
 # unlike green-echo nothing races a sleep.
 green-edge-waits: build
 	@echo "--- green-thread edge-triggered socket waits (byte-identical off vs on, 1 and default workers) ---"
-	@off=$$(timeout 60 env PITH_GREEN=0 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
-	on1=$$(timeout 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
-	onN=$$(timeout 60 env PITH_GREEN=1 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
+	@off=$$($(TIMEOUT) 60 env PITH_GREEN=0 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
+	on1=$$($(TIMEOUT) 60 env PITH_GREEN=1 PITH_GREEN_WORKERS=1 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
+	onN=$$($(TIMEOUT) 60 env PITH_GREEN=1 ./target/release/pith run tests/green/edge_waits.pith 2>/dev/null); \
 	if [ "$$off" = "$$on1" ] && [ "$$off" = "$$onN" ] && [ -n "$$off" ]; then \
 		echo "ok   identical output at 1 and default workers: $$on1"; \
 	else \

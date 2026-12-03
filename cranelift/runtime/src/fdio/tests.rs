@@ -42,8 +42,8 @@ fn socket_pair() -> (RawFd, RawFd) {
 /// open a read-only fd on a regular file, a stand-in for the descriptor the
 /// kernel hands to the next `open` after a socket number is freed.
 fn open_a_file() -> RawFd {
-    let path = c"/etc/hostname";
-    // SAFETY: opening a path that exists on every linux host, read-only.
+    let path = c"/etc/hosts";
+    // SAFETY: opening a path that exists on every unix host, read-only.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
     assert!(fd >= 0);
     fd
@@ -319,6 +319,17 @@ fn a_pipe_has_no_deadline_and_keeps_waiting_forever() {
     close(write_end);
 }
 
+fn send_byte_nosigpipe(fd: RawFd) -> isize {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = 0;
+    #[cfg(not(target_os = "linux"))]
+    crate::signals::ignore_sigpipe();
+    // SAFETY: one byte from a static buffer to a socket this test owns.
+    unsafe { libc::send(fd, b"x".as_ptr() as *const libc::c_void, 1, flags) }
+}
+
 /// a handle caches its timeout on the first wait, and setting a new one
 /// makes the next wait read it back rather than keep the old answer.
 #[test]
@@ -329,8 +340,7 @@ fn a_timeout_set_after_a_wait_bounds_the_next_wait() {
     let guard = fd_handle::acquire(handle, FdKind::Socket).expect("live handle");
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
-        // SAFETY: one byte from a static buffer to a socket this test owns.
-        unsafe { libc::send(b, b"x".as_ptr() as *const libc::c_void, 1, libc::MSG_NOSIGNAL) };
+        let _ = send_byte_nosigpipe(b);
         b
     });
     // this wait finds no timeout and caches that.
@@ -383,18 +393,20 @@ fn a_drip_fed_read_gives_up_at_the_deadline_on_both_paths() {
             set_nonblocking(a);
         }
         let handle = fd_handle::open(a, FdKind::Socket);
-        crate::network::pith_tcp_set_timeout(handle, 200);
-        crate::network::pith_tcp_set_read_deadline(handle, 300);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
+            let _ = tx.send(());
             for _ in 0..40 {
-                std::thread::sleep(Duration::from_millis(50));
-                // SAFETY: one byte from a static buffer to a socket this test owns.
-                if unsafe { libc::send(b, b"x".as_ptr() as *const libc::c_void, 1, libc::MSG_NOSIGNAL) } != 1 {
+                std::thread::sleep(Duration::from_millis(40));
+                if send_byte_nosigpipe(b) != 1 {
                     break;
                 }
             }
             close(b);
         });
+        let _ = rx.recv();
+        crate::network::pith_tcp_set_timeout(handle, 200);
+        crate::network::pith_tcp_set_read_deadline(handle, 350);
         let start = Instant::now();
         let mut got = 0;
         loop {

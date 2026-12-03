@@ -279,9 +279,7 @@ pub unsafe extern "C" fn pith_list_last_opt_pair(list: PithList) -> ResultPair {
 #[cold]
 #[inline(never)]
 pub(super) fn strict_index_bad_handle() -> ! {
-    eprintln!("pith runtime error: list indexing on invalid list handle");
-    // panic-guard: strict list indexing on an invalid handle is a program bug with no value to return.
-    std::process::exit(1);
+    runtime_fatal!("list indexing on invalid list handle");
 }
 
 #[cold]
@@ -296,12 +294,10 @@ fn strict_index_out_of_bounds(index: i64, len: i64) -> ! {
 #[cold]
 #[inline(never)]
 fn strict_index_bad_elem_size(elem_size: usize) -> ! {
-    eprintln!(
-        "pith runtime error: list index requires 8-byte element (elem_size={})",
+    runtime_fatal!(
+        "list index requires 8-byte element (elem_size={})",
         elem_size
     );
-    // panic-guard: strict list indexing needs an 8-byte element; anything else is a compiler bug.
-    std::process::exit(1);
 }
 
 #[inline(always)]

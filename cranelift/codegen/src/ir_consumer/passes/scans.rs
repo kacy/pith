@@ -45,7 +45,7 @@ pub(in crate::ir_consumer) fn detect_bits_wrapper(
     let insns: Vec<Vec<&str>> = body_lines
         .iter()
         .map(|l| l.split_whitespace().collect::<Vec<&str>>())
-        .filter(|p| !p.is_empty() && !p[0].starts_with(';'))
+        .filter(|p| !p.is_empty() && !p[0].starts_with(';') && p[0] != "loc")
         .collect();
     if insns.len() < 4 {
         return None;
@@ -165,7 +165,7 @@ pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(tokenized: &[Vec<&str>]) 
         return HashSet::new();
     }
     for parts in tokenized {
-        if parts.is_empty() || parts[0].starts_with(';') {
+        if parts.is_empty() || parts[0].starts_with(';') || parts[0] == "loc" {
             continue;
         }
         for (i, tok) in parts.iter().enumerate() {
@@ -194,7 +194,8 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
             continue;
         }
         match parts[0] {
-            "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark" | "param" => {}
+            "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark" | "param"
+            | "loc" => {}
             "rcall" => {
                 if let Some(Ok(r)) = parts.get(1).map(|t| t.parse::<usize>()) {
                     *reg_defs.entry(r).or_insert(0) += 1;

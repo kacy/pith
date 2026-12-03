@@ -209,8 +209,12 @@ out of date, and a fix to it is welcome.
 - **No package registry**. Dependencies are local path entries in
   `pith.toml`. `pith package lock` and `pith package install` work on those
   paths, but nothing fetches over the network.
-- **No debugger**. A runtime error prints its message without a stack trace,
-  and there is no stepping.
+- **No interactive debugger**. Runtime errors, integer overflows, stack
+  overflows, and isolated server handler failures print native stack traces
+  with function names and `file:line` locations (`PITH_BACKTRACE=0` disables
+  them, `PITH_BACKTRACE=full` walks past `isolate_call` boundaries, and
+  `std.debug.backtrace()` captures the current stack). There is no DWARF debug
+  output or step-through debugger yet.
 
 ## Memory
 

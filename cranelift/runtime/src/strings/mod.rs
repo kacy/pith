@@ -281,9 +281,7 @@ fn string_index_oob_fail(index: i64, len: i64) -> ! {
 #[cold]
 #[inline(never)]
 fn invalid_string_handle_exit() -> ! {
-    eprintln!("pith runtime error: string indexing on invalid string handle");
-    // panic-guard: strict string indexing on an invalid handle is a program bug with no value to return.
-    std::process::exit(1)
+    runtime_fatal!("string indexing on invalid string handle");
 }
 
 #[inline(always)]

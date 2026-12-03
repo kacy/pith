@@ -141,6 +141,7 @@ fn report_not_a_socket(fd: i64, operation: &str) -> ! {
          return another file's bytes and a write would corrupt it, silently, \
          which is why this stops instead of reporting an i/o error."
     );
+    crate::backtrace::write_current_raw();
     // panic-guard: reading or writing a closed fd would corrupt whatever reused it; see the diagnostic above.
     std::process::exit(1);
 }

@@ -210,15 +210,26 @@ each kind of runtime error and shows it still serving afterwards.
 
 ### What is logged
 
-One line on stderr:
+The error line and the captured stack trace (unless `PITH_BACKTRACE=0`) go to
+stderr:
 
 ```
 pith runtime error in GET /items/9: list index out of bounds: 9 for list of length 3 (use .get(i) for Optional access)
+stack trace:
+  at item_handler (app.pith:14)
+  at std.net.http.store_handler_response (std/net/http.pith:7466)
+  at std.net.http.call_isolated.<lambda> (std/net/http.pith:7487)
 ```
 
 The method and path are the request's. std.web routes inside the handler, so
 the pattern that matched is not known at the point of the failure; the path
-is.
+is. By default, the stack trace stops at the `isolate_call` boundary; setting
+`PITH_BACKTRACE=full` walks past it, and `PITH_BACKTRACE=0` omits the trace.
+Stack traces are written only to stderr (or read by server code via
+`std.debug.last_error_backtrace()`) and are never included in HTTP or gRPC response
+bodies. On `SIGILL` integer overflows inside a handler, raw return addresses
+are captured into the catch frame on the stack with no heap allocation and
+symbolized only after `isolate_resume` returns to normal execution.
 
 ### What the failed handler leaves behind
 

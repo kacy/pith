@@ -7,8 +7,8 @@ from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interfa
 from types import get_type_info
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_global_storage_symbol, ir_import_target_name, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
-from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_push_scope, ir_defer_register, ir_defer_scope_starts, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_kinds, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot_name, ir_loop_var_slots, ir_map_value_types, ir_module_aliases, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_returned_local_name, ir_set_match_pin, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names
+from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
+from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_push_scope, ir_defer_register, ir_defer_scope_starts, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_kinds, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot_name, ir_loop_var_slots, ir_map_value_types, ir_module_aliases, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_returned_local_name, ir_set_match_pin, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_import_declares_global, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_uses_result_abi
@@ -386,10 +386,15 @@ fn ir_emit_lambda(idx: Int) -> Int:
         if ir_name_is_weak_read(cap):
             lambda_weak_caps.push(cap)
 
+    enclosing_disp := ir_current_func_display_name
+    lambda_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<lambda>" else: "<lambda>"
+    lambda_line := get_node(idx).line
     saved := ir_enter_nested_func()
+    ir_current_func_display_name = lambda_disp
     ir_weak_capture_names = lambda_weak_caps
     ir_current_func_returns_result = ir_fn_returns_result(idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
+    ir_emit_func_meta(lambda_name, ir_current_source_file_id, lambda_line, lambda_disp)
     ir_emit_func_header(lambda_name, parts.params.len() + 1, "unknown")
     ir_emit_lambda_hidden_param()
     ir_emit_lambda_params(parts.params, parts.param_types)
@@ -438,7 +443,12 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
                     captures.push(free_in_arg[j])
             i += 1
 
+    enclosing_disp := ir_current_func_display_name
+    spawn_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<spawn>" else: "<spawn>"
+    spawn_line := call_node.line
     saved := ir_enter_nested_func()
+    ir_current_func_display_name = spawn_disp
+    ir_emit_func_meta(wrapper_name, ir_current_source_file_id, spawn_line, spawn_disp)
     ir_emit_func_header(wrapper_name, 1, "unknown")
     ir_emit_lambda_hidden_param()
     ir_emit_lambda_capture_loads(captures)
@@ -1124,9 +1134,11 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
 # handled inline; anything with control flow or ownership subtlety
 # gets its own ir_emit_* function below.
 pub fn ir_expr(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.line > 0:
+        ir_emit_loc(node.line)
     if ir_interface_coercion(idx) >= 0:
         return ir_emit_interface_value(idx, ir_lower_hooks())
-    node := get_node(idx)
 
     if node.kind == "int_lit" or node.kind == "int" or node.kind == "integer":
         return ir_emit_int_literal(node)
@@ -2315,18 +2327,29 @@ fn ir_stmt(idx: Int):
         return
 
     if kind == "return":
+        if node.line > 0:
+            ir_emit_loc(node.line)
         ir_emit_return_stmt(node)
         return
 
     if kind == "bind" or kind == "binding":
+        bind_line := if node.name_line > 0: node.name_line else: node.line
+        if bind_line > 0:
+            ir_emit_loc(bind_line)
         ir_emit_bind_stmt(node)
         return
 
     if kind == "assign":
+        assign_line := if node.name_line > 0: node.name_line else: node.line
+        if assign_line > 0:
+            ir_emit_loc(assign_line)
         ir_emit_assign_stmt(node)
         return
 
     if kind == "assignment":
+        assign_line := if node.name_line > 0: node.name_line else: node.line
+        if assign_line > 0:
+            ir_emit_loc(assign_line)
         ir_plain_int_arith = ir_counter_steps.contains_key(idx)
         ir_exact_int_arith = ir_plain_int_arith
         ir_emit_compound_assignment(node)

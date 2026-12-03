@@ -51,9 +51,7 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
     // happen. the rest are program errors, which an isolated call (an http
     // handler, a grpc method) survives: see `failure`.
     if matches!(code, ERR_ALLOC_FAILED..=ERR_UNRESOLVED_CALL) {
-        eprintln!("pith runtime error: {message}");
-        // panic-guard: the compiler's runtime-error trap for conditions no caller can recover from.
-        std::process::exit(1);
+        runtime_fatal!("{message}");
     }
     crate::failure::fail_static(message)
 }
@@ -61,11 +59,7 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
 pub(crate) fn pith_layout(size: usize, align: usize) -> Layout {
     match Layout::from_size_align(size, align) {
         Ok(layout) => layout,
-        Err(_) => {
-            eprintln!("pith runtime error: invalid allocation layout");
-            // panic-guard: an invalid allocation layout is a compiler bug with no way to continue.
-            std::process::exit(1);
-        }
+        Err(_) => runtime_fatal!("invalid allocation layout"),
     }
 }
 
@@ -73,9 +67,7 @@ pub(crate) unsafe fn pith_alloc(layout: Layout) -> *mut u8 {
     // SAFETY: Caller guarantees `layout` has non-zero size.
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
-        eprintln!("pith runtime error: allocation failed");
-        // panic-guard: out of memory.
-        std::process::exit(1);
+        runtime_fatal!("allocation failed");
     }
     ptr
 }

@@ -1,0 +1,32 @@
+# HTTP isolated handler trap logs stack trace to stderr without leaking it
+# into the HTTP 500 response body.
+import std.bytes as bytes
+import std.debug as debug
+import std.io as io
+import std.net.http as http
+
+fn handler_boom(xs: List[Int]) -> Int:
+    mut s := 0
+    for v in xs:
+        s = s + v
+    if s < 0:
+        print("neg")
+    return xs[99]
+
+fn failing_handler(req: http.HttpRequestBytes) -> http.HttpResponse:
+    xs := [1, 2, 3]
+    n := handler_boom(xs)
+    return http.response(200).header("X-N", "{n}")
+
+fn main() -> Int!:
+    crlf := chr(13) + chr(10)
+    raw := "GET /boom HTTP/1.1" + crlf + "Host: localhost" + crlf + crlf
+    req := http.read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(raw)).buffered())!
+    resp := http.call_isolated(failing_handler, req, http.handler_failed_response)
+    body := resp.body.to_string_utf8()!
+    bt := debug.last_error_backtrace()
+    print("status: {resp.status}")
+    print("body_safe_no_trace: {not body.contains(\"stack trace:\") and not body.contains(\"handler_boom\")}")
+    print("bt_has_handler_boom: {bt.contains(\"at handler_boom (tests/cases/test_http_handler_backtrace.pith:14)\")}")
+    print("bt_has_failing_handler: {bt.contains(\"at failing_handler (tests/cases/test_http_handler_backtrace.pith:18)\")}")
+    return 0

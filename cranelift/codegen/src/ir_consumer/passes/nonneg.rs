@@ -81,8 +81,8 @@ pub(crate) fn nonneg_vars(
                 stores.push((parts[1], reg_of(parts[2])));
                 continue;
             }
-            // count marks state facts for the count checker and define nothing
-            "mark" => continue,
+            // count marks and source locations define no registers
+            "mark" | "loc" => continue,
             "iconst" if parts.len() >= 3 => match parts[2].parse::<i64>() {
                 Ok(v) if v >= 0 => Def::NonNeg,
                 _ => Def::Unknown,

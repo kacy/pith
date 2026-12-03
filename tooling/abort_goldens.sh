@@ -76,16 +76,27 @@ compare() {
 case_env() {
   case "$1" in
     quarantine_*) echo "PITH_QUARANTINE=1" ;;
-    osthread_*) echo "PITH_GREEN=0" ;;
-    small_stack_*) echo "PITH_GREEN_STACK_KB=64" ;;
+    osthread_*|backtrace_osthread_*) echo "PITH_GREEN=0" ;;
+    small_stack_*|backtrace_small_stack_*) echo "PITH_GREEN_STACK_KB=64" ;;
     *) echo "PITH_QUARANTINE=0" ;;
+  esac
+}
+
+# backtrace output is enabled by default for user binaries; message-only goldens
+# pin exact diagnostics with PITH_BACKTRACE=0 while `backtrace_*` goldens pin
+# formatted stack traces with PITH_BACKTRACE=1.
+case_bt_env() {
+  case "$1" in
+    backtrace_off_*) echo "PITH_BACKTRACE=0" ;;
+    backtrace_*) echo "PITH_BACKTRACE=1" ;;
+    *) echo "PITH_BACKTRACE=0" ;;
   esac
 }
 
 for f in "$CASES"/*.pith; do
   [ -e "$f" ] || continue
   name=$(basename "$f" .pith)
-  output=$(env "$(case_env "$name")" timeout 60 "$PITH" run "$f" 2>&1)
+  output=$(env "$(case_env "$name")" "$(case_bt_env "$name")" timeout 60 "$PITH" run "$f" 2>&1)
   status=$?
   compare "$name" "$(printf '%s\nexit: %d' "$output" "$status")"
 done
@@ -100,11 +111,60 @@ for f in "$CASES"/*.ir; do
     fail=$((fail + 1))
     continue
   fi
-  output=$(env "$(case_env "$name")" timeout 15 "$exe" 2>&1)
+  output=$(env "$(case_env "$name")" "$(case_bt_env "$name")" timeout 15 "$exe" 2>&1)
   status=$?
   output=$(printf '%s\n' "$output" | grep -v '^timeout: the monitored command dumped core$')
   compare "$name" "$(printf '%s\nexit: %d' "$output" "$status")"
 done
+
+# Stack-overflow recursion counts vary by OS/architecture frame size, so pin
+# their backtrace structure (header, recursion collapse, bottom caller, exit 2)
+# alongside the byte-exact goldens above.
+check_pattern() {
+  local label=$1 expected_exit=$2 actual_exit=$3 output=$4; shift 4
+  if [ "$actual_exit" -ne "$expected_exit" ]; then
+    echo "FAIL $label (exit $actual_exit, expected $expected_exit)"
+    printf '%s\n' "$output" | sed -e 's/^/  /' | head -n 20
+    fail=$((fail + 1))
+    return
+  fi
+  for pat in "$@"; do
+    if ! printf '%s\n' "$output" | grep -Fq "$pat"; then
+      echo "FAIL $label (missing '$pat')"
+      printf '%s\n' "$output" | sed -e 's/^/  /' | head -n 20
+      fail=$((fail + 1))
+      return
+    fi
+  done
+  echo "ok   $label"
+  pass=$((pass + 1))
+}
+
+if [ "$UPDATE" != "1" ]; then
+  so_main_out=$(env PITH_BACKTRACE=1 timeout 60 "$PITH" run "$CASES/stack_overflow_in_main.pith" 2>&1)
+  so_main_st=$?
+  check_pattern "backtrace_stack_overflow_in_main" 2 "$so_main_st" "$so_main_out" \
+    "pith runtime error: stack overflow in the main thread" \
+    "stack trace:" \
+    "identical frames omitted ..." \
+    "at main ("
+
+  so_task_out=$(env PITH_BACKTRACE=1 timeout 60 "$PITH" run "$CASES/stack_overflow_in_task.pith" 2>&1)
+  so_task_st=$?
+  check_pattern "backtrace_stack_overflow_in_task" 2 "$so_task_st" "$so_task_out" \
+    "pith runtime error: stack overflow in task " \
+    "stack trace:" \
+    "identical frames omitted ..." \
+    "at main.<spawn> ("
+
+  http_stderr=$(env PITH_BACKTRACE=1 timeout 60 "$PITH" run tests/cases/test_http_handler_backtrace.pith 2>&1 >/dev/null)
+  http_st=$?
+  check_pattern "backtrace_http_handler_stderr" 0 "$http_st" "$http_stderr" \
+    "pith runtime error in GET /boom:" \
+    "stack trace:" \
+    "at handler_boom (tests/cases/test_http_handler_backtrace.pith:14)" \
+    "at failing_handler (tests/cases/test_http_handler_backtrace.pith:18)"
+fi
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

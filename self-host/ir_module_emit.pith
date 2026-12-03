@@ -6,8 +6,8 @@ from checker import c_check_method_body_for, c_check_method_specialization, c_ch
 from types import get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
-from ir_builder import ir_builder_lines, ir_claim_preseed_error_strings, ir_claim_string_root, ir_emit, ir_emit_string_table, ir_reg, ir_str
-from ir_state import IrDecodeHooks, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_startup_init_funcs, ir_tail_match_node, ir_test_source_file, ir_tuple_walk_root
+from ir_builder import ir_builder_lines, ir_claim_preseed_error_strings, ir_claim_string_root, ir_emit, ir_emit_func_meta, ir_emit_string_table, ir_intern_file, ir_reg, ir_str
+from ir_state import IrDecodeHooks, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_current_source_file_id, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_startup_init_funcs, ir_tail_match_node, ir_test_source_file, ir_tuple_walk_root
 from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_sanitize_symbol, ir_type_from_tid
 from ir_symbols import ir_decode_generic_spec_subst_tids, ir_decode_type_list, ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
 from ir_primitives import ir_rc_retain_reg
@@ -22,6 +22,16 @@ from ir_dtors_tracers import ir_emit_cc_register_tracers, ir_emit_enum_dtors, ir
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
 from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_restore_enum_tables, ir_test_decl_tags, ir_use_module_names
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
+
+fn ir_display_name(bare: String) -> String:
+    if ir_current_module_path.len() > 0:
+        return ir_current_module_path + "." + bare
+    return bare
+
+fn ir_decl_def_line(node: Node) -> Int:
+    if node.name_line > 0:
+        return node.name_line
+    return node.line
 
 fn ir_emit_impl_methods(node: Node, impl_type: String):
     # for a generic struct, also emit one specialized copy of each method per
@@ -112,6 +122,9 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
     # ir_emit_generic_specialization); the prologue's bind prepass then reads
     # real tids for the body's nodes.
     c_check_method_specialization(idx, inst_tid, false)
+    disp := ir_display_name(instance_type + "." + orig_name)
+    ir_current_func_display_name = disp
+    ir_emit_func_meta(full_name, ir_current_source_file_id, ir_decl_def_line(node), disp)
     ir_emit_func_header(full_name, param_count, ret_type)
     ir_emit_named_param("self", instance_type)
     ir_emit_fn_params(idx)
@@ -229,6 +242,20 @@ fn ir_emit_generic_specialization(key: String):
         ir_current_func_optional_inner_kind = param_return_inner
     ir_current_func_returns_result = ir_fn_returns_result(decl_idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
+    saved_source_file_id := ir_current_source_file_id
+    saved_display_name := ir_current_func_display_name
+    mut spec_file_id := ir_current_source_file_id
+    if ir_active_generic_module_path.len() > 0 and ir_module_source_files.contains_key(ir_active_generic_module_path):
+        spec_file_id = ir_intern_file(ir_module_source_files[ir_active_generic_module_path])
+    ir_current_source_file_id = spec_file_id
+    mut spec_base := if owner_type.len() > 0: owner_type + "." + decl_node.value else: ir_base_decl_name(decl_node.value)
+    if ir_active_generic_module_path.len() > 0:
+        spec_base = ir_active_generic_module_path + "." + spec_base
+    elif ir_current_module_path.len() > 0:
+        spec_base = ir_current_module_path + "." + spec_base
+    spec_disp := spec_base + "[" + concrete_types.join(", ") + "]"
+    ir_current_func_display_name = spec_disp
+    ir_emit_func_meta(spec_name, spec_file_id, ir_decl_def_line(decl_node), spec_disp)
     if owner_type.len() > 0:
         ir_current_impl_type = owner_type
         ir_emit_func_header(spec_name, param_count + 1, ret_type)
@@ -282,6 +309,8 @@ fn ir_emit_generic_specialization(key: String):
     ir_current_impl_type = saved_impl_type
     ir_current_impl_subst_params = saved_impl_params
     ir_current_impl_subst_args = saved_impl_args
+    ir_current_source_file_id = saved_source_file_id
+    ir_current_func_display_name = saved_display_name
 
 fn ir_emit_generic_specializations():
     mut i := 0
@@ -329,8 +358,12 @@ fn ir_finish_func_emission(body_idx: Int):
     ir_emit_default_return()
 
 fn ir_emit_test_func(idx: Int, ordinal: Int):
+    node := get_node(idx)
     body_idx := ir_find_body(idx)
     ir_prepare_func_emission("int")
+    disp := "test " + node.value
+    ir_current_func_display_name = disp
+    ir_emit_func_meta("__test_{ordinal}", ir_current_source_file_id, ir_decl_def_line(node), disp)
     ir_emit_func_header("__test_{ordinal}", 0, "int")
     ir_emitting_test_func = true
     # a test body is an ordinary function body: without the prologue its
@@ -363,6 +396,9 @@ fn ir_func(idx: Int):
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_emitting_main_body = bare_name == "main" and ir_current_module_path.len() == 0
     header_ret_type := if ir_main_returns_exit_code(): "int" else: ret_type
+    disp := ir_display_name(bare_name)
+    ir_current_func_display_name = disp
+    ir_emit_func_meta(sym, ir_current_source_file_id, ir_decl_def_line(node), disp)
     ir_emit_func_header(sym, param_count, header_ret_type)
     ir_emit_fn_params(idx)
     if ir_emitting_main_body:
@@ -396,6 +432,9 @@ fn ir_impl_func(idx: Int, impl_type: String):
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_current_impl_type = impl_type
     ir_current_arc_func = full_name
+    disp := ir_display_name(impl_type + "." + orig_name)
+    ir_current_func_display_name = disp
+    ir_emit_func_meta(full_name, ir_current_source_file_id, ir_decl_def_line(node), disp)
     ir_emit_func_header(full_name, param_count, emit_ret)
     ir_emit_named_param("self", impl_type)
     ir_emit_fn_params(idx)
@@ -453,6 +492,8 @@ fn ir_emit_init_globals(root: Node):
         ir_startup_init_funcs.push(init_name)
     else:
         ir_current_module_has_global_inits = true
+    ir_current_func_display_name = ir_display_name("__init_globals")
+    ir_emit_func_meta(init_name, ir_current_source_file_id, 0, ir_current_func_display_name)
     ir_emit_func_header(init_name, 0, "int")
     for child in root.children:
         cn := ir_unwrap_pub_node(child)
@@ -597,6 +638,7 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     prepass_roots.push(root_idx)
     ir_json_intern_nested_specs(prepass_roots)
     ir_emit_string_table()
+    ir_current_source_file_id = ir_intern_file(ir_current_source_file)
 
     # collect aliases first so both type and callable metadata can resolve
     # through the same table.

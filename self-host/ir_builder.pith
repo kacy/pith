@@ -10,6 +10,7 @@
 mut ir_lines: List[String] := []
 mut ir_next_reg := 0
 mut ir_next_label := 0
+mut ir_last_emitted_line := -1
 mut ir_strings: List[String] := []
 mut ir_string_indices: Map[String, Int] := {}
 mut ir_string_module_count := 0
@@ -17,11 +18,14 @@ mut ir_combined_strings_active := false
 mut ir_combined_string_symbols: Map[String, String] := {}
 mut ir_collected_string_roots: Map[Int, Bool] := {}
 mut ir_preseeded_error_strings := false
+mut ir_file_ids: Map[String, Int] := {}
+mut ir_next_file_id := 1
 
 ## saved buffer and counter state for nested emission.
 pub struct IrBuilderSnapshot:
     pub next_reg: Int
     pub lines: List[String]
+    pub last_line: Int
 
 # the quotes are compared byte by byte: a literal's text, such as the part of
 # an interpolated string after its last brace, can end in a multi-byte
@@ -50,8 +54,12 @@ pub fn ir_builder_reset():
     ir_lines = []
     ir_next_reg = 0
     ir_next_label = 0
+    ir_last_emitted_line = -1
     ir_strings = []
     ir_string_indices = {}
+    if not ir_combined_strings_active:
+        ir_file_ids = {}
+        ir_next_file_id = 1
 
 ## reset the output buffer and register counter for a nested function body.
 ## replaces ir_lines with a fresh list so any captured IrBuilderSnapshot keeps
@@ -59,10 +67,12 @@ pub fn ir_builder_reset():
 pub fn ir_builder_reset_function():
     ir_lines = []
     ir_next_reg = 0
+    ir_last_emitted_line = -1
 
 ## reset only the register counter at a top-level function boundary.
 pub fn ir_builder_reset_registers():
     ir_next_reg = 0
+    ir_last_emitted_line = -1
 
 ## record the module ordinal used to qualify interned string symbols.
 pub fn ir_builder_set_string_module_count(module_count: Int):
@@ -70,12 +80,13 @@ pub fn ir_builder_set_string_module_count(module_count: Int):
 
 ## capture the current output buffer and register counter in O(1) for nested emission.
 pub fn ir_builder_snapshot() -> IrBuilderSnapshot:
-    return IrBuilderSnapshot(ir_next_reg, ir_lines)
+    return IrBuilderSnapshot(ir_next_reg, ir_lines, ir_last_emitted_line)
 
 ## restore a previously captured output buffer and register counter in O(1).
 pub fn ir_builder_restore(snapshot: IrBuilderSnapshot):
     ir_next_reg = snapshot.next_reg
     ir_lines = snapshot.lines
+    ir_last_emitted_line = snapshot.last_line
 
 ## return the emitted lines currently in the buffer (treat as read-only).
 pub fn ir_builder_lines() -> List[String]:
@@ -99,6 +110,8 @@ pub fn ir_begin_combined_strings():
     ir_combined_string_symbols = {}
     ir_collected_string_roots = {}
     ir_preseeded_error_strings = false
+    ir_file_ids = {}
+    ir_next_file_id = 1
 
 ## end cross-module string deduplication and clear shared string tables.
 pub fn ir_end_combined_strings():
@@ -106,6 +119,41 @@ pub fn ir_end_combined_strings():
     ir_combined_string_symbols = {}
     ir_collected_string_roots = {}
     ir_preseeded_error_strings = false
+    ir_file_ids = {}
+    ir_next_file_id = 1
+
+fn ir_escape_meta_string(s: String) -> String:
+    return s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+## intern a normalized source file path at top-level, emitting `file ID "..."`
+## once per unique path and returning its 1-based file ID (0 for empty path).
+pub fn ir_intern_file(path: String) -> Int:
+    if path.len() == 0:
+        return 0
+    if ir_file_ids.contains_key(path):
+        return ir_file_ids[path]
+    id := ir_next_file_id
+    ir_next_file_id += 1
+    ir_file_ids.insert(path, id)
+    ir_emit("file " + id.to_string() + " \"" + ir_escape_meta_string(path) + "\"")
+    return id
+
+## emit top-level function source metadata right before `func SYM ...`.
+pub fn ir_emit_func_meta(sym: String, file_id: Int, def_line: Int, display_name: String):
+    if file_id == 0 and def_line <= 0 and display_name == sym:
+        return
+    ln := if def_line > 0: def_line else: 0
+    ir_emit("func_meta " + sym + " " + file_id.to_string() + " " + ln.to_string() + " \"" + ir_escape_meta_string(display_name) + "\"")
+
+## emit a sparse `loc LINE` directive inside a function body when the line changes.
+pub fn ir_emit_loc(line: Int):
+    if line > 0 and line != ir_last_emitted_line:
+        ir_last_emitted_line = line
+        ir_emit("loc " + line.to_string())
+
+## reset sparse line deduplication at a function boundary.
+pub fn ir_reset_loc():
+    ir_last_emitted_line = -1
 
 ## claim an AST root for string prepass collection; returns false if already collected in a combined build.
 pub fn ir_claim_string_root(root_idx: Int) -> Bool:

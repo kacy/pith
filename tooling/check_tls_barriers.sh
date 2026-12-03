@@ -67,8 +67,12 @@ pith_runtime::cycle::collect::seed_node
 pith_runtime::cycle::collect::children_of
 pith_runtime::cycle::collect::collect
 pith_runtime::stack_guard::enter_thread
+pith_runtime::stack_guard::current_thread_stack_bounds
 pith_runtime::failure::thread_frame
 pith_runtime::failure::set_thread_frame
+pith_runtime::failure::set_thread_last_backtrace
+pith_runtime::failure::get_thread_last_backtrace
+pith_runtime::failure::clear_thread_last_backtrace
 std::sys::thread_local
 std::sync::once
 std::thread

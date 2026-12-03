@@ -195,9 +195,7 @@ pub unsafe extern "C" fn pith_cstring_append_many(
     // SAFETY: `header` is a validated sole-owned heap cstring header.
     let len = unsafe { cstring_data_len(header) };
     let Some(new_len) = len.checked_add(added) else {
-        eprintln!("pith runtime error: invalid allocation layout");
-        // panic-guard: concatenated string length overflows usize.
-        std::process::exit(1);
+        runtime_fatal!("invalid allocation layout");
     };
     let new_size = cstring_alloc_size(new_len);
     if new_size != cstring_alloc_size(len) {
@@ -205,9 +203,7 @@ pub unsafe extern "C" fn pith_cstring_append_many(
         // SAFETY: `header` is sole-owned and was allocated with `old_layout`.
         header = unsafe { std::alloc::realloc(header, old_layout, new_size) };
         if header.is_null() {
-            eprintln!("pith runtime error: allocation failed");
-            // panic-guard: out of memory.
-            std::process::exit(1);
+            runtime_fatal!("allocation failed");
         }
     }
     // SAFETY: `header` is sole-owned with capacity for `CSTRING_HEADER_SIZE + new_len + 1` bytes.

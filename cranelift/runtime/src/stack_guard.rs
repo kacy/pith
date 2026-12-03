@@ -24,8 +24,9 @@
 //! and report a stack overflow with a full trace, and a handler of ours in
 //! front of theirs would hide it.
 
+use std::cell::Cell;
 #[cfg(not(any(pith_asan, pith_tsan)))]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 #[cfg(not(any(pith_asan, pith_tsan)))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -59,16 +60,26 @@ static mut PREVIOUS: [Option<libc::sigaction>; 2] = [None, None];
 #[cfg(not(any(pith_asan, pith_tsan)))]
 const FAULT_SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 
+thread_local! {
+    /// whether this thread is the one that called `pith_runtime_start`, which
+    /// is the process's main thread.
+    static IS_MAIN: Cell<bool> = const { Cell::new(false) };
+
+    /// approximate top of `main`'s stack frame recorded in `pith_runtime_start`
+    /// so Linux main-thread stack bounds avoid reading `/proc/self/maps` at startup.
+    static MAIN_STACK_TOP: Cell<usize> = const { Cell::new(0) };
+
+    /// `[low, high)` usable bounds of this OS thread's stack for bounds-checked
+    /// frame-pointer unwinding, `(0, 0)` until `enter_thread` (or lazy query).
+    static THREAD_STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
 #[cfg(not(any(pith_asan, pith_tsan)))]
 thread_local! {
     /// the address range below this thread's stack that a fault in means an
     /// overflow, `(0, 0)` until `enter_thread` has run. a const cell with no
     /// destructor, so the handler can read it.
     static THREAD_GUARD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-
-    /// whether this thread is the one that called `pith_runtime_start`, which
-    /// is the process's main thread.
-    static IS_MAIN: Cell<bool> = const { Cell::new(false) };
 
     /// the alternate signal stack this thread installed, if it installed one.
     /// dropping it at thread exit disables the stack before freeing it.
@@ -112,9 +123,43 @@ impl Drop for AltStack {
 #[no_mangle]
 pub extern "C" fn pith_runtime_start() {
     crate::overflow_trap::install();
-    #[cfg(not(any(pith_asan, pith_tsan)))]
     IS_MAIN.with(|m| m.set(true));
+    let local_marker = 0usize;
+    let local_addr = &local_marker as *const usize as usize;
+    let my_fp = crate::backtrace::current_fp();
+    let mut main_top = 0usize;
+    if my_fp != 0 && (my_fp & 7) == 0 && my_fp.abs_diff(local_addr) < 65536 {
+        // SAFETY: `my_fp` is this function's own frame pointer, so `*my_fp`
+        // holds the caller (`main`)'s saved frame pointer.
+        let caller_fp = unsafe { *(my_fp as *const usize) };
+        if caller_fp > my_fp && (caller_fp & 7) == 0 && caller_fp - my_fp < 16 * 1024 * 1024 {
+            main_top = caller_fp.saturating_add(16);
+        } else {
+            main_top = my_fp.saturating_add(16);
+        }
+    }
+    MAIN_STACK_TOP.with(|t| t.set(main_top));
     enter_thread();
+}
+
+/// Return `[low, high)` bounds of the calling OS thread's stack, optionally
+/// querying the OS lazily on non-signal paths if `enter_thread` has not run.
+#[inline(never)]
+pub(crate) fn current_thread_stack_bounds(allow_lazy_query: bool) -> Option<(usize, usize)> {
+    let (low, high) = THREAD_STACK_BOUNDS.with(|b| b.get());
+    if low > 0 && low < high {
+        return Some((low, high));
+    }
+    if !allow_lazy_query {
+        return None;
+    }
+    let bounds = query_os_thread_stack_bounds()?;
+    if bounds.0 > 0 && bounds.0 < bounds.1 {
+        THREAD_STACK_BOUNDS.with(|b| b.set(bounds));
+        Some(bounds)
+    } else {
+        None
+    }
 }
 
 /// arm the stack overflow report on the calling thread: install the process
@@ -135,9 +180,24 @@ pub fn enter_thread() {
             if slot.is_some() {
                 return;
             }
-            THREAD_GUARD.with(|g| g.set(thread_guard()));
+            let (guard, bounds) = thread_guard_and_bounds();
+            THREAD_GUARD.with(|g| g.set(guard));
+            if bounds.0 > 0 && bounds.0 < bounds.1 {
+                THREAD_STACK_BOUNDS.with(|b| b.set(bounds));
+            }
             *slot = install_alt_stack();
         });
+    }
+    #[cfg(any(pith_asan, pith_tsan))]
+    {
+        let (_, high) = THREAD_STACK_BOUNDS.with(|b| b.get());
+        if high == 0 {
+            if let Some(bounds) = query_os_thread_stack_bounds() {
+                if bounds.0 > 0 && bounds.0 < bounds.1 {
+                    THREAD_STACK_BOUNDS.with(|b| b.set(bounds));
+                }
+            }
+        }
     }
 }
 
@@ -203,26 +263,79 @@ fn install_alt_stack() -> Option<AltStack> {
     Some(AltStack { buffer })
 }
 
+/// Query `(low, high, guard_size)` of the calling OS thread's stack.
+#[cfg(target_os = "linux")]
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
+    // SAFETY: `pthread_attr_t` is an opaque C struct initialized by `pthread_getattr_np`.
+    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `pthread_getattr_np` initializes `attr` for the calling thread.
+    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), &mut attr) } != 0 {
+        return None;
+    }
+    let mut addr: *mut libc::c_void = std::ptr::null_mut();
+    let mut size = 0usize;
+    let mut guard = 0usize;
+    // SAFETY: `attr` was initialized by `pthread_getattr_np` and is destroyed before returning.
+    let ok = unsafe {
+        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0
+            && libc::pthread_attr_getguardsize(&attr, &mut guard) == 0;
+        libc::pthread_attr_destroy(&mut attr);
+        got
+    };
+    if !ok || size == 0 {
+        return None;
+    }
+    let low = addr as usize;
+    let high = low.checked_add(size)?;
+    Some((low, high, guard))
+}
+
+#[cfg(target_os = "macos")]
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
+    // SAFETY: both calls only read the calling thread's own attributes.
+    let (top, size) = unsafe {
+        let this = libc::pthread_self();
+        (
+            libc::pthread_get_stackaddr_np(this) as usize,
+            libc::pthread_get_stacksize_np(this),
+        )
+    };
+    if size == 0 || top <= size {
+        return None;
+    }
+    Some((top - size, top, 0))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
+    None
+}
+
+/// Query `[low, high)` usable stack bounds of the calling OS thread.
+fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
+    os_thread_stack_info().map(|(low, high, _)| (low, high))
+}
+
 /// the range of addresses below this thread's stack whose fault means an
-/// overflow: the guard (or, on the main thread, the kernel's guard gap) and
-/// `GUARD_SLACK` beyond it, plus the lowest usable page. `(0, 0)` when the
-/// platform cannot say where the stack is.
+/// overflow, paired with the thread's `[low, high)` usable stack bounds.
+/// `(0, 0)` when the platform cannot say where the stack is.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-fn thread_guard() -> (usize, usize) {
+fn thread_guard_and_bounds() -> ((usize, usize), (usize, usize)) {
     let page = PAGE_SIZE.load(Ordering::Acquire);
     #[cfg(target_os = "linux")]
     if IS_MAIN.with(|m| m.get()) {
-        return main_thread_guard(page);
+        return main_thread_guard_and_bounds(page);
     }
-    match thread_stack_low() {
-        Some((low, guard)) if low >= page && page > 0 => {
-            let guard_low = low.saturating_sub(guard.max(GUARD_SLACK)).max(page);
-            match low.checked_add(page) {
+    match os_thread_stack_info() {
+        Some((low, high, guard)) if low >= page && page > 0 => {
+            let guard_low = low.saturating_sub(guard.max(page).max(GUARD_SLACK)).max(page);
+            let guard_range = match low.checked_add(page) {
                 Some(guard_high) if guard_low < guard_high => (guard_low, guard_high),
                 _ => (0, 0),
-            }
+            };
+            (guard_range, (low, high))
         }
-        _ => (0, 0),
+        _ => ((0, 0), (0, 0)),
     }
 }
 
@@ -250,71 +363,43 @@ fn compute_main_thread_guard(here: usize, rlim_cur: libc::rlim_t, page: usize) -
     (guard_low, guard_high)
 }
 
-/// the main thread's guard range on linux. `pthread_getattr_np` finds the
-/// main stack by reading /proc/self/maps, which added about 40us, a tenth,
-/// to the start of a small program, so this estimates from the stack limit
-/// instead. the stack can grow down to its top less RLIMIT_STACK, and its top
-/// sits above this frame by at most the arguments and environment, which
-/// linux caps at a quarter of the limit. the range covers that window and
-/// `GUARD_SLACK` below it. a fault in the window is past the end of the
-/// stack, since above the real limit the kernel grows the stack rather than
-/// fault. an unlimited stack has no end to report.
+/// the main thread's guard range and stack bounds on linux. `pthread_getattr_np`
+/// finds the main stack by reading /proc/self/maps, which added about 40us, a
+/// tenth, to the start of a small program, so this estimates from the stack
+/// limit and the `main` frame top recorded in `pith_runtime_start` instead.
 #[cfg(all(target_os = "linux", not(any(pith_asan, pith_tsan))))]
-fn main_thread_guard(page: usize) -> (usize, usize) {
+fn main_thread_guard_and_bounds(page: usize) -> ((usize, usize), (usize, usize)) {
     // SAFETY: `getrlimit` fills a local.
     let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } != 0 {
-        return (0, 0);
-    }
+    let got_limit = unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } == 0;
     let here = &limit as *const libc::rlimit as usize;
-    compute_main_thread_guard(here, limit.rlim_cur, page)
-}
-
-/// the lowest usable address of this thread's stack and the size of the guard
-/// below it.
-#[cfg(all(target_os = "linux", not(any(pith_asan, pith_tsan))))]
-fn thread_stack_low() -> Option<(usize, usize)> {
-    // SAFETY: `pthread_attr_t` is an opaque C struct initialized by `pthread_getattr_np`.
-    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `pthread_getattr_np` initializes `attr` for the calling thread.
-    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), &mut attr) } != 0 {
-        return None;
-    }
-    let mut addr: *mut libc::c_void = std::ptr::null_mut();
-    let mut size = 0usize;
-    let mut guard = 0usize;
-    // SAFETY: `attr` was initialized by `pthread_getattr_np` and is destroyed before returning.
-    let ok = unsafe {
-        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0
-            && libc::pthread_attr_getguardsize(&attr, &mut guard) == 0;
-        libc::pthread_attr_destroy(&mut attr);
-        got
+    let guard = if got_limit {
+        compute_main_thread_guard(here, limit.rlim_cur, page)
+    } else {
+        (0, 0)
     };
-    ok.then_some((addr as usize, guard))
-}
-
-#[cfg(all(target_os = "macos", not(any(pith_asan, pith_tsan))))]
-fn thread_stack_low() -> Option<(usize, usize)> {
-    // SAFETY: both calls only read the calling thread's own attributes.
-    let (top, size) = unsafe {
-        let this = libc::pthread_self();
-        (
-            libc::pthread_get_stackaddr_np(this) as usize,
-            libc::pthread_get_stacksize_np(this),
-        )
+    let saved_top = MAIN_STACK_TOP.with(|t| t.get());
+    let high = if saved_top > here && saved_top - here < 16 * 1024 * 1024 {
+        saved_top
+    } else {
+        here.saturating_add(4096)
     };
-    Some((top - size, PAGE_SIZE.load(Ordering::Relaxed)))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", pith_asan, pith_tsan)))]
-fn thread_stack_low() -> Option<(usize, usize)> {
-    None
+    let low = if got_limit && limit.rlim_cur != libc::RLIM_INFINITY && limit.rlim_cur > 0 {
+        usize::try_from(limit.rlim_cur)
+            .ok()
+            .filter(|&sz| sz < here)
+            .map(|sz| here - sz)
+            .unwrap_or_else(|| here.saturating_sub(64 * 1024 * 1024))
+    } else {
+        here.saturating_sub(64 * 1024 * 1024)
+    };
+    (guard, (low.max(page), high))
 }
 
 /// the SIGSEGV and SIGBUS handler. see the module comment for what it
 /// decides and why every call in it is async-signal-safe.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel hands a valid siginfo to an SA_SIGINFO handler. a
     // positive si_code is a fault the kernel raised, the only kind whose
     // si_addr is an address.
@@ -323,26 +408,37 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *
     // Reject NULL-page dereferences (`addr < page`) so they are never
     // misreported as a stack overflow.
     if code > 0 && addr >= page {
-        if let Some((id, bottom)) = crate::concurrency::green::running_task_stack() {
+        if let Some((id, bottom, top)) = crate::concurrency::green::running_task_stack_bounds() {
             if bottom >= page
                 && addr >= bottom.saturating_sub(GUARD_SLACK).max(page)
                 && addr < bottom.saturating_add(page)
             {
-                report(&[
-                    b"stack overflow in task ",
-                    digits(id as u64).as_bytes(),
-                    b" (green task stacks are ",
-                    digits((crate::concurrency::green::task_stack_size() / 1024) as u64).as_bytes(),
-                    b" KiB; PITH_GREEN_STACK_KB sets the size)",
-                ]);
+                let trace = capture_fault_trace(context, Some((bottom, top)));
+                report(
+                    &[
+                        b"stack overflow in task ",
+                        digits(id as u64).as_bytes(),
+                        b" (green task stacks are ",
+                        digits((crate::concurrency::green::task_stack_size() / 1024) as u64)
+                            .as_bytes(),
+                        b" KiB; PITH_GREEN_STACK_KB sets the size)",
+                    ],
+                    trace.as_ref(),
+                );
             }
         }
         let (low, high) = THREAD_GUARD.with(|g| g.get());
         if low < high && addr >= low && addr < high {
+            // Clamp the lower unwind bound strictly above the faulted page so
+            // walking frames on an estimated Linux main-thread range can never
+            // re-fault on the unmapped guard page.
+            let min_mapped = (addr & !(page.saturating_sub(1))).saturating_add(page);
+            let bounds = current_thread_stack_bounds(false).map(|(lo, hi)| (lo.max(min_mapped), hi));
+            let trace = capture_fault_trace(context, bounds);
             if IS_MAIN.with(|m| m.get()) {
-                report(&[b"stack overflow in the main thread"]);
+                report(&[b"stack overflow in the main thread"], trace.as_ref());
             }
-            report(&[b"stack overflow in a task thread"]);
+            report(&[b"stack overflow in a task thread"], trace.as_ref());
         }
     }
     // not an overflow: put back what was there and let the fault happen again.
@@ -368,11 +464,25 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *
     }
 }
 
-/// write `pith runtime error: <parts>` and a newline to stderr, then exit
-/// with `STACK_OVERFLOW_EXIT` without running atexit handlers or destructors,
-/// none of which is safe from a signal.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-fn report(parts: &[&[u8]]) -> ! {
+fn capture_fault_trace(
+    context: *mut libc::c_void,
+    bounds: Option<(usize, usize)>,
+) -> Option<crate::backtrace::CapturedTrace> {
+    if !crate::backtrace::is_enabled() {
+        return None;
+    }
+    // SAFETY: `context` is the kernel `ucontext_t` passed to `on_fault`.
+    let (pc, fp) = unsafe { crate::backtrace::extract_ucontext_pc_fp(context) }?;
+    Some(crate::backtrace::capture_frames(Some(pc), fp, bounds, 0))
+}
+
+/// write `pith runtime error: <parts>` and a newline to stderr (plus an
+/// optional async-signal-safe stack trace), then exit with `STACK_OVERFLOW_EXIT`
+/// without running atexit handlers or destructors, none of which is safe from
+/// a signal.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+fn report(parts: &[&[u8]], trace: Option<&crate::backtrace::CapturedTrace>) -> ! {
     let write = |bytes: &[u8]| {
         // SAFETY: `write` is async-signal-safe and the slice is valid. a short
         // or failed write loses part of the message, which nothing can fix
@@ -384,6 +494,9 @@ fn report(parts: &[&[u8]]) -> ! {
         write(part);
     }
     write(b"\n");
+    if let Some(trace) = trace {
+        crate::backtrace::write_backtrace_raw(trace);
+    }
     // SAFETY: `_exit` is async-signal-safe and ends the process.
     unsafe { libc::_exit(STACK_OVERFLOW_EXIT) }
 }

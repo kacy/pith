@@ -87,7 +87,9 @@ or fails with its diagnostic.
 A runtime error inside an HTTP or gRPC handler, a streamed response
 producer, a connection takeover (such as a WebSocket loop), or a TLS
 handshake callback fails only that request or connection, and the server
-keeps running. HTTP returns 500 and gRPC returns `INTERNAL`. This covers
+keeps running. HTTP returns 500 and gRPC returns `INTERNAL`, with the error
+message and stack trace logged to stderr and never sent in client response
+bodies. This covers
 an index out of range, a missing map key, division by zero, integer
 overflow and `.value()` on `none`. Two cases still end the process: a
 stack overflow, and a runtime error inside a task the handler spawned.

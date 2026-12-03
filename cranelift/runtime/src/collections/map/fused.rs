@@ -20,9 +20,14 @@ fn int_overflow_error() -> i64 {
 #[cold]
 #[inline(never)]
 fn fused_heap_value_exit() -> ! {
-    eprintln!("pith runtime error: map update on a map whose values are reference-counted");
-    // panic-guard: the fused update is emitted only for an integer-valued map, so a counted value here is a compiler bug with no correct answer.
-    std::process::exit(1)
+    runtime_fatal!("map update on a map whose values are reference-counted");
+}
+
+#[cfg(test)]
+#[cold]
+#[inline(never)]
+fn fused_wide_value_exit() -> ! {
+    runtime_fatal!("map update on a map whose values are not word-sized");
 }
 
 #[cold]
@@ -44,11 +49,7 @@ fn data_insert_vacant(
             MapVal::Word(word) => *word,
             #[cfg(test)]
             MapVal::Wide(_) => {
-                eprintln!(
-                    "pith runtime error: map update on a map whose values are not word-sized"
-                );
-                // panic-guard: the fused update is emitted only for an integer-valued map, so a wide value here is a compiler bug with no correct answer.
-                std::process::exit(1);
+                fused_wide_value_exit();
             }
         },
         EntryRef::Vacant(entry) => {
@@ -106,11 +107,7 @@ impl MapImpl {
             }
             #[cfg(test)]
             MapVal::Wide(_) => {
-                eprintln!(
-                    "pith runtime error: map update on a map whose values are not word-sized"
-                );
-                // panic-guard: the fused update is emitted only for an integer-valued map, so a wide value here is a compiler bug with no correct answer.
-                std::process::exit(1);
+                fused_wide_value_exit();
             }
         }
     }
@@ -139,11 +136,7 @@ impl MapImpl {
                 }
                 #[cfg(test)]
                 MapVal::Wide(_) => {
-                    eprintln!(
-                        "pith runtime error: map update on a map whose values are not word-sized"
-                    );
-                    // panic-guard: the fused update is emitted only for an integer-valued map, so a wide value here is a compiler bug with no correct answer.
-                    std::process::exit(1);
+                    fused_wide_value_exit();
                 }
             };
         }

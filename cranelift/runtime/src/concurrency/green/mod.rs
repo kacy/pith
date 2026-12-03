@@ -218,15 +218,15 @@ pub(crate) fn current_task() -> Option<TaskId> {
     CURRENT_TASK.with(|c| c.get())
 }
 
-/// the green task running on this thread and the lowest address of its stack
-/// mapping, where the guard page starts, or `None` when no task runs here.
-/// the stack overflow handler calls this from a signal, so it only reads a
-/// thread-local cell, the scheduler's `OnceLock` and the lock-free arena.
-#[cfg(not(any(pith_asan, pith_tsan)))]
-pub(crate) fn running_task_stack() -> Option<(TaskId, usize)> {
+/// the green task running on this thread and the `(bottom, top)` bounds of its
+/// stack mapping, or `None` when no task runs here. async-signal-safe: only
+/// reads a thread-local cell, the scheduler's `OnceLock` and the lock-free arena.
+pub(crate) fn running_task_stack_bounds() -> Option<(TaskId, usize, usize)> {
     let id = current_task()?;
     let block = SCHEDULER.get()?.sync.get(id)?;
-    Some((id, block.stack_bottom.load(AtomicOrdering::Relaxed)))
+    let bottom = block.stack_bottom.load(AtomicOrdering::Relaxed);
+    let top = block.stack_top.load(AtomicOrdering::Relaxed);
+    Some((id, bottom, top))
 }
 
 /// the size of every green task's stack, in bytes.

@@ -184,9 +184,7 @@ fn bytes_index_oob_fail(idx: i64, len: i64) -> ! {
 #[cold]
 #[inline(never)]
 fn invalid_bytes_handle_exit() -> ! {
-    eprintln!("pith runtime error: bytes indexing on invalid bytes handle");
-    // panic-guard: strict bytes indexing on an invalid handle is a program bug with no value to return.
-    std::process::exit(1)
+    runtime_fatal!("bytes indexing on invalid bytes handle");
 }
 
 #[inline(always)]

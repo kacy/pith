@@ -45,7 +45,7 @@ impl<'a> ParsedIr<'a> {
             let Some(&op) = parts.first() else {
                 continue;
             };
-            if op != "func" && op != "mark" {
+            if op != "func" && op != "mark" && op != "file" && op != "func_meta" && op != "loc" {
                 named_tokens.extend(parts.iter().skip(1).copied());
             }
             match op {
@@ -83,6 +83,9 @@ impl<'a> ParsedIr<'a> {
                     let Some(f) = cur.as_mut() else {
                         continue;
                     };
+                    if op == "loc" {
+                        continue;
+                    }
                     if op == "mark" {
                         if parts.len() >= 3 {
                             f.marked = true;

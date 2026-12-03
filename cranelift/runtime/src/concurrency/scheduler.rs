@@ -5,11 +5,12 @@
 //! there are two: os threads, one kernel thread per task, and green, M:N
 //! coroutines on a worker pool.
 //!
-//! green is the default on linux, because that is where the epoll reactor lives
-//! and where it is faster on every shape this repo measures. everywhere else the
-//! default is os threads: `netpoll_fallback` has no reactor, so a green task
-//! waiting on a socket would hold its worker for the whole wait. `PITH_GREEN`
-//! overrides the choice in either direction on any platform.
+//! green is the default on linux (epoll) and macos/bsds (kqueue), because that
+//! is where the reactor lives and where green threads yield socket waits
+//! without holding a worker. everywhere else the default is os threads:
+//! `netpoll_fallback` has no reactor, so a green task waiting on a socket would
+//! hold its worker for the whole wait. `PITH_GREEN` overrides the choice in
+//! either direction on any platform.
 
 use super::{green, task};
 use std::sync::OnceLock;
@@ -30,13 +31,20 @@ pub(crate) enum Backend {
 
 /// The backend used when `PITH_GREEN` says nothing.
 ///
-/// Linux gets green: the epoll reactor in `netpoll` yields socket waits, and
-/// dns resolution runs on a blocking pool, so the two things that used to hold a
-/// worker for an unbounded time no longer do. Other platforms compile
-/// `netpoll_fallback`, which has no reactor at all, so green there would turn
-/// every socket wait into a stalled worker.
+/// Linux (epoll) and macOS/BSDs (kqueue) get green: the reactor in `netpoll`
+/// yields socket/pipe/timer waits, and DNS resolution runs on a blocking pool,
+/// so the operations that used to hold a worker for an unbounded time no longer
+/// do. Other platforms compile `netpoll_fallback`, which has no reactor at all,
+/// so green there would turn every socket wait into a stalled worker.
 const fn platform_default() -> Backend {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )) {
         Backend::Green
     } else {
         Backend::OsThread
@@ -197,8 +205,15 @@ mod tests {
     }
 
     #[test]
-    fn platform_default_is_green_only_on_linux() {
-        if cfg!(target_os = "linux") {
+    fn platform_default_is_green_on_reactor_platforms() {
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+        )) {
             assert_eq!(platform_default(), Backend::Green);
         } else {
             assert_eq!(platform_default(), Backend::OsThread);

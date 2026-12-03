@@ -232,11 +232,12 @@ out of date, and a fix to it is welcome.
 
 ## Concurrency
 
-- **The green backend is the default on Linux only**. Spawned tasks run on an
-  M:N green scheduler with an epoll reactor. `PITH_GREEN=0` switches to one OS
-  thread per task. macOS and the BSDs default to OS threads because there is no
-  kqueue reactor yet. `PITH_GREEN=1` opts in there, but a green task waiting
-  on a socket blocks its whole worker.
+- **The green backend is the default on Linux, macOS, and BSDs**. Spawned
+  tasks run on an M:N green scheduler with a per-worker reactor (`epoll` on
+  Linux, `kqueue` on macOS and the BSDs). `PITH_GREEN=0` switches to one OS
+  thread per task. Other platforms fall back to OS threads because they have
+  no reactor yet (`PITH_GREEN=1` opts in there, but a green task waiting on a
+  socket blocks its whole worker).
 - **A call with no yield point holds its worker**. Sockets, DNS, file reads
   and writes, child processes and sleeps all park the task. The cheap
   filesystem calls (`exists`, `size`, `rename`, `mkdir`, removing one file) run

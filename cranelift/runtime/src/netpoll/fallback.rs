@@ -1,9 +1,10 @@
-//! stand-in for the epoll reactor on platforms without epoll (macOS, the BSDs).
+//! stand-in for the reactor on platforms without epoll or kqueue.
 //!
-//! the real reactor (`netpoll`) is built on `epoll` and `eventfd`, which are
-//! linux-only. this module presents the same entry points so `network/` and
-//! the green scheduler stay platform-agnostic; `lib.rs` picks one or the other
-//! at compile time.
+//! the real reactor (`netpoll`) uses `epoll` + `eventfd` on Linux and
+//! `kqueue` + `EVFILT_USER` on macOS and the BSDs. this module presents the
+//! same entry points so `network/` and the green scheduler stay
+//! platform-agnostic on other targets; `lib.rs` picks one or the other at
+//! compile time.
 //!
 //! the tradeoff: there is no reactor here, so a green task that waits on a
 //! socket blocks its worker OS thread on `poll` for the duration of the wait.
@@ -11,11 +12,9 @@
 //! and reads and writes still make progress), but a worker running several
 //! green tasks will stall the rest of them while one waits on i/o.
 //!
-//! that makes this good enough for local development on a mac and wrong for
-//! serving load, and it is why green is only the *default* backend on linux
-//! (see `concurrency::scheduler`). `PITH_GREEN=1` still turns it on here for
-//! anyone who wants it. the fix is a kqueue reactor behind these same
-//! functions; until then, ship green-thread workloads on linux.
+//! that is why green is only the *default* backend on platforms with an epoll
+//! or kqueue reactor (see `concurrency::scheduler`). `PITH_GREEN=1` still turns
+//! it on here for anyone who wants it.
 
 use crate::concurrency::green;
 use std::os::unix::io::RawFd;

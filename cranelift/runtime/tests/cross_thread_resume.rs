@@ -92,7 +92,7 @@ fn archive_resume_on_another_thread_sees_that_thread() {
     let exe = dir.join("probe");
     std::fs::write(&source, HARNESS).expect("write the harness");
 
-    let cc = std::env::var("CC").unwrap_or_else(|_| "gcc".to_string());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let compiled = Command::new(&cc)
         .arg("-o")
         .arg(&exe)

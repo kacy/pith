@@ -490,23 +490,24 @@ wake and a context switch. That is fine when tasks mostly compute, but a
 program built out of many small tasks that pass values to each other pays a
 kernel switch on every hop.
 
-The green backend addresses that, and on Linux it is what you get
-unless you ask otherwise. Tasks become coroutines that run on a small pool of
-worker threads (`available_parallelism()` by default, `PITH_GREEN_WORKERS=n`
+The green backend addresses that, and on Linux, macOS, and BSDs it is what you
+get unless you ask otherwise. Tasks become coroutines that run on a small pool
+of worker threads (`available_parallelism()` by default, `PITH_GREEN_WORKERS=n`
 to pin the count). Channel, mutex, waitgroup, semaphore, and await operations
 that would block yield to the scheduler instead of parking their worker, so a
 handoff between two tasks on the same worker is a userspace switch with no
-kernel involved. Socket I/O goes through epoll, with one poller per worker: a
-read or write that would block registers the socket with the poller of the
-worker it runs on, parks the task, and frees the worker to run something else,
-so the whole net stack (raw TCP, TLS, HTTP/2, gRPC) yields the same way
-without any code of its own. A worker that runs out of work parks in its own
-`epoll_wait`, so a socket becoming ready wakes the worker that owns the task
-directly, with no reactor thread in between. Sleeping parks there too: a
-`time.delay` from inside a task registers a timer on its worker's deadline
-heap instead of blocking the worker, so a task sleeping out a backoff, or a
-`select` idling between probes, costs nothing but its own time. Epoll is also
-why the default is Linux-only; see "Which backend to use".
+kernel involved. Socket and pipe I/O go through a per-worker reactor (`epoll` on
+Linux, `kqueue` on macOS and BSDs): a read or write that would block registers
+the descriptor with the poller of the worker it runs on, parks the task, and
+frees the worker to run something else, so the whole net stack (raw TCP, TLS,
+HTTP/2, gRPC) yields the same way without any code of its own. A worker that
+runs out of work parks in its own `epoll_wait` or `kevent`, so a socket
+becoming ready wakes the worker that owns the task directly, with no reactor
+thread in between. Sleeping parks there too: a `time.delay` from inside a task
+registers a timer on its worker's deadline heap instead of blocking the worker,
+so a task sleeping out a backoff, or a `select` idling between probes, costs
+nothing but its own time. See "Which backend to use" for platform defaults and
+tradeoffs.
 
 Where a task runs matters because the two cases cost very differently. When
 two tasks that talk to each other share a worker, each handoff is the
@@ -591,9 +592,9 @@ Nothing in your program changes. The same `spawn`, `Channel`, `Mutex`, and
 `await` run on either backend, and a correct program prints the same thing
 both ways. `PITH_GREEN` picks one explicitly: `1`, `on`, or `true` forces
 green, `0`, `off`, or `false` forces OS threads, and anything else, including
-leaving it unset, takes the platform default, which is green on Linux and OS
-threads everywhere else. Examples like `worker_pool.pith` run identically
-whichever way you set it:
+leaving it unset, takes the platform default, which is green on Linux, macOS,
+and BSDs and OS threads elsewhere. Examples like `worker_pool.pith` run
+identically whichever way you set it:
 
 ```
 pith run examples/worker_pool.pith
@@ -646,19 +647,14 @@ finished tasks on `await` or `detach` under the same policy.)
 
 ### Which backend to use
 
-On Linux, use the one you already have. Green is faster on every shape this
-repo measures, so it is the default there and you only reach for
-`PITH_GREEN=0` if one of the caveats below is your workload. Everywhere else
-the default is OS threads, and `PITH_GREEN=1` opts in.
+On Linux, macOS, and BSDs, use the default green backend. It uses `epoll` on
+Linux and `kqueue` on macOS and BSDs, so socket waits, pipe waits, and timers
+all yield without holding a worker, and you only reach for `PITH_GREEN=0` if
+one of the caveats below affects your workload. Platforms without an `epoll` or
+`kqueue` reactor default to OS threads, and `PITH_GREEN=1` opts in there (with
+the caveat that socket waits and sleeps block the worker OS thread).
 
-The reason for that split is the reactor. It is epoll and eventfd, so it is
-Linux-only; macOS and the BSDs compile a stand-in with no reactor at all, and a
-green task waiting on a socket there, or sleeping, blocks its worker for as
-long as the wait lasts. Green is still correct on those platforms and you can
-turn it on, but an
-I/O-heavy server on macOS wants OS threads until there is a kqueue sibling.
-
-The caveats that come with the Linux default all come from one fact: a green
+The caveats that come with the green default all come from one fact: a green
 worker runs many tasks, so anything that holds the worker holds all of them,
 where an OS thread would only cost the one task making the call.
 

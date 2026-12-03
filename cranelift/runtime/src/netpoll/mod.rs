@@ -101,30 +101,40 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering as AtomicOrder
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod epoll;
+#[cfg(target_os = "linux")]
+#[path = "epoll.rs"]
+mod backend;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+#[path = "kqueue.rs"]
+mod backend;
 mod registry;
 #[cfg(test)]
 mod tests;
 
-use epoll::{close_in, poll, register_io, RegisterOutcome};
-use registry::{register_timer, Inner, Interest, CLOSED, PENDING, READY, TIMED_OUT};
+use backend::{close_in, poll, register_io, SysPoller};
+use registry::{register_timer, Inner, Interest, RegisterOutcome, CLOSED, PENDING, READY, TIMED_OUT};
 
-/// one worker's poller: its epoll fd, the eventfd that wakes it, and its
-/// registry.
+/// one worker's poller: its OS reactor state (`epoll`+`eventfd` on Linux,
+/// `kqueue`+`EVFILT_USER` on macOS/BSD), park condvar, and waiter registry.
 struct Poller {
-    epfd: RawFd,
-    eventfd: RawFd,
+    sys: SysPoller,
     /// a `notify` the worker has not consumed yet. it outlives a notify that
     /// lands before the worker starts waiting, so none is lost, and a burst of
     /// notifies for one parked worker costs one wake.
     notified: AtomicBool,
     /// how the worker is waiting, so `notify` knows how to wake it: not at
-    /// all, on `park_cv`, or in `epoll_wait`.
+    /// all, on `park_cv`, or in the OS reactor (`epoll_wait` / `kevent`).
     mode: AtomicU8,
-    /// the futex park, for a worker with nothing registered with epoll. a
-    /// condvar wake is cheaper than an eventfd write and an epoll wakeup, and
-    /// the channel fan-out benchmark, which crosses workers on every message
-    /// and does no i/o, ran about a third slower with every park in epoll.
+    /// the futex park, for a worker with nothing registered with the reactor. a
+    /// condvar wake is cheaper than a kernel reactor wakeup, and the channel
+    /// fan-out benchmark, which crosses workers on every message and does no
+    /// i/o, ran about a third slower with every park in the reactor.
     park: Mutex<()>,
     park_cv: Condvar,
     /// the registry holds a waiter, a deadline or a timer, so a poll can find
@@ -136,10 +146,24 @@ struct Poller {
     inner: Mutex<Inner>,
 }
 
+impl Poller {
+    fn new() -> Self {
+        Poller {
+            sys: SysPoller::new(),
+            notified: AtomicBool::new(false),
+            mode: AtomicU8::new(WAIT_NONE),
+            park: Mutex::new(()),
+            park_cv: Condvar::new(),
+            busy: AtomicBool::new(false),
+            inner: Mutex::new(Inner::new()),
+        }
+    }
+}
+
 /// `Poller::mode` values.
 const WAIT_NONE: u8 = 0;
 const WAIT_FUTEX: u8 = 1;
-const WAIT_EPOLL: u8 = 2;
+const WAIT_REACTOR: u8 = 2;
 
 /// one poller per green worker, built with the worker pool, indexed like it.
 static POLLERS: OnceLock<Vec<Poller>> = OnceLock::new();
@@ -174,18 +198,8 @@ pub(crate) fn notify(index: usize) {
             let _g = crate::sync::lock(&poller.park);
             poller.park_cv.notify_one();
         }
-        WAIT_EPOLL => {
-            let one: u64 = 1;
-            // SAFETY: writing 8 bytes to our own eventfd; EAGAIN (counter
-            // saturated) is fine, since the worker will still see a pending
-            // readiness and wake.
-            unsafe {
-                libc::write(
-                    poller.eventfd,
-                    &one as *const u64 as *const libc::c_void,
-                    std::mem::size_of::<u64>(),
-                );
-            }
+        WAIT_REACTOR => {
+            poller.sys.wake();
         }
         _ => {}
     }
@@ -340,7 +354,7 @@ pub(crate) fn poll_ready(index: usize) -> bool {
 pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
     let poller = poller(index);
     let woke = if poller.busy.load(AtomicOrdering::SeqCst) {
-        poller.mode.store(WAIT_EPOLL, AtomicOrdering::SeqCst);
+        poller.mode.store(WAIT_REACTOR, AtomicOrdering::SeqCst);
         !poller.notified.load(AtomicOrdering::SeqCst) && poll(index, timeout)
     } else {
         let guard = crate::sync::lock(&poller.park);

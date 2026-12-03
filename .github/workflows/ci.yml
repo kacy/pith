@@ -336,3 +336,41 @@ jobs:
         run: |
           tooling/ci_install_valgrind.sh
           make memcheck-result-box
+
+  # macOS kqueue reactor and green-thread verification on Apple Silicon.
+  macos-green:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ensure timeout (coreutils) is available
+        run: |
+          if ! command -v timeout >/dev/null && ! command -v gtimeout >/dev/null; then
+            brew install coreutils
+          fi
+
+      - name: build
+        run: cargo build --release
+
+      - name: rust unit tests (kqueue netpoll, cross-thread resume, stack guard, backtrace)
+        run: cargo test --release --workspace --locked
+
+      - name: bootstrap ir_driver from seed
+        run: ./target/release/pith run examples/hello.pith >/dev/null
+
+      - name: green-thread runtime tests (kqueue)
+        run: make green-tests
+
+      - name: core network, process, concurrency, and backtrace cases under kqueue green default
+        run: |
+          ./target/release/pith run tests/cases/test_suite.pith
+          ./target/release/pith run tests/cases/test_process_command.pith
+          ./target/release/pith run tests/cases/test_http_request_bytes.pith
+          ./target/release/pith run tests/cases/test_backtrace_isolated.pith
+          ./target/release/pith run tests/cases/test_http_handler_backtrace.pith
+          ./target/release/pith run tests/cases/test_channel_runtime.pith
+          ./target/release/pith run tests/cases/test_concurrent_runtime.pith
+          ./target/release/pith run tests/cases/test_select_runtime.pith
+          ./target/release/pith run tests/cases/test_mutex_runtime.pith
+          PITH_GREEN=0 ./target/release/pith run tests/cases/test_backtrace_isolated.pith

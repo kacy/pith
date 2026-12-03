@@ -696,7 +696,8 @@ fn adopt_pool_slot() -> *mut PoolSlot {
 /// returns the block here. so that path stays behind a call the optimizer
 /// may not inline, where the address is computed and consumed on whichever
 /// thread is running, never hoisted above the destructor.
-#[inline]
+#[cfg_attr(not(target_os = "linux"), inline(never))]
+#[cfg_attr(target_os = "linux", inline)]
 pub(super) fn pool_slot() -> *mut PoolSlot {
     let cached = POOL_SLOT_FAST
         .try_with(|c| c.get())

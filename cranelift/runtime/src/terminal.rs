@@ -256,13 +256,23 @@ mod tests {
         (master, slave)
     }
 
-    /// the slave device path for a pty master. uses ptsname_r because
-    /// ptsname returns a static buffer that parallel tests overwrite.
+    /// the slave device path for a pty master. uses ptsname_r on Linux and a
+    /// mutex-serialized ptsname on macOS/BSDs where ptsname_r is unavailable.
+    #[cfg(target_os = "linux")]
     fn pty_name(master: i32) -> CString {
         let mut buf = [0 as libc::c_char; 128];
         let rc = unsafe { libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(rc, 0, "ptsname_r failed");
         unsafe { CStr::from_ptr(buf.as_ptr()) }.to_owned()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn pty_name(master: i32) -> CString {
+        static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = unsafe { libc::ptsname(master) };
+        assert!(!ptr.is_null(), "ptsname failed");
+        unsafe { CStr::from_ptr(ptr) }.to_owned()
     }
 
     fn close_pair(master: i32, slave: i32) {

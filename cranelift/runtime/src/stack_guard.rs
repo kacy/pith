@@ -263,9 +263,9 @@ fn install_alt_stack() -> Option<AltStack> {
     Some(AltStack { buffer })
 }
 
-/// Query `[low, high)` usable stack bounds of the calling OS thread.
+/// Query `(low, high, guard_size)` of the calling OS thread's stack.
 #[cfg(target_os = "linux")]
-fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
     // SAFETY: `pthread_attr_t` is an opaque C struct initialized by `pthread_getattr_np`.
     let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
     // SAFETY: `pthread_getattr_np` initializes `attr` for the calling thread.
@@ -274,9 +274,11 @@ fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
     }
     let mut addr: *mut libc::c_void = std::ptr::null_mut();
     let mut size = 0usize;
+    let mut guard = 0usize;
     // SAFETY: `attr` was initialized by `pthread_getattr_np` and is destroyed before returning.
     let ok = unsafe {
-        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0
+            && libc::pthread_attr_getguardsize(&attr, &mut guard) == 0;
         libc::pthread_attr_destroy(&mut attr);
         got
     };
@@ -285,11 +287,11 @@ fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
     }
     let low = addr as usize;
     let high = low.checked_add(size)?;
-    Some((low, high))
+    Some((low, high, guard))
 }
 
 #[cfg(target_os = "macos")]
-fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
     // SAFETY: both calls only read the calling thread's own attributes.
     let (top, size) = unsafe {
         let this = libc::pthread_self();
@@ -301,12 +303,17 @@ fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
     if size == 0 || top <= size {
         return None;
     }
-    Some((top - size, top))
+    Some((top - size, top, 0))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
+fn os_thread_stack_info() -> Option<(usize, usize, usize)> {
     None
+}
+
+/// Query `[low, high)` usable stack bounds of the calling OS thread.
+fn query_os_thread_stack_bounds() -> Option<(usize, usize)> {
+    os_thread_stack_info().map(|(low, high, _)| (low, high))
 }
 
 /// the range of addresses below this thread's stack whose fault means an
@@ -319,9 +326,9 @@ fn thread_guard_and_bounds() -> ((usize, usize), (usize, usize)) {
     if IS_MAIN.with(|m| m.get()) {
         return main_thread_guard_and_bounds(page);
     }
-    match thread_stack_info() {
+    match os_thread_stack_info() {
         Some((low, high, guard)) if low >= page && page > 0 => {
-            let guard_low = low.saturating_sub(guard.max(GUARD_SLACK)).max(page);
+            let guard_low = low.saturating_sub(guard.max(page).max(GUARD_SLACK)).max(page);
             let guard_range = match low.checked_add(page) {
                 Some(guard_high) if guard_low < guard_high => (guard_low, guard_high),
                 _ => (0, 0),
@@ -387,54 +394,6 @@ fn main_thread_guard_and_bounds(page: usize) -> ((usize, usize), (usize, usize))
         here.saturating_sub(64 * 1024 * 1024)
     };
     (guard, (low.max(page), high))
-}
-
-/// `(low, high, guard_size)` of this thread's stack.
-#[cfg(all(target_os = "linux", not(any(pith_asan, pith_tsan))))]
-fn thread_stack_info() -> Option<(usize, usize, usize)> {
-    // SAFETY: `pthread_attr_t` is an opaque C struct initialized by `pthread_getattr_np`.
-    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `pthread_getattr_np` initializes `attr` for the calling thread.
-    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), &mut attr) } != 0 {
-        return None;
-    }
-    let mut addr: *mut libc::c_void = std::ptr::null_mut();
-    let mut size = 0usize;
-    let mut guard = 0usize;
-    // SAFETY: `attr` was initialized by `pthread_getattr_np` and is destroyed before returning.
-    let ok = unsafe {
-        let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0
-            && libc::pthread_attr_getguardsize(&attr, &mut guard) == 0;
-        libc::pthread_attr_destroy(&mut attr);
-        got
-    };
-    if !ok || size == 0 {
-        return None;
-    }
-    let low = addr as usize;
-    let high = low.checked_add(size)?;
-    Some((low, high, guard))
-}
-
-#[cfg(all(target_os = "macos", not(any(pith_asan, pith_tsan))))]
-fn thread_stack_info() -> Option<(usize, usize, usize)> {
-    // SAFETY: both calls only read the calling thread's own attributes.
-    let (top, size) = unsafe {
-        let this = libc::pthread_self();
-        (
-            libc::pthread_get_stackaddr_np(this) as usize,
-            libc::pthread_get_stacksize_np(this),
-        )
-    };
-    if size == 0 || top <= size {
-        return None;
-    }
-    Some((top - size, top, PAGE_SIZE.load(Ordering::Relaxed)))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", pith_asan, pith_tsan)))]
-fn thread_stack_info() -> Option<(usize, usize, usize)> {
-    None
 }
 
 /// the SIGSEGV and SIGBUS handler. see the module comment for what it

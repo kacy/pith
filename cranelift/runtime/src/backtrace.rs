@@ -696,6 +696,21 @@ pub(crate) fn write_backtrace_raw(trace: &CapturedTrace) {
     sink.flush();
 }
 
+/// Capture and write the caller's live stack trace directly to `STDERR_FILENO`
+/// without heap allocations or locks (no-op when `PITH_BACKTRACE=0` or no
+/// symbol table is registered). Safe on OOM and fatal runtime exit paths.
+#[cold]
+#[inline(never)]
+pub(crate) fn write_current_raw() {
+    if !is_enabled() {
+        return;
+    }
+    let fp = current_fp();
+    let bounds = active_stack_bounds(true);
+    let trace = capture_frames(None, fp, bounds, 0);
+    write_backtrace_raw(&trace);
+}
+
 /// Format a captured trace into a heap `String` (for non-signal callers such
 /// as post-unwind isolated handler logging and `std.debug.backtrace`).
 pub(crate) fn format_trace(trace: &CapturedTrace) -> String {

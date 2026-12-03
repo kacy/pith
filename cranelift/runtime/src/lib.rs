@@ -52,6 +52,7 @@
 macro_rules! runtime_fatal {
     ($($arg:tt)*) => {{
         eprintln!("pith runtime error: {}", format_args!($($arg)*));
+        $crate::backtrace::write_current_raw();
         // panic-guard: the runtime's fatal-trap idiom; see the doc comment above.
         std::process::exit(1);
     }};

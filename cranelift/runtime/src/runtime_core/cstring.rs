@@ -96,11 +96,7 @@ pub(crate) fn cstring_len_valid(data_len: usize) -> bool {
 pub(super) fn cstring_alloc_size(data_len: usize) -> usize {
     match cstring_alloc_size_checked(data_len) {
         Some(size) => size,
-        None => {
-            eprintln!("pith runtime error: invalid allocation layout");
-            // panic-guard: requested string size exceeds the maximum valid allocation layout.
-            std::process::exit(1);
-        }
+        None => runtime_fatal!("invalid allocation layout"),
     }
 }
 

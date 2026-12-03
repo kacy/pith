@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cold]
 #[inline(never)]
 fn struct_invalid_layout_exit() -> ! {
-    eprintln!("pith runtime error: invalid allocation layout");
-    // panic-guard: struct byte size overflows usize.
-    std::process::exit(1);
+    runtime_fatal!("invalid allocation layout");
 }
 
 #[cold]
@@ -21,9 +19,7 @@ fn struct_alloc_cold(total: usize) -> *mut u8 {
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc_zeroed(layout) };
     if allocated.is_null() {
-        eprintln!("pith runtime error: allocation failed");
-        // panic-guard: out of memory.
-        std::process::exit(1);
+        runtime_fatal!("allocation failed");
     }
     allocated
 }

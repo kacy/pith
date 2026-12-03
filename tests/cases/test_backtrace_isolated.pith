@@ -1,4 +1,4 @@
-# Isolated failure stack traces (`isolate_call` + `last_error_backtrace`)
+# Isolated failure stack traces (`isolate_call` + `std.debug.last_error_backtrace`)
 # across OOB, SIGILL integer overflow, green tasks, and `std.debug.backtrace()`.
 import std.debug
 
@@ -28,7 +28,7 @@ fn leaf_ovf(xs: List[Int], a: Int, b: Int) -> Int:
 
 fn task_isolated(xs: List[Int]) -> String:
     err := isolate_call(fn() -> Int => mid_oob(xs))
-    bt := last_error_backtrace()
+    bt := debug.last_error_backtrace()
     if err == "" or not bt.contains("at leaf_oob ("):
         return "bad_task_bt"
     if not bt.contains("at mid_oob ("):
@@ -50,7 +50,7 @@ fn main():
 
     # 1. Isolated OOB captures trace up to the isolation boundary, never beyond it.
     err1 := isolate_call(fn() -> Int => mid_oob(xs))
-    bt1 := last_error_backtrace()
+    bt1 := debug.last_error_backtrace()
     print("oob_err_ok: {err1.starts_with(\"list index out of bounds: 9\")}")
     print("oob_has_leaf: {bt1.contains(\"at leaf_oob (tests/cases/test_backtrace_isolated.pith:11)\")}")
     print("oob_has_mid: {bt1.contains(\"at mid_oob (tests/cases/test_backtrace_isolated.pith:19)\")}")
@@ -59,14 +59,14 @@ fn main():
     # 2. Isolated SIGILL overflow captures trace with zero heap alloc in handler.
     big := 9223372036854775807
     err2 := isolate_call(fn() -> Int => leaf_ovf(xs, big, 1))
-    bt2 := last_error_backtrace()
+    bt2 := debug.last_error_backtrace()
     print("ovf_err_ok: {err2 == \"integer overflow\"}")
     print("ovf_has_leaf: {bt2.contains(\"at leaf_ovf (tests/cases/test_backtrace_isolated.pith:27)\")}")
     print("ovf_stops_at_isolate: {not bt2.contains(\"at main (\")}")
 
-    # 3. Succeeding isolate_call clears last_error_backtrace().
+    # 3. Succeeding isolate_call clears std.debug.last_error_backtrace().
     err3 := isolate_call(fn() -> Int => 42)
-    bt3 := last_error_backtrace()
+    bt3 := debug.last_error_backtrace()
     print("ok_clears: {err3 == \"\" and bt3 == \"\"}")
 
     # 4. Isolated failure inside a green task keeps its own task-local trace.

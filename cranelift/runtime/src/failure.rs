@@ -296,46 +296,44 @@ pub(crate) fn fail_static(message: &'static str) -> ! {
     fail_static_with_context(message, std::ptr::null())
 }
 
-/// Same as [`fail_static`], accepting an optional signal `ucontext_t` pointer
-/// so a `SIGILL` handler unwinds from the faulting instruction and frame.
+/// Capture the active stack trace for a runtime failure, starting from a
+/// signal `ucontext_t` when `ctx` is non-null or `fallback_fp` otherwise.
 #[cold]
 #[inline(never)]
-pub(crate) fn fail_static_with_context(message: &'static str, ctx: *const libc::c_void) -> ! {
-    let frame = head();
-    if frame.is_null() || !CATCHES {
-        write_stderr_raw(b"pith runtime error: ");
-        write_stderr_raw(message.as_bytes());
-        write_stderr_raw(b"\n");
-        if crate::backtrace::is_enabled() {
-            // SAFETY: `ctx` is either null or the kernel `ucontext_t` from `on_sigill`.
-            let (initial_pc, initial_fp) = match unsafe { crate::backtrace::extract_ucontext_pc_fp(ctx) }
-            {
-                Some((pc, fp)) => (Some(pc), fp),
-                None => (None, crate::backtrace::current_fp()),
-            };
-            let bounds = crate::backtrace::active_stack_bounds(ctx.is_null());
-            let trace = crate::backtrace::capture_frames(initial_pc, initial_fp, bounds, 0);
-            crate::backtrace::write_backtrace_raw(&trace);
-        }
-        // SAFETY: `_exit` is async-signal-safe and avoids atexit/stdio mutex deadlocks.
-        unsafe { libc::_exit(1) };
-    }
-    // SAFETY: a frame on the chain belongs to a `pith_isolate_call` that is
-    // still running below us on this same stack.
+unsafe fn capture_for_failure(
+    ctx: *const libc::c_void,
+    fallback_fp: usize,
+    stop_sp: usize,
+) -> crate::backtrace::CapturedTrace {
+    // SAFETY: `ctx` is either null or the kernel `ucontext_t` from `on_sigill`.
+    let (initial_pc, initial_fp) = match unsafe { crate::backtrace::extract_ucontext_pc_fp(ctx) } {
+        Some((pc, fp)) => (Some(pc), fp),
+        None => (None, fallback_fp),
+    };
+    let bounds = crate::backtrace::active_stack_bounds(ctx.is_null());
+    crate::backtrace::capture_frames(initial_pc, initial_fp, bounds, stop_sp)
+}
+
+/// Record `message` and an optional captured trace onto `frame`, then jump
+/// back to `isolate_enter`.
+#[cold]
+#[inline(never)]
+unsafe fn unwind_to_frame(
+    frame: *mut Frame,
+    message: Cow<'static, str>,
+    ctx: *const libc::c_void,
+    fallback_fp: usize,
+) -> ! {
+    // SAFETY: `frame` belongs to a live `pith_isolate_call` below us on this stack.
     unsafe {
-        (*frame).message = Some(Cow::Borrowed(message));
+        (*frame).message = Some(message);
         if crate::backtrace::is_enabled() {
-            let (initial_pc, initial_fp) = match crate::backtrace::extract_ucontext_pc_fp(ctx) {
-                Some((pc, fp)) => (Some(pc), fp),
-                None => (None, crate::backtrace::current_fp()),
-            };
             let stop_sp = if crate::backtrace::is_full() {
                 0
             } else {
                 (*frame).sp
             };
-            let bounds = crate::backtrace::active_stack_bounds(ctx.is_null());
-            let trace = crate::backtrace::capture_frames(initial_pc, initial_fp, bounds, stop_sp);
+            let trace = capture_for_failure(ctx, fallback_fp, stop_sp);
             (*frame).trace.write(trace);
             (*frame).has_trace = true;
         }
@@ -343,6 +341,30 @@ pub(crate) fn fail_static_with_context(message: &'static str, ctx: *const libc::
         __asan_handle_no_return();
         isolate_resume((*frame).sp)
     }
+}
+
+/// Same as [`fail_static`], accepting an optional signal `ucontext_t` pointer
+/// so a `SIGILL` handler unwinds from the faulting instruction and frame.
+#[cold]
+#[inline(never)]
+pub(crate) fn fail_static_with_context(message: &'static str, ctx: *const libc::c_void) -> ! {
+    let frame = head();
+    let fp = crate::backtrace::current_fp();
+    if frame.is_null() || !CATCHES {
+        write_stderr_raw(b"pith runtime error: ");
+        write_stderr_raw(message.as_bytes());
+        write_stderr_raw(b"\n");
+        if crate::backtrace::is_enabled() {
+            // SAFETY: `ctx` is either null or the kernel `ucontext_t` from `on_sigill`.
+            let trace = unsafe { capture_for_failure(ctx, fp, 0) };
+            crate::backtrace::write_backtrace_raw(&trace);
+        }
+        // SAFETY: `_exit` is async-signal-safe and avoids atexit/stdio mutex deadlocks.
+        unsafe { libc::_exit(1) };
+    }
+    // SAFETY: a frame on the chain belongs to a `pith_isolate_call` that is
+    // still running below us on this same stack.
+    unsafe { unwind_to_frame(frame, Cow::Borrowed(message), ctx, fp) }
 }
 
 /// Stop at a runtime error: unwind to the innermost catch frame with
@@ -357,8 +379,8 @@ pub(crate) fn fail(message: String) -> ! {
     if frame.is_null() || !CATCHES {
         eprintln!("pith runtime error: {message}");
         if crate::backtrace::is_enabled() {
-            let bounds = crate::backtrace::active_stack_bounds(true);
-            let trace = crate::backtrace::capture_frames(None, fp, bounds, 0);
+            // SAFETY: null `ctx` captures from `fp`.
+            let trace = unsafe { capture_for_failure(std::ptr::null(), fp, 0) };
             crate::backtrace::write_backtrace_raw(&trace);
         }
         // panic-guard: a runtime error outside an isolated call stops the program.
@@ -366,23 +388,7 @@ pub(crate) fn fail(message: String) -> ! {
     }
     // SAFETY: a frame on the chain belongs to a `pith_isolate_call` that is
     // still running below us on this same stack.
-    unsafe {
-        (*frame).message = Some(Cow::Owned(message));
-        if crate::backtrace::is_enabled() {
-            let stop_sp = if crate::backtrace::is_full() {
-                0
-            } else {
-                (*frame).sp
-            };
-            let bounds = crate::backtrace::active_stack_bounds(true);
-            let trace = crate::backtrace::capture_frames(None, fp, bounds, stop_sp);
-            (*frame).trace.write(trace);
-            (*frame).has_trace = true;
-        }
-        #[cfg(pith_asan)]
-        __asan_handle_no_return();
-        isolate_resume((*frame).sp)
-    }
+    unsafe { unwind_to_frame(frame, Cow::Owned(message), std::ptr::null(), fp) }
 }
 
 #[cfg(pith_asan)]

@@ -226,7 +226,7 @@ the pattern that matched is not known at the point of the failure; the path
 is. By default, the stack trace stops at the `isolate_call` boundary; setting
 `PITH_BACKTRACE=full` walks past it, and `PITH_BACKTRACE=0` omits the trace.
 Stack traces are written only to stderr (or read by server code via
-`last_error_backtrace()`) and are never included in HTTP or gRPC response
+`std.debug.last_error_backtrace()`) and are never included in HTTP or gRPC response
 bodies. On `SIGILL` integer overflows inside a handler, raw return addresses
 are captured into the catch frame on the stack with no heap allocation and
 symbolized only after `isolate_resume` returns to normal execution.

@@ -597,57 +597,10 @@ fn emit_symtab_data(
         None
     };
 
-    let lines_data_id = if line_total > 0 {
-        let id = codegen
-            .module
-            .declare_data("__pith_linetab", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(format!("linetab declare: {e}")))?;
-        let mut dd = DataDescription::new();
-        dd.set_align(4);
-        dd.define(line_buf.into_boxed_slice());
-        codegen
-            .module
-            .define_data(id, &dd)
-            .map_err(|e| CompileError::ModuleError(format!("linetab define: {e}")))?;
-        Some(id)
-    } else {
-        None
-    };
-
-    let files_data_id = if !files.is_empty() {
-        let id = codegen
-            .module
-            .declare_data("__pith_filetab", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(format!("filetab declare: {e}")))?;
-        let mut dd = DataDescription::new();
-        dd.set_align(4);
-        dd.define(file_buf.into_boxed_slice());
-        codegen
-            .module
-            .define_data(id, &dd)
-            .map_err(|e| CompileError::ModuleError(format!("filetab define: {e}")))?;
-        Some(id)
-    } else {
-        None
-    };
-
+    let lines_data_id = define_ro_table(codegen, "__pith_linetab", 4, line_buf)?;
+    let files_data_id = define_ro_table(codegen, "__pith_filetab", 4, file_buf)?;
     let strs_len = strtab.len();
-    let strs_data_id = if strs_len > 0 {
-        let id = codegen
-            .module
-            .declare_data("__pith_strtab", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(format!("strtab declare: {e}")))?;
-        let mut dd = DataDescription::new();
-        dd.set_align(1);
-        dd.define(strtab.into_boxed_slice());
-        codegen
-            .module
-            .define_data(id, &dd)
-            .map_err(|e| CompileError::ModuleError(format!("strtab define: {e}")))?;
-        Some(id)
-    } else {
-        None
-    };
+    let strs_data_id = define_ro_table(codegen, "__pith_strtab", 1, strtab)?;
 
     // SymtabDesc (8 * 8 = 64 bytes, align 8)
     let mut desc_buf = vec![0u8; 64];
@@ -658,27 +611,45 @@ fn emit_symtab_data(
     let mut desc_dd = DataDescription::new();
     desc_dd.set_align(8);
     desc_dd.define(desc_buf.into_boxed_slice());
-    if let Some(id) = syms_data_id {
-        let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
-        desc_dd.write_data_addr(0, gv, 0);
-    }
-    if let Some(id) = lines_data_id {
-        let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
-        desc_dd.write_data_addr(16, gv, 0);
-    }
-    if let Some(id) = files_data_id {
-        let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
-        desc_dd.write_data_addr(32, gv, 0);
-    }
-    if let Some(id) = strs_data_id {
-        let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
-        desc_dd.write_data_addr(48, gv, 0);
+    for (offset, maybe_id) in [
+        (0u32, syms_data_id),
+        (16, lines_data_id),
+        (32, files_data_id),
+        (48, strs_data_id),
+    ] {
+        if let Some(id) = maybe_id {
+            let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
+            desc_dd.write_data_addr(offset, gv, 0);
+        }
     }
     codegen
         .module
         .define_data(desc_id, &desc_dd)
         .map_err(|e| CompileError::ModuleError(format!("symtab desc define: {e}")))?;
     Ok(())
+}
+
+fn define_ro_table(
+    codegen: &mut CodeGen,
+    name: &str,
+    align: u64,
+    bytes: Vec<u8>,
+) -> Result<Option<DataId>, CompileError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let id = codegen
+        .module
+        .declare_data(name, Linkage::Local, false, false)
+        .map_err(|e| CompileError::ModuleError(format!("{name} declare: {e}")))?;
+    let mut dd = DataDescription::new();
+    dd.set_align(align);
+    dd.define(bytes.into_boxed_slice());
+    codegen
+        .module
+        .define_data(id, &dd)
+        .map_err(|e| CompileError::ModuleError(format!("{name} define: {e}")))?;
+    Ok(Some(id))
 }
 
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow

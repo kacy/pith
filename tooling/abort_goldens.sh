@@ -162,8 +162,8 @@ if [ "$UPDATE" != "1" ]; then
   check_pattern "backtrace_http_handler_stderr" 0 "$http_st" "$http_stderr" \
     "pith runtime error in GET /boom:" \
     "stack trace:" \
-    "at handler_boom (tests/cases/test_http_handler_backtrace.pith:13)" \
-    "at failing_handler (tests/cases/test_http_handler_backtrace.pith:17)"
+    "at handler_boom (tests/cases/test_http_handler_backtrace.pith:14)" \
+    "at failing_handler (tests/cases/test_http_handler_backtrace.pith:18)"
 fi
 
 echo "$pass passed, $fail failed"

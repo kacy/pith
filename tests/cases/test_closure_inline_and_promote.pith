@@ -1,0 +1,83 @@
+# Regression test for closure factory & higher-order combinator inlining,
+# non-escaping stack promotion, devirtualization, by-value capture preservation,
+# overlapping loop instances, counted captures, and escaping closures.
+
+fn make_adder(base: Int) -> fn(Int) -> Int:
+    return fn(x: Int) => base + x
+
+fn make_scaler(factor: Int) -> fn(Int) -> Int:
+    return fn(x: Int) => x * factor
+
+fn apply_twice(f: fn(Int) -> Int, x: Int) -> Int:
+    return f(f(x))
+
+fn compose_apply(f: fn(Int) -> Int, g: fn(Int) -> Int, x: Int) -> Int:
+    return f(g(x))
+
+fn make_prefixer(tag: String) -> fn(String) -> String:
+    return fn(s: String) => tag + ":" + s
+
+fn test_loop_factories() -> Int:
+    mut total := 0
+    mut i := 0
+    while i < 100:
+        add := make_adder(i)
+        mul := make_scaler(i % 5 + 1)
+        mut j := 0
+        while j < 4:
+            total = total + add(j) + apply_twice(add, j) + compose_apply(add, mul, j)
+            j = j + 1
+        i = i + 1
+    return total
+
+fn test_capture_by_value_after_mutation() -> Int:
+    mut k := 10
+    f := make_adder(k)
+    k = 999
+    return f(5) + apply_twice(f, 5)
+
+fn test_overlapping_loop_instances() -> Int:
+    mut prev := make_adder(100)
+    mut sum := 0
+    mut i := 1
+    while i <= 5:
+        cur := make_adder(i)
+        sum = sum + prev(0) + cur(0)
+        prev = cur
+        i = i + 1
+    return sum
+
+fn test_counted_capture_factory() -> String:
+    mut acc := ""
+    mut i := 0
+    while i < 4:
+        tag := "k" + i.to_string()
+        pfx := make_prefixer(tag)
+        if i > 0:
+            acc = acc + ","
+        acc = acc + pfx("v")
+        i = i + 1
+    return acc
+
+fn test_escaping_list_and_branch() -> Int:
+    mut fns: List[fn(Int) -> Int] := []
+    mut i := 1
+    while i <= 4:
+        fns.push(make_adder(i * 10))
+        i = i + 1
+    mut sum := 0
+    for f in fns:
+        sum = sum + apply_twice(f, 1)
+
+    mut g := make_adder(1)
+    if sum > 0:
+        g = make_scaler(3)
+    return sum + g(7)
+
+fn main() -> Int:
+    print("loop={test_loop_factories()}")
+    print("mut={test_capture_by_value_after_mutation()}")
+    print("overlap={test_overlapping_loop_instances()}")
+    print("counted={test_counted_capture_factory()}")
+    print("escape={test_escaping_list_and_branch()}")
+    return 0

@@ -10,6 +10,7 @@ use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
 };
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
+use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
 use super::passes::scans::detect_bits_wrapper;
 use super::passes::string_fusion::{fuse_concat_chains, fuse_int_parts, fuse_self_appends};
 use super::post_passes::{loop_hoist, stack_slot_elim};
@@ -347,6 +348,11 @@ pub fn compile_from_ir_with_options(
             bits_aliases.entry(function.name.to_string()).or_insert(op);
         }
     }
+    let closure_opt_ctx = if options.inline_small_fns && fast_paths {
+        build_closure_opt_ctx(&functions, &declared_funcs, &global_data, &struct_names)
+    } else {
+        ClosureOptCtx::empty()
+    };
 
     let module_ctx = ModuleCtx {
         runtime_funcs,
@@ -407,6 +413,19 @@ pub fn compile_from_ir_with_options(
             continue;
         }
         compiled_funcs.insert(func_name.clone());
+        let closure_opt = optimize_closures(
+            &body_lines,
+            &func_name,
+            param_names,
+            &closure_opt_ctx,
+            &declared_funcs,
+            &global_data,
+            &struct_names,
+        );
+        let body_lines: Vec<&str> = match &closure_opt {
+            Some(lines) => lines.iter().map(String::as_str).collect(),
+            None => body_lines,
+        };
         // Pre-lowering fusion order MUST stay:
         // fuse_concat_chains -> fuse_self_appends -> fuse_int_parts.
         let fused = fuse_concat_chains(&body_lines, param_names, &declared_funcs, &global_data);
@@ -898,8 +917,11 @@ fn define_with_inlining(
                 }
             }
         }
-        // after inlining, eliminate dead header/env stores on non-escaping
-        // stack closures/tuples and hoist loop-invariant list header reads
+        // after inlining, collapse straight-line single-predecessor jump chains
+        // left by Cranelift's inliner, eliminate dead header/env stores on
+        // non-escaping stack closures/tuples, and hoist loop-invariant list
+        // header reads
+        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
         loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;

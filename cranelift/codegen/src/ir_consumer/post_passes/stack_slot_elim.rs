@@ -43,6 +43,83 @@ fn ranges_overlap(a_off: i32, a_len: u32, b_off: i32, b_len: u32) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+/// Merge straight-line single-predecessor `jump B(args...)` blocks created by
+/// Cranelift's inliner back into their predecessor block so e-graph CSE and
+/// register allocation see one contiguous loop body instead of a chain of
+/// pass-through blocks.
+pub(crate) fn merge_single_pred_jumps(func: &mut Function) {
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let mut pred_edges: HashMap<Block, usize> = HashMap::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let dests = func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+            for dest in dests {
+                let target = dest.block(&func.dfg.value_lists);
+                *pred_edges.entry(target).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut merged_any = false;
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    for a in blocks {
+        if !func.layout.is_block_inserted(a) {
+            continue;
+        }
+        loop {
+            let Some(term) = func.layout.last_inst(a) else {
+                break;
+            };
+            let InstructionData::Jump {
+                opcode: Opcode::Jump,
+                destination,
+            } = func.dfg.insts[term]
+            else {
+                break;
+            };
+            let b = destination.block(&func.dfg.value_lists);
+            if b == a || b == entry || !func.layout.is_block_inserted(b) {
+                break;
+            }
+            if pred_edges.get(&b).copied() != Some(1) {
+                break;
+            }
+            let args: Option<Vec<Value>> = destination
+                .args(&func.dfg.value_lists)
+                .map(|arg| arg.as_value().map(|v| func.dfg.resolve_aliases(v)))
+                .collect();
+            let Some(args) = args else {
+                break;
+            };
+            let params: Vec<Value> = func.dfg.block_params(b).to_vec();
+            if params.len() != args.len() {
+                break;
+            }
+            if params.iter().zip(&args).any(|(p, a_val)| p == a_val) {
+                break;
+            }
+
+            func.layout.remove_inst(term);
+            for (p, a_val) in params.into_iter().zip(args) {
+                func.dfg.remove_block_param(p);
+                func.dfg.change_to_alias(p, a_val);
+            }
+            while let Some(inst) = func.layout.first_inst(b) {
+                func.layout.remove_inst(inst);
+                func.layout.append_inst(inst, a);
+            }
+            func.layout.remove_block(b);
+            merged_any = true;
+        }
+    }
+    if merged_any {
+        func.dfg.resolve_all_aliases();
+    }
+}
+
 /// Forward same-block stores to loads and eliminate unread stores on stack
 /// slots whose addresses never escape this function.
 pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
@@ -52,6 +129,7 @@ pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
     func.dfg.resolve_all_aliases();
 
     let mut addr_slot: HashMap<Value, StackSlot> = HashMap::new();
+    let mut addr_def_block: HashMap<Value, Block> = HashMap::new();
     let mut addr_insts: HashMap<StackSlot, Vec<Inst>> = HashMap::new();
     let mut escaped: HashSet<StackSlot> = HashSet::new();
 
@@ -66,6 +144,7 @@ pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
                     let results = func.dfg.inst_results(inst);
                     if i32::from(offset) == 0 && results.len() == 1 {
                         addr_slot.insert(results[0], stack_slot);
+                        addr_def_block.insert(results[0], block);
                         addr_insts.entry(stack_slot).or_default().push(inst);
                     } else {
                         escaped.insert(stack_slot);
@@ -84,9 +163,18 @@ pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
         return;
     }
 
-    // Escape scan: any slot whose address is passed to a call, branch/jump
-    // block parameter, return, arithmetic, or stored as a value into memory
-    // is marked escaped and left untouched.
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+
+    // Fold trivial / loop-invariant block parameters whose sole non-self
+    // incoming value is a dominating `StackAddr` (e.g., Cranelift's SSA builder
+    // threads a stack-closure address created before a loop through the loop
+    // header's block parameters when blocks are sealed at function end).
+    fold_trivial_stack_addr_block_params(func, &domtree, &addr_slot, &addr_def_block);
+
+    // Escape scan: any slot whose address is passed to a call, non-trivial
+    // branch/jump block parameter, return, arithmetic, or stored as a value
+    // into memory is marked escaped and left untouched.
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             let dests = func.dfg.insts[inst]
@@ -170,8 +258,6 @@ pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
     // created by Cranelift's inliner when inlining a lambda body right after
     // its `pith_closure_set_env` stores). Because the slot's address never
     // escapes, no call or other pointer can alias it.
-    let cfg = ControlFlowGraph::with_function(func);
-    let domtree = DominatorTree::with_function(func, &cfg);
     let rpo: Vec<Block> = domtree.cfg_rpo().copied().collect();
     type StoreMap = HashMap<(StackSlot, i32, u32), (Value, Type)>;
     let mut exit_stores: HashMap<Block, StoreMap> = HashMap::new();
@@ -396,6 +482,132 @@ pub(crate) fn elim_dead_stack_slots(func: &mut Function) {
     }
 }
 
+/// Replace any non-entry block parameter whose every non-self incoming argument
+/// is the same dominating `StackAddr` value, removing the redundant parameter
+/// and its corresponding branch arguments across all predecessors.
+fn fold_trivial_stack_addr_block_params(
+    func: &mut Function,
+    domtree: &DominatorTree,
+    addr_slot: &HashMap<Value, StackSlot>,
+    addr_def_block: &HashMap<Value, Block>,
+) {
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    loop {
+        let mut incoming_insts: HashMap<Block, Vec<Inst>> = HashMap::new();
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                let dests = func.dfg.insts[inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                for dest in dests {
+                    let target = dest.block(&func.dfg.value_lists);
+                    let list = incoming_insts.entry(target).or_default();
+                    if list.last().copied() != Some(inst) {
+                        list.push(inst);
+                    }
+                }
+            }
+        }
+
+        let mut changed = false;
+        let blocks: Vec<Block> = func.layout.blocks().collect();
+        for block in blocks {
+            if block == entry || !domtree.is_reachable(block) {
+                continue;
+            }
+            let num_params = func.dfg.num_block_params(block);
+            if num_params == 0 {
+                continue;
+            }
+            let Some(pred_insts) = incoming_insts.get(&block) else {
+                continue;
+            };
+            if pred_insts.is_empty() {
+                continue;
+            }
+
+            // Walk indices in reverse so removing a parameter does not shift
+            // lower indices on the same block.
+            for ix in (0..num_params).rev() {
+                let bp = func.dfg.block_params(block)[ix];
+                let mut sole_src: Option<Value> = None;
+                let mut uniform = true;
+                for &pinst in pred_insts {
+                    let dests = func.dfg.insts[pinst]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    for dest in dests {
+                        if dest.block(&func.dfg.value_lists) != block {
+                            continue;
+                        }
+                        let Some(arg_val) = dest
+                            .args(&func.dfg.value_lists)
+                            .nth(ix)
+                            .and_then(|a| a.as_value())
+                        else {
+                            uniform = false;
+                            break;
+                        };
+                        let resolved = func.dfg.resolve_aliases(arg_val);
+                        if resolved == bp {
+                            continue;
+                        }
+                        match sole_src {
+                            None => sole_src = Some(resolved),
+                            Some(prev) if prev == resolved => {}
+                            Some(_) => {
+                                uniform = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !uniform {
+                        break;
+                    }
+                }
+                if !uniform {
+                    continue;
+                }
+                let Some(src) = sole_src else {
+                    continue;
+                };
+                if !addr_slot.contains_key(&src) {
+                    continue;
+                }
+                let Some(&src_block) = addr_def_block.get(&src) else {
+                    continue;
+                };
+                if !domtree.dominates(src_block, block, &func.layout) {
+                    continue;
+                }
+
+                // Remove argument `ix` from every predecessor edge targeting `block`.
+                let dfg = &mut func.dfg;
+                for &pinst in pred_insts {
+                    let dests = dfg.insts[pinst].branch_destination_mut(
+                        &mut dfg.jump_tables,
+                        &mut dfg.exception_tables,
+                    );
+                    for dest in dests {
+                        if dest.block(&dfg.value_lists) == block {
+                            dest.remove(ix, &mut dfg.value_lists);
+                        }
+                    }
+                }
+                dfg.remove_block_param(bp);
+                dfg.change_to_alias(bp, src);
+                changed = true;
+            }
+        }
+
+        if changed {
+            func.dfg.resolve_all_aliases();
+        } else {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +671,7 @@ mod tests {
     fn preserves_escaped_stack_slot_passed_as_branch_arg() {
         let mut sig = Signature::new(isa::CallConv::SystemV);
         sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         let mut func = Function::with_name_signature(
             cranelift::codegen::ir::UserFuncName::user(0, 1),
@@ -468,19 +681,28 @@ mod tests {
         {
             let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
             let entry = b.create_block();
+            let left = b.create_block();
+            let right = b.create_block();
             let next = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.append_block_param(next, types::I64);
             b.switch_to_block(entry);
-            let x = b.block_params(entry)[0];
+            let cond = b.block_params(entry)[0];
+            let other_ptr = b.block_params(entry)[1];
             let ss = b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 32,
                 3,
             ));
             let addr = b.ins().stack_addr(types::I64, ss, 0);
-            b.ins().store(MemFlags::trusted(), x, addr, 0);
-            b.ins().jump(next, &[cranelift::codegen::ir::BlockArg::Value(addr)]);
+            b.ins().store(MemFlags::trusted(), cond, addr, 0);
+            b.ins().brif(cond, left, &[], right, &[]);
+            b.switch_to_block(left);
+            b.ins()
+                .jump(next, &[cranelift::codegen::ir::BlockArg::Value(addr)]);
+            b.switch_to_block(right);
+            b.ins()
+                .jump(next, &[cranelift::codegen::ir::BlockArg::Value(other_ptr)]);
             b.switch_to_block(next);
             let p = b.block_params(next)[0];
             let v = b.ins().load(types::I64, MemFlags::trusted(), p, 0);
@@ -491,5 +713,109 @@ mod tests {
         elim_dead_stack_slots(&mut func);
         assert_eq!(count_op(&func, Opcode::Store), 1);
         assert_eq!(count_op(&func, Opcode::Load), 1);
+    }
+
+    #[test]
+    fn folds_trivial_loop_invariant_stack_addr_block_param() {
+        let mut sig = Signature::new(isa::CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(
+            cranelift::codegen::ir::UserFuncName::user(0, 2),
+            sig,
+        );
+        let mut fb_ctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
+            let entry = b.create_block();
+            let loop_hdr = b.create_block();
+            let loop_body = b.create_block();
+            let exit = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.append_block_param(loop_hdr, types::I64);
+            b.append_block_param(loop_hdr, types::I64);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            let ss = b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                64,
+                3,
+            ));
+            let addr = b.ins().stack_addr(types::I64, ss, 0);
+            let magic = b.ins().iconst(types::I32, 0x5043_4c53);
+            b.ins().store(MemFlags::trusted(), magic, addr, 0);
+            b.ins().store(MemFlags::new(), x, addr, 24);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().jump(
+                loop_hdr,
+                &[
+                    cranelift::codegen::ir::BlockArg::Value(zero),
+                    cranelift::codegen::ir::BlockArg::Value(addr),
+                ],
+            );
+            b.switch_to_block(loop_hdr);
+            let acc = b.block_params(loop_hdr)[0];
+            let hdr_addr = b.block_params(loop_hdr)[1];
+            let cmp = b.ins().icmp_imm(IntCC::SignedLessThan, acc, 8);
+            b.ins().brif(cmp, loop_body, &[], exit, &[]);
+            b.switch_to_block(loop_body);
+            let cap = b.ins().load(types::I64, MemFlags::new(), hdr_addr, 24);
+            let next_acc = b.ins().iadd(acc, cap);
+            b.ins().jump(
+                loop_hdr,
+                &[
+                    cranelift::codegen::ir::BlockArg::Value(next_acc),
+                    cranelift::codegen::ir::BlockArg::Value(hdr_addr),
+                ],
+            );
+            b.switch_to_block(exit);
+            b.ins().return_(&[acc]);
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        elim_dead_stack_slots(&mut func);
+        assert_eq!(count_op(&func, Opcode::Store), 0);
+        assert_eq!(count_op(&func, Opcode::Load), 0);
+        assert_eq!(count_op(&func, Opcode::StackAddr), 0);
+    }
+
+    #[test]
+    fn merges_single_predecessor_jump_chain_with_block_params() {
+        let mut sig = Signature::new(isa::CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(
+            cranelift::codegen::ir::UserFuncName::user(0, 3),
+            sig,
+        );
+        let mut fb_ctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
+            let entry = b.create_block();
+            let mid = b.create_block();
+            let tail = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.append_block_param(mid, types::I64);
+            b.append_block_param(tail, types::I64);
+            b.switch_to_block(entry);
+            let x = b.block_params(entry)[0];
+            let a = b.ins().iadd_imm(x, 1);
+            b.ins()
+                .jump(mid, &[cranelift::codegen::ir::BlockArg::Value(a)]);
+            b.switch_to_block(mid);
+            let p1 = b.block_params(mid)[0];
+            let c = b.ins().iadd_imm(p1, 2);
+            b.ins()
+                .jump(tail, &[cranelift::codegen::ir::BlockArg::Value(c)]);
+            b.switch_to_block(tail);
+            let p2 = b.block_params(tail)[0];
+            b.ins().return_(&[p2]);
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        assert_eq!(func.layout.blocks().count(), 3);
+        merge_single_pred_jumps(&mut func);
+        assert_eq!(func.layout.blocks().count(), 1);
+        assert_eq!(count_op(&func, Opcode::Jump), 0);
     }
 }

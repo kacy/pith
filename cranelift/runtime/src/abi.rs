@@ -71,8 +71,9 @@
 //!
 //! # Non-Function Linker Contract
 //!
-//! - `PITH_PREEMPT_REQUESTED: AtomicU8` (`concurrency::green::preempt`): polled
-//!   at loop back-edges by generated code when green preemption is enabled.
+//! - `PITH_PREEMPT_REQUESTED: AtomicU32` (`concurrency::green::preempt`): polled
+//!   at loop back-edges by generated code when green preemption is enabled. Low
+//!   31 bits count armed workers; bit 31 is reserved for cycle-GC STW stops.
 //! - `PITH_RUNTIME_SWITCHES: AtomicU8` (`switches`): settled once before `main`;
 //!   read by generated inline struct retain/release fast paths to verify
 //!   `LOCAL_COUNTS` is enabled and no diagnostic/GC hook is active.

@@ -180,14 +180,18 @@ pub(super) fn run_task(id: TaskId) {
     let worker_index = current_worker();
     if let Some(w) = worker_index {
         let worker = &scheduler().workers[w];
-        worker
-            .running_since
-            .store(PREEMPT_EPOCH.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
-        worker
-            .running_task
-            .store(id + 1, AtomicOrdering::Relaxed);
         let resumes = worker.resumes.load(AtomicOrdering::Relaxed);
         worker.resumes.store(resumes + 1, AtomicOrdering::Relaxed);
+        worker.running_since.store(
+            PREEMPT_EPOCH.load(AtomicOrdering::Relaxed),
+            AtomicOrdering::Relaxed,
+        );
+        // release pairs with the monitor's acquire load of `running_task`, so
+        // any non-zero observation also sees the matching `resumes` and
+        // `running_since` for this resume.
+        worker
+            .running_task
+            .store(id + 1, AtomicOrdering::Release);
     }
 
     // the SAFETY argument for the transmute-and-call lives inside the
@@ -210,11 +214,14 @@ pub(super) fn run_task(id: TaskId) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coro.0.resume(())));
     block.fiber.back(resume);
 
-    // no task running on this worker until it picks up the next one.
+    // no task running on this worker until it picks up the next one. clear any
+    // armed preemption request for this worker immediately (one relaxed/acquire
+    // byte load on the common un-armed path) so a task that parked or returned
+    // right as the monitor armed it drops the doorbell right away.
     if let Some(w) = worker_index {
-        scheduler().workers[w]
-            .running_task
-            .store(0, AtomicOrdering::Relaxed);
+        let worker = &scheduler().workers[w];
+        worker.running_task.store(0, AtomicOrdering::Release);
+        clear_worker_preempt(worker);
     }
 
     swap_task_identity(prev_task, prev_tls);

@@ -151,6 +151,104 @@ fn maybe_yield_parks_and_requeues_on_owner() {
     set_current_worker(None);
 }
 
+#[test]
+fn arm_and_clear_worker_preempt_updates_doorbell_and_preserves_gc_bit() {
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let worker = &scheduler().workers[0];
+    clear_worker_preempt(worker);
+    clear_gc_preempt();
+    PITH_PREEMPT_REQUESTED.store(0, AtomicOrdering::SeqCst);
+
+    // Simulate worker 0 running a task at resumes = 7.
+    worker.resumes.store(7, AtomicOrdering::SeqCst);
+    worker.running_task.store(1, AtomicOrdering::SeqCst);
+
+    // Arming increments doorbell once; re-arming is idempotent.
+    arm_worker_preempt(worker, 7);
+    assert_eq!(worker.preempt_state.load(AtomicOrdering::SeqCst), PREEMPT_ARMED);
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 1);
+    arm_worker_preempt(worker, 7);
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 1);
+
+    // Raising GC bit touches bit 31 only; clearing the worker drops low bits to 0
+    // while keeping bit 31 intact.
+    set_gc_preempt();
+    assert_eq!(
+        PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst),
+        PREEMPT_GC_STOP_BIT | 1
+    );
+    clear_worker_preempt(worker);
+    assert_eq!(worker.preempt_state.load(AtomicOrdering::SeqCst), PREEMPT_IDLE);
+    assert_eq!(
+        PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst),
+        PREEMPT_GC_STOP_BIT
+    );
+
+    // Re-arm worker while GC bit is set, then clear GC bit: worker count stays 1.
+    arm_worker_preempt(worker, 7);
+    clear_gc_preempt();
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 1);
+    clear_worker_preempt(worker);
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 0);
+
+    // Stale resumes count rolls back immediately without leaving doorbell raised.
+    arm_worker_preempt(worker, 6);
+    assert_eq!(worker.preempt_state.load(AtomicOrdering::SeqCst), PREEMPT_IDLE);
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 0);
+
+    // Idle worker (`running_task == 0`) also rolls back immediately.
+    worker.running_task.store(0, AtomicOrdering::SeqCst);
+    arm_worker_preempt(worker, 7);
+    assert_eq!(worker.preempt_state.load(AtomicOrdering::SeqCst), PREEMPT_IDLE);
+    assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[test]
+fn maybe_yield_clears_worker_doorbell_immediately_on_preemption() {
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let worker = &scheduler().workers[0];
+    clear_worker_preempt(worker);
+    clear_gc_preempt();
+    PITH_PREEMPT_REQUESTED.store(0, AtomicOrdering::SeqCst);
+    set_current_worker(Some(0));
+
+    let coro = TaskCoroutine::with_stack(
+        corosensei::stack::DefaultStack::new(DEFAULT_STACK_SIZE).expect("stack"),
+        move |yielder: &TaskYielder, _input: ()| -> i64 {
+            let _finish = publish_yielder(yielder as *const TaskYielder);
+            // Simulate monitor arming worker 0 after quantum overrun.
+            let w = &scheduler().workers[0];
+            let res = w.resumes.load(AtomicOrdering::SeqCst);
+            PREEMPT_EPOCH.fetch_add(QUANTUM_EPOCHS + 1, AtomicOrdering::Relaxed);
+            arm_worker_preempt(w, res);
+            assert_eq!(PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst), 1);
+            pith_green_maybe_yield();
+            77
+        },
+    );
+
+    let id = push_ready_task(coro);
+    run_task(id);
+    // Doorbell must already be back to 0 immediately upon preemption yield,
+    // without waiting for another monitor tick.
+    assert_eq!(
+        PITH_PREEMPT_REQUESTED.load(AtomicOrdering::SeqCst),
+        0,
+        "doorbell should clear immediately when the armed worker yields"
+    );
+    assert_eq!(
+        worker.preempt_state.load(AtomicOrdering::SeqCst),
+        PREEMPT_IDLE
+    );
+    {
+        let mut deferred = worker.deferred.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(deferred.pop_front(), Some(id));
+    }
+    run_task(id);
+    assert_eq!(completion(id), Some(77));
+    set_current_worker(None);
+}
+
 // arm a Ready task wrapping `coro` the way `green_spawn` does, without
 // enqueueing it, and return its id. shared by the tests that drive
 // `run_task` by hand.

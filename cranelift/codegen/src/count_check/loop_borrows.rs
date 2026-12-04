@@ -37,7 +37,14 @@ const EVICTING_NAME_PARTS: &[&str] = &[
 
 #[cfg(test)]
 pub(super) fn runtime_call_writes(callee: &str) -> bool {
-    runtime_call_writes_with_drop(callee, false, None, &HashMap::new(), &HashSet::new())
+    runtime_call_writes_with_drop(
+        callee,
+        false,
+        None,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    )
 }
 
 /// Struct destructors registered in the module via `funcref` + `pith_struct_set_dtor`,
@@ -61,10 +68,20 @@ fn collect_dtors<'a>(funcs: &[Func<'a>]) -> DtorIndex<'a> {
             {
                 if let Some(&dtor) = fnrefs.get(ins[6]) {
                     all.insert(dtor);
-                    if let Some((_, ty)) = dtor.rsplit_once("___dtor_") {
+                    let suffix = dtor
+                        .rsplit_once("___dtor_")
+                        .map(|(_, ty)| ty)
+                        .or_else(|| dtor.strip_prefix("__dtor_"));
+                    if let Some(ty) = suffix {
                         let list = by_struct.entry(ty).or_default();
                         if !list.contains(&dtor) {
                             list.push(dtor);
+                        }
+                        if let Some((base, _)) = ty.split_once("__") {
+                            let base_list = by_struct.entry(base).or_default();
+                            if !base_list.contains(&dtor) {
+                                base_list.push(dtor);
+                            }
                         }
                     }
                 }
@@ -124,7 +141,7 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
             "rcall" if ins.len() >= 5 => {
                 let rk = ins[4].strip_prefix("struct:").unwrap_or(ins[4]);
                 if rk != "void" && rk != "unknown" {
-                    kinds.insert(ins[1], rk);
+                    kinds.insert(ins[2], rk);
                 }
             }
             "field" if ins.len() >= 5 => {
@@ -299,6 +316,7 @@ fn runtime_call_writes_with_drop(
     has_writing_drop: bool,
     arg_raw_kind: Option<&str>,
     dtors_by_struct: &HashMap<&str, Vec<&str>>,
+    struct_decls: &HashSet<&str>,
     writers: &HashSet<String>,
 ) -> bool {
     if callee.contains("retain") {
@@ -328,11 +346,25 @@ fn runtime_call_writes_with_drop(
                 return false;
             }
             if let Some(ty) = arg_raw_kind.filter(|k| is_concrete_struct_name(k)) {
-                let has_writer_dtor = dtors_by_struct
+                let ty_base = ty.split('[').next().unwrap_or(ty);
+                let ty_bare = ty_base.rsplit('.').next().unwrap_or(ty_base);
+                let dtors = dtors_by_struct
                     .get(ty)
-                    .map(|ds| ds.iter().any(|d| writers.contains(*d)))
-                    .unwrap_or(false);
-                return has_writer_dtor;
+                    .or_else(|| dtors_by_struct.get(ty_base))
+                    .or_else(|| dtors_by_struct.get(ty_bare));
+                if let Some(ds) = dtors {
+                    return ds.iter().any(|d| writers.contains(*d));
+                }
+                // Interface values have no `struct` declaration and no statically
+                // named destructor, so releasing one can invoke any concrete
+                // implementor's writing Drop.
+                if !struct_decls.is_empty()
+                    && !struct_decls.contains(ty_base)
+                    && !struct_decls.contains(ty_bare)
+                {
+                    return true;
+                }
+                return false;
             }
         }
         return true;
@@ -350,6 +382,7 @@ fn runtime_call_writes_with_drop(
 fn storage_writers<'a>(
     funcs: &[Func<'a>],
     globals: &HashSet<&str>,
+    struct_decls: &HashSet<&str>,
     dtors: &DtorIndex<'a>,
 ) -> (HashSet<String>, bool) {
     let user: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
@@ -368,6 +401,7 @@ fn storage_writers<'a>(
                 instruction_writes(
                     ins,
                     globals,
+                    struct_decls,
                     &user,
                     &writers,
                     &fresh_per_fn[fi],
@@ -401,9 +435,11 @@ fn fresh_allocations<'a>(body: &[Vec<&'a str>]) -> HashSet<&'a str> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn instruction_writes(
     ins: &[&str],
     globals: &HashSet<&str>,
+    struct_decls: &HashSet<&str>,
     user: &HashSet<&str>,
     writers: &HashSet<String>,
     fresh: &HashSet<&str>,
@@ -440,6 +476,7 @@ fn instruction_writes(
                     has_writing_drop,
                     arg_kind,
                     &dtors.by_struct,
+                    struct_decls,
                     writers,
                 )
             } else {
@@ -460,9 +497,10 @@ pub fn check_loop_borrows(lines: &[&str]) -> Vec<String> {
 
 pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
     let globals = &parsed.global_decls;
+    let struct_decls = &parsed.struct_decls;
     let funcs = &parsed.funcs;
     let dtors = collect_dtors(funcs);
-    let (writers, has_writing_drop) = storage_writers(funcs, globals, &dtors);
+    let (writers, has_writing_drop) = storage_writers(funcs, globals, struct_decls, &dtors);
     let user: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
     let mut problems = Vec::new();
     for f in funcs {
@@ -579,6 +617,7 @@ pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
                         if instruction_writes(
                             ins,
                             globals,
+                            struct_decls,
                             &user,
                             &writers,
                             &fresh,

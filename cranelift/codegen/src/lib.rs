@@ -92,17 +92,12 @@ pub fn create_codegen() -> Result<CodeGen, CompileError> {
     flag_builder
         .set("probestack_strategy", "inline")
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-    // macos links everything position-independent and its ld rejects text
-    // relocations outright, so absolute addressing in the text section (what
-    // cranelift emits by default) fails to link. on aarch64 elf, cranelift's
-    // object writer has no support for the page-relative relocation that
-    // non-pic code uses. x86_64 linux accepts both, so only it skips the pic
-    // addressing cost.
-    if cfg!(any(target_os = "macos", target_arch = "aarch64")) {
-        flag_builder
-            .set("is_pic", "true")
-            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-    }
+    // Always emit position-independent code so PIE binaries on Linux x86-64,
+    // macOS, and aarch64 never carry DT_TEXTREL relocations in `.text` (which
+    // break W^X, SELinux execmod, and `-Wl,-z,text` linkers such as lld).
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;

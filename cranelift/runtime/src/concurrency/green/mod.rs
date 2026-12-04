@@ -247,6 +247,16 @@ pub(crate) fn current_worker() -> Option<usize> {
     CURRENT_WORKER.with(|c| c.get())
 }
 
+/// the worker whose `WorkerCache` this os thread owns, or `None` off the real
+/// worker pool. thread-owned like `current_worker`: kept behind an
+/// `inline(never)` barrier on non-Linux/sanitizer targets so LLVM cannot cache
+/// its dynamic TLS address across a green-task park and migration.
+#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
+#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline)]
+pub(super) fn cache_owner() -> Option<usize> {
+    CACHE_OWNER.with(|c| c.get())
+}
+
 /// how many green workers the pool runs. builds the scheduler if needed, but
 /// does not start its threads.
 pub(crate) fn pool_size() -> usize {

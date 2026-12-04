@@ -48,6 +48,7 @@ import std.net.tcp as tcp
 import std.net.tls as tls
 import std.binary as binary
 import std.bytes as bytes
+import std.io as io
 import std.json as json
 import std.metrics as metrics
 import std.prometheus as prometheus
@@ -547,6 +548,7 @@ fn call_web_isolated(next: fn(Request) -> http.HttpResponse, req: Request) -> (h
     if failure == "":
         if let resp = out.resp:
             return (resp, false)
+    http.clear_pending_response_hooks()
     http.report_handler_failure(req.raw, failure)
     return (http.handler_failed_response(req.raw, failure), true)
 
@@ -1893,3 +1895,28 @@ test "circuit middleware isolates handler traps and records a breaker failure":
     resp := mw(trapping, req)
     assert_eq(resp.status, 500)
     assert(not breaker.allow())
+
+test "trapping handler and overriding middleware disarm pending response hooks":
+    breaker := resilience.circuit_breaker(2, 1000)
+    mw := circuit(breaker)
+    req := Request(
+        http.HttpRequestBytes(bytes.empty(), bytes.empty(), "GET", "/", "", "HTTP/1.1", "", ""),
+        {},
+        "/",
+        {}
+    )
+    mut zero := 0
+    trapping := fn(r: Request) -> http.HttpResponse:
+        staged := http.stream_response(http.response(200), fn(out: io.BytesWriter) -> Int! => 0)
+        x := 1 / zero
+        return staged.header("X-Unused", x.to_string())
+    resp := mw(trapping, req)
+    assert_eq(resp.status, 500)
+    assert(not http.response_is_streaming())
+
+    head := http.stream_response(http.response(200), fn(out: io.BytesWriter) -> Int! => 0)
+    decorated := head.header("X-Decorated", "yes").add_header("X-Extra", "1")
+    assert(http.response_is_streaming_for(decorated))
+    replaced := http.text(403, "forbidden")
+    assert(not http.response_is_streaming_for(replaced))
+    assert(not http.response_is_streaming())

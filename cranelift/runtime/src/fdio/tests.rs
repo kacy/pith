@@ -591,3 +591,33 @@ fn deadline_and_chunk_size_clamp_extreme_inputs_without_panicking() {
     assert_eq!(chunk_size(-10), DEFAULT_CHUNK);
     assert_eq!(chunk_size(i64::MAX), MAX_CHUNK);
 }
+
+/// A non-green guarded wait must not cache permanent wake descriptors in TLS;
+/// `WakeSignal` opens for the duration of the wait, reports readiness when
+/// signaled, drains cleanly, and closes its descriptor(s) on Drop.
+#[test]
+fn wake_signal_signals_drains_and_closes_descriptors_on_drop() {
+    let wake = wait::WakeSignal::open().expect("WakeSignal::open");
+    let r = wake.read_fd();
+    let w = wake.write_fd();
+    assert_eq!(poll_wait_any_fd(r as i64, libc::POLLIN, 0), 0);
+    signal_wake_fd(w);
+    assert_eq!(poll_wait_any_fd(r as i64, libc::POLLIN, 0), 1);
+    wake.drain();
+    assert_eq!(poll_wait_any_fd(r as i64, libc::POLLIN, 0), 0);
+    drop(wake);
+    // Repeated blocking waits on a non-green thread that time out or wake on
+    // close must complete cleanly without leaving waiters registered.
+    let (a, b) = socket_pair();
+    let handle = fd_handle::open(a, FdKind::Socket);
+    let guard = fd_handle::acquire(handle, FdKind::Socket).expect("live");
+    assert_eq!(wait_guarded(&guard, true, 5), 0);
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(fd_handle::close(handle));
+    });
+    assert_eq!(wait_guarded(&guard, true, 5000), -1);
+    closer.join().unwrap();
+    drop(guard);
+    close(b);
+}

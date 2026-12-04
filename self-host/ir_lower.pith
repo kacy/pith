@@ -13,7 +13,7 @@ from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type
 from ir_symbols import ir_import_declares_global, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_uses_result_abi
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
-from ir_match_emit import ir_emit_if_expr, ir_emit_match_expr, ir_emit_match_return
+from ir_match_emit import ir_emit_if_expr, ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store
 from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_int_op, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
@@ -356,6 +356,11 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
 # return: a borrowed value (a field read, a parameter, a captured name) takes
 # a count on the way out, so the caller's release is balanced.
 fn ir_emit_lambda_expr_return(expr_idx: Int):
+    if node_kind(expr_idx) == "match_expr":
+        ir_tail_match_node = expr_idx
+        ir_expr(expr_idx)
+        ir_tail_match_node = -1
+        return
     ir_emit_return_value(expr_idx)
 
 fn ir_emit_lambda_body_value(body_idx: Int):
@@ -365,7 +370,9 @@ fn ir_emit_lambda_body_value(body_idx: Int):
         ir_emit_lambda_expr_return(node_child(body_idx, 0))
         return
     if node_kind(body_idx) == "block":
+        ir_tail_match_node = ir_function_tail_match(body_idx)
         ir_block(body_idx)
+        ir_tail_match_node = -1
         return
     ir_emit_lambda_expr_return(body_idx)
 
@@ -2425,8 +2432,8 @@ fn ir_emit_if_expr_branch_value(body_idx: Int, result_temp: String, end_l: Strin
     val_r := emit_val(body_idx)
     if late_shell:
         ir_inflight_drop(subj_r)
-        if not takes_counts and expr_rc_kind == "tuple" and ir_expr_is_borrowed(body_idx):
-            ir_rc_retain_reg(val_r, "tuple")
+        if not takes_counts and expr_rc_kind.len() > 0 and ir_expr_is_borrowed(body_idx):
+            ir_rc_retain_reg(val_r, expr_rc_kind)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", subj_r)
     ir_emit("store {result_temp} {val_r}")
     ir_emit("jmp " + end_l)

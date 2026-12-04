@@ -1,0 +1,99 @@
+# Regression tests for self-host compiler RC, alpha-rename, and generics fixes:
+# - C-3: if-let expression with a diverging `break` branch yielding owned String from tuple shell
+# - C-4: arrow lambda and block lambda ending in bare tail `match` returning `T!` and heap values
+# - C-5: module threadlocal initializer lambda with type-changing shadowed local, plus generic impl shadowing
+# - C-6: generic enum constructor `Opt[S].Nothing` with a shadowing local `Opt`
+# - C-7: generic type parameter `A` colliding with a module `struct A` (tested with pointer-like Int)
+
+struct A:
+    label: String
+
+struct Wrap[A]:
+    val: A
+
+enum Holder[A]:
+    One(A)
+    Empty
+
+enum Opt[T]:
+    Just(T)
+    Nothing
+
+struct Pair[T]:
+    first: T
+
+impl Pair[T]:
+    fn pick(flag: Bool) -> Int:
+        mut x := 1
+        if flag:
+            x := 20
+            if x == 20:
+                return 20
+        return x
+
+threadlocal mut tl_fn: fn() -> String := fn() -> String:
+    x := "hello" + " world"
+    if true:
+        x := 42
+        if x != 42:
+            return "bad"
+    return x
+
+fn make_opt(i: Int) -> (String, Int)?:
+    if i >= 3:
+        return none
+    return ("x" + i.to_string(), i)
+
+fn test_if_let_break_owned() -> String:
+    mut acc := ""
+    for i in 0..5:
+        piece := if let p = make_opt(i): p.0 else: break
+        acc = acc + piece
+    return acc
+
+fn tail_match_named(k: Int) -> String:
+    match k:
+        0 => "b0:" + k.to_string()
+        _ => "bN:" + k.to_string()
+
+fn test_lambda_tail_match() -> String:
+    res_arrow: fn(Int) -> Int! := fn(k: Int) -> Int! => match k:
+        0 => 10
+        _ => 20
+    r0 := res_arrow(0)
+    r1 := res_arrow(1)
+    arrow := fn(k: Int) -> String => match k:
+        0 => "zero:" + k.to_string()
+        _ => "other:" + k.to_string()
+    return r0.is_ok.to_string() + ":" + r0.ok.to_string() + ":" + r1.ok.to_string() + "|" + arrow(0) + "|" + tail_match_named(5)
+
+fn test_shadowed_generic_enum() -> String:
+    Opt := 123
+    e := Opt[String].Nothing
+    j := Opt[String].Just("hi")
+    s1 := match e:
+        Opt.Just(v) => v
+        Opt.Nothing => "nothing"
+    s2 := match j:
+        Opt.Just(v) => v
+        Opt.Nothing => "none"
+    return s1 + ":" + s2 + ":" + "{Opt}"
+
+fn test_tparam_struct_collision() -> Int:
+    a := A("struct_" + "a")
+    big := 140737488355328
+    w := Wrap[Int](big)
+    h := Holder[Int].One(big + 7)
+    hv := match h:
+        Holder.One(v) => v - big
+        Holder.Empty => 0
+    return (w.val - big) + hv + a.label.len()
+
+fn main():
+    print(test_if_let_break_owned())
+    print(test_lambda_tail_match())
+    print(test_shadowed_generic_enum())
+    print(test_tparam_struct_collision().to_string())
+    p := Pair[Int](1)
+    print(p.pick(true).to_string() + ":" + p.pick(false).to_string())
+    print(tl_fn())

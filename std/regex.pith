@@ -1759,7 +1759,10 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
 # add a thread (and everything reachable through control instructions)
 # to the next thread list iteratively without allocating Sets.
 # `seen_gen[pc] == gen` dedupes by pc in O(1), preserving greedy priority.
-fn add_thread_flat(ops: List[Int], ia: List[Int], ib: List[Int], list_pcs: List[Int], list_slots: List[List[Int]], seen_gen: List[Int], gen: Int, work_pcs: List[Int], work_slots: List[List[Int]], pc: Int, slots: List[Int], pos: Int, input_len: Int):
+# `OP_SAVE` only transitions when `at_boundary` is true so match and capture
+# offsets can never split a multi-byte UTF-8 character, keeping search strictly
+# O(N * M) without quadratic restarts on non-ASCII inputs.
+fn add_thread_flat(ops: List[Int], ia: List[Int], ib: List[Int], list_pcs: List[Int], list_slots: List[List[Int]], seen_gen: List[Int], gen: Int, work_pcs: List[Int], work_slots: List[List[Int]], pc: Int, slots: List[Int], pos: Int, input_len: Int, at_boundary: Bool):
     work_pcs.clear()
     work_slots.clear()
     work_pcs.push(pc)
@@ -1785,6 +1788,8 @@ fn add_thread_flat(ops: List[Int], ia: List[Int], ib: List[Int], list_pcs: List[
             work_slots.push(cur_slots)
             continue
         if op == OP_SAVE:
+            if not at_boundary:
+                continue
             mut copied := cur_slots.copy()
             slot_idx := ia[cur_pc]
             while copied.len() <= slot_idx:
@@ -1829,7 +1834,7 @@ fn pike_captures_anchored(re: Regex, input: String, start: Int, stop: Int) -> Li
     mut init: List[Int] := []
     while init.len() < nslots:
         init.push(-1)
-    add_thread_flat(ops, ia, ib, cur_pcs, cur_slots, seen_gen, gen, work_pcs, work_slots, 0, init, start, input_len)
+    add_thread_flat(ops, ia, ib, cur_pcs, cur_slots, seen_gen, gen, work_pcs, work_slots, 0, init, start, input_len, on_boundary(input, start))
 
     mut best: List[Int] := []
     mut pos := start
@@ -1837,6 +1842,7 @@ fn pike_captures_anchored(re: Regex, input: String, start: Int, stop: Int) -> Li
         mut code := -1
         if pos < stop:
             code = ord(input[pos])
+        next_boundary := on_boundary(input, pos + 1)
         next_pcs.clear()
         next_slots.clear()
         gen += 1
@@ -1852,13 +1858,13 @@ fn pike_captures_anchored(re: Regex, input: String, start: Int, stop: Int) -> Li
                     matched_round = true
             elif op == OP_CHAR:
                 if code == ia[pc]:
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len, next_boundary)
             elif op == OP_ANY:
                 if code >= 0 and code != 10:
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len, next_boundary)
             elif op == OP_CLASS:
                 if code >= 0 and class_bits_match(cb, ia[pc], code):
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, gen, work_pcs, work_slots, pc + 1, slots, pos + 1, input_len, next_boundary)
             ti += 1
         if matched_round:
             return best
@@ -1911,13 +1917,14 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
         # a continuation byte (0x80-0xbf) is not a character boundary
         if best.len() == 0 and (code < 128 or code >= 192) and not all_seen_gen(seen_gen, cur_gen, entry):
             mut init: List[Int] := []
-            add_thread_flat(ops, ia, ib, cur_pcs, cur_slots, seen_gen, cur_gen, work_pcs, work_slots, 0, init, pos, n)
+            add_thread_flat(ops, ia, ib, cur_pcs, cur_slots, seen_gen, cur_gen, work_pcs, work_slots, 0, init, pos, n, true)
         if cur_pcs.len() == 0:
             if best.len() > 0:
                 return best
             cur_gen += 1
             pos += 1
             continue
+        next_boundary := on_boundary(input, pos + 1)
         next_pcs.clear()
         next_slots.clear()
         next_gen := cur_gen + 1
@@ -1932,13 +1939,13 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
                 matched_round = true
             elif op == OP_CHAR:
                 if code == ia[pc]:
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n, next_boundary)
             elif op == OP_ANY:
                 if code >= 0 and code != 10:
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n, next_boundary)
             elif op == OP_CLASS:
                 if code >= 0 and class_bits_match(cb, ia[pc], code):
-                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n)
+                    add_thread_flat(ops, ia, ib, next_pcs, next_slots, seen_gen, next_gen, work_pcs, work_slots, pc + 1, slots, pos + 1, n, next_boundary)
             ti += 1
         tmp_pcs := cur_pcs
         cur_pcs = next_pcs
@@ -1951,19 +1958,11 @@ fn run_from(re: Regex, input: String, start: Int) -> List[Int]:
     return best
 
 # the leftmost match at or after `start` whose offsets all fall on
-# character boundaries. a match that cuts a character is rejected and the
-# search resumes one byte past its start, which is what trying each start
-# offset in turn would have found.
+# character boundaries. because add_thread_flat enforces UTF-8 boundaries on
+# every OP_SAVE, one linear pass of run_from always finds the leftmost valid
+# match without restarting.
 fn search(re: Regex, input: String, start: Int) -> List[Int]:
-    mut at := start
-    while at <= input.len():
-        slots := run_from(re, input, at)
-        if slots.len() < 2:
-            return []
-        if slots_aligned(input, slots):
-            return slots
-        at = slots[0] + 1
-    return []
+    return run_from(re, input, start)
 
 # true when `at` is where a character starts.
 fn on_boundary(input: String, at: Int) -> Bool:
@@ -2011,25 +2010,43 @@ fn slots_aligned(input: String, slots: List[Int]) -> Bool:
 # table holds one bit per leaf and position, packed LEAF_BITS to an Int.
 
 LEAF_BITS := 62
+# maximum Int words one scan buffer or transition table may allocate (~16 MiB).
+MAX_SCAN_WORDS := 2097152
+# target block span for checkpointed backward scan (~512 KiB when words == 1).
+SCAN_BLOCK_TARGET := 65536
 
 struct Scan:
     re: Regex
     input: String
     leaf_of: List[Int]
+    leaves: List[Int]
+    leaf_op: List[Int]
+    leaf_a: List[Int]
+    matches: List[Int]
+    match_mask: Int
+    byte_mask: List[Int]
     words: Int
-    # per leaf, the leaves reachable through control instructions after
-    # it reads a character: one set for a step inside the input and one
-    # for a step onto its end, where `$` holds.
-    next_inner: List[Int]
+    # per leaf, the leaves reachable through control instructions after it
+    # reads a byte: onto a UTF-8 boundary inside the input, onto a continuation
+    # byte inside the input, or onto the end of input (`$`).
+    next_inner_b: List[Int]
+    next_inner_mid: List[Int]
     next_end: List[Int]
-    # the leaves reachable from pc 0, for each combination of being at
-    # the start and at the end of the input: index start * 2 + end.
+    # the leaves reachable from pc 0 (always on a UTF-8 boundary), for each
+    # combination of being at the start and at the end of the input:
+    # index start * 2 + end.
     entry: List[Int]
-    # the leaves that can still reach a match, per position: (n + 1) rows
+    # materialized window [block_lo, block_hi] inside `live`: row for `pos`
+    # sits at `(pos - block_lo) * words`. for inputs larger than `block_bytes`,
+    # `checkpoints` holds one row per block boundary so `live` stays bounded.
+    mut block_lo: Int
+    mut block_hi: Int
+    block_bytes: Int
+    checkpoints: List[Int]
     live: List[Int]
     # visit marks for the walk through control instructions
     mark: List[Int]
-    step: Int
+    mut step: Int
 
 fn has_bit(set: List[Int], base: Int, leaf: Int) -> Bool:
     return bit_and(set[base + leaf / LEAF_BITS], bit_shl(1, leaf % LEAF_BITS)) != 0
@@ -2051,8 +2068,9 @@ fn zeros(count: Int) -> List[Int]:
     return out
 
 # the leaves reachable from pc through control instructions, appended to
-# `out` as `words` Ints.
-fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bool, at_end: Bool, out: List[Int]):
+# `out` as `words` Ints. OP_SAVE only transitions when `at_boundary` is true
+# so backward liveness and forward picking agree on UTF-8 boundaries.
+fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bool, at_end: Bool, at_boundary: Bool, out: List[Int]):
     base := out.len()
     for w in 0..words:
         out.push(0)
@@ -2071,7 +2089,8 @@ fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bo
             stack.push(inst.a)
             stack.push(inst.b)
         elif inst.op == OP_SAVE:
-            stack.push(at + 1)
+            if at_boundary:
+                stack.push(at + 1)
         elif inst.op == OP_BOL:
             if at_start:
                 stack.push(at + 1)
@@ -2090,81 +2109,234 @@ fn reads_byte(re: Regex, inst: Inst, code: Int) -> Bool:
         return class_matches(re, inst.a, code)
     return false
 
-fn new_scan(re: Regex, input: String) -> Scan:
-    mut leaf_of: List[Int] := []
-    mut leaves: List[Int] := []
-    for pc in 0..re.insts.len():
-        op := re.insts[pc].op
-        if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
-            leaf_of.push(leaves.len())
-            leaves.push(pc)
-        else:
-            leaf_of.push(-1)
-    words := (leaves.len() + LEAF_BITS - 1) / LEAF_BITS
-    mut next_inner: List[Int] := []
-    mut next_end: List[Int] := []
-    for leaf_pc in leaves:
-        if re.insts[leaf_pc].op == OP_MATCH:
-            # nothing follows a match; keep the rows aligned
-            push_closure(re, leaf_of, words, leaf_pc, false, false, next_inner)
-            push_closure(re, leaf_of, words, leaf_pc, false, true, next_end)
-        else:
-            push_closure(re, leaf_of, words, leaf_pc + 1, false, false, next_inner)
-            push_closure(re, leaf_of, words, leaf_pc + 1, false, true, next_end)
-    mut entry: List[Int] := []
-    push_closure(re, leaf_of, words, 0, false, false, entry)
-    push_closure(re, leaf_of, words, 0, false, true, entry)
-    push_closure(re, leaf_of, words, 0, true, false, entry)
-    push_closure(re, leaf_of, words, 0, true, true, entry)
-    # the backward pass. a match instruction succeeds wherever it is
-    # reached; a reading leaf can finish at pos when it accepts the byte
-    # there and some leaf after it can finish at pos + 1.
-    n := input.len()
-    live := zeros((n + 1) * words)
-    mut matches: List[Int] := []
-    mut leaf := 0
-    while leaf < leaves.len():
-        if re.insts[leaves[leaf]].op == OP_MATCH:
-            matches.push(leaf)
-        leaf += 1
-    for m in matches:
-        set_bit(live, n * words, m)
-    mut pos := n - 1
-    while pos >= 0:
-        code := ord(input[pos])
-        row := pos * words
-        next_row := row + words
-        next := if pos + 1 == n: next_end else: next_inner
-        leaf = 0
-        while leaf < leaves.len():
-            inst := re.insts[leaves[leaf]]
-            if reads_byte(re, inst, code) and intersects(next, leaf * words, live, next_row, words):
-                set_bit(live, row, leaf)
-            leaf += 1
+fn scan_step_word1(input: String, pos: Int, n: Int, num_leaves: Int, byte_mask: List[Int], match_mask: Int, next_inner_b: List[Int], next_inner_mid: List[Int], next_end: List[Int], next_live: Int) -> Int:
+    code := ord(input[pos])
+    next := if pos + 1 == n: next_end elif on_boundary(input, pos + 1): next_inner_b else: next_inner_mid
+    mut row_bits := if pos == 0 or code < 128 or code >= 192: match_mask else: 0
+    cand := byte_mask[code]
+    if cand != 0 and next_live != 0:
+        mut lf := 0
+        mut bit := 1
+        while lf < num_leaves:
+            if bit_and(cand, bit) != 0 and bit_and(next[lf], next_live) != 0:
+                row_bits = bit_or(row_bits, bit)
+            bit = bit_shl(bit, 1)
+            lf += 1
+    return row_bits
+
+fn scan_step_multi(re: Regex, input: String, pos: Int, n: Int, leaf_op: List[Int], leaf_a: List[Int], matches: List[Int], words: Int, next_inner_b: List[Int], next_inner_mid: List[Int], next_end: List[Int], dst: List[Int], dst_base: Int, src: List[Int], src_base: Int):
+    mut w := 0
+    while w < words:
+        dst[dst_base + w] = 0
+        w += 1
+    code := ord(input[pos])
+    next := if pos + 1 == n: next_end elif on_boundary(input, pos + 1): next_inner_b else: next_inner_mid
+    num_leaves := leaf_op.len()
+    mut lf := 0
+    while lf < num_leaves:
+        op := leaf_op[lf]
+        mut ok := false
+        if op == OP_CHAR:
+            ok = code == leaf_a[lf]
+        elif op == OP_ANY:
+            ok = code != 10
+        elif op == OP_CLASS:
+            ok = class_matches(re, leaf_a[lf], code)
+        if ok and intersects(next, lf * words, src, src_base, words):
+            set_bit(dst, dst_base, lf)
+        lf += 1
+    if pos == 0 or code < 128 or code >= 192:
         for m in matches:
-            set_bit(live, row, m)
-        pos -= 1
-    return Scan(re, input, leaf_of, words, next_inner, next_end, entry, live, zeros(re.insts.len()), 0)
+            set_bit(dst, dst_base, m)
 
-# maximum Int words the scan table (live or next_inner + next_end) may allocate
-# (~16 MiB per table). inputs/patterns past this budget fall back to the
-# linear-memory Pike VM search loop instead of blowing up memory.
-MAX_SCAN_WORDS := 2097152
-
-fn can_use_scan(re: Regex, input_len: Int) -> Bool:
+fn scan_block_size(re: Regex, input_len: Int) -> Int:
     mut leaf_count := 0
     for pc in 0..re.insts.len():
         op := re.insts[pc].op
         if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
             leaf_count += 1
     if leaf_count == 0:
-        return true
+        return 0
     words := (leaf_count + LEAF_BITS - 1) / LEAF_BITS
-    if input_len + 1 > MAX_SCAN_WORDS / words:
-        return false
-    if leaf_count > MAX_SCAN_WORDS / (words * 2):
-        return false
-    return true
+    if leaf_count > MAX_SCAN_WORDS / (words * 3):
+        return 0
+    mut block_bytes := MAX_SCAN_WORDS / words - 1
+    if block_bytes < 64:
+        return 0
+    if block_bytes > SCAN_BLOCK_TARGET:
+        block_bytes = SCAN_BLOCK_TARGET
+    if input_len > block_bytes:
+        num_blocks := (input_len + block_bytes - 1) / block_bytes
+        if num_blocks + 1 > MAX_SCAN_WORDS / words:
+            return 0
+    return block_bytes
+
+fn can_use_scan(re: Regex, input_len: Int) -> Bool:
+    return scan_block_size(re, input_len) > 0
+
+fn new_scan(re: Regex, input: String, block_bytes: Int) -> Scan:
+    mut leaf_of: List[Int] := []
+    mut leaves: List[Int] := []
+    mut leaf_op: List[Int] := []
+    mut leaf_a: List[Int] := []
+    for pc in 0..re.insts.len():
+        inst := re.insts[pc]
+        op := inst.op
+        if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
+            leaf_of.push(leaves.len())
+            leaves.push(pc)
+            leaf_op.push(op)
+            leaf_a.push(inst.a)
+        else:
+            leaf_of.push(-1)
+    num_leaves := leaves.len()
+    words := (num_leaves + LEAF_BITS - 1) / LEAF_BITS
+    mut next_inner_b: List[Int] := []
+    mut next_inner_mid: List[Int] := []
+    mut next_end: List[Int] := []
+    for leaf_pc in leaves:
+        if re.insts[leaf_pc].op == OP_MATCH:
+            # nothing follows a match; keep the rows aligned
+            push_closure(re, leaf_of, words, leaf_pc, false, false, true, next_inner_b)
+            push_closure(re, leaf_of, words, leaf_pc, false, false, false, next_inner_mid)
+            push_closure(re, leaf_of, words, leaf_pc, false, true, true, next_end)
+        else:
+            push_closure(re, leaf_of, words, leaf_pc + 1, false, false, true, next_inner_b)
+            push_closure(re, leaf_of, words, leaf_pc + 1, false, false, false, next_inner_mid)
+            push_closure(re, leaf_of, words, leaf_pc + 1, false, true, true, next_end)
+    mut entry: List[Int] := []
+    push_closure(re, leaf_of, words, 0, false, false, true, entry)
+    push_closure(re, leaf_of, words, 0, false, true, true, entry)
+    push_closure(re, leaf_of, words, 0, true, false, true, entry)
+    push_closure(re, leaf_of, words, 0, true, true, true, entry)
+
+    mut matches: List[Int] := []
+    mut match_mask := 0
+    mut lf := 0
+    while lf < num_leaves:
+        if leaf_op[lf] == OP_MATCH:
+            matches.push(lf)
+            if words == 1:
+                match_mask = bit_or(match_mask, bit_shl(1, lf))
+        lf += 1
+
+    mut byte_mask: List[Int] := []
+    if words == 1:
+        mut b := 0
+        while b < 256:
+            mut m := 0
+            mut li := 0
+            while li < num_leaves:
+                op := leaf_op[li]
+                mut ok := false
+                if op == OP_CHAR:
+                    ok = b == leaf_a[li]
+                elif op == OP_ANY:
+                    ok = b != 10
+                elif op == OP_CLASS:
+                    ok = class_matches(re, leaf_a[li], b)
+                if ok:
+                    m = bit_or(m, bit_shl(1, li))
+                li += 1
+            byte_mask.push(m)
+            b += 1
+
+    n := input.len()
+    if n <= block_bytes:
+        # single-pass path for inputs within one block (no checkpoint overhead)
+        live := zeros((n + 1) * words)
+        if words == 1:
+            mut next_live := match_mask
+            live[n] = next_live
+            mut pos := n - 1
+            while pos >= 0:
+                next_live = scan_step_word1(input, pos, n, num_leaves, byte_mask, match_mask, next_inner_b, next_inner_mid, next_end, next_live)
+                live[pos] = next_live
+                pos -= 1
+        else:
+            for m in matches:
+                set_bit(live, n * words, m)
+            mut pos := n - 1
+            while pos >= 0:
+                row := pos * words
+                scan_step_multi(re, input, pos, n, leaf_op, leaf_a, matches, words, next_inner_b, next_inner_mid, next_end, live, row, live, row + words)
+                pos -= 1
+        return Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 0, n, block_bytes, [], live, zeros(re.insts.len()), 0)
+
+    # checkpointed backward sweep for large inputs: store one row per
+    # `block_bytes` boundary and materialize only one block at a time on demand.
+    num_blocks := (n + block_bytes - 1) / block_bytes
+    checkpoints := zeros((num_blocks + 1) * words)
+    if words == 1:
+        mut next_live := match_mask
+        checkpoints[num_blocks] = next_live
+        mut pos := n - 1
+        while pos >= 0:
+            next_live = scan_step_word1(input, pos, n, num_leaves, byte_mask, match_mask, next_inner_b, next_inner_mid, next_end, next_live)
+            if pos % block_bytes == 0:
+                checkpoints[pos / block_bytes] = next_live
+            pos -= 1
+    else:
+        mut cur_buf := zeros(words)
+        mut next_buf := zeros(words)
+        for m in matches:
+            set_bit(next_buf, 0, m)
+        mut w := 0
+        while w < words:
+            checkpoints[num_blocks * words + w] = next_buf[w]
+            w += 1
+        mut pos := n - 1
+        while pos >= 0:
+            scan_step_multi(re, input, pos, n, leaf_op, leaf_a, matches, words, next_inner_b, next_inner_mid, next_end, cur_buf, 0, next_buf, 0)
+            if pos % block_bytes == 0:
+                cbase := (pos / block_bytes) * words
+                w = 0
+                while w < words:
+                    checkpoints[cbase + w] = cur_buf[w]
+                    w += 1
+            tmp := cur_buf
+            cur_buf = next_buf
+            next_buf = tmp
+            pos -= 1
+
+    live := zeros((block_bytes + 1) * words)
+    return Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 1, 0, block_bytes, checkpoints, live, zeros(re.insts.len()), 0)
+
+fn load_scan_block(s: Scan, b: Int):
+    n := s.input.len()
+    lo := b * s.block_bytes
+    mut hi := lo + s.block_bytes
+    if hi > n:
+        hi = n
+    words := s.words
+    ckpt_base := (b + 1) * words
+    hi_base := (hi - lo) * words
+    mut w := 0
+    while w < words:
+        s.live[hi_base + w] = s.checkpoints[ckpt_base + w]
+        w += 1
+    mut pos := hi - 1
+    if words == 1:
+        num_leaves := s.leaves.len()
+        mut next_live := s.live[hi - lo]
+        while pos >= lo:
+            next_live = scan_step_word1(s.input, pos, n, num_leaves, s.byte_mask, s.match_mask, s.next_inner_b, s.next_inner_mid, s.next_end, next_live)
+            s.live[pos - lo] = next_live
+            pos -= 1
+    else:
+        while pos >= lo:
+            dst_base := (pos - lo) * words
+            scan_step_multi(s.re, s.input, pos, n, s.leaf_op, s.leaf_a, s.matches, words, s.next_inner_b, s.next_inner_mid, s.next_end, s.live, dst_base, s.live, dst_base + words)
+            pos -= 1
+    s.block_lo = lo
+    s.block_hi = hi
+
+fn ensure_scan_pos(s: Scan, pos: Int):
+    if pos >= s.block_lo and pos <= s.block_hi:
+        return
+    n := s.input.len()
+    b := if pos >= n: (n - 1) / s.block_bytes else: pos / s.block_bytes
+    load_scan_block(s, b)
 
 # follow control instructions from pc at pos in priority order and return
 # the first leaf that can still finish, or -1. the save instructions on
@@ -2172,10 +2344,12 @@ fn can_use_scan(re: Regex, input_len: Int) -> Bool:
 # walks iteratively using an explicit work stack and active-save trail so
 # long control chains up to MAX_PROGRAM_LEN cannot overflow the native stack.
 fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
+    ensure_scan_pos(s, pos)
     mut work: List[Int] := [pc]
     mut active_saves: List[Int] := []
     input_len := s.input.len()
-    row_base := pos * s.words
+    row_base := (pos - s.block_lo) * s.words
+    at_boundary := on_boundary(s.input, pos)
     while work.len() > 0:
         cur := work[work.len() - 1]
         work.pop()
@@ -2193,9 +2367,10 @@ fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
             work.push(inst.b)
             work.push(inst.a)
         elif inst.op == OP_SAVE:
-            active_saves.push(inst.a)
-            work.push(-1)
-            work.push(cur + 1)
+            if at_boundary:
+                active_saves.push(inst.a)
+                work.push(-1)
+                work.push(cur + 1)
         elif inst.op == OP_BOL:
             if pos == 0:
                 work.push(cur + 1)
@@ -2212,9 +2387,10 @@ fn pick(s: Scan, pc: Int, pos: Int, slots: List[Int]) -> Int:
 # once the entry check passes, every step finds a leaf that can finish,
 # so the walk reads exactly the characters of the match.
 fn walk(s: Scan, start: Int) -> List[Int]:
+    ensure_scan_pos(s, start)
     at_start := if start == 0: 1 else: 0
     at_end := if start == s.input.len(): 1 else: 0
-    if not intersects(s.entry, (at_start * 2 + at_end) * s.words, s.live, start * s.words, s.words):
+    if not intersects(s.entry, (at_start * 2 + at_end) * s.words, s.live, (start - s.block_lo) * s.words, s.words):
         return []
     mut slots: List[Int] := []
     while slots.len() < s.re.ngroups * 2:
@@ -2271,9 +2447,10 @@ fn match_spans_via_search(re: Regex, input: String) -> List[Int]:
     return out
 
 fn match_spans_scan(re: Regex, input: String) -> List[Int]:
-    if not can_use_scan(re, input.len()):
+    blk := scan_block_size(re, input.len())
+    if blk <= 0:
         return match_spans_via_search(re, input)
-    s := new_scan(re, input)
+    s := new_scan(re, input, blk)
     mut out: List[Int] := []
     mut pos := 0
     mut prev_end := -1
@@ -2396,28 +2573,28 @@ impl Regex:
                 return none
             s0 := span_start(sp)
             s1 := span_stop(sp)
-            if self.ngroups == 1:
-                if not self.can_split_utf8 or (on_boundary(input, s0) and on_boundary(input, s1)):
+            if span_utf8_safe(self, input, s0, s1):
+                if self.ngroups == 1:
                     return [input.substring(s0, s1)]
-            elif self.has_onepass:
-                nslots := self.ngroups * 2
-                if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots):
-                    if not self.can_split_utf8 or slots_aligned_prefix(input, regex_scratch.slots, nslots):
-                        mut out: List[String] := []
-                        mut g := 0
-                        while g < self.ngroups:
-                            lo := regex_scratch.slots[g * 2]
-                            hi := regex_scratch.slots[g * 2 + 1]
-                            if lo >= 0 and hi >= lo:
-                                out.push(input.substring(lo, hi))
-                            else:
-                                out.push("")
-                            g += 1
-                        return out
-            else:
-                cand := pike_captures_anchored(self, input, s0, s1)
-                if cand.len() >= 2 and (not self.can_split_utf8 or slots_aligned(input, cand)):
-                    slots = cand
+                elif self.has_onepass:
+                    nslots := self.ngroups * 2
+                    if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots):
+                        if not self.can_split_utf8 or slots_aligned_prefix(input, regex_scratch.slots, nslots):
+                            mut out: List[String] := []
+                            mut g := 0
+                            while g < self.ngroups:
+                                lo := regex_scratch.slots[g * 2]
+                                hi := regex_scratch.slots[g * 2 + 1]
+                                if lo >= 0 and hi >= lo:
+                                    out.push(input.substring(lo, hi))
+                                else:
+                                    out.push("")
+                                g += 1
+                            return out
+                else:
+                    cand := pike_captures_anchored(self, input, s0, s1)
+                    if cand.len() >= 2 and (not self.can_split_utf8 or slots_aligned(input, cand)):
+                        slots = cand
         if slots.len() < 2:
             slots = search(self, input, 0)
         if slots.len() < 2:
@@ -2708,8 +2885,34 @@ test "scan fallback matches scan table results on large budgets":
     assert_eq(match_spans_via_search(re, "baaac"), match_spans(re, "baaac"))
     re2 := compile(".*y|x")!
     assert_eq(match_spans_via_search(re2, "xxyx"), match_spans(re2, "xxyx"))
+    # checkpointed scan handles multi-block inputs and 4000-leaf patterns in bounded memory;
+    # only patterns whose 3-table closure itself exceeds MAX_SCAN_WORDS fall back to search.
     big := compile("a{{1000}}a{{1000}}a{{1000}}a{{1000}}")!
-    assert(not can_use_scan(big, 100000))
+    assert(can_use_scan(big, 100000))
+    huge := compile("a{{1000}}a{{1000}}a{{1000}}a{{1000}}a{{1000}}a{{1000}}a{{1000}}")!
+    assert(not can_use_scan(huge, 100000))
+
+test "utf8 boundary enforcement and checkpointed scan stay linear":
+    # non-ASCII input with a byte-splitting alternative must stay O(N) (no restart loop)
+    re_utf8 := compile(".+x|.")!
+    accent := "é".repeat(50000)
+    assert(not re_utf8.is_match(accent))
+    assert(re_utf8.find(accent) == none)
+    assert_eq(re_utf8.find_all("é".repeat(10000)).len(), 0)
+    hit := re_utf8.find("é".repeat(10000) + "x").value()
+    assert_eq(hit.start, 0)
+    assert_eq(hit.stop, 20001)
+    assert(compile("(.)(.+)")!.captures("é".repeat(10000)) == none)
+    # multi-block checkpointed scan across >64 KiB inputs (both words == 1 and words > 1)
+    re_scan := compile(".*y|x")!
+    assert_eq(match_spans_scan(re_scan, "x".repeat(200000)).len(), 400000)
+    # match spanning across a 64 KiB block boundary
+    cross := "a".repeat(65530) + "b".repeat(20) + "a".repeat(65530)
+    cross_spans := match_spans_scan(compile("a+b+a+")!, cross)
+    assert_eq(cross_spans, [0, cross.len()])
+    # multi-word (words == 2) checkpointed scan
+    re_multi := compile("a{{100}}")!
+    assert_eq(match_spans_scan(re_multi, "a".repeat(140000)).len(), 2800)
 
 test "dfa leftmost-first priority, ambiguous captures, and utf8 boundaries":
     # leftmost-first alternation ordering

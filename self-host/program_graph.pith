@@ -256,7 +256,24 @@ pub fn arg_value(idx: Int) -> Int:
 ## in a local, a parameter, a field or an element, rather than a named function.
 pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind != "call" or node.children.len() == 0:
+    if node.children.len() == 0:
+        return false
+    if node.kind == "method_call":
+        if called_declaration(idx) >= 0:
+            return false
+        rtid := c_get_expr_type(node.children[0])
+        if is_error_type(rtid):
+            return false
+        rinfo := get_type_info(rtid)
+        if rinfo.kind != "struct":
+            return false
+        mut fi := 0
+        while fi < rinfo.fields.len():
+            if rinfo.fields[fi] == node.value and fi < rinfo.field_types.len():
+                return get_type_info(rinfo.field_types[fi]).kind == "function"
+            fi += 1
+        return false
+    if node.kind != "call":
         return false
     callee := node.children[0]
     if get_node(callee).kind == "ident":

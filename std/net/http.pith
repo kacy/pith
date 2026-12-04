@@ -2886,26 +2886,30 @@ impl Cookie:
 
 impl HttpResponse:
     fn header(name: String, value: String) -> HttpResponse:
+        mut out := self
         if header_key_matches(name, "Content-Type"):
             mut next_raw: List[HeaderField] := []
             if self.raw_headers.len() > 0:
                 next_raw = header_fields_without(self.raw_headers, "Content-Type")
                 next_raw.push(HeaderField("Content-Type", value))
-            return HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
-        # Set-Cookie repeats rather than replaces (rfc 9110 5.3), so it lives in
-        # the list both the http/1.1 and the http/2 writers send from
-        if header_key_matches(name, "Set-Cookie"):
+            out = HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
+        elif header_key_matches(name, "Set-Cookie"):
+            # Set-Cookie repeats rather than replaces (rfc 9110 5.3), so it lives in
+            # the list both the http/1.1 and the http/2 writers send from
             mut cookies := copy_string_list(self.set_cookie_headers)
             cookies.push(value)
             mut next_raw := copy_header_fields(self.raw_headers)
             if next_raw.len() > 0:
                 next_raw.push(HeaderField(name, value))
-            return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, cookies, copy_headers_map(self.trailers), next_raw)
-        mut next_raw: List[HeaderField] := []
-        if self.raw_headers.len() > 0:
-            next_raw = header_fields_without(self.raw_headers, name)
-            next_raw.push(HeaderField(name, value))
-        return HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
+            out = HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, cookies, copy_headers_map(self.trailers), next_raw)
+        else:
+            mut next_raw: List[HeaderField] := []
+            if self.raw_headers.len() > 0:
+                next_raw = header_fields_without(self.raw_headers, name)
+                next_raw.push(HeaderField(name, value))
+            out = HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
+        propagate_pending_response(self, out)
+        return out
 
     # append a header field without replacing earlier values of the same name.
     fn add_header(name: String, value: String) -> HttpResponse:
@@ -2920,9 +2924,9 @@ impl HttpResponse:
             for cookie in self.set_cookie_headers:
                 next_raw.push(HeaderField("Set-Cookie", cookie))
         next_raw.push(HeaderField(name, value))
-        if header_key_matches(name, "Content-Type"):
-            return HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
-        return HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
+        out := if header_key_matches(name, "Content-Type"): HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw) else: HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
+        propagate_pending_response(self, out)
+        return out
 
     fn with_body_text(text: String) -> HttpResponse:
         return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), bytes.from_string_utf8(text), copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), copy_header_fields(self.raw_headers))
@@ -2961,12 +2965,16 @@ impl HttpResponse:
         mut next_raw := copy_header_fields(self.raw_headers)
         if next_raw.len() > 0:
             next_raw.push(HeaderField("Set-Cookie", serialized))
-        return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, next, copy_headers_map(self.trailers), next_raw)
+        out := HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, next, copy_headers_map(self.trailers), next_raw)
+        propagate_pending_response(self, out)
+        return out
 
     # sets the http/2 response trailers (replacing any existing). grpc uses this
     # to carry grpc-status/grpc-message after the body.
     fn with_trailers(t: Map[String, String]) -> HttpResponse:
-        return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(t), copy_header_fields(self.raw_headers))
+        out := HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(t), copy_header_fields(self.raw_headers))
+        propagate_pending_response(self, out)
+        return out
 
     fn clear_cookie(name: String) -> HttpResponse:
         return self.set_cookie(expired_cookie(name))
@@ -3300,17 +3308,28 @@ pub fn redirect(url: String) -> String:
 # replaces the response after the handler ran should not call a streaming handler.
 struct ResponseProducer:
     run: fn(io.BytesWriter) -> Int!
+    mut resp: HttpResponse
 
 threadlocal mut pending_producer: ResponseProducer? := none
 
 # answer with `head` and a body `producer` writes piece by piece.
 pub fn stream_response(head: HttpResponse, producer: fn(io.BytesWriter) -> Int!) -> HttpResponse:
-    pending_producer = ResponseProducer(producer)
+    pending_producer = ResponseProducer(producer, head)
     return head
 
 # whether the handler that just ran on this task asked to stream its body.
 pub fn response_is_streaming() -> Bool:
     return pending_producer != none
+
+# whether `resp` matches the streaming response registered on this task. if a
+# middleware replaced the response with another (e.g. a 403/500 error), the
+# stale producer is cleared and false is returned.
+pub fn response_is_streaming_for(resp: HttpResponse) -> Bool:
+    if let pending = pending_producer:
+        if pending.resp == resp:
+            return true
+        pending_producer = none
+    return false
 
 fn no_response_producer(out: io.BytesWriter) -> Int!:
     return 0
@@ -3450,13 +3469,40 @@ fn finish_request_body() -> Bool:
 # handler's response, the returned 501 is sent instead.
 struct ConnectionTaker:
     run: fn(io.BytesReader, io.BytesWriter) -> Int!
+    mut resp: HttpResponse
 
 threadlocal mut pending_taker: ConnectionTaker? := none
+threadlocal mut active_taken_socket: Int := 0
+
+fn propagate_pending_response(old_resp: HttpResponse, new_resp: HttpResponse):
+    if let p = pending_producer:
+        if p.resp == old_resp:
+            p.resp = new_resp
+    if let t = pending_taker:
+        if t.resp == old_resp:
+            t.resp = new_resp
+
+# clear any pending response producer or connection takeover left on this task
+# (called by failure-isolation wrappers such as std.web.observe when a handler
+# traps after registering a hook).
+pub fn clear_pending_response_hooks():
+    pending_producer = none
+    pending_taker = none
 
 # hand this request's connection to `run` (see above).
 pub fn take_connection(run: fn(io.BytesReader, io.BytesWriter) -> Int!) -> HttpResponse:
-    pending_taker = ConnectionTaker(run)
-    return text(501, "this connection cannot be taken over")
+    resp := text(501, "this connection cannot be taken over")
+    pending_taker = ConnectionTaker(run, resp)
+    return resp
+
+# return a shutdown callback for the currently active taken connection so a
+# peer-to-client pump task can wake the client reader when the upstream closes.
+pub fn taken_connection_closer() -> fn() -> Int:
+    fd := active_taken_socket
+    return fn() -> Int:
+        if fd > 0:
+            tcp_shutdown(fd)
+        return 0
 
 # the read half of a taken connection.
 struct ConnectionReader:
@@ -3475,19 +3521,28 @@ impl io.BytesWriter for ConnectionWriter:
         return write_connection(self.src, data)!
 
 fn run_taker_isolated(taker: ConnectionTaker, src: ByteSource) -> Int:
+    prev_fd := active_taken_socket
+    active_taken_socket = src.socket
     taker.run(ConnectionReader(src), ConnectionWriter(src)) catch 0
+    active_taken_socket = prev_fd
     return 1
 
-# run the taker a handler left on the connection it came in on. the request's
-# body, if it was being streamed, belongs to the taker now. runs under
-# isolate_call so a trap inside a takeover callback fails only this connection.
-fn run_connection_taker(src: ByteSource) -> Bool:
+# run the taker a handler left on the connection it came in on, provided `resp`
+# is still the response `take_connection` returned (not replaced by middleware).
+# clears read/write deadlines AND kernel SO_RCVTIMEO/SO_SNDTIMEO (`tcp_set_timeout`)
+# so long-lived tunnels (WebSocket, etc.) are not killed after std.web's 5s
+# HTTP/1.1 connection timeout.
+fn run_connection_taker(src: ByteSource, resp: HttpResponse) -> Bool:
     if let taker = pending_taker:
         pending_taker = none
+        if taker.resp != resp:
+            return false
         pending_body = none
         tcp_set_read_deadline(src.socket, 0)
         tcp_set_write_deadline(src.socket, 0)
+        tcp_set_timeout(src.socket, 0)
         failure := isolate_call(fn() -> Int => run_taker_isolated(taker, src))
+        active_taken_socket = 0
         if failure != "":
             print_err("pith runtime error in connection taker: {failure}")
             bt := backtrace_last_error()
@@ -7570,7 +7625,7 @@ fn serve_exchange(conn: ServerConn, served: Int, persistent: Bool) -> Exchange!:
     if req.head.is_empty() and req.method_text == "":
         return Exchange(0, false, "")
     resp := run_handler(conn.handler, req)
-    if run_connection_taker(src):
+    if run_connection_taker(src, resp):
         return Exchange(0, false, "")
     body_finished := finish_request_body()
     mut connection := ""
@@ -7579,7 +7634,7 @@ fn serve_exchange(conn: ServerConn, served: Int, persistent: Bool) -> Exchange!:
         connection = connection_value(got.ok.wants_close or last or not body_finished, req.version_text == "HTTP/1.0", resp)
     else:
         connection = standalone_connection(resp, "")
-    if response_is_streaming():
+    if response_is_streaming_for(resp):
         reusable := write_streamed_response(src, conn.writer, req, resp, connection) catch false
         return Exchange(0, persistent and reusable, "")
     written := write_server_response(src, conn.writer, req, resp, connection)!

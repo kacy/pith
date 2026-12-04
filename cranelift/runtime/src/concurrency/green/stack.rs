@@ -105,7 +105,7 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
     if let Some(Some(stack)) = with_own_cache(|cache| cache.stacks.pop()) {
         return stack;
     }
-    let os_eligible = CACHE_OWNER.with(|c| c.get()).is_none() && current_worker().is_none();
+    let os_eligible = cache_owner().is_none() && current_worker().is_none();
     if os_eligible {
         if let Some(Some(stack)) =
             crate::runtime_core::pool::with_os_green_cache(|_, stacks| stacks.pop())
@@ -115,7 +115,7 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
     }
     if STACK_POOL_LEN.load(AtomicOrdering::Relaxed) > 0 {
         let mut extra: Vec<corosensei::stack::DefaultStack> = Vec::new();
-        let is_worker = CACHE_OWNER.with(|c| c.get()).is_some();
+        let is_worker = cache_owner().is_some();
         let refill = if is_worker {
             WORKER_STACK_REFILL
         } else if os_eligible {

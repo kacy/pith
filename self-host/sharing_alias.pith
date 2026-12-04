@@ -227,6 +227,7 @@ fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
         elif cn.kind == "body" or cn.kind == "block":
             init_block := if has_holding: child else: -1
             alias_collect(af, body, child, false, init_block)
+            alias_collect_tail_return(body, child, false, init_block)
     af.bodies.push(body)
 
 # a module's global initializers run once, and each value they build is held
@@ -391,15 +392,56 @@ fn node_has_kind(idx: Int, kind: String) -> Bool:
             return true
     return false
 
+fn alias_collect_tail_match(body: AliasBody, match_idx: Int, in_lambda: Bool, block: Int):
+    node := get_node(match_idx)
+    ev_kind := if in_lambda: "escape" else: "return"
+    mut i := 1
+    while i < node.children.len():
+        arm := get_node(node.children[i])
+        if arm.kind == "arm" and arm.children.len() >= 2:
+            arm_body := arm.children[arm.children.len() - 1]
+            bn := get_node(arm_body)
+            if bn.kind == "block":
+                alias_collect_tail_return(body, arm_body, in_lambda, block)
+            elif bn.kind == "body" and bn.children.len() > 0:
+                push_alias_event(body, ev_kind, -1, bn.children[0], arm_body, block, "")
+            else:
+                push_alias_event(body, ev_kind, -1, arm_body, arm_body, block, "")
+        i += 1
+
+# record implicit return events for a function/lambda body ending in a bare
+# `match_expr` (or an arrow lambda's `body` expression), mirroring the emitter.
+fn alias_collect_tail_return(body: AliasBody, body_idx: Int, in_lambda: Bool, block: Int):
+    node := get_node(body_idx)
+    if node.children.len() == 0:
+        return
+    if in_lambda and node.kind == "body":
+        expr_idx := node.children[0]
+        if get_node(expr_idx).kind == "match_expr":
+            alias_collect_tail_match(body, expr_idx, true, block)
+        else:
+            push_alias_event(body, "escape", -1, expr_idx, body_idx, block, "")
+        return
+    if node.kind == "body" or node.kind == "block":
+        last := node.children[node.children.len() - 1]
+        lk := get_node(last).kind
+        if lk == "match_expr":
+            alias_collect_tail_match(body, last, in_lambda, block)
+        elif lk == "block" or lk == "body":
+            alias_collect_tail_return(body, last, in_lambda, block)
+
 fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, block: Int):
     node := get_node(idx)
     kind := node.kind
     if kind == "lambda":
         # a closure's parameters take whatever it is called with
         for child in node.children:
-            if get_node(child).kind == "param":
+            cn := get_node(child)
+            if cn.kind == "param":
                 body.initial.insert(child, "x")
             alias_collect(af, body, child, true, block)
+            if cn.kind == "body" or cn.kind == "block":
+                alias_collect_tail_return(body, child, true, block)
         return
     if kind == "locked_stmt" and node.children.len() == 4:
         for child, i in node.children:

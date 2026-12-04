@@ -1,0 +1,18 @@
+# Regression test for C-9: a function ending in a bare tail `match` expression
+# returning its parameter must not bypass E248 concurrent-sharing checks.
+
+fn id_tail_match(flag: Bool, xs: List[Int]) -> List[Int]:
+    match flag:
+        true => xs
+        false => []
+
+fn worker(xs: List[Int]) -> Int:
+    xs.push(99)
+    return xs.len()
+
+fn main():
+    xs: List[Int] := [1, 2, 3]
+    y := id_tail_match(true, xs)
+    t := spawn worker(y)
+    xs.push(4)
+    print((await t).to_string())

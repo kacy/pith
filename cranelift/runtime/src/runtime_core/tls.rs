@@ -143,8 +143,8 @@ pub(crate) fn swap_active_tls(next: *mut TlsMap) -> *mut TlsMap {
 /// The map a threadlocal access goes to right now: one `%fs:`-relative load on
 /// Linux; kept out-of-line on non-Linux targets whose Mach-O/dynamic TLS could
 /// otherwise cache the TLV base across a green-thread park.
-#[cfg_attr(not(target_os = "linux"), inline(never))]
-#[cfg_attr(target_os = "linux", inline(always))]
+#[cfg_attr(any(pith_asan, pith_tsan, not(target_os = "linux")), inline(never))]
+#[cfg_attr(not(any(pith_asan, pith_tsan, not(target_os = "linux"))), inline(always))]
 pub(crate) fn active_tls_map() -> *mut TlsMap {
     ACTIVE_TLS.with(|c| c.get())
 }

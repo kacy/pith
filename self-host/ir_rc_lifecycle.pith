@@ -4,7 +4,7 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target
 from types import get_type_info
-from return_paths import statement_always_leaves
+from return_paths import statement_always_diverges, statement_always_leaves
 from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
@@ -415,7 +415,7 @@ fn ir_branch_retain_kind(idx: Int) -> String:
 # named (a block arm that can fall through, or a malformed node).
 fn ir_push_if_branch_value(branch_idx: Int, values: List[Int]) -> Bool:
     if node_kind(branch_idx) == "block":
-        return statement_always_leaves(branch_idx)
+        return statement_always_diverges(branch_idx)
     values.push(branch_idx)
     return true
 
@@ -463,7 +463,7 @@ fn ir_branch_value_nodes(idx: Int) -> List[Int]:
             return [-1]
         body := get_node(body_idx)
         if body.kind == "block":
-            if not statement_always_leaves(body_idx):
+            if not statement_always_diverges(body_idx):
                 return [-1]
         elif body.kind == "body":
             if body.children.len() == 0:

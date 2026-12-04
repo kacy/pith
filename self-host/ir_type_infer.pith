@@ -5,6 +5,7 @@
 
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_tables import c_has_expr_type
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_import_target_name
@@ -1440,7 +1441,12 @@ pub fn ir_variant_receiver_enum_name(recv_idx: Int) -> String:
         cur = node.children[0]
         node = get_node(cur)
     if node.kind == "ident":
-        if ir_name_is_func_local(node.value):
+        # When the checker resolved `Opt.Variant` or `Opt[T].Variant` as a
+        # generic enum constructor before checking local bindings, the base
+        # identifier `cur` was never evaluated as a value expression
+        # (`not c_has_expr_type(cur)`). Only defer to a shadowing local when
+        # `cur` actually typed as a runtime value expression.
+        if ir_name_is_func_local(node.value) and c_has_expr_type(cur):
             return ""
         if is_explicit:
             if not has_generic_declaration(node.value):

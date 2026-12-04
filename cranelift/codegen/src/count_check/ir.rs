@@ -23,6 +23,10 @@ pub(super) struct ParsedIr<'a> {
     pub(super) globals: HashMap<&'a str, &'a str>,
     /// Globals declared by `global NAME ...` lines (used by `check_loop_borrows`).
     pub(super) global_decls: HashSet<&'a str>,
+    /// Concrete struct and enum names declared by `struct NAME ...` lines.
+    /// Any `mark kind` type outside this set (when populated) is an interface
+    /// value whose dynamic destructor cannot be resolved statically by name.
+    pub(super) struct_decls: HashSet<&'a str>,
     /// All declared user function names.
     pub(super) user_funcs: HashSet<&'a str>,
     /// Every token referenced by any non-`func`/non-`mark` line (used by
@@ -35,6 +39,7 @@ impl<'a> ParsedIr<'a> {
     pub(super) fn parse(lines: &[&'a str]) -> Self {
         let mut globals: HashMap<&'a str, &'a str> = HashMap::new();
         let mut global_decls: HashSet<&'a str> = HashSet::new();
+        let mut struct_decls: HashSet<&'a str> = HashSet::new();
         let mut user_funcs: HashSet<&'a str> = HashSet::new();
         let mut named_tokens: HashSet<&'a str> = HashSet::new();
         let mut funcs: Vec<Func<'a>> = Vec::new();
@@ -51,6 +56,9 @@ impl<'a> ParsedIr<'a> {
             match op {
                 "global" if parts.len() >= 2 => {
                     global_decls.insert(parts[1]);
+                }
+                "struct" if parts.len() >= 2 => {
+                    struct_decls.insert(parts[1]);
                 }
                 "mark" if parts.len() >= 4 && parts[1] == "global" => {
                     globals.insert(parts[2], kind_of_text(parts[3]));
@@ -127,6 +135,7 @@ impl<'a> ParsedIr<'a> {
         Self {
             globals,
             global_decls,
+            struct_decls,
             user_funcs,
             named_tokens,
             funcs,

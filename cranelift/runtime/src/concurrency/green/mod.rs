@@ -55,7 +55,8 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+    Ordering as AtomicOrdering,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,6 +85,7 @@ use wake::*;
 use worker::*;
 
 pub use preempt::{pith_green_maybe_yield, PITH_PREEMPT_REQUESTED};
+pub(crate) use preempt::{clear_gc_preempt, set_gc_preempt};
 pub use probe::{encode_probe, pith_green_cross_thread_probe};
 pub use stats::note_channel_wake;
 pub(crate) use wake::{park_current, take_handoff, wake, wake_in_place, wake_pool, wake_with};
@@ -328,6 +330,7 @@ fn scheduler() -> &'static Scheduler {
                 running_task: AtomicUsize::new(0),
                 running_since: AtomicU64::new(0),
                 resumes: AtomicU64::new(0),
+                preempt_state: AtomicU8::new(PREEMPT_IDLE),
             })
             .collect();
         Scheduler {

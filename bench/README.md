@@ -261,11 +261,14 @@ single atomic cell per series and contend on one cache line across 16 workers.
 - Closures: Go's escape analysis keeps the closures in `closure_calls` and
   `closure_error` on the stack, and Rust closures are unboxed. Pith builds a
   closure in a stack slot when it is called by name or passed as a lambda
-  literal to a call-only parameter (`closure_stack`). A closure returned
-  from a function (such as `make_adder` in `closure_error`) or otherwise
-  escaping is still allocated on the heap. `closure_calls` mainly measures
-  stack-closure setup and indirect dispatch. `closure_error` also pays the
-  heap allocation of returned closures.
+  literal to a call-only parameter (`closure_stack`), and its pre-lowering
+  closure pass (`closure_opt`) inlines small straight-line closure factories
+  and combinators (such as `make_adder` and `apply_twice` in `closure_error`),
+  promotes provably non-escaping uncounted closures to `closure_stack`,
+  devirtualizes monomorphic `callc` sites across the CFG, and scalar-replaces
+  inlined stack closures. Closures that genuinely escape their caller, capture
+  reference-counted values, or keep overlapping instances alive across loop
+  iterations still allocate on the heap.
 - Hashes and checksums: all three languages use SHA-NI for sha256 and
   pclmulqdq for crc32. In Pith, the padding, the tail and a portable block
   loop are Pith code, and only the loop over whole blocks is in the
@@ -447,13 +450,16 @@ from these:
   vs `802k/964k` req/s, up from `456k/428k`), while Pith beats Rust at 64
   connections (`624k` vs `551k` req/s, 3.7x lower p99), uses 6-42% less peak
   memory, and keeps failover p99 at 3.13 ms vs 20.3 ms at 1024 connections.
-- Indirect closure dispatch and escaping closures (`closure_calls`,
-  `closure_error`). Post-inlining stack-slot elimination removes dead header
-  and capture stores on inlined `closure_stack` lambdas, but closures returned
-  from a function still allocate on the heap and indirect calls are not
-  inlined. (In `closure_calls`, `bench_call` runs in 17 ms and `bench_direct`
-  in 62 ms on `de755da9` due to a `.text` 64-byte fetch-boundary shift on Zen 5
-  after adding overflow trap table registration in `main`.)
+- Polymorphic indirect closure dispatch and truly escaping closures
+  (`closure_calls`, `closure_error`). Small straight-line closure factories
+  and combinators inline, devirtualize, and scalar-replace (`closure_error`
+  `closure_ms` is down from 66 ms to 14-15 ms at 2M iterations, matching
+  hand-written zero-closure Pith), while closures that genuinely escape,
+  capture counted values, or dispatch polymorphically still allocate on the
+  heap and call indirectly. (In `closure_calls`, `bench_call` runs in 17 ms
+  and `bench_direct` in 62 ms on `de755da9` due to a `.text` 64-byte
+  fetch-boundary shift on Zen 5 after adding overflow trap table registration
+  in `main`.)
 - Checked integer arithmetic. An Int add, subtract or multiply that can
   overflow stops the program (#1401). #1484 dropped the checks the compiler
   can prove never fire. `tight_loop`, three operations per iteration, still

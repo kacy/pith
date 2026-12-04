@@ -1606,3 +1606,265 @@ endfunc
         "loc 10 must not disqualify unpackable optional reg 10"
     );
 }
+
+#[test]
+fn closure_opt_eliminates_stack_slots_in_nested_loop() {
+    let ir = "\
+func __lambda_0 2 unknown
+param __closure word
+param x word
+iconst 3 0
+call 2 pith_closure_get_env unknown 2 0 3
+store base 2
+load 4 base
+load 5 x
+addc 6 4 5
+ret 6
+iconst 7 0
+ret 7
+endfunc
+func __lambda_1 2 unknown
+param __closure word
+param x word
+iconst 3 0
+call 2 pith_closure_get_env unknown 2 0 3
+store step 2
+load 4 x
+load 5 step
+mulc 6 4 5
+ret 6
+iconst 7 0
+ret 7
+endfunc
+func make_adder 1 closure
+param base word
+closure_ref 1 __lambda_0
+load 2 base
+iconst 3 0
+call 4 pith_closure_set_env void 3 1 3 2
+ret 1
+iconst 5 0
+ret 5
+endfunc
+func apply_twice 2 int
+param f word
+param x word
+load 2 x
+load 4 f
+callc 3 4 int 1 2
+load 6 f
+callc 5 6 int 1 3
+ret 5
+iconst 7 0
+ret 7
+endfunc
+func bench_closures 1 int
+param iterations word
+iconst 1 0
+store add 1
+iconst 2 0
+store total 2
+iconst 3 0
+store i 3
+label L0
+load 4 i
+load 5 iterations
+lt 6 4 5
+brif 6 L1 L2
+label L1
+load 7 add
+load 8 i
+call 9 make_adder closure 1 8
+store add 9
+call 10 pith_closure_release void 1 7
+load 11 i
+iconst 12 7
+mod 13 11 12
+iconst 14 1
+addc 15 13 14
+store step 15
+closure_stack 16 __lambda_1
+load 17 step
+iconst 18 0
+call 19 pith_closure_set_env void 3 16 18 17
+store mul 16
+iconst 20 0
+store j 20
+label L3
+load 21 j
+iconst 22 8
+lt 23 21 22
+brif 23 L4 L5
+label L4
+load 24 total
+load 25 j
+load 27 add
+callc 26 27 int 1 25
+addc 28 24 26
+load 29 j
+load 31 mul
+call 30 __lambda_1 int 2 31 29
+subc 32 28 30
+load 33 add
+load 34 j
+call 35 apply_twice int 2 33 34
+addc 36 32 35
+store total 36
+load 37 j
+iconst 38 1
+addnsw 39 37 38
+store j 39
+jmp L3
+label L5
+load 40 i
+iconst 41 1
+addnsw 42 40 41
+store i 42
+jmp L0
+label L2
+load 43 total
+load 44 add
+call 45 pith_closure_release void 1 44
+ret 43
+load 46 add
+call 47 pith_closure_release void 1 46
+iconst 48 0
+ret 48
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs =
+        crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+            .expect("declare runtime functions");
+    let lines: Vec<&str> = ir.lines().collect();
+    let funcs = super::ir::ir_functions(&lines);
+    let mut declared_funcs = HashMap::new();
+    for f in &funcs {
+        let mut sig = codegen.module.make_signature();
+        for _ in 0..f.params.len() {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = codegen
+            .module
+            .declare_function(f.name, Linkage::Local, &sig)
+            .expect("declare");
+        declared_funcs.insert(f.name.to_string(), fid);
+    }
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+    let cctx = super::passes::closure_opt::build_closure_opt_ctx(
+        &funcs,
+        &declared_funcs,
+        &empty_globals,
+        &empty_structs,
+    );
+    let bench = funcs.iter().find(|f| f.name == "bench_closures").unwrap();
+    let opt = super::passes::closure_opt::optimize_closures(
+        &bench.body,
+        bench.name,
+        &bench.params,
+        &cctx,
+        &declared_funcs,
+        &empty_globals,
+        &empty_structs,
+    )
+    .expect("opt");
+    let opt_refs: Vec<&str> = opt.iter().map(String::as_str).collect();
+    let mut bench_func = compile_ir_function(
+        &mut codegen,
+        &mctx,
+        bench.name,
+        bench.retkind,
+        &bench.params,
+        &bench.param_kinds,
+        &opt_refs,
+    )
+    .expect("compile bench");
+    struct TestInliner<'a> {
+        bodies: &'a HashMap<FuncId, cranelift::codegen::ir::Function>,
+    }
+    impl cranelift::codegen::inline::Inline for TestInliner<'_> {
+        fn inline(
+            &mut self,
+            caller: &cranelift::codegen::ir::Function,
+            _call_inst: cranelift::codegen::ir::Inst,
+            _call_opcode: cranelift::codegen::ir::Opcode,
+            callee: cranelift::codegen::ir::FuncRef,
+            _call_args: &[Value],
+        ) -> cranelift::codegen::inline::InlineCommand<'_> {
+            use cranelift::codegen::inline::InlineCommand;
+            let cranelift::codegen::ir::ExternalName::User(name_ref) =
+                caller.dfg.ext_funcs[callee].name
+            else {
+                return InlineCommand::KeepCall;
+            };
+            let id = FuncId::from_u32(caller.params.user_named_funcs()[name_ref].index);
+            match self.bodies.get(&id) {
+                Some(body) => InlineCommand::Inline {
+                    callee: std::borrow::Cow::Borrowed(body),
+                    visit_callee: false,
+                },
+                None => InlineCommand::KeepCall,
+            }
+        }
+    }
+    let mut bodies = HashMap::new();
+    for lname in ["__lambda_0", "__lambda_1"] {
+        let lf = funcs.iter().find(|f| f.name == lname).unwrap();
+        let lfunc = compile_ir_function(
+            &mut codegen,
+            &mctx,
+            lf.name,
+            lf.retkind,
+            &lf.params,
+            &lf.param_kinds,
+            &lf.body,
+        )
+        .expect("compile lambda");
+        let mut lctx = codegen.module.make_context();
+        lctx.func = lfunc;
+        lctx.legalize(codegen.module.isa()).expect("legalize");
+        bodies.insert(declared_funcs[lname], lctx.func);
+    }
+    let mut bctx = codegen.module.make_context();
+    bctx.func = bench_func;
+    bctx.inline(TestInliner { bodies: &bodies })
+        .expect("inline");
+    bench_func = bctx.func;
+    super::post_passes::stack_slot_elim::elim_dead_stack_slots(&mut bench_func);
+    let clif = bench_func.display().to_string();
+    assert!(
+        !clif.contains("stack_addr"),
+        "expected all closure stack slots eliminated:\n{clif}"
+    );
+    assert!(
+        !clif.contains("load.i64"),
+        "expected all closure capture loads forwarded:\n{clif}"
+    );
+    assert!(
+        !clif.contains("store"),
+        "expected all closure header/env stores eliminated:\n{clif}"
+    );
+}

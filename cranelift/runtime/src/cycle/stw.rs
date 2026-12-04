@@ -369,27 +369,10 @@ pub(super) fn world_is_stopped() -> bool {
         .all(|slot| slot.state.load(Ordering::SeqCst) != MUTATOR_RUNNING)
 }
 
-// the green preemption flag's value before a stop raised it, restored on
-// release. stops serialize (one collector, and `with_world_stopped` holds
-// STOPPER), so a single saved value is enough; the saved bit keeps a resume
-// that follows no stop from writing a stale value back.
-static PREEMPT_PRIOR: AtomicU8 = AtomicU8::new(0);
-static PREEMPT_SAVED: AtomicBool = AtomicBool::new(false);
-
-/// Whether a stop-the-world request is pending. The green monitor keeps the
-/// preemption flag raised while this holds, so its 10ms refresh cannot erase
-/// the stop accelerator between a request and the rendezvous.
-pub(crate) fn stop_requested() -> bool {
-    GC_STOP.load(Ordering::SeqCst)
-}
-
 /// clear the stop request, wake everyone parked on it, and (when the caller
 /// is itself a registered mutator) become a running mutator again.
 fn release_the_world(own: Option<&MutatorSlot>) {
-    if PREEMPT_SAVED.swap(false, Ordering::SeqCst) {
-        crate::concurrency::green::PITH_PREEMPT_REQUESTED
-            .store(PREEMPT_PRIOR.load(Ordering::SeqCst), Ordering::SeqCst);
-    }
+    crate::concurrency::green::clear_gc_preempt();
     let guard = lock_gate();
     GC_STOP.store(false, Ordering::SeqCst);
     GC_GATE_CV.notify_all();
@@ -420,16 +403,13 @@ pub(crate) fn pith_cycle_stop_the_world() -> bool {
     }
     GC_STOP.store(true, Ordering::SeqCst);
     // preempt accelerator: while the stop request is pending, raise the
-    // green preemption flag so compiled loop back-edges call into
-    // `pith_green_maybe_yield`, whose first gate is the collector's. that
-    // drives a compute-bound task (or the main thread in a tight loop) to a
-    // park it would otherwise only reach at its next runtime call. the prior
-    // value is restored on release; the monitor also keeps the flag up while
-    // the request stands (see `stop_requested`).
-    let prior =
-        crate::concurrency::green::PITH_PREEMPT_REQUESTED.swap(1, Ordering::SeqCst);
-    PREEMPT_PRIOR.store(prior, Ordering::SeqCst);
-    PREEMPT_SAVED.store(true, Ordering::SeqCst);
+    // dedicated GC stop bit in `PITH_PREEMPT_REQUESTED` so compiled loop
+    // back-edges call into `pith_green_maybe_yield`, whose first gate is the
+    // collector's. that drives a compute-bound task (or the main thread in a
+    // tight loop) to a park it would otherwise only reach at its next runtime
+    // call. the bit is disjoint from the worker counter, so neither side can
+    // clobber the other.
+    crate::concurrency::green::set_gc_preempt();
     // the preempt flag only reaches a RUNNING task, at its next back-edge. an
     // idle worker is asleep in `park` and reaches its mutator gate when that
     // wait ends, so wake the pool too: a parked worker answers the request

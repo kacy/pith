@@ -116,6 +116,12 @@ pub(super) struct Worker {
     /// how many tasks this worker has resumed. only the worker writes it; a
     /// peer that sees it stand still knows the worker is inside one long task.
     pub(super) resumes: AtomicU64,
+    /// per-worker preemption arming state (`PREEMPT_IDLE`, `PREEMPT_ARMING`,
+    /// `PREEMPT_ARMED`). the monitor sets it for this worker alone when its
+    /// running task overruns, and the worker clears it immediately upon yield
+    /// or task exit so `PITH_PREEMPT_REQUESTED` drops back to zero without
+    /// waiting for the next 10 ms monitor tick.
+    pub(super) preempt_state: AtomicU8,
 }
 
 /// debug-only invariant guard for a task pulled from a *stealable* source: a

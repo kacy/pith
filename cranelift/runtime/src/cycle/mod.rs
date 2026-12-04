@@ -56,7 +56,7 @@ pub use collect::{
 };
 pub(crate) use stw::{
     abandon_mutator_slot, adopt_mutator_slot, mutator_gate, mutator_slot_for_spawn, native_bracket,
-    register_main_mutator, stop_requested, MutatorSlot,
+    register_main_mutator, MutatorSlot,
 };
 pub use suspects::{
     CYCLE_GRAVEYARD_DEFERRED, CYCLE_SUSPECTS_BUFFERED, CYCLE_SUSPECTS_OVERFLOWED,

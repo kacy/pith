@@ -34,7 +34,9 @@ pub(super) fn inline_closure_get_env(
                 cranelift::codegen::ir::ValueDef::Param(block, 0) if block == entry
             )
         });
-        if own_env && (0..PITH_CLOSURE_ENV_SLOTS as i64).contains(&slot_index) {
+        if (own_env || is_stack_built(builder.func, closure))
+            && (0..PITH_CLOSURE_ENV_SLOTS as i64).contains(&slot_index)
+        {
             return builder.ins().load(
                 types::I64,
                 MemFlags::new(),

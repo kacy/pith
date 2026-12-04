@@ -2,7 +2,7 @@
 //! checks, ASan/TSan hooks) and per-function FuncRef caching.
 
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{FuncRef, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_runtime::abi::{
@@ -192,12 +192,13 @@ pub(super) fn emit_sanitize_check(
 }
 
 /// Emit a cooperative-preemption safe-point inline, just before a loop back-edge
-/// branch. Loads the process-global `PITH_PREEMPT_REQUESTED` flag (declared in
-/// the runtime, see `concurrency/green/preempt.rs`); on the hot path, with the flag clear, this is a
-/// single i8 load and a predicted-not-taken branch, no call. Only when the green
-/// monitor has set the flag do we call `pith_green_maybe_yield`, which itself
-/// decides whether the running task must actually yield (and is a no-op off the
-/// green backend, so this is inert under os threads even when reached).
+/// branch. Loads the `PITH_PREEMPT_REQUESTED` doorbell word (declared in
+/// the runtime, see `concurrency/green/preempt.rs`); on the hot path, with the word clear, this is a
+/// single i32 load and a predicted-not-taken branch, no call. Only when a worker
+/// has been armed by the green monitor (or a GC stop is active) do we call
+/// `pith_green_maybe_yield`, which decides whether the running task must
+/// actually yield (and is a no-op off the green backend, so this is inert under
+/// os threads even when reached).
 ///
 /// Leaves the builder positioned on a fresh continuation block; the caller then
 /// emits the original back-edge branch there.
@@ -207,13 +208,16 @@ pub(super) fn emit_preempt_safepoint(
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
     preempt_flag: DataId,
+    preempt_flag_gv: &mut Option<GlobalValue>,
 ) -> Result<(), CompileError> {
-    // Load the flag byte from the imported global.
-    let gv = codegen.module.declare_data_in_func(preempt_flag, builder.func);
+    // Reuse a single GlobalValue per function so Cranelift GVN/regalloc does
+    // not pin a separate register per loop back-edge for the same symbol.
+    let gv = *preempt_flag_gv
+        .get_or_insert_with(|| codegen.module.declare_data_in_func(preempt_flag, builder.func));
     let addr = builder.ins().global_value(types::I64, gv);
     let flag = builder
         .ins()
-        .load(types::I8, MemFlags::new(), addr, 0);
+        .load(types::I32, MemFlags::new(), addr, 0);
     let requested = builder.ins().icmp_imm(IntCC::NotEqual, flag, 0);
 
     let yield_block = builder.create_block();

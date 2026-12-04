@@ -58,6 +58,7 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) body_lines: &'ir [&'ir str],
     pub(super) tokenized: &'t [Vec<&'ir str>],
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
+    pub(super) preempt_flag_gv: Option<cranelift::codegen::ir::GlobalValue>,
     pub(super) regs: HashMap<usize, Value>,
     pub(super) kinds: RegKinds,
     pub(super) string_vars: HashSet<String>,
@@ -230,6 +231,7 @@ pub(super) fn compile_ir_function_with_loc(
         body_lines,
         tokenized: &tokenized,
         func_ref_cache: HashMap::new(),
+        preempt_flag_gv: None,
         regs,
         kinds: RegKinds::default(),
         string_vars: HashSet::new(),
@@ -587,6 +589,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                             &mut self.func_ref_cache,
                             self.mctx.runtime_funcs,
                             flag,
+                            &mut self.preempt_flag_gv,
                         )?;
                     }
                 }
@@ -616,6 +619,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                             &mut self.func_ref_cache,
                             self.mctx.runtime_funcs,
                             flag,
+                            &mut self.preempt_flag_gv,
                         )?;
                     }
                 }

@@ -15,7 +15,7 @@ from ir_symbols import ir_capture_blocked_names, ir_has_generic_params, ir_ident
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_match_emit import ir_unwrap_tail_match
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
-from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_identity_type, ir_impl_interface_base, ir_infer_type, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_optional_inner_type_of_node, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code
+from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_identity_type, ir_impl_interface_base, ir_infer_type, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_optional_inner_type_of_node, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_variant_receiver_enum_name
 
 # --- lambda capture analysis (merged from ir_capture) ---
 
@@ -58,6 +58,21 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
             updated.push("self")
             return updated
         return free
+    if node.kind == "pat_range":
+        return free
+    if node.kind == "field_access" or node.kind == "method_call":
+        # an explicit generic enum constructor (`Opt[Int].Nothing`,
+        # `Chain[T].Link(x, tail)`) stores its type arguments as children of an
+        # `index` receiver. skip the receiver completely so type names and type
+        # parameters are never mistaken for captured variables; still walk any
+        # method_call payload arguments.
+        if node.children.len() > 0 and ir_variant_receiver_enum_name(node.children[0]).len() > 0:
+            mut updated_free := ir_copy_names(free)
+            mut k := 1
+            while k < node.children.len():
+                updated_free = ir_find_free_vars_walk(node.children[k], bound, updated_free, blocked_names, locals)
+                k += 1
+            return updated_free
     if node.kind == "lambda":
         inner_bound := ir_copy_names(bound)
         for child in node.children:
@@ -75,15 +90,17 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
     # lambda body above. the subject is walked under the OUTER set, since the
     # payload name means nothing yet while it is evaluated, and so is an
     # `if let`'s else block, where the payload is not in scope at all.
-    if node.kind == "if_let" or node.kind == "while_let":
+    if node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch":
         if node.children.len() < 3:
             return ir_walk_children(idx, bound, free, blocked_names, locals)
         body_bound := ir_copy_names(bound)
         ir_collect_pattern_names(node.children[0], body_bound)
         mut let_free := ir_find_free_vars_walk(node.children[1], bound, free, blocked_names, locals)
         let_free = ir_find_free_vars_walk(node.children[2], body_bound, let_free, blocked_names, locals)
-        if node.children.len() > 3:
-            let_free = ir_find_free_vars_walk(node.children[3], bound, let_free, blocked_names, locals)
+        mut k := 3
+        while k < node.children.len():
+            let_free = ir_find_free_vars_walk(node.children[k], bound, let_free, blocked_names, locals)
+            k += 1
         return let_free
     # a `for` loop binds its variable (and its optional index) for the body on
     # the same terms. the loop variable lives in the loop's own slot rather
@@ -1047,7 +1064,7 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
     # the payload even on the path where the condition fails and the binding
     # never fires. bodies and the else block are judged by the ordinary
     # rules. a RESULT subject and a variant pattern stay disqualifying.
-    if not is_result and (node.kind == "if_let" or node.kind == "while_let") and node.children.len() > 1:
+    if not is_result and (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() > 1:
         let_subj := get_node(node.children[1])
         if let_subj.kind == "ident" and let_subj.value == name:
             let_pat := get_node(node.children[0])
@@ -1369,7 +1386,7 @@ pub fn ir_maybe_register_result_reg_method(impl_node: Node, impl_type: String, m
 # the ok payload kind a method returns in the register pair, or "" when the
 # method does not fit it.
 fn ir_result_reg_method_ok_kind(impl_type: String, method_idx: Int, method_node: Node) -> String:
-    if impl_type.contains("[") or ir_has_generic_params(method_node):
+    if impl_type.contains("[") or has_generic_declaration(impl_type) or ir_has_generic_params(method_node):
         return ""
     if ir_resolve_assoc_type(impl_type, ir_extract_return_type(method_idx)) != "tuple":
         return ""

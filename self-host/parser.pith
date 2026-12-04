@@ -1101,29 +1101,61 @@ fn parse_map_or_set_literal() -> Int:
     expect("rbrace")
     return add_node_from_mark("set", "", elements, mark)
 
-fn parse_if_expr() -> Int:
-    mark := current_token_position
-    advance_token()
-    condition := parse_header_expression()
-    expect("colon")
-    then_expr := parse_expression()
+# one branch of an `if` / `if let` expression: an ordinary expression, or an
+# inline diverging statement (`return`, `fail`, `break`, `continue`) wrapped in
+# a one-statement block, matching `match` arms.
+fn parse_if_expr_branch() -> Int:
+    if check("kw_return") or check("kw_fail") or check("kw_break") or check("kw_continue"):
+        stmt := parse_statement()
+        mut stmts: List[Int] := [stmt]
+        return add_node_at_node("block", "", stmts, stmt)
+    return parse_expression()
 
-    mut children: List[Int] := [condition, then_expr]
-
-    # parse elif branches
+fn parse_if_expr_tail(children: List[Int]):
     while check("kw_elif"):
         elif_mark := current_token_position
         advance_token()
-        elif_cond := parse_header_expression()
-        expect("colon")
-        elif_expr := parse_expression()
-        mut elif_children: List[Int] := [elif_cond, elif_expr]
-        children.push(add_node_from_mark("elif_branch", "", elif_children, elif_mark))
-
+        if check("kw_let"):
+            advance_token()
+            pattern := parse_pattern()
+            expect("eq")
+            subject := parse_header_expression()
+            expect("colon")
+            body := parse_if_expr_branch()
+            mut elif_let_children: List[Int] := [pattern, subject, body]
+            children.push(add_node_from_mark("elif_let_branch", "", elif_let_children, elif_mark))
+        else:
+            elif_cond := parse_header_expression()
+            expect("colon")
+            elif_expr := parse_if_expr_branch()
+            mut elif_children: List[Int] := [elif_cond, elif_expr]
+            children.push(add_node_from_mark("elif_branch", "", elif_children, elif_mark))
     expect("kw_else")
     expect("colon")
-    else_expr := parse_expression()
-    children.push(else_expr)
+    children.push(parse_if_expr_branch())
+
+fn parse_if_let_expr(mark: Int) -> Int:
+    advance_token()
+    pattern := parse_pattern()
+    expect("eq")
+    subject := parse_header_expression()
+    expect("colon")
+    then_expr := parse_if_expr_branch()
+    mut children: List[Int] := [pattern, subject, then_expr]
+    parse_if_expr_tail(children)
+    return add_node_from_mark("if_let_expr", "", children, mark)
+
+fn parse_if_expr() -> Int:
+    mark := current_token_position
+    advance_token()
+    if check("kw_let"):
+        return parse_if_let_expr(mark)
+    condition := parse_header_expression()
+    expect("colon")
+    then_expr := parse_if_expr_branch()
+
+    mut children: List[Int] := [condition, then_expr]
+    parse_if_expr_tail(children)
 
     return add_node_from_mark("if_expr", "", children, mark)
 
@@ -1458,6 +1490,49 @@ fn parse_pattern_alternatives() -> Int:
         alts.push(parse_pattern())
     return add_node_from_mark("pat_or", "", alts, mark)
 
+# parse one named constant bound in a range pattern (`LO`, `mod.LO`, or a
+# renamed from-import `Alias`). assumes the leading identifier has already
+# been consumed into `first_tok`.
+fn parse_range_named_bound(first_tok: Token, mark: Int) -> Int:
+    if check("dot"):
+        advance_token()
+        member_tok := expect("identifier")
+        recv := add_leaf_from_mark("ident", first_tok.value, mark)
+        mut fc: List[Int] := [recv]
+        fa := add_node_from_mark("field_access", member_tok.value, fc, mark)
+        set_node_name_position(fa, member_tok.line, member_tok.column)
+        return fa
+    if from_import_renames.contains_key(first_tok.value):
+        recv := add_leaf_from_mark("ident", from_import_alias_receiver(first_tok.value), mark)
+        mut fc: List[Int] := [recv]
+        return add_node_from_mark("field_access", from_import_renames[first_tok.value], fc, mark)
+    return add_leaf_from_mark("ident", first_tok.value, mark)
+
+# parse the upper bound of a range pattern: `[minus] int_lit`, `[minus] ident`,
+# or `[minus] mod.ident`.
+fn parse_range_bound() -> Int:
+    mark := current_token_position
+    if check("minus"):
+        advance_token()
+        if check("int_lit"):
+            val := "-" + _cur_tok_value()
+            advance_token()
+            return add_leaf_from_mark("pat_int", val, mark)
+        if check("identifier"):
+            tok := advance_token()
+            inner := parse_range_named_bound(tok, mark)
+            mut uc: List[Int] := [inner]
+            return add_node_from_mark("unary", "negate", uc, mark)
+        val := "-" + _cur_tok_value()
+        expect("int_lit")
+        return add_leaf_from_mark("pat_int", val, mark)
+    if check("identifier"):
+        tok := advance_token()
+        return parse_range_named_bound(tok, mark)
+    val := _cur_tok_value()
+    expect("int_lit")
+    return add_leaf_from_mark("pat_int", val, mark)
+
 fn parse_pattern_nested() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
@@ -1477,19 +1552,26 @@ fn parse_pattern_nested() -> Int:
         if check("dotdot") or check("dotdoteq"):
             range_kind := if check("dotdoteq"): "incl" else: "excl"
             advance_token()
-            mut hi_val := ""
-            if check("minus"):
-                advance_token()
-                hi_val = "-" + _cur_tok_value()
-                expect("int_lit")
-            else:
-                hi_val = _cur_tok_value()
-                expect("int_lit")
             lo_leaf := add_leaf_from_mark("pat_int", _tv, mark)
-            hi_leaf := add_leaf_with_position("pat_int", hi_val)
+            hi_leaf := parse_range_bound()
             mut range_children: List[Int] := [lo_leaf, hi_leaf]
             return add_node_from_mark("pat_range", range_kind, range_children, mark)
         return add_leaf_from_mark("pat_int", _tv, mark)
+
+    if _cur_tok_kind() == "minus" and _peek_ahead_kind(1) == "identifier":
+        advance_token()
+        tok := advance_token()
+        inner := parse_range_named_bound(tok, mark)
+        mut uc: List[Int] := [inner]
+        lo_node := add_node_from_mark("unary", "negate", uc, mark)
+        if check("dotdot") or check("dotdoteq"):
+            range_kind := if check("dotdoteq"): "incl" else: "excl"
+            advance_token()
+            hi_node := parse_range_bound()
+            mut range_children: List[Int] := [lo_node, hi_node]
+            return add_node_from_mark("pat_range", range_kind, range_children, mark)
+        parser_report_error_here("E242", "negated identifier is only valid as a range pattern bound", "")
+        return lo_node
 
     if _cur_tok_kind() == "float_lit" or (_cur_tok_kind() == "minus" and _peek_ahead_kind(1) == "float_lit"):
         mut _tv := ""
@@ -1520,11 +1602,34 @@ fn parse_pattern_nested() -> Int:
 
     if _cur_tok_kind() == "identifier":
         type_tok := advance_token()
+        # named-constant range pattern: `LO..=9`, `LO..HI`, `Alias..=HI`
+        if check("dotdot") or check("dotdoteq"):
+            range_kind := if check("dotdoteq"): "incl" else: "excl"
+            advance_token()
+            mut lo_node := add_leaf_from_mark("ident", type_tok.value, mark)
+            if from_import_renames.contains_key(type_tok.value):
+                recv := add_leaf_from_mark("ident", from_import_alias_receiver(type_tok.value), mark)
+                mut fc: List[Int] := [recv]
+                lo_node = add_node_from_mark("field_access", from_import_renames[type_tok.value], fc, mark)
+            hi_node := parse_range_bound()
+            mut range_children: List[Int] := [lo_node, hi_node]
+            return add_node_from_mark("pat_range", range_kind, range_children, mark)
         # variant pattern: Type.Variant or Type.Variant(fields), with the
-        # enum optionally named through a module alias: alias.Type.Variant
+        # enum optionally named through a module alias: alias.Type.Variant;
+        # or module-qualified constant range pattern: `mod.LO..=mod.HI`
         if check("dot"):
             advance_token()
             mut variant_tok := expect("identifier")
+            if check("dotdot") or check("dotdoteq"):
+                range_kind := if check("dotdoteq"): "incl" else: "excl"
+                advance_token()
+                recv := add_leaf_from_mark("ident", type_tok.value, mark)
+                mut fc: List[Int] := [recv]
+                lo_node := add_node_from_mark("field_access", variant_tok.value, fc, mark)
+                set_node_name_position(lo_node, variant_tok.line, variant_tok.column)
+                hi_node := parse_range_bound()
+                mut range_children: List[Int] := [lo_node, hi_node]
+                return add_node_from_mark("pat_range", range_kind, range_children, mark)
             # a pattern names its enum bare, so an enum imported under
             # another name is matched under its own
             mut enum_name := type_tok.value

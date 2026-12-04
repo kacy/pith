@@ -1,0 +1,21 @@
+# an interface value backed by a generic struct that holds a collection must
+# still trigger E248 when handed to a spawned task while held locally.
+interface Shape:
+    fn area() -> Int
+
+struct Bag[T]:
+    items: List[T]
+
+impl Shape for Bag[T]:
+    fn area() -> Int:
+        return self.items.len()
+
+fn work(s: Shape) -> Int:
+    return s.area()
+
+fn main():
+    bag := Bag(items: [1, 2])
+    s: Shape := bag
+    t := spawn work(s)
+    bag.items.push(3)
+    print((await t).to_string())

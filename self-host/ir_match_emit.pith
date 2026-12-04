@@ -7,12 +7,12 @@
 # module graph stays a strict DAG.
 
 from ast import Node, get_node, node_kind
-from checker import c_get_expr_type, c_pattern_type
+from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave
 from ir_types import ir_rc_kind, ir_struct_base_name, ir_sync_type_hint, ir_checked_type, ir_type_from_tid
-from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg, ir_kinded_code, ir_kinded_rebind
+from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg, ir_kinded_code, ir_kinded_rebind
 
 # parsed child indices of one match arm: pattern, optional guard (-1 if none), and body.
 struct IrMatchArm:
@@ -196,12 +196,21 @@ pub fn ir_variant_pattern_key(value: String) -> String:
         i -= 1
     return value
 
+# unwrap one layer of optional around an enum tid so variant pattern lookup
+# and payload-kind resolution work identically on `Shape` and `Shape?`.
+fn ir_unwrap_optional_enum_tid(tid: Int) -> Int:
+    if tid >= 0:
+        info := get_type_info(tid)
+        if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "enum":
+            return info.inner
+    return tid
+
 # the ir key of the variant a pattern matches: the key the enum it matches
 # is filed under, when that is the written enum under its declaring module's
 # identity.
 fn ir_variant_pattern_key_for(pat_idx: Int, fallback_tid: Int) -> String:
     key := ir_variant_pattern_key(get_node(pat_idx).value)
-    tid := ir_pattern_tid(pat_idx, fallback_tid)
+    tid := ir_unwrap_optional_enum_tid(ir_pattern_tid(pat_idx, fallback_tid))
     if tid >= 0 and get_type_info(tid).kind == "enum":
         written := ir_variant_enum_name(key)
         base := ir_struct_base_name(get_type_info(tid).name)
@@ -218,7 +227,8 @@ pub fn ir_variant_pattern_kinds_for(pat_idx: Int, fallback_tid: Int) -> List[Str
     key := ir_variant_pattern_key_for(pat_idx, fallback_tid)
     mut kinds: List[String] := []
     if ir_enum_payload_kinds.contains_key(key):
-        kinds = ir_resolved_variant_kinds_for_tid(ir_pattern_tid(pat_idx, fallback_tid), key, ir_enum_payload_kinds[key].split(","))
+        enum_tid := ir_unwrap_optional_enum_tid(ir_pattern_tid(pat_idx, fallback_tid))
+        kinds = ir_resolved_variant_kinds_for_tid(enum_tid, key, ir_enum_payload_kinds[key].split(","))
     return kinds
 
 fn ir_variant_pattern_kinds(pat_idx: Int) -> List[String]:
@@ -287,6 +297,25 @@ pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, al
         alias_free(subj_r, alias_release)
     ir_match_leave(saved_subj_tid)
 
+fn ir_emit_plain_variant_cond(pat_idx: Int, enum_r: Int) -> Int:
+    r := ir_reg()
+    key := ir_variant_pattern_key_for(pat_idx, ir_match_subject_tid)
+    if ir_struct_field_index_lookup.contains_key(key):
+        enum_name := ir_variant_enum_name(key)
+        lit_r := ir_reg()
+        ir_emit("iconst {lit_r} {ir_struct_field_index_lookup[key]}")
+        if ir_boxed_enums.contains_key(enum_name):
+            # boxed enum: the value is a pointer; compare the stored tag,
+            # then fold in any payload sub-patterns that can fail
+            tag_r := ir_reg()
+            ir_emit("field {tag_r} {enum_r} 0 int __enum_tag")
+            ir_emit("eq {r} {tag_r} {lit_r}")
+            return ir_emit_variant_payload_conds(pat_idx, enum_r, r)
+        ir_emit("eq {r} {enum_r} {lit_r}")
+        return r
+    ir_emit("iconst {r} 0")
+    return r
+
 ## the boolean register deciding whether an arm matches.
 pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
     pat := get_node(pat_idx)
@@ -295,10 +324,10 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         ir_emit("iconst {r} 1")
         return r
     if pat.kind == "pat_binding":
-        # on an optional subject a binding matches only the some case
+        # on an optional subject a top-level binding matches only the some case
         # (the none arm is spelled `none`); anywhere else it always matches
-        subj_info := get_type_info(ir_match_subject_tid)
-        if subj_info.kind == "optional":
+        pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
+        if pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
             return ir_optional_flag_field(subj_r)
         r := ir_reg()
         ir_emit("iconst {r} 1")
@@ -331,28 +360,33 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         ir_emit_call2(r, "__str_eq", "bool", subj_r, lit_r)
         return r
     if pat.kind == "pat_variant":
-        r := ir_reg()
-        key := ir_variant_pattern_key_for(pat_idx, ir_match_subject_tid)
-        if ir_struct_field_index_lookup.contains_key(key):
-            enum_name := ir_variant_enum_name(key)
-            lit_r := ir_reg()
-            ir_emit("iconst {lit_r} {ir_struct_field_index_lookup[key]}")
-            if ir_boxed_enums.contains_key(enum_name):
-                # boxed enum: the subject is a pointer; compare the stored tag,
-                # then fold in any payload sub-patterns that can fail
-                tag_r := ir_reg()
-                ir_emit("field {tag_r} {subj_r} 0 int __enum_tag")
-                ir_emit("eq {r} {tag_r} {lit_r}")
-                return ir_emit_variant_payload_conds(pat_idx, subj_r, r)
-            ir_emit("eq {r} {subj_r} {lit_r}")
+        pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
+        if pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
+            # short-circuit on the optional flag so `none` neither dereferences
+            # a null boxed enum nor falsely matches tag 0 of an unboxed enum.
+            some_r := ir_optional_flag_field(subj_r)
+            temp := ir_new_temp_name("opt_variant")
+            ir_emit("store {temp} {some_r}")
+            test_l := ir_label()
+            done_l := ir_label()
+            ir_emit("brif {some_r} {test_l} {done_l}")
+            ir_emit_label(test_l)
+            enum_r := ir_optional_value_field(subj_r, pat_tid)
+            cond_r := ir_emit_plain_variant_cond(pat_idx, enum_r)
+            ir_emit("store {temp} {cond_r}")
+            ir_emit("jmp " + done_l)
+            ir_emit_label(done_l)
+            r := ir_reg()
+            ir_emit("load {r} {temp}")
             return r
-        ir_emit("iconst {r} 0")
-        return r
+        return ir_emit_plain_variant_cond(pat_idx, subj_r)
     if pat.kind == "pat_range":
         # lo <= subject and subject <= hi ("incl") or < hi ("excl"), compared
         # unsigned on a UInt subject, whose bounds may pass the largest Int
-        lo_r := ir_emit_int_literal(get_node(pat.children[0]))
-        hi_r := ir_emit_int_literal(get_node(pat.children[1]))
+        lo_const := c_pattern_range_const(pat.children[0])
+        lo_r := if lo_const.len() > 0: ir_emit_int_literal_text(lo_const) else: ir_emit_int_literal(get_node(pat.children[0]))
+        hi_const := c_pattern_range_const(pat.children[1])
+        hi_r := if hi_const.len() > 0: ir_emit_int_literal_text(hi_const) else: ir_emit_int_literal(get_node(pat.children[1]))
         subject_name := get_type_name(c_get_expr_type(pat_idx))
         cmp := if subject_name == "UInt" or subject_name == "UInt64": "u" else: ""
         lo_ok := ir_reg()
@@ -588,10 +622,11 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 ir_emit_pattern_bindings(sub_idx, elem_r, elems[i], counted)
         return
     if pat.kind == "pat_binding":
-        subj_info := get_type_info(ir_match_subject_tid)
-        if subj_info.kind == "optional":
+        pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
+        if not counted and pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
+            subj_info := get_type_info(pat_tid)
             # the binding is the unwrapped inner value, mirroring if let
-            inner_r := ir_optional_value_field(subj_r, ir_match_subject_tid)
+            inner_r := ir_optional_value_field(subj_r, pat_tid)
             ir_var_regs.insert(pat.value, inner_r)
             inner_kind := ir_type_from_tid(subj_info.inner)
             if inner_kind.len() > 0:
@@ -605,6 +640,10 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
         ir_bind_uncounted_view(pat.value)
         ir_emit("store {pat.value} {subj_r}")
     if pat.kind == "pat_variant" and pat.children.len() > 0:
+        pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
+        mut enum_r := subj_r
+        if pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
+            enum_r = ir_optional_value_field(subj_r, pat_tid)
         kinds := ir_variant_pattern_kinds(pat_idx)
         for sub_idx, i in pat.children:
             sub := get_node(sub_idx)
@@ -612,7 +651,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 mut kind := "unknown"
                 if i < kinds.len():
                     kind = kinds[i]
-                slot_r := ir_emit_payload_slot(subj_r, i, kinds, sub.value)
+                slot_r := ir_emit_payload_slot(enum_r, i, kinds, sub.value)
                 ir_bind_owned_rc_payload(sub.value, slot_r, kind)
                 ir_var_regs.insert(sub.value, slot_r)
                 if kind != "unknown":
@@ -622,7 +661,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 mut kind := "unknown"
                 if i < kinds.len():
                     kind = kinds[i]
-                slot_r := ir_emit_payload_slot(subj_r, i, kinds, "__payload")
+                slot_r := ir_emit_payload_slot(enum_r, i, kinds, "__payload")
                 ir_emit_pattern_bindings(sub_idx, slot_r, kind, true)
 
 ## emit one arm's body into `result_temp` (or run a block body).

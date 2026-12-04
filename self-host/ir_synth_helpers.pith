@@ -13,7 +13,7 @@ from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
 from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
 from ir_state import ir_closure_return_kinds, ir_count_marks, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rc_locals, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_var_regs, ir_var_types
-from ir_types import ir_alias_target_node, ir_binary_enum_eq_name, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
+from ir_types import ir_alias_target_node, ir_binary_enum_eq_name, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node
 from ir_primitives import ir_binary_simple_ir_op, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_weak_read, ir_is_float_arithmetic, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc
@@ -261,8 +261,8 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
             ir_emit_call2(r, "bytes_eq", "bool", left_r, right_r)
         elif ir_binary_enum_eq_name(node) != "":
             # boxed enum values are pointers; a raw eq is identity, not
-            # equality; call the per-enum structural helper
-            ir_emit_call2(r, ir_local_sym("__enum_eq_" + ir_binary_enum_eq_name(node)), "bool", left_r, right_r)
+            # equality; call the per-enum (or per-generic-instance) helper
+            ir_emit_call2(r, ir_binary_enum_eq_symbol(node), "bool", left_r, right_r)
             # a box built for the comparison (`s == Wrap.Plain`) dies with it
             ir_release_owned_operand(node.children[0], left_r, left_type)
             ir_release_owned_operand(node.children[1], right_r, right_type)
@@ -271,7 +271,7 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
     elif op == "neq":
         if ir_binary_enum_eq_name(node) != "":
             eq_r := ir_reg()
-            ir_emit_call2(eq_r, ir_local_sym("__enum_eq_" + ir_binary_enum_eq_name(node)), "bool", left_r, right_r)
+            ir_emit_call2(eq_r, ir_binary_enum_eq_symbol(node), "bool", left_r, right_r)
             zr := ir_reg()
             ir_emit("iconst {zr} 0")
             ir_emit("eq {r} {eq_r} {zr}")
@@ -818,7 +818,10 @@ pub fn ir_interface_type_id(concrete: String) -> Int:
 # result, so a method on the register pair is reached through an adapter
 # that boxes its result (ir_emit_interface_adapters).
 pub fn ir_interface_slot_target(concrete: String, method_idx: Int) -> String:
-    symbol := ir_lookup_impl_method_name(concrete, get_node(method_idx).value)
+    mname := get_node(method_idx).value
+    mut symbol := ir_lookup_specialized_method(concrete, mname)
+    if symbol.len() == 0:
+        symbol = ir_lookup_impl_method_name(concrete, mname)
     if not ir_result_reg_funcs.contains_key(symbol):
         return symbol
     ir_interface_adapters.insert(symbol, ir_param_count(method_idx) + 1)

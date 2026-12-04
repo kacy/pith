@@ -1,0 +1,121 @@
+# `if let` expressions (optional bindings, variant patterns, `elif let`,
+# `if ... elif let ...`, optional branch widening, diverging inline branches,
+# owned temporary subjects, nested shadowing) and arrow-bodied lambda optional
+# widening (RC payloads, captures, tuples, nested optionals, empty list,
+# generics, `.map`, and tail `match` coercion).
+
+interface Describer:
+    fn desc() -> String
+
+struct Tag:
+    s: String
+
+impl Describer for Tag:
+    fn desc() -> String:
+        return "tag:" + self.s
+
+enum Shape:
+    Circle(Int)
+    Label(String)
+
+fn maybe_int(n: Int) -> Int?:
+    if n > 0:
+        return n * 10
+    return none
+
+fn maybe_str(ok: Bool) -> String?:
+    if ok:
+        return "hi" + "!"
+    return none
+
+fn maybe_shape(k: Int) -> Shape?:
+    if k == 1:
+        return Shape.Circle(7)
+    if k == 2:
+        return Shape.Label("sq" + "!")
+    return none
+
+fn maybe_pair(ok: Bool) -> (Int, String)?:
+    if ok:
+        return (4, "four" + "!")
+    return none
+
+fn unwrap_or_return(o: Int?) -> Int:
+    v := if let x = o: x + 1 else: return -1
+    return v * 2
+
+fn unwrap_or_fail(o: String?) -> String!:
+    s := if let v = o: v + "!" else: fail "missing"
+    return s
+
+fn wrap_fn[T]() -> fn(T) -> T?:
+    return fn(x: T) -> T? => x
+
+fn main():
+    # basic optional & variant if-let expressions
+    a := if let x = maybe_int(3): x + 1 else: 0
+    b := if let x = maybe_int(0): x + 1 else: 99
+    print("ab={a}:{b}")
+
+    s1 := if let s = maybe_str(true): s + "ok" else: "no"
+    s2 := if let s = maybe_str(false): s + "ok" else: "no"
+    s3 := if let s = maybe_str(true): s else: "no"
+    print("s={s1}:{s2}:{s3}")
+
+    sh1 := if let Shape.Circle(r) = maybe_shape(1): r * 2 else: -1
+    sh2 := if let Shape.Label(lbl) = maybe_shape(2): lbl else: "none"
+    sh3 := if let Shape.Circle(r) = maybe_shape(2): r else: -1
+    print("sh={sh1}:{sh2}:{sh3}")
+
+    # elif let and mixed if / elif let
+    c1 := if let x = maybe_int(0): x elif let y = maybe_int(4): y else: -1
+    c2 := if let x = maybe_int(0): x elif let y = maybe_int(0): y elif true: 77 else: -1
+    c3 := if false: 1 elif let x = maybe_int(2): x else: 0
+    print("elif={c1}:{c2}:{c3}")
+
+    # optional branch widening in if-let expr
+    w1 := if let x = maybe_int(2): x + 5 else: none
+    w2 := if let x = maybe_int(0): x + 5 else: none
+    print("wide={w1.unwrap_or(-1)}:{w2.unwrap_or(-1)}")
+
+    # owned tuple optional subject (borrowed view & fresh construction)
+    p1 := if let p = maybe_pair(true): p.1 + ":" + p.0.to_string() else: "none"
+    p2 := if let p = maybe_pair(true): p else: (0, "z")
+    p3 := if let p = maybe_pair(false): p else: (0, "z")
+    print("pair={p1}|{p2.0}:{p2.1}|{p3.0}:{p3.1}")
+
+    # diverging inline return / fail in else branch
+    print("div={unwrap_or_return(5)}:{unwrap_or_return(none)}")
+    print("fail={unwrap_or_fail(\"ok\") catch \"caught\"}:{unwrap_or_fail(none) catch \"caught\"}")
+
+    # nested shadowing inside if-let expression
+    x := 5
+    y := if let x = maybe_int(x): x + 1 else: x
+    print("shadow={x}:{y}")
+
+    # arrow-bodied lambda optional widening (RC, capture, tuple, nested opt,
+    # empty list, generic, map, tail match coercion)
+    f_str := fn(s: String) -> String? => s
+    outer_s := "cap" + "!"
+    f_cap := fn() -> String? => outer_s
+    f_tup := fn(p: (Int, String)) -> (Int, String)? => p
+    f_nested := fn(v: Int?) -> (Int?)? => v
+    f_empty := fn() -> List[Int]? => []
+    f_gen := wrap_fn[String]()
+    f_tail := fn(n: Int) -> Describer? => match n:
+        1 => Tag("one")
+        _ => none
+
+    print("lstr=" + f_str("abc").unwrap_or("x") + ":" + f_cap().unwrap_or("x"))
+    if let tp = f_tup((7, "sev")):
+        print("ltup={tp.0}:{tp.1}")
+    if let inner = f_nested(42):
+        print("lnest={inner.unwrap_or(0)}")
+    if let xs = f_empty():
+        print("lempty={xs.len()}")
+    print("lgen=" + f_gen("gen").unwrap_or("x"))
+    mapped := [1, 2, 3].map(fn(n: Int) -> Int? => n * 2)
+    print("lmap={mapped[0].unwrap_or(0)}:{mapped[2].unwrap_or(0)}")
+    if let d = f_tail(1):
+        print("ltail=" + d.desc())
+    print("ltail_none={f_tail(0) == none}")

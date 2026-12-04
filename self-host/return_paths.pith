@@ -147,6 +147,23 @@ pub fn statement_always_leaves(idx: Int) -> Bool:
         if node.children.len() < 4:
             return false
         return statement_always_leaves(node.children[2]) and statement_always_leaves(node.children[3])
+    if kind == "if_expr" or kind == "if_let_expr":
+        first_branch := if kind == "if_let_expr": 2 else: 1
+        if node.children.len() <= first_branch + 1:
+            return false
+        mut i := first_branch
+        while i < node.children.len():
+            child := node.children[i]
+            ck := get_node(child).kind
+            mut b := child
+            if ck == "elif_branch":
+                b = get_node(child).children[1]
+            elif ck == "elif_let_branch":
+                b = get_node(child).children[2]
+            if not statement_always_leaves(b):
+                return false
+            i += 1
+        return true
     if kind == "match_expr":
         return match_always_leaves(node)
     if kind == "while_stmt":

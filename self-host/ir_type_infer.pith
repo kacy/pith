@@ -4,7 +4,7 @@
 # storage/TLS/header emission lives in ir_storage_emit.pith.
 
 from ast import Node, get_node, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_import_target_name
@@ -298,7 +298,7 @@ pub fn ir_impl_target_type(node: Node) -> String:
         elif child_node.kind == "for_type":
             for type_idx in child_node.children:
                 type_child := get_node(type_idx)
-                if type_child.kind == "type":
+                if type_child.kind == "type" or type_child.kind == "generic_type":
                     impl_type = type_child.value
         elif child_node.kind == "generic_type" and impl_type == "":
             impl_type = child_node.value
@@ -314,6 +314,13 @@ pub fn ir_impl_identity_type(node: Node, module_path: String) -> String:
     impl_type := ir_impl_target_type(node)
     if impl_type.len() == 0:
         return impl_type
+    dot := impl_type.last_index_of(".")
+    if dot >= 0:
+        alias := impl_type.substring(0, dot)
+        bare := impl_type.substring(dot + 1, impl_type.len())
+        if ir_module_aliases.contains_key(alias):
+            return generic_base_identity(ir_module_aliases[alias], bare)
+        return bare
     return generic_base_identity(module_path, impl_type)
 
 # the identity of a generic base named through a module alias, for a
@@ -361,11 +368,15 @@ pub fn ir_impl_defines_method(node: Node, method_name: String) -> Bool:
 # the interface (a fn_decl member) that the impl did not override itself.
 pub fn ir_inherited_default_indices(node: Node) -> List[Int]:
     mut result: List[Int] := []
-    iface_base := ir_impl_interface_base(node)
+    mut iface_base := ir_impl_interface_base(node)
     if iface_base.len() == 0:
         return result
     if ir_interface_decl_index.contains_key(iface_base) == false:
-        return result
+        dot := iface_base.last_index_of(".")
+        if dot >= 0:
+            iface_base = iface_base.substring(dot + 1, iface_base.len())
+        if ir_interface_decl_index.contains_key(iface_base) == false:
+            return result
     iface_node := get_node(ir_interface_decl_index[iface_base])
     for member in iface_node.children:
         mn := get_node(member)
@@ -1417,6 +1428,40 @@ pub fn ir_qualified_enum_name(recv_idx: Int) -> String:
     if ir_enum_variant_lists.contains_key(sname):
         return sname
     return name
+
+# the enum name a variant-constructor receiver (`Color`, `mod.Color`,
+# `Opt[Int]`, `mod.Chain[String]`, or `Alias[Int]`) refers to, or "" when
+# `recv_idx` is a runtime value expression (such as indexing `xs[0]`).
+pub fn ir_variant_receiver_enum_name(recv_idx: Int) -> String:
+    mut cur := recv_idx
+    mut node := get_node(cur)
+    is_explicit := node.kind == "index" and node.children.len() >= 2
+    if is_explicit:
+        cur = node.children[0]
+        node = get_node(cur)
+    if node.kind == "ident":
+        if ir_name_is_func_local(node.value):
+            return ""
+        if is_explicit:
+            if not has_generic_declaration(node.value):
+                return ""
+            if get_node(get_generic_declaration_index(node.value)).kind != "enum_decl":
+                return ""
+            tid := c_get_expr_type(recv_idx)
+            if tid >= 0 and get_type_info(tid).kind == "enum":
+                base := ir_strip_type_args(get_type_name(tid))
+                if ir_enum_variant_lists.contains_key(base):
+                    return base
+        if ir_enum_variant_lists.contains_key(node.value):
+            return node.value
+        return ""
+    if node.kind == "field_access" and node.children.len() > 0:
+        alias_node := get_node(node.children[0])
+        if alias_node.kind == "ident" and ir_module_aliases.contains_key(alias_node.value) and not c_ident_is_shadowed_alias(node.children[0]):
+            ename := ir_qualified_enum_name(cur)
+            if ir_enum_variant_lists.contains_key(ename):
+                return ename
+    return ""
 
 # true when `recv.f(args)` calls a closure stored in recv's field `f`
 # rather than a method named `f`.

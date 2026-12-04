@@ -10,7 +10,7 @@
 from checker import c_get_expr_type, has_generic_declaration, struct_instance_base_name
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs
+from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs
 from ir_types import ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_label, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
@@ -773,6 +773,97 @@ pub fn ir_emit_tuple_walks(trace: Bool):
             i += 1
         ir_emit_zero_ret_endfunc()
 
+fn ir_emit_enum_eq_body(sym: String, ename: String, inst_tid: Int):
+    ir_emit_func_header(sym, 2, "bool")
+    ir_emit("param a")
+    ir_emit("param b")
+    ra := ir_reg()
+    ir_emit("load {ra} a")
+    rb := ir_reg()
+    ir_emit("load {rb} b")
+    true_l := ir_label()
+    false_l := ir_label()
+    check_l := ir_label()
+    same_r := ir_reg()
+    ir_emit("eq {same_r} {ra} {rb}")
+    ir_emit("brif {same_r} {true_l} {check_l}")
+    ir_emit_label(check_l)
+    zn_r := ir_reg()
+    ir_emit("iconst {zn_r} 0")
+    a_ok_l := ir_label()
+    b_ok_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {ra} {zn_r}")
+    ir_emit("brif {na_r} {false_l} {a_ok_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {rb} {zn_r}")
+    ir_emit("brif {nb_r} {false_l} {b_ok_l}")
+    ir_emit_label(b_ok_l)
+    ta := ir_reg()
+    ir_emit("field {ta} {ra} 0 int __enum_tag")
+    tb := ir_reg()
+    ir_emit("field {tb} {rb} 0 int __enum_tag")
+    tags_r := ir_reg()
+    ir_emit("eq {tags_r} {ta} {tb}")
+    variants := ir_enum_variant_lists[ename].split(",")
+    mut vi := 0
+    mut chain_l := ir_label()
+    ir_emit("brif {tags_r} {chain_l} {false_l}")
+    while vi < variants.len():
+        vkey := ename + "." + variants[vi]
+        if ir_enum_payload_kinds.contains_key(vkey):
+            ir_emit_label(chain_l)
+            chain_l = ir_label()
+            vtag := ir_reg()
+            ir_emit("iconst {vtag} {vi}")
+            is_v := ir_reg()
+            ir_emit("eq {is_v} {ta} {vtag}")
+            slots_l := ir_label()
+            ir_emit("brif {is_v} {slots_l} {chain_l}")
+            ir_emit_label(slots_l)
+            declared := ir_enum_payload_kinds[vkey].split(",")
+            kinds := if inst_tid >= 0: ir_resolved_variant_kinds_for_tid(inst_tid, vkey, declared) else: declared
+            mut slot_tids: List[Int] := []
+            if inst_tid >= 0:
+                tinfo := get_type_info(inst_tid)
+                if vi < tinfo.variant_types.len():
+                    slot_tids = tinfo.variant_types[vi]
+            for k in 0..kinds.len():
+                fa := ir_reg()
+                ir_emit("field {fa} {ra} {(k + 1) * 8} unknown __p{k}")
+                fb := ir_reg()
+                ir_emit("field {fb} {rb} {(k + 1) * 8} unknown __p{k}")
+                cmp_r := ir_reg()
+                kbase := ir_struct_base_name(kinds[k])
+                if kinds[k] == "string":
+                    ir_emit_call2(cmp_r, "__str_eq", "bool", fa, fb)
+                elif ir_boxed_enums.contains_key(kbase):
+                    if k < slot_tids.len() and get_type_name(slot_tids[k]).contains("["):
+                        nested_sym := ir_local_sym("__enum_eq_" + ir_sanitize_symbol(get_type_name(slot_tids[k])))
+                        ir_generic_enum_eq_tids.insert(nested_sym, slot_tids[k])
+                        ir_emit_call2(cmp_r, nested_sym, "bool", fa, fb)
+                    else:
+                        ir_emit_call2(cmp_r, ir_local_sym("__enum_eq_" + kbase), "bool", fa, fb)
+                else:
+                    ir_emit("eq {cmp_r} {fa} {fb}")
+                next_slot_l := ir_label()
+                ir_emit("brif {cmp_r} {next_slot_l} {false_l}")
+                ir_emit_label(next_slot_l)
+            ir_emit("jmp " + true_l)
+        vi += 1
+    ir_emit_label(chain_l)
+    ir_emit("jmp " + true_l)
+    ir_emit_label(false_l)
+    f_r := ir_reg()
+    ir_emit("iconst {f_r} 0")
+    ir_emit("ret {f_r}")
+    ir_emit_label(true_l)
+    t_r := ir_reg()
+    ir_emit("iconst {t_r} 1")
+    ir_emit("ret {t_r}")
+    ir_emit("endfunc")
+
 # one equality helper per boxed enum: same pointer or same tag with
 # equal payloads. string payloads compare by content and nested boxed
 # enums recurse; struct payloads keep pointer identity.
@@ -780,83 +871,23 @@ pub fn ir_emit_enum_eq_fns():
     for ename in ir_boxed_enums.keys().sort():
         if not ir_enum_variant_lists.contains_key(ename):
             continue
-        ir_emit_func_header(ir_local_sym("__enum_eq_" + ename), 2, "bool")
-        ir_emit("param a")
-        ir_emit("param b")
-        ra := ir_reg()
-        ir_emit("load {ra} a")
-        rb := ir_reg()
-        ir_emit("load {rb} b")
-        true_l := ir_label()
-        false_l := ir_label()
-        check_l := ir_label()
-        same_r := ir_reg()
-        ir_emit("eq {same_r} {ra} {rb}")
-        ir_emit("brif {same_r} {true_l} {check_l}")
-        ir_emit_label(check_l)
-        zn_r := ir_reg()
-        ir_emit("iconst {zn_r} 0")
-        a_ok_l := ir_label()
-        b_ok_l := ir_label()
-        na_r := ir_reg()
-        ir_emit("eq {na_r} {ra} {zn_r}")
-        ir_emit("brif {na_r} {false_l} {a_ok_l}")
-        ir_emit_label(a_ok_l)
-        nb_r := ir_reg()
-        ir_emit("eq {nb_r} {rb} {zn_r}")
-        ir_emit("brif {nb_r} {false_l} {b_ok_l}")
-        ir_emit_label(b_ok_l)
-        ta := ir_reg()
-        ir_emit("field {ta} {ra} 0 int __enum_tag")
-        tb := ir_reg()
-        ir_emit("field {tb} {rb} 0 int __enum_tag")
-        tags_r := ir_reg()
-        ir_emit("eq {tags_r} {ta} {tb}")
-        variants := ir_enum_variant_lists[ename].split(",")
-        mut vi := 0
-        mut chain_l := ir_label()
-        ir_emit("brif {tags_r} {chain_l} {false_l}")
-        while vi < variants.len():
-            vkey := ename + "." + variants[vi]
-            if ir_enum_payload_kinds.contains_key(vkey):
-                ir_emit_label(chain_l)
-                chain_l = ir_label()
-                vtag := ir_reg()
-                ir_emit("iconst {vtag} {vi}")
-                is_v := ir_reg()
-                ir_emit("eq {is_v} {ta} {vtag}")
-                slots_l := ir_label()
-                ir_emit("brif {is_v} {slots_l} {chain_l}")
-                ir_emit_label(slots_l)
-                kinds := ir_enum_payload_kinds[vkey].split(",")
-                for k in 0..kinds.len():
-                    fa := ir_reg()
-                    ir_emit("field {fa} {ra} {(k + 1) * 8} unknown __p{k}")
-                    fb := ir_reg()
-                    ir_emit("field {fb} {rb} {(k + 1) * 8} unknown __p{k}")
-                    cmp_r := ir_reg()
-                    if kinds[k] == "string":
-                        ir_emit_call2(cmp_r, "__str_eq", "bool", fa, fb)
-                    elif ir_boxed_enums.contains_key(kinds[k]):
-                        ir_emit_call2(cmp_r, ir_local_sym("__enum_eq_" + kinds[k]), "bool", fa, fb)
-                    else:
-                        ir_emit("eq {cmp_r} {fa} {fb}")
-                    next_slot_l := ir_label()
-                    ir_emit("brif {cmp_r} {next_slot_l} {false_l}")
-                    ir_emit_label(next_slot_l)
-                ir_emit("jmp " + true_l)
-            vi += 1
-        ir_emit_label(chain_l)
-        ir_emit("jmp " + true_l)
-        ir_emit_label(false_l)
-        f_r := ir_reg()
-        ir_emit("iconst {f_r} 0")
-        ir_emit("ret {f_r}")
-        ir_emit_label(true_l)
-        t_r := ir_reg()
-        ir_emit("iconst {t_r} 1")
-        ir_emit("ret {t_r}")
-        ir_emit("endfunc")
+        ir_emit_enum_eq_body(ir_local_sym("__enum_eq_" + ename), ename, -1)
+
+## emit per-instance equality helpers for generic boxed enums compared with ==/!=.
+pub fn ir_emit_generic_enum_eq_fns():
+    mut emitted: Map[String, Bool] := {}
+    mut progress := true
+    while progress:
+        progress = false
+        for sym in ir_generic_enum_eq_tids.keys().sort():
+            if emitted.contains_key(sym):
+                continue
+            emitted.insert(sym, true)
+            progress = true
+            inst_tid := ir_generic_enum_eq_tids[sym]
+            ename := ir_struct_base_name(get_type_name(inst_tid))
+            if ir_enum_variant_lists.contains_key(ename):
+                ir_emit_enum_eq_body(sym, ename, inst_tid)
 
 # --- cycle-collector tracer registration -----------------------------------
 

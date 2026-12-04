@@ -184,13 +184,18 @@ fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
     # method name, so the column comparison below cannot tell the two
     # apart on its own.
     if word != "":
+        mut exact := -1
         mut named := -1
         for use_idx, val in defs:
-            if named < 0:
-                node := get_node(use_idx)
-                if node.line == pos.line and file_for_node(use_idx) == path:
-                    if bare_symbol_name(get_node(val).value) == word:
+            node := get_node(use_idx)
+            if node.line == pos.line and file_for_node(use_idx) == path:
+                if bare_symbol_name(get_node(val).value) == word:
+                    if exact < 0 and node.col <= pos.col and pos.col < node.col + word.len():
+                        exact = use_idx
+                    if named < 0:
                         named = use_idx
+        if exact >= 0:
+            return exact
         if named >= 0:
             return named
     # fallback: the entry starting closest before the cursor on its line

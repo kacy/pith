@@ -1,0 +1,60 @@
+# named constants in range patterns:
+# local/module constants, negative constants, derived constant expressions,
+# UInt64 constants past Int64::MAX, module-qualified and renamed from-imports,
+# nested in or-patterns/variants/tuples, and inside closures.
+import range_const_mod as rc
+from range_const_mod import MIN_PORT as PORT_LO
+
+BASE := 10
+MID := BASE + 5
+END := MID * 2
+BYTE_LO := 128
+BYTE_HI := 255
+BIG_INT_LO := 0x7FFF_FFFF_FFFF_FF00
+BIG_INT_HI := 9223372036854775807
+
+enum Event:
+    Code(Int)
+    Stop
+
+fn classify(n: Int) -> String:
+    LO := 1
+    HI := 9
+    match n:
+        -rc.NEG_LIMIT..=-1 => "neg"
+        0 => "zero"
+        LO..=HI => "digit"
+        BASE..MID => "low-teen"
+        MID..=END => "high-teen"
+        PORT_LO..=rc.MAX_PORT => "port"
+        BIG_INT_LO..=BIG_INT_HI => "near-max"
+        _ => "other"
+
+fn classify_byte(v: UInt8) -> String:
+    match v:
+        BYTE_LO..=BYTE_HI => "high"
+        _ => "low"
+
+fn classify_event(e: Event) -> String:
+    OK_LO := 200
+    OK_HI := 299
+    match e:
+        Event.Code(OK_LO..=OK_HI) => "ok"
+        Event.Code(400..404 | 405..=499) => "client"
+        Event.Code(_) => "other-code"
+        Event.Stop => "stop"
+
+fn make_in_range() -> fn(Int) -> Bool:
+    LO := 3
+    HI := 6
+    return fn(n: Int) -> Bool => match n:
+        LO..=HI => true
+        _ => false
+
+fn main():
+    for n in [-5, -1, 0, 1, 9, 10, 14, 15, 30, 31, 1024, 8080, 65535, 70000, 9223372036854775807]:
+        print("{n}:{classify(n)}")
+    print("byte:{classify_byte(UInt8(200))}:{classify_byte(UInt8(100))}")
+    print("ev:{classify_event(Event.Code(204))}:{classify_event(Event.Code(404))}:{classify_event(Event.Code(429))}:{classify_event(Event.Stop)}")
+    pred := make_in_range()
+    print("clos:{pred(2)}:{pred(3)}:{pred(6)}:{pred(7)}")

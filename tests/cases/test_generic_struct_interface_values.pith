@@ -1,0 +1,132 @@
+# generic structs implementing interfaces (`impl Shape for Box[T]:` and bare
+# `impl Shape for BareBox:`) and converting to interface values, including
+# inherent+interface twins, fallible methods, inherited default methods,
+# composite type args (`Box[Int?]` vs `Box[String?]`, `Box[Shape]`),
+# cross-module generic struct interface values, and Drop firing on release.
+import generic_iface_mod as gi
+
+interface Shape:
+    fn name() -> String
+    fn area() -> Int
+    fn describe() -> String:
+        return self.name() + ":" + self.area().to_string()
+
+interface FallibleLabel:
+    fn read_label() -> String!
+
+struct Box[T]:
+    value: T
+    size: Int
+
+impl Box[T]:
+    fn tag() -> String:
+        return "box"
+
+impl Shape for Box[T]:
+    fn name() -> String:
+        return self.tag()
+    fn area() -> Int:
+        return self.size * self.size
+
+impl FallibleLabel for Box[T]:
+    fn read_label() -> String!:
+        if self.size < 0:
+            fail "neg"
+        return "ok:" + self.size.to_string()
+
+struct BareBox[T]:
+    value: T
+
+impl Shape for BareBox:
+    fn name() -> String:
+        return "bare"
+    fn area() -> Int:
+        return 7
+
+struct Sq:
+    side: Int
+
+impl Shape for Sq:
+    fn name() -> String:
+        return "sq"
+    fn area() -> Int:
+        return self.side * self.side
+
+struct OptBox[T]:
+    val: T
+
+impl Shape for OptBox[T]:
+    fn name() -> String:
+        return "optbox"
+    fn area() -> Int:
+        return 11
+
+struct DropBox[T]:
+    item: T
+    tag: String
+
+impl Shape for DropBox[T]:
+    fn name() -> String:
+        return self.tag
+    fn area() -> Int:
+        return 4
+
+impl Drop for DropBox[T]:
+    fn drop():
+        print("dropped:" + self.tag)
+
+fn as_shape[T](x: T, sz: Int) -> Shape:
+    return Box(value: x, size: sz)
+
+fn show_widget(w: gi.Widget) -> String:
+    return w.summary()
+
+fn run_drop_scope():
+    s: Shape := DropBox(item: "payload" + "!", tag: "d1")
+    print(s.describe())
+
+fn main():
+    s1: Shape := Box(value: 1, size: 3)
+    b_str := Box(value: "hello" + "!", size: 4)
+    s2: Shape := b_str
+    print(s1.describe())
+    print(s2.describe())
+
+    shapes: List[Shape] := [Box(value: 1, size: 2), Box(value: "abc", size: 5), BareBox(value: 9), Sq(side: 6)]
+    mut total := 0
+    for sh in shapes:
+        total += sh.area()
+    print("total={total}")
+
+    # map value, optional, result, and returning Shape from a generic function
+    mut m: Map[String, Shape] := {"a": Box(value: 10, size: 3), "b": as_shape("x", 4)}
+    print(m["a"].describe() + " " + m["b"].describe())
+    os: Shape? := Box(value: 1, size: 2)
+    if let v = os:
+        print("opt:" + v.describe())
+
+    # fallible interface method on generic struct
+    fl1: FallibleLabel := Box(value: "v", size: 8)
+    fl2: FallibleLabel := Box(value: 1, size: -1)
+    r1 := fl1.read_label() catch "err"
+    r2 := fl2.read_label() catch "err"
+    print("fl={r1}:{r2}")
+
+    # composite type args: Box[Int?] and Box[String?] must not collide on symbol names,
+    # and Box[Shape] must sanitize `struct:Shape` cleanly.
+    o_int: Int? := 5
+    o_str: String? := "hi"
+    comp: List[Shape] := [OptBox(val: o_int), OptBox(val: o_str), Box(value: s1, size: 3)]
+    mut csum := 0
+    for item in comp:
+        csum += item.area()
+    print("comp={csum}")
+
+    # cross-module generic struct implementing imported interface with default method
+    w1: gi.Widget := gi.Holder(item: 42, weight: 9)
+    w2: gi.Widget := gi.Holder(item: "str", weight: 12)
+    print(show_widget(w1) + " " + show_widget(w2))
+
+    # Drop runs when the Shape interface value holding DropBox[String] dies
+    run_drop_scope()
+    print("after_drop")

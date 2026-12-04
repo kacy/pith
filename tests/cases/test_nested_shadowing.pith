@@ -1,0 +1,175 @@
+# nested block local shadowing across every binding form:
+# := (same & different types), if let, while let, match (variant, tuple,
+# optional, or-pattern), nested if let, payload over for variable, for variable
+# inside shadowed block, select recv arm, catch err:, while counter shadowed,
+# closure capturing outer local while shadowing it, closure parameter shadowed,
+# nested closure capture, defer observing outer vs inner, and generic functions.
+
+enum Packet:
+    Number(Int)
+    Text(String)
+
+enum Cmd:
+    Add(Int)
+    Sub(Int)
+
+fn maybe(n: Int) -> Int?:
+    if n > 0:
+        return n * 10
+    return none
+
+fn parse_len(s: String) -> Int!:
+    if s == "":
+        fail "empty"
+    return s.len()
+
+fn same_and_diff_type() -> String:
+    b := 42
+    mut inner_out := ""
+    if true:
+        b := "inner-" + "str"
+        inner_out = b
+    return "{inner_out}:{b}"
+
+fn if_let_payload() -> String:
+    x := 5
+    mut inner_x := 0
+    if let x = maybe(3):
+        inner_x = x
+    label := "outer"
+    mut inner_lbl := 0
+    if let label = maybe(4):
+        inner_lbl = label
+    return "{inner_x}:{x}:{inner_lbl}:{label}"
+
+fn while_let_payload() -> Int:
+    x := 5
+    mut i := 2
+    mut sum := 0
+    while let x = maybe(i):
+        sum += x
+        i -= 1
+    return sum + x
+
+fn match_payloads() -> String:
+    text := "outer"
+    m1 := match Packet.Text("hello" + "!"):
+        Packet.Text(text) => text
+        Packet.Number(n) => "{n}"
+    a := 1
+    tup := (20, 30)
+    m2 := match tup:
+        (a, b) => a + b
+    v := 7
+    o: Int? := 99
+    m3 := match o:
+        v => v
+        none => -1
+    k := 100
+    m4 := match Cmd.Sub(8):
+        Cmd.Add(k) | Cmd.Sub(k) => k
+    return "{m1}:{text}:{m2}:{a}:{m3}:{v}:{m4}:{k}"
+
+fn nested_if_let() -> String:
+    if let w = maybe(1):
+        mut inner_w := 0
+        if let w = maybe(2):
+            inner_w = w
+        return "{inner_w}:{w}"
+    return "none"
+
+fn for_and_shadow() -> Int:
+    x := 1000
+    mut total := 0
+    for x in [1, 2]:
+        if let x = maybe(x):
+            total += x
+        total += x
+    if true:
+        x := 50
+        for x in [3, 4]:
+            total += x
+        total += x
+    return total + x
+
+fn select_and_catch() -> String!:
+    msg := "outer-msg"
+    ch := Channel[Int](1)
+    ch.send(77)
+    got := select:
+        msg := ch.recv() => msg?
+        default => 0
+    err := "outer-err"
+    mut caught := ""
+    parsed := parse_len("") catch err:
+        caught = err
+        return "{got}:{msg}:{caught}"
+    return "unreachable:{parsed}:{err}"
+
+fn counter_shadowed(bound: Int) -> Int:
+    mut i := 0
+    mut seen := 0
+    while i < bound:
+        if let i = maybe(9):
+            seen += i
+        step := match Packet.Number(5):
+            Packet.Number(i) => i
+            Packet.Text(t) => t.len()
+        seen += step
+        i = i + 1
+    return i * 1000 + seen
+
+fn closure_shadowing(k: Int) -> String:
+    x := 5
+    f := fn(n: Int) -> Int:
+        mut acc := 0
+        if n > 0:
+            x := 99
+            acc += x
+        if let x = maybe(n):
+            acc += x
+        return acc + x
+    g := fn(p: Int) -> Int:
+        mut acc := 0
+        if p > 0:
+            p := 3
+            acc += p
+        return acc + p
+    h := fn(n: Int) -> Int:
+        mut acc := 0
+        if n > 0:
+            x := 7
+            acc += x
+        inner := fn() -> Int => x
+        return acc + inner()
+    return "{f(k)}:{g(1)}:{h(k)}:{x}"
+
+fn defer_shadowing() -> String:
+    x := "outer"
+    defer print("defer-outer:" + x)
+    if true:
+        x := "inner"
+        defer print("defer-inner:" + x)
+        print("body:" + x)
+    return x
+
+fn generic_shadow[T](v: T, alt: T) -> T:
+    if true:
+        v := alt
+        used := v
+        if false:
+            return used
+    return v
+
+fn main():
+    print(same_and_diff_type())
+    print(if_let_payload())
+    print("wl={while_let_payload()}")
+    print(match_payloads())
+    print("nested={nested_if_let()}")
+    print("for={for_and_shadow()}")
+    print("sc={select_and_catch() catch \"fail\"}")
+    print("cnt={counter_shadowed(3)}")
+    print("clos={closure_shadowing(2)}")
+    print("defret=" + defer_shadowing())
+    print("gen={generic_shadow(11, 22)}:{generic_shadow(\"keep\", \"drop\")}")

@@ -1,0 +1,117 @@
+# matching enum variants directly on optional enums in `match`:
+# unboxed enums (ensuring `none` does NOT match tag 0), boxed enums (borrowed
+# and owned temporary subjects), or-patterns, guards, bare fallback bindings,
+# generic optional enums, module-qualified optional enums, and nested tuples/enums.
+import genum_slot_helper as sh
+
+enum Color:
+    Red
+    Green
+    Blue
+
+enum Shape:
+    Circle(Int)
+    Named(String)
+    Dot
+
+enum Opt[T]:
+    Some(T)
+    Nothing
+
+enum Outer:
+    Wrap(Color?)
+    Empty
+
+fn color_name(c: Color?) -> String:
+    match c:
+        Color.Red => "red"
+        Color.Green => "green"
+        Color.Blue => "blue"
+        none => "none"
+
+fn color_or(c: Color?) -> String:
+    match c:
+        Color.Red | Color.Blue => "rb"
+        Color.Green | none => "gn"
+
+fn make_shape(k: Int) -> Shape?:
+    if k == 0:
+        return none
+    if k == 1:
+        return Shape.Circle(10)
+    if k == 2:
+        return Shape.Named("box" + "!")
+    return Shape.Dot
+
+fn shape_desc(s: Shape?) -> String:
+    match s:
+        Shape.Circle(r) if r > 5 => "big:{r}"
+        Shape.Circle(r) => "small:{r}"
+        Shape.Named(n) => "named:{n}"
+        Shape.Dot => "dot"
+        none => "none"
+
+fn shape_with_fallback(s: Shape?) -> String:
+    match s:
+        Shape.Circle(r) => "c:{r}"
+        other => match other:
+            Shape.Named(n) => "other-named:{n}"
+            _ => "other"
+        none => "none"
+
+fn opt_desc(o: Opt[String]?) -> String:
+    match o:
+        Opt.Some(s) => "some:{s}"
+        Opt.Nothing => "nothing"
+        none => "none"
+
+fn slot_desc(s: sh.Slot[String]?) -> String:
+    match s:
+        sh.Slot.Full(v) => "full:{v}"
+        sh.Slot.Empty => "empty"
+        none => "none"
+
+fn tuple_opt_color(p: (Color?, Bool)) -> String:
+    match p:
+        (Color.Red, true) => "red-t"
+        (Color.Red, false) => "red-f"
+        (Color.Green, _) => "green"
+        (Color.Blue, _) => "blue"
+        (none, true) => "none-t"
+        (none, false) => "none-f"
+
+fn outer_desc(o: Outer) -> String:
+    match o:
+        Outer.Wrap(Color.Red) => "wrap-red"
+        Outer.Wrap(Color.Green) => "wrap-green"
+        Outer.Wrap(Color.Blue) => "wrap-blue"
+        Outer.Wrap(none) => "wrap-none"
+        Outer.Empty => "empty"
+
+fn main():
+    print(color_name(Color.Red) + "," + color_name(Color.Green) + "," + color_name(Color.Blue) + "," + color_name(none))
+    print(color_or(Color.Red) + "," + color_or(Color.Green) + "," + color_or(Color.Blue) + "," + color_or(none))
+
+    # borrowed local + owned fresh temporary subjects
+    s_loc: Shape? := Shape.Named("local")
+    print(shape_desc(s_loc))
+    for k in 0..4:
+        print(shape_desc(make_shape(k)))
+    # directly match fresh owned optional temporary in subject position
+    fresh_res := match make_shape(2):
+        Shape.Named(n) => "fresh:" + n
+        _ => "other"
+    print(fresh_res)
+    print(shape_with_fallback(Shape.Circle(3)) + "," + shape_with_fallback(Shape.Named("n")) + "," + shape_with_fallback(none))
+
+    # generic & module-qualified optional enums
+    o1: Opt[String]? := Opt[String].Some("ok")
+    o2: Opt[String]? := Opt[String].Nothing
+    print(opt_desc(o1) + "," + opt_desc(o2) + "," + opt_desc(none))
+    sl1: sh.Slot[String]? := sh.Slot[String].Full("hi")
+    sl2: sh.Slot[String]? := sh.Slot[String].Empty
+    print(slot_desc(sl1) + "," + slot_desc(sl2) + "," + slot_desc(none))
+
+    # nested optional enums
+    print(tuple_opt_color((Color.Red, true)) + "," + tuple_opt_color((none, false)))
+    print(outer_desc(Outer.Wrap(Color.Blue)) + "," + outer_desc(Outer.Wrap(none)) + "," + outer_desc(Outer.Empty))

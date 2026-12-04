@@ -525,7 +525,7 @@ fn print_expr(idx: Int, indent: Int):
         print_expr(node.children[0], indent + 1)
         return
 
-    if node.kind == "if_expr":
+    if node.kind == "if_expr" or node.kind == "if_let_expr":
         print_if_expr(idx, indent)
         return
 
@@ -587,21 +587,29 @@ fn print_expr(idx: Int, indent: Int):
 
 fn print_if_expr(idx: Int, indent: Int):
     node := get_node(idx)
-    print_line(indent, "if_expr")
-    # children: condition, then_expr, [elif_branches...], else_expr
-    print_expr(node.children[0], indent + 1)
-    print_expr(node.children[1], indent + 1)
+    print_line(indent, node.kind)
+    mut start := 2
+    if node.kind == "if_let_expr":
+        print_pattern(node.children[0], indent + 1)
+        print_expr(node.children[1], indent + 1)
+        print_expr(node.children[2], indent + 1)
+        start = 3
+    else:
+        print_expr(node.children[0], indent + 1)
+        print_expr(node.children[1], indent + 1)
     # elifs and else
     for child, i in node.children:
-        if i < 2:
+        if i < start:
             continue
         c := get_node(child)
         if c.kind == "elif_branch":
-            # elif has cond, expr
             print_expr(c.children[0], indent + 1)
             print_expr(c.children[1], indent + 1)
+        elif c.kind == "elif_let_branch":
+            print_pattern(c.children[0], indent + 1)
+            print_expr(c.children[1], indent + 1)
+            print_expr(c.children[2], indent + 1)
         else:
-            # last is else expr
             print_expr(child, indent + 1)
 
 fn print_lambda(idx: Int, indent: Int):

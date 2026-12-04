@@ -13,7 +13,7 @@ from check_pipeline import run_check_pipeline, run_parse_only, last_timing_line,
 from driver import file_for_node, node_range_for_file, dr_read_source
 from checker import c_get_expr_type, get_definition_of
 from types import get_type_name, TID_ERR
-from ast import get_node, node_count, unwrap_pub, strip_generic_params
+from ast import get_node, node_count, unwrap_pub, strip_generic_params, binding_name
 from errors import Diagnostic
 from lexer import lex_all
 from formatter import fmt_source
@@ -381,6 +381,24 @@ fn word_at(line_text: String, pos_col: Int) -> String:
         end += 1
     return line_text.substring(start, end)
 
+# the type and declaration node of the named binding declared on `line` of
+# `path`, preferring an exact declaration-line match so hovering an outer
+# binding does not return an inner shadowing binding's type. (-1, -1) if none.
+fn binding_at_line(name: String, path: String, line: Int) -> (Int, Int):
+    if name == "":
+        return (-1, -1)
+    names := all_binding_names()
+    types := all_binding_types()
+    decls := all_binding_decl_nodes()
+    mut i := names.len() - 1
+    while i >= 0:
+        if names[i] == name and decls[i] >= 0:
+            decl := get_node(decls[i])
+            if file_for_node(decls[i]) == path and (decl.name_line == line or decl.line == line):
+                return (types[i], decls[i])
+        i -= 1
+    return (-1, -1)
+
 # the type and declaration node of the named binding from the last
 # run, walking the arena backwards so an inner shadowing binding wins
 # over an outer one. (-1, -1) when the name is unknown.
@@ -518,7 +536,9 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
     # fall back to the identifier under the cursor and the binding
     # tables from the last run.
     if name == "" or name == "<error>" or name == "Void":
-        fallback := binding_by_name(word)
+        mut fallback := binding_at_line(word, path, pos.line)
+        if fallback.0 < 0:
+            fallback = binding_by_name(word)
         if fallback.0 < 0:
             return -1
         name = get_type_name(fallback.0)
@@ -775,14 +795,33 @@ fn fix_for_client_diagnostic(d: Int, stored: List[Diagnostic], text: String, mod
 # an edit would be a button that does nothing.
 fn mut_quickfix_action(uri: String, text: String, mode: String, fix: String, d: Int) -> Int:
     name := fix.substring(MUT_FIX_PREFIX.len(), fix.len())
-    binding := binding_by_name(name)
-    if binding.1 < 0:
+    path := uri_to_path(uri)
+    mut decl_idx := -1
+    # resolve the target binding via definition_of at the diagnostic's own
+    # line first so a later inner shadowing binding does not steal the edit.
+    diag_range := json.object_get(d, "range")
+    if diag_range >= 0:
+        diag_start := json.object_get(diag_range, "start")
+        if diag_start >= 0:
+            diag_line := json.object_get_int_or(diag_start, "line", -1) + 1
+            if diag_line > 0:
+                defs := get_definition_of()
+                for use_idx, val in defs:
+                    if decl_idx < 0 and file_for_node(use_idx) == path:
+                        use_node := get_node(use_idx)
+                        if use_node.line == diag_line and use_node.value == name and val >= 0:
+                            if binding_name(get_node(val).value) == name:
+                                decl_idx = val
+    if decl_idx < 0:
+        binding := binding_by_name(name)
+        decl_idx = binding.1
+    if decl_idx < 0:
         return -1
-    if file_for_node(binding.1) != uri_to_path(uri):
+    if file_for_node(decl_idx) != path:
         return -1
     # a binding node sits at its initializer's last token; the name is
     # found by scanning the declaring line, as rename does
-    decl := get_node(binding.1)
+    decl := get_node(decl_idx)
     col := word_col_in_line(text_line(text, decl.line - 1), name)
     if col == 0:
         return -1

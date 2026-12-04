@@ -276,12 +276,14 @@ arm_pattern   = pattern , { "|" , pattern } ;
 
 pattern       = "_"                                   (* wildcard *)
               | literal                               (* literal match *)
-              | INT , ( ".." | "..=" ) , INT          (* integer range *)
+              | range_bound , ( ".." | "..=" ) , range_bound  (* integer range *)
               | IDENT                                 (* binding; may not name a variant of the subject's enum *)
               | [ IDENT , "." ] , IDENT , "." , IDENT , [ "(" , pattern_list , ")" ]
                                                       (* enum variant, optionally through a module alias *)
               | "(" , pattern_list , ")"              (* tuple *)
               ;
+
+range_bound   = [ "-" ] , ( INT_LIT | IDENT , [ "." , IDENT ] ) ;
 
 (* sub-patterns nest to any depth *)
 pattern_list  = arm_pattern , { "," , arm_pattern } ;
@@ -390,10 +392,16 @@ map_entry     = expression , ":" , expression ;
 set_literal   = "{" , expression , { "," , expression } , [ "," ] , "}" ;
 (* note: empty {} is a map. {x} is a set. {k: v} is a map. *)
 
-(* if expression — like if statement but produces a value *)
-if_expr       = "if" , expression , ":" , expression
-              , { "elif" , expression , ":" , expression }
-              , "else" , ":" , expression ;
+(* if expression — like if statement but produces a value; supports if let, elif let, and inline diverging exits *)
+if_expr       = "if" , ( "let" , pattern , "=" , expression | expression ) , ":" , if_expr_branch
+              , { "elif" , ( "let" , pattern , "=" , expression | expression ) , ":" , if_expr_branch }
+              , "else" , ":" , if_expr_branch ;
+
+if_expr_branch = expression
+               | "return" , [ expression ]
+               | "fail" , expression
+               | "break"
+               | "continue" ;
 
 (* match expression — like match statement but produces a value *)
 match_expr    = "match" , expression , ":" , NEWLINE

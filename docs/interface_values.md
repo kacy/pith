@@ -213,9 +213,12 @@ Done:
 4. tests/cases/test_interface_values.pith covers every conversion site,
    test_interface_values_more.pith stores, closures, Float and fallible
    methods, the bound and a spawn, test_interface_values_cross_module.pith an
-   imported interface, the
+   imported interface, test_generic_struct_interface_values.pith generic
+   structs (`impl Shape for Box[T]:` and `impl Shape for Box:`) with defaults,
+   fallible methods, Drop, composite type arguments and cross-module impls, the
    tests/invalid cases each E316 reason and the mismatches, and
-   tests/leaks/leak_interface_values.pith the counts.
+   tests/leaks/leak_interface_values.pith and
+   tests/leaks/leak_generics_and_ergonomics.pith the counts.
 
 Left:
 
@@ -223,9 +226,6 @@ Left:
   does not check, because a method call on a primitive receiver resolves
   builtins only (docs/limitations.md). Through an interface value the
   primitive's own methods dispatch correctly.
-- A generic struct can implement an interface for bounds using its bare name
-  (`impl Iterator for FilterIter:`), but `impl Shape for Box[T]` is not matched
-  and generic structs cannot yet convert to interface values.
 - A bench case for a dispatched call against a specialized one, as a baseline
   for a shared table or devirtualization.
 - Downcasts, embedding and value equality, as above.

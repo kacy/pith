@@ -64,18 +64,29 @@ pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], a
         check_nested_exhaustiveness(subject_type, arm_patterns)
         return
     if subj_info.kind == "optional":
-        # Optional needs both Some and None patterns (or wildcard)
+        # Optional needs both Some (or every variant of an inner enum) and None
+        # patterns, or a wildcard.
         mut has_some := false
         mut has_none := false
         for v in arm_values:
-            if v == "Some":
+            if v == "Some" or v == "_":
                 has_some = true
-            elif v == "_":
-                has_some = true
-            if v == "None":
+            if v == "None" or v == "_":
                 has_none = true
-            elif v == "_":
-                has_none = true
+        if subj_info.inner >= 0 and get_type_info(subj_info.inner).kind == "enum":
+            inner_info := get_type_info(subj_info.inner)
+            if not has_some:
+                if check_enum_exhaustiveness(inner_info, arm_values):
+                    if not has_none:
+                        report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
+                    else:
+                        check_nested_exhaustiveness(subject_type, arm_patterns)
+                    return
+            if not has_none:
+                report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
+            elif has_some:
+                check_nested_exhaustiveness(subject_type, arm_patterns)
+            return
         if not has_some:
             report_error("E204", "non-exhaustive match on Optional: add 'Some' case or wildcard (_)")
         if not has_none:
@@ -120,7 +131,7 @@ fn check_nested_exhaustiveness(subject_type: Int, arm_patterns: List[Int]):
         mut row: List[Int] := [pat]
         rows.push(row)
     mut types: List[Int] := [subject_type]
-    gap := uncovered_pattern_values(rows, types)
+    gap := uncovered_pattern_values(rows, types, true)
     if gap.0 and gap.1.len() > 0:
         report_error_with_fix("E204", "non-exhaustive match: no arm matches " + gap.1[0], "add an arm for it, or a wildcard (_) arm")
 
@@ -130,13 +141,18 @@ fn check_nested_exhaustiveness(subject_type: Int, arm_patterns: List[Int]):
 # of the column types matches no row, where the witness spells that value as
 # one pattern per column, and (false, []) when the rows cover every value.
 #
-# a column of an enum, Bool or tuple type is split by constructor: the rows
-# that can match one variant (or `true`, or the tuple) go on with that
-# constructor's sub-patterns as new columns. a column no row tests with a
-# constructor, and a column of any other type, is covered only by its wildcard
-# rows. splitting only where a pattern does keeps the walk as deep as the
-# patterns, so a recursive enum ends.
-fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, List[String]):
+# a column of an enum, optional-enum, Bool or tuple type is split by
+# constructor: the rows that can match one variant (or `none`, or `true`, or
+# the tuple) go on with that constructor's sub-patterns as new columns. a
+# column no row tests with a constructor, and a column of any other type, is
+# covered only by its wildcard rows. splitting only where a pattern does keeps
+# the walk as deep as the patterns, so a recursive enum ends.
+#
+# `top_level` is true only for the match's outer subject column: a bare
+# `pat_binding` on a top-level optional unwraps and covers every present
+# variant (not `none`), whereas a nested `pat_binding` binds the whole `Enum?`
+# and covers both `none` and every variant.
+fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int], top_level: Bool) -> (Bool, List[String]):
     mut witness: List[String] := []
     if types.len() == 0:
         return (rows.len() == 0, witness)
@@ -147,14 +163,18 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
             rest.push(t)
     info := get_type_info(head)
     mut form := ""
+    mut enum_info := info
     if head == TID_BOOL:
         form = "bool"
     elif info.kind == "tuple":
         form = "tuple"
     elif info.kind == "enum":
         form = "variant"
+    elif info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "enum":
+        form = "optional_enum"
+        enum_info = get_type_info(info.inner)
     if form.len() == 0 or not pattern_column_tests_constructor(rows):
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0), rest)
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, "default", "", 0, top_level), rest, false)
         if inner.0:
             witness.push("_")
             witness.extend(inner.1)
@@ -168,6 +188,15 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
     elif form == "tuple":
         ctors = [""]
         ctor_types = [info.elements]
+    elif form == "optional_enum":
+        ctors.push("__none")
+        ctor_types.push(no_fields)
+        for v, vi in enum_info.variants:
+            ctors.push(v)
+            if vi < enum_info.variant_types.len():
+                ctor_types.push(enum_info.variant_types[vi])
+            else:
+                ctor_types.push(no_fields)
     else:
         for v, vi in info.variants:
             ctors.push(v)
@@ -180,7 +209,7 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
         mut sub_types: List[Int] := []
         sub_types.extend(fields)
         sub_types.extend(rest)
-        inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len()), sub_types)
+        inner := uncovered_pattern_values(specialize_pattern_rows(rows, form, ctor, fields.len(), top_level), sub_types, false)
         if inner.0:
             mut args: List[String] := []
             for w, wi in inner.1:
@@ -190,10 +219,12 @@ fn uncovered_pattern_values(rows: List[List[Int]], types: List[Int]) -> (Bool, L
                 witness.push(ctor)
             elif form == "tuple":
                 witness.push("(" + args.join(", ") + ")")
+            elif form == "optional_enum" and ctor == "__none":
+                witness.push("none")
             elif args.len() > 0:
-                witness.push(strip_generic_params(info.name) + "." + ctor + "(" + args.join(", ") + ")")
+                witness.push(strip_generic_params(enum_info.name) + "." + ctor + "(" + args.join(", ") + ")")
             else:
-                witness.push(strip_generic_params(info.name) + "." + ctor)
+                witness.push(strip_generic_params(enum_info.name) + "." + ctor)
             for w, wi in inner.1:
                 if wi >= fields.len():
                     witness.push(w)
@@ -223,29 +254,42 @@ fn pattern_tests_constructor(pat_idx: Int) -> Bool:
 
 # the rows that can match constructor `ctor` of the first column, each with
 # that column replaced by the constructor's `arity` sub-patterns. form is
-# "variant", "bool" or "tuple"; "default" keeps the rows whose first pattern
-# matches every value and drops the column.
-fn specialize_pattern_rows(rows: List[List[Int]], form: String, ctor: String, arity: Int) -> List[List[Int]]:
+# "variant", "optional_enum", "bool" or "tuple"; "default" keeps the rows whose
+# first pattern matches every value and drops the column.
+fn specialize_pattern_rows(rows: List[List[Int]], form: String, ctor: String, arity: Int, top_level: Bool) -> List[List[Int]]:
     mut out: List[List[Int]] := []
     for row in rows:
-        specialize_pattern_row(row[0], row, form, ctor, arity, out)
+        specialize_pattern_row(row[0], row, form, ctor, arity, top_level, out)
     return out
 
-fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String, arity: Int, out: List[List[Int]]):
+fn specialize_pattern_row(head: Int, row: List[Int], form: String, ctor: String, arity: Int, top_level: Bool, out: List[List[Int]]):
     mut next: List[Int] := []
     mut wild := head < 0
     if head >= 0:
         pat := get_node(head)
         if pat.kind == "pat_or":
             for alt in pat.children:
-                specialize_pattern_row(alt, row, form, ctor, arity, out)
+                specialize_pattern_row(alt, row, form, ctor, arity, top_level, out)
             return
-        wild = pat.kind == "pat_wildcard" or pat.kind == "pat_binding"
+        if pat.kind == "pat_wildcard":
+            wild = true
+        elif pat.kind == "pat_binding":
+            # a top-level binding on an optional subject matches only present
+            # values (every variant), never `none`.
+            if form == "optional_enum" and ctor == "__none" and top_level:
+                return
+            wild = true
         if not wild:
             if form == "default":
                 return
             if form == "variant":
                 if pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
+                    return
+            elif form == "optional_enum":
+                if ctor == "__none":
+                    if pat.kind != "pat_none":
+                        return
+                elif pat.kind != "pat_variant" or split_variant_pattern_name(pat.value).1 != ctor:
                     return
             elif form == "bool":
                 if pat.kind != "pat_bool" or pat.value != ctor:

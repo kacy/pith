@@ -10,7 +10,7 @@ from ir_metadata import ir_sentinel_result_builtin_names
 from ir_builder import ir_emit, ir_label, ir_reg, ir_str
 from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
 from ir_types import ir_alias_target_node, ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_retkind, ir_type_from_tid
-from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node
+from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
 from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_identity_type, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_struct_field_name, ir_top_level_decl_name, ir_type_node_text
@@ -795,14 +795,24 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
 # then ir_emit_impl_methods's per-impl loop can emit bodies safely; any
 # cross-impl dispatch lookup will already find the right specialized symbol.
 pub fn ir_preregister_all_impl_specializations(root_idx: Int, root: Node):
+    # pass 1: register all explicit impl methods first so an inherited
+    # interface default in an earlier impl block never claims the symbol slot
+    # before an inherent method defined in a later impl block.
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "impl_decl":
             impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
             if impl_type.len() > 0:
-                ir_register_impl_method_specialization_names(actual_node, impl_type)
+                ir_register_impl_method_specialization_names(actual_node, impl_type, false)
+    # pass 2: register inherited interface default methods for generic structs.
+    for item_idx in ir_root_items(root_idx):
+        actual_node := get_node(item_idx)
+        if actual_node.kind == "impl_decl":
+            impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
+            if impl_type.len() > 0:
+                ir_register_impl_method_specialization_names(actual_node, impl_type, true)
 
-fn ir_register_impl_method_specialization_names(impl_node: Node, impl_type: String):
+fn ir_register_impl_method_specialization_names(impl_node: Node, impl_type: String, defaults_only: Bool):
     if not has_generic_declaration(impl_type):
         return
     sdecl := get_node(get_generic_declaration_index(impl_type))
@@ -816,14 +826,20 @@ fn ir_register_impl_method_specialization_names(impl_node: Node, impl_type: Stri
         if not struct_instance_type_args.contains_key(inst_tid):
             continue
         arg_tids := decode_tid_list(struct_instance_type_args[inst_tid])
-        mut arg_names: List[String] := []
+        mut arg_spellings: List[String] := []
         for at in arg_tids:
-            arg_names.push(ir_type_from_tid(at))
+            arg_spellings.push(ir_tid_symbol_spelling(at))
         instance_type_name := get_type_name(inst_tid)
-        for child in impl_node.children:
-            child_node := ir_unwrap_pub_node(child)
-            # a method with type parameters of its own has no per-instance
-            # copy: each call queues a specialization keyed by the instance
-            # and the method's own arguments (ir_queue_generic_method_call)
-            if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
-                ir_register_one_specialized_method_name(child_node, impl_type, instance_type_name, arg_names)
+        if not defaults_only:
+            for child in impl_node.children:
+                child_node := ir_unwrap_pub_node(child)
+                # a method with type parameters of its own has no per-instance
+                # copy: each call queues a specialization keyed by the instance
+                # and the method's own arguments (ir_queue_generic_method_call)
+                if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
+                    ir_register_one_specialized_method_name(child_node, impl_type, instance_type_name, arg_spellings)
+        else:
+            for default_idx in ir_inherited_default_indices(impl_node):
+                default_node := get_node(default_idx)
+                if default_node.kind == "fn_decl" and not ir_has_generic_params(default_node):
+                    ir_register_one_specialized_method_name(default_node, impl_type, instance_type_name, arg_spellings)

@@ -102,7 +102,7 @@ error[E203]: duplicate definition of 'x'
       ^
 ```
 
-**Not currently emitted.** Rebinding a name in the same scope is accepted; there is no duplicate-definition check. Rebinding it inside a nested block reports `E262`.
+**Not currently emitted.** Rebinding a name in the same scope is accepted; there is no duplicate-definition check. Nested blocks shadow enclosing locals cleanly with independent lexical slots.
 
 ### E204: non-exhaustive match
 
@@ -883,31 +883,14 @@ See [ownership.md](ownership.md) for why each restriction exists.
 ### E262: generic enum instance cannot be inferred
 
 A payload-free variant of a generic enum carries nothing to infer the type
-argument from. Bound without an annotation, the value would have no concrete
-type, and a later match on it could not be checked. Annotate the binding;
-a constructor with a payload argument (`Opt.Some(5)`) infers its instance
-and needs no annotation.
+argument from. Bound without an annotation or explicit type arguments, the
+value would have no concrete type, and a later match on it could not be
+checked. Annotate the binding (`b: Opt[Int] := Opt.Nothing`) or pass explicit
+type arguments (`Opt[Int].Nothing`); a constructor with a payload argument
+(`Opt.Some(5)`) infers its instance and needs no annotation.
 
 ```
 error[E262]: cannot infer the type arguments of generic enum 'Opt' from this constructor; annotate the binding
-```
-
-The same code reports a binding in a nested block that reuses a name an
-enclosing block of the same function already bound: a `:=`, an `if let`,
-`while let` or `match` payload, a select arm's received value, or the name of a
-`catch err:` block. A function has one slot per name, so the inner binding
-would overwrite the outer value instead of shadowing it. Sibling blocks may
-reuse a name, and a `for` variable may reuse a local's name, since it gets a
-slot of its own for the length of the loop.
-
-A closure is a function of its own, so its body may bind a name the enclosing
-function uses. Its parameters and the names it captures share its slots,
-though, so a binding in a nested block of the body that reuses one of those
-is reported too.
-
-```
-error[E262]: 'x' is already bound in this function; a nested binding overwrites it rather than shadowing it
-error[E262]: 'x' is captured from the enclosing function; a nested binding in the closure overwrites the capture rather than shadowing it
 ```
 
 ### E263: duplicate method across impl blocks

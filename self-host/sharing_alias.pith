@@ -451,7 +451,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         alias_pattern(body, node.children[2], node.children[0], block)
         if node.children.len() >= 4 and node_has_kind(node.children[0], "map"):
             alias_pattern(body, node.children[3], node.children[0], block)
-    elif (kind == "if_let" or kind == "while_let") and node.children.len() >= 2:
+    elif (kind == "if_let" or kind == "while_let" or kind == "if_let_expr" or kind == "elif_let_branch") and node.children.len() >= 2:
         alias_pattern(body, node.children[0], node.children[1], block)
     elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:
         for arm in node.children:
@@ -1609,14 +1609,18 @@ fn exclusive_branches(body: AliasBody, path: Map[Int, Int], use: Int) -> Bool:
         if path.contains_key(parent):
             pn := get_node(parent)
             kind := pn.kind
-            branching := kind == "if_stmt" or kind == "if_expr" or kind == "match" or kind == "match_expr"
+            branching := kind == "if_stmt" or kind == "if_expr" or kind == "if_let_expr" or kind == "match" or kind == "match_expr"
             if not branching or path[parent] == at:
                 return false
             val_branch := path[parent]
             if pn.children.len() > 0 and val_branch == pn.children[0]:
                 return false
+            if kind == "if_let_expr" and pn.children.len() > 1 and val_branch == pn.children[1]:
+                return false
             vbn := get_node(val_branch)
-            if vbn.kind == "elif" and vbn.children.len() > 0 and path.contains_key(val_branch) and path[val_branch] == vbn.children[0]:
+            if (vbn.kind == "elif" or vbn.kind == "elif_branch") and vbn.children.len() > 0 and path.contains_key(val_branch) and path[val_branch] == vbn.children[0]:
+                return false
+            if vbn.kind == "elif_let_branch" and vbn.children.len() > 1 and path.contains_key(val_branch) and (path[val_branch] == vbn.children[0] or path[val_branch] == vbn.children[1]):
                 return false
             if (kind == "match" or kind == "match_expr") and path.contains_key(val_branch) and get_node(path[val_branch]).kind == "guard":
                 return false

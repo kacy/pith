@@ -15,7 +15,7 @@ from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_n
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
-from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name
+from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
 from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_value_mentions_name
 
 # release an in-flight register by the kind it went in with. `result:TID` is a
@@ -336,7 +336,7 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
     # field has a kind to retain; a plain-value field is not rc either way.
     if node.kind == "field_access" and node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
         return false
-    if node.kind == "match_expr" or node.kind == "if_expr" or node.kind == "select_expr":
+    if node.kind == "match_expr" or node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "select_expr":
         return not ir_branch_values_are_owned(idx)
     # `?` on a fresh optional takes a count on a counted payload before it
     # frees the shell (ir_emit_optional_unwrap)
@@ -404,26 +404,43 @@ fn ir_branch_retain_kind(idx: Int) -> String:
         return kind
     if kind == "struct" or kind == "closure" or kind == "channel" or kind == "sync":
         return kind
+    if kind == "tuple":
+        tid := c_get_expr_type(idx)
+        if tid >= 0 and get_type_info(tid).kind == "tuple":
+            return "tuple"
     return ""
 
 # the value nodes of a match or if expression's branches, skipping block arms
 # that always leave the function. -1 stands for a branch whose value cannot be
 # named (a block arm that can fall through, or a malformed node).
+fn ir_push_if_branch_value(branch_idx: Int, values: List[Int]) -> Bool:
+    if node_kind(branch_idx) == "block":
+        return statement_always_leaves(branch_idx)
+    values.push(branch_idx)
+    return true
+
 fn ir_branch_value_nodes(idx: Int) -> List[Int]:
     node := get_node(idx)
     mut values: List[Int] := []
-    if node.kind == "if_expr":
-        if node.children.len() < 3:
+    if node.kind == "if_expr" or node.kind == "if_let_expr":
+        min_children := if node.kind == "if_let_expr": 4 else: 3
+        first_branch := if node.kind == "if_let_expr": 2 else: 1
+        if node.children.len() < min_children:
             return [-1]
-        values.push(node.children[1])
-        mut i := 2
+        if not ir_push_if_branch_value(node.children[first_branch], values):
+            return [-1]
+        mut i := first_branch + 1
         while i < node.children.len() - 1:
             branch := get_node(node.children[i])
-            if branch.children.len() < 2:
-                return [-1]
-            values.push(branch.children[1])
+            if branch.kind == "elif_let_branch":
+                if branch.children.len() < 3 or not ir_push_if_branch_value(branch.children[2], values):
+                    return [-1]
+            else:
+                if branch.children.len() < 2 or not ir_push_if_branch_value(branch.children[1], values):
+                    return [-1]
             i += 1
-        values.push(node.children[node.children.len() - 1])
+        if not ir_push_if_branch_value(node.children[node.children.len() - 1], values):
+            return [-1]
         return values
     # a match arm starts with its pattern after the subject; a select has no
     # subject, and an arm's value is its last part (after the receive, send
@@ -479,13 +496,7 @@ pub fn ir_field_access_is_bare_variant(idx: Int) -> Bool:
     node := get_node(idx)
     if node.kind != "field_access" or node.children.len() == 0:
         return false
-    recv := get_node(node.children[0])
-    mut ename := ""
-    if recv.kind == "ident":
-        ename = recv.value
-    elif recv.kind == "field_access" and recv.children.len() > 0:
-        if ir_ident_names_module(recv.children[0]):
-            ename = ir_qualified_enum_name(node.children[0])
+    ename := ir_variant_receiver_enum_name(node.children[0])
     if ename.len() == 0 or not ir_boxed_enums.contains_key(ename):
         return false
     key := ename + "." + node.value
@@ -1032,7 +1043,7 @@ fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String
     # prologue zero-stores it and the exit cleanup releases it (or a return
     # transfers it), under the same name-conflict poisoning as every other
     # owned local.
-    if (node.kind == "if_let" or node.kind == "while_let") and node.children.len() > 1:
+    if (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() > 1:
         let_pat := get_node(node.children[0])
         if let_pat.kind == "pat_binding":
             let_tid := c_get_expr_type(node.children[1])
@@ -2306,7 +2317,7 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
-    if en.kind == "if_expr" or en.kind == "match_expr" or en.kind == "select_expr":
+    if en.kind == "if_expr" or en.kind == "if_let_expr" or en.kind == "match_expr" or en.kind == "select_expr":
         if ir_expr_is_borrowed(expr_idx):
             return false
         tid := c_get_expr_type(expr_idx)
@@ -2361,7 +2372,7 @@ fn ir_value_extraction_is_uncounted(recv_idx: Int) -> Bool:
 fn ir_field_receiver_kind_can_own(kind: String) -> Bool:
     if kind == "call" or kind == "method_call" or kind == "struct_init":
         return true
-    if kind == "match_expr" or kind == "if_expr" or kind == "await" or kind == "select_expr":
+    if kind == "match_expr" or kind == "if_expr" or kind == "if_let_expr" or kind == "await" or kind == "select_expr":
         return true
     if kind == "catch_expr" or kind == "catch_block" or kind == "field_access":
         return true
@@ -2478,7 +2489,7 @@ pub fn ir_extraction_operand_class(idx: Int) -> String:
         return "owned"
     if node.kind == "ident" or node.kind == "field_access" or node.kind == "index":
         return "borrowed"
-    if (node.kind == "if_expr" or node.kind == "match_expr" or node.kind == "select_expr") and ir_expr_is_borrowed(idx):
+    if (node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "match_expr" or node.kind == "select_expr") and ir_expr_is_borrowed(idx):
         return "borrowed"
     return "opaque"
 
@@ -2703,7 +2714,7 @@ pub fn ir_stmt_discards_owned_value(kind: String) -> Bool:
 # releasing it would take a count its owner still holds.
 pub fn ir_discarded_branch_value_is_owned(idx: Int) -> Bool:
     k := node_kind(idx)
-    if k != "match_expr" and k != "select_expr" and k != "if_expr":
+    if k != "match_expr" and k != "select_expr" and k != "if_expr" and k != "if_let_expr":
         return false
     return not ir_expr_is_borrowed(idx)
 
@@ -2760,8 +2771,18 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     # `(f() catch none).unwrap_or(d)` left that shell behind.
     if kind == "await" or kind == "catch_expr" or kind == "catch_block" or ir_node_is_weak_field_read(idx):
         return true
-    if kind == "if_expr" or kind == "match_expr" or kind == "select_expr":
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "select_expr":
         return not ir_expr_is_borrowed(idx)
+    # a bare boxed-enum variant mints a fresh box (ir_emit_variant_alloc), and
+    # a field read off an owned temporary (`counted().0`, `make_box().opt`)
+    # takes a count on the extracted field before freeing the temporary
+    # (ir_release_owned_field_receiver). both arrive owned.
+    if kind == "field_access":
+        if ir_field_access_is_bare_variant(idx):
+            return true
+        if node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
+            return ir_rc_kind(ir_infer_type(idx)).len() > 0
+        return false
     # a `!` over a fresh result box (call, method_call, await) releases the
     # result box and hands out its optional payload owned; a `!` over a
     # borrowed local/field keeps the box and payload with its owner.

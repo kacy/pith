@@ -15,7 +15,7 @@ from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, 
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_if_expr, ir_emit_match_expr, ir_emit_match_return
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_int_op, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_try_checked_field_read, ir_type_is_scalar_word
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_int_op, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
 from ir_rc_lifecycle import ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_node_is_weak_field_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_alloc
@@ -305,14 +305,14 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
         r := ir_reg()
         ir_emit("iconst {r} 0")
         return r
-    recv_node := get_node(node.children[0])
-    if recv_node.kind == "ident":
-        lookup_key := recv_node.value + "." + fname
+    ename := ir_variant_receiver_enum_name(node.children[0])
+    if ename.len() > 0:
+        lookup_key := ename + "." + fname
         if ir_struct_field_index_lookup.contains_key(lookup_key):
             if ir_struct_field_lookup.contains_key(lookup_key):
-                if ir_struct_field_lookup[lookup_key] == recv_node.value:
-                    if ir_boxed_enums.contains_key(recv_node.value):
-                        return ir_emit_variant_alloc(recv_node.value, lookup_key, 0, c_get_expr_type(idx))
+                if ir_struct_field_lookup[lookup_key] == ename:
+                    if ir_boxed_enums.contains_key(ename):
+                        return ir_emit_variant_alloc(ename, lookup_key, 0, c_get_expr_type(idx))
                     r := ir_reg()
                     ir_emit("iconst {r} {ir_struct_field_index_lookup[lookup_key]}")
                     return r
@@ -333,6 +333,7 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
     if not ir_struct_field_index_lookup.contains_key(lk):
         checked_r := ir_try_checked_field_read(obj_r, recv_idx, fname)
         if checked_r >= 0:
+            ir_release_owned_field_receiver(recv_idx, obj_r, checked_r, ir_rc_kind(ir_checked_struct_field_type(recv_idx, fname)))
             return checked_r
     field_type := ir_checked_struct_field_type(recv_idx, fname)
     # a weak field's slot holds the bare target pointer; synthesize the optional
@@ -1214,27 +1215,20 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
                 r := ir_reg()
                 ir_emit("load " + r.to_string() + " " + ir_import_target_name(module_path, ir_global_storage_symbol(fname)))
                 return r
-        # an alias-qualified no-payload variant: `sh.Phase.Alpha` arrives here
-        # with fname Alpha and a field_access receiver whose base is the module
-        # alias. the receiver names a type, not a value, so it must not be
-        # evaluated. emit the same construction the bare Phase.Alpha path
-        # does. payload variants never reach here (they are calls).
-        if recv_node.kind == "field_access" and recv_node.children.len() > 0:
-            if ir_ident_names_module(recv_node.children[0]):
-                ename := ir_qualified_enum_name(node.children[0])
-                variant_key := ename + "." + fname
-                if ir_struct_field_index_lookup.contains_key(variant_key):
-                    if ir_struct_field_lookup.contains_key(variant_key) and ir_struct_field_lookup[variant_key] == ename:
-                        if ir_boxed_enums.contains_key(ename):
-                            return ir_emit_variant_alloc(ename, variant_key, 0, c_get_expr_type(idx))
-                        r := ir_reg()
-                        ir_emit("iconst {r} {ir_struct_field_index_lookup[variant_key]}")
-                        return r
-        # a bare payload-free variant (`Holder.Empty`) names a type on the
-        # left, not a value; evaluating it loaded a variable that does not
-        # exist. hand it straight to the construction path instead.
-        if ir_field_access_is_bare_variant(idx):
-            return ir_emit_field_access(idx, node, -1)
+        # a payload-free variant (`Holder.Empty`, `sh.Phase.Alpha`,
+        # `Opt[Int].Nothing`, `sh.Opt[Int].Nothing`): the receiver names a
+        # type, not a value, so it must not be evaluated. emit the variant
+        # construction directly before falling through to `ir_expr(recv)`.
+        ename := ir_variant_receiver_enum_name(node.children[0])
+        if ename.len() > 0:
+            variant_key := ename + "." + fname
+            if ir_struct_field_index_lookup.contains_key(variant_key):
+                if ir_struct_field_lookup.contains_key(variant_key) and ir_struct_field_lookup[variant_key] == ename:
+                    if ir_boxed_enums.contains_key(ename):
+                        return ir_emit_variant_alloc(ename, variant_key, 0, c_get_expr_type(idx))
+                    r := ir_reg()
+                    ir_emit("iconst {r} {ir_struct_field_index_lookup[variant_key]}")
+                    return r
         obj_r := ir_expr(node.children[0])
         # result fields are special: `.ok` and status checks read the tagged value,
         # not a struct field.
@@ -1440,9 +1434,17 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
         plain_hooks := IrEmitHooks(ir_emit_call_arg, ir_emit_call_arg, ir_block, ir_emit_return_value)
         return ir_emit_match_expr(node, plain_hooks, subj_owned, ir_match_alias_release(node, subj_owned), ir_match_alias_track, ir_release_inflight_kind)
     if kind == "if_expr":
+        if ir_if_expr_needs_let_lowering(node):
+            if ir_branches_take_counts(idx):
+                return ir_emit_if_or_let_expr(idx, node, ir_emit_owned_branch_value, true)
+            return ir_emit_if_or_let_expr(idx, node, ir_emit_call_arg, false)
         if ir_branches_take_counts(idx):
             return ir_emit_if_expr(node, IrEmitHooks(ir_emit_call_arg, ir_emit_owned_branch_value, ir_block, ir_emit_return_value))
         return ir_emit_if_expr(node, IrEmitHooks(ir_emit_call_arg, ir_emit_call_arg, ir_block, ir_emit_return_value))
+    if kind == "if_let_expr":
+        if ir_branches_take_counts(idx):
+            return ir_emit_if_or_let_expr(idx, node, ir_emit_owned_branch_value, true)
+        return ir_emit_if_or_let_expr(idx, node, ir_emit_call_arg, false)
     if kind == "method_call":
         upsert_r := ir_try_emit_map_upsert_method(idx)
         if upsert_r >= 0:
@@ -2393,6 +2395,117 @@ fn ir_emit_let_subject_check(pat_idx: Int, subj_idx: Int) -> IrLetSubject:
     owns_subject := ir_optional_subject_is_owned(subj_idx)
     cond_r := ir_emit_let_cond(pat_idx, subj_r, subj_idx)
     return IrLetSubject(subj_r, owns_subject, cond_r)
+
+fn ir_if_expr_needs_let_lowering(node: Node) -> Bool:
+    for child in node.children:
+        ck := node_kind(child)
+        if ck == "elif_let_branch" or ck == "block":
+            return true
+        if ck == "elif_branch":
+            cn := get_node(child)
+            if cn.children.len() >= 2 and node_kind(cn.children[1]) == "block":
+                return true
+    return false
+
+fn ir_emit_if_expr_branch_value(body_idx: Int, result_temp: String, end_l: String, emit_val: fn(Int) -> Int, takes_counts: Bool, late_shell: Bool, subj_r: Int, expr_rc_kind: String) -> Bool:
+    if node_kind(body_idx) == "block":
+        ir_last_was_ret = false
+        if late_shell:
+            ir_inflight_push(subj_r, "tuple")
+        ir_block(body_idx)
+        if late_shell:
+            ir_inflight_drop(subj_r)
+        if not ir_last_was_ret:
+            if late_shell:
+                ir_emit_call1(ir_reg(), "pith_struct_release", "void", subj_r)
+            ir_emit("jmp " + end_l)
+        return false
+    if late_shell:
+        ir_inflight_push(subj_r, "tuple")
+    val_r := emit_val(body_idx)
+    if late_shell:
+        ir_inflight_drop(subj_r)
+        if not takes_counts and expr_rc_kind == "tuple" and ir_expr_is_borrowed(body_idx):
+            ir_rc_retain_reg(val_r, "tuple")
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", subj_r)
+    ir_emit("store {result_temp} {val_r}")
+    ir_emit("jmp " + end_l)
+    return true
+
+fn ir_emit_if_let_arm(pat_idx: Int, subj_idx: Int, body_idx: Int, result_temp: String, end_l: String, next_l: String, emit_val: fn(Int) -> Int, takes_counts: Bool, expr_rc_kind: String) -> Bool:
+    subj := ir_emit_let_subject_check(pat_idx, subj_idx)
+    subj_r := subj.subj_r
+    owns_subject := subj.owns_subject
+    cond_r := subj.cond_r
+    then_l := ir_label()
+    ir_emit("brif {cond_r} {then_l} {next_l}")
+    ir_emit_label(then_l)
+    ir_last_was_ret = false
+    ir_emit_let_bindings(pat_idx, subj_r, subj_idx)
+    early_release := owns_subject and ir_let_subject_releases_early(subj_idx)
+    if early_release:
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", subj_r)
+    late_shell := owns_subject and not early_release
+    stored := ir_emit_if_expr_branch_value(body_idx, result_temp, end_l, emit_val, takes_counts, late_shell, subj_r, expr_rc_kind)
+    ir_emit_label(next_l)
+    ir_last_was_ret = false
+    if owns_subject:
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", subj_r)
+    return stored
+
+fn ir_emit_if_or_let_expr(idx: Int, node: Node, emit_val: fn(Int) -> Int, takes_counts: Bool) -> Int:
+    result_temp := ir_new_temp_name("ifexpr")
+    expr_rc_kind := ir_rc_kind(ir_infer_type(idx))
+    end_l := ir_label()
+    mut stored_any := false
+    mut tail_start := 2
+    if node.kind == "if_let_expr":
+        tail_start = 3
+        next_l := ir_label()
+        if ir_emit_if_let_arm(node.children[0], node.children[1], node.children[2], result_temp, end_l, next_l, emit_val, takes_counts, expr_rc_kind):
+            stored_any = true
+    else:
+        cond_r := ir_emit_call_arg(node.children[0])
+        then_l := ir_label()
+        next_l := ir_label()
+        ir_emit("brif {cond_r} {then_l} {next_l}")
+        ir_emit_label(then_l)
+        if ir_emit_if_expr_branch_value(node.children[1], result_temp, end_l, emit_val, takes_counts, false, 0, expr_rc_kind):
+            stored_any = true
+        ir_emit_label(next_l)
+        ir_last_was_ret = false
+    mut i := tail_start
+    while i < node.children.len() - 1:
+        branch := get_node(node.children[i])
+        after_l := ir_label()
+        if branch.kind == "elif_let_branch":
+            if ir_emit_if_let_arm(branch.children[0], branch.children[1], branch.children[2], result_temp, end_l, after_l, emit_val, takes_counts, expr_rc_kind):
+                stored_any = true
+        else:
+            branch_cond_r := ir_emit_call_arg(branch.children[0])
+            body_l := ir_label()
+            ir_emit("brif {branch_cond_r} {body_l} {after_l}")
+            ir_emit_label(body_l)
+            if ir_emit_if_expr_branch_value(branch.children[1], result_temp, end_l, emit_val, takes_counts, false, 0, expr_rc_kind):
+                stored_any = true
+            ir_emit_label(after_l)
+            ir_last_was_ret = false
+        i += 1
+    else_idx := node.children[node.children.len() - 1]
+    if node_kind(else_idx) == "block":
+        ir_last_was_ret = false
+        ir_block(else_idx)
+    else:
+        else_r := emit_val(else_idx)
+        ir_emit("store {result_temp} {else_r}")
+        stored_any = true
+    ir_emit_label(end_l)
+    ir_last_was_ret = false
+    if not stored_any:
+        return ir_zero_reg()
+    r := ir_reg()
+    ir_emit("load {r} {result_temp}")
+    return r
 
 fn ir_emit_if_let_stmt(node: Node):
     if node.children.len() < 3:

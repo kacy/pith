@@ -689,7 +689,7 @@ fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
                 iter_tid := c_get_expr_type(node.children[0])
                 if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
                     guarded_aliases.insert(node.children[3], name)
-    elif (node.kind == "if_let" or node.kind == "while_let") and node.children.len() >= 2:
+    elif (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() >= 2:
         name := guarded_segment(node.children[1])
         if name != "":
             alias_pattern(node.children[0], name)
@@ -702,8 +702,8 @@ fn alias_pattern(idx: Int, name: String):
 ## check a single block (such as a `holding` function body or a `locked` body)
 ## for guarded handles that escape out of the held lock.
 pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
-    mut inner: Map[String, Bool] := {}
-    collect_bound_names(block, inner)
+    mut inner: Map[Int, Bool] := {}
+    collect_bound_decls(block, inner)
     # propagate guarded aliases through inner local bindings and reassignments
     # (`mut x := []; x = items`) to a fixed point before checking escape sites
     # so loops and closures cannot read an alias before its reassignment.
@@ -716,15 +716,17 @@ pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
         pass += 1
     check_escape_sites(block, inner, block, fn_body, block)
 
-fn collect_guarded_aliases_in_block(idx: Int, inner: Map[String, Bool], block: Int):
+fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
     if node.kind == "assignment" and node.children.len() >= 2:
         target := get_node(node.children[0])
-        if target.kind == "ident" and inner.contains_key(target.value) and definition_of_contains(node.children[0]):
-            source := guarded_segment(node.children[1])
-            if source != "" and not block_replaces(block, node.children[1]):
-                guarded_aliases.insert(definition_of_get(node.children[0]), source)
+        if target.kind == "ident" and definition_of_contains(node.children[0]):
+            decl_idx := definition_of_get(node.children[0])
+            if inner.contains_key(decl_idx):
+                source := guarded_segment(node.children[1])
+                if source != "" and not block_replaces(block, node.children[1]):
+                    guarded_aliases.insert(decl_idx, source)
     if node.kind == "lambda":
         return
     for child in node.children:
@@ -739,18 +741,19 @@ fn check_lock_escapes(idx: Int, fn_body: Int):
     for child in node.children:
         check_lock_escapes(child, fn_body)
 
-# the names bound inside a subtree
-fn collect_bound_names(idx: Int, out: Map[String, Bool]):
+# the binding declaration nodes bound inside a subtree (keyed by decl AST node
+# index so an inner shadowing binding cannot mask an escape into an outer local)
+fn collect_bound_decls(idx: Int, out: Map[Int, Bool]):
     node := get_node(idx)
     if node.kind == "binding" and node.value != "":
-        out.insert(binding_name(node.value), true)
+        out.insert(idx, true)
     for child in node.children:
-        collect_bound_names(child, out)
+        collect_bound_decls(child, out)
 
 fn report_escape(at: Int, name: String, how: String):
     report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed")
 
-fn check_escape_sites(idx: Int, inner: Map[String, Bool], locked_idx: Int, fn_body: Int, block: Int):
+fn check_escape_sites(idx: Int, inner: Map[Int, Bool], locked_idx: Int, fn_body: Int, block: Int):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
     if node.kind == "assignment" and node.children.len() >= 2:
@@ -759,8 +762,9 @@ fn check_escape_sites(idx: Int, inner: Map[String, Bool], locked_idx: Int, fn_bo
         # storing a guarded value back under the same guard keeps it there
         source := guarded_segment(node.children[1])
         stays := source != "" and guarded_segment(node.children[0]) == source
-        if target.kind == "ident" and inner.contains_key(target.value):
-            if source != "" and not stays and not block_replaces(block, node.children[1]) and definition_of_contains(node.children[0]):
+        target_is_inner := target.kind == "ident" and definition_of_contains(node.children[0]) and inner.contains_key(definition_of_get(node.children[0]))
+        if target_is_inner:
+            if source != "" and not stays and not block_replaces(block, node.children[1]):
                 guarded_aliases.insert(definition_of_get(node.children[0]), source)
         elif not stays and not block_replaces(block, node.children[1]):
             if name != "":
@@ -1004,7 +1008,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
                 cur_base = ""
             j += 1
         return false
-    if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
+    if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
         for child in node.children:
             if ast_subtree_contains(child, read_idx):
                 return block_replaces_after_read(child, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)

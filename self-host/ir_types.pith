@@ -9,7 +9,7 @@ from checker import c_get_expr_type, c_is_interface_value_type
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym
+from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -534,14 +534,37 @@ pub fn ir_rc_kind(type_hint: String) -> String:
     tid := lookup_declared_type_id(bare)
     if tid >= 0 and get_type_info(tid).kind == "struct":
         return "struct"
+    inst_tid := lookup_type_id(type_hint)
+    if inst_tid >= 0 and get_type_info(inst_tid).kind == "struct":
+        return "struct"
     return ""
+
+## boxed-enum equality helper symbol for an equality node, or "" when neither
+## side is a boxed enum. generic enum instances (`Opt[String]`, `Chain[String]`)
+## register a per-instance helper so resolved `String` and nested-enum payloads
+## compare by content rather than pointer identity.
+pub fn ir_binary_enum_eq_symbol(node: Node) -> String:
+    mut tid := c_get_expr_type(node.children[0])
+    mut full := if tid >= 0: get_type_name(tid) else: ""
+    mut base := ir_struct_base_name(full)
+    if not ir_boxed_enums.contains_key(base):
+        tid = c_get_expr_type(node.children[1])
+        full = if tid >= 0: get_type_name(tid) else: ""
+        base = ir_struct_base_name(full)
+        if not ir_boxed_enums.contains_key(base):
+            return ""
+    if full.contains("["):
+        sym := ir_local_sym("__enum_eq_" + ir_sanitize_symbol(full))
+        ir_generic_enum_eq_tids.insert(sym, tid)
+        return sym
+    return ir_local_sym("__enum_eq_" + base)
 
 ## boxed-enum name for an equality node, or "" when neither side is a boxed enum.
 pub fn ir_binary_enum_eq_name(node: Node) -> String:
-    left_name := get_type_name(c_get_expr_type(node.children[0]))
+    left_name := ir_struct_base_name(get_type_name(c_get_expr_type(node.children[0])))
     if ir_boxed_enums.contains_key(left_name):
         return left_name
-    right_name := get_type_name(c_get_expr_type(node.children[1]))
+    right_name := ir_struct_base_name(get_type_name(c_get_expr_type(node.children[1])))
     if ir_boxed_enums.contains_key(right_name):
         return right_name
     return ""
@@ -625,7 +648,7 @@ pub fn ir_sanitize_symbol(name: String) -> String:
     mut i := 0
     while i < name.len():
         c := name[i]
-        if c == "[" or c == "]" or c == ",":
+        if c == "[" or c == "]" or c == "," or c == ":" or c == ".":
             out = out + "_"
         elif c == " ":
             i += 1

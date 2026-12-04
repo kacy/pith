@@ -1,0 +1,142 @@
+# explicit type arguments on generic enum constructors:
+# Opt[Int].Nothing, Chain[Int].Link(...), multi-arg Pair[Int, String],
+# complex type args, module-qualified, ambiguous two-module, renamed from-import,
+# inside generic functions, closures, spawn, and structural equality.
+import genum_slot_helper as sh
+import clash_genum_a as ca
+import clash_genum_b as cb
+from genum_slot_helper import Slot as AliasedSlot
+
+enum Opt[T]:
+    Some(T)
+    Nothing
+
+enum Chain[T]:
+    Link(T, Chain[T])
+    Empty
+
+enum Pair[A, B]:
+    Left(A)
+    Right(B)
+
+enum Phantom[T]:
+    Alpha
+    Beta
+
+fn opt_text(o: Opt[Int]) -> String:
+    match o:
+        Opt.Some(v) => "some:{v}"
+        Opt.Nothing => "nothing"
+
+fn opt_str_text(o: Opt[String]) -> String:
+    match o:
+        Opt.Some(s) => "some:{s}"
+        Opt.Nothing => "nothing"
+
+fn chain_sum(c: Chain[Int]) -> Int:
+    match c:
+        Chain.Link(h, t) => h + chain_sum(t)
+        Chain.Empty => 0
+
+fn chain_join(c: Chain[String]) -> String:
+    match c:
+        Chain.Link(h, t) => h + "," + chain_join(t)
+        Chain.Empty => "end"
+
+fn pair_desc(p: Pair[Int, String]) -> String:
+    match p:
+        Pair.Left(n) => "L:{n}"
+        Pair.Right(s) => "R:{s}"
+
+fn empty_opt[T]() -> Opt[T]:
+    return Opt[T].Nothing
+
+fn singleton_chain[T](x: T) -> Chain[T]:
+    return Chain[T].Link(x, Chain[T].Empty)
+
+fn make_closure_opt[T]() -> fn() -> Opt[T]:
+    return fn() -> Opt[T] => Opt[T].Nothing
+
+fn make_closure_chain[T](x: T) -> fn() -> Chain[T]:
+    return fn() -> Chain[T] => Chain[T].Link(x, Chain[T].Empty)
+
+fn main():
+    a := Opt[Int].Nothing
+    b := Opt[Int].Some(5)
+    c := Opt[String].Some("a" + "b")
+    print(opt_text(a))
+    print(opt_text(b))
+    print(opt_str_text(c))
+
+    ch := Chain[Int].Link(1, Chain[Int].Link(2, Chain[Int].Empty))
+    print("sum={chain_sum(ch)}")
+    # target propagation lets bare `Chain.Empty` work inside explicit `Chain[Int].Link`
+    ch2 := Chain[Int].Link(7, Chain.Empty)
+    print("sum2={chain_sum(ch2)}")
+    # bare unannotated recursive constructor infers Chain[Int] and fills Chain.Empty
+    bare_ch := Chain.Link(10, Chain.Empty)
+    print("bare={chain_sum(bare_ch)}")
+    sch := Chain[String].Link("x" + "1", Chain[String].Link("y", Chain[String].Empty))
+    print(chain_join(sch))
+
+    p1 := Pair[Int, String].Left(42)
+    p2 := Pair[Int, String].Right("hi")
+    print("{pair_desc(p1)} {pair_desc(p2)}")
+
+    # unboxed tag-only generic enum
+    ph := Phantom[Int].Beta
+    match ph:
+        Phantom.Alpha => print("alpha")
+        Phantom.Beta => print("beta")
+
+    # complex type arguments
+    ol := Opt[List[Int]].Some([])
+    match ol:
+        Opt.Some(xs) => print("list:{xs.len()}")
+        Opt.Nothing => print("list:none")
+    oo := Opt[Int?].Some(3)
+    match oo:
+        Opt.Some(v) => print("opt:{v.unwrap_or(0)}")
+        Opt.Nothing => print("opt:none")
+    ot := Opt[(Int, String)].Some((9, "z"))
+    match ot:
+        Opt.Some(t) => print("tup:{t.0}:{t.1}")
+        Opt.Nothing => print("tup:none")
+    or_val := Opt[Int!].Some(7)
+    match or_val:
+        Opt.Some(r) => print("res:{r catch 0}")
+        Opt.Nothing => print("res:none")
+    nested := Opt[Opt[String]].Some(Opt.Nothing)
+    match nested:
+        Opt.Some(inner) => print("nested:{opt_str_text(inner)}")
+        Opt.Nothing => print("nested:outer")
+
+    # module-qualified, ambiguous two-module, and renamed from-import
+    ms1 := sh.Slot[String].Empty
+    ms2 := sh.Slot[String].Full("ok")
+    print("{sh.describe(ms1)} | {sh.describe(ms2)}")
+    ca1 := ca.Opt[Int].Nothing
+    ca2 := ca.Opt[Int].Some(11)
+    cb1 := cb.Opt[String].Nothing
+    cb2 := cb.Opt[String].Some("bee")
+    print("{ca.read_a(ca1)} | {ca.read_a(ca2)}")
+    print("{cb.read_b(cb1)} | {cb.read_b(cb2)}")
+    al := AliasedSlot[String].Full("aliased")
+    print(sh.describe(al))
+
+    # inside generic functions, closures, and spawn
+    print(opt_text(empty_opt[Int]()))
+    print("gen_chain={chain_sum(singleton_chain(19))}")
+    print(chain_join(singleton_chain("s")))
+    f_opt := make_closure_opt[Int]()
+    print(opt_text(f_opt()))
+    f_ch := make_closure_chain(8)
+    print("clos_chain={chain_sum(f_ch())}")
+    t := spawn opt_text(Opt[Int].Some(99))
+    print("spawn:{await t}")
+
+    # generic enum structural equality
+    eq1 := Opt[Int].Some(1) == Opt[Int].Some(1)
+    eq2 := Opt[String].Some("a" + "b") == Opt[String].Some("ab")
+    eq3 := Opt[Int].Nothing == Opt[Int].Some(1)
+    print("eq:{eq1}:{eq2}:{eq3}")

@@ -1,0 +1,132 @@
+# churn every heap-allocating path introduced by generic enum constructors,
+# generic struct interface values, nested shadowing, optional-enum matching,
+# if-let expressions, and arrow-lambda optional widening.
+import leakprobe as probe
+
+enum Opt[T]:
+    Some(T)
+    Nothing
+
+interface Shape:
+    fn score() -> Int
+    fn label() -> String
+    fn describe() -> String:
+        return "{self.label()}:{self.score()}"
+
+struct Box[T]:
+    val: T
+    tag: String
+
+impl Shape for Box[T]:
+    fn score() -> Int:
+        return self.tag.len()
+    fn label() -> String:
+        return "box-" + self.tag
+
+enum ShapeEnum:
+    Named(String)
+    Dot
+
+fn unwrap_opt[T](o: Opt[T], fb: T) -> T:
+    match o:
+        Opt.Some(v) => return v
+        Opt.Nothing => return fb
+
+fn maybe_str(i: Int) -> String?:
+    if i % 2 == 0:
+        return "s" + i.to_string()
+    return none
+
+fn maybe_pair(i: Int) -> (Int, String)?:
+    if i % 2 == 0:
+        return (i, "p" + i.to_string())
+    return none
+
+fn maybe_shape_enum(i: Int) -> ShapeEnum?:
+    if i % 3 == 0:
+        return ShapeEnum.Named("nm" + i.to_string())
+    if i % 3 == 1:
+        return ShapeEnum.Dot
+    return none
+
+fn make_shape(i: Int) -> Shape:
+    if i % 2 == 0:
+        return Box(val: i, tag: "i" + i.to_string())
+    return Box(val: "v" + i.to_string(), tag: "s" + i.to_string())
+
+fn check_early(i: Int) -> Int:
+    s := if let v = maybe_str(i): v + "!" else: return i % 7
+    return s.len()
+
+fn round(i: Int) -> Int:
+    mut total := 0
+    s := i.to_string()
+
+    # 1. explicit generic enum constructors + structural == + generic inference
+    o1 := Opt[String].Some("a" + s)
+    o2 := Opt[String].Some("a" + s)
+    if o1 == o2:
+        total = total + 1
+    or1 := Opt[Int!].Some(i)
+    match or1:
+        Opt.Some(r) =>
+            v := r catch 0
+            total = total + (v % 3)
+        Opt.Nothing =>
+            total = total + 0
+    unwrapped := unwrap_opt(Opt[String].Some("u" + s), "fb")
+    total = total + unwrapped.len()
+
+    # 2. generic struct interface values (borrow, fresh, list, optional, default)
+    b := Box(val: [i, i + 1], tag: "t" + s)
+    sh: Shape := b
+    total = total + sh.describe().len()
+    xs: List[Shape] := [b, make_shape(i)]
+    for item in xs:
+        total = total + item.score()
+    opt_sh: Shape? := make_shape(i + 1)
+    if let item = opt_sh:
+        total = total + item.label().len()
+
+    # 3. nested block shadowing with RC strings & closures
+    x := "outer-" + s
+    if true:
+        x := "inner-" + s
+        f := fn() -> Int => x.len()
+        total = total + f()
+    total = total + x.len()
+
+    # 4. optional enum variants directly in match
+    total = total + match maybe_shape_enum(i):
+        ShapeEnum.Named(lbl) => lbl.len()
+        ShapeEnum.Dot => 1
+        none => 2
+
+    # 5. if let expression (string, elif let, tuple, widening, diverging)
+    m1 := if let a = maybe_str(i): a + "!" elif let b = maybe_str(i + 1): b + "?" else: "no"
+    total = total + m1.len()
+    p1 := if let p = maybe_pair(i): p else: (0, "z" + s)
+    total = total + p1.1.len()
+    w1: String? := if let a = maybe_str(i): a + "w" else: none
+    if let w = w1:
+        total = total + w.len()
+    total = total + check_early(i)
+
+    # 6. arrow-bodied lambda optional widening
+    mk := fn(k: Int) -> String? => "k" + k.to_string()
+    if let ks = mk(i):
+        total = total + ks.len()
+
+    return total
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum = checksum + round(i)
+        i = i + 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

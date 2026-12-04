@@ -1,0 +1,79 @@
+# generic type parameter inference from generic enum arguments:
+# same-module, generic methods, module-qualified `m.Slot[T]`,
+# ambiguous two-module `ca.Opt[T]` / `cb.Opt[T]`, nested `List[Chain[T]]`,
+# and compound payload constructor inference (`Tree.Branch(List[T])`).
+import genum_slot_helper as sh
+import clash_genum_a as ca
+import clash_genum_b as cb
+
+enum Chain[T]:
+    Link(T, Chain[T])
+    Empty
+
+enum Tree[T]:
+    Branch(List[T])
+    Leaf(T)
+
+struct Reader:
+    tag: String
+
+impl Reader:
+    fn head[T](c: Chain[T], fallback: T) -> T:
+        match c:
+            Chain.Link(h, _) => return h
+            Chain.Empty => return fallback
+
+fn head_of[T](c: Chain[T], fallback: T) -> T:
+    match c:
+        Chain.Link(h, _) => return h
+        Chain.Empty => return fallback
+
+fn unwrap_slot[T](s: sh.Slot[T], fallback: T) -> T:
+    match s:
+        sh.Slot.Full(v) => return v
+        sh.Slot.Empty => return fallback
+
+fn unwrap_a[T](o: ca.Opt[T], fallback: T) -> T:
+    match o:
+        ca.Opt.Some(v) => return v
+        ca.Opt.Nothing => return fallback
+
+fn unwrap_b[T](o: cb.Opt[T], fallback: T) -> T:
+    match o:
+        cb.Opt.Some(v) => return v
+        cb.Opt.Nothing => return fallback
+
+fn first_head[T](xs: List[Chain[T]], fallback: T) -> T:
+    if xs.len() == 0:
+        return fallback
+    return head_of(xs[0], fallback)
+
+fn tree_count[T](t: Tree[T]) -> Int:
+    match t:
+        Tree.Branch(xs) => xs.len()
+        Tree.Leaf(_) => 1
+
+fn main():
+    c_int := Chain[Int].Link(12, Chain[Int].Empty)
+    c_str := Chain.Link("hello" + "!", Chain.Empty)
+    print("head_int={head_of(c_int, 0)}")
+    print("head_str={head_of(c_str, \"none\")}")
+
+    r := Reader("r")
+    print("m_int={r.head(c_int, 0)}")
+    print("m_str={r.head(c_str, \"none\")}")
+
+    s1 := sh.Slot[Int].Full(77)
+    s2 := sh.Slot[String].Full("slot-ok")
+    s3 := sh.Slot[String].Empty
+    print("slot={unwrap_slot(s1, 0)}:{unwrap_slot(s2, \"x\")}:{unwrap_slot(s3, \"fb\")}")
+
+    print("ca={unwrap_a(ca.Opt[Int].Some(5), 0)}:{unwrap_a(ca.Opt[Int].Nothing, 9)}")
+    print("cb={unwrap_b(cb.Opt[String].Some(\"ok\"), \"x\")}:{unwrap_b(cb.Opt[String].Nothing, \"fb\")}")
+
+    chains: List[Chain[String]] := [Chain[String].Link("first", Chain[String].Empty)]
+    print("nested={first_head(chains, \"none\")}")
+
+    tr_int := Tree.Branch([1, 2, 3])
+    tr_str := Tree.Branch(["a", "b"])
+    print("tree={tree_count(tr_int)}:{tree_count(tr_str)}")

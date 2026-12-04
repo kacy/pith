@@ -18,26 +18,27 @@ out of date, and a fix to it is welcome.
   handles, so the checker reports E217 instead. Use `lists_equal` or
   `sets_equal` from `std.collections`, or compare a map's length and look up
   each key. `==` on structs still compares identity.
-- **Range patterns take integer literals**. `0..=9 => ...`, `0..10 => ...`
-  and `-5..=-1 => ...` work on integer subjects, with or-patterns and guards.
-  A named constant (`LO..=9`) does not parse, and a `Float` subject is E228.
-  Use a guard instead: `n if n < LO => ...`.
-- **`if let` and `while let` are statements**. Neither works as an expression,
-  and the let position takes a variant pattern or an optional binding only. A
-  literal (`if let 3 = f():`) is E245. A variant pattern on an optional enum
-  matches the payload (`if let Shape.Circle(r) = maybe_shape:`), but `match`
-  does not unwrap that way: match the optional with a binding arm first.
+- **Range patterns take integer literals or compile-time integer constants**.
+  `0..=9 => ...`, `0..10 => ...`, `-5..=-1 => ...`, `LO..=HI => ...`,
+  `-LO..=-HI => ...`, and `mod.LO..=mod.HI => ...` work on integer subjects,
+  with or-patterns and guards. Mutable bindings, parameters, and non-constant
+  expressions are rejected (E228), and a `Float` subject is E228. Use a guard
+  for runtime bounds: `n if n < limit => ...`.
+- **`while let` is a statement**. `if let` works as both a statement and an
+  expression (with `elif let`, mixed `if`/`elif let` chains, and a mandatory
+  `else` branch), while `while let` is statement-only. In both forms, the let
+  position takes a variant pattern or an optional binding only; a literal
+  (`if let 3 = f():`) is E245. A variant pattern on an optional enum matches
+  the payload in both `if let` (`if let Shape.Circle(r) = maybe_shape:`) and
+  `match` (alongside a `none` arm for exhaustiveness).
 - **An unannotated `none` takes its type from the first assignment**.
   `mut x := none` followed by `x = 5` makes `x` an `Int?`, and a later
   `x = "s"` is rejected. Annotate the binding when the first assignment is far
   from the declaration.
 - **Where a plain value does not widen into an optional**. `3` is accepted
   wherever an `Int?` is expected (bindings, returns, arguments, fields, container
-  stores and literals, variant payloads, generic parameters), with three
-  exceptions:
-  - An arrow-bodied lambda with a declared optional return:
-    `fn(x: Int) -> Int? => x` is E200. The block form (`fn(x: Int) -> Int?:`
-    with `return x`) widens.
+  stores and literals, variant payloads, generic parameters, arrow-bodied
+  lambdas with a declared optional return), with two exceptions:
   - Ordering operators: `o < 5` on an `Int?` is E217. `==` and `!=` do widen;
     `o == 5` is true only when `o` holds `5`.
   - A set element or a map key. See the next entry.
@@ -65,17 +66,14 @@ out of date, and a fix to it is welcome.
   and `circuit` middlewares isolate traps internally). An error in main or in
   any other task, a stack overflow and a failed allocation still stop the
   process. docs/failure_isolation.md has the details.
-- **A nested binding cannot shadow a local of the same function**. A function
-  has one slot per name, so a `:=`, a `match`, `if let` or `while let` payload,
-  a select arm or a `catch` name in a nested block that reuses an enclosing
-  local's name is E262. Rename the inner one. A `for` variable may shadow a
-  local, since it gets a slot of its own. A closure parameter may too, and so
-  may a binding in a closure body when the closure does not capture that name.
 - **A local that shadows a module global takes the name for the whole
-  function**. The global is unreachable from that function, except on either
-  side of a `for` loop whose variable shadows it. Reading the global and then
-  binding a local of the same name in one function is E266. `pith lint` reports
-  the shadowing as E308.
+  function**. Nested blocks (`:=`, `match`, `if let`, `while let`, `select`,
+  `catch`, `for`, and closures) may shadow enclosing locals cleanly with
+  independent lexical slots. A local that shadows a module global still takes
+  the name for the whole function: the global is unreachable from that
+  function, except on either side of a `for` loop whose variable shadows it.
+  Reading the global and then binding a local of the same name in one function
+  is E266. `pith lint` reports the shadowing as E308.
 - **A local spelled like an import alias hides the module in its scope**. With
   `import std.text as text`, a parameter, local, loop variable, payload binding
   or closure parameter named `text` is that value wherever it is in scope, as a
@@ -94,10 +92,9 @@ out of date, and a fix to it is welcome.
   interface type cannot be tested for or converted back to its concrete type,
   and `==` on two of them compares identity. An interface with type
   parameters or associated types, or with a method that has type parameters,
-  cannot be a value type (E316). A generic struct can implement an interface
-  for bounds using its bare name (`impl Iterator for FilterIter:`, not
-  `impl Shape for Box[T]`), but cannot yet convert to an interface value. See
-  docs/interface_values.md.
+  cannot be a value type (E316). Generic structs can implement an interface
+  with either `impl Shape for Box[T]:` or `impl Shape for Box:` and convert to
+  interface values. See docs/interface_values.md.
 - **Method syntax never reaches a free function**. There is no UFCS. A
   primitive receiver resolves builtins only, so `(1.5).to_int()` is the
   `Float` builtin even when a free `fn to_int` exists.
@@ -109,12 +106,12 @@ out of date, and a fix to it is welcome.
   `t.items[MAX](y)`, with `MAX` a screaming-case constant or a type-shaped name,
   parses as a generic method call, and the checker refuses it with E209. Group
   the index: `(t.items[MAX])(y)`. See docs/generics.md.
-- **Generic enum gaps**. `Chain[Int].Link(...)` does not work as a
-  constructor. The instance comes from the payload, or from the typed target
-  the value is stored into: an annotated binding, a return, an argument, an
-  assignment, a field or a list element. A generic function does not infer `T`
-  from a `Chain[T]` argument (`head_of(pair)` is E222). A payload-free variant
-  bound with no annotation (`b := Opt.Nothing`) is E262.
+- **Unannotated payload-free generic enum variants**. `Chain[Int].Link(...)`
+  and `Opt[Int].Nothing` construct explicit instances, and bare variants infer
+  their instance from payload arguments, compound payloads, generic function
+  arguments, or a typed target (binding, return, argument, assignment, field,
+  or list element). A payload-free bare variant bound with no annotation or
+  type arguments (`b := Opt.Nothing`) has nothing to infer from and is E262.
 - **A generic body is checked only at the types the program uses**. Each
   specialization is type checked against its concrete types, so a body that is
   wrong for some type its bound admits is reported only when a caller reaches

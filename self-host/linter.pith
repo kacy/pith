@@ -25,6 +25,7 @@ from errors import Diagnostic
 from std.strings import lines_keep_empty
 from return_paths import missing_return_sites
 from checker import c_get_expr_type, type_implements_drop
+from checker_tables import definition_of_contains, definition_of_get
 from types import get_type_info, is_error_type, lookup_qualified_type_id
 
 # ---------------------------------------------------------------
@@ -562,34 +563,43 @@ fn l_init_resource_label(idx: Int) -> String:
         return ""
     return l_resource_ctor_label(l_import_aliases[receiver.value], node.value)
 
-# walk a function body recording how `name` is used. a bare mention is an
-# escape — the value reached somewhere this rule cannot follow — and only a
-# method call whose receiver is the name itself is read as a use in place.
-fn l_scan_resource_uses(node_idx: Int, name: String):
+fn l_ident_matches_binding(idx: Int, name: String, decl_idx: Int) -> Bool:
+    if get_node(idx).value != name:
+        return false
+    if definition_of_contains(idx):
+        return definition_of_get(idx) == decl_idx
+    return true
+
+# walk a function body recording how `decl_idx` (`name`) is used. a bare
+# mention is an escape — the value reached somewhere this rule cannot follow —
+# and only a method call whose receiver is the binding itself is read as a use
+# in place. checking `definition_of` keeps an inner shadowing binding from
+# counting as a use or close of an outer unclosed resource.
+fn l_scan_resource_uses(node_idx: Int, name: String, decl_idx: Int):
     node := get_node(node_idx)
     if node.kind == "ident":
-        if node.value == name:
+        if l_ident_matches_binding(node_idx, name, decl_idx):
             l_resource_escaped = true
         return
     if node.kind == "method_call" and node.children.len() > 0:
         receiver := get_node(node.children[0])
-        if receiver.kind == "ident" and receiver.value == name:
+        if receiver.kind == "ident" and l_ident_matches_binding(node.children[0], name, decl_idx):
             if l_is_closing_method(node.value):
                 l_resource_closed = true
             # the receiver is accounted for; the arguments are not
             for child, i in node.children:
                 if i > 0:
-                    l_scan_resource_uses(child, name)
+                    l_scan_resource_uses(child, name, decl_idx)
             return
     for child in node.children:
-        l_scan_resource_uses(child, name)
+        l_scan_resource_uses(child, name, decl_idx)
 
-fn l_check_resource_binding(name: String, label: String, line: Int, col: Int, body_idx: Int):
+fn l_check_resource_binding(decl_idx: Int, name: String, label: String, line: Int, col: Int, body_idx: Int):
     if name.len() == 0 or name == "_":
         return
     l_resource_escaped = false
     l_resource_closed = false
-    l_scan_resource_uses(body_idx, name)
+    l_scan_resource_uses(body_idx, name, decl_idx)
     if l_resource_escaped or l_resource_closed:
         return
     message := "'" + name + "' is built by " + label + " and never closed; the resource behind the handle is not reclaimed when the binding goes out of scope"
@@ -605,7 +615,7 @@ fn l_collect_resource_bindings(node_idx: Int, body_idx: Int):
         init_idx := node.children[node.children.len() - 1]
         label := l_init_resource_label(init_idx)
         if label.len() > 0 and not type_implements_drop(c_get_expr_type(init_idx)):
-            l_check_resource_binding(binding_name(node.value), label, node.line, node.col, body_idx)
+            l_check_resource_binding(node_idx, binding_name(node.value), label, node.line, node.col, body_idx)
     for child in node.children:
         l_collect_resource_bindings(child, body_idx)
 

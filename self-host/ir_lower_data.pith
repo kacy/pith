@@ -61,7 +61,7 @@ pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
 # expects rather than the bare integer. everything else emits unchanged.
 ## lower call arg.
 pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
-    if c_argument_widens_to_optional(expr_idx):
+    if c_argument_widens_to_optional(expr_idx) or c_argument_widens_to_result(expr_idx):
         return ir_emit_value_for_target_with(expr_idx, "tuple", hooks)
     return hooks.emit_expr(expr_idx)
 
@@ -70,7 +70,7 @@ pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 ## lower owned branch value.
 pub fn ir_emit_owned_branch_value_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     r := ir_emit_call_arg_with(expr_idx, hooks)
-    if not c_argument_widens_to_optional(expr_idx) and ir_expr_is_borrowed(expr_idx):
+    if not c_argument_widens_to_optional(expr_idx) and not c_argument_widens_to_result(expr_idx) and ir_expr_is_borrowed(expr_idx):
         ir_rc_retain_reg(r, ir_rc_kind(ir_infer_type(expr_idx)))
     return r
 
@@ -535,13 +535,14 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
             # position uses, so `Probe.Alpha(3)` stores the Some(3) a match
             # binding on that payload reads back.
             arg_r := ir_emit_call_arg_with(arg_idx, hooks)
+            ir_attach_result_box_dtor(arg_r, arg_idx)
             # the enum value owns a count on rc payloads, same as any
             # other struct-shaped store. a widened payload's register is the
             # shell this construction just built rather than the value the
             # expression names, so it is already owned however the value
             # arrived; retaining it there would strand the shell.
             payload_kind := ir_rc_kind(kinds[i])
-            if payload_kind.len() > 0 and ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx):
+            if payload_kind.len() > 0 and ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx) and not c_argument_widens_to_result(arg_idx):
                 ir_rc_retain_reg(arg_r, payload_kind)
             ir_emit("sstore {r} {i + 1} {arg_r}")
     ir_inflight_drop(r)

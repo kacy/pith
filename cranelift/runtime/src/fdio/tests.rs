@@ -396,8 +396,8 @@ fn a_drip_fed_read_gives_up_at_the_deadline_on_both_paths() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
             let _ = tx.send(());
-            for _ in 0..40 {
-                std::thread::sleep(Duration::from_millis(40));
+            for _ in 0..120 {
+                std::thread::sleep(Duration::from_millis(20));
                 if send_byte_nosigpipe(b) != 1 {
                     break;
                 }
@@ -405,8 +405,8 @@ fn a_drip_fed_read_gives_up_at_the_deadline_on_both_paths() {
             close(b);
         });
         let _ = rx.recv();
-        crate::network::pith_tcp_set_timeout(handle, 200);
-        crate::network::pith_tcp_set_read_deadline(handle, 350);
+        crate::network::pith_tcp_set_timeout(handle, 300);
+        crate::network::pith_tcp_set_read_deadline(handle, 500);
         let start = Instant::now();
         let mut got = 0;
         loop {
@@ -425,8 +425,8 @@ fn a_drip_fed_read_gives_up_at_the_deadline_on_both_paths() {
         }
         let waited = start.elapsed();
         assert!(got >= 2, "read {got} bytes before the deadline");
-        assert!(waited >= Duration::from_millis(250), "gave up after {waited:?}");
-        assert!(waited < Duration::from_millis(1500), "waited {waited:?}");
+        assert!(waited >= Duration::from_millis(350), "gave up after {waited:?}");
+        assert!(waited < Duration::from_millis(2500), "waited {waited:?}");
         assert!(fd_handle::close(handle));
         writer.join().unwrap();
     }

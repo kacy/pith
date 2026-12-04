@@ -298,3 +298,40 @@ pub fn parse_import_spec(idx: Int) -> ImportSpec:
             return ImportSpec("from_import", mod_path, "", true, empty_names, empty_aliases)
         return ImportSpec("from_import", mod_path, "", false, from_import_names(inner.value), from_import_name_aliases(inner.value))
     return ImportSpec("", "", "", false, empty_names, empty_aliases)
+
+## unwrap a body/block/then/else chain to its trailing `match_expr` node, or -1.
+pub fn unwrap_tail_match(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "match_expr":
+        return idx
+    if node.kind == "body" or node.kind == "block" or node.kind == "then" or node.kind == "else":
+        if node.children.len() == 0:
+            return -1
+        return unwrap_tail_match(node.children[node.children.len() - 1])
+    return -1
+
+## unwrap an inline match arm's single-child `body` wrapper to its expression,
+## or return `body_idx` unchanged.
+pub fn unwrap_arm_expr(body_idx: Int) -> Int:
+    node := get_node(body_idx)
+    if node.kind == "body" and node.children.len() > 0:
+        return node.children[0]
+    return body_idx
+
+## collect every leaf expression returned by a tail `match_expr` (recursing into
+## nested tail matches inside block arms).
+pub fn collect_tail_match_exprs(match_idx: Int, out: List[Int]):
+    node := get_node(match_idx)
+    mut i := 1
+    while i < node.children.len():
+        arm := get_node(node.children[i])
+        if arm.kind == "arm" and arm.children.len() >= 2:
+            body_idx := arm.children[arm.children.len() - 1]
+            bn := get_node(body_idx)
+            if bn.kind == "block":
+                nested := unwrap_tail_match(body_idx)
+                if nested >= 0:
+                    collect_tail_match_exprs(nested, out)
+            else:
+                out.push(unwrap_arm_expr(body_idx))
+        i += 1

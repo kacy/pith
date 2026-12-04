@@ -1,7 +1,7 @@
 # ir_analysis.pith: static AST & interprocedural escape/borrow/keeper/capture
 # analyses, loop counter & index-offset overflow proofs, and upsert matchers.
 
-from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value
+from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
 from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import is_runtime_buffer_type
@@ -13,7 +13,6 @@ from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_e
 from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
-from ir_match_emit import ir_unwrap_tail_match
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
 from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_identity_type, ir_impl_interface_base, ir_infer_type, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_optional_inner_type_of_node, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_variant_receiver_enum_name
 
@@ -424,7 +423,7 @@ fn ir_tuple_param_walk(fname: String, body_idx: Int, param: String, is_result: B
     ir_tuple_walk_pair_returns = []
     if ir_tuple_walk_pair_callee:
         ir_collect_pair_returns(body_idx)
-        tail := ir_unwrap_tail_match(body_idx)
+        tail := unwrap_tail_match(body_idx)
         if tail >= 0:
             ir_collect_tail_match_returns(tail)
     safe := ir_tuple_uses_all_safe(body_idx, param, is_result)

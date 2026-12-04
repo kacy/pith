@@ -1,0 +1,366 @@
+use super::*;
+use crate::ir_consumer::ir::ir_functions;
+
+fn build_ctx_and_opt(
+    ir: &str,
+    target_fn: &str,
+    struct_list: &[&str],
+) -> (ClosureOptCtx, Option<Vec<String>>) {
+    let lines: Vec<&str> = ir.lines().collect();
+    let funcs = ir_functions(&lines);
+    let declared: HashMap<String, FuncId> = funcs
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.name.to_string(), FuncId::from_u32(idx as u32)))
+        .collect();
+    let globals: HashMap<String, DataId> = HashMap::new();
+    let structs: HashSet<String> = struct_list.iter().map(|s| (*s).to_string()).collect();
+    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
+    let target = funcs.iter().find(|f| f.name == target_fn).unwrap();
+    let opt = optimize_closures(
+        &target.body,
+        target.name,
+        &target.params,
+        &ctx,
+        &declared,
+        &globals,
+        &structs,
+    );
+    (ctx, opt)
+}
+
+#[test]
+fn inlines_factory_and_hof_promotes_to_stack_and_devirtualizes() {
+    let ir = "\
+func __lambda_0 2 unknown
+param __closure word
+param x word
+iconst 3 0
+call 2 pith_closure_get_env unknown 2 0 3
+store base 2
+load 4 base
+load 5 x
+addc 6 4 5
+ret 6
+iconst 7 0
+ret 7
+endfunc
+func make_adder 1 closure
+param base word
+closure_ref 1 __lambda_0
+load 2 base
+iconst 3 0
+call 4 pith_closure_set_env void 3 1 3 2
+ret 1
+iconst 5 0
+ret 5
+endfunc
+func apply_twice 2 int
+param f word
+param x word
+load 2 x
+load 4 f
+callc 3 4 int 1 2
+load 6 f
+callc 5 6 int 1 3
+ret 5
+iconst 7 0
+ret 7
+endfunc
+func bench 1 int
+param n word
+iconst 1 0
+store add 1
+iconst 2 0
+store total 2
+iconst 3 0
+store i 3
+label L0
+load 4 i
+load 5 n
+lt 6 4 5
+brif 6 L1 L2
+label L1
+load 7 add
+load 8 i
+call 9 make_adder closure 1 8
+store add 9
+call 10 pith_closure_release void 1 7
+load 27 add
+callc 26 27 int 1 8
+load 33 add
+call 35 apply_twice int 2 33 8
+addc 36 26 35
+store total 36
+jmp L0
+label L2
+load 43 total
+load 44 add
+call 45 pith_closure_release void 1 44
+ret 43
+endfunc";
+    let (ctx, opt) = build_ctx_and_opt(ir, "bench", &[]);
+    assert!(ctx.inline_callees.contains_key("make_adder"));
+    assert!(ctx.inline_callees.contains_key("apply_twice"));
+    assert!(ctx.env_only_lambdas.contains("__lambda_0"));
+
+    let joined = opt.expect("expected bench to be optimized").join("\n");
+    assert!(!joined.contains("closure_ref"), "{joined}");
+    assert!(!joined.contains("closure_stack"), "{joined}");
+    assert!(!joined.contains("make_adder"), "{joined}");
+    assert!(!joined.contains("apply_twice"), "{joined}");
+    assert!(!joined.contains("__lambda_0"), "{joined}");
+    assert!(!joined.contains("pith_closure_"), "{joined}");
+    assert!(!joined.contains("callc "), "{joined}");
+    assert_eq!(joined.matches("addc ").count(), 4, "{joined}");
+}
+
+#[test]
+fn keeps_heap_closure_when_capturing_counted_value_but_still_devirtualizes() {
+    let ir = "\
+func __lambda_0 2 unknown
+param __closure word
+param x word
+iconst 3 0
+call 2 pith_closure_get_env unknown 2 0 3
+store tag 2
+load 4 x
+ret 4
+endfunc
+func make_tagged 1 closure
+param s word
+closure_ref 1 __lambda_0
+load 2 s
+iconst 3 0
+iconst 4 1
+call 5 pith_closure_set_env_rc void 4 1 3 2 4
+ret 1
+endfunc
+func caller 1 int
+param s word
+iconst 1 0
+store f 1
+load 2 s
+call 3 make_tagged closure 1 2
+store f 3
+iconst 4 7
+load 5 f
+callc 6 5 int 1 4
+load 7 f
+call 8 pith_closure_release void 1 7
+ret 6
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    let joined = opt.expect("expected optimization").join("\n");
+    assert!(joined.contains("closure_ref 3 __lambda_0"), "{joined}");
+    assert!(joined.contains("pith_closure_release"), "{joined}");
+    assert!(!joined.contains("callc "), "{joined}");
+    assert!(joined.contains("call 6 __lambda_0 int 2 5 4"), "{joined}");
+}
+
+#[test]
+fn refuses_stack_promotion_when_two_loop_instances_coexist() {
+    let ir = "\
+func __lambda_0 2 unknown
+param __closure word
+param x word
+iconst 3 0
+call 2 pith_closure_get_env unknown 2 0 3
+store base 2
+load 4 base
+load 5 x
+addc 6 4 5
+ret 6
+endfunc
+func caller 1 int
+param n word
+iconst 1 0
+store prev 1
+iconst 2 0
+store cur 2
+label L0
+closure_ref 3 __lambda_0
+iconst 4 0
+call 5 pith_closure_set_env void 3 3 4 0
+store cur 3
+load 6 prev
+load 7 cur
+callc 8 6 int 1 0
+callc 9 7 int 1 0
+store prev 7
+jmp L0
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    if let Some(lines) = opt {
+        let joined = lines.join("\n");
+        assert!(
+            !joined.contains("closure_stack"),
+            "must not stack-promote overlapping loop instances:\n{joined}"
+        );
+    }
+}
+
+#[test]
+fn refuses_devirt_when_closure_maybe_uninitialized_on_branch() {
+    let ir = "\
+func __lambda_0 2 unknown
+param __closure word
+param x word
+load 1 x
+ret 1
+endfunc
+func caller 1 int
+param flag word
+iconst 1 0
+store f 1
+load 2 flag
+brif 2 L1 L2
+label L1
+closure_ref 3 __lambda_0
+store f 3
+jmp L2
+label L2
+load 4 f
+iconst 5 1
+callc 6 4 int 1 5
+ret 6
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    if let Some(lines) = opt {
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("callc 6 4 int 1 5"),
+            "must not devirtualize possibly-null closure:\n{joined}"
+        );
+        assert!(
+            !joined.contains("closure_stack"),
+            "must not delete zero store for conditionally-initialized closure:\n{joined}"
+        );
+    }
+}
+
+#[test]
+fn inlined_closure_remaps_locals_matching_function_and_struct_names() {
+    let ir = "\
+func target 1 int
+param x word
+load 1 x
+ret 1
+endfunc
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+store target 1
+load 2 target
+store Item 2
+load 3 Item
+ret 3
+endfunc
+func caller 1 int
+param x word
+closure_ref 1 __lambda_0
+store f 1
+load 2 f
+load 3 x
+callc 4 2 int 1 3
+load 5 f
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &["Item"]);
+    let joined = opt.expect("expected inlining").join("\n");
+    assert!(
+        !joined.contains("load 2 target") && !joined.contains("store target "),
+        "local matching function name must be alpha-renamed:\n{joined}"
+    );
+    assert!(
+        !joined.contains("store Item ") && !joined.contains("load 3 Item"),
+        "local matching struct name must be alpha-renamed:\n{joined}"
+    );
+    assert!(joined.contains("__inl_"), "{joined}");
+}
+
+#[test]
+fn refuses_inlining_when_callee_calls_function_shadowed_by_caller_local() {
+    let ir = "\
+func helper 1 int
+param x word
+load 1 x
+ret 1
+endfunc
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+call 2 helper int 1 1
+ret 2
+endfunc
+func caller 1 int
+param x word
+iconst 1 42
+store helper 1
+closure_ref 2 __lambda_0
+store f 2
+load 3 f
+load 4 x
+callc 5 3 int 1 4
+load 6 f
+call 7 pith_closure_release void 1 6
+ret 5
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    let joined = opt
+        .expect("expected devirt/stack promotion without inlining")
+        .join("\n");
+    assert!(
+        joined.contains("call 5 __lambda_0 int 2 3 4"),
+        "must NOT inline callee whose inner call `helper` collides with caller local:\n{joined}"
+    );
+}
+
+#[test]
+fn refuses_inlining_float_and_string_returning_closures() {
+    let ir = "\
+func __lambda_f 2 float
+param __closure word
+param x float
+load 1 x
+ret 1
+endfunc
+func __lambda_s 2 string
+param __closure word
+param s word
+load 1 s
+ret 1
+endfunc
+func caller 2 int
+param x float
+param s word
+closure_ref 1 __lambda_f
+store ff 1
+load 2 ff
+load 3 x
+callc 4 2 float 1 3
+load 5 ff
+call 6 pith_closure_release void 1 5
+closure_ref 7 __lambda_s
+store fs 7
+load 8 fs
+load 9 s
+callc 10 8 string 1 9
+load 11 fs
+call 12 pith_closure_release void 1 11
+iconst 13 0
+ret 13
+endfunc";
+    let (ctx, _) = build_ctx_and_opt(ir, "caller", &[]);
+    assert!(
+        !ctx.inline_callees.contains_key("__lambda_f"),
+        "float-returning closure must not be inlined"
+    );
+    assert!(
+        !ctx.inline_callees.contains_key("__lambda_s"),
+        "string-returning closure must not be inlined"
+    );
+}

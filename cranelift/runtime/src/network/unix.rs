@@ -1,10 +1,9 @@
 //! Unix domain socket listen, connect, and accept builtins.
 
 use super::{
-    accept_raw, close_raw, is_green, open_socket, socket, socket_error, stream_socket,
-    widen_backlog,
+    accept_socket, close_raw, finish_listener, finish_nonblocking_connect, is_green, open_socket,
+    stream_socket,
 };
-use crate::fdio;
 use crate::ffi_util::with_cstr_str;
 
 /// green-mode connect to an AF_UNIX stream socket at `path`. returns the
@@ -40,22 +39,7 @@ fn green_unix_connect(path: &str) -> i64 {
             len,
         )
     };
-    if rc != 0 {
-        let err = fdio::errno();
-        if err != libc::EINPROGRESS && err != libc::EAGAIN {
-            close_raw(fd);
-            return 0;
-        }
-        if fdio::wait_ready(fd as i64, false, -1) != 1 {
-            close_raw(fd);
-            return 0;
-        }
-        if socket_error(fd) != 0 {
-            close_raw(fd);
-            return 0;
-        }
-    }
-    open_socket(fd)
+    finish_nonblocking_connect(fd, rc, true)
 }
 
 #[cfg(unix)]
@@ -67,14 +51,7 @@ fn unix_listen_impl(path_str: &str) -> i64 {
         return 0;
     }
     match UnixListener::bind(path_str) {
-        Ok(listener) => {
-            let fd = listener.into_raw_fd();
-            widen_backlog(fd);
-            if is_green() {
-                fdio::set_nonblocking(fd);
-            }
-            open_socket(fd)
-        }
+        Ok(listener) => finish_listener(listener.into_raw_fd()),
         Err(_) => 0,
     }
 }
@@ -140,53 +117,16 @@ pub unsafe extern "C" fn pith_unix_connect(path: *const i8) -> i64 {
 pub extern "C" fn pith_unix_accept(server: i64) -> i64 {
     #[cfg(unix)]
     {
-        let Some(listener) = socket(server) else {
-            return 0;
-        };
-        if !listener.is_active() {
-            return 0;
-        }
-        let server_fd = listener.fd();
-        if is_green() {
-            loop {
-                if !listener.is_active() {
-                    return 0;
-                }
-                let fd = accept_raw(server_fd);
-                if fd >= 0 {
-                    return open_socket(fd);
-                }
-                let err = fdio::errno();
-                if fdio::is_would_block(err) {
-                    if fdio::wait_guarded_active(&listener, true, -1) != 1 {
-                        return 0;
-                    }
-                    continue;
-                }
-                if err == libc::EINTR {
-                    continue;
-                }
-                return 0;
-            }
-        }
-        if fdio::wait_guarded_active(&listener, true, -1) != 1 {
-            return 0;
-        }
+        use std::mem::ManuallyDrop;
         use std::os::unix::io::{FromRawFd, IntoRawFd};
         use std::os::unix::net::UnixListener;
 
-        // SAFETY: `listener` guard keeps `server_fd` open; `into_raw_fd` below prevents closing it.
-        let listener_ref = unsafe { UnixListener::from_raw_fd(server_fd) };
-        let accepted = {
-            let _native = crate::cycle::native_bracket();
-            listener_ref.accept()
-        };
-        let result = match accepted {
-            Ok((stream, _addr)) => open_socket(stream.into_raw_fd()),
-            Err(_) => 0,
-        };
-        let _ = listener_ref.into_raw_fd();
-        result
+        accept_socket(server, false, |server_fd| {
+            // SAFETY: `accept_socket` holds the handle guard open; `ManuallyDrop`
+            // prevents closing `server_fd`.
+            let listener = ManuallyDrop::new(unsafe { UnixListener::from_raw_fd(server_fd) });
+            listener.accept().ok().map(|(stream, _)| stream.into_raw_fd())
+        })
     }
     #[cfg(not(unix))]
     {

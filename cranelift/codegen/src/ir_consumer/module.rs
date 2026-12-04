@@ -1,10 +1,12 @@
-//! Module-level IR compilation driver: Pass 1/1.5/2 orchestration, `main`
-//! startup prologue, post-lowering small-function inlining, loop header
-//! hoisting, and verifier error formatting.
+//! Module-level IR compilation driver: Pass 1/1.5/2 orchestration and `main`
+//! startup prologue.
 
-use super::arith::OVERFLOW_TRAP_CODE;
 use super::dce::{collect_live_globals_and_strings, filter_tracer_reg_body, live_functions};
 use super::fast_paths::string_lit_addr;
+#[cfg(test)]
+pub(super) use super::inliner::is_inline_candidate;
+pub(crate) use super::inliner::LOOP_KEEP_CALLS;
+use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::declare_sanitize_hooks;
 use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
@@ -13,17 +15,14 @@ use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
 use super::passes::scans::detect_bits_wrapper;
 use super::passes::string_fusion::{fuse_concat_chains, fuse_int_parts, fuse_self_appends};
-use super::post_passes::{loop_hoist, stack_slot_elim};
+use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
 };
 use crate::options::{CompileOptions, CountCheckMode};
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::{
-    ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, TrapCode, UserExternalName,
-};
 use cranelift::prelude::*;
-use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId, Linkage, Module};
 use std::collections::{HashMap, HashSet};
 
 // the count checker's findings on stderr. the compiler only reports them;
@@ -373,109 +372,89 @@ pub fn compile_from_ir_with_options(
         bits_aliases: &bits_aliases,
     };
 
-    // Remap only file IDs referenced by live functions into a dense 1-based table.
-    let mut live_ir_file_ids: Vec<u32> = func_meta
-        .iter()
-        .filter(|(sym, _)| declared_funcs.contains_key(sym.as_str()))
-        .map(|(_, (fid, _, _))| *fid)
-        .filter(|&fid| fid > 0 && ir_files.contains_key(&fid))
-        .collect();
-    live_ir_file_ids.sort_unstable();
-    live_ir_file_ids.dedup();
-    let mut live_files: Vec<String> = Vec::with_capacity(live_ir_file_ids.len());
-    let mut ir_to_dense_file: HashMap<u32, u32> = HashMap::with_capacity(live_ir_file_ids.len());
-    for ir_fid in live_ir_file_ids {
-        if let Some(path) = ir_files.get(&ir_fid) {
-            if let Ok(dense) = u32::try_from(live_files.len() + 1) {
-                live_files.push(path.clone());
-                ir_to_dense_file.insert(ir_fid, dense);
-            }
-        }
-    }
+    let (live_files, ir_to_dense_file) =
+        build_dense_file_table(&func_meta, &declared_funcs, &ir_files);
 
-    // Pass 2: compile function bodies (first definition wins for duplicates)
-    let mut compiled_funcs: HashSet<String> = HashSet::new();
-    let mut built: Vec<BuiltFunc> = Vec::new();
+    // Pass 2: compile live function bodies (first definition wins for duplicates)
+    let mut compiled_funcs: HashSet<&str> = HashSet::with_capacity(declared_funcs.len());
+    let mut built: Vec<BuiltFunc> = Vec::with_capacity(declared_funcs.len());
     for function in &functions {
-        let func_name = function.name.to_string();
-        let func_retkind = function.retkind.to_string();
-        let param_names = &function.params;
-        let param_kinds = &function.param_kinds;
-        let body_lines: Vec<&str> = match &live {
-            Some(live_set) if func_name.contains(CC_REGISTER_TRACERS) => {
-                filter_tracer_reg_body(&function.body, live_set)
-            }
-            _ => function.body.clone(),
+        let Some(&func_id) = declared_funcs.get(function.name) else {
+            continue;
         };
-
-        // Compile this function (skip if already compiled from an earlier module)
-        if compiled_funcs.contains(&func_name) {
+        if !compiled_funcs.insert(function.name) {
             continue;
         }
-        compiled_funcs.insert(func_name.clone());
-        let closure_opt = optimize_closures(
-            &body_lines,
-            &func_name,
+        let param_names = &function.params;
+        let param_kinds = &function.param_kinds;
+        let filtered_body: Option<Vec<&str>> = match &live {
+            Some(live_set) if function.name.contains(CC_REGISTER_TRACERS) => {
+                Some(filter_tracer_reg_body(&function.body, live_set))
+            }
+            _ => None,
+        };
+        let initial_body: &[&str] = filtered_body.as_deref().unwrap_or(&function.body);
+
+        // Pre-lowering fusion order MUST stay:
+        // optimize_closures -> fuse_concat_chains -> fuse_self_appends -> fuse_int_parts.
+        let mut owned_body: Option<Vec<String>> = optimize_closures(
+            initial_body,
+            function.name,
             param_names,
             &closure_opt_ctx,
             &declared_funcs,
             &global_data,
             &struct_names,
         );
-        let body_lines: Vec<&str> = match &closure_opt {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body_lines,
+        apply_text_pass(&mut owned_body, initial_body, |lines| {
+            fuse_concat_chains(lines, param_names, &declared_funcs, &global_data)
+        });
+        apply_text_pass(&mut owned_body, initial_body, |lines| {
+            fuse_self_appends(lines, &global_data)
+        });
+        apply_text_pass(&mut owned_body, initial_body, |lines| {
+            fuse_int_parts(lines, param_names, &declared_funcs, &global_data)
+        });
+
+        let owned_refs: Vec<&str>;
+        let final_body: &[&str] = match &owned_body {
+            Some(lines) => {
+                owned_refs = lines.iter().map(String::as_str).collect();
+                &owned_refs
+            }
+            None => initial_body,
         };
-        // Pre-lowering fusion order MUST stay:
-        // fuse_concat_chains -> fuse_self_appends -> fuse_int_parts.
-        let fused = fuse_concat_chains(&body_lines, param_names, &declared_funcs, &global_data);
-        let body_lines: Vec<&str> = match &fused {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body_lines,
+        let (dense_file_id, def_line, display_name) = match func_meta.get(function.name) {
+            Some((ir_fid, ln, disp)) => (
+                ir_to_dense_file.get(ir_fid).copied().unwrap_or(0),
+                *ln,
+                if disp.is_empty() {
+                    function.name.to_string()
+                } else {
+                    disp.clone()
+                },
+            ),
+            None => (0, 0, function.name.to_string()),
         };
-        let appended = fuse_self_appends(&body_lines, &global_data);
-        let body_lines: Vec<&str> = match &appended {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body_lines,
-        };
-        let with_ints = fuse_int_parts(&body_lines, param_names, &declared_funcs, &global_data);
-        let body_lines: Vec<&str> = match &with_ints {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body_lines,
-        };
-        if let Some(&func_id) = declared_funcs.get(&func_name) {
-            let (dense_file_id, def_line, display_name) = match func_meta.get(&func_name) {
-                Some((ir_fid, ln, disp)) => (
-                    ir_to_dense_file.get(ir_fid).copied().unwrap_or(0),
-                    *ln,
-                    if disp.is_empty() {
-                        func_name.clone()
-                    } else {
-                        disp.clone()
-                    },
-                ),
-                None => (0, 0, func_name.clone()),
-            };
-            let func = compile_ir_function_with_loc(
-                codegen,
-                &module_ctx,
-                &func_name,
-                &func_retkind,
-                param_names,
-                param_kinds,
-                &body_lines,
-                dense_file_id,
-                def_line,
-            )?;
-            let def_loc = pith_runtime::backtrace::pack_loc(dense_file_id, def_line);
-            built.push(BuiltFunc {
-                func_id,
-                func_name,
-                display_name,
-                def_loc,
-                func,
-            });
-        }
+        let func = compile_ir_function_with_loc(
+            codegen,
+            &module_ctx,
+            function.name,
+            function.retkind,
+            param_names,
+            param_kinds,
+            final_body,
+            dense_file_id,
+            def_line,
+        )?;
+        let def_loc = pith_runtime::backtrace::pack_loc(dense_file_id, def_line);
+        built.push(BuiltFunc {
+            func_id,
+            func_name: function.name.to_string(),
+            display_name,
+            def_loc,
+            func,
+        });
     }
 
     let keep_calls: Vec<u32> = LOOP_KEEP_CALLS
@@ -485,35 +464,8 @@ pub fn compile_from_ir_with_options(
         .collect();
     let compiled_meta =
         define_with_inlining(codegen, built, &keep_calls, options.inline_small_fns)?;
-    let overflow_traps = compiled_meta.overflow_traps;
     if let Some((table_id, len_id)) = overflow_traps_data {
-        let mut table_desc = DataDescription::new();
-        table_desc.set_align(8);
-        if overflow_traps.is_empty() {
-            table_desc.define_zeroinit(16);
-        } else {
-            let mut buf = vec![0u8; overflow_traps.len() * 16];
-            for (i, &(_, offset)) in overflow_traps.iter().enumerate() {
-                buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&(offset as u64).to_le_bytes());
-            }
-            table_desc.define(buf.into_boxed_slice());
-            for (i, &(func_id, _)) in overflow_traps.iter().enumerate() {
-                let fref = codegen.module.declare_func_in_data(func_id, &mut table_desc);
-                table_desc.write_function_addr((i * 16) as u32, fref);
-            }
-        }
-        codegen
-            .module
-            .define_data(table_id, &table_desc)
-            .map_err(|e| CompileError::ModuleError(format!("overflow trap table: {e}")))?;
-
-        let mut len_desc = DataDescription::new();
-        len_desc.set_align(8);
-        len_desc.define((overflow_traps.len() as u64).to_le_bytes().to_vec().into_boxed_slice());
-        codegen
-            .module
-            .define_data(len_id, &len_desc)
-            .map_err(|e| CompileError::ModuleError(format!("overflow trap len: {e}")))?;
+        emit_overflow_trap_table(codegen, table_id, len_id, &compiled_meta.overflow_traps)?;
     }
     if let Some(desc_id) = symtab_desc_data {
         emit_symtab_data(codegen, desc_id, &compiled_meta.syms, &live_files)?;
@@ -521,154 +473,21 @@ pub fn compile_from_ir_with_options(
     Ok(declared_funcs)
 }
 
-fn intern_str<'a>(
-    strtab: &mut Vec<u8>,
-    str_dedup: &mut HashMap<&'a str, (u32, u32)>,
-    s: &'a str,
-) -> (u32, u32) {
-    if s.is_empty() {
-        return (0, 0);
-    }
-    if let Some(&existing) = str_dedup.get(s) {
-        return existing;
-    }
-    let off = strtab.len();
-    let len = s.len();
-    if let (Ok(off32), Ok(len32)) = (u32::try_from(off), u32::try_from(len)) {
-        strtab.extend_from_slice(s.as_bytes());
-        str_dedup.insert(s, (off32, len32));
-        (off32, len32)
-    } else {
-        (0, 0)
-    }
-}
-
-/// Emit `__pith_strtab`, `__pith_filetab`, `__pith_linetab`, `__pith_symtab`,
-/// and the root `__pith_symtab_desc` descriptor matching
-/// `pith_runtime::backtrace::{SymEntry, LineEntry, FileEntry, SymtabDesc}`.
-fn emit_symtab_data(
-    codegen: &mut CodeGen,
-    desc_id: DataId,
-    syms: &[CompiledSym],
-    files: &[String],
-) -> Result<(), CompileError> {
-    let mut strtab: Vec<u8> = Vec::new();
-    let mut str_dedup: HashMap<&str, (u32, u32)> = HashMap::new();
-
-    // File table: FileEntry { path_off: u32, path_len: u32 }
-    let mut file_buf: Vec<u8> = Vec::with_capacity(files.len() * 8);
-    for path in files {
-        let (off, len) = intern_str(&mut strtab, &mut str_dedup, path.as_str());
-        file_buf.extend_from_slice(&off.to_le_bytes());
-        file_buf.extend_from_slice(&len.to_le_bytes());
-    }
-
-    // Line table + Symbol table
-    // SymEntry { func_addr: usize, code_len: u32, name_off: u32, name_len: u32,
-    //            def_loc: u32, line_start: u32, line_count: u32 } (32 bytes)
-    // LineEntry { pc_offset: u32, packed_loc: u32 } (8 bytes)
-    let mut line_buf: Vec<u8> = Vec::new();
-    let mut line_total: usize = 0;
-    let mut sym_buf: Vec<u8> = vec![0u8; syms.len() * 32];
-    for (i, sym) in syms.iter().enumerate() {
-        let (name_off, name_len) = intern_str(&mut strtab, &mut str_dedup, sym.display_name.as_str());
-        let (line_start, line_count) = if sym.lines.is_empty() {
-            (0u32, 0u32)
-        } else if let (Ok(start32), Ok(count32)) =
-            (u32::try_from(line_total), u32::try_from(sym.lines.len()))
-        {
-            for &(pc_off, packed_loc) in &sym.lines {
-                line_buf.extend_from_slice(&pc_off.to_le_bytes());
-                line_buf.extend_from_slice(&packed_loc.to_le_bytes());
-            }
-            line_total += sym.lines.len();
-            (start32, count32)
-        } else {
-            (0u32, 0u32)
-        };
-        let base = i * 32;
-        sym_buf[base + 8..base + 12].copy_from_slice(&sym.code_len.to_le_bytes());
-        sym_buf[base + 12..base + 16].copy_from_slice(&name_off.to_le_bytes());
-        sym_buf[base + 16..base + 20].copy_from_slice(&name_len.to_le_bytes());
-        sym_buf[base + 20..base + 24].copy_from_slice(&sym.def_loc.to_le_bytes());
-        sym_buf[base + 24..base + 28].copy_from_slice(&line_start.to_le_bytes());
-        sym_buf[base + 28..base + 32].copy_from_slice(&line_count.to_le_bytes());
-    }
-
-    let syms_data_id = if !syms.is_empty() {
-        let id = codegen
-            .module
-            .declare_data("__pith_symtab", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(format!("symtab declare: {e}")))?;
-        let mut dd = DataDescription::new();
-        dd.set_align(8);
-        dd.define(sym_buf.into_boxed_slice());
-        for (i, sym) in syms.iter().enumerate() {
-            let fref = codegen.module.declare_func_in_data(sym.func_id, &mut dd);
-            dd.write_function_addr((i * 32) as u32, fref);
+fn apply_text_pass(
+    owned: &mut Option<Vec<String>>,
+    initial: &[&str],
+    pass: impl FnOnce(&[&str]) -> Option<Vec<String>>,
+) {
+    let next = match owned.as_ref() {
+        Some(lines) => {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            pass(&refs)
         }
-        codegen
-            .module
-            .define_data(id, &dd)
-            .map_err(|e| CompileError::ModuleError(format!("symtab define: {e}")))?;
-        Some(id)
-    } else {
-        None
+        None => pass(initial),
     };
-
-    let lines_data_id = define_ro_table(codegen, "__pith_linetab", 4, line_buf)?;
-    let files_data_id = define_ro_table(codegen, "__pith_filetab", 4, file_buf)?;
-    let strs_len = strtab.len();
-    let strs_data_id = define_ro_table(codegen, "__pith_strtab", 1, strtab)?;
-
-    // SymtabDesc (8 * 8 = 64 bytes, align 8)
-    let mut desc_buf = vec![0u8; 64];
-    desc_buf[8..16].copy_from_slice(&(syms.len() as u64).to_le_bytes());
-    desc_buf[24..32].copy_from_slice(&(line_total as u64).to_le_bytes());
-    desc_buf[40..48].copy_from_slice(&(files.len() as u64).to_le_bytes());
-    desc_buf[56..64].copy_from_slice(&(strs_len as u64).to_le_bytes());
-    let mut desc_dd = DataDescription::new();
-    desc_dd.set_align(8);
-    desc_dd.define(desc_buf.into_boxed_slice());
-    for (offset, maybe_id) in [
-        (0u32, syms_data_id),
-        (16, lines_data_id),
-        (32, files_data_id),
-        (48, strs_data_id),
-    ] {
-        if let Some(id) = maybe_id {
-            let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);
-            desc_dd.write_data_addr(offset, gv, 0);
-        }
+    if let Some(lines) = next {
+        *owned = Some(lines);
     }
-    codegen
-        .module
-        .define_data(desc_id, &desc_dd)
-        .map_err(|e| CompileError::ModuleError(format!("symtab desc define: {e}")))?;
-    Ok(())
-}
-
-fn define_ro_table(
-    codegen: &mut CodeGen,
-    name: &str,
-    align: u64,
-    bytes: Vec<u8>,
-) -> Result<Option<DataId>, CompileError> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let id = codegen
-        .module
-        .declare_data(name, Linkage::Local, false, false)
-        .map_err(|e| CompileError::ModuleError(format!("{name} declare: {e}")))?;
-    let mut dd = DataDescription::new();
-    dd.set_align(align);
-    dd.define(bytes.into_boxed_slice());
-    codegen
-        .module
-        .define_data(id, &dd)
-        .map_err(|e| CompileError::ModuleError(format!("{name} define: {e}")))?;
-    Ok(Some(id))
 }
 
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow
@@ -730,32 +549,12 @@ pub(super) fn emit_main_prologue(
         .filter(|parts| parts.first() == Some(&"call"))
         .filter_map(|parts| parts.get(2).copied())
         .collect();
-    let mut tracer_regs: Vec<(&str, FuncId)> = ctx
-        .declared_funcs
-        .iter()
-        .filter(|(name, _)| {
-            name.contains(CC_REGISTER_TRACERS) && !body_callees.contains(name.as_str())
-        })
-        .map(|(name, &id)| (name.as_str(), id))
-        .collect();
-    tracer_regs.sort_by_key(|(name, _)| (name.len(), *name));
-    for (_, fid) in tracer_regs {
-        let fref = codegen.module.declare_func_in_func(fid, builder.func);
-        builder.ins().call(fref, &[]);
-    }
-    let mut init_funcs: Vec<(&str, FuncId)> = ctx
-        .declared_funcs
-        .iter()
-        .filter(|(name, _)| {
-            name.starts_with(INIT_GLOBALS_PREFIX) && !body_callees.contains(name.as_str())
-        })
-        .map(|(name, &id)| (name.as_str(), id))
-        .collect();
-    init_funcs.sort_by_key(|(name, _)| (name.len(), *name));
-    for (_, fid) in init_funcs {
-        let fref = codegen.module.declare_func_in_func(fid, builder.func);
-        builder.ins().call(fref, &[]);
-    }
+    emit_matching_startup_calls(codegen, builder, ctx.declared_funcs, &body_callees, |n| {
+        n.contains(CC_REGISTER_TRACERS)
+    });
+    emit_matching_startup_calls(codegen, builder, ctx.declared_funcs, &body_callees, |n| {
+        n.starts_with(INIT_GLOBALS_PREFIX)
+    });
     if !body_callees.contains(INIT_GLOBALS) {
         if let Some(&init_id) = ctx.declared_funcs.get(INIT_GLOBALS) {
             let init_ref = codegen.module.declare_func_in_func(init_id, builder.func);
@@ -764,337 +563,21 @@ pub(super) fn emit_main_prologue(
     }
 }
 
-/// Callees with more instructions than this keep their call.
-/// Sized to keep one-line std wrappers around magic-checked fast paths
-/// (such as `std.bytes.read_word`) eligible for inlining.
-const INLINE_MAX_INSTS: usize = 36;
-
-/// Runtime functions a loop may call and still have its list header reads hoisted.
-pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
-    "pith_green_maybe_yield",
-    "pith_list_get_value_strict",
-    "pith_list_len",
-    "pith_list_set_scalar",
-    "pith_list_set_scalar_strict",
-    "pith_list_set_scalar_checked",
-    "bytes_read_word",
-    "bytes_get_strict",
-    "bytes_len",
-    "pith_bytes_data_ptr",
-    "byte_at",
-    "string_len",
-    "pith_cstring_eq",
-    "pith_cstring_compare",
-    "pith_cstring_lt",
-    "pith_cstring_gt",
-    "pith_cstring_lte",
-    "pith_cstring_gte",
-];
-
-struct BuiltFunc {
-    func_id: FuncId,
-    func_name: String,
-    display_name: String,
-    def_loc: u32,
-    func: Function,
-}
-
-struct CompiledSym {
-    func_id: FuncId,
-    display_name: String,
-    code_len: u32,
-    def_loc: u32,
-    lines: Vec<(u32, u32)>,
-}
-
-struct CompiledMetadata {
-    overflow_traps: Vec<(FuncId, u32)>,
-    syms: Vec<CompiledSym>,
-}
-
-/// Define every built function, first inlining the small functions it calls,
-/// then hoisting loop-invariant list header reads. Returns overflow trap sites
-/// and per-function symbol/line metadata collected from Cranelift's output.
-fn define_with_inlining(
+fn emit_matching_startup_calls(
     codegen: &mut CodeGen,
-    built: Vec<BuiltFunc>,
-    keep_calls: &[u32],
-    enabled: bool,
-) -> Result<CompiledMetadata, CompileError> {
-    let mut bodies: HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)> = HashMap::new();
-    if enabled {
-        for item in &built {
-            if is_inline_candidate(&item.func_name, &item.func) {
-                let mut ctx = codegen.module.make_context();
-                ctx.func = item.func.clone();
-                if ctx.legalize(codegen.module.isa()).is_ok() {
-                    let gv_names: Vec<Option<UserExternalName>> = ctx
-                        .func
-                        .global_values
-                        .values()
-                        .map(|gv| match gv {
-                            GlobalValueData::Symbol {
-                                name: ExternalName::User(uref),
-                                ..
-                            } => Some(ctx.func.params.user_named_funcs()[*uref].clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    bodies.insert(item.func_id, (ctx.func, gv_names));
-                }
-            }
-        }
+    builder: &mut FunctionBuilder<'_>,
+    declared_funcs: &HashMap<String, FuncId>,
+    body_callees: &HashSet<&str>,
+    pred: impl Fn(&str) -> bool,
+) {
+    let mut matching: Vec<(&str, FuncId)> = declared_funcs
+        .iter()
+        .filter(|(name, _)| pred(name.as_str()) && !body_callees.contains(name.as_str()))
+        .map(|(name, &id)| (name.as_str(), id))
+        .collect();
+    matching.sort_by_key(|(name, _)| (name.len(), *name));
+    for (_, fid) in matching {
+        let fref = codegen.module.declare_func_in_func(fid, builder.func);
+        builder.ins().call(fref, &[]);
     }
-    let overflow_code = TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
-    let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
-    let mut syms: Vec<CompiledSym> = Vec::with_capacity(built.len());
-    for BuiltFunc {
-        func_id,
-        func_name,
-        display_name,
-        def_loc,
-        func,
-    } in built
-    {
-        let mut ctx = codegen.module.make_context();
-        ctx.func = func;
-        let mut did_inline = false;
-        if enabled && !bodies.is_empty() && calls_any_inline_candidate(&ctx.func, func_id, &bodies)
-        {
-            did_inline = true;
-            let gv_len_before = ctx.func.global_values.len();
-            let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
-            let mut inlined_locs: Vec<(usize, cranelift::codegen::ir::RelSourceLoc)> = Vec::new();
-            let inliner = SmallFnInliner {
-                caller: func_id,
-                bodies: &bodies,
-                inlined_gvs: &mut inlined_gvs,
-                inlined_locs: &mut inlined_locs,
-            };
-            ctx.inline(inliner).map_err(|e| {
-                CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
-            })?;
-            // Cranelift's inliner leaves `srclocs` at default on cloned callee
-            // instructions; attribute each inlined range to its call site's
-            // source location so caller frames report the exact call line.
-            if !inlined_locs.is_empty() {
-                let total_insts = ctx.func.dfg.num_insts();
-                for (idx, &(start, call_loc)) in inlined_locs.iter().enumerate() {
-                    if call_loc.is_default() {
-                        continue;
-                    }
-                    let end = inlined_locs
-                        .get(idx + 1)
-                        .map_or(total_insts, |&(next_start, _)| next_start)
-                        .min(total_insts);
-                    for raw in start..end {
-                        let inst = cranelift::codegen::ir::Inst::from_u32(raw as u32);
-                        if ctx.func.srclocs[inst].is_default() {
-                            ctx.func.srclocs[inst] = call_loc;
-                        }
-                    }
-                }
-            }
-            // Cranelift's inliner clones `GlobalValueData::Symbol` verbatim
-            // without remapping `ExternalName::User` into the caller's user
-            // name table; fix up every newly appended symbol global in order.
-            if !inlined_gvs.is_empty() {
-                let added = ctx.func.global_values.len().saturating_sub(gv_len_before);
-                if added != inlined_gvs.len() {
-                    return Err(CompileError::ModuleError(format!(
-                        "IR consumer: inlined global value count mismatch in {func_name} ({added} != {})",
-                        inlined_gvs.len()
-                    )));
-                }
-                for (offset, maybe_uname) in inlined_gvs.into_iter().enumerate() {
-                    if let Some(uname) = maybe_uname {
-                        let gv = GlobalValue::from_u32((gv_len_before + offset) as u32);
-                        let caller_ref = ctx.func.declare_imported_user_function(uname);
-                        if let GlobalValueData::Symbol { name, .. } =
-                            &mut ctx.func.global_values[gv]
-                        {
-                            *name = ExternalName::User(caller_ref);
-                        }
-                    }
-                }
-            }
-        }
-        // after inlining, collapse straight-line single-predecessor jump chains
-        // left by Cranelift's inliner, eliminate dead header/env stores on
-        // non-escaping stack closures/tuples, and hoist loop-invariant list
-        // header reads
-        if did_inline {
-            stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
-        }
-        stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
-        loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
-        define_built_function(codegen, func_id, &func_name, &mut ctx)?;
-        if let Some(code) = ctx.compiled_code() {
-            for trap in code.buffer.traps() {
-                if trap.code == overflow_code {
-                    overflow_traps.push((func_id, trap.offset));
-                }
-            }
-            let code_len = code.buffer.total_size();
-            let mut func_lines: Vec<(u32, u32)> = Vec::new();
-            for sl in code.buffer.get_srclocs_sorted() {
-                if sl.loc.is_default() {
-                    continue;
-                }
-                let packed = sl.loc.bits();
-                if packed == 0 {
-                    continue;
-                }
-                if func_lines.last().is_some_and(|&(_, prev)| prev == packed) {
-                    continue;
-                }
-                if func_lines
-                    .last()
-                    .is_some_and(|&(prev_off, _)| prev_off == sl.start)
-                {
-                    if let Some(last) = func_lines.last_mut() {
-                        last.1 = packed;
-                    }
-                    continue;
-                }
-                func_lines.push((sl.start, packed));
-            }
-            let is_synthetic_thunk = func_name.starts_with("__fnval_")
-                || func_name.contains("___fnval_")
-                || func_name.starts_with("__iface_")
-                || func_name.contains("___iface_");
-            if !is_synthetic_thunk {
-                syms.push(CompiledSym {
-                    func_id,
-                    display_name,
-                    code_len,
-                    def_loc,
-                    lines: func_lines,
-                });
-            }
-        }
-    }
-    Ok(CompiledMetadata {
-        overflow_traps,
-        syms,
-    })
-}
-
-/// Fast check before invoking Cranelift's inliner: skip functions that declare
-/// no external references to any inlineable candidate body.
-fn calls_any_inline_candidate(
-    func: &Function,
-    caller: FuncId,
-    bodies: &HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>,
-) -> bool {
-    for ext in func.dfg.ext_funcs.values() {
-        let ExternalName::User(name_ref) = ext.name else {
-            continue;
-        };
-        let name = &func.params.user_named_funcs()[name_ref];
-        if name.namespace != 0 {
-            continue;
-        }
-        let id = FuncId::from_u32(name.index);
-        if id != caller && bodies.contains_key(&id) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether calls to this function may be inlined: small, and not one of the
-/// entry points the runtime calls by name.
-pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
-    if name == "main" || name.starts_with(INIT_GLOBALS) {
-        return false;
-    }
-    let mut insts = 0usize;
-    for block in func.layout.blocks() {
-        insts += func.layout.block_insts(block).count();
-        if insts > INLINE_MAX_INSTS {
-            return false;
-        }
-    }
-    true
-}
-
-/// Directs Cranelift's inliner: a direct call to a small Pith function is
-/// inlined, everything else keeps its call.
-struct SmallFnInliner<'a> {
-    caller: FuncId,
-    bodies: &'a HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>,
-    inlined_gvs: &'a mut Vec<Option<UserExternalName>>,
-    inlined_locs: &'a mut Vec<(usize, cranelift::codegen::ir::RelSourceLoc)>,
-}
-
-impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
-    fn inline(
-        &mut self,
-        caller: &Function,
-        call_inst: cranelift::codegen::ir::Inst,
-        _call_opcode: cranelift::codegen::ir::Opcode,
-        callee: FuncRef,
-        _call_args: &[Value],
-    ) -> cranelift::codegen::inline::InlineCommand<'_> {
-        use cranelift::codegen::inline::InlineCommand;
-        let ExternalName::User(name_ref) = caller.dfg.ext_funcs[callee].name else {
-            return InlineCommand::KeepCall;
-        };
-        let name = &caller.params.user_named_funcs()[name_ref];
-        if name.namespace != 0 {
-            return InlineCommand::KeepCall;
-        }
-        let id = FuncId::from_u32(name.index);
-        if id == self.caller {
-            return InlineCommand::KeepCall;
-        }
-        match self.bodies.get(&id) {
-            Some((body, gv_names)) => {
-                self.inlined_gvs.extend(gv_names.iter().cloned());
-                self.inlined_locs
-                    .push((caller.dfg.num_insts(), caller.srclocs[call_inst]));
-                InlineCommand::Inline {
-                    callee: std::borrow::Cow::Borrowed(body),
-                    visit_callee: false,
-                }
-            }
-            None => InlineCommand::KeepCall,
-        }
-    }
-}
-
-/// Define one built function, naming the failing instruction when the
-/// verifier rejects it.
-fn define_built_function(
-    codegen: &mut CodeGen,
-    func_id: FuncId,
-    func_name: &str,
-    ctx: &mut cranelift::codegen::Context,
-) -> Result<(), CompileError> {
-    codegen
-        .module
-        .define_function(func_id, ctx)
-        .map_err(|e| {
-            let detail = match &e {
-                cranelift_module::ModuleError::Compilation(
-                    cranelift::codegen::CodegenError::Verifier(errors),
-                ) => errors
-                    .0
-                    .iter()
-                    .map(|err| format!("  {}", err))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                other => format!("  {}", other),
-            };
-            eprintln!(
-                "IR consumer verifier error in '{}':\n{}\nIR:\n{}",
-                func_name,
-                detail,
-                ctx.func.display()
-            );
-            CompileError::ModuleError(format!("IR consumer: {}\n{}", e, detail))
-        })?;
-
-    Ok(())
 }

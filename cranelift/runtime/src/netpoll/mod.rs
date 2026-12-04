@@ -117,8 +117,11 @@ mod registry;
 #[cfg(test)]
 mod tests;
 
-use backend::{close_in, poll, register_io, SysPoller};
-use registry::{register_timer, Inner, Interest, RegisterOutcome, CLOSED, PENDING, READY, TIMED_OUT};
+use backend::{EventBuf, SysPoller};
+use registry::{
+    collect_expired, next_wait_duration, register_timer, Deadline, DeadlineTarget, FdReg, Inner,
+    Interest, RegisterOutcome, Waiter, CLOSED, PENDING, READY, TIMED_OUT,
+};
 
 /// one worker's poller: its OS reactor state (`epoll`+`eventfd` on Linux,
 /// `kqueue`+`EVFILT_USER` on macOS/BSD), park condvar, and waiter registry.
@@ -400,6 +403,118 @@ pub(crate) fn on_close(fd: RawFd) {
     for task in to_wake {
         green::wake(task);
     }
+}
+
+/// Register a task's wait on `(fd, interest)` under `inner`, or consume a
+/// buffered edge bit if readiness already arrived while nobody waited.
+fn register_io(
+    poller: &Poller,
+    inner: &mut Inner,
+    fd: RawFd,
+    interest: Interest,
+    deadline: Option<Instant>,
+    task: usize,
+) -> RegisterOutcome {
+    let bit = interest.ready_bit();
+    match inner.fds.get_mut(&fd) {
+        Some(reg) => {
+            if reg.ready & bit != 0 {
+                reg.ready &= !bit;
+                return RegisterOutcome::Ready;
+            }
+            if reg.armed & bit == 0 {
+                let Ok(armed) = poller.sys.arm_fd(fd, interest, reg.armed) else {
+                    return RegisterOutcome::Failed;
+                };
+                reg.armed = armed;
+            }
+        }
+        None => {
+            let Ok(armed) = poller.sys.arm_fd(fd, interest, 0) else {
+                return RegisterOutcome::Failed;
+            };
+            inner.fds.insert(fd, FdReg { ready: 0, armed });
+        }
+    }
+    let outcome = Arc::new(AtomicI32::new(PENDING));
+    let seq = inner.take_seq();
+    inner.push_waiter(
+        fd,
+        interest,
+        Waiter {
+            task,
+            seq,
+            outcome: outcome.clone(),
+        },
+    );
+    if let Some(at) = deadline {
+        inner.push_deadline(Deadline {
+            at,
+            seq,
+            target: DeadlineTarget::Io { fd, interest },
+        });
+    }
+    RegisterOutcome::Parked(seq, outcome)
+}
+
+/// Run worker `index`'s OS reactor once: wait up to `timeout` (capped at the
+/// nearest deadline), harvest ready fds and expired deadlines under the
+/// registry lock, then wake tasks after dropping the lock.
+fn poll(index: usize, timeout: Duration) -> bool {
+    let poller = poller(index);
+    let mut events = EventBuf::new();
+    let wait = next_wait_duration(poller, timeout);
+    let n = poller.sys.wait(wait, &mut events);
+    // the worker is awake from here on and looks at its queues once this
+    // returns, so a `notify` now only needs to set the flag.
+    poller.mode.store(WAIT_NONE, AtomicOrdering::SeqCst);
+
+    // collect every task to wake into a local list, then wake them AFTER
+    // dropping the registry lock so netpoll never nests inside green's locks.
+    let mut to_wake: Vec<usize> = Vec::new();
+    let notified;
+    {
+        let mut inner = lock_inner(poller);
+        notified = poller.sys.drain_events(&events, n, &mut inner, &mut to_wake);
+        if !inner.deadlines.is_empty() {
+            collect_expired(&mut inner, Instant::now(), &mut to_wake);
+        }
+        inner.publish(&poller.busy);
+    }
+
+    let woke = !to_wake.is_empty();
+    for task in to_wake {
+        green::wake(task);
+    }
+    woke || notified
+}
+
+/// `on_close` for one poller: resolve its waiters on `fd` as `CLOSED`, queue
+/// them to wake, and remove `fd` from the OS reactor.
+fn close_in(poller: &Poller, fd: RawFd, to_wake: &mut Vec<usize>) {
+    let mut inner = lock_inner(poller);
+    for interest in [Interest::Read, Interest::Write] {
+        if let Some(waiters) = inner.waiters.remove(&(fd, interest)) {
+            inner.waiting -= waiters.len();
+            for w in waiters {
+                w.resolve(CLOSED, to_wake);
+            }
+        }
+    }
+    if let Some(reg) = inner.fds.remove(&fd) {
+        poller.sys.disarm_fd(fd, reg.armed);
+    }
+    inner.publish(&poller.busy);
+}
+
+/// Non-blocking harvest helper for `netpoll::tests`.
+#[cfg(test)]
+fn harvest_for_test(poller: &Poller, inner: &mut Inner) -> Vec<usize> {
+    let mut events = EventBuf::new();
+    let n = poller.sys.wait(Duration::ZERO, &mut events);
+    let mut to_wake = Vec::new();
+    let _ = poller.sys.drain_events(&events, n, inner, &mut to_wake);
+    to_wake
 }
 
 // Keep the non-Linux netpoll fallback compiling and tested on Linux CI so

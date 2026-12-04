@@ -190,18 +190,7 @@ pub(super) fn recycle_stack(coro: SendCoroutine) {
             STACK_POOL_LEN.load(AtomicOrdering::Relaxed)
         });
     });
-    if !spilled.is_empty() {
-        let mut pool = crate::sync::lock(&STACK_POOL);
-        let room = STACK_POOL_MAX.saturating_sub(pool.len());
-        if room > 0 {
-            let take = room.min(spilled.len());
-            pool.extend(spilled.drain(..take));
-            STACK_POOL_LEN.store(pool.len(), AtomicOrdering::Relaxed);
-        }
-        drop(pool);
-        // Any excess stacks past `STACK_POOL_MAX` drop outside the lock.
-        drop(spilled);
-    }
+    return_stacks_to_shared(&mut spilled);
     let Some(stack) = stack else {
         return;
     };

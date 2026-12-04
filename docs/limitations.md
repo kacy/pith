@@ -173,9 +173,11 @@ out of date, and a fix to it is welcome.
   with an error that names the feature. A `{` that does not start a counted
   repeat is a literal, as in Go: `a{,2}` matches the text `a{,2}`. Iteration
   skips an empty match right after a match, as Go does. Matching works on
-  bytes, so `.` consumes one byte, not one character. A match never ends
-  inside a multi-byte character. A pattern whose matches keep doing so is
-  rejected at each start and can make iteration quadratic.
+  bytes, so `.` consumes one byte, not one character. Match and capture
+  boundaries commit only at UTF-8 character boundaries (enforced directly on
+  `OP_SAVE` in both the Pike VM and the 2-pass checkpointed scan), so a match
+  never splits a multi-byte character and search and iteration stay linear in
+  time and bounded in memory even on non-ASCII and multi-megabyte inputs.
 - **Gzip compresses with fixed Huffman codes only**. It reads any DEFLATE
   stream and writes valid gzip and zlib. Without dynamic Huffman trees, the
   output is a few percent larger than it could be.

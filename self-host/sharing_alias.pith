@@ -1,6 +1,6 @@
 # sharing_alias.pith — E248/E275/E276/E309 interprocedural buffer-alias soundness pass
 
-from ast import get_node, unwrap_pub, binding_name
+from ast import get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, is_error_type, is_none_type
 from checker import c_generic_node_tids
@@ -249,7 +249,7 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
 fn push_alias_event(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String):
     body.events.push(AliasEvent(kind: kind, a: a, b: b, site: site, block: block, what: what))
 
-fn push_guarded_store(af: AliasFlow, body: AliasBody, target: Int, value: Int, site: Int, block: Int):
+fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block: Int):
     push_alias_event(body, "guarded", target, value, site, block, "")
 
 # a value stored into a guarded collection may be one read under the same
@@ -393,21 +393,11 @@ fn node_has_kind(idx: Int, kind: String) -> Bool:
     return false
 
 fn alias_collect_tail_match(body: AliasBody, match_idx: Int, in_lambda: Bool, block: Int):
-    node := get_node(match_idx)
     ev_kind := if in_lambda: "escape" else: "return"
-    mut i := 1
-    while i < node.children.len():
-        arm := get_node(node.children[i])
-        if arm.kind == "arm" and arm.children.len() >= 2:
-            arm_body := arm.children[arm.children.len() - 1]
-            bn := get_node(arm_body)
-            if bn.kind == "block":
-                alias_collect_tail_return(body, arm_body, in_lambda, block)
-            elif bn.kind == "body" and bn.children.len() > 0:
-                push_alias_event(body, ev_kind, -1, bn.children[0], arm_body, block, "")
-            else:
-                push_alias_event(body, ev_kind, -1, arm_body, arm_body, block, "")
-        i += 1
+    mut exprs: List[Int] := []
+    collect_tail_match_exprs(match_idx, exprs)
+    for expr_idx in exprs:
+        push_alias_event(body, ev_kind, -1, expr_idx, expr_idx, block, "")
 
 # record implicit return events for a function/lambda body ending in a bare
 # `match_expr` (or an arrow lambda's `body` expression), mirroring the emitter.
@@ -422,13 +412,9 @@ fn alias_collect_tail_return(body: AliasBody, body_idx: Int, in_lambda: Bool, bl
         else:
             push_alias_event(body, "escape", -1, expr_idx, body_idx, block, "")
         return
-    if node.kind == "body" or node.kind == "block":
-        last := node.children[node.children.len() - 1]
-        lk := get_node(last).kind
-        if lk == "match_expr":
-            alias_collect_tail_match(body, last, in_lambda, block)
-        elif lk == "block" or lk == "body":
-            alias_collect_tail_return(body, last, in_lambda, block)
+    tm := unwrap_tail_match(body_idx)
+    if tm >= 0:
+        alias_collect_tail_match(body, tm, in_lambda, block)
 
 fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, block: Int):
     node := get_node(idx)
@@ -479,7 +465,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         if tn.kind == "ident" and af.defs.contains_key(target) and not names_global(af, target):
             push_alias_event(body, local_take_kind(value, block), af.defs[target], value, idx, block, "")
         elif is_guarded_write(body, target):
-            push_guarded_store(af, body, target, value, idx, block)
+            push_guarded_store(body, target, value, idx, block)
         elif (tn.kind == "index" or (tn.kind == "field_access" and not af.defs.contains_key(target))) and tn.children.len() >= 1:
             push_alias_event(body, "store", tn.children[0], value, idx, block, "")
         else:
@@ -561,14 +547,14 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
                 for child, i in node.children:
                     if i >= 1 and not content_safe(af, arg_value(child)):
                         if guarded:
-                            push_guarded_store(af, body, receiver, arg_value(child), idx, block)
+                            push_guarded_store(body, receiver, arg_value(child), idx, block)
                         else:
                             push_alias_event(body, "store", receiver, arg_value(child), idx, block, "")
             elif STORING_METHODS.contains("," + node.value + ","):
                 for child, i in node.children:
                     if i >= 1:
                         if guarded:
-                            push_guarded_store(af, body, receiver, arg_value(child), idx, block)
+                            push_guarded_store(body, receiver, arg_value(child), idx, block)
                         else:
                             push_alias_event(body, "store", receiver, arg_value(child), idx, block, "")
             elif COLLECTION_MUTATORS.contains("," + node.value + ",") and not guarded:
@@ -1488,18 +1474,6 @@ fn describe_source(af: AliasFlow, src: String) -> String:
         return "the guarded field '" + rest + "'"
     return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
 
-# what makes a value shared rather than fresh, as a phrase, or ""
-fn first_shared(af: AliasFlow, r: Roots) -> String:
-    for l in r.locals:
-        return "'" + local_name(l) + "', which this scope still holds"
-    for l in r.held_locals:
-        return "'" + local_name(l) + "', which this scope still holds"
-    for s in r.sources:
-        return describe_source(af, s)
-    for s in r.held_sources:
-        return describe_source(af, s)
-    return ""
-
 fn inside_block(af: AliasFlow, block: Int, idx: Int) -> Bool:
     if not af.block_nodes.contains_key(block):
         mut nodes: Map[Int, Bool] := {}
@@ -1507,26 +1481,9 @@ fn inside_block(af: AliasFlow, block: Int, idx: Int) -> Bool:
         af.block_nodes.insert(block, nodes)
     return af.block_nodes[block].contains_key(idx)
 
-# why a value handed to another task, or stored into a guarded collection,
-# is shared rather than fresh, or "". a value is fresh when it holds no
-# buffer of a global, a guarded field or a value the pass cannot follow, and
-# each local it holds is moved: nothing else holds it and it is not used
-# again. a parameter or self may be moved too, which the function's callers
-# then judge at each call: its name goes into `consumed`. a local is used
-# again when a name of its group appears after the value (not in another
-# branch of the same `if` or `match`, and not past a `return` that follows
-# the value), inside a closure, or when the value sits in a loop or a closure
-# the local was declared outside of, which hands the same buffer over once
-# per pass.
-fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String) -> String:
-    r := alias_roots(af, st, value)
-    for src in r.sources:
-        if not allowed_source(src, guard):
-            return describe_source(af, src)
-    for src in r.held_sources:
-        if not allowed_source(src, guard):
-            return describe_source(af, src)
-    # the groups the value reaches, and every group they hold
+# every union-find group reachable from `r`'s direct and held locals, closed
+# transitively over container-to-element `st.holders` edges.
+fn reachable_groups(st: AliasSolve, r: Roots) -> List[Int]:
     mut groups: List[Int] := []
     for l in r.locals:
         push_local(groups, uf_find(st, l))
@@ -1538,6 +1495,23 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
             if uf_find(st, h) == groups[at]:
                 push_local(groups, uf_find(st, st.held[i]))
         at += 1
+    return groups
+
+# why a value cannot cross a task/lock boundary (`frozen_only == false`) or
+# initialize a `frozen` field (`frozen_only == true`), or "". when `frozen_only`
+# is set, read-only unmutated/unescaped locals and read-only holders stay safe
+# while mutated locals, escaped locals, and closure params are refused; otherwise
+# any further use or external holder refuses. unrefused parameters propagate to
+# callers via `consumed`.
+fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String, frozen_only: Bool) -> String:
+    r := alias_roots(af, st, value)
+    for src in r.sources:
+        if not allowed_source(src, guard):
+            return describe_source(af, src)
+    for src in r.held_sources:
+        if not allowed_source(src, guard):
+            return describe_source(af, src)
+    groups := reachable_groups(st, r)
     mut moved: List[String] := []
     for root in groups:
         mut members: List[Int] := [root]
@@ -1548,6 +1522,8 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
         for m in members:
             if body.initial.contains_key(m):
                 if body.initial[m] == "x":
+                    if frozen_only:
+                        return "'" + local_name(m) + "', a closure's argument, which its caller may still change"
                     return "'" + local_name(m) + "', a closure's argument, which its caller still holds"
                 push_source(own_params, body.initial[m])
         for src in list_of(g.all, root):
@@ -1557,14 +1533,27 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
             return name + ", which is also stored where the checker cannot follow it"
         for h, i in st.holders:
             if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
-                return name + ", which '" + local_name(h) + "' also holds"
+                if not frozen_only:
+                    return name + ", which '" + local_name(h) + "' also holds"
+                hroot := uf_find(st, h)
+                if g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
+                    return name + ", which '" + local_name(h) + "' also holds"
         if used_again(af, body, members, value):
-            return name + ", which this scope uses again"
+            if not frozen_only:
+                return name + ", which this scope uses again"
+            if g.mutated.contains_key(root):
+                return name + ", which this scope still changes in place"
         for src in own_params:
             push_source(moved, src)
     for src in moved:
         push_source(consumed, src)
     return ""
+
+fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String) -> String:
+    return value_refusal(af, body, st, g, value, consumed, guard, false)
+
+fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
+    return value_refusal(af, body, st, g, value, consumed, "*", true)
 
 # whether a group of locals is used again once `value` is handed over
 fn used_again(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) -> Bool:
@@ -1698,60 +1687,6 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
     if not af.aliasing_guards.contains_key(guard):
         guard = ""
     return shared_refusal(af, body, st, g, ev.b, consumed, guard)
-
-# why a value initializing a `frozen` field may still be mutated through
-# another name, or "". a frozen field is immutable, so module globals (`g*`),
-# other frozen fields (`z*`), moved locals, and unmutated/unescaped read-only
-# locals are safe; unmutated/unescaped parameters (or self) are propagated to
-# callers via `consumed` so every caller judges what it passes.
-fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
-    r := alias_roots(af, st, value)
-    for src in r.sources:
-        if not allowed_source(src, "*"):
-            return describe_source(af, src)
-    for src in r.held_sources:
-        if not allowed_source(src, "*"):
-            return describe_source(af, src)
-    mut groups: List[Int] := []
-    for l in r.locals:
-        push_local(groups, uf_find(st, l))
-    for l in r.held_locals:
-        push_local(groups, uf_find(st, l))
-    mut at := 0
-    while at < groups.len():
-        for h, i in st.holders:
-            if uf_find(st, h) == groups[at]:
-                push_local(groups, uf_find(st, st.held[i]))
-        at += 1
-    mut propagated: List[String] := []
-    for root in groups:
-        mut members: List[Int] := [root]
-        if g.members.contains_key(root):
-            members = g.members[root]
-        name := "'" + local_name(members[0]) + "'"
-        mut own_params: List[String] := []
-        for m in members:
-            if body.initial.contains_key(m):
-                if body.initial[m] == "x":
-                    return "'" + local_name(m) + "', a closure's argument, which its caller may still change"
-                push_source(own_params, body.initial[m])
-        for src in list_of(g.all, root):
-            if not own_params.contains(src) and not allowed_source(src, "*"):
-                return describe_source(af, src)
-        if g.escaped.contains_key(root) or g.param_escaped.contains_key(root):
-            return name + ", which is also stored where the checker cannot follow it"
-        for h, i in st.holders:
-            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
-                hroot := uf_find(st, h)
-                if g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
-                    return name + ", which '" + local_name(h) + "' also holds"
-        if used_again(af, body, members, value) and g.mutated.contains_key(root):
-            return name + ", which this scope still changes in place"
-        for src in own_params:
-            push_source(propagated, src)
-    for src in propagated:
-        push_source(consumed, src)
-    return ""
 
 # judge each value the body hands to another task, stores into a guarded
 # collection, or passes to a parameter its callee keeps that way, reporting
@@ -1906,7 +1841,7 @@ fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
     path := guarded_segment(value) != ""
     if (path and (paths_judged or block_replaces(block, value))) or not node_may_share(af, value):
         return
-    guarded := guarded_source(af, st, g, alias_roots(af, st, value))
+    guarded := guarded_source(st, g, alias_roots(af, st, value))
     if guarded == "":
         return
     key := "E276:{value}"
@@ -1942,7 +1877,7 @@ fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block
     return false
 
 # the first guarded buffer a value holds, as a source, or ""
-fn guarded_source(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots) -> String:
+fn guarded_source(st: AliasSolve, g: AliasGroups, r: Roots) -> String:
     mut found: List[String] := []
     found.extend(r.sources)
     found.extend(r.held_sources)
@@ -1961,17 +1896,7 @@ fn guarded_source(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots) -> St
 fn read_only_local(st: AliasSolve, g: AliasGroups, r: Roots, body: AliasBody) -> Bool:
     if r.sources.len() > 0 or r.held_sources.len() > 0:
         return false
-    mut groups: List[Int] := []
-    for l in r.locals:
-        push_local(groups, uf_find(st, l))
-    for l in r.held_locals:
-        push_local(groups, uf_find(st, l))
-    mut at := 0
-    while at < groups.len():
-        for h, i in st.holders:
-            if uf_find(st, h) == groups[at]:
-                push_local(groups, uf_find(st, st.held[i]))
-        at += 1
+    groups := reachable_groups(st, r)
     for root in groups:
         if g.mutated.contains_key(root) or g.escaped.contains_key(root) or g.param_escaped.contains_key(root):
             return false

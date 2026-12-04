@@ -19,7 +19,7 @@
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE
 from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
-from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, binding_name, strip_generic_params
+from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, unwrap_tail_match, binding_name, strip_generic_params
 from errors import Diagnostic
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -2754,16 +2754,6 @@ fn fn_decl_has_holding(decl_idx: Int) -> Bool:
             return true
     return false
 
-fn find_tail_match_node(idx: Int) -> Int:
-    n := get_node(idx)
-    if n.kind == "match_expr":
-        return idx
-    if n.kind == "body" or n.kind == "block" or n.kind == "then" or n.kind == "else":
-        if n.children.len() == 0:
-            return -1
-        return find_tail_match_node(n.children[n.children.len() - 1])
-    return -1
-
 fn module_guard_key(name: String) -> String:
     d := lookup_binding_decl_node(current_scope, name)
     if d >= 0:
@@ -2795,7 +2785,7 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
     saved_tail_node := checking_tail_match_node
     saved_tail_ret := checking_tail_match_return_type
     if expected >= 0 and expected != TID_VOID and expected != TID_LAMBDA_INFER:
-        checking_tail_match_node = find_tail_match_node(body_idx)
+        checking_tail_match_node = unwrap_tail_match(body_idx)
         checking_tail_match_return_type = expected
     else:
         checking_tail_match_node = -1
@@ -9219,7 +9209,7 @@ fn check_lambda_expression(node: Node, scope_id: Int) -> Int:
             saved_tail_node := checking_tail_match_node
             saved_tail_ret := checking_tail_match_return_type
             if declared_return >= 0 and declared_return != TID_VOID:
-                checking_tail_match_node = find_tail_match_node(body_idx)
+                checking_tail_match_node = unwrap_tail_match(body_idx)
                 checking_tail_match_return_type = declared_return
             else:
                 checking_tail_match_node = -1

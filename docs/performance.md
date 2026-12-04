@@ -12,44 +12,49 @@ different hardware.
 
 The current numbers are the 2026-12-04 full suite run in
 [bench/README.md](../bench/README.md): every benchmark against Go 1.27.4 and
-Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD, on build `936f2750`
-(after native stack traces #1545, the kqueue reactor #1546, closure
-factory/combinator inlining and per-worker preemption clearing #1547, and
-generics and pattern/expression ergonomics #1548). A few rows from it, as
-median wall time:
+Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD, after #1545-#1548,
+the security/performance hardening pass (#1550), and the readability refactoring
+pass. A few rows from it, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 587 ms | 3411 ms | 1110 ms |
-| JSON walk (`list_walk`), 32 × 5k | 52 ms | 49 ms | 31 ms |
-| JSON encode, writer / DOM | 132 / 123 ms | 143 / 183 ms | 57 / 60 ms |
-| Regex matching, logs / search | 99 / 47 ms | 204 / 220 ms | 27 / 14.8 ms |
-| Gzip codec, encode / decode | 35.2 / 34.5 ms | 26.8 / 34.2 ms | 41.6 / 13.0 ms |
-| HTTP head parsing, 1M requests | 313 ms | 492 ms | 121 ms |
-| Sort 100k ints, 30 rounds | 110 ms | 504 ms | 61 ms |
-| Sort 100k strings, 30 rounds | 208 ms | 649 ms | 319 ms |
-| Event ledger, 200k events | 66 ms | 102 ms | 52 ms |
-| Channel fan-out, 1M messages | 39 ms | 49 ms | 484 ms |
-| Map updates, 100M int / 50M string keys | 315 / 363 ms | 701 / 497 ms | 707 / 464 ms |
-| Closure error handling, 2M calls | 213 ms | 182 ms | 164 ms |
-| Green fan-out, 2M tasks from main | 413 ms | 242 ms | 396 ms |
-| sha512, 256 MB (hash only) | 247 ms | 191 ms | 218 ms |
-| HTTP server at 256 connections | 2.08M req/s, p99 182 µs | 1.04M (net/http), 2.17M (minimal) | 1.81M (hyper), p99 262 µs |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 603k / 646k / 607k req/s (p99 208 µs at 64) | 283k / 405k / 359k (net/http) | 563k / 796k / 939k (hyper, p99 457 µs at 64) |
+| JSON decode, 20M small objects | 591 ms | 3405 ms | 1111 ms |
+| JSON walk (`list_walk`), 32 × 5k | 53 ms | 49 ms | 31 ms |
+| JSON encode, writer / DOM | 129 / 124 ms | 143 / 178 ms | 58 / 59 ms |
+| Regex matching, logs / search | 103 / 48 ms | 201 / 216 ms | 26.5 / 14.6 ms |
+| Gzip codec, encode / decode | 35.2 / 34.4 ms | 26.9 / 32.0 ms | 41.5 / 13.0 ms |
+| HTTP head parsing, 1M requests | 308 ms | 503 ms | 122 ms |
+| Sort 100k ints, 30 rounds | 114 ms | 503 ms | 60 ms |
+| Sort 100k strings, 30 rounds | 210 ms | 650 ms | 318 ms |
+| Event ledger, 200k events | 66 ms | 99 ms | 53 ms |
+| Channel fan-out, 1M messages | 39 ms | 49 ms | 471 ms |
+| Map updates, 100M int / 50M string keys | 316 / 363 ms | 702 / 518 ms | 707 / 469 ms |
+| Closure error handling, 2M calls | 210 ms | 183 ms | 161 ms |
+| Green fan-out, 2M tasks from main | 413 ms | 243 ms | 395 ms |
+| sha512, 256 MB (hash only) | 249 ms | 191 ms | 217 ms |
+| HTTP server at 256 connections | 2.09M req/s, p99 174 µs | 1.05M (net/http), 2.16M (minimal) | 1.82M (hyper), p99 259 µs |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 611k / 657k / 607k req/s (p99 195 µs at 64) | 291k / 410k / 359k (net/http) | 577k / 799k / 950k (hyper, p99 285 µs at 64) |
 
-On 2026-12-04 (`936f2750`), relative to the 2026-12-01/02 post-hardening
-baseline (`de755da9`): `closure_error` dropped from `253` to `213 ms` (-16%)
-from closure factory/combinator inlining (#1547), `lock_sweep/spawn` dropped
-from `41` to `26.1 ms`, and HTTP server p99 at 128 and 256 connections fell
-from `102`/`195` to `97`/`182 us`. Enabling `preserve_frame_pointers` for
-native stack traces (#1545) added 3-7% across several call- and
-register-pressured workloads (such as `ast_eval` `198` to `211 ms`,
-`http_head_read` `295` to `313 ms`, `cyclic_graph` `221` to `237 ms`,
-`substring_search` `41` to `47.7 ms`, and API gateway plain throughput
-`624k/680k/641k` to `603k/646k/607k`). Native-filesystem compile times on
-`936f2750` measure `59 ms` (`examples/hello.pith`), `1.33 s`
-(`bench/http_server.pith`), `2.31 s` (`self-host/pith_main.pith`), `2.62 s`
-(`self-host/ir_driver.pith`), and `586 ms` (`pith check std/net/http.pith`).
+On 2026-12-04, after the security/performance hardening pass (#1550) and the
+readability refactoring pass, relative to `936f2750`: hoisting
+`collect_program_global_writes` out of the checker's per-module loop cut
+`pith check std/net/http.pith` by 29% (`586` to `418 ms`), native-filesystem
+compile times fell to `36 ms` (`examples/hello.pith`), `1.07 s`
+(`bench/http_server.pith`), `2.21 s` (`self-host/pith_main.pith`), and `2.50 s`
+(`self-host/ir_driver.pith`), `tls_bench/bulk` dropped from `67.5` to `61.7 ms`
+(now ahead of Go on both TLS rows), HTTP server p99 at 1024 connections dropped
+from `920` to `740 us` (lowest of all six servers at every connection count),
+and API gateway peak RSS fell across the board (now lower than both Go and Rust
+on every plain and failover connection count). Enabling PIC unconditionally
+(eliminating `DT_TEXTREL` on Linux x86-64) kept almost every workload flat while
+adding 5-10% on a few constant-heavy loops (`json_decode_shapes/wide` `528.6` to
+`581.2 ms`, `path_clean_count` `600.3` to `632.7 ms`). Earlier on 2026-12-04
+(`936f2750`, relative to `de755da9`): `closure_error` dropped from `253` to
+`210 ms` (-17%) from closure factory/combinator inlining (#1547), while enabling
+`preserve_frame_pointers` for native stack traces (#1545) added 3-7% across
+several call- and register-pressured workloads (such as `ast_eval` `198` to
+`210 ms`, `http_head_read` `295` to `308 ms`, `cyclic_graph` `221` to `237 ms`,
+and `substring_search` `41` to `47.6 ms`).
 
 On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
 (`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness
@@ -101,11 +106,11 @@ validation):
   from `69` to `17 ms` (0.29x Go, 0.32x Rust), and cut
   `metrics_contention/{counter,histogram,labels}` to `9.8 / 28 / 66 ms`.
 
-Pith is ahead of Go on every direct JSON decoding shape (within 3% on
+Pith is ahead of Go on every direct JSON decoding shape (within 8% on
 `list_walk`), both JSON encoding modes, substring search, regex matching, HTTP
-head parsing, full TLS 1.3 handshakes, generic int and string sorting, the
-event ledger and catalog workloads, `std_pipeline`, CSV encoding, path
-cleaning, string building, hot-set map updates, channels, spawning inside
+head parsing, both TLS 1.3 handshakes and bulk transfer, generic int and string
+sorting, the event ledger and catalog workloads, `std_pipeline`, CSV encoding,
+path cleaning, string building, hot-set map updates, channels, spawning inside
 tasks, filtered logging, circuit breaker checks, counter, labeled and histogram
 metrics, file reads, gRPC at concurrency 1, HTTP latency and the API gateway
 (including ES256 auth at all connection counts).

@@ -31,7 +31,8 @@
 //!   bit  31      live: the handle for that generation has not been closed
 //!   bit  30      kind: 0 a socket, 1 a pipe
 //!   bit  29      opened: the number has had a handle at some point
-//!   bits 28..0   users: calls currently holding a guard
+//!   bit  28      shutdown: `pith_tcp_shutdown` has been called on this handle
+//!   bits 27..0   users: calls currently holding a guard
 //! ```
 //!
 //! every transition is one compare-exchange on that word, which is what keeps
@@ -108,9 +109,7 @@ pub(crate) struct NonGreenWaitGuard {
 
 impl Drop for NonGreenWaitGuard {
     fn drop(&mut self) {
-        let mut list = NON_GREEN_WAITERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut list = crate::sync::lock(&NON_GREEN_WAITERS);
         if let Some(pos) = list
             .iter()
             .position(|&(f, w)| f == self.fd && w == self.wake_w)
@@ -122,9 +121,7 @@ impl Drop for NonGreenWaitGuard {
 }
 
 pub(crate) fn register_non_green_waiter(fd: RawFd, wake_w: RawFd) -> NonGreenWaitGuard {
-    let mut list = NON_GREEN_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut list = crate::sync::lock(&NON_GREEN_WAITERS);
     list.push((fd, wake_w));
     NON_GREEN_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
     NonGreenWaitGuard { fd, wake_w }
@@ -134,14 +131,18 @@ pub(crate) fn wake_non_green_waiters(fd: RawFd) {
     if NON_GREEN_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let list = NON_GREEN_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let list = crate::sync::lock(&NON_GREEN_WAITERS);
     for &(entry_fd, wake_w) in list.iter() {
         if entry_fd == fd {
             crate::fdio::signal_wake_fd(wake_w);
         }
     }
+}
+
+/// Wake every green reactor waiter and non-green `poll(2)` waiter parked on `fd`.
+fn wake_waiters(fd: RawFd) {
+    netpoll::on_close(fd);
+    wake_non_green_waiters(fd);
 }
 
 /// slots are allocated in chunks of this many fd numbers, on the first open of
@@ -327,12 +328,27 @@ impl Drop for Guard {
     }
 }
 
+fn resolve_slot(handle: i64) -> Option<(usize, u64, &'static AtomicU64)> {
+    let (fd, generation) = split(handle)?;
+    let slot = slot(fd)?;
+    Some((fd, generation, slot))
+}
+
+fn check_flags(handle: i64, required_set: u64, required_clear: u64) -> bool {
+    let Some((_, generation, slot)) = resolve_slot(handle) else {
+        return false;
+    };
+    let word = slot.load(Ordering::Acquire);
+    generation == self::generation(word)
+        && (word & required_set) == required_set
+        && (word & required_clear) == 0
+}
+
 /// take a hold on `handle` for a syscall of `kind`. `None` when the handle is
 /// stale (closed, never opened, of the other kind, or not a handle at all),
 /// which the caller reports as an ordinary failed call.
 pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
-    let (fd, generation) = split(handle)?;
-    let slot = slot(fd)?;
+    let (fd, generation, slot) = resolve_slot(handle)?;
     let mut word = slot.load(Ordering::Acquire);
     loop {
         if generation != self::generation(word)
@@ -357,43 +373,23 @@ pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
 /// is `handle` open? true between its `open` and its `close`, whatever calls
 /// are in flight on it.
 pub(crate) fn is_live(handle: i64) -> bool {
-    let Some((fd, generation)) = split(handle) else {
-        return false;
-    };
-    let Some(slot) = slot(fd) else {
-        return false;
-    };
-    let word = slot.load(Ordering::Acquire);
-    generation == self::generation(word) && word & LIVE != 0
+    check_flags(handle, LIVE, 0)
 }
 
 /// is `handle` open and not marked shut down?
 pub(crate) fn is_active(handle: i64) -> bool {
-    let Some((fd, generation)) = split(handle) else {
-        return false;
-    };
-    let Some(slot) = slot(fd) else {
-        return false;
-    };
-    let word = slot.load(Ordering::Acquire);
-    generation == self::generation(word) && (word & LIVE) != 0 && (word & SHUTDOWN) == 0
+    check_flags(handle, LIVE, SHUTDOWN)
 }
 
 /// mark the socket `guard` holds as shut down and wake every green reactor
 /// waiter and non-green `poll` waiter parked on its fd.
 pub(crate) fn mark_shutdown(guard: &Guard) {
-    let Some((fd, generation)) = split(guard.handle) else {
-        return;
-    };
-    let Some(slot) = slot(fd) else {
+    let Some((_, generation, slot)) = resolve_slot(guard.handle) else {
         return;
     };
     let mut word = slot.load(Ordering::Acquire);
     loop {
-        if generation != self::generation(word) || (word & LIVE) == 0 {
-            break;
-        }
-        if (word & SHUTDOWN) != 0 {
+        if generation != self::generation(word) || (word & LIVE) == 0 || (word & SHUTDOWN) != 0 {
             break;
         }
         match slot.compare_exchange_weak(word, word | SHUTDOWN, Ordering::SeqCst, Ordering::Acquire)
@@ -402,19 +398,14 @@ pub(crate) fn mark_shutdown(guard: &Guard) {
             Err(current) => word = current,
         }
     }
-    let raw_fd = guard.fd();
-    netpoll::on_close(raw_fd);
-    wake_non_green_waiters(raw_fd);
+    wake_waiters(guard.fd());
 }
 
 /// drop one hold. the user count reaching zero on a handle that has been
 /// closed is the deferred close: this user was the one keeping the number
 /// reserved, so it runs the `close(2)`.
 fn release(fd: RawFd, handle: i64) {
-    let Some((index, generation)) = split(handle) else {
-        return;
-    };
-    let Some(slot) = slot(index) else {
+    let Some((_, generation, slot)) = resolve_slot(handle) else {
         return;
     };
     let mut word = slot.load(Ordering::Acquire);
@@ -546,10 +537,7 @@ pub(crate) fn deadline(fd: RawFd, write: bool) -> Option<Instant> {
 /// reserved until its writer speaks or exits, the same time it would have
 /// stayed blocked with the fd closed underneath it.
 pub(crate) fn close(handle: i64) -> bool {
-    let Some((fd, generation)) = split(handle) else {
-        return false;
-    };
-    let Some(slot) = slot(fd) else {
+    let Some((fd, generation, slot)) = resolve_slot(handle) else {
         return false;
     };
     let mut word = slot.load(Ordering::Acquire);
@@ -582,8 +570,7 @@ pub(crate) fn close(handle: i64) -> bool {
                             libc::shutdown(raw_fd, libc::SHUT_RDWR);
                         }
                     }
-                    netpoll::on_close(raw_fd);
-                    wake_non_green_waiters(raw_fd);
+                    wake_waiters(raw_fd);
                     release(raw_fd, handle);
                     return true;
                 }

@@ -1,6 +1,6 @@
 # API gateway
 
-An API gateway in about 1,015 lines of Pith (excluding comments and blank lines),
+An API gateway in about 970 lines of Pith (excluding comments and blank lines),
 with no dependencies, that builds to one self-contained native binary (statically
 linking the Pith runtime against system libc). The TLS, HTTP/2, gRPC, JWT and
 metrics code it runs on is all standard library code that you can read.
@@ -64,52 +64,53 @@ routing could read it as a different path than the gateway checked.
 `bench/gateway_bench.sh` compares it with `bench/gateway.go` (Go's `net/http`)
 and `bench/gateway_rust` (Rust `hyper` 1.x on `tokio` + `ring` for ES256). The
 gateway gets 16 hardware threads, and wrk and the backends get the rest. These
-are medians of 3 rotated 8-second runs, from the 2026-12-04 suite run
-(`936f2750`), on one machine over loopback.
+are medians of 3 rotated 8-second runs, from the 2026-12-04 suite run (after
+#1550 and the readability refactor), on one machine over loopback.
 
 | Scenario | Connections | | OK req/s | p50 | p99 | Failed | Peak memory |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Plain | 64 | Pith | 603k | 100 us | 0.21 ms | 0 | 16 MB |
-| | | Go | 283k | 186 us | 0.97 ms | 0 | 30 MB |
-| | | Rust | 563k | 109 us | 0.46 ms | 0 | 13 MB |
-| Plain | 256 | Pith | 646k | 384 us | 0.75 ms | 0 | 23 MB |
-| | | Go | 405k | 668 us | 4.51 ms | 0 | 43 MB |
-| | | Rust | 796k | 311 us | 0.54 ms | 0 | 25 MB |
-| Plain | 1024 | Pith | 607k | 1.62 ms | 3.56 ms | 0 | 47 MB |
-| | | Go | 359k | 3.39 ms | 20.5 ms | 0 | 105 MB |
-| | | Rust | 939k | 0.99 ms | 2.41 ms | 0 | 72 MB |
-| Bearer token | 64 | Pith | 193k | 325 us | 0.61 ms | 0 | 23 MB |
-| | | Go | 79k | 724 us | 3.44 ms | 0 | 30 MB |
-| | | Rust | 233k | 266 us | 0.65 ms | 0 | 12 MB |
-| Bearer token | 256 | Pith | 195k | 1.30 ms | 2.54 ms | 0 | 29 MB |
-| | | Go | 160k | 1.49 ms | 6.55 ms | 0 | 44 MB |
-| | | Rust | 247k | 1.01 ms | 1.85 ms | 0 | 21 MB |
-| Bearer token | 1024 | Pith | 187k | 5.50 ms | 8.52 ms | 0 | 51 MB |
-| | | Go | 152k | 6.43 ms | 18.9 ms | 0 | 116 MB |
-| | | Rust | 250k | 3.68 ms | 10.3 ms | 0 | 52 MB |
-| Backend killed mid-run | 64 | Pith | 481k | 140 us | 0.21 ms | 0 | 16 MB |
-| | | Go | 278k | 204 us | 0.84 ms | 0 | 30 MB |
-| | | Rust | 532k | 114 us | 0.38 ms | 0 | 15 MB |
-| Backend killed mid-run | 256 | Pith | 483k | 567 us | 0.72 ms | 0 | 23 MB |
-| | | Go | 397k | 652 us | 3.89 ms | 0 | 45 MB |
-| | | Rust | 590k | 454 us | 1.14 ms | 0 | 30 MB |
-| Backend killed mid-run | 1024 | Pith | 451k | 2.41 ms | 3.09 ms | 0 | 49 MB |
-| | | Go | 356k | 3.44 ms | 20.5 ms | 0 | 103 MB |
-| | | Rust | 606k | 1.80 ms | 25.0 ms | 0 | 93 MB |
+| Plain | 64 | Pith | 611k | 99 us | 0.20 ms | 0 | 10.7 MB |
+| | | Go | 291k | 191 us | 1.00 ms | 0 | 30.0 MB |
+| | | Rust | 577k | 108 us | 0.29 ms | 0 | 12.8 MB |
+| Plain | 256 | Pith | 657k | 390 us | 0.65 ms | 0 | 17.5 MB |
+| | | Go | 410k | 656 us | 4.35 ms | 0 | 45.0 MB |
+| | | Rust | 799k | 311 us | 0.53 ms | 0 | 24.4 MB |
+| Plain | 1024 | Pith | 607k | 1.65 ms | 2.98 ms | 0 | 41.6 MB |
+| | | Go | 359k | 3.39 ms | 20.5 ms | 0 | 102 MB |
+| | | Rust | 950k | 0.98 ms | 2.08 ms | 0 | 67.2 MB |
+| Bearer token | 64 | Pith | 195k | 324 us | 0.61 ms | 0 | 17.8 MB |
+| | | Go | 95k | 585 us | 3.21 ms | 0 | 30.0 MB |
+| | | Rust | 235k | 265 us | 0.71 ms | 0 | 11.7 MB |
+| Bearer token | 256 | Pith | 195k | 1.29 ms | 2.43 ms | 0 | 23.7 MB |
+| | | Go | 160k | 1.48 ms | 6.20 ms | 0 | 45.0 MB |
+| | | Rust | 246k | 1.01 ms | 1.87 ms | 0 | 21.6 MB |
+| Bearer token | 1024 | Pith | 188k | 5.48 ms | 8.71 ms | 0 | 46.3 MB |
+| | | Go | 151k | 6.43 ms | 19.6 ms | 0 | 114 MB |
+| | | Rust | 251k | 3.67 ms | 10.8 ms | 0 | 50.4 MB |
+| Backend killed mid-run | 64 | Pith | 475k | 136 us | 0.22 ms | 0 | 10.6 MB |
+| | | Go | 282k | 199 us | 0.84 ms | 0 | 27.0 MB |
+| | | Rust | 537k | 114 us | 0.42 ms | 0 | 13.6 MB |
+| Backend killed mid-run | 256 | Pith | 487k | 594 us | 0.75 ms | 0 | 17.9 MB |
+| | | Go | 398k | 657 us | 3.97 ms | 0 | 43.0 MB |
+| | | Rust | 599k | 449 us | 0.84 ms | 0 | 28.3 MB |
+| Backend killed mid-run | 1024 | Pith | 461k | 2.16 ms | 3.29 ms | 0 | 44.7 MB |
+| | | Go | 355k | 3.46 ms | 20.4 ms | 0 | 104 MB |
+| | | Rust | 613k | 1.84 ms | 24.6 ms | 0 | 91.3 MB |
 
-Against Go, Pith forwards plain requests 2.13x as fast at 64 connections,
-1.60x at 256 and 1.69x at 1024, with a p99 4.7 to 6.0x lower and 46 to 55%
+Against Go, Pith forwards plain requests 2.10x as fast at 64 connections,
+1.60x at 256 and 1.69x at 1024, with a p99 5.1 to 6.9x lower and 59 to 64%
 less memory. With a token to check, where most of the time goes to ES256
-verification, Pith is 2.44x ahead of Go at 64 connections and 1.22 to 1.23x
-ahead at 256 and 1024, with a p99 2.2 to 5.6x lower. Against Rust
-(`hyper` + `ring`), Pith is 1.07x faster at 64 connections plain (603k vs 563k
-req/s) with 2.2x lower p99, while Rust scales further at 256-1024 connections
-(796k/939k vs 646k/607k plain and 233k-250k vs 187k-195k with ES256 auth).
-Pith uses 8% and 35% less memory on plain forwarding at 256 and 1024
-connections (vs 16 MB vs 13 MB at 64 connections), has lower p99 on ES256 auth
-at 64 and 1024 connections (0.61 and 8.52 ms vs 0.65 and 10.3 ms), and keeps
-failover p99 at 3.09 ms vs Rust's 25.0 ms at 1024 connections (with 47% less
-memory). None of the three lost a request when a backend died.
+verification, Pith is 2.05x ahead of Go at 64 connections and 1.22 to 1.25x
+ahead at 256 and 1024, with a p99 2.3 to 5.3x lower and 41 to 59% less memory.
+Against Rust (`hyper` + `ring`), Pith is 1.06x faster at 64 connections plain
+(611k vs 577k req/s) with 1.46x lower p99, while Rust scales further at
+256-1024 connections (799k/950k vs 657k/607k plain and 235k-251k vs 188k-195k
+with ES256 auth). Pith uses 16 to 38% less memory than Rust on plain forwarding
+at every connection count (and 22 to 51% less on failover), has lower p99 on
+ES256 auth at 64 and 1024 connections (0.61 and 8.71 ms vs 0.71 and 10.8 ms),
+and keeps failover p99 below Rust at every connection count (0.22, 0.75, and
+3.29 ms vs Rust's 0.42, 0.84, and 24.6 ms). None of the three lost a request
+when a backend died.
 
 The 2026-12-01 sprint (`8be8cae5` / `a8946a82`) lifted plain forwarding from
 440k/456k/428k to 624k/680k/641k req/s (+42 to +50%) and ES256 auth from

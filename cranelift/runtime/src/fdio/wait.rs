@@ -155,23 +155,41 @@ pub(crate) fn signal_wake_fd(wake_w: RawFd) {
     }
 }
 
+/// Map `poll(2)` `revents` into the runtime's tri-state readiness contract:
+/// `1` ready/hangup, `-1` error/invalid.
+fn classify_revents(revents: i16, events: i16) -> i64 {
+    if (revents & libc::POLLNVAL) != 0 || (revents & libc::POLLERR) != 0 {
+        -1
+    } else if (revents & events) != 0 || (revents & libc::POLLHUP) != 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Whole milliseconds remaining until `deadline`, rounded up so a positive
+/// remainder never truncates to `0` ("do not wait"). Returns `None` once
+/// expired.
+fn remaining_wait_ms(deadline: Instant) -> Option<i64> {
+    let now = Instant::now();
+    if deadline <= now {
+        return None;
+    }
+    let nanos = deadline.duration_since(now).as_nanos();
+    Some(nanos.div_ceil(1_000_000).min(i64::MAX as u128) as i64)
+}
+
 fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -> bool) -> i64 {
     if !live() {
         return -1;
     }
     if timeout_ms == 0 {
         let ready = poll_wait_any_fd(fd, events, 0);
-        if ready == 1 && !live() {
-            return -1;
-        }
-        return ready;
+        return if ready == 1 && !live() { -1 } else { ready };
     }
     let Some(wake) = WakeSignal::open() else {
         let ready = poll_wait_any_fd(fd, events, timeout_ms);
-        if ready == 1 && !live() {
-            return -1;
-        }
-        return ready;
+        return if ready == 1 && !live() { -1 } else { ready };
     };
     // Drop order matters: `_reg` is declared after `wake` so `_reg` drops
     // first (unlinking `wake.write_fd()` under `NON_GREEN_WAITERS`) before
@@ -180,23 +198,17 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
     if !live() {
         return -1;
     }
-    let deadline = if timeout_ms > 0 {
-        Instant::now().checked_add(Duration::from_millis(timeout_ms as u64))
-    } else {
-        None
-    };
+    let deadline = (timeout_ms > 0)
+        .then(|| Instant::now().checked_add(Duration::from_millis(timeout_ms as u64)))
+        .flatten();
     let _native = crate::cycle::native_bracket();
     loop {
         let rem_ms = match deadline {
             None => -1,
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return 0;
-                }
-                let ms = dl.saturating_duration_since(now).as_millis();
-                ms.clamp(1, i32::MAX as u128) as i32
-            }
+            Some(dl) => match remaining_wait_ms(dl) {
+                None => return 0,
+                Some(ms) => ms.min(i32::MAX as i64) as i32,
+            },
         };
         let mut pfds = [
             libc::pollfd {
@@ -224,21 +236,14 @@ fn poll_wait_guarded_fd(fd: i64, events: i16, timeout_ms: i64, live: &dyn Fn() -
                 if !live() {
                     return -1;
                 }
-                if (revents & libc::POLLNVAL) != 0 || (revents & libc::POLLERR) != 0 {
-                    return -1;
-                }
-                if (revents & events) != 0 || (revents & libc::POLLHUP) != 0 {
-                    return 1;
-                }
-                return -1;
+                return classify_revents(revents, events);
             }
             continue;
         }
         if status == 0 {
             return if !live() { -1 } else { 0 };
         }
-        let kind = std::io::Error::last_os_error().kind();
-        if kind == std::io::ErrorKind::Interrupted {
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             if !live() {
                 return -1;
             }
@@ -264,10 +269,8 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
     };
     let timeout = if timeout_ms < 0 {
         -1
-    } else if timeout_ms > i32::MAX as i64 {
-        i32::MAX
     } else {
-        timeout_ms as i32
+        timeout_ms.min(i32::MAX as i64) as i32
     };
     // the wait loop is a native window for the cycle collector: from here to
     // every return the thread reads only this stack frame and errno, never a
@@ -278,20 +281,12 @@ pub(crate) fn poll_wait_any_fd(fd: i64, events: i16, timeout_ms: i64) -> i64 {
         // SAFETY: polling one `pollfd` we own for the length of the call.
         let status = unsafe { libc::poll(&mut poll_fd, 1, timeout) };
         if status > 0 {
-            let revents = poll_fd.revents;
-            if (revents & libc::POLLNVAL) != 0 || (revents & libc::POLLERR) != 0 {
-                return -1;
-            }
-            if (revents & events) != 0 || (revents & libc::POLLHUP) != 0 {
-                return 1;
-            }
-            return -1;
+            return classify_revents(poll_fd.revents, events);
         }
         if status == 0 {
             return 0;
         }
-        let kind = std::io::Error::last_os_error().kind();
-        if kind == std::io::ErrorKind::Interrupted {
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         return -1;
@@ -317,13 +312,43 @@ pub(crate) fn wait_ready(fd: i64, read: bool, timeout_ms: i64) -> i64 {
     wait_ready_unguarded(fd, read, timeout_ms)
 }
 
+/// What `wait_with` is waiting on, encoding both the descriptor and its
+/// liveness predicate without a boolean/closure pair.
+#[derive(Clone, Copy)]
+enum WaitTarget<'a> {
+    Raw(i64),
+    Live(&'a Guard),
+    Active(&'a Guard),
+}
+
+impl WaitTarget<'_> {
+    fn fd(self) -> i64 {
+        match self {
+            WaitTarget::Raw(fd) => fd,
+            WaitTarget::Live(g) | WaitTarget::Active(g) => g.fd() as i64,
+        }
+    }
+
+    fn is_guarded(self) -> bool {
+        !matches!(self, WaitTarget::Raw(_))
+    }
+
+    fn is_live(self) -> bool {
+        match self {
+            WaitTarget::Raw(_) => true,
+            WaitTarget::Live(g) => g.is_live(),
+            WaitTarget::Active(g) => g.is_active(),
+        }
+    }
+}
+
 /// `wait_ready` on a handle's fd. a close that lands while the caller is parked
 /// ends the wait with an error rather than a readiness: the reactor resolves a
 /// parked waiter that way itself, and the `poll` branch (which the closer
 /// wakes by shutting the socket down) asks the handle on the way out.
 pub(crate) fn wait_guarded(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
     crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    wait_with(guard.fd() as i64, read, timeout_ms, true, &|| guard.is_live())
+    wait_with(WaitTarget::Live(guard), read, timeout_ms)
 }
 
 /// `wait_guarded` for listener accept loops: also breaks out when
@@ -331,9 +356,7 @@ pub(crate) fn wait_guarded(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
 /// BSDs where POSIX `shutdown(2)` fails with `ENOTCONN` on passive sockets).
 pub(crate) fn wait_guarded_active(guard: &Guard, read: bool, timeout_ms: i64) -> i64 {
     crate::perf_stats!(PERF_REACTOR_WAITS += 1);
-    wait_with(guard.fd() as i64, read, timeout_ms, true, &|| {
-        guard.is_active()
-    })
+    wait_with(WaitTarget::Active(guard), read, timeout_ms)
 }
 
 /// `wait_guarded` for a caller that has not just seen its syscall would block,
@@ -372,34 +395,23 @@ pub(super) fn probe(fd: i64, read: bool, timeout_ms: i64) -> Option<i64> {
 /// "no handle" sentinel throughout the socket code, so the guard stays on
 /// `wait_ready` itself; this seam exists precisely so it never weakens.
 pub(crate) fn wait_ready_unguarded(fd: i64, read: bool, timeout_ms: i64) -> i64 {
-    wait_with(fd, read, timeout_ms, false, &|| true)
+    wait_with(WaitTarget::Raw(fd), read, timeout_ms)
 }
 
-/// the wait both entry points share. `live` answers whether the thing being
-/// waited on still exists: the reactor asks it once the waiter is registered
-/// and before the task parks, and the `poll` branch registers a per-thread
-/// wakeup pipe before asking `live` so a close or shutdown can never hang a
-/// non-green `poll(2)` on macOS/BSDs. a raw fd is always live.
-pub(super) fn wait_with(
-    fd: i64,
-    read: bool,
-    timeout_ms: i64,
-    guarded: bool,
-    live: &dyn Fn() -> bool,
-) -> i64 {
+/// the wait all entry points share.
+fn wait_with(target: WaitTarget<'_>, read: bool, timeout_ms: i64) -> i64 {
+    let fd = target.fd();
     if fd < 0 {
         return -1;
     }
-    // a negative timeout is "wait forever" and passes through; a positive one is
-    // clamped here rather than in each branch, so neither the reactor's deadline
-    // arithmetic nor `poll`'s `int` sees a value it cannot hold.
     let timeout_ms = std::cmp::min(timeout_ms, MAX_WAIT_MS);
+    let live = || target.is_live();
     match green::current_task() {
-        Some(task) => netpoll::wait_io(fd as RawFd, read, timeout_ms, task, live),
+        Some(task) => netpoll::wait_io(fd as RawFd, read, timeout_ms, task, &live),
         None => {
             let events = if read { libc::POLLIN } else { libc::POLLOUT };
-            if guarded {
-                poll_wait_guarded_fd(fd, events, timeout_ms, live)
+            if target.is_guarded() {
+                poll_wait_guarded_fd(fd, events, timeout_ms, &live)
             } else {
                 poll_wait_any_fd(fd, events, timeout_ms)
             }
@@ -507,17 +519,10 @@ impl WaitBudget {
             settled => settled,
         };
         let remaining = match resolved {
-            WaitBudget::Until(at) => {
-                let now = Instant::now();
-                if at <= now {
-                    return 0;
-                }
-                // round the remainder up to whole milliseconds: rounding down
-                // would give up just before the deadline, and `0` would mean
-                // "do not wait", which is a timeout the deadline has not reached.
-                let nanos = at.duration_since(now).as_nanos();
-                nanos.div_ceil(1_000_000).min(i64::MAX as u128) as i64
-            }
+            WaitBudget::Until(at) => match remaining_wait_ms(at) {
+                Some(ms) => ms,
+                None => return 0,
+            },
             _ => -1,
         };
         wait_guarded(guard, read, remaining)

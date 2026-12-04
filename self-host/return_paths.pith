@@ -11,7 +11,7 @@
 # each is reported once. the checker reports what it finds as error E270
 # and the linter as a warning under the same code.
 
-from ast import Node, get_node, unwrap_pub
+from ast import Node, get_node, unwrap_pub, unwrap_arm_expr
 from checker_tables import definition_of_contains, definition_of_get
 
 ## one path that falls off: the node to report at and what to say
@@ -122,8 +122,11 @@ fn block_returns_a_value(node: Node) -> Bool:
 # whether control can never run past the end of the block: some statement
 # in it always leaves the function (what follows that one is unreachable)
 fn block_always_leaves(block: Node) -> Bool:
-    for child in block.children:
-        if statement_always_leaves(child):
+    return children_always_exit(block, false)
+
+fn children_always_exit(node: Node, count_loop_jumps: Bool) -> Bool:
+    for child in node.children:
+        if statement_always_exits(child, count_loop_jumps):
             return true
     return false
 
@@ -133,20 +136,32 @@ fn block_always_leaves(block: Node) -> Bool:
 ## builtin exit never comes back. break and continue stay inside the
 ## function, so they do not count.
 pub fn statement_always_leaves(idx: Int) -> Bool:
+    return statement_always_exits(idx, false)
+
+## true when control can never fall through to the enclosing expression or
+## following statement: includes `return`, `fail`, `exit(...)`, AND `break` /
+## `continue` (used when checking whether an `if` / `if let` / `match` branch
+## produces a value).
+pub fn statement_always_diverges(idx: Int) -> Bool:
+    return statement_always_exits(idx, true)
+
+fn statement_always_exits(idx: Int, count_loop_jumps: Bool) -> Bool:
     node := get_node(idx)
     kind := node.kind
     if kind == "return" or kind == "fail":
         return true
-    if kind == "block":
-        return block_always_leaves(node)
+    if count_loop_jumps and (kind == "break" or kind == "continue"):
+        return true
+    if kind == "block" or kind == "then" or kind == "else":
+        return children_always_exit(node, count_loop_jumps)
     if kind == "locked_stmt":
-        return node.children.len() >= 4 and statement_always_leaves(node.children[3])
+        return node.children.len() >= 4 and statement_always_exits(node.children[3], count_loop_jumps)
     if kind == "if_stmt":
-        return if_always_leaves(node)
+        return if_always_exits(node, count_loop_jumps)
     if kind == "if_let":
         if node.children.len() < 4:
             return false
-        return statement_always_leaves(node.children[2]) and statement_always_leaves(node.children[3])
+        return statement_always_exits(node.children[2], count_loop_jumps) and statement_always_exits(node.children[3], count_loop_jumps)
     if kind == "if_expr" or kind == "if_let_expr":
         first_branch := if kind == "if_let_expr": 2 else: 1
         if node.children.len() <= first_branch + 1:
@@ -160,12 +175,12 @@ pub fn statement_always_leaves(idx: Int) -> Bool:
                 b = get_node(child).children[1]
             elif ck == "elif_let_branch":
                 b = get_node(child).children[2]
-            if not statement_always_leaves(b):
+            if not statement_always_exits(b, count_loop_jumps):
                 return false
             i += 1
         return true
     if kind == "match_expr":
-        return match_always_leaves(node)
+        return match_always_exits(node, count_loop_jumps)
     if kind == "while_stmt":
         if node.children.len() < 2:
             return false
@@ -186,87 +201,7 @@ pub fn statement_always_leaves(idx: Int) -> Bool:
         return true
     return false
 
-## true when control can never fall through to the enclosing expression or
-## following statement: includes `return`, `fail`, `exit(...)`, AND `break` /
-## `continue` (used when checking whether an `if` / `if let` / `match` branch
-## produces a value).
-pub fn statement_always_diverges(idx: Int) -> Bool:
-    node := get_node(idx)
-    kind := node.kind
-    if kind == "break" or kind == "continue":
-        return true
-    if kind == "block":
-        for child in node.children:
-            if statement_always_diverges(child):
-                return true
-        return false
-    if kind == "locked_stmt":
-        return node.children.len() >= 4 and statement_always_diverges(node.children[3])
-    if kind == "if_stmt":
-        mut has_else := false
-        mut i := 1
-        while i < node.children.len():
-            c := get_node(node.children[i])
-            if c.kind == "then":
-                if not statement_always_diverges(node.children[i]):
-                    return false
-            elif c.kind == "elif":
-                if c.children.len() < 2 or not statement_always_diverges(c.children[1]):
-                    return false
-            elif c.kind == "else":
-                has_else = true
-                if not statement_always_diverges(node.children[i]):
-                    return false
-            i += 1
-        return has_else
-    if kind == "then" or kind == "else":
-        for child in node.children:
-            if statement_always_diverges(child):
-                return true
-        return false
-    if kind == "if_let":
-        if node.children.len() < 4:
-            return false
-        return statement_always_diverges(node.children[2]) and statement_always_diverges(node.children[3])
-    if kind == "if_expr" or kind == "if_let_expr":
-        first_branch := if kind == "if_let_expr": 2 else: 1
-        if node.children.len() <= first_branch + 1:
-            return false
-        mut i := first_branch
-        while i < node.children.len():
-            child := node.children[i]
-            ck := get_node(child).kind
-            mut b := child
-            if ck == "elif_branch":
-                b = get_node(child).children[1]
-            elif ck == "elif_let_branch":
-                b = get_node(child).children[2]
-            if not statement_always_diverges(b):
-                return false
-            i += 1
-        return true
-    if kind == "match_expr":
-        if node.children.len() < 2:
-            return false
-        mut skip := 1
-        for arm_idx in node.children:
-            if skip > 0:
-                skip -= 1
-                continue
-            arm := get_node(arm_idx)
-            if arm.kind != "arm" or arm.children.len() < 2:
-                return false
-            body_idx := arm.children[arm.children.len() - 1]
-            bn := get_node(body_idx)
-            mut target := body_idx
-            if bn.kind == "body" and bn.children.len() > 0:
-                target = bn.children[0]
-            if not statement_always_diverges(target):
-                return false
-        return true
-    return statement_always_leaves(idx)
-
-fn match_always_leaves(node: Node) -> Bool:
+fn match_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
     if node.children.len() < 2:
         return false
     mut skip := 1
@@ -277,11 +212,15 @@ fn match_always_leaves(node: Node) -> Bool:
         arm := get_node(arm_idx)
         if arm.kind != "arm" or arm.children.len() < 2:
             return false
-        if arm_body_always_leaves(arm.children[arm.children.len() - 1]) == false:
+        body_idx := arm.children[arm.children.len() - 1]
+        bn := get_node(body_idx)
+        if bn.kind == "body" and bn.children.len() == 0:
+            return false
+        if not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps):
             return false
     return true
 
-fn if_always_leaves(node: Node) -> Bool:
+fn if_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
     # children: [condition, then, elif..., else?]
     if node.children.len() < 3:
         return false
@@ -298,26 +237,9 @@ fn if_always_leaves(node: Node) -> Bool:
         block_pos := if branch.kind == "elif": 1 else: 0
         if branch.children.len() <= block_pos:
             return false
-        if statement_always_leaves(branch_block_index(branch.children[block_pos])) == false:
+        if not statement_always_exits(branch.children[block_pos], count_loop_jumps):
             return false
     return has_else
-
-# an elif body may come wrapped in a then node
-fn branch_block_index(idx: Int) -> Int:
-    node := get_node(idx)
-    if node.kind == "then" and node.children.len() > 0:
-        return node.children[0]
-    return idx
-
-# an arm's body is a block, or a body node wrapping the one expression of
-# an inline arm, which leaves only when it is a call to exit
-fn arm_body_always_leaves(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.kind == "body":
-        if node.children.len() == 0:
-            return false
-        return statement_always_leaves(node.children[0])
-    return statement_always_leaves(idx)
 
 # a break that ends this loop: one nested in an inner loop or a closure
 # ends that instead

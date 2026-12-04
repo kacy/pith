@@ -199,11 +199,9 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
     set_head(fp);
     // SAFETY: `fp` points to our live stack frame and `func`/`closure` form a valid pith closure.
     unsafe { run(fp, func, closure) };
-    // read the head's slot afresh: the task may be on another thread by now.
     // SAFETY: `fp` points to our stack-local `frame`.
     let prev = unsafe { (*fp).prev };
     drop(head_guard);
-    set_head(prev);
     // SAFETY: `fp` is unlinked from the catch chain and uniquely owned by this stack frame.
     let (locks, message, captured_trace) = unsafe {
         let trace = if (*fp).has_trace {

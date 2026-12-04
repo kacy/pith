@@ -16,7 +16,7 @@ from errors import Diagnostic, has_errors
 from program_graph import build_program_fns, program_has_spawn, reached_spawn_with_graph
 from sharing_alias import alias_sharing_errors_with_graph
 from sharing_closures import closure_sharing_errors_with_graph
-from sharing_globals import ProgramGlobalWrites, collect_program_global_writes, module_has_shared_global_candidates, written_shared_globals_with, globals_reaching_reassigned_fields, lint_shared_globals_with_spawn, lint_shared_globals_standalone
+from sharing_globals import scan_shared_globals, lint_shared_globals_with_spawn, lint_shared_globals_standalone
 
 ## the program's diagnostics with the whole-program sharing soundness errors
 ## added. reads the types the checker recorded, so it runs only on a program
@@ -42,25 +42,9 @@ pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: 
     spawn_at := reached_spawn_with_graph(roots, files, fns)
     if spawn_at == "":
         return diags
-    mut any_candidates := false
-    for r in roots:
-        if module_has_shared_global_candidates(r):
-            any_candidates = true
-            break
-    mut writes := ProgramGlobalWrites(written: {}, replaced: {})
-    if any_candidates:
-        writes = collect_program_global_writes(roots)
-    mut written_by_mod: List[List[Int]] := []
-    mut reaching_by_mod: List[List[Int]] := []
-    mut skip: List[Int] := []
-    for r in roots:
-        found := written_shared_globals_with(r, writes)
-        through := globals_reaching_reassigned_fields(r, found)
-        written_by_mod.push(found)
-        reaching_by_mod.push(through)
-        skip.extend(found)
-    diags.extend(alias_sharing_errors_with_graph(roots, files, skip, fns))
-    diags.extend(lint_shared_globals_with_spawn(roots, files, spawn_at, written_by_mod, reaching_by_mod))
+    scan := scan_shared_globals(roots)
+    diags.extend(alias_sharing_errors_with_graph(roots, files, scan.skip, fns))
+    diags.extend(lint_shared_globals_with_spawn(roots, files, spawn_at, scan.written, scan.reaching))
     return diags
 
 ## the E309 errors for the program rooted at `entry_root`, read from

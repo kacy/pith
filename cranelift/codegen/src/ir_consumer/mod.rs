@@ -11,12 +11,14 @@
 mod arith;
 mod dce;
 mod fast_paths;
+mod inliner;
 pub(crate) mod instrumentation;
 mod ir;
 mod lower;
 pub(crate) mod module;
 pub(crate) mod passes;
 pub(crate) mod post_passes;
+mod symtab;
 
 #[cfg(test)]
 mod tests;

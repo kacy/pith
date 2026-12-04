@@ -190,6 +190,90 @@ pub(super) fn widen_backlog(fd: RawFd) {
         libc::listen(fd, LISTEN_BACKLOG);
     }
 }
+
+/// Finalize a newly bound listening socket: widen its accept backlog, enable
+/// non-blocking mode under the green backend, and register its handle.
+pub(super) fn finish_listener(fd: RawFd) -> i64 {
+    widen_backlog(fd);
+    if is_green() {
+        crate::fdio::set_nonblocking(fd);
+    }
+    open_socket(fd)
+}
+
+/// Complete a non-blocking `connect(2)` call: wait for writability and check
+/// `SO_ERROR` when the handshake is in progress, closing `fd` on any failure.
+pub(super) fn finish_nonblocking_connect(
+    fd: RawFd,
+    connect_rc: libc::c_int,
+    allow_eagain: bool,
+) -> i64 {
+    if connect_rc != 0 {
+        let err = crate::fdio::errno();
+        let in_progress = err == libc::EINPROGRESS || (allow_eagain && err == libc::EAGAIN);
+        if !in_progress
+            || crate::fdio::wait_ready(fd as i64, false, -1) != 1
+            || socket_error(fd) != 0
+        {
+            close_raw(fd);
+            return 0;
+        }
+    }
+    open_socket(fd)
+}
+
+/// Shared accept loop for TCP and Unix listening sockets across both backends.
+pub(super) fn accept_socket(
+    server: i64,
+    set_nodelay: bool,
+    blocking_accept: impl FnOnce(RawFd) -> Option<RawFd>,
+) -> i64 {
+    let Some(listener) = socket(server) else {
+        return 0;
+    };
+    if !listener.is_active() {
+        return 0;
+    }
+    let server_fd = listener.fd();
+
+    if is_green() {
+        loop {
+            if !listener.is_active() {
+                return 0;
+            }
+            let fd = accept_raw(server_fd);
+            if fd >= 0 {
+                if set_nodelay {
+                    set_nodelay_raw(fd);
+                }
+                return open_socket(fd);
+            }
+            let err = crate::fdio::errno();
+            if crate::fdio::is_would_block(err) {
+                if crate::fdio::wait_guarded_active(&listener, true, -1) != 1 {
+                    return 0;
+                }
+                continue;
+            }
+            if err == libc::EINTR {
+                continue;
+            }
+            return 0;
+        }
+    }
+
+    if crate::fdio::wait_guarded_active(&listener, true, -1) != 1 {
+        return 0;
+    }
+    let accepted = {
+        let _native = crate::cycle::native_bracket();
+        blocking_accept(server_fd)
+    };
+    match accepted {
+        Some(fd) => open_socket(fd),
+        None => 0,
+    }
+}
 /// TCP close: retire the handle and close its descriptor.
 ///
 /// the close is exactly once per handle: a second call, or a call on a handle

@@ -80,18 +80,17 @@ pub fn module_has_shared_global_candidates(root_idx: Int) -> Bool:
                 return true
     return false
 
-## standalone E309 pass for `pith lint`. scans top-level globals first and only
-## builds ProgramFns / searches for spawns if candidate globals exist.
-pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
-    mut out: List[Diagnostic] := []
-    mut roots: List[Int] := [entry_root]
-    mut files: List[String] := [entry_path]
-    for r in import_roots:
-        roots.push(r)
-        files.push(get_resolved_module_file(r))
-    # the globals the rule could report come first: they are a scan of each
-    # module's top level, and most programs have none, which spares them the
-    # whole-program write scan and spawn search.
+## result of scanning all modules in `roots` for unguarded shared globals.
+pub struct SharedGlobalScan:
+    pub written: List[List[Int]]
+    pub reaching: List[List[Int]]
+    pub skip: List[Int]
+    pub any: Bool
+
+## scan every module in `roots` once for unguarded shared globals written after
+## init or reaching reassigned counted fields. skips the whole-program write
+## scan when no module declares any candidate global.
+pub fn scan_shared_globals(roots: List[Int]) -> SharedGlobalScan:
     mut any_candidates := false
     for r in roots:
         if module_has_shared_global_candidates(r):
@@ -102,6 +101,7 @@ pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, impor
         writes = collect_program_global_writes(roots)
     mut written: List[List[Int]] := []
     mut reaching: List[List[Int]] := []
+    mut skip: List[Int] := []
     mut any := false
     for r in roots:
         found := written_shared_globals_with(r, writes)
@@ -110,11 +110,24 @@ pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, impor
             any = true
         written.push(found)
         reaching.push(through)
-    if not any or not program_has_spawn(roots):
+        skip.extend(found)
+    return SharedGlobalScan(written: written, reaching: reaching, skip: skip, any: any)
+
+## standalone E309 pass for `pith lint`. scans top-level globals first and only
+## builds ProgramFns / searches for spawns if candidate globals exist.
+pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
+    mut out: List[Diagnostic] := []
+    mut roots: List[Int] := [entry_root]
+    mut files: List[String] := [entry_path]
+    for r in import_roots:
+        roots.push(r)
+        files.push(get_resolved_module_file(r))
+    scan := scan_shared_globals(roots)
+    if not scan.any or not program_has_spawn(roots):
         return out
     fns := build_program_fns(roots)
     spawn_at := reached_spawn_with_graph(roots, files, fns)
-    return lint_shared_globals_with_spawn(roots, files, spawn_at, written, reaching)
+    return lint_shared_globals_with_spawn(roots, files, spawn_at, scan.written, scan.reaching)
 
 ## the module's globals (mut holding a shared buffer or counted value, or
 ## non-mut holding a shared buffer) that are neither guarded nor threadlocal
@@ -138,12 +151,6 @@ pub fn written_shared_globals_with(root_idx: Int, writes: ProgramGlobalWrites) -
                 if writes.written.contains_key(idx):
                     reported.push(idx)
     return reported
-
-## convenience wrapper computing `writes` on demand for a single module.
-pub fn written_shared_globals(root_idx: Int, all_roots: List[Int]) -> List[Int]:
-    if not module_has_shared_global_candidates(root_idx):
-        return []
-    return written_shared_globals_with(root_idx, collect_program_global_writes(all_roots))
 
 ## the module's globals, `mut` or not, neither guarded nor threadlocal and not
 ## already in `reported`, whose value reaches a counted field that some code in

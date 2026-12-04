@@ -16,9 +16,9 @@ use std::collections::{HashMap, HashSet};
 // calls a function that does. a borrowed variable read after such an
 // instruction in its loop body may read an element that is gone.
 
-/// runtime calls that can drop a value a container holds: they evict an
-/// element, overwrite a slot, or store a raw word over one. a push or an
-/// insert of a new key only adds, so a borrowed element stays alive
+/// Runtime calls that can drop a value a container holds: they evict an
+/// element, overwrite a slot, or store a raw word over one. A push or an
+/// insert of a new key only adds, so a borrowed element stays alive.
 const EVICTING_NAME_PARTS: &[&str] = &[
     "clear",
     "remove",
@@ -48,10 +48,21 @@ pub(super) fn runtime_call_writes(callee: &str) -> bool {
 }
 
 /// Struct destructors registered in the module via `funcref` + `pith_struct_set_dtor`,
-/// indexed both as a set and by bare struct type name (`...___dtor_<Type>`).
+/// indexed both as a set and by bare struct type name (`...___dtor_<Type>` or `__dtor_<Type>`).
 struct DtorIndex<'a> {
     all: HashSet<&'a str>,
     by_struct: HashMap<&'a str, Vec<&'a str>>,
+}
+
+fn insert_dtor<'a>(
+    by_struct: &mut HashMap<&'a str, Vec<&'a str>>,
+    key: &'a str,
+    dtor: &'a str,
+) {
+    let list = by_struct.entry(key).or_default();
+    if !list.contains(&dtor) {
+        list.push(dtor);
+    }
 }
 
 fn collect_dtors<'a>(funcs: &[Func<'a>]) -> DtorIndex<'a> {
@@ -62,10 +73,7 @@ fn collect_dtors<'a>(funcs: &[Func<'a>]) -> DtorIndex<'a> {
         for ins in &f.body {
             if ins[0] == "funcref" && ins.len() >= 3 {
                 fnrefs.insert(ins[1], ins[2]);
-            } else if ins[0] == "call"
-                && ins.len() >= 7
-                && ins[2] == "pith_struct_set_dtor"
-            {
+            } else if ins[0] == "call" && ins.len() >= 7 && ins[2] == "pith_struct_set_dtor" {
                 if let Some(&dtor) = fnrefs.get(ins[6]) {
                     all.insert(dtor);
                     let suffix = dtor
@@ -73,15 +81,9 @@ fn collect_dtors<'a>(funcs: &[Func<'a>]) -> DtorIndex<'a> {
                         .map(|(_, ty)| ty)
                         .or_else(|| dtor.strip_prefix("__dtor_"));
                     if let Some(ty) = suffix {
-                        let list = by_struct.entry(ty).or_default();
-                        if !list.contains(&dtor) {
-                            list.push(dtor);
-                        }
+                        insert_dtor(&mut by_struct, ty, dtor);
                         if let Some((base, _)) = ty.split_once("__") {
-                            let base_list = by_struct.entry(base).or_default();
-                            if !base_list.contains(&dtor) {
-                                base_list.push(dtor);
-                            }
+                            insert_dtor(&mut by_struct, base, dtor);
                         }
                     }
                 }
@@ -95,6 +97,10 @@ fn is_pod_kind(k: &str) -> bool {
     matches!(k, "int" | "float" | "bool" | "string" | "bytes")
 }
 
+fn strip_struct_prefix(k: &str) -> &str {
+    k.strip_prefix("struct:").unwrap_or(k)
+}
+
 /// Best-effort raw type/kind of each register in a function, used to prove that
 /// releasing a `list_string`, `list_pod`, `set_int`, `map_int`, `opt_pod`,
 /// `map_entries_pod`, or struct without a writing destructor cannot invoke a
@@ -104,14 +110,16 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
     let mut zero_regs: HashSet<&'a str> = HashSet::new();
     let mut map_entries_regs: HashSet<&'a str> = HashSet::new();
     let mut map_get_opt_regs: HashSet<&'a str> = HashSet::new();
-
+    let mut reg_source_slot: HashMap<&'a str, &'a str> = HashMap::new();
     let mut kinds: HashMap<&'a str, &'a str> = HashMap::new();
+
     for ins in &f.body {
         match ins[0] {
             "iconst" if ins.len() >= 3 && ins[2] == "0" => {
                 zero_regs.insert(ins[1]);
             }
             "load" if ins.len() >= 3 => {
+                reg_source_slot.insert(ins[1], ins[2]);
                 if let Some(&k) = slot_kinds.get(ins[2]) {
                     kinds.insert(ins[1], k);
                 }
@@ -132,20 +140,20 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
                     "pith_map_new_i64" | "pith_map_new_int" => "map_int",
                     "pith_set_new_i64" | "pith_set_new_int" => "set_int",
                     "pith_cstring_split_once" => "opt_pod",
-                    _ => ins[3].strip_prefix("struct:").unwrap_or(ins[3]),
+                    _ => strip_struct_prefix(ins[3]),
                 };
                 if rk != "void" && rk != "unknown" {
                     kinds.insert(ins[1], rk);
                 }
             }
             "rcall" if ins.len() >= 5 => {
-                let rk = ins[4].strip_prefix("struct:").unwrap_or(ins[4]);
+                let rk = strip_struct_prefix(ins[4]);
                 if rk != "void" && rk != "unknown" {
                     kinds.insert(ins[2], rk);
                 }
             }
             "field" if ins.len() >= 5 => {
-                let fk = ins[4].strip_prefix("struct:").unwrap_or(ins[4]);
+                let fk = strip_struct_prefix(ins[4]);
                 if fk != "unknown" {
                     kinds.insert(ins[1], fk);
                 }
@@ -154,82 +162,130 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
         }
     }
 
-    // Refine `map_get_opt` tuple boxes whose value field (offset 8) is a POD kind.
-    if !map_get_opt_regs.is_empty() {
-        let mut opt_val_pod: HashMap<&'a str, bool> = HashMap::new();
-        for ins in &f.body {
-            if ins[0] == "field" && ins.len() >= 5 && ins[3] == "8" && map_get_opt_regs.contains(ins[2]) {
-                let fk = ins[4].strip_prefix("struct:").unwrap_or(ins[4]);
-                let ok = is_pod_kind(fk);
-                opt_val_pod
-                    .entry(ins[2])
-                    .and_modify(|prev| *prev = *prev && ok)
-                    .or_insert(ok);
-            }
-        }
-        for (r, ok) in opt_val_pod {
-            if ok {
-                kinds.insert(r, "opt_pod");
-            }
-        }
-    }
+    refine_map_get_opt_regs(&f.body, &map_get_opt_regs, &mut kinds);
+    let pod_for_iters = collect_pod_for_iters(&f.raw_kinds, &mut slot_kinds);
+    propagate_stored_container_kinds(
+        &f.body,
+        &zero_regs,
+        &map_entries_regs,
+        &pod_for_iters,
+        &kinds,
+        &mut slot_kinds,
+    );
+    refine_pod_map_slots(&f.body, &reg_source_slot, &mut slot_kinds);
 
-    // Refine `__for_iter_<fid>` slots whose loop variables are all POD kinds.
-    let mut pod_for_iters: HashSet<&'a str> = HashSet::new();
-    for (&slot, &rk) in &f.raw_kinds {
-        if let Some(fid) = slot.strip_prefix("__for_iter_") {
-            let prefix = format!("{LOOPVAR_PREFIX}{fid}_");
-            let mut found = false;
-            let mut all_pod = true;
-            for (&lv, &lvk) in &f.raw_kinds {
-                if lv.starts_with(&prefix) {
-                    found = true;
-                    if !is_pod_kind(lvk) {
-                        all_pod = false;
-                        break;
-                    }
-                }
-            }
-            if found && all_pod {
-                if rk == "list" {
-                    slot_kinds.insert(slot, "list_pod");
-                    pod_for_iters.insert(slot);
-                } else if rk == "struct" {
-                    pod_for_iters.insert(slot);
-                }
-            }
-        }
-    }
-
-    // Propagate refined container kinds from stores into generic slots.
-    let mut stored_kinds: HashMap<&'a str, Option<&'a str>> = HashMap::new();
+    // Re-populate `load` register kinds using the refined `slot_kinds`.
     for ins in &f.body {
-        if ins[0] == "store" && ins.len() >= 3 {
-            let slot = ins[1];
-            let reg = ins[2];
-            if zero_regs.contains(reg) {
-                continue;
+        if ins[0] == "load" && ins.len() >= 3 {
+            if let Some(&k) = slot_kinds.get(ins[2]) {
+                kinds.insert(ins[1], k);
             }
-            let rk = if map_entries_regs.contains(reg) && pod_for_iters.contains(slot) {
-                Some("map_entries_pod")
-            } else {
-                kinds.get(reg).copied().filter(|k| {
-                    matches!(
-                        *k,
-                        "list_string" | "list_pod" | "set_int" | "map_int" | "map_string" | "map_entries_pod" | "opt_pod"
-                    )
-                })
-            };
-            match stored_kinds.get_mut(slot) {
-                None => {
-                    stored_kinds.insert(slot, rk);
-                }
-                Some(prev) => {
-                    if *prev != rk {
-                        *prev = None;
-                    }
+        }
+    }
+    kinds
+}
+
+/// Refine `map_get_opt` tuple boxes whose value field (offset 8) is a POD kind.
+fn refine_map_get_opt_regs<'a>(
+    body: &[Vec<&'a str>],
+    map_get_opt_regs: &HashSet<&'a str>,
+    kinds: &mut HashMap<&'a str, &'a str>,
+) {
+    if map_get_opt_regs.is_empty() {
+        return;
+    }
+    let mut opt_val_pod: HashMap<&'a str, bool> = HashMap::new();
+    for ins in body {
+        if ins[0] == "field" && ins.len() >= 5 && ins[3] == "8" && map_get_opt_regs.contains(ins[2])
+        {
+            let ok = is_pod_kind(strip_struct_prefix(ins[4]));
+            opt_val_pod
+                .entry(ins[2])
+                .and_modify(|prev| *prev = *prev && ok)
+                .or_insert(ok);
+        }
+    }
+    for (r, ok) in opt_val_pod {
+        if ok {
+            kinds.insert(r, "opt_pod");
+        }
+    }
+}
+
+/// Refine `__for_iter_<fid>` slots whose loop variables are all POD kinds.
+fn collect_pod_for_iters<'a>(
+    raw_kinds: &HashMap<&'a str, &'a str>,
+    slot_kinds: &mut HashMap<&'a str, &'a str>,
+) -> HashSet<&'a str> {
+    let mut pod_for_iters: HashSet<&'a str> = HashSet::new();
+    for (&slot, &rk) in raw_kinds {
+        let Some(fid) = slot.strip_prefix("__for_iter_") else {
+            continue;
+        };
+        let prefix = format!("{LOOPVAR_PREFIX}{fid}_");
+        let mut found = false;
+        let mut all_pod = true;
+        for (&lv, &lvk) in raw_kinds {
+            if lv.starts_with(&prefix) {
+                found = true;
+                if !is_pod_kind(lvk) {
+                    all_pod = false;
+                    break;
                 }
             }
+        }
+        if found && all_pod {
+            if rk == "list" {
+                slot_kinds.insert(slot, "list_pod");
+                pod_for_iters.insert(slot);
+            } else if rk == "struct" {
+                pod_for_iters.insert(slot);
+            }
+        }
+    }
+    pod_for_iters
+}
+
+/// Propagate refined container kinds from stores into generic slots.
+fn propagate_stored_container_kinds<'a>(
+    body: &[Vec<&'a str>],
+    zero_regs: &HashSet<&'a str>,
+    map_entries_regs: &HashSet<&'a str>,
+    pod_for_iters: &HashSet<&'a str>,
+    kinds: &HashMap<&'a str, &'a str>,
+    slot_kinds: &mut HashMap<&'a str, &'a str>,
+) {
+    let mut stored_kinds: HashMap<&'a str, Option<&'a str>> = HashMap::new();
+    for ins in body {
+        if ins[0] != "store" || ins.len() < 3 {
+            continue;
+        }
+        let (slot, reg) = (ins[1], ins[2]);
+        if zero_regs.contains(reg) {
+            continue;
+        }
+        let rk = if map_entries_regs.contains(reg) && pod_for_iters.contains(slot) {
+            Some("map_entries_pod")
+        } else {
+            kinds.get(reg).copied().filter(|k| {
+                matches!(
+                    *k,
+                    "list_string"
+                        | "list_pod"
+                        | "set_int"
+                        | "map_int"
+                        | "map_string"
+                        | "map_entries_pod"
+                        | "opt_pod"
+                )
+            })
+        };
+        match stored_kinds.get_mut(slot) {
+            None => {
+                stored_kinds.insert(slot, rk);
+            }
+            Some(prev) if *prev != rk => *prev = None,
+            Some(_) => {}
         }
     }
     for (slot, rk_opt) in stored_kinds {
@@ -240,17 +296,17 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
             }
         }
     }
+}
 
-    // Refine generic `map` slots whose values are observed by `map_get*` to be a POD kind
-    // (maps in Pith are statically homogeneous, so a POD read proves all map values are POD).
-    let mut reg_source_slot: HashMap<&'a str, &'a str> = HashMap::new();
-    for ins in &f.body {
-        if ins[0] == "load" && ins.len() >= 3 {
-            reg_source_slot.insert(ins[1], ins[2]);
-        }
-    }
+/// Refine generic `map` slots whose values are observed by `map_get*` to be a
+/// POD kind (maps in Pith are statically homogeneous).
+fn refine_pod_map_slots<'a>(
+    body: &[Vec<&'a str>],
+    reg_source_slot: &HashMap<&'a str, &'a str>,
+    slot_kinds: &mut HashMap<&'a str, &'a str>,
+) {
     let mut map_slot_pod: HashMap<&'a str, bool> = HashMap::new();
-    for ins in &f.body {
+    for ins in body {
         if ins[0] == "call" && ins.len() >= 6 && matches!(ins[2], "map_get" | "map_get_strict") {
             if let Some(&slot) = reg_source_slot.get(ins[5]) {
                 if slot_kinds.get(slot).copied() == Some("map") {
@@ -268,16 +324,6 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
             slot_kinds.insert(slot, "map_string");
         }
     }
-
-    // Re-populate `load` register kinds using the refined `slot_kinds`.
-    for ins in &f.body {
-        if ins[0] == "load" && ins.len() >= 3 {
-            if let Some(&k) = slot_kinds.get(ins[2]) {
-                kinds.insert(ins[1], k);
-            }
-        }
-    }
-    kinds
 }
 
 fn is_concrete_struct_name(raw_kind: &str) -> bool {
@@ -317,7 +363,7 @@ fn runtime_call_writes_with_drop(
     arg_raw_kind: Option<&str>,
     dtors_by_struct: &HashMap<&str, Vec<&str>>,
     struct_decls: &HashSet<&str>,
-    writers: &HashSet<String>,
+    writers: &HashSet<&str>,
 ) -> bool {
     if callee.contains("retain") {
         return false;
@@ -369,62 +415,16 @@ fn runtime_call_writes_with_drop(
         }
         return true;
     }
-    // a byte buffer holds raw bytes and no counted value, so nothing done to
-    // one can drop a stored value
+    // A byte buffer holds raw bytes and no counted value, so nothing done to
+    // one can drop a stored value.
     if callee.starts_with("byte_buffer_") {
         return false;
     }
     EVICTING_NAME_PARTS.iter().any(|p| callee.contains(p))
 }
 
-/// the functions that can drop a stored value, by name, worked out to a fixed
-/// point over the calls between them
-fn storage_writers<'a>(
-    funcs: &[Func<'a>],
-    globals: &HashSet<&str>,
-    struct_decls: &HashSet<&str>,
-    dtors: &DtorIndex<'a>,
-) -> (HashSet<String>, bool) {
-    let user: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
-    let reg_kinds: Vec<HashMap<&str, &str>> = funcs.iter().map(register_raw_kinds).collect();
-    let fresh_per_fn: Vec<HashSet<&str>> = funcs.iter().map(|f| fresh_allocations(&f.body)).collect();
-    let mut writers: HashSet<String> = HashSet::new();
-    let mut has_writing_drop = false;
-    loop {
-        let mut changed = false;
-        for (fi, f) in funcs.iter().enumerate() {
-            let (name, body) = (f.name, &f.body);
-            if writers.contains(name) {
-                continue;
-            }
-            if body.iter().any(|ins| {
-                instruction_writes(
-                    ins,
-                    globals,
-                    struct_decls,
-                    &user,
-                    &writers,
-                    &fresh_per_fn[fi],
-                    &reg_kinds[fi],
-                    dtors,
-                    has_writing_drop,
-                )
-            }) {
-                writers.insert(name.to_string());
-                if dtors.all.contains(name) {
-                    has_writing_drop = true;
-                }
-                changed = true;
-            }
-        }
-        if !changed {
-            return (writers, has_writing_drop);
-        }
-    }
-}
-
-/// the registers a function's own allocations land in: a field store into one
-/// fills a fresh struct and can't drop anything
+/// The registers a function's own allocations land in: a field store into one
+/// fills a fresh struct and can't drop anything.
 fn fresh_allocations<'a>(body: &[Vec<&'a str>]) -> HashSet<&'a str> {
     body.iter()
         .filter(|ins| {
@@ -435,274 +435,294 @@ fn fresh_allocations<'a>(body: &[Vec<&'a str>]) -> HashSet<&'a str> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn instruction_writes(
-    ins: &[&str],
-    globals: &HashSet<&str>,
-    struct_decls: &HashSet<&str>,
-    user: &HashSet<&str>,
-    writers: &HashSet<String>,
-    fresh: &HashSet<&str>,
-    reg_kinds: &HashMap<&str, &str>,
-    dtors: &DtorIndex<'_>,
+/// Whole-module storage-write fixed point, computed once per `ParsedIr` and
+/// reused across every loop-borrow check.
+struct WriteAnalysis<'a, 'p> {
+    parsed: &'p ParsedIr<'a>,
+    dtors: DtorIndex<'a>,
+    writers: HashSet<&'a str>,
     has_writing_drop: bool,
-) -> bool {
-    match ins[0] {
-        "sstore" => ins.len() < 2 || !fresh.contains(ins[1]),
-        "store" if ins.len() >= 2 => globals.contains(ins[1]),
-        // a call through a function pointer or closure may run anything
-        "calli" | "callc" => true,
-        "call" | "rcall" => {
-            let (callee, first_arg) = if ins[0] == "call" {
-                (ins.get(2), ins.get(5).copied())
-            } else {
-                (ins.get(3), ins.get(6).copied())
-            };
-            let Some(callee) = callee else { return true };
-            // an emitted release helper drops only its own argument unless a
-            // registered destructor in this program writes storage
-            if is_emitted_unshare(callee) || callee.contains(TUPLE_STACK_CASCADE) {
-                return false;
+    reg_kinds: Vec<HashMap<&'a str, &'a str>>,
+    fresh_per_fn: Vec<HashSet<&'a str>>,
+}
+
+impl<'a, 'p> WriteAnalysis<'a, 'p> {
+    fn build(parsed: &'p ParsedIr<'a>) -> Self {
+        let dtors = collect_dtors(&parsed.funcs);
+        let reg_kinds = parsed.funcs.iter().map(register_raw_kinds).collect();
+        let fresh_per_fn = parsed
+            .funcs
+            .iter()
+            .map(|f| fresh_allocations(&f.body))
+            .collect();
+        let mut analysis = Self {
+            parsed,
+            dtors,
+            writers: HashSet::new(),
+            has_writing_drop: false,
+            reg_kinds,
+            fresh_per_fn,
+        };
+        loop {
+            let mut changed = false;
+            for (fi, f) in parsed.funcs.iter().enumerate() {
+                if analysis.writers.contains(f.name) {
+                    continue;
+                }
+                if f.body.iter().any(|ins| analysis.instruction_writes(fi, ins)) {
+                    analysis.writers.insert(f.name);
+                    if analysis.dtors.all.contains(f.name) {
+                        analysis.has_writing_drop = true;
+                    }
+                    changed = true;
+                }
             }
-            if is_emitted_release(callee) {
-                return has_writing_drop;
-            }
-            if user.contains(callee) {
-                writers.contains(*callee)
-            } else if runtime_ownership(callee).is_some() {
-                let arg_kind = first_arg.and_then(|r| reg_kinds.get(r).copied());
-                runtime_call_writes_with_drop(
-                    callee,
-                    has_writing_drop,
-                    arg_kind,
-                    &dtors.by_struct,
-                    struct_decls,
-                    writers,
-                )
-            } else {
-                // a call the checker can't see into may do anything
-                true
+            if !changed {
+                break;
             }
         }
-        _ => false,
+        analysis
+    }
+
+    fn instruction_writes(&self, fi: usize, ins: &[&str]) -> bool {
+        match ins[0] {
+            "sstore" => ins.len() < 2 || !self.fresh_per_fn[fi].contains(ins[1]),
+            "store" if ins.len() >= 2 => self.parsed.global_decls.contains(ins[1]),
+            // A call through a function pointer or closure may run anything.
+            "calli" | "callc" => true,
+            "call" | "rcall" => {
+                let (callee, first_arg) = if ins[0] == "call" {
+                    (ins.get(2), ins.get(5).copied())
+                } else {
+                    (ins.get(3), ins.get(6).copied())
+                };
+                let Some(&callee) = callee else { return true };
+                // An emitted release helper drops only its own argument unless a
+                // registered destructor in this program writes storage.
+                if is_emitted_unshare(callee) || callee.contains(TUPLE_STACK_CASCADE) {
+                    return false;
+                }
+                if is_emitted_release(callee) {
+                    return self.has_writing_drop;
+                }
+                if self.parsed.user_funcs.contains(callee) {
+                    self.writers.contains(callee)
+                } else if runtime_ownership(callee).is_some() {
+                    let arg_kind = first_arg.and_then(|r| self.reg_kinds[fi].get(r).copied());
+                    runtime_call_writes_with_drop(
+                        callee,
+                        self.has_writing_drop,
+                        arg_kind,
+                        &self.dtors.by_struct,
+                        &self.parsed.struct_decls,
+                        &self.writers,
+                    )
+                } else {
+                    // A call the checker can't see into may do anything.
+                    true
+                }
+            }
+            _ => false,
+        }
     }
 }
 
-/// every borrowed loop variable read after an instruction in its loop body
-/// that can drop the element it borrows
+/// Every borrowed loop variable read after an instruction in its loop body
+/// that can drop the element it borrows.
 pub fn check_loop_borrows(lines: &[&str]) -> Vec<String> {
     let parsed = ParsedIr::parse(lines);
     check_loop_borrows_parsed(&parsed)
 }
 
 pub(super) fn check_loop_borrows_parsed(parsed: &ParsedIr<'_>) -> Vec<String> {
-    let globals = &parsed.global_decls;
-    let struct_decls = &parsed.struct_decls;
-    let funcs = &parsed.funcs;
-    let dtors = collect_dtors(funcs);
-    let (writers, has_writing_drop) = storage_writers(funcs, globals, struct_decls, &dtors);
-    let user: HashSet<&str> = funcs.iter().map(|f| f.name).collect();
+    let analysis = WriteAnalysis::build(parsed);
     let mut problems = Vec::new();
-    for f in funcs {
-        let (name, body) = (f.name, &f.body);
+    for (fi, f) in parsed.funcs.iter().enumerate() {
         if f.borrows.is_empty() {
             continue;
         }
-        let fresh = fresh_allocations(body);
-        let reg_kinds = register_raw_kinds(f);
         for &(var, from) in &f.borrows {
-            let Some(start) = body
-                .iter()
-                .position(|ins| ins[0] == "store" && ins.get(1) == Some(&var))
-            else {
+            let Some(region) = find_loop_body_region(&f.body, var) else {
                 continue;
             };
-            // the loop's head is the label before the first read of its index;
-            // the body runs from the variable's store to the jmp back there
-            let fid = var
-                .trim_start_matches(LOOPVAR_PREFIX)
-                .split('_')
-                .next()
-                .unwrap_or("");
-            let idx_slot = format!("{FOR_IDX_PREFIX}{fid}");
-            let Some(head) = body
-                .iter()
-                .position(|ins| ins[0] == "load" && ins.get(2) == Some(&idx_slot.as_str()))
-                .and_then(|i| body[..i].iter().rposition(|ins| ins[0] == "label"))
-                .and_then(|i| body[i].get(1).copied())
-            else {
-                continue;
-            };
-            let Some(end) = body
-                .iter()
-                .rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head))
-            else {
-                continue;
-            };
-            if end <= start {
+            if let Some(w) = find_dropping_writer_before_use(&analysis, fi, region, var) {
+                problems.push(format!(
+                    "{}: {var} borrows from {from}, and `{}` can drop the element before a later read",
+                    f.name,
+                    region[w].join(" ")
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Slice `body` to the loop body instructions strictly between the initial store
+/// of borrowed loop variable `var` and the backedge `jmp` to the loop header.
+fn find_loop_body_region<'a, 'b>(body: &'b [Vec<&'a str>], var: &str) -> Option<&'b [Vec<&'a str>]> {
+    let start = body
+        .iter()
+        .position(|ins| ins[0] == "store" && ins.get(1) == Some(&var))?;
+    // The loop's head is the label before the first read of its index;
+    // the body runs from the variable's store to the jmp back there.
+    let fid = var
+        .trim_start_matches(LOOPVAR_PREFIX)
+        .split('_')
+        .next()
+        .unwrap_or("");
+    let idx_slot = format!("{FOR_IDX_PREFIX}{fid}");
+    let head = body
+        .iter()
+        .position(|ins| ins[0] == "load" && ins.get(2) == Some(&idx_slot.as_str()))
+        .and_then(|i| body[..i].iter().rposition(|ins| ins[0] == "label"))
+        .and_then(|i| body[i].get(1).copied())?;
+    let end = body
+        .iter()
+        .rposition(|ins| ins[0] == "jmp" && ins.get(1) == Some(&head))?;
+    (end > start).then_some(&body[start + 1..end])
+}
+
+fn inst_uses_borrowed(
+    ins: &[&str],
+    var: &str,
+    loaded_regs: &HashSet<&str>,
+    retained: &HashSet<&str>,
+) -> bool {
+    if ins[0] == "load" && ins.get(2) == Some(&var) {
+        return true;
+    }
+    if loaded_regs.is_empty() {
+        return false;
+    }
+    let is_borrowed = |op: &str| loaded_regs.contains(op) && !retained.contains(op);
+    let operands: &[&str] = match ins[0] {
+        "call" | "calli" if ins.len() > 5 => &ins[5..],
+        "callc" if ins.len() >= 5 => {
+            return is_borrowed(ins[2]) || ins[5..].iter().any(|op| is_borrowed(op));
+        }
+        "salloc" if ins.len() > 4 => &ins[4..],
+        "rcall" if ins.len() > 6 => &ins[6..],
+        "store" if ins.len() >= 3 => &ins[2..3],
+        "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
+        "field" | "optval" if ins.len() >= 3 => &ins[2..3],
+        "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div"
+            if ins.len() >= 4 =>
+        {
+            &ins[2..4]
+        }
+        "concatn" | "appendn" if ins.len() >= 4 => &ins[3..],
+        "ret" | "brif" if ins.len() >= 2 => &ins[1..2],
+        "ret2" if ins.len() >= 3 => &ins[2..3],
+        _ => &[],
+    };
+    operands.iter().any(|op| is_borrowed(op))
+}
+
+/// Forward CFG dataflow over `region`: returns the index of a reaching
+/// storage-writing instruction if any unretained read of `var` (or a register
+/// loaded from `var`) is reachable after it.
+fn find_dropping_writer_before_use<'a>(
+    analysis: &WriteAnalysis<'a, '_>,
+    fi: usize,
+    region: &[Vec<&'a str>],
+    var: &str,
+) -> Option<usize> {
+    // SSA register names are unique per function, so a reg loaded from `var`
+    // always holds the borrowed value.
+    let loaded_regs: HashSet<&str> = region
+        .iter()
+        .filter(|ins| ins[0] == "load" && ins.len() >= 3 && ins[2] == var)
+        .map(|ins| ins[1])
+        .collect();
+    let label_pos: HashMap<&str, usize> = region
+        .iter()
+        .enumerate()
+        .filter(|(_, ins)| ins[0] == "label" && ins.len() >= 2)
+        .map(|(idx, ins)| (ins[1], idx))
+        .collect();
+
+    let rlen = region.len();
+    let mut in_writer: Vec<Option<usize>> = vec![None; rlen];
+    let mut reachable: Vec<bool> = vec![false; rlen];
+    let mut must_retained: Vec<Option<HashSet<&str>>> = vec![None; rlen];
+    if rlen > 0 {
+        reachable[0] = true;
+        must_retained[0] = Some(HashSet::new());
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..rlen {
+            if !reachable[i] {
                 continue;
             }
-            let region = &body[start + 1..end];
-            // Collect registers loaded from `var` anywhere in `region` (SSA
-            // register names are unique per function, so a reg loaded from `var`
-            // always holds the borrowed value).
-            let loaded_regs: HashSet<&str> = region
-                .iter()
-                .filter(|ins| ins[0] == "load" && ins.len() >= 3 && ins[2] == var)
-                .map(|ins| ins[1])
-                .collect();
-            let uses_borrowed_var_or_reg = |ins: &[&str], retained: &HashSet<&str>| -> bool {
-                if ins[0] == "load" && ins.get(2) == Some(&var) {
-                    return true;
-                }
-                if loaded_regs.is_empty() {
-                    return false;
-                }
-                let is_borrowed = |op: &str| loaded_regs.contains(op) && !retained.contains(op);
-                let operands: &[&str] = match ins[0] {
-                    "call" | "calli" if ins.len() > 5 => &ins[5..],
-                    "callc" if ins.len() >= 5 => {
-                        return is_borrowed(ins[2])
-                            || ins[5..].iter().any(|op| is_borrowed(op));
-                    }
-                    "salloc" if ins.len() > 4 => &ins[4..],
-                    "rcall" if ins.len() > 6 => &ins[6..],
-                    "store" if ins.len() >= 3 => &ins[2..3],
-                    "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
-                    "field" if ins.len() >= 3 => &ins[2..3],
-                    "optval" if ins.len() >= 3 => &ins[2..3],
-                    "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub"
-                    | "mul" | "div"
-                        if ins.len() >= 4 =>
-                    {
-                        &ins[2..4]
-                    }
-                    "concatn" if ins.len() >= 4 => &ins[3..],
-                    "appendn" if ins.len() >= 4 => &ins[3..],
-                    "ret" if ins.len() >= 2 => &ins[1..2],
-                    "ret2" if ins.len() >= 3 => &ins[2..3],
-                    "brif" if ins.len() >= 2 => &ins[1..2],
-                    _ => &[],
-                };
-                operands.iter().any(|op| is_borrowed(op))
-            };
-            // Forward dataflow over `region`'s CFG: propagate the index of a
-            // reaching storage-writing instruction (`Option<usize>`), and also
-            // compute must-retained loaded registers (registers retained BEFORE
-            // any writer reaches them, which therefore hold their own count and
-            // cannot dangle after a subsequent release/write).
-            let mut label_pos: HashMap<&str, usize> = HashMap::new();
-            for (idx, ins) in region.iter().enumerate() {
-                if ins[0] == "label" && ins.len() >= 2 {
-                    label_pos.insert(ins[1], idx);
-                }
+            let ins = &region[i];
+            let out_w = in_writer[i].or_else(|| analysis.instruction_writes(fi, ins).then_some(i));
+            let mut out_ret = must_retained[i].clone().unwrap_or_default();
+            if in_writer[i].is_none()
+                && ins[0] == "call"
+                && ins.len() >= 6
+                && ins[2].contains("retain")
+                && loaded_regs.contains(ins[5])
+            {
+                out_ret.insert(ins[5]);
             }
-            let rlen = region.len();
-            let mut in_writer: Vec<Option<usize>> = vec![None; rlen];
-            let mut reachable: Vec<bool> = vec![false; rlen];
-            let mut must_retained: Vec<Option<HashSet<&str>>> = vec![None; rlen];
-            if rlen > 0 {
-                reachable[0] = true;
-                must_retained[0] = Some(HashSet::new());
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for i in 0..rlen {
-                    if !reachable[i] {
-                        continue;
+            let succs = region_succs(ins, i, rlen, &label_pos);
+            for s in succs.into_iter().flatten() {
+                if !reachable[s] {
+                    reachable[s] = true;
+                    changed = true;
+                }
+                if in_writer[s].is_none() && out_w.is_some() {
+                    in_writer[s] = out_w;
+                    changed = true;
+                }
+                match &mut must_retained[s] {
+                    None => {
+                        must_retained[s] = Some(out_ret.clone());
+                        changed = true;
                     }
-                    let ins = &region[i];
-                    let out_w = in_writer[i].or_else(|| {
-                        if instruction_writes(
-                            ins,
-                            globals,
-                            struct_decls,
-                            &user,
-                            &writers,
-                            &fresh,
-                            &reg_kinds,
-                            &dtors,
-                            has_writing_drop,
-                        ) {
-                            Some(i)
-                        } else {
-                            None
-                        }
-                    });
-                    let mut out_ret = must_retained[i].clone().unwrap_or_default();
-                    if in_writer[i].is_none()
-                        && ins[0] == "call"
-                        && ins.len() >= 6
-                        && ins[2].contains("retain")
-                        && loaded_regs.contains(ins[5])
-                    {
-                        out_ret.insert(ins[5]);
-                    }
-                    let mut succs: [Option<usize>; 2] = [None, None];
-                    match ins[0] {
-                        "ret" | "ret2" => {}
-                        "jmp" => {
-                            if let Some(&t) = ins.get(1).and_then(|l| label_pos.get(l)) {
-                                succs[0] = Some(t);
-                            }
-                        }
-                        "brif" => {
-                            if let Some(&t) = ins.get(2).and_then(|l| label_pos.get(l)) {
-                                succs[0] = Some(t);
-                            }
-                            if let Some(&t) = ins.get(3).and_then(|l| label_pos.get(l)) {
-                                succs[1] = Some(t);
-                            }
-                        }
-                        _ => {
-                            if i + 1 < rlen {
-                                succs[0] = Some(i + 1);
-                            }
-                        }
-                    }
-                    for s in succs.into_iter().flatten() {
-                        if !reachable[s] {
-                            reachable[s] = true;
+                    Some(existing) => {
+                        let before = existing.len();
+                        existing.retain(|r| out_ret.contains(r));
+                        if existing.len() != before {
                             changed = true;
                         }
-                        if in_writer[s].is_none() && out_w.is_some() {
-                            in_writer[s] = out_w;
-                            changed = true;
-                        }
-                        match &mut must_retained[s] {
-                            None => {
-                                must_retained[s] = Some(out_ret.clone());
-                                changed = true;
-                            }
-                            Some(existing) => {
-                                let before = existing.len();
-                                existing.retain(|r| out_ret.contains(r));
-                                if existing.len() != before {
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let empty_set: HashSet<&str> = HashSet::new();
-            for i in 0..rlen {
-                if !reachable[i] {
-                    continue;
-                }
-                if let Some(w) = in_writer[i] {
-                    let retained = must_retained[i].as_ref().unwrap_or(&empty_set);
-                    if uses_borrowed_var_or_reg(&region[i], retained) {
-                        problems.push(format!(
-                            "{name}: {var} borrows from {from}, and `{}` can drop the element before a later read",
-                            region[w].join(" ")
-                        ));
-                        break;
                     }
                 }
             }
         }
     }
-    problems
+
+    let empty_set: HashSet<&str> = HashSet::new();
+    for i in 0..rlen {
+        if !reachable[i] {
+            continue;
+        }
+        if let Some(w) = in_writer[i] {
+            let retained = must_retained[i].as_ref().unwrap_or(&empty_set);
+            if inst_uses_borrowed(&region[i], var, &loaded_regs, retained) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+fn region_succs(
+    ins: &[&str],
+    i: usize,
+    rlen: usize,
+    label_pos: &HashMap<&str, usize>,
+) -> [Option<usize>; 2] {
+    match ins[0] {
+        "ret" | "ret2" => [None, None],
+        "jmp" => [ins.get(1).and_then(|l| label_pos.get(l)).copied(), None],
+        "brif" => [
+            ins.get(2).and_then(|l| label_pos.get(l)).copied(),
+            ins.get(3).and_then(|l| label_pos.get(l)).copied(),
+        ],
+        _ => [(i + 1 < rlen).then_some(i + 1), None],
+    }
 }

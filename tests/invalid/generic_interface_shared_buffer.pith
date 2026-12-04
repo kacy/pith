@@ -1,0 +1,33 @@
+# Regression test for H-4: an interface value backed by a generic struct
+# specialization holding a mutable buffer (Box[List[Int]]) must be caught by
+# E248 when sent across a channel.
+
+interface Reader:
+    fn count() -> Int
+
+struct Box[T]:
+    items: T
+
+impl Reader for Box[T]:
+    fn count() -> Int:
+        return 1
+
+struct Holder:
+    r: Reader
+
+fn worker(ch: Channel[Holder]) -> Int:
+    if let h = ch.recv():
+        return h.r.count()
+    return 0
+
+fn send_holder(ch: Channel[Holder], h: Holder) -> Int:
+    ch.send(h)
+    return h.r.count()
+
+fn main():
+    ch := Channel[Holder](1)
+    b := Box[List[Int]]([1, 2, 3])
+    h := Holder(b)
+    t := spawn worker(ch)
+    print(send_holder(ch, h).to_string())
+    print((await t).to_string())

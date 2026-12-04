@@ -63,8 +63,8 @@
 
 use crate::netpoll;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// what an fd is, which is to say which syscalls are allowed on it. a handle
@@ -86,9 +86,68 @@ const PIPE: u64 = 1 << 30;
 /// generation-zero slot is not mistaken for a number that was never opened
 /// (both would otherwise be all zeros) and the next open bumps the generation.
 const OPENED: u64 = 1 << 29;
-const USERS_MASK: u64 = (1 << 29) - 1;
+/// set by `mark_shutdown` (`pith_tcp_shutdown`), so passive listening sockets
+/// on macOS/BSDs (where POSIX `shutdown(2)` fails with `ENOTCONN`) still wake
+/// accept loops and report shutdown cleanly.
+const SHUTDOWN: u64 = 1 << 28;
+const USERS_MASK: u64 = (1 << 28) - 1;
 /// the fd half of a handle. a descriptor is a non-negative `int`.
 const FD_MASK: u64 = 0x7fff_ffff;
+
+/// Non-green threads (`main` or `PITH_GREEN=0`) currently parked in `poll(2)` on
+/// a guarded fd handle. Each entry pairs the guarded `RawFd` with the thread's
+/// private wakeup pipe write end. Fast-pathed by `NON_GREEN_WAITERS_COUNT` so
+/// green-thread servers pay zero locks or syscalls on close/shutdown.
+static NON_GREEN_WAITERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NON_GREEN_WAITERS: Mutex<Vec<(RawFd, RawFd)>> = Mutex::new(Vec::new());
+
+pub(crate) struct NonGreenWaitGuard {
+    fd: RawFd,
+    wake_w: RawFd,
+}
+
+impl Drop for NonGreenWaitGuard {
+    fn drop(&mut self) {
+        let mut list = NON_GREEN_WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = list
+            .iter()
+            .position(|&(f, w)| f == self.fd && w == self.wake_w)
+        {
+            list.swap_remove(pos);
+        }
+        NON_GREEN_WAITERS_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn register_non_green_waiter(fd: RawFd, wake_w: RawFd) -> NonGreenWaitGuard {
+    let mut list = NON_GREEN_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.push((fd, wake_w));
+    NON_GREEN_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
+    NonGreenWaitGuard { fd, wake_w }
+}
+
+pub(crate) fn wake_non_green_waiters(fd: RawFd) {
+    if NON_GREEN_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let list = NON_GREEN_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let byte = 1u8;
+    for &(entry_fd, wake_w) in list.iter() {
+        if entry_fd == fd {
+            // SAFETY: `wake_w` is kept open by the waiting thread until its
+            // `NonGreenWaitGuard` drops (which acquires `NON_GREEN_WAITERS`).
+            unsafe {
+                let _ = libc::write(wake_w, (&byte as *const u8).cast(), 1);
+            }
+        }
+    }
+}
 
 /// slots are allocated in chunks of this many fd numbers, on the first open of
 /// a number in the chunk.
@@ -257,6 +316,14 @@ impl Guard {
     pub(crate) fn is_live(&self) -> bool {
         is_live(self.handle)
     }
+
+    /// is the handle both open and not shut down via `pith_tcp_shutdown`?
+    /// used by accept loops so graceful shutdown breaks out immediately on
+    /// macOS and BSDs where `shutdown(2)` on a listening socket fails with
+    /// `ENOTCONN`.
+    pub(crate) fn is_active(&self) -> bool {
+        is_active(self.handle)
+    }
 }
 
 impl Drop for Guard {
@@ -303,6 +370,46 @@ pub(crate) fn is_live(handle: i64) -> bool {
     };
     let word = slot.load(Ordering::Acquire);
     generation == self::generation(word) && word & LIVE != 0
+}
+
+/// is `handle` open and not marked shut down?
+pub(crate) fn is_active(handle: i64) -> bool {
+    let Some((fd, generation)) = split(handle) else {
+        return false;
+    };
+    let Some(slot) = slot(fd) else {
+        return false;
+    };
+    let word = slot.load(Ordering::Acquire);
+    generation == self::generation(word) && (word & LIVE) != 0 && (word & SHUTDOWN) == 0
+}
+
+/// mark the socket `guard` holds as shut down and wake every green reactor
+/// waiter and non-green `poll` waiter parked on its fd.
+pub(crate) fn mark_shutdown(guard: &Guard) {
+    let Some((fd, generation)) = split(guard.handle) else {
+        return;
+    };
+    let Some(slot) = slot(fd) else {
+        return;
+    };
+    let mut word = slot.load(Ordering::Acquire);
+    loop {
+        if generation != self::generation(word) || (word & LIVE) == 0 {
+            break;
+        }
+        if (word & SHUTDOWN) != 0 {
+            break;
+        }
+        match slot.compare_exchange_weak(word, word | SHUTDOWN, Ordering::SeqCst, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(current) => word = current,
+        }
+    }
+    let raw_fd = guard.fd();
+    netpoll::on_close(raw_fd);
+    wake_non_green_waiters(raw_fd);
 }
 
 /// drop one hold. the user count reaching zero on a handle that has been
@@ -470,7 +577,7 @@ pub(crate) fn close(handle: i64) -> bool {
             // Guard::drop can run finish_close(fd) and let the kernel recycle
             // the fd number before our shutdown + netpoll::on_close finish.
             let next = (word & !LIVE) + 1;
-            match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+            match slot.compare_exchange_weak(word, next, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
                     let raw_fd = fd as RawFd;
                     if next & PIPE == 0 {
@@ -481,6 +588,7 @@ pub(crate) fn close(handle: i64) -> bool {
                         }
                     }
                     netpoll::on_close(raw_fd);
+                    wake_non_green_waiters(raw_fd);
                     release(raw_fd, handle);
                     return true;
                 }

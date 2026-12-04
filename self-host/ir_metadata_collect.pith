@@ -8,7 +8,7 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_ch
 from ir_common import ir_base_decl_name, ir_cached_string_nodes, ir_collect_bind_parts, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_sentinel_result_builtin_names
 from ir_builder import ir_emit, ir_label, ir_reg, ir_str
-from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
+from ir_state import ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_local_func_names, ir_local_struct_names, ir_local_sym, ir_module_aliases, ir_mutable_global_names, ir_next_tls_slot, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_alias_nodes, ir_type_aliases, ir_type_assoc_names
 from ir_types import ir_alias_target_node, ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_one_specialized_method_name, ir_resolve_assoc_type, ir_retkind, ir_type_from_tid
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
@@ -100,6 +100,12 @@ fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_pat
     # sites that only have a written name to go on; it is the only entry when
     # the name is unambiguous, which is every program without such a clash.
     sname := generic_base_identity(module_path, bare)
+    tparams := collect_generic_parameter_names(node)
+    if tparams.len() > 0:
+        tp_text := "," + tparams.join(",") + ","
+        ir_generic_decl_tparams.insert(sname, tp_text)
+        if sname != bare:
+            ir_generic_decl_tparams.insert(bare, tp_text)
     ir_struct_decl_nodes.insert(sname, node_idx)
     mut field_names: List[String] := []
     for child in node.children:
@@ -124,6 +130,12 @@ fn ir_collect_enum_decl(node: Node, emit_decl: Bool, module_path: String):
     # a generic enum base takes the same identity a generic struct base does,
     # so two modules declaring the same enum name keep their variants apart.
     sname := generic_base_identity(module_path, node.value)
+    tparams := collect_generic_parameter_names(node)
+    if tparams.len() > 0:
+        tp_text := "," + tparams.join(",") + ","
+        ir_generic_decl_tparams.insert(sname, tp_text)
+        if emit_decl and sname != node.value:
+            ir_generic_decl_tparams.insert(node.value, tp_text)
     variant_names := ir_record_enum_variants(node, sname)
     # the module's own bodies write the bare name (`Opt.Some(v)`), so the
     # module emitting its own declaration files it under that name as well.

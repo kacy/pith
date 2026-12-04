@@ -103,7 +103,7 @@ pub(crate) use transfer::{
     socket_read_yielding, socket_write_blocking, socket_write_yielding, write_yielding, WriteError,
 };
 pub(crate) use wait::{
-    wait_guarded, wait_guarded_level, wait_ready, wait_ready_level, wait_ready_unguarded,
+    wait_guarded_active, wait_guarded_level, wait_ready, wait_ready_level, wait_ready_unguarded,
 };
 #[cfg(any(
     not(any(

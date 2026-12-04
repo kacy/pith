@@ -26,7 +26,7 @@ from checker_modules import module_generic_target_name, module_default_alias, mo
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_decl, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
-from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, check_guarded_field, locked_path_text, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, require_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -2764,6 +2764,12 @@ fn find_tail_match_node(idx: Int) -> Int:
         return find_tail_match_node(n.children[n.children.len() - 1])
     return -1
 
+fn module_guard_key(name: String) -> String:
+    d := lookup_binding_decl_node(current_scope, name)
+    if d >= 0:
+        return "#" + d.to_string()
+    return name
+
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
 fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
@@ -2780,7 +2786,10 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                     t := c_check_expr(p, scope_id)
                     if is_error_type(t) == false and not is_mutex_or_mutex_list(t):
                         report_error_at(p, "E272", "holding needs a Mutex or a List[Mutex], got " + get_type_name(t))
-                    held.push(text)
+                    reassigned := locked_body_reassigns(body_idx, text, locked_path_names(p))
+                    if reassigned != "":
+                        report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value under a different name instead of shadowing '" + reassigned + "'")
+                    held.push(locked_path_key(p))
     restore_locked_paths(held)
     expected := get_scope_return_type(scope_id)
     saved_tail_node := checking_tail_match_node
@@ -3047,6 +3056,7 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
                 if pname == root and pi < args.len():
                     source = args[pi]
         mut path := need
+        mut key := module_guard_key(root) + need.substring(cut, need.len())
         # an argument is wrapped in an "arg" node, a named one included
         if source >= 0 and get_node(source).kind == "arg" and get_node(source).children.len() > 0:
             source = get_node(source).children[0]
@@ -3056,7 +3066,8 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
                 report_error_with_fix_at(call_idx, "E271", "'" + decl.value + "' is holding " + need + ", and the checker can only match that lock through a variable, self or a field path", "bind the value to a name first")
                 continue
             path = src + need.substring(cut, need.len())
-        require_held(call_idx, "'" + decl.value + "' must be called holding " + path, path, scope_id)
+            key = locked_path_key(source) + need.substring(cut, need.len())
+        require_held_key(call_idx, "'" + decl.value + "' must be called holding " + path, path, key, scope_id)
 
 # `locked m: body` lowers to `m.lock()`, the body, and `m.unlock()` at every
 # exit, so the mutex expression is evaluated again at each exit. it must be a
@@ -3080,7 +3091,8 @@ fn check_locked_statement(node: Node, scope_id: Int):
     if get_type_name(mutex_type) != "Mutex":
         report_error_at(mutex_idx, "E272", "locked needs a Mutex, got " + get_type_name(mutex_type))
         return
-    if locked_paths_contains(path):
+    key := locked_path_key(mutex_idx)
+    if locked_paths_contains(key):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
         return
     body_idx := node.children[3]
@@ -3091,7 +3103,7 @@ fn check_locked_statement(node: Node, scope_id: Int):
         return
     c_check_expr(node.children[1], scope_id)
     c_check_expr(node.children[2], scope_id)
-    push_locked_path(path)
+    push_locked_path(key)
     check_block_statement(get_node(body_idx), create_scope(scope_id))
     pop_locked_path()
 
@@ -5429,7 +5441,7 @@ fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope
     if decl.kind == "binding":
         guard := guard_of_value(decl.value)
         if guard != "":
-            require_held(node_idx, "'" + name + "' is guarded by " + guard, guard, scope_id)
+            require_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, module_guard_key(guard), scope_id)
     elif name != "self" and node_idx != checking_direct_callee_idx and fn_decl_has_holding(decl_idx):
         report_error_with_fix_at(node_idx, "E271", "'" + name + "' declares holding and cannot be used as a function value", "call '" + name + "' directly while holding its lock, or wrap the call in a closure that locks it")
 

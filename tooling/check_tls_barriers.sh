@@ -73,6 +73,7 @@ pith_runtime::failure::set_thread_frame
 pith_runtime::failure::set_thread_last_backtrace
 pith_runtime::failure::get_thread_last_backtrace
 pith_runtime::failure::clear_thread_last_backtrace
+pith_runtime::fdio::wait::thread_wake_pipe
 std::sys::thread_local
 std::sync::once
 std::thread

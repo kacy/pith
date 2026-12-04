@@ -97,7 +97,25 @@ pub struct SymtabDesc {
     pub strs_len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct SymIndexEntry {
+    func_addr: usize,
+    end_addr: usize,
+    sym_idx: usize,
+}
+
+/// Startup-built sorted PC index over [`SymtabDesc::syms`] so stack capture
+/// rejects non-Pith PCs in O(1) (`[min_pc, max_pc)`) and resolves Pith PCs in
+/// O(log N) with zero locks and zero heap allocations (async-signal-safe).
+struct SymIndex {
+    desc_ptr: *const SymtabDesc,
+    min_pc: usize,
+    max_pc: usize,
+    entries: Box<[SymIndexEntry]>,
+}
+
 static SYMTAB_DESC: AtomicPtr<SymtabDesc> = AtomicPtr::new(std::ptr::null_mut());
+static SYMTAB_INDEX: AtomicPtr<SymIndex> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Register the compiled program's static symbol/line table descriptor.
 ///
@@ -106,7 +124,52 @@ static SYMTAB_DESC: AtomicPtr<SymtabDesc> = AtomicPtr::new(std::ptr::null_mut())
 /// whose table pointers and lengths remain valid for the life of the process.
 #[no_mangle]
 pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
-    SYMTAB_DESC.store(desc as *mut SymtabDesc, Ordering::Release);
+    let ptr = desc as *mut SymtabDesc;
+    SYMTAB_DESC.store(ptr, Ordering::Release);
+    if ptr.is_null() {
+        SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
+        return;
+    }
+    // SAFETY: caller guarantees `ptr` points to a static/process-lifetime `SymtabDesc`.
+    let d = unsafe { &*ptr };
+    if d.syms.is_null() || d.syms_len == 0 {
+        SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
+        return;
+    }
+    // SAFETY: `d.syms` is a valid static slice of `d.syms_len` entries.
+    let syms = unsafe { std::slice::from_raw_parts(d.syms, d.syms_len) };
+    let mut entries = Vec::with_capacity(syms.len());
+    let mut min_pc = usize::MAX;
+    let mut max_pc = 0usize;
+    for (sym_idx, entry) in syms.iter().enumerate() {
+        if entry.code_len == 0 {
+            continue;
+        }
+        let Some(end_addr) = entry.func_addr.checked_add(entry.code_len as usize) else {
+            continue;
+        };
+        if entry.func_addr < min_pc {
+            min_pc = entry.func_addr;
+        }
+        if end_addr > max_pc {
+            max_pc = end_addr;
+        }
+        entries.push(SymIndexEntry {
+            func_addr: entry.func_addr,
+            end_addr,
+            sym_idx,
+        });
+    }
+    entries.sort_unstable_by_key(|e| e.func_addr);
+    let idx = Box::new(SymIndex {
+        desc_ptr: ptr as *const SymtabDesc,
+        min_pc,
+        max_pc,
+        entries: entries.into_boxed_slice(),
+    });
+    // Published once at startup and kept for process lifetime so concurrent
+    // signal handlers can read it lock-free without reclamation races.
+    SYMTAB_INDEX.store(Box::into_raw(idx), Ordering::Release);
 }
 
 /// Parse `PITH_BACKTRACE` once during pre-main switch settlement.
@@ -319,8 +382,7 @@ pub(crate) fn capture_frames(
         return trace;
     }
 
-    let mut known_pith = [0usize; 4];
-    let mut known_next = 0usize;
+    let mut known_pith = [0usize; 64];
     let mut last_raw_pc = 0usize;
 
     if let Some(pc) = initial_pc {
@@ -364,14 +426,12 @@ pub(crate) fn capture_frames(
             if ret_pc == last_raw_pc {
                 record_pith_pc(&mut trace, ret_pc);
             } else {
-                let is_pith = known_pith.contains(&ret_pc)
+                let slot_idx = (ret_pc >> 4) & (known_pith.len() - 1);
+                let is_pith = known_pith[slot_idx] == ret_pc
                     || find_sym_entry(desc, ret_pc, true).is_some();
                 if is_pith {
                     last_raw_pc = ret_pc;
-                    if !known_pith.contains(&ret_pc) {
-                        known_pith[known_next] = ret_pc;
-                        known_next = (known_next + 1) % known_pith.len();
-                    }
+                    known_pith[slot_idx] = ret_pc;
                     record_pith_pc(&mut trace, ret_pc);
                 }
             }
@@ -427,6 +487,28 @@ fn find_sym_entry(desc: &SymtabDesc, pc: usize, is_return_addr: bool) -> Option<
     }
     // SAFETY: `desc.syms` is a static array of `desc.syms_len` `SymEntry` values.
     let syms = unsafe { std::slice::from_raw_parts(desc.syms, desc.syms_len) };
+
+    let idx_ptr = SYMTAB_INDEX.load(Ordering::Acquire);
+    if !idx_ptr.is_null() {
+        // SAFETY: published with Release in `pith_register_symtab` and kept for
+        // the lifetime of the process.
+        let idx = unsafe { &*idx_ptr };
+        if std::ptr::eq(idx.desc_ptr, desc as *const SymtabDesc) {
+            if lookup_pc < idx.min_pc || lookup_pc >= idx.max_pc || idx.entries.is_empty() {
+                return None;
+            }
+            let pos = idx.entries.partition_point(|e| e.func_addr <= lookup_pc);
+            if pos == 0 {
+                return None;
+            }
+            let cand = idx.entries[pos - 1];
+            if lookup_pc < cand.end_addr {
+                return syms.get(cand.sym_idx);
+            }
+            return None;
+        }
+    }
+
     for entry in syms {
         if entry.code_len == 0 {
             continue;
@@ -885,5 +967,102 @@ mod tests {
         assert!(mutual.omitted > 100);
         let last_tail_idx = (mutual.tail_pos + mutual.tail_len - 1) % mutual.tail_len;
         assert_eq!(mutual.tail_pcs[last_tail_idx], 0x1010);
+    }
+
+    #[test]
+    fn symtab_index_binary_search_resolves_unsorted_symbols_and_rejects_gaps() {
+        static STRS: &[u8] = b"alpha\0beta\0gamma\0delta\0test.pith";
+        static FILES: [FileEntry; 1] = [FileEntry {
+            path_off: 23,
+            path_len: 9,
+        }];
+        // Deliberately unsorted func_addr order, plus a zero-length entry.
+        static SYMS: [SymEntry; 5] = [
+            SymEntry {
+                func_addr: 0x5000,
+                code_len: 0x30,
+                name_off: 17,
+                name_len: 5,
+                def_loc: pack_loc(1, 40),
+                line_start: 0,
+                line_count: 0,
+            },
+            SymEntry {
+                func_addr: 0x2000,
+                code_len: 0x20,
+                name_off: 0,
+                name_len: 5,
+                def_loc: pack_loc(1, 10),
+                line_start: 0,
+                line_count: 0,
+            },
+            SymEntry {
+                func_addr: 0x3000,
+                code_len: 0,
+                name_off: 6,
+                name_len: 4,
+                def_loc: pack_loc(1, 20),
+                line_start: 0,
+                line_count: 0,
+            },
+            SymEntry {
+                func_addr: 0x4000,
+                code_len: 0x40,
+                name_off: 11,
+                name_len: 5,
+                def_loc: pack_loc(1, 30),
+                line_start: 0,
+                line_count: 0,
+            },
+            SymEntry {
+                func_addr: 0x2100,
+                code_len: 0x10,
+                name_off: 6,
+                name_len: 4,
+                def_loc: pack_loc(1, 25),
+                line_start: 0,
+                line_count: 0,
+            },
+        ];
+        let desc = SymtabDesc {
+            syms: SYMS.as_ptr(),
+            syms_len: SYMS.len(),
+            lines: std::ptr::null(),
+            lines_len: 0,
+            files: FILES.as_ptr(),
+            files_len: FILES.len(),
+            strs: STRS.as_ptr(),
+            strs_len: STRS.len(),
+        };
+
+        let prev_symtab = SYMTAB_DESC.load(Ordering::Acquire);
+        let prev_index = SYMTAB_INDEX.load(Ordering::Acquire);
+        unsafe {
+            pith_register_symtab(&desc as *const SymtabDesc as i64);
+        }
+        let installed_idx = SYMTAB_INDEX.load(Ordering::Acquire);
+        assert!(!installed_idx.is_null(), "expected sorted SymIndex to be installed");
+
+        let a = resolve_pc_in(&desc, 0x2010, true).expect("alpha");
+        assert_eq!(a.name, b"alpha");
+        let b = resolve_pc_in(&desc, 0x2108, true).expect("beta");
+        assert_eq!(b.name, b"beta");
+        let g = resolve_pc_in(&desc, 0x4040, true).expect("gamma end");
+        assert_eq!(g.name, b"gamma");
+        let d = resolve_pc_in(&desc, 0x5000, false).expect("delta start");
+        assert_eq!(d.name, b"delta");
+
+        // Out-of-range and gap PCs must return None via O(1)/O(log N) reject.
+        assert!(resolve_pc_in(&desc, 0x1fff, false).is_none());
+        assert!(resolve_pc_in(&desc, 0x2050, false).is_none());
+        assert!(resolve_pc_in(&desc, 0x3000, false).is_none());
+        assert!(resolve_pc_in(&desc, 0x5030, false).is_none());
+
+        // Restore previous globals so other tests in the process are unaffected.
+        SYMTAB_DESC.store(prev_symtab, Ordering::Release);
+        SYMTAB_INDEX.store(prev_index, Ordering::Release);
+        unsafe {
+            drop(Box::from_raw(installed_idx));
+        }
     }
 }

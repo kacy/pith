@@ -1,0 +1,34 @@
+# Regression test for C-8: locked/holding path identity and shadowing checks.
+# 1. `if let box = ...` inside `locked box.mu:` must be rejected (E272).
+# 2. `for box in ...` inside `locked box.mu:` must be rejected (E272).
+# 3. Shadowing inside a `holding box.mu` body must be rejected (E272).
+# 4. A local Mutex with the same name as a module `guard mu:` must not satisfy E271.
+
+guard mu:
+    mut global_val: Int := 0
+
+struct Box:
+    mu: Mutex
+    guard mu:
+        mut val: Int
+
+fn bad_holding(box: Box, other: Box) holding box.mu:
+    if true:
+        box := other
+        box.val = 1
+
+fn main():
+    b1 := Box(Mutex(), 1)
+    b2 := Box(Mutex(), 2)
+    opt: Box? := b2
+    locked b1.mu:
+        if let b1 = opt:
+            b1.val = 10
+    others: List[Box] := [b2]
+    locked b1.mu:
+        for b1 in others:
+            b1.val = 20
+    mu := Mutex()
+    locked mu:
+        global_val = 99
+    bad_holding(b1, b2)

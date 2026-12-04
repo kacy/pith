@@ -1885,3 +1885,90 @@ fn retained_loop_borrow_returned_after_container_release_is_safe() {
     let problems = crate::count_check::check_loop_borrows(&lines);
     assert!(problems.is_empty(), "expected retained early return to be safe, got: {problems:?}");
 }
+
+#[test]
+fn loop_borrows_catches_main_module_dtor_interface_release_and_rcall_kind() {
+    // 1. Main-module destructor `__dtor_Item` (without module prefix) mutating a global
+    //    must be recognized when an `Item` local is released mid-loop.
+    let main_dtor_ir = "
+        struct Item 1
+        func __dtor_Item 1 void
+        param p word
+        load 1 __g_xs
+        iconst 2 1
+        call 3 pith_list_push_int void 2 1 2
+        ret
+        endfunc
+        func bad_main_dtor 0 void
+        mark kind __for_idx_1 int
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_v string
+        mark borrow __loopvar_1_v __for_iter_1
+        mark kind tmp Item
+        iconst 10 0
+        funcref 11 __dtor_Item
+        call 12 pith_struct_set_dtor void 2 10 11
+        load 1 __g_xs
+        store __for_iter_1 1
+        iconst 2 0
+        store __for_idx_1 2
+        label L0
+        load 3 __for_idx_1
+        load 4 __for_iter_1
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_1_v 5
+        load 6 tmp
+        call 7 pith_struct_release void 1 6
+        load 8 __loopvar_1_v
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = main_dtor_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        !problems.is_empty(),
+        "expected main-module __dtor_Item release mid-loop to be flagged"
+    );
+
+    // 2. Interface value (type absent from `struct` declarations) released when any
+    //    writing dtor exists must be treated conservatively as writing.
+    let iface_ir = "
+        struct Item 1
+        func __dtor_Item 1 void
+        param p word
+        load 1 __g_xs
+        iconst 2 1
+        call 3 pith_list_push_int void 2 1 2
+        ret
+        endfunc
+        func bad_iface_drop 0 void
+        mark kind __for_idx_1 int
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_v string
+        mark borrow __loopvar_1_v __for_iter_1
+        mark kind iface_val MyIface
+        iconst 10 0
+        funcref 11 __dtor_Item
+        call 12 pith_struct_set_dtor void 2 10 11
+        load 1 __g_xs
+        store __for_iter_1 1
+        iconst 2 0
+        store __for_idx_1 2
+        label L0
+        load 3 __for_idx_1
+        load 4 __for_iter_1
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_1_v 5
+        load 6 iface_val
+        call 7 pith_struct_release void 1 6
+        load 8 __loopvar_1_v
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = iface_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        !problems.is_empty(),
+        "expected interface-typed release mid-loop to be flagged when a writing dtor exists"
+    );
+}

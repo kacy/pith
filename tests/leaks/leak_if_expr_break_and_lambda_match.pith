@@ -1,0 +1,37 @@
+# Leak regression for C-3 (if-let expression with diverging break branch yielding
+# owned String/List from a tuple shell) and C-4 (arrow/block lambda ending in
+# bare tail match returning T! and heap String/List).
+import leakprobe as probe
+
+fn make_pair(i: Int, k: Int) -> (String, List[Int])?:
+    if k == 3:
+        return none
+    return ("item-" + i.to_string() + "-" + k.to_string(), [i, k, i + k])
+
+fn churn_round(i: Int):
+    mut total := 0
+    for k in 0..4:
+        s := if let p = make_pair(i, k): p.0 else: break
+        xs := if let p = make_pair(i, k): p.1 else: break
+        total = total + s.len() + xs.len()
+
+    res_arrow: fn(Int) -> String! := fn(v: Int) -> String! => match v % 2:
+        0 => "ok-" + v.to_string()
+        _ => "odd-" + v.to_string()
+    list_arrow := fn(v: Int) -> List[Int] => match v % 2:
+        0 => [v, v + 1]
+        _ => [v + 2, v + 3, v + 4]
+    a := res_arrow(i) catch ""
+    b := list_arrow(i)
+    total = total + a.len() + b.len()
+    if total == 0:
+        print("impossible")
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    while i < n:
+        churn_round(i)
+        i = i + 1
+    kb := probe.peak_kb()
+    print("{kb}")

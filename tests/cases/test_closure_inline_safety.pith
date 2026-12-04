@@ -1,0 +1,44 @@
+# Regression tests for Cranelift closure_opt safety fixes:
+# - C-1: inlined closure locals colliding with declared function / struct names
+# - C-2: inlined closure inner calls shadowed by caller local variables
+# - H-1: closures returning Float or String preserve ABI register class & RC
+
+struct BoxVal:
+    v: Int
+
+fn target(x: Int) -> Int:
+    return x + 100
+
+fn helper(x: Int) -> Int:
+    return x * 3
+
+fn test_local_collision_with_func_and_struct() -> Int:
+    # Local inside closure matches function name `target` and struct name `BoxVal`.
+    f := fn(x: Int) -> Int:
+        target := x + 1
+        BoxVal := target + 2
+        return BoxVal
+    return f(10)
+
+fn make_helper_caller() -> fn(Int) -> Int:
+    return fn(x: Int) -> Int => helper(x)
+
+fn test_inner_call_shadowed_by_caller_local() -> Int:
+    helper := 999
+    f := make_helper_caller()
+    return f(7) + helper
+
+fn test_float_and_string_closures() -> String:
+    add_f := fn(x: Float) -> Float => x + 1.5
+    tag_s := fn(s: String) -> String => "ok:" + s
+    fv := add_f(2.0)
+    sv := tag_s("pith")
+    return sv + ":" + fv.to_string()
+
+fn main():
+    b := BoxVal(1)
+    print(b.v.to_string())
+    print(target(1).to_string())
+    print(test_local_collision_with_func_and_struct().to_string())
+    print(test_inner_call_shadowed_by_caller_local().to_string())
+    print(test_float_and_string_closures())

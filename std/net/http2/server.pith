@@ -1169,9 +1169,10 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
             server.forget(stream_id)
         return
     response := http.call_isolated(server.handlers.handler, result.ok, http.handler_failed_response)
-    if http.response_is_streaming():
+    if http.response_is_streaming_for(response):
         send_streamed_response(server, stream_id, result.ok, response)
         return
+    http.clear_pending_response_hooks()
     # flatten the response to plain header fields here, in the handler task, so no
     # Map crosses to the writer. the Outbound is built inline at the send site (a
     # by-value struct moved into a constructor inside a helper loses its heap

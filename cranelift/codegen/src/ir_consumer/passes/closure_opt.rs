@@ -45,6 +45,13 @@ struct InlineClosureCallee {
     ret_reg: usize,
     /// Number of times each numeric register is defined inside `insts`.
     reg_defs: HashMap<usize, usize>,
+    /// Variable names written via `store` inside the callee (used so a local
+    /// whose name matches a struct declaration is still renamed on `load`).
+    written_vars: HashSet<String>,
+    /// Every `call` / `rcall` target name invoked inside `insts`. Inlining is
+    /// skipped if any caller local/param shadows one of these targets, because
+    /// `lower_call` resolves `named_vars` ahead of `declared_funcs`/`runtime_funcs`.
+    called_targets: Vec<String>,
 }
 
 /// Module-wide analysis results built once in Pass 1.5 and reused for every
@@ -194,12 +201,8 @@ pub(in crate::ir_consumer) fn optimize_closures(
 
     // Step 1: Inline closure factories & higher-order combinators.
     if !ctx.inline_callees.is_empty() {
-        let cur: Vec<&str> = match &owned {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body.to_vec(),
-        };
         if let Some(inlined) = inline_closure_calls(
-            &cur,
+            body,
             func_name,
             param_names,
             ctx,
@@ -213,14 +216,19 @@ pub(in crate::ir_consumer) fn optimize_closures(
 
     // Step 2: Promote non-escaping uncounted `closure_ref` -> `closure_stack`.
     {
-        let cur: Vec<&str> = match &owned {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body.to_vec(),
+        let has_ref = match &owned {
+            Some(lines) => lines.iter().any(|l| l.trim_start().starts_with("closure_ref ")),
+            None => body.iter().any(|l| l.trim_start().starts_with("closure_ref ")),
         };
-        if cur.iter().any(|l| l.trim_start().starts_with("closure_ref ")) {
-            if let Some(promoted) =
-                promote_nonescaping_closures(&cur, param_names, ctx, global_data)
-            {
+        if has_ref {
+            let promoted = match &owned {
+                Some(lines) => {
+                    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    promote_nonescaping_closures(&refs, param_names, ctx, global_data)
+                }
+                None => promote_nonescaping_closures(body, param_names, ctx, global_data),
+            };
+            if let Some(promoted) = promoted {
                 owned = Some(promoted);
             }
         }
@@ -228,14 +236,21 @@ pub(in crate::ir_consumer) fn optimize_closures(
 
     // Step 3: Devirtualize provably monomorphic non-null `callc` -> direct `call`.
     {
-        let cur: Vec<&str> = match &owned {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body.to_vec(),
+        let has_callc = match &owned {
+            Some(lines) => lines.iter().any(|l| l.trim_start().starts_with("callc ")),
+            None => body.iter().any(|l| l.trim_start().starts_with("callc ")),
         };
-        if cur.iter().any(|l| l.trim_start().starts_with("callc ")) {
-            if let Some(devirt) =
-                devirtualize_known_callc(&cur, param_names, ctx, declared_funcs, global_data)
-            {
+        if has_callc {
+            let devirt = match &owned {
+                Some(lines) => {
+                    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    devirtualize_known_callc(&refs, param_names, ctx, declared_funcs, global_data)
+                }
+                None => {
+                    devirtualize_known_callc(body, param_names, ctx, declared_funcs, global_data)
+                }
+            };
+            if let Some(devirt) = devirt {
                 owned = Some(devirt);
             }
         }
@@ -245,20 +260,39 @@ pub(in crate::ir_consumer) fn optimize_closures(
     // a local `closure_stack`, then forward their captures and eliminate the
     // dead `closure_stack` so `nonneg` and Cranelift CSE see the raw arithmetic.
     if !ctx.inline_lambdas.is_empty() {
-        let cur: Vec<&str> = match &owned {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body.to_vec(),
+        let has_stack = match &owned {
+            Some(lines) => lines
+                .iter()
+                .any(|l| l.trim_start().starts_with("closure_stack ")),
+            None => body
+                .iter()
+                .any(|l| l.trim_start().starts_with("closure_stack ")),
         };
-        if cur.iter().any(|l| l.trim_start().starts_with("closure_stack ")) {
-            if let Some(inlined) = inline_stack_lambda_calls(
-                &cur,
-                func_name,
-                param_names,
-                ctx,
-                declared_funcs,
-                global_data,
-                struct_names,
-            ) {
+        if has_stack {
+            let inlined = match &owned {
+                Some(lines) => {
+                    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    inline_stack_lambda_calls(
+                        &refs,
+                        func_name,
+                        param_names,
+                        ctx,
+                        declared_funcs,
+                        global_data,
+                        struct_names,
+                    )
+                }
+                None => inline_stack_lambda_calls(
+                    body,
+                    func_name,
+                    param_names,
+                    ctx,
+                    declared_funcs,
+                    global_data,
+                    struct_names,
+                ),
+            };
+            if let Some(inlined) = inlined {
                 owned = Some(inlined);
             }
         }
@@ -267,12 +301,23 @@ pub(in crate::ir_consumer) fn optimize_closures(
     // Step 5: Forward captures and remove dead `closure_stack` slots whose
     // calls have all been inlined.
     {
-        let cur: Vec<&str> = match &owned {
-            Some(lines) => lines.iter().map(String::as_str).collect(),
-            None => body.to_vec(),
+        let has_stack = match &owned {
+            Some(lines) => lines
+                .iter()
+                .any(|l| l.trim_start().starts_with("closure_stack ")),
+            None => body
+                .iter()
+                .any(|l| l.trim_start().starts_with("closure_stack ")),
         };
-        if cur.iter().any(|l| l.trim_start().starts_with("closure_stack ")) {
-            if let Some(elided) = forward_and_elim_stack_closures(&cur, param_names, global_data) {
+        if has_stack {
+            let elided = match &owned {
+                Some(lines) => {
+                    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    forward_and_elim_stack_closures(&refs, param_names, global_data)
+                }
+                None => forward_and_elim_stack_closures(body, param_names, global_data),
+            };
+            if let Some(elided) = elided {
                 owned = Some(elided);
             }
         }
@@ -386,6 +431,9 @@ fn is_env_only_lambda(f: &IrFunction<'_>) -> bool {
     let Some(closure_param) = f.params.first().map(String::as_str) else {
         return false;
     };
+    if closure_param != "__closure" {
+        return false;
+    }
     let mut env_regs: HashSet<usize> = HashSet::new();
     env_regs.insert(0);
 
@@ -481,6 +529,8 @@ fn analyze_inline_candidate(
         || f.name.starts_with(INIT_GLOBALS_PREFIX)
         || f.name.contains(CC_REGISTER_TRACERS)
         || !is_single_i64_retkind(f.retkind)
+        || f.retkind == "float"
+        || f.retkind == "string"
     {
         return None;
     }
@@ -488,8 +538,59 @@ fn analyze_inline_candidate(
     if f.param_kinds.iter().any(|k| k == "float") {
         return None;
     }
+    // Zero-allocation pre-scan: bail out before allocating any `Vec<String>` or
+    // `HashMap` on non-straight-line, oversized, or closure-irrelevant functions.
+    {
+        let is_lambda = f.params.first().map(String::as_str) == Some("__closure");
+        let mut count = 0usize;
+        let mut saw_ret = false;
+        let mut maybe_relevant = is_lambda;
+        for &raw_line in &f.body {
+            let mut it = raw_line.split_whitespace();
+            let Some(op) = it.next() else { continue };
+            if is_comment_or_meta(op) {
+                continue;
+            }
+            if saw_ret {
+                if op == "iconst" || op == "ret" {
+                    continue;
+                }
+                return None;
+            }
+            match op {
+                "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul"
+                | "fdiv" => return None,
+                "ret" => {
+                    saw_ret = true;
+                    continue;
+                }
+                "closure_ref" | "closure_stack" | "callc" => {
+                    maybe_relevant = true;
+                }
+                "call" => {
+                    let _dst = it.next();
+                    if let Some(target) = it.next() {
+                        if target == f.name {
+                            return None;
+                        }
+                        if !maybe_relevant && declared_funcs.contains_key(target) {
+                            maybe_relevant = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            count += 1;
+            if count > MAX_INLINE_BODY_INSTS {
+                return None;
+            }
+        }
+        if !saw_ret || !maybe_relevant {
+            return None;
+        }
+    }
     let param_set: HashSet<&str> = f.params.iter().map(String::as_str).collect();
-    // Skip if any param duplicates another or shadows a global/struct/func.
+    // Skip if any param duplicates another or shadows a global/struct.
     if param_set.len() != f.params.len() {
         return None;
     }
@@ -503,6 +604,7 @@ fn analyze_inline_candidate(
     let mut ret_reg: Option<usize> = None;
     let mut has_closure_op = false;
     let mut called_user_fns: Vec<String> = Vec::new();
+    let mut called_targets: Vec<String> = Vec::new();
     let mut written_vars: HashSet<&str> = HashSet::new();
     let mut local_vars: HashSet<&str> = HashSet::new();
 
@@ -554,6 +656,20 @@ fn analyze_inline_candidate(
                 // Legacy local-slot call through parameter.
                 return None;
             }
+            if !called_targets.iter().any(|t| t == target) {
+                called_targets.push(target.to_string());
+            }
+            if declared_funcs.contains_key(target) {
+                called_user_fns.push(target.to_string());
+            }
+        } else if parts[0] == "rcall" && parts.len() >= 6 {
+            let target = parts[3];
+            if target == f.name || param_set.contains(target) {
+                return None;
+            }
+            if !called_targets.iter().any(|t| t == target) {
+                called_targets.push(target.to_string());
+            }
             if declared_funcs.contains_key(target) {
                 called_user_fns.push(target.to_string());
             }
@@ -566,10 +682,15 @@ fn analyze_inline_candidate(
 
     let ret_reg = ret_reg?;
 
-    // Reject if any `call` targets a local variable (legacy local closure call).
+    // Reject if any `call` or `rcall` targets a local variable (legacy local closure call).
     for parts in &insts {
         if parts[0] == "call" && parts.len() >= 5 {
             let target = parts[2].as_str();
+            if local_vars.contains(target) && !declared_funcs.contains_key(target) {
+                return None;
+            }
+        } else if parts[0] == "rcall" && parts.len() >= 6 {
+            let target = parts[3].as_str();
             if local_vars.contains(target) && !declared_funcs.contains_key(target) {
                 return None;
             }
@@ -607,6 +728,8 @@ fn analyze_inline_candidate(
         }
     }
 
+    let written_vars_owned: HashSet<String> = written_vars.into_iter().map(str::to_string).collect();
+
     Some((
         InlineClosureCallee {
             params: f.params.clone(),
@@ -614,6 +737,8 @@ fn analyze_inline_candidate(
             insts,
             ret_reg,
             reg_defs,
+            written_vars: written_vars_owned,
+            called_targets,
         },
         has_closure_op,
         called_user_fns,
@@ -630,12 +755,29 @@ fn inline_closure_calls(
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
+    // Zero-allocation fast pre-scan: skip cloning/tokenizing the 99%+ of
+    // functions that never call any candidate in `ctx.inline_callees`.
+    let has_candidate_call = body.iter().any(|line| {
+        let mut it = line.split_whitespace();
+        if it.next() != Some("call") {
+            return false;
+        }
+        let _dst = it.next();
+        match it.next() {
+            Some(target) => target != func_name && ctx.inline_callees.contains_key(target),
+            None => false,
+        }
+    });
+    if !has_candidate_call {
+        return None;
+    }
+
     let mut lines: Vec<String> = body.iter().map(|s| (*s).to_string()).collect();
     let mut changed_any = false;
     let mut site_counter: usize = 0;
 
     // Collect caller local/param names to prevent accidentally inlining when a
-    // local shadows a function name.
+    // local shadows a function name or an inner call target.
     let mut caller_locals: HashSet<String> = param_names.iter().cloned().collect();
     for line in &lines {
         let mut it = line.split_whitespace();
@@ -661,6 +803,8 @@ fn inline_closure_calls(
                 && parts.len() >= 5
                 && parts[0] == "call"
                 && parts[3] != "void"
+                && parts[3] != "float"
+                && parts[3] != "string"
             {
                 let callee_name = parts[2];
                 if callee_name != func_name
@@ -668,30 +812,36 @@ fn inline_closure_calls(
                     && !global_data.contains_key(callee_name)
                 {
                     if let Some(callee) = ctx.inline_callees.get(callee_name) {
-                        if let (Ok(caller_dst), Ok(nargs)) =
-                            (parts[1].parse::<usize>(), parts[4].parse::<usize>())
+                        if !callee
+                            .called_targets
+                            .iter()
+                            .any(|t| caller_locals.contains(t.as_str()))
                         {
-                            if nargs == callee.params.len() && parts.len() == 5 + nargs {
-                                let call_args: Option<Vec<usize>> = parts[5..5 + nargs]
-                                    .iter()
-                                    .map(|t| t.parse::<usize>().ok())
-                                    .collect();
-                                if let Some(call_args) = call_args {
-                                    expand_inline_callee(
-                                        callee,
-                                        caller_dst,
-                                        &call_args,
-                                        site_counter,
-                                        &mut next_reg,
-                                        declared_funcs,
-                                        global_data,
-                                        struct_names,
-                                        &mut out,
-                                    );
-                                    site_counter += 1;
-                                    round_changed = true;
-                                    changed_any = true;
-                                    continue;
+                            if let (Ok(caller_dst), Ok(nargs)) =
+                                (parts[1].parse::<usize>(), parts[4].parse::<usize>())
+                            {
+                                if nargs == callee.params.len() && parts.len() == 5 + nargs {
+                                    let call_args: Option<Vec<usize>> = parts[5..5 + nargs]
+                                        .iter()
+                                        .map(|t| t.parse::<usize>().ok())
+                                        .collect();
+                                    if let Some(call_args) = call_args {
+                                        expand_inline_callee(
+                                            callee,
+                                            caller_dst,
+                                            &call_args,
+                                            site_counter,
+                                            &mut next_reg,
+                                            declared_funcs,
+                                            global_data,
+                                            struct_names,
+                                            &mut out,
+                                        );
+                                        site_counter += 1;
+                                        round_changed = true;
+                                        changed_any = true;
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -754,17 +904,27 @@ fn expand_inline_callee(
         reg_map.insert(callee.ret_reg, caller_dst);
     }
 
-    let map_var = |name: &str| -> String {
+    let map_store_var = |name: &str| -> String {
+        if global_data.contains_key(name) || name.starts_with("__g_") {
+            name.to_string()
+        } else {
+            format!("__inl_{site}_{name}")
+        }
+    };
+    let map_load_var = |name: &str| -> String {
         if global_data.contains_key(name)
             || name.starts_with("__g_")
-            || declared_funcs.contains_key(name)
-            || struct_names.contains(name)
+            || (struct_names.contains(name)
+                && !callee.written_vars.contains(name)
+                && !param_index.contains_key(name))
         {
             name.to_string()
         } else {
             format!("__inl_{site}_{name}")
         }
     };
+
+    let _ = declared_funcs;
 
     for parts in &callee.insts {
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -785,9 +945,9 @@ fn expand_inline_callee(
         let mut new_parts: Vec<String> = parts.clone();
         // Remap variable names on `load` / `store`.
         if refs[0] == "load" && refs.len() >= 3 {
-            new_parts[2] = map_var(refs[2]);
+            new_parts[2] = map_load_var(refs[2]);
         } else if refs[0] == "store" && refs.len() >= 3 {
-            new_parts[1] = map_var(refs[1]);
+            new_parts[1] = map_store_var(refs[1]);
         }
 
         // Remap register uses FIRST (before allocating fresh defs if any self-ref).
@@ -1641,6 +1801,8 @@ fn inline_stack_lambda_calls(
             && parts.len() >= 6
             && parts[0] == "call"
             && parts[3] != "void"
+            && parts[3] != "float"
+            && parts[3] != "string"
         {
             let callee_name = parts[2];
             if callee_name != func_name
@@ -1648,36 +1810,42 @@ fn inline_stack_lambda_calls(
                 && !global_data.contains_key(callee_name)
             {
                 if let Some(callee) = ctx.inline_lambdas.get(callee_name) {
-                    if let (Ok(caller_dst), Ok(nargs)) =
-                        (parts[1].parse::<usize>(), parts[4].parse::<usize>())
+                    if !callee
+                        .called_targets
+                        .iter()
+                        .any(|t| caller_locals.contains(t.as_str()))
                     {
-                        if nargs == callee.params.len()
-                            && nargs >= 1
-                            && parts.len() == 5 + nargs
-                            && parts[5]
-                                .parse::<usize>()
-                                .ok()
-                                .is_some_and(|cls_r| stack_regs.contains(&cls_r))
+                        if let (Ok(caller_dst), Ok(nargs)) =
+                            (parts[1].parse::<usize>(), parts[4].parse::<usize>())
                         {
-                            let call_args: Option<Vec<usize>> = parts[5..5 + nargs]
-                                .iter()
-                                .map(|t| t.parse::<usize>().ok())
-                                .collect();
-                            if let Some(call_args) = call_args {
-                                expand_inline_callee(
-                                    callee,
-                                    caller_dst,
-                                    &call_args,
-                                    1000 + site_counter,
-                                    &mut next_reg,
-                                    declared_funcs,
-                                    global_data,
-                                    struct_names,
-                                    &mut out,
-                                );
-                                site_counter += 1;
-                                changed = true;
-                                continue;
+                            if nargs == callee.params.len()
+                                && nargs >= 1
+                                && parts.len() == 5 + nargs
+                                && parts[5]
+                                    .parse::<usize>()
+                                    .ok()
+                                    .is_some_and(|cls_r| stack_regs.contains(&cls_r))
+                            {
+                                let call_args: Option<Vec<usize>> = parts[5..5 + nargs]
+                                    .iter()
+                                    .map(|t| t.parse::<usize>().ok())
+                                    .collect();
+                                if let Some(call_args) = call_args {
+                                    expand_inline_callee(
+                                        callee,
+                                        caller_dst,
+                                        &call_args,
+                                        1000 + site_counter,
+                                        &mut next_reg,
+                                        declared_funcs,
+                                        global_data,
+                                        struct_names,
+                                        &mut out,
+                                    );
+                                    site_counter += 1;
+                                    changed = true;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -2252,5 +2420,176 @@ endfunc";
                 "must not delete zero store for conditionally-initialized closure:\n{joined}"
             );
         }
+    }
+
+    #[test]
+    fn inlined_closure_remaps_locals_matching_function_and_struct_names() {
+        let ir = "\
+func target 1 int
+param x word
+load 1 x
+ret 1
+endfunc
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+store target 1
+load 2 target
+store Item 2
+load 3 Item
+ret 3
+endfunc
+func caller 1 int
+param x word
+closure_ref 1 __lambda_0
+store f 1
+load 2 f
+load 3 x
+callc 4 2 int 1 3
+load 5 f
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+        let lines: Vec<&str> = ir.lines().collect();
+        let funcs = super::super::super::ir::ir_functions(&lines);
+        let mut declared: HashMap<String, FuncId> = HashMap::new();
+        for (idx, f) in funcs.iter().enumerate() {
+            declared.insert(f.name.to_string(), FuncId::from_u32(idx as u32));
+        }
+        let globals = HashMap::new();
+        let mut structs = HashSet::new();
+        structs.insert("Item".to_string());
+        let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
+        let caller = funcs.iter().find(|f| f.name == "caller").unwrap();
+        let opt = optimize_closures(
+            &caller.body,
+            caller.name,
+            &caller.params,
+            &ctx,
+            &declared,
+            &globals,
+            &structs,
+        )
+        .expect("expected inlining");
+        let joined = opt.join("\n");
+        assert!(
+            !joined.contains("load 2 target") && !joined.contains("store target "),
+            "local matching function name must be alpha-renamed:\n{joined}"
+        );
+        assert!(
+            !joined.contains("store Item ") && !joined.contains("load 3 Item"),
+            "local matching struct name must be alpha-renamed:\n{joined}"
+        );
+        assert!(joined.contains("__inl_"), "{joined}");
+    }
+
+    #[test]
+    fn refuses_inlining_when_callee_calls_function_shadowed_by_caller_local() {
+        let ir = "\
+func helper 1 int
+param x word
+load 1 x
+ret 1
+endfunc
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+call 2 helper int 1 1
+ret 2
+endfunc
+func caller 1 int
+param x word
+iconst 1 42
+store helper 1
+closure_ref 2 __lambda_0
+store f 2
+load 3 f
+load 4 x
+callc 5 3 int 1 4
+load 6 f
+call 7 pith_closure_release void 1 6
+ret 5
+endfunc";
+        let lines: Vec<&str> = ir.lines().collect();
+        let funcs = super::super::super::ir::ir_functions(&lines);
+        let mut declared: HashMap<String, FuncId> = HashMap::new();
+        for (idx, f) in funcs.iter().enumerate() {
+            declared.insert(f.name.to_string(), FuncId::from_u32(idx as u32));
+        }
+        let globals = HashMap::new();
+        let structs = HashSet::new();
+        let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
+        let caller = funcs.iter().find(|f| f.name == "caller").unwrap();
+        let opt = optimize_closures(
+            &caller.body,
+            caller.name,
+            &caller.params,
+            &ctx,
+            &declared,
+            &globals,
+            &structs,
+        )
+        .expect("expected devirt/stack promotion without inlining");
+        let joined = opt.join("\n");
+        assert!(
+            joined.contains("call 5 __lambda_0 int 2 3 4"),
+            "must NOT inline callee whose inner call `helper` collides with caller local:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn refuses_inlining_float_and_string_returning_closures() {
+        let ir = "\
+func __lambda_f 2 float
+param __closure word
+param x float
+load 1 x
+ret 1
+endfunc
+func __lambda_s 2 string
+param __closure word
+param s word
+load 1 s
+ret 1
+endfunc
+func caller 2 int
+param x float
+param s word
+closure_ref 1 __lambda_f
+store ff 1
+load 2 ff
+load 3 x
+callc 4 2 float 1 3
+load 5 ff
+call 6 pith_closure_release void 1 5
+closure_ref 7 __lambda_s
+store fs 7
+load 8 fs
+load 9 s
+callc 10 8 string 1 9
+load 11 fs
+call 12 pith_closure_release void 1 11
+iconst 13 0
+ret 13
+endfunc";
+        let lines: Vec<&str> = ir.lines().collect();
+        let funcs = super::super::super::ir::ir_functions(&lines);
+        let mut declared: HashMap<String, FuncId> = HashMap::new();
+        for (idx, f) in funcs.iter().enumerate() {
+            declared.insert(f.name.to_string(), FuncId::from_u32(idx as u32));
+        }
+        let globals = HashMap::new();
+        let structs = HashSet::new();
+        let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
+        assert!(
+            !ctx.inline_callees.contains_key("__lambda_f"),
+            "float-returning closure must not be inlined"
+        );
+        assert!(
+            !ctx.inline_callees.contains_key("__lambda_s"),
+            "string-returning closure must not be inlined"
+        );
     }
 }

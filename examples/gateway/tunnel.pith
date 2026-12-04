@@ -206,10 +206,16 @@ fn carry(host: String, port: Int, head: Bytes, timeout_ms: Int, breaker: resilie
         tcp_close(fd)
         return 0
     upstream := io.from_fd(fd)
-    back := spawn pipe(upstream, reply)
+    close_client := http.taken_connection_closer()
+    back := spawn pipe_then_close(upstream, reply, close_client)
     pipe(client, upstream)
     upstream.close()
     await back
+    return 0
+
+fn pipe_then_close(src: io.BytesReader, dst: io.BytesWriter, on_done: fn() -> Int) -> Int:
+    pipe(src, dst)
+    on_done()
     return 0
 
 # copy what `src` reads to `dst` until either one ends or fails.

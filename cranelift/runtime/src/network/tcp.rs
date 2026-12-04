@@ -190,11 +190,17 @@ pub extern "C" fn pith_tcp_accept(server: i64) -> i64 {
     let Some(listener) = socket(server) else {
         return 0;
     };
+    if !listener.is_active() {
+        return 0;
+    }
     let server_fd = listener.fd();
 
     // green mode: accept on the non-blocking listener, yielding on would-block.
     if is_green() {
         loop {
+            if !listener.is_active() {
+                return 0;
+            }
             let fd = accept_raw(server_fd);
             if fd >= 0 {
                 set_nodelay_raw(fd);
@@ -202,7 +208,7 @@ pub extern "C" fn pith_tcp_accept(server: i64) -> i64 {
             }
             let err = fdio::errno();
             if fdio::is_would_block(err) {
-                if fdio::wait_guarded(&listener, true, -1) != 1 {
+                if fdio::wait_guarded_active(&listener, true, -1) != 1 {
                     return 0;
                 }
                 continue;
@@ -212,6 +218,10 @@ pub extern "C" fn pith_tcp_accept(server: i64) -> i64 {
             }
             return 0;
         }
+    }
+
+    if fdio::wait_guarded_active(&listener, true, -1) != 1 {
+        return 0;
     }
 
     use std::net::TcpListener;

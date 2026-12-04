@@ -858,8 +858,10 @@ fn define_with_inlining(
     {
         let mut ctx = codegen.module.make_context();
         ctx.func = func;
+        let mut did_inline = false;
         if enabled && !bodies.is_empty() && calls_any_inline_candidate(&ctx.func, func_id, &bodies)
         {
+            did_inline = true;
             let gv_len_before = ctx.func.global_values.len();
             let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
             let mut inlined_locs: Vec<(usize, cranelift::codegen::ir::RelSourceLoc)> = Vec::new();
@@ -921,7 +923,9 @@ fn define_with_inlining(
         // left by Cranelift's inliner, eliminate dead header/env stores on
         // non-escaping stack closures/tuples, and hoist loop-invariant list
         // header reads
-        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+        if did_inline {
+            stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+        }
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
         loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;

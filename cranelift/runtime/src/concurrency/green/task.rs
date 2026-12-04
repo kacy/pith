@@ -355,7 +355,7 @@ const OS_IDS_MAX: usize = 128;
 
 #[inline]
 fn is_os_thread_cache_eligible() -> bool {
-    CACHE_OWNER.with(|c| c.get()).is_none() && current_worker().is_none()
+    cache_owner().is_none() && current_worker().is_none()
 }
 
 /// an id for a new task.
@@ -373,7 +373,7 @@ pub(super) fn alloc_id() -> TaskId {
     }
     if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) > 0 {
         let mut extra: Vec<TaskId> = Vec::new();
-        let can_cache = CACHE_OWNER.with(|c| c.get()).is_some() || os_eligible;
+        let can_cache = cache_owner().is_some() || os_eligible;
         let taken = {
             let mut shared = lock_ids();
             let first = shared.pop();

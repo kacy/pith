@@ -2107,16 +2107,33 @@ impl Client:
             return
         locked self.mu:
             self.going_away = true
-        # if an inline request is currently reading the socket, wake it via
-        # transport shutdown and wait for end_inline() before retiring self.conn.
+        # drain any in-flight inline request before retiring self.conn, and
+        # finish the mode transition + close self.ready so no concurrent or
+        # post-close caller entering ensure_threaded() can hang on ready.recv().
+        mut took_promotion := false
         mut wait_inline := false
+        mut wait_promoter := false
         locked self.gate:
             if self.mode == MODE_INLINE:
                 self.mode = MODE_PROMOTING
+                took_promotion = true
                 wait_inline = self.inline_busy
-        if wait_inline:
+            elif self.mode == MODE_PROMOTING:
+                wait_promoter = true
+        if took_promotion:
+            if wait_inline:
+                self.conn.shutdown_transport()
+                self.handoff.recv()
+            locked self.gate:
+                self.mode = MODE_THREADED
+            self.threaded.store(1)
+            self.ready.close()
+        elif wait_promoter:
+            # another caller is promoting and may be waiting for an in-flight
+            # inline call on handoff.recv(); wake the socket and wait for it to
+            # finish draining before retiring self.conn.
             self.conn.shutdown_transport()
-            self.handoff.recv()
+            self.ready.recv()
         # release the reader if it is still parked (client never promoted), so it
         # observes closed and exits instead of parking forever.
         self.promote_gate.close()
@@ -3209,3 +3226,11 @@ test "RST_STREAM closes send-credit channel and SETTINGS_INITIAL_WINDOW_SIZE inc
     assert(handle_frame(client, frames.rst_stream_frame(stream.id, frames.ERROR_CANCEL)!, accums)!)
     assert(not client.await_credit(stream.id))
     stream.finish()
+
+test "closing an inline client does not deadlock subsequent requests":
+    client := client_from_connection(connection_from_frames(bytes.empty()))
+    client.close()
+    res := client.get("localhost", "/")
+    assert(res.is_err)
+    client.ensure_threaded()
+    client.close()

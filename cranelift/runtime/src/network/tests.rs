@@ -103,3 +103,28 @@ fn unix_socket_listen_connect_accept_roundtrip() {
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn tcp_shutdown_wakes_non_green_accept_immediately() {
+    let host = std::ffi::CString::new("127.0.0.1").unwrap();
+    let listener = unsafe { pith_tcp_listen(host.as_ptr(), 0) };
+    assert!(listener > 0, "pith_tcp_listen failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let accepted = pith_tcp_accept(listener);
+        let _ = tx.send(accepted);
+    });
+
+    // Give the accept thread time to block in poll(2).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let shut = pith_tcp_shutdown(listener);
+    assert_eq!(shut, 1, "pith_tcp_shutdown must return 1 on a listening socket");
+
+    let accepted = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("pith_tcp_accept did not wake after pith_tcp_shutdown");
+    assert_eq!(accepted, 0, "accept on a shut-down listener must return 0");
+    handle.join().unwrap();
+    pith_tcp_close(listener);
+}

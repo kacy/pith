@@ -225,7 +225,14 @@ pub extern "C" fn pith_tcp_shutdown(conn: i64) -> i64 {
     // descriptor, so it is safe to call while another task is blocked on the
     // same fd, which is the entire point.
     let rc = unsafe { libc::shutdown(guard.fd(), libc::SHUT_RDWR) };
-    if rc == 0 {
+    let err = if rc == 0 { 0 } else { crate::fdio::errno() };
+    // Always mark the handle shut down and wake any green reactor or non-green
+    // `poll` waiters on this fd. On macOS and BSDs, POSIX `shutdown(2)` fails
+    // with `ENOTCONN` on passive listening sockets without delivering a kqueue
+    // or poll event; marking SHUTDOWN + waking waiters ensures accept loops
+    // exit cleanly during graceful shutdown.
+    crate::fd_handle::mark_shutdown(&guard);
+    if rc == 0 || err == libc::ENOTCONN {
         1
     } else {
         0

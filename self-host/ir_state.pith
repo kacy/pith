@@ -184,6 +184,18 @@ pub mut ir_import_mutable_global_symbols: Map[String, Bool] := {}
 
 ## boxed enum names (enums with at least one payload variant).
 pub mut ir_boxed_enums: Map[String, Bool] := {}
+pub mut ir_generic_decl_tparams: Map[String, String] := {}
+
+## true when `kind` (bare or `struct:<Name>`) names one of `owner`'s own
+## declared generic type parameters rather than a concrete struct in scope.
+pub fn ir_is_decl_tparam(owner: String, kind: String) -> Bool:
+    if kind.len() == 0 or owner.len() == 0:
+        return false
+    raw := if let s = kind.strip_prefix("struct:"): s else: kind
+    if ir_generic_decl_tparams.contains_key(owner):
+        if ir_generic_decl_tparams[owner].contains("," + raw + ","):
+            return true
+    return false
 ## "Enum.Variant" -> comma-joined payload kinds.
 pub mut ir_enum_payload_kinds: Map[String, String] := {}
 ## "Enum" -> comma-joined variant names in declaration order.
@@ -819,6 +831,7 @@ pub fn ir_reset_module_state():
     ir_import_declared_globals = {}
     ir_import_mutable_global_symbols = {}
     ir_boxed_enums = {}
+    ir_generic_decl_tparams = {}
     ir_enum_payload_kinds = {}
     ir_enum_variant_lists = {}
     ir_struct_names = {}

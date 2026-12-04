@@ -9,7 +9,7 @@ from checker import c_get_expr_type, c_is_interface_value_type
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym
+from ir_state import ir_type_aliases, ir_type_alias_nodes, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_methods, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -577,7 +577,7 @@ pub fn ir_enum_needs_dtor(ename: String) -> Bool:
         vkey := ename + "." + variant
         if ir_enum_payload_kinds.contains_key(vkey):
             for pk in ir_enum_payload_kinds[vkey].split(","):
-                if ir_rc_field_kind(pk).len() > 0:
+                if not ir_is_decl_tparam(ename, pk) and ir_rc_field_kind(pk).len() > 0:
                     return true
     return false
 
@@ -598,7 +598,7 @@ pub fn ir_struct_needs_dtor(raw_name: String) -> Bool:
     while i < count:
         fname := ir_struct_field_name_at(sname, i)
         ftype := ir_struct_field_type_name(sname, fname)
-        if ir_rc_field_kind(ftype).len() > 0:
+        if not ir_is_decl_tparam(sname, ftype) and ir_rc_field_kind(ftype).len() > 0:
             needs = true
         i += 1
     if ir_struct_drop_symbol(sname).len() > 0:

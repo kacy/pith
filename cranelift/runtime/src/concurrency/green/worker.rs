@@ -36,7 +36,7 @@ unsafe impl<T: Send> Sync for OwnerOnly<T> {}
 /// test or probe that poses as a worker with `set_current_worker` uses the
 /// shared pools instead of racing the real worker. `f` must not call back in.
 pub(super) fn with_own_cache<R>(f: impl FnOnce(&mut WorkerCache) -> R) -> Option<R> {
-    let w = CACHE_OWNER.with(|c| c.get())?;
+    let w = cache_owner()?;
     // SAFETY: worker `w`'s cache is reached only from worker `w`'s own thread
     // (the one that set `CACHE_OWNER`), and `f` does not re-enter, so this is
     // the only reference.

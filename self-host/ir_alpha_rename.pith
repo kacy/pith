@@ -16,6 +16,7 @@ from ir_state import ir_current_module_path
 from ir_symbols import ir_has_generic_params
 from ir_type_infer import ir_impl_identity_type
 from checker import has_generic_declaration
+from checker_tables import c_has_expr_type, definition_of_contains, definition_of_get
 
 ## undo log recording AST node indices and original names for ir_alpha_undo.
 pub struct IrAlphaUndo:
@@ -299,6 +300,38 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
                 alpha_walk(child, scopes, lambda_used, undo)
         alpha_pop_scope(scopes)
         return
+    if kind == "field_access" or kind == "method_call":
+        # enum variant constructors (`Opt.Nothing`, `Opt[Int].Nothing`,
+        # `Opt[Int].Some(v)`, `mod.Opt[Int].Some(v)`) resolve their receiver
+        # and explicit type arguments in the type namespace, not as local
+        # variables. skip children[0] when the checker resolved this node to
+        # an enum_decl and walk only the runtime payload arguments.
+        if definition_of_contains(idx):
+            def_idx := definition_of_get(idx)
+            if def_idx >= 0 and get_node(def_idx).kind == "enum_decl":
+                mut i := 1
+                while i < node.children.len():
+                    alpha_walk(node.children[i], scopes, used, undo)
+                    i += 1
+                return
+    if kind == "call" and node.children.len() > 0:
+        callee_idx := node.children[0]
+        callee := get_node(callee_idx)
+        # explicit generic calls (`id[S](x)`, `Box[S](...)`, `Channel[S]()`,
+        # `x.m[S](y)`) parse `callee[T...]` as an `index` node without checking
+        # it as a runtime index expression (`c_has_expr_type` is false). skip
+        # the type-argument children so local names like `S` are not renamed.
+        if callee.kind == "index" and not c_has_expr_type(callee_idx):
+            if callee.children.len() > 0:
+                base_idx := callee.children[0]
+                base := get_node(base_idx)
+                if base.kind == "field_access" and base.children.len() > 0 and c_has_expr_type(base.children[0]):
+                    alpha_walk(base.children[0], scopes, used, undo)
+            mut i := 1
+            while i < node.children.len():
+                alpha_walk(node.children[i], scopes, used, undo)
+                i += 1
+            return
     for child in node.children:
         alpha_walk(child, scopes, used, undo)
 
@@ -352,4 +385,11 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
                 mut scopes: List[Map[String, String]] := []
                 mut used: Map[String, Bool] := {}
                 alpha_walk(actual_node.children[actual_node.children.len() - 1], scopes, used, undo)
+        elif actual_node.kind == "threadlocal":
+            for child in actual_node.children:
+                cn := get_node(child)
+                if ir_is_binding_kind(cn.kind) and cn.children.len() > 0:
+                    mut scopes: List[Map[String, String]] := []
+                    mut used: Map[String, Bool] := {}
+                    alpha_walk(cn.children[cn.children.len() - 1], scopes, used, undo)
     return undo

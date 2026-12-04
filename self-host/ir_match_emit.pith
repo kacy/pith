@@ -10,7 +10,7 @@ from ast import Node, get_node, node_kind
 from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
-from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave
+from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave
 from ir_types import ir_rc_kind, ir_struct_base_name, ir_sync_type_hint, ir_checked_type, ir_type_from_tid
 from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg, ir_kinded_code, ir_kinded_rebind
 
@@ -458,10 +458,14 @@ fn ir_variant_pattern_variant_name(variant_key: String) -> String:
     return variant_key
 
 # whether an emission kind is a leftover type-parameter name, not a
-# builtin kind and not a registered struct or enum.
-fn ir_payload_kind_is_unresolved(kind: String) -> Bool:
+# builtin kind and not a registered struct or enum. checks the enclosing
+# enum's own generic type parameters FIRST so an in-scope struct with the
+# same name (e.g. `struct V` alongside `enum Opt[V]`) never shadows `V`.
+fn ir_payload_kind_is_unresolved(ename: String, kind: String) -> Bool:
     if kind.len() == 0 or kind == "unknown":
         return false
+    if ir_is_decl_tparam(ename, kind):
+        return true
     if kind == "int" or kind == "float" or kind == "bool" or kind == "string" or kind == "bytes":
         return false
     if kind == "tuple" or kind == "closure" or kind == "channel" or kind == "task":
@@ -475,6 +479,12 @@ fn ir_payload_kind_is_unresolved(kind: String) -> Bool:
     if ir_struct_names.contains_key(ir_struct_base_name(kind)):
         return false
     return true
+
+fn ir_variant_key_enum_name(variant_key: String) -> String:
+    dot := variant_key.last_index_of(".")
+    if dot > 0:
+        return variant_key.substring(0, dot)
+    return ""
 
 # the concrete payload kinds an enum instance's checked type gives this
 # variant, or an empty list.
@@ -500,9 +510,10 @@ fn ir_variant_kinds_from_tid(tid: Int, variant_name: String) -> List[String]:
 ## concrete declared kind (including an optional payload's "tuple") is
 ## already right and must stay untouched.
 pub fn ir_resolved_variant_kinds_for_tid(tid: Int, variant_key: String, kinds: List[String]) -> List[String]:
+    ename := ir_variant_key_enum_name(variant_key)
     mut needs_instance := false
     for k in kinds:
-        if ir_payload_kind_is_unresolved(k):
+        if ir_payload_kind_is_unresolved(ename, k):
             needs_instance = true
     if needs_instance == false:
         return kinds
@@ -511,7 +522,7 @@ pub fn ir_resolved_variant_kinds_for_tid(tid: Int, variant_key: String, kinds: L
         return kinds
     mut out: List[String] := []
     for k, i in kinds:
-        if ir_payload_kind_is_unresolved(k) and i < concrete.len() and concrete[i].len() > 0:
+        if ir_payload_kind_is_unresolved(ename, k) and i < concrete.len() and concrete[i].len() > 0:
             out.push(concrete[i])
         else:
             out.push(k)

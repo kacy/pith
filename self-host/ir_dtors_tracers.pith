@@ -10,7 +10,7 @@
 from checker import c_get_expr_type, has_generic_declaration, struct_instance_base_name
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs
+from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs
 from ir_types import ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_label, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
@@ -147,7 +147,7 @@ fn ir_enum_needs_tracer(ename: String) -> Bool:
         vkey := ename + "." + variant
         if ir_enum_payload_kinds.contains_key(vkey):
             for pk in ir_enum_payload_kinds[vkey].split(","):
-                if ir_trace_kind_enabled(ir_rc_field_kind(pk)):
+                if not ir_is_decl_tparam(ename, pk) and ir_trace_kind_enabled(ir_rc_field_kind(pk)):
                     return true
     return false
 
@@ -174,7 +174,7 @@ fn ir_struct_needs_tracer(raw_name: String) -> Bool:
         # a weak field is walked too: not by the collector (no strong count,
         # no ownership edge), but by the shared marking, since a task that can
         # read the reference can upgrade it
-        if ir_struct_field_is_weak(sname, fname) or ir_trace_kind_enabled(ir_rc_field_kind(ftype)):
+        if ir_struct_field_is_weak(sname, fname) or (not ir_is_decl_tparam(sname, ftype) and ir_trace_kind_enabled(ir_rc_field_kind(ftype))):
             needs = true
         i += 1
     if needs:
@@ -495,7 +495,10 @@ fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
         if ir_struct_field_is_weak(base, fname):
             parts.push("weak")
         else:
-            declared := ir_rc_field_kind(ir_struct_field_type_name(base, fname))
+            raw_declared := ir_struct_field_type_name(base, fname)
+            mut declared := ""
+            if not ir_is_decl_tparam(base, raw_declared):
+                declared = ir_rc_field_kind(raw_declared)
             if declared.len() > 0:
                 parts.push(declared)
             else:
@@ -592,7 +595,9 @@ pub fn ir_emit_struct_walks(trace: Bool):
         for i in 0..count:
             fname := ir_struct_field_name_at(sname, i)
             ftype := ir_struct_field_type_name(sname, fname)
-            fkind := ir_rc_field_kind(ftype)
+            mut fkind := ""
+            if not ir_is_decl_tparam(sname, ftype):
+                fkind = ir_rc_field_kind(ftype)
             if ir_struct_field_is_weak(sname, fname):
                 fr := ir_reg()
                 ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
@@ -692,7 +697,13 @@ fn ir_declared_variant_kinds(ename: String) -> List[String]:
     for v in ir_enum_variant_lists[ename].split(","):
         vkey := ename + "." + v
         if ir_enum_payload_kinds.contains_key(vkey):
-            out.push(ir_enum_payload_kinds[vkey])
+            mut resolved: List[String] := []
+            for pk in ir_enum_payload_kinds[vkey].split(","):
+                if ir_is_decl_tparam(ename, pk):
+                    resolved.push("unknown")
+                else:
+                    resolved.push(pk)
+            out.push(resolved.join(","))
         else:
             out.push("")
     return out

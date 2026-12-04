@@ -41,57 +41,15 @@ pub fn lint_shared_globals_with_spawn(roots: List[Int], files: List[String], spa
             out.push(Diagnostic("error", "E309", "'" + name + "' is a module global every task can reach, and its field " + field + ", in a program that spawns tasks (" + spawn_at + "); a write frees the value another task may be reading", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop reassigning the field once the value is built"))
     return out
 
-## standalone E309 pass for `pith lint`. scans top-level globals first and only
-## builds ProgramFns / searches for spawns if candidate globals exist.
-pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
-    mut out: List[Diagnostic] := []
-    mut roots: List[Int] := [entry_root]
-    mut files: List[String] := [entry_path]
-    for r in import_roots:
-        roots.push(r)
-        files.push(get_resolved_module_file(r))
-    # the globals the rule could report come first: they are a scan of each
-    # module's top level, and most programs have none, which spares them the
-    # spawn search over every function
-    mut written: List[List[Int]] := []
-    mut reaching: List[List[Int]] := []
-    mut any := false
-    for r in roots:
-        found := written_shared_globals(r, roots)
-        through := globals_reaching_reassigned_fields(r, found)
-        if found.len() > 0 or through.len() > 0:
-            any = true
-        written.push(found)
-        reaching.push(through)
-    if not any or not program_has_spawn(roots):
-        return out
-    fns := build_program_fns(roots)
-    spawn_at := reached_spawn_with_graph(roots, files, fns)
-    return lint_shared_globals_with_spawn(roots, files, spawn_at, written, reaching)
+## whole-program map of global declarations written or replaced after module init,
+## computed once per program and reused across every module in `roots`.
+pub struct ProgramGlobalWrites:
+    pub written: Map[Int, Bool]
+    pub replaced: Map[Int, Bool]
 
-## the module's globals (mut holding a shared buffer or counted value, or
-## non-mut holding a shared buffer) that are neither guarded nor threadlocal
-## and are written after module init anywhere in `all_roots`.
-pub fn written_shared_globals(root_idx: Int, all_roots: List[Int]) -> List[Int]:
-    root := get_node(root_idx)
-    mut reported: List[Int] := []
-    mut candidates: List[Int] := []
-    mut replace_only: Map[Int, Bool] := {}
-    for child in root.children:
-        idx := unwrap_pub(child)
-        node := get_node(idx)
-        # a threadlocal global is wrapped, and is one copy per thread
-        if node.kind == "binding" and not node.value.contains(" guard:"):
-            how := shared_global_kind(node)
-            if node.value.contains(" mut"):
-                if how != "":
-                    candidates.push(idx)
-                    if how == "handle":
-                        replace_only.insert(idx, true)
-            elif how == "buffer" and node.children.len() > 0 and holds_shared_buffer_type(c_get_expr_type(node.children[node.children.len() - 1])):
-                candidates.push(idx)
-    if candidates.len() == 0:
-        return reported
+## scan every module in `all_roots` once to find every global declaration written
+## or replaced after module init.
+pub fn collect_program_global_writes(all_roots: List[Int]) -> ProgramGlobalWrites:
     defs := get_definition_of()
     mut written_decls: Map[Int, Bool] := {}
     mut replaced_decls: Map[Int, Bool] := {}
@@ -105,13 +63,87 @@ pub fn written_shared_globals(root_idx: Int, all_roots: List[Int]) -> List[Int]:
                 collect_lambda_writes(idx, defs, written_decls, replaced_decls)
             else:
                 collect_writes(idx, defs, written_decls, replaced_decls)
-    for idx in candidates:
-        if replace_only.contains_key(idx):
-            if replaced_decls.contains_key(idx):
-                reported.push(idx)
-        elif written_decls.contains_key(idx):
-            reported.push(idx)
+    return ProgramGlobalWrites(written: written_decls, replaced: replaced_decls)
+
+## true when `root_idx` declares at least one candidate unguarded shared global.
+pub fn module_has_shared_global_candidates(root_idx: Int) -> Bool:
+    root := get_node(root_idx)
+    for child in root.children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if node.kind == "binding" and not node.value.contains(" guard:"):
+            how := shared_global_kind(node)
+            if node.value.contains(" mut"):
+                if how != "":
+                    return true
+            elif how == "buffer" and node.children.len() > 0 and holds_shared_buffer_type(c_get_expr_type(node.children[node.children.len() - 1])):
+                return true
+    return false
+
+## standalone E309 pass for `pith lint`. scans top-level globals first and only
+## builds ProgramFns / searches for spawns if candidate globals exist.
+pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
+    mut out: List[Diagnostic] := []
+    mut roots: List[Int] := [entry_root]
+    mut files: List[String] := [entry_path]
+    for r in import_roots:
+        roots.push(r)
+        files.push(get_resolved_module_file(r))
+    # the globals the rule could report come first: they are a scan of each
+    # module's top level, and most programs have none, which spares them the
+    # whole-program write scan and spawn search.
+    mut any_candidates := false
+    for r in roots:
+        if module_has_shared_global_candidates(r):
+            any_candidates = true
+            break
+    mut writes := ProgramGlobalWrites(written: {}, replaced: {})
+    if any_candidates:
+        writes = collect_program_global_writes(roots)
+    mut written: List[List[Int]] := []
+    mut reaching: List[List[Int]] := []
+    mut any := false
+    for r in roots:
+        found := written_shared_globals_with(r, writes)
+        through := globals_reaching_reassigned_fields(r, found)
+        if found.len() > 0 or through.len() > 0:
+            any = true
+        written.push(found)
+        reaching.push(through)
+    if not any or not program_has_spawn(roots):
+        return out
+    fns := build_program_fns(roots)
+    spawn_at := reached_spawn_with_graph(roots, files, fns)
+    return lint_shared_globals_with_spawn(roots, files, spawn_at, written, reaching)
+
+## the module's globals (mut holding a shared buffer or counted value, or
+## non-mut holding a shared buffer) that are neither guarded nor threadlocal
+## and are written after module init according to precomputed `writes`.
+pub fn written_shared_globals_with(root_idx: Int, writes: ProgramGlobalWrites) -> List[Int]:
+    root := get_node(root_idx)
+    mut reported: List[Int] := []
+    for child in root.children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        # a threadlocal global is wrapped, and is one copy per thread
+        if node.kind == "binding" and not node.value.contains(" guard:"):
+            how := shared_global_kind(node)
+            if node.value.contains(" mut"):
+                if how == "handle":
+                    if writes.replaced.contains_key(idx):
+                        reported.push(idx)
+                elif how != "" and writes.written.contains_key(idx):
+                    reported.push(idx)
+            elif how == "buffer" and node.children.len() > 0 and holds_shared_buffer_type(c_get_expr_type(node.children[node.children.len() - 1])):
+                if writes.written.contains_key(idx):
+                    reported.push(idx)
     return reported
+
+## convenience wrapper computing `writes` on demand for a single module.
+pub fn written_shared_globals(root_idx: Int, all_roots: List[Int]) -> List[Int]:
+    if not module_has_shared_global_candidates(root_idx):
+        return []
+    return written_shared_globals_with(root_idx, collect_program_global_writes(all_roots))
 
 ## the module's globals, `mut` or not, neither guarded nor threadlocal and not
 ## already in `reported`, whose value reaches a counted field that some code in

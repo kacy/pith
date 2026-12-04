@@ -1,0 +1,18 @@
+# Regression test for C-9: a `holding` function ending in a bare tail `match`
+# expression returning a guarded field must be rejected with E276.
+
+struct Box:
+    mu: Mutex
+    guard mu:
+        mut items: List[Int]
+
+fn escape_holding_tail_match(b: Box, flag: Bool) -> List[Int] holding b.mu:
+    match flag:
+        true => b.items
+        false => []
+
+fn main():
+    b := Box(Mutex(), [1, 2])
+    locked b.mu:
+        got := escape_holding_tail_match(b, true)
+        print(got.len().to_string())

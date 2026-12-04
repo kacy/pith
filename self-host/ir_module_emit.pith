@@ -51,13 +51,19 @@ fn ir_emit_impl_methods(root_idx: Int, node: Node, impl_type: String):
     # bodies so we can read each method's still-prefixed base symbol name
     # out of ir_impl_methods (ir_impl_func below overwrites it).
     ir_emit_impl_method_specializations(root_idx, node, impl_type)
+    needs_method_alpha := has_generic_declaration(impl_type)
     for child in node.children:
         # a pub method sits behind a pub wrapper node; without this
         # unwrap the method silently never emits and calls return zero
         method_idx := ir_unwrap_pub_child(child)
         child_node := get_node(method_idx)
         if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node):
-            ir_impl_func(method_idx, impl_type)
+            if needs_method_alpha:
+                method_undo := ir_alpha_rename_fn(method_idx)
+                ir_impl_func(method_idx, impl_type)
+                ir_alpha_undo(method_undo)
+            else:
+                ir_impl_func(method_idx, impl_type)
     # emit a per-type copy of each interface default this impl didn't override.
     # the checker walked the default once per implementing type, but the
     # expression-type cache is keyed by node, so every copy read the types of

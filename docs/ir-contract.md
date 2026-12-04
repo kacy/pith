@@ -362,11 +362,11 @@ generation, for tools that want only the report.
 The build itself never fails on a finding. `make count-marks-check-only`,
 which CI runs, checks every corpus program and example and fails on any
 unbalanced function or borrow finding. A function the checker can't settle
-is counted as undecided and doesn't fail the target. Across the 881-program
-corpus (2026-12-04, `936f2750`), 441,734 checked function instances balance,
-0 are unbalanced, and 150 are undecided (99.97% balanced), with undecided
-cases limited to generic method calls without a summary, slots read past a
-join, values of unsettled kind, and raw word slots in JSON decoders.
+is counted as undecided and doesn't fail the target. Across the 883-program
+corpus (2026-12-04), 443,199 checked function instances balance, 0 are
+unbalanced, and 150 are undecided (99.97% balanced), with undecided cases
+limited to generic method calls without a summary, slots read past a join,
+values of unsettled kind, and raw word slots in JSON decoders.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it

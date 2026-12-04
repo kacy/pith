@@ -7,7 +7,9 @@ checks, the known limits, and how to report a problem.
 
 ## Memory safety
 
-The compiler inserts every retain and release itself. A program that
+The compiler inserts every retain and release itself, and the Cranelift backend
+emits position-independent code (`is_pic`) on every target so compiled binaries
+link cleanly as PIE with no text relocations (`DT_TEXTREL`). A program that
 compiles never reads freed memory, frees a value twice, or writes past
 a buffer, including when several tasks run at once. Two cases fall
 outside that guarantee:
@@ -139,6 +141,10 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   template's `<%md %>` always uses those defaults and compiles only in
   element text. `std.web.pages` opens only `.md` files under its
   directory, capped at 1 MiB. See [docs/markdown.md](docs/markdown.md).
+- Regex: `std.regex` runs a precompiled DFA, one-pass capture fast paths, a
+  Pike VM, and a 2-pass checkpointed scan with UTF-8 boundary enforcement on
+  `OP_SAVE` and no backtracking, so matching stays linear in the input and
+  bounded in memory.
 - YAML: no anchors, aliases or tags, with caps on depth and input
   size.
 - Databases: the Postgres and MySQL drivers send parameters

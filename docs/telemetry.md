@@ -70,12 +70,15 @@ OTLP description and unit. Whole-number values still render cleanly: a count
 reads `5`, not `5.0`.
 
 Recording is lock-free. An instrument is a handle onto the atomic cells of one
-series, resolved when you create it, so `inc`, `add`, `set` and `observe`
-compare-and-set those cells and take no lock at all. The name-to-cells registry
-behind them is sharded across eight mutexes and is touched only when you look a
-metric up by name. An instrument is therefore safe to keep in a global and write
-from every task, and it is equally fine to resolve one per request the way the
-std clients do.
+series, resolved when you create it, so `inc`, `add`, `set` and `observe` take
+no lock at all: hot integer and histogram bucket cells are striped across 16
+cache-line-aligned `AtomicInt` cells per series (indexed per task and updated
+with hardware `fetch_add`, summed on scrape; fractional floats and histogram
+min/max use compare-and-swap). Name lookups are cached per task in thread-local
+maps (invalidated on `reset()`), so resolving a metric by name hits the
+8-shard registry mutex only once per task per series. An instrument is
+therefore safe to keep in a global and write from every task, and it is equally
+fine to resolve one per request the way the std clients do.
 
 A scrape is coherent per series, not process-wide. Within one histogram the
 buckets never outrun the count and the `+Inf` bucket always equals it, which is

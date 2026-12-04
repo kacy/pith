@@ -195,9 +195,9 @@ unifying its elements, which would refuse `[Sq(..), Label(..)]`.
 
 - Downcasts (`if s is Circle`, or `match` on the concrete type). The type id
   is stored so this can be added without changing the layout.
-- Interface values for interfaces from another module with generic methods
-  satisfied by an impl in a third module. The first version requires the impl
-  to be visible where the conversion happens, as generics do now.
+- Orphan or invisible impls across modules. The impl must be visible where the
+  conversion happens, as with generic bounds (cross-module impls for both plain
+  and generic structs work when the impl module is imported).
 - Embedding one interface in another.
 - Value equality. `==` stays identity until structs get derived equality.
 

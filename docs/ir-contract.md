@@ -39,6 +39,9 @@ branch is gone after the branches meet.
 These appear at module scope. The consumer reads them in the first pass.
 
 ```
+runtime_abi HASH            optional top-level ABI hash stamped by PITH_DUMP_IR
+                            (and tracked in self-host/bootstrap/ir_driver.ir);
+                            lines starting with `;`, `#`, or `//` are comments.
 string N "content"          a string literal. N is its index; strref refers back to it.
 func NAME NPARAM RETTYPE     opens a function. NPARAM is the parameter count.
 param NAME [KIND]            names one parameter, in order (inside the func body).
@@ -204,10 +207,11 @@ sees them.
 
 `salloc` is an explicit struct-construction opcode that allocates `NFIELDS`
 slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
-`0..NFIELDS-1`, tagging `REG` as `struct:STRUCT_NAME`. The self-hosted emitter
-currently lowers struct literals via explicit `__struct_alloc` + `sstore` (and
-`pith_struct_set_dtor` when needed), while the consumer, IR validator, and count
-checker accept both `salloc` and the legacy `call REG StructName ...` form.
+`0..NFIELDS-1` (leaving `REG`'s tracked kind cleared, the same as an explicit
+allocation). The self-hosted emitter currently lowers struct literals via
+explicit `__struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
+while the consumer, IR validator, and count checker accept both `salloc` and
+the legacy `call REG StructName ...` form.
 
 **Memory and fields**
 
@@ -225,12 +229,14 @@ sstore STRUCT_REG FIELD_IDX VALUE_REG   store VALUE into field FIELD_IDX of a st
 `VARNAME` is one flat namespace, and the consumer resolves it against the
 module-level globals before the function's own variables, so a global and a
 local of the same spelling would name the same storage. The emitter keeps them
-apart by spelling: a local, a parameter and a pattern binding reach the IR
-under the name they were written with, while a global is declared and reached
-under `__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written
-in a source file produces that spelling, so the two can no longer meet, and
+apart by spelling: non-colliding locals, parameters, and pattern bindings reach
+the IR under their written name, colliding nested/sibling/rebound local
+bindings are alpha-renamed to `__sh_<decl_idx>_<name>` by
+`self-host/ir_alpha_rename.pith`, and globals are declared and reached under
+`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in a
+source file produces those spellings, so globals and locals never collide, and
 `ir_current_global_symbol` / `ir_global_storage_symbol` are the single places
-the mapping is applied.
+the global mapping is applied.
 
 Every imported module emits its own module-prefixed function, global,
 destructor, tracer, lambda, and initializer symbols directly during lowering
@@ -261,7 +267,13 @@ closure_stack REG NAME      the same closure, built in a stack slot of the
                             is only called directly and captures nothing
                             with a count, and for a lambda passed to a
                             parameter the callee only calls, which holds
-                            its counted captures without a count.
+                            its counted captures without a count. the
+                            backend's pre-lowering `closure_opt` pass also
+                            inlines small closure factories/combinators,
+                            promotes non-escaping uncounted `closure_ref`s
+                            to `closure_stack`, devirtualizes monomorphic
+                            `callc` sites, and scalar-replaces inlined
+                            stack closures.
 tuple_stack REG N           REG = a struct of N fields in a stack slot of the
                             current frame, with the header pith_struct_alloc
                             writes. never released: the emitter uses it for
@@ -350,12 +362,11 @@ generation, for tools that want only the report.
 The build itself never fails on a finding. `make count-marks-check-only`,
 which CI runs, checks every corpus program and example and fails on any
 unbalanced function or borrow finding. A function the checker can't settle
-is counted as undecided and doesn't fail the target. Over the corpus, 7490
-distinct functions balance and 41 are undecided: 17 locals whose kind
-changes by path, 7 slots read past a join that dropped them, 5 joins of
-match or rebinding temps, 5 calls of a generic method on `T` (`to_string`,
-`next`), 4 values of a kind no instruction settles and 3 JSON decoders' raw
-word slots.
+is counted as undecided and doesn't fail the target. Across the 881-program
+corpus (2026-12-04, `936f2750`), 441,734 checked function instances balance,
+0 are unbalanced, and 150 are undecided (99.97% balanced), with undecided
+cases limited to generic method calls without a summary, slots read past a
+join, values of unsettled kind, and raw word slots in JSON decoders.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
@@ -534,23 +545,24 @@ IR/runtime boundary for different purposes:
 | Code | `ListTypeTag` (`abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
 |------|--------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
 | `0` | `Plain` (scalar / uncounted) | unused / plain |
-| `1` | `String` | `STRUCT` (struct, boxed enum, tuple) |
+| `1` | `String` | `STRING` (kinded-local release only; leaf to CC) |
 | `2` | `List` | `LIST` |
 | `3` | `Map` | `MAP` |
 | `4` | `Struct` | `SET` |
-| `5` | `Bytes` | `CLOSURE` |
-| `6` | `Closure` | `STRING` (kinded-local release only; leaf to CC) |
-| `7` | `Set` | `BYTES` (kinded-local release only; leaf to CC) |
+| `5` | `Bytes` | `BYTES` (kinded-local release only; leaf to CC) |
+| `6` | `Closure` | `STRUCT` (struct, boxed enum, tuple) |
+| `7` | `Set` | `CLOSURE` |
 | `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
 | `9` | `Sync` | `CHANNEL` (kinded-local release only) |
 | `10` | - | `SYNC` (kinded-local release only) |
 
-**Synthesized `__*` symbol conventions.** All magic prefix/name agreements
+**Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the Cranelift consumer, and the count checker
-are centralized in `cranelift/codegen/src/ir_symbols.rs` (`__init_globals`,
-`__cc_register_tracers`, `__dtor_`, `__opt_dtor_`, `__cc_trace_`,
+are centralized in `cranelift/codegen/src/ir_symbols.rs` (`__g_`,
+`__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
-`__result_unshare_`, `__kinded_release_`, `__for_iter_`, `__g_`, etc.).
+`__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
+`__for_idx_`).
 
 **Struct construction.** Struct literals are lowered by the self-hosted emitter
 to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
@@ -643,8 +655,6 @@ refers to belongs in the string prepass in `emit_ir`.
 These are the known soft spots, where the consumer is quieter than it should
 be. They are the targets for tightening, not settled behavior:
 
-- An **unknown declaration** in the first pass is silently ignored instead of
-  rejected.
 - If `pith_struct_alloc` is somehow absent, a struct construction falls back to a
   zero register instead of failing.
 - A `strref` naming no string reads as a null string instead of failing,

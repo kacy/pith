@@ -26,7 +26,9 @@ The generic-body pass runs after it, once per module, over a work queue:
   reading `self.item.len()` is fine on a `Holder[List[Int]]` and would be a
   fault on a `Holder[Int?]` the program only ever builds;
 - A method with type parameters of its own on a generic struct
-  (`fn map[U](f: fn(T) -> U) -> Box[U]` in `impl Box:` for a `Box[T]`) queues the triple
+  (`fn map[U](f: fn(T) -> U) -> Box[U]` in `impl Box:` or `impl Box[T]:` for a
+  `Box[T]`; interface impls likewise accept both `impl Shape for Box:` and
+  `impl Shape for Box[T]:`) queues the triple
   (declaration, receiver instance, method type arguments): `Box[Int].map` at
   `String` and `Box[String].map` at `String` are two entries, and each is
   walked with the owner's parameters resolving to the instance's arguments
@@ -132,11 +134,14 @@ that instance's context with both lists substituting.
 ## Writing the type arguments
 
 A generic function's type arguments can be written at the call, `f[Int](x)`,
-and so can a generic method's, `x.describe[Int](v)` or `x.blank[Int]()`. The
-written list is resolved against the method's own bracket list in order, must
-match its length (E221), and is checked against the bounds the way an inferred
-list is; it is the only way to fix a parameter that appears in no argument,
-which a bare call refuses (E222).
+and so can a generic method's (`x.describe[Int](v)` or `x.blank[Int]()`) and
+a generic enum constructor's (`Opt[Int].Nothing`, `Chain[Int].Link(1, Chain[Int].Empty)`,
+or module-qualified `mod.Opt[Int].Nothing`). The written list is resolved
+against the declaration's bracket list in order, must match its length (E221),
+and is checked against the bounds the way an inferred list is; it is the only
+way to fix a parameter that appears in no argument (which a bare generic call
+refuses with E222, and an unannotated payload-free generic enum variant refuses
+with E262).
 
 The parser decides what the bracket after `.name` means with one rule, from
 tokens alone: it is a type-argument list when the token after its closing `]`

@@ -57,9 +57,9 @@ normal teardown owns that close.
 
 `signal.wait(timeout_ms)` reads the pipe; when it is empty it hands the fd to
 the same readiness seam every socket read uses. Inside a green task that
-registers with the epoll reactor and suspends the coroutine, so the worker OS
-thread runs other tasks meanwhile. Outside one it blocks on `poll`. Neither
-spins.
+registers with the per-worker reactor (`epoll` on Linux, `kqueue` on macOS and
+BSDs) and suspends the coroutine, so the worker OS thread runs other tasks
+meanwhile. Outside one it blocks on `poll`. Neither spins.
 
 ## The sharp edge
 

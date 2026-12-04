@@ -10,30 +10,46 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-12-01/02 post-hardening suite run in
+The current numbers are the 2026-12-04 full suite run in
 [bench/README.md](../bench/README.md): every benchmark against Go 1.27.4 and
-Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD, on build `de755da9`
-(#1542, built on top of the `8be8cae5` / `a8946a82` exposed-slow-spots sprint
-and `318d54f5`). A few rows from it, as median wall time:
+Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD, on build `936f2750`
+(after native stack traces #1545, the kqueue reactor #1546, closure
+factory/combinator inlining and per-worker preemption clearing #1547, and
+generics and pattern/expression ergonomics #1548). A few rows from it, as
+median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 573 ms | 3414 ms | 1117 ms |
-| JSON walk (`list_walk`), 32 × 5k | 51 ms | 49 ms | 30 ms |
-| JSON encode, writer / DOM | 124 / 117 ms | 141 / 179 ms | 58 / 61 ms |
-| Regex matching, logs / search | 95 / 47 ms | 201 / 217 ms | 26 / 14.0 ms |
-| Gzip codec, encode / decode | 36 / 34.9 ms | 27 / 33.3 ms | 40 / 12.9 ms |
-| HTTP head parsing, 1M requests | 295 ms | 490 ms | 116 ms |
-| Sort 100k ints, 30 rounds | 107 ms | 504 ms | 60 ms |
-| Sort 100k strings, 30 rounds | 204 ms | 649 ms | 317 ms |
-| Event ledger, 200k events | 64 ms | 98 ms | 50 ms |
-| Channel fan-out, 1M messages | 39 ms | 49 ms | 478 ms |
-| Map updates, 100M int / 50M string keys | 302 / 354 ms | 659 / 509 ms | 706 / 465 ms |
-| Closure error handling, 2M calls | 253 ms | 184 ms | 163 ms |
-| Green fan-out, 2M tasks from main | 407 ms | 242 ms | 392 ms |
-| sha512, 256 MB (hash only) | 244 ms | 190 ms | 209 ms |
-| HTTP server at 256 connections | 2.11M req/s, p99 195 µs | 1.04M (net/http), 2.18M (minimal) | 1.82M (hyper), p99 261 µs |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 624k / 680k / 641k req/s (p99 191 µs at 64) | 296k / 410k / 357k (net/http) | 551k / 802k / 964k (hyper, p99 704 µs at 64) |
+| JSON decode, 20M small objects | 587 ms | 3411 ms | 1110 ms |
+| JSON walk (`list_walk`), 32 × 5k | 52 ms | 49 ms | 31 ms |
+| JSON encode, writer / DOM | 132 / 123 ms | 143 / 183 ms | 57 / 60 ms |
+| Regex matching, logs / search | 99 / 47 ms | 204 / 220 ms | 27 / 14.8 ms |
+| Gzip codec, encode / decode | 35.2 / 34.5 ms | 26.8 / 34.2 ms | 41.6 / 13.0 ms |
+| HTTP head parsing, 1M requests | 313 ms | 492 ms | 121 ms |
+| Sort 100k ints, 30 rounds | 110 ms | 504 ms | 61 ms |
+| Sort 100k strings, 30 rounds | 208 ms | 649 ms | 319 ms |
+| Event ledger, 200k events | 66 ms | 102 ms | 52 ms |
+| Channel fan-out, 1M messages | 39 ms | 49 ms | 484 ms |
+| Map updates, 100M int / 50M string keys | 315 / 363 ms | 701 / 497 ms | 707 / 464 ms |
+| Closure error handling, 2M calls | 213 ms | 182 ms | 164 ms |
+| Green fan-out, 2M tasks from main | 413 ms | 242 ms | 396 ms |
+| sha512, 256 MB (hash only) | 247 ms | 191 ms | 218 ms |
+| HTTP server at 256 connections | 2.08M req/s, p99 182 µs | 1.04M (net/http), 2.17M (minimal) | 1.81M (hyper), p99 262 µs |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 603k / 646k / 607k req/s (p99 208 µs at 64) | 283k / 405k / 359k (net/http) | 563k / 796k / 939k (hyper, p99 457 µs at 64) |
+
+On 2026-12-04 (`936f2750`), relative to the 2026-12-01/02 post-hardening
+baseline (`de755da9`): `closure_error` dropped from `253` to `213 ms` (-16%)
+from closure factory/combinator inlining (#1547), `lock_sweep/spawn` dropped
+from `41` to `26.1 ms`, and HTTP server p99 at 128 and 256 connections fell
+from `102`/`195` to `97`/`182 us`. Enabling `preserve_frame_pointers` for
+native stack traces (#1545) added 3-7% across several call- and
+register-pressured workloads (such as `ast_eval` `198` to `211 ms`,
+`http_head_read` `295` to `313 ms`, `cyclic_graph` `221` to `237 ms`,
+`substring_search` `41` to `47.7 ms`, and API gateway plain throughput
+`624k/680k/641k` to `603k/646k/607k`). Native-filesystem compile times on
+`936f2750` measure `59 ms` (`examples/hello.pith`), `1.33 s`
+(`bench/http_server.pith`), `2.31 s` (`self-host/pith_main.pith`), `2.62 s`
+(`self-host/ir_driver.pith`), and `586 ms` (`pith check std/net/http.pith`).
 
 On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
 (`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness

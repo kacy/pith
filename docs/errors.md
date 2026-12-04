@@ -110,7 +110,9 @@ A match expression doesn't cover all possible values. The error includes a
 fix suggestion listing the missing patterns. A guarded arm never counts toward
 coverage, since its guard can be false: `_ if n > 0 => ...` alone is not
 exhaustive. A binding on an optional subject covers the present values only,
-so the match also needs a `none` arm. Nested patterns count in full: an arm
+so the match also needs a `none` arm (and matching enum variants directly on an
+optional enum, such as `Shape.Circle(r)` on `Shape?`, likewise requires both
+every variant and `none`). Nested patterns count in full: an arm
 whose payload holds a sub-pattern that can fail (`Outer.Wrap(Inner.A(n))`,
 `Shape.Circle(0.0)`) does not cover its variant alone, and the error names
 one value no arm matches.
@@ -280,10 +282,11 @@ The reverse is fine: a plain value passed to an optional parameter widens to
 `Some(v)`, so `f(3)` against `fn f(x: Int?)` is accepted. The widening does
 not run backwards. An `Int?` argument to an `Int` parameter still reports
 here, and so does an inner type that does not match (`f("three")` against
-`Int?`). A builtin container position that looks a value up rather than
-storing it (`xs.contains(3)`, `m.contains_key(3)`, a map key) reports here
+`Int?`). A builtin container lookup that searches an optional element list
+rather than storing into it (`xs.contains(3)` on `List[Int?]`) reports here
 too, because a freshly built `Some(3)` would not compare equal to the one the
-container holds; see `docs/limitations.md`.
+container holds; see `docs/limitations.md`. (Optional map keys and set elements
+are rejected earlier by `E254`.)
 
 ### E220: pipe operator error
 
@@ -388,9 +391,11 @@ A method call references a method that doesn't exist on the type.
 A pattern in a match arm doesn't match the type being matched on. A bare
 name that equals a variant of the matched enum is also E228: a bare name is a
 binding that matches every value, so the variant has to be written qualified.
-So is `none` against a value that is not optional, and an or-pattern whose
+So is `none` against a value that is not optional, an or-pattern whose
 alternatives bind different names or types (`Shape.Size(n) | Shape.Dot`
-would leave `n` unset when `Dot` matched).
+would leave `n` unset when `Dot` matched), a range pattern against a `Float`
+subject, or a range pattern bound that is mutable, a parameter, or not a
+compile-time integer constant.
 
 ```
 error[E228]: 'Red' is a variant of Color, but a bare name in a pattern is a binding that matches every value
@@ -557,9 +562,9 @@ byte.
 
 ### E245: invalid if let / while let pattern
 
-`if let` and `while let` take a variant pattern (which destructures like a
-match arm) or a bare binding (which unwraps an optional subject). Anything
-else (a literal pattern, or a bare binding against a non-optional) is
+`if let`, `elif let`, and `while let` take a variant pattern (which destructures
+like a match arm) or a bare binding (which unwraps an optional subject).
+Anything else (a literal pattern, or a bare binding against a non-optional) is
 rejected.
 
 ```
@@ -937,13 +942,13 @@ error[E265]: generic method 'describe' on generic type 'Box' reuses its owner's 
 
 ### E266: module global read before a local of the same name
 
-A function's storage is flat: one slot per name for the whole body. A local, a
-parameter or a `match` / `if let` payload therefore takes its name for the
-entire function, and the module global of that name is unreachable from inside
-it. That is legal on its own (the linter mentions it as
-[E308](#e308-binding-shadows-a-module-global-warning)). What has no answer is a
-body that wants both: it reads the global somewhere above and binds a local of
-the same name below.
+A non-`for` local, parameter, or `match` / `if let` payload takes its name for
+the whole function with respect to module globals, so a module global of that
+name is unreachable from inside that function. That is legal on its own (the
+linter mentions it as [E308](#e308-binding-shadows-a-module-global-warning)),
+and nested blocks may shadow enclosing locals cleanly with independent lexical
+slots. What is refused is reading a module global earlier in a function and
+then binding a local of the same name below.
 
 Rename the binding, or move the reads of the global into a function that does
 not bind the name.
@@ -955,9 +960,8 @@ error[E266]: 'items' names a module global that is read earlier in this function
   fix: rename the binding, or move the reads of the global into a function that does not bind the name
 ```
 
-A `for` variable is exempt. It is the one binding whose storage is scoped to a
-block rather than the function, so the global is still reachable on either side
-of the loop and nothing is ambiguous.
+A `for` variable is exempt: the global remains reachable on either side of the
+loop.
 
 ### E267: a generic instantiated at more than 64 distinct type sets
 
@@ -1026,8 +1030,9 @@ There is no implicit `none` or ok, so `-> T?` and `-> T!` follow the same
 rule.
 
 A path returns when it ends in `return` or `fail`, in a call to `exit`, or in
-a `while true` loop with no `break` for it. An `if` returns when it has an
-`else` and every branch returns, and a `match` when every arm does. A `match`
+a `while true` loop with no `break` for it. An `if` or `if let` (statement or
+expression) returns when it has an `else` and every branch returns or diverges,
+and a `match` when every arm does. A `match`
 that is the last statement of the body returns its value: an inline arm
 (`Color.Red => "red"`) returns its expression, and a block arm has to return
 on its own. A closure with a block body follows the same rule when it

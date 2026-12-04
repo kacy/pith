@@ -482,7 +482,7 @@ the declaring module, or a `drop` with parameters or a return value.
 The collector question was settled conservatively. A garbage cycle that runs
 through a `Drop` struct is left alone and leaks, because running a `drop`
 inside the sweep pass could reach another cycle member through a strong field
-and keep it past the free (`keep_user_drops` in `cycle.rs`). A `Drop` struct
+and keep it past the free (`keep_user_drops` in `cycle/collect.rs`). A `Drop` struct
 outside any cycle, reached only through a cycle member's field, dies by an
 ordinary release when that member is freed, and its `drop` runs then (see
 docs/ownership.md, "Destructors").

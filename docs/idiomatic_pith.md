@@ -203,11 +203,16 @@ by_name := algo.sort_by_key(players, fn(p: Player) => p.name)
 by_age := collections.sorted_by(players, fn(l: Player, r: Player) => l.age < r.age)
 ```
 
-They are stable merge sorts, so elements that compare equal keep their input
-order. Sort on a secondary key first and a primary key second and you get a
-compound order. `algo.sort_by_key_desc` is the one exception: it sorts
-ascending and then reverses, so equal keys come back in reverse input
-order rather than input order.
+All of them are stable sorts, so elements that compare equal keep their input
+order. `collections.sorted_by` and `sort_by` use natural merge sort;
+`collections.sort_by_key` (`Int` keys) and `algo.sort` use stable LSD radix
+sort (with an O(n) sorted/reverse run check and insertion/merge for small
+inputs), and `algo.sort_by_key` (`String` keys) and `algo.sort_strings` use
+LCP-aware 8-byte-word LSD radix sort with tie-group refinement. Sort on a
+secondary key first and a primary key second and you get a compound order.
+`algo.sort_by_key_desc` is the one exception: it sorts ascending and then
+reverses, so equal keys come back in reverse input order rather than input
+order.
 
 The key-taking sorts call the key function exactly once per element, in input
 order, before any comparison happens, and sort against the cached keys. This
@@ -221,10 +226,11 @@ meaning `less(x, x)` is false and `less(a, b)` and `less(b, a)` are never both
 true. Anything else gives an undefined result.
 
 When you want the permutation rather than the sorted list, `sorted_positions`
+(and `sorted_int_positions` / `sorted_string_positions` for key-based sorts)
 returns the input positions in sorted order and `gather_positions` copies
-elements out in a given order. The other sorts are built on that pair. Use it
-directly to reorder two parallel lists by the same key, or when what you want
-is where an element moved rather than the element itself.
+elements out in a given order. The other sorts are built on those position
+helpers. Use them directly to reorder two parallel lists by the same key, or
+when what you want is where an element moved rather than the element itself.
 
 ## Errors and tests
 
@@ -298,7 +304,8 @@ outcomes; usually one or the other tells the whole story.
 
 `map[k]`, `list[i]`, `s[i]`, and `bytes[i]` are the "I know it's there"
 form. If the key or index isn't there, the runtime prints a structured
-`pith runtime error: ...` and exits. A store `list[i] = v` with `i` outside
+`pith runtime error: ...` with a native `file:line` stack trace (unless
+`PITH_BACKTRACE=0`) and exits. A store `list[i] = v` with `i` outside
 the list and `.value()` on a `none` stop the same way; `map[k] = v` inserts a
 missing key. That's the right behavior for tables you just populated, loops
 that already bounded `i`, and struct fields you invariantly initialized. There

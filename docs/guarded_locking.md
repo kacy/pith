@@ -508,12 +508,14 @@ settled some questions this page left open and departed from it in places:
   fields. The stream id counter and the peer's frame size limit are atomics
   instead, because the inline path and every request read them before taking a
   lock. Guarding the rest found two reads made without the lock.
-- **`Limiter` and `Breaker`.** They kept their state in atomics, but every
-  access already took the struct's mutex, so the atomics bought nothing. The
-  state is now plain fields in a `guard mu:` block. With 32 tasks sharing one
-  limiter and one breaker, a call takes 16% less time. The std.concurrent test
-  counters for the live and peak task counts moved the same way, and the
-  counter the module bumps without a lock stays an atomic.
+- **`Limiter` and `Breaker`.** Both moved their mutable state into plain fields
+  in a `guard mu:` block, dropping redundant per-field atomics that always ran
+  under the mutex. `Breaker` later layered a single `fast_closed: AtomicInt`
+  alongside `guard mu:` so `allow()`, `success()`, and `state()` take a
+  lock-free fast path while closed with zero consecutive failures (#1541). The
+  `std.concurrent` test counters for the live and peak task counts moved into
+  a guard block the same way, and the counter the module bumps without a lock
+  stays an atomic.
 - **Parking under a lock.** E310 is a lint for a call that parks while a
   mutex is held: `await`, a `select` with no default arm, `sleep`, a channel
   `recv`, and the std file, TCP, TLS and WebSocket reads. A channel send is
@@ -580,8 +582,9 @@ settled some questions this page left open and departed from it in places:
   shared with a spawned task is already E248 when it is a collection, so a
   `guard` block inside a function body is left out until a case needs it.
 - **The sharded form.** `guard shard_mu[8]:` fixes the count at compile time,
-  which matches std/metrics.pith, std/trace.pith and the TLS connection
-  shards. A shard count chosen at run time would need another form.
+  which matches `std/metrics.pith` and `std/trace.pith` (8 shards) and the TLS
+  connection table in `std/net/tls.pith` (`guard native_conn_mus[16]:`, 16
+  shards). A shard count chosen at run time would need another form.
 - **`RwMutex`.** Nothing here needs a reader-writer lock, and std does not
   have one. If one is added, `guard` applies unchanged and `locked` would
   take a mode.

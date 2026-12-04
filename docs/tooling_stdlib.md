@@ -185,6 +185,26 @@ call, so tasks can lex at the same time. The compiler's `self-host/lexer.pith`
 adds what only the compiler needs: the 16 MiB source limit, the token table
 the parser reads by index, and integer literal values.
 
+## Stack traces and debugging
+
+`std.debug` exposes runtime stack trace capture for tools and server error
+reporting:
+
+```pith
+import std.debug as debug
+
+trace := debug.backtrace()
+if trace.len() > 0:
+    print(trace)
+```
+
+- `debug.backtrace()` captures the caller's current native call stack with
+  function names and `file:line` locations (or `""` if symbol metadata is
+  unavailable).
+- `debug.last_error_backtrace()` returns the stack trace captured by the most
+  recent trapped `isolate_call` on the current task or thread (or `""` when the
+  last isolated call succeeded or `PITH_BACKTRACE=0` is set).
+
 ## Testing helpers
 
 `std.testing` now includes a few helpers for stdlib and self-hosting tests:

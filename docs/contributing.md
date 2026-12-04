@@ -91,7 +91,7 @@ string as the language, so the block is still highlighted as Pith.
 
 ## Where to work
 
-- Native backend CLI: `cranelift/cli/src/main.rs`
+- Native backend CLI: `cranelift/cli/src/` (`main.rs`, `args.rs`, `commands.rs`, `driver.rs`, `pipeline.rs`, `toolchain.rs`, `temp_run.rs`)
 - IR lowering and native code generation: `cranelift/codegen/src/`
 - Self-hosted implementation: `self-host/`
 - Runtime support: `cranelift/runtime/src/`
@@ -101,7 +101,7 @@ string as the language, so the block is still highlighted as Pith.
 ## Common validation commands
 
 ```
-cargo test -p pith-cli
+cargo test --workspace --locked
 cargo build --release
 ./target/release/pith run examples/hello.pith
 make self-host

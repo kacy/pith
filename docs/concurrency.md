@@ -556,21 +556,24 @@ has no such deadline to set at all.
 
 Name resolution and file I/O get there by a different route. `getaddrinfo` is
 synchronous and there is nothing to poll, and a regular file is always reported
-ready by epoll however slow the disk behind it is, so neither can yield to the
-reactor. Instead the call goes to a small pool of ordinary blocking threads
-(four at most, started on demand, one pool for lookups and one for files) and
-the task parks until a pool thread answers. The worker stays free for the whole
-call, so a dial no longer has a blocking step sitting in front of its
-non-blocking one, and a task that writes a log line no longer stops every other
-task on its worker while it does.
+ready by `epoll` and `kqueue` however slow the disk behind it is, so neither
+can yield to the reactor. Instead the call goes to a small pool of ordinary
+blocking threads (four at most, started on demand, one pool for lookups and one
+for files) and the task parks until a pool thread answers. The worker stays
+free for the whole call, so a dial no longer has a blocking step sitting in
+front of its non-blocking one, and a task that writes a log line no longer stops
+every other task on its worker while it does.
 
 Child processes take neither route. A pipe is pollable where a regular file is
-not, and Linux hands out a `pidfd` that becomes readable exactly when a child
-exits, so `Process.wait`, `ProcessStdout.read` and their siblings park on the
-reactor the way a socket does. No thread is held per child either, which
-matters more here than anywhere else: a wait has no bound at all, and four
-`sleep 3600`s would have emptied a four-thread pool. A child that has already
-finished by the time you wait for it is collected on the spot, with no park.
+not, so `ProcessStdout.read` and its siblings park on the reactor the way a
+socket does. For `Process.wait`, Linux 5.3+ hands out a `pidfd` that becomes
+readable when a child exits and parks directly on the `epoll` reactor; on macOS
+and BSDs, `Process.wait` uses non-blocking `try_wait()` with a 2 ms reactor
+timer sleep so it never blocks the worker or holds a pool thread. No thread is
+held per child either, which matters more here than anywhere else: a wait has
+no bound at all, and four `sleep 3600`s would have emptied a four-thread pool.
+A child that has already finished by the time you wait for it is collected on
+the spot, with no park.
 
 `process.output`, along with everything routed through it (`run`, `text`,
 `output_checked`) and the two shell helpers `run_shell` and `output_shell`,
@@ -609,7 +612,7 @@ well under one and raised throughput on a two-core box (see the gRPC section
 of `docs/performance.md`). On the channel fan-out benchmark, eight tasks
 trading a million messages through one bounded channel, it runs well ahead of
 the OS-thread backend, and at 39 ms median it is ahead of Go (49 ms) on the
-2026-12-01/02 suite run. See the headline table in `docs/performance.md`. It does
+2026-12-04 suite run. See the headline table in `docs/performance.md`. It does
 the least for tasks that are already CPU-bound and rarely wait, since those
 never hit the handoffs green makes cheap.
 
@@ -627,11 +630,13 @@ where a workload's handoffs actually go.
 Each green task runs on a 1 MiB stack that does not grow. The size is
 reserved address space, and memory backs only the pages a task touches.
 Recursion that runs past the end of the stack hits its guard page, and the
-runtime stops the process with `pith runtime error: stack overflow in task N`
-and exit status 2. An overflow on the main thread or in an OS-thread task is
-reported the same way. `PITH_GREEN_STACK_KB=n` sets the stack size of every
-task in KiB, clamped to the range 64 to 1048576 (1 GiB). The runtime reads it
-once, when it makes the first stack.
+runtime stops the process with exit status 2 after printing
+`pith runtime error: stack overflow in task N (green task stacks are ... KiB; PITH_GREEN_STACK_KB sets the size)`
+(or `stack overflow in the main thread` / `stack overflow in a task thread`)
+followed by a native stack trace with `file:line` locations (repeated recursion
+frames collapsed; disable with `PITH_BACKTRACE=0`). `PITH_GREEN_STACK_KB=n`
+sets the stack size of every task in KiB, clamped to the range 64 to 1048576
+(1 GiB). The runtime reads it once, when it makes the first stack.
 
 It also keeps memory flat under fan-out. When a task finishes, the green
 backend reclaims its slot and releases the closure it was spawned with, so a
@@ -697,23 +702,25 @@ The rest of the rough edges:
 
 - A compute-bound task that loops without ever touching a channel, await, or
   socket is preempted, and you get that without asking. The backend puts a
-  safe-point at every loop back-edge and a monitor thread makes a task that has
-  held its worker past its time slice yield, so its peers on the same worker get
-  to run. The check costs between +0.07% and +1.85% instructions on the
-  benchmarks in `docs/performance.md` and about +2.5% wall on the compiler
-  compiling itself; a flat arithmetic loop is the outlier and runs about twice as
-  long, because six instructions of check land on a seven-instruction body and
-  the call inside them costs the loop its registers. `PITH_GREEN_PREEMPT=0` at build
-  time emits no check at all, which is the right setting for a build that will
-  never run green or for a numeric kernel that would rather have the 50% back.
-  Code that uses channels and sockets already yields on its own and never needs
-  this. One gap: a task sitting inside a long native runtime call (a large file
-  read, say) is not preempted until it returns to Pith code and hits the next
-  back-edge.
+  safe-point at every loop back-edge (checking a single shared `AtomicU32`
+  doorbell whose low 31 bits count armed workers and whose top bit signals
+  cycle-GC stop-the-world, calling `pith_green_maybe_yield` in an out-of-line
+  cold block). A monitor thread arms any worker that has held a task past its
+  time slice, and the worker clears its own preemption bit immediately on yield
+  or task exit so sibling workers do not stay on the slow path (#1547). The
+  check costs between +0.07% and +1.85% instructions on the benchmarks in
+  `docs/performance.md` and about +2.5% wall on the compiler compiling itself;
+  a flat arithmetic loop is the outlier because the check lands on a tight
+  body. `PITH_GREEN_PREEMPT=0` at build time emits no check at all, which is
+  the right setting for a build that will never run green or for a numeric
+  kernel that would rather avoid the check. Code that uses channels and sockets
+  already yields on its own and never needs this. One gap: a task sitting
+  inside a long native runtime call (a large file read, say) is not preempted
+  until it returns to Pith code and hits the next back-edge.
 - Fewer workers means more locality. At `PITH_GREEN_WORKERS=1` a whole
   pipeline shares one worker with no cross-thread wakes at all, which is often
   the fastest setting for a single connection even though it uses one core;
   more workers only pay off when the work spreads across connections or cores.
   Since a woken task moves to its waker's worker, a coordinated pipeline
   converges onto one worker on its own, and the channel fan-out benchmark runs
-  in about the same 37 ms at 16 workers as at one.
+  in about the same 39 ms at 16 workers as at one.

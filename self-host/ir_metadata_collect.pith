@@ -92,6 +92,15 @@ fn ir_record_struct_field(struct_name: String, field_names: List[String], field_
     ir_struct_field_index_lookup.insert(struct_name + "." + field_name, field_index.to_string())
     return updated_fields
 
+fn ir_record_decl_tparams(node: Node, sname: String, bare: String, also_bare: Bool):
+    tparams := collect_generic_parameter_names(node)
+    if tparams.len() == 0:
+        return
+    tp_text := "," + tparams.join(",") + ","
+    ir_generic_decl_tparams.insert(sname, tp_text)
+    if also_bare and sname != bare:
+        ir_generic_decl_tparams.insert(bare, tp_text)
+
 fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_path: String):
     bare := ir_base_decl_name(node.value)
     # a generic base whose bare name a second module also declares is filed
@@ -100,12 +109,7 @@ fn ir_collect_struct_decl(node_idx: Int, node: Node, emit_decl: Bool, module_pat
     # sites that only have a written name to go on; it is the only entry when
     # the name is unambiguous, which is every program without such a clash.
     sname := generic_base_identity(module_path, bare)
-    tparams := collect_generic_parameter_names(node)
-    if tparams.len() > 0:
-        tp_text := "," + tparams.join(",") + ","
-        ir_generic_decl_tparams.insert(sname, tp_text)
-        if sname != bare:
-            ir_generic_decl_tparams.insert(bare, tp_text)
+    ir_record_decl_tparams(node, sname, bare, true)
     ir_struct_decl_nodes.insert(sname, node_idx)
     mut field_names: List[String] := []
     for child in node.children:
@@ -130,12 +134,7 @@ fn ir_collect_enum_decl(node: Node, emit_decl: Bool, module_path: String):
     # a generic enum base takes the same identity a generic struct base does,
     # so two modules declaring the same enum name keep their variants apart.
     sname := generic_base_identity(module_path, node.value)
-    tparams := collect_generic_parameter_names(node)
-    if tparams.len() > 0:
-        tp_text := "," + tparams.join(",") + ","
-        ir_generic_decl_tparams.insert(sname, tp_text)
-        if emit_decl and sname != node.value:
-            ir_generic_decl_tparams.insert(node.value, tp_text)
+    ir_record_decl_tparams(node, sname, node.value, emit_decl)
     variant_names := ir_record_enum_variants(node, sname)
     # the module's own bodies write the bare name (`Opt.Some(v)`), so the
     # module emitting its own declaration files it under that name as well.

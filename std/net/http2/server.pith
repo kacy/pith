@@ -494,19 +494,6 @@ struct Server:
         send_windows: Map[Int, Int]
         credit: Map[Int, Channel[Int]]
 
-# remove the first occurrence of `target` from a list of ints. the stream table's
-# `active` mirror is small (bounded by the concurrency cap), so a linear rebuild
-# is fine.
-fn list_remove_int(items: List[Int], target: Int) -> List[Int]:
-    mut out: List[Int] := []
-    mut removed := false
-    for value in items:
-        if value == target and not removed:
-            removed = true
-        else:
-            out.push(value)
-    return out
-
 impl Server:
     # register a new stream's inbox in the table and record it active. the stream
     # also gets a send window (seeded at the client's advertised initial window)
@@ -520,6 +507,17 @@ impl Server:
             self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
             if stream_id > self.last_stream_id:
                 self.last_stream_id = stream_id
+
+    # drop a stream's send window and drain+close its credit channel under self.mu.
+    fn close_send_credit_locked(stream_id: Int) holding self.mu:
+        self.send_windows.remove(stream_id)
+        if self.credit.contains_key(stream_id):
+            credit_ch := self.credit[stream_id]
+            mut drained := credit_ch.try_recv()
+            while drained != none:
+                drained = credit_ch.try_recv()
+            credit_ch.close()
+            self.credit.remove(stream_id)
 
     # drop a stream from the table once its handler is done (or it was reset). its
     # send window is dropped and its credit channel closed, which wakes the body
@@ -536,21 +534,23 @@ impl Server:
             if self.streams.contains_key(stream_id):
                 self.streams[stream_id].close()
                 self.streams.remove(stream_id)
-            self.send_windows.remove(stream_id)
-            if self.credit.contains_key(stream_id):
-                self.credit[stream_id].close()
-                self.credit.remove(stream_id)
-            self.active = list_remove_int(self.active, stream_id)
+            self.close_send_credit_locked(stream_id)
+            last_idx := self.active.len() - 1
+            mut idx := 0
+            while idx <= last_idx:
+                if self.active[idx] == stream_id:
+                    if idx < last_idx:
+                        self.active[idx] = self.active[last_idx]
+                    self.active.pop()
+                    break
+                idx += 1
 
     # close only a stream's send-credit channel and drop its send window so a
     # handler task already past assemble_request and blocked in await_credit()
     # wakes immediately on RST_STREAM.
     fn close_send_credit(stream_id: Int):
         locked self.mu:
-            self.send_windows.remove(stream_id)
-            if self.credit.contains_key(stream_id):
-                self.credit[stream_id].close()
-                self.credit.remove(stream_id)
+            self.close_send_credit_locked(stream_id)
 
     # how many streams are currently open, for the concurrency cap.
     fn active_count() -> Int:
@@ -786,6 +786,15 @@ fn build_request(fields: List[hpack.HeaderField], body: Bytes) -> http.HttpReque
 fn is_hop_by_hop(name: String) -> Bool:
     return name == "connection" or name == "transfer-encoding" or name == "keep-alive" or name == "upgrade" or name == "proxy-connection"
 
+fn append_response_header(fields: List[hpack.HeaderField], raw_name: String, value: String):
+    name := raw_name.to_lower()
+    # hop-by-hop headers are forbidden in HTTP/2, content-length comes from DATA
+    # framing, and content-type / set-cookie travel in their dedicated fields.
+    if is_hop_by_hop(name) or name == "content-type" or name == "content-length" or name == "set-cookie":
+        return
+    if is_h2_header_name(name) and field_value_is_clean(value):
+        fields.push(hpack.header_field(name, value))
+
 # turn an HttpResponse into the http/2 response header fields: the ":status"
 # pseudo-header first, then the content type, the regular headers (lowercased,
 # with hop-by-hop and length/type headers dropped), and any set-cookie lines.
@@ -798,21 +807,10 @@ fn response_fields(response: http.HttpResponse) -> List[hpack.HeaderField]:
         fields.push(hpack.header_field("content-type", response.content_type))
     if response.raw_headers.len() > 0:
         for item in response.raw_headers:
-            name := item.name.to_lower()
-            if is_hop_by_hop(name) or name == "content-type" or name == "content-length" or name == "set-cookie":
-                continue
-            if is_h2_header_name(name) and field_value_is_clean(item.value):
-                fields.push(hpack.header_field(name, item.value))
+            append_response_header(fields, item.name, item.value)
     else:
         for key, v in response.headers:
-            name := key.to_lower()
-            # as on http/1.1, cookies come from the list alone: a response read by
-            # the http client also has its last one in this map
-            if is_hop_by_hop(name) or name == "content-type" or name == "content-length" or name == "set-cookie":
-                continue
-            val := v
-            if is_h2_header_name(name) and field_value_is_clean(val):
-                fields.push(hpack.header_field(name, val))
+            append_response_header(fields, key, v)
     for cookie in response.set_cookie_headers:
         if field_value_is_clean(cookie):
             fields.push(hpack.header_field("set-cookie", cookie))
@@ -923,10 +921,10 @@ impl Server:
 fn grant_send_credit(server: Server, stream_id: Int, increment: Int) -> Bool!:
     if increment <= 0 or increment > MAX_FLOW_CONTROL_WINDOW:
         fail FLOW_CONTROL_OVERFLOW
-    if stream_id == 0:
-        mut waiters: List[Channel[Int]] := []
-        mut overflow := false
-        locked server.mu:
+    mut waiters: List[Channel[Int]] := []
+    mut overflow := false
+    locked server.mu:
+        if stream_id == 0:
             if server.conn_send_window + increment > MAX_FLOW_CONTROL_WINDOW:
                 overflow = true
             else:
@@ -934,24 +932,17 @@ fn grant_send_credit(server: Server, stream_id: Int, increment: Int) -> Bool!:
                 for sid in server.active:
                     if server.credit.contains_key(sid):
                         waiters.push(server.credit[sid])
-        if overflow:
-            fail FLOW_CONTROL_OVERFLOW
-        for ch in waiters:
-            ch.try_send(1)
-        return true
-    mut poke: Channel[Int]? := none
-    mut overflow := false
-    locked server.mu:
-        if server.send_windows.contains_key(stream_id):
-            if server.send_windows[stream_id] + increment > MAX_FLOW_CONTROL_WINDOW:
-                overflow = true
-            else:
-                server.send_windows.insert(stream_id, server.send_windows[stream_id] + increment)
-        if not overflow:
-            poke = server.credit.get(stream_id)
+        else:
+            if server.send_windows.contains_key(stream_id):
+                if server.send_windows[stream_id] + increment > MAX_FLOW_CONTROL_WINDOW:
+                    overflow = true
+                else:
+                    server.send_windows.insert(stream_id, server.send_windows[stream_id] + increment)
+            if not overflow and server.credit.contains_key(stream_id):
+                waiters.push(server.credit[stream_id])
     if overflow:
         fail FLOW_CONTROL_OVERFLOW
-    if let ch = poke:
+    for ch in waiters:
         ch.try_send(1)
     return true
 
@@ -1517,6 +1508,15 @@ fn header_list_within_limits(fields: List[hpack.HeaderField]) -> Bool:
         total = total + field.name.len() + field.value.len()
     return total <= MAX_HEADER_LIST_BYTES
 
+fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.HeaderField], is_trailer: Bool) -> Bool:
+    if not header_list_within_limits(fields):
+        server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
+        return false
+    if not validate_header_block(fields, is_trailer):
+        server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+        return false
+    return true
+
 # open (or feed) a request stream from a decoded HEADERS block. a new odd stream
 # id that passes validation gets an inbox and a handler task; a duplicate id feeds
 # the existing stream (trailers). non-monotonic stream ids fail the connection
@@ -1537,11 +1537,7 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
         if not hf.end_stream:
             server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
             return true
-        if not header_list_within_limits(fields):
-            server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
-            return true
-        if not validate_header_block(fields, true):
-            server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+        if not validate_or_reset_headers(server, stream_id, fields, true):
             return true
         if let inbox = server.inbox_for(stream_id):
             if not try_deliver(inbox, headers_event(fields, hf.end_stream)):
@@ -1559,11 +1555,7 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
     locked server.mu:
         if stream_id > server.last_stream_id:
             server.last_stream_id = stream_id
-    if not header_list_within_limits(fields):
-        server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
-        return true
-    if not validate_header_block(fields, false):
-        server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+    if not validate_or_reset_headers(server, stream_id, fields, false):
         return true
     # enforce the advertised concurrency cap.
     if server.active_count() >= SERVER_MAX_CONCURRENT_STREAMS:

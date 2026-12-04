@@ -6,7 +6,7 @@
 # entry points take IrEmitHooks instead of importing ir_lower back so the
 # module graph stays a strict DAG.
 
-from ast import Node, get_node, node_kind
+from ast import Node, get_node, node_kind, unwrap_arm_expr, unwrap_tail_match
 from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type
 from types import get_type_info, get_type_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
@@ -90,14 +90,10 @@ fn ir_emit_match_arm_enter(arm: IrMatchArm, subj_r: Int, subj_type: String, subj
 # goes through the full return contract (hooks.emit_ret is ir_emit_return_value):
 # defers, borrow retain, optional/result wrap, and tracked local cleanup.
 fn ir_emit_match_arm_return(body_idx: Int, hooks: IrEmitHooks):
-    body := get_node(body_idx)
-    if body.kind == "block":
+    if get_node(body_idx).kind == "block":
         hooks.emit_block(body_idx)
         return
-    mut expr_idx := body_idx
-    if body.kind == "body" and body.children.len() > 0:
-        expr_idx = body.children[0]
-    hooks.emit_ret(expr_idx)
+    hooks.emit_ret(unwrap_arm_expr(body_idx))
     # emit_ret already sets this on every exit path; kept as belt-and-braces
     # because emit_ret is a caller-supplied callback.
     ir_last_was_ret = true
@@ -677,51 +673,12 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
 
 ## emit one arm's body into `result_temp` (or run a block body).
 pub fn ir_emit_match_arm_body(body_idx: Int, result_temp: String, hooks: IrEmitHooks):
-    body := get_node(body_idx)
-    if body.kind == "block":
+    if get_node(body_idx).kind == "block":
         hooks.emit_block(body_idx)
         return
-    mut expr_idx := body_idx
-    if body.kind == "body" and body.children.len() > 0:
-        expr_idx = body.children[0]
-    val_r := hooks.emit_value(expr_idx)
+    val_r := hooks.emit_value(unwrap_arm_expr(body_idx))
     ir_emit("store {result_temp} {val_r}")
     ir_last_was_ret = false
-
-## lower an if used as an expression: evaluate the first branch whose condition
-## holds into a shared temp. children are [condition, then_expr, elif_branch..., else_expr].
-## hooks.emit_value emits each branch value and hooks.emit_expr evaluates conditions.
-pub fn ir_emit_if_expr(node: Node, hooks: IrEmitHooks) -> Int:
-    result_temp := ir_new_temp_name("ifexpr")
-    end_l := ir_label()
-    cond_r := hooks.emit_expr(node.children[0])
-    then_l := ir_label()
-    mut next_l := ir_label()
-    ir_emit("brif {cond_r} {then_l} {next_l}")
-    ir_emit_label(then_l)
-    then_r := hooks.emit_value(node.children[1])
-    ir_emit("store {result_temp} {then_r}")
-    ir_emit("jmp " + end_l)
-    ir_emit_label(next_l)
-    mut i := 2
-    while i < node.children.len() - 1:
-        branch := get_node(node.children[i])
-        branch_cond_r := hooks.emit_expr(branch.children[0])
-        body_l := ir_label()
-        after_l := ir_label()
-        ir_emit("brif {branch_cond_r} {body_l} {after_l}")
-        ir_emit_label(body_l)
-        branch_r := hooks.emit_value(branch.children[1])
-        ir_emit("store {result_temp} {branch_r}")
-        ir_emit("jmp " + end_l)
-        ir_emit_label(after_l)
-        i += 1
-    else_r := hooks.emit_value(node.children[node.children.len() - 1])
-    ir_emit("store {result_temp} {else_r}")
-    ir_emit_label(end_l)
-    r := ir_reg()
-    ir_emit("load {r} {result_temp}")
-    return r
 
 ## lower a match used as an expression. hooks.emit_value emits an arm's value
 ## and hooks.emit_expr emits the subject and guards.
@@ -770,15 +727,4 @@ pub fn ir_function_tail_match(body_idx: Int) -> Int:
         return -1
     if ir_current_func_return_kind == "void":
         return -1
-    return ir_unwrap_tail_match(body_idx)
-
-## unwrap a returns-wrapped tail match node.
-pub fn ir_unwrap_tail_match(idx: Int) -> Int:
-    n := get_node(idx)
-    if n.kind == "match_expr":
-        return idx
-    if n.kind == "body" or n.kind == "block" or n.kind == "then" or n.kind == "else":
-        if n.children.len() == 0:
-            return -1
-        return ir_unwrap_tail_match(n.children[n.children.len() - 1])
-    return -1
+    return unwrap_tail_match(body_idx)

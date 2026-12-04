@@ -18,7 +18,7 @@ from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
-from ir_dtors_tracers import ir_emit_cc_register_tracers, ir_emit_enum_dtors, ir_emit_enum_eq_fns, ir_emit_enum_tracers, ir_emit_generic_enum_eq_fns, ir_emit_generic_enum_instance_dtors, ir_emit_generic_enum_instance_tracers, ir_emit_generic_struct_instance_dtors, ir_emit_generic_struct_instance_tracers, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
+from ir_dtors_tracers import ir_emit_cc_register_tracers, ir_emit_enum_eq_fns, ir_emit_enum_walks, ir_emit_generic_enum_eq_fns, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
 from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_restore_enum_tables, ir_test_decl_tags, ir_use_module_names
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
@@ -581,10 +581,10 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_init_globals(root)
     ir_emit_optional_walks(false)
     ir_emit_struct_walks(false)
-    ir_emit_enum_dtors()
+    ir_emit_enum_walks(false)
     ir_emit_optional_walks(true)
     ir_emit_struct_walks(true)
-    ir_emit_enum_tracers()
+    ir_emit_enum_walks(true)
     ir_emit_enum_eq_fns()
     # pre-register all impl method specializations across the module so that
     # an earlier impl's specialized body can dispatch to a later impl's
@@ -599,8 +599,8 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     # per-instance destructors for generic structs built via a backend
     # constructor call: emitted after the specializations, since those bodies
     # are where such constructions (and their attaches) are recorded.
-    ir_emit_generic_enum_instance_dtors()
-    ir_emit_generic_enum_instance_tracers()
+    ir_emit_generic_enum_instance_walks(false)
+    ir_emit_generic_enum_instance_walks(true)
     ir_emit_generic_enum_eq_fns()
     ir_append_lambda_bodies()
     # after every body that can build an interface value
@@ -609,8 +609,8 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     # literal path, after every body: a construction inside a specialization or
     # a lambda registers its instance only as that body is emitted, and a
     # destructor emitted before its registration is a reference to nothing.
-    ir_emit_generic_struct_instance_dtors()
-    ir_emit_generic_struct_instance_tracers()
+    ir_emit_generic_struct_instance_walks(false)
+    ir_emit_generic_struct_instance_walks(true)
     # every tuple family last of all: a signature is only registered as the
     # body that builds the tuple is emitted, and that includes specializations
     # and lambda bodies. these used to run before those two, so a tuple whose

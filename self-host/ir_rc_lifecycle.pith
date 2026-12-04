@@ -336,13 +336,16 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
     # field has a kind to retain; a plain-value field is not rc either way.
     if node.kind == "field_access" and node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
         return false
-    if node.kind == "match_expr" or node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "select_expr":
+    if ir_is_branching_expr_kind(node.kind):
         return not ir_branch_values_are_owned(idx)
     # `?` on a fresh optional takes a count on a counted payload before it
     # frees the shell (ir_emit_optional_unwrap)
     if node.kind == "unwrap" and node.children.len() > 0 and ir_unwrap_frees_shell(node.children[0]):
         return false
     return true
+
+fn ir_is_branching_expr_kind(kind: String) -> Bool:
+    return kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "select_expr"
 
 # a match or if expression stores each branch's value into one temp, and the
 # consumer reads that temp. a branch value lands as is, except that where the
@@ -2317,7 +2320,7 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
-    if en.kind == "if_expr" or en.kind == "if_let_expr" or en.kind == "match_expr" or en.kind == "select_expr":
+    if ir_is_branching_expr_kind(en.kind):
         if ir_expr_is_borrowed(expr_idx):
             return false
         tid := c_get_expr_type(expr_idx)
@@ -2372,7 +2375,7 @@ fn ir_value_extraction_is_uncounted(recv_idx: Int) -> Bool:
 fn ir_field_receiver_kind_can_own(kind: String) -> Bool:
     if kind == "call" or kind == "method_call" or kind == "struct_init":
         return true
-    if kind == "match_expr" or kind == "if_expr" or kind == "if_let_expr" or kind == "await" or kind == "select_expr":
+    if ir_is_branching_expr_kind(kind) or kind == "await":
         return true
     if kind == "catch_expr" or kind == "catch_block" or kind == "field_access":
         return true
@@ -2489,7 +2492,7 @@ pub fn ir_extraction_operand_class(idx: Int) -> String:
         return "owned"
     if node.kind == "ident" or node.kind == "field_access" or node.kind == "index":
         return "borrowed"
-    if (node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "match_expr" or node.kind == "select_expr") and ir_expr_is_borrowed(idx):
+    if ir_is_branching_expr_kind(node.kind) and ir_expr_is_borrowed(idx):
         return "borrowed"
     return "opaque"
 
@@ -2713,8 +2716,7 @@ pub fn ir_stmt_discards_owned_value(kind: String) -> Bool:
 # else will release. a form with a borrowed arm left as is stays alone, since
 # releasing it would take a count its owner still holds.
 pub fn ir_discarded_branch_value_is_owned(idx: Int) -> Bool:
-    k := node_kind(idx)
-    if k != "match_expr" and k != "select_expr" and k != "if_expr" and k != "if_let_expr":
+    if not ir_is_branching_expr_kind(node_kind(idx)):
         return false
     return not ir_expr_is_borrowed(idx)
 
@@ -2771,7 +2773,7 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     # `(f() catch none).unwrap_or(d)` left that shell behind.
     if kind == "await" or kind == "catch_expr" or kind == "catch_block" or ir_node_is_weak_field_read(idx):
         return true
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "select_expr":
+    if ir_is_branching_expr_kind(kind):
         return not ir_expr_is_borrowed(idx)
     # a bare boxed-enum variant mints a fresh box (ir_emit_variant_alloc), and
     # a field read off an owned temporary (`counted().0`, `make_box().opt`)

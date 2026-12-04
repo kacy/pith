@@ -559,15 +559,12 @@ pub fn ir_binary_enum_eq_symbol(node: Node) -> String:
         return sym
     return ir_local_sym("__enum_eq_" + base)
 
-## boxed-enum name for an equality node, or "" when neither side is a boxed enum.
-pub fn ir_binary_enum_eq_name(node: Node) -> String:
-    left_name := ir_struct_base_name(get_type_name(c_get_expr_type(node.children[0])))
-    if ir_boxed_enums.contains_key(left_name):
-        return left_name
-    right_name := ir_struct_base_name(get_type_name(c_get_expr_type(node.children[1])))
-    if ir_boxed_enums.contains_key(right_name):
-        return right_name
-    return ""
+## RC field kind of a declared field or variant payload on `decl_name`,
+## returning "" for unresolved generic type parameters.
+pub fn ir_declared_rc_field_kind(decl_name: String, raw_type: String) -> String:
+    if ir_is_decl_tparam(decl_name, raw_type):
+        return ""
+    return ir_rc_field_kind(raw_type)
 
 ## true when any variant of a boxed enum carries an RC payload.
 pub fn ir_enum_needs_dtor(ename: String) -> Bool:
@@ -577,7 +574,7 @@ pub fn ir_enum_needs_dtor(ename: String) -> Bool:
         vkey := ename + "." + variant
         if ir_enum_payload_kinds.contains_key(vkey):
             for pk in ir_enum_payload_kinds[vkey].split(","):
-                if not ir_is_decl_tparam(ename, pk) and ir_rc_field_kind(pk).len() > 0:
+                if ir_declared_rc_field_kind(ename, pk).len() > 0:
                     return true
     return false
 
@@ -598,7 +595,7 @@ pub fn ir_struct_needs_dtor(raw_name: String) -> Bool:
     while i < count:
         fname := ir_struct_field_name_at(sname, i)
         ftype := ir_struct_field_type_name(sname, fname)
-        if not ir_is_decl_tparam(sname, ftype) and ir_rc_field_kind(ftype).len() > 0:
+        if ir_declared_rc_field_kind(sname, ftype).len() > 0:
             needs = true
         i += 1
     if ir_struct_drop_symbol(sname).len() > 0:

@@ -1327,9 +1327,13 @@ fn reset_failure(code: Int) -> String:
     return "http2: stream was reset by the peer ({frames.error_name(code)})"
 
 # read stream events until end-of-stream, assembling the response. a closed
-# inbox (connection dropped) or a RST_STREAM fails the request. a header block
-# that arrives after the body has begun is the trailers.
-fn assemble_response(inbox: Channel[StreamEvent]) -> Response!:
+# the error a deadline-bounded request fails with when its time runs out. a
+# caller (std.net.grpc) compares against this exact string to tell a deadline
+# from other transport failures, so it must stay stable.
+pub REQUEST_DEADLINE_EXCEEDED := "http2: request deadline exceeded"
+
+# shared response assembly loop for assemble_response and assemble_response_until.
+fn assemble_response_core(inbox: Channel[StreamEvent], has_deadline: Bool, deadline_ms: Int) -> Response!:
     body := bytes.buffer()
     defer body.free()
     mut status := 0
@@ -1337,7 +1341,19 @@ fn assemble_response(inbox: Channel[StreamEvent]) -> Response!:
     mut trailers: List[hpack.HeaderField] := []
     mut got_headers := false
     while true:
-        opt := inbox.recv()
+        mut opt: StreamEvent? := none
+        if has_deadline:
+            remaining := deadline_ms - time.mono_millis()
+            if remaining <= 0:
+                fail REQUEST_DEADLINE_EXCEEDED
+            picked := select:
+                received := inbox.recv() => (1, received)
+                timeout remaining => (0, none)
+            if picked.0 == 0:
+                fail REQUEST_DEADLINE_EXCEEDED
+            opt = picked.1
+        else:
+            opt = inbox.recv()
         if opt == none:
             fail "http2: connection closed before the response completed"
         event := opt?
@@ -1359,10 +1375,10 @@ fn assemble_response(inbox: Channel[StreamEvent]) -> Response!:
         if event.end:
             return Response(status, headers, trailers, body.bytes())
 
-# the error a deadline-bounded request fails with when its time runs out. a
-# caller (std.net.grpc) compares against this exact string to tell a deadline
-# from other transport failures, so it must stay stable.
-pub REQUEST_DEADLINE_EXCEEDED := "http2: request deadline exceeded"
+# inbox (connection dropped) or a RST_STREAM fails the request. a header block
+# that arrives after the body has begun is the trailers.
+fn assemble_response(inbox: Channel[StreamEvent]) -> Response!:
+    return assemble_response_core(inbox, false, 0)
 
 # like assemble_response, but give up once the monotonic clock passes
 # `deadline_ms` (a time.mono_millis() timestamp). each wait for the next stream
@@ -1370,40 +1386,7 @@ pub REQUEST_DEADLINE_EXCEEDED := "http2: request deadline exceeded"
 # never — fails the request with REQUEST_DEADLINE_EXCEEDED instead of blocking
 # forever. the caller owns cleaning up the abandoned stream (reset + forget).
 fn assemble_response_until(inbox: Channel[StreamEvent], deadline_ms: Int) -> Response!:
-    body := bytes.buffer()
-    defer body.free()
-    mut status := 0
-    mut headers: List[hpack.HeaderField] := []
-    mut trailers: List[hpack.HeaderField] := []
-    mut got_headers := false
-    while true:
-        remaining := deadline_ms - time.mono_millis()
-        if remaining <= 0:
-            fail REQUEST_DEADLINE_EXCEEDED
-        picked := select:
-            received := inbox.recv() => (1, received)
-            timeout remaining => (0, none)
-        if picked.0 == 0:
-            fail REQUEST_DEADLINE_EXCEEDED
-        opt := picked.1
-        if opt == none:
-            fail "http2: connection closed before the response completed"
-        event := opt?
-        if event.kind == STREAM_UNARY:
-            return Response(status_from(event.headers), event.headers, event.trailers, event.data)
-        if event.kind == STREAM_RESET:
-            fail reset_failure(event.error_code)
-        if event.kind == STREAM_HEADERS:
-            if not got_headers:
-                headers = event.headers
-                status = status_from(event.headers)
-                got_headers = true
-            else:
-                trailers = event.headers
-        elif event.kind == STREAM_DATA:
-            body.write(event.data)!
-        if event.end:
-            return Response(status, headers, trailers, body.bytes())
+    return assemble_response_core(inbox, true, deadline_ms)
 
 # apply the peer's SETTINGS (RFC 9113 §6.5.2), rejecting out-of-range values
 # before mutating connection state so a hostile peer cannot cause a 0-byte
@@ -1499,6 +1482,22 @@ fn header_block_wire(stream_id: Int, block: Bytes, end_stream: Bool, max_frame_s
         out.write(frames.frame_bytes(frames.continuation_frame(stream_id, block.slice(pos, stop), stop == total))!)!
         pos = stop
     return out.bytes()
+
+# build the outbound wire bytes for opening a stream, optionally fusing a
+# single-frame body onto the HEADERS write. returns (wire, fused).
+fn build_open_stream_wire(stream_id: Int, block: Bytes, body: Bytes, end_stream: Bool, max_frame: Int, can_fuse: Bool) -> (Bytes, Bool)!:
+    if block.len() <= max_frame and can_fuse:
+        out := bytes.buffer_with_capacity(18 + block.len() + body.len())
+        errdefer out.free()
+        frames.write_frame_into(out, frames.FRAME_HEADERS, frames.FLAG_END_HEADERS, stream_id, block)!
+        frames.write_frame_into(out, frames.FRAME_DATA, frames.FLAG_END_STREAM, stream_id, body)!
+        return (out.take_bytes(), true)
+    wire := header_block_wire(stream_id, block, end_stream, max_frame)!
+    if can_fuse:
+        framed := frames.frame_bytes(frames.data_frame(stream_id, body, true))
+        if not framed.is_err:
+            return (bytes.concat(wire, framed.ok), true)
+    return (wire, false)
 
 # apply an inbound WINDOW_UPDATE to our send windows and wake any body sender
 # waiting on the affected stream. fails with FLOW_CONTROL_OVERFLOW when an
@@ -1671,38 +1670,35 @@ impl Client:
             if self.streams.contains_key(stream_id):
                 self.finished.insert(stream_id, true)
 
-    # remove a finished stream from the table and its flow-control state, then
+    # drop a stream's send window and drain+close its credit channel under self.mu.
+    fn close_send_credit_locked(stream_id: Int) holding self.mu:
+        self.send_windows.remove(stream_id)
+        if self.credit.contains_key(stream_id):
+            # drain before closing: a channel the runtime can reclaim must be
+            # both closed and empty, and a stream that never spent its last
+            # credit poke leaves one value sitting in the ring.
+            credit_ch := self.credit[stream_id]
+            mut drained := credit_ch.try_recv()
+            while drained != none:
+                drained = credit_ch.try_recv()
+            credit_ch.close()
+            self.credit.remove(stream_id)
+
     # close only a stream's send-credit channel and drop its send window so a
     # body sender task blocked in await_credit() wakes immediately on RST_STREAM
     # or an early complete response from the server.
     fn close_send_credit(stream_id: Int):
         locked self.mu:
-            self.send_windows.remove(stream_id)
-            if self.credit.contains_key(stream_id):
-                credit_ch := self.credit[stream_id]
-                mut drained := credit_ch.try_recv()
-                while drained != none:
-                    drained = credit_ch.try_recv()
-                credit_ch.close()
-                self.credit.remove(stream_id)
+            self.close_send_credit_locked(stream_id)
 
+    # remove a finished stream from the table and its flow-control state, then
     # free a concurrency slot so a request queued behind the peer's limit can go.
     fn forget(stream_id: Int):
         locked self.mu:
             self.streams.remove(stream_id)
             self.unary.remove(stream_id)
             self.finished.remove(stream_id)
-            self.send_windows.remove(stream_id)
-            if self.credit.contains_key(stream_id):
-                # drain before closing: a channel the runtime can reclaim must be
-                # both closed and empty, and a stream that never spent its last
-                # credit poke leaves one value sitting in the ring.
-                credit_ch := self.credit[stream_id]
-                mut drained := credit_ch.try_recv()
-                while drained != none:
-                    drained = credit_ch.try_recv()
-                credit_ch.close()
-                self.credit.remove(stream_id)
+            self.close_send_credit_locked(stream_id)
             last_idx := self.active.len() - 1
             mut idx := 0
             while idx <= last_idx:
@@ -1778,41 +1774,19 @@ impl Client:
                         max_frame := self.peer_max_frame_size.load()
                         body_len := body.len()
                         can_fuse := body_len > 0 and body_len <= max_frame and self.peer_initial_window >= body_len and self.conn_send_window >= body_len
-                        if block.len() <= max_frame and can_fuse:
-                            out := bytes.buffer_with_capacity(18 + block.len() + body_len)
-                            h_res := frames.write_frame_into(out, frames.FRAME_HEADERS, frames.FLAG_END_HEADERS, stream_id, block)
-                            if h_res.is_err:
-                                out.free()
-                                build_error = h_res.err
-                            else:
-                                d_res := frames.write_frame_into(out, frames.FRAME_DATA, frames.FLAG_END_STREAM, stream_id, body)
-                                if d_res.is_err:
-                                    out.free()
-                                    build_error = d_res.err
-                                else:
-                                    self.send_windows.insert(stream_id, self.peer_initial_window - body_len)
-                                    self.conn_send_window = self.conn_send_window - body_len
-                                    fused = true
-                                    send_wire = out.take_bytes()
-                                    has_wire = true
+                        built := build_open_stream_wire(stream_id, block, body, end_stream, max_frame, can_fuse)
+                        if built.is_err:
+                            build_error = built.err
                         else:
-                            built := header_block_wire(stream_id, block, end_stream, max_frame)
-                            if built.is_err:
-                                build_error = built.err
-                            else:
-                                mut wire := built.ok
-                                if can_fuse:
-                                    framed := frames.frame_bytes(frames.data_frame(stream_id, body, true))
-                                    if not framed.is_err:
-                                        self.send_windows.insert(stream_id, self.peer_initial_window - body_len)
-                                        self.conn_send_window = self.conn_send_window - body_len
-                                        wire = bytes.concat(wire, framed.ok)
-                                        fused = true
-                                if not end_stream and not fused:
-                                    self.send_windows.insert(stream_id, self.peer_initial_window)
-                                    self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
-                                send_wire = wire
-                                has_wire = true
+                            send_wire = built.ok.0
+                            fused = built.ok.1
+                            has_wire = true
+                            if fused:
+                                self.send_windows.insert(stream_id, self.peer_initial_window - body_len)
+                                self.conn_send_window = self.conn_send_window - body_len
+                            elif not end_stream:
+                                self.send_windows.insert(stream_id, self.peer_initial_window)
+                                self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
                 if has_wire:
                     # sent under encode_mu (outside self.mu), so HPACK encoding
                     # order matches wire order without blocking reader_loop/close().
@@ -1981,32 +1955,24 @@ impl Client:
         return self.threaded_request(fields, body)!
 
     # the multiplexing request path: open a stream, send the body, and assemble
-    # the response from the reader's stream events. built on open_stream_with_fields:
-    # an empty body half-closes on the HEADERS frame; a non-empty body streams as
-    # flow-controlled DATA on its own task while the response is read.
-    fn threaded_request(fields: List[hpack.HeaderField], body: Bytes) -> Response!:
+    # the response from the reader's stream events, optionally bounded by a
+    # deadline. an empty body half-closes on the HEADERS frame; a single-frame
+    # body rides the HEADERS write; a larger body streams as flow-controlled
+    # DATA on its own task while the response inbox is drained.
+    fn threaded_request_core(fields: List[hpack.HeaderField], body: Bytes, has_deadline: Bool, deadline_ms: Int) -> Response!:
         has_body := body.len() > 0
-        if has_body and body.len() <= self.peer_max_frame_size.load():
-            # the body is a single frame within the initial window, so it rides
-            # the HEADERS write as one message to the writer task — one handoff,
-            # not two. this is the common grpc unary case.
-            stream := self.open_stream_with_body(fields, false, true, body)!
+        if has_body and body.len() > self.peer_max_frame_size.load():
+            stream := self.open_stream_with_fields(fields, false, true)!
             stream_id := stream.id
-            attempt := assemble_response(stream.inbox)
-            stream.finish()
-            if attempt.is_err:
-                fail attempt.err
-            return attempt.ok
-        stream := self.open_stream_with_fields(fields, not has_body, true)!
-        stream_id := stream.id
-        if has_body:
             # a larger body may span frames and block on flow-control credit, so
             # send it on a task while this call keeps draining the response inbox.
             # bind self to a local: a spawn thunk cannot load `self` directly.
             me := self
             sender := spawn send_stream_data(me, stream_id, body, true)
-            attempt := assemble_response(stream.inbox)
+            attempt := assemble_response_core(stream.inbox, has_deadline, deadline_ms)
             if attempt.is_err:
+                # closing the stream resets it and closes its credit channel,
+                # unblocking the sender so the await below cannot hang.
                 stream.close()
                 await sender
                 fail attempt.err
@@ -2016,12 +1982,21 @@ impl Client:
             await sender
             stream.finish()
             return attempt.ok
-        # no body: END_STREAM already rode on the HEADERS frame.
-        attempt := assemble_response(stream.inbox)
-        stream.finish()
+        # a single-frame body rides the HEADERS write, and an empty one
+        # half-closes on the HEADERS frame — one call covers both.
+        stream := self.open_stream_with_body(fields, not has_body, true, body)!
+        attempt := assemble_response_core(stream.inbox, has_deadline, deadline_ms)
         if attempt.is_err:
+            if has_deadline:
+                stream.close()
+            else:
+                stream.finish()
             fail attempt.err
+        stream.finish()
         return attempt.ok
+
+    fn threaded_request(fields: List[hpack.HeaderField], body: Bytes) -> Response!:
+        return self.threaded_request_core(fields, body, false, 0)
 
     # send a request built from a method, authority, path, extra header fields,
     # and a body, returning the response. the four pseudo-headers are filled in;
@@ -2052,37 +2027,7 @@ impl Client:
     # included) the stream is closed — reset on the wire and dropped from the
     # table — which also wakes a body sender still blocked on flow control.
     fn threaded_request_until(fields: List[hpack.HeaderField], body: Bytes, deadline_ms: Int) -> Response!:
-        has_body := body.len() > 0
-        if has_body and body.len() > self.peer_max_frame_size.load():
-            stream := self.open_stream_with_fields(fields, false, true)!
-            stream_id := stream.id
-            # a large body may block on flow-control credit, so send it on a
-            # task while this call drains the response inbox (see
-            # threaded_request). bind self to a local: a spawn thunk cannot
-            # load `self` directly.
-            me := self
-            sender := spawn send_stream_data(me, stream_id, body, true)
-            attempt := assemble_response_until(stream.inbox, deadline_ms)
-            if attempt.is_err:
-                # closing the stream resets it and closes its credit channel,
-                # unblocking the sender so the await below cannot hang.
-                stream.close()
-                await sender
-                fail attempt.err
-            self.close_send_credit(stream_id)
-            await sender
-            stream.finish()
-            return attempt.ok
-        # a single-frame body rides the HEADERS write (see threaded_request), and
-        # an empty one half-closes on the HEADERS frame — one call covers both.
-        stream := self.open_stream_with_body(fields, not has_body, true, body)!
-        stream_id := stream.id
-        attempt := assemble_response_until(stream.inbox, deadline_ms)
-        if attempt.is_err:
-            stream.close()
-            fail attempt.err
-        stream.finish()
-        return attempt.ok
+        return self.threaded_request_core(fields, body, true, deadline_ms)
 
     # the most a unary response body may hold, in place of MAX_RESPONSE_BODY.
     # a request whose body passes it fails with RESPONSE_BODY_LIMIT and its

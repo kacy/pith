@@ -9,8 +9,8 @@
 # restores every modified AST node value when emission finishes so generic
 # templates and LSP snapshots see the original AST unchanged.
 
-from ast import Node, get_node, set_node_value
-from ir_ast_helpers import ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
+from ast import get_node, set_node_value
+from ir_ast_helpers import ir_is_binding_kind, ir_unwrap_pub_child
 from ir_common import ir_root_items
 from ir_state import ir_current_module_path
 from ir_symbols import ir_has_generic_params
@@ -72,11 +72,23 @@ fn alpha_is_type_node(kind: String) -> Bool:
         return true
     return kind == "returns" or kind == "generic_param" or kind == "where_clause"
 
-fn alpha_copy_used(used: Map[String, Bool]) -> Map[String, Bool]:
-    mut out: Map[String, Bool] := {}
-    for k in used.keys():
-        out.insert(k, true)
-    return out
+fn alpha_walk_scoped(idx: Int, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
+    alpha_push_scope(scopes)
+    alpha_walk(idx, scopes, used, undo)
+    alpha_pop_scope(scopes)
+
+fn alpha_walk_pattern_branch(pat_idx: Int, subj_idx: Int, body_idx: Int, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo):
+    alpha_walk(subj_idx, scopes, used, undo)
+    alpha_push_scope(scopes)
+    mut pat_map: Map[String, String] := {}
+    alpha_bind_pattern(pat_idx, pat_map, scopes, used, undo)
+    alpha_walk(body_idx, scopes, used, undo)
+    alpha_pop_scope(scopes)
+
+fn alpha_walk_expr_root(expr_idx: Int, undo: IrAlphaUndo):
+    mut scopes: List[Map[String, String]] := []
+    mut used: Map[String, Bool] := {}
+    alpha_walk(expr_idx, scopes, used, undo)
 
 fn alpha_claim_binding(idx: Int, name: String, suffix: String, scopes: List[Map[String, String]], used: Map[String, Bool], undo: IrAlphaUndo) -> String:
     if name.len() == 0 or name == "_":
@@ -141,69 +153,43 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
         alpha_walk_stmt_list(node.children, scopes, used, undo)
         alpha_pop_scope(scopes)
         return
-    if kind == "elif" or kind == "while_stmt":
+    if kind == "elif" or kind == "while_stmt" or kind == "elif_branch" or kind == "catch_block":
         if node.children.len() > 0:
             alpha_walk(node.children[0], scopes, used, undo)
         mut i := 1
         while i < node.children.len():
-            alpha_push_scope(scopes)
-            alpha_walk(node.children[i], scopes, used, undo)
-            alpha_pop_scope(scopes)
+            alpha_walk_scoped(node.children[i], scopes, used, undo)
             i += 1
         return
     if kind == "if_let" or kind == "while_let":
         # children: [pattern, subject, then_block, else_block?]
-        if node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
         if node.children.len() >= 3:
-            alpha_push_scope(scopes)
-            mut pat_map: Map[String, String] := {}
-            alpha_bind_pattern(node.children[0], pat_map, scopes, used, undo)
-            alpha_walk(node.children[2], scopes, used, undo)
-            alpha_pop_scope(scopes)
+            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+        elif node.children.len() >= 2:
+            alpha_walk(node.children[1], scopes, used, undo)
         if node.children.len() >= 4:
-            alpha_push_scope(scopes)
-            alpha_walk(node.children[3], scopes, used, undo)
-            alpha_pop_scope(scopes)
+            alpha_walk_scoped(node.children[3], scopes, used, undo)
         return
     if kind == "if_let_expr":
         # children: [pattern, subject, then_expr, (elif_branch | elif_let_branch)..., else_expr]
-        if node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
         if node.children.len() >= 3:
-            alpha_push_scope(scopes)
-            mut pat_map: Map[String, String] := {}
-            alpha_bind_pattern(node.children[0], pat_map, scopes, used, undo)
-            alpha_walk(node.children[2], scopes, used, undo)
-            alpha_pop_scope(scopes)
+            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+        elif node.children.len() >= 2:
+            alpha_walk(node.children[1], scopes, used, undo)
         mut i := 3
         while i < node.children.len():
             if i == node.children.len() - 1:
-                alpha_push_scope(scopes)
-                alpha_walk(node.children[i], scopes, used, undo)
-                alpha_pop_scope(scopes)
+                alpha_walk_scoped(node.children[i], scopes, used, undo)
             else:
                 alpha_walk(node.children[i], scopes, used, undo)
             i += 1
         return
     if kind == "elif_let_branch":
         # children: [pattern, subject, body_expr]
-        if node.children.len() >= 2:
-            alpha_walk(node.children[1], scopes, used, undo)
         if node.children.len() >= 3:
-            alpha_push_scope(scopes)
-            mut pat_map: Map[String, String] := {}
-            alpha_bind_pattern(node.children[0], pat_map, scopes, used, undo)
-            alpha_walk(node.children[2], scopes, used, undo)
-            alpha_pop_scope(scopes)
-        return
-    if kind == "elif_branch":
-        if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
-        if node.children.len() > 1:
-            alpha_push_scope(scopes)
+            alpha_walk_pattern_branch(node.children[0], node.children[1], node.children[2], scopes, used, undo)
+        elif node.children.len() >= 2:
             alpha_walk(node.children[1], scopes, used, undo)
-            alpha_pop_scope(scopes)
         return
     if kind == "match_expr":
         if node.children.len() > 0:
@@ -237,16 +223,6 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
             k += 1
         alpha_pop_scope(scopes)
         return
-    if kind == "catch_block":
-        # children: [fallible_expr, block] where block already starts with a
-        # `binding` node for the optional caught error name.
-        if node.children.len() > 0:
-            alpha_walk(node.children[0], scopes, used, undo)
-        if node.children.len() > 1:
-            alpha_push_scope(scopes)
-            alpha_walk(node.children[1], scopes, used, undo)
-            alpha_pop_scope(scopes)
-        return
     if kind == "for_stmt":
         # children: [iterable, body, loop_var, loop_index?]
         # `for` loop variables keep their own private `__loopvar_` slots in
@@ -277,16 +253,14 @@ fn alpha_walk(idx: Int, scopes: List[Map[String, String]], used: Map[String, Boo
         if node.children.len() > 0:
             alpha_walk(node.children[0], scopes, used, undo)
         if node.children.len() >= 4:
-            alpha_push_scope(scopes)
-            alpha_walk(node.children[3], scopes, used, undo)
-            alpha_pop_scope(scopes)
+            alpha_walk_scoped(node.children[3], scopes, used, undo)
         return
     if kind == "lambda":
         # a lambda has its own function frame, so copying `used` keeps sibling
         # lambdas independent while still preventing nested bindings inside
         # this lambda from colliding with captured outer variables.
         alpha_push_scope(scopes)
-        lambda_used := alpha_copy_used(used)
+        lambda_used := used.copy()
         for child in node.children:
             cn := get_node(child)
             if cn.kind == "param":
@@ -382,14 +356,10 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
                         alpha_walk_fn(method_idx, undo)
         elif ir_is_binding_kind(actual_node.kind):
             if actual_node.children.len() > 0:
-                mut scopes: List[Map[String, String]] := []
-                mut used: Map[String, Bool] := {}
-                alpha_walk(actual_node.children[actual_node.children.len() - 1], scopes, used, undo)
+                alpha_walk_expr_root(actual_node.children[actual_node.children.len() - 1], undo)
         elif actual_node.kind == "threadlocal":
             for child in actual_node.children:
                 cn := get_node(child)
                 if ir_is_binding_kind(cn.kind) and cn.children.len() > 0:
-                    mut scopes: List[Map[String, String]] := []
-                    mut used: Map[String, Bool] := {}
-                    alpha_walk(cn.children[cn.children.len() - 1], scopes, used, undo)
+                    alpha_walk_expr_root(cn.children[cn.children.len() - 1], undo)
     return undo

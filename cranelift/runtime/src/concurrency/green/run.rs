@@ -71,26 +71,7 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
         }
         if state & J_WAITERS != 0 {
             let mut waiters = lock_join(&block.join);
-            let mut cur = block.join_state.load(AtomicOrdering::Acquire);
-            let retired = loop {
-                if cur & J_LIVE == 0 {
-                    break false;
-                }
-                let (next, ret) = if cur & J_DETACHED != 0 {
-                    (next_join_gen_bits(cur), true)
-                } else {
-                    ((cur & !J_WAITERS) | J_DONE, false)
-                };
-                match block.join_state.compare_exchange_weak(
-                    cur,
-                    next,
-                    AtomicOrdering::AcqRel,
-                    AtomicOrdering::Acquire,
-                ) {
-                    Ok(_) => break ret,
-                    Err(observed) => cur = observed,
-                }
-            };
+            let retired = block.publish_done_under_lock();
             if waiters.blocked > 0 {
                 block.joined.notify_all();
             }
@@ -101,11 +82,7 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
             }
             break retired;
         }
-        let (next, ret) = if state & J_DETACHED != 0 {
-            (next_join_gen_bits(state), true)
-        } else {
-            (state | J_DONE, false)
-        };
+        let (next, ret) = SyncBlock::next_finish_state(state, false);
         match block.join_state.compare_exchange_weak(
             state,
             next,

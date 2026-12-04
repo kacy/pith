@@ -67,6 +67,15 @@ pub struct SymEntry {
     pub line_count: u32,
 }
 
+impl SymEntry {
+    fn end_addr(&self) -> Option<usize> {
+        if self.code_len == 0 {
+            return None;
+        }
+        self.func_addr.checked_add(self.code_len as usize)
+    }
+}
+
 /// One PC-offset to packed `(file_id, line)` entry in `__pith_linetab` (8 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -97,6 +106,58 @@ pub struct SymtabDesc {
     pub strs_len: usize,
 }
 
+impl SymtabDesc {
+    fn syms(&self) -> &[SymEntry] {
+        if self.syms.is_null() || self.syms_len == 0 {
+            return &[];
+        }
+        // SAFETY: `pith_register_symtab` guarantees `self.syms` is valid for `self.syms_len`.
+        unsafe { std::slice::from_raw_parts(self.syms, self.syms_len) }
+    }
+
+    fn lines_for(&self, entry: &SymEntry) -> &[LineEntry] {
+        if entry.line_count == 0 || self.lines.is_null() {
+            return &[];
+        }
+        let start = entry.line_start as usize;
+        let count = entry.line_count as usize;
+        let Some(end) = start.checked_add(count) else {
+            return &[];
+        };
+        if end > self.lines_len {
+            return &[];
+        }
+        // SAFETY: `self.lines` has `self.lines_len` entries, bounds-checked above.
+        unsafe { std::slice::from_raw_parts(self.lines.add(start), count) }
+    }
+
+    fn str_slice(&self, off: u32, len: u32) -> Option<&[u8]> {
+        if len == 0 || self.strs.is_null() {
+            return None;
+        }
+        let start = off as usize;
+        let end = start.checked_add(len as usize)?;
+        if end > self.strs_len {
+            return None;
+        }
+        // SAFETY: `self.strs` has `self.strs_len` bytes, bounds-checked above.
+        Some(unsafe { std::slice::from_raw_parts(self.strs.add(start), len as usize) })
+    }
+
+    fn file_path(&self, file_id: u32) -> Option<&[u8]> {
+        if file_id == 0 || self.files.is_null() {
+            return None;
+        }
+        let fidx = (file_id - 1) as usize;
+        if fidx >= self.files_len {
+            return None;
+        }
+        // SAFETY: `self.files` has `self.files_len` entries and `fidx < self.files_len`.
+        let fentry = unsafe { &*self.files.add(fidx) };
+        self.str_slice(fentry.path_off, fentry.path_len)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SymIndexEntry {
     func_addr: usize,
@@ -117,6 +178,16 @@ struct SymIndex {
 static SYMTAB_DESC: AtomicPtr<SymtabDesc> = AtomicPtr::new(std::ptr::null_mut());
 static SYMTAB_INDEX: AtomicPtr<SymIndex> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Load the registered static symbol table descriptor, if any.
+fn active_symtab() -> Option<&'static SymtabDesc> {
+    let ptr = SYMTAB_DESC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `pith_register_symtab` registers a static/process-lifetime descriptor.
+    Some(unsafe { &*ptr })
+}
+
 /// Register the compiled program's static symbol/line table descriptor.
 ///
 /// # Safety
@@ -132,28 +203,20 @@ pub unsafe extern "C" fn pith_register_symtab(desc: i64) {
     }
     // SAFETY: caller guarantees `ptr` points to a static/process-lifetime `SymtabDesc`.
     let d = unsafe { &*ptr };
-    if d.syms.is_null() || d.syms_len == 0 {
+    let syms = d.syms();
+    if syms.is_empty() {
         SYMTAB_INDEX.store(std::ptr::null_mut(), Ordering::Release);
         return;
     }
-    // SAFETY: `d.syms` is a valid static slice of `d.syms_len` entries.
-    let syms = unsafe { std::slice::from_raw_parts(d.syms, d.syms_len) };
     let mut entries = Vec::with_capacity(syms.len());
     let mut min_pc = usize::MAX;
     let mut max_pc = 0usize;
     for (sym_idx, entry) in syms.iter().enumerate() {
-        if entry.code_len == 0 {
-            continue;
-        }
-        let Some(end_addr) = entry.func_addr.checked_add(entry.code_len as usize) else {
+        let Some(end_addr) = entry.end_addr() else {
             continue;
         };
-        if entry.func_addr < min_pc {
-            min_pc = entry.func_addr;
-        }
-        if end_addr > max_pc {
-            max_pc = end_addr;
-        }
+        min_pc = min_pc.min(entry.func_addr);
+        max_pc = max_pc.max(end_addr);
         entries.push(SymIndexEntry {
             func_addr: entry.func_addr,
             end_addr,
@@ -235,6 +298,39 @@ impl CapturedTrace {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.head_len == 0
+    }
+
+    fn record_exact_pc(&mut self, pc: usize) {
+        self.head_pcs[0] = pc;
+        self.head_counts[0] = 1;
+        self.head_len = 1;
+        self.first_is_exact = true;
+    }
+
+    /// Append one confirmed Pith return-address PC, collapsing consecutive
+    /// identical PCs and retaining the bottommost frames on overflow.
+    fn record_return_pc(&mut self, pc: usize) {
+        // Never merge a return address into slot 0 if slot 0 holds an exact faulting PC.
+        if self.head_len > 0 && self.tail_len == 0 && self.omitted == 0 {
+            let last = self.head_len - 1;
+            if !(last == 0 && self.first_is_exact) && self.head_pcs[last] == pc {
+                self.head_counts[last] = self.head_counts[last].saturating_add(1);
+                return;
+            }
+        }
+        if self.head_len < MAX_HEAD_FRAMES {
+            let idx = self.head_len;
+            self.head_pcs[idx] = pc;
+            self.head_counts[idx] = 1;
+            self.head_len = idx + 1;
+        } else if self.tail_len < MAX_TAIL_FRAMES {
+            self.tail_pcs[self.tail_len] = pc;
+            self.tail_len += 1;
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+            self.tail_pcs[self.tail_pos] = pc;
+            self.tail_pos = (self.tail_pos + 1) % MAX_TAIL_FRAMES;
+        }
     }
 }
 
@@ -372,13 +468,10 @@ pub(crate) fn capture_frames(
     stop_sp: usize,
 ) -> CapturedTrace {
     let mut trace = CapturedTrace::empty();
-    let desc_ptr = SYMTAB_DESC.load(Ordering::Acquire);
-    if desc_ptr.is_null() {
+    let Some(desc) = active_symtab() else {
         return trace;
-    }
-    // SAFETY: `pith_register_symtab` registers a static/process-lifetime descriptor.
-    let desc = unsafe { &*desc_ptr };
-    if desc.syms.is_null() || desc.syms_len == 0 {
+    };
+    if desc.syms().is_empty() {
         return trace;
     }
 
@@ -387,10 +480,7 @@ pub(crate) fn capture_frames(
 
     if let Some(pc) = initial_pc {
         if pc != 0 && find_sym_entry(desc, pc, false).is_some() {
-            trace.head_pcs[0] = pc;
-            trace.head_counts[0] = 1;
-            trace.head_len = 1;
-            trace.first_is_exact = true;
+            trace.record_exact_pc(pc);
         }
     }
 
@@ -424,7 +514,7 @@ pub(crate) fn capture_frames(
         };
         if ret_pc != 0 {
             if ret_pc == last_raw_pc {
-                record_pith_pc(&mut trace, ret_pc);
+                trace.record_return_pc(ret_pc);
             } else {
                 let slot_idx = (ret_pc >> 4) & (known_pith.len() - 1);
                 let is_pith = known_pith[slot_idx] == ret_pc
@@ -432,7 +522,7 @@ pub(crate) fn capture_frames(
                 if is_pith {
                     last_raw_pc = ret_pc;
                     known_pith[slot_idx] = ret_pc;
-                    record_pith_pc(&mut trace, ret_pc);
+                    trace.record_return_pc(ret_pc);
                 }
             }
         }
@@ -446,47 +536,22 @@ pub(crate) fn capture_frames(
     trace
 }
 
-/// Append one confirmed Pith return-address PC into `trace`, collapsing
-/// consecutive identical PCs and retaining the bottommost frames on overflow.
-fn record_pith_pc(trace: &mut CapturedTrace, pc: usize) {
-    // Only collapse into a previous return-address frame (never merge a return
-    // address into slot 0 if slot 0 holds an exact signal faulting PC).
-    if trace.head_len > 0 && trace.tail_len == 0 && trace.omitted == 0 {
-        let last = trace.head_len - 1;
-        if !(last == 0 && trace.first_is_exact) && trace.head_pcs[last] == pc {
-            trace.head_counts[last] = trace.head_counts[last].saturating_add(1);
-            return;
-        }
-    }
-    if trace.head_len < MAX_HEAD_FRAMES {
-        let idx = trace.head_len;
-        trace.head_pcs[idx] = pc;
-        trace.head_counts[idx] = 1;
-        trace.head_len = idx + 1;
+#[inline]
+fn lookup_pc(pc: usize, is_return_addr: bool) -> usize {
+    if is_return_addr {
+        pc.saturating_sub(1)
     } else {
-        if trace.tail_len < MAX_TAIL_FRAMES {
-            trace.tail_pcs[trace.tail_len] = pc;
-            trace.tail_len += 1;
-        } else {
-            trace.omitted = trace.omitted.saturating_add(1);
-            trace.tail_pcs[trace.tail_pos] = pc;
-            trace.tail_pos = (trace.tail_pos + 1) % MAX_TAIL_FRAMES;
-        }
+        pc
     }
 }
 
 /// Look up the [`SymEntry`] containing `pc` (or `pc - 1` for return addresses).
 fn find_sym_entry(desc: &SymtabDesc, pc: usize, is_return_addr: bool) -> Option<&SymEntry> {
-    let lookup_pc = if is_return_addr {
-        pc.saturating_sub(1)
-    } else {
-        pc
-    };
-    if lookup_pc == 0 || desc.syms.is_null() || desc.syms_len == 0 {
+    let addr = lookup_pc(pc, is_return_addr);
+    let syms = desc.syms();
+    if addr == 0 || syms.is_empty() {
         return None;
     }
-    // SAFETY: `desc.syms` is a static array of `desc.syms_len` `SymEntry` values.
-    let syms = unsafe { std::slice::from_raw_parts(desc.syms, desc.syms_len) };
 
     let idx_ptr = SYMTAB_INDEX.load(Ordering::Acquire);
     if !idx_ptr.is_null() {
@@ -494,46 +559,22 @@ fn find_sym_entry(desc: &SymtabDesc, pc: usize, is_return_addr: bool) -> Option<
         // the lifetime of the process.
         let idx = unsafe { &*idx_ptr };
         if std::ptr::eq(idx.desc_ptr, desc as *const SymtabDesc) {
-            if lookup_pc < idx.min_pc || lookup_pc >= idx.max_pc || idx.entries.is_empty() {
+            if addr < idx.min_pc || addr >= idx.max_pc || idx.entries.is_empty() {
                 return None;
             }
-            let pos = idx.entries.partition_point(|e| e.func_addr <= lookup_pc);
-            if pos == 0 {
-                return None;
-            }
-            let cand = idx.entries[pos - 1];
-            if lookup_pc < cand.end_addr {
-                return syms.get(cand.sym_idx);
-            }
-            return None;
+            let pos = idx.entries.partition_point(|e| e.func_addr <= addr);
+            let cand = pos.checked_sub(1).and_then(|i| idx.entries.get(i))?;
+            return (addr < cand.end_addr)
+                .then(|| syms.get(cand.sym_idx))
+                .flatten();
         }
     }
 
-    for entry in syms {
-        if entry.code_len == 0 {
-            continue;
-        }
-        let Some(end) = entry.func_addr.checked_add(entry.code_len as usize) else {
-            continue;
-        };
-        if lookup_pc >= entry.func_addr && lookup_pc < end {
-            return Some(entry);
-        }
-    }
-    None
-}
-
-fn slice_strtab(desc: &SymtabDesc, off: u32, len: u32) -> Option<&[u8]> {
-    if len == 0 || desc.strs.is_null() {
-        return None;
-    }
-    let start = off as usize;
-    let end = start.checked_add(len as usize)?;
-    if end > desc.strs_len {
-        return None;
-    }
-    // SAFETY: `desc.strs` is a static byte array of length `desc.strs_len`, bounds-checked above.
-    Some(unsafe { std::slice::from_raw_parts(desc.strs.add(start), len as usize) })
+    syms.iter().find(|entry| {
+        entry
+            .end_addr()
+            .is_some_and(|end| addr >= entry.func_addr && addr < end)
+    })
 }
 
 /// Resolve `pc` to function name, optional file path, and optional 1-based line.
@@ -543,65 +584,25 @@ pub(crate) fn resolve_pc_in(
     is_return_addr: bool,
 ) -> Option<ResolvedFrame<'_>> {
     let entry = find_sym_entry(desc, pc, is_return_addr)?;
-    let name = slice_strtab(desc, entry.name_off, entry.name_len)?;
-    let lookup_pc = if is_return_addr {
-        pc.saturating_sub(1)
-    } else {
-        pc
-    };
-    let rel_off = lookup_pc.saturating_sub(entry.func_addr) as u32;
+    let name = desc.str_slice(entry.name_off, entry.name_len)?;
+    let rel_off = lookup_pc(pc, is_return_addr).saturating_sub(entry.func_addr) as u32;
 
-    let (def_fid, def_line) = unpack_loc(entry.def_loc);
-    let mut file_id = def_fid;
-    let mut line = def_line;
-
-    if entry.line_count > 0 && !desc.lines.is_null() {
-        let lstart = entry.line_start as usize;
-        let lcount = entry.line_count as usize;
-        if let Some(lend) = lstart.checked_add(lcount) {
-            if lend <= desc.lines_len {
-                // SAFETY: `desc.lines` has `desc.lines_len` entries, bounds-checked above.
-                let lines = unsafe { std::slice::from_raw_parts(desc.lines.add(lstart), lcount) };
-                // Binary search for the last entry with `pc_offset <= rel_off`.
-                let mut lo = 0usize;
-                let mut hi = lines.len();
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if lines[mid].pc_offset <= rel_off {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                if lo > 0 {
-                    let packed = lines[lo - 1].packed_loc;
-                    if packed != 0 {
-                        let (lfid, lline) = unpack_loc(packed);
-                        if lfid != 0 {
-                            file_id = lfid;
-                        }
-                        if lline != 0 {
-                            line = lline;
-                        }
-                    }
-                }
+    let (mut file_id, mut line) = unpack_loc(entry.def_loc);
+    let lines = desc.lines_for(entry);
+    let pos = lines.partition_point(|l| l.pc_offset <= rel_off);
+    if let Some(hit) = pos.checked_sub(1).and_then(|i| lines.get(i)) {
+        if hit.packed_loc != 0 {
+            let (lfid, lline) = unpack_loc(hit.packed_loc);
+            if lfid != 0 {
+                file_id = lfid;
+            }
+            if lline != 0 {
+                line = lline;
             }
         }
     }
 
-    let file = if file_id >= 1 && !desc.files.is_null() {
-        let fidx = (file_id - 1) as usize;
-        if fidx < desc.files_len {
-            // SAFETY: `desc.files` has `desc.files_len` entries and `fidx < desc.files_len`.
-            let fentry = unsafe { &*desc.files.add(fidx) };
-            slice_strtab(desc, fentry.path_off, fentry.path_len)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let file = desc.file_path(file_id);
     Some(ResolvedFrame { name, file, line })
 }
 
@@ -696,66 +697,81 @@ fn format_frame_line(sink: &mut impl Sink, frame: ResolvedFrame<'_>) {
     sink.write_bytes(b"\n");
 }
 
+/// Stack-only, async-signal-safe frame emitter with run-length collapsing.
+struct TraceEmitter<'a, S: Sink> {
+    sink: &'a mut S,
+    header_written: bool,
+    pending: Option<(ResolvedFrame<'a>, usize)>,
+}
+
+impl<'a, S: Sink> TraceEmitter<'a, S> {
+    fn new(sink: &'a mut S) -> Self {
+        Self {
+            sink,
+            header_written: false,
+            pending: None,
+        }
+    }
+
+    fn ensure_header(&mut self) {
+        if !self.header_written {
+            self.sink.write_bytes(b"stack trace:\n");
+            self.header_written = true;
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        let Some((frame, count)) = self.pending.take() else {
+            return;
+        };
+        self.ensure_header();
+        if count <= 3 {
+            for _ in 0..count {
+                format_frame_line(self.sink, frame);
+            }
+        } else {
+            format_frame_line(self.sink, frame);
+            self.sink.write_bytes(b"  ... ");
+            self.sink.write_usize(count - 1);
+            self.sink.write_bytes(b" identical frames omitted ...\n");
+        }
+    }
+
+    fn push_frame(&mut self, frame: ResolvedFrame<'a>, count: usize) {
+        match self.pending {
+            Some((prev, prev_count)) if prev == frame => {
+                self.pending = Some((prev, prev_count.saturating_add(count)));
+            }
+            _ => {
+                self.flush_pending();
+                self.pending = Some((frame, count));
+            }
+        }
+    }
+}
+
 fn emit_trace<S: Sink>(desc: &SymtabDesc, trace: &CapturedTrace, sink: &mut S) {
     if trace.is_empty() {
         return;
     }
-    let mut header_written = false;
-    let mut pending: Option<(ResolvedFrame<'_>, usize)> = None;
-    let flush_pending = |pending: &mut Option<(ResolvedFrame<'_>, usize)>,
-                         header_written: &mut bool,
-                         sink: &mut S| {
-        if let Some((frame, count)) = pending.take() {
-            if !*header_written {
-                sink.write_bytes(b"stack trace:\n");
-                *header_written = true;
-            }
-            if count <= 3 {
-                for _ in 0..count {
-                    format_frame_line(sink, frame);
-                }
-            } else {
-                format_frame_line(sink, frame);
-                sink.write_bytes(b"  ... ");
-                sink.write_usize(count - 1);
-                sink.write_bytes(b" identical frames omitted ...\n");
-            }
-        }
-    };
+    let mut emitter = TraceEmitter::new(sink);
     for i in 0..trace.head_len {
         let is_ret = !(i == 0 && trace.first_is_exact);
-        let Some(frame) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) else {
-            continue;
-        };
-        let count = trace.head_counts[i] as usize;
-        match pending {
-            Some((prev, prev_count)) if prev == frame => {
-                pending = Some((prev, prev_count.saturating_add(count)));
-            }
-            _ => {
-                flush_pending(&mut pending, &mut header_written, sink);
-                pending = Some((frame, count));
-            }
+        if let Some(frame) = resolve_pc_in(desc, trace.head_pcs[i], is_ret) {
+            emitter.push_frame(frame, trace.head_counts[i] as usize);
         }
     }
-    flush_pending(&mut pending, &mut header_written, sink);
-    if trace.omitted > 0 && header_written {
-        sink.write_bytes(b"  ... ");
-        sink.write_usize(trace.omitted);
-        sink.write_bytes(b" frames omitted ...\n");
+    emitter.flush_pending();
+    if trace.omitted > 0 && emitter.header_written {
+        emitter.sink.write_bytes(b"  ... ");
+        emitter.sink.write_usize(trace.omitted);
+        emitter.sink.write_bytes(b" frames omitted ...\n");
     }
-    if trace.tail_len > 0 {
-        for k in 0..trace.tail_len {
-            let idx = (trace.tail_pos + k) % trace.tail_len;
-            let pc = trace.tail_pcs[idx];
-            let Some(frame) = resolve_pc_in(desc, pc, true) else {
-                continue;
-            };
-            if !header_written {
-                sink.write_bytes(b"stack trace:\n");
-                header_written = true;
-            }
-            format_frame_line(sink, frame);
+    for k in 0..trace.tail_len {
+        let idx = (trace.tail_pos + k) % trace.tail_len;
+        if let Some(frame) = resolve_pc_in(desc, trace.tail_pcs[idx], true) {
+            emitter.ensure_header();
+            format_frame_line(emitter.sink, frame);
         }
     }
 }
@@ -767,12 +783,9 @@ pub(crate) fn write_backtrace_raw(trace: &CapturedTrace) {
     if trace.is_empty() || !is_enabled() {
         return;
     }
-    let desc_ptr = SYMTAB_DESC.load(Ordering::Acquire);
-    if desc_ptr.is_null() {
+    let Some(desc) = active_symtab() else {
         return;
-    }
-    // SAFETY: `pith_register_symtab` registers a static/process-lifetime descriptor.
-    let desc = unsafe { &*desc_ptr };
+    };
     let mut sink = RawStderrSink::new();
     emit_trace(desc, trace, &mut sink);
     sink.flush();
@@ -799,12 +812,9 @@ pub(crate) fn format_trace(trace: &CapturedTrace) -> String {
     if trace.is_empty() {
         return String::new();
     }
-    let desc_ptr = SYMTAB_DESC.load(Ordering::Acquire);
-    if desc_ptr.is_null() {
+    let Some(desc) = active_symtab() else {
         return String::new();
-    }
-    // SAFETY: `pith_register_symtab` registers a static/process-lifetime descriptor.
-    let desc = unsafe { &*desc_ptr };
+    };
     let mut sink = StringSink {
         out: String::with_capacity(256),
     };
@@ -938,15 +948,12 @@ mod tests {
         let mut trace = CapturedTrace::empty();
         // Simulate exact faulting PC at 0x2000, then 500 identical recursive return PCs at 0x2010,
         // then caller at 0x1010.
-        trace.head_pcs[0] = 0x2000;
-        trace.head_counts[0] = 1;
-        trace.head_len = 1;
-        trace.first_is_exact = true;
+        trace.record_exact_pc(0x2000);
 
         for _ in 0..500 {
-            record_pith_pc(&mut trace, 0x2010);
+            trace.record_return_pc(0x2010);
         }
-        record_pith_pc(&mut trace, 0x1010);
+        trace.record_return_pc(0x1010);
 
         assert_eq!(trace.head_len, 3);
         assert_eq!(trace.head_pcs[0], 0x2000);
@@ -959,9 +966,9 @@ mod tests {
         // Simulate mutual recursion overflowing MAX_HEAD_FRAMES and keeping tail.
         let mut mutual = CapturedTrace::empty();
         for i in 0..200 {
-            record_pith_pc(&mut mutual, if i % 2 == 0 { 0x3000 } else { 0x4000 });
+            mutual.record_return_pc(if i % 2 == 0 { 0x3000 } else { 0x4000 });
         }
-        record_pith_pc(&mut mutual, 0x1010);
+        mutual.record_return_pc(0x1010);
         assert_eq!(mutual.head_len, MAX_HEAD_FRAMES);
         assert_eq!(mutual.tail_len, MAX_TAIL_FRAMES);
         assert!(mutual.omitted > 100);

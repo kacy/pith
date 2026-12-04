@@ -126,7 +126,6 @@ impl PartialOrd for Deadline {
 /// on epoll; lazily per direction on kqueue).
 pub(super) struct FdReg {
     pub(super) ready: u8,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(super) armed: u8,
 }
 
@@ -285,6 +284,26 @@ pub(super) fn take_ready(inner: &mut Inner, fd: RawFd, interest: Interest, to_wa
         w.resolve(READY, to_wake);
     }
     true
+}
+
+/// Dispatch platform-neutral readiness bits (`READY_READ` / `READY_WRITE`) for
+/// `fd`: wake any parked waiters for each signaled direction, or store the bit
+/// in `FdReg::ready` when nobody is currently waiting.
+pub(super) fn dispatch_ready(
+    inner: &mut Inner,
+    fd: RawFd,
+    ready_bits: u8,
+    to_wake: &mut Vec<usize>,
+) {
+    for interest in [Interest::Read, Interest::Write] {
+        let bit = interest.ready_bit();
+        if ready_bits & bit == 0 || take_ready(inner, fd, interest, to_wake) {
+            continue;
+        }
+        if let Some(reg) = inner.fds.get_mut(&fd) {
+            reg.ready |= bit;
+        }
+    }
 }
 
 /// pop every deadline at or before `now`, mark the matching still-pending waiter

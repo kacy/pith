@@ -844,6 +844,392 @@ fn onepass_closure(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[I
             out_leaves.push(leaf_of[pc])
             out_leaf_saves.push(mask)
 
+fn push_zeros(out: List[Int], count: Int):
+    mut i := 0
+    while i < count:
+        out.push(0)
+        i += 1
+
+fn leaf_op_matches_bits(op: Int, a: Int, class_bits: List[Int], code: Int) -> Bool:
+    if op == OP_CHAR:
+        return code == a
+    if op == OP_ANY:
+        return code != 10
+    if op == OP_CLASS:
+        return class_bits_match(class_bits, a, code)
+    return false
+
+fn compute_entry_pcs(ops: List[Int], ia: List[Int], ib: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    mut vis := zeros(ops.len())
+    mut stack: List[Int] := [0]
+    while stack.len() > 0:
+        ep := stack[stack.len() - 1]
+        stack.pop()
+        if vis[ep] != 0:
+            continue
+        vis[ep] = 1
+        op := ops[ep]
+        if op == OP_JMP:
+            stack.push(ia[ep])
+        elif op == OP_SPLIT:
+            stack.push(ib[ep])
+            stack.push(ia[ep])
+        elif op == OP_SAVE or op == OP_BOL or op == OP_EOL:
+            stack.push(ep + 1)
+        else:
+            out.push(ep)
+    return out
+
+struct ByteClasses:
+    num_classes: Int
+    byte_class: List[Int]
+    byte_mask: List[Int]
+    cls_mask: List[Int]
+
+fn build_byte_classes(ops: List[Int], ia: List[Int], class_bits: List[Int], leaf_pc: List[Int]) -> ByteClasses:
+    num_leaves := leaf_pc.len()
+    mut byte_mask: List[Int] := []
+    mut b := 0
+    while b < 256:
+        mut mask := 0
+        mut lf := 0
+        while lf < num_leaves:
+            lpc := leaf_pc[lf]
+            if leaf_op_matches_bits(ops[lpc], ia[lpc], class_bits, b):
+                mask = bit_or(mask, bit_shl(1, lf))
+            lf += 1
+        byte_mask.push(mask)
+        b += 1
+
+    mut mask_to_cls: Map[Int, Int] := {}
+    mut cls_mask: List[Int] := []
+    mut byte_class: List[Int] := []
+    b = 0
+    while b < 256:
+        m := byte_mask[b]
+        if mask_to_cls.contains_key(m):
+            byte_class.push(mask_to_cls[m])
+        else:
+            cid := cls_mask.len()
+            mask_to_cls.insert(m, cid)
+            cls_mask.push(m)
+            byte_class.push(cid)
+        b += 1
+    return ByteClasses(cls_mask.len(), byte_class, byte_mask, cls_mask)
+
+struct AnchoredDfa:
+    ok: Bool
+    init_leaves: List[Int]
+    trans: List[Int]
+    accept: List[Int]
+
+# build Anchored Leftmost-First DFA (state 0 = dead, state 1 = start).
+fn build_anchored_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[Int], leaf_pc: List[Int], cls_mask: List[Int]) -> AnchoredDfa:
+    num_classes := cls_mask.len()
+    mut seen := zeros(ops.len())
+    mut gen := 0
+    mut states: List[List[Int]] := [[]]
+    mut trans: List[Int] := []
+    mut accept: List[Int] := [0]
+    push_zeros(trans, num_classes)
+
+    mut init_leaves: List[Int] := []
+    mut acc_box: List[Int] := [0]
+    gen += 1
+    dfa_closure_ordered(ops, ia, ib, leaf_of, 0, true, init_leaves, seen, gen, acc_box)
+    mut state_map: Map[String, Int] := {}
+    states.push(init_leaves)
+    accept.push(acc_box[0])
+    state_map.insert(state_key_ordered(0, init_leaves), 1)
+    push_zeros(trans, num_classes)
+
+    mut ok := true
+    mut si := 1
+    while si < states.len() and ok:
+        cur_leaves := states[si]
+        mut cls := 0
+        while cls < num_classes and ok:
+            cmask := cls_mask[cls]
+            mut next_leaves: List[Int] := []
+            acc_box[0] = 0
+            gen += 1
+            mut li := 0
+            while li < cur_leaves.len():
+                lf := cur_leaves[li]
+                if bit_and(cmask, bit_shl(1, lf)) != 0:
+                    dfa_closure_ordered(ops, ia, ib, leaf_of, leaf_pc[lf] + 1, false, next_leaves, seen, gen, acc_box)
+                    if acc_box[0] == 1:
+                        break
+                li += 1
+            mut next_id := 0
+            if next_leaves.len() > 0 or acc_box[0] != 0:
+                key := state_key_ordered(acc_box[0], next_leaves)
+                if state_map.contains_key(key):
+                    next_id = state_map[key]
+                elif states.len() >= MAX_DFA_STATES:
+                    ok = false
+                else:
+                    next_id = states.len()
+                    state_map.insert(key, next_id)
+                    states.push(next_leaves)
+                    accept.push(acc_box[0])
+                    push_zeros(trans, num_classes)
+            trans[si * num_classes + cls] = next_id
+            cls += 1
+        si += 1
+    return AnchoredDfa(ok, init_leaves, trans, accept)
+
+struct ForwardDfa:
+    ok: Bool
+    trans: List[Int]
+    accept: List[Int]
+
+# build Unanchored Leftmost-First Forward DFA (state 0 = dead, state 1 = unstarted entry).
+fn build_forward_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[Int], leaf_pc: List[Int], cls_mask: List[Int], init_leaves: List[Int], init_accept: Int) -> ForwardDfa:
+    num_classes := cls_mask.len()
+    mut seen := zeros(ops.len())
+    mut gen := 0
+    mut acc_box: List[Int] := [0]
+    mut states: List[List[Int]] := [[]]
+    mut started: List[Int] := [1]
+    mut trans: List[Int] := []
+    mut accept: List[Int] := [0]
+    push_zeros(trans, num_classes)
+
+    init_started := if init_accept == 1: 1 else: 0
+    mut state_map: Map[String, Int] := {}
+    states.push(init_leaves)
+    started.push(init_started)
+    accept.push(init_accept)
+    state_map.insert(state_key_ordered(init_started * 4 + init_accept, init_leaves), 1)
+    push_zeros(trans, num_classes)
+
+    mut ok := true
+    mut si := 1
+    while si < states.len() and ok:
+        cur_leaves := states[si]
+        cur_st := started[si]
+        mut cls := 0
+        while cls < num_classes and ok:
+            cmask := cls_mask[cls]
+            mut next_leaves: List[Int] := []
+            acc_box[0] = 0
+            gen += 1
+            mut li := 0
+            while li < cur_leaves.len():
+                lf := cur_leaves[li]
+                if bit_and(cmask, bit_shl(1, lf)) != 0:
+                    dfa_closure_ordered(ops, ia, ib, leaf_of, leaf_pc[lf] + 1, false, next_leaves, seen, gen, acc_box)
+                    if acc_box[0] == 1:
+                        break
+                li += 1
+            mut next_st := cur_st
+            if acc_box[0] == 1:
+                next_st = 1
+            elif next_st == 0:
+                # still unstarted: spawn lower-priority fresh entry threads
+                dfa_closure_ordered(ops, ia, ib, leaf_of, 0, false, next_leaves, seen, gen, acc_box)
+                if acc_box[0] == 1:
+                    next_st = 1
+            mut next_id := 0
+            if next_leaves.len() > 0 or acc_box[0] != 0:
+                key := state_key_ordered(next_st * 4 + acc_box[0], next_leaves)
+                if state_map.contains_key(key):
+                    next_id = state_map[key]
+                elif states.len() >= MAX_DFA_STATES:
+                    ok = false
+                else:
+                    next_id = states.len()
+                    state_map.insert(key, next_id)
+                    states.push(next_leaves)
+                    started.push(next_st)
+                    accept.push(acc_box[0])
+                    push_zeros(trans, num_classes)
+            trans[si * num_classes + cls] = next_id
+            cls += 1
+        si += 1
+    return ForwardDfa(ok, trans, accept)
+
+struct ReverseDfa:
+    ok: Bool
+    trans: List[Int]
+    accept: List[Int]
+
+# build Reverse Anchored DFA to locate the leftmost match start from `last_end`.
+fn build_reverse_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[Int], leaf_pc: List[Int], match_leaf: Int, cls_mask: List[Int], entry_mask: Int) -> ReverseDfa:
+    num_leaves := leaf_pc.len()
+    num_classes := cls_mask.len()
+    mut seen := zeros(ops.len())
+    mut gen := 0
+    # compute reverse edges: prev_mask[target] = bitmask of predecessor leaves
+    # and rev_start_mask = bitmask of leaves that can reach OP_MATCH
+    mut prev_mask := zeros(num_leaves)
+    mut rev_start_mask := 0
+    mut lf := 0
+    while lf < num_leaves:
+        if lf != match_leaf:
+            gen += 1
+            # full unweighted epsilon reachability (do not truncate on OP_MATCH)
+            mut rwork: List[Int] := [leaf_pc[lf] + 1]
+            while rwork.len() > 0:
+                rpc := rwork[rwork.len() - 1]
+                rwork.pop()
+                if seen[rpc] == gen:
+                    continue
+                seen[rpc] = gen
+                rop := ops[rpc]
+                if rop == OP_JMP:
+                    rwork.push(ia[rpc])
+                elif rop == OP_SPLIT:
+                    rwork.push(ib[rpc])
+                    rwork.push(ia[rpc])
+                elif rop == OP_SAVE:
+                    rwork.push(rpc + 1)
+                elif rop == OP_MATCH:
+                    rev_start_mask = bit_or(rev_start_mask, bit_shl(1, lf))
+                elif rop == OP_CHAR or rop == OP_ANY or rop == OP_CLASS:
+                    tlf := leaf_of[rpc]
+                    prev_mask[tlf] = bit_or(prev_mask[tlf], bit_shl(1, lf))
+        lf += 1
+
+    # reverse DFA state key = (active_mask << 1) | accept_bit
+    # state 0 = dead, state 1 = start (rev_start_mask, accept=0)
+    mut masks: List[Int] := [0, rev_start_mask]
+    mut trans: List[Int] := []
+    mut accept: List[Int] := [0, 0]
+    mut state_map: Map[Int, Int] := {}
+    state_map.insert(bit_shl(rev_start_mask, 1), 1)
+    push_zeros(trans, num_classes * 2)
+
+    mut ok := true
+    mut si := 1
+    while si < masks.len() and ok:
+        cur_mask := masks[si]
+        mut cls := 0
+        while cls < num_classes and ok:
+            hits := bit_and(cur_mask, cls_mask[cls])
+            mut next_id := 0
+            if hits != 0:
+                is_acc := if bit_and(hits, entry_mask) != 0: 1 else: 0
+                mut next_mask := 0
+                mut rem := hits
+                mut bit_idx := 0
+                while rem != 0 and bit_idx < num_leaves:
+                    if bit_and(rem, bit_shl(1, bit_idx)) != 0:
+                        next_mask = bit_or(next_mask, prev_mask[bit_idx])
+                        rem = bit_and(rem, bit_not(bit_shl(1, bit_idx)))
+                    bit_idx += 1
+                rkey := bit_or(bit_shl(next_mask, 1), is_acc)
+                if state_map.contains_key(rkey):
+                    next_id = state_map[rkey]
+                elif masks.len() >= MAX_DFA_STATES:
+                    ok = false
+                else:
+                    next_id = masks.len()
+                    state_map.insert(rkey, next_id)
+                    masks.push(next_mask)
+                    accept.push(is_acc)
+                    push_zeros(trans, num_classes)
+            trans[si * num_classes + cls] = next_id
+            cls += 1
+        si += 1
+    return ReverseDfa(ok, trans, accept)
+
+struct OnePassDfa:
+    ok: Bool
+    trans: List[Int]
+    saves: List[Int]
+    end_saves: List[Int]
+    end_ok: List[Int]
+
+# build One-Pass Capture DFA reusing `cls_mask`: extracts all capture slots in a
+# single zero-allocation pass over [start, stop] whenever every reachable
+# state+byte_class picks at most one NFA leaf.
+fn build_onepass_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List[Int], leaf_pc: List[Int], cls_mask: List[Int]) -> OnePassDfa:
+    num_classes := cls_mask.len()
+    mut op_trans: List[Int] := []
+    mut op_saves: List[Int] := []
+    mut op_end_saves: List[Int] := [0]
+    mut op_end_ok: List[Int] := [0]
+    mut op_ok_box: List[Int] := [1]
+    mut states_leaves: List[List[Int]] := [[]]
+    mut states_saves: List[List[Int]] := [[]]
+    push_zeros(op_trans, num_classes)
+    push_zeros(op_saves, num_classes)
+
+    mut init_leaves: List[Int] := []
+    mut init_saves: List[Int] := []
+    mut end_ok_box: List[Int] := [0]
+    mut end_sv_box: List[Int] := [0]
+    onepass_closure(ops, ia, ib, leaf_of, 0, true, init_leaves, init_saves, end_ok_box, end_sv_box, op_ok_box)
+    if op_ok_box[0] == 0:
+        return OnePassDfa(false, [], [], [], [])
+
+    mut op_map: Map[String, Int] := {}
+    states_leaves.push(init_leaves)
+    states_saves.push(init_saves)
+    op_end_ok.push(end_ok_box[0])
+    op_end_saves.push(end_sv_box[0])
+    op_map.insert(onepass_state_key(init_leaves, init_saves), 1)
+    push_zeros(op_trans, num_classes)
+    push_zeros(op_saves, num_classes)
+
+    mut osi := 1
+    while osi < states_leaves.len() and op_ok_box[0] != 0:
+        cur_l := states_leaves[osi]
+        cur_sv := states_saves[osi]
+        mut cls := 0
+        while cls < num_classes and op_ok_box[0] != 0:
+            cmask := cls_mask[cls]
+            mut match_idx := -1
+            mut li := 0
+            while li < cur_l.len():
+                if bit_and(cmask, bit_shl(1, cur_l[li])) != 0:
+                    if match_idx >= 0:
+                        # two distinct leaves accept the same byte -> ambiguous
+                        op_ok_box[0] = 0
+                        break
+                    match_idx = li
+                li += 1
+            if op_ok_box[0] == 0:
+                break
+            mut next_id := 0
+            mut tr_save := 0
+            if match_idx >= 0:
+                tr_save = cur_sv[match_idx]
+                chosen_lf := cur_l[match_idx]
+                mut nl: List[Int] := []
+                mut nsv: List[Int] := []
+                end_ok_box[0] = 0
+                end_sv_box[0] = 0
+                onepass_closure(ops, ia, ib, leaf_of, leaf_pc[chosen_lf] + 1, false, nl, nsv, end_ok_box, end_sv_box, op_ok_box)
+                if op_ok_box[0] == 0:
+                    break
+                if nl.len() > 0 or end_ok_box[0] != 0:
+                    okey := onepass_state_key(nl, nsv)
+                    if op_map.contains_key(okey):
+                        next_id = op_map[okey]
+                    elif states_leaves.len() >= MAX_DFA_STATES:
+                        op_ok_box[0] = 0
+                        break
+                    else:
+                        next_id = states_leaves.len()
+                        op_map.insert(okey, next_id)
+                        states_leaves.push(nl)
+                        states_saves.push(nsv)
+                        op_end_ok.push(end_ok_box[0])
+                        op_end_saves.push(end_sv_box[0])
+                        push_zeros(op_trans, num_classes)
+                        push_zeros(op_saves, num_classes)
+            op_trans[osi * num_classes + cls] = next_id
+            op_saves[osi * num_classes + cls] = tr_save
+            cls += 1
+        osi += 1
+    if op_ok_box[0] == 0:
+        return OnePassDfa(false, [], [], [], [])
+    return OnePassDfa(true, op_trans, op_saves, op_end_saves, op_end_ok)
+
 fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> Regex:
     n_insts := insts.len()
     mut ops: List[Int] := []
@@ -864,7 +1250,6 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     mut has_bol := false
     mut has_eol := false
     mut bol_count := 0
-    mut eol_count := 0
     mut all_eol_at_end := true
     mut leaf_of: List[Int] := []
     mut leaf_pc: List[Int] := []
@@ -898,7 +1283,6 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
                 bol_count += 1
             elif op == OP_EOL:
                 has_eol = true
-                eol_count += 1
                 mut probe := i + 1
                 while probe < n_insts and ops[probe] == OP_SAVE:
                     probe += 1
@@ -931,9 +1315,7 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
             pref_pc += 1
         else:
             break
-    mut prefix_first := -1
-    if prefix_bytes.len() > 0:
-        prefix_first = prefix_bytes[0]
+    prefix_first := if prefix_bytes.len() > 0: prefix_bytes[0] else: -1
     mut probe_end := pref_pc
     while probe_end < n_insts and ops[probe_end] == OP_SAVE:
         probe_end += 1
@@ -950,33 +1332,14 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         if req_lit == prefix_lit:
             req_lit = ""
 
-    # precompute entry_pcs for the Pike VM fallback
-    mut entry_pcs_cache: List[Int] := []
-    mut ep_vis := zeros(n_insts)
-    mut ep_stack: List[Int] := [0]
-    while ep_stack.len() > 0:
-        ep := ep_stack[ep_stack.len() - 1]
-        ep_stack.pop()
-        if ep_vis[ep] != 0:
-            continue
-        ep_vis[ep] = 1
-        op := ops[ep]
-        if op == OP_JMP:
-            ep_stack.push(ia[ep])
-        elif op == OP_SPLIT:
-            ep_stack.push(ib[ep])
-            ep_stack.push(ia[ep])
-        elif op == OP_SAVE or op == OP_BOL or op == OP_EOL:
-            ep_stack.push(ep + 1)
-        else:
-            entry_pcs_cache.push(ep)
+    entry_pcs_cache := compute_entry_pcs(ops, ia, ib)
 
     # attempt compact bounded leftmost-first DFA construction when leaves <= 62
     # and anchors are only at start/end (unanchored + eol falls back to fast Pike VM)
-    num_leaves := leaf_pc.len()
     mut has_dfa := false
     mut num_classes := 0
     mut byte_class: List[Int] := []
+    mut cls_mask: List[Int] := []
     mut anch_trans: List[Int] := []
     mut anch_accept: List[Int] := []
     mut fwd_trans: List[Int] := []
@@ -988,106 +1351,17 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     mut start_byte_ok: List[Int] := []
     mut has_start_filter := false
 
-    can_dfa := (not mid_anchor) and num_leaves <= MAX_DFA_LEAVES and match_leaf >= 0 and ((not has_eol) or bol_anchored)
+    can_dfa := (not mid_anchor) and leaf_pc.len() <= MAX_DFA_LEAVES and match_leaf >= 0 and ((not has_eol) or bol_anchored)
     if can_dfa:
-        # 1. byte -> accepting leaf bitmask & byte equivalence classes
-        mut byte_mask: List[Int] := []
-        mut b := 0
-        while b < 256:
-            mut mask := 0
-            mut lf := 0
-            while lf < num_leaves:
-                lpc := leaf_pc[lf]
-                op := ops[lpc]
-                mut ok := false
-                if op == OP_CHAR:
-                    ok = b == ia[lpc]
-                elif op == OP_ANY:
-                    ok = b != 10
-                elif op == OP_CLASS:
-                    ok = class_bits_match(class_bits, ia[lpc], b)
-                if ok:
-                    mask = bit_or(mask, bit_shl(1, lf))
-                lf += 1
-            byte_mask.push(mask)
-            b += 1
+        bc := build_byte_classes(ops, ia, class_bits, leaf_pc)
+        num_classes = bc.num_classes
+        byte_class = bc.byte_class
+        cls_mask = bc.cls_mask
 
-        mut mask_to_cls: Map[Int, Int] := {}
-        mut cls_mask: List[Int] := []
-        b = 0
-        while b < 256:
-            m := byte_mask[b]
-            if mask_to_cls.contains_key(m):
-                byte_class.push(mask_to_cls[m])
-            else:
-                cid := cls_mask.len()
-                mask_to_cls.insert(m, cid)
-                cls_mask.push(m)
-                byte_class.push(cid)
-            b += 1
-        num_classes = cls_mask.len()
-
-        # 2. build Anchored Leftmost-First DFA (state 0 = dead, state 1 = start)
-        mut seen := zeros(n_insts)
-        mut gen := 0
-        mut anch_states: List[List[Int]] := [[]]
-        anch_accept.push(0)
-        mut c := 0
-        while c < num_classes:
-            anch_trans.push(0)
-            c += 1
-
-        mut init_leaves: List[Int] := []
-        mut acc_box: List[Int] := [0]
-        gen += 1
-        dfa_closure_ordered(ops, ia, ib, leaf_of, 0, true, init_leaves, seen, gen, acc_box)
-        mut anch_map: Map[String, Int] := {}
-        anch_states.push(init_leaves)
-        anch_accept.push(acc_box[0])
-        anch_map.insert(state_key_ordered(0, init_leaves), 1)
-        c = 0
-        while c < num_classes:
-            anch_trans.push(0)
-            c += 1
-
-        mut dfa_ok := true
-        mut si := 1
-        while si < anch_states.len() and dfa_ok:
-            cur_leaves := anch_states[si]
-            mut cls := 0
-            while cls < num_classes and dfa_ok:
-                cmask := cls_mask[cls]
-                mut next_leaves: List[Int] := []
-                acc_box[0] = 0
-                gen += 1
-                mut li := 0
-                while li < cur_leaves.len():
-                    lf := cur_leaves[li]
-                    if bit_and(cmask, bit_shl(1, lf)) != 0:
-                        dfa_closure_ordered(ops, ia, ib, leaf_of, leaf_pc[lf] + 1, false, next_leaves, seen, gen, acc_box)
-                        if acc_box[0] == 1:
-                            break
-                    li += 1
-                mut next_id := 0
-                if next_leaves.len() > 0 or acc_box[0] != 0:
-                    key := state_key_ordered(acc_box[0], next_leaves)
-                    if anch_map.contains_key(key):
-                        next_id = anch_map[key]
-                    else:
-                        if anch_states.len() >= MAX_DFA_STATES:
-                            dfa_ok = false
-                        else:
-                            next_id = anch_states.len()
-                            anch_map.insert(key, next_id)
-                            anch_states.push(next_leaves)
-                            anch_accept.push(acc_box[0])
-                            mut z := 0
-                            while z < num_classes:
-                                anch_trans.push(0)
-                                z += 1
-                anch_trans[si * num_classes + cls] = next_id
-                cls += 1
-            si += 1
+        anch := build_anchored_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask)
+        mut dfa_ok := anch.ok
+        anch_trans = anch.trans
+        anch_accept = anch.accept
 
         # compute anchored DFA state right after matching prefix_bytes
         if dfa_ok and prefix_bytes.len() > 0:
@@ -1098,306 +1372,48 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
                 pi += 1
             prefix_after_state = ps
 
-        # compute start_byte_ok prefilter for non-nullable unanchored patterns
-        if dfa_ok and not bol_anchored and anch_accept[1] == 0:
-            mut entry_mask := 0
-            mut li := 0
-            while li < init_leaves.len():
-                entry_mask = bit_or(entry_mask, bit_shl(1, init_leaves[li]))
-                li += 1
-            mut ok_count := 0
-            b = 0
-            while b < 256:
-                if bit_and(entry_mask, byte_mask[b]) != 0:
-                    start_byte_ok.push(1)
-                    ok_count += 1
-                else:
-                    start_byte_ok.push(0)
-                b += 1
-            if ok_count < 256:
-                has_start_filter = true
-
-        # 3. build Unanchored Leftmost-First Forward DFA + Reverse DFA (when not bol_anchored)
+        mut entry_mask := 0
         if dfa_ok and not bol_anchored:
-            # Forward unanchored DFA: state 0 = dead, state 1 = unstarted entry
-            mut fwd_states: List[List[Int]] := [[]]
-            mut fwd_started: List[Int] := [1]
-            fwd_accept.push(0)
-            c = 0
-            while c < num_classes:
-                fwd_trans.push(0)
-                c += 1
+            for lf in anch.init_leaves:
+                entry_mask = bit_or(entry_mask, bit_shl(1, lf))
+            # start_byte_ok prefilter for non-nullable unanchored patterns
+            if anch_accept[1] == 0:
+                mut ok_count := 0
+                for b in 0..256:
+                    if bit_and(entry_mask, bc.byte_mask[b]) != 0:
+                        start_byte_ok.push(1)
+                        ok_count += 1
+                    else:
+                        start_byte_ok.push(0)
+                if ok_count < 256:
+                    has_start_filter = true
 
-            init_started := if anch_accept[1] == 1: 1 else: 0
-            mut fwd_map: Map[String, Int] := {}
-            fwd_states.push(init_leaves)
-            fwd_started.push(init_started)
-            fwd_accept.push(anch_accept[1])
-            fwd_map.insert(state_key_ordered(init_started * 4 + anch_accept[1], init_leaves), 1)
-            c = 0
-            while c < num_classes:
-                fwd_trans.push(0)
-                c += 1
+            fwd := build_forward_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask, anch.init_leaves, anch_accept[1])
+            dfa_ok = fwd.ok
+            fwd_trans = fwd.trans
+            fwd_accept = fwd.accept
 
-            si = 1
-            while si < fwd_states.len() and dfa_ok:
-                cur_leaves := fwd_states[si]
-                cur_st := fwd_started[si]
-                mut cls := 0
-                while cls < num_classes and dfa_ok:
-                    cmask := cls_mask[cls]
-                    mut next_leaves: List[Int] := []
-                    acc_box[0] = 0
-                    gen += 1
-                    mut li := 0
-                    while li < cur_leaves.len():
-                        lf := cur_leaves[li]
-                        if bit_and(cmask, bit_shl(1, lf)) != 0:
-                            dfa_closure_ordered(ops, ia, ib, leaf_of, leaf_pc[lf] + 1, false, next_leaves, seen, gen, acc_box)
-                            if acc_box[0] == 1:
-                                break
-                        li += 1
-                    mut next_st := cur_st
-                    if acc_box[0] == 1:
-                        next_st = 1
-                    elif next_st == 0:
-                        # still unstarted: spawn lower-priority fresh entry threads
-                        dfa_closure_ordered(ops, ia, ib, leaf_of, 0, false, next_leaves, seen, gen, acc_box)
-                        if acc_box[0] == 1:
-                            next_st = 1
-                    mut next_id := 0
-                    if next_leaves.len() > 0 or acc_box[0] != 0:
-                        key := state_key_ordered(next_st * 4 + acc_box[0], next_leaves)
-                        if fwd_map.contains_key(key):
-                            next_id = fwd_map[key]
-                        else:
-                            if fwd_states.len() >= MAX_DFA_STATES:
-                                dfa_ok = false
-                            else:
-                                next_id = fwd_states.len()
-                                fwd_map.insert(key, next_id)
-                                fwd_states.push(next_leaves)
-                                fwd_started.push(next_st)
-                                fwd_accept.push(acc_box[0])
-                                mut z := 0
-                                while z < num_classes:
-                                    fwd_trans.push(0)
-                                    z += 1
-                    fwd_trans[si * num_classes + cls] = next_id
-                    cls += 1
-                si += 1
-
-            # 4. Reverse Anchored DFA (needed whenever the unanchored fallback may run)
             if dfa_ok and not prefix_exact:
-                mut entry_mask := 0
-                mut li := 0
-                while li < init_leaves.len():
-                    entry_mask = bit_or(entry_mask, bit_shl(1, init_leaves[li]))
-                    li += 1
                 rev_nullable = anch_accept[1] == 1
+                rev := build_reverse_dfa(ops, ia, ib, leaf_of, leaf_pc, match_leaf, cls_mask, entry_mask)
+                dfa_ok = rev.ok
+                rev_trans = rev.trans
+                rev_accept = rev.accept
 
-                # compute reverse edges: prev_mask[target] = bitmask of predecessor leaves
-                # and rev_start_mask = bitmask of leaves that can reach OP_MATCH
-                mut prev_mask := zeros(num_leaves)
-                mut rev_start_mask := 0
-                mut lf := 0
-                while lf < num_leaves:
-                    if lf != match_leaf:
-                        mut reach: List[Int] := []
-                        acc_box[0] = 0
-                        gen += 1
-                        # full unweighted epsilon reachability (do not truncate on OP_MATCH)
-                        mut rwork: List[Int] := [leaf_pc[lf] + 1]
-                        while rwork.len() > 0:
-                            rpc := rwork[rwork.len() - 1]
-                            rwork.pop()
-                            if seen[rpc] == gen:
-                                continue
-                            seen[rpc] = gen
-                            rop := ops[rpc]
-                            if rop == OP_JMP:
-                                rwork.push(ia[rpc])
-                            elif rop == OP_SPLIT:
-                                rwork.push(ib[rpc])
-                                rwork.push(ia[rpc])
-                            elif rop == OP_SAVE:
-                                rwork.push(rpc + 1)
-                            elif rop == OP_MATCH:
-                                rev_start_mask = bit_or(rev_start_mask, bit_shl(1, lf))
-                            elif rop == OP_CHAR or rop == OP_ANY or rop == OP_CLASS:
-                                tlf := leaf_of[rpc]
-                                prev_mask[tlf] = bit_or(prev_mask[tlf], bit_shl(1, lf))
-                    lf += 1
+        has_dfa = dfa_ok
 
-                # reverse DFA state key = (active_mask << 1) | accept_bit
-                # state 0 = dead, state 1 = start (rev_start_mask, accept=0)
-                mut rev_masks: List[Int] := [0, rev_start_mask]
-                rev_accept.push(0)
-                rev_accept.push(0)
-                mut rev_map: Map[Int, Int] := {}
-                rev_map.insert(bit_shl(rev_start_mask, 1), 1)
-                c = 0
-                while c < num_classes * 2:
-                    rev_trans.push(0)
-                    c += 1
-
-                si = 1
-                while si < rev_masks.len() and dfa_ok:
-                    cur_mask := rev_masks[si]
-                    mut cls := 0
-                    while cls < num_classes and dfa_ok:
-                        hits := bit_and(cur_mask, cls_mask[cls])
-                        mut next_id := 0
-                        if hits != 0:
-                            is_acc := if bit_and(hits, entry_mask) != 0: 1 else: 0
-                            mut next_mask := 0
-                            mut rem := hits
-                            mut bit_idx := 0
-                            while rem != 0 and bit_idx < num_leaves:
-                                if bit_and(rem, bit_shl(1, bit_idx)) != 0:
-                                    next_mask = bit_or(next_mask, prev_mask[bit_idx])
-                                    rem = bit_and(rem, bit_not(bit_shl(1, bit_idx)))
-                                bit_idx += 1
-                            rkey := bit_or(bit_shl(next_mask, 1), is_acc)
-                            if rev_map.contains_key(rkey):
-                                next_id = rev_map[rkey]
-                            else:
-                                if rev_masks.len() >= MAX_DFA_STATES:
-                                    dfa_ok = false
-                                else:
-                                    next_id = rev_masks.len()
-                                    rev_map.insert(rkey, next_id)
-                                    rev_masks.push(next_mask)
-                                    rev_accept.push(is_acc)
-                                    mut z := 0
-                                    while z < num_classes:
-                                        rev_trans.push(0)
-                                        z += 1
-                        rev_trans[si * num_classes + cls] = next_id
-                        cls += 1
-                    si += 1
-
-        if dfa_ok:
-            has_dfa = true
-
-    # 5. One-Pass Capture DFA (when has_dfa and 1 < ngroups <= 30):
-    # extracts all capture slots in a single zero-allocation pass over [start, stop]
-    # whenever every reachable state+byte_class picks at most one NFA leaf.
     mut has_onepass := false
     mut op_trans: List[Int] := []
     mut op_saves: List[Int] := []
     mut op_end_saves: List[Int] := []
     mut op_end_ok: List[Int] := []
     if has_dfa and ngroups > 1 and ngroups <= 30:
-        mut op_ok_box: List[Int] := [1]
-        mut op_states_leaves: List[List[Int]] := [[]]
-        mut op_states_saves: List[List[Int]] := [[]]
-        op_end_ok.push(0)
-        op_end_saves.push(0)
-        mut c0 := 0
-        while c0 < num_classes:
-            op_trans.push(0)
-            op_saves.push(0)
-            c0 += 1
-
-        mut init_op_leaves: List[Int] := []
-        mut init_op_saves: List[Int] := []
-        mut end_ok_box: List[Int] := [0]
-        mut end_sv_box: List[Int] := [0]
-        onepass_closure(ops, ia, ib, leaf_of, 0, true, init_op_leaves, init_op_saves, end_ok_box, end_sv_box, op_ok_box)
-        if op_ok_box[0] != 0:
-            mut op_map: Map[String, Int] := {}
-            op_states_leaves.push(init_op_leaves)
-            op_states_saves.push(init_op_saves)
-            op_end_ok.push(end_ok_box[0])
-            op_end_saves.push(end_sv_box[0])
-            op_map.insert(onepass_state_key(init_op_leaves, init_op_saves), 1)
-            c0 = 0
-            while c0 < num_classes:
-                op_trans.push(0)
-                op_saves.push(0)
-                c0 += 1
-
-            # rebuild cls_mask quickly from byte_class & class_bits for one-pass check
-            mut op_cls_mask := zeros(num_classes)
-            mut bb := 0
-            while bb < 256:
-                cid := byte_class[bb]
-                if op_cls_mask[cid] == 0:
-                    mut m := 0
-                    mut lf := 0
-                    while lf < num_leaves:
-                        lpc := leaf_pc[lf]
-                        lop := ops[lpc]
-                        mut ok := false
-                        if lop == OP_CHAR:
-                            ok = bb == ia[lpc]
-                        elif lop == OP_ANY:
-                            ok = bb != 10
-                        elif lop == OP_CLASS:
-                            ok = class_bits_match(class_bits, ia[lpc], bb)
-                        if ok:
-                            m = bit_or(m, bit_shl(1, lf))
-                        lf += 1
-                    op_cls_mask[cid] = m
-                bb += 1
-
-            mut osi := 1
-            while osi < op_states_leaves.len() and op_ok_box[0] != 0:
-                cur_l := op_states_leaves[osi]
-                cur_sv := op_states_saves[osi]
-                mut cls := 0
-                while cls < num_classes and op_ok_box[0] != 0:
-                    cmask := op_cls_mask[cls]
-                    mut match_idx := -1
-                    mut li := 0
-                    while li < cur_l.len():
-                        if bit_and(cmask, bit_shl(1, cur_l[li])) != 0:
-                            if match_idx >= 0:
-                                # two distinct leaves accept the same byte -> ambiguous
-                                op_ok_box[0] = 0
-                                break
-                            match_idx = li
-                        li += 1
-                    if op_ok_box[0] == 0:
-                        break
-                    mut next_id := 0
-                    mut tr_save := 0
-                    if match_idx >= 0:
-                        tr_save = cur_sv[match_idx]
-                        chosen_lf := cur_l[match_idx]
-                        mut nl: List[Int] := []
-                        mut nsv: List[Int] := []
-                        end_ok_box[0] = 0
-                        end_sv_box[0] = 0
-                        onepass_closure(ops, ia, ib, leaf_of, leaf_pc[chosen_lf] + 1, false, nl, nsv, end_ok_box, end_sv_box, op_ok_box)
-                        if op_ok_box[0] == 0:
-                            break
-                        if nl.len() > 0 or end_ok_box[0] != 0:
-                            okey := onepass_state_key(nl, nsv)
-                            if op_map.contains_key(okey):
-                                next_id = op_map[okey]
-                            else:
-                                if op_states_leaves.len() >= MAX_DFA_STATES:
-                                    op_ok_box[0] = 0
-                                    break
-                                next_id = op_states_leaves.len()
-                                op_map.insert(okey, next_id)
-                                op_states_leaves.push(nl)
-                                op_states_saves.push(nsv)
-                                op_end_ok.push(end_ok_box[0])
-                                op_end_saves.push(end_sv_box[0])
-                                mut z := 0
-                                while z < num_classes:
-                                    op_trans.push(0)
-                                    op_saves.push(0)
-                                    z += 1
-                    op_trans[osi * num_classes + cls] = next_id
-                    op_saves[osi * num_classes + cls] = tr_save
-                    cls += 1
-                osi += 1
-        if op_ok_box[0] != 0:
-            has_onepass = true
+        op_dfa := build_onepass_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask)
+        has_onepass = op_dfa.ok
+        op_trans = op_dfa.trans
+        op_saves = op_dfa.saves
+        op_end_saves = op_dfa.end_saves
+        op_end_ok = op_dfa.end_ok
 
     return Regex(
         insts,
@@ -1444,8 +1460,9 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
 struct RegexScratch:
     mut scan_end: Int
     mut slots: List[Int]
+    mut spans: List[Int]
 
-threadlocal mut regex_scratch: RegexScratch := RegexScratch(0, [])
+threadlocal mut regex_scratch: RegexScratch := RegexScratch(0, [], [])
 
 fn apply_save_mask(slots: List[Int], nslots: Int, mask: Int, pos: Int):
     mut rem := mask
@@ -2100,15 +2117,6 @@ fn push_closure(re: Regex, leaf_of: List[Int], words: Int, pc: Int, at_start: Bo
         else:
             set_bit(out, base, leaf_of[at])
 
-fn reads_byte(re: Regex, inst: Inst, code: Int) -> Bool:
-    if inst.op == OP_CHAR:
-        return code == inst.a
-    if inst.op == OP_ANY:
-        return code != 10
-    if inst.op == OP_CLASS:
-        return class_matches(re, inst.a, code)
-    return false
-
 fn scan_step_word1(input: String, pos: Int, n: Int, num_leaves: Int, byte_mask: List[Int], match_mask: Int, next_inner_b: List[Int], next_inner_mid: List[Int], next_end: List[Int], next_live: Int) -> Int:
     code := ord(input[pos])
     next := if pos + 1 == n: next_end elif on_boundary(input, pos + 1): next_inner_b else: next_inner_mid
@@ -2174,6 +2182,66 @@ fn scan_block_size(re: Regex, input_len: Int) -> Int:
 fn can_use_scan(re: Regex, input_len: Int) -> Bool:
     return scan_block_size(re, input_len) > 0
 
+# fill `s.live` backward over [lo, hi - 1], assuming row `hi - lo` is already seeded.
+fn fill_scan_window(s: Scan, lo: Int, hi: Int):
+    n := s.input.len()
+    words := s.words
+    mut pos := hi - 1
+    if words == 1:
+        num_leaves := s.leaves.len()
+        mut next_live := s.live[hi - lo]
+        while pos >= lo:
+            next_live = scan_step_word1(s.input, pos, n, num_leaves, s.byte_mask, s.match_mask, s.next_inner_b, s.next_inner_mid, s.next_end, next_live)
+            s.live[pos - lo] = next_live
+            pos -= 1
+    else:
+        while pos >= lo:
+            dst_base := (pos - lo) * words
+            scan_step_multi(s.re, s.input, pos, n, s.leaf_op, s.leaf_a, s.matches, words, s.next_inner_b, s.next_inner_mid, s.next_end, s.live, dst_base, s.live, dst_base + words)
+            pos -= 1
+    s.block_lo = lo
+    s.block_hi = hi
+
+# checkpointed backward sweep for large inputs: store one row per
+# `s.block_bytes` boundary so `s.live` stays bounded to one block.
+fn compute_scan_checkpoints(s: Scan):
+    n := s.input.len()
+    words := s.words
+    block_bytes := s.block_bytes
+    num_blocks := (n + block_bytes - 1) / block_bytes
+    if words == 1:
+        num_leaves := s.leaves.len()
+        mut next_live := s.match_mask
+        s.checkpoints[num_blocks] = next_live
+        mut pos := n - 1
+        while pos >= 0:
+            next_live = scan_step_word1(s.input, pos, n, num_leaves, s.byte_mask, s.match_mask, s.next_inner_b, s.next_inner_mid, s.next_end, next_live)
+            if pos % block_bytes == 0:
+                s.checkpoints[pos / block_bytes] = next_live
+            pos -= 1
+        return
+    mut cur_buf := zeros(words)
+    mut next_buf := zeros(words)
+    for m in s.matches:
+        set_bit(next_buf, 0, m)
+    mut w := 0
+    while w < words:
+        s.checkpoints[num_blocks * words + w] = next_buf[w]
+        w += 1
+    mut pos := n - 1
+    while pos >= 0:
+        scan_step_multi(s.re, s.input, pos, n, s.leaf_op, s.leaf_a, s.matches, words, s.next_inner_b, s.next_inner_mid, s.next_end, cur_buf, 0, next_buf, 0)
+        if pos % block_bytes == 0:
+            cbase := (pos / block_bytes) * words
+            w = 0
+            while w < words:
+                s.checkpoints[cbase + w] = cur_buf[w]
+                w += 1
+        tmp := cur_buf
+        cur_buf = next_buf
+        next_buf = tmp
+        pos -= 1
+
 fn new_scan(re: Regex, input: String, block_bytes: Int) -> Scan:
     mut leaf_of: List[Int] := []
     mut leaves: List[Int] := []
@@ -2195,15 +2263,10 @@ fn new_scan(re: Regex, input: String, block_bytes: Int) -> Scan:
     mut next_inner_mid: List[Int] := []
     mut next_end: List[Int] := []
     for leaf_pc in leaves:
-        if re.insts[leaf_pc].op == OP_MATCH:
-            # nothing follows a match; keep the rows aligned
-            push_closure(re, leaf_of, words, leaf_pc, false, false, true, next_inner_b)
-            push_closure(re, leaf_of, words, leaf_pc, false, false, false, next_inner_mid)
-            push_closure(re, leaf_of, words, leaf_pc, false, true, true, next_end)
-        else:
-            push_closure(re, leaf_of, words, leaf_pc + 1, false, false, true, next_inner_b)
-            push_closure(re, leaf_of, words, leaf_pc + 1, false, false, false, next_inner_mid)
-            push_closure(re, leaf_of, words, leaf_pc + 1, false, true, true, next_end)
+        target := if re.insts[leaf_pc].op == OP_MATCH: leaf_pc else: leaf_pc + 1
+        push_closure(re, leaf_of, words, target, false, false, true, next_inner_b)
+        push_closure(re, leaf_of, words, target, false, false, false, next_inner_mid)
+        push_closure(re, leaf_of, words, target, false, true, true, next_end)
     mut entry: List[Int] := []
     push_closure(re, leaf_of, words, 0, false, false, true, entry)
     push_closure(re, leaf_of, words, 0, false, true, true, entry)
@@ -2212,21 +2275,17 @@ fn new_scan(re: Regex, input: String, block_bytes: Int) -> Scan:
 
     mut matches: List[Int] := []
     mut match_mask := 0
-    mut lf := 0
-    while lf < num_leaves:
+    for lf in 0..num_leaves:
         if leaf_op[lf] == OP_MATCH:
             matches.push(lf)
             if words == 1:
                 match_mask = bit_or(match_mask, bit_shl(1, lf))
-        lf += 1
 
     mut byte_mask: List[Int] := []
     if words == 1:
-        mut b := 0
-        while b < 256:
+        for b in 0..256:
             mut m := 0
-            mut li := 0
-            while li < num_leaves:
+            for li in 0..num_leaves:
                 op := leaf_op[li]
                 mut ok := false
                 if op == OP_CHAR:
@@ -2237,70 +2296,27 @@ fn new_scan(re: Regex, input: String, block_bytes: Int) -> Scan:
                     ok = class_matches(re, leaf_a[li], b)
                 if ok:
                     m = bit_or(m, bit_shl(1, li))
-                li += 1
             byte_mask.push(m)
-            b += 1
 
     n := input.len()
     if n <= block_bytes:
         # single-pass path for inputs within one block (no checkpoint overhead)
         live := zeros((n + 1) * words)
         if words == 1:
-            mut next_live := match_mask
-            live[n] = next_live
-            mut pos := n - 1
-            while pos >= 0:
-                next_live = scan_step_word1(input, pos, n, num_leaves, byte_mask, match_mask, next_inner_b, next_inner_mid, next_end, next_live)
-                live[pos] = next_live
-                pos -= 1
+            live[n] = match_mask
         else:
             for m in matches:
                 set_bit(live, n * words, m)
-            mut pos := n - 1
-            while pos >= 0:
-                row := pos * words
-                scan_step_multi(re, input, pos, n, leaf_op, leaf_a, matches, words, next_inner_b, next_inner_mid, next_end, live, row, live, row + words)
-                pos -= 1
-        return Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 0, n, block_bytes, [], live, zeros(re.insts.len()), 0)
+        s := Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 0, n, block_bytes, [], live, zeros(re.insts.len()), 0)
+        fill_scan_window(s, 0, n)
+        return s
 
-    # checkpointed backward sweep for large inputs: store one row per
-    # `block_bytes` boundary and materialize only one block at a time on demand.
     num_blocks := (n + block_bytes - 1) / block_bytes
     checkpoints := zeros((num_blocks + 1) * words)
-    if words == 1:
-        mut next_live := match_mask
-        checkpoints[num_blocks] = next_live
-        mut pos := n - 1
-        while pos >= 0:
-            next_live = scan_step_word1(input, pos, n, num_leaves, byte_mask, match_mask, next_inner_b, next_inner_mid, next_end, next_live)
-            if pos % block_bytes == 0:
-                checkpoints[pos / block_bytes] = next_live
-            pos -= 1
-    else:
-        mut cur_buf := zeros(words)
-        mut next_buf := zeros(words)
-        for m in matches:
-            set_bit(next_buf, 0, m)
-        mut w := 0
-        while w < words:
-            checkpoints[num_blocks * words + w] = next_buf[w]
-            w += 1
-        mut pos := n - 1
-        while pos >= 0:
-            scan_step_multi(re, input, pos, n, leaf_op, leaf_a, matches, words, next_inner_b, next_inner_mid, next_end, cur_buf, 0, next_buf, 0)
-            if pos % block_bytes == 0:
-                cbase := (pos / block_bytes) * words
-                w = 0
-                while w < words:
-                    checkpoints[cbase + w] = cur_buf[w]
-                    w += 1
-            tmp := cur_buf
-            cur_buf = next_buf
-            next_buf = tmp
-            pos -= 1
-
     live := zeros((block_bytes + 1) * words)
-    return Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 1, 0, block_bytes, checkpoints, live, zeros(re.insts.len()), 0)
+    s := Scan(re, input, leaf_of, leaves, leaf_op, leaf_a, matches, match_mask, byte_mask, words, next_inner_b, next_inner_mid, next_end, entry, 1, 0, block_bytes, checkpoints, live, zeros(re.insts.len()), 0)
+    compute_scan_checkpoints(s)
+    return s
 
 fn load_scan_block(s: Scan, b: Int):
     n := s.input.len()
@@ -2315,21 +2331,7 @@ fn load_scan_block(s: Scan, b: Int):
     while w < words:
         s.live[hi_base + w] = s.checkpoints[ckpt_base + w]
         w += 1
-    mut pos := hi - 1
-    if words == 1:
-        num_leaves := s.leaves.len()
-        mut next_live := s.live[hi - lo]
-        while pos >= lo:
-            next_live = scan_step_word1(s.input, pos, n, num_leaves, s.byte_mask, s.match_mask, s.next_inner_b, s.next_inner_mid, s.next_end, next_live)
-            s.live[pos - lo] = next_live
-            pos -= 1
-    else:
-        while pos >= lo:
-            dst_base := (pos - lo) * words
-            scan_step_multi(s.re, s.input, pos, n, s.leaf_op, s.leaf_a, s.matches, words, s.next_inner_b, s.next_inner_mid, s.next_end, s.live, dst_base, s.live, dst_base + words)
-            pos -= 1
-    s.block_lo = lo
-    s.block_hi = hi
+    fill_scan_window(s, lo, hi)
 
 fn ensure_scan_pos(s: Scan, pos: Int):
     if pos >= s.block_lo and pos <= s.block_hi:
@@ -2421,63 +2423,53 @@ fn scan_search(s: Scan, start: Int) -> List[Int]:
         at += 1
     return []
 
-# every match as a flat list of start, stop pairs. after a match the next
-# search starts where it ended. an empty match moves the search one
+# record (s0, s1) unless it is an empty match right where the previous match
+# ended, and return the next search position.
+fn record_span_advance(pos: Int, s0: Int, s1: Int, prev_end: Int, out: List[Int]) -> Int:
+    if s1 == pos:
+        if s0 != prev_end:
+            out.push(s0)
+            out.push(s1)
+        return pos + 1
+    out.push(s0)
+    out.push(s1)
+    return s1
+
+# every match as flat start, stop pairs appended to `out`. after a match the
+# next search starts where it ended. an empty match moves the search one
 # character on, and an empty match right where the previous match ended
 # is dropped, as in go: `a*` over "baaac" yields 0-0, 1-4 and 5-5.
-fn match_spans_via_search(re: Regex, input: String) -> List[Int]:
-    mut out: List[Int] := []
+fn collect_match_spans_search(re: Regex, input: String, out: List[Int]):
     mut pos := 0
     mut prev_end := -1
     while pos <= input.len():
         slots := search(re, input, pos)
         if slots.len() < 2:
-            return out
-        mut accept := true
-        if slots[1] == pos:
-            if slots[0] == prev_end:
-                accept = false
-            pos += 1
-        else:
-            pos = slots[1]
+            return
+        pos = record_span_advance(pos, slots[0], slots[1], prev_end, out)
         prev_end = slots[1]
-        if accept:
-            out.push(slots[0])
-            out.push(slots[1])
-    return out
 
-fn match_spans_scan(re: Regex, input: String) -> List[Int]:
+fn collect_match_spans_scan(re: Regex, input: String, out: List[Int]):
     blk := scan_block_size(re, input.len())
     if blk <= 0:
-        return match_spans_via_search(re, input)
+        collect_match_spans_search(re, input, out)
+        return
     s := new_scan(re, input, blk)
-    mut out: List[Int] := []
     mut pos := 0
     mut prev_end := -1
     while pos <= input.len():
         slots := scan_search(s, pos)
         if slots.len() < 2:
-            return out
-        mut accept := true
-        if slots[1] == pos:
-            if slots[0] == prev_end:
-                accept = false
-            pos += 1
-        else:
-            pos = slots[1]
+            return
+        pos = record_span_advance(pos, slots[0], slots[1], prev_end, out)
         prev_end = slots[1]
-        if accept:
-            out.push(slots[0])
-            out.push(slots[1])
-    return out
 
-fn match_spans(re: Regex, input: String) -> List[Int]:
+fn collect_match_spans(re: Regex, input: String, out: List[Int]):
     if re.insts.len() == 0:
-        return []
+        return
     if re.has_dfa and not re.has_eol and not re.bol_anchored:
         if re.req_lit.len() > 0 and not input.contains(re.req_lit):
-            return []
-        mut out: List[Int] := []
+            return
         mut wasted := 0
         mut pos := 0
         mut prev_end := -1
@@ -2488,29 +2480,39 @@ fn match_spans(re: Regex, input: String) -> List[Int]:
             regex_scratch.scan_end = pos
             sp := dfa_find_span(re, input, pos)
             if sp < 0:
-                return out
+                return
             s0 := span_start(sp)
             s1 := span_stop(sp)
             if not span_utf8_safe(re, input, s0, s1):
-                return match_spans_scan(re, input)
+                out.clear()
+                collect_match_spans_scan(re, input, out)
+                return
             se := regex_scratch.scan_end
             if se > s1 + 64:
                 wasted = wasted + (se - s1)
                 if wasted > 256 and wasted > pos:
-                    return match_spans_scan(re, input)
-            mut accept := true
-            if s1 == pos:
-                if s0 == prev_end:
-                    accept = false
-                pos += 1
-            else:
-                pos = s1
+                    out.clear()
+                    collect_match_spans_scan(re, input, out)
+                    return
+            pos = record_span_advance(pos, s0, s1, prev_end, out)
             prev_end = s1
-            if accept:
-                out.push(s0)
-                out.push(s1)
-        return out
-    return match_spans_scan(re, input)
+        return
+    collect_match_spans_scan(re, input, out)
+
+fn match_spans_via_search(re: Regex, input: String) -> List[Int]:
+    mut out: List[Int] := []
+    collect_match_spans_search(re, input, out)
+    return out
+
+fn match_spans_scan(re: Regex, input: String) -> List[Int]:
+    mut out: List[Int] := []
+    collect_match_spans_scan(re, input, out)
+    return out
+
+fn match_spans(re: Regex, input: String) -> List[Int]:
+    mut out: List[Int] := []
+    collect_match_spans(re, input, out)
+    return out
 
 fn slots_aligned_prefix(input: String, slots: List[Int], nslots: Int) -> Bool:
     mut i := 0
@@ -2520,6 +2522,19 @@ fn slots_aligned_prefix(input: String, slots: List[Int], nslots: Int) -> Bool:
             return false
         i += 1
     return true
+
+fn materialize_captures(input: String, slots: List[Int], ngroups: Int) -> List[String]:
+    mut out: List[String] := []
+    mut g := 0
+    while g < ngroups:
+        lo_i := g * 2
+        hi_i := g * 2 + 1
+        if hi_i < slots.len() and slots[lo_i] >= 0 and slots[hi_i] >= slots[lo_i]:
+            out.push(input.substring(slots[lo_i], slots[hi_i]))
+        else:
+            out.push("")
+        g += 1
+    return out
 
 fn find_all_from_spans(spans: List[Int], input: String) -> List[Match]:
     mut out: List[Match] := []
@@ -2580,17 +2595,7 @@ impl Regex:
                     nslots := self.ngroups * 2
                     if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots):
                         if not self.can_split_utf8 or slots_aligned_prefix(input, regex_scratch.slots, nslots):
-                            mut out: List[String] := []
-                            mut g := 0
-                            while g < self.ngroups:
-                                lo := regex_scratch.slots[g * 2]
-                                hi := regex_scratch.slots[g * 2 + 1]
-                                if lo >= 0 and hi >= lo:
-                                    out.push(input.substring(lo, hi))
-                                else:
-                                    out.push("")
-                                g += 1
-                            return out
+                            return materialize_captures(input, regex_scratch.slots, self.ngroups)
                 else:
                     cand := pike_captures_anchored(self, input, s0, s1)
                     if cand.len() >= 2 and (not self.can_split_utf8 or slots_aligned(input, cand)):
@@ -2599,63 +2604,20 @@ impl Regex:
             slots = search(self, input, 0)
         if slots.len() < 2:
             return none
-        mut out: List[String] := []
-        mut g := 0
-        while g < self.ngroups:
-            lo_i := g * 2
-            hi_i := g * 2 + 1
-            if hi_i < slots.len() and slots[lo_i] >= 0 and slots[hi_i] >= slots[lo_i]:
-                out.push(input.substring(slots[lo_i], slots[hi_i]))
-            else:
-                out.push("")
-            g += 1
-        return out
+        return materialize_captures(input, slots, self.ngroups)
 
     ## every non-overlapping match, left to right, in time linear in the
     ## input. an empty match right after the previous match is skipped.
     pub fn find_all(input: String) -> List[Match]:
-        if self.insts.len() == 0:
-            return []
-        if self.has_dfa and not self.has_eol and not self.bol_anchored:
-            if self.req_lit.len() > 0 and not input.contains(self.req_lit):
-                return []
-            mut out: List[Match] := []
-            mut wasted := 0
-            mut pos := 0
-            mut prev_end := -1
-            n := input.len()
-            while pos <= n:
-                while pos < n and not on_boundary(input, pos):
-                    pos += 1
-                regex_scratch.scan_end = pos
-                sp := dfa_find_span(self, input, pos)
-                if sp < 0:
-                    return out
-                s0 := span_start(sp)
-                s1 := span_stop(sp)
-                if not span_utf8_safe(self, input, s0, s1):
-                    return find_all_from_spans(match_spans_scan(self, input), input)
-                se := regex_scratch.scan_end
-                if se > s1 + 64:
-                    wasted = wasted + (se - s1)
-                    if wasted > 256 and wasted > pos:
-                        return find_all_from_spans(match_spans_scan(self, input), input)
-                mut accept := true
-                if s1 == pos:
-                    if s0 == prev_end:
-                        accept = false
-                    pos += 1
-                else:
-                    pos = s1
-                prev_end = s1
-                if accept:
-                    out.push(Match(s0, s1, input.substring(s0, s1)))
-            return out
-        return find_all_from_spans(match_spans_scan(self, input), input)
+        regex_scratch.spans.clear()
+        collect_match_spans(self, input, regex_scratch.spans)
+        return find_all_from_spans(regex_scratch.spans, input)
 
     ## replace every match that find_all reports with the replacement text.
     pub fn replace_all(input: String, replacement: String) -> String:
-        spans := match_spans(self, input)
+        regex_scratch.spans.clear()
+        collect_match_spans(self, input, regex_scratch.spans)
+        spans := regex_scratch.spans
         if spans.len() == 0:
             return input
         mut parts: List[String] := []

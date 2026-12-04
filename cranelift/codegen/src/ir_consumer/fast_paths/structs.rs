@@ -1,11 +1,14 @@
-//! Inline Cranelift fast paths for struct RC operations
-//! (`pith_struct_set_dtor`, `pith_struct_retain`, `pith_struct_release`).
+//! Inline Cranelift fast paths for struct RC, write-barrier, and weak-field
+//! operations (`pith_struct_set_dtor`, `pith_struct_retain`,
+//! `pith_struct_release`, `pith_share_into`, `pith_struct_weak_load_field`,
+//! `pith_struct_weak_store_field`).
 //!
-//! All three mirror `runtime_core::struct_rc` exactly. Retain and release check
-//! `PITH_RUNTIME_SWITCHES` (settled once before `main`) so any diagnostic/GC
-//! hook (`PERF_STATS`, `RC_CHECK`, `CYCLE_GC`, `QUARANTINE`) or
+//! All fast paths mirror `runtime_core::struct_rc` exactly. Local-count paths
+//! check `PITH_RUNTIME_SWITCHES` (settled once before `main`) so any
+//! diagnostic/GC hook (`PERF_STATS`, `RC_CHECK`, `CYCLE_GC`, `QUARANTINE`) or
 //! `PITH_LOCAL_COUNTS=0` transparently falls back to the runtime extern.
 
+use super::cfg::{join_with_fallback_call, jump_with_i64_arg, struct_shared_mark};
 use crate::CodeGen;
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
@@ -17,7 +20,7 @@ use pith_runtime::abi::{
     SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
 
-pub(super) fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
+fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
     let big_enough =
         builder
             .ins()
@@ -27,7 +30,7 @@ pub(super) fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: 
     builder.ins().band(big_enough, aligned)
 }
 
-pub(super) fn switches_allow_local_fast(
+fn switches_allow_local_fast(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     switches_data: DataId,
@@ -49,6 +52,48 @@ pub(super) fn switches_allow_local_fast(
     builder
         .ins()
         .icmp_imm(IntCC::Equal, masked, SWITCH_LOCAL_COUNTS as i64)
+}
+
+/// Emit `magic == STRUCT_MAGIC && (flags & (DEAD | SHARED)) == 0` for an
+/// already-verified addressable struct pointer.
+fn emit_local_alive_struct_header_ok(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_MAGIC_FROM_DATA);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+    let flags = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
+    let bad_flags = builder
+        .ins()
+        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
+    builder.ins().band(magic_ok, local_alive)
+}
+
+/// Emit the two-stage `addressable & switches_ok` -> `local_alive_header_ok`
+/// guard shared by local weak-field operations, leaving `builder` positioned at
+/// `local`.
+fn enter_local_struct_fast_path(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    switches_data: DataId,
+    mask: u8,
+    ptr: Value,
+    local: Block,
+    slow: Block,
+) {
+    let addressable = ptr_is_struct_addressable(builder, ptr);
+    let switches_ok = switches_allow_local_fast(codegen, builder, switches_data, mask);
+    let pre_ok = builder.ins().band(addressable, switches_ok);
+    let check_hdr = builder.create_block();
+    builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
+    builder.switch_to_block(check_hdr);
+    let hdr_ok = emit_local_alive_struct_header_ok(builder, ptr);
+    builder.ins().brif(hdr_ok, local, &[], slow, &[]);
+    builder.switch_to_block(local);
 }
 
 /// Inline `pith_struct_set_dtor(ptr, dtor)`: validate alignment and header
@@ -106,19 +151,7 @@ pub(super) fn inline_struct_retain(
     builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
 
     builder.switch_to_block(check_hdr);
-    let magic = builder
-        .ins()
-        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_MAGIC_FROM_DATA);
-    let magic_ok = builder
-        .ins()
-        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
-    let flags = builder
-        .ins()
-        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
-    let bad_flags = builder
-        .ins()
-        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
-    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
+    let ok0 = emit_local_alive_struct_header_ok(builder, ptr);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
@@ -130,7 +163,6 @@ pub(super) fn inline_struct_retain(
         strong_m1,
         (STRUCT_DTOR_GUARD - 2) as i64,
     );
-    let ok0 = builder.ins().band(magic_ok, local_alive);
     let hdr_ok = builder.ins().band(ok0, count_ok);
     builder.ins().brif(hdr_ok, fast_inc, &[], slow, &[]);
 
@@ -181,19 +213,7 @@ pub(super) fn inline_struct_release(
     builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
 
     builder.switch_to_block(check_hdr);
-    let magic = builder
-        .ins()
-        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_MAGIC_FROM_DATA);
-    let magic_ok = builder
-        .ins()
-        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
-    let flags = builder
-        .ins()
-        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
-    let bad_flags = builder
-        .ins()
-        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
-    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
+    let ok0 = emit_local_alive_struct_header_ok(builder, ptr);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
@@ -205,7 +225,6 @@ pub(super) fn inline_struct_release(
         strong_m2,
         (STRUCT_DTOR_GUARD - 2) as i64,
     );
-    let ok0 = builder.ins().band(magic_ok, local_alive);
     let hdr_ok = builder.ins().band(ok0, not_last);
     builder.ins().brif(hdr_ok, fast_dec, &[], slow, &[]);
 
@@ -221,4 +240,107 @@ pub(super) fn inline_struct_release(
     builder.ins().jump(done, &[]);
 
     builder.switch_to_block(done);
+}
+
+/// Inline field-store write barrier `pith_share_into(holder, val, kind)`:
+/// validate handle addressability + magic, and call `fallback` only when the
+/// holder is already shared.
+pub(super) fn inline_share_into(
+    builder: &mut FunctionBuilder<'_>,
+    args: &[Value],
+    fallback: FuncRef,
+) -> Value {
+    let addressable = ptr_is_struct_addressable(builder, args[0]);
+    let check_hdr = builder.create_block();
+    let call_block = builder.create_block();
+    let done = builder.create_block();
+    builder.set_cold_block(call_block);
+    builder.ins().brif(addressable, check_hdr, &[], done, &[]);
+
+    builder.switch_to_block(check_hdr);
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+    let shared = struct_shared_mark(builder, args[0]);
+    let is_shared = builder.ins().icmp_imm(IntCC::NotEqual, shared, 0);
+    let needs_call = builder.ins().band(magic_ok, is_shared);
+    builder.ins().brif(needs_call, call_block, &[], done, &[]);
+
+    builder.switch_to_block(call_block);
+    builder.ins().call(fallback, &[args[0], args[1], args[2]]);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    builder.ins().iconst(types::I64, 0)
+}
+
+/// Inline local `pith_struct_weak_load_field(ptr, offset)`: bypass the striped
+/// lock when `ptr` is live, unshared, and hooks are off.
+pub(super) fn inline_struct_weak_load_field(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    switches_data: DataId,
+    args: &[Value],
+    upgrade: FuncRef,
+    locked: FuncRef,
+) -> Value {
+    let local = builder.create_block();
+    let slow = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    enter_local_struct_fast_path(
+        codegen,
+        builder,
+        switches_data,
+        SWITCH_STRUCT_RETAIN_FAST_MASK,
+        args[0],
+        local,
+        slow,
+    );
+    let slot = builder.ins().iadd(args[0], args[1]);
+    let target = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
+    let call = builder.ins().call(upgrade, &[target]);
+    let upgraded = builder.func.dfg.first_result(call);
+    jump_with_i64_arg(builder, done, upgraded);
+    join_with_fallback_call(builder, slow, done, locked, &[args[0], args[1]])
+}
+
+/// Inline local `pith_struct_weak_store_field(ptr, offset, val)`: bypass the
+/// striped lock when `ptr` is live, unshared, and hooks are off.
+pub(super) fn inline_struct_weak_store_field(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    switches_data: DataId,
+    args: &[Value],
+    release: FuncRef,
+    locked: FuncRef,
+) -> Value {
+    let local = builder.create_block();
+    let slow = builder.create_block();
+    let done = builder.create_block();
+    builder.set_cold_block(slow);
+    enter_local_struct_fast_path(
+        codegen,
+        builder,
+        switches_data,
+        SWITCH_STRUCT_RETAIN_FAST_MASK,
+        args[0],
+        local,
+        slow,
+    );
+    let slot = builder.ins().iadd(args[0], args[1]);
+    let old = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
+    builder.ins().store(MemFlags::new(), args[2], slot, 0);
+    builder.ins().call(release, &[old]);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(slow);
+    builder.ins().call(locked, &[args[0], args[1], args[2]]);
+    builder.ins().jump(done, &[]);
+
+    builder.switch_to_block(done);
+    builder.ins().iconst(types::I64, 0)
 }

@@ -116,12 +116,9 @@ impl StealQueue {
         id
     }
 
-    /// pop the front task from the injector and, when a backlog larger than the
-    /// worker pool is queued, pull a fair share (`remaining / num_workers`,
-    /// capped by `STEAL_MAX`) into `into` so large off-worker fan-outs amortize
-    /// the injector lock while small bursts (`len < num_workers`, e.g. channel
-    /// pipelines) still take one task per worker without packing.
-    pub(super) fn try_pop_fair_batch(&self, into: &StealQueue, num_workers: usize) -> Option<TaskId> {
+    /// Pop the front task and transfer `remaining / divisor` (capped by
+    /// `STEAL_MAX`) additional tasks onto `into`. Skips a contended queue.
+    fn try_pop_divided(&self, into: &StealQueue, divisor: usize) -> Option<TaskId> {
         if self.is_empty() {
             return None;
         }
@@ -129,8 +126,7 @@ impl StealQueue {
         let (id, taken) = {
             let mut q = self.queue.try_lock().ok()?;
             let id = q.pop_front()?;
-            let workers = num_workers.max(1);
-            let taken = (q.len() / workers).min(STEAL_MAX);
+            let taken = (q.len() / divisor.max(1)).min(STEAL_MAX);
             for (slot, task) in batch.iter_mut().zip(q.drain(..taken)) {
                 *slot = task;
             }
@@ -145,30 +141,20 @@ impl StealQueue {
         Some(id)
     }
 
+    /// pop the front task from the injector and, when a backlog larger than the
+    /// worker pool is queued, pull a fair share (`remaining / num_workers`,
+    /// capped by `STEAL_MAX`) into `into` so large off-worker fan-outs amortize
+    /// the injector lock while small bursts (`len < num_workers`, e.g. channel
+    /// pipelines) still take one task per worker without packing.
+    pub(super) fn try_pop_fair_batch(&self, into: &StealQueue, num_workers: usize) -> Option<TaskId> {
+        self.try_pop_divided(into, num_workers)
+    }
+
     /// take the front task to run and move up to half of the rest onto
     /// `into`, so a thief that found a backlog does not have to come back for
     /// each task. like `try_pop`, a thief skips a queue another thread holds.
     pub(super) fn steal_half(&self, into: &StealQueue) -> Option<TaskId> {
-        if self.is_empty() {
-            return None;
-        }
-        let mut batch = [0; STEAL_MAX];
-        let (id, taken) = {
-            let mut q = self.queue.try_lock().ok()?;
-            let id = q.pop_front()?;
-            let taken = (q.len() / 2).min(STEAL_MAX);
-            for (slot, stolen) in batch.iter_mut().zip(q.drain(..taken)) {
-                *slot = stolen;
-            }
-            self.len.store(q.len(), AtomicOrdering::Release);
-            (id, taken)
-        };
-        if taken > 0 {
-            let mut q = into.lock();
-            q.extend(&batch[..taken]);
-            into.len.store(q.len(), AtomicOrdering::SeqCst);
-        }
-        Some(id)
+        self.try_pop_divided(into, 2)
     }
 }
 

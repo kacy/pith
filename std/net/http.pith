@@ -2884,16 +2884,58 @@ impl Cookie:
     fn to_header() -> String:
         return serialize_cookie(self)
 
+fn raw_headers_replaced(raw: List[HeaderField], name: String, value: String) -> List[HeaderField]:
+    if raw.len() == 0:
+        return []
+    mut next_raw := header_fields_without(raw, name)
+    next_raw.push(HeaderField(name, value))
+    return next_raw
+
+fn materialize_raw_headers(resp: HttpResponse) -> List[HeaderField]:
+    mut next_raw := copy_header_fields(resp.raw_headers)
+    if next_raw.len() == 0:
+        if resp.content_type != "":
+            next_raw.push(HeaderField("Content-Type", resp.content_type))
+        for key, val in resp.headers:
+            next_raw.push(HeaderField(key, val))
+        for cookie in resp.set_cookie_headers:
+            next_raw.push(HeaderField("Set-Cookie", cookie))
+    return next_raw
+
+fn decorated_response(old_resp: HttpResponse, new_resp: HttpResponse) -> HttpResponse:
+    propagate_pending_response(old_resp, new_resp)
+    return new_resp
+
+fn lookup_header_value(content_type: String, headers: Map[String, String], raw_headers: List[HeaderField], name: String) -> String:
+    if header_key_matches(name, "Content-Type") and content_type != "":
+        return content_type
+    if raw_headers.len() > 0:
+        return raw_header_lookup_last(raw_headers, name)
+    return header_lookup(headers, name)
+
+fn lookup_header_values(content_type: String, headers: Map[String, String], set_cookies: List[String], raw_headers: List[HeaderField], name: String) -> List[String]:
+    if header_key_matches(name, "Set-Cookie"):
+        return copy_string_list(set_cookies)
+    if raw_headers.len() > 0:
+        found := header_fields_lookup_all(raw_headers, name)
+        if found.len() > 0:
+            return found
+        if header_key_matches(name, "Content-Type") and content_type != "":
+            return [content_type]
+        return []
+    if header_key_matches(name, "Content-Type") and content_type != "":
+        return [content_type]
+    for key, val in headers:
+        if header_key_matches(key, name):
+            return [val]
+    return []
+
 impl HttpResponse:
     fn header(name: String, value: String) -> HttpResponse:
-        mut out := self
         if header_key_matches(name, "Content-Type"):
-            mut next_raw: List[HeaderField] := []
-            if self.raw_headers.len() > 0:
-                next_raw = header_fields_without(self.raw_headers, "Content-Type")
-                next_raw.push(HeaderField("Content-Type", value))
-            out = HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
-        elif header_key_matches(name, "Set-Cookie"):
+            next_raw := raw_headers_replaced(self.raw_headers, "Content-Type", value)
+            return decorated_response(self, HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw))
+        if header_key_matches(name, "Set-Cookie"):
             # Set-Cookie repeats rather than replaces (rfc 9110 5.3), so it lives in
             # the list both the http/1.1 and the http/2 writers send from
             mut cookies := copy_string_list(self.set_cookie_headers)
@@ -2901,35 +2943,21 @@ impl HttpResponse:
             mut next_raw := copy_header_fields(self.raw_headers)
             if next_raw.len() > 0:
                 next_raw.push(HeaderField(name, value))
-            out = HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, cookies, copy_headers_map(self.trailers), next_raw)
-        else:
-            mut next_raw: List[HeaderField] := []
-            if self.raw_headers.len() > 0:
-                next_raw = header_fields_without(self.raw_headers, name)
-                next_raw.push(HeaderField(name, value))
-            out = HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
-        propagate_pending_response(self, out)
-        return out
+            return decorated_response(self, HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, cookies, copy_headers_map(self.trailers), next_raw))
+        next_raw := raw_headers_replaced(self.raw_headers, name, value)
+        return decorated_response(self, HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw))
 
     # append a header field without replacing earlier values of the same name.
     fn add_header(name: String, value: String) -> HttpResponse:
         if header_key_matches(name, "Set-Cookie"):
             return self.header(name, value)
-        mut next_raw := copy_header_fields(self.raw_headers)
-        if next_raw.len() == 0:
-            if self.content_type != "":
-                next_raw.push(HeaderField("Content-Type", self.content_type))
-            for key, val in self.headers:
-                next_raw.push(HeaderField(key, val))
-            for cookie in self.set_cookie_headers:
-                next_raw.push(HeaderField("Set-Cookie", cookie))
+        mut next_raw := materialize_raw_headers(self)
         next_raw.push(HeaderField(name, value))
         out := if header_key_matches(name, "Content-Type"): HttpResponse(self.status, value, header_without(self.headers, "Content-Type"), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw) else: HttpResponse(self.status, self.content_type, header_with(self.headers, name, value), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), next_raw)
-        propagate_pending_response(self, out)
-        return out
+        return decorated_response(self, out)
 
     fn with_body_text(text: String) -> HttpResponse:
-        return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), bytes.from_string_utf8(text), copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), copy_header_fields(self.raw_headers))
+        return self.with_body_bytes(bytes.from_string_utf8(text))
 
     fn with_body_bytes(data: Bytes) -> HttpResponse:
         return HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), data, copy_string_list(self.set_cookie_headers), copy_headers_map(self.trailers), copy_header_fields(self.raw_headers))
@@ -2959,22 +2987,12 @@ impl HttpResponse:
         return self.header("Connection", "close")
 
     fn set_cookie(item: Cookie) -> HttpResponse:
-        serialized := serialize_cookie(item)
-        mut next := copy_string_list(self.set_cookie_headers)
-        next.push(serialized)
-        mut next_raw := copy_header_fields(self.raw_headers)
-        if next_raw.len() > 0:
-            next_raw.push(HeaderField("Set-Cookie", serialized))
-        out := HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, next, copy_headers_map(self.trailers), next_raw)
-        propagate_pending_response(self, out)
-        return out
+        return self.header("Set-Cookie", serialize_cookie(item))
 
     # sets the http/2 response trailers (replacing any existing). grpc uses this
     # to carry grpc-status/grpc-message after the body.
     fn with_trailers(t: Map[String, String]) -> HttpResponse:
-        out := HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(t), copy_header_fields(self.raw_headers))
-        propagate_pending_response(self, out)
-        return out
+        return decorated_response(self, HttpResponse(self.status, self.content_type, copy_headers_map(self.headers), self.body, copy_string_list(self.set_cookie_headers), copy_headers_map(t), copy_header_fields(self.raw_headers)))
 
     fn clear_cookie(name: String) -> HttpResponse:
         return self.set_cookie(expired_cookie(name))
@@ -2998,30 +3016,11 @@ impl HttpResponse:
         return self.status >= 500 and self.status < 600
 
     fn header_value(name: String) -> String:
-        if header_key_matches(name, "Content-Type"):
-            if self.content_type != "":
-                return self.content_type
-        if self.raw_headers.len() > 0:
-            return raw_header_lookup_last(self.raw_headers, name)
-        return header_lookup(self.headers, name)
+        return lookup_header_value(self.content_type, self.headers, self.raw_headers, name)
 
     # every value for `name` in wire order (case-insensitive).
     fn header_values(name: String) -> List[String]:
-        if header_key_matches(name, "Set-Cookie"):
-            return copy_string_list(self.set_cookie_headers)
-        if self.raw_headers.len() > 0:
-            found := header_fields_lookup_all(self.raw_headers, name)
-            if found.len() > 0:
-                return found
-            if header_key_matches(name, "Content-Type") and self.content_type != "":
-                return [self.content_type]
-            return []
-        if header_key_matches(name, "Content-Type") and self.content_type != "":
-            return [self.content_type]
-        for key, val in self.headers:
-            if header_key_matches(key, name):
-                return [val]
-        return []
+        return lookup_header_values(self.content_type, self.headers, self.set_cookie_headers, self.raw_headers, name)
 
     fn body_bytes() -> Bytes:
         return self.body
@@ -3215,30 +3214,11 @@ fn response_bytes(response: HttpResponse, connection: String, date_field: String
 
 impl StreamedHttpResponse:
     fn header_value(name: String) -> String:
-        if header_key_matches(name, "Content-Type"):
-            if self.content_type != "":
-                return self.content_type
-        if self.raw_headers.len() > 0:
-            return raw_header_lookup_last(self.raw_headers, name)
-        return header_lookup(self.headers, name)
+        return lookup_header_value(self.content_type, self.headers, self.raw_headers, name)
 
     # every value for `name` in wire order (case-insensitive).
     fn header_values(name: String) -> List[String]:
-        if header_key_matches(name, "Set-Cookie"):
-            return copy_string_list(self.set_cookie_headers)
-        if self.raw_headers.len() > 0:
-            found := header_fields_lookup_all(self.raw_headers, name)
-            if found.len() > 0:
-                return found
-            if header_key_matches(name, "Content-Type") and self.content_type != "":
-                return [self.content_type]
-            return []
-        if header_key_matches(name, "Content-Type") and self.content_type != "":
-            return [self.content_type]
-        for key, val in self.headers:
-            if header_key_matches(key, name):
-                return [val]
-        return []
+        return lookup_header_values(self.content_type, self.headers, self.set_cookie_headers, self.raw_headers, name)
 
     fn cookies() -> List[String]:
         return copy_string_list(self.set_cookie_headers)
@@ -6606,6 +6586,14 @@ struct ClientResult:
     reusable: Bool
     decoded: Bool
 
+fn route_request_target(req: ClientRequest, route: ClientRoute) -> String:
+    mut target := normalize_path(req.path)
+    if route.absolute:
+        if not target.starts_with("/"):
+            target = "/" + target
+        target = "http://" + host_header_value(req.host, req.port, false) + target
+    return target
+
 impl Client:
     fn with_timeout(ms: Int) -> Client:
         next := self.copy()
@@ -6791,32 +6779,33 @@ impl Client:
             retried = true
         fail NO_RESPONSE_MESSAGE
 
+    # wait for the response head under both the client deadline and any
+    # response_header_timeout_ms bound.
+    fn read_timed_response_head(src: ByteSource, method: String, deadline: Int) -> ResponseHead!:
+        mut header_due := 0
+        if self.response_header_timeout_ms > 0:
+            header_due = time_mod.mono_millis() + self.response_header_timeout_ms
+        arm_deadline_at(src.socket, earliest_due(deadline, header_due), true)
+        arrived := source_wait_bytes(src) catch 0
+        if arrived <= 0:
+            fail client_timeout_failure(NO_RESPONSE_MESSAGE, deadline, header_due)
+        head := read_response_head_from(src, method, self.max_response_header_bytes)
+        if head.is_err:
+            fail client_timeout_failure(head.err, deadline, header_due)
+        return head!
+
     # write `req` on `c` and read the response head. Expect: 100-continue is not
     # waited for here: the body goes with the head.
     fn send_for_head(c: WireConn, req: ClientRequest, route: ClientRoute, deadline: Int) -> (ResponseHead, Bool)!:
         fd := c.stream.fd
         connection := if not self.keep_alives: "close" else: ""
-        mut target := normalize_path(req.path)
-        if route.absolute:
-            if not target.starts_with("/"):
-                target = "/" + target
-            target = "http://" + host_header_value(req.host, req.port, false) + target
+        target := route_request_target(req, route)
         wire_req := apply_route_proxy_auth(req, route)
         built := request_wire_with_close(wire_req, target, connection, false)!
         arm_deadline_at(fd, deadline, false)
         client_write(c, built.0, deadline)!
-        src := wire_source(c)
-        mut header_due := 0
-        if self.response_header_timeout_ms > 0:
-            header_due = time_mod.mono_millis() + self.response_header_timeout_ms
-        arm_deadline_at(fd, earliest_due(deadline, header_due), true)
-        arrived := source_wait_bytes(src) catch 0
-        if arrived <= 0:
-            fail client_timeout_failure(NO_RESPONSE_MESSAGE, deadline, header_due)
-        head := read_response_head_from(src, req.method, self.max_response_header_bytes)
-        if head.is_err:
-            fail client_timeout_failure(head.err, deadline, header_due)
-        return (head!, built.1)
+        head := self.read_timed_response_head(wire_source(c), req.method, deadline)!
+        return (head, built.1)
 
     fn send_untraced(req: ClientRequest) -> HttpResponse!:
         result := self.follow(req, BufferedBytesWriter(0), false)!
@@ -7095,11 +7084,7 @@ impl Client:
         fd := c.stream.fd
         connection := if not self.keep_alives: "close" else: ""
         accept_gzip := self.compression and not streaming and req.method != "HEAD" and header_lookup(req.headers, "Range") == ""
-        mut target := normalize_path(req.path)
-        if route.absolute:
-            if not target.starts_with("/"):
-                target = "/" + target
-            target = "http://" + host_header_value(req.host, req.port, false) + target
+        target := route_request_target(req, route)
         wire_req := apply_route_proxy_auth(req, route)
         expect := self.expect_continue_timeout_ms > 0 and not wire_req.body.is_empty() and request_expects_continue(wire_req)
         mut wire := bytes.empty()
@@ -7116,17 +7101,7 @@ impl Client:
                 # the final response came before the body went out
                 return self.finish_exchange(src, req, early, writer, streaming, deadline, accept_gzip, false)
             client_write(c, request_body_bytes(req), deadline)!
-        mut header_due := 0
-        if self.response_header_timeout_ms > 0:
-            header_due = time_mod.mono_millis() + self.response_header_timeout_ms
-        arm_deadline_at(fd, earliest_due(deadline, header_due), true)
-        arrived := source_wait_bytes(src) catch 0
-        if arrived <= 0:
-            fail client_timeout_failure(NO_RESPONSE_MESSAGE, deadline, header_due)
-        head := read_response_head_from(src, req.method, self.max_response_header_bytes)
-        if head.is_err:
-            fail client_timeout_failure(head.err, deadline, header_due)
-        parsed := head!
+        parsed := self.read_timed_response_head(src, req.method, deadline)!
         return self.finish_exchange(src, req, parsed, writer, streaming, deadline, accept_gzip, true)
 
     # read the body `parsed` frames and decide whether the connection can be
@@ -7337,15 +7312,7 @@ impl OpenResponse:
     fn next_chunk() -> Bool!:
         size := chunk_size_from_line(source_read_line(self.src, CHUNK_LINE_LIMIT)!)!
         if size == 0:
-            trailers: Map[String, String] := {}
-            mut trailer_bytes := 0
-            mut done := false
-            while not done:
-                line := source_read_line(self.src, CHUNK_LINE_LIMIT)!
-                trailer_bytes = trailer_bytes + line.len()
-                if trailer_bytes > MAX_HEADER_BYTES:
-                    fail HEADER_LIMIT_MESSAGE
-                done = chunk_trailer_ends(line, trailers)!
+            read_chunk_trailers(self.src, {})!
             return false
         self.left = size
         self.in_chunk = true
@@ -7384,21 +7351,7 @@ impl OpenResponse:
 
     # every value for `name` in wire order (case-insensitive).
     fn header_values(name: String) -> List[String]:
-        if header_key_matches(name, "Set-Cookie"):
-            return copy_string_list(self.set_cookie_headers)
-        if self.raw_headers.len() > 0:
-            found := header_fields_lookup_all(self.raw_headers, name)
-            if found.len() > 0:
-                return found
-            if header_key_matches(name, "Content-Type") and self.content_type != "":
-                return [self.content_type]
-            return []
-        if header_key_matches(name, "Content-Type") and self.content_type != "":
-            return [self.content_type]
-        for key, val in self.headers:
-            if header_key_matches(key, name):
-                return [val]
-        return []
+        return lookup_header_values(self.content_type, self.headers, self.set_cookie_headers, self.raw_headers, name)
 
 # whether a client request names Expect: 100-continue.
 fn request_expects_continue(req: ClientRequest) -> Bool:
@@ -7545,8 +7498,7 @@ pub fn call_isolated(handler: fn(HttpRequestBytes) -> HttpResponse, req: HttpReq
             return resp
     # a streamed body or a connection takeover the handler set up before it
     # failed belongs to the failed response, not to its answer
-    pending_producer = none
-    pending_taker = none
+    clear_pending_response_hooks()
     report_handler_failure(req, failure)
     return failed(req, failure)
 

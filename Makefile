@@ -2212,7 +2212,7 @@ cli-regressions-self-only:
 	out=$$(NO_COLOR= ./self-host/pith_main doc markdown 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -eq 0 ] && [ "$$(echo "$$out" | head -1)" = "# markdown" ] && ! echo "$$out" | grep -q "$$(printf '\033')"; then pass=$$((pass+1)); echo "ok   doc shows a guide as plain text off a terminal"; else echo "FAIL doc shows a guide as plain text off a terminal"; echo "$$out" | head -5; fail=$$((fail+1)); fi; \
+	if [ $$status -eq 0 ] && [ "$$(echo "$$out" | head -1)" = "# Markdown" ] && ! echo "$$out" | grep -q "$$(printf '\033')"; then pass=$$((pass+1)); echo "ok   doc shows a guide as plain text off a terminal"; else echo "FAIL doc shows a guide as plain text off a terminal"; echo "$$out" | head -5; fail=$$((fail+1)); fi; \
 	printf '# Title\n\n| a | b |\n| - | - |\n| 1 | 2 |\n' > "$$tmpdir/page.md"; \
 	set +e; \
 	out=$$(./self-host/pith_main doc "$$tmpdir/page.md" 2>&1); \

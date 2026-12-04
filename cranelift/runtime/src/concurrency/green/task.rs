@@ -249,6 +249,143 @@ impl SyncBlock {
     pub(super) fn generation(&self) -> u32 {
         ((self.join_state.load(AtomicOrdering::Acquire) >> 32) as u32) & GEN_MASK
     }
+
+    /// Lock-free fast-path claim for an already-completed task matching `expected_gen`.
+    #[inline]
+    pub(super) fn try_claim_done(&self, expected_gen: u64) -> ClaimOutcome {
+        let mut state = self.join_state.load(AtomicOrdering::Acquire);
+        loop {
+            if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+                return ClaimOutcome::Stale;
+            }
+            if state & J_DONE == 0 {
+                return ClaimOutcome::Pending;
+            }
+            let result = self.join_result.load(AtomicOrdering::Relaxed);
+            let next = next_join_gen_bits(state);
+            match self.join_state.compare_exchange_weak(
+                state,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return ClaimOutcome::Done(result),
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
+    /// Called while holding `self.join`: either claim a finished result, report
+    /// a stale handle, or publish `J_WAITERS` so `finish_task` must acquire
+    /// `self.join` before completing.
+    pub(super) fn claim_or_mark_waiters(&self, expected_gen: u64) -> ClaimOutcome {
+        let mut state = self.join_state.load(AtomicOrdering::Acquire);
+        loop {
+            if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+                return ClaimOutcome::Stale;
+            }
+            if state & J_DONE != 0 {
+                let result = self.join_result.load(AtomicOrdering::Relaxed);
+                let next = next_join_gen_bits(state);
+                match self.join_state.compare_exchange_weak(
+                    state,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => return ClaimOutcome::Done(result),
+                    Err(observed) => state = observed,
+                }
+            } else if state & J_WAITERS != 0 {
+                return ClaimOutcome::Pending;
+            } else {
+                match self.join_state.compare_exchange_weak(
+                    state,
+                    state | J_WAITERS,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => return ClaimOutcome::Pending,
+                    Err(observed) => state = observed,
+                }
+            }
+        }
+    }
+
+    /// Compute `(next_join_state, retired)` when transitioning a live task to done.
+    #[inline]
+    pub(super) fn next_finish_state(state: u64, clear_waiters: bool) -> (u64, bool) {
+        if state & J_DETACHED != 0 {
+            (next_join_gen_bits(state), true)
+        } else if clear_waiters {
+            ((state & !J_WAITERS) | J_DONE, false)
+        } else {
+            (state | J_DONE, false)
+        }
+    }
+
+    /// Publish completion while holding `self.join`, clearing `J_WAITERS` or
+    /// retiring immediately if detached. Returns `true` when the block retired.
+    pub(super) fn publish_done_under_lock(&self) -> bool {
+        let mut cur = self.join_state.load(AtomicOrdering::Acquire);
+        loop {
+            if cur & J_LIVE == 0 {
+                return false;
+            }
+            let (next, retired) = Self::next_finish_state(cur, true);
+            match self.join_state.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return retired,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Mark a live task detached, or retire it immediately if already done.
+    /// Returns `true` when the caller should return the task id to the free pool.
+    pub(super) fn try_detach(&self, expected_gen: u64) -> bool {
+        let mut state = self.join_state.load(AtomicOrdering::Acquire);
+        loop {
+            if (state & (J_GEN_MASK | J_LIVE)) != (expected_gen | J_LIVE) {
+                return false;
+            }
+            if state & J_DONE != 0 {
+                let next = next_join_gen_bits(state);
+                match self.join_state.compare_exchange_weak(
+                    state,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(observed) => state = observed,
+                }
+                continue;
+            }
+            if state & J_DETACHED != 0 {
+                return false;
+            }
+            match self.join_state.compare_exchange_weak(
+                state,
+                state | J_DETACHED,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(observed) => state = observed,
+            }
+        }
+    }
+}
+
+pub(super) enum ClaimOutcome {
+    Done(i64),
+    Stale,
+    Pending,
 }
 
 /// arena geometry: chunks of `ARENA_CHUNK` blocks hang off a fixed spine of
@@ -414,49 +551,41 @@ pub(super) fn alloc_id() -> TaskId {
 
 /// give a retired task's id back for reuse.
 pub(super) fn free_id(id: TaskId) {
-    let mut spilled: Vec<TaskId> = Vec::new();
-    let kept = with_own_cache(|cache| {
+    if let Some(spilled) = with_own_cache(|cache| {
         if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) < SHARED_IDS_LOW_WATER
             && cache.ids.len() >= 16
         {
-            let split_at = cache.ids.len() / 2;
-            spilled = cache.ids.split_off(split_at);
-            spilled.push(id);
-            true
+            let mut batch = cache.ids.split_off(cache.ids.len() / 2);
+            batch.push(id);
+            batch
         } else if cache.ids.len() < WORKER_IDS_MAX {
             cache.ids.push(id);
-            true
+            Vec::new()
         } else {
-            let split_at = cache.ids.len().saturating_sub(ARENA_CHUNK);
-            spilled = cache.ids.split_off(split_at);
+            let batch = cache.ids.split_off(cache.ids.len().saturating_sub(ARENA_CHUNK));
             cache.ids.push(id);
-            true
+            batch
         }
-    });
-    if !spilled.is_empty() {
-        return_ids_to_shared(spilled);
-        return;
-    }
-    if kept == Some(true) {
+    }) {
+        if !spilled.is_empty() {
+            return_ids_to_shared(spilled);
+        }
         return;
     }
     if is_os_thread_cache_eligible() {
-        let kept_os = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+        if let Some(spilled) = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
             if ids.len() < OS_IDS_MAX {
                 ids.push(id);
-                true
+                Vec::new()
             } else {
-                let split_at = ids.len() / 2;
-                spilled = ids.split_off(split_at);
+                let batch = ids.split_off(ids.len() / 2);
                 ids.push(id);
-                true
+                batch
             }
-        });
-        if !spilled.is_empty() {
-            return_ids_to_shared(spilled);
-            return;
-        }
-        if kept_os == Some(true) {
+        }) {
+            if !spilled.is_empty() {
+                return_ids_to_shared(spilled);
+            }
             return;
         }
     }

@@ -16,15 +16,14 @@ use self::bytes::{
     inline_byte_buffer_write_word, inline_bytes_field, inline_bytes_get, inline_bytes_get_strict,
     inline_bytes_read_word,
 };
-use self::cfg::{join_with_fallback_call, struct_shared_mark};
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
 use self::list::{
     inline_list_get_value, inline_list_get_value_strict, inline_list_len, inline_list_set_value,
 };
 use self::structs::{
-    inline_struct_release, inline_struct_retain, inline_struct_set_dtor, ptr_is_struct_addressable,
-    switches_allow_local_fast,
+    inline_share_into, inline_struct_release, inline_struct_retain, inline_struct_set_dtor,
+    inline_struct_weak_load_field, inline_struct_weak_store_field,
 };
 use super::arith::{emit_int_fit, iconst_of};
 use super::instrumentation::runtime_func_ref;
@@ -32,10 +31,7 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{Endianness, FuncRef, Function};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_runtime::abi::{
-    CSTRING_HEADER_SIZE, STRUCT_DEAD_MASK, STRUCT_FLAGS_FROM_DATA, STRUCT_MAGIC,
-    STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK, SWITCH_STRUCT_RETAIN_FAST_MASK,
-};
+use pith_runtime::abi::CSTRING_HEADER_SIZE;
 use std::collections::{HashMap, HashSet};
 
 pub(super) use self::cfg::jump_with_i64_arg;
@@ -166,8 +162,6 @@ pub(super) fn inline_runtime_call(
             )?;
             inline_list_get_value_strict(codegen, builder, sentinel, args[0], args[1], fallback)
         }
-        // Field-store write barrier: validate handle addressability + magic,
-        // then only call into the runtime when the holder is already shared.
         ("pith_share_into", 3) => {
             let fallback = runtime_func_ref(
                 codegen,
@@ -176,31 +170,8 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_share_into",
             )?;
-            let addressable = ptr_is_struct_addressable(builder, args[0]);
-            let check_hdr = builder.create_block();
-            let call_block = builder.create_block();
-            let done = builder.create_block();
-            builder.set_cold_block(call_block);
-            builder.ins().brif(addressable, check_hdr, &[], done, &[]);
-            builder.switch_to_block(check_hdr);
-            let magic = builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
-            let magic_ok = builder
-                .ins()
-                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
-            let shared = struct_shared_mark(builder, args[0]);
-            let is_shared = builder.ins().icmp_imm(IntCC::NotEqual, shared, 0);
-            let needs_call = builder.ins().band(magic_ok, is_shared);
-            builder.ins().brif(needs_call, call_block, &[], done, &[]);
-            builder.switch_to_block(call_block);
-            builder.ins().call(fallback, &[args[0], args[1], args[2]]);
-            builder.ins().jump(done, &[]);
-            builder.switch_to_block(done);
-            builder.ins().iconst(types::I64, 0)
+            inline_share_into(builder, args, fallback)
         }
-        // Weak field load/store take striped locks when shared or when
-        // diagnostic/RC_CHECK hooks are enabled via PITH_RUNTIME_SWITCHES.
         ("pith_struct_weak_load_field", 2) => {
             let Some(switches_data) = runtime_switches else {
                 return Ok(None);
@@ -214,43 +185,7 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_struct_weak_upgrade",
             )?;
-            let addressable = ptr_is_struct_addressable(builder, args[0]);
-            let switches_ok = switches_allow_local_fast(
-                codegen,
-                builder,
-                switches_data,
-                SWITCH_STRUCT_RETAIN_FAST_MASK,
-            );
-            let pre_ok = builder.ins().band(addressable, switches_ok);
-            let check_hdr = builder.create_block();
-            let local = builder.create_block();
-            let slow = builder.create_block();
-            let done = builder.create_block();
-            builder.append_block_param(done, types::I64);
-            builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
-            builder.switch_to_block(check_hdr);
-            let magic = builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
-            let magic_ok = builder
-                .ins()
-                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
-            let flags = builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_FLAGS_FROM_DATA);
-            let bad_flags = builder
-                .ins()
-                .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
-            let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
-            let hdr_ok = builder.ins().band(magic_ok, local_alive);
-            builder.ins().brif(hdr_ok, local, &[], slow, &[]);
-            builder.switch_to_block(local);
-            let slot = builder.ins().iadd(args[0], args[1]);
-            let target = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
-            let call = builder.ins().call(upgrade, &[target]);
-            let upgraded = builder.func.dfg.first_result(call);
-            jump_with_i64_arg(builder, done, upgraded);
-            join_with_fallback_call(builder, slow, done, locked, &[args[0], args[1]])
+            inline_struct_weak_load_field(codegen, builder, switches_data, args, upgrade, locked)
         }
         ("pith_struct_weak_store_field", 3) => {
             let Some(switches_data) = runtime_switches else {
@@ -265,47 +200,7 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_struct_weak_release",
             )?;
-            let addressable = ptr_is_struct_addressable(builder, args[0]);
-            let switches_ok = switches_allow_local_fast(
-                codegen,
-                builder,
-                switches_data,
-                SWITCH_STRUCT_RETAIN_FAST_MASK,
-            );
-            let pre_ok = builder.ins().band(addressable, switches_ok);
-            let check_hdr = builder.create_block();
-            let local = builder.create_block();
-            let slow = builder.create_block();
-            let done = builder.create_block();
-            builder.set_cold_block(slow);
-            builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
-            builder.switch_to_block(check_hdr);
-            let magic = builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_MAGIC_FROM_DATA);
-            let magic_ok = builder
-                .ins()
-                .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
-            let flags = builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), args[0], STRUCT_FLAGS_FROM_DATA);
-            let bad_flags = builder
-                .ins()
-                .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
-            let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
-            let hdr_ok = builder.ins().band(magic_ok, local_alive);
-            builder.ins().brif(hdr_ok, local, &[], slow, &[]);
-            builder.switch_to_block(local);
-            let slot = builder.ins().iadd(args[0], args[1]);
-            let old = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
-            builder.ins().store(MemFlags::new(), args[2], slot, 0);
-            builder.ins().call(release, &[old]);
-            builder.ins().jump(done, &[]);
-            builder.switch_to_block(slow);
-            builder.ins().call(locked, &[args[0], args[1], args[2]]);
-            builder.ins().jump(done, &[]);
-            builder.switch_to_block(done);
-            builder.ins().iconst(types::I64, 0)
+            inline_struct_weak_store_field(codegen, builder, switches_data, args, release, locked)
         }
         ("pith_closure_get_env", 2) => {
             let fallback = runtime_func_ref(
@@ -436,29 +331,29 @@ pub(super) fn inline_runtime_call(
         ("UInt32", 1) => emit_int_fit(builder, args[0], 0, u32::MAX as i64),
         ("UInt" | "UInt64", 1) => emit_int_fit(builder, args[0], 0, i64::MAX),
         ("Int64" | "pith_wrapping_uint64", 1) => args[0],
-        ("pith_wrapping_int8", 1) => {
-            let low = builder.ins().ireduce(types::I8, args[0]);
-            builder.ins().sextend(types::I64, low)
-        }
-        ("pith_wrapping_int16", 1) => {
-            let low = builder.ins().ireduce(types::I16, args[0]);
-            builder.ins().sextend(types::I64, low)
-        }
-        ("pith_wrapping_int32", 1) => {
-            let low = builder.ins().ireduce(types::I32, args[0]);
-            builder.ins().sextend(types::I64, low)
-        }
-        ("pith_wrapping_uint8", 1) => {
-            let low = builder.ins().ireduce(types::I8, args[0]);
-            builder.ins().uextend(types::I64, low)
-        }
-        ("pith_wrapping_uint16", 1) => {
-            let low = builder.ins().ireduce(types::I16, args[0]);
-            builder.ins().uextend(types::I64, low)
-        }
-        ("pith_wrapping_uint32", 1) => {
-            let low = builder.ins().ireduce(types::I32, args[0]);
-            builder.ins().uextend(types::I64, low)
+        (
+            "pith_wrapping_int8"
+            | "pith_wrapping_int16"
+            | "pith_wrapping_int32"
+            | "pith_wrapping_uint8"
+            | "pith_wrapping_uint16"
+            | "pith_wrapping_uint32",
+            1,
+        ) => {
+            let (ty, signed) = match fname {
+                "pith_wrapping_int8" => (types::I8, true),
+                "pith_wrapping_int16" => (types::I16, true),
+                "pith_wrapping_int32" => (types::I32, true),
+                "pith_wrapping_uint8" => (types::I8, false),
+                "pith_wrapping_uint16" => (types::I16, false),
+                _ => (types::I32, false),
+            };
+            let low = builder.ins().ireduce(ty, args[0]);
+            if signed {
+                builder.ins().sextend(types::I64, low)
+            } else {
+                builder.ins().uextend(types::I64, low)
+            }
         }
         ("string_len" | "pith_cstring_len", 1) => {
             let Some(sentinel) = invalid_sentinel else {

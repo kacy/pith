@@ -1,11 +1,10 @@
 //! TCP listen, connect, accept, peer address, timeout, and deadline builtins.
 
 use super::{
-    accept_raw, close_raw, is_green, open_socket, set_nodelay_raw, socket, socket_error,
-    stream_socket, widen_backlog,
+    accept_socket, finish_listener, finish_nonblocking_connect, is_green, open_socket,
+    set_nodelay_raw, socket, stream_socket,
 };
 use crate::fd_handle;
-use crate::fdio;
 use crate::ffi_util::with_cstr_str_or_empty;
 
 /// fill a zeroed `sockaddr_storage` from a resolved `SocketAddr`, returning the
@@ -90,23 +89,7 @@ fn green_connect_addr(addr: &std::net::SocketAddr) -> i64 {
             len,
         )
     };
-    if rc != 0 {
-        let err = fdio::errno();
-        if err != libc::EINPROGRESS {
-            close_raw(fd);
-            return 0;
-        }
-        // in-progress: wait for writable (handshake done or failed).
-        if fdio::wait_ready(fd as i64, false, -1) != 1 {
-            close_raw(fd);
-            return 0;
-        }
-        if socket_error(fd) != 0 {
-            close_raw(fd);
-            return 0;
-        }
-    }
-    open_socket(fd)
+    finish_nonblocking_connect(fd, rc, false)
 }
 fn tcp_listen_impl(host: &str, port: i64) -> i64 {
     use std::net::TcpListener;
@@ -115,16 +98,7 @@ fn tcp_listen_impl(host: &str, port: i64) -> i64 {
     let host = if host.is_empty() { "0.0.0.0" } else { host };
     let bind_addr = format!("{}:{}", host, port);
     match TcpListener::bind(&bind_addr) {
-        Ok(listener) => {
-            let fd = listener.into_raw_fd();
-            widen_backlog(fd);
-            // green mode: a non-blocking listener lets accept yield instead of
-            // parking the worker.
-            if is_green() {
-                fdio::set_nonblocking(fd);
-            }
-            open_socket(fd)
-        }
+        Ok(listener) => finish_listener(listener.into_raw_fd()),
         Err(_) => 0,
     }
 }
@@ -187,58 +161,16 @@ pub unsafe extern "C" fn pith_tcp_connect(addr: *const i8, port: i64) -> i64 {
 /// which is how an accept loop learns the listener is gone.
 #[no_mangle]
 pub extern "C" fn pith_tcp_accept(server: i64) -> i64 {
-    let Some(listener) = socket(server) else {
-        return 0;
-    };
-    if !listener.is_active() {
-        return 0;
-    }
-    let server_fd = listener.fd();
-
-    // green mode: accept on the non-blocking listener, yielding on would-block.
-    if is_green() {
-        loop {
-            if !listener.is_active() {
-                return 0;
-            }
-            let fd = accept_raw(server_fd);
-            if fd >= 0 {
-                set_nodelay_raw(fd);
-                return open_socket(fd);
-            }
-            let err = fdio::errno();
-            if fdio::is_would_block(err) {
-                if fdio::wait_guarded_active(&listener, true, -1) != 1 {
-                    return 0;
-                }
-                continue;
-            }
-            if err == libc::EINTR {
-                continue;
-            }
-            return 0;
-        }
-    }
-
-    if fdio::wait_guarded_active(&listener, true, -1) != 1 {
-        return 0;
-    }
-
+    use std::mem::ManuallyDrop;
     use std::net::TcpListener;
     use std::os::unix::io::{FromRawFd, IntoRawFd};
 
-    // SAFETY: `listener` guard keeps `server_fd` open; `into_raw_fd` below prevents closing it.
-    let listener_ref = unsafe { TcpListener::from_raw_fd(server_fd) };
-    let accepted = {
-        let _native = crate::cycle::native_bracket();
-        listener_ref.accept()
-    };
-    let result = match accepted {
-        Ok((stream, _addr)) => open_socket(stream.into_raw_fd()),
-        Err(_) => 0,
-    };
-    let _ = listener_ref.into_raw_fd();
-    result
+    accept_socket(server, true, |server_fd| {
+        // SAFETY: `accept_socket` holds the handle guard open; `ManuallyDrop`
+        // prevents closing `server_fd`.
+        let listener = ManuallyDrop::new(unsafe { TcpListener::from_raw_fd(server_fd) });
+        listener.accept().ok().map(|(stream, _)| stream.into_raw_fd())
+    })
 }
 /// The address of the peer of a connected socket, as `ip:port` (`[ip]:port` for
 /// ipv6), or an empty string for a stale handle or a socket with no peer.
@@ -263,17 +195,14 @@ pub extern "C" fn pith_tcp_set_timeout(conn: i64, ms: i64) {
         return;
     };
 
+    use std::mem::ManuallyDrop;
     use std::net::TcpStream;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::os::unix::io::FromRawFd;
 
-    // SAFETY: `guard` keeps `guard.fd()` open; `into_raw_fd` below prevents closing it.
-    let stream = unsafe { TcpStream::from_raw_fd(guard.fd()) };
-    if ms <= 0 {
-        let _ = stream.set_read_timeout(None);
-    } else {
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(ms as u64)));
-    }
-    let _ = stream.into_raw_fd();
+    // SAFETY: `guard` keeps `guard.fd()` open and `ManuallyDrop` prevents closing it.
+    let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(guard.fd()) });
+    let dur = (ms > 0).then(|| std::time::Duration::from_millis(ms as u64));
+    let _ = stream.set_read_timeout(dur);
     // the next wait reads the value back, as the kernel rounded it.
     fd_handle::cache_timeout(&guard, false, None);
 }

@@ -5,7 +5,7 @@
 # E271 (guarded access without lock), E275 (frozen mutations), and E276
 # (guarded handles escaping a `locked` block).
 
-from ast import Node, get_node, binding_name
+from ast import Node, get_node, binding_name, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
 from errors import Diagnostic
@@ -186,61 +186,45 @@ pub fn check_guarded_field(at: Int, base_idx: Int, field: String, guard: String,
     base_key := locked_path_key(base_idx)
     require_held_key(at, "'" + base + "." + field + "' is guarded by " + base + "." + guard, base + "." + guard, base_key + "." + guard, scope_id)
 
+fn locked_path_ident_str(idx: Int, name: String, use_decl_ids: Bool) -> String:
+    if use_decl_ids and definition_of_contains(idx):
+        d := definition_of_get(idx)
+        if d >= 0:
+            return "#" + d.to_string()
+    return name
+
+fn locked_path_str(idx: Int, use_decl_ids: Bool) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return locked_path_ident_str(idx, node.value, use_decl_ids)
+    if node.kind == "self":
+        return "self"
+    if node.kind == "field_access" and node.children.len() == 1:
+        base := locked_path_str(node.children[0], use_decl_ids)
+        if base == "":
+            return ""
+        return base + "." + node.value
+    if node.kind == "index" and node.children.len() == 2:
+        base := locked_path_str(node.children[0], use_decl_ids)
+        key := get_node(node.children[1])
+        if base == "":
+            return ""
+        if key.kind == "ident":
+            return base + "[" + locked_path_ident_str(node.children[1], key.value, use_decl_ids) + "]"
+        if key.kind == "int_lit":
+            return base + "[" + key.value + "]"
+    return ""
+
 # canonical identity key for a mutex path AST node: prefixes resolved
 # identifiers with their declaration node index (`#<decl>`) so a shadowed local
 # or a local Mutex matching a module guard name never matches a different
 # declaration. `self` keeps `"self"`.
 pub fn locked_path_key(idx: Int) -> String:
-    node := get_node(idx)
-    if node.kind == "ident":
-        if definition_of_contains(idx):
-            d := definition_of_get(idx)
-            if d >= 0:
-                return "#" + d.to_string()
-        return node.value
-    if node.kind == "self":
-        return "self"
-    if node.kind == "field_access" and node.children.len() == 1:
-        base := locked_path_key(node.children[0])
-        if base == "":
-            return ""
-        return base + "." + node.value
-    if node.kind == "index" and node.children.len() == 2:
-        base := locked_path_key(node.children[0])
-        key := get_node(node.children[1])
-        if base == "":
-            return ""
-        if key.kind == "ident":
-            mut ktext := key.value
-            if definition_of_contains(node.children[1]):
-                kd := definition_of_get(node.children[1])
-                if kd >= 0:
-                    ktext = "#" + kd.to_string()
-            return base + "[" + ktext + "]"
-        if key.kind == "int_lit":
-            return base + "[" + key.value + "]"
-    return ""
+    return locked_path_str(idx, true)
 
 # the source text of a mutex path, or "" when the expression is not one.
 pub fn locked_path_text(idx: Int) -> String:
-    node := get_node(idx)
-    if node.kind == "ident":
-        return node.value
-    if node.kind == "self":
-        return "self"
-    if node.kind == "field_access" and node.children.len() == 1:
-        base := locked_path_text(node.children[0])
-        if base == "":
-            return ""
-        return base + "." + node.value
-    if node.kind == "index" and node.children.len() == 2:
-        base := locked_path_text(node.children[0])
-        key := get_node(node.children[1])
-        if base == "":
-            return ""
-        if key.kind == "ident" or key.kind == "int_lit":
-            return base + "[" + key.value + "]"
-    return ""
+    return locked_path_str(idx, false)
 
 # every variable a mutex path reads: its root and any index variables.
 pub fn locked_path_names(idx: Int) -> List[String]:
@@ -713,36 +697,12 @@ fn expr_returns_parameter(expr_idx: Int, decl: Int) -> Bool:
             return true
     return false
 
-fn tail_match_in_block(block_idx: Int) -> Int:
-    node := get_node(block_idx)
-    if (node.kind == "body" or node.kind == "block") and node.children.len() > 0:
-        last := node.children[node.children.len() - 1]
-        lk := get_node(last).kind
-        if lk == "match_expr":
-            return last
-        if lk == "block" or lk == "body":
-            return tail_match_in_block(last)
-    return -1
-
 fn tail_match_returns_parameter(match_idx: Int, decl: Int) -> Bool:
-    node := get_node(match_idx)
-    mut i := 1
-    while i < node.children.len():
-        arm := get_node(node.children[i])
-        if arm.kind == "arm" and arm.children.len() >= 2:
-            body_idx := arm.children[arm.children.len() - 1]
-            bn := get_node(body_idx)
-            if bn.kind == "block":
-                nested := tail_match_in_block(body_idx)
-                if nested >= 0 and tail_match_returns_parameter(nested, decl):
-                    return true
-            elif bn.kind == "body" and bn.children.len() > 0:
-                if expr_returns_parameter(bn.children[0], decl):
-                    return true
-            else:
-                if expr_returns_parameter(body_idx, decl):
-                    return true
-        i += 1
+    mut exprs: List[Int] := []
+    collect_tail_match_exprs(match_idx, exprs)
+    for expr_idx in exprs:
+        if expr_returns_parameter(expr_idx, decl):
+            return true
     return false
 
 fn returns_parameter_in(node: Node, decl: Int) -> Bool:
@@ -812,32 +772,21 @@ pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
         if guarded_aliases.len() == before:
             break
         pass += 1
-    check_escape_sites(block, inner, block, fn_body, block)
+    check_escape_sites(block, inner, block)
     if block == fn_body:
-        tm := tail_match_in_block(block)
+        tm := unwrap_tail_match(block)
         if tm >= 0:
             check_tail_match_escapes(tm)
 
 fn check_tail_match_escapes(match_idx: Int):
-    node := get_node(match_idx)
-    mut i := 1
-    while i < node.children.len():
-        arm := get_node(node.children[i])
-        if arm.kind == "arm" and arm.children.len() >= 2:
-            body_idx := arm.children[arm.children.len() - 1]
-            bn := get_node(body_idx)
-            if bn.kind == "block":
-                nested := tail_match_in_block(body_idx)
-                if nested >= 0:
-                    check_tail_match_escapes(nested)
-            else:
-                val_idx := if bn.kind == "body" and bn.children.len() > 0: bn.children[0] else: body_idx
-                name := escaping_guarded_read(val_idx)
-                if name != "":
-                    report_escape(val_idx, name, "this returns its value out of the block")
-                else:
-                    note_guarded_escape(val_idx, "this returns its value out of the block")
-        i += 1
+    mut exprs: List[Int] := []
+    collect_tail_match_exprs(match_idx, exprs)
+    for val_idx in exprs:
+        name := escaping_guarded_read(val_idx)
+        if name != "":
+            report_escape(val_idx, name, "this returns its value out of the block")
+        else:
+            note_guarded_escape(val_idx, "this returns its value out of the block")
 
 fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int):
     node := get_node(idx)
@@ -876,7 +825,7 @@ fn collect_bound_decls(idx: Int, out: Map[Int, Bool]):
 fn report_escape(at: Int, name: String, how: String):
     report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed")
 
-fn check_escape_sites(idx: Int, inner: Map[Int, Bool], locked_idx: Int, fn_body: Int, block: Int):
+fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
     if node.kind == "assignment" and node.children.len() >= 2:
@@ -908,7 +857,7 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], locked_idx: Int, fn_body:
             note_captured_guarded_reads(idx)
         return
     for child in node.children:
-        check_escape_sites(child, inner, locked_idx, fn_body, block)
+        check_escape_sites(child, inner, block)
 
 ## whether a `locked` block unconditionally takes the value read at `read_idx`
 ## out of its guard *after* the read: assigning the path a new value, or

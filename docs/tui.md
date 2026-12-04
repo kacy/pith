@@ -56,9 +56,9 @@ fn main() -> Int!:
 
 `on_event` owns the event-to-message dispatch (usually a match that calls
 `update`) because the message type is the application's own business; the
-runtime only ever sees commands. Import `App` and `Cmd` unqualified, as
-shown: an impl names its interface bare, and a cross-module generic
-annotation needs the unqualified name.
+runtime only ever sees commands. `App` and `Cmd` can be imported unqualified
+for brevity (as shown), or qualified through the module alias (`impl app.App
+for Counter:`, `app.Cmd[Msg]`).
 
 ### Commands
 

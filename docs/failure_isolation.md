@@ -2,17 +2,21 @@
 
 A Pith runtime error (an index out of range, a missing map key, `.value()` on
 `none`, a division by zero, an integer overflow) prints
-`pith runtime error: ...` and exits with status 1. Inside a `T!` or `T!String`
-function the index, key and value errors propagate as errors instead. A
-handler returns an `HttpResponse`, though, so in a server one bad request ends
-the process and every connection it was serving.
+`pith runtime error: ...` followed by a native stack trace with function names
+and `file:line` locations (unless `PITH_BACKTRACE=0`) and exits with status 1.
+Inside a `T!` or `T!String` function the index, key and value errors propagate
+as errors instead. A handler returns an `HttpResponse`, though, so in a server
+one bad request ends the process and every connection it was serving.
 
-This page is the design for phase 1 of keeping such a failure inside the
-request. A runtime error inside an HTTP handler (std.net.http, std.web, the
-HTTP/2 server) fails that request with a 500, and one inside a gRPC method
-fails the call with `INTERNAL`. The server keeps serving. A runtime error
-anywhere else (main, a plain spawned task) still exits with the same message
-and status.
+This page describes how server entry points keep such failures inside the
+request or connection. A runtime error inside an HTTP handler (`std.net.http`,
+`std.web`, the HTTP/2 server), a streamed response producer, a connection
+takeover (such as a WebSocket loop), a TLS handshake callback, or a gRPC method
+fails only that request or connection (500 for HTTP, `INTERNAL` for gRPC, or a
+closed stream/connection), and `std.web`'s `observe` and `circuit` middlewares
+isolate traps internally. The server keeps serving. A runtime error anywhere
+else (main, a plain spawned task) still exits with the same message, stack
+trace, and status.
 
 ## Where runtime errors come from
 
@@ -22,10 +26,10 @@ never stops the process on its own.
 | Error | Raised by |
 |---|---|
 | Division by zero, integer division overflow, `.value()` on none (and integer overflow, code 7) | `pith_runtime_error(code)` in `runtime_core/mod.rs`, called from the slow block the codegen emits beside a checked `div`/`mod` (`emit_checked_int_div_or_mod` in `ir_consumer/arith.rs`) and from the none check |
-| Integer overflow in `+`, `-`, `*`, a narrow-type op, an integer conversion or a shift count | The trap instruction the codegen emits on the overflow path, which the SIGILL handler in `overflow_trap.rs` turns into `pith_runtime_error(7)` |
+| Integer overflow in `+`, `-`, `*`, a narrow-type op, an integer conversion or a shift count | The trap instruction the codegen emits on the overflow path, which the `SIGILL` handler in `overflow_trap.rs` verifies against the `.rodata` trap table (`pith_register_overflow_traps`) and hands to `failure::fail_static_with_context("integer overflow", ctx)` (async-signal-safe, capturing raw PCs from signal `ucontext`) |
 | Integer overflow in `abs` and `Float.to_int`, and `to_int` on NaN | `pith_abs` and `pith_float_to_int` in `runtime_core/primitives.rs` |
 | `xs[i]` and `xs[i] = v` out of range | `strict_index_out_of_bounds` in `collections/list/read.rs` and `strict_store_out_of_bounds` in `collections/list/write.rs`. The codegen inlines the in-bounds case (`inline_list_get_value_strict` in `ir_consumer/fast_paths/list.rs`) and calls `pith_list_get_value_strict` and the strict stores only on the slow path |
-| `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map/ops.rs` |
+| `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map/ops.rs` (plus `ops_int.rs`, `ops_bytes.rs`, and `fused.rs` for integer/bytes lookups and fused updates) |
 | `s[i]` and `b[i]` out of range | `pith_cstring_char_at_strict` in `strings/mod.rs`, `pith_bytes_get_strict` in `bytes/ops.rs` (the latter also inlined via `inline_bytes_get_strict` in `ir_consumer/fast_paths/bytes.rs`) |
 | `substring` cutting a character in half | `report_split` in `strings/mod.rs` |
 

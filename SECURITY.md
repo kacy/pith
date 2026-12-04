@@ -43,11 +43,17 @@ Every pull request and every push to main runs:
   `.unwrap()`, `expect(`, `transmute` and similar calls (plus `process::exit`
   in the runtime and codegen crates). Each one must carry a comment that
   explains why it cannot be reached or why stopping is correct.
+- `make check-tls-barriers` (verifying green tasks cannot cache stale
+  thread-local addresses across workers), `make loom-check` (concurrency model
+  checking), `make abort-goldens-only` (runtime error, overflow trap, and
+  native stack trace goldens), and `macos-green` on macOS 15 (kqueue reactor
+  and default green threads).
 - The bootstrap fixed point: the compiler builds itself and the output
   must match.
 
-The address and thread sanitizers run nightly over the regression
-corpus, the examples and the std tests (`.github/workflows/sanitizers.yml`).
+Address and thread sanitizers and a two-hour `pithgen` hunt run nightly
+(`.github/workflows/sanitizers.yml`), alongside BoringSSL BoGo TLS conformance
+tests (`.github/workflows/bogo.yml`).
 
 To find a use after free by hand, build and run with
 `PITH_QUARANTINE=1`. Freed blocks are poisoned and never reused, so a

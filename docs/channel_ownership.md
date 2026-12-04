@@ -47,7 +47,7 @@ create no channels.
 ## How the count works
 
 `"channel"` has a row in every kind table at its own code: element tag 8,
-closure capture tag 9 (`CLOSURE_TAG_CHANNEL` in `runtime_core.rs`), tuple
+closure capture tag 9 (`CLOSURE_TAG_CHANNEL` in `runtime_core/closure.rs`), tuple
 element letter `h`. `pith_channel_new` takes the payload's element tag as a
 second argument and records it on the channel, because the binding keeps only
 `"channel"` and the constructor site is the one place that knows `T`. The last

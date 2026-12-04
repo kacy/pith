@@ -48,10 +48,11 @@ The built-in assertions are `assert`, `assert_eq` and `assert_ne`:
   assertion failed: "hello" != "world"
   ```
 
-Maps, sets, and structs still compare by identity: `assert_eq` on those checks
-whether they are the same value, not whether their contents match. Compare their
-fields or elements directly when you need a deep check; `sets_equal` in
-`std.collections` compares two sets.
+Maps, sets, structs, and boxed payload enums still compare by identity in
+`assert_eq`: `assert_eq` on those checks whether they are the same value, not
+whether their contents match. Compare their fields or elements directly (or use
+`assert(a == b)` for structural enum equality and `sets_equal` in
+`std.collections` for sets) when you need a deep check.
 
 A failed assertion ends the process on the spot. Under `pith test` that process
 is the forked child running one test, so the runner records one failure and
@@ -423,13 +424,22 @@ other kinds of test, all wired through the `Makefile`:
   that can stop the process and fails on any site that is not justified in
   place. See below.
 - **The runner's own output.** `make test-runner-goldens` runs
-  `tests/testrunner/fixture.pith` eleven ways and compares every line against
+  `tests/testrunner/fixture.pith` eleven ways through the native `pith test`
+  driver and eight ways through the self-hosted `self-host/pith_main` wrapper,
+  comparing every line against the 12 golden files in
   `tests/testrunner/expected/`. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.
   Durations vary, so `"duration_ms":<n>` is rewritten to `"duration_ms":<ms>`
   before the comparison. The field stays pinned as present and well-formed;
   only its value is dropped.
+- **Abort, concurrency, and macOS gates.** `make abort-goldens` pins runtime
+  error and stack-overflow messages along with native `file:line` stack traces
+  and `PITH_BACKTRACE=0`, `make loom-check` model-checks the runtime's
+  concurrency protocols, `make check-tls-barriers` audits thread-local access
+  in the runtime archive, `make count-marks-check-only` verifies static RC
+  balance across the corpus, and CI runs `macos-green` on macOS 15 to verify
+  the kqueue reactor and green-thread default on Apple Silicon.
 
 ## The crash guard
 

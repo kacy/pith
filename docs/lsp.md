@@ -91,7 +91,7 @@ One loop on the main task reads stdin with a timeout, feeds a frame
 reader (`std.lsp.transport`), and handles each message synchronously,
 writing every response frame immediately. There are no spawned tasks in
 v1: a single task cannot starve itself, and green tasks waiting on fd 0
-hit an epoll limitation when stdin is a regular file. Edits do not
+hit a Linux `epoll` limitation when stdin is a regular file. Edits do not
 touch disk. Document text is routed to the compiler through the
 driver's source overlays, so unsaved buffers are checked as they are.
 

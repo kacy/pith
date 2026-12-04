@@ -934,8 +934,10 @@ requests: `http_server_connections` and
 `web.bare()` app has them even though it has no request middleware. [How many at
 once](#how-many-at-once) covers what they mean.
 
-These live in memory and are always on: they need no setup and cost a map update per
-request. `web.new()` also registers `GET /metrics`, which renders every `std.metrics`
+These live in memory and are always on: they need no setup, cache resolved
+route/method instruments per task in thread-local storage, and update
+16-striped atomic cells via `fetch_add` with no per-request map lock.
+`web.new()` also registers `GET /metrics`, which renders every `std.metrics`
 series as Prometheus text, so a scraper reads them straight off your server:
 
 ```pith
@@ -1116,8 +1118,10 @@ deadline as a `read_body_part` failure equal to `http.BODY_TIMEOUT_MESSAGE`,
 and should answer 408 itself. A connection that times out before sending anything,
 or that sits idle between requests, is closed with no response, as net/http
 does. A response that runs out of write time is cut off and the connection
-closes. The config does not apply to HTTP/2 (`listen_h2c`, or a `listen_tls`
-client that negotiates h2), which keeps the HTTP/2 server's own limits.
+closes. When `listen_tls` negotiates `h2`, it passes `app.config` through to
+`std.net.http2.server` (applying `max_header_bytes`, `max_body_bytes`, and
+`idle_timeout_ms`/`read_timeout_ms` as the connection timeout); `listen_h2c`
+still uses the HTTP/2 server's default limits below.
 
 ## HTTP/2
 
@@ -1149,12 +1153,14 @@ itself.
 
 ### HTTP/2 limits
 
-An HTTP/2 connection is served by `std.net.http2.server`, with fixed limits of
-its own in place of the `ServerConfig` above:
+An HTTP/2 connection is served by `std.net.http2.server`, using these default
+limits (overridden by `app.config` for `max_header_bytes`, `max_body_bytes`,
+and connection timeout when negotiated via `listen_tls`):
 
 | Limit | Value | Past it |
 | --- | --- | --- |
 | Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
+| Net rapid stream resets | 256 (`MAX_RAPID_RESETS`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Header fields per request | 100 | The stream is reset with `ENHANCE_YOUR_CALM` |
 | Decoded header list per request | 64 KB, names plus values | The stream is reset with `ENHANCE_YOUR_CALM` |
 | Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
@@ -1167,7 +1173,10 @@ its own in place of the `ServerConfig` above:
 A stream counts against the 128 until its handler returns, including after
 the client resets it. A client that opens and immediately resets streams (the
 Rapid Reset attack) cannot keep more than 128 handlers running on one
-connection, and every stream past that is refused with `REFUSED_STREAM`.
+connection (streams past that are refused with `REFUSED_STREAM`), and a
+connection whose net client-initiated `RST_STREAM` count without offsetting
+completed streams exceeds `MAX_RAPID_RESETS` (256) is closed with `GOAWAY`
+(`ENHANCE_YOUR_CALM`).
 
 ## Graceful shutdown
 

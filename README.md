@@ -85,8 +85,9 @@ counts outside 0 to 63. The `wrapping_*` methods opt out
 
 ## Why you might want it
 
-**The whole stack is readable.** The standard library is 134 modules
-and 56,000 lines of Pith: the TLS implementation, HTTP/1.1 and HTTP/2,
+**The whole stack is readable.** The standard library is 135 modules
+and 56,300 lines of Pith (excluding comments, blank lines, and colocated
+tests): the TLS implementation, HTTP/1.1 and HTTP/2,
 WebSockets, gRPC, the database wire protocols, JSON, TOML, YAML,
 compression, hashing and a linear-time regex engine. When the language
 could not express something well, the project added a language feature
@@ -132,7 +133,8 @@ tests, and a two-hour `pithgen` hunt run nightly
 
 **Concurrency is structured, and green by default.** Pith has `spawn`
 and `await` with `Task[T]`, channels, `select`, mutexes, wait groups,
-contexts and timers, on an M:N green runtime with an epoll reactor
+contexts and timers, on an M:N green runtime with a per-worker `epoll`
+(Linux) or `kqueue` (macOS and BSDs) reactor
 ([docs/concurrency.md](docs/concurrency.md)). One environment variable
 switches to the OS-thread backend.
 
@@ -152,71 +154,72 @@ style, and `pith lsp` speaks the Language Server Protocol to Neovim or
 VS Code ([docs/editors.md](docs/editors.md)).
 
 **Builds are fast.** On the benchmark machine below, hello world
-compiles in about 70 ms, the HTTP benchmark server in about 1.2
-seconds, and the entire self-hosted compiler in about 2.1 seconds.
+compiles in about 60 ms, the HTTP benchmark server in about 1.3
+seconds, and the self-hosted compiler in about 2.3 to 2.6 seconds.
 
 ## The numbers
 
-These numbers were measured on 2026-12-01/02 on a Ryzen 9 9950X, with every
-language pinned to the same eight cores. The Go 1.27 and Rust 1.100 ports
-do the same work and print the same checksums. The full tables, one row per benchmark, are in
-[bench/README.md](bench/README.md). The history and the profiling behind
-them are in [docs/performance.md](docs/performance.md).
+These numbers were measured on 2026-12-04 on a Ryzen 9 9950X (`936f2750`),
+with every language pinned to the same eight cores. The Go 1.27 and Rust 1.100
+ports do the same work and print the same checksums. The full tables, one row
+per benchmark, are in [bench/README.md](bench/README.md). The history and the
+profiling behind them are in [docs/performance.md](docs/performance.md).
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | **573 ms** | 3414 ms | 1117 ms |
-| JSON encode, writer / DOM | 124 / 117 ms | 141 / 179 ms | **58 / 61 ms** |
-| Substring search | **41 ms** | 223 ms | 155 ms |
-| Regex matching, logs / search | 95 / 47 ms | 201 / 217 ms | **26 / 14 ms** |
-| Gzip codec, encode / decode | 36 / 35 ms | **27** / 33 ms | 40 / **13 ms** |
-| Channel fan-out, 1M messages | **39 ms** | 49 ms | 478 ms |
-| Map updates, 100M int / 50M string keys | **302 / 354 ms** | 659 / 509 ms | 706 / 465 ms |
-| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 98 ms | **50 ms** |
-| Sort 100k ints, 30 rounds | 107 ms | 504 ms | **60 ms** |
-| Sort 100k strings, 30 rounds | **204 ms** | 649 ms | 317 ms |
-| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 77 / 67 ms | 80 / 64 ms | **37 / 51 ms** |
-| HTTP head parsing, 1M requests | 295 ms | 490 ms | **116 ms** |
-| CSV encode | 236 ms | 301 ms | **130 ms** |
-| Error handling through closures | 253 ms | 184 ms | **163 ms** |
-| SHA-256, 256 MB (hash only) | 108 ms | **95 ms** | **95 ms** |
-| HTTP server at 256 connections, req/s | 2.11M | 2.18M (minimal), 1.04M (net/http) | 1.82M (hyper) |
-| API gateway, plain forwarding at 64 / 1024 connections, req/s | **624k** / 641k | 296k / 357k (net/http) | 551k / **964k** (hyper) |
+| JSON decode, 20M small objects | **587 ms** | 3411 ms | 1110 ms |
+| JSON encode, writer / DOM | 132 / 123 ms | 143 / 183 ms | **57 / 60 ms** |
+| Substring search | **48 ms** | 222 ms | 160 ms |
+| Regex matching, logs / search | 99 / 47 ms | 204 / 220 ms | **27 / 15 ms** |
+| Gzip codec, encode / decode | 35 / 35 ms | **27** / 34 ms | 42 / **13 ms** |
+| Channel fan-out, 1M messages | **39 ms** | 49 ms | 484 ms |
+| Map updates, 100M int / 50M string keys | **315 / 363 ms** | 701 / 497 ms | 707 / 464 ms |
+| Event ledger, 200k events (JSON, collections, crypto) | 66 ms | 102 ms | **52 ms** |
+| Sort 100k ints, 30 rounds | 110 ms | 504 ms | **61 ms** |
+| Sort 100k strings, 30 rounds | **208 ms** | 649 ms | 319 ms |
+| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 79 / 68 ms | 80 / 64 ms | **37 / 51 ms** |
+| HTTP head parsing, 1M requests | 313 ms | 492 ms | **121 ms** |
+| CSV encode | 244 ms | 300 ms | **129 ms** |
+| Error handling through closures | 213 ms | 182 ms | **164 ms** |
+| SHA-256, 256 MB (hash only) | 109 ms | 97 ms | **95 ms** |
+| HTTP server at 256 connections, req/s | 2.08M | 2.17M (minimal), 1.04M (net/http) | 1.81M (hyper) |
+| API gateway, plain forwarding at 64 / 1024 connections, req/s | **603k** / 607k | 283k / 359k (net/http) | 563k / **939k** (hyper) |
 
-- Pith is faster than Go on every direct JSON decoding shape (and within 3% on
+- Pith is faster than Go on every direct JSON decoding shape (and within 5% on
   node-pool walking `list_walk`), both JSON encoding modes, text search, regex
-  matching (2.1-4.6x faster than Go's RE2), HTTP head parsing, full TLS 1.3
+  matching (2.1-4.7x faster than Go's RE2), HTTP head parsing, full TLS 1.3
   handshakes, the event ledger and catalog workloads, `std_pipeline`, CSV
   encoding, path cleaning, string building, hot-set map updates, generic int
   and string sorting, channels, spawning inside tasks, filtered logging,
   circuit breaker checks, counter, labeled and histogram metrics, file reads,
-  gRPC at concurrency 1, and parallel compute. It beats Rust on five of six
-  direct JSON decoding shapes (up to 2.9x faster on `wide`, and within 3% on
-  `nested`), generic string sorting, text search, pure-Pith gzip compression
-  (`0.90x` pure-Rust `miniz_oxide`), string and int map updates (fastest of
-  all five languages on string keys, ahead of C and C++), channels, task
-  churn, spawning, circuit breaker checks, file reads, all three metrics
-  contention modes, and gRPC calls. Its HTTP server handles more requests per
-  second than hyper up to 256 connections, and has the lowest p99 latency of
-  every Go and Rust server measured at every connection count.
+  gRPC at concurrency 1 (16 B; tied at 1 KiB), and parallel compute. It beats
+  Rust on five of six direct JSON decoding shapes (up to 2.9x faster on `wide`,
+  and within 1% on `nested`), generic string sorting, text search, pure-Pith
+  gzip compression (`0.85x` pure-Rust `miniz_oxide`), string and int map
+  updates (fastest of all five languages on string keys, ahead of C and C++),
+  channels, task churn, spawning, circuit breaker checks, file reads, all three
+  metrics contention modes, and gRPC calls. Its HTTP server handles more
+  requests per second than `hyper` up to 256 connections, with the lowest p99
+  latency at 32 (tied with `rustmin`), 128, and 256 connections, and lower p99
+  than `hyper` at 1024 connections (`920` vs `940 us`).
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
-  breaker, forwards 1.66 to 2.11x as many plain requests per second as the same
-  gateway in Go's net/http (and 1.25 to 2.15x with ES256 auth), with a p99 4.8
-  to 6.8x lower on plain forwarding and 48 to 64% less memory. Against Rust's
-  `hyper`, Pith forwards 1.13x faster at 64 connections (624k vs 551k req/s)
-  with 3.7x lower p99, reaches 680k/641k req/s at 256/1024 connections (vs
-  802k/964k), uses 6 to 42% less memory, has lower p99 on ES256 auth at 64 and
-  1024 connections, and keeps failover p99 at 3.13 ms vs 20.3 ms at 1024
-  connections.
-- Go is ahead on protobuf wire codecs (1.34x encode, 3.40x decode), recursive
-  enum ASTs (2.22x), large heap-valued map churn (1.22-1.39x), gzip (1.33x
-  encode, 1.05x decode), closures, reference cycles, main-thread task
-  scheduling, concurrent gRPC calls (by 7-10% at concurrency 8) and raw HTTP
-  throughput against a minimal server.
-- Rust is ahead on most single-threaded compute (1.14x to 3.64x across general,
-  codec, and regex workloads, with `map_churn/string_struct` within 2% at
-  1.02x) and on high-concurrency API gateway throughput at 256-1024
-  connections.
+  breaker, forwards 1.60 to 2.13x as many plain requests per second as the same
+  gateway in Go's `net/http` (and 1.22 to 2.44x with ES256 auth), with a p99
+  4.7 to 6.0x lower on plain forwarding and 46 to 55% less memory. Against
+  Rust's `hyper`, Pith forwards 1.07x faster at 64 connections (603k vs 563k
+  req/s) with 2.2x lower p99, reaches 646k/607k req/s at 256/1024 connections
+  (vs 796k/939k), uses 8% and 35% less memory on plain forwarding at 256 and
+  1024 connections, has lower p99 on ES256 auth at 64 and 1024 connections, and
+  keeps failover p99 at 3.09 ms vs 25.04 ms at 1024 connections.
+- Go is ahead on protobuf wire codecs (1.38x encode, 3.54x decode), recursive
+  enum ASTs (2.38x), large heap-valued map churn (1.25-1.46x), gzip (1.31x
+  encode, 1.01x decode), closures (`1.17x` on `closure_error` after closure
+  factory/combinator inlining, `1.95x` on `closure_calls`), reference cycles,
+  main-thread task scheduling, concurrent gRPC calls (by 8-13% at concurrency
+  8) and raw HTTP throughput against a minimal server.
+- Rust is ahead on most single-threaded compute (1.06x to 3.70x across general,
+  codec, and regex workloads, with `map_churn/string_struct` at 1.06x) and on
+  high-concurrency API gateway throughput at 256-1024 connections.
 
 These numbers come from one machine, with clients and servers on the same
 box over loopback. One change behind the gateway's numbers makes a mutex wait
@@ -237,10 +240,12 @@ open defects. These are the ones to know before you start:
   full implementation, and `require_tls13()` refuses the fallback.
 - There is no package registry. Dependencies are local paths in
   `pith.toml`, with `lock` and `install` but nothing that fetches.
-- There is no interactive debugger or DWARF debug info yet. Runtime errors
-  and stack overflows print native stack traces with function names and
-  `file:line` locations (disable with `PITH_BACKTRACE=0`, or call
-  `std.debug.backtrace()` directly).
+- There is no interactive debugger or DWARF debug info yet. Runtime errors,
+  stack overflows, and isolated server handler failures print native stack
+  traces with function names and `file:line` locations (disable with
+  `PITH_BACKTRACE=0`, show full frames across isolation boundaries with
+  `PITH_BACKTRACE=full`, or call `std.debug.backtrace()` /
+  `std.debug.last_error_backtrace()` directly).
 - `.value()` on a `none` propagates as an error inside a `T!` or `T!String`
   function and stops the program elsewhere. Use `if let`, `match` or
   `unwrap_or` when the optional can be empty.
@@ -293,7 +298,7 @@ everything rebuilds from source.
 
 ## The standard library
 
-The standard library has 134 modules, all written in Pith. The table
+The standard library has 135 modules, all written in Pith. The table
 lists the areas, each with the doc that covers it in the most depth:
 
 | Area | Modules | Read |
@@ -308,7 +313,7 @@ lists the areas, each with the doc that covers it in the most depth:
 | Text | regex, scanner, fmt, html, template, markdown, text, strings | [Unicode](docs/unicode.md), [HTML](docs/html.md), [Markdown](docs/markdown.md) |
 | i18n | Locales, message catalogs, CLDR plural rules | [i18n](docs/i18n.md) |
 | System & collections | fs, io, os, glob, signal, shutdown, collections, algo | [I/O](docs/io_foundation.md), [signals](docs/signals.md) |
-| App plumbing | log, metrics, cli, args, env, testing, time, datetime, rand, uuid, math | [logging](docs/logging.md) |
+| App plumbing | log, metrics, debug, cli, args, env, testing, time, datetime, rand, uuid, math | [logging](docs/logging.md) |
 | Resilience | Retry, rate limiting, circuit breaking | [resilience](docs/resilience.md) |
 | Observability | trace, prometheus, otlp, obs | [telemetry](docs/telemetry.md) |
 | Terminals | term: raw mode, input, styling, widgets, an Elm-style runtime | [TUI](docs/tui.md) |
@@ -359,7 +364,7 @@ from greeter import greet
 make build            # native backend
 make self-host        # the compiler, compiled by itself
 make test             # the full suite
-make run-examples     # 128 deterministic example programs against snapshots
+make run-examples     # 126 deterministic example programs against snapshots
 make status-audit     # current corpus and size numbers
 ```
 

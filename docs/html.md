@@ -307,11 +307,11 @@ escaped for the place where it sits:
 The URL attributes are `href`, `src`, `action`, `formaction`, `xlink:href`,
 `poster`, `cite`, `background`, `data`, `codebase`, `longdesc`, `manifest`
 and `icon`. A value that `safe_url` refuses is written as `about:blank`. The
-check runs on the literal text in front of the value plus the value, so
-`href="/<%= path %>"` with `path` set to `/evil.example` is refused as the
-`//evil.example` a browser would follow, and `href="/users/<%= id %>"` passes
-any id. A second value in the same URL is checked by itself, without the
-first.
+check runs on the entire assembled URL attribute value (literal prefix, literal
+suffix, entity references, control-flow branches, and all `<%= %>` slots
+together), so `href="/<%= path %>"` with `path` set to `/evil.example` is
+refused as `//evil.example`, `href="/users/<%= id %>"` passes any id, and
+split schemes or entities across multiple slots cannot bypass validation.
 
 `compile` refuses a `<%= %>` in these places, where no escaping makes a value
 safe:

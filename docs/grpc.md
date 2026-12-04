@@ -196,8 +196,9 @@ mid-stream. A handler that fails before sending anything becomes a compact
 trailers-only error response. A message that fails to decode surfaces from
 `recv()` as `INVALID_ARGUMENT`. A runtime error inside a handler (an index out
 of range, a missing map key, a division by zero) fails that call with
-`INTERNAL` and the message `internal error`. The error itself goes to the
-server's stderr, and the server keeps serving (docs/failure_isolation.md).
+`INTERNAL` and the message `internal error`. The error and its captured native
+stack trace go to the server's stderr (unless `PITH_BACKTRACE=0`), and the
+server keeps serving (docs/failure_isolation.md).
 
 Pick the listener by the service's needs: `serve_Catalog` when every stream is
 bounded (the `List` shapes are the simplest to write), and
@@ -417,9 +418,9 @@ that knows nothing about auth or rate limiting, guarded by both, called by a
 client that presents its credential once.
 
 When you write your own, an interceptor that refuses a call returns
-`grpc.refuse(status, message)` instead of failing directly, because a Pith
-lambda can neither `fail` nor use `!`. Return `next(path, request)` to pass the
-call along.
+`grpc.refuse(status, message)` (or uses a block-bodied lambda with an explicit
+`-> Bytes!grpc.GrpcError` return type). Return `next(path, request)` to pass
+the call along.
 
 On the client, a credential goes on the channel, so call sites do not repeat
 it:

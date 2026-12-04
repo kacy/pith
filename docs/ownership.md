@@ -45,17 +45,15 @@ Variables:
   collection element, a struct field) retains it first. Fresh call
   results already arrive owned.
 - Rebinding or reassigning releases the value being replaced.
-- A name bound under different kinds at different sites (a string in
-  one branch and an int in another, a list in one match arm and bytes
-  in the next) has no single kind to release it under, so it gets a
-  side slot recording the kind of the count its current value holds.
-  Each binding site retains a borrowed value under its own kind,
-  releases the outgoing value under the recorded kind, and records its
-  own kind in its place: none for a plain value, or for a view that
-  takes no count, such as a tuple pattern's element. The exit cleanup
-  releases whatever the last binding on the path taken left in the
-  slot. Returning such a name retains the value for the caller instead
-  of handing over the slot's count (#1137).
+- A colliding binding name across nested blocks, sibling branches/arms, or
+  same-scope rebindings (such as a string in one branch and an int in another,
+  or a list in one match arm and bytes in the next) is alpha-renamed to its own
+  monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
+  `self-host/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
+  Where a single slot still observes multiple kinds (fallback path
+  `ir_kinded_rc_binds`), it gets a side slot recording the kind of the count
+  its current value holds, releases outgoing values under the recorded kind,
+  and retains returned values instead of transferring the slot's count (#1137).
 - A return hands its count to the caller: a returned variable is
   excluded from the function's exit cleanup, and a returned borrow is
   retained.
@@ -107,9 +105,10 @@ Variables:
   `for` variable reads the loop's slot, so releasing there would drop a
   count the loop never took. A local, a parameter or a pattern binding
   spelled like the global reads the function's own storage: a global is
-  emitted under a reserved symbol (`__g_<name>`), a binding keeps its
-  written name, and the two no longer meet in the flat IR namespace. That
-  split is what lets the release be unconditional.
+  emitted under a reserved symbol (`__g_<name>`), non-colliding bindings keep
+  their written name (and colliding local bindings are alpha-renamed to
+  `__sh_<decl_idx>_<name>`), and the two no longer meet in the flat IR
+  namespace. That split is what lets the release be unconditional.
 
 Call arguments:
 
@@ -719,12 +718,10 @@ gaps are all bounded leaks rather than dangling pointers:
   rebind.
   An extraction *inside* the callee (`o.unwrap_or(d)`, `o.value()`) does
   not disqualify the argument: on a parameter subject it retains what it
-  hands out, so the caller stays the payload's owner. One more shape
-  stays on the leak side: rebinding one name to results of different
-  payload types (`r := await ta` then `r := await tb` where the two tasks
-  return different `T!`s). The cleanup path is keyed by name and cannot
-  pick one payload shape, so it frees only the shell. Bind results of
-  different types to different names.
+  hands out, so the caller stays the payload's owner. Rebinding a name with
+  `:=` to a result of a different payload type (`r := await ta` then
+  `r := await tb`) receives a distinct alpha-renamed IR slot since #1548, so
+  each binding keeps its own payload cleanup.
 
 None of these produce a dangling pointer. The discipline trades a
 bounded leak for that guarantee.
@@ -984,8 +981,9 @@ end of the scope it was bound in.
 
 ## Threads and tasks
 
-`spawn` runs a closure on a green task, which Linux schedules across a
-pool of OS threads (see [concurrency.md](concurrency.md)). Retaining and
+`spawn` runs a closure on a green task, which the green runtime schedules
+across a pool of OS threads on Linux (`epoll`), macOS, and BSDs (`kqueue`)
+(see [concurrency.md](concurrency.md)). Retaining and
 releasing the same value from two of those threads is safe. A struct's
 counts are plain loads and stores while only the task that built it can
 reach it, and atomic once it is marked shared. It is marked when it can
@@ -1052,8 +1050,10 @@ A count bug in emitted code shows up as a value read after its last
 release, and the runtime cannot see most of these. Generated code reads a
 struct field, an optional's payload or a list element with plain loads, and
 with the struct and closure pools on, the freed block usually already holds
-another value. A sanitizer build sees only the reads the runtime makes,
-because generated code is not instrumented.
+another value. Building with `PITH_SANITIZE=address` or `PITH_SANITIZE=thread`
+instruments generated field, optional, and global accesses and disables inline
+fast paths (see [testing.md](testing.md)); linking a sanitized runtime without
+`PITH_SANITIZE` sees only runtime-side reads.
 
 `PITH_QUARANTINE=1` turns those reads into a report. It has to be set when
 the program is built and when it runs. `pith run` and `pith test` see it in

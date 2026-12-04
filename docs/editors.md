@@ -44,11 +44,11 @@ hover (`K`), go-to-definition, references, completion, document and
 workspace symbols, rename, code actions, signature help, inlay hints,
 semantic tokens, and formatting (`vim.lsp.buf.format()`).
 
-If `pith` is not on your PATH, put an absolute path in `pith_cmd`.
-Pointing it straight at the frontend binary, for example
-`{ "/path/to/repo/self-host/pith_main", "lsp" }`, also bypasses the
-`pith` wrapper's frontend lookup, which is relative to the working
-directory. That matters when the editor is launched outside the repo.
+If `pith` is not on your PATH, put an absolute path in `pith_cmd` (for example
+`{ "/path/to/repo/target/release/pith", "lsp" }` or
+`{ "/path/to/repo/self-host/pith_main", "lsp" }`). The `pith` wrapper resolves
+`pith_main` relative to its own executable location (or `PITH_SELF_HOST` /
+`PITH_HOME`), so launching the editor from outside the repo works cleanly.
 
 ## VS Code
 
@@ -90,6 +90,8 @@ vim.opt.runtimepath:append("/path/to/repo/tooling/editors/nvim")
 
 The file highlights keywords, builtin and PascalCase types, strings with
 interpolation, numbers in every base, and comments. The grammar in
-tooling/highlighting stays the source of truth, so update both when the
-language gains a keyword. The language server's semantic tokens will
-later layer checker-aware highlighting on top of this base.
+`tooling/highlighting/` stays the source of truth, so update both when the
+language gains a keyword. The language server already serves lexer-based
+semantic tokens (`textDocument/semanticTokens/full`, via `std.pith.highlight`)
+on top of this base so highlighting keeps working mid-edit when a file does
+not yet parse.

@@ -382,8 +382,9 @@ socket while the handler runs, which reads the next pipelined request if there
 is one. A handler has no way to fail either. It returns an `HttpResponse`, so an
 error becomes a response through `catch` as above. A runtime error such as an
 index out of range fails that request alone: the server answers `500` and
-closes the connection, as net/http does after a panic, prints the error to
-stderr with the method and path, and goes on serving. The failed handler's
+closes the connection, as net/http does after a panic, prints the error and its
+captured native stack trace to stderr with the method and path (unless
+`PITH_BACKTRACE=0`), and goes on serving. The failed handler's
 `defer` blocks do not run and what it held is not freed; a `Mutex` it held is
 unlocked (docs/failure_isolation.md).
 

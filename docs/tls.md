@@ -374,7 +374,11 @@ mut cfg := tls.client_config_with_ca_file("certs/root-ca.pem")!
 cfg = cfg.with_alpn(["pith.rpc"]).with_verify_connection(verify_internal)
 ```
 
-The hook runs on both client and server configs.
+The hook runs on both client and server configs. On the server side, both
+`with_verify_connection` and server config-selector callbacks run inside
+`isolate_call`, so a runtime error inside a callback fails only that handshake
+(logging the error and captured stack trace to stderr) rather than stopping the
+server.
 
 ## Client auth modes
 

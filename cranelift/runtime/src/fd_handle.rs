@@ -137,14 +137,9 @@ pub(crate) fn wake_non_green_waiters(fd: RawFd) {
     let list = NON_GREEN_WAITERS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let byte = 1u8;
     for &(entry_fd, wake_w) in list.iter() {
         if entry_fd == fd {
-            // SAFETY: `wake_w` is kept open by the waiting thread until its
-            // `NonGreenWaitGuard` drops (which acquires `NON_GREEN_WAITERS`).
-            unsafe {
-                let _ = libc::write(wake_w, (&byte as *const u8).cast(), 1);
-            }
+            crate::fdio::signal_wake_fd(wake_w);
         }
     }
 }

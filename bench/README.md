@@ -83,11 +83,13 @@ failover connection count), and compiler check time on `std/net/http.pith` fell
 by 29% (`586` to `418 ms`).
 
 Nearly every benchmark in this directory now has a Go and a Rust counterpart.
-Four do not. In `tls_head_read` the TLS stack costs more than the head reader it
-isolates. `web_hello`, `http_server_mt` and `tls_server` are variants of the
-HTTP server, which the net/http and hyper arms below cover. Each port
-runs the same algorithm on the same data with the same arguments and prints the
-same checksum, so equal output shows the arms did the same work. The ports are
+Five lack both: in `tls_head_read` the TLS stack costs more than the head
+reader it isolates; `web_hello`, `http_server_mt` and `tls_server` are variants
+of the HTTP server covered by the net/http and hyper arms below; and
+`markdown_render` benchmarks `std.markdown` over `docs/*.md`. Two more
+(`task_pingpong_converge` and `task_pingpong_trials`) have Go ports only. Each
+port runs the same algorithm on the same data with the same arguments and prints
+the same checksum, so equal output shows the arms did the same work. The ports are
 written the way a Go or Rust developer would write them. They use the standard
 library, plus a crate where Rust's standard library has no equivalent (serde_json,
 tokio, hyper, RustCrypto, crc32fast, ruzstd), or klauspost/compress for zstd in Go.

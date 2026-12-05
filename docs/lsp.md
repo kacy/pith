@@ -344,10 +344,13 @@ indices from the previous arena.
 
 The cache keys on the entry path, the entry's import list in order, and
 the walk itself. Before a hit the driver resolves every recorded import
-edge again and reads every module file again through the overlays, and
-one different answer is a miss (`walk_is_unchanged`). An edited module,
-an edited overlay, a file that appeared on a resolution path where none
-was, and an import added to the entry file all miss and rebuild. A miss
+edge again, reads every module file again through the overlays, and
+re-checks every consulted `pith.toml` and `pith.lock` snapshot
+(`s.config_files` / `s.config_contents`), and one different answer is a
+miss (`walk_is_unchanged`). An edited module, an edited overlay, an edited
+`pith.toml` or `pith.lock`, a file that appeared on a resolution path
+where none was, and an import added to the entry file all miss and
+rebuild. A miss
 costs what a cold run always cost plus one copy of the state; a hit
 costs one copy of the state back in plus the entry file. The copy is
 the whole of the hit's fixed cost, and the log line reports it as
@@ -427,7 +430,7 @@ are diagnostic latency only.
   fields, module names, or anything inside a string or comment. Some
   symbols have a reference the server cannot pin to the identifier's
   token: methods and module-qualified calls, whose use-def entries
-  are keyed on the call node at the call's closing token. Such a symbol
+  are keyed on the call node at the call's first token (the receiver). Such a symbol
   is refused outright (null from both prepareRename and rename) and is
   never renamed partially, because editing the declaration but not such
   a call site would break the program silently. A binding or parameter
@@ -460,9 +463,6 @@ are diagnostic latency only.
   call node, which sits at the call's first token. The cursor
   resolves such a call from the receiver onward, while the cursor on
   the method name itself resolves the method by name.
-- Method declarations inside `impl` blocks are located by their node
-  position (the end of the method body), because the declaration-line
-  scan only recognizes top-level declarations.
 - Analysis blocks the loop for its duration (a millisecond on a
   single-file closure, seconds on the largest ones), and incoming
   messages wait in the pipe buffer meanwhile. A snapshot/multi-task
@@ -481,9 +481,6 @@ are diagnostic latency only.
 - Document sync is full-text only; incremental sync is not offered. On
   a large file the cost of shipping and decoding the whole buffer per
   keystroke exceeds the cost of parsing it.
-- One document is analyzed per debounce (the most recently changed
-  one), though diagnostics for other open documents that fall out of
-  that run are published too.
 - Hover positions are approximate at expression granularity: an
   expression node records the position of the token it starts at, and
   the answer comes from the node whose start is nearest at or before

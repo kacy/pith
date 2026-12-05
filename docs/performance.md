@@ -3076,9 +3076,10 @@ allocation now that the lock is gone.
 
 `AtomicInt`, `Mutex`, `Semaphore`, `WaitGroup`, and `Channel` have since moved
 off the global handle registry onto their own magic headers
-(`concurrency/sync_handle.rs` and `concurrency/channel.rs`). Only `List` (the
-page-crossing fallback), `Process`, `ProcessOutput`, `Task`, and `X25519Key`
-remain in `HandleKind` (`handle_registry.rs`).
+(`concurrency/sync_handle.rs` and `concurrency/channel/`). `HandleKind` has
+since been removed too: `handle_registry.rs` now tracks only the page-crossing
+`List` fallback, while `Process`, `ProcessOutput`, `Task`, and `X25519Key` live
+in their own typed registries or magic-header handles.
 
 ### Order and stopping rule
 

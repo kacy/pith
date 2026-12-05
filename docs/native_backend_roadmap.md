@@ -45,8 +45,9 @@ module.
    graph, and emitting directly module-prefixed symbols live in the self-hosted
    driver and emitter (`self-host/ir_driver.pith` combines streams, deduplicates
    bodies, and validates contracts without post-hoc textual rewriting).
-   `cranelift/cli/src/` (`main.rs`, `pipeline.rs`, `driver.rs`, `commands.rs`,
-   `toolchain.rs`) reads IR, lowers it, and links or runs the result.
+   `cranelift/cli/src/` (`main.rs`, `args.rs`, `pipeline.rs`, `driver.rs`,
+   `commands.rs`, `toolchain.rs`, `temp_run.rs`) reads IR, lowers it, and links
+   or runs the result.
 3. **Remove duplicated high-level runtime logic.** The Rust JSON, TOML, and
    URL/path paths and the "smart" conversion helpers are deleted. Parsing,
    formatting, and user-facing APIs live in std; the runtime owns primitive FFI

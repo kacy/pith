@@ -364,7 +364,7 @@ too low.
 | HTTP/2 frame payload | 16 KiB, the `SETTINGS_MAX_FRAME_SIZE` the server advertises | The connection is closed with a `FRAME_SIZE_ERROR` GOAWAY, refused from the frame header before any payload is buffered |
 | Unary response on a dialed channel | `grpc.MAX_MESSAGE_BYTES` plus its 5-byte prefix | `RESOURCE_EXHAUSTED`; the HTTP/2 stream is cancelled as soon as the body passes it |
 | Concurrent streams per connection | 128 | `REFUSED_STREAM` |
-| Concurrent connections per listener | 512 | The accept loop waits for one to end |
+| Concurrent connections (shared across all HTTP/2 and gRPC listeners in the process) | 512 | The accept loop waits for one to end |
 | Idle socket | 2 minutes | The connection is dropped |
 
 A body that is not framed cleanly (truncated, a length prefix that runs past
@@ -482,9 +482,12 @@ handler to fix. See [docs/signals.md](signals.md) for the shared machinery.
 - **Message compression and trailing metadata** are not supported. Deadlines
   are enforced at the edges (client timeout, server expiry-on-arrival), not by
   cancelling a handler mid-flight.
-- **Observability**: the client opens a trace span and records RED metrics per
-  call automatically. The server side is your code. An interceptor is the
-  place to put it, since it sees every method.
+- **Observability**: when tracing is active (for example after `std.obs.init()`),
+  client unary calls open a trace span and record RED metrics
+  (`rpc_client_requests_total`, `rpc_client_duration_ms`) automatically, and
+  client streaming calls propagate `traceparent` from the active span. The
+  server side is your code. An interceptor is the place to put it, since it
+  sees every method.
 - **Interceptors are server-side and unary.** The client has channel-wide
   credentials but no interceptor chain of its own, and a server interceptor
   wraps the unary dispatch. The streaming serve forms take their own dispatch

@@ -196,8 +196,8 @@ unifying its elements, which would refuse `[Sq(..), Label(..)]`.
 - Downcasts (`if s is Circle`, or `match` on the concrete type). The type id
   is stored so this can be added without changing the layout.
 - Orphan or invisible impls across modules. The impl must be visible where the
-  conversion happens, as with generic bounds (cross-module impls for both plain
-  and generic structs work when the impl module is imported).
+  conversion happens, as with generic bounds (cross-module impls for plain and
+  generic structs and enums work when the impl module is imported).
 - Embedding one interface in another.
 - Value equality. `==` stays identity until structs get derived equality.
 
@@ -215,7 +215,8 @@ Done:
    methods, the bound and a spawn, test_interface_values_cross_module.pith an
    imported interface, test_generic_struct_interface_values.pith generic
    structs (`impl Shape for Box[T]:` and `impl Shape for Box:`) with defaults,
-   fallible methods, Drop, composite type arguments and cross-module impls, the
+   fallible methods, Drop, composite type arguments and cross-module impls,
+   test_pre_0_2_18_hardening.pith generic enums (`impl Shape for Opt[T]:`), the
    tests/invalid cases each E316 reason and the mismatches, and
    tests/leaks/leak_interface_values.pith and
    tests/leaks/leak_generics_and_ergonomics.pith the counts.

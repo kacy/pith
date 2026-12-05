@@ -49,8 +49,8 @@ this parser implements the part configuration actually uses:
   is just a backslash.
 - Double-quoted scalars, with the `\n`, `\t`, `\r`, `\0`, `\a`, `\b`,
   `\f`, `\v`, `\e`, `\"`, `\\`, `\/` and `\uXXXX` escapes. `\uXXXX`
-  is written out as UTF-8, and unpaired UTF-16 surrogate escapes
-  (`\uD800` through `\uDFFF`) are rejected.
+  is written out as UTF-8, and UTF-16 surrogate escapes (`\uD800`
+  through `\uDFFF`) are rejected (surrogate pairs are not decoded).
 - Comments, whole-line and trailing. A `#` only starts a comment at the
   beginning of a line or after a space, so `tag: a#b` keeps its hash,
   and a `#` inside a quoted scalar is content.

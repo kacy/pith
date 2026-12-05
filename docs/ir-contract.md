@@ -542,9 +542,9 @@ any calling convention other than System V or Apple aarch64.
 **Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
 IR/runtime boundary for different purposes:
 
-| Code | `ListTypeTag` (`abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
-|------|--------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| `0` | `Plain` (scalar / uncounted) | unused / plain |
+| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
+|------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
+| `0` | `Primitive` (scalar / uncounted) | unused / plain |
 | `1` | `String` | `STRING` (kinded-local release only; leaf to CC) |
 | `2` | `List` | `LIST` |
 | `3` | `Map` | `MAP` |

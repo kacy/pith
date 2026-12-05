@@ -68,9 +68,12 @@ stored := password.hash_with(secret, strict)!
 ```
 
 `params_with_lengths` also sets the salt and tag sizes. Everything is range
-checked before any derivation happens: at least 8 KiB of memory per lane, a
-salt of at least 8 bytes, a tag of at least 16, and no more than 1 GiB of
-memory, which is the cap the runtime enforces.
+checked before any derivation happens: at least 8 KiB of memory per lane and up
+to 1 GiB of memory, 1 to 1024 passes, 1 to 64 lanes, a salt of 8 to 1024 bytes,
+a tag of 16 to 1024 bytes, and passwords up to 4096 bytes. When verifying or
+parsing an untrusted stored PHC hash, `verify` and `parse_params` enforce
+tighter ceilings (at most 152 MiB of memory, 16 passes, and 4 lanes) so a
+crafted hash cannot trigger a denial of service.
 
 ## Raising the parameters later
 
@@ -256,8 +259,9 @@ refusal instead of a generic one, so an expired token still says "expired".
 
 The key set is the root of trust for every token you accept. Over plain HTTP
 anyone on the path replaces it with keys of their own and mints whatever they
-like. `jwks.cache` allows an `http` URL for a key set served by a sidecar on
-loopback, and refuses any other scheme; everything else should be `https`.
+like. `jwks.cache` allows an `http` URL only for a loopback host (such as a
+sidecar on `127.0.0.1`, `::1`, or `localhost`), and actively refuses
+non-loopback `http` as well as any other non-`https` scheme.
 
 `examples/jwks_verify.pith` runs the whole thing against an issuer in the
 same process: the published set, a token it signed, and the forgeries that
@@ -290,7 +294,8 @@ Key formats, which are the usual place to get stuck:
 - `verify_es256` takes the uncompressed P-256 point: `0x04`, then x, then y
 - `verify_rs256` and `verify_ps256` take the PKCS#1 RSAPublicKey DER, which is
   what `std.crypto.x509` returns as a certificate's `subject_public_key`
-- Every `sign_*` takes a PKCS#8 private key, which is what
-  `encoding.pem_decode` gives you from a `BEGIN PRIVATE KEY` file. An RSA key
-  in the older `BEGIN RSA PRIVATE KEY` form needs one pass through
-  `openssl pkcs8 -topk8` first
+- Every asymmetric `sign_*` (`sign_ps256`, `sign_rs256`, `sign_es256`,
+  `sign_eddsa`) takes a PKCS#8 private key (`encoding.pem_decode(text)!.body`
+  from a `BEGIN PRIVATE KEY` file), whereas `sign_hs*` take the shared secret
+  `Bytes`. An RSA key in the older `BEGIN RSA PRIVATE KEY` form needs one pass
+  through `openssl pkcs8 -topk8` first

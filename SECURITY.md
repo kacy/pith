@@ -163,6 +163,37 @@ Two defaults need care:
   idle and body deadlines. A server built on `std.net.http` directly
   should set them. See [docs/http_apps.md](docs/http_apps.md).
 
+## Packages and dependencies
+
+Decentralized package resolution (`pith package`) fetches remote packages over
+HTTPS or Git without a central registry and without executing untrusted code
+from dependencies:
+
+- Transport and remote trust boundary: `url` dependencies require `https://` by
+  default and refuse `https://` to `http://` redirect downgrades
+  unconditionally (even to loopback). Transitive manifests inside remote `git`
+  or `url` packages are blocked from declaring local `path` dependencies,
+  `file://` or local filesystem Git paths, or plain `http://` URLs; only the
+  root manifest (and `[overrides]`) may reference local paths.
+- Hardened archive extraction: the pure-Pith tar/gzip extractor enforces caps on
+  download size (64 MiB), decompressed output (128 MiB), and file count
+  (10,000), validates path cleanliness (no control characters, no `//`, no
+  absolute paths or `..` traversal) and case-insensitive file/directory
+  collisions in a pre-pass before writing to disk, and rejects symlinks,
+  hardlinks, and device nodes.
+- Bare-repo Git export: Git dependencies fetch into a temporary bare repository
+  with `core.symlinks=false`, `core.hooksPath=/dev/null`,
+  `core.fsmonitor=false`, `submodule.recurse=false`, `protocol.ext.allow=never`,
+  `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, and
+  `--no-recurse-submodules`, verify revisions with `git rev-parse --verify`, and
+  export via `git archive --format=tar` through the hardened tar extractor so
+  hooks, smudge filters, and committed symlinks never run or land on disk.
+- Integrity and isolation: `[package].root` and `subdir` must stay inside the
+  package directory, locked packages are verified with normalized SHA-256
+  directory hashes (`--frozen` / `PITH_FROZEN=1`), and fetching or locking never
+  runs build scripts. Covered offline by `tooling/test_packages.sh` (part of
+  `make cli-regressions-only`). See [docs/packages.md](docs/packages.md).
+
 ## Container
 
 The final stage of the `Dockerfile` runs as the non-root user `pith`

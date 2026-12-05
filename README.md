@@ -240,8 +240,11 @@ open defects. These are the ones to know before you start:
 - TLS 1.2 is a fallback: ECDHE with AEAD suites only, and no session
   resumption. Client certificates work on both versions. TLS 1.3 is the
   full implementation, and `require_tls13()` refuses the fallback.
-- There is no package registry. Dependencies are local paths in
-  `pith.toml`, with `lock` and `install` but nothing that fetches.
+- There is no central package registry by design. Dependencies resolve through
+  `pith.toml` from local paths, Git repositories (with Go-style Minimal Version
+  Selection over SemVer tags, or pinned to a tag, branch, commit SHA, or
+  monorepo subdir), or HTTPS tarballs, verified by normalized SHA-256 directory
+  hashes in `pith.lock` ([docs/packages.md](docs/packages.md)).
 - There is no interactive debugger or DWARF debug info yet. Runtime errors,
   stack overflows, and isolated server handler failures print native stack
   traces with function names and `file:line` locations (disable with
@@ -347,13 +350,14 @@ builds the stdlib reference. They show what non-trivial Pith looks like.
 | `pith doc <topic>` | Show a guide from `docs/` in the terminal, such as `pith doc markdown` |
 | `pith lsp` | Language server over stdio |
 | `pith new <dir>` | Scaffold a package |
-| `pith package <cmd>` | check, test, lint, doc, deps, lock, install, inspect, context |
+| `pith package <cmd>` | add, remove, lock, update, fetch, vendor, install, deps, inspect, context, check, build, run, test, lint, doc |
 
-Local packages resolve through `pith.toml`:
+Packages resolve through `pith.toml` (local paths, Git repositories, or HTTPS tarballs; see [docs/packages.md](docs/packages.md)):
 
 ```toml
 [dependencies]
 greeter = { path = "../greeter" }
+utils = { git = "https://github.com/org/utils.git", version = "^1.2.0" }
 ```
 
 ```pith
@@ -366,7 +370,7 @@ from greeter import greet
 make build            # native backend
 make self-host        # the compiler, compiled by itself
 make test             # the full suite
-make run-examples     # 126 deterministic example programs against snapshots
+make run-examples     # 128 deterministic example programs against snapshots
 make status-audit     # current corpus and size numbers
 ```
 

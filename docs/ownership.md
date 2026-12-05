@@ -397,9 +397,10 @@ the count comes from. A mapper hands back a value nothing else is
 holding, so the push transfers: the loop stops tracking the result
 there and the list keeps the count the mapper returned. A filter keeps
 the source list's own elements, so its push retains, which is what lets
-the result outlive the list it was filtered from. An element type with
-no constructor of its own (a boxed enum, an optional or a result)
-still builds an untagged list, the same gap literals have.
+the result outlive the list it was filtered from. Boxed enums, optionals,
+results, and tuples all allocate struct-tagged lists (`__list_new_struct`);
+only an untyped or unknown element kind still falls through to an untagged
+`__list_new`.
 
 A generic body is typed against each set of concrete types just before it
 is emitted (docs/generics.md), so the checked types pick the flavor there
@@ -442,17 +443,19 @@ keys are strings, and `map.values()` when the values are heap values.
   `ir_method_result_retains_over_args`, and the one whose receiver
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
-- The element tags: `ListTypeTag` in `cranelift/runtime/src/abi.rs` and the
+- The element tags: `ListTypeTag` in `cranelift/runtime/src/collections/list/mod.rs`
+  (documented and re-exported in `cranelift/runtime/src/abi.rs`), the
   `pith_list_new_*` constructors in `cranelift/runtime/src/collections/list/ctor.rs`,
   the entries for them in `cranelift/runtime-abi/runtime_functions.txt`,
   the name mapping in `self-host/ir_metadata.pith`, and the
   kind-to-constructor table `ir_list_ctor_for_elem_kind` in
-  `self-host/ir_type_infer.pith`. Adding a tag means changing all four.
+  `self-host/ir_type_infer.pith`. Adding a tag means updating all five.
 - The map value tag: `MapImpl.val_tag` and `adopt_value_tag` in
   `cranelift/runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
   and its `retain_element`/`release_element` pair so a map and a list
   can never disagree about what a kind means.
-- The kind-carrying stores: `ListImpl::adopt_element_tag` and the
+- The kind-carrying stores: `ListImpl::adopt_element_tag` in
+  `cranelift/runtime/src/collections/list/mod.rs`, the
   `pith_list_*_value_kind` entry points in `cranelift/runtime/src/collections/list/write.rs`,
   and `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
   `cranelift/runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
@@ -550,12 +553,11 @@ gaps are all bounded leaks rather than dangling pointers:
   container away. The survey of every std type that still needs a manual
   close, and the order the rest are meant to move over in, is in
   [destructors_roadmap.md](destructors_roadmap.md).
-- **A result consumed with `catch` or `unwrap_or` can leak its ok
-  value** when that value was freshly built (a returned tuple, a
-  concatenated string). The consumer has no way to tell a fresh ok
-  value from a borrowed one (a returned collection element), so it
-  cannot release without risking a double-free on the borrowed case,
-  and errs toward the leak. Tuples themselves are fully reclaimed:
+- **A result consumed with `catch` or `unwrap_or` transfers an owned ok
+  value without leaking.** Returns from a `T!` function normalize the ok
+  payload to owned (retaining borrowed elements before returning), so
+  `catch` and `unwrap_or` receive an owned count they can track and release
+  normally. Tuples themselves are fully reclaimed:
   a tuple frees its box at the last count and releases any heap value
   it holds, the same as a struct.
 - **A tuple literal written straight into a call is released once the
@@ -679,18 +681,22 @@ gaps are all bounded leaks rather than dangling pointers:
   (`none` is null). Releasing a shell without a payload destructor frees those
   slots without dropping the payload they own. A local whose every use is a
   probe (`.is_ok`, `.is_err`, `== none`), a payload read (`.ok`, `.err`),
-  a `match` on an optional local, an argument of a call whose callee
+  a `match` or bare-binding `if let` / `elif let` / `while let` on an
+  optional local, a bare-binding `match` with whitelisted reads on a result
+  local (`ir_tuple_pair_match_safe`), an argument of a call whose callee
   provably only reads the parameter, or, for a result, an
   extraction (`r.unwrap_or(d)`, `r catch d`, `r!`) releases its payload.
   A probe never touches it, a read borrows, a qualifying callee takes no
   count of its own (and retains anything a result extraction hands out),
   and an extraction hands its consumer a freshly retained count, so in
   every case the local is still the last owner of the count the shell
-  arrived with. A match qualifies because its arm binding retains its own
+  arrived with. An optional `match` or bare-binding `if let` / `elif let` /
+  `while let` qualifies because its binding retains its own
   count (tracked like any owned local, released by the exit cleanup or
   transferred by a return), so the subject keeps the count it had. A
-  match on a *result* local still disqualifies: its binding path takes no
-  count of its own.
+  `match` on a *result* local qualifies when its arms bind bare names that
+  stay within whitelisted non-escaping reads; variant or literal patterns,
+  or arms that let the binding escape, still disqualify.
   The call-argument entry is judged by walking the callee's declaration
   with the same use rules as the local itself, transitively through
   forwarding. So a callee that stores, returns, sends, or captures the
@@ -707,7 +713,7 @@ gaps are all bounded leaks rather than dangling pointers:
   whose record is not made yet answers "not safe". A named argument to
   one of these callees stays on the leak side, since the record is by
   position. For an optional, any other use leaks as before: returned
-  whole, bound by `if let`, or captured by a closure, which takes the
+  whole, matched with a variant pattern, or captured by a closure, which takes the
   shell and not the payload. A *result* local that owns its payload
   (bound from a call, an await or a match) and fails the walk releases it
   at the function's exit the way a fresh argument does: through

@@ -53,7 +53,7 @@ license = "MIT"
 pith = ">=0.2.17"
 
 [dependencies]
-# Local path dependency (always read live from disk)
+# Local path dependency (read live from disk unless vendored into .pith/vendor/)
 greeter = { path = "../greeter" }
 
 # Git dependency with a SemVer range (Go-style Minimal Version Selection)
@@ -89,7 +89,7 @@ Each entry in `[dependencies]` (or `[overrides]`) specifies exactly one source:
 
 1. **`path`**: Local directory relative to the declaring package's `pith.toml`.
    Path dependencies are resolved live so edits take effect immediately without
-   copying files.
+   copying files (unless vendored into `.pith/vendor/`, which takes precedence).
 2. **`git`**: Remote or local Git repository. Accepts at most one selector:
    - `version`: SemVer range resolved across repository tags via MVS.
    - `tag`: specific Git tag (annotated tags resolve to their peeled commit SHA).
@@ -162,6 +162,11 @@ rev = "0123456789abcdef0123456789abcdef01234567"
 hash = "sha256-..."
 ```
 
+When applicable, a `[[package]]` entry also records `ref` (`"branch:<name>"`,
+`"tag:<name>"`, or `"HEAD"`), `subdir = "<path>"` for monorepo subdirectories,
+and a `[package.deps]` subtable mapping that package's direct dependency names
+to their locked package IDs.
+
 ### Normalized directory hashing (`dirhash`)
 
 Remote packages (`git` and `url`) are verified by hashing their extracted source
@@ -204,12 +209,17 @@ Two compiler rules make multi-package graphs safe:
 
 - **`--frozen`** (or `PITH_FROZEN=1`): verifies that `pith.toml` and `pith.lock`
   agree and that every locked package matches its `sha256-...` dirhash on disk.
-  Never rewrites `pith.lock`. Use this in CI.
+  Never rewrites `pith.lock` (refused on `remove`, `update`, and
+  `install --refresh`). Enforced on `pith package <cmd>` (and via
+  `PITH_FROZEN=1` on top-level `pith check`). Use this in CI.
 - **`--offline`** (or `PITH_OFFLINE=1`): forbids all network and Git remote
   operations, resolving strictly from `.pith/vendor/` and the local cache.
-- **`pith package vendor`**: copies every locked package into `.pith/vendor/`
-  (verifying hashes). When `.pith/vendor/<id>` exists, the compiler prefers it
-  over the global cache, enabling completely air-gapped builds:
+  Enforced on `pith package <cmd>` (and via `PITH_OFFLINE=1` on top-level
+  `pith check`).
+- **`pith package vendor`**: atomically copies every locked package into
+  `.pith/vendor/` (verifying hashes). When `.pith/vendor/<id>` exists, the
+  compiler prefers it over both the global cache and live local paths, enabling
+  completely air-gapped builds:
 
 ```sh
 pith package vendor
@@ -252,16 +262,18 @@ pith package test --frozen --offline
 
 ```text
 pith new <name>                       scaffold a new package directory
-pith package add <source> [flags]     add a path, git, or url dependency and lock
-pith package remove <name>            remove a dependency and prune pith.lock
+pith package add <source> [flags]     add a path, git, or url dependency and lock (rolls back pith.toml on failure)
+pith package remove <name> [--offline]
+                                      remove a dependency and prune pith.lock (rolls back pith.toml on failure)
 pith package lock [--frozen] [--offline]
                                       resolve dependency graph and write pith.lock
 pith package update [name...] [--offline]
-                                      re-resolve git branches/tags/versions in pith.lock
+                                      re-resolve git branches/tags/versions in pith.lock (reports diff; rejects unknown names)
 pith package fetch [--frozen] [--offline]
                                       download and hash-verify all locked packages
-pith package vendor [--offline]       copy locked packages into .pith/vendor/
-pith package install [--refresh] [--offline]
+pith package vendor [--frozen] [--offline]
+                                      copy locked packages into .pith/vendor/
+pith package install [--refresh] [--frozen] [--offline]
                                       resolve, fetch, and write pith.lock
 pith package deps                     list dependencies and resolved locations
 pith package inspect [pkg] [--api|--files]
@@ -271,6 +283,6 @@ pith package check [--json] [--frozen] [--offline]
 pith package build [-o <out>] [--frozen] [--offline]
 pith package run [--frozen] [--offline]
 pith package test [--frozen] [--offline] [test flags...]
-pith package lint [--json]
-pith package doc [--json|--check]
+pith package lint [--json] [--frozen] [--offline]
+pith package doc [--json|--check] [--frozen] [--offline]
 ```

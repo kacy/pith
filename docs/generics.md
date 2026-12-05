@@ -162,4 +162,6 @@ group the index, `(t.items[MAX])(y)`, or bind the element first.
 
 A generic that calls itself at a larger type (`grow(x)` calling `grow([x])`)
 asks for `T`, then `List[T]`, then `List[List[T]]`. The queue refuses a
-declaration after 64 distinct type sets and reports E267 once.
+declaration after 64 distinct type sets and reports E267 once. Recursive
+generic struct or enum type instantiation also stops at nesting depth 32 with
+E267.

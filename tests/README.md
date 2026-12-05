@@ -17,6 +17,7 @@ This directory is for regression and negative test fixtures.
 - `testrunner/` contains `pith test` runner output, tag, filter, and JSON goldens (`make test-runner-goldens`)
 - `green/` contains green-runtime scheduling and preemption tests
 - `lsp/` contains language-server transcript cases and their expected frames
+- `markdown/` contains the CommonMark and GitHub Flavored Markdown specification fixtures
 - `interop/` contains the TLS conformance and interop harnesses
 - `wycheproof/` contains the imported crypto test vectors
 - `package_deps/` contains multi-module import and manifest fixtures

@@ -187,7 +187,7 @@ sh tools/purl/run_integration.sh
 
 ## Binary size
 
-`pith build tools/purl/purl.pith` produces a single standalone static-stdlib native binary with TLS 1.2/1.3, HTTP/1.1, HTTP/2, SOCKS5, `AF_UNIX`, gzip/deflate/zstd, and crypto built in, requiring only `libc` at runtime. Stripped, it is ~4.6 MiB (4.8 MB) with 1,701 compiled functions, down from 5.9 MB and 3,369 functions before #1454 pruned the dead cycle-collector tracer, globals, and strings.
+`pith build tools/purl/purl.pith` produces a single standalone static-stdlib native binary with TLS 1.2/1.3, HTTP/1.1, HTTP/2, SOCKS5, `AF_UNIX`, gzip/deflate/zstd, and crypto built in, requiring only `libc` at runtime. Stripped, it is ~5.6 MiB (5.9 MB) with 1,752 compiled functions (down from 3,369 functions before #1454 pruned the dead cycle-collector tracer, globals, and strings).
 
 ## Pith language & stdlib findings uncovered while building `purl`
 

@@ -1,0 +1,820 @@
+# package_resolve.pith — transitive dependency graph resolver, MVS, fetch & vendor
+#
+# Resolves a package's transitive dependency graph from pith.toml + [overrides],
+# enforces remote trust boundaries, runs Go-style Minimal Version Selection
+# (MVS) over git SemVer tags, writes deterministic v1 pith.lock files, verifies
+# --frozen / --offline invariants, and vendors into .pith/vendor/.
+
+from package_manifest import PackageMetadata, DependencySpec, PackageManifest, LockedPackage, Lockfile, pm_join_path, pm_normalize_path, pm_abs_path, pm_sanitize_id_segment, pm_is_valid_sha256_hash, pm_vendor_dir_for_id, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
+from package_manifest_edit import pm_dep_source_kind, pm_validate_dep_spec, pm_format_lockfile
+from package_semver import parse_semver, format_semver, satisfies_range, select_mvs_version, check_toolchain_version
+from package_fetch import FetchedTree, GitTagEntry, pf_verify_dirhash, pf_copy_package_tree, pf_fetch_url_package, pf_git_list_tags, pf_git_resolve_ref, pf_fetch_git_commit
+import std.fs as fs
+import std.os as os
+import std.os.process as process
+
+PR_MAX_MVS_ROUNDS := 16
+
+## Options controlling dependency resolution.
+pub struct ResolveOptions:
+    pub offline: Bool
+    pub update_all: Bool
+    pub update_names: List[String]
+    pub pith_version: String
+
+struct ResolvedNode:
+    canon_key: String
+    pkg_id: String
+    name: String
+    version: String
+    source_kind: String
+    source: String
+    rev: String
+    git_ref: String
+    subdir: String
+    hash: String
+    local_dir: String
+    is_remote: Bool
+    deps: Map[String, String]
+
+struct GitConstraintSet:
+    git_url: String
+    subdir: String
+    allow_local: Bool
+    dep_aliases: List[String]
+    ranges: List[String]
+    range_owners: List[String]
+    raw_tag: String
+    raw_tag_owner: String
+    raw_rev: String
+    raw_rev_owner: String
+    raw_branch: String
+    raw_branch_owner: String
+    want_head: Bool
+    head_owner: String
+
+struct GitSelection:
+    rev: String
+    ver_hint: String
+    git_ref: String
+    expected_hash: String
+
+struct ResolveContext:
+    root_dir: String
+    root_abs: String
+    existing_by_key: Map[String, LockedPackage]
+    overrides_by_name: Map[String, DependencySpec]
+    pinned_git_rev: Map[String, String]
+    pinned_git_ver: Map[String, String]
+    pinned_git_ref: Map[String, String]
+    pinned_git_hash: Map[String, String]
+    constraints_by_key: Map[String, GitConstraintSet]
+    tag_cache: Map[String, List[GitTagEntry]]
+    fetched_cache: Map[String, FetchedTree]
+    nodes_by_key: Map[String, ResolvedNode]
+    used_ids: Map[String, Bool]
+    opts: ResolveOptions
+
+# Compute relative path from `base_abs` to `target_abs` (both normalized absolute).
+fn pr_relative_path(base_abs: String, target_abs: String) -> String:
+    b := pm_normalize_path(base_abs)
+    t := pm_normalize_path(target_abs)
+    if b == t:
+        return "."
+    b_parts := b.split("/")
+    t_parts := t.split("/")
+    mut common := 0
+    while common < b_parts.len() and common < t_parts.len() and b_parts[common] == t_parts[common]:
+        common += 1
+    mut rel: List[String] := []
+    mut i := common
+    while i < b_parts.len():
+        if b_parts[i].len() > 0:
+            rel.push("..")
+        i += 1
+    i = common
+    while i < t_parts.len():
+        if t_parts[i].len() > 0:
+            rel.push(t_parts[i])
+        i += 1
+    if rel.len() == 0:
+        return "."
+    return rel.join("/")
+
+fn pr_should_update_any(opts: ResolveOptions, aliases: List[String], pkg_name: String) -> Bool:
+    if opts.update_all:
+        return true
+    for u in opts.update_names:
+        if u == pkg_name:
+            return true
+        for a in aliases:
+            if u == a:
+                return true
+    return false
+
+fn pr_lock_lookup_key(kind: String, source: String, subdir: String) -> String:
+    return kind + "|" + source + "|" + subdir
+
+fn pr_index_lock_packages(lock: Lockfile) -> Map[String, LockedPackage]:
+    mut by_key: Map[String, LockedPackage] := {}
+    for pkg in lock.packages:
+        by_key.insert(pr_lock_lookup_key(pkg.source_kind, pkg.source, pkg.subdir), pkg)
+    return by_key
+
+fn pr_canon_git_key(git_url: String, subdir: String) -> String:
+    return "git:" + git_url + "|" + subdir
+
+fn pr_canon_url_key(url_text: String, subdir: String) -> String:
+    return "url:" + url_text + "|" + subdir
+
+fn pr_canon_path_key(abs_dir: String) -> String:
+    return "path:" + abs_dir
+
+fn pr_tag_version_string(tag: String) -> String:
+    parsed := parse_semver(tag)
+    if not parsed.is_err:
+        return format_semver(parsed.ok)
+    return ""
+
+## Select the minimum compatible `(tag, rev)` from `tag_entries` matching
+## `constraints` using Go-style MVS.
+pub fn pr_select_mvs_tag_entry(tag_entries: List[GitTagEntry], constraints: List[String], label: String) -> (String, String)!:
+    mut tag_names: List[String] := []
+    mut rev_by_tag: Map[String, String] := {}
+    for te in tag_entries:
+        tag_names.push(te.tag)
+        rev_by_tag.insert(te.tag, te.rev)
+    picked_res := select_mvs_version(tag_names, constraints)
+    if picked_res.is_err:
+        fail "version conflict for " + label + ": " + picked_res.err + ". Use [overrides] in root pith.toml if needed"
+    picked_tag := picked_res.ok
+    return (picked_tag, rev_by_tag[picked_tag])
+
+fn pr_read_pkg_meta(pkg_dir: String, fallback_name: String) -> PackageManifest!:
+    manifest_path := pm_join_path(pkg_dir, "pith.toml")
+    if file_exists(manifest_path):
+        return pm_read_manifest(manifest_path)
+    meta := PackageMetadata(fallback_name, "0.0.0", "", "lib.pith", "", "")
+    return PackageManifest(meta, [], [])
+
+fn pr_check_pith_requirement(meta: PackageMetadata, label: String, pith_version: String) -> Bool!:
+    if meta.pith_req.len() == 0 or pith_version.len() == 0:
+        return true
+    ok := check_toolchain_version(pith_version, meta.pith_req)!
+    if not ok:
+        fail "package '" + label + "' requires pith " + meta.pith_req + ", but current compiler is " + pith_version
+    return true
+
+fn pr_empty_git_constraints(git_url: String, subdir: String, allow_local: Bool) -> GitConstraintSet:
+    return GitConstraintSet(git_url, subdir, allow_local, [], [], [], "", "", "", "", "", "", false, "")
+
+fn pr_record_git_constraint(constraints_by_key: Map[String, GitConstraintSet], spec: DependencySpec, owner_label: String, allow_local: Bool) -> Bool!:
+    key := pr_canon_git_key(spec.git, spec.subdir)
+    mut c := constraints_by_key.get_default(key, pr_empty_git_constraints(spec.git, spec.subdir, allow_local))
+    if allow_local:
+        c.allow_local = true
+    if not c.dep_aliases.contains(spec.name):
+        c.dep_aliases.push(spec.name)
+
+    if spec.version.len() > 0:
+        c.ranges.push(spec.version)
+        c.range_owners.push(owner_label)
+    elif spec.tag.len() > 0:
+        sv := parse_semver(spec.tag)
+        if not sv.is_err:
+            c.ranges.push("=" + format_semver(sv.ok))
+            c.range_owners.push(owner_label)
+        else:
+            if c.raw_tag.len() > 0 and c.raw_tag != spec.tag:
+                fail "conflicting git tags for " + spec.git + ": '" + c.raw_tag + "' (from " + c.raw_tag_owner + ") vs '" + spec.tag + "' (from " + owner_label + "); add an entry in [overrides] to pick one"
+            c.raw_tag = spec.tag
+            c.raw_tag_owner = owner_label
+    elif spec.rev.len() > 0:
+        if c.raw_rev.len() > 0 and not c.raw_rev.starts_with(spec.rev) and not spec.rev.starts_with(c.raw_rev):
+            fail "conflicting git revs for " + spec.git + ": '" + c.raw_rev + "' (from " + c.raw_rev_owner + ") vs '" + spec.rev + "' (from " + owner_label + "); add an entry in [overrides] to pick one"
+        c.raw_rev = spec.rev
+        c.raw_rev_owner = owner_label
+    elif spec.branch.len() > 0:
+        if c.raw_branch.len() > 0 and c.raw_branch != spec.branch:
+            fail "conflicting git branches for " + spec.git + ": '" + c.raw_branch + "' (from " + c.raw_branch_owner + ") vs '" + spec.branch + "' (from " + owner_label + "); add an entry in [overrides] to pick one"
+        c.raw_branch = spec.branch
+        c.raw_branch_owner = owner_label
+    else:
+        c.want_head = true
+        if c.head_owner.len() == 0:
+            c.head_owner = owner_label
+
+    mut active_modes := 0
+    if c.ranges.len() > 0:
+        active_modes += 1
+    if c.raw_tag.len() > 0:
+        active_modes += 1
+    if c.raw_rev.len() > 0:
+        active_modes += 1
+    if c.raw_branch.len() > 0:
+        active_modes += 1
+    if active_modes > 1:
+        fail "incompatible git selectors for " + spec.git + " (mixing version/tag/rev/branch across packages); add an entry in [overrides] in root pith.toml"
+
+    constraints_by_key.insert(key, c)
+    return true
+
+fn pr_cached_git_tags(tag_cache: Map[String, List[GitTagEntry]], git_url: String, allow_local: Bool) -> List[GitTagEntry]!:
+    if tag_cache.contains_key(git_url):
+        return tag_cache[git_url]
+    tags := pf_git_list_tags(git_url, allow_local)!
+    tag_cache.insert(git_url, tags)
+    return tags
+
+fn pr_resolve_simple_git_ref(c: GitConstraintSet, desired_ref: String, ref_name: String, is_branch: Bool, has_lock: Bool, locked: LockedPackage, refresh: Bool, offline: Bool) -> GitSelection!:
+    # Reuse pinned commit only when not updating AND the manifest's branch/tag/HEAD matches pith.lock
+    if not refresh and has_lock and locked.rev.len() > 0 and (locked.git_ref == desired_ref or (locked.git_ref.len() == 0 and desired_ref == "HEAD")):
+        return GitSelection(locked.rev, "", desired_ref, locked.hash)
+    if offline:
+        fail "cannot resolve git ref '" + desired_ref + "' for " + c.git_url + " in --offline mode"
+    rev := pf_git_resolve_ref(c.git_url, ref_name, is_branch, c.allow_local)!
+    reuse_hash := if has_lock and rev == locked.rev: locked.hash else: ""
+    return GitSelection(rev, "", desired_ref, reuse_hash)
+
+fn pr_resolve_git_selection(c: GitConstraintSet, existing_by_key: Map[String, LockedPackage], tag_cache: Map[String, List[GitTagEntry]], opts: ResolveOptions) -> GitSelection!:
+    lkey := pr_lock_lookup_key("git", c.git_url, c.subdir)
+    has_lock := existing_by_key.contains_key(lkey)
+    mut locked := LockedPackage("", "", "", "git", "", "", "", "", "", {})
+    if has_lock:
+        locked = existing_by_key[lkey]
+    refresh := pr_should_update_any(opts, c.dep_aliases, locked.name)
+
+    if c.ranges.len() > 0:
+        if not refresh and has_lock and locked.rev.len() > 0 and locked.version.len() > 0:
+            parsed_lv := parse_semver(locked.version)
+            if not parsed_lv.is_err:
+                mut all_ok := true
+                for r in c.ranges:
+                    ok := satisfies_range(parsed_lv.ok, r) catch false
+                    if not ok:
+                        all_ok = false
+                        break
+                if all_ok:
+                    return GitSelection(locked.rev, locked.version, "", locked.hash)
+        if opts.offline:
+            fail "cannot resolve version constraints (" + c.ranges.join(", ") + ") for " + c.git_url + " in --offline mode (not satisfied by pith.lock)"
+        tag_entries := pr_cached_git_tags(tag_cache, c.git_url, c.allow_local)!
+        label := c.git_url + " (requested by " + c.range_owners.join(", ") + ")"
+        picked := pr_select_mvs_tag_entry(tag_entries, c.ranges, label)!
+        picked_ver := pr_tag_version_string(picked.0)
+        reuse_hash := if has_lock and picked.1 == locked.rev: locked.hash else: ""
+        return GitSelection(picked.1, picked_ver, "", reuse_hash)
+
+    if c.raw_rev.len() > 0:
+        if has_lock and locked.rev.starts_with(c.raw_rev):
+            return GitSelection(locked.rev, locked.version, "", locked.hash)
+        return GitSelection(c.raw_rev, "", "", "")
+
+    if c.raw_tag.len() > 0:
+        return pr_resolve_simple_git_ref(c, "tag:" + c.raw_tag, c.raw_tag, false, has_lock, locked, refresh, opts.offline)
+    if c.raw_branch.len() > 0:
+        return pr_resolve_simple_git_ref(c, "branch:" + c.raw_branch, c.raw_branch, true, has_lock, locked, refresh, opts.offline)
+    return pr_resolve_simple_git_ref(c, "HEAD", "", false, has_lock, locked, refresh, opts.offline)
+
+fn pr_apply_override(spec: DependencySpec, owner_dir: String, root_dir: String, overrides_by_name: Map[String, DependencySpec]) -> (DependencySpec, String, Bool):
+    if overrides_by_name.contains_key(spec.name):
+        ov := overrides_by_name[spec.name]
+        if ov.path.len() > 0:
+            ov_abs := pm_abs_path(pm_join_path(root_dir, ov.path))
+            if pm_abs_path(owner_dir) != ov_abs:
+                return (ov, root_dir, true)
+        else:
+            return (ov, root_dir, true)
+    return (spec, owner_dir, false)
+
+fn pr_assign_pkg_id(name: String, version: String, hash: String, used_ids: Map[String, Bool]) -> String:
+    base := name + "@" + version
+    if not used_ids.contains_key(base):
+        used_ids.insert(base, true)
+        return base
+    mut suffix := "2"
+    if hash.starts_with("sha256-") and hash.len() >= 15:
+        suffix = hash.substring(7, 15)
+    mut cand := base + "-" + suffix
+    mut n := 2
+    while used_ids.contains_key(cand):
+        cand = base + "-" + n.to_string()
+        n += 1
+    used_ids.insert(cand, true)
+    return cand
+
+fn pr_try_vendored_tree(ctx: ResolveContext, lkey: String, expected_rev: String, expected_hash: String) -> FetchedTree?:
+    if not ctx.existing_by_key.contains_key(lkey):
+        return none
+    locked := ctx.existing_by_key[lkey]
+    if expected_rev.len() > 0 and locked.rev != expected_rev:
+        return none
+    if expected_hash.len() > 0 and locked.hash.to_lower() != expected_hash.to_lower():
+        return none
+    if not pm_is_valid_sha256_hash(locked.hash):
+        return none
+    vdir := pm_vendor_dir_for_id(ctx.root_dir, locked.id)
+    if not fs.is_dir(vdir):
+        return none
+    verified := pf_verify_dirhash(vdir, locked.hash, locked.id)
+    if verified.is_err:
+        return none
+    return FetchedTree(vdir, locked.hash.to_lower(), locked.rev)
+
+fn pr_fetch_git_cached(ctx: ResolveContext, spec: DependencySpec, rev: String, expected_hash: String, allow_local: Bool) -> FetchedTree!:
+    fcache_key := "git:" + spec.git + "|" + rev + "|" + spec.subdir
+    if ctx.fetched_cache.contains_key(fcache_key):
+        cached := ctx.fetched_cache[fcache_key]
+        if expected_hash.len() > 0 and cached.hash != expected_hash.to_lower():
+            fail "hash mismatch for " + spec.git + "@" + rev + ":\n  expected: " + expected_hash.to_lower() + "\n  actual:   " + cached.hash
+        return cached
+
+    lkey := pr_lock_lookup_key("git", spec.git, spec.subdir)
+    if let vtree = pr_try_vendored_tree(ctx, lkey, rev, expected_hash):
+        ctx.fetched_cache.insert(fcache_key, vtree)
+        return vtree
+
+    tree := pf_fetch_git_commit(spec.git, rev, expected_hash, spec.subdir, ctx.opts.offline, allow_local)!
+    ctx.fetched_cache.insert(fcache_key, tree)
+    # Also cache under full 40-char rev when requested with a short SHA
+    full_key := "git:" + spec.git + "|" + tree.rev + "|" + spec.subdir
+    ctx.fetched_cache.insert(full_key, tree)
+    return tree
+
+fn pr_fetch_url_cached(ctx: ResolveContext, spec: DependencySpec, expected_hash: String, allow_local: Bool) -> FetchedTree!:
+    fcache_key := "url:" + spec.url + "|" + spec.subdir
+    if ctx.fetched_cache.contains_key(fcache_key):
+        cached := ctx.fetched_cache[fcache_key]
+        if expected_hash.len() > 0 and cached.hash != expected_hash.to_lower():
+            fail "hash mismatch for " + spec.url + ":\n  expected: " + expected_hash.to_lower() + "\n  actual:   " + cached.hash
+        return cached
+
+    lkey := pr_lock_lookup_key("url", spec.url, spec.subdir)
+    if let vtree = pr_try_vendored_tree(ctx, lkey, "", expected_hash):
+        ctx.fetched_cache.insert(fcache_key, vtree)
+        return vtree
+
+    tree := pf_fetch_url_package(spec.url, expected_hash, spec.subdir, ctx.opts.offline, allow_local)!
+    ctx.fetched_cache.insert(fcache_key, tree)
+    return tree
+
+fn pr_check_cycle(active_stack: List[String], canon_key: String, dep_name: String) -> Bool!:
+    for active in active_stack:
+        if active == canon_key:
+            fail "package dependency cycle detected involving '" + dep_name + "' (" + canon_key + ")"
+    return true
+
+fn pr_walk_package_deps(ctx: ResolveContext, owner_label: String, owner_dir: String, owner_manifest: PackageManifest, owner_is_remote: Bool, active_stack: List[String]) -> Map[String, String]!:
+    mut resolved_edges: Map[String, String] := {}
+    for raw_dep in owner_manifest.deps:
+        pm_validate_dep_spec(raw_dep)!
+        applied := pr_apply_override(raw_dep, owner_dir, ctx.root_dir, ctx.overrides_by_name)
+        spec := applied.0
+        base_dir := applied.1
+        is_override := applied.2
+        pm_validate_dep_spec(spec)!
+        kind := pm_dep_source_kind(spec)
+        allow_local := is_override or not owner_is_remote
+
+        # Trust boundary: untrusted remote packages cannot escape to local host paths
+        if kind == "path" and not allow_local:
+            fail "remote package '" + owner_label + "' cannot declare local path dependency '" + spec.name + "' (use git + subdir, or override it in root [overrides])"
+
+        # Compute canonical key & record constraints before any fetch or node dedup
+        mut canon_key := ""
+        mut dep_is_remote := true
+        mut local_dir := ""
+        mut lock_source := ""
+        mut rev := ""
+        mut git_ref := ""
+        mut ver_hint := ""
+        mut hash_val := ""
+
+        if kind == "path":
+            joined := pm_normalize_path(pm_join_path(base_dir, spec.path))
+            if not fs.is_dir(joined):
+                fail "path dependency '" + spec.name + "' (from " + owner_label + ") not found at '" + joined + "'"
+            abs_dir := pm_abs_path(joined)
+            canon_key = pr_canon_path_key(abs_dir)
+            dep_is_remote = false
+            local_dir = joined
+            lock_source = pr_relative_path(ctx.root_abs, abs_dir)
+        elif kind == "git":
+            canon_key = pr_canon_git_key(spec.git, spec.subdir)
+            pr_record_git_constraint(ctx.constraints_by_key, spec, owner_label, allow_local)!
+            lock_source = spec.git
+        elif kind == "url":
+            canon_key = pr_canon_url_key(spec.url, spec.subdir)
+            lock_source = spec.url
+        else:
+            fail "unsupported dependency kind for '" + spec.name + "'"
+
+        pr_check_cycle(active_stack, canon_key, spec.name)!
+
+        # Diamond deduplication before fetching or re-hashing
+        if ctx.nodes_by_key.contains_key(canon_key):
+            existing_node := ctx.nodes_by_key[canon_key]
+            if spec.hash.len() > 0 and existing_node.hash != spec.hash.to_lower():
+                fail "conflicting hashes for dependency '" + spec.name + "' (" + lock_source + ")"
+            resolved_edges.insert(spec.name, existing_node.pkg_id)
+            continue
+
+        if kind == "git":
+            if ctx.pinned_git_rev.contains_key(canon_key):
+                rev = ctx.pinned_git_rev[canon_key]
+                ver_hint = ctx.pinned_git_ver.get_default(canon_key, "")
+                git_ref = ctx.pinned_git_ref.get_default(canon_key, "")
+                hash_val = ctx.pinned_git_hash.get_default(canon_key, "")
+            else:
+                sel := pr_resolve_git_selection(ctx.constraints_by_key[canon_key], ctx.existing_by_key, ctx.tag_cache, ctx.opts)!
+                rev = sel.rev
+                ver_hint = sel.ver_hint
+                git_ref = sel.git_ref
+                hash_val = sel.expected_hash
+                ctx.pinned_git_rev.insert(canon_key, rev)
+                ctx.pinned_git_ver.insert(canon_key, ver_hint)
+                ctx.pinned_git_ref.insert(canon_key, git_ref)
+                ctx.pinned_git_hash.insert(canon_key, hash_val)
+            if spec.hash.len() > 0:
+                hash_val = spec.hash
+            fetched := pr_fetch_git_cached(ctx, spec, rev, hash_val, allow_local)!
+            local_dir = fetched.dir
+            hash_val = fetched.hash
+            rev = fetched.rev
+            ctx.pinned_git_rev.insert(canon_key, rev)
+            ctx.pinned_git_hash.insert(canon_key, hash_val)
+        elif kind == "url":
+            mut expected_hash := spec.hash
+            lkey := pr_lock_lookup_key("url", spec.url, spec.subdir)
+            if expected_hash.len() == 0 and ctx.existing_by_key.contains_key(lkey):
+                locked := ctx.existing_by_key[lkey]
+                if not pr_should_update_any(ctx.opts, [spec.name], locked.name):
+                    expected_hash = locked.hash
+            fetched := pr_fetch_url_cached(ctx, spec, expected_hash, allow_local)!
+            local_dir = fetched.dir
+            hash_val = fetched.hash
+
+        dep_manifest := pr_read_pkg_meta(local_dir, spec.name)!
+        pkg_name := if dep_manifest.meta.name.len() > 0: dep_manifest.meta.name else: spec.name
+        pr_check_pith_requirement(dep_manifest.meta, pkg_name, ctx.opts.pith_version)!
+        mut pkg_version := dep_manifest.meta.version
+        if ver_hint.len() > 0:
+            pkg_version = ver_hint
+        if pkg_version.len() == 0:
+            pkg_version = "0.0.0"
+
+        pkg_id := pr_assign_pkg_id(pkg_name, pkg_version, hash_val, ctx.used_ids)
+        mut next_stack := active_stack.copy()
+        next_stack.push(canon_key)
+        child_deps := pr_walk_package_deps(ctx, pkg_id, local_dir, dep_manifest, dep_is_remote, next_stack)!
+        ctx.nodes_by_key.insert(canon_key, ResolvedNode(canon_key, pkg_id, pkg_name, pkg_version, kind, lock_source, rev, git_ref, spec.subdir, hash_val, local_dir, dep_is_remote, child_deps))
+        resolved_edges.insert(spec.name, pkg_id)
+    return resolved_edges
+
+## Resolve the complete transitive dependency graph for the package at
+## `root_dir`, applying `[overrides]` and Go-style MVS, and return a
+## deterministic v1 `Lockfile`.
+pub fn pr_resolve_graph(root_dir: String, opts: ResolveOptions) -> Lockfile!:
+    mut tag_cache: Map[String, List[GitTagEntry]] := {}
+    mut fetched_cache: Map[String, FetchedTree] := {}
+    return pr_resolve_graph_seeded(root_dir, opts, tag_cache, fetched_cache)
+
+## Like `pr_resolve_graph`, reusing pre-populated git tag and fetched-tree
+## caches from earlier operations in the same CLI invocation (such as `add`).
+pub fn pr_resolve_graph_seeded(root_dir: String, opts: ResolveOptions, tag_cache: Map[String, List[GitTagEntry]], fetched_cache: Map[String, FetchedTree]) -> Lockfile!:
+    norm_root := pm_normalize_path(root_dir)
+    root_abs := pm_abs_path(norm_root)
+    manifest_path := pm_join_path(norm_root, "pith.toml")
+    if not file_exists(manifest_path):
+        fail "pith.toml not found in " + norm_root
+    root_manifest := pm_read_manifest(manifest_path)!
+    root_label := if root_manifest.meta.name.len() > 0: root_manifest.meta.name else: "root"
+    pr_check_pith_requirement(root_manifest.meta, root_label, opts.pith_version)!
+
+    mut existing := Lockfile(0, {}, [])
+    lock_path := pm_join_path(norm_root, "pith.lock")
+    if file_exists(lock_path):
+        parsed_lock := pm_read_lockfile(lock_path)
+        if not parsed_lock.is_err and parsed_lock.ok.lock_version == 1:
+            existing = parsed_lock.ok
+    existing_by_key := pr_index_lock_packages(existing)
+
+    mut overrides_by_name: Map[String, DependencySpec] := {}
+    for ov in root_manifest.overrides:
+        pm_validate_dep_spec(ov)!
+        overrides_by_name.insert(ov.name, ov)
+
+    mut pinned_git_rev: Map[String, String] := {}
+    mut pinned_git_ver: Map[String, String] := {}
+    mut pinned_git_ref: Map[String, String] := {}
+    mut pinned_git_hash: Map[String, String] := {}
+
+    mut round := 0
+    while round < PR_MAX_MVS_ROUNDS:
+        mut constraints_by_key: Map[String, GitConstraintSet] := {}
+        mut nodes_by_key: Map[String, ResolvedNode] := {}
+        mut used_ids: Map[String, Bool] := {}
+        ctx := ResolveContext(norm_root, root_abs, existing_by_key, overrides_by_name, pinned_git_rev, pinned_git_ver, pinned_git_ref, pinned_git_hash, constraints_by_key, tag_cache, fetched_cache, nodes_by_key, used_ids, opts)
+        root_key := pr_canon_path_key(root_abs)
+        root_edges := pr_walk_package_deps(ctx, root_label, norm_root, root_manifest, false, [root_key])!
+
+        # Re-evaluate all git constraint sets across the full graph
+        mut changed := false
+        for gkey in constraints_by_key.keys():
+            c := constraints_by_key[gkey]
+            prev_rev := pinned_git_rev.get_default(gkey, "")
+            prev_ref := pinned_git_ref.get_default(gkey, "")
+            sel := pr_resolve_git_selection(c, existing_by_key, tag_cache, opts)!
+            if sel.rev != prev_rev or sel.git_ref != prev_ref:
+                pinned_git_rev.insert(gkey, sel.rev)
+                pinned_git_ver.insert(gkey, sel.ver_hint)
+                pinned_git_ref.insert(gkey, sel.git_ref)
+                pinned_git_hash.insert(gkey, sel.expected_hash)
+                changed = true
+
+        if not changed:
+            mut locked_pkgs: List[LockedPackage] := []
+            for k in nodes_by_key.keys():
+                n := nodes_by_key[k]
+                locked_pkgs.push(LockedPackage(n.pkg_id, n.name, n.version, n.source_kind, n.source, n.rev, n.git_ref, n.subdir, n.hash, n.deps))
+            return Lockfile(1, root_edges, locked_pkgs)
+        round += 1
+
+    fail "dependency resolution did not converge after " + PR_MAX_MVS_ROUNDS.to_string() + " MVS rounds"
+
+# ---------------------------------------------------------------
+# --frozen Verification, Fetching & Atomic Vendoring
+# ---------------------------------------------------------------
+
+fn pr_verify_dep_against_locked(dep_alias: String, spec: DependencySpec, base_dir: String, root_abs: String, locked: LockedPackage) -> Bool!:
+    kind := pm_dep_source_kind(spec)
+    if locked.source_kind != kind:
+        fail "--frozen: dependency '" + dep_alias + "' source kind changed (" + locked.source_kind + " vs " + kind + ")"
+    if kind == "path":
+        expected_rel := pr_relative_path(root_abs, pm_abs_path(pm_join_path(base_dir, spec.path)))
+        if locked.source != expected_rel:
+            fail "--frozen: path dependency '" + dep_alias + "' changed (" + locked.source + " vs " + expected_rel + ")"
+    elif kind == "git":
+        if locked.source != spec.git or locked.subdir != spec.subdir:
+            fail "--frozen: git dependency '" + dep_alias + "' source or subdir changed"
+        if spec.rev.len() > 0 and not locked.rev.starts_with(spec.rev):
+            fail "--frozen: git dependency '" + dep_alias + "' rev changed"
+        if spec.branch.len() > 0 and locked.git_ref != "branch:" + spec.branch:
+            fail "--frozen: git dependency '" + dep_alias + "' branch changed (lock has '" + locked.git_ref + "', manifest has 'branch:" + spec.branch + "')"
+        if spec.tag.len() > 0:
+            sv := parse_semver(spec.tag)
+            if not sv.is_err:
+                if locked.version != format_semver(sv.ok):
+                    fail "--frozen: git dependency '" + dep_alias + "' tag changed (lock has " + locked.version + ", manifest has " + spec.tag + ")"
+            elif locked.git_ref != "tag:" + spec.tag:
+                fail "--frozen: git dependency '" + dep_alias + "' tag changed (lock has '" + locked.git_ref + "', manifest has 'tag:" + spec.tag + "')"
+        if spec.version.len() > 0:
+            lv := parse_semver(locked.version) catch:
+                fail "--frozen: locked version '" + locked.version + "' for '" + dep_alias + "' is not valid semver"
+            if not satisfies_range(lv, spec.version)!:
+                fail "--frozen: locked version " + locked.version + " for '" + dep_alias + "' does not satisfy " + spec.version
+        if spec.hash.len() > 0 and locked.hash.to_lower() != spec.hash.to_lower():
+            fail "--frozen: git dependency '" + dep_alias + "' hash in pith.toml differs from pith.lock"
+    elif kind == "url":
+        if locked.source != spec.url or locked.subdir != spec.subdir:
+            fail "--frozen: url dependency '" + dep_alias + "' source or subdir changed"
+        if spec.hash.len() > 0 and locked.hash.to_lower() != spec.hash.to_lower():
+            fail "--frozen: url dependency '" + dep_alias + "' hash in pith.toml differs from pith.lock"
+    return true
+
+## Verify that `pith.lock` is structurally valid and agrees with `pith.toml`
+## (including `[overrides]`) without touching the network or writing disk.
+pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lockfile!:
+    norm_root := pm_normalize_path(root_dir)
+    root_abs := pm_abs_path(norm_root)
+    manifest_path := pm_join_path(norm_root, "pith.toml")
+    lock_path := pm_join_path(norm_root, "pith.lock")
+    if not file_exists(manifest_path):
+        fail "pith.toml not found in " + norm_root
+    if not file_exists(lock_path):
+        fail "--frozen requires pith.lock; run 'pith package lock' first"
+
+    manifest := pm_read_manifest(manifest_path)!
+    pr_check_pith_requirement(manifest.meta, manifest.meta.name, pith_version)!
+    lock := pm_read_lockfile(lock_path)!
+    if lock.lock_version != 1:
+        fail "--frozen requires lock_version = 1 pith.lock; run 'pith package lock' to upgrade"
+
+    mut overrides_by_name: Map[String, DependencySpec] := {}
+    for ov in manifest.overrides:
+        pm_validate_dep_spec(ov)!
+        overrides_by_name.insert(ov.name, ov)
+
+    mut pkg_by_id: Map[String, LockedPackage] := {}
+    for pkg in lock.packages:
+        if pkg.source_kind != "path" and not pm_is_valid_sha256_hash(pkg.hash):
+            fail "--frozen: remote locked package '" + pkg.id + "' is missing a valid sha256 hash"
+        pkg_by_id.insert(pkg.id, pkg)
+
+    # Verify every direct dependency in pith.toml matches [root] in pith.lock
+    mut declared: Map[String, Bool] := {}
+    for raw_dep in manifest.deps:
+        pm_validate_dep_spec(raw_dep)!
+        declared.insert(raw_dep.name, true)
+        applied := pr_apply_override(raw_dep, norm_root, norm_root, overrides_by_name)
+        if not lock.root_deps.contains_key(raw_dep.name):
+            fail "--frozen: dependency '" + raw_dep.name + "' in pith.toml is missing from pith.lock"
+        target_id := lock.root_deps[raw_dep.name]
+        if not pkg_by_id.contains_key(target_id):
+            fail "--frozen: locked package '" + target_id + "' missing from pith.lock"
+        pr_verify_dep_against_locked(raw_dep.name, applied.0, applied.1, root_abs, pkg_by_id[target_id])!
+
+    for locked_name in lock.root_deps.keys():
+        if not declared.contains_key(locked_name):
+            fail "--frozen: dependency '" + locked_name + "' in pith.lock was removed from pith.toml"
+
+    # Verify all transitive edges exist in lock and respect root [overrides]
+    for pkg in lock.packages:
+        pkg_dir := pm_resolve_locked_package_dir(norm_root, pkg)
+        for dep_alias in pkg.deps.keys():
+            target_id := pkg.deps[dep_alias]
+            if not pkg_by_id.contains_key(target_id):
+                fail "--frozen: transitive dependency '" + target_id + "' of '" + pkg.id + "' is missing from pith.lock"
+            if overrides_by_name.contains_key(dep_alias):
+                ov := overrides_by_name[dep_alias]
+                if pkg_dir.len() == 0 or ov.path.len() == 0 or pm_abs_path(pkg_dir) != pm_abs_path(pm_join_path(norm_root, ov.path)):
+                    pr_verify_dep_against_locked(dep_alias, ov, norm_root, root_abs, pkg_by_id[target_id])!
+    return lock
+
+## Verify that `pith.lock` matches `pith.toml` (including `[overrides]` and
+## transitive manifests/requirements) AND that every locked package exists on
+## disk with a verified `sha256-...` dirhash. Never writes to disk.
+pub fn pr_verify_frozen(root_dir: String, offline: Bool, pith_version: String) -> Bool!:
+    norm_root := pm_normalize_path(root_dir)
+    root_abs := pm_abs_path(norm_root)
+    lock := pr_verify_frozen_manifest(norm_root, pith_version)!
+    root_manifest := pm_read_manifest(pm_join_path(norm_root, "pith.toml"))!
+    mut overrides_by_name: Map[String, DependencySpec] := {}
+    for ov in root_manifest.overrides:
+        overrides_by_name.insert(ov.name, ov)
+    mut pkg_by_id: Map[String, LockedPackage] := {}
+    for pkg in lock.packages:
+        pkg_by_id.insert(pkg.id, pkg)
+
+    for pkg in lock.packages:
+        pdir := pm_resolve_locked_package_dir(norm_root, pkg)
+        if pdir.len() == 0 or not fs.is_dir(pdir):
+            if pkg.source_kind == "path":
+                fail "--frozen: path dependency '" + pkg.id + "' not found at '" + pkg.source + "'"
+            if offline:
+                fail "--frozen --offline: locked package '" + pkg.id + "' is not cached or vendored"
+            fail "--frozen: locked package '" + pkg.id + "' is not fetched; run 'pith package fetch --frozen'"
+        if pkg.source_kind != "path":
+            pf_verify_dirhash(pdir, pkg.hash, pkg.id)!
+        dep_m := pr_read_pkg_meta(pdir, pkg.name)!
+        pr_check_pith_requirement(dep_m.meta, pkg.id, pith_version)!
+        # Verify local path dep manifests haven't drifted from locked transitive edges
+        if pkg.source_kind == "path":
+            mut dep_declared: Map[String, Bool] := {}
+            for d in dep_m.deps:
+                dep_declared.insert(d.name, true)
+                applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
+                if not pkg.deps.contains_key(d.name):
+                    fail "--frozen: transitive dependency '" + d.name + "' of '" + pkg.id + "' is missing from pith.lock"
+                pr_verify_dep_against_locked(d.name, applied.0, applied.1, root_abs, pkg_by_id[pkg.deps[d.name]])!
+            for locked_edge in pkg.deps.keys():
+                if not dep_declared.contains_key(locked_edge):
+                    fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
+    return true
+
+## Download and hash-verify every remote package listed in `pith.lock`.
+## Returns the number of locked packages verified/fetched.
+pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
+    norm_root := pm_normalize_path(root_dir)
+    lock_path := pm_join_path(norm_root, "pith.lock")
+    if not file_exists(lock_path):
+        fail "pith.lock not found; run 'pith package lock' first"
+    lock := pm_read_lockfile(lock_path)!
+    mut count := 0
+    for pkg in lock.packages:
+        if pkg.source_kind != "path" and not pm_is_valid_sha256_hash(pkg.hash):
+            fail "locked remote package '" + pkg.id + "' is missing a valid sha256 hash"
+        vdir := pm_vendor_dir_for_id(norm_root, pkg.id)
+        if fs.is_dir(vdir):
+            if pkg.source_kind != "path":
+                pf_verify_dirhash(vdir, pkg.hash, pkg.id)!
+            count += 1
+            continue
+        if pkg.source_kind == "path":
+            pdir := pm_normalize_path(pm_join_path(norm_root, pkg.source))
+            if not fs.is_dir(pdir):
+                fail "path dependency '" + pkg.id + "' not found at '" + pkg.source + "'"
+            count += 1
+        elif pkg.source_kind == "git":
+            _tree := pf_fetch_git_commit(pkg.source, pkg.rev, pkg.hash, pkg.subdir, offline, true)!
+            count += 1
+        elif pkg.source_kind == "url":
+            _tree := pf_fetch_url_package(pkg.source, pkg.hash, pkg.subdir, offline, true)!
+            count += 1
+    return count
+
+## Vendor every locked package into `<root>/.pith/vendor/<id>` atomically
+## (using a unique staging directory and backup swap). Returns vendored count.
+pub fn pr_vendor_locked(root_dir: String, offline: Bool) -> Int!:
+    norm_root := pm_normalize_path(root_dir)
+    lock_path := pm_join_path(norm_root, "pith.lock")
+    if not file_exists(lock_path):
+        fail "pith.lock not found; run 'pith package lock' first"
+    _fetched := pr_fetch_locked(norm_root, offline)!
+    lock := pm_read_lockfile(lock_path)!
+
+    pith_dir := pm_join_path(norm_root, ".pith")
+    if not fs.make_dirs(pith_dir):
+        fail "could not create .pith directory: " + pith_dir
+    stage_vendor := fs.make_temp_dir_in(pith_dir, ".vendor-stage-")!
+
+    mut count := 0
+    for pkg in lock.packages:
+        src_dir := pm_resolve_locked_package_dir(norm_root, pkg)
+        if src_dir.len() == 0 or not fs.is_dir(src_dir):
+            _rm := fs.remove_tree(stage_vendor)
+            fail "could not locate package '" + pkg.id + "' for vendoring"
+        dst_dir := pm_join_path(stage_vendor, pm_sanitize_id_segment(pkg.id))
+        copied := pf_copy_package_tree(src_dir, dst_dir)
+        if copied.is_err:
+            _rm := fs.remove_tree(stage_vendor)
+            fail copied.err
+        if pkg.source_kind != "path":
+            ver := pf_verify_dirhash(dst_dir, pkg.hash, pkg.id)
+            if ver.is_err:
+                _rm := fs.remove_tree(stage_vendor)
+                fail ver.err
+        count += 1
+
+    vendor_root := pm_join_path(pith_dir, "vendor")
+    mut backup := ""
+    if fs.exists(vendor_root):
+        backup = fs.temp_path_in(pith_dir, ".vendor-old-", "")
+        if not fs.rename(vendor_root, backup):
+            _rm := fs.remove_tree(stage_vendor)
+            fail "could not back up existing " + vendor_root
+    if not fs.rename(stage_vendor, vendor_root):
+        _rm := fs.remove_tree(stage_vendor)
+        if backup.len() > 0:
+            _restore := fs.rename(backup, vendor_root)
+        fail "could not move staged vendor tree into " + vendor_root
+    if backup.len() > 0:
+        _rm_old := fs.remove_tree(backup)
+    return count
+
+fn pr_test_git(dir: String, argv: List[String]):
+    mut full_args := ["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"]
+    full_args.extend(argv)
+    out := process.command("git").args(full_args).cwd(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_AUTHOR_NAME", "test").env("GIT_AUTHOR_EMAIL", "test@example.com").env("GIT_COMMITTER_NAME", "test").env("GIT_COMMITTER_EMAIL", "test@example.com").output() catch:
+        assert(false)
+        return
+    assert_eq(out.status, 0)
+
+test "MVS resolves transitive git version ranges and picks minimum compatible tag":
+    tmp := fs.make_temp_dir("pith-mvs-resolve-")!
+    defer fs.remove_tree(tmp)
+    prev_cache := env("PITH_CACHE_DIR")
+    _set := os.set_env("PITH_CACHE_DIR", pm_join_path(tmp, "cache"))
+    defer os.set_env("PITH_CACHE_DIR", prev_cache)
+
+    leaf_repo := pm_join_path(tmp, "leaf_repo")
+    assert(fs.make_dirs(leaf_repo))
+    pr_test_git(leaf_repo, ["init", "-q"])
+    assert(fs.write(pm_join_path(leaf_repo, "pith.toml"), "[package]\nname = \"leaf\"\nversion = \"1.0.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(pm_join_path(leaf_repo, "lib.pith"), "pub fn ver() -> Int:\n    return 100\n")!)
+    pr_test_git(leaf_repo, ["add", "."])
+    pr_test_git(leaf_repo, ["commit", "-q", "-m", "v1.0.0"])
+    pr_test_git(leaf_repo, ["tag", "v1.0.0"])
+
+    assert(fs.write(pm_join_path(leaf_repo, "pith.toml"), "[package]\nname = \"leaf\"\nversion = \"1.2.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(pm_join_path(leaf_repo, "lib.pith"), "pub fn ver() -> Int:\n    return 120\n")!)
+    pr_test_git(leaf_repo, ["add", "."])
+    pr_test_git(leaf_repo, ["commit", "-q", "-m", "v1.2.0"])
+    pr_test_git(leaf_repo, ["tag", "-a", "v1.2.0", "-m", "release 1.2.0"])
+
+    assert(fs.write(pm_join_path(leaf_repo, "pith.toml"), "[package]\nname = \"leaf\"\nversion = \"1.3.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(pm_join_path(leaf_repo, "lib.pith"), "pub fn ver() -> Int:\n    return 130\n")!)
+    pr_test_git(leaf_repo, ["add", "."])
+    pr_test_git(leaf_repo, ["commit", "-q", "-m", "v1.3.0"])
+    pr_test_git(leaf_repo, ["tag", "v1.3.0"])
+
+    mid_dir := pm_join_path(tmp, "mid")
+    assert(fs.make_dirs(mid_dir))
+    ob := chr(123)
+    cb := chr(125)
+    assert(fs.write(pm_join_path(mid_dir, "pith.toml"), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\nleaf = " + ob + " git = \"" + leaf_repo + "\", version = \">=1.2.0, <2.0.0\" " + cb + "\n")!)
+    assert(fs.write(pm_join_path(mid_dir, "lib.pith"), "import leaf\npub fn mid_ver() -> Int:\n    return leaf.ver()\n")!)
+
+    app_dir := pm_join_path(tmp, "app")
+    assert(fs.make_dirs(app_dir))
+    assert(fs.write(pm_join_path(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\nleaf = " + ob + " git = \"" + leaf_repo + "\", version = \"^1.0.0\" " + cb + "\nmid = " + ob + " path = \"../mid\" " + cb + "\n")!)
+    assert(fs.write(pm_join_path(app_dir, "lib.pith"), "import leaf\nimport mid\n")!)
+
+    lock := pr_resolve_graph(app_dir, ResolveOptions(false, false, [], "0.2.17"))!
+    assert_eq(lock.lock_version, 1)
+    assert_eq(lock.root_deps["leaf"], "leaf@1.2.0")
+    assert_eq(lock.root_deps["mid"], "mid@0.1.0")
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), pm_format_lockfile(lock))!)
+    assert(pr_verify_frozen(app_dir, true, "0.2.17")!)
+    assert_eq(pr_vendor_locked(app_dir, true)!, 2)
+    assert(fs.is_dir(pm_vendor_dir_for_id(app_dir, "leaf@1.2.0")))

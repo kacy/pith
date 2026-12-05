@@ -205,9 +205,12 @@ out of date, and a fix to it is welcome.
   type or pattern diagnostic points at where it starts, but one about a
   function or a statement names the line of its last token: a duplicate method
   is reported on the last line of its body.
-- **No package registry**. Dependencies are local path entries in
-  `pith.toml`. `pith package lock` and `pith package install` work on those
-  paths, but nothing fetches over the network.
+- **No central package registry (by design)**. Packages are decentralized and
+  fetched directly from local `path`, `git` repositories (with SemVer version
+  ranges resolved via Go-style MVS, plus `branch`, `tag`, `rev`, and monorepo
+  `subdir`), or HTTPS tarball `url` archives verified by normalized SHA-256
+  directory hashes in `pith.lock` (see `docs/packages.md`). There is no central
+  index or registry server.
 - **No interactive debugger**. Runtime errors, integer overflows, stack
   overflows, and isolated server handler failures print native stack traces
   with function names and `file:line` locations (`PITH_BACKTRACE=0` disables

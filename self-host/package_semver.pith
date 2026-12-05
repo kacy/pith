@@ -1,0 +1,394 @@
+# package_semver.pith — SemVer 2.0.0 parsing, version ranges, and MVS
+#
+# Implements Go-style Minimal Version Selection (MVS) over SemVer tags with
+# support for caret (^), tilde (~), comparator (>=, <=, >, <, =), wildcard,
+# and bare minimum version ranges.
+
+## Parsed SemVer 2.0.0 version triple with optional pre-release label.
+pub struct SemVer:
+    pub major: Int
+    pub minor: Int
+    pub patch: Int
+    pub prerelease: String
+
+## A single parsed version comparator (e.g. `>=1.2.0` or `<2.0.0`).
+pub struct SemVerBound:
+    pub op: String
+    pub ver: SemVer
+
+struct TaggedSemVer:
+    tag: String
+    ver: SemVer
+
+SV_MAX_COMPONENT := 999999999
+
+fn sv_is_digits(s: String) -> Bool:
+    if s.len() == 0:
+        return false
+    for ch in s:
+        if ch < "0" or ch > "9":
+            return false
+    return true
+
+fn sv_parse_component(part: String, raw: String) -> Int!:
+    if not sv_is_digits(part):
+        fail "invalid numeric version component '" + part + "' in '" + raw + "'"
+    if part.len() > 1 and part[0] == "0":
+        fail "leading zero in version component '" + part + "' in '" + raw + "'"
+    n := parse_int(part) catch:
+        fail "invalid version number in '" + raw + "'"
+    if n < 0 or n > SV_MAX_COMPONENT:
+        fail "version component out of range in '" + raw + "'"
+    return n
+
+fn sv_validate_prerelease(pre: String, raw: String) -> Bool!:
+    if pre.len() == 0:
+        fail "empty prerelease label in version '" + raw + "'"
+    for seg in pre.split("."):
+        if seg.len() == 0:
+            fail "empty prerelease identifier in version '" + raw + "'"
+        mut all_digits := true
+        for ch in seg:
+            ok := (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "-"
+            if not ok:
+                fail "invalid character in prerelease '" + pre + "' in '" + raw + "'"
+            if ch < "0" or ch > "9":
+                all_digits = false
+        if all_digits and seg.len() > 1 and seg[0] == "0":
+            fail "leading zero in numeric prerelease identifier '" + seg + "' in '" + raw + "'"
+    return true
+
+## Parse a SemVer 2.0.0 string (with optional leading `v` and optional `+build`).
+pub fn parse_semver(raw: String) -> SemVer!:
+    mut text := raw.trim()
+    if text.starts_with("v") or text.starts_with("V"):
+        text = text.substring(1, text.len())
+    if text.len() == 0:
+        fail "empty version string"
+
+    plus := text.index_of("+")
+    if plus >= 0:
+        text = text.substring(0, plus)
+
+    mut prerelease := ""
+    dash := text.index_of("-")
+    if dash >= 0:
+        prerelease = text.substring(dash + 1, text.len())
+        sv_validate_prerelease(prerelease, raw)!
+        text = text.substring(0, dash)
+
+    parts := text.split(".")
+    if parts.len() != 3:
+        fail "invalid semver '" + raw + "' (expected MAJOR.MINOR.PATCH)"
+    major := sv_parse_component(parts[0], raw)!
+    minor := sv_parse_component(parts[1], raw)!
+    patch := sv_parse_component(parts[2], raw)!
+    return SemVer(major, minor, patch, prerelease)
+
+## Format a `SemVer` back to canonical `MAJOR.MINOR.PATCH[-prerelease]` form.
+pub fn format_semver(v: SemVer) -> String:
+    base := v.major.to_string() + "." + v.minor.to_string() + "." + v.patch.to_string()
+    if v.prerelease.len() > 0:
+        return base + "-" + v.prerelease
+    return base
+
+fn sv_compare_prerelease(a: String, b: String) -> Int:
+    if a == b:
+        return 0
+    if a.len() == 0:
+        return 1
+    if b.len() == 0:
+        return -1
+    pa := a.split(".")
+    pb := b.split(".")
+    mut i := 0
+    while i < pa.len() and i < pb.len():
+        ia := pa[i]
+        ib := pb[i]
+        if ia != ib:
+            num_a := sv_is_digits(ia)
+            num_b := sv_is_digits(ib)
+            if num_a and num_b:
+                na := parse_int(ia) catch 0
+                nb := parse_int(ib) catch 0
+                if na < nb:
+                    return -1
+                if na > nb:
+                    return 1
+            elif num_a:
+                return -1
+            elif num_b:
+                return 1
+            else:
+                return if ia < ib: -1 else: 1
+        i += 1
+    if pa.len() < pb.len():
+        return -1
+    if pa.len() > pb.len():
+        return 1
+    return 0
+
+## Compare two SemVer values per SemVer 2.0.0 precedence (-1, 0, or 1).
+pub fn compare_semver(a: SemVer, b: SemVer) -> Int:
+    if a.major != b.major:
+        return if a.major < b.major: -1 else: 1
+    if a.minor != b.minor:
+        return if a.minor < b.minor: -1 else: 1
+    if a.patch != b.patch:
+        return if a.patch < b.patch: -1 else: 1
+    return sv_compare_prerelease(a.prerelease, b.prerelease)
+
+fn sv_parse_partial(raw: String) -> (Int, Int, Int, Int, String)!:
+    mut text := raw.trim()
+    if text.starts_with("v") or text.starts_with("V"):
+        text = text.substring(1, text.len())
+    plus := text.index_of("+")
+    if plus >= 0:
+        text = text.substring(0, plus)
+    mut pre := ""
+    dash := text.index_of("-")
+    if dash >= 0:
+        pre = text.substring(dash + 1, text.len())
+        sv_validate_prerelease(pre, raw)!
+        text = text.substring(0, dash)
+    parts := text.split(".")
+    if parts.len() == 0 or parts.len() > 3:
+        fail "invalid version '" + raw + "'"
+    if pre.len() > 0 and parts.len() != 3:
+        fail "prerelease label requires full MAJOR.MINOR.PATCH in '" + raw + "'"
+    major := sv_parse_component(parts[0], raw)!
+    if parts.len() == 1:
+        return (1, major, 0, 0, "")
+    if parts[1] == "*" or parts[1] == "x" or parts[1] == "X":
+        if pre.len() > 0:
+            fail "prerelease not allowed on wildcard version '" + raw + "'"
+        return (1, major, 0, 0, "")
+    minor := sv_parse_component(parts[1], raw)!
+    if parts.len() == 2:
+        return (2, major, minor, 0, "")
+    if parts[2] == "*" or parts[2] == "x" or parts[2] == "X":
+        if pre.len() > 0:
+            fail "prerelease not allowed on wildcard version '" + raw + "'"
+        return (2, major, minor, 0, "")
+    patch := sv_parse_component(parts[2], raw)!
+    return (3, major, minor, patch, pre)
+
+fn sv_parse_single_clause(clause_raw: String) -> List[SemVerBound]!:
+    clause := clause_raw.trim()
+    if clause.len() == 0:
+        fail "empty version constraint clause"
+    if clause == "*" or clause == "x" or clause == "X":
+        return [SemVerBound(">=", SemVer(0, 0, 0, ""))]
+
+    if let rest = clause.strip_prefix(">="):
+        p := sv_parse_partial(rest)!
+        return [SemVerBound(">=", SemVer(p.1, p.2, p.3, p.4))]
+    if let rest = clause.strip_prefix("<="):
+        p := sv_parse_partial(rest)!
+        if p.0 == 1:
+            return [SemVerBound("<", SemVer(p.1 + 1, 0, 0, ""))]
+        if p.0 == 2:
+            return [SemVerBound("<", SemVer(p.1, p.2 + 1, 0, ""))]
+        return [SemVerBound("<=", SemVer(p.1, p.2, p.3, p.4))]
+    if let rest = clause.strip_prefix(">"):
+        p := sv_parse_partial(rest)!
+        if p.0 == 1:
+            return [SemVerBound(">=", SemVer(p.1 + 1, 0, 0, ""))]
+        if p.0 == 2:
+            return [SemVerBound(">=", SemVer(p.1, p.2 + 1, 0, ""))]
+        return [SemVerBound(">", SemVer(p.1, p.2, p.3, p.4))]
+    if let rest = clause.strip_prefix("<"):
+        p := sv_parse_partial(rest)!
+        return [SemVerBound("<", SemVer(p.1, p.2, p.3, p.4))]
+    if let rest = clause.strip_prefix("="):
+        p := sv_parse_partial(rest)!
+        if p.0 == 1:
+            return [SemVerBound(">=", SemVer(p.1, 0, 0, "")), SemVerBound("<", SemVer(p.1 + 1, 0, 0, ""))]
+        if p.0 == 2:
+            return [SemVerBound(">=", SemVer(p.1, p.2, 0, "")), SemVerBound("<", SemVer(p.1, p.2 + 1, 0, ""))]
+        return [SemVerBound("=", SemVer(p.1, p.2, p.3, p.4))]
+    if let rest = clause.strip_prefix("~"):
+        p := sv_parse_partial(rest)!
+        lo := SemVer(p.1, p.2, p.3, p.4)
+        hi := if p.0 == 1: SemVer(p.1 + 1, 0, 0, "") else: SemVer(p.1, p.2 + 1, 0, "")
+        return [SemVerBound(">=", lo), SemVerBound("<", hi)]
+
+    mut target := clause
+    mut is_caret := false
+    if let rest = clause.strip_prefix("^"):
+        target = rest
+        is_caret = true
+    p := sv_parse_partial(target)!
+    lo := SemVer(p.1, p.2, p.3, p.4)
+    if p.0 == 1:
+        return [SemVerBound(">=", lo), SemVerBound("<", SemVer(p.1 + 1, 0, 0, ""))]
+    if p.0 == 2:
+        if is_caret and p.1 > 0:
+            return [SemVerBound(">=", lo), SemVerBound("<", SemVer(p.1 + 1, 0, 0, ""))]
+        return [SemVerBound(">=", lo), SemVerBound("<", SemVer(p.1, p.2 + 1, 0, ""))]
+    if p.1 > 0:
+        return [SemVerBound(">=", lo), SemVerBound("<", SemVer(p.1 + 1, 0, 0, ""))]
+    if p.2 > 0:
+        return [SemVerBound(">=", lo), SemVerBound("<", SemVer(0, p.2 + 1, 0, ""))]
+    return [SemVerBound(">=", lo), SemVerBound("<", SemVer(0, 0, p.3 + 1, ""))]
+
+## Parse a comma-separated SemVer version range (e.g. `">=1.2.0, <2.0.0"`,
+## `"^1.2.0"`, `"~1.2.3"`, `"=1.2.3"`, `"1.2.0"`, or `"1.*"`).
+pub fn parse_version_range(range_str: String) -> List[SemVerBound]!:
+    trimmed := range_str.trim()
+    if trimmed.len() == 0:
+        fail "empty version range"
+    mut bounds: List[SemVerBound] := []
+    for raw_clause in trimmed.split(","):
+        piece := raw_clause.trim()
+        if piece.len() == 0:
+            fail "empty clause in version range '" + range_str + "'"
+        bounds.extend(sv_parse_single_clause(piece)!)
+    return bounds
+
+fn sv_matches_bound(v: SemVer, b: SemVerBound) -> Bool:
+    cmp := compare_semver(v, b.ver)
+    if b.op == "=":
+        return cmp == 0
+    if b.op == ">=":
+        return cmp >= 0
+    if b.op == "<=":
+        return cmp <= 0
+    if b.op == ">":
+        return cmp > 0
+    if b.op == "<":
+        return cmp < 0
+    return false
+
+fn sv_satisfies_bounds(v: SemVer, bounds: List[SemVerBound]) -> Bool:
+    if v.prerelease.len() > 0:
+        mut pre_allowed := false
+        for b in bounds:
+            if b.ver.prerelease.len() > 0 and b.ver.major == v.major and b.ver.minor == v.minor and b.ver.patch == v.patch:
+                pre_allowed = true
+        if not pre_allowed:
+            return false
+    for b in bounds:
+        if not sv_matches_bound(v, b):
+            return false
+    return true
+
+## Return true if `v` satisfies every comparator in `range_str`.
+pub fn satisfies_range(v: SemVer, range_str: String) -> Bool!:
+    bounds := parse_version_range(range_str)!
+    return sv_satisfies_bounds(v, bounds)
+
+fn sv_merge_sort_tagged(items: List[TaggedSemVer]) -> List[TaggedSemVer]:
+    if items.len() <= 1:
+        return items
+    mid := items.len() / 2
+    left := sv_merge_sort_tagged(items.slice(0, mid))
+    right := sv_merge_sort_tagged(items.slice(mid, items.len()))
+    mut out: List[TaggedSemVer] := []
+    mut li := 0
+    mut ri := 0
+    while li < left.len() and ri < right.len():
+        if compare_semver(left[li].ver, right[ri].ver) <= 0:
+            out.push(left[li])
+            li += 1
+        else:
+            out.push(right[ri])
+            ri += 1
+    while li < left.len():
+        out.push(left[li])
+        li += 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri += 1
+    return out
+
+fn sv_parse_and_sort_tags(tags: List[String]) -> List[TaggedSemVer]:
+    mut items: List[TaggedSemVer] := []
+    for t in tags:
+        parsed := parse_semver(t)
+        if not parsed.is_err:
+            items.push(TaggedSemVer(t, parsed.ok))
+    return sv_merge_sort_tagged(items)
+
+## Sort candidate tag strings in ascending SemVer order, ignoring non-SemVer tags.
+pub fn sort_semver_tags(tags: List[String]) -> List[String]:
+    mut out: List[String] := []
+    for item in sv_parse_and_sort_tags(tags):
+        out.push(item.tag)
+    return out
+
+## Select the **minimum** SemVer tag in `candidate_tags` that satisfies EVERY
+## version range in `constraints` (Go-style Minimal Version Selection).
+pub fn select_mvs_version(candidate_tags: List[String], constraints: List[String]) -> String!:
+    if constraints.len() == 0:
+        fail "no version constraints provided"
+    mut parsed_ranges: List[List[SemVerBound]] := []
+    for c in constraints:
+        parsed_ranges.push(parse_version_range(c)!)
+
+    ordered := sv_parse_and_sort_tags(candidate_tags)
+    if ordered.len() == 0:
+        fail "no semver tags found for requirements: " + constraints.join(" AND ")
+
+    for item in ordered:
+        mut ok := true
+        for bounds in parsed_ranges:
+            if not sv_satisfies_bounds(item.ver, bounds):
+                ok = false
+                break
+        if ok:
+            return item.tag
+
+    mut avail: List[String] := []
+    for item in ordered:
+        avail.push(item.tag)
+    fail "no version satisfies all constraints (" + constraints.join(" AND ") + "); available tags: " + avail.join(", ")
+
+## Check that the active Pith compiler version satisfies a manifest's
+## `[package].pith` version requirement (empty requirement always passes).
+pub fn check_toolchain_version(current_version: String, requirement: String) -> Bool!:
+    req := requirement.trim()
+    if req.len() == 0:
+        return true
+    cur := parse_semver(current_version)!
+    return satisfies_range(cur, req)
+
+test "semver enforces SemVer 2.0.0 strictness and compares versions":
+    v1 := parse_semver("v1.2.3")!
+    v2 := parse_semver("1.2.4")!
+    pre := parse_semver("1.2.3-rc.1")!
+    pre2 := parse_semver("1.2.3-rc.2")!
+    assert_eq(format_semver(v1), "1.2.3")
+    assert_eq(compare_semver(v1, v2), -1)
+    assert_eq(compare_semver(pre, v1), -1)
+    assert_eq(compare_semver(pre, pre2), -1)
+    assert(parse_semver("not-a-version").is_err)
+    assert(parse_semver("01.2.3").is_err)
+    assert(parse_semver("1.02.3").is_err)
+    assert(parse_semver("1.2.3-01").is_err)
+    assert(parse_semver("1.2.3-bad/char").is_err)
+    assert(parse_version_range("^1-alpha").is_err)
+
+test "version ranges support caret, tilde, comparators, wildcards, and bare minimums":
+    assert(satisfies_range(parse_semver("1.2.3")!, "^1.2.0")!)
+    assert(not satisfies_range(parse_semver("2.0.0")!, "^1.2.0")!)
+    assert(satisfies_range(parse_semver("0.2.5")!, "^0.2.3")!)
+    assert(not satisfies_range(parse_semver("0.3.0")!, "^0.2.3")!)
+    assert(satisfies_range(parse_semver("1.2.9")!, "~1.2.3")!)
+    assert(not satisfies_range(parse_semver("1.3.0")!, "~1.2.3")!)
+    assert(satisfies_range(parse_semver("1.5.0")!, ">=1.2.0, <2.0.0")!)
+    assert(not satisfies_range(parse_semver("1.1.9")!, ">=1.2.0, <2.0.0")!)
+    assert(satisfies_range(parse_semver("1.9.0")!, "1.*")!)
+    assert(satisfies_range(parse_semver("1.3.0")!, "1.2.0")!)
+    assert(not satisfies_range(parse_semver("1.2.3-alpha.1")!, "^1.0.0")!)
+    assert(satisfies_range(parse_semver("1.2.3-alpha.2")!, ">=1.2.3-alpha.1, <1.3.0")!)
+
+test "MVS picks minimum compatible version across transitive constraints":
+    tags := ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v2.0.0", "notes-non-semver"]
+    picked := select_mvs_version(tags, ["^1.0.0", ">=1.2.0"])!
+    assert_eq(picked, "v1.2.0")
+    picked_exact := select_mvs_version(tags, ["^1.0.0", "=1.3.0"])!
+    assert_eq(picked_exact, "v1.3.0")
+    assert(select_mvs_version(tags, ["^1.0.0", "^2.0.0"]).is_err)
+    assert(check_toolchain_version("0.2.17", ">=0.2.17")!)
+    assert(not check_toolchain_version("0.2.16", ">=0.2.17")!)

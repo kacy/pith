@@ -54,14 +54,24 @@ pub(crate) enum ArgError {
     Raw(String),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_args(args: &[String]) -> Result<Command, ArgError> {
+    parse_args_with_default(args, None)
+}
+
+pub(crate) fn parse_args_with_default(
+    args: &[String],
+    default_file: Option<&str>,
+) -> Result<Command, ArgError> {
     if args.len() < 2 {
         return Err(ArgError::MissingCommand);
     }
 
     match args[1].as_str() {
         "build" => {
-            let (path, output) = file_args("build", &args[2..], true).map_err(ArgError::Usage)?;
+            let (path, output) =
+                file_args_with_default("build", &args[2..], true, default_file)
+                    .map_err(ArgError::Usage)?;
             Ok(Command::Build { path, output })
         }
         "build-ir" => {
@@ -76,15 +86,24 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Command, ArgError> {
             })
         }
         "run" => {
-            let (path, _) = file_args("run", &args[2..], false).map_err(ArgError::Usage)?;
+            let (path, _) = file_args_with_default("run", &args[2..], false, default_file)
+                .map_err(ArgError::Usage)?;
             Ok(Command::Run { path })
         }
-        "test" => parse_test_args(&args[2..]).map(Command::Test),
+        "test" => parse_test_args(&args[2..], default_file).map(Command::Test),
         "check" => {
-            require_file_arg(args, "check")?;
+            let mut forwarded = args[1..].to_vec();
+            let has_file = forwarded.iter().skip(1).any(|a| !a.starts_with('-'));
+            if !has_file {
+                if let Some(root) = default_file {
+                    forwarded.push(root.to_string());
+                } else {
+                    require_file_arg(args, "check")?;
+                }
+            }
             // forward every argument, not just args[2]: `check --json <file>`
             // used to hand "--json" to the frontend as the path.
-            Ok(Command::Frontend(args[1..].to_vec()))
+            Ok(Command::Frontend(forwarded))
         }
         "parse" => {
             require_file_arg(args, "parse")?;
@@ -122,7 +141,7 @@ fn require_file_arg(args: &[String], command: &str) -> Result<(), ArgError> {
 /// labels a `test` block carries, and repeat to name more than one; `--json`
 /// reports one record per result rather than prose. Options may come before or
 /// after the file.
-fn parse_test_args(args: &[String]) -> Result<TestOpts, ArgError> {
+fn parse_test_args(args: &[String], default_file: Option<&str>) -> Result<TestOpts, ArgError> {
     let mut file: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut selected_tags: Vec<String> = Vec::new();
@@ -162,7 +181,9 @@ fn parse_test_args(args: &[String]) -> Result<TestOpts, ArgError> {
         }
     }
 
-    let file = file.ok_or_else(|| ArgError::Usage("test requires a file argument".to_string()))?;
+    let file = file
+        .or_else(|| default_file.map(|s| s.to_string()))
+        .ok_or_else(|| ArgError::Usage("test requires a file argument".to_string()))?;
     Ok(TestOpts {
         file,
         filter,
@@ -186,10 +207,20 @@ pub(crate) fn unexpected_arg(command: &str, arg: &str) -> String {
 /// after the command name are `args`. `-o <path>` is accepted before or after
 /// the file when `takes_output` is set. Anything else returns an error, so a
 /// misspelled option is reported rather than ignored.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn file_args(
     command: &str,
     args: &[String],
     takes_output: bool,
+) -> Result<(String, Option<String>), String> {
+    file_args_with_default(command, args, takes_output, None)
+}
+
+fn file_args_with_default(
+    command: &str,
+    args: &[String],
+    takes_output: bool,
+    default_file: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
     let mut path = None;
     let mut output = None;
@@ -210,7 +241,9 @@ pub(crate) fn file_args(
         path = Some(arg.clone());
         i += 1;
     }
-    let path = path.ok_or_else(|| format!("{} requires a file argument", command))?;
+    let path = path
+        .or_else(|| default_file.map(|s| s.to_string()))
+        .ok_or_else(|| format!("{} requires a file argument", command))?;
     Ok((path, output))
 }
 
@@ -218,16 +251,16 @@ pub(crate) fn print_usage() {
     println!("Usage: pith <command> [args...]");
     println!();
     println!("Commands:");
-    println!("  build <file.pith> [-o <out>]  Compile .pith file to native binary");
+    println!("  build [file.pith] [-o <out>]  Compile .pith file (or package root) to native binary");
     println!("  build-ir <file.ir> <out>  Compile combined IR text to a native binary");
-    println!("  run <file.pith>      Compile and run immediately");
-    println!("  test <file.pith>     Compile and run tests");
+    println!("  run [file.pith]      Compile and run immediately (defaults to pith.toml root)");
+    println!("  test [file.pith]     Compile and run tests (defaults to pith.toml root)");
     println!("      [--filter <substr>] [--tag <name>] [--exclude-tag <name>] [--json]");
-    println!("  check <file.pith>    Type-check without generating code");
+    println!("  check [file.pith]    Type-check without generating code (defaults to pith.toml root)");
     println!("  fmt [args...]      Format source files");
     println!("  lint [args...]     Lint source files");
     println!("  doc [args...]      Generate or search documentation");
-    println!("  package [args...]  Run package-level check/test/lint/doc");
+    println!("  package [args...]  Manage packages (add/remove/lock/update/fetch/vendor/install/deps/inspect/context/check/build/run/test/lint/doc)");
     println!("  new [args...]      Create a new project");
     println!("  lsp                Run the language server over stdio");
     println!("  parse <file.pith>    Parse and display AST");
@@ -237,6 +270,9 @@ pub(crate) fn print_usage() {
     println!();
     println!("Environment:");
     println!("  PITH_HOME         Toolchain root holding std (default: the directory above bin/pith, or the checkout this pith was built in)");
+    println!("  PITH_CACHE_DIR    Global package cache directory (default: ~/.cache/pith/pkg)");
+    println!("  PITH_FROZEN       Set to 1 to enforce locked dependencies and verified hashes");
+    println!("  PITH_OFFLINE      Set to 1 to forbid network operations");
     println!("  PITH_SELF_HOST    Path to self-hosted compiler (default: self-host/pith_main in this checkout)");
     println!("  PITH_IR_DRIVER    Path to the IR driver (default: self-host/ir_driver in this checkout)");
     println!("  PITH_DUMP_IR      Path to dump combined IR text (for debugging)");

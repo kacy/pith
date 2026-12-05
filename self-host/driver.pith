@@ -9,6 +9,7 @@ from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_spec
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
+from package_manifest import LockedPackage, pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
 import std.time as time
 
 # extract directory from a file path.
@@ -115,6 +116,19 @@ mut resolved_module_paths: Map[Int, String] := {}
 mut resolved_module_files: Map[Int, String] := {}
 mut package_dependency_loaded: Map[String, Bool] := {}
 mut package_dependency_roots: Map[String, String] := {}
+mut driver_cwd: String := ""
+mut root_package_dir: String := ""
+mut root_has_v1_lock := false
+mut package_id_by_abs_dir: Map[String, String] := {}
+mut package_dir_by_id: Map[String, String] := {}
+mut package_abs_dir_by_id: Map[String, String] := {}
+mut package_dep_id_by_owner: Map[String, String] := {}
+mut package_missing_cache_hint: Map[String, String] := {}
+mut package_overrides_by_name: Map[String, String] := {}
+mut package_root_file_by_dir: Map[String, String] := {}
+mut package_unlocked_seq := 0
+mut walk_config_files: List[String] := []
+mut walk_config_contents: List[String] := []
 
 # in-memory replacements for on-disk sources. a tool holding unsaved
 # editor buffers points the front end at them here; a path with no
@@ -221,6 +235,18 @@ pub struct DriverSnapshot:
     pub module_files: Map[Int, String]
     pub dependency_loaded: Map[String, Bool]
     pub dependency_roots: Map[String, String]
+    pub root_pkg_dir: String
+    pub has_v1_lock: Bool
+    pub cwd: String
+    pub id_by_abs_dir: Map[String, String]
+    pub dir_by_id: Map[String, String]
+    pub abs_dir_by_id: Map[String, String]
+    pub dep_id_by_owner: Map[String, String]
+    pub missing_cache_hint: Map[String, String]
+    pub overrides_by_name: Map[String, String]
+    pub root_file_by_dir: Map[String, String]
+    pub config_files: List[String]
+    pub config_contents: List[String]
     pub range_starts: List[Int]
     pub range_ends: List[Int]
     pub range_files: List[String]
@@ -242,6 +268,18 @@ pub fn take_driver_snapshot() -> DriverSnapshot:
         module_files: resolved_module_files.copy(),
         dependency_loaded: package_dependency_loaded.copy(),
         dependency_roots: package_dependency_roots.copy(),
+        root_pkg_dir: root_package_dir,
+        has_v1_lock: root_has_v1_lock,
+        cwd: driver_cwd,
+        id_by_abs_dir: package_id_by_abs_dir.copy(),
+        dir_by_id: package_dir_by_id.copy(),
+        abs_dir_by_id: package_abs_dir_by_id.copy(),
+        dep_id_by_owner: package_dep_id_by_owner.copy(),
+        missing_cache_hint: package_missing_cache_hint.copy(),
+        overrides_by_name: package_overrides_by_name.copy(),
+        root_file_by_dir: package_root_file_by_dir.copy(),
+        config_files: walk_config_files.copy(),
+        config_contents: walk_config_contents.copy(),
         range_starts: module_range_starts.copy(),
         range_ends: module_range_ends.copy(),
         range_files: module_range_files.copy(),
@@ -265,6 +303,18 @@ pub fn restore_driver_snapshot(s: DriverSnapshot):
     resolved_module_files = s.module_files.copy()
     package_dependency_loaded = s.dependency_loaded.copy()
     package_dependency_roots = s.dependency_roots.copy()
+    root_package_dir = s.root_pkg_dir
+    root_has_v1_lock = s.has_v1_lock
+    driver_cwd = s.cwd
+    package_id_by_abs_dir = s.id_by_abs_dir.copy()
+    package_dir_by_id = s.dir_by_id.copy()
+    package_abs_dir_by_id = s.abs_dir_by_id.copy()
+    package_dep_id_by_owner = s.dep_id_by_owner.copy()
+    package_missing_cache_hint = s.missing_cache_hint.copy()
+    package_overrides_by_name = s.overrides_by_name.copy()
+    package_root_file_by_dir = s.root_file_by_dir.copy()
+    walk_config_files = s.config_files.copy()
+    walk_config_contents = s.config_contents.copy()
     module_range_starts = s.range_starts.copy()
     module_range_ends = s.range_ends.copy()
     module_range_files = s.range_files.copy()
@@ -277,13 +327,26 @@ pub fn restore_driver_snapshot(s: DriverSnapshot):
     import_respellings = s.respellings.copy()
     reset_import_timings()
 
+fn dr_config_snapshot_value(path: String) -> String:
+    if not file_exists(path):
+        return "__MISSING__"
+    return read_file(path).unwrap_or("__UNREADABLE__")
+
+fn dr_record_config_file(path: String):
+    for existing in walk_config_files:
+        if existing == path:
+            return
+    walk_config_files.push(path)
+    walk_config_contents.push(dr_config_snapshot_value(path))
+
 # true when walking the closure again would read exactly what the
-# recorded walk read: every import edge resolves to the same file and
-# every file's content, read through the overlays as always, is the same.
-# a file that vanished, a new file that shadows a dependency, an edited
-# module and an edited overlay all answer false. the entry file's own
-# imports are the caller's to compare; this covers what the walk did.
+# recorded walk read: every consulted manifest/lockfile is unchanged,
+# every import edge resolves to the same file and every file's content,
+# read through the overlays as always, is the same.
 pub fn walk_is_unchanged(s: DriverSnapshot) -> Bool:
+    for cfg, i in s.config_files:
+        if dr_config_snapshot_value(cfg) != s.config_contents[i]:
+            return false
     for mod_path, i in s.edge_paths:
         if dr_resolve_module_file(mod_path, s.edge_sources[i]) != s.edge_files[i]:
             return false
@@ -346,50 +409,84 @@ pub fn node_range_for_file(file: String) -> (Int, Int):
 
 ## join a child path onto a base directory (empty/`.` base returns `child`).
 pub fn join_path(base: String, child: String) -> String:
-    if child.len() == 0:
-        return base
-    if child.starts_with("/"):
-        return child
-    if base == "" or base == ".":
-        return child
-    return base + "/" + child
+    return pm_join_path(base, child)
 
 fn dr_join_path(base: String, child: String) -> String:
-    return join_path(base, child)
+    return pm_join_path(base, child)
 
 fn dr_manifest_path(package_root: String) -> String:
-    return join_path(package_root, "pith.toml")
+    return pm_join_path(package_root, "pith.toml")
 
 fn dr_lock_path(package_root: String) -> String:
-    return join_path(package_root, "pith.lock")
+    return pm_join_path(package_root, "pith.lock")
 
-fn dr_strip_quotes(value: String) -> String:
-    trimmed := value.trim()
-    if trimmed.len() >= 2 and trimmed[0] == "\"" and trimmed[trimmed.len() - 1] == "\"":
-        return trimmed.substring(1, trimmed.len() - 1)
-    return trimmed
+fn dr_abs_path(raw: String) -> String:
+    if driver_cwd.len() == 0:
+        driver_cwd = os_getcwd()
+    return pm_abs_path_with_cwd(raw, driver_cwd)
 
-## read the unquoted value from a `key = "..."` line in pith.toml, or "".
-pub fn manifest_value_for_key(line: String, key: String) -> String:
-    trimmed := line.trim()
-    prefix := key + " "
-    if not trimmed.starts_with(prefix):
-        return ""
-    eq := trimmed.index_of("=")
-    if eq < 0:
-        return ""
-    return dr_strip_quotes(trimmed.substring(eq + 1, trimmed.len()))
-
-fn dr_value_for_key(line: String, key: String) -> String:
-    return manifest_value_for_key(line, key)
-
-fn dr_find_package_root(source_path: String) -> String:
+## locate the nearest directory at or above `source_path` containing `pith.toml`,
+## walking past `.` via the current working directory if needed.
+pub fn dr_find_package_root(source_path: String) -> String:
     mut dir := get_directory(source_path)
     mut depth := 0
     while depth < 20:
-        manifest := dr_manifest_path(dir)
-        if file_exists(manifest):
+        if file_exists(dr_manifest_path(dir)):
             return dir
+        parent := get_directory(dir)
+        if parent == dir:
+            if dir == ".":
+                cwd := if driver_cwd.len() > 0: driver_cwd else: os_getcwd()
+                if cwd != "" and cwd != ".":
+                    cwd_parent := get_directory(cwd)
+                    if cwd_parent != cwd:
+                        dir = cwd_parent
+                        depth += 1
+                        continue
+            break
+        dir = parent
+        depth += 1
+    return ""
+
+fn dr_root_file_for_package(package_root: String) -> String:
+    norm := pm_normalize_path(package_root)
+    if package_root_file_by_dir.contains_key(norm):
+        return package_root_file_by_dir[norm]
+    manifest_path := dr_manifest_path(norm)
+    mut resolved := pm_join_path(norm, "lib.pith")
+    if file_exists(manifest_path):
+        dr_record_config_file(manifest_path)
+        parsed := pm_read_manifest(manifest_path)
+        if not parsed.is_err and parsed.ok.meta.root.len() > 0 and pm_safe_rel_path(parsed.ok.meta.root):
+            resolved = pm_join_path(norm, parsed.ok.meta.root)
+    package_root_file_by_dir.insert(norm, resolved)
+    return resolved
+
+fn dr_dependency_key(package_root: String, dep_name: String) -> String:
+    return package_root + "|" + dep_name
+
+fn dr_register_package_node(pkg_id: String, pkg_dir: String):
+    norm := pm_normalize_path(pkg_dir)
+    abs_dir := dr_abs_path(norm)
+    package_dir_by_id.insert(pkg_id, norm)
+    package_abs_dir_by_id.insert(pkg_id, abs_dir)
+    package_id_by_abs_dir.insert(abs_dir, pkg_id)
+
+fn dr_next_unlocked_pkg_id(dep_name: String) -> String:
+    base := dep_name + "@path"
+    if not package_dir_by_id.contains_key(base):
+        return base
+    package_unlocked_seq += 1
+    return dep_name + "@path" + package_unlocked_seq.to_string()
+
+fn dr_find_owner_package_id(source_path: String) -> String:
+    if package_id_by_abs_dir.len() == 0:
+        return ""
+    mut dir := dr_abs_path(get_directory(source_path))
+    mut depth := 0
+    while depth < 24:
+        if package_id_by_abs_dir.contains_key(dir):
+            return package_id_by_abs_dir[dir]
         parent := get_directory(dir)
         if parent == dir:
             break
@@ -397,91 +494,167 @@ fn dr_find_package_root(source_path: String) -> String:
         depth += 1
     return ""
 
-fn dr_root_file_for_package(package_root: String) -> String:
-    manifest_path := dr_manifest_path(package_root)
-    if not file_exists(manifest_path):
-        return dr_join_path(package_root, "lib.pith")
-    manifest := read_file(manifest_path).unwrap_or("")
-    for line in manifest.split("\n"):
-        root := dr_value_for_key(line, "root")
-        if root.len() > 0:
-            return dr_join_path(package_root, root)
-    return dr_join_path(package_root, "lib.pith")
+fn dr_canonical_module_path(mod_path: String, file_path: String) -> String:
+    if mod_path.starts_with("std.") or mod_path == "std":
+        return mod_path
+    target_pkg_id := dr_find_owner_package_id(file_path)
+    if target_pkg_id.len() == 0:
+        return mod_path
+    prefix := pm_canonical_module_prefix(target_pkg_id)
+    pkg_dir := package_dir_by_id.get_default(target_pkg_id, "")
+    pkg_abs_dir := package_abs_dir_by_id.get_default(target_pkg_id, "")
+    file_abs := dr_abs_path(file_path)
+    if pkg_dir.len() > 0:
+        root_file_abs := dr_abs_path(dr_root_file_for_package(pkg_dir))
+        if file_abs == root_file_abs:
+            return prefix
+    if pkg_abs_dir.len() > 0 and file_abs.starts_with(pkg_abs_dir + "/"):
+        mut rel := file_abs.substring(pkg_abs_dir.len() + 1, file_abs.len())
+        if rel.ends_with(".pith"):
+            rel = rel.substring(0, rel.len() - 5)
+        if rel.len() > 0:
+            return prefix + "." + rel.replace("/", ".")
+    return prefix + "." + mod_path
 
-fn dr_extract_braced_path(value: String) -> String:
-    path_pos := value.index_of("path")
-    if path_pos < 0:
-        return ""
-    rest := value.substring(path_pos + 4, value.len())
-    eq := rest.index_of("=")
-    if eq < 0:
-        return ""
-    after := rest.substring(eq + 1, rest.len()).trim()
-    if after.len() == 0:
-        return ""
-    if after[0] == "\"":
-        mut end := 1
-        while end < after.len():
-            if after[end] == "\"":
-                return after.substring(1, end)
-            end += 1
-        return ""
-    mut end := 0
-    while end < after.len():
-        if after[end] == "," or after[end] == chr(125):
-            break
-        end += 1
-    return after.substring(0, end).trim()
+fn dr_register_locked_edge(owner_id: String, owner_label: String, owner_dir: String, dep_alias: String, target_id: String):
+    if package_overrides_by_name.contains_key(dep_alias):
+        ov_dir := package_overrides_by_name[dep_alias]
+        ov_abs := dr_abs_path(ov_dir)
+        # If the lockfile already resolved this edge to the exact same directory,
+        # keep target_id so its locked transitive deps remain wired up.
+        locked_abs := package_abs_dir_by_id.get_default(target_id, "")
+        if locked_abs == ov_abs and target_id.len() > 0:
+            package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, target_id)
+            if owner_dir.len() > 0:
+                package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), ov_dir)
+            return
+        # Guard against an override pointing at itself
+        if owner_dir.len() == 0 or dr_abs_path(owner_dir) != ov_abs:
+            ov_id := dep_alias + "@override"
+            dr_register_package_node(ov_id, ov_dir)
+            package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, ov_id)
+            if owner_dir.len() > 0:
+                package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), ov_dir)
+            return
 
-## extract the dependency path from either a quoted string or `{ path = "..." }`.
-pub fn manifest_dependency_path(value: String) -> String:
-    trimmed := value.trim()
-    if trimmed.len() == 0:
-        return ""
-    if trimmed[0] == "\"":
-        return dr_strip_quotes(trimmed)
-    if trimmed[0] == chr(123):
-        return dr_extract_braced_path(trimmed)
-    return ""
+    package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, target_id)
+    tdir := package_dir_by_id.get_default(target_id, "")
+    if tdir.len() > 0 and owner_dir.len() > 0:
+        package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), tdir)
+    if tdir.len() > 0 and not dir_exists(tdir):
+        req_by := if owner_label.len() > 0: " required by '" + owner_label + "'" else: ""
+        package_missing_cache_hint.insert(owner_id + "|" + dep_alias, "dependency '" + dep_alias + "' (" + target_id + ")" + req_by + " is not fetched at '" + tdir + "'; run 'pith package fetch'")
 
-fn dr_dependency_path_value(value: String) -> String:
-    return manifest_dependency_path(value)
-
-fn dr_dependency_key(package_root: String, dep_name: String) -> String:
-    return package_root + "|" + dep_name
-
-fn dr_load_dependency_file(package_root: String, path: String):
-    if not file_exists(path):
+fn dr_load_root_package_graph(source_path: String):
+    root_dir := dr_find_package_root(source_path)
+    if root_dir.len() == 0:
         return
-    manifest := read_file(path).unwrap_or("")
-    mut in_dependencies := false
-    for line in manifest.split("\n"):
-        trimmed := line.trim()
-        if trimmed.len() == 0 or trimmed.starts_with("#"):
-            continue
-        if trimmed.starts_with("[") and trimmed.ends_with("]"):
-            in_dependencies = trimmed == "[dependencies]"
-            continue
-        if in_dependencies:
-            if let kv = trimmed.split_once("="):
-                dep_name := kv.0.trim()
-                dep_path := dr_dependency_path_value(kv.1)
-                if dep_name.len() > 0 and dep_path.len() > 0:
-                    key := dr_dependency_key(package_root, dep_name)
-                    root := dr_join_path(package_root, dep_path)
-                    package_dependency_roots.insert(key, root)
+    root_package_dir = pm_normalize_path(root_dir)
+    package_id_by_abs_dir.insert(dr_abs_path(root_package_dir), "")
+
+    manifest_path := dr_manifest_path(root_package_dir)
+    dr_record_config_file(manifest_path)
+    mut declared_root_deps: List[String] := []
+    if file_exists(manifest_path):
+        parsed_m := pm_read_manifest(manifest_path)
+        if not parsed_m.is_err:
+            for dep in parsed_m.ok.deps:
+                declared_root_deps.push(dep.name)
+            for ov in parsed_m.ok.overrides:
+                if ov.path.len() > 0:
+                    ov_dir := pm_normalize_path(pm_join_path(root_package_dir, ov.path))
+                    package_overrides_by_name.insert(ov.name, ov_dir)
+
+    lock_path := dr_lock_path(root_package_dir)
+    dr_record_config_file(lock_path)
+    if not file_exists(lock_path):
+        return
+    parsed_lock := pm_read_lockfile(lock_path)
+    if parsed_lock.is_err or parsed_lock.ok.lock_version != 1:
+        return
+    lock := parsed_lock.ok
+
+    root_has_v1_lock = true
+    for pkg in lock.packages:
+        dir := pm_resolve_locked_package_dir(root_package_dir, pkg)
+        if dir.len() > 0:
+            dr_register_package_node(pkg.id, dir)
+
+    for dep_alias in lock.root_deps.keys():
+        dr_register_locked_edge("", "", root_package_dir, dep_alias, lock.root_deps[dep_alias])
+
+    for dep_name in declared_root_deps:
+        if not lock.root_deps.contains_key(dep_name):
+            package_missing_cache_hint.insert("|" + dep_name, "dependency '" + dep_name + "' is in pith.toml but missing from pith.lock; run 'pith package lock'")
+
+    for pkg in lock.packages:
+        owner_dir := package_dir_by_id.get_default(pkg.id, "")
+        for dep_alias in pkg.deps.keys():
+            dr_register_locked_edge(pkg.id, pkg.name, owner_dir, dep_alias, pkg.deps[dep_alias])
+
+    package_dependency_loaded.insert(root_package_dir, true)
 
 fn dr_load_package_dependencies(package_root: String):
     if package_root == "":
         return
-    if package_dependency_loaded.contains_key(package_root):
+    norm_root := pm_normalize_path(package_root)
+    if package_dependency_loaded.contains_key(norm_root):
         return
-    package_dependency_loaded.insert(package_root, true)
-    lock_path := dr_lock_path(package_root)
+    package_dependency_loaded.insert(norm_root, true)
+    norm_abs := dr_abs_path(norm_root)
+    if not package_id_by_abs_dir.contains_key(norm_abs):
+        package_id_by_abs_dir.insert(norm_abs, "")
+
+    # Load local [overrides] from package manifest if present
+    manifest_path := dr_manifest_path(norm_root)
+    dr_record_config_file(manifest_path)
+    mut local_overrides: Map[String, String] := {}
+    if file_exists(manifest_path):
+        parsed_ov := pm_read_manifest(manifest_path)
+        if not parsed_ov.is_err:
+            for ov in parsed_ov.ok.overrides:
+                if ov.path.len() > 0:
+                    local_overrides.insert(ov.name, pm_normalize_path(pm_join_path(norm_root, ov.path)))
+
+    lock_path := dr_lock_path(norm_root)
+    dr_record_config_file(lock_path)
     if file_exists(lock_path):
-        dr_load_dependency_file(package_root, lock_path)
+        parsed_lock := pm_read_lockfile(lock_path)
+        if not parsed_lock.is_err:
+            lock := parsed_lock.ok
+            for pkg in lock.packages:
+                dir := pm_resolve_locked_package_dir(norm_root, pkg)
+                if dir.len() > 0:
+                    dr_register_package_node(pkg.id, dir)
+            for dep_name in lock.root_deps.keys():
+                if local_overrides.contains_key(dep_name):
+                    package_dependency_roots.insert(dr_dependency_key(norm_root, dep_name), local_overrides[dep_name])
+                else:
+                    target_id := lock.root_deps[dep_name]
+                    dir := package_dir_by_id.get_default(target_id, "")
+                    if dir.len() > 0:
+                        package_dependency_roots.insert(dr_dependency_key(norm_root, dep_name), dir)
+            return
+
+    if not file_exists(manifest_path):
         return
-    dr_load_dependency_file(package_root, dr_manifest_path(package_root))
+    parsed_m := pm_read_manifest(manifest_path)
+    if parsed_m.is_err:
+        return
+    for dep in parsed_m.ok.deps:
+        if local_overrides.contains_key(dep.name):
+            ov_dir := local_overrides[dep.name]
+            package_dependency_roots.insert(dr_dependency_key(norm_root, dep.name), ov_dir)
+            if not package_id_by_abs_dir.contains_key(dr_abs_path(ov_dir)):
+                dr_register_package_node(dr_next_unlocked_pkg_id(dep.name), ov_dir)
+        elif dep.path.len() > 0:
+            dep_dir := pm_normalize_path(pm_join_path(norm_root, dep.path))
+            package_dependency_roots.insert(dr_dependency_key(norm_root, dep.name), dep_dir)
+            if not package_id_by_abs_dir.contains_key(dr_abs_path(dep_dir)):
+                dr_register_package_node(dr_next_unlocked_pkg_id(dep.name), dep_dir)
+        elif dep.git.len() > 0 or dep.url.len() > 0:
+            owner_id := package_id_by_abs_dir.get_default(norm_abs, "")
+            package_missing_cache_hint.insert(owner_id + "|" + dep.name, "remote dependency '" + dep.name + "' is not locked yet; run 'pith package lock' or 'pith package fetch'")
 
 fn dr_first_module_segment(mod_path: String) -> String:
     dot := mod_path.index_of(".")
@@ -490,12 +663,42 @@ fn dr_first_module_segment(mod_path: String) -> String:
     return mod_path.substring(0, dot)
 
 fn dr_dependency_root_for(source_path: String, dep_name: String) -> String:
+    if root_has_v1_lock:
+        owner_id := dr_find_owner_package_id(source_path)
+        key := owner_id + "|" + dep_name
+        if package_dep_id_by_owner.contains_key(key):
+            target_id := package_dep_id_by_owner[key]
+            return package_dir_by_id.get_default(target_id, "")
+        # Un-locked local [overrides] package may declare its own path deps
+        if owner_id.ends_with("@override"):
+            ov_dir := package_dir_by_id.get_default(owner_id, "")
+            if ov_dir.len() > 0:
+                dr_load_package_dependencies(ov_dir)
+                return package_dependency_roots.get_default(dr_dependency_key(ov_dir, dep_name), "")
+        return ""
+
+    if package_overrides_by_name.contains_key(dep_name):
+        ov_dir := package_overrides_by_name[dep_name]
+        if dr_abs_path(get_directory(source_path)) != dr_abs_path(ov_dir):
+            if not package_id_by_abs_dir.contains_key(dr_abs_path(ov_dir)):
+                dr_register_package_node(dep_name + "@override", ov_dir)
+            return ov_dir
+
     package_root := dr_find_package_root(source_path)
     if package_root == "":
         return ""
-    dr_load_package_dependencies(package_root)
-    key := dr_dependency_key(package_root, dep_name)
+    norm_root := pm_normalize_path(package_root)
+    dr_load_package_dependencies(norm_root)
+    key := dr_dependency_key(norm_root, dep_name)
     return package_dependency_roots.get_default(key, "")
+
+fn dr_missing_dep_hint(mod_path: String, source_path: String) -> String:
+    dep_name := dr_first_module_segment(mod_path)
+    owner_id := dr_find_owner_package_id(source_path)
+    key := owner_id + "|" + dep_name
+    if package_missing_cache_hint.contains_key(key):
+        return package_missing_cache_hint[key]
+    return ""
 
 fn dr_dependency_module_file(mod_path: String, source_path: String) -> String:
     dep_name := dr_first_module_segment(mod_path)
@@ -503,9 +706,9 @@ fn dr_dependency_module_file(mod_path: String, source_path: String) -> String:
     if dep_root == "":
         return ""
     if mod_path == dep_name:
-        return dr_root_file_for_package(dep_root)
+        return pm_normalize_path(dr_root_file_for_package(dep_root))
     rest := mod_path.substring(dep_name.len() + 1, mod_path.len())
-    return dr_join_path(dep_root, dots_to_slashes(rest) + ".pith")
+    return pm_normalize_path(dr_join_path(dep_root, dots_to_slashes(rest) + ".pith"))
 
 fn dr_local_module_file(mod_path: String, source_path: String) -> String:
     rel_path := dots_to_slashes(mod_path)
@@ -528,7 +731,7 @@ fn dr_resolve_module_file(mod_path: String, source_path: String) -> String:
         return dr_std_module_file(mod_path, source_path)
 
     local_file := dr_local_module_file(mod_path, source_path)
-    if file_exists(local_file):
+    if dr_source_exists(local_file):
         return local_file
 
     dep_file := dr_dependency_module_file(mod_path, source_path)
@@ -551,8 +754,9 @@ pub fn package_root_file(package_root: String) -> String:
 # package_root and cached until init_driver: pith.lock wins outright when
 # it exists, and pith.toml is consulted only in its absence.
 pub fn package_dependency_root(package_root: String, dep_name: String) -> String:
-    dr_load_package_dependencies(package_root)
-    key := dr_dependency_key(package_root, dep_name)
+    norm_root := pm_normalize_path(package_root)
+    dr_load_package_dependencies(norm_root)
+    key := dr_dependency_key(norm_root, dep_name)
     return package_dependency_roots.get_default(key, "")
 
 # the names of every dependency this package declares, as they appear on
@@ -561,9 +765,10 @@ pub fn package_dependency_root(package_root: String, dep_name: String) -> String
 # path is silently absent. the order is the dependency map's iteration
 # order, not manifest order — sort it if you are printing.
 pub fn package_dependency_names(package_root: String) -> List[String]:
-    dr_load_package_dependencies(package_root)
+    norm_root := pm_normalize_path(package_root)
+    dr_load_package_dependencies(norm_root)
     mut names: List[String] := []
-    prefix := package_root + "|"
+    prefix := norm_root + "|"
     for key in package_dependency_roots.keys():
         if let rest = key.strip_prefix(prefix):
             names.push(rest)
@@ -657,29 +862,36 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         # `import fs` (should be `std.fs`) checked clean and emitted
         # nothing. report it here as a proper diagnostic instead.
         if not dr_source_exists(file_path):
-            driver_parse_diagnostics = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, lines[position], cols[position], "check the module path; standard modules are imported as std.<name>")]
+            mut hint := dr_missing_dep_hint(mod_path, source_path)
+            if hint.len() == 0:
+                hint = "check the module path; standard modules are imported as std.<name>"
+            driver_parse_diagnostics = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, lines[position], cols[position], hint)]
             return roots
         walk_edge_paths.push(mod_path)
         walk_edge_sources.push(source_path)
         walk_edge_files.push(file_path)
-        if first_import_spellings.contains_key(file_path):
-            if first_import_spellings[file_path] != mod_path:
-                import_respellings.insert(import_respelling_key(source_path, mod_path), first_import_spellings[file_path])
+        visit_key := dr_abs_path(file_path)
+        mut canon_path := mod_path
+        if first_import_spellings.contains_key(visit_key):
+            canon_path = first_import_spellings[visit_key]
         else:
-            first_import_spellings.insert(file_path, mod_path)
+            canon_path = dr_canonical_module_path(mod_path, file_path)
+            first_import_spellings.insert(visit_key, canon_path)
+        if canon_path != mod_path:
+            import_respellings.insert(import_respelling_key(source_path, mod_path), canon_path)
         # check for import cycles before skipping already-visited files:
         # a file still in files_being_checked is currently on the active DFS
         # stack, so reaching it again means a circular dependency.
-        if files_being_checked.contains_key(file_path):
+        if files_being_checked.contains_key(visit_key):
             mut cycle_msg := "import cycle detected: " + file_path
             for checking_path in files_being_checked.keys():
                 cycle_msg = cycle_msg + " -> " + checking_path
             driver_parse_diagnostics = [Diagnostic("error", "E235", cycle_msg, source_path, lines[position], cols[position], "break the circular import by extracting shared declarations into a separate module")]
             return roots
-        if visited_files.contains_key(file_path):
+        if visited_files.contains_key(visit_key):
             continue
-        files_being_checked.insert(file_path, true)
-        visited_files.insert(file_path, true)
+        files_being_checked.insert(visit_key, true)
+        visited_files.insert(visit_key, true)
         read_started := time.mono_nanos()
         content := dr_read_source(file_path) catch:
             driver_parse_diagnostics = [unreadable_source_diagnostic(file_path)]
@@ -701,19 +913,19 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
             driver_parse_diagnostics = parser_diagnostics()
             return roots
         record_module_node_range(range_start, node_count(), file_path)
-        resolved_module_paths.insert(mod_root, mod_path)
+        resolved_module_paths.insert(mod_root, canon_path)
         resolved_module_files.insert(mod_root, file_path)
         sub_roots := resolve_imports(mod_root, file_path)!
         if driver_parse_diagnostics.len() > 0:
             return roots
-        files_being_checked.remove(file_path)
+        files_being_checked.remove(visit_key)
         roots.extend(sub_roots)
         roots.push(mod_root)
     return roots
 
 # mark a path as visited (call before resolve_imports for the main file).
 pub fn mark_visited(path: String):
-    visited_files.insert(path, true)
+    visited_files.insert(dr_abs_path(path), true)
 
 # initialize driver state for import resolution.
 # sets up stdlib root and resets the visited and checking maps.
@@ -731,6 +943,7 @@ pub fn begin_driver(source_path: String):
         cached_stdlib_root = dr_find_stdlib_root(source_path)
         stdlib_root_known = true
     stdlib_root_directory = cached_stdlib_root
+    driver_cwd = os_getcwd()
     visited_files.clear()
     files_being_checked.clear()
     driver_parse_diagnostics.clear()
@@ -738,6 +951,18 @@ pub fn begin_driver(source_path: String):
     resolved_module_files.clear()
     package_dependency_loaded.clear()
     package_dependency_roots.clear()
+    root_package_dir = ""
+    root_has_v1_lock = false
+    package_id_by_abs_dir.clear()
+    package_dir_by_id.clear()
+    package_abs_dir_by_id.clear()
+    package_dep_id_by_owner.clear()
+    package_missing_cache_hint.clear()
+    package_overrides_by_name.clear()
+    package_root_file_by_dir.clear()
+    package_unlocked_seq = 0
+    walk_config_files.clear()
+    walk_config_contents.clear()
     reset_import_timings()
     module_range_starts.clear()
     module_range_ends.clear()
@@ -749,8 +974,10 @@ pub fn begin_driver(source_path: String):
     walk_edge_files.clear()
     walk_read_files.clear()
     walk_contents.clear()
-    files_being_checked.insert(source_path, true)
-    mark_visited(source_path)
+    dr_load_root_package_graph(source_path)
+    entry_abs := dr_abs_path(source_path)
+    files_being_checked.insert(entry_abs, true)
+    visited_files.insert(entry_abs, true)
 
 # attribute the arena slice [start, end) to the entry file. the slice
 # has to come after every range recorded by the walk, because

@@ -1,9 +1,9 @@
-# package_manifest.pith — pith.toml manifest and pith.lock parser/writer
+# package_manifest.pith — pith.toml and pith.lock reader and path helpers
 #
-# Shared between the compiler import driver (ir_driver) and the package
-# manager CLI (pith_main). Uses only compiler builtins so ir_driver stays
-# small and avoids pulling networking or archive stdlib modules into the
-# bootstrap seed.
+# Shared between the compiler import driver (ir_driver) and the package CLI
+# (pith_main). Kept read-only and free of stdlib imports so ir_driver and its
+# bootstrap seed stay small; editing, validation, and lockfile writing live in
+# package_manifest_edit.pith.
 
 ## Package metadata parsed from the `[package]` table of `pith.toml`.
 pub struct PackageMetadata:
@@ -41,6 +41,7 @@ pub struct LockedPackage:
     pub source_kind: String
     pub source: String
     pub rev: String
+    pub git_ref: String
     pub subdir: String
     pub hash: String
     pub deps: Map[String, String]
@@ -74,7 +75,7 @@ pub fn pm_normalize_path(raw: String) -> String:
             continue
         if part == "..":
             if stack.len() > 0 and stack[stack.len() - 1] != "..":
-                stack = stack.slice(0, stack.len() - 1)
+                _dropped := stack.pop()
             elif not is_abs:
                 stack.push("..")
         else:
@@ -88,22 +89,37 @@ pub fn pm_normalize_path(raw: String) -> String:
         return "."
     return joined
 
-## Resolve a path to a normalized absolute path using the current directory.
-pub fn pm_abs_path(raw: String) -> String:
+## Resolve `raw` against a pre-fetched `cwd` without invoking `os_getcwd()`.
+pub fn pm_abs_path_with_cwd(raw: String, cwd: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
-    cwd := os_getcwd()
     if cwd.len() == 0:
         return pm_normalize_path(raw)
     return pm_normalize_path(pm_join_path(cwd, raw))
 
-## Return true if `value` is a safe single path segment (no `/`, `..`, etc.).
-pub fn pm_safe_segment(value: String) -> Bool:
-    if value.len() == 0 or value == "." or value == "..":
+## Resolve a path to a normalized absolute path using the current directory.
+pub fn pm_abs_path(raw: String) -> String:
+    if raw.starts_with("/"):
+        return pm_normalize_path(raw)
+    return pm_abs_path_with_cwd(raw, os_getcwd())
+
+## Return true if `text` contains any ASCII control character (< 0x20 or 0x7f).
+pub fn pm_has_control_char(text: String) -> Bool:
+    for ch in text:
+        code := ord(ch)
+        if code < 32 or code == 127:
+            return true
+    return false
+
+## Return true if `rel` is a non-empty relative path contained inside a root
+## directory (no leading `/`, no `\`, no `.`/`..`/`//`, no control chars).
+pub fn pm_safe_rel_path(rel: String) -> Bool:
+    if rel.len() == 0 or rel.starts_with("/") or rel.ends_with("/") or rel.contains("//") or rel.contains("\\") or pm_has_control_char(rel):
         return false
-    allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-    for ch in value:
-        if not allowed.contains(ch):
+    if rel.len() >= 2 and rel[1] == ":":
+        return false
+    for part in rel.split("/"):
+        if part == "" or part == "." or part == "..":
             return false
     return true
 
@@ -111,12 +127,7 @@ pub fn pm_safe_segment(value: String) -> Bool:
 pub fn pm_safe_subdir(subdir: String) -> Bool:
     if subdir.len() == 0:
         return true
-    if subdir.starts_with("/") or subdir.contains("\\"):
-        return false
-    for part in subdir.split("/"):
-        if part == "" or part == "." or part == "..":
-            return false
-    return true
+    return pm_safe_rel_path(subdir)
 
 ## Return true if `hash` is a valid `sha256-<64 hex chars>` content digest.
 pub fn pm_is_valid_sha256_hash(hash: String) -> Bool:
@@ -133,27 +144,43 @@ pub fn pm_is_valid_sha256_hash(hash: String) -> Bool:
 
 ## Sanitize a package identifier into a filesystem-safe directory name.
 pub fn pm_sanitize_id_segment(pkg_id: String) -> String:
-    mut out := ""
+    mut parts: List[String] := []
     allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@"
     for ch in pkg_id:
         if allowed.contains(ch):
-            out = out + ch
+            parts.push(ch)
         else:
-            out = out + "_"
+            parts.push("_")
+    out := parts.join("")
     if out.len() == 0 or out == "." or out == "..":
         return "pkg"
     return out
 
-## Convert a canonical package ID into a valid Pith module prefix (`pkg__...`).
+fn pm_hex_byte(code: Int) -> String:
+    digits := "0123456789abcdef"
+    hi := (code / 16) % 16
+    lo := code % 16
+    return digits[hi] + digits[lo]
+
+## Injectively encode a canonical package ID into a valid Pith module prefix
+## (`pkg__...`). Distinct package IDs (e.g. `foo-bar@1.0` vs `foo_bar@1.0`)
+## always produce distinct module prefixes.
 pub fn pm_canonical_module_prefix(pkg_id: String) -> String:
-    mut out := "pkg__"
-    allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    mut parts: List[String] := ["pkg__"]
     for ch in pkg_id:
-        if allowed.contains(ch):
-            out = out + ch
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9"):
+            parts.push(ch)
+        elif ch == "_":
+            parts.push("__")
+        elif ch == "-":
+            parts.push("_h")
+        elif ch == ".":
+            parts.push("_d")
+        elif ch == "@":
+            parts.push("_a")
         else:
-            out = out + "_"
-    return out
+            parts.push("_x" + pm_hex_byte(ord(ch)))
+    return parts.join("")
 
 ## Return the global package cache root directory.
 pub fn pm_global_cache_dir() -> String:
@@ -179,7 +206,7 @@ pub fn pm_vendor_dir_for_id(root_dir: String, pkg_id: String) -> String:
     return pm_normalize_path(pm_join_path(root_dir, ".pith/vendor/" + pm_sanitize_id_segment(pkg_id)))
 
 ## Resolve the on-disk directory for a locked package relative to `root_dir`.
-## Checks `.pith/vendor/<id>` first, then live local path or global cache.
+## Prefers `.pith/vendor/<id>`, then live local path or global cache.
 pub fn pm_resolve_locked_package_dir(root_dir: String, pkg: LockedPackage) -> String:
     vendored := pm_vendor_dir_for_id(root_dir, pkg.id)
     if dir_exists(vendored):
@@ -190,206 +217,24 @@ pub fn pm_resolve_locked_package_dir(root_dir: String, pkg: LockedPackage) -> St
         return pm_cache_dir_for_hash(pkg.hash)
     return ""
 
-## Return a new list with `items` sorted in ascending lexicographic order.
-pub fn pm_sort_strings(items: List[String]) -> List[String]:
-    mut out := items.copy()
-    mut i := 1
-    while i < out.len():
-        key := out[i]
-        mut j := i - 1
-        while j >= 0 and out[j] > key:
-            out[j + 1] = out[j]
-            j -= 1
-        out[j + 1] = key
-        i += 1
-    return out
-
 ## Return an empty `DependencySpec` with only `name` populated.
 pub fn pm_empty_dep_spec(name: String) -> DependencySpec:
     return DependencySpec(name, "", "", "", "", "", "", "", "", "")
 
-## Return the source kind (`"path"`, `"git"`, `"url"`, or `""`) of a spec.
-pub fn pm_dep_source_kind(spec: DependencySpec) -> String:
-    if spec.path.len() > 0:
-        return "path"
-    if spec.git.len() > 0:
-        return "git"
-    if spec.url.len() > 0:
-        return "url"
-    return ""
-
-## Validate that a `DependencySpec` specifies exactly one coherent source.
-pub fn pm_validate_dep_spec(spec: DependencySpec) -> Bool!:
-    if not pm_safe_segment(spec.name) or spec.name.starts_with("-") or spec.name.starts_with("."):
-        fail "invalid dependency name '" + spec.name + "'"
-    mut sources := 0
-    if spec.path.len() > 0:
-        sources += 1
-    if spec.git.len() > 0:
-        sources += 1
-    if spec.url.len() > 0:
-        sources += 1
-    if sources == 0:
-        fail "dependency '" + spec.name + "' must specify one of 'path', 'git', or 'url'"
-    if sources > 1:
-        fail "dependency '" + spec.name + "' cannot combine multiple sources (path/git/url)"
-    if not pm_safe_subdir(spec.subdir):
-        fail "dependency '" + spec.name + "' has invalid subdir '" + spec.subdir + "'"
-    if spec.git.len() > 0:
-        mut selectors := 0
-        if spec.tag.len() > 0:
-            selectors += 1
-        if spec.rev.len() > 0:
-            selectors += 1
-        if spec.branch.len() > 0:
-            selectors += 1
-        if spec.version.len() > 0:
-            selectors += 1
-        if selectors > 1:
-            fail "git dependency '" + spec.name + "' can specify at most one of tag, rev, branch, or version"
-    if spec.path.len() > 0:
-        if spec.tag.len() > 0 or spec.rev.len() > 0 or spec.branch.len() > 0 or spec.version.len() > 0:
-            fail "path dependency '" + spec.name + "' cannot use tag, rev, branch, or version"
-    if spec.url.len() > 0:
-        if spec.tag.len() > 0 or spec.rev.len() > 0 or spec.branch.len() > 0 or spec.version.len() > 0:
-            fail "url dependency '" + spec.name + "' cannot use tag, rev, branch, or version"
-    if spec.hash.len() > 0 and not pm_is_valid_sha256_hash(spec.hash):
-        fail "dependency '" + spec.name + "' has invalid hash '" + spec.hash + "' (expected sha256-<64 hex chars>)"
-    return true
-
 # ---------------------------------------------------------------
-# Quote-aware TOML tokenization helpers
+# Quote-aware TOML scanning & parsing helpers
 # ---------------------------------------------------------------
 
-fn pm_strip_comment(line: String) -> String:
-    mut in_double := false
-    mut in_single := false
-    mut escaped := false
-    mut i := 0
-    while i < line.len():
-        ch := line[i]
-        if escaped:
-            escaped = false
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\":
-                escaped = true
-            elif ch == "\"":
-                in_double = false
-        elif in_single:
-            if ch == "'":
-                in_single = false
-        else:
-            if ch == "\"":
-                in_double = true
-            elif ch == "'":
-                in_single = true
-            elif ch == "#":
-                return line.substring(0, i).trim()
-        i += 1
-    return line.trim()
-
-fn pm_find_unquoted_eq(text: String) -> Int:
-    mut in_double := false
-    mut in_single := false
-    mut escaped := false
-    mut i := 0
-    while i < text.len():
-        ch := text[i]
-        if escaped:
-            escaped = false
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\":
-                escaped = true
-            elif ch == "\"":
-                in_double = false
-        elif in_single:
-            if ch == "'":
-                in_single = false
-        else:
-            if ch == "\"":
-                in_double = true
-            elif ch == "'":
-                in_single = true
-            elif ch == "=":
-                return i
-        i += 1
-    return -1
-
-fn pm_unescape_toml_string(raw: String) -> String!:
-    trimmed := raw.trim()
-    if trimmed.len() == 0:
-        return ""
-    if trimmed[0] == "'":
-        if trimmed.len() < 2 or trimmed[trimmed.len() - 1] != "'":
-            fail "unterminated single-quoted string in TOML"
-        return trimmed.substring(1, trimmed.len() - 1)
-    if trimmed[0] == "\"":
-        if trimmed.len() < 2 or trimmed[trimmed.len() - 1] != "\"":
-            fail "unterminated string in TOML"
-        inner := trimmed.substring(1, trimmed.len() - 1)
-        mut out := ""
-        mut i := 0
-        while i < inner.len():
-            ch := inner[i]
-            if ch == "\\" and i + 1 < inner.len():
-                next := inner[i + 1]
-                if next == "\"":
-                    out = out + "\""
-                elif next == "\\":
-                    out = out + "\\"
-                elif next == "n":
-                    out = out + "\n"
-                elif next == "t":
-                    out = out + "\t"
-                elif next == "r":
-                    out = out + "\r"
-                else:
-                    out = out + next
-                i += 2
-                continue
-            out = out + ch
-            i += 1
-        return out
-    return trimmed
-
-## Escape a string as a TOML basic string literal `"..."`.
-pub fn pm_toml_quote(value: String) -> String:
-    mut out := "\""
-    for ch in value:
-        if ch == "\\":
-            out = out + "\\\\"
-        elif ch == "\"":
-            out = out + "\\\""
-        elif ch == "\n":
-            out = out + "\\n"
-        elif ch == "\t":
-            out = out + "\\t"
-        elif ch == "\r":
-            out = out + "\\r"
-        else:
-            out = out + ch
-    return out + "\""
-
-fn pm_unquote_key(raw: String) -> String!:
-    trimmed := raw.trim()
-    if trimmed.len() >= 2 and (trimmed[0] == "\"" or trimmed[0] == "'"):
-        return pm_unescape_toml_string(trimmed)
-    return trimmed
-
-fn pm_split_inline_pairs(inner: String) -> List[String]!:
-    mut parts: List[String] := []
+## Find the index of the first unquoted occurrence of `target` in `text` at or
+## after `start` (at bracket/brace nesting depth 0 when `respect_depth` is true).
+pub fn pm_find_unquoted_char(text: String, target: String, start: Int, respect_depth: Bool) -> Int:
     mut in_double := false
     mut in_single := false
     mut escaped := false
     mut depth := 0
-    mut start := 0
-    mut i := 0
-    while i < inner.len():
-        ch := inner[i]
+    mut i := start
+    while i < text.len():
+        ch := text[i]
         if escaped:
             escaped = false
             i += 1
@@ -408,71 +253,165 @@ fn pm_split_inline_pairs(inner: String) -> List[String]!:
                 in_double = true
             elif ch == "'":
                 in_single = true
-            elif code == 123 or ch == "[":
+            elif respect_depth and (code == 123 or ch == "["):
                 depth += 1
-            elif code == 125 or ch == "]":
+            elif respect_depth and (code == 125 or ch == "]"):
                 depth -= 1
-            elif ch == "," and depth == 0:
-                piece := inner.substring(start, i).trim()
-                if piece.len() > 0:
-                    parts.push(piece)
-                start = i + 1
+            elif ch == target and (not respect_depth or depth == 0):
+                return i
         i += 1
-    if in_double or in_single:
-        fail "unterminated string in TOML inline table"
-    tail := inner.substring(start, inner.len()).trim()
-    if tail.len() > 0:
-        parts.push(tail)
+    return -1
+
+## Strip a `# ...` comment outside quotes and trim surrounding whitespace.
+pub fn pm_strip_comment(line: String) -> String:
+    pos := pm_find_unquoted_char(line, "#", 0, false)
+    if pos >= 0:
+        return line.substring(0, pos).trim()
+    return line.trim()
+
+## Parse a quoted TOML string literal (`"..."` or `'...'`). Rejects unquoted
+## values, unterminated quotes, and trailing tokens after the closing quote.
+pub fn pm_parse_toml_string(raw: String) -> String!:
+    trimmed := raw.trim()
+    if trimmed.len() < 2:
+        fail "expected quoted TOML string, got '" + trimmed + "'"
+    if trimmed[0] == "'":
+        close := trimmed.index_of("'")
+        # verify the closing single quote is the final character
+        mut end := 1
+        while end < trimmed.len() and trimmed[end] != "'":
+            end += 1
+        if end != trimmed.len() - 1 or close != 0:
+            fail "invalid single-quoted TOML string: " + trimmed
+        return trimmed.substring(1, end)
+    if trimmed[0] == "\"":
+        mut end := 1
+        mut escaped := false
+        while end < trimmed.len():
+            ch := trimmed[end]
+            if escaped:
+                escaped = false
+                end += 1
+                continue
+            if ch == "\\":
+                escaped = true
+                end += 1
+                continue
+            if ch == "\"":
+                break
+            end += 1
+        if end != trimmed.len() - 1:
+            fail "invalid double-quoted TOML string: " + trimmed
+        inner := trimmed.substring(1, end)
+        if not inner.contains("\\"):
+            return inner
+        mut parts: List[String] := []
+        mut seg_start := 0
+        mut i := 0
+        while i < inner.len():
+            if inner[i] == "\\" and i + 1 < inner.len():
+                if i > seg_start:
+                    parts.push(inner.substring(seg_start, i))
+                next := inner[i + 1]
+                if next == "\"":
+                    parts.push("\"")
+                elif next == "\\":
+                    parts.push("\\")
+                elif next == "n":
+                    parts.push("\n")
+                elif next == "t":
+                    parts.push("\t")
+                elif next == "r":
+                    parts.push("\r")
+                else:
+                    fail "unsupported escape '\\" + next + "' in TOML string"
+                i += 2
+                seg_start = i
+                continue
+            i += 1
+        if seg_start < inner.len():
+            parts.push(inner.substring(seg_start, inner.len()))
+        return parts.join("")
+    fail "expected quoted TOML string, got '" + trimmed + "'"
+
+## Unquote a bare or quoted TOML key.
+pub fn pm_unquote_key(raw: String) -> String!:
+    trimmed := raw.trim()
+    if trimmed.len() == 0:
+        fail "empty TOML key"
+    if trimmed[0] == "\"" or trimmed[0] == "'":
+        return pm_parse_toml_string(trimmed)
+    return trimmed
+
+fn pm_split_inline_pairs(inner: String) -> List[String]!:
+    mut parts: List[String] := []
+    mut start := 0
+    while start <= inner.len():
+        comma := pm_find_unquoted_char(inner, ",", start, true)
+        if comma < 0:
+            tail := inner.substring(start, inner.len()).trim()
+            if tail.len() > 0:
+                parts.push(tail)
+            break
+        piece := inner.substring(start, comma).trim()
+        if piece.len() > 0:
+            parts.push(piece)
+        start = comma + 1
     return parts
 
 fn pm_parse_inline_table(raw: String) -> Map[String, String]!:
     trimmed := raw.trim()
     if trimmed.len() < 2 or ord(trimmed[0]) != 123 or ord(trimmed[trimmed.len() - 1]) != 125:
-        fail "expected inline table in TOML"
+        fail "expected inline table in TOML: " + trimmed
     inner := trimmed.substring(1, trimmed.len() - 1).trim()
     mut fields: Map[String, String] := {}
     if inner.len() == 0:
         return fields
     for entry in pm_split_inline_pairs(inner)!:
-        eq := pm_find_unquoted_eq(entry)
+        eq := pm_find_unquoted_char(entry, "=", 0, false)
         if eq < 0:
             fail "invalid inline table entry: " + entry
         k := pm_unquote_key(entry.substring(0, eq))!
-        v := pm_unescape_toml_string(entry.substring(eq + 1, entry.len()))!
+        v := pm_parse_toml_string(entry.substring(eq + 1, entry.len()))!
         fields.insert(k, v)
     return fields
 
 fn pm_apply_dep_field(spec: DependencySpec, key: String, val: String) -> DependencySpec!:
+    mut out := spec
     if key == "path":
-        return DependencySpec(spec.name, val, spec.git, spec.tag, spec.rev, spec.branch, spec.version, spec.subdir, spec.url, spec.hash)
-    if key == "git":
-        return DependencySpec(spec.name, spec.path, val, spec.tag, spec.rev, spec.branch, spec.version, spec.subdir, spec.url, spec.hash)
-    if key == "tag":
-        return DependencySpec(spec.name, spec.path, spec.git, val, spec.rev, spec.branch, spec.version, spec.subdir, spec.url, spec.hash)
-    if key == "rev":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, val, spec.branch, spec.version, spec.subdir, spec.url, spec.hash)
-    if key == "branch":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, spec.rev, val, spec.version, spec.subdir, spec.url, spec.hash)
-    if key == "version":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, spec.rev, spec.branch, val, spec.subdir, spec.url, spec.hash)
-    if key == "subdir":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, spec.rev, spec.branch, spec.version, val, spec.url, spec.hash)
-    if key == "url":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, spec.rev, spec.branch, spec.version, spec.subdir, val, spec.hash)
-    if key == "hash":
-        return DependencySpec(spec.name, spec.path, spec.git, spec.tag, spec.rev, spec.branch, spec.version, spec.subdir, spec.url, val)
-    fail "unknown dependency field '" + key + "' for '" + spec.name + "'"
+        out.path = val
+    elif key == "git":
+        out.git = val
+    elif key == "tag":
+        out.tag = val
+    elif key == "rev":
+        out.rev = val
+    elif key == "branch":
+        out.branch = val
+    elif key == "version":
+        out.version = val
+    elif key == "subdir":
+        out.subdir = val
+    elif key == "url":
+        out.url = val
+    elif key == "hash":
+        out.hash = val
+    else:
+        fail "unknown dependency field '" + key + "' for '" + spec.name + "'"
+    return out
 
 fn pm_parse_dep_entry(name: String, raw_val: String) -> DependencySpec!:
     trimmed := raw_val.trim()
-    mut spec := pm_empty_dep_spec(name)
     if trimmed.len() == 0:
         fail "empty dependency specification for '" + name + "'"
     if trimmed[0] == "\"" or trimmed[0] == "'":
-        p := pm_unescape_toml_string(trimmed)!
-        return DependencySpec(name, p, "", "", "", "", "", "", "", "")
+        p := pm_parse_toml_string(trimmed)!
+        mut spec := pm_empty_dep_spec(name)
+        spec.path = p
+        return spec
     if ord(trimmed[0]) == 123:
         fields := pm_parse_inline_table(trimmed)!
+        mut spec := pm_empty_dep_spec(name)
         for key in fields.keys():
             spec = pm_apply_dep_field(spec, key, fields[key])!
         return spec
@@ -486,8 +425,15 @@ fn pm_find_dep_index(list: List[DependencySpec], name: String) -> Int:
         i += 1
     return -1
 
+fn pm_upsert_dep_list(list: List[DependencySpec], spec: DependencySpec):
+    idx := pm_find_dep_index(list, spec.name)
+    if idx >= 0:
+        list[idx] = spec
+    else:
+        list.push(spec)
+
 ## Parse a `pith.toml` manifest string into structured metadata, dependencies,
-## and overrides.
+## and overrides. Rejects malformed TOML lines and unsafe `[package].root` paths.
 pub fn pm_parse_manifest(text: String) -> PackageManifest!:
     mut pkg_name := ""
     mut pkg_version := ""
@@ -499,12 +445,22 @@ pub fn pm_parse_manifest(text: String) -> PackageManifest!:
     mut overrides: List[DependencySpec] := []
     mut section := ""
     mut sub_name := ""
+    mut line_no := 0
 
     for raw_line in text.split("\n"):
+        line_no += 1
         line := pm_strip_comment(raw_line)
         if line.len() == 0:
             continue
-        if line.starts_with("[") and line.ends_with("]") and not line.starts_with("[["):
+        if line.starts_with("[["):
+            if not line.ends_with("]]"):
+                fail "malformed array-of-tables header at line " + line_no.to_string()
+            section = "other"
+            sub_name = ""
+            continue
+        if line.starts_with("["):
+            if not line.ends_with("]"):
+                fail "unclosed table header at line " + line_no.to_string()
             header := line.substring(1, line.len() - 1).trim()
             sub_name = ""
             if header == "package" or header == "dependencies" or header == "overrides":
@@ -523,14 +479,14 @@ pub fn pm_parse_manifest(text: String) -> PackageManifest!:
                 section = "other"
             continue
 
-        eq := pm_find_unquoted_eq(line)
+        eq := pm_find_unquoted_char(line, "=", 0, false)
         if eq < 0:
-            continue
+            fail "malformed TOML line " + line_no.to_string() + ": " + line
         key := pm_unquote_key(line.substring(0, eq))!
         raw_val := line.substring(eq + 1, line.len()).trim()
 
         if section == "package" or section == "":
-            val := pm_unescape_toml_string(raw_val)!
+            val := pm_parse_toml_string(raw_val)!
             if key == "name":
                 pkg_name = val
             elif key == "version":
@@ -538,32 +494,24 @@ pub fn pm_parse_manifest(text: String) -> PackageManifest!:
             elif key == "description":
                 pkg_desc = val
             elif key == "root":
+                if not pm_safe_rel_path(val):
+                    fail "invalid [package].root path '" + val + "' (must be a safe relative path inside the package)"
                 pkg_root = val
             elif key == "license":
                 pkg_license = val
             elif key == "pith":
                 pkg_pith_req = val
         elif section == "dependencies":
-            spec := pm_parse_dep_entry(key, raw_val)!
-            idx := pm_find_dep_index(deps, key)
-            if idx >= 0:
-                deps[idx] = spec
-            else:
-                deps.push(spec)
+            pm_upsert_dep_list(deps, pm_parse_dep_entry(key, raw_val)!)
         elif section == "overrides":
-            spec := pm_parse_dep_entry(key, raw_val)!
-            idx := pm_find_dep_index(overrides, key)
-            if idx >= 0:
-                overrides[idx] = spec
-            else:
-                overrides.push(spec)
+            pm_upsert_dep_list(overrides, pm_parse_dep_entry(key, raw_val)!)
         elif section == "dependencies_sub" and sub_name.len() > 0:
-            val := pm_unescape_toml_string(raw_val)!
+            val := pm_parse_toml_string(raw_val)!
             idx := pm_find_dep_index(deps, sub_name)
             if idx >= 0:
                 deps[idx] = pm_apply_dep_field(deps[idx], key, val)!
         elif section == "overrides_sub" and sub_name.len() > 0:
-            val := pm_unescape_toml_string(raw_val)!
+            val := pm_parse_toml_string(raw_val)!
             idx := pm_find_dep_index(overrides, sub_name)
             if idx >= 0:
                 overrides[idx] = pm_apply_dep_field(overrides[idx], key, val)!
@@ -574,121 +522,13 @@ pub fn pm_parse_manifest(text: String) -> PackageManifest!:
 ## Parse a `pith.toml` file from disk.
 pub fn pm_read_manifest(path: String) -> PackageManifest!:
     text := read_file(path)!
-    return pm_parse_manifest(text)
-
-## Format one `DependencySpec` as a TOML `[dependencies]` entry line.
-pub fn pm_format_dep_line(spec: DependencySpec) -> String:
-    mut parts: List[String] := []
-    if spec.path.len() > 0:
-        parts.push("path = " + pm_toml_quote(spec.path))
-    if spec.git.len() > 0:
-        parts.push("git = " + pm_toml_quote(spec.git))
-    if spec.version.len() > 0:
-        parts.push("version = " + pm_toml_quote(spec.version))
-    if spec.tag.len() > 0:
-        parts.push("tag = " + pm_toml_quote(spec.tag))
-    if spec.rev.len() > 0:
-        parts.push("rev = " + pm_toml_quote(spec.rev))
-    if spec.branch.len() > 0:
-        parts.push("branch = " + pm_toml_quote(spec.branch))
-    if spec.url.len() > 0:
-        parts.push("url = " + pm_toml_quote(spec.url))
-    if spec.subdir.len() > 0:
-        parts.push("subdir = " + pm_toml_quote(spec.subdir))
-    if spec.hash.len() > 0:
-        parts.push("hash = " + pm_toml_quote(spec.hash))
-    return spec.name + " = " + chr(123) + " " + parts.join(", ") + " " + chr(125)
-
-## Insert or replace a dependency entry under `[dependencies]` in `pith.toml`
-## text, preserving existing comments and other sections.
-pub fn pm_upsert_manifest_dep(text: String, spec: DependencySpec) -> String:
-    dep_line := pm_format_dep_line(spec)
-    lines := text.split("\n")
-    mut out: List[String] := []
-    mut in_deps := false
-    mut saw_deps := false
-    mut replaced := false
-    mut i := 0
-    while i < lines.len():
-        raw := lines[i]
-        trimmed := pm_strip_comment(raw)
-        if trimmed.starts_with("[") and trimmed.ends_with("]"):
-            if in_deps and not replaced:
-                out.push(dep_line)
-                replaced = true
-            in_deps = trimmed == "[dependencies]"
-            if in_deps:
-                saw_deps = true
-            out.push(raw)
-            i += 1
-            continue
-        if in_deps and trimmed.len() > 0:
-            eq := pm_find_unquoted_eq(trimmed)
-            if eq > 0:
-                k := trimmed.substring(0, eq).trim()
-                if k == spec.name:
-                    out.push(dep_line)
-                    replaced = true
-                    i += 1
-                    continue
-        out.push(raw)
-        i += 1
-
-    if in_deps and not replaced:
-        if out.len() > 0 and out[out.len() - 1] == "":
-            out[out.len() - 1] = dep_line
-            out.push("")
-        else:
-            out.push(dep_line)
-        replaced = true
-
-    if not saw_deps:
-        if out.len() > 0 and out[out.len() - 1].trim().len() > 0:
-            out.push("")
-        out.push("[dependencies]")
-        out.push(dep_line)
-
-    mut res := out.join("\n")
-    if not res.ends_with("\n"):
-        res = res + "\n"
-    return res
-
-## Remove a named dependency entry from `[dependencies]` (or
-## `[dependencies.<name>]`) in `pith.toml` text. Returns `(new_text, removed)`.
-pub fn pm_remove_manifest_dep(text: String, dep_name: String) -> (String, Bool):
-    lines := text.split("\n")
-    mut out: List[String] := []
-    mut in_deps := false
-    mut skipping_sub := false
-    mut removed := false
-    for raw in lines:
-        trimmed := pm_strip_comment(raw)
-        if trimmed.starts_with("[") and trimmed.ends_with("]"):
-            header := trimmed.substring(1, trimmed.len() - 1).trim()
-            if header == "dependencies." + dep_name:
-                skipping_sub = true
-                in_deps = false
-                removed = true
-                continue
-            skipping_sub = false
-            in_deps = header == "dependencies"
-            out.push(raw)
-            continue
-        if skipping_sub:
-            continue
-        if in_deps and trimmed.len() > 0:
-            eq := pm_find_unquoted_eq(trimmed)
-            if eq > 0 and trimmed.substring(0, eq).trim() == dep_name:
-                removed = true
-                continue
-        out.push(raw)
-    mut res := out.join("\n")
-    if res.len() > 0 and not res.ends_with("\n"):
-        res = res + "\n"
-    return (res, removed)
+    res := pm_parse_manifest(text)
+    if res.is_err:
+        fail path + ": " + res.err
+    return res.ok
 
 # ---------------------------------------------------------------
-# Lockfile v1 + legacy v0 parser and serializer
+# Lockfile v1 + legacy v0 reader
 # ---------------------------------------------------------------
 
 fn pm_parse_lock_source(raw: String) -> (String, String):
@@ -700,18 +540,11 @@ fn pm_parse_lock_source(raw: String) -> (String, String):
         return ("url", rest)
     return ("path", raw)
 
-fn pm_format_lock_source(kind: String, source: String) -> String:
-    if kind == "git":
-        return "git+" + source
-    if kind == "url":
-        return "url+" + source
-    return "path:" + source
-
-fn pm_parse_v0_lockfile(text: String) -> Lockfile!:
+fn pm_parse_v0_lockfile(lines: List[String]) -> Lockfile!:
     mut root_deps: Map[String, String] := {}
     mut packages: List[LockedPackage] := []
     mut in_deps := false
-    for raw_line in text.split("\n"):
+    for raw_line in lines:
         line := pm_strip_comment(raw_line)
         if line.len() == 0:
             continue
@@ -719,11 +552,13 @@ fn pm_parse_v0_lockfile(text: String) -> Lockfile!:
             in_deps = line == "[dependencies]"
             continue
         if in_deps:
-            eq := pm_find_unquoted_eq(line)
+            eq := pm_find_unquoted_char(line, "=", 0, false)
             if eq < 0:
                 continue
             dep_name := pm_unquote_key(line.substring(0, eq))!
             raw_val := line.substring(eq + 1, line.len()).trim()
+            if raw_val.len() == 0:
+                continue
             mut dep_path := ""
             mut dep_version := "0.0.0"
             if ord(raw_val[0]) == 123:
@@ -731,61 +566,82 @@ fn pm_parse_v0_lockfile(text: String) -> Lockfile!:
                 dep_path = fields.get_default("path", "")
                 dep_version = fields.get_default("version", "0.0.0")
             else:
-                dep_path = pm_unescape_toml_string(raw_val)!
+                dep_path = pm_parse_toml_string(raw_val)!
             if dep_name.len() > 0 and dep_path.len() > 0:
                 pkg_id := dep_name + "@" + dep_version
                 root_deps.insert(dep_name, pkg_id)
                 mut empty_deps: Map[String, String] := {}
-                packages.push(LockedPackage(pkg_id, dep_name, dep_version, "path", dep_path, "", "", "", empty_deps))
+                packages.push(LockedPackage(pkg_id, dep_name, dep_version, "path", dep_path, "", "", "", "", empty_deps))
     return Lockfile(0, root_deps, packages)
 
-## Parse a `pith.lock` file string (supports both `lock_version = 1` and
-## legacy v0 `[dependencies]` lockfiles).
+fn pm_empty_locked_pkg() -> LockedPackage:
+    mut empty_deps: Map[String, String] := {}
+    return LockedPackage("", "", "", "path", "", "", "", "", "", empty_deps)
+
+fn pm_apply_lock_pkg_field(pkg: LockedPackage, key: String, raw_val: String) -> LockedPackage!:
+    mut out := pkg
+    if key == "deps" and raw_val.len() > 0 and ord(raw_val[0]) == 123:
+        out.deps = pm_parse_inline_table(raw_val)!
+        return out
+    val := pm_parse_toml_string(raw_val)!
+    if key == "id":
+        out.id = val
+    elif key == "name":
+        out.name = val
+    elif key == "version":
+        out.version = val
+    elif key == "source":
+        parsed := pm_parse_lock_source(val)
+        out.source_kind = parsed.0
+        out.source = parsed.1
+    elif key == "rev":
+        out.rev = val
+    elif key == "ref":
+        out.git_ref = val
+    elif key == "subdir":
+        if not pm_safe_subdir(val):
+            fail "invalid locked subdir '" + val + "'"
+        out.subdir = val
+    elif key == "hash":
+        out.hash = val
+    return out
+
+## Parse a `pith.lock` file string (supports `lock_version = 1` and legacy v0
+## `[dependencies]` lockfiles; rejects future unsupported lock versions).
 pub fn pm_parse_lockfile(text: String) -> Lockfile!:
+    lines := text.split("\n")
     mut is_v1 := false
-    for raw_line in text.split("\n"):
+    for raw_line in lines:
         line := pm_strip_comment(raw_line)
         if line.starts_with("lock_version") or line == "[[package]]" or line == "[root]":
             is_v1 = true
             break
     if not is_v1:
-        return pm_parse_v0_lockfile(text)
+        return pm_parse_v0_lockfile(lines)
 
     mut lock_version := 1
     mut root_deps: Map[String, String] := {}
     mut packages: List[LockedPackage] := []
     mut section := ""
-    mut cur_id := ""
-    mut cur_name := ""
-    mut cur_version := ""
-    mut cur_kind := ""
-    mut cur_source := ""
-    mut cur_rev := ""
-    mut cur_subdir := ""
-    mut cur_hash := ""
-    mut cur_deps: Map[String, String] := {}
+    mut cur := pm_empty_locked_pkg()
     mut has_pkg := false
+    mut line_no := 0
 
-    for raw_line in text.split("\n"):
+    for raw_line in lines:
+        line_no += 1
         line := pm_strip_comment(raw_line)
         if line.len() == 0:
             continue
         if line == "[[package]]":
             if has_pkg:
-                packages.push(LockedPackage(cur_id, cur_name, cur_version, cur_kind, cur_source, cur_rev, cur_subdir, cur_hash, cur_deps))
+                packages.push(cur)
             has_pkg = true
-            cur_id = ""
-            cur_name = ""
-            cur_version = ""
-            cur_kind = "path"
-            cur_source = ""
-            cur_rev = ""
-            cur_subdir = ""
-            cur_hash = ""
-            cur_deps = {}
+            cur = pm_empty_locked_pkg()
             section = "package"
             continue
-        if line.starts_with("[") and line.ends_with("]"):
+        if line.starts_with("["):
+            if not line.ends_with("]"):
+                fail "unclosed header in pith.lock at line " + line_no.to_string()
             header := line.substring(1, line.len() - 1).trim()
             if header == "root" or header == "root.deps":
                 section = "root"
@@ -795,152 +651,59 @@ pub fn pm_parse_lockfile(text: String) -> Lockfile!:
                 section = "other"
             continue
 
-        eq := pm_find_unquoted_eq(line)
+        eq := pm_find_unquoted_char(line, "=", 0, false)
         if eq < 0:
-            continue
+            fail "malformed line in pith.lock at line " + line_no.to_string()
         key := pm_unquote_key(line.substring(0, eq))!
         raw_val := line.substring(eq + 1, line.len()).trim()
 
         if section == "":
             if key == "lock_version":
-                lock_version = parse_int(raw_val) catch 1
+                lock_version = parse_int(raw_val) catch:
+                    fail "invalid lock_version '" + raw_val + "' in pith.lock"
+                if lock_version != 1:
+                    fail "unsupported pith.lock version " + lock_version.to_string() + " (this compiler supports lock_version = 1; upgrade pith)"
         elif section == "root":
-            val := pm_unescape_toml_string(raw_val)!
-            root_deps.insert(key, val)
+            root_deps.insert(key, pm_parse_toml_string(raw_val)!)
         elif section == "package":
-            if key == "deps" and raw_val.len() > 0 and ord(raw_val[0]) == 123:
-                cur_deps = pm_parse_inline_table(raw_val)!
-            else:
-                val := pm_unescape_toml_string(raw_val)!
-                if key == "id":
-                    cur_id = val
-                elif key == "name":
-                    cur_name = val
-                elif key == "version":
-                    cur_version = val
-                elif key == "source":
-                    parsed := pm_parse_lock_source(val)
-                    cur_kind = parsed.0
-                    cur_source = parsed.1
-                elif key == "rev":
-                    cur_rev = val
-                elif key == "subdir":
-                    cur_subdir = val
-                elif key == "hash":
-                    cur_hash = val
+            cur = pm_apply_lock_pkg_field(cur, key, raw_val)!
         elif section == "package.deps":
-            val := pm_unescape_toml_string(raw_val)!
-            cur_deps.insert(key, val)
+            cur.deps.insert(key, pm_parse_toml_string(raw_val)!)
 
     if has_pkg:
-        packages.push(LockedPackage(cur_id, cur_name, cur_version, cur_kind, cur_source, cur_rev, cur_subdir, cur_hash, cur_deps))
+        packages.push(cur)
 
     return Lockfile(lock_version, root_deps, packages)
 
 ## Read and parse a `pith.lock` file from disk.
 pub fn pm_read_lockfile(path: String) -> Lockfile!:
     text := read_file(path)!
-    return pm_parse_lockfile(text)
+    res := pm_parse_lockfile(text)
+    if res.is_err:
+        fail path + ": " + res.err
+    return res.ok
 
-## Serialize a `Lockfile` into deterministic `lock_version = 1` TOML text.
-pub fn pm_format_lockfile(lock: Lockfile) -> String:
-    nl := "\n"
-    mut out := "# generated by pith package lock — do not edit by hand" + nl
-    out = out + "lock_version = 1" + nl + nl
-    out = out + "[root]" + nl
-    for dep_name in pm_sort_strings(lock.root_deps.keys()):
-        out = out + dep_name + " = " + pm_toml_quote(lock.root_deps[dep_name]) + nl
-
-    # sort packages deterministically by id
-    mut by_id: Map[String, LockedPackage] := {}
-    mut ids: List[String] := []
-    for pkg in lock.packages:
-        by_id.insert(pkg.id, pkg)
-        ids.push(pkg.id)
-
-    for id in pm_sort_strings(ids):
-        pkg := by_id[id]
-        out = out + nl + "[[package]]" + nl
-        out = out + "id = " + pm_toml_quote(pkg.id) + nl
-        out = out + "name = " + pm_toml_quote(pkg.name) + nl
-        out = out + "version = " + pm_toml_quote(pkg.version) + nl
-        out = out + "source = " + pm_toml_quote(pm_format_lock_source(pkg.source_kind, pkg.source)) + nl
-        if pkg.rev.len() > 0:
-            out = out + "rev = " + pm_toml_quote(pkg.rev) + nl
-        if pkg.subdir.len() > 0:
-            out = out + "subdir = " + pm_toml_quote(pkg.subdir) + nl
-        if pkg.hash.len() > 0:
-            out = out + "hash = " + pm_toml_quote(pkg.hash) + nl
-        if pkg.deps.len() > 0:
-            out = out + "[package.deps]" + nl
-            for k in pm_sort_strings(pkg.deps.keys()):
-                out = out + k + " = " + pm_toml_quote(pkg.deps[k]) + nl
-    return out
-
-test "manifest parses path, git, url, overrides, and comments":
+test "manifest rejects traversal root, malformed lines, and parses all dep types":
     nl := "\n"
     ob := chr(123)
     cb := chr(125)
     toml := "[package]" + nl + "name = \"demo\" # comment" + nl + "version = \"0.2.0\"" + nl + "root = \"src/main.pith\"" + nl + "pith = \">=0.2.17\"" + nl + nl + "[dependencies]" + nl + "local = \"../local\"" + nl + "net = " + ob + " git = \"https://example.com/net.git\", version = \"^1.2.0\", subdir = \"pkg\" " + cb + nl + "tar = " + ob + " url = \"https://example.com/tar.tar.gz\", hash = \"sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" " + cb + nl + nl + "[overrides]" + nl + "net = " + ob + " path = \"../my-net\" " + cb + nl
     m := pm_parse_manifest(toml)!
     assert_eq(m.meta.name, "demo")
-    assert_eq(m.meta.version, "0.2.0")
     assert_eq(m.meta.root, "src/main.pith")
-    assert_eq(m.meta.pith_req, ">=0.2.17")
     assert_eq(m.deps.len(), 3)
-    assert_eq(m.deps[0].path, "../local")
-    assert_eq(m.deps[1].git, "https://example.com/net.git")
-    assert_eq(m.deps[1].version, "^1.2.0")
-    assert_eq(m.deps[1].subdir, "pkg")
-    assert_eq(m.deps[2].url, "https://example.com/tar.tar.gz")
-    assert(pm_validate_dep_spec(m.deps[0])!)
-    assert(pm_validate_dep_spec(m.deps[1])!)
-    assert(pm_validate_dep_spec(m.deps[2])!)
     assert_eq(m.overrides.len(), 1)
-    assert_eq(m.overrides[0].path, "../my-net")
+    assert(pm_parse_manifest("[package]\nroot = \"../../etc/passwd\"\n").is_err)
+    assert(pm_parse_manifest("[package]\nroot = \"/abs.pith\"\n").is_err)
+    assert(pm_parse_manifest("[package\nname = \"x\"\n").is_err)
+    assert(pm_parse_manifest("[package]\ngarbage line without equals\n").is_err)
+    assert(pm_parse_manifest("[package]\nname = unquoted\n").is_err)
 
-test "lockfile v1 round-trips deterministically and v0 parses":
-    mut root_deps: Map[String, String] := {}
-    root_deps.insert("b", "b@1.0.0")
-    root_deps.insert("a", "a@0.1.0")
-    mut a_deps: Map[String, String] := {}
-    a_deps.insert("b", "b@1.0.0")
-    mut empty_deps: Map[String, String] := {}
-    pkgs := [
-        LockedPackage("b@1.0.0", "b", "1.0.0", "git", "https://example.com/b.git", "deadbeef", "sub", "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", empty_deps),
-        LockedPackage("a@0.1.0", "a", "0.1.0", "path", "../a", "", "", "", a_deps),
-    ]
-    text := pm_format_lockfile(Lockfile(1, root_deps, pkgs))
-    parsed := pm_parse_lockfile(text)!
-    assert_eq(parsed.lock_version, 1)
-    assert_eq(parsed.root_deps["a"], "a@0.1.0")
-    assert_eq(parsed.root_deps["b"], "b@1.0.0")
-    assert_eq(parsed.packages.len(), 2)
-    assert_eq(parsed.packages[0].id, "a@0.1.0")
-    assert_eq(parsed.packages[0].deps["b"], "b@1.0.0")
-    assert_eq(parsed.packages[1].source_kind, "git")
-    assert_eq(parsed.packages[1].rev, "deadbeef")
-    assert_eq(parsed.packages[1].subdir, "sub")
-
-    ob := chr(123)
-    cb := chr(125)
-    v0 := "[dependencies]\ngreeter = " + ob + " path = \"../greeter\", version = \"0.1.0\" " + cb + "\n"
-    parsed_v0 := pm_parse_lockfile(v0)!
-    assert_eq(parsed_v0.lock_version, 0)
-    assert_eq(parsed_v0.packages.len(), 1)
-    assert_eq(parsed_v0.packages[0].source, "../greeter")
-
-test "normalize path and manifest upsert/remove work cleanly":
+test "canonical module prefix is injective and path normalization handles pop":
+    assert(pm_canonical_module_prefix("foo-bar@1.0.0") != pm_canonical_module_prefix("foo_bar@1.0.0"))
+    assert(pm_canonical_module_prefix("foo@1.2.3") != pm_canonical_module_prefix("foo_1@2.3"))
     assert_eq(pm_normalize_path("a/b/../c/./d"), "a/c/d")
     assert_eq(pm_normalize_path("../greeter/./lib.pith"), "../greeter/lib.pith")
     assert_eq(pm_normalize_path("/a/b/../c"), "/a/c")
-    assert(pm_safe_subdir("pkgs/foo"))
-    assert(not pm_safe_subdir("../escape"))
-    assert(not pm_safe_subdir("/abs"))
-    base := "[package]\nname = \"app\"\n\n[dependencies]\n"
-    spec := DependencySpec("foo", "../foo", "", "", "", "", "", "", "", "")
-    added := pm_upsert_manifest_dep(base, spec)
-    assert(added.contains("foo = "))
-    removed := pm_remove_manifest_dep(added, "foo")
-    assert(removed.1)
-    assert(not removed.0.contains("foo = "))
+    assert(pm_parse_lockfile("lock_version = 2\n").is_err)
+    assert(not pm_parse_lockfile("[dependencies]\nempty =\n").is_err)

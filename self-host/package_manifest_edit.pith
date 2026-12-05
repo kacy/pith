@@ -1,0 +1,301 @@
+# package_manifest_edit.pith — manifest validation, editing, and lockfile writing
+#
+# Kept separate from package_manifest.pith so ir_driver and the bootstrap seed
+# do not pull in manifest editing, validation, or lockfile serialization code.
+
+from package_manifest import DependencySpec, LockedPackage, Lockfile, pm_safe_subdir, pm_is_valid_sha256_hash, pm_find_unquoted_char, pm_strip_comment, pm_unquote_key, pm_parse_lockfile
+
+## Return true if `value` is a safe single path/package name segment.
+pub fn pm_safe_segment(value: String) -> Bool:
+    if value.len() == 0 or value == "." or value == "..":
+        return false
+    allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    for ch in value:
+        if not allowed.contains(ch):
+            return false
+    return true
+
+## Return true if `alias` is a valid Pith dependency import identifier
+## (`[A-Za-z_][A-Za-z0-9_]*`, no dots or hyphens so `import <alias>` parses).
+pub fn pm_safe_dep_alias(alias: String) -> Bool:
+    if alias.len() == 0:
+        return false
+    first := alias[0]
+    first_ok := (first >= "a" and first <= "z") or (first >= "A" and first <= "Z") or first == "_"
+    if not first_ok:
+        return false
+    for ch in alias:
+        ok := (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+        if not ok:
+            return false
+    return true
+
+## Normalize an arbitrary package name or basename into a valid Pith import
+## identifier (`-` and `.` become `_`, leading digits get a `pkg_` prefix).
+pub fn pm_normalize_dep_alias(raw: String) -> String:
+    mut parts: List[String] := []
+    for ch in raw:
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_":
+            parts.push(ch)
+        elif ch == "-" or ch == ".":
+            parts.push("_")
+    out := parts.join("")
+    if out.len() == 0:
+        return "pkg"
+    first := out[0]
+    if first >= "0" and first <= "9":
+        return "pkg_" + out
+    return out
+
+## Return the source kind (`"path"`, `"git"`, `"url"`, or `""`) of a spec.
+pub fn pm_dep_source_kind(spec: DependencySpec) -> String:
+    if spec.path.len() > 0:
+        return "path"
+    if spec.git.len() > 0:
+        return "git"
+    if spec.url.len() > 0:
+        return "url"
+    return ""
+
+## Validate that a `DependencySpec` specifies a valid alias and one coherent source.
+pub fn pm_validate_dep_spec(spec: DependencySpec) -> Bool!:
+    if not pm_safe_dep_alias(spec.name):
+        fail "invalid dependency alias '" + spec.name + "' (must be a Pith identifier: letters, digits, '_', not starting with a digit)"
+    mut sources := 0
+    if spec.path.len() > 0:
+        sources += 1
+    if spec.git.len() > 0:
+        sources += 1
+    if spec.url.len() > 0:
+        sources += 1
+    if sources == 0:
+        fail "dependency '" + spec.name + "' must specify one of 'path', 'git', or 'url'"
+    if sources > 1:
+        fail "dependency '" + spec.name + "' cannot combine multiple sources (path/git/url)"
+    if not pm_safe_subdir(spec.subdir):
+        fail "dependency '" + spec.name + "' has invalid subdir '" + spec.subdir + "'"
+    if spec.git.len() > 0:
+        mut selectors := 0
+        if spec.tag.len() > 0:
+            selectors += 1
+        if spec.rev.len() > 0:
+            selectors += 1
+        if spec.branch.len() > 0:
+            selectors += 1
+        if spec.version.len() > 0:
+            selectors += 1
+        if selectors > 1:
+            fail "git dependency '" + spec.name + "' can specify at most one of tag, rev, branch, or version"
+    if spec.path.len() > 0:
+        if spec.tag.len() > 0 or spec.rev.len() > 0 or spec.branch.len() > 0 or spec.version.len() > 0:
+            fail "path dependency '" + spec.name + "' cannot use tag, rev, branch, or version"
+    if spec.url.len() > 0:
+        if spec.tag.len() > 0 or spec.rev.len() > 0 or spec.branch.len() > 0 or spec.version.len() > 0:
+            fail "url dependency '" + spec.name + "' cannot use tag, rev, branch, or version"
+    if spec.hash.len() > 0 and not pm_is_valid_sha256_hash(spec.hash):
+        fail "dependency '" + spec.name + "' has invalid hash '" + spec.hash + "' (expected sha256-<64 hex chars>)"
+    return true
+
+## Escape a string as a TOML basic string literal `"..."`.
+pub fn pm_toml_quote(value: String) -> String:
+    mut parts: List[String] := ["\""]
+    for ch in value:
+        if ch == "\\":
+            parts.push("\\\\")
+        elif ch == "\"":
+            parts.push("\\\"")
+        elif ch == "\n":
+            parts.push("\\n")
+        elif ch == "\t":
+            parts.push("\\t")
+        elif ch == "\r":
+            parts.push("\\r")
+        else:
+            parts.push(ch)
+    parts.push("\"")
+    return parts.join("")
+
+## Format one `DependencySpec` as a TOML `[dependencies]` entry line.
+pub fn pm_format_dep_line(spec: DependencySpec) -> String:
+    mut parts: List[String] := []
+    if spec.path.len() > 0:
+        parts.push("path = " + pm_toml_quote(spec.path))
+    if spec.git.len() > 0:
+        parts.push("git = " + pm_toml_quote(spec.git))
+    if spec.version.len() > 0:
+        parts.push("version = " + pm_toml_quote(spec.version))
+    if spec.tag.len() > 0:
+        parts.push("tag = " + pm_toml_quote(spec.tag))
+    if spec.rev.len() > 0:
+        parts.push("rev = " + pm_toml_quote(spec.rev))
+    if spec.branch.len() > 0:
+        parts.push("branch = " + pm_toml_quote(spec.branch))
+    if spec.url.len() > 0:
+        parts.push("url = " + pm_toml_quote(spec.url))
+    if spec.subdir.len() > 0:
+        parts.push("subdir = " + pm_toml_quote(spec.subdir))
+    if spec.hash.len() > 0:
+        parts.push("hash = " + pm_toml_quote(spec.hash))
+    return spec.name + " = " + chr(123) + " " + parts.join(", ") + " " + chr(125)
+
+fn pm_header_is_dep_subtable(header: String, dep_name: String) -> Bool:
+    if not header.starts_with("dependencies."):
+        return false
+    sub := pm_unquote_key(header.substring(13, header.len())) catch ""
+    return sub == dep_name
+
+fn pm_line_key_matches(trimmed: String, target: String) -> Bool:
+    eq := pm_find_unquoted_char(trimmed, "=", 0, false)
+    if eq <= 0:
+        return false
+    key := pm_unquote_key(trimmed.substring(0, eq)) catch ""
+    return key == target
+
+## Remove a named dependency entry from `[dependencies]` (including quoted keys
+## and `[dependencies.<name>]` subtables). Returns `(new_text, removed)`.
+pub fn pm_remove_manifest_dep(text: String, dep_name: String) -> (String, Bool):
+    lines := text.split("\n")
+    mut out: List[String] := []
+    mut in_deps := false
+    mut skipping_sub := false
+    mut removed := false
+    for raw in lines:
+        trimmed := pm_strip_comment(raw)
+        if trimmed.starts_with("[") and trimmed.ends_with("]"):
+            header := trimmed.substring(1, trimmed.len() - 1).trim()
+            if pm_header_is_dep_subtable(header, dep_name):
+                skipping_sub = true
+                in_deps = false
+                removed = true
+                continue
+            skipping_sub = false
+            in_deps = header == "dependencies"
+            out.push(raw)
+            continue
+        if skipping_sub:
+            continue
+        if in_deps and trimmed.len() > 0 and pm_line_key_matches(trimmed, dep_name):
+            removed = true
+            continue
+        out.push(raw)
+    mut res := out.join("\n")
+    if res.len() > 0 and not res.ends_with("\n"):
+        res = res + "\n"
+    return (res, removed)
+
+## Insert or replace a dependency entry under `[dependencies]` in `pith.toml`,
+## also removing any legacy `[dependencies.<name>]` subtable for that key.
+pub fn pm_upsert_manifest_dep(text: String, spec: DependencySpec) -> String:
+    # First remove any `[dependencies.<name>]` subtable so we don't leave duplicates
+    cleaned := pm_remove_manifest_dep(text, spec.name).0
+    dep_line := pm_format_dep_line(spec)
+    lines := cleaned.split("\n")
+    mut out: List[String] := []
+    mut in_deps := false
+    mut saw_deps := false
+    mut inserted := false
+    for raw in lines:
+        trimmed := pm_strip_comment(raw)
+        if trimmed.starts_with("[") and trimmed.ends_with("]"):
+            if in_deps and not inserted:
+                out.push(dep_line)
+                inserted = true
+            in_deps = trimmed == "[dependencies]"
+            if in_deps:
+                saw_deps = true
+            out.push(raw)
+            continue
+        out.push(raw)
+
+    if in_deps and not inserted:
+        if out.len() > 0 and out[out.len() - 1] == "":
+            out[out.len() - 1] = dep_line
+            out.push("")
+        else:
+            out.push(dep_line)
+        inserted = true
+
+    if not saw_deps:
+        if out.len() > 0 and out[out.len() - 1].trim().len() > 0:
+            out.push("")
+        out.push("[dependencies]")
+        out.push(dep_line)
+
+    mut res := out.join("\n")
+    if not res.ends_with("\n"):
+        res = res + "\n"
+    return res
+
+fn pm_format_lock_source(kind: String, source: String) -> String:
+    if kind == "git":
+        return "git+" + source
+    if kind == "url":
+        return "url+" + source
+    return "path:" + source
+
+## Serialize a `Lockfile` into deterministic `lock_version = 1` TOML text.
+pub fn pm_format_lockfile(lock: Lockfile) -> String:
+    mut lines: List[String] := [
+        "# generated by pith package lock — do not edit by hand",
+        "lock_version = 1",
+        "",
+        "[root]",
+    ]
+    for dep_name in lock.root_deps.keys().sort():
+        lines.push(dep_name + " = " + pm_toml_quote(lock.root_deps[dep_name]))
+
+    mut by_id: Map[String, LockedPackage] := {}
+    mut ids: List[String] := []
+    for pkg in lock.packages:
+        by_id.insert(pkg.id, pkg)
+        ids.push(pkg.id)
+
+    for id in ids.sort():
+        pkg := by_id[id]
+        lines.push("")
+        lines.push("[[package]]")
+        lines.push("id = " + pm_toml_quote(pkg.id))
+        lines.push("name = " + pm_toml_quote(pkg.name))
+        lines.push("version = " + pm_toml_quote(pkg.version))
+        lines.push("source = " + pm_toml_quote(pm_format_lock_source(pkg.source_kind, pkg.source)))
+        if pkg.rev.len() > 0:
+            lines.push("rev = " + pm_toml_quote(pkg.rev))
+        if pkg.git_ref.len() > 0:
+            lines.push("ref = " + pm_toml_quote(pkg.git_ref))
+        if pkg.subdir.len() > 0:
+            lines.push("subdir = " + pm_toml_quote(pkg.subdir))
+        if pkg.hash.len() > 0:
+            lines.push("hash = " + pm_toml_quote(pkg.hash))
+        if pkg.deps.len() > 0:
+            lines.push("[package.deps]")
+            for k in pkg.deps.keys().sort():
+                lines.push(k + " = " + pm_toml_quote(pkg.deps[k]))
+
+    return lines.join("\n") + "\n"
+
+test "lockfile v1 round-trips deterministically with ref field and upsert replaces subtables":
+    mut root_deps: Map[String, String] := {}
+    root_deps.insert("b", "b@1.0.0")
+    root_deps.insert("a", "a@0.1.0")
+    mut a_deps: Map[String, String] := {}
+    a_deps.insert("b", "b@1.0.0")
+    mut empty_deps: Map[String, String] := {}
+    pkgs := [
+        LockedPackage("b@1.0.0", "b", "1.0.0", "git", "https://example.com/b.git", "deadbeef", "branch:main", "sub", "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", empty_deps),
+        LockedPackage("a@0.1.0", "a", "0.1.0", "path", "../a", "", "", "", "", a_deps),
+    ]
+    text := pm_format_lockfile(Lockfile(1, root_deps, pkgs))
+    parsed := pm_parse_lockfile(text)!
+    assert_eq(parsed.lock_version, 1)
+    assert_eq(parsed.packages[1].git_ref, "branch:main")
+    assert_eq(parsed.packages[1].subdir, "sub")
+
+    sub := "[package]\nname = \"app\"\n\n[dependencies.foo]\npath = \"../old\"\n"
+    spec := DependencySpec("foo", "../new", "", "", "", "", "", "", "", "")
+    replaced := pm_upsert_manifest_dep(sub, spec)
+    assert(not replaced.contains("../old"))
+    assert(replaced.contains("../new"))
+    assert(replaced.ends_with("\n"))
+    assert_eq(pm_normalize_dep_alias("my-lib.v2"), "my_lib_v2")
+    assert(not pm_safe_dep_alias("my-lib"))
+    assert(not pm_safe_dep_alias("my.lib"))

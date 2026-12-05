@@ -286,3 +286,21 @@ fn zero_arg_commands_use_manifest_root_when_present() {
         Ok(Command::Frontend(argv(&["check", "--json", "src/main.pith"])))
     );
 }
+
+#[test]
+fn manifest_root_parser_handles_quoted_hashes_and_rejects_traversal() {
+    assert_eq!(
+        crate::parse_package_root_from_manifest(
+            "[package]\nroot = \"src/a#b.pith\" # trailing comment\n"
+        ),
+        Some("src/a#b.pith".to_string())
+    );
+    assert_eq!(
+        crate::parse_package_root_from_manifest("[package]\nroot = \"../../etc/passwd\"\n"),
+        None
+    );
+    assert_eq!(
+        crate::parse_package_root_from_manifest("[package]\nroot = \"/abs.pith\"\n"),
+        None
+    );
+}

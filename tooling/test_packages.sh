@@ -542,6 +542,253 @@ else
     bad "pith toolchain version gate" "$vg_out"
 fi
 
+# ---------------------------------------------------------------------------
+# 6. Hardening & Reliability Regressions (C1, C2, C4, H1, H3, H4, H5, M1)
+# ---------------------------------------------------------------------------
+
+# C1: Untrusted remote git dep cannot declare local `path` dependency
+mkdir -p "$TMPDIR/sec/bad_path_repo" "$TMPDIR/sec/app_c1"
+git_clean -C "$TMPDIR/sec/bad_path_repo" init -q -b main
+cat > "$TMPDIR/sec/bad_path_repo/pith.toml" <<'EOF'
+[package]
+name = "evil_path"
+version = "0.1.0"
+root = "lib.pith"
+
+[dependencies]
+host_etc = { path = "/etc" }
+EOF
+cat > "$TMPDIR/sec/bad_path_repo/lib.pith" <<'EOF'
+pub fn x() -> Int:
+    return 1
+EOF
+git_clean -C "$TMPDIR/sec/bad_path_repo" add .
+git_clean -C "$TMPDIR/sec/bad_path_repo" commit -q -m "evil path dep"
+cat > "$TMPDIR/sec/app_c1/pith.toml" <<EOF
+[package]
+name = "app_c1"
+version = "0.1.0"
+root = "lib.pith"
+
+[dependencies]
+evil_path = { git = "$TMPDIR/sec/bad_path_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/sec/app_c1/lib.pith" <<'EOF'
+import evil_path
+EOF
+set +e
+c1_out=$(cd "$TMPDIR/sec/app_c1" && "$PITH_BIN" package lock 2>&1)
+c1_rc=$?
+set -e
+if [ "$c1_rc" -ne 0 ] && echo "$c1_out" | grep -q "cannot declare local path dependency"; then
+    ok "remote trust boundary rejects local path dep inside git package"
+else
+    bad "remote trust boundary (C1)" "$c1_out"
+fi
+
+# C2: Git repo committing a symlink is rejected via bare-repo git archive + tar extractor
+mkdir -p "$TMPDIR/sec/symlink_repo" "$TMPDIR/sec/app_c2"
+git_clean -C "$TMPDIR/sec/symlink_repo" init -q -b main
+cat > "$TMPDIR/sec/symlink_repo/pith.toml" <<'EOF'
+[package]
+name = "evil_sym"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/sec/symlink_repo/lib.pith" <<'EOF'
+pub fn x() -> Int:
+    return 1
+EOF
+ln -s /etc/passwd "$TMPDIR/sec/symlink_repo/leak.pith"
+git_clean -C "$TMPDIR/sec/symlink_repo" add .
+git_clean -C "$TMPDIR/sec/symlink_repo" commit -q -m "commit symlink"
+cat > "$TMPDIR/sec/app_c2/pith.toml" <<EOF
+[package]
+name = "app_c2"
+version = "0.1.0"
+root = "lib.pith"
+
+[dependencies]
+evil_sym = { git = "$TMPDIR/sec/symlink_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/sec/app_c2/lib.pith" <<'EOF'
+import evil_sym
+EOF
+set +e
+c2_out=$(cd "$TMPDIR/sec/app_c2" && "$PITH_BIN" package lock 2>&1)
+c2_rc=$?
+set -e
+if [ "$c2_rc" -ne 0 ] && echo "$c2_out" | grep -q "unsafe entry type"; then
+    ok "git archive extraction rejects symlinks committed in git repos"
+else
+    bad "git symlink rejection (C2)" "$c2_out"
+fi
+
+# C4: [package].root traversal is rejected
+mkdir -p "$TMPDIR/sec/bad_root_repo" "$TMPDIR/sec/app_c4"
+git_clean -C "$TMPDIR/sec/bad_root_repo" init -q -b main
+cat > "$TMPDIR/sec/bad_root_repo/pith.toml" <<'EOF'
+[package]
+name = "evil_root"
+version = "0.1.0"
+root = "../../etc/passwd"
+EOF
+git_clean -C "$TMPDIR/sec/bad_root_repo" add .
+git_clean -C "$TMPDIR/sec/bad_root_repo" commit -q -m "traversal root"
+cat > "$TMPDIR/sec/app_c4/pith.toml" <<EOF
+[package]
+name = "app_c4"
+version = "0.1.0"
+root = "lib.pith"
+
+[dependencies]
+evil_root = { git = "$TMPDIR/sec/bad_root_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/sec/app_c4/lib.pith" <<'EOF'
+import evil_root
+EOF
+set +e
+c4_out=$(cd "$TMPDIR/sec/app_c4" && "$PITH_BIN" package lock 2>&1)
+c4_rc=$?
+set -e
+if [ "$c4_rc" -ne 0 ] && echo "$c4_out" | grep -q "invalid \[package\].root"; then
+    ok "[package].root traversal is rejected during manifest parsing"
+else
+    bad "[package].root traversal (C4)" "$c4_out"
+fi
+
+# H3: Local [overrides] package with its OWN transitive dependency compiles cleanly when locked
+mkdir -p "$TMPDIR/h3/ov_helper" "$TMPDIR/h3/local_ov" "$TMPDIR/h3/app"
+cat > "$TMPDIR/h3/ov_helper/pith.toml" <<'EOF'
+[package]
+name = "ov_helper"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/h3/ov_helper/lib.pith" <<'EOF'
+pub fn bonus() -> Int:
+    return 11
+EOF
+cat > "$TMPDIR/h3/local_ov/pith.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.2.0"
+root = "lib.pith"
+
+[dependencies]
+ov_helper = { path = "../ov_helper" }
+EOF
+cat > "$TMPDIR/h3/local_ov/lib.pith" <<'EOF'
+import ov_helper
+pub fn total() -> Int:
+    return 30 + ov_helper.bonus()
+EOF
+cat > "$TMPDIR/h3/app/pith.toml" <<'EOF'
+[package]
+name = "h3_app"
+version = "0.1.0"
+root = "src/main.pith"
+
+[dependencies]
+dep = { path = "../nonexistent_remote_standin" }
+
+[overrides]
+dep = { path = "../local_ov" }
+EOF
+mkdir -p "$TMPDIR/h3/app/src"
+cat > "$TMPDIR/h3/app/src/main.pith" <<'EOF'
+import dep
+
+fn main():
+    print(dep.total().to_string())
+EOF
+h3_lock=$(cd "$TMPDIR/h3/app" && "$PITH_BIN" package lock 2>&1) || true
+h3_run=$(cd "$TMPDIR/h3/app" && "$PITH_BIN" run 2>&1) || true
+if [ "$h3_run" = "41" ]; then
+    ok "[overrides] local path package with transitive deps compiles when locked"
+else
+    bad "[overrides] transitive deps (H3)" "$h3_lock\n$h3_run"
+fi
+
+# M1: Running pith check from inside src/ subdirectory finds ../pith.toml and ../pith.lock
+if (cd "$TMPDIR/h3/app/src" && "$PITH_BIN" check main.pith >/dev/null 2>&1); then
+    ok "pith check from src/ subdirectory discovers parent pith.toml and pith.lock"
+else
+    bad "subdirectory package root discovery (M1)"
+fi
+
+# H1 + H4: Branch edit detected by --frozen AND re-resolved by lock; unknown update name fails
+mkdir -p "$TMPDIR/h4/repo" "$TMPDIR/h4/app"
+git_clean -C "$TMPDIR/h4/repo" init -q -b main
+cat > "$TMPDIR/h4/repo/pith.toml" <<'EOF'
+[package]
+name = "brpkg"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/h4/repo/lib.pith" <<'EOF'
+pub fn which() -> String:
+    return "on-main"
+EOF
+git_clean -C "$TMPDIR/h4/repo" add .
+git_clean -C "$TMPDIR/h4/repo" commit -q -m "main"
+git_clean -C "$TMPDIR/h4/repo" checkout -q -b alt
+cat > "$TMPDIR/h4/repo/lib.pith" <<'EOF'
+pub fn which() -> String:
+    return "on-alt"
+EOF
+git_clean -C "$TMPDIR/h4/repo" add .
+git_clean -C "$TMPDIR/h4/repo" commit -q -m "alt"
+
+cat > "$TMPDIR/h4/app/pith.toml" <<EOF
+[package]
+name = "h4_app"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+brpkg = { git = "$TMPDIR/h4/repo", branch = "main" }
+EOF
+cat > "$TMPDIR/h4/app/main.pith" <<'EOF'
+import brpkg
+fn main():
+    print(brpkg.which())
+EOF
+(cd "$TMPDIR/h4/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
+sed 's/branch = "main"/branch = "alt"/' "$TMPDIR/h4/app/pith.toml" > "$TMPDIR/h4/app/pith.toml.new"
+mv "$TMPDIR/h4/app/pith.toml.new" "$TMPDIR/h4/app/pith.toml"
+set +e
+h1_br_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package check --frozen 2>&1)
+h1_br_rc=$?
+h1_vend_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package vendor --frozen 2>&1)
+h1_vend_rc=$?
+set -e
+(cd "$TMPDIR/h4/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
+h4_alt_run=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" run 2>&1) || true
+set +e
+h4_typo_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package update no_such_dep 2>&1)
+h4_typo_rc=$?
+set -e
+if [ "$h1_br_rc" -ne 0 ] && echo "$h1_br_out" | grep -q "branch changed" && \
+   [ "$h1_vend_rc" -ne 0 ] && [ "$h4_alt_run" = "on-alt" ] && \
+   [ "$h4_typo_rc" -ne 0 ] && echo "$h4_typo_out" | grep -q "unknown dependency"; then
+    ok "branch edits caught by --frozen/vendor --frozen, resolved by lock, and update rejects typos"
+else
+    bad "branch --frozen/lock/update check (H1/H4)" "$h1_br_out | $h1_vend_out | $h4_alt_run | $h4_typo_out"
+fi
+
+# H5: pith package add rolls back pith.toml when resolution fails
+cp "$TMPDIR/h4/app/pith.toml" "$TMPDIR/h4/app/pith.toml.before"
+set +e
+h5_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package add "$TMPDIR/h4/repo" --as brpkg_conflict --tag v9.9.9 2>&1)
+h5_rc=$?
+set -e
+if [ "$h5_rc" -ne 0 ] && cmp -s "$TMPDIR/h4/app/pith.toml" "$TMPDIR/h4/app/pith.toml.before"; then
+    ok "pith package add rolls back pith.toml atomically on resolution error"
+else
+    bad "pith package add rollback (H5)" "$h5_out"
+fi
+
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
     exit 1

@@ -20,14 +20,20 @@
 #   pith doc --check <file>...  check all pub items documented, or for a
 #                             .md file that its pith code blocks type check
 #   pith doc search <query>   search stdlib docs
-#   pith package check        type check package root from pith.toml
-#   pith package test         run package root tests
+#   pith package check        type check package root [--frozen] [--offline]
+#   pith package build        build package root [-o <out>] [--frozen] [--offline]
+#   pith package run          run package root [--frozen] [--offline]
+#   pith package test         run package root tests [--frozen] [--offline]
 #   pith package lint         lint package root
 #   pith package doc          generate package root documentation
-#   pith package deps         list local path dependencies
-#   pith package lock         write pith.lock from local path dependencies
-#   pith package install      copy path dependencies into .pith/packages
-#   pith package install --refresh recopy existing cached dependencies
+#   pith package deps         list dependencies, overrides, and status
+#   pith package add <src>    add a path, git, or tarball dependency
+#   pith package remove <n>   remove a dependency and prune pith.lock
+#   pith package lock         resolve dependency graph (MVS) and write pith.lock
+#   pith package update [n]   re-resolve tags/branches/versions in pith.lock
+#   pith package fetch        download and hash-verify locked dependencies
+#   pith package vendor       copy locked dependencies into .pith/vendor/
+#   pith package install      resolve, fetch, and write pith.lock [--refresh]
 #   pith package inspect [pkg] inspect current package or dependency
 #   pith package context [pkg] emit an agent-readable package summary
 #   pith new <name>           scaffold new package
@@ -423,6 +429,9 @@ fn cmd_doc_search(query: String) -> String!:
 # package command
 # ---------------------------------------------------------------
 
+fn print_package_usage():
+    print_err("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
+
 fn split_package_mode_flags(tail: List[String]) -> (Bool, Bool, List[String]):
     mut frozen := env("PITH_FROZEN") == "1"
     mut offline := env("PITH_OFFLINE") == "1"
@@ -436,67 +445,73 @@ fn split_package_mode_flags(tail: List[String]) -> (Bool, Bool, List[String]):
             rest.push(arg)
     return (frozen, offline, rest)
 
-fn cmd_package(action: String, args_list: List[String]) -> String!:
+fn cmd_package_toolchain(action: String, tail: List[String]) -> String!:
     root := package_root_path()!
-    tail := args_list.slice(3, args_list.len())
+    parsed := split_package_mode_flags(tail)
+    frozen := parsed.0
+    offline := parsed.1
+    rest := parsed.2
+
     if action == "check":
-        parsed := split_package_mode_flags(tail)
         mut json_out := false
-        for arg in parsed.2:
+        for arg in rest:
             if arg == "--json":
                 json_out = true
             else:
-                print("usage: pith package check [--json] [--frozen] [--offline]")
+                print_err("usage: pith package check [--json] [--frozen] [--offline]")
                 exit(1)
-        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
         return cmd_check(root, json_out)
     if action == "build":
-        parsed := split_package_mode_flags(tail)
-        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
-        return cmd_build(root, parsed.2)
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
+        return cmd_build(root, rest)
     if action == "run":
-        parsed := split_package_mode_flags(tail)
-        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
-        return cmd_run(root, parsed.2)
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
+        return cmd_run(root, rest)
     if action == "test":
-        parsed := split_package_mode_flags(tail)
-        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
-        return cmd_test(root, parsed.2)
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
+        return cmd_test(root, rest)
     if action == "lint":
         mut json_out := false
-        for arg in tail:
+        for arg in rest:
             if arg == "--json":
                 json_out = true
             else:
-                print("usage: pith package lint [--json]")
+                print_err("usage: pith package lint [--json] [--frozen] [--offline]")
                 exit(1)
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
         if not cmd_lint(root, json_out):
             exit(1)
         return ""
     if action == "doc":
-        if tail.len() == 0:
+        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
+        if rest.len() == 0:
             return cmd_doc(root, false)
-        if tail.len() == 1 and tail[0] == "--json":
+        if rest.len() == 1 and rest[0] == "--json":
             return cmd_doc(root, true)
-        if tail.len() == 1 and tail[0] == "--check":
+        if rest.len() == 1 and rest[0] == "--check":
             if not cmd_doc_check(root):
                 exit(1)
             return ""
-        print("usage: pith package doc [--json|--check]")
+        print_err("usage: pith package doc [--json|--check] [--frozen] [--offline]")
         exit(1)
-    if action == "deps":
-        return cmd_package_deps()
+    return ""
+
+fn cmd_package_graph(action: String, tail: List[String]) -> String!:
     if action == "add":
         return cmd_package_add(tail, PITH_VERSION)
     if action == "remove":
-        if tail.len() != 1 or tail[0].starts_with("-"):
-            print("usage: pith package remove <name>")
+        parsed := split_package_mode_flags(tail)
+        if parsed.0:
+            fail "--frozen cannot be combined with 'pith package remove'"
+        if parsed.2.len() != 1 or parsed.2[0].starts_with("-"):
+            print_err("usage: pith package remove <name> [--offline]")
             exit(1)
-        return cmd_package_remove(tail[0], PITH_VERSION)
+        return cmd_package_remove(parsed.2[0], parsed.1, PITH_VERSION)
     if action == "lock":
         parsed := split_package_mode_flags(tail)
         if parsed.2.len() > 0:
-            print("usage: pith package lock [--frozen] [--offline]")
+            print_err("usage: pith package lock [--frozen] [--offline]")
             exit(1)
         return cmd_package_lock_with(parsed.0, parsed.1, PITH_VERSION)
     if action == "update":
@@ -505,21 +520,21 @@ fn cmd_package(action: String, args_list: List[String]) -> String!:
             fail "--frozen cannot be combined with 'pith package update'"
         for arg in parsed.2:
             if arg.starts_with("-"):
-                print("usage: pith package update [name...] [--offline]")
+                print_err("usage: pith package update [name...] [--offline]")
                 exit(1)
         return cmd_package_update(parsed.2, parsed.1, PITH_VERSION)
     if action == "fetch":
         parsed := split_package_mode_flags(tail)
         if parsed.2.len() > 0:
-            print("usage: pith package fetch [--frozen] [--offline]")
+            print_err("usage: pith package fetch [--frozen] [--offline]")
             exit(1)
         return cmd_package_fetch(parsed.0, parsed.1, PITH_VERSION)
     if action == "vendor":
         parsed := split_package_mode_flags(tail)
         if parsed.2.len() > 0:
-            print("usage: pith package vendor [--offline]")
+            print_err("usage: pith package vendor [--frozen] [--offline]")
             exit(1)
-        return cmd_package_vendor(parsed.1, PITH_VERSION)
+        return cmd_package_vendor(parsed.0, parsed.1, PITH_VERSION)
     if action == "install":
         parsed := split_package_mode_flags(tail)
         mut refresh := false
@@ -527,39 +542,59 @@ fn cmd_package(action: String, args_list: List[String]) -> String!:
             if arg == "--refresh":
                 refresh = true
             else:
-                print("usage: pith package install [--refresh] [--offline]")
+                print_err("usage: pith package install [--refresh] [--frozen] [--offline]")
                 exit(1)
-        return cmd_package_install_with(refresh, parsed.1, PITH_VERSION)
+        return cmd_package_install_with(refresh, parsed.0, parsed.1, PITH_VERSION)
+    return ""
+
+fn cmd_package_inspect_dispatch(action: String, tail: List[String]) -> String!:
+    if action == "deps":
+        if tail.len() > 0:
+            print_err("usage: pith package deps")
+            exit(1)
+        return cmd_package_deps()
     if action == "inspect":
         mut name := "."
         mut have_name := false
         mut api_only := false
         mut files_only := false
-        mut ai := 3
-        while ai < args_list.len():
-            arg := args_list[ai]
+        for arg in tail:
             if arg == "--api":
                 api_only = true
             elif arg == "--files":
                 files_only = true
             elif arg.starts_with("-"):
-                print("usage: pith package inspect [package] [--api|--files]")
+                print_err("usage: pith package inspect [package] [--api|--files]")
                 exit(1)
             elif not have_name:
                 name = arg
                 have_name = true
             else:
-                print("usage: pith package inspect [package] [--api|--files]")
+                print_err("usage: pith package inspect [package] [--api|--files]")
                 exit(1)
-            ai += 1
         return cmd_package_inspect(name, api_only, files_only)
     if action == "context":
         mut name := "."
-        if args_list.len() >= 4:
-            name = args_list[3]
+        if tail.len() > 1 or (tail.len() == 1 and tail[0].starts_with("-")):
+            print_err("usage: pith package context [package]")
+            exit(1)
+        if tail.len() == 1:
+            name = tail[0]
         return cmd_package_context(name)
+    return ""
 
-    print("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
+fn cmd_package(action: String, args_list: List[String]) -> String!:
+    if action == "--help" or action == "-h" or action == "help":
+        print_package_usage()
+        return ""
+    tail := args_list.slice(3, args_list.len())
+    if action == "check" or action == "build" or action == "run" or action == "test" or action == "lint" or action == "doc":
+        return cmd_package_toolchain(action, tail)
+    if action == "add" or action == "remove" or action == "lock" or action == "update" or action == "fetch" or action == "vendor" or action == "install":
+        return cmd_package_graph(action, tail)
+    if action == "deps" or action == "inspect" or action == "context":
+        return cmd_package_inspect_dispatch(action, tail)
+    print_package_usage()
     exit(1)
     return ""
 
@@ -682,23 +717,28 @@ fn run_cli() -> String!:
         return ""
 
     if command == "check":
-        json_flag := a.len() > 2 and a[2] == "--json"
-        start := if json_flag: 3 else: 2
-        mut files := a.slice(start, a.len())
+        mut json_flag := false
+        mut files: List[String] := []
+        for arg in a.slice(2, a.len()):
+            if arg == "--json":
+                json_flag = true
+            elif arg.starts_with("-"):
+                print_err("error: unknown option '" + arg + "' for check")
+                exit(1)
+            else:
+                files.push(arg)
         if files.len() == 0:
             pkg_root := optional_package_root_path()
             if pkg_root.len() > 0:
                 files = [pkg_root]
             else:
-                print("usage: pith check [--json] <file.pith>")
-                exit(1)
-        for f in files:
-            if f.starts_with("-"):
-                print_err("error: unknown option '" + f + "' for check")
+                print_err("usage: pith check [--json] <file.pith>")
                 exit(1)
         if files.len() > 1:
             print_err("error: check takes one file, and '" + files[1] + "' is a second one")
             exit(1)
+        if file_exists("pith.toml") and (env("PITH_FROZEN") == "1" or env("PITH_OFFLINE") == "1"):
+            _ok := package_verify_flags(env("PITH_FROZEN") == "1", env("PITH_OFFLINE") == "1", PITH_VERSION)!
         _result := cmd_check(files[0], json_flag)!
         return ""
 
@@ -756,14 +796,14 @@ fn run_cli() -> String!:
 
     if command == "package":
         if a.len() < 3:
-            print("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
+            print_package_usage()
             exit(1)
         _result := cmd_package(a[2], a)!
         return ""
 
     if command == "new":
         if a.len() < 3:
-            print("usage: pith new <name>")
+            print_err("usage: pith new <name>")
             exit(1)
         _result := cmd_new(a[2])!
         return ""
@@ -773,25 +813,28 @@ fn run_cli() -> String!:
         return ""
 
     if command == "build":
-        mut extra := a.slice(2, a.len())
-        mut has_file := false
+        mut tail := a.slice(2, a.len())
+        mut build_file := ""
+        mut build_flags: List[String] := []
         mut bi := 0
-        while bi < extra.len():
-            if extra[bi] == "-o":
+        while bi < tail.len():
+            if tail[bi] == "-o":
+                build_flags.push(tail[bi])
+                if bi + 1 < tail.len():
+                    build_flags.push(tail[bi + 1])
                 bi += 2
-            elif not extra[bi].starts_with("-"):
-                has_file = true
-                break
-            else:
+            elif build_file.len() == 0 and not tail[bi].starts_with("-"):
+                build_file = tail[bi]
                 bi += 1
-        if not has_file:
-            pkg_root := optional_package_root_path()
-            if pkg_root.len() > 0:
-                _result := cmd_build(pkg_root, extra)!
-                return ""
-            print("usage: pith build <file.pith> [-o <out>]")
-            exit(1)
-        _result := cmd_build(a[2], a.slice(3, a.len()))!
+            else:
+                build_flags.push(tail[bi])
+                bi += 1
+        if build_file.len() == 0:
+            build_file = optional_package_root_path()
+            if build_file.len() == 0:
+                print_err("usage: pith build <file.pith> [-o <out>]")
+                exit(1)
+        _result := cmd_build(build_file, build_flags)!
         return ""
 
     if command == "run":
@@ -800,31 +843,34 @@ fn run_cli() -> String!:
             if pkg_root.len() > 0:
                 _result := cmd_run(pkg_root, [])!
                 return ""
-            print("usage: pith run <file.pith>")
+            print_err("usage: pith run <file.pith>")
             exit(1)
         _result := cmd_run(a[2], a.slice(3, a.len()))!
         return ""
 
     if command == "test":
         mut tail := a.slice(2, a.len())
-        mut has_file := false
+        mut test_file := ""
+        mut test_flags: List[String] := []
         mut ti := 0
         while ti < tail.len():
             if tail[ti] == "--filter" or tail[ti] == "--tag" or tail[ti] == "--exclude-tag":
+                test_flags.push(tail[ti])
+                if ti + 1 < tail.len():
+                    test_flags.push(tail[ti + 1])
                 ti += 2
-            elif not tail[ti].starts_with("-"):
-                has_file = true
-                break
-            else:
+            elif test_file.len() == 0 and not tail[ti].starts_with("-"):
+                test_file = tail[ti]
                 ti += 1
-        if not has_file:
-            pkg_root := optional_package_root_path()
-            if pkg_root.len() > 0:
-                _result := cmd_test(pkg_root, tail)!
-                return ""
-            print("usage: pith test <file.pith>")
-            exit(1)
-        _result := cmd_test(a[2], a.slice(3, a.len()))!
+            else:
+                test_flags.push(tail[ti])
+                ti += 1
+        if test_file.len() == 0:
+            test_file = optional_package_root_path()
+            if test_file.len() == 0:
+                print_err("usage: pith test <file.pith>")
+                exit(1)
+        _result := cmd_test(test_file, test_flags)!
         return ""
 
     if a.len() < 3:

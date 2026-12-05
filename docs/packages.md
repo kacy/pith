@@ -220,20 +220,33 @@ pith package test --frozen --offline
 ## Security properties
 
 - **HTTPS by default**: `url` dependencies require `https://` and refuse
-  `https://` to `http://` redirect downgrades (loopback `http://127.0.0.1` /
-  `http://localhost` is allowed for local testing, or set
-  `PITH_ALLOW_INSECURE_HTTP=1`).
+  `https://` to `http://` redirect downgrades unconditionally (even to
+  loopback). Root manifests may use loopback `http://127.0.0.1` /
+  `http://localhost` (or set `PITH_ALLOW_INSECURE_HTTP=1`) for local testing.
+- **Remote trust boundary**: Transitive manifests inside remote `git` or `url`
+  packages cannot declare local `path` dependencies, `file://` or local
+  filesystem Git paths, or plain `http://` URLs. Only the root project's
+  `pith.toml` (and `[overrides]`) can reference local host paths.
 - **Hardened archive extraction**: The pure-Pith tar/gzip extractor enforces
   download (64 MiB), decompressed output (128 MiB), and file count (10,000)
-  caps, validates headers in a pre-pass before writing to disk, supports POSIX
-  ustar prefixes, PAX headers, and GNU long names, and rejects symlinks,
-  hardlinks, device nodes, absolute paths, and `..` path traversal.
+  caps, validates headers, path cleanliness (no control characters, no `//`),
+  and case-insensitive file/directory collision rules in a pre-pass before
+  writing to disk. It supports POSIX ustar prefixes, PAX headers (`path=` and
+  `size=`), and GNU long names, and rejects symlinks, hardlinks, device nodes,
+  absolute paths, and `..` traversal.
+- **Bare-repo `git archive` (no working-tree checkout)**: Git dependencies are
+  fetched into a temporary bare repository with `core.symlinks=false`,
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`,
+  `protocol.ext.allow=never`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`,
+  and `--no-recurse-submodules`, verified with `git rev-parse --verify`, and
+  exported via `git archive --format=tar` straight through the hardened tar
+  extractor. Symlinks committed in Git repositories are rejected automatically
+  and checkout hooks/smudge filters never execute.
+- **Contained package entrypoints**: `[package].root` and `subdir` must be safe
+  relative paths inside the package directory; absolute or `..` paths are
+  rejected.
 - **No build scripts**: Fetching or locking a package never executes untrusted
   code from the dependency.
-- **Structured Git execution**: Git commands pass arguments via argv arrays
-  (never a shell), validate URLs and refs against leading-dash option injection,
-  set `GIT_TERMINAL_PROMPT=0`, and verify `git rev-parse HEAD` against the
-  requested commit SHA.
 
 ## Command reference
 

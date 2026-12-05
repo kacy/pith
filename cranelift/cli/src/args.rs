@@ -260,7 +260,7 @@ pub(crate) fn print_usage() {
     println!("  fmt [args...]      Format source files");
     println!("  lint [args...]     Lint source files");
     println!("  doc [args...]      Generate or search documentation");
-    println!("  package [args...]  Manage packages (add/remove/lock/update/fetch/vendor/check/build/run/test)");
+    println!("  package [args...]  Manage packages (add/remove/lock/update/fetch/vendor/install/deps/inspect/context/check/build/run/test/lint/doc)");
     println!("  new [args...]      Create a new project");
     println!("  lsp                Run the language server over stdio");
     println!("  parse <file.pith>    Parse and display AST");
@@ -271,6 +271,8 @@ pub(crate) fn print_usage() {
     println!("Environment:");
     println!("  PITH_HOME         Toolchain root holding std (default: the directory above bin/pith, or the checkout this pith was built in)");
     println!("  PITH_CACHE_DIR    Global package cache directory (default: ~/.cache/pith/pkg)");
+    println!("  PITH_FROZEN       Set to 1 to enforce locked dependencies and verified hashes");
+    println!("  PITH_OFFLINE      Set to 1 to forbid network operations");
     println!("  PITH_SELF_HOST    Path to self-hosted compiler (default: self-host/pith_main in this checkout)");
     println!("  PITH_IR_DRIVER    Path to the IR driver (default: self-host/ir_driver in this checkout)");
     println!("  PITH_DUMP_IR      Path to dump combined IR text (for debugging)");

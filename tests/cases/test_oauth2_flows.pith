@@ -1,0 +1,307 @@
+# End-to-end OAuth 2.0 & OIDC flow regression test against a local loopback server.
+# Covers: Discovery (including mixed-case scheme jwks_uri), Authorization Code + PKCE S256
+# (public & confidential clients), legacy confidential exchange_code_without_pkce,
+# Client Credentials (Basic & Params), Refresh token preservation + rotation,
+# concurrent singleflight rotating-refresh-token coalescing (no replay!),
+# close-during-in-flight-refresh safety, RFC 7523 JWT Bearer (RS256/ES256/EdDSA + form scope),
+# and RFC 7009 revocation (Basic, Params, public, HTTP 200 and 204).
+
+import std.bytes as bytes
+import std.encoding as encoding
+import std.net.http as http
+import std.net.tcp as tcp
+import std.time as time
+import std.web as web
+import std.crypto.jwt as jwt
+import std.crypto.oauth2 as oauth2
+import std.crypto.x509 as x509
+
+PORT := 20843
+ISSUER := "http://127.0.0.1:20843"
+EC_PKCS8 := "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208e96c2e4d3733a315a6874630d2557dbd59d7c555f22329202ba6721e5cf14c7a14403420004c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+EC_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+ED_PKCS8 := "302e020100300506032b6570042204203c45f8def30c9ff29dd61917167a63c8f61e3e44a33b7605314216b213aed1a2"
+ED_PUBLIC := "dfba27d215d5f538d67a960089fe937079ff88f3206553fd8c1d197a4be10881"
+
+guard srv:
+    mut expected_challenge := ""
+    mut expected_nonce := ""
+    mut cc_calls := 0
+    mut refresh_calls := 0
+    mut singleflight_rt_hits := 0
+    mut revoked_tokens: List[String] := []
+
+fn jwks_doc() -> String:
+    pt := encoding.from_hex(EC_PUBLIC) catch bytes.empty()
+    x := encoding.b64_url_raw_encode(pt.slice(1, 33))
+    y := encoding.b64_url_raw_encode(pt.slice(33, 65))
+    return "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"ec-flow\",\"x\":\"{x}\",\"y\":\"{y}\"}}]}}"
+
+fn discovery_doc() -> String:
+    # Advertise mixed-case HTTP:// jwks_uri to verify case-insensitive scheme interop with jwks.Cache.
+    return "{{\"issuer\":\"{ISSUER}\",\"authorization_endpoint\":\"{ISSUER}/authorize\",\"token_endpoint\":\"{ISSUER}/token\",\"jwks_uri\":\"HTTP://127.0.0.1:{PORT}/.well-known/jwks.json\",\"revocation_endpoint\":\"{ISSUER}/revoke\"}}"
+
+fn expected_basic(cid: String, csec: String) -> String:
+    creds := oauth2.form_encode(cid) + ":" + oauth2.form_encode(csec)
+    return "Basic " + encoding.b64_encode(bytes.from_string_utf8(creds))
+
+fn mint_id_token(client_id: String, nonce: String) -> String:
+    key := encoding.from_hex(EC_PKCS8) catch bytes.empty()
+    now := time.unix()
+    claims := "{{\"iss\":\"{ISSUER}\",\"sub\":\"flow-user\",\"aud\":[\"{client_id}\",\"extra-aud\"],\"azp\":\"{client_id}\",\"iat\":{now},\"exp\":{now + 3600},\"auth_time\":{now - 5},\"nonce\":\"{nonce}\"}}"
+    return jwt.sign_es256(claims, key) catch ""
+
+fn rsa_pub_bytes() -> Bytes:
+    raw := read_file("tests/live/fixtures/localhost.crt") catch ""
+    cert := x509.parse_pem(raw)
+    if cert.is_err:
+        return bytes.empty()
+    return cert.ok.subject_public_key
+
+fn handle_token(req: web.Request) -> http.HttpResponse:
+    grant := req.form_value("grant_type")
+
+    if grant == oauth2.GRANT_AUTHORIZATION_CODE:
+        code := req.form_value("code")
+        verifier := req.form_value("code_verifier")
+        if code == "pub-code":
+            if req.form_value("client_id") != "pub-client":
+                return http.json(401, "{{\"error\":\"invalid_client\"}}")
+            mut ch := ""
+            mut nc := ""
+            locked srv:
+                ch = expected_challenge
+                nc = expected_nonce
+            if not oauth2.verify_pkce(verifier, ch):
+                return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"bad pkce\"}}")
+            id_tok := mint_id_token("pub-client", nc)
+            return http.json(200, "{{\"access_token\":\"pub-at\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"pub-rt-1\",\"id_token\":\"{id_tok}\",\"scope\":\"openid\"}}")
+
+        if code == "legacy-code":
+            if req.header("Authorization") != expected_basic("conf:client", "sec/ret+1"):
+                return http.json(401, "{{\"error\":\"invalid_client\"}}")
+            if verifier.len() != 0:
+                return http.json(400, "{{\"error\":\"invalid_request\"}}")
+            return http.json(200, "{{\"access_token\":\"legacy-at\",\"token_type\":\"Bearer\",\"expires_in\":3600}}")
+        return http.json(400, "{{\"error\":\"invalid_grant\"}}")
+
+    if grant == oauth2.GRANT_CLIENT_CREDENTIALS:
+        auth := req.header("Authorization")
+        ok_basic := auth == expected_basic("conf:client", "sec/ret+1")
+        ok_params := auth.len() == 0 and req.form_value("client_id") == "params-client" and req.form_value("client_secret") == "params-secret"
+        ok_slow := auth == expected_basic("slow-client", "slow-secret")
+        if ok_slow:
+            sleep(60)
+            return http.json(200, "{{\"access_token\":\"slow-tok\",\"token_type\":\"Bearer\",\"expires_in\":3600}}")
+        if not ok_basic and not ok_params:
+            return http.json(401, "{{\"error\":\"invalid_client\"}}")
+        mut seq := 0
+        locked srv:
+            cc_calls += 1
+            seq = cc_calls
+        sc := req.form_value("scope")
+        return http.json(200, "{{\"access_token\":\"cc-tok-{seq}\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"{sc}\"}}")
+
+    if grant == oauth2.GRANT_REFRESH_TOKEN:
+        rt := req.form_value("refresh_token")
+        if rt == "rt-sf-1":
+            # Simulate rotating single-use refresh token with replay detection:
+            # delay 45ms so concurrent callers collide if singleflight is missing!
+            mut hits := 0
+            locked srv:
+                singleflight_rt_hits += 1
+                hits = singleflight_rt_hits
+            sleep(45)
+            if hits > 1:
+                return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"refresh token replay detected\"}}")
+            return http.json(200, "{{\"access_token\":\"sf-access-ok\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-sf-2\"}}")
+
+        mut seq := 0
+        locked srv:
+            refresh_calls += 1
+            seq = refresh_calls
+        if rt == "rt-keep":
+            return http.json(200, "{{\"access_token\":\"refreshed-keep-{seq}\",\"token_type\":\"Bearer\",\"expires_in\":3600}}")
+        if rt == "rt-rotate-1":
+            return http.json(200, "{{\"access_token\":\"refreshed-rot-{seq}\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-rotate-2\"}}")
+        if rt == "rt-rotate-2":
+            return http.json(200, "{{\"access_token\":\"refreshed-rot-{seq}\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-rotate-3\"}}")
+        return http.json(400, "{{\"error\":\"invalid_grant\"}}")
+
+    if grant == oauth2.GRANT_JWT_BEARER:
+        assertion := req.form_value("assertion")
+        form_scope := req.form_value("scope")
+        opts := jwt.requiring_exp(jwt.with_audience(jwt.default_options(), "{ISSUER}/token"))
+        if jwt.verify_rs256(assertion, rsa_pub_bytes(), opts).is_ok:
+            return http.json(200, "{{\"access_token\":\"jwt-rs256-tok\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"{form_scope}\"}}")
+        ec_pub := encoding.from_hex(EC_PUBLIC) catch bytes.empty()
+        if jwt.verify_es256(assertion, ec_pub, opts).is_ok:
+            return http.json(200, "{{\"access_token\":\"jwt-es256-tok\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"{form_scope}\"}}")
+        ed_pub := encoding.from_hex(ED_PUBLIC) catch bytes.empty()
+        if jwt.verify_eddsa(assertion, ed_pub, opts).is_ok:
+            return http.json(200, "{{\"access_token\":\"jwt-eddsa-tok\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"{form_scope}\"}}")
+        return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"bad signature\"}}")
+
+    return http.json(400, "{{\"error\":\"unsupported_grant_type\"}}")
+
+fn handle_revoke(req: web.Request) -> http.HttpResponse:
+    auth := req.header("Authorization")
+    tok := req.form_value("token")
+    hint := req.form_value("token_type_hint")
+    if auth == expected_basic("conf:client", "sec/ret+1"):
+        locked srv:
+            revoked_tokens.push(tok + ":" + hint)
+        return http.json(200, "{{}}")
+    if auth.len() == 0 and req.form_value("client_id") == "params-client" and req.form_value("client_secret") == "params-secret":
+        locked srv:
+            revoked_tokens.push(tok + ":" + hint)
+        # Return 204 No Content to verify interoperability.
+        return http.response(204)
+    if auth.len() == 0 and req.form_value("client_id") == "pub-client":
+        locked srv:
+            revoked_tokens.push(tok + ":" + hint)
+        return http.json(200, "{{}}")
+    return http.json(401, "{{\"error\":\"invalid_client\"}}")
+
+fn serve(port: Int) -> Int:
+    app := web.bare().get("/.well-known/openid-configuration", fn(req: web.Request) => http.json(200, discovery_doc())).get("/.well-known/jwks.json", fn(req: web.Request) => http.json(200, jwks_doc())).post("/token", handle_token).post("/revoke", handle_revoke)
+    return app.listen("127.0.0.1", port) catch 0
+
+fn wait_for_port(port: Int) -> Bool:
+    for attempt in 0..500:
+        probe := tcp.connect("127.0.0.1", port)
+        if probe.is_ok:
+            tcp.close(probe.ok)
+            return true
+        sleep(10)
+    return false
+
+fn main() -> Int!:
+    spawn serve(PORT)
+    assert(wait_for_port(PORT))
+
+    # 1. OIDC Discovery (with mixed-case HTTP:// jwks_uri) + public client PKCE S256
+    #    + multi-aud azp + max_age ID token check
+    meta := oauth2.discover(ISSUER)!
+    assert_eq(meta.issuer, ISSUER)
+    pub_cfg := meta.config("pub-client", "", "{ISSUER}/cb", ["openid"])
+    pkce := oauth2.generate_pkce()!
+    state := oauth2.generate_state()!
+    nonce := oauth2.generate_nonce()!
+    locked srv:
+        expected_challenge = pkce.challenge
+        expected_nonce = nonce
+    u := oauth2.authorization_url_with(pub_cfg, state, pkce, nonce, {})!
+    assert(u.starts_with("{ISSUER}/authorize?"))
+    assert(oauth2.verify_state(state, state))
+    pub_tok := oauth2.exchange_code(pub_cfg, "pub-code", pkce.verifier)!
+    assert_eq(pub_tok.access_token, "pub-at")
+    assert_eq(pub_tok.authorization_header()!, "Bearer pub-at")
+    verified := oauth2.verify_id_token_cached(meta.jwks_cache(), pub_tok.id_token, oauth2.id_token_options(ISSUER, "pub-client", nonce).with_max_age(60))!
+    assert_eq(verified.subject(), "flow-user")
+
+    # 2. Legacy confidential client exchange_code_without_pkce + RFC 6749 §2.3.1 Basic Auth encoding
+    conf_cfg := meta.config("conf:client", "sec/ret+1", "{ISSUER}/cb", ["read", "write"])
+    leg_tok := oauth2.exchange_code_without_pkce(conf_cfg, "legacy-code")!
+    assert_eq(leg_tok.access_token, "legacy-at")
+
+    # 3. Client credentials with Basic & Params auth styles + concurrent caching TokenSource
+    cc_basic_src := oauth2.client_credentials_source(conf_cfg)
+    defer cc_basic_src.close()
+    t1 := cc_basic_src.token()!
+    t2 := cc_basic_src.token()!
+    assert_eq(t1.access_token, t2.access_token)
+    assert_eq(t1.scope, "read write")
+    c1 := spawn cc_basic_src.authorization_header()
+    c2 := spawn cc_basic_src.authorization_header()
+    c3 := spawn cc_basic_src.authorization_header()
+    h1 := (await c1)!
+    h2 := (await c2)!
+    h3 := (await c3)!
+    assert_eq(h1, h2)
+    assert_eq(h2, h3)
+    mut cc_hits := 0
+    locked srv:
+        cc_hits = cc_calls
+    assert_eq(cc_hits, 1)
+
+    cc_basic_src.invalidate()
+    t3 := cc_basic_src.token()!
+    assert(t3.access_token != t1.access_token)
+
+    params_cfg := oauth2.config("params-client", meta.token_endpoint).with_secret("params-secret").with_auth_style(oauth2.AUTH_STYLE_PARAMS).with_scopes(["svc"])
+    ptok := oauth2.client_credentials(params_cfg)!
+    assert_eq(ptok.scope, "svc")
+
+    # 4. Concurrent singleflight rotating refresh token test:
+    #    4 tasks concurrently hit an expired rotating TokenSource -> server MUST see rt-sf-1 ONCE!
+    sf_initial := oauth2.Token("old-sf", "Bearer", "rt-sf-1", "", "", 1, time.unix() - 10)
+    sf_src := oauth2.refresh_token_source(conf_cfg, sf_initial)
+    defer sf_src.close()
+    s1 := spawn sf_src.authorization_header()
+    s2 := spawn sf_src.authorization_header()
+    s3 := spawn sf_src.authorization_header()
+    s4 := spawn sf_src.authorization_header()
+    assert_eq((await s1)!, "Bearer sf-access-ok")
+    assert_eq((await s2)!, "Bearer sf-access-ok")
+    assert_eq((await s3)!, "Bearer sf-access-ok")
+    assert_eq((await s4)!, "Bearer sf-access-ok")
+    mut sf_hits := 0
+    locked srv:
+        sf_hits = singleflight_rt_hits
+    assert_eq(sf_hits, 1)
+
+    # 5. Close-during-in-flight-refresh race: closing mid-flight fails cleanly and never resurrects!
+    slow_cfg := oauth2.config("slow-client", meta.token_endpoint).with_secret("slow-secret")
+    slow_src := oauth2.client_credentials_source(slow_cfg)
+    in_flight_task := spawn slow_src.token()
+    sleep(15)
+    slow_src.close()
+    res_in_flight := await in_flight_task
+    assert(res_in_flight.is_err)
+    assert(res_in_flight.err.contains("closed"))
+    assert(slow_src.token().is_err)
+
+    # 6. Refresh token preservation (when server omits refresh_token) & rotation chain
+    kept := oauth2.refresh_token(conf_cfg, "rt-keep")!
+    assert_eq(kept.refresh_token, "rt-keep")
+
+    expired_initial := oauth2.Token("old-at", "Bearer", "rt-rotate-1", "", "", 1, time.unix() - 5)
+    rot_src := oauth2.refresh_token_source(conf_cfg, expired_initial)
+    defer rot_src.close()
+    r1 := rot_src.token()!
+    assert_eq(r1.refresh_token, "rt-rotate-2")
+    rot_src.invalidate()
+    r2 := rot_src.token()!
+    assert_eq(r2.refresh_token, "rt-rotate-3")
+
+    # 7. RFC 7523 JWT Bearer across RS256, ES256, EdDSA + explicit form scopes
+    rsa_priv := encoding.pem_decode(read_file("tests/live/fixtures/localhost.key")!)!.body
+    rs_src := oauth2.jwt_bearer_rs256_source(meta.token_endpoint, "svc@rsa", "svc@rsa", meta.token_endpoint, ["cloud"], rsa_priv)
+    defer rs_src.close()
+    assert_eq(rs_src.token()!.access_token, "jwt-rs256-tok")
+
+    ec_src := oauth2.jwt_bearer_es256_source(meta.token_endpoint, "svc@ec", "svc@ec", meta.token_endpoint, ["cloud"], encoding.from_hex(EC_PKCS8)!)
+    defer ec_src.close()
+    assert_eq(ec_src.token()!.access_token, "jwt-es256-tok")
+
+    ed_priv := encoding.from_hex(ED_PKCS8)!
+    ed_src := oauth2.jwt_bearer_eddsa_source(meta.token_endpoint, "svc@ed", "svc@ed", meta.token_endpoint, ["cloud"], ed_priv)
+    defer ed_src.close()
+    assert_eq(ed_src.token()!.access_token, "jwt-eddsa-tok")
+
+    direct_assertion := oauth2.jwt_assertion_eddsa("svc@ed", "", meta.token_endpoint, "", ed_priv, 0, 300)!
+    direct_tok := oauth2.exchange_jwt_bearer(meta.token_endpoint, direct_assertion, ["api.read", "api.write"], 5000, 65536)!
+    assert_eq(direct_tok.scope, "api.read api.write")
+
+    # 8. RFC 7009 token revocation: Basic (200), Params (204), and public client (200)
+    assert(oauth2.revoke_token(meta.revocation_endpoint, conf_cfg, "rt-rotate-3", "refresh_token")!)
+    assert(oauth2.revoke_token(meta.revocation_endpoint, params_cfg, "at-params", "access_token")!)
+    assert(oauth2.revoke_token(meta.revocation_endpoint, pub_cfg, "at-pub", "")!)
+    mut rev_ok := false
+    locked srv:
+        rev_ok = revoked_tokens.len() == 3 and revoked_tokens[0] == "rt-rotate-3:refresh_token" and revoked_tokens[1] == "at-params:access_token" and revoked_tokens[2] == "at-pub:"
+    assert(rev_ok)
+
+    print("oauth2 flows ok")
+    return 0

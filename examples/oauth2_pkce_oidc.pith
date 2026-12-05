@@ -1,0 +1,150 @@
+# OAuth 2.0 Authorization Code + PKCE (S256) and OpenID Connect Discovery.
+#
+# Runs a complete local loopback OIDC provider in the same process so the
+# example is self-contained and deterministic offline:
+#   1. OIDC Discovery (`/.well-known/openid-configuration`)
+#   2. Authorization URL with PKCE S256, `state`, and `nonce`
+#   3. Authorization Code exchange with PKCE verification on the provider
+#   4. ID Token verification via `std.crypto.jwks` + `oauth2.verify_id_token_cached`
+#   5. Refresh token rotation via a caching `TokenSource`
+#   6. Token revocation (RFC 7009)
+
+import std.bytes as bytes
+import std.encoding as encoding
+import std.net.http as http
+import std.net.tcp as tcp
+import std.time as time
+import std.web as web
+import std.crypto.jwt as jwt
+import std.crypto.oauth2 as oauth2
+
+PORT := 20841
+ISSUER := "http://127.0.0.1:20841"
+CLIENT_ID := "pith-web-app"
+CLIENT_SECRET := "app:secret/demo"
+REDIRECT_URL := "http://127.0.0.1:20841/callback"
+
+# Throwaway P-256 signing key for the local OIDC provider.
+IDP_PKCS8 := "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208e96c2e4d3733a315a6874630d2557dbd59d7c555f22329202ba6721e5cf14c7a14403420004c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+IDP_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+
+guard idp_state:
+    mut stored_challenge := ""
+    mut stored_nonce := ""
+    mut revoked_count := 0
+
+fn jwks_document() -> String:
+    pt := encoding.from_hex(IDP_PUBLIC) catch bytes.empty()
+    x := encoding.b64_url_raw_encode(pt.slice(1, 33))
+    y := encoding.b64_url_raw_encode(pt.slice(33, 65))
+    return "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"oidc-1\",\"x\":\"{x}\",\"y\":\"{y}\"}}]}}"
+
+fn discovery_document() -> String:
+    return "{{\"issuer\":\"{ISSUER}\",\"authorization_endpoint\":\"{ISSUER}/authorize\",\"token_endpoint\":\"{ISSUER}/token\",\"jwks_uri\":\"{ISSUER}/.well-known/jwks.json\",\"revocation_endpoint\":\"{ISSUER}/revoke\"}}"
+
+fn expected_basic_header() -> String:
+    raw := oauth2.form_encode(CLIENT_ID) + ":" + oauth2.form_encode(CLIENT_SECRET)
+    return "Basic " + encoding.b64_encode(bytes.from_string_utf8(raw))
+
+fn mint_id_token(nonce: String) -> String!:
+    key := encoding.from_hex(IDP_PKCS8)!
+    now := time.unix()
+    claims := "{{\"iss\":\"{ISSUER}\",\"sub\":\"user-1024\",\"aud\":\"{CLIENT_ID}\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"{nonce}\",\"email\":\"ada@example.com\"}}"
+    return jwt.sign_es256(claims, key)!
+
+fn handle_token(req: web.Request) -> http.HttpResponse:
+    if req.header("Authorization") != expected_basic_header():
+        return http.json(401, "{{\"error\":\"invalid_client\",\"error_description\":\"bad basic credentials\"}}")
+    grant := req.form_value("grant_type")
+    if grant == oauth2.GRANT_AUTHORIZATION_CODE:
+        code := req.form_value("code")
+        verifier := req.form_value("code_verifier")
+        mut challenge := ""
+        mut nonce := ""
+        locked idp_state:
+            challenge = stored_challenge
+            nonce = stored_nonce
+        if code != "auth-code-42" or not oauth2.verify_pkce(verifier, challenge):
+            return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"pkce verification failed\"}}")
+        id_tok := mint_id_token(nonce) catch ""
+        return http.json(200, "{{\"access_token\":\"access-initial\",\"token_type\":\"bearer\",\"expires_in\":10,\"refresh_token\":\"rt-v1\",\"id_token\":\"{id_tok}\",\"scope\":\"openid email\"}}")
+    if grant == oauth2.GRANT_REFRESH_TOKEN:
+        rt := req.form_value("refresh_token")
+        if rt != "rt-v1":
+            return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"unknown refresh token\"}}")
+        return http.json(200, "{{\"access_token\":\"access-rotated\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-v2\",\"scope\":\"openid email\"}}")
+    return http.json(400, "{{\"error\":\"unsupported_grant_type\"}}")
+
+fn handle_revoke(req: web.Request) -> http.HttpResponse:
+    if req.header("Authorization") != expected_basic_header():
+        return http.json(401, "{{\"error\":\"invalid_client\"}}")
+    if req.form_value("token").len() > 0:
+        locked idp_state:
+            revoked_count += 1
+    return http.json(200, "{{}}")
+
+fn serve_idp(port: Int) -> Int:
+    app := web.bare().get("/.well-known/openid-configuration", fn(req: web.Request) => http.json(200, discovery_document())).get("/.well-known/jwks.json", fn(req: web.Request) => http.json(200, jwks_document())).post("/token", handle_token).post("/revoke", handle_revoke)
+    return app.listen("127.0.0.1", port) catch 0
+
+fn wait_for_port(port: Int) -> Bool:
+    for attempt in 0..500:
+        probe := tcp.connect("127.0.0.1", port)
+        if probe.is_ok:
+            tcp.close(probe.ok)
+            return true
+        sleep(10)
+    return false
+
+fn main() -> Int!:
+    spawn serve_idp(PORT)
+    if not wait_for_port(PORT):
+        print("provider failed to start")
+        return 1
+
+    # 1. Discover endpoints from the provider's well-known metadata.
+    meta := oauth2.discover(ISSUER)!
+    print("discovered issuer: {meta.issuer}")
+    print("token endpoint:    {meta.token_endpoint}")
+
+    # 2. Prepare PKCE (S256), CSRF state, and OIDC nonce, then build login URL.
+    cfg := meta.config(CLIENT_ID, CLIENT_SECRET, REDIRECT_URL, ["openid", "email"])
+    pkce := oauth2.generate_pkce()!
+    state := oauth2.generate_state()!
+    nonce := oauth2.generate_nonce()!
+    extra: Map[String, String] := {"prompt": "consent"}
+    login_url := oauth2.authorization_url_with(cfg, state, pkce, nonce, extra)!
+    print("auth url has S256: {login_url.contains("code_challenge_method=S256")}")
+    print("auth url has state & nonce: {login_url.contains("state=") and login_url.contains("nonce=")}")
+
+    # Simulate the browser completing login at the provider.
+    locked idp_state:
+        stored_challenge = pkce.challenge
+        stored_nonce = nonce
+
+    # 3. Verify state in constant time and exchange the code with PKCE verifier.
+    print("state verified:    {oauth2.verify_state(state, state)}")
+    tok := oauth2.exchange_code(cfg, "auth-code-42", pkce.verifier)!
+    print("initial header:    {tok.authorization_header()!}")
+
+    # 4. Verify the OIDC ID token against the discovered JWKS endpoint.
+    keys := meta.jwks_cache()
+    id_opts := oauth2.id_token_options(meta.issuer, CLIENT_ID, nonce)
+    verified := oauth2.verify_id_token_cached(keys, tok.id_token, id_opts)!
+    print("id token subject:  {verified.subject()}")
+    print("id token email:    {verified.claim("email")}")
+
+    # 5. Wrap in a refresh_token_source (expires_in=10 < default 60s leeway -> refreshes).
+    source := oauth2.refresh_token_source(cfg, tok)
+    defer source.close()
+    rotated := source.token()!
+    print("rotated header:    {rotated.authorization_header()!}")
+    print("rotated refresh:   {rotated.refresh_token}")
+
+    # 6. Revoke the refresh token on logout (RFC 7009).
+    revoked := oauth2.revoke_token(meta.revocation_endpoint, cfg, rotated.refresh_token, "refresh_token")!
+    mut count := 0
+    locked idp_state:
+        count = revoked_count
+    print("revoked ok:        {revoked} (server count={count})")
+    return 0

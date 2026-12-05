@@ -625,12 +625,13 @@ fn send_jwks_request(target: url.URL, request_path: String, wait_ms: Int, limit:
     mut wire_limit := limit + 1
     if limit < 0:
         wire_limit = 1
-    if target.scheme == "https":
+    scheme := target.scheme.to_lower()
+    if scheme == "https":
         port := target.port
         if port <= 0:
             return http.https_request("GET", target.host, request_path).accept(http.MIME_JSON).with_timeout(wait_ms).with_max_response_body_bytes(wire_limit).send_https()!
         return http.https_request_port("GET", target.host, port, request_path).accept(http.MIME_JSON).with_timeout(wait_ms).with_max_response_body_bytes(wire_limit).send_https()!
-    if target.scheme != "http":
+    if scheme != "http":
         fail "a jwks url must be https, or http for a loopback sidecar: " + target.scheme
     # enforce what the http exception is FOR: a loopback sidecar. an http url to
     # any other host would fetch the trust root in cleartext, letting anyone on

@@ -1,0 +1,2159 @@
+# std.crypto.oauth2 - OAuth 2.0 and OpenID Connect client flows
+#
+# Complete client-side OAuth 2.0 (RFC 6749, RFC 7636 PKCE, RFC 7523 JWT Bearer,
+# RFC 7009 Revocation) and OpenID Connect 1.0 (Discovery + ID token validation)
+# built directly on std.crypto.jwt, std.crypto.jwks, std.crypto.random,
+# std.crypto.subtle, and std.net.http.
+#
+#   import std.crypto.oauth2 as oauth2
+#
+#   # Authorization Code + PKCE (S256)
+#   cfg := oauth2.config("my-client", "https://idp.example.com/token").with_auth_url("https://idp.example.com/authorize").with_redirect_url("https://app.example.com/callback").with_scopes(["openid", "profile", "email"])
+#   pkce := oauth2.generate_pkce()!
+#   state := oauth2.generate_state()!
+#   login_url := oauth2.authorization_url(cfg, state, pkce)!
+#
+#   # Service-to-service caching TokenSource (client credentials or RFC 7523 JWT bearer)
+#   source := oauth2.client_credentials_source(cfg)
+#   auth_header := source.authorization_header()!
+#
+# ## Security defaults
+#
+# - PKCE S256 is required on the default `authorization_url` and `exchange_code`
+#   paths. Plain PKCE downgrade is never offered.
+# - All endpoints must use `https://`. Plain `http://` is permitted only for
+#   strict canonical loopback hosts (`localhost`, `127.0.0.0/8` without leading
+#   zeros, `::1`). A remote `https://` OIDC issuer may never advertise `http://`,
+#   loopback, unspecified, link-local (IMDS), or ambiguous numeric/IPv6 endpoints
+#   in its discovery document. Note: URL-level checks do not defend against DNS
+#   rebinding on attacker-controlled public hostnames; pin issuers or enforce
+#   egress IP rules when accepting untrusted issuer URLs.
+# - HTTP redirects are disabled on every token, discovery, and revocation call
+#   so credentials, authorization codes, and assertions never leak across hosts.
+# - `state`, `nonce`, and PKCE challenges are compared in constant time via
+#   `std.crypto.subtle.equal`.
+# - `TokenSource` serves cached tokens lock-free via a generation-checked
+#   threadlocal view, coalesces concurrent refreshes per handle (singleflight)
+#   so rotating refresh tokens are never replayed concurrently, never holds its
+#   mutex across network I/O, and refuses use after `close()`.
+
+import std.bytes as bytes
+import std.encoding as encoding
+import std.hash as hash
+import std.json as json
+import std.net.http as http
+import std.net.url as url
+import std.strings as strings
+import std.time as time
+import std.crypto.jwks as jwks
+import std.crypto.jwt as jwt
+import std.crypto.random as random
+import std.crypto.subtle as subtle
+
+# ---------------------------------------------------------------
+# constants and bounds
+# ---------------------------------------------------------------
+
+pub PKCE_METHOD_S256 := "S256"
+
+pub AUTH_STYLE_BASIC := "basic"
+pub AUTH_STYLE_PARAMS := "params"
+
+pub GRANT_AUTHORIZATION_CODE := "authorization_code"
+pub GRANT_CLIENT_CREDENTIALS := "client_credentials"
+pub GRANT_REFRESH_TOKEN := "refresh_token"
+pub GRANT_JWT_BEARER := "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+pub DEFAULT_TIMEOUT_MS := 10000
+pub DEFAULT_MAX_RESPONSE_BYTES := 262144
+pub DEFAULT_REFRESH_LEEWAY_SEC := 60
+pub DEFAULT_ID_TOKEN_LEEWAY_SEC := 60
+pub DEFAULT_ASSERTION_TTL_SEC := 3600
+
+MAX_ASSERTION_TTL_SEC := 3600
+MAX_RESPONSE_BYTES_CEILING := 4194304
+MAX_URL_LEN := 2048
+MAX_SCOPES := 64
+MAX_EXTRA_PARAMS := 32
+MAX_TOKEN_FIELD_LEN := 16384
+MAX_ERROR_TEXT_LEN := 256
+# 100 years in seconds; guards against Int64 overflow in expiry/leeway math.
+MAX_EXPIRES_IN_SEC := 3153600000
+MAX_SAFE_UNIX_TIME := 9223372030000000000
+
+PKCE_VERIFIER_BYTES := 32
+PKCE_VERIFIER_MIN_LEN := 43
+PKCE_VERIFIER_MAX_LEN := 128
+PKCE_CHALLENGE_LEN := 43
+SHA256_BYTES := 32
+STATE_BYTES := 32
+NONCE_BYTES := 32
+JTI_BYTES := 16
+MAX_FLIGHT_ATTEMPTS := 4
+
+# Named ASCII byte constants.
+BYTE_SPACE := 32
+BYTE_QUOTE := 34
+BYTE_HASH := 35
+BYTE_PCT := 37
+BYTE_AMP := 38
+BYTE_APOS := 39
+BYTE_PLUS := 43
+BYTE_DASH := 45
+BYTE_DOT := 46
+BYTE_SLASH := 47
+BYTE_ZERO := 48
+BYTE_NINE := 57
+BYTE_COLON := 58
+BYTE_LT := 60
+BYTE_EQ := 61
+BYTE_GT := 62
+BYTE_QUEST := 63
+BYTE_AT := 64
+BYTE_LBRACK := 91
+BYTE_BSLASH := 92
+BYTE_RBRACK := 93
+BYTE_CARET := 94
+BYTE_UNDERSCORE := 95
+BYTE_GRAVE := 96
+BYTE_LBRACE := 123
+BYTE_PIPE := 124
+BYTE_RBRACE := 125
+BYTE_TILDE := 126
+BYTE_DEL := 127
+
+HEX_UPPER_BYTES := bytes.from_string_utf8("0123456789ABCDEF")
+
+# ---------------------------------------------------------------
+# public types
+# ---------------------------------------------------------------
+
+# PKCE verifier and S256 challenge pair (RFC 7636).
+pub struct Pkce:
+    pub verifier: String
+    pub challenge: String
+    pub method: String
+
+# OAuth 2.0 client configuration. Build with `config(client_id, token_url)` and
+# chain the `with_*` builders.
+pub struct Config:
+    pub client_id: String
+    pub client_secret: String
+    pub auth_url: String
+    pub token_url: String
+    pub redirect_url: String
+    pub scopes: List[String]
+    pub auth_style: String
+    pub timeout_ms: Int
+    pub max_response_bytes: Int
+
+# An OAuth 2.0 / OIDC token response (RFC 6749 section 5.1).
+pub struct Token:
+    pub access_token: String
+    pub token_type: String
+    pub refresh_token: String
+    pub id_token: String
+    pub scope: String
+    pub expires_in: Int
+    pub expires_at: Int
+
+# OpenID Connect Provider Metadata (OIDC Discovery 1.0).
+pub struct Discovery:
+    pub issuer: String
+    pub authorization_endpoint: String
+    pub token_endpoint: String
+    pub jwks_uri: String
+    pub userinfo_endpoint: String
+    pub revocation_endpoint: String
+    pub end_session_endpoint: String
+
+# Validation parameters for an OIDC ID Token (OIDC Core 1.0 section 3.1.3.7).
+pub struct IdTokenOptions:
+    pub issuer: String
+    pub client_id: String
+    pub nonce: String
+    pub now: Int
+    pub leeway: Int
+    pub max_age: Int
+    pub check_max_age: Bool = false
+
+# A shareable, concurrency-safe token cache that refreshes expired tokens
+# automatically without holding its mutex across network I/O and coalesces
+# concurrent refreshes per handle (singleflight).
+#
+# `with_*` builders return views referencing the same underlying handle and
+# cached token; calling `close()` releases that handle for every view sharing it.
+pub struct TokenSource:
+    handle: Int
+    mode: String
+    client_id_v: String
+    client_secret_v: String
+    token_url_v: String
+    scope_str_v: String
+    init_err_v: String
+    auth_style_v: String
+    timeout_ms_v: Int
+    max_response_bytes_v: Int
+    leeway_v: Int
+    issuer_v: String
+    subject_v: String
+    audience_v: String
+    assertion_ttl_v: Int
+
+# ---------------------------------------------------------------
+# byte-level validation and encoding helpers
+# ---------------------------------------------------------------
+
+fn byte_at(s: String, idx: Int) -> Int:
+    return bit_and(ord(s[idx]), 255)
+
+fn is_ascii_alpha(b: Int) -> Bool:
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn is_ascii_digit(b: Int) -> Bool:
+    return b >= BYTE_ZERO and b <= BYTE_NINE
+
+fn hex_val(b: Int) -> Int:
+    if b >= BYTE_ZERO and b <= BYTE_NINE:
+        return b - BYTE_ZERO
+    if b >= 65 and b <= 70:
+        return b - 65 + 10
+    if b >= 97 and b <= 102:
+        return b - 97 + 10
+    return -1
+
+fn is_unreserved_byte(b: Int) -> Bool:
+    return is_ascii_alpha(b) or is_ascii_digit(b) or b == BYTE_DASH or b == BYTE_DOT or b == BYTE_UNDERSCORE or b == BYTE_TILDE
+
+# Append `input` directly into `buf`, encoded per RFC 3986 (`space_as_plus=false`)
+# or `application/x-www-form-urlencoded` (`space_as_plus=true`) with uppercase hex.
+fn append_encoded(buf: ByteBuffer, input: String, space_as_plus: Bool):
+    n := input.len()
+    if n == 0:
+        return
+    mut clean := true
+    mut i := 0
+    while i < n:
+        if not is_unreserved_byte(byte_at(input, i)):
+            clean = false
+            break
+        i += 1
+    if clean:
+        buf.write_string_utf8(input) catch 0
+        return
+    i = 0
+    while i < n:
+        b := byte_at(input, i)
+        if is_unreserved_byte(b):
+            buf.write_byte(b) catch 0
+        elif space_as_plus and b == BYTE_SPACE:
+            buf.write_byte(BYTE_PLUS) catch 0
+        else:
+            buf.write_byte(BYTE_PCT) catch 0
+            buf.write_byte(HEX_UPPER_BYTES[b / 16]) catch 0
+            buf.write_byte(HEX_UPPER_BYTES[b % 16]) catch 0
+        i += 1
+
+fn encode_component(input: String, space_as_plus: Bool) -> String:
+    n := input.len()
+    if n == 0:
+        return ""
+    mut clean := true
+    mut i := 0
+    while i < n:
+        if not is_unreserved_byte(byte_at(input, i)):
+            clean = false
+            break
+        i += 1
+    if clean:
+        return input
+    out := bytes.buffer_with_capacity(n + 16)
+    defer out.free()
+    append_encoded(out, input, space_as_plus)
+    return out.string()
+
+# Encode one value for `application/x-www-form-urlencoded` bodies and RFC 6749
+# section 2.3.1 Basic Auth credentials.
+pub fn form_encode(input: String) -> String:
+    return encode_component(input, true)
+
+fn query_encode(input: String) -> String:
+    return encode_component(input, false)
+
+fn encode_form_pairs(keys: List[String], vals: List[String]) -> String:
+    out := bytes.buffer_with_capacity(128)
+    defer out.free()
+    mut i := 0
+    while i < keys.len():
+        if i > 0:
+            out.write_byte(BYTE_AMP) catch 0
+        append_encoded(out, keys[i], true)
+        out.write_byte(BYTE_EQ) catch 0
+        append_encoded(out, vals[i], true)
+        i += 1
+    return out.string()
+
+# RFC 6749 section 2.3.1: client_id and client_secret MUST be
+# application/x-www-form-urlencoded before joining with ":" and base64 encoding.
+fn basic_auth_header(client_id: String, client_secret: String) -> String:
+    out := bytes.buffer_with_capacity(client_id.len() + client_secret.len() + 16)
+    defer out.free()
+    append_encoded(out, client_id, true)
+    out.write_byte(BYTE_COLON) catch 0
+    append_encoded(out, client_secret, true)
+    return "Basic " + encoding.b64_encode(out.take_bytes())
+
+fn check_no_ctl(value: String, label: String) -> Bool!:
+    mut i := 0
+    while i < value.len():
+        b := byte_at(value, i)
+        if b < BYTE_SPACE or b == BYTE_DEL:
+            fail label + " contains a control character"
+        i += 1
+    return true
+
+# Visible printable ASCII only (0x21..=0x7E): forbids spaces, control characters,
+# and non-ASCII bytes so bearer/refresh/ID tokens cannot smuggle HTTP header
+# parameters or C1 controls.
+fn check_visible_ascii(value: String, label: String) -> Bool!:
+    mut i := 0
+    while i < value.len():
+        b := byte_at(value, i)
+        if b <= BYTE_SPACE or b >= BYTE_DEL:
+            fail label + " contains whitespace, control, or non-ascii characters"
+        i += 1
+    return true
+
+fn check_token_scheme(value: String) -> Bool!:
+    if value.len() == 0 or value.len() > 64:
+        fail "token_type must be 1..64 bytes"
+    mut i := 0
+    while i < value.len():
+        b := byte_at(value, i)
+        valid := is_ascii_alpha(b) or is_ascii_digit(b) or b == BYTE_DASH or b == BYTE_UNDERSCORE or b == BYTE_DOT
+        if not valid:
+            fail "token_type contains an invalid character"
+        i += 1
+    return true
+
+# RFC 6749 section 3.3 scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
+fn check_scope_token(scope: String) -> Bool!:
+    if scope.len() == 0 or scope.len() > 256:
+        fail "oauth2 scope token must be 1..256 bytes"
+    mut i := 0
+    while i < scope.len():
+        b := byte_at(scope, i)
+        ok := b == 0x21 or (b >= 0x23 and b <= 0x5B) or (b >= 0x5D and b <= 0x7E)
+        if not ok:
+            fail "oauth2 scope contains an invalid character"
+        i += 1
+    return true
+
+fn join_scopes(scopes: List[String]) -> String!:
+    if scopes.len() > MAX_SCOPES:
+        fail "oauth2 scope list exceeds {MAX_SCOPES} entries"
+    if scopes.len() == 0:
+        return ""
+    if scopes.len() == 1:
+        check_scope_token(scopes[0])!
+        return scopes[0]
+    out := bytes.buffer_with_capacity(64)
+    defer out.free()
+    mut i := 0
+    while i < scopes.len():
+        check_scope_token(scopes[i])!
+        if i > 0:
+            out.write_byte(BYTE_SPACE) catch 0
+        out.write_string_utf8(scopes[i]) catch 0
+        i += 1
+    return out.string()
+
+# Sanitize untrusted error text to bounded printable ASCII (RFC 6749 section 5.2
+# NQSCHAR). Replacing non-ASCII and control bytes prevents log injection, C1/BiDi
+# control smuggling, and UTF-8 mid-codepoint truncation errors.
+fn sanitize_error_text(text: String) -> String:
+    mut limit := text.len()
+    if limit > MAX_ERROR_TEXT_LEN:
+        limit = MAX_ERROR_TEXT_LEN
+    out := bytes.buffer_with_capacity(limit)
+    defer out.free()
+    mut i := 0
+    while i < limit:
+        b := byte_at(text, i)
+        if b < BYTE_SPACE or b == BYTE_DEL:
+            out.write_byte(BYTE_SPACE) catch 0
+        elif b > BYTE_DEL:
+            out.write_byte(BYTE_QUEST) catch 0
+        else:
+            out.write_byte(b) catch 0
+        i += 1
+    return out.string().trim()
+
+# ---------------------------------------------------------------
+# URL, strict loopback allowlist, and SSRF denylist validation
+# ---------------------------------------------------------------
+
+# Parse a strict canonical dotted-quad IPv4 (no leading zeros, 4 octets 0..255).
+# Returns an empty list if `host` is not a canonical dotted-quad.
+fn parse_canonical_ipv4(host: String) -> List[Int]:
+    n := host.len()
+    if n < 7 or n > 15:
+        return []
+    mut octets: List[Int] := []
+    mut start := 0
+    mut i := 0
+    while i <= n:
+        if i == n or byte_at(host, i) == BYTE_DOT:
+            seg_len := i - start
+            if seg_len == 0 or seg_len > 3:
+                return []
+            if seg_len > 1 and byte_at(host, start) == BYTE_ZERO:
+                return []
+            mut val := 0
+            mut j := start
+            while j < i:
+                b := byte_at(host, j)
+                if not is_ascii_digit(b):
+                    return []
+                val = val * 10 + (b - BYTE_ZERO)
+                j += 1
+            if val > 255:
+                return []
+            octets.push(val)
+            start = i + 1
+        i += 1
+    if octets.len() != 4:
+        return []
+    return octets
+
+# Strict loopback allowlist for permitting plain `http://` local sidecars/tests:
+# only `localhost`, `::1`, and canonical `127.0.0.0/8` without leading zeros.
+fn is_strict_loopback_host(host: String) -> Bool:
+    lower := host.to_lower()
+    if lower == "localhost" or lower == "::1" or lower == "[::1]":
+        return true
+    octets := parse_canonical_ipv4(lower)
+    return octets.len() == 4 and octets[0] == 127
+
+fn parse_ipv6_half(part: String) -> List[Int]!:
+    if part.len() == 0:
+        return []
+    mut out: List[Int] := []
+    segs := part.split(":")
+    for seg, idx in segs:
+        if seg.len() == 0:
+            fail "empty ipv6 group"
+        # Embedded IPv4 tail is allowed only in the last segment.
+        if seg.contains("."):
+            if idx != segs.len() - 1:
+                fail "embedded ipv4 must be last"
+            octs := parse_canonical_ipv4(seg)
+            if octs.len() != 4:
+                fail "invalid embedded ipv4"
+            out.push(octs[0] * 256 + octs[1])
+            out.push(octs[2] * 256 + octs[3])
+        else:
+            if seg.len() > 4:
+                fail "ipv6 group too long"
+            mut val := 0
+            mut i := 0
+            while i < seg.len():
+                d := hex_val(byte_at(seg, i))
+                if d < 0:
+                    fail "non-hex ipv6 digit"
+                val = val * 16 + d
+                i += 1
+            out.push(val)
+    return out
+
+# Parse a full 128-bit IPv6 address into 8 16-bit groups (supporting `::` and
+# embedded IPv4 tails like `::ffff:127.0.0.1`).
+fn parse_ipv6_groups(raw_host: String) -> List[Int]!:
+    mut h := raw_host
+    if h.starts_with("[") and h.ends_with("]"):
+        h = h.substring(1, h.len() - 1)
+    if h.len() == 0:
+        fail "empty ipv6"
+    dcolon := h.index_of("::")
+    mut groups: List[Int] := []
+    if dcolon < 0:
+        groups = parse_ipv6_half(h)!
+        if groups.len() != 8:
+            fail "ipv6 must have 8 groups"
+        return groups
+    # At most one "::" allowed.
+    rest := h.substring(dcolon + 2, h.len())
+    if rest.contains("::"):
+        fail "multiple :: in ipv6"
+    left := parse_ipv6_half(h.substring(0, dcolon))!
+    right := parse_ipv6_half(rest)!
+    zeros := 8 - left.len() - right.len()
+    if zeros < 1:
+        fail "too many ipv6 groups"
+    for v in left:
+        groups.push(v)
+    for _z in 0..zeros:
+        groups.push(0)
+    for v in right:
+        groups.push(v)
+    return groups
+
+fn is_ipv4_local_or_link_local(a: Int, b: Int) -> Bool:
+    return a == 127 or a == 0 or (a == 169 and b == 254)
+
+fn is_numeric_ip_label(label: String) -> Bool:
+    if label.len() == 0:
+        return false
+    first := byte_at(label, 0)
+    if not is_ascii_digit(first):
+        return false
+    if label.len() >= 2 and first == BYTE_ZERO and (byte_at(label, 1) == 120 or byte_at(label, 1) == 88):
+        if label.len() == 2:
+            return false
+        mut i := 2
+        while i < label.len():
+            if hex_val(byte_at(label, i)) < 0:
+                return false
+            i += 1
+        return true
+    mut i := 0
+    while i < label.len():
+        if not is_ascii_digit(byte_at(label, i)):
+            return false
+        i += 1
+    return true
+
+# Conservative denylist used when `require_remote_https` is true (endpoints
+# advertised by a remote `https://` OIDC issuer): blocks localhost, trailing-dot
+# and subdomain `.localhost`, IPv6 loopback/unspecified/link-local/IPv4-mapped
+# forms, IPv4 `127/8` / `0/8` / `169.254/16`, and ambiguous octal/hex/shorthand
+# numeric IPv4 spellings (`127.1`, `0177.0.0.1`, `2130706433`, `0x7f000001`).
+fn is_local_or_ambiguous_host(host: String) -> Bool:
+    mut h := host.to_lower()
+    while h.ends_with("."):
+        h = h.substring(0, h.len() - 1)
+    if h.len() == 0:
+        return true
+    if h == "localhost" or h.ends_with(".localhost"):
+        return true
+    if h.contains(":"):
+        parsed := parse_ipv6_groups(h)
+        if parsed.is_err:
+            # Fail closed on unparseable IPv6 literals.
+            return true
+        g := parsed.ok
+        all_zero_6 := g[0] == 0 and g[1] == 0 and g[2] == 0 and g[3] == 0 and g[4] == 0 and g[5] == 0
+        # :: (unspecified) and ::1 (loopback)
+        if all_zero_6 and g[6] == 0 and (g[7] == 0 or g[7] == 1):
+            return true
+        # IPv4-mapped ::ffff:a.b.c.d or IPv4-compatible ::a.b.c.d
+        is_v4_mapped := g[0] == 0 and g[1] == 0 and g[2] == 0 and g[3] == 0 and g[4] == 0 and (g[5] == 0xFFFF or g[5] == 0)
+        # NAT64 well-known prefix 64:ff9b::a.b.c.d
+        is_nat64 := g[0] == 0x0064 and g[1] == 0xFF9B and g[2] == 0 and g[3] == 0 and g[4] == 0 and g[5] == 0
+        if is_v4_mapped or is_nat64:
+            if is_ipv4_local_or_link_local(g[6] / 256, g[6] % 256):
+                return true
+        # IPv6 link-local fe80::/10
+        if g[0] >= 0xFE80 and g[0] <= 0xFEBF:
+            return true
+        return false
+
+    labels := h.split(".")
+    mut all_numeric := true
+    for lbl in labels:
+        if not is_numeric_ip_label(lbl):
+            all_numeric = false
+            break
+    if all_numeric:
+        octs := parse_canonical_ipv4(h)
+        if octs.len() != 4:
+            # Shorthand (127.1), decimal (2130706433), octal (0177.0.0.1), hex (0x7f000001).
+            return true
+        return is_ipv4_local_or_link_local(octs[0], octs[1])
+    return false
+
+fn validate_port_slice(raw: String, start: Int, end: Int, label: String) -> Int!:
+    if start >= end or end - start > 5:
+        fail label + " has an invalid port"
+    mut port := 0
+    mut i := start
+    while i < end:
+        b := byte_at(raw, i)
+        if not is_ascii_digit(b):
+            fail label + " has a non-numeric port"
+        port = port * 10 + (b - BYTE_ZERO)
+        i += 1
+    if port <= 0 or port > 65535:
+        fail label + " port must be 1..65535"
+    return port
+
+fn is_forbidden_url_byte(b: Int) -> Bool:
+    if b <= BYTE_SPACE or b >= BYTE_DEL:
+        return true
+    return b == BYTE_HASH or b == BYTE_BSLASH or b == BYTE_QUOTE or b == BYTE_APOS or b == BYTE_LT or b == BYTE_GT or b == BYTE_GRAVE or b == BYTE_LBRACE or b == BYTE_RBRACE or b == BYTE_PIPE or b == BYTE_CARET
+
+fn check_clean_issuer_path(path: String, label: String) -> Bool!:
+    if path.len() == 0:
+        return true
+    if path.contains("//"):
+        fail label + " must not contain empty path segments (//)"
+    for seg in path.split("/"):
+        if seg.len() == 0:
+            continue
+        decoded := url.decode_path(seg)
+        if decoded == "." or decoded == ".." or decoded.contains("/") or decoded.contains("\\"):
+            fail label + " must not contain dot-segments or encoded path separators"
+    return true
+
+# Validate an OAuth 2.0 / OIDC endpoint URL strictly in a single character scan.
+# - Rejects whitespace, control chars, non-ASCII, `#`, `\`, quotes, brackets in
+#   non-IPv6 hosts, trailing garbage after IPv6 `]`, userinfo (`@`), and invalid
+#   or zero ports.
+# - When `require_remote_https` is true, plain `http://` AND local/ambiguous
+#   hosts (loopback, unspecified, IMDS link-local, octal/hex/shorthand IPs) are
+#   refused.
+fn validate_endpoint_url(raw: String, label: String, require_remote_https: Bool, allow_query: Bool, require_clean_path: Bool) -> url.URL!:
+    n := raw.len()
+    if n == 0 or n > MAX_URL_LEN:
+        fail label + " must be 1..{MAX_URL_LEN} bytes"
+
+    mut i := 0
+    while i < n:
+        if is_forbidden_url_byte(byte_at(raw, i)):
+            fail label + " contains a forbidden or non-ascii character"
+        i += 1
+
+    scheme_sep := raw.index_of("://")
+    if scheme_sep <= 0:
+        fail label + " must include a scheme (https://)"
+    auth_start := scheme_sep + 3
+    mut auth_end := n
+    i = auth_start
+    while i < n:
+        b := byte_at(raw, i)
+        if b == BYTE_SLASH or b == BYTE_QUEST:
+            auth_end = i
+            break
+        if b == BYTE_AT:
+            fail label + " must not contain userinfo (@)"
+        i += 1
+    if auth_start >= auth_end:
+        fail label + " must include a host"
+
+    # Strict authority validation: prevents IPv6 trailing-garbage smuggling
+    # (e.g. `http://[::1]evil.com/token`) and silent port-0 / invalid-port fallback.
+    if byte_at(raw, auth_start) == BYTE_LBRACK:
+        mut close := -1
+        i = auth_start + 1
+        while i < auth_end:
+            b := byte_at(raw, i)
+            if b == BYTE_RBRACK:
+                close = i
+                break
+            valid_v6 := hex_val(b) >= 0 or b == BYTE_COLON or b == BYTE_DOT
+            if not valid_v6:
+                fail label + " has an invalid ipv6 host"
+            i += 1
+        if close <= auth_start + 1:
+            fail label + " has an unclosed or empty ipv6 host"
+        if close + 1 < auth_end:
+            if byte_at(raw, close + 1) != BYTE_COLON:
+                fail label + " has unexpected characters after ipv6 host"
+            validate_port_slice(raw, close + 2, auth_end, label)!
+        # Verify the bracketed literal actually parses as IPv6.
+        parse_ipv6_groups(raw.substring(auth_start + 1, close))!
+    else:
+        mut colon := -1
+        i = auth_start
+        while i < auth_end:
+            b := byte_at(raw, i)
+            if b == BYTE_LBRACK or b == BYTE_RBRACK:
+                fail label + " contains an unexpected bracket in host"
+            if b == BYTE_COLON:
+                if colon >= 0:
+                    fail label + " contains multiple colons in authority"
+                colon = i
+            i += 1
+        host_end := if colon >= 0: colon else: auth_end
+        if host_end <= auth_start:
+            fail label + " must include a host"
+        if colon >= 0:
+            validate_port_slice(raw, colon + 1, auth_end, label)!
+        mut prev_dot := false
+        i = auth_start
+        while i < host_end:
+            b := byte_at(raw, i)
+            ok := is_ascii_alpha(b) or is_ascii_digit(b) or b == BYTE_DASH or b == BYTE_DOT
+            if not ok:
+                fail label + " host contains an invalid character"
+            if i == auth_start and (b == BYTE_DOT or b == BYTE_DASH):
+                fail label + " host must not start with '.' or '-'"
+            if b == BYTE_DOT and prev_dot:
+                fail label + " host must not contain empty labels (..)"
+            prev_dot = b == BYTE_DOT
+            i += 1
+
+    target := url.parse(raw)
+    if target.host.len() == 0:
+        fail label + " must include a host"
+    if not allow_query and (target.query.len() > 0 or raw.contains("?")):
+        fail label + " must not contain a query string"
+    if require_clean_path:
+        check_clean_issuer_path(target.path, label)!
+
+    scheme := target.scheme.to_lower()
+    if scheme == "https":
+        if require_remote_https and is_local_or_ambiguous_host(target.host):
+            fail label + " must not target a local, link-local, or ambiguous host for a remote https issuer"
+        return target
+    if scheme == "http":
+        if require_remote_https:
+            fail label + " must use https for a remote issuer"
+        if not is_strict_loopback_host(target.host):
+            fail label + " may use http only for a loopback host, not: " + sanitize_error_text(target.host)
+        return target
+    fail label + " must use https (or http for loopback), not: " + sanitize_error_text(target.scheme)
+
+# ---------------------------------------------------------------
+# PKCE (RFC 7636), state, and nonce
+# ---------------------------------------------------------------
+
+# Validate a PKCE code_verifier per RFC 7636 section 4.1:
+# 43..128 characters from ALPHA / DIGIT / "-" / "." / "_" / "~".
+fn validate_pkce_verifier(verifier: String) -> Bool!:
+    if verifier.len() < PKCE_VERIFIER_MIN_LEN or verifier.len() > PKCE_VERIFIER_MAX_LEN:
+        fail "pkce code_verifier must be 43..128 characters"
+    mut i := 0
+    while i < verifier.len():
+        if not is_unreserved_byte(byte_at(verifier, i)):
+            fail "pkce code_verifier contains an invalid character"
+        i += 1
+    return true
+
+# Validate a canonical RFC 7636 S256 code_challenge (43 base64url chars decoding
+# to exactly 32 SHA-256 bytes).
+fn validate_pkce_challenge(challenge: String) -> Bool!:
+    if challenge.len() != PKCE_CHALLENGE_LEN:
+        fail "oauth2 pkce S256 code_challenge must be 43 base64url characters"
+    decoded := encoding.b64_url_raw_decode(challenge)
+    if decoded.is_err or decoded.ok.len() != SHA256_BYTES:
+        fail "oauth2 pkce S256 code_challenge must be canonical base64url of a 32-byte digest"
+    return true
+
+# Compute the RFC 7636 S256 code_challenge for a validated code_verifier:
+# BASE64URL-ENCODE(SHA256(ASCII(code_verifier))).
+pub fn pkce_challenge(verifier: String) -> String!:
+    validate_pkce_verifier(verifier)!
+    digest := hash.sha256_bytes(bytes.from_string_utf8(verifier))
+    return encoding.b64_url_raw_encode(digest)
+
+# Generate a fresh 256-bit PKCE verifier and its S256 challenge using OS
+# cryptographic randomness.
+pub fn generate_pkce() -> Pkce!:
+    raw := random.bytes(PKCE_VERIFIER_BYTES)!
+    verifier := encoding.b64_url_raw_encode(raw)
+    challenge := pkce_challenge(verifier)!
+    return Pkce(verifier, challenge, PKCE_METHOD_S256)
+
+# Verify a PKCE verifier against an expected S256 code_challenge in constant
+# time. Returns false for malformed verifiers or invalid challenges.
+pub fn verify_pkce(verifier: String, expected_challenge: String) -> Bool:
+    if expected_challenge.len() != PKCE_CHALLENGE_LEN:
+        return false
+    computed := pkce_challenge(verifier)
+    if computed.is_err:
+        return false
+    return subtle.equal(bytes.from_string_utf8(computed.ok), bytes.from_string_utf8(expected_challenge))
+
+# Generate a fresh 256-bit CSRF `state` token (base64url, 43 characters).
+pub fn generate_state() -> String!:
+    return encoding.b64_url_raw_encode(random.bytes(STATE_BYTES)!)
+
+# Generate a fresh 256-bit OIDC `nonce` token (base64url, 43 characters).
+pub fn generate_nonce() -> String!:
+    return encoding.b64_url_raw_encode(random.bytes(NONCE_BYTES)!)
+
+# Compare an expected and received `state` parameter in constant time.
+# Empty strings always return false.
+pub fn verify_state(expected: String, received: String) -> Bool:
+    if expected.len() == 0 or received.len() == 0:
+        return false
+    return subtle.equal(bytes.from_string_utf8(expected), bytes.from_string_utf8(received))
+
+# Compare an expected and received OIDC `nonce` in constant time.
+# Empty strings always return false.
+pub fn verify_nonce(expected: String, received: String) -> Bool:
+    if expected.len() == 0 or received.len() == 0:
+        return false
+    return subtle.equal(bytes.from_string_utf8(expected), bytes.from_string_utf8(received))
+
+# ---------------------------------------------------------------
+# Config builder
+# ---------------------------------------------------------------
+
+# Build an OAuth 2.0 client configuration with safe defaults:
+# HTTP Basic authentication (`AUTH_STYLE_BASIC`), 10s timeout, 256 KiB cap.
+pub fn config(client_id: String, token_url: String) -> Config:
+    return Config(
+        client_id: client_id,
+        client_secret: "",
+        auth_url: "",
+        token_url: token_url,
+        redirect_url: "",
+        scopes: [],
+        auth_style: AUTH_STYLE_BASIC,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES
+    )
+
+impl Config:
+    fn with_secret(secret: String) -> Config:
+        return Config(client_id: self.client_id, client_secret: secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: self.scopes.copy(), auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_auth_url(endpoint: String) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: endpoint, token_url: self.token_url, redirect_url: self.redirect_url, scopes: self.scopes.copy(), auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_redirect_url(redirect: String) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: redirect, scopes: self.scopes.copy(), auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_scopes(scopes: List[String]) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: scopes.copy(), auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_scope(scope: String) -> Config:
+        mut next := self.scopes.copy()
+        next.push(scope)
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: next, auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_auth_style(style: String) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: self.scopes.copy(), auth_style: style, timeout_ms: self.timeout_ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_timeout_ms(ms: Int) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: self.scopes.copy(), auth_style: self.auth_style, timeout_ms: ms, max_response_bytes: self.max_response_bytes)
+
+    fn with_max_response_bytes(limit: Int) -> Config:
+        return Config(client_id: self.client_id, client_secret: self.client_secret, auth_url: self.auth_url, token_url: self.token_url, redirect_url: self.redirect_url, scopes: self.scopes.copy(), auth_style: self.auth_style, timeout_ms: self.timeout_ms, max_response_bytes: limit)
+
+# ---------------------------------------------------------------
+# Authorization URL builder (RFC 6749 section 4.1.1 + RFC 7636)
+# ---------------------------------------------------------------
+
+fn is_reserved_auth_param(name: String) -> Bool:
+    return name == "response_type" or name == "client_id" or name == "redirect_uri" or name == "scope" or name == "state" or name == "code_challenge" or name == "code_challenge_method" or name == "nonce"
+
+fn sort_strings_in_place(mut items: List[String]) -> List[String]:
+    mut i := 1
+    while i < items.len():
+        key := items[i]
+        mut j := i - 1
+        while j >= 0 and items[j] > key:
+            items[j + 1] = items[j]
+            j -= 1
+        items[j + 1] = key
+        i += 1
+    return items
+
+fn append_query_param(buf: ByteBuffer, key: String, value: String, has_query: Bool) -> Bool:
+    if has_query:
+        buf.write_byte(BYTE_AMP) catch 0
+    else:
+        buf.write_byte(BYTE_QUEST) catch 0
+    append_encoded(buf, key, false)
+    buf.write_byte(BYTE_EQ) catch 0
+    append_encoded(buf, value, false)
+    return true
+
+# Inspect any pre-existing query parameters on `auth_url` so a discovered or
+# configured authorization endpoint cannot pre-inject reserved OAuth2 parameters
+# (parameter pollution) or conflict with `extra`.
+fn check_existing_auth_query(query: String, extra: Map[String, String]) -> Bool!:
+    if query.len() == 0:
+        return true
+    for part in query.split("&"):
+        if part.len() == 0:
+            continue
+        eq := part.index_of("=")
+        raw_key := if eq >= 0: part.substring(0, eq) else: part
+        decoded_key := url.decode(raw_key)
+        if is_reserved_auth_param(decoded_key):
+            fail "auth_url query must not pre-specify reserved parameter '" + sanitize_error_text(decoded_key) + "'"
+        if extra.contains_key(decoded_key):
+            fail "auth_url query conflicts with extra parameter '" + sanitize_error_text(decoded_key) + "'"
+    return true
+
+# Build an OAuth 2.0 Authorization Code URL with mandatory `state` and PKCE S256.
+pub fn authorization_url(cfg: Config, state: String, pkce: Pkce) -> String!:
+    empty: Map[String, String] := {}
+    return authorization_url_with(cfg, state, pkce, "", empty)!
+
+# Build an OAuth 2.0 / OIDC Authorization Code URL with optional `nonce` and
+# deterministic extra query parameters (such as `prompt`, `login_hint`, or
+# `access_type`). Reserved protocol parameters cannot be overridden via either
+# `extra` or pre-existing query parameters on `cfg.auth_url`.
+pub fn authorization_url_with(cfg: Config, state: String, pkce: Pkce, nonce: String, extra: Map[String, String]) -> String!:
+    parsed_auth := validate_endpoint_url(cfg.auth_url, "auth_url", false, true, false)!
+    if cfg.client_id.len() == 0:
+        fail "oauth2 client_id is required"
+    check_no_ctl(cfg.client_id, "client_id")!
+    if state.len() == 0:
+        fail "oauth2 state is required"
+    check_no_ctl(state, "state")!
+    if pkce.method != PKCE_METHOD_S256:
+        fail "oauth2 pkce method must be S256"
+    validate_pkce_challenge(pkce.challenge)!
+    if pkce.verifier.len() > 0 and not verify_pkce(pkce.verifier, pkce.challenge):
+        fail "oauth2 pkce verifier does not match code_challenge"
+    if cfg.redirect_url.len() > 0:
+        validate_endpoint_url(cfg.redirect_url, "redirect_url", false, true, false)!
+    if nonce.len() > 0:
+        check_no_ctl(nonce, "nonce")!
+    scope_str := join_scopes(cfg.scopes)!
+    if extra.len() > MAX_EXTRA_PARAMS:
+        fail "oauth2 extra authorization parameters exceed {MAX_EXTRA_PARAMS}"
+
+    mut extra_keys: List[String] := []
+    for k, v in extra:
+        if k.len() == 0:
+            fail "oauth2 extra parameter name must not be empty"
+        check_no_ctl(k, "extra parameter name")!
+        check_no_ctl(v, "extra parameter value")!
+        if is_reserved_auth_param(k):
+            fail "oauth2 extra parameter '" + sanitize_error_text(k) + "' cannot override a reserved protocol parameter"
+        extra_keys.push(k)
+    check_existing_auth_query(parsed_auth.query, extra)!
+    sorted_keys := sort_strings_in_place(extra_keys)
+
+    # Trim dangling "?" or "&" on cfg.auth_url so separators are always clean.
+    mut base := cfg.auth_url
+    while base.ends_with("&"):
+        base = base.substring(0, base.len() - 1)
+    if base.ends_with("?"):
+        base = base.substring(0, base.len() - 1)
+
+    out := bytes.buffer_with_capacity(base.len() + 256)
+    defer out.free()
+    out.write_string_utf8(base) catch 0
+    mut has_query := base.contains("?")
+    has_query = append_query_param(out, "response_type", "code", has_query)
+    has_query = append_query_param(out, "client_id", cfg.client_id, has_query)
+    if cfg.redirect_url.len() > 0:
+        has_query = append_query_param(out, "redirect_uri", cfg.redirect_url, has_query)
+    if scope_str.len() > 0:
+        has_query = append_query_param(out, "scope", scope_str, has_query)
+    has_query = append_query_param(out, "state", state, has_query)
+    has_query = append_query_param(out, "code_challenge", pkce.challenge, has_query)
+    has_query = append_query_param(out, "code_challenge_method", PKCE_METHOD_S256, has_query)
+    if nonce.len() > 0:
+        has_query = append_query_param(out, "nonce", nonce, has_query)
+    for key in sorted_keys:
+        has_query = append_query_param(out, key, extra[key], has_query)
+    return out.string()
+
+# ---------------------------------------------------------------
+# Token methods and JSON parsing
+# ---------------------------------------------------------------
+
+impl Token:
+    # True when this token has an expiry timestamp and is expired (or within
+    # `leeway_seconds` of expiring) at `now_unix`. Uses subtraction to avoid
+    # Int64 overflow on large leeway values.
+    fn is_expired_at(now_unix: Int, leeway_seconds: Int) -> Bool:
+        if self.expires_at <= 0:
+            return false
+        if now_unix >= self.expires_at:
+            return true
+        mut skew := leeway_seconds
+        if skew < 0:
+            skew = 0
+        return self.expires_at - now_unix <= skew
+
+    # True when this token is expired (or within `leeway_seconds`) against the
+    # system clock.
+    fn is_expired(leeway_seconds: Int) -> Bool:
+        return self.is_expired_at(time.unix(), leeway_seconds)
+
+    # True when `access_token` is non-empty and not expired at the current time.
+    fn is_valid() -> Bool:
+        return self.access_token.len() > 0 and not self.is_expired(0)
+
+    # Format an HTTP `Authorization` header value (e.g. `"Bearer <token>"`).
+    # Normalizes case-insensitive `"bearer"` per RFC 6749 section 5.1 and
+    # rejects empty tokens, whitespace, control characters, or non-ASCII bytes.
+    fn authorization_header() -> String!:
+        if self.access_token.len() == 0:
+            fail "oauth2 access_token is empty"
+        check_visible_ascii(self.access_token, "access_token")!
+        mut scheme := self.token_type
+        if scheme.len() == 0 or strings.equals_ignore_case(scheme, "bearer"):
+            scheme = "Bearer"
+        else:
+            check_token_scheme(scheme)!
+        return scheme + " " + self.access_token
+
+fn optional_string_field(root: Int, name: String, max_len: Int, visible_ascii_only: Bool) -> String!:
+    node := json.object_get(root, name)
+    if node < 0:
+        return ""
+    kind := json.type_of(node)
+    if kind == "null":
+        return ""
+    if kind != "string":
+        fail "oauth2 response field '" + name + "' must be a string"
+    val := json.get_string(node)
+    if val.len() > max_len:
+        fail "oauth2 response field '" + name + "' exceeds maximum length"
+    if visible_ascii_only:
+        check_visible_ascii(val, name)!
+    else:
+        check_no_ctl(val, name)!
+    return val
+
+# Shared RFC 6749 section 5.2 error extractor used by both `parse_token_response`
+# and HTTP non-200 error handling.
+fn extract_oauth_error(root: Int) -> String:
+    err_node := json.object_get(root, "error")
+    if err_node < 0 or json.type_of(err_node) != "string":
+        return ""
+    code := sanitize_error_text(json.get_string(err_node))
+    if code.len() == 0:
+        return ""
+    desc_node := json.object_get(root, "error_description")
+    if desc_node >= 0 and json.type_of(desc_node) == "string":
+        desc := sanitize_error_text(json.get_string(desc_node))
+        if desc.len() > 0:
+            return code + ": " + desc
+    return code
+
+fn parse_error_payload(body: String) -> String:
+    if body.len() == 0 or body.len() > MAX_RESPONSE_BYTES_CEILING:
+        return ""
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    root := json.parse(body)
+    if json.type_of(root) != "object":
+        return ""
+    return extract_oauth_error(root)
+
+# Returns -1 when `expires_in` is absent or null, or a validated `0..=MAX_EXPIRES_IN_SEC`
+# value when present (so `"expires_in": 0` is distinguished from no expiry).
+fn parse_expires_in(root: Int) -> Int!:
+    node := json.object_get(root, "expires_in")
+    if node < 0:
+        return -1
+    kind := json.type_of(node)
+    if kind == "null":
+        return -1
+    mut value := 0
+    if kind == "int":
+        value = json.get_int(node)
+    elif kind == "float":
+        floored := floor(json.get_float(node))
+        max_f := MAX_EXPIRES_IN_SEC.to_float()
+        if not (floored >= 0.0 and floored <= max_f):
+            fail "oauth2 expires_in is out of range"
+        value = floored.to_int()
+    else:
+        fail "oauth2 expires_in must be a number"
+    if value < 0 or value > MAX_EXPIRES_IN_SEC:
+        fail "oauth2 expires_in is out of range"
+    return value
+
+# Parse an RFC 6749 section 5.1 token response JSON document.
+# Pass `now_unix == 0` to compute `expires_at` from the system clock.
+pub fn parse_token_response(body: String, now_unix: Int) -> Token!:
+    if body.len() == 0 or body.len() > MAX_RESPONSE_BYTES_CEILING:
+        fail "oauth2 token response is empty or too large"
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+
+    root := json.parse(body)
+    if json.type_of(root) != "object":
+        fail "oauth2 token response is not a json object"
+
+    err_detail := extract_oauth_error(root)
+    if err_detail.len() > 0:
+        fail "oauth2 token error (" + err_detail + ")"
+
+    access_token := optional_string_field(root, "access_token", MAX_TOKEN_FIELD_LEN, true)!
+    if access_token.len() == 0:
+        fail "oauth2 token response is missing access_token"
+
+    token_type := optional_string_field(root, "token_type", 64, true)!
+    if token_type.len() == 0:
+        fail "oauth2 token response is missing token_type"
+    check_token_scheme(token_type)!
+
+    refresh_tok := optional_string_field(root, "refresh_token", MAX_TOKEN_FIELD_LEN, true)!
+    id_tok := optional_string_field(root, "id_token", MAX_TOKEN_FIELD_LEN, true)!
+    scope_str := optional_string_field(root, "scope", MAX_TOKEN_FIELD_LEN, false)!
+    raw_expires := parse_expires_in(root)!
+
+    mut expires_in := 0
+    mut expires_at := 0
+    if raw_expires >= 0:
+        expires_in = raw_expires
+        now := if now_unix > 0: now_unix else: time.unix()
+        if now > MAX_SAFE_UNIX_TIME:
+            fail "oauth2 timestamp is out of range"
+        expires_at = now + expires_in
+
+    return Token(access_token, token_type, refresh_tok, id_tok, scope_str, expires_in, expires_at)
+
+# ---------------------------------------------------------------
+# HTTP transport helpers (HTTPS-only or loopback HTTP, no redirects)
+# ---------------------------------------------------------------
+
+fn resolve_timeout_ms(ms: Int) -> Int:
+    if ms <= 0:
+        return DEFAULT_TIMEOUT_MS
+    return ms
+
+fn resolve_max_bytes(limit: Int) -> Int!:
+    if limit <= 0:
+        return DEFAULT_MAX_RESPONSE_BYTES
+    if limit > MAX_RESPONSE_BYTES_CEILING:
+        fail "oauth2 max_response_bytes exceeds {MAX_RESPONSE_BYTES_CEILING}"
+    return limit
+
+fn build_request_path(target: url.URL) -> String:
+    mut request_path := target.path
+    if request_path.len() == 0:
+        request_path = "/"
+    if target.query.len() > 0:
+        request_path = request_path + "?" + target.query
+    return request_path
+
+fn build_client_request(method: String, target: url.URL, wait_ms: Int, limit: Int) -> http.ClientRequest:
+    request_path := build_request_path(target)
+    wire_limit := limit + 1
+    scheme := target.scheme.to_lower()
+    if scheme == "https":
+        if target.port <= 0:
+            return http.https_request(method, target.host, request_path).accept(http.MIME_JSON).no_redirects().with_timeout(wait_ms).with_max_response_body_bytes(wire_limit)
+        return http.https_request_port(method, target.host, target.port, request_path).accept(http.MIME_JSON).no_redirects().with_timeout(wait_ms).with_max_response_body_bytes(wire_limit)
+    mut plain_port := target.port
+    if plain_port <= 0:
+        plain_port = 80
+    if method == "POST":
+        return http.post_request(target.host, plain_port, request_path).accept(http.MIME_JSON).no_redirects().with_timeout(wait_ms).with_max_response_body_bytes(wire_limit)
+    return http.get_request(target.host, plain_port, request_path).accept(http.MIME_JSON).no_redirects().with_timeout(wait_ms).with_max_response_body_bytes(wire_limit)
+
+fn execute_request(req: http.ClientRequest, target: url.URL, limit: Int, label: String) -> http.HttpResponse!:
+    scheme := target.scheme.to_lower()
+    sent := if scheme == "https": req.send_https() else: req.send()
+    if sent.is_err:
+        if sent.err.contains("exceeds"):
+            fail label + " response exceeded the {limit} byte cap"
+        fail label + " request failed: " + sanitize_error_text(sent.err)
+    resp := sent.ok
+    if resp.status >= 300 and resp.status < 400:
+        fail label + " returned redirect {resp.status}; redirects are refused"
+    body := resp.body_bytes()
+    if body.len() > limit:
+        fail label + " response exceeded the {limit} byte cap"
+    return resp
+
+fn read_utf8_body(resp: http.HttpResponse, label: String) -> String!:
+    text := resp.body_bytes().to_string_utf8()
+    if text.is_err:
+        fail label + " response is not valid utf-8"
+    return text.ok
+
+fn format_endpoint_error(label: String, status: Int, body: String) -> String:
+    detail := parse_error_payload(body)
+    if detail.len() > 0:
+        return label + " answered {status} (" + detail + ")"
+    return label + " answered {status}"
+
+# Shared authenticated form-POST helper used by token grants and RFC 7009 revocation.
+fn post_oauth_form(endpoint_url: String, url_label: String, endpoint_label: String, auth_style: String, client_id: String, client_secret: String, require_client_id: Bool, attach_client_auth: Bool, mut form_keys: List[String], mut form_vals: List[String], timeout_ms: Int, max_response_bytes: Int) -> http.HttpResponse!:
+    target := validate_endpoint_url(endpoint_url, url_label, false, true, false)!
+    wait_ms := resolve_timeout_ms(timeout_ms)
+    limit := resolve_max_bytes(max_response_bytes)!
+
+    mut auth_header := ""
+    if attach_client_auth:
+        if client_id.len() == 0:
+            if require_client_id or client_secret.len() > 0:
+                fail "oauth2 client_id is required"
+        else:
+            check_no_ctl(client_id, "client_id")!
+            check_no_ctl(client_secret, "client_secret")!
+            if auth_style == AUTH_STYLE_BASIC:
+                if client_secret.len() > 0:
+                    auth_header = basic_auth_header(client_id, client_secret)
+                else:
+                    form_keys.push("client_id")
+                    form_vals.push(client_id)
+            elif auth_style == AUTH_STYLE_PARAMS:
+                form_keys.push("client_id")
+                form_vals.push(client_id)
+                if client_secret.len() > 0:
+                    form_keys.push("client_secret")
+                    form_vals.push(client_secret)
+            else:
+                fail "oauth2 auth_style must be 'basic' or 'params'"
+
+    encoded_body := encode_form_pairs(form_keys, form_vals)
+    mut req := build_client_request("POST", target, wait_ms, limit).header("Content-Type", "application/x-www-form-urlencoded").body_text(encoded_body)
+    if auth_header.len() > 0:
+        req = req.header("Authorization", auth_header)
+    return execute_request(req, target, limit, endpoint_label)!
+
+fn post_token_form(token_url: String, auth_style: String, client_id: String, client_secret: String, send_client_auth: Bool, keys: List[String], vals: List[String], timeout_ms: Int, max_response_bytes: Int) -> Token!:
+    resp := post_oauth_form(token_url, "token_url", "oauth2 token endpoint", auth_style, client_id, client_secret, send_client_auth, send_client_auth, keys, vals, timeout_ms, max_response_bytes)!
+    body := read_utf8_body(resp, "oauth2 token endpoint")!
+    if resp.status != 200:
+        fail format_endpoint_error("oauth2 token endpoint", resp.status, body)
+    return parse_token_response(body, 0)!
+
+# ---------------------------------------------------------------
+# OAuth 2.0 grants and revocation
+# ---------------------------------------------------------------
+
+fn exchange_code_inner(cfg: Config, code: String, pkce_verifier: String) -> Token!:
+    if code.len() == 0:
+        fail "oauth2 authorization code is required"
+    check_no_ctl(code, "code")!
+
+    mut keys: List[String] := ["grant_type", "code"]
+    mut vals: List[String] := [GRANT_AUTHORIZATION_CODE, code]
+    if pkce_verifier.len() > 0:
+        keys.push("code_verifier")
+        vals.push(pkce_verifier)
+    if cfg.redirect_url.len() > 0:
+        validate_endpoint_url(cfg.redirect_url, "redirect_url", false, true, false)!
+        keys.push("redirect_uri")
+        vals.push(cfg.redirect_url)
+    return post_token_form(cfg.token_url, cfg.auth_style, cfg.client_id, cfg.client_secret, true, keys, vals, cfg.timeout_ms, cfg.max_response_bytes)!
+
+# Exchange an authorization code for a token using PKCE (RFC 6749 section 4.1.3
+# + RFC 7636 section 4.5). Enforces a valid 43..128 character code_verifier.
+pub fn exchange_code(cfg: Config, code: String, pkce_verifier: String) -> Token!:
+    validate_pkce_verifier(pkce_verifier)!
+    return exchange_code_inner(cfg, code, pkce_verifier)!
+
+# Exchange an authorization code without PKCE for legacy confidential providers
+# that do not support RFC 7636. Requires a non-empty `client_secret`.
+pub fn exchange_code_without_pkce(cfg: Config, code: String) -> Token!:
+    if cfg.client_secret.len() == 0:
+        fail "exchange_code_without_pkce requires a confidential client_secret; use PKCE for public clients"
+    return exchange_code_inner(cfg, code, "")!
+
+fn fetch_client_credentials_raw(token_url: String, auth_style: String, client_id: String, client_secret: String, scope_str: String, timeout_ms: Int, max_response_bytes: Int) -> Token!:
+    if client_secret.len() == 0:
+        fail "oauth2 client_credentials requires client_secret"
+    mut keys: List[String] := ["grant_type"]
+    mut vals: List[String] := [GRANT_CLIENT_CREDENTIALS]
+    if scope_str.len() > 0:
+        keys.push("scope")
+        vals.push(scope_str)
+    return post_token_form(token_url, auth_style, client_id, client_secret, true, keys, vals, timeout_ms, max_response_bytes)!
+
+# Acquire an access token using the Client Credentials grant (RFC 6749 section 4.4).
+pub fn client_credentials(cfg: Config) -> Token!:
+    scope_str := join_scopes(cfg.scopes)!
+    return fetch_client_credentials_raw(cfg.token_url, cfg.auth_style, cfg.client_id, cfg.client_secret, scope_str, cfg.timeout_ms, cfg.max_response_bytes)!
+
+fn fetch_refresh_token_raw(token_url: String, auth_style: String, client_id: String, client_secret: String, current_refresh_token: String, scope_str: String, timeout_ms: Int, max_response_bytes: Int) -> Token!:
+    if current_refresh_token.len() == 0:
+        fail "oauth2 refresh_token is required"
+    check_visible_ascii(current_refresh_token, "refresh_token")!
+    mut keys: List[String] := ["grant_type", "refresh_token"]
+    mut vals: List[String] := [GRANT_REFRESH_TOKEN, current_refresh_token]
+    if scope_str.len() > 0:
+        keys.push("scope")
+        vals.push(scope_str)
+    tok := post_token_form(token_url, auth_style, client_id, client_secret, true, keys, vals, timeout_ms, max_response_bytes)!
+    if tok.refresh_token.len() == 0:
+        return Token(tok.access_token, tok.token_type, current_refresh_token, tok.id_token, tok.scope, tok.expires_in, tok.expires_at)
+    return tok
+
+# Refresh an access token using a refresh token (RFC 6749 section 6).
+# If the server omits `refresh_token` in its response, the returned `Token`
+# preserves `current_refresh_token`; if the server rotates it, the new value
+# is returned. Leave `cfg.scopes` empty to retain the originally granted scopes.
+pub fn refresh_token(cfg: Config, current_refresh_token: String) -> Token!:
+    scope_str := join_scopes(cfg.scopes)!
+    return fetch_refresh_token_raw(cfg.token_url, cfg.auth_style, cfg.client_id, cfg.client_secret, current_refresh_token, scope_str, cfg.timeout_ms, cfg.max_response_bytes)!
+
+# ---------------------------------------------------------------
+# RFC 7523 JWT Bearer assertions and grant (e.g. GCP service accounts)
+# ---------------------------------------------------------------
+
+fn build_jwt_assertion_claims(issuer: String, subject: String, audience: String, scope: String, now_unix: Int, ttl_seconds: Int) -> String!:
+    if issuer.len() == 0:
+        fail "jwt assertion issuer is required"
+    if audience.len() == 0:
+        fail "jwt assertion audience is required"
+    check_no_ctl(issuer, "issuer")!
+    check_no_ctl(subject, "subject")!
+    check_no_ctl(audience, "audience")!
+    check_no_ctl(scope, "scope")!
+    if ttl_seconds <= 0 or ttl_seconds > MAX_ASSERTION_TTL_SEC:
+        fail "jwt assertion ttl must be 1..{MAX_ASSERTION_TTL_SEC} seconds"
+
+    now := if now_unix > 0: now_unix else: time.unix()
+    if now > MAX_SAFE_UNIX_TIME:
+        fail "jwt assertion timestamp is out of range"
+    jti := encoding.b64_url_raw_encode(random.bytes(JTI_BYTES)!)
+
+    s := json.open_scope()
+    defer json.close_scope(s)
+    root := json.make_object()
+    json.object_set(root, "iss", json.make_string(issuer))
+    if subject.len() > 0:
+        json.object_set(root, "sub", json.make_string(subject))
+    else:
+        json.object_set(root, "sub", json.make_string(issuer))
+    json.object_set(root, "aud", json.make_string(audience))
+    json.object_set(root, "iat", json.make_int(now))
+    json.object_set(root, "exp", json.make_int(now + ttl_seconds))
+    json.object_set(root, "jti", json.make_string(jti))
+    if scope.len() > 0:
+        json.object_set(root, "scope", json.make_string(scope))
+    return json.encode(root)
+
+# Build and RS256-sign an RFC 7523 section 3 JWT Bearer assertion (the format
+# expected by Google Cloud service accounts and enterprise OAuth2 servers).
+# Pass `now_unix == 0` to use the system clock.
+pub fn jwt_assertion_rs256(issuer: String, subject: String, audience: String, scope: String, pkcs8_private_key: Bytes, now_unix: Int, ttl_seconds: Int) -> String!:
+    claims := build_jwt_assertion_claims(issuer, subject, audience, scope, now_unix, ttl_seconds)!
+    return jwt.sign_rs256(claims, pkcs8_private_key)!
+
+# Build and ES256-sign an RFC 7523 section 3 JWT Bearer assertion.
+pub fn jwt_assertion_es256(issuer: String, subject: String, audience: String, scope: String, pkcs8_private_key: Bytes, now_unix: Int, ttl_seconds: Int) -> String!:
+    claims := build_jwt_assertion_claims(issuer, subject, audience, scope, now_unix, ttl_seconds)!
+    return jwt.sign_es256(claims, pkcs8_private_key)!
+
+# Build and EdDSA (Ed25519)-sign an RFC 7523 section 3 JWT Bearer assertion.
+pub fn jwt_assertion_eddsa(issuer: String, subject: String, audience: String, scope: String, pkcs8_private_key: Bytes, now_unix: Int, ttl_seconds: Int) -> String!:
+    claims := build_jwt_assertion_claims(issuer, subject, audience, scope, now_unix, ttl_seconds)!
+    return jwt.sign_eddsa(claims, pkcs8_private_key)!
+
+# Exchange a signed JWT assertion for an access token (RFC 7523 section 2.1).
+pub fn jwt_bearer(token_url: String, assertion: String) -> Token!:
+    return exchange_jwt_bearer(token_url, assertion, [], DEFAULT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES)!
+
+# Exchange a signed JWT assertion with explicit scopes, timeout, and size cap.
+pub fn exchange_jwt_bearer(token_url: String, assertion: String, scopes: List[String], timeout_ms: Int, max_response_bytes: Int) -> Token!:
+    if assertion.len() == 0:
+        fail "oauth2 jwt assertion is required"
+    check_visible_ascii(assertion, "assertion")!
+    scope_str := join_scopes(scopes)!
+
+    mut keys: List[String] := ["grant_type", "assertion"]
+    mut vals: List[String] := [GRANT_JWT_BEARER, assertion]
+    if scope_str.len() > 0:
+        keys.push("scope")
+        vals.push(scope_str)
+    return post_token_form(token_url, AUTH_STYLE_BASIC, "", "", false, keys, vals, timeout_ms, max_response_bytes)!
+
+# Revoke an access or refresh token (RFC 7009).
+# `token_type_hint` may be `""`, `"access_token"`, or `"refresh_token"`.
+# Accepts HTTP 200 OK (RFC 7009) and 204 No Content.
+pub fn revoke_token(revocation_url: String, cfg: Config, tok: String, token_type_hint: String) -> Bool!:
+    if tok.len() == 0:
+        fail "oauth2 token to revoke must not be empty"
+    check_visible_ascii(tok, "token")!
+    if token_type_hint.len() > 0 and token_type_hint != "access_token" and token_type_hint != "refresh_token":
+        fail "oauth2 token_type_hint must be 'access_token', 'refresh_token', or empty"
+
+    mut form_keys: List[String] := ["token"]
+    mut form_vals: List[String] := [tok]
+    if token_type_hint.len() > 0:
+        form_keys.push("token_type_hint")
+        form_vals.push(token_type_hint)
+
+    resp := post_oauth_form(revocation_url, "revocation_url", "oauth2 revocation endpoint", cfg.auth_style, cfg.client_id, cfg.client_secret, false, true, form_keys, form_vals, cfg.timeout_ms, cfg.max_response_bytes)!
+    if resp.status != 200 and resp.status != 204:
+        body := read_utf8_body(resp, "oauth2 revocation endpoint") catch ""
+        fail format_endpoint_error("oauth2 revocation endpoint", resp.status, body)
+    return true
+
+# ---------------------------------------------------------------
+# Thread-safe caching TokenSource (lock-free TLS + singleflight)
+# ---------------------------------------------------------------
+
+MODE_STATIC := "static"
+MODE_CLIENT_CREDENTIALS := "client_credentials"
+MODE_REFRESH_TOKEN := "refresh_token"
+MODE_JWT_RS256 := "jwt_bearer_rs256"
+MODE_JWT_ES256 := "jwt_bearer_es256"
+MODE_JWT_EDDSA := "jwt_bearer_eddsa"
+
+# Frozen wrappers matching std.crypto.jwks.StoredKeys so cached tokens,
+# pre-validated Authorization headers, and signing keys can be read lock-free
+# after releasing `oauth_mu`.
+struct StoredToken:
+    frozen token: Token
+    frozen auth_header: String
+
+struct StoredKey:
+    frozen key: Bytes
+
+mut oauth_gen := AtomicInt(0)
+threadlocal mut local_token_gen := -1
+threadlocal mut local_token_cache: Map[Int, StoredToken] := {}
+
+guard oauth_mu:
+    mut next_source_handle := 1
+    mut live_handles: Map[Int, Bool] := {}
+    mut cached_tokens: Map[Int, StoredToken] := {}
+    mut stored_refresh_tokens: Map[Int, String] := {}
+    mut stored_private_keys: Map[Int, StoredKey] := {}
+    mut invalidate_gens: Map[Int, Int] := {}
+    mut in_flight: Map[Int, Channel[Bool]] := {}
+    mut flight_seq: Map[Int, Int] := {}
+    mut flight_err_seq: Map[Int, Int] := {}
+    mut flight_err_msg: Map[Int, String] := {}
+
+fn map_int_or(m: Map[Int, Int], key: Int, fallback: Int) -> Int:
+    if let v = m.get(key):
+        return v
+    return fallback
+
+fn map_str_or(m: Map[Int, String], key: Int, fallback: String) -> String:
+    if let v = m.get(key):
+        return v
+    return fallback
+
+fn alloc_source_handle() -> Int:
+    mut handle := 0
+    locked oauth_mu:
+        handle = next_source_handle
+        next_source_handle += 1
+        live_handles.insert(handle, true)
+    return handle
+
+fn build_stored_token(tok: Token) -> StoredToken:
+    hdr := tok.authorization_header() catch ""
+    return StoredToken(tok, hdr)
+
+fn make_token_source_view(handle: Int, mode: String, client_id: String, client_secret: String, token_url: String, scope_str: String, init_err: String, auth_style: String, timeout_ms: Int, max_response_bytes: Int, leeway: Int, issuer: String, subject: String, audience: String, assertion_ttl: Int) -> TokenSource:
+    return TokenSource(
+        handle: handle,
+        mode: mode,
+        client_id_v: client_id,
+        client_secret_v: client_secret,
+        token_url_v: token_url,
+        scope_str_v: scope_str,
+        init_err_v: init_err,
+        auth_style_v: auth_style,
+        timeout_ms_v: timeout_ms,
+        max_response_bytes_v: max_response_bytes,
+        leeway_v: leeway,
+        issuer_v: issuer,
+        subject_v: subject,
+        audience_v: audience,
+        assertion_ttl_v: assertion_ttl
+    )
+
+# A TokenSource that always hands back a fixed token (until invalidated/closed).
+pub fn static_token_source(tok: Token) -> TokenSource:
+    handle := alloc_source_handle()
+    locked oauth_mu:
+        cached_tokens.insert(handle, build_stored_token(tok))
+        oauth_gen.fetch_add(1)
+    return make_token_source_view(handle, MODE_STATIC, "", "", "", "", "", AUTH_STYLE_BASIC, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, 0, "", "", "", DEFAULT_ASSERTION_TTL_SEC)
+
+# A caching TokenSource backed by the Client Credentials grant.
+pub fn client_credentials_source(cfg: Config) -> TokenSource:
+    joined := join_scopes(cfg.scopes)
+    if joined.is_err:
+        return make_token_source_view(0, MODE_CLIENT_CREDENTIALS, cfg.client_id, cfg.client_secret, cfg.token_url, "", joined.err, cfg.auth_style, cfg.timeout_ms, cfg.max_response_bytes, DEFAULT_REFRESH_LEEWAY_SEC, "", "", "", DEFAULT_ASSERTION_TTL_SEC)
+    handle := alloc_source_handle()
+    return make_token_source_view(handle, MODE_CLIENT_CREDENTIALS, cfg.client_id, cfg.client_secret, cfg.token_url, joined.ok, "", cfg.auth_style, cfg.timeout_ms, cfg.max_response_bytes, DEFAULT_REFRESH_LEEWAY_SEC, "", "", "", DEFAULT_ASSERTION_TTL_SEC)
+
+# A caching TokenSource backed by an initial token and refresh token rotation.
+# Serves `initial_token` until it expires (with leeway), then refreshes once
+# across concurrent callers (singleflight) and stores rotated refresh tokens.
+# Leave `cfg.scopes` empty to retain the originally granted scopes.
+pub fn refresh_token_source(cfg: Config, initial_token: Token) -> TokenSource:
+    joined := join_scopes(cfg.scopes)
+    if joined.is_err:
+        return make_token_source_view(0, MODE_REFRESH_TOKEN, cfg.client_id, cfg.client_secret, cfg.token_url, "", joined.err, cfg.auth_style, cfg.timeout_ms, cfg.max_response_bytes, DEFAULT_REFRESH_LEEWAY_SEC, "", "", "", DEFAULT_ASSERTION_TTL_SEC)
+    handle := alloc_source_handle()
+    locked oauth_mu:
+        if initial_token.access_token.len() > 0:
+            cached_tokens.insert(handle, build_stored_token(initial_token))
+        if initial_token.refresh_token.len() > 0:
+            stored_refresh_tokens.insert(handle, initial_token.refresh_token)
+        oauth_gen.fetch_add(1)
+    return make_token_source_view(handle, MODE_REFRESH_TOKEN, cfg.client_id, cfg.client_secret, cfg.token_url, joined.ok, "", cfg.auth_style, cfg.timeout_ms, cfg.max_response_bytes, DEFAULT_REFRESH_LEEWAY_SEC, "", "", "", DEFAULT_ASSERTION_TTL_SEC)
+
+fn make_jwt_bearer_source(mode: String, token_url: String, issuer: String, subject: String, audience: String, scopes: List[String], pkcs8_private_key: Bytes) -> TokenSource:
+    joined := join_scopes(scopes)
+    if joined.is_err:
+        return make_token_source_view(0, mode, issuer, "", token_url, "", joined.err, AUTH_STYLE_BASIC, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REFRESH_LEEWAY_SEC, issuer, subject, audience, DEFAULT_ASSERTION_TTL_SEC)
+    handle := alloc_source_handle()
+    locked oauth_mu:
+        stored_private_keys.insert(handle, StoredKey(pkcs8_private_key))
+    return make_token_source_view(handle, mode, issuer, "", token_url, joined.ok, "", AUTH_STYLE_BASIC, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_REFRESH_LEEWAY_SEC, issuer, subject, audience, DEFAULT_ASSERTION_TTL_SEC)
+
+# A caching TokenSource backed by RS256 RFC 7523 JWT Bearer assertions.
+# `scopes` are embedded in the JWT `scope` claim (Google Cloud service-account style).
+pub fn jwt_bearer_rs256_source(token_url: String, issuer: String, subject: String, audience: String, scopes: List[String], pkcs8_private_key: Bytes) -> TokenSource:
+    return make_jwt_bearer_source(MODE_JWT_RS256, token_url, issuer, subject, audience, scopes, pkcs8_private_key)
+
+# A caching TokenSource backed by ES256 RFC 7523 JWT Bearer assertions.
+pub fn jwt_bearer_es256_source(token_url: String, issuer: String, subject: String, audience: String, scopes: List[String], pkcs8_private_key: Bytes) -> TokenSource:
+    return make_jwt_bearer_source(MODE_JWT_ES256, token_url, issuer, subject, audience, scopes, pkcs8_private_key)
+
+# A caching TokenSource backed by EdDSA RFC 7523 JWT Bearer assertions.
+pub fn jwt_bearer_eddsa_source(token_url: String, issuer: String, subject: String, audience: String, scopes: List[String], pkcs8_private_key: Bytes) -> TokenSource:
+    return make_jwt_bearer_source(MODE_JWT_EDDSA, token_url, issuer, subject, audience, scopes, pkcs8_private_key)
+
+impl TokenSource:
+    fn with_leeway(seconds: Int) -> TokenSource:
+        return make_token_source_view(self.handle, self.mode, self.client_id_v, self.client_secret_v, self.token_url_v, self.scope_str_v, self.init_err_v, self.auth_style_v, self.timeout_ms_v, self.max_response_bytes_v, seconds, self.issuer_v, self.subject_v, self.audience_v, self.assertion_ttl_v)
+
+    fn with_timeout_ms(ms: Int) -> TokenSource:
+        return make_token_source_view(self.handle, self.mode, self.client_id_v, self.client_secret_v, self.token_url_v, self.scope_str_v, self.init_err_v, self.auth_style_v, ms, self.max_response_bytes_v, self.leeway_v, self.issuer_v, self.subject_v, self.audience_v, self.assertion_ttl_v)
+
+    fn with_max_response_bytes(limit: Int) -> TokenSource:
+        return make_token_source_view(self.handle, self.mode, self.client_id_v, self.client_secret_v, self.token_url_v, self.scope_str_v, self.init_err_v, self.auth_style_v, self.timeout_ms_v, limit, self.leeway_v, self.issuer_v, self.subject_v, self.audience_v, self.assertion_ttl_v)
+
+    fn with_assertion_ttl(seconds: Int) -> TokenSource:
+        return make_token_source_view(self.handle, self.mode, self.client_id_v, self.client_secret_v, self.token_url_v, self.scope_str_v, self.init_err_v, self.auth_style_v, self.timeout_ms_v, self.max_response_bytes_v, self.leeway_v, self.issuer_v, self.subject_v, self.audience_v, seconds)
+
+    fn fetch_fresh_token(current_rt: String, stored_key: StoredKey?) -> Token!:
+        if self.mode == MODE_CLIENT_CREDENTIALS:
+            return fetch_client_credentials_raw(self.token_url_v, self.auth_style_v, self.client_id_v, self.client_secret_v, self.scope_str_v, self.timeout_ms_v, self.max_response_bytes_v)!
+        if self.mode == MODE_REFRESH_TOKEN:
+            if current_rt.len() == 0:
+                fail "refresh token source has no refresh token"
+            return fetch_refresh_token_raw(self.token_url_v, self.auth_style_v, self.client_id_v, self.client_secret_v, current_rt, self.scope_str_v, self.timeout_ms_v, self.max_response_bytes_v)!
+        if self.mode == MODE_JWT_RS256 or self.mode == MODE_JWT_ES256 or self.mode == MODE_JWT_EDDSA:
+            mut priv_key := bytes.empty()
+            if let held_key = stored_key:
+                priv_key = held_key.key
+            else:
+                fail "jwt bearer token source has been closed"
+            mut assertion := ""
+            if self.mode == MODE_JWT_RS256:
+                assertion = jwt_assertion_rs256(self.issuer_v, self.subject_v, self.audience_v, self.scope_str_v, priv_key, 0, self.assertion_ttl_v)!
+            elif self.mode == MODE_JWT_ES256:
+                assertion = jwt_assertion_es256(self.issuer_v, self.subject_v, self.audience_v, self.scope_str_v, priv_key, 0, self.assertion_ttl_v)!
+            else:
+                assertion = jwt_assertion_eddsa(self.issuer_v, self.subject_v, self.audience_v, self.scope_str_v, priv_key, 0, self.assertion_ttl_v)!
+            return exchange_jwt_bearer(self.token_url_v, assertion, [], self.timeout_ms_v, self.max_response_bytes_v)!
+        fail "unknown token source mode: " + self.mode
+
+    fn token_entry() -> StoredToken!:
+        if self.init_err_v.len() > 0:
+            fail self.init_err_v
+
+        # 1. Lock-free threadlocal fast path. Clearing when `oauth_gen` advances
+        #    bounds TLS cache memory across short-lived closed sources.
+        gen := oauth_gen.load()
+        if local_token_gen != gen:
+            local_token_cache.clear()
+            local_token_gen = gen
+        else:
+            if let local = local_token_cache.get(self.handle):
+                if local.token.access_token.len() > 0 and not local.token.is_expired(self.leeway_v):
+                    return local
+
+        # 2. Guarded slow path with per-handle singleflight coalescing.
+        mut attempts := 0
+        while attempts < MAX_FLIGHT_ATTEMPTS:
+            attempts += 1
+            mut is_live := false
+            mut has_cached := false
+            mut cached: StoredToken? := none
+            mut wait_ch: Channel[Bool]? := none
+            mut waited_seq := 0
+            mut my_ch: Channel[Bool]? := none
+            mut my_seq := 0
+            mut start_inv_gen := 0
+            mut current_rt := ""
+            mut stored_key: StoredKey? := none
+            mut cache_gen := 0
+
+            locked oauth_mu:
+                is_live = live_handles.contains_key(self.handle)
+                if is_live:
+                    if let held = cached_tokens.get(self.handle):
+                        if held.token.access_token.len() > 0 and not held.token.is_expired(self.leeway_v):
+                            cached = held
+                            has_cached = true
+                            cache_gen = oauth_gen.load()
+                    if not has_cached and self.mode != MODE_STATIC:
+                        if let existing_ch = in_flight.get(self.handle):
+                            wait_ch = existing_ch
+                            waited_seq = map_int_or(flight_seq, self.handle, 0)
+                        else:
+                            ch := Channel[Bool]()
+                            my_seq = map_int_or(flight_seq, self.handle, 0) + 1
+                            flight_seq.insert(self.handle, my_seq)
+                            in_flight.insert(self.handle, ch)
+                            my_ch = ch
+                            start_inv_gen = map_int_or(invalidate_gens, self.handle, 0)
+                            current_rt = map_str_or(stored_refresh_tokens, self.handle, "")
+                            stored_key = stored_private_keys.get(self.handle)
+
+            if not is_live:
+                fail "token source has been closed"
+
+            if let hit = cached:
+                if oauth_gen.load() == cache_gen:
+                    if local_token_gen != cache_gen:
+                        local_token_cache.clear()
+                        local_token_gen = cache_gen
+                    local_token_cache.insert(self.handle, hit)
+                return hit
+
+            if self.mode == MODE_STATIC:
+                fail "static token source has no valid token"
+
+            # Waiter branch: block until the in-flight leader finishes and closes `wch`.
+            if let wch = wait_ch:
+                wch.recv()
+                mut leader_err := ""
+                mut after_live := false
+                mut after_hit: StoredToken? := none
+                mut after_gen := 0
+                locked oauth_mu:
+                    after_live = live_handles.contains_key(self.handle)
+                    if after_live:
+                        err_seq := map_int_or(flight_err_seq, self.handle, 0)
+                        if err_seq == waited_seq:
+                            leader_err = map_str_or(flight_err_msg, self.handle, "oauth2 token refresh failed")
+                        else:
+                            if let held = cached_tokens.get(self.handle):
+                                if held.token.access_token.len() > 0 and not held.token.is_expired(self.leeway_v):
+                                    after_hit = held
+                                    after_gen = oauth_gen.load()
+                if not after_live:
+                    fail "token source has been closed"
+                if leader_err.len() > 0:
+                    fail leader_err
+                if let hit = after_hit:
+                    if oauth_gen.load() == after_gen:
+                        if local_token_gen != after_gen:
+                            local_token_cache.clear()
+                            local_token_gen = after_gen
+                        local_token_cache.insert(self.handle, hit)
+                    return hit
+                continue
+
+            # Leader branch: perform network I/O outside `oauth_mu`, then publish and wake waiters.
+            res := self.fetch_fresh_token(current_rt, stored_key)
+            mut out_entry: StoredToken? := none
+            mut out_err := ""
+            mut new_gen := 0
+            mut cached_ok := false
+            locked oauth_mu:
+                in_flight.remove(self.handle)
+                still_live := live_handles.contains_key(self.handle)
+                if not still_live:
+                    out_err = "token source has been closed"
+                elif res.is_err:
+                    out_err = res.err
+                    flight_err_seq.insert(self.handle, my_seq)
+                    flight_err_msg.insert(self.handle, out_err)
+                else:
+                    fresh := res.ok
+                    entry := build_stored_token(fresh)
+                    out_entry = entry
+                    if fresh.refresh_token.len() > 0:
+                        stored_refresh_tokens.insert(self.handle, fresh.refresh_token)
+                    cur_inv := map_int_or(invalidate_gens, self.handle, 0)
+                    if cur_inv == start_inv_gen:
+                        cached_tokens.insert(self.handle, entry)
+                        cached_ok = true
+                    new_gen = oauth_gen.fetch_add(1) + 1
+            if let lch = my_ch:
+                lch.close()
+            if out_err.len() > 0:
+                fail out_err
+            if let entry = out_entry:
+                if cached_ok and oauth_gen.load() == new_gen:
+                    if local_token_gen != new_gen:
+                        local_token_cache.clear()
+                        local_token_gen = new_gen
+                    local_token_cache.insert(self.handle, entry)
+                return entry
+            fail "oauth2 token refresh failed"
+
+        fail "oauth2 token refresh did not settle after concurrent invalidation"
+
+    # Return a valid cached token, or fetch/refresh a fresh one without holding
+    # `oauth_mu` across network I/O.
+    fn token() -> Token!:
+        return self.token_entry()!.token
+
+    # Return an HTTP `Authorization` header value using a cached or freshly
+    # acquired token (lock-free and zero-allocation on the hot cache-hit path).
+    fn authorization_header() -> String!:
+        entry := self.token_entry()!
+        if entry.auth_header.len() > 0:
+            return entry.auth_header
+        return entry.token.authorization_header()!
+
+    # Evict the cached access token so the next `token()` call fetches a fresh
+    # one. Preserves the stored refresh token and signing key, and prevents any
+    # older in-flight refresh from repopulating the cache with a stale token.
+    fn invalidate():
+        if self.handle <= 0:
+            return
+        locked oauth_mu:
+            if live_handles.contains_key(self.handle):
+                cached_tokens.remove(self.handle)
+                inv := map_int_or(invalidate_gens, self.handle, 0) + 1
+                invalidate_gens.insert(self.handle, inv)
+                oauth_gen.fetch_add(1)
+
+    # Permanently close this TokenSource and release all cached tokens, refresh
+    # tokens, and signing keys. Subsequent calls on any view sharing this handle
+    # fail cleanly.
+    fn close():
+        if self.handle <= 0:
+            return
+        locked oauth_mu:
+            live_handles.remove(self.handle)
+            cached_tokens.remove(self.handle)
+            stored_refresh_tokens.remove(self.handle)
+            stored_private_keys.remove(self.handle)
+            invalidate_gens.remove(self.handle)
+            flight_seq.remove(self.handle)
+            flight_err_seq.remove(self.handle)
+            flight_err_msg.remove(self.handle)
+            oauth_gen.fetch_add(1)
+
+# ---------------------------------------------------------------
+# OIDC Discovery (OpenID Connect Discovery 1.0)
+# ---------------------------------------------------------------
+
+fn required_discovery_url(root: Int, field: String, require_remote_https: Bool) -> String!:
+    val := optional_string_field(root, field, MAX_URL_LEN, true)!
+    if val.len() == 0:
+        fail "oidc discovery document is missing " + field
+    validate_endpoint_url(val, field, require_remote_https, true, false)!
+    return val
+
+fn optional_discovery_url(root: Int, field: String, require_remote_https: Bool) -> String!:
+    val := optional_string_field(root, field, MAX_URL_LEN, true)!
+    if val.len() == 0:
+        return ""
+    validate_endpoint_url(val, field, require_remote_https, true, false)!
+    return val
+
+# Parse and validate an OIDC Provider Metadata document.
+# Enforces OIDC Discovery 1.0 section 4.3 (`issuer` exact match) and blocks
+# HTTPS downgrade, loopback/IMDS/ambiguous-IP SSRF, and path traversal.
+pub fn parse_discovery(expected_issuer: String, document: String) -> Discovery!:
+    issuer_url := validate_endpoint_url(expected_issuer, "issuer", false, false, true)!
+    require_remote_https := issuer_url.scheme.to_lower() == "https" and not is_strict_loopback_host(issuer_url.host)
+
+    if document.len() == 0 or document.len() > MAX_RESPONSE_BYTES_CEILING:
+        fail "oidc discovery document is empty or too large"
+    s := json.open_scope()
+    defer json.close_scope(s)
+    root := json.parse(document)
+    if json.type_of(root) != "object":
+        fail "oidc discovery document is not a json object"
+
+    doc_issuer := optional_string_field(root, "issuer", MAX_URL_LEN, true)!
+    if doc_issuer != expected_issuer:
+        fail "oidc discovery issuer mismatch"
+
+    auth_ep := required_discovery_url(root, "authorization_endpoint", require_remote_https)!
+    token_ep := required_discovery_url(root, "token_endpoint", require_remote_https)!
+    jwks_ep := required_discovery_url(root, "jwks_uri", require_remote_https)!
+    userinfo_ep := optional_discovery_url(root, "userinfo_endpoint", require_remote_https)!
+    revocation_ep := optional_discovery_url(root, "revocation_endpoint", require_remote_https)!
+    end_session_ep := optional_discovery_url(root, "end_session_endpoint", require_remote_https)!
+
+    return Discovery(doc_issuer, auth_ep, token_ep, jwks_ep, userinfo_ep, revocation_ep, end_session_ep)
+
+# Fetch `<issuer_url>/.well-known/openid-configuration` with default timeout
+# and size cap, validating issuer identity and all discovered endpoint URLs.
+pub fn discover(issuer_url: String) -> Discovery!:
+    return discover_with(issuer_url, DEFAULT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES)!
+
+# Fetch OIDC Discovery metadata with explicit timeout and size cap.
+pub fn discover_with(issuer_url: String, timeout_ms: Int, max_response_bytes: Int) -> Discovery!:
+    validate_endpoint_url(issuer_url, "issuer", false, false, true)!
+    wait_ms := resolve_timeout_ms(timeout_ms)
+    limit := resolve_max_bytes(max_response_bytes)!
+
+    mut base := issuer_url
+    if base.ends_with("/"):
+        base = base.substring(0, base.len() - 1)
+    well_known := base + "/.well-known/openid-configuration"
+    target := validate_endpoint_url(well_known, "discovery_url", false, false, true)!
+
+    req := build_client_request("GET", target, wait_ms, limit)
+    resp := execute_request(req, target, limit, "oidc discovery endpoint")!
+    if resp.status != 200:
+        fail "oidc discovery endpoint answered {resp.status}"
+    body := read_utf8_body(resp, "oidc discovery endpoint")!
+    return parse_discovery(issuer_url, body)!
+
+impl Discovery:
+    # Build an OAuth 2.0 `Config` pre-wired to this provider's endpoints.
+    fn config(client_id: String, client_secret: String, redirect_url: String, scopes: List[String]) -> Config:
+        return config(client_id, self.token_endpoint).with_secret(client_secret).with_auth_url(self.authorization_endpoint).with_redirect_url(redirect_url).with_scopes(scopes)
+
+    # Create a `std.crypto.jwks.Cache` pointing at this provider's `jwks_uri`.
+    # Build once at startup and reuse across logins.
+    fn jwks_cache() -> jwks.Cache:
+        return jwks.cache(self.jwks_uri)
+
+# ---------------------------------------------------------------
+# OIDC ID Token verification (OIDC Core 1.0 section 3.1.3.7)
+# ---------------------------------------------------------------
+
+# Build ID Token validation options for an issuer, client_id, and optional nonce.
+pub fn id_token_options(issuer: String, client_id: String, nonce: String) -> IdTokenOptions:
+    return IdTokenOptions(issuer, client_id, nonce, 0, DEFAULT_ID_TOKEN_LEEWAY_SEC, 0, false)
+
+impl IdTokenOptions:
+    fn at_time(unix_seconds: Int) -> IdTokenOptions:
+        return IdTokenOptions(self.issuer, self.client_id, self.nonce, unix_seconds, self.leeway, self.max_age, self.check_max_age)
+
+    fn with_leeway(seconds: Int) -> IdTokenOptions:
+        return IdTokenOptions(self.issuer, self.client_id, self.nonce, self.now, seconds, self.max_age, self.check_max_age)
+
+    # Enforce OIDC Core 1.0 section 3.1.3.7 item 13 (`auth_time` required and
+    # `now - auth_time <= max_age + leeway`). Passing `0` enforces immediate
+    # re-authentication (`max_age=0`).
+    fn with_max_age(seconds: Int) -> IdTokenOptions:
+        return IdTokenOptions(self.issuer, self.client_id, self.nonce, self.now, self.leeway, seconds, true)
+
+fn read_non_negative_numeric_claim(root: Int, name: String) -> Int!:
+    node := json.object_get(root, name)
+    if node < 0:
+        fail "id_token " + name + " claim is missing"
+    kind := json.type_of(node)
+    mut value := 0
+    if kind == "int":
+        value = json.get_int(node)
+    elif kind == "float":
+        floored := floor(json.get_float(node))
+        if not (floored >= 0.0 and floored <= MAX_SAFE_UNIX_TIME.to_float()):
+            fail "id_token " + name + " claim is out of range"
+        value = floored.to_int()
+    else:
+        fail "id_token " + name + " claim is not a number"
+    if value < 0 or value > MAX_SAFE_UNIX_TIME:
+        fail "id_token " + name + " claim is out of range"
+    return value
+
+fn resolve_id_token_now(opts: IdTokenOptions) -> Int!:
+    now := if opts.now > 0: opts.now else: time.unix()
+    if now <= 0 or now > MAX_SAFE_UNIX_TIME:
+        fail "id_token validation timestamp is out of range"
+    return now
+
+fn build_id_token_jwt_options(opts: IdTokenOptions, resolved_now: Int) -> jwt.Options!:
+    if opts.issuer.len() == 0:
+        fail "id_token expected issuer is required"
+    if opts.client_id.len() == 0:
+        fail "id_token expected client_id is required"
+    if opts.leeway < 0 or opts.leeway > MAX_EXPIRES_IN_SEC:
+        fail "id_token leeway must be 0..{MAX_EXPIRES_IN_SEC} seconds"
+    if opts.check_max_age and (opts.max_age < 0 or opts.max_age > MAX_EXPIRES_IN_SEC):
+        fail "id_token max_age must be 0..{MAX_EXPIRES_IN_SEC} seconds"
+    return jwt.at_time(jwt.requiring_exp(jwt.with_leeway(jwt.with_audience(jwt.with_issuer(jwt.default_options(), opts.issuer), opts.client_id), opts.leeway)), resolved_now)
+
+fn validate_oidc_claims(verified: jwt.Verified, opts: IdTokenOptions, now: Int) -> jwt.Verified!:
+    s := json.open_scope()
+    defer json.close_scope(s)
+    root := json.parse(verified.claims)
+    if json.type_of(root) != "object":
+        fail "id_token claims payload is not a json object"
+
+    # OIDC Core 1.0 section 2: `sub` and `iat` are REQUIRED in ID Tokens.
+    sub_node := json.object_get(root, "sub")
+    if sub_node < 0 or json.type_of(sub_node) != "string":
+        fail "id_token is missing a string sub claim"
+    sub_val := json.get_string(sub_node)
+    if sub_val.len() == 0:
+        fail "id_token is missing a non-empty sub claim"
+    check_no_ctl(sub_val, "id_token sub")!
+    read_non_negative_numeric_claim(root, "iat")!
+
+    # OIDC Core 1.0 section 3.1.3.7 items 4 & 5:
+    # - All `aud` array elements must be non-empty strings.
+    # - If `aud` contains multiple values, `azp` MUST be present.
+    # - Whenever `azp` is present, it MUST equal `client_id`.
+    aud_node := json.object_get(root, "aud")
+    mut multi_aud := false
+    if aud_node >= 0 and json.type_of(aud_node) == "array":
+        aud_len := json.array_len(aud_node)
+        multi_aud = aud_len > 1
+        for i in 0..aud_len:
+            elem := json.array_get(aud_node, i)
+            if json.type_of(elem) != "string" or json.get_string(elem).len() == 0:
+                fail "id_token aud array must contain only non-empty strings"
+    azp_node := json.object_get(root, "azp")
+    if multi_aud and azp_node < 0:
+        fail "id_token with multiple audiences must include azp"
+    if azp_node >= 0:
+        if json.type_of(azp_node) != "string" or json.get_string(azp_node) != opts.client_id:
+            fail "id_token azp does not match client_id"
+
+    # OIDC Core 1.0 section 3.1.3.7 item 11: constant-time nonce match.
+    if opts.nonce.len() > 0:
+        nonce_node := json.object_get(root, "nonce")
+        if nonce_node < 0 or json.type_of(nonce_node) != "string":
+            fail "id_token is missing expected nonce claim"
+        if not verify_nonce(opts.nonce, json.get_string(nonce_node)):
+            fail "id_token nonce does not match"
+
+    # OIDC Core 1.0 section 3.1.3.7 item 13: auth_time / max_age check
+    # (including max_age == 0 for mandatory immediate re-authentication).
+    if opts.check_max_age:
+        auth_time := read_non_negative_numeric_claim(root, "auth_time")!
+        if auth_time > now + opts.leeway:
+            fail "id_token auth_time is in the future"
+        if now - auth_time > opts.max_age + opts.leeway:
+            fail "id_token auth_time exceeds max_age"
+
+    return verified
+
+# Verify an OIDC ID Token against an offline `jwks.KeySet`.
+pub fn verify_id_token(keys: jwks.KeySet, id_token: String, opts: IdTokenOptions) -> jwt.Verified!:
+    now := resolve_id_token_now(opts)!
+    jopts := build_id_token_jwt_options(opts, now)!
+    verified := keys.verify(id_token, jopts)!
+    return validate_oidc_claims(verified, opts, now)!
+
+# Verify an OIDC ID Token against a live caching `jwks.Cache`.
+pub fn verify_id_token_cached(keys: jwks.Cache, id_token: String, opts: IdTokenOptions) -> jwt.Verified!:
+    now := resolve_id_token_now(opts)!
+    jopts := build_id_token_jwt_options(opts, now)!
+    verified := keys.verify(id_token, jopts)!
+    return validate_oidc_claims(verified, opts, now)!
+
+# ---------------------------------------------------------------
+# colocated unit tests
+# ---------------------------------------------------------------
+
+TEST_EC_PKCS8 := "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208e96c2e4d3733a315a6874630d2557dbd59d7c555f22329202ba6721e5cf14c7a14403420004c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+TEST_EC_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+TEST_ED_PKCS8 := "302e020100300506032b6570042204203c45f8def30c9ff29dd61917167a63c8f61e3e44a33b7605314216b213aed1a2"
+TEST_ED_PUBLIC := "dfba27d215d5f538d67a960089fe937079ff88f3206553fd8c1d197a4be10881"
+
+fn test_ec_jwks() -> jwks.KeySet!:
+    pub_bytes := encoding.from_hex(TEST_EC_PUBLIC)!
+    x := encoding.b64_url_raw_encode(pub_bytes.slice(1, 33))
+    y := encoding.b64_url_raw_encode(pub_bytes.slice(33, 65))
+    return jwks.parse("{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"k1\",\"x\":\"{x}\",\"y\":\"{y}\"}}]}}")!
+
+test "pkce matches rfc 7636 appendix b vector verbatim":
+    verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    expected := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert_eq(pkce_challenge(verifier)!, expected)
+    assert(verify_pkce(verifier, expected))
+    assert(not verify_pkce("aBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", expected))
+    assert(pkce_challenge("too-short").is_err)
+    assert(pkce_challenge("a".repeat(129)).is_err)
+    assert(pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX!").is_err)
+
+test "generate_pkce, generate_state, and generate_nonce produce unique high-entropy values":
+    p1 := generate_pkce()!
+    p2 := generate_pkce()!
+    assert_eq(p1.method, PKCE_METHOD_S256)
+    assert_eq(p1.verifier.len(), 43)
+    assert_eq(p1.challenge.len(), 43)
+    assert(p1.verifier != p2.verifier)
+    assert(verify_pkce(p1.verifier, p1.challenge))
+    assert(not verify_pkce(p2.verifier, p1.challenge))
+
+    s1 := generate_state()!
+    s2 := generate_state()!
+    assert_eq(s1.len(), 43)
+    assert(s1 != s2)
+    assert(verify_state(s1, s1))
+    assert(not verify_state(s1, s2))
+    assert(not verify_state("", ""))
+
+    n1 := generate_nonce()!
+    n2 := generate_nonce()!
+    assert_eq(n1.len(), 43)
+    assert(n1 != n2)
+    assert(verify_nonce(n1, n1))
+    assert(not verify_nonce(n1, n2))
+    assert(not verify_nonce("", ""))
+
+test "form encoding and rfc 6749 basic auth follow specification":
+    assert_eq(form_encode("hello world+a/b:c~"), "hello+world%2Ba%2Fb%3Ac~")
+    assert_eq(query_encode("hello world+a/b:c~"), "hello%20world%2Ba%2Fb%3Ac~")
+    hdr := basic_auth_header("my:id", "s/1+2")
+    assert(hdr.starts_with("Basic "))
+    decoded := encoding.b64_decode(hdr.substring(6, hdr.len()))!.to_string_utf8()!
+    assert_eq(decoded, "my%3Aid:s%2F1%2B2")
+
+test "authorization_url validates pkce, handles trailing separators, and blocks parameter pollution":
+    cfg := config("client-1", "https://idp.example.com/token").with_auth_url("https://idp.example.com/authorize?tenant=acme").with_redirect_url("https://app.example.com/cb").with_scopes(["openid", "email"])
+    pkce := Pkce("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCE_METHOD_S256)
+    extra: Map[String, String] := {"prompt": "consent", "access_type": "offline"}
+    u := authorization_url_with(cfg, "st-123", pkce, "nc-456", extra)!
+    assert_eq(u, "https://idp.example.com/authorize?tenant=acme&response_type=code&client_id=client-1&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&scope=openid%20email&state=st-123&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&nonce=nc-456&access_type=offline&prompt=consent")
+
+    # Dangling "?" or "&" on auth_url produces clean query separators.
+    q_end := authorization_url(cfg.with_auth_url("https://idp.example.com/authorize?"), "st-1", pkce)!
+    assert(q_end.contains("/authorize?response_type=code"))
+    amp_end := authorization_url(cfg.with_auth_url("https://idp.example.com/authorize?tenant=acme&"), "st-1", pkce)!
+    assert(amp_end.contains("?tenant=acme&response_type=code"))
+
+    # Pre-injected reserved params in auth_url query or extra must fail.
+    assert(authorization_url(cfg.with_auth_url("https://idp.example.com/authorize?redirect_uri=https://evil.example/cb"), "st-1", pkce).is_err)
+    assert(authorization_url(cfg.with_auth_url("https://idp.example.com/authorize?client_id=evil"), "st-1", pkce).is_err)
+    bad_extra: Map[String, String] := {"client_id": "evil"}
+    assert(authorization_url_with(cfg, "st-123", pkce, "", bad_extra).is_err)
+
+    # Plain PKCE downgrade, malformed challenge, and verifier/challenge mismatch must fail.
+    assert(authorization_url(cfg, "st-123", Pkce(pkce.verifier, pkce.verifier, "plain")).is_err)
+    assert(authorization_url(cfg, "st-123", Pkce("", "too-short", PKCE_METHOD_S256)).is_err)
+    assert(authorization_url(cfg, "st-123", Pkce(pkce.verifier, pkce.verifier, PKCE_METHOD_S256)).is_err)
+    assert(authorization_url(cfg.with_auth_url("http://idp.example.com/authorize"), "st-123", pkce).is_err)
+    assert(authorization_url(cfg.with_redirect_url("https://app.example.com/cb#frag"), "st-123", pkce).is_err)
+
+test "parse_token_response handles expires_in zero, whitespace tokens, overflow, and utf8 errors":
+    body := "{{\"access_token\":\"at-1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-1\",\"id_token\":\"id-1\",\"scope\":\"openid email\"}}"
+    tok := parse_token_response(body, 1700000000)!
+    assert_eq(tok.authorization_header()!, "Bearer at-1")
+    assert(not tok.is_expired_at(1700003500, 60))
+    assert(tok.is_expired_at(1700003550, 60))
+    # Huge leeway must not overflow Int64.
+    assert(tok.is_expired_at(1700000000, 9000000000000000000))
+
+    # expires_in: 0 and 0.5 expire immediately (NOT immortal!).
+    zero_tok := parse_token_response("{{\"access_token\":\"at-0\",\"token_type\":\"Bearer\",\"expires_in\":0}}", 1700000000)!
+    assert_eq(zero_tok.expires_at, 1700000000)
+    assert(zero_tok.is_expired_at(1700000000, 0))
+    half_tok := parse_token_response("{{\"access_token\":\"at-h\",\"token_type\":\"Bearer\",\"expires_in\":0.5}}", 1700000000)!
+    assert(half_tok.is_expired_at(1700000000, 0))
+
+    # Omitted or null expires_in leaves expires_at == 0 (no expiry advertised).
+    null_opt := parse_token_response("{{\"access_token\":\"at-2\",\"token_type\":\"Bearer\",\"refresh_token\":null,\"expires_in\":null}}", 1700000000)!
+    assert_eq(null_opt.expires_at, 0)
+    assert(not null_opt.is_expired_at(1700000000, 60))
+
+    # Spaces, header-injection commas, control chars, non-ASCII, and bad expires_in are rejected.
+    assert(parse_token_response("{{\"access_token\":\"tok1, Basic Zm9v\",\"token_type\":\"Bearer\"}}", 1700000000).is_err)
+    assert(parse_token_response("{{\"access_token\":\"   \",\"token_type\":\"Bearer\"}}", 1700000000).is_err)
+    assert(parse_token_response("{{\"access_token\":\"at\\r\\nX-Evil: 1\",\"token_type\":\"Bearer\"}}", 1700000000).is_err)
+    assert(parse_token_response("{{\"access_token\":\"at-2\",\"token_type\":\"Bearer\",\"expires_in\":-5}}", 1700000000).is_err)
+    assert(parse_token_response("{{\"access_token\":\"at-2\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\"}}", 1700000000).is_err)
+
+    # Multi-byte UTF-8 straddling byte 256 in error_description must NOT vanish.
+    long_utf8 := "a".repeat(255) + "étail"
+    san := sanitize_error_text(long_utf8)
+    assert_eq(san.len(), MAX_ERROR_TEXT_LEN)
+    assert(san.starts_with("aaa"))
+
+test "endpoint validation blocks ipv6 garbage, backslash differentials, and ssrf bypasses":
+    assert(validate_endpoint_url("https://idp.example.com/token", "token_url", false, true, false).is_ok)
+    assert(validate_endpoint_url("http://127.0.0.1:20841/token", "token_url", false, true, false).is_ok)
+    assert(validate_endpoint_url("http://localhost:8080/token", "token_url", false, true, false).is_ok)
+    assert(validate_endpoint_url("http://[::1]:8080/token", "token_url", false, true, false).is_ok)
+
+    # IPv6 trailing garbage, unclosed brackets, backslashes, port 0, and non-ASCII.
+    assert(validate_endpoint_url("http://[::1]evil.com/token", "token_url", false, true, false).is_err)
+    assert(validate_endpoint_url("http://[::1/token", "token_url", false, true, false).is_err)
+    assert(validate_endpoint_url("https://localhost\\evil.com/token", "token_url", false, true, false).is_err)
+    assert(validate_endpoint_url("https://idp.example.com:0/token", "token_url", false, true, false).is_err)
+    assert(validate_endpoint_url("https://idp.example.com:/token", "token_url", false, true, false).is_err)
+    assert(validate_endpoint_url("https://idp.example.com/töken", "token_url", false, true, false).is_err)
+
+    # Remote HTTPS SSRF denylist must block every local/ambiguous spelling.
+    ssrf_urls := [
+        "https://localhost./token",
+        "https://sub.localhost/token",
+        "https://[0:0:0:0:0:0:0:1]/token",
+        "https://[::0001]/token",
+        "https://[::ffff:127.0.0.1]/token",
+        "https://[::ffff:7f00:1]/token",
+        "https://[::]/token",
+        "https://[fe80::1]/token",
+        "https://0.0.0.0/token",
+        "https://169.254.169.254/latest/meta-data",
+        "https://127.1/token",
+        "https://127.0.0.01/token",
+        "https://0177.0.0.1/token",
+        "https://2130706433/token",
+        "https://0x7f000001/token"
+    ]
+    for bad_u in ssrf_urls:
+        assert(validate_endpoint_url(bad_u, "token_url", true, true, false).is_err)
+
+test "parse_discovery validates issuer match, path cleanliness, and ssrf refusal":
+    issuer := "https://idp.example.com"
+    good_doc := "{{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"HTTPS://idp.example.com/jwks.json\"}}"
+    meta := parse_discovery(issuer, good_doc)!
+    assert_eq(meta.issuer, issuer)
+    assert_eq(meta.jwks_uri, "HTTPS://idp.example.com/jwks.json")
+
+    assert(parse_discovery("https://idp.example.com/tenant/..", good_doc).is_err)
+    assert(parse_discovery("https://idp.example.com/a/%2e%2e/b", good_doc).is_err)
+    assert(parse_discovery("https://idp.example.com//double", good_doc).is_err)
+
+    wrong_iss := "{{\"issuer\":\"https://evil.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks.json\"}}"
+    assert(parse_discovery(issuer, wrong_iss).is_err)
+    imds_doc := "{{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://169.254.169.254/token\",\"jwks_uri\":\"https://idp.example.com/jwks.json\"}}"
+    assert(parse_discovery(issuer, imds_doc).is_err)
+
+test "verify_id_token enforces max_age zero, non-string aud rejection, and overflow guards":
+    keys := test_ec_jwks()!
+    ec_priv := encoding.from_hex(TEST_EC_PKCS8)!
+    now := 1800000000
+
+    # max_age=0 MUST enforce auth_time presence and recency!
+    no_auth_time := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"c1\",\"iat\":1800000000,\"exp\":1800003600,\"nonce\":\"n1\"}}", ec_priv)!
+    assert(verify_id_token(keys, no_auth_time, id_token_options("https://idp.example.com", "c1", "n1").at_time(now).with_max_age(0)).is_err)
+
+    stale_auth := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"c1\",\"iat\":1800000000,\"exp\":1800003600,\"nonce\":\"n1\",\"auth_time\":1799999000}}", ec_priv)!
+    assert(verify_id_token(keys, stale_auth, id_token_options("https://idp.example.com", "c1", "n1").at_time(now).with_max_age(0)).is_err)
+
+    fresh_auth := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"c1\",\"iat\":1800000000,\"exp\":1800003600,\"nonce\":\"n1\",\"auth_time\":1799999995}}", ec_priv)!
+    assert(verify_id_token(keys, fresh_auth, id_token_options("https://idp.example.com", "c1", "n1").at_time(now).with_max_age(0)).is_ok)
+
+    # Negative auth_time near Int64::MIN must not wrap and bypass max_age.
+    neg_auth := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"c1\",\"iat\":1800000000,\"exp\":1800003600,\"auth_time\":-9223372036854775800}}", ec_priv)!
+    assert(verify_id_token(keys, neg_auth, id_token_options("https://idp.example.com", "c1", "").at_time(now).with_max_age(300)).is_err)
+
+    # Non-string element in aud array must be rejected.
+    bad_aud := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":[\"c1\",123],\"azp\":\"c1\",\"iat\":1800000000,\"exp\":1800003600}}", ec_priv)!
+    assert(verify_id_token(keys, bad_aud, id_token_options("https://idp.example.com", "c1", "").at_time(now)).is_err)
+
+    # Control char in sub must be rejected.
+    ctl_sub := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\\nadmin\",\"aud\":\"c1\",\"iat\":1800000000,\"exp\":1800003600}}", ec_priv)!
+    assert(verify_id_token(keys, ctl_sub, id_token_options("https://idp.example.com", "c1", "").at_time(now)).is_err)
+
+test "jwt_assertion builders default sub to iss and cap ttl":
+    ed_priv := encoding.from_hex(TEST_ED_PKCS8)!
+    ed_pub := encoding.from_hex(TEST_ED_PUBLIC)!
+    now := 1800000000
+    assertion := jwt_assertion_eddsa("svc@proj.iam.gserviceaccount.com", "", "https://oauth2.googleapis.com/token", "read", ed_priv, now, 3600)!
+    v := jwt.verify_eddsa(assertion, ed_pub, jwt.with_audience(jwt.with_issuer(jwt.at_time(jwt.default_options(), now), "svc@proj.iam.gserviceaccount.com"), "https://oauth2.googleapis.com/token"))!
+    assert_eq(v.subject(), "svc@proj.iam.gserviceaccount.com")
+    assert_eq(v.claim("scope"), "read")
+    assert(jwt_assertion_eddsa("a", "a", "https://oauth2.googleapis.com/token", "", ed_priv, now, 0).is_err)
+    assert(jwt_assertion_eddsa("a", "a", "https://oauth2.googleapis.com/token", "", ed_priv, now, 7200).is_err)
+
+test "token_source enforces close across all modes and refuses invalid scopes without leaking":
+    tok := Token("tok-xyz", "bearer", "", "", "read", 3600, time.unix() + 3600)
+    src := static_token_source(tok)
+    assert_eq(src.authorization_header()!, "Bearer tok-xyz")
+    src.invalidate()
+    assert(src.token().is_err)
+    src.close()
+    assert(src.token().is_err)
+
+    # Closed client_credentials_source must fail before touching the network!
+    cc := client_credentials_source(config("cid", "http://127.0.0.1:1/token").with_secret("sec"))
+    cc.close()
+    res := cc.token()
+    assert(res.is_err)
+    assert(res.err.contains("closed"))
+
+    # Invalid scope does not allocate or leak a live handle in oauth_mu.
+    bad_cc := client_credentials_source(config("cid", "https://idp.example.com/token").with_secret("sec").with_scopes(["bad scope"]))
+    assert_eq(bad_cc.handle, 0)
+    assert(bad_cc.token().is_err)
+    bad_cc.close()

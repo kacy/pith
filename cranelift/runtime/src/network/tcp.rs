@@ -161,16 +161,7 @@ pub unsafe extern "C" fn pith_tcp_connect(addr: *const i8, port: i64) -> i64 {
 /// which is how an accept loop learns the listener is gone.
 #[no_mangle]
 pub extern "C" fn pith_tcp_accept(server: i64) -> i64 {
-    use std::mem::ManuallyDrop;
-    use std::net::TcpListener;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
-
-    accept_socket(server, true, |server_fd| {
-        // SAFETY: `accept_socket` holds the handle guard open; `ManuallyDrop`
-        // prevents closing `server_fd`.
-        let listener = ManuallyDrop::new(unsafe { TcpListener::from_raw_fd(server_fd) });
-        listener.accept().ok().map(|(stream, _)| stream.into_raw_fd())
-    })
+    accept_socket(server, true)
 }
 /// The address of the peer of a connected socket, as `ip:port` (`[ip]:port` for
 /// ipv6), or an empty string for a stale handle or a socket with no peer.

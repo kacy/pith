@@ -6,6 +6,7 @@
 
 from ast import Node, get_node, node_kind, node_value
 from checker import c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
+from checker_tables import c_has_expr_type
 from types import get_type_info, lookup_type_id
 from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_primitive_method_call_name
@@ -596,13 +597,14 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks, decode_hook
         if callee.name.len() == 0:
             callee = ResolvedCallee("unknown", false)
         callee_n := get_node(node.children[0])
-        bound := ir_bound_fn_target(callee.name)
+        callee_is_value := callee_n.kind != "ident" or c_has_expr_type(node.children[0])
+        bound := if callee_is_value: ir_bound_fn_target(callee.name) else: ""
         if bound.starts_with("fn:"):
             callee = ResolvedCallee(bound.substring(3, bound.len()), false)
         elif bound.starts_with("lambda:"):
             devirt_name = callee.name
             callee = ResolvedCallee(bound.substring(7, bound.len()), false)
-        elif callee_n.kind == "ident":
+        elif callee_n.kind == "ident" and callee_is_value:
             loop_slot := ir_loop_var_slot(callee_n.value)
             if loop_slot.len() > 0:
                 closure_slot_kind = "loop"

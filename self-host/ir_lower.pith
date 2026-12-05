@@ -8,7 +8,7 @@ from types import get_type_info
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_global_storage_symbol, ir_import_target_name, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index
 from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_push_scope, ir_defer_register, ir_defer_scope_starts, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_kinds, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot_name, ir_loop_var_slots, ir_map_value_types, ir_module_aliases, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_returned_local_name, ir_set_match_pin, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names
+from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_current_source_file_id, ir_defer_emit_limit, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_push_scope, ir_defer_register, ir_defer_register_unlock, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_kinds, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot_name, ir_loop_var_slots, ir_map_value_types, ir_module_aliases, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_returned_local_name, ir_set_match_pin, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_import_declares_global, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_uses_result_abi
@@ -56,6 +56,15 @@ fn ir_emit_byte_operand(idx: Int) -> Int:
 # emit one deferred entry with the loop variable slots of the place it was
 # deferred, then put the current ones back.
 fn ir_defer_emit_entry(i: Int):
+    if ir_defer_unlock_slots[i].len() > 0:
+        slot := ir_defer_unlock_slots[i]
+        mu_r := ir_reg()
+        ir_emit("load {mu_r} {slot}")
+        ir_emit_call1(ir_reg(), "pith_mutex_unlock", "void", mu_r)
+        ir_rc_release_reg(mu_r, "sync")
+        zero_r := ir_zero_reg()
+        ir_emit("store {slot} {zero_r}")
+        return
     current := ir_loop_var_slots
     ir_loop_var_slots = ir_defer_loop_slots[i]
     ir_stmt(ir_defer_nodes[i])
@@ -113,6 +122,7 @@ fn ir_defer_pop_scope_emit():
         ir_defer_nodes.pop()
         ir_defer_is_err.pop()
         ir_defer_loop_slots.pop()
+        ir_defer_unlock_slots.pop()
 
 # emit the current loop body's defers before a break/continue jump. break and
 # continue are success exits, so errdefers are skipped here.
@@ -3195,16 +3205,22 @@ fn ir_stmt_control(idx: Int, node: Node):
     elif node.kind == "locked_stmt":
         ir_emit_locked_stmt(node)
 
-# `locked m:` is its own defer scope: the lock call runs on entry, and the
-# unlock call is registered as the scope's first defer, so every exit that
-# runs defers (falling off the end, return, fail, `!`, break and continue)
-# unlocks after the body's own defers.
+# `locked m:` evaluates the mutex expression once on entry, keeps a retained
+# handle in a hidden temp slot, locks it, and registers an unlock-and-release
+# defer on that exact slot so every exit edge unlocks the same mutex even if
+# a helper mutates the original list or global binding.
 fn ir_emit_locked_stmt(node: Node):
     if node.children.len() < 4:
         return
     ir_defer_push_scope()
-    ir_stmt(node.children[1])
-    ir_defer_register(node.children[2], 0)
+    mu_idx := node.children[0]
+    mu_r := ir_expr(mu_idx)
+    if ir_expr_is_borrowed(mu_idx):
+        ir_rc_retain_reg(mu_r, "sync")
+    slot := ir_new_temp_name("locked_mu")
+    ir_emit("store {slot} {mu_r}")
+    ir_emit_call1(ir_reg(), "pith_mutex_lock", "void", mu_r)
+    ir_defer_register_unlock(slot)
     ir_block(node.children[3])
     ir_defer_pop_scope_emit()
 

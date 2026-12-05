@@ -364,3 +364,45 @@ endfunc";
         "string-returning closure must not be inlined"
     );
 }
+
+#[test]
+fn stack_promote_refuses_deleting_post_def_zero_store() {
+    let ir = "\
+func __lambda_0 2 int
+param __closure word
+param x int
+load 1 x
+ret 1
+endfunc
+func caller 2 int
+param cond int
+param x int
+iconst 0 0
+store f 0
+closure_ref 1 __lambda_0
+store f 1
+load 2 cond
+brif 2 Lclear Lafter
+label Lclear
+iconst 3 0
+store f 3
+jmp Lafter
+label Lafter
+load 4 f
+load 5 x
+callc 6 4 int 1 5
+ret 6
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    let joined = opt
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined.contains("closure_stack"),
+        "must NOT promote closure or delete post-def `store f 0`:\n{joined}"
+    );
+}

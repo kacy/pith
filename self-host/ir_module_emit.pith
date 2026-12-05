@@ -2,7 +2,7 @@
 # specialization, global-init, and TLS-thunk emission driver (emit_ir).
 
 from ast import Node, get_node
-from checker import c_check_method_body_for, c_check_method_specialization, c_check_specialization, collect_generic_parameter_names, decode_tid_list, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_check_method_body_for, c_check_method_specialization, c_check_specialization, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
@@ -87,13 +87,16 @@ fn ir_emit_impl_method_specializations(root_idx: Int, impl_node: Node, impl_type
     struct_params := collect_generic_parameter_names(sdecl)
     if struct_params.len() == 0:
         return
-    instance_tids := struct_instance_tids
+    is_enum := sdecl.kind == "enum_decl" or sdecl.kind == "enum"
+    instance_tids := if is_enum: enum_instance_tids else: struct_instance_tids
     for inst_tid in instance_tids:
-        if struct_instance_base_name[inst_tid] != impl_type:
+        inst_base := if is_enum: enum_instance_base_name.get_default(inst_tid, "") else: struct_instance_base_name.get_default(inst_tid, "")
+        if inst_base != impl_type:
             continue
-        if not struct_instance_type_args.contains_key(inst_tid):
+        raw_args := if is_enum: enum_instance_type_args.get_default(inst_tid, "") else: struct_instance_type_args.get_default(inst_tid, "")
+        if raw_args.len() == 0:
             continue
-        arg_tids := decode_tid_list(struct_instance_type_args[inst_tid])
+        arg_tids := decode_tid_list(raw_args)
         mut arg_names: List[String] := []
         mut arg_spellings: List[String] := []
         for at in arg_tids:

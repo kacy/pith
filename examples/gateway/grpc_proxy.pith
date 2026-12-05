@@ -58,12 +58,17 @@ impl Target:
         return grpc.dial_with_config(self.host, self.port, tls.client_config_with_ca_file(self.ca_file)!)!
 
     # forget a connection that failed, unless another task already replaced it.
+    # detach under `mu` and close outside it so slow teardown never stalls
+    # concurrent callers acquiring a fresh connection.
     fn drop_connection(failed: grpc.Conn):
+        mut detached := false
         locked self.mu:
             if let live = self.conn:
                 if live == failed:
                     self.conn = none
-                    failed.close()
+                    detached = true
+        if detached:
+            failed.close()
 
 # copy the client's messages upstream until it finishes or goes away.
 fn pump_requests(call: grpc.GrpcStream, upstream: grpc.BidiStream) -> Int:
@@ -113,6 +118,11 @@ impl Proxy:
                 opened := connected.ok.bidi_stream_with_headers(full_method, headers)
                 if opened.is_ok:
                     return (target, opened.ok)
+                # per-request rejections (such as oversized client metadata)
+                # must not tear down the shared upstream HTTP/2 connection for
+                # every other tenant.
+                if opened.err.status != grpc.GRPC_UNAVAILABLE:
+                    fail opened.err
                 target.drop_connection(connected.ok)
         fail grpc.GrpcError(grpc.GRPC_UNAVAILABLE, "no upstream available")
 

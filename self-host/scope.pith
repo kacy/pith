@@ -45,6 +45,8 @@ mut binding_module_tags: List[String] := []
 # each binding remembers the AST node that declared it (-1 when there is
 # no source node, e.g. builtins), so tooling can answer go-to-definition
 mut binding_decl_nodes: List[Int] := []
+# declaration AST node -> module path that declared it ("" for entry file)
+mut binding_decl_modules: Map[Int, String] := {}
 mut defining_module := ""
 
 # name-indexed view of the arena: "scope:name" -> arena indices in
@@ -72,6 +74,7 @@ pub fn reset_scope_arena():
     binding_mutable_flags.clear()
     binding_module_tags.clear()
     binding_decl_nodes.clear()
+    binding_decl_modules.clear()
     binding_index.clear()
     defining_module = ""
 
@@ -98,6 +101,8 @@ pub fn define_binding_at(scope_id: Int, name: String, type_id: Int, is_mut: Bool
     binding_mutable_flags.push(is_mut)
     binding_module_tags.push(defining_module)
     binding_decl_nodes.push(decl_node)
+    if decl_node >= 0:
+        binding_decl_modules.insert(decl_node, defining_module)
     key := binding_key(scope_id, name)
     idx := binding_names.len() - 1
     binding_index.get_or_insert(key, []).push(idx)
@@ -332,6 +337,27 @@ pub fn lookup_binding_decl_node(scope_id: Int, name: String) -> Int:
         return lookup_binding_decl_node(entry.parent, name)
     return -1
 
+## the module path that defined declaration node `decl_node`, or "".
+pub fn binding_module_of_decl(decl_node: Int) -> String:
+    return binding_decl_modules.get_default(decl_node, "")
+
+## the declaration node of the binding named `name` owned by `module_path`,
+## searched from `scope_id` up to root, or -1 when none exists.
+pub fn lookup_binding_decl_node_in_module(scope_id: Int, name: String, module_path: String) -> Int:
+    key := binding_key(scope_id, name)
+    if binding_index.contains_key(key):
+        entries := binding_index[key]
+        mut i := entries.len() - 1
+        while i >= 0:
+            e := entries[i]
+            if binding_decl_nodes[e] >= 0 and binding_module_tags[e] == module_path:
+                return binding_decl_nodes[e]
+            i -= 1
+    entry := scope_entries[scope_id]
+    if entry.parent >= 0:
+        return lookup_binding_decl_node_in_module(entry.parent, name, module_path)
+    return -1
+
 ## the type id bound to the name, searched in this scope and then up
 ## the parent chain, or -1 when no scope in the chain binds it. -1
 ## means the name is unknown, not that it is untyped: a binding the
@@ -399,6 +425,7 @@ pub struct ScopeSnapshot:
     pub mutable_flags: List[Bool]
     pub module_tags: List[String]
     pub decl_nodes: List[Int]
+    pub decl_modules: Map[Int, String]
     pub index: Map[String, List[Int]]
     pub module: String
 
@@ -411,7 +438,7 @@ fn copy_binding_index(src: Map[String, List[Int]]) -> Map[String, List[Int]]:
 # copy the arena out. the live arena keeps changing afterwards; the
 # snapshot does not.
 pub fn take_scope_snapshot() -> ScopeSnapshot:
-    return ScopeSnapshot(scope_entries.copy(), binding_scope_ids.copy(), binding_names.copy(), binding_types.copy(), binding_mutable_flags.copy(), binding_module_tags.copy(), binding_decl_nodes.copy(), copy_binding_index(binding_index), defining_module)
+    return ScopeSnapshot(scope_entries.copy(), binding_scope_ids.copy(), binding_names.copy(), binding_types.copy(), binding_mutable_flags.copy(), binding_module_tags.copy(), binding_decl_nodes.copy(), binding_decl_modules.copy(), copy_binding_index(binding_index), defining_module)
 
 # make the live arena a copy of the snapshot, leaving the snapshot as it
 # was so it can be restored again after the next run.
@@ -423,5 +450,6 @@ pub fn restore_scope_snapshot(s: ScopeSnapshot):
     binding_mutable_flags = s.mutable_flags.copy()
     binding_module_tags = s.module_tags.copy()
     binding_decl_nodes = s.decl_nodes.copy()
+    binding_decl_modules = s.decl_modules.copy()
     binding_index = copy_binding_index(s.index)
     defining_module = s.module

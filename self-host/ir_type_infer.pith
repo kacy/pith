@@ -4,7 +4,7 @@
 # storage/TLS/header emission lives in ir_storage_emit.pith.
 
 from ast import Node, get_node, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import c_has_expr_type
 from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
@@ -399,14 +399,21 @@ pub fn ir_specialized_optional_inner(idx: Int, inst_tid: Int) -> String:
 # instance `inst_tid`. a parameter's associated type recurses into the type
 # argument, so `I.Item` over `MapIter[Range, String]` answers String.
 fn ir_instance_type_name(inst_tid: Int, name: String) -> String:
-    if not struct_instance_base_name.contains_key(inst_tid) or not struct_instance_type_args.contains_key(inst_tid):
+    mut base := ""
+    mut raw_args := ""
+    if struct_instance_base_name.contains_key(inst_tid) and struct_instance_type_args.contains_key(inst_tid):
+        base = struct_instance_base_name[inst_tid]
+        raw_args = struct_instance_type_args[inst_tid]
+    elif enum_instance_base_name.contains_key(inst_tid) and enum_instance_type_args.contains_key(inst_tid):
+        base = enum_instance_base_name[inst_tid]
+        raw_args = enum_instance_type_args[inst_tid]
+    else:
         return name
-    base := struct_instance_base_name[inst_tid]
     resolved := ir_resolve_assoc_type(base, name)
     if not has_generic_declaration(base):
         return resolved
     params := collect_generic_parameter_names(get_node(get_generic_declaration_index(base)))
-    arg_tids := decode_tid_list(struct_instance_type_args[inst_tid])
+    arg_tids := decode_tid_list(raw_args)
     parts := resolved.split(".")
     for p, i in params:
         if i >= arg_tids.len():
@@ -415,7 +422,7 @@ fn ir_instance_type_name(inst_tid: Int, name: String) -> String:
             return ir_type_from_tid(arg_tids[i])
         if parts.len() == 2 and parts[0] == p:
             arg_tid := arg_tids[i]
-            if struct_instance_base_name.contains_key(arg_tid):
+            if struct_instance_base_name.contains_key(arg_tid) or enum_instance_base_name.contains_key(arg_tid):
                 return ir_instance_type_name(arg_tid, parts[1])
             return ir_resolve_assoc_type(ir_strip_type_args(get_type_name(arg_tid)), parts[1])
     return resolved
@@ -1857,6 +1864,20 @@ pub fn ir_struct_instance_for_args(base: String, tids: List[Int]) -> Int:
         if not struct_instance_type_args.contains_key(inst_tid):
             continue
         inst_args := decode_tid_list(struct_instance_type_args[inst_tid])
+        if inst_args.len() != tids.len():
+            continue
+        mut same := true
+        for t, i in inst_args:
+            if t != tids[i]:
+                same = false
+        if same:
+            return inst_tid
+    for inst_tid in enum_instance_tids:
+        if enum_instance_base_name[inst_tid] != base:
+            continue
+        if not enum_instance_type_args.contains_key(inst_tid):
+            continue
+        inst_args := decode_tid_list(enum_instance_type_args[inst_tid])
         if inst_args.len() != tids.len():
             continue
         mut same := true

@@ -292,12 +292,19 @@ pub fn is_struct_literal(idx: Int) -> Bool:
         return false
     name := strip_generic_params(get_type_name(tid))
     if node.kind == "call":
-        callee := get_node(node.children[0])
-        return name == callee.value or name.ends_with("." + callee.value)
+        mut callee := get_node(node.children[0])
+        if callee.kind == "index" and callee.children.len() > 0:
+            callee_tid := c_get_expr_type(node.children[0])
+            if not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
+                return false
+            callee = get_node(callee.children[0])
+        if callee.value == "":
+            return false
+        return name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)
     if node.kind == "method_call":
         if called_declaration(idx) >= 0 or not is_error_type(c_get_expr_type(node.children[0])):
             return false
-        return name == node.value or name.ends_with("." + node.value)
+        return name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value)
     return false
 
 ## the parameter an argument binds: by name for a named argument, else by

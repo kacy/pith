@@ -413,7 +413,7 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
                 && addr >= bottom.saturating_sub(GUARD_SLACK).max(page)
                 && addr < bottom.saturating_add(page)
             {
-                let trace = capture_fault_trace(context, Some((bottom, top)));
+                let trace = capture_fault_trace(context, Some((bottom.saturating_add(page), top)));
                 report(
                     &[
                         b"stack overflow in task ",

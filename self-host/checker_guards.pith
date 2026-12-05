@@ -9,8 +9,13 @@ from ast import Node, get_node, binding_name, unwrap_tail_match, collect_tail_ma
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
 from errors import Diagnostic
-from scope import get_scope_return_type
+from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, TID_BYTES, TID_STRING
+
+# the methods that change a list, a map or a set in place
+pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
+## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
+pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_line_utf8,write_range,write_word,copy_within,take_bytes,clear,reset,free,set,push,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -32,6 +37,8 @@ mut shared_field_sites: List[SharedFieldSite] := []
 mut shared_field_site_seen: Map[String, Bool] := {}
 # names bound inside a `locked` block from a guarded value
 mut guarded_aliases: Map[Int, String] := {}
+# canonical lock identity for each entry in guarded_aliases ("" if mixed)
+mut guarded_alias_keys: Map[Int, String] := {}
 # memo for whether a function returns one of its parameters
 mut returns_parameter_cache: Map[Int, Bool] := {}
 
@@ -46,6 +53,7 @@ pub struct GuardStateSnapshot:
     pub shared_field_sites: List[SharedFieldSite]
     pub shared_field_site_seen: Map[String, Bool]
     pub guarded_aliases: Map[Int, String]
+    pub guarded_alias_keys: Map[Int, String]
     pub returns_parameter_cache: Map[Int, Bool]
 
 ## reset all concurrency-guard and field-modifier tables in place.
@@ -59,6 +67,7 @@ pub fn reset_guard_state():
     shared_field_sites.clear()
     shared_field_site_seen.clear()
     guarded_aliases.clear()
+    guarded_alias_keys.clear()
     returns_parameter_cache.clear()
 
 ## capture a snapshot of all guard and field-modifier checker state.
@@ -73,6 +82,7 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
         shared_field_sites: shared_field_sites.copy(),
         shared_field_site_seen: shared_field_site_seen.copy(),
         guarded_aliases: guarded_aliases.copy(),
+        guarded_alias_keys: guarded_alias_keys.copy(),
         returns_parameter_cache: returns_parameter_cache.copy())
 
 ## restore guard and field-modifier checker state from a prior snapshot.
@@ -86,6 +96,7 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     shared_field_sites = s.shared_field_sites.copy()
     shared_field_site_seen = s.shared_field_site_seen.copy()
     guarded_aliases = s.guarded_aliases.copy()
+    guarded_alias_keys = s.guarded_alias_keys.copy()
     returns_parameter_cache = s.returns_parameter_cache.copy()
 
 ## mark entry into a lambda body so lock checks run even in module initializers.
@@ -200,6 +211,10 @@ fn locked_path_str(idx: Int, use_decl_ids: Bool) -> String:
     if node.kind == "self":
         return "self"
     if node.kind == "field_access" and node.children.len() == 1:
+        if use_decl_ids and definition_of_contains(idx):
+            d := definition_of_get(idx)
+            if d >= 0 and get_node(d).kind == "binding":
+                return "#" + d.to_string()
         base := locked_path_str(node.children[0], use_decl_ids)
         if base == "":
             return ""
@@ -254,6 +269,10 @@ pub fn locked_body_reassigns(idx: Int, path: String, names: List[String]) -> Str
         if target != "":
             if names.contains(target) or target == path or path.starts_with(target + ".") or path.starts_with(target + "["):
                 return target
+    if node.kind == "method_call" and node.children.len() >= 1 and COLLECTION_MUTATORS.contains("," + node.value + ","):
+        target := locked_path_text(node.children[0])
+        if target != "" and path.starts_with(target + "["):
+            return target
     if node.kind == "binding":
         bound := binding_name(node.value)
         if names.contains(bound):
@@ -562,11 +581,6 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 #
 # both checks run after a body is checked, when every expression has a type.
 
-# the methods that change a list, a map or a set in place
-pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
-## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
-pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_line_utf8,write_range,write_word,copy_within,take_bytes,clear,reset,free,set,push,"
-
 fn is_frozen_mutator_call(node: Node) -> Bool:
     if COLLECTION_MUTATORS.contains("," + node.value + ","):
         return true
@@ -633,6 +647,22 @@ fn escaping_guarded_read(idx: Int) -> String:
         return ""
     return guarded_segment(idx)
 
+## canonical lock identity for a guarded module-level binding declaration, or "".
+pub fn global_guard_key_of(decl_idx: Int) -> String:
+    if decl_idx < 0:
+        return ""
+    decl := get_node(decl_idx)
+    if decl.kind != "binding":
+        return ""
+    guard := guard_of_value(decl.value)
+    if guard == "":
+        return ""
+    owner := binding_module_of_decl(decl_idx)
+    d := lookup_binding_decl_node_in_module(0, guard, owner)
+    if d >= 0:
+        return "m:#" + d.to_string()
+    return "m:" + owner + ":" + guard
+
 ## the first guarded field or guarded global a path passes through, or ""
 pub fn guarded_segment(idx: Int) -> String:
     node := get_node(idx)
@@ -648,6 +678,8 @@ pub fn guarded_segment(idx: Int) -> String:
     if node.kind == "method_call" or node.kind == "call":
         return guarded_call_segment(idx)
     if node.kind == "field_access" and node.children.len() >= 1:
+        if definition_of_contains(idx) and global_guard_key_of(definition_of_get(idx)) != "":
+            return node.value
         tid := c_get_expr_type(node.children[0])
         if not is_error_type(tid) and struct_field_guards.contains_key(tid.to_string() + "." + node.value):
             return node.value
@@ -655,6 +687,90 @@ pub fn guarded_segment(idx: Int) -> String:
     if node.kind == "index" and node.children.len() >= 1:
         return guarded_segment(node.children[0])
     return ""
+
+## canonical lock identity of the guard protecting the path `idx`, or "".
+## distinguishes distinct instances (`a.items` vs `b.items`), distinct structs,
+## and struct fields vs module globals so cross-lock aliasing cannot pass E276.
+pub fn guarded_lock_key(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        if definition_of_contains(idx):
+            target_idx := definition_of_get(idx)
+            if guarded_aliases.contains_key(target_idx):
+                return guarded_alias_keys.get_default(target_idx, "")
+            gkey := global_guard_key_of(target_idx)
+            if gkey != "":
+                return gkey
+        return ""
+    if node.kind == "method_call" or node.kind == "call":
+        return guarded_call_lock_key(idx)
+    if node.kind == "field_access" and node.children.len() >= 1:
+        if definition_of_contains(idx):
+            gkey := global_guard_key_of(definition_of_get(idx))
+            if gkey != "":
+                return gkey
+        tid := c_get_expr_type(node.children[0])
+        if not is_error_type(tid):
+            guard := struct_field_guard_of(tid, node.value)
+            if guard != "":
+                bkey := locked_path_key(node.children[0])
+                if bkey != "":
+                    return "f:" + bkey + "." + guard
+                return ""
+        return guarded_lock_key(node.children[0])
+    if node.kind == "index" and node.children.len() >= 1:
+        return guarded_lock_key(node.children[0])
+    return ""
+
+## type-level guard identity of the guard protecting `idx` (struct-type + guard
+## field or module-global mutex), used for cross-function internal-aliasing sets.
+pub fn guarded_type_key(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        if definition_of_contains(idx):
+            gkey := global_guard_key_of(definition_of_get(idx))
+            if gkey != "":
+                return gkey
+        return ""
+    if node.kind == "field_access" and node.children.len() >= 1:
+        if definition_of_contains(idx):
+            gkey := global_guard_key_of(definition_of_get(idx))
+            if gkey != "":
+                return gkey
+        tid := c_get_expr_type(node.children[0])
+        if not is_error_type(tid):
+            guard := struct_field_guard_of(tid, node.value)
+            if guard != "":
+                return "f:" + field_write_key(tid, guard)
+        return guarded_type_key(node.children[0])
+    if node.kind == "index" and node.children.len() >= 1:
+        return guarded_type_key(node.children[0])
+    if node.kind == "method_call" and node.children.len() > 0 and called_declaration(idx) < 0 and ELEMENT_ACCESSORS.contains("," + node.value + ","):
+        return guarded_type_key(node.children[0])
+    return ""
+
+fn guarded_call_lock_key(idx: Int) -> String:
+    node := get_node(idx)
+    decl := called_declaration(idx)
+    if decl < 0:
+        if node.kind == "method_call" and node.children.len() > 0 and ELEMENT_ACCESSORS.contains("," + node.value + ","):
+            return guarded_lock_key(node.children[0])
+        return ""
+    if get_node(decl).kind != "fn_decl" or not returns_parameter(decl):
+        return ""
+    mut found := ""
+    for child, i in node.children:
+        if i == 0 and node.kind == "call":
+            continue
+        mut arg := child
+        if get_node(arg).kind == "arg" and get_node(arg).children.len() > 0:
+            arg = get_node(arg).children[0]
+        k := guarded_lock_key(arg)
+        if k != "":
+            if found != "" and found != k:
+                return ""
+            found = k
+    return found
 
 # the guarded name a call's result reads: a builtin accessor such as `get` or
 # `unwrap` on a guarded receiver, or a function that returns one of its
@@ -729,6 +845,14 @@ fn path_root_node(idx: Int) -> Int:
         return path_root_node(node.children[0])
     return -1
 
+fn record_guarded_alias(decl_idx: Int, name: String, lkey: String):
+    if guarded_aliases.contains_key(decl_idx):
+        if guarded_alias_keys.get_default(decl_idx, "") != lkey:
+            guarded_alias_keys.insert(decl_idx, "")
+    else:
+        guarded_aliases.insert(decl_idx, name)
+        guarded_alias_keys.insert(decl_idx, lkey)
+
 # a name bound inside a `locked` block from a guarded value reaches it for the
 # rest of the block: a local bound to it, a loop variable over it, or a
 # pattern binding of it
@@ -738,24 +862,25 @@ fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
         name := guarded_segment(value)
         # a value the block takes out of its guard is no longer guarded
         if name != "" and not block_replaces(block, value):
-            guarded_aliases.insert(idx, name)
+            record_guarded_alias(idx, name, guarded_lock_key(value))
     elif node.kind == "for_stmt" and node.children.len() >= 3:
         name := guarded_segment(node.children[0])
         if name != "":
-            guarded_aliases.insert(node.children[2], name)
+            lkey := guarded_lock_key(node.children[0])
+            record_guarded_alias(node.children[2], name, lkey)
             if node.children.len() >= 4:
                 iter_tid := c_get_expr_type(node.children[0])
                 if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
-                    guarded_aliases.insert(node.children[3], name)
+                    record_guarded_alias(node.children[3], name, lkey)
     elif (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() >= 2:
         name := guarded_segment(node.children[1])
         if name != "":
-            alias_pattern(node.children[0], name)
+            alias_pattern(node.children[0], name, guarded_lock_key(node.children[1]))
 
-fn alias_pattern(idx: Int, name: String):
-    guarded_aliases.insert(idx, name)
+fn alias_pattern(idx: Int, name: String, lkey: String):
+    record_guarded_alias(idx, name, lkey)
     for child in get_node(idx).children:
-        alias_pattern(child, name)
+        alias_pattern(child, name, lkey)
 
 ## check a single block (such as a `holding` function body or a `locked` body)
 ## for guarded handles that escape out of the held lock.
@@ -798,7 +923,7 @@ fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int)
             if inner.contains_key(decl_idx):
                 source := guarded_segment(node.children[1])
                 if source != "" and not block_replaces(block, node.children[1]):
-                    guarded_aliases.insert(decl_idx, source)
+                    record_guarded_alias(decl_idx, source, guarded_lock_key(node.children[1]))
     if node.kind == "lambda":
         return
     for child in node.children:
@@ -831,13 +956,15 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
     if node.kind == "assignment" and node.children.len() >= 2:
         name := escaping_guarded_read(node.children[1])
         target := get_node(node.children[0])
-        # storing a guarded value back under the same guard keeps it there
+        # storing a guarded value back under the same lock keeps it there
         source := guarded_segment(node.children[1])
-        stays := source != "" and guarded_segment(node.children[0]) == source
+        src_key := guarded_lock_key(node.children[1])
+        dst_key := guarded_lock_key(node.children[0])
+        stays := source != "" and src_key != "" and dst_key == src_key
         target_is_inner := target.kind == "ident" and definition_of_contains(node.children[0]) and inner.contains_key(definition_of_get(node.children[0]))
         if target_is_inner:
             if source != "" and not stays and not block_replaces(block, node.children[1]):
-                guarded_aliases.insert(definition_of_get(node.children[0]), source)
+                record_guarded_alias(definition_of_get(node.children[0]), source, src_key)
         elif not stays and not block_replaces(block, node.children[1]):
             if name != "":
                 report_escape(node.children[1], name, "this stores its value where it outlives the block")

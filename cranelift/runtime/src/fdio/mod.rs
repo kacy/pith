@@ -55,6 +55,19 @@ pub(crate) fn set_nonblocking(fd: RawFd) {
     }
 }
 
+/// clear `O_NONBLOCK` on a raw fd (used on non-Linux Unix targets where
+/// `accept(2)` inherits `O_NONBLOCK` from a non-blocking listener even when
+/// the os-thread backend expects blocking client sockets).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn clear_nonblocking(fd: RawFd) {
+    // SAFETY: plain fcntl on a valid fd we just accepted.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: clearing O_NONBLOCK on the same valid fd.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    }
+}
+
 /// how many bytes a read asks for when the caller gives no limit.
 pub(crate) const DEFAULT_CHUNK: usize = 4096;
 

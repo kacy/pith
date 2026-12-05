@@ -18,13 +18,13 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE
-from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
+from scope import reset_scope_arena, create_scope, binding_shadows_enclosing_local, binding_rebinds_capture, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_owned_by, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, is_binding_mutable, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot
 from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, append_node_child, from_import_names, from_import_name_aliases, from_import_alias_receiver, unwrap_pub, unwrap_tail_match, binding_name, strip_generic_params
 from errors import Diagnostic
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_decl, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, require_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
@@ -34,7 +34,7 @@ from checker_builtins import register_builtin_types, builtin_scope_id, set_built
 from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
 from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
-from return_paths import missing_return_sites
+from return_paths import missing_return_sites, statement_always_diverges
 
 # import alias -> module path, for `import x` and `import x as y`
 mut module_aliases: Map[String, String] := {}
@@ -186,12 +186,20 @@ pub mut impl_interface_args: Map[String, String] := {}
 # (un-instantiated) struct name from which the instance was built.
 pub mut struct_instance_type_args: Map[Int, String] := {}
 pub mut struct_instance_base_name: Map[Int, String] := {}
-mut enum_instance_type_args: Map[Int, String] := {}
-mut enum_instance_base_name: Map[Int, String] := {}
+pub mut enum_instance_type_args: Map[Int, String] := {}
+pub mut enum_instance_base_name: Map[Int, String] := {}
 # Pith's cross-module Map read is unreliable for iterating, so we also
-# maintain a parallel list of instance tids that callers can use to walk
-# every generic struct instantiation the program has registered.
+# maintain parallel lists of instance tids that callers can use to walk
+# every generic struct or enum instantiation the program has registered.
 pub mut struct_instance_tids: List[Int] := []
+pub mut enum_instance_tids: List[Int] := []
+# true while Pass 1 (c_register_all) is running so forward `impl` blocks are
+# visible before E226 bounds checks run on generic type annotations in Pass 2.
+mut registering_pass_active := false
+# private sentinel for branches of if/if-let/match/select expressions that
+# unconditionally diverge (return/fail/break/continue/exit), distinct from
+# ordinary TID_VOID expressions which must not unify with non-void branches.
+TID_DIVERGE := -2
 # names that resolve_named_type should treat as unknown without raising E202.
 # used while registering methods on a generic struct so the methods can
 # reference the struct's type parameters (T) without errors. dispatch
@@ -319,6 +327,8 @@ pub fn initialize_checker(file_path: String):
     enum_instance_type_args.clear()
     enum_instance_base_name.clear()
     struct_instance_tids.clear()
+    enum_instance_tids.clear()
+    registering_pass_active = false
     suppress_unknown_type_for.clear()
     local_alias_receivers.clear()
     generic_node_tids.clear()
@@ -814,6 +824,43 @@ fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) -> Boo
         report_error("E254", msg)
     return true
 
+fn instantiate_checked_generic_type(decl_idx: Int, type_args: List[Int]) -> Int:
+    if not registering_pass_active:
+        decl := get_node(decl_idx)
+        generic_params := collect_generic_parameter_names(decl)
+        if generic_params.len() == type_args.len():
+            mut subst_map: Map[String, Int] := {}
+            mut all_concrete := true
+            for gp, gi in generic_params:
+                ta := type_args[gi]
+                if is_error_type(ta):
+                    all_concrete = false
+                subst_map.insert(gp, ta)
+            if all_concrete and check_type_parameter_bounds(decl_idx, subst_map) == false:
+                return TID_ERR
+    return instantiate_generic_type(decl_idx, type_args)
+
+fn generic_instance_decl_of(tid: Int) -> Int:
+    sdecl := struct_instance_decl_of(tid)
+    if sdecl >= 0:
+        return sdecl
+    return enum_instance_decl_of(tid)
+
+fn generic_instance_base_of(tid: Int) -> String:
+    if struct_instance_base_name.contains_key(tid):
+        return struct_instance_base_name[tid]
+    if enum_instance_base_name.contains_key(tid):
+        return enum_instance_base_name[tid]
+    return ""
+
+fn generic_instance_args_of(tid: Int) -> List[Int]:
+    if struct_instance_type_args.contains_key(tid):
+        return decode_tid_list(struct_instance_type_args[tid])
+    if enum_instance_type_args.contains_key(tid):
+        return decode_tid_list(enum_instance_type_args[tid])
+    mut empty: List[Int] := []
+    return empty
+
 fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
     # builtin generic types
     if base == "List":
@@ -850,12 +897,12 @@ fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
     if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
         mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
         if generic_declaration_map.contains_key(mkey):
-            return instantiate_generic_type(generic_declaration_map[mkey], type_args)
+            return instantiate_checked_generic_type(generic_declaration_map[mkey], type_args)
         if has_generic_declaration(parts.1):
-            return instantiate_generic_type(get_generic_declaration_index(parts.1), type_args)
+            return instantiate_checked_generic_type(get_generic_declaration_index(parts.1), type_args)
     if has_generic_declaration(base):
         decl_idx := get_generic_declaration_index(base)
-        return instantiate_generic_type(decl_idx, type_args)
+        return instantiate_checked_generic_type(decl_idx, type_args)
     # a generic interface written as a type: the annotation check reports it
     # (E316), since it cannot be a value type
     if has_interface_declaration(base) and lookup_type_id(base) >= 0:
@@ -876,9 +923,8 @@ fn resolve_assoc_type_of_instance(inst_tid: Int, member: String) -> Int:
         return TID_ERR
     binding_node := assoc_type_binding_node[bkey]
     mut params: List[String] := []
-    mut args: List[Int] := []
-    if struct_instance_type_args.contains_key(inst_tid):
-        args = decode_tid_list(struct_instance_type_args[inst_tid])
+    args := generic_instance_args_of(inst_tid)
+    if args.len() > 0:
         if has_generic_declaration(base):
             bdecl := get_node(get_generic_declaration_index(base))
             params = collect_generic_parameter_names(bdecl)
@@ -957,6 +1003,8 @@ fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String],
 # run this before c_check_all; checking a body first would report the
 # names below it as unknown.
 pub fn c_register_all(root_idx: Int):
+    prev_reg := registering_pass_active
+    registering_pass_active = true
     root := get_node(root_idx)
     predeclare_types(root)
     for child in root.children:
@@ -965,6 +1013,7 @@ pub fn c_register_all(root_idx: Int):
     # interface default methods they did not override
     for child in root.children:
         fill_interface_defaults_for(child)
+    registering_pass_active = prev_reg
 
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
@@ -2077,21 +2126,19 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
     # still takes it, since there the type stays known.
     if is_runtime_buffer_type(actual_tid):
         report_error_with_fix_at(value_idx, "E248", "a " + get_type_name(actual_tid) + " cannot become a " + get_type_info(expected_tid).name + " value: the sharing checks could not follow its buffer to another task", "pass it to a generic function bounded by the interface, or write into io.memory_writer()")
-    # when a generic struct instance (`Box[Int]`) converts to an interface
-    # value (`Shape`), verify each interface method's instantiated signature
-    # matches the interface contract and queue every method (including
-    # inherited defaults) on the generic body worklist so its body is checked
-    # for `actual_tid` even when never called statically.
-    if struct_instance_decl_of(actual_tid) >= 0:
+    # when a generic struct or enum instance (`Box[Int]`, `Opt[Int]`) converts
+    # to an interface value (`Shape`), verify each interface method's
+    # instantiated signature matches the interface contract and queue every
+    # method (including inherited defaults) on the generic body worklist so its
+    # body is checked for `actual_tid` even when never called statically.
+    gdecl_idx := generic_instance_decl_of(actual_tid)
+    if gdecl_idx >= 0:
         iface_name := get_type_info(expected_tid).name
         iface_idx := interface_declaration_node(iface_name)
         if iface_idx >= 0:
             iface_node := get_node(iface_idx)
-            sdecl_idx := struct_instance_decl_of(actual_tid)
-            s_params := collect_generic_parameter_names(get_node(sdecl_idx))
-            mut s_args: List[Int] := []
-            if struct_instance_type_args.contains_key(actual_tid):
-                s_args = decode_tid_list(struct_instance_type_args[actual_tid])
+            s_params := collect_generic_parameter_names(get_node(gdecl_idx))
+            s_args := generic_instance_args_of(actual_tid)
             for member in iface_node.children:
                 mn := get_node(member)
                 if mn.kind != "fn_sig" and mn.kind != "fn_decl":
@@ -2154,6 +2201,46 @@ fn check_interface_value_types(node: Node):
         elif kind == "fn_decl" and node.kind == "impl_decl":
             check_interface_value_types(get_node(child))
 
+# validate interface bounds on concrete generic type annotations appearing in
+# Pass 1 declarations (fn params/returns, struct fields, enum variants) once
+# every `impl` block in the module closure has been registered.
+fn check_type_annotation_bounds(type_idx: Int):
+    tn := get_node(type_idx)
+    for child in tn.children:
+        check_type_annotation_bounds(child)
+    if tn.kind != "generic_type":
+        return
+    base := resolve_imported_type_name(tn.value)
+    parts := split_qualified_name(tn.value)
+    mut decl_idx := -1
+    if parts.1 != "" and module_aliases.contains_key(parts.0):
+        qualified := module_generic_target_name(module_aliases[parts.0], parts.1)
+        if generic_declaration_map.contains_key(qualified):
+            decl_idx = generic_declaration_map[qualified]
+        elif has_generic_declaration(parts.1):
+            decl_idx = get_generic_declaration_index(parts.1)
+    elif has_generic_declaration(base):
+        decl_idx = get_generic_declaration_index(base)
+    if decl_idx < 0:
+        return
+    prev_rep := checker_set_reporting(false)
+    mut type_args: List[Int] := []
+    for child in tn.children:
+        type_args.push(resolve_type_implementation(child))
+    checker_set_reporting(prev_rep)
+    _tid := instantiate_checked_generic_type(decl_idx, type_args)
+
+fn check_declaration_type_bounds(node: Node):
+    if declaration_has_generic_params(node):
+        return
+    for child in node.children:
+        kind := node_kind(child)
+        if (kind == "param" or kind == "returns" or kind == "field") and node_child_count(child) > 0:
+            check_type_annotation_bounds(node_child(child, 0))
+        elif kind == "variant":
+            for vc in get_node(child).children:
+                check_type_annotation_bounds(vc)
+
 fn check_declaration(node_idx: Int):
     node := get_node(node_idx)
     if node.kind == "threadlocal":
@@ -2161,6 +2248,8 @@ fn check_declaration(node_idx: Int):
         return
     if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl":
         check_interface_value_types(node)
+    if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
+        check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
         check_function_declaration(node)
     elif node.kind == "binding":
@@ -2754,11 +2843,14 @@ fn fn_decl_has_holding(decl_idx: Int) -> Bool:
             return true
     return false
 
-fn module_guard_key(name: String) -> String:
-    d := lookup_binding_decl_node(current_scope, name)
+fn module_guard_key_for(decl_idx: Int, name: String) -> String:
+    mut owner := binding_module_of_decl(decl_idx)
+    if owner == "":
+        owner = declaration_module(decl_idx)
+    d := lookup_binding_decl_node_in_module(0, name, owner)
     if d >= 0:
         return "#" + d.to_string()
-    return name
+    return owner + ":" + name
 
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
@@ -3046,7 +3138,9 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
                 if pname == root and pi < args.len():
                     source = args[pi]
         mut path := need
-        mut key := module_guard_key(root) + need.substring(cut, need.len())
+        mut key := locked_path_key(p)
+        if not key.starts_with("#"):
+            key = module_guard_key_for(decl_idx, root) + need.substring(cut, need.len())
         # an argument is wrapped in an "arg" node, a named one included
         if source >= 0 and get_node(source).kind == "arg" and get_node(source).children.len() > 0:
             source = get_node(source).children[0]
@@ -4033,14 +4127,12 @@ fn iterator_element_type(iter_type: Int) -> Int:
     method_node := get_node(get_method_declaration_index(next_key))
     queue_dispatched_method(get_method_declaration_index(next_key), iter_type)
     mut struct_params: List[String] := []
-    mut struct_args: List[Int] := []
-    if struct_instance_type_args.contains_key(iter_type):
-        struct_args = decode_tid_list(struct_instance_type_args[iter_type])
-        if struct_instance_base_name.contains_key(iter_type):
-            base := struct_instance_base_name[iter_type]
-            if has_generic_declaration(base):
-                sdecl := get_node(get_generic_declaration_index(base))
-                struct_params = collect_generic_parameter_names(sdecl)
+    mut struct_args := generic_instance_args_of(iter_type)
+    if struct_args.len() > 0:
+        base := generic_instance_base_of(iter_type)
+        if base.len() > 0 and has_generic_declaration(base):
+            sdecl := get_node(get_generic_declaration_index(base))
+            struct_params = collect_generic_parameter_names(sdecl)
     # resolve the iterator's associated types (e.g. `Item` -> Int for Range,
     # or -> the source's element for a MapIter/FilterIter instance) so next()'s
     # `-> Item?` return resolves to the concrete element type
@@ -5431,7 +5523,7 @@ fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope
     if decl.kind == "binding":
         guard := guard_of_value(decl.value)
         if guard != "":
-            require_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, module_guard_key(guard), scope_id)
+            require_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, module_guard_key_for(decl_idx, guard), scope_id)
     elif name != "self" and node_idx != checking_direct_callee_idx and fn_decl_has_holding(decl_idx):
         report_error_with_fix_at(node_idx, "E271", "'" + name + "' declares holding and cannot be used as a function value", "call '" + name + "' directly while holding its lock, or wrap the call in a closure that locks it")
 
@@ -6915,9 +7007,10 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     generic_inference_subst = saved_subst
     mut tid := target
     if inferred:
-        tid = instantiate_generic_type(decl_idx, type_args)
-    if tid < 0:
+        tid = instantiate_checked_generic_type(decl_idx, type_args)
+    if tid < 0 or is_error_type(tid):
         return TID_ERR
+    record_definition(call_idx, decl_idx)
     info := get_type_info(tid)
     mut vi := 0
     for v in info.variants:
@@ -7199,17 +7292,15 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
         queue_dispatched_method(get_method_declaration_index(key), dispatch_type)
-        # if the receiver is a generic struct instance, build a substitution
-        # map (T -> Int, ...) so the method signature resolves concretely
+        # if the receiver is a generic struct or enum instance, build a
+        # substitution map (T -> Int, ...) so the method signature resolves concretely
         mut struct_params: List[String] := []
-        mut struct_args: List[Int] := []
-        if struct_instance_type_args.contains_key(dispatch_type):
-            struct_args = decode_tid_list(struct_instance_type_args[dispatch_type])
-            if struct_instance_base_name.contains_key(dispatch_type):
-                base := struct_instance_base_name[dispatch_type]
-                if has_generic_declaration(base):
-                    sdecl := get_node(get_generic_declaration_index(base))
-                    struct_params = collect_generic_parameter_names(sdecl)
+        mut struct_args := generic_instance_args_of(dispatch_type)
+        if struct_args.len() > 0:
+            base := generic_instance_base_of(dispatch_type)
+            if base.len() > 0 and has_generic_declaration(base):
+                sdecl := get_node(get_generic_declaration_index(base))
+                struct_params = collect_generic_parameter_names(sdecl)
         # associated-type bindings for the receiver resolve like extra type
         # params (Item -> Int) so a method typed `-> Item` resolves here too
         assoc_base := extract_base_type_name(type_name)
@@ -8343,16 +8434,18 @@ fn check_select_expression(node: Node, scope_id: Int) -> Int:
             if saw_timeout:
                 report_error("E232", "select can only have one timeout arm")
             saw_timeout = true
-        if is_error_type(result_type):
-            result_type = arm_type
-        elif is_error_type(arm_type) == false:
-            if arm_type != result_type:
-                if arm_type != TID_VOID and result_type != TID_VOID:
+        if arm_type != TID_DIVERGE:
+            if is_error_type(result_type) or result_type == TID_DIVERGE:
+                result_type = arm_type
+            elif is_error_type(arm_type) == false:
+                if arm_type != result_type:
                     unified := unify_branch_types(result_type, arm_type)
                     if unified < 0:
                         report_error("E225", "select arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
                     else:
                         result_type = unified
+    if result_type == TID_DIVERGE:
+        result_type = TID_VOID
     mark_widened_branches(branch_exprs, branch_types, result_type)
     return result_type
 
@@ -8470,13 +8563,21 @@ fn check_select_arm_body(arm: Node, body_idx: Int, scope_id: Int) -> Int:
             last_branch_value_expr = -1
             return TID_VOID
         last_branch_value_expr = body_node.children[0]
-        return c_check_expr(body_node.children[0], scope_id)
+        t := c_check_expr(body_node.children[0], scope_id)
+        if t == TID_VOID and statement_always_diverges(body_node.children[0]):
+            return TID_DIVERGE
+        return t
     if body_node.kind == "block":
         check_block_statement(body_node, scope_id)
         last_branch_value_expr = -1
+        if statement_always_diverges(arm.children[body_idx]):
+            return TID_DIVERGE
         return TID_VOID
     last_branch_value_expr = arm.children[body_idx]
-    return c_check_expr(arm.children[body_idx], scope_id)
+    t := c_check_expr(arm.children[body_idx], scope_id)
+    if t == TID_VOID and statement_always_diverges(arm.children[body_idx]):
+        return TID_DIVERGE
+    return t
 
 # ---------------------------------------------------------------
 # if expression
@@ -8486,13 +8587,18 @@ fn check_if_expr_branch(branch_idx: Int, scope_id: Int) -> Int:
     bnode := get_node(branch_idx)
     if bnode.kind == "block":
         check_block_statement(bnode, scope_id)
+        if statement_always_diverges(branch_idx):
+            return TID_DIVERGE
         return TID_VOID
-    return c_check_expr(branch_idx, scope_id)
+    t := c_check_expr(branch_idx, scope_id)
+    if t == TID_VOID and statement_always_diverges(branch_idx):
+        return TID_DIVERGE
+    return t
 
 fn merge_if_expr_branch_type(result_type: Int, etype: Int) -> Int:
-    if etype == TID_VOID:
+    if etype == TID_DIVERGE:
         return result_type
-    if is_error_type(result_type) or result_type == TID_VOID:
+    if is_error_type(result_type) or result_type == TID_DIVERGE:
         return etype
     if is_error_type(etype) or etype == result_type:
         return result_type
@@ -8535,6 +8641,8 @@ fn check_if_expr_tail(node: Node, start_idx: Int, init_result: Int, branch_exprs
                 branch_types.push(etype)
             result_type = merge_if_expr_branch_type(result_type, etype)
         i += 1
+    if result_type == TID_DIVERGE:
+        result_type = TID_VOID
     mark_widened_branches(branch_exprs, branch_types, result_type)
     return result_type
 
@@ -8634,21 +8742,21 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
                         catch_all_seen = true
                     if pv.len() > 0:
                         arm_values.push(pv)
-            if not is_tail_return:
-                if is_error_type(result_type):
+            if not is_tail_return and arm_type != TID_DIVERGE:
+                if is_error_type(result_type) or result_type == TID_DIVERGE:
                     result_type = arm_type
                 elif is_error_type(arm_type) == false:
                     if arm_type != result_type:
-                        if arm_type != TID_VOID:
-                            if result_type != TID_VOID:
-                                unified := unify_branch_types(result_type, arm_type)
-                                if unified < 0:
-                                    report_error("E225", "match arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
-                                else:
-                                    result_type = unified
+                        unified := unify_branch_types(result_type, arm_type)
+                        if unified < 0:
+                            report_error("E225", "match arms have different types: " + get_type_name(result_type) + " vs " + get_type_name(arm_type))
+                        else:
+                            result_type = unified
     if is_tail_return:
         result_type = tail_expected
     else:
+        if result_type == TID_DIVERGE:
+            result_type = TID_VOID
         mark_widened_branches(branch_exprs, branch_types, result_type)
     # exhaustiveness checking
     check_match_exhaustiveness(subject_type, arm_values, arm_patterns)
@@ -8696,14 +8804,22 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
                 arm_tid := c_check_expr(expr_idx, arm_scope)
                 check_return_value_against(expr_idx, arm_tid, tail_expected, arm_scope)
                 return tail_expected
-            return c_check_expr(expr_idx, arm_scope)
+            t := c_check_expr(expr_idx, arm_scope)
+            if t == TID_VOID and statement_always_diverges(expr_idx):
+                return TID_DIVERGE
+            return t
         return TID_VOID
     if body_node.kind == "block":
         check_block_statement(body_node, arm_scope)
+        if statement_always_diverges(arm.children[body_idx]):
+            return TID_DIVERGE
         return TID_VOID
     # expression arm
     last_branch_value_expr = arm.children[body_idx]
-    return c_check_expr(arm.children[body_idx], arm_scope)
+    t := c_check_expr(arm.children[body_idx], arm_scope)
+    if t == TID_VOID and statement_always_diverges(arm.children[body_idx]):
+        return TID_DIVERGE
+    return t
 
 # ---------------------------------------------------------------
 # pattern checking
@@ -9746,7 +9862,8 @@ fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
     register_type_name(inst_name, tid)
     enum_instance_type_args.insert(tid, encode_tid_list(type_args))
     enum_instance_base_name.insert(tid, base_name)
-    register_enum_instance_decl(tid, decl_idx)
+    enum_instance_tids.push(tid)
+    register_enum_instance_meta(tid, decl_idx, base_name)
     mut variant_names: List[String] := []
     mut variant_types: List[List[Int]] := []
     for child in decl.children:
@@ -9901,9 +10018,7 @@ fn specialization_suffix(name: String, tids: List[Int]) -> String:
 # the type arguments of the receiver's generic instance, when `self_tid` is
 # one, followed by a generic method's own; the method's alone otherwise.
 fn owner_and_method_type_args(self_tid: Int, method_tids: List[Int]) -> List[Int]:
-    mut combined: List[Int] := []
-    if struct_instance_type_args.contains_key(self_tid):
-        combined = decode_tid_list(struct_instance_type_args[self_tid])
+    mut combined := generic_instance_args_of(self_tid)
     combined.extend(method_tids)
     return combined
 
@@ -9971,7 +10086,7 @@ fn queue_method_specialization(method_idx: Int, inst_tid: Int):
 # one otherwise. a method with type parameters of its own goes through
 # queue_function_specialization from the same call.
 fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
-    if struct_instance_decl_of(receiver_tid) < 0:
+    if generic_instance_decl_of(receiver_tid) < 0:
         return
     if declaration_has_generic_params(get_node(method_idx)):
         return
@@ -10023,14 +10138,14 @@ pub fn c_check_specialization(decl_idx: Int, self_tid: Int, concrete_tids: List[
     mut args: List[Int] := []
     mut suffix := specialization_suffix(decl_node.value, concrete_tids)
     mut assoc: Map[String, Int] := {}
-    self_decl := struct_instance_decl_of(self_tid)
-    if self_decl >= 0 and struct_instance_base_name.contains_key(self_tid):
-        base := struct_instance_base_name[self_tid]
+    self_decl := generic_instance_decl_of(self_tid)
+    self_base := generic_instance_base_of(self_tid)
+    if self_decl >= 0 and self_base.len() > 0:
         params = collect_generic_parameter_names(get_node(self_decl))
-        args = decode_tid_list(struct_instance_type_args[self_tid])
+        args = generic_instance_args_of(self_tid)
         if params.len() != args.len():
             return
-        assoc = instance_assoc_bindings(base, params, args)
+        assoc = instance_assoc_bindings(self_base, params, args)
         suffix = " in " + get_type_name(self_tid) + "." + suffix.substring(4, suffix.len())
     params.extend(method_params)
     args.extend(concrete_tids)
@@ -10077,15 +10192,15 @@ pub fn c_check_method_specialization(method_idx: Int, inst_tid: Int, report: Boo
     method_node := get_node(method_idx)
     if method_node.kind != "fn_decl":
         return
-    inst_decl := struct_instance_decl_of(inst_tid)
+    inst_decl := generic_instance_decl_of(inst_tid)
     if inst_decl < 0:
         return
-    if struct_instance_base_name.contains_key(inst_tid) == false:
+    base := generic_instance_base_of(inst_tid)
+    if base.len() == 0:
         return
-    base := struct_instance_base_name[inst_tid]
     sdecl := get_node(inst_decl)
     params := collect_generic_parameter_names(sdecl)
-    args := decode_tid_list(struct_instance_type_args[inst_tid])
+    args := generic_instance_args_of(inst_tid)
     if params.len() != args.len():
         return
     mut prev_reporting := true
@@ -10254,6 +10369,7 @@ pub struct CheckerSnapshot:
     pub enum_instance_type_args: Map[Int, String]
     pub enum_instance_base_name: Map[Int, String]
     pub struct_instance_tids: List[Int]
+    pub enum_instance_tids: List[Int]
     pub suppress_unknown_type_for: Map[String, Int]
     pub local_alias_receivers: Map[Int, Bool]
     pub generic_node_tids: Map[Int, List[Int]]
@@ -10340,6 +10456,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         enum_instance_type_args: enum_instance_type_args.copy(),
         enum_instance_base_name: enum_instance_base_name.copy(),
         struct_instance_tids: struct_instance_tids.copy(),
+        enum_instance_tids: enum_instance_tids.copy(),
         suppress_unknown_type_for: suppress_unknown_type_for.copy(),
         local_alias_receivers: local_alias_receivers.copy(),
         generic_node_tids: copy_int_list_map(generic_node_tids),
@@ -10427,6 +10544,8 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     enum_instance_type_args = s.enum_instance_type_args.copy()
     enum_instance_base_name = s.enum_instance_base_name.copy()
     struct_instance_tids = s.struct_instance_tids.copy()
+    enum_instance_tids = s.enum_instance_tids.copy()
+    registering_pass_active = false
     suppress_unknown_type_for = s.suppress_unknown_type_for.copy()
     local_alias_receivers = s.local_alias_receivers.copy()
     generic_node_tids = copy_int_list_map(s.generic_node_tids)

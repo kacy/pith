@@ -135,6 +135,9 @@ pub(super) fn forward_and_elim_stack_closures(
                 continue 'site;
             };
             if !reachable[gb] {
+                if gl < set_l {
+                    continue 'site;
+                }
                 continue;
             }
             if !IrCfg::dominates_line(&dom, def_block, set_l, gb, gl) {

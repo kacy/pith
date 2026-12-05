@@ -338,7 +338,12 @@ fn check_flags(handle: i64, required_set: u64, required_clear: u64) -> bool {
     let Some((_, generation, slot)) = resolve_slot(handle) else {
         return false;
     };
-    let word = slot.load(Ordering::Acquire);
+    // SeqCst completes the Dekker handshake with `wake_non_green_waiters`:
+    // non-green waiters increment `NON_GREEN_WAITERS_COUNT` (SeqCst) before
+    // checking `live()` here, while closers/shutdowns update `slot` (SeqCst)
+    // before reading `NON_GREEN_WAITERS_COUNT` (SeqCst). Acquire (`LDAPR` on
+    // ARMv8.3+/Apple Silicon) would allow both sides to miss each other.
+    let word = slot.load(Ordering::SeqCst);
     generation == self::generation(word)
         && (word & required_set) == required_set
         && (word & required_clear) == 0

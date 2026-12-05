@@ -772,13 +772,11 @@ fn state_key_ordered(started: Int, leaves: List[Int]) -> String:
         i += 1
     return s
 
-fn onepass_state_key(leaves: List[Int], leaf_saves: List[Int]) -> String:
-    mut s := ""
+fn onepass_state_key(end_ok: Int, end_saves: Int, leaves: List[Int], leaf_saves: List[Int]) -> String:
+    mut s := end_ok.to_string() + ":" + end_saves.to_string()
     mut i := 0
     while i < leaves.len():
-        if i > 0:
-            s = s + ";"
-        s = s + leaves[i].to_string() + ":" + leaf_saves[i].to_string()
+        s = s + ";" + leaves[i].to_string() + ":" + leaf_saves[i].to_string()
         i += 1
     return s
 
@@ -941,7 +939,7 @@ fn build_anchored_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: Lis
     mut state_map: Map[String, Int] := {}
     states.push(init_leaves)
     accept.push(acc_box[0])
-    state_map.insert(state_key_ordered(0, init_leaves), 1)
+    state_map.insert(state_key_ordered(acc_box[0], init_leaves), 1)
     push_zeros(trans, num_classes)
 
     mut ok := true
@@ -1171,7 +1169,7 @@ fn build_onepass_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List
     states_saves.push(init_saves)
     op_end_ok.push(end_ok_box[0])
     op_end_saves.push(end_sv_box[0])
-    op_map.insert(onepass_state_key(init_leaves, init_saves), 1)
+    op_map.insert(onepass_state_key(end_ok_box[0], end_sv_box[0], init_leaves, init_saves), 1)
     push_zeros(op_trans, num_classes)
     push_zeros(op_saves, num_classes)
 
@@ -1207,7 +1205,7 @@ fn build_onepass_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List
                 if op_ok_box[0] == 0:
                     break
                 if nl.len() > 0 or end_ok_box[0] != 0:
-                    okey := onepass_state_key(nl, nsv)
+                    okey := onepass_state_key(end_ok_box[0], end_sv_box[0], nl, nsv)
                     if op_map.contains_key(okey):
                         next_id = op_map[okey]
                     elif states_leaves.len() >= MAX_DFA_STATES:
@@ -2907,3 +2905,19 @@ test "regex prefix fallback stays linear and enforces alternation budget":
     assert_eq(hit.start, 0)
     assert_eq(hit.stop, 65537)
     assert(compile("|".repeat(20000)).is_err)
+
+test "anchored nullable DFA and one-pass capture alternation stay exact":
+    # anchored nullable patterns whose prefix loop returns to init_leaves must
+    # not collide with the accepting start state.
+    assert(not compile("^(?:a*b)?$")!.is_match("aaaa"))
+    assert(compile("^(?:a*b)?$")!.is_match(""))
+    assert(compile("^(?:a*b)?$")!.is_match("aaab"))
+    assert(not compile("^([a-z0-9]*@example\\.com)?$")!.is_match("notanemail"))
+    assert(not compile("^(?:c*b|)$")!.is_match("ccc"))
+    assert_eq(compile("^(?:c*b|)")!.find("ccc").value().text, "")
+    # one-pass terminal states with distinct end_saves must not collide.
+    assert_eq(compile("(foo)|(bar)")!.captures("foo").value(), ["foo", "foo", ""])
+    assert_eq(compile("(foo)|(bar)")!.captures("bar").value(), ["bar", "", "bar"])
+    assert_eq(compile("a|(b)")!.captures("b").value(), ["b", "b"])
+    assert_eq(compile("(a)(?:x|(b))")!.captures("ab").value(), ["ab", "a", "b"])
+    assert_eq(compile("(x|y(a))")!.captures("ya").value(), ["ya", "ya", "a"])

@@ -76,6 +76,15 @@ pub(super) fn promote_nonescaping_closures(
             if cfg.line_block[sl] != Some(def_block) || sl <= def_line {
                 continue;
             }
+            // Every `store v 0` we delete must be a true entry-prologue zero-init
+            // in block 0 (which has no incoming edges in `IrCfg`) strictly before
+            // `def_store_line`; a post-def zero store may clear `v` dynamically.
+            if !zero_store_lines.iter().all(|&zsl| {
+                cfg.line_block[zsl] == Some(0)
+                    && IrCfg::dominates_line(&dom, 0, zsl, def_block, sl)
+            }) {
+                continue;
+            }
         }
 
         // Verify every use of every register in `group_regs` is non-escaping
@@ -209,6 +218,12 @@ fn check_promotion_dominance(
                 }
                 let lb = cfg.line_block[ll]?;
                 if !reachable[lb] {
+                    // Lowering visits unreachable labeled blocks in text order:
+                    // deleting prologue zero-stores would leave a pre-def load
+                    // with no preceding store of `v`.
+                    if ll < store_line {
+                        return None;
+                    }
                     continue;
                 }
                 if !IrCfg::dominates_line(dom, def_block, store_line, lb, ll) {

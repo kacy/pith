@@ -4,7 +4,7 @@ from ast import get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_expr
 from errors import Diagnostic
 from types import get_type_info, is_error_type, is_none_type
 from checker import c_generic_node_tids
-from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, is_runtime_buffer_type, parse_integer_string
 from program_graph import ProgramFns, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, arg_value, calls_function_value, is_struct_literal, param_for_arg, collect_subtree, slot_field_name
 
@@ -283,11 +283,12 @@ fn note_aliasing_guards(af: AliasFlow):
                             stored_defs[dst].insert(d, true)
         for ev in body.events:
             if ev.kind == "guarded":
-                guard := guarded_segment(ev.a)
+                lkey := guarded_lock_key(ev.a)
+                tkey := guarded_type_key(ev.a)
                 mut seen: Map[Int, Bool] := {}
                 mut seen_ia: Map[Int, Bool] := {}
-                if reads_guard(af, ev.b, guard, assigned, seen) or has_internal_alias(af, ev.b, assigned, internal_alias, seen_ia):
-                    af.aliasing_guards.insert(guard, true)
+                if tkey != "" and ((lkey != "" and reads_guard(af, ev.b, lkey, assigned, seen)) or has_internal_alias(af, ev.b, assigned, internal_alias, seen_ia)):
+                    af.aliasing_guards.insert(tkey, true)
 
 fn collect_shared_defs(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], seen: Map[Int, Bool], out: List[Int]):
     if idx < 0 or not node_may_share(af, idx):
@@ -338,19 +339,19 @@ fn has_internal_alias(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], in
         return false
     return false
 
-fn reads_guard(af: AliasFlow, idx: Int, guard: String, assigned: Map[Int, List[Int]], seen: Map[Int, Bool]) -> Bool:
+fn reads_guard(af: AliasFlow, idx: Int, guard_key: String, assigned: Map[Int, List[Int]], seen: Map[Int, Bool]) -> Bool:
     node := get_node(idx)
-    if (node.kind == "field_access" or node.kind == "ident") and guarded_segment(idx) == guard:
+    if (node.kind == "field_access" or node.kind == "ident") and guarded_lock_key(idx) == guard_key:
         return true
     if node.kind == "ident" and af.defs.contains_key(idx):
         d := af.defs[idx]
         if assigned.contains_key(d) and not seen.contains_key(d):
             seen.insert(d, true)
             for v in assigned[d]:
-                if reads_guard(af, v, guard, assigned, seen):
+                if reads_guard(af, v, guard_key, assigned, seen):
                     return true
     for child in node.children:
-        if reads_guard(af, child, guard, assigned, seen):
+        if reads_guard(af, child, guard_key, assigned, seen):
             return true
     return false
 
@@ -775,7 +776,7 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
                     push_source(r.sources, "z" + t.to_string() + "." + node.value)
                     return
                 if is_guarded_field(t, node.value):
-                    push_source(r.sources, "q" + node.value)
+                    push_source(r.sources, "q" + guarded_lock_key(idx) + "\t" + node.value)
         part_roots(af, base, r)
         return
     if kind == "index" and node.children.len() >= 1:
@@ -844,8 +845,8 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
         if PART_ACCESSORS.contains("," + node.value + ","):
             # a value taken out of a guarded collection is no longer in it,
             # and was fresh when it was stored, so nothing else holds it
-            guard := guarded_segment(node.children[0])
-            if REMOVING_METHODS.contains("," + node.value + ",") and guard != "" and not af.aliasing_guards.contains_key(guard):
+            tkey := guarded_type_key(node.children[0])
+            if REMOVING_METHODS.contains("," + node.value + ",") and tkey != "" and not af.aliasing_guards.contains_key(tkey):
                 return
             for child in node.children:
                 part_roots(af, arg_value(child), r)
@@ -1167,7 +1168,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
         uf_find(st, l)
         add_local_source(st.srcs, l, val)
     for ev in body.events:
-        if ev.kind == "take" and not af.aliasing_guards.contains_key(guarded_segment(ev.b)):
+        if ev.kind == "take" and not af.aliasing_guards.contains_key(guarded_type_key(ev.b)):
             # a value taken out of a guard was fresh when it was stored, and
             # the guard no longer holds it
             uf_find(st, ev.a)
@@ -1214,7 +1215,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     while changed:
         changed = false
         for ev in body.events:
-            if ev.kind == "part" or (ev.kind == "take" and af.aliasing_guards.contains_key(guarded_segment(ev.b))) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part):
+            if ev.kind == "part" or (ev.kind == "take" and af.aliasing_guards.contains_key(guarded_type_key(ev.b))) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part):
                 for l in alias_roots(af, st, ev.b).locals:
                     lr := uf_find(st, l)
                     for h, i in st.holders:
@@ -1457,11 +1458,21 @@ fn allowed_source(src: String, guard: String) -> Bool:
         return src.starts_with("g") or src.starts_with("z")
     return source_of_guard(src, guard)
 
-# whether a source is the buffer of the guarded field or guarded global `guard`
-fn source_of_guard(src: String, guard: String) -> Bool:
-    if src.starts_with("q"):
-        return src == "q" + guard
-    return src.starts_with("t") and source_global_name(src) == guard
+# whether a source is the buffer under the same guard lock `guard_key`
+fn source_of_guard(src: String, guard_key: String) -> Bool:
+    if guard_key == "":
+        return false
+    if let rest = src.strip_prefix("q"):
+        tab := rest.index_of("\t")
+        if tab < 0:
+            return false
+        src_key := rest.substring(0, tab)
+        return src_key != "" and src_key == guard_key
+    if src.starts_with("t"):
+        d := parse_integer_string(src.substring(1, src.len()))
+        src_key := global_guard_key_of(d)
+        return src_key != "" and src_key == guard_key
+    return false
 
 fn describe_source(af: AliasFlow, src: String) -> String:
     if src.starts_with("t"):
@@ -1471,7 +1482,9 @@ fn describe_source(af: AliasFlow, src: String) -> String:
     if src.starts_with("z"):
         return "the frozen field '" + slot_field_name(src) + "'"
     if let rest = src.strip_prefix("q"):
-        return "the guarded field '" + rest + "'"
+        tab := rest.index_of("\t")
+        fname := if tab >= 0: rest.substring(tab + 1, rest.len()) else: rest
+        return "the guarded field '" + fname + "'"
     return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
 
 fn inside_block(af: AliasFlow, block: Int, idx: Int) -> Bool:
@@ -1681,11 +1694,12 @@ fn collect_uses(af: AliasFlow, idx: Int, members: List[Int], skip: Map[Int, Bool
         collect_uses(af, child, members, skip, inner, value, out, closure_uses)
 
 # why a value stored into a guarded collection is shared, or "". a value read
-# under the same guard stays there, when note_aliasing_guards saw it.
+# under the same guard lock stays there, when note_aliasing_guards saw it.
 fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, consumed: List[String]) -> String:
-    mut guard := guarded_segment(ev.a)
-    if not af.aliasing_guards.contains_key(guard):
-        guard = ""
+    tkey := guarded_type_key(ev.a)
+    mut guard := ""
+    if tkey != "" and af.aliasing_guards.contains_key(tkey):
+        guard = guarded_lock_key(ev.a)
     return shared_refusal(af, body, st, g, ev.b, consumed, guard)
 
 # judge each value the body hands to another task, stores into a guarded

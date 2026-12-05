@@ -24,6 +24,7 @@ COPY --from=builder /src/target/release/libpith_runtime.a /usr/local/lib/pith/li
 COPY --from=builder /src/self-host/pith_main /opt/pith/self-host/pith_main
 COPY --from=builder /src/self-host/ir_driver /opt/pith/self-host/ir_driver
 COPY --from=builder /src/std /opt/pith/std
+COPY --from=builder /src/docs /opt/pith/docs
 
 ENV PITH_HOME=/opt/pith
 ENV PITH_RUNTIME_LIB=/usr/local/lib/pith/libpith_runtime.a

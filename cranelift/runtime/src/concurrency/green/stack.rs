@@ -16,6 +16,34 @@ pub(super) const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
 const MIN_STACK_KB: usize = 64;
 const MAX_STACK_KB: usize = 1024 * 1024;
 
+/// Cached OS page size for green-stack guard-page exclusion during backtrace
+/// unwinding. Populated on the non-signal stack-allocation path so signal
+/// handlers and backtrace captures only do an atomic load.
+static GUARD_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Page size (in bytes) of the `PROT_NONE` guard page at the bottom of every
+/// `corosensei::stack::DefaultStack`. Async-signal-safe.
+pub(super) fn guard_page_size() -> usize {
+    let cached = GUARD_PAGE_SIZE.load(AtomicOrdering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    4096
+}
+
+/// Initialize `GUARD_PAGE_SIZE` from `sysconf(_SC_PAGESIZE)` on a non-signal
+/// path. Called when allocating a green stack so `guard_page_size()` is always
+/// accurate (e.g. 16 KiB on macOS arm64) before any green task runs.
+pub(super) fn init_guard_page_size() {
+    if GUARD_PAGE_SIZE.load(AtomicOrdering::Acquire) != 0 {
+        return;
+    }
+    // SAFETY: plain `sysconf(_SC_PAGESIZE)` query on a non-signal path.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = if raw > 0 { raw as usize } else { 4096 };
+    GUARD_PAGE_SIZE.store(page, AtomicOrdering::Release);
+}
+
 /// the coroutine stack size for this process: `PITH_GREEN_STACK_KB` in KiB,
 /// clamped to the bounds above, or `DEFAULT_STACK_SIZE` when it is unset or
 /// not a number. read once, so every stack the pools hold has this size.
@@ -147,6 +175,7 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
             return stack;
         }
     }
+    init_guard_page_size();
     let size = stack_size();
     match corosensei::stack::DefaultStack::new(size) {
         Ok(stack) => stack,

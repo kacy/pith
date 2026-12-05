@@ -1,0 +1,43 @@
+# H-17 & C-6 leak regression:
+# 1. `struct V` + `enum Opt[V]` instantiated as `Opt[V]` must attach the
+#    specialized destructor so `V` and its String field are freed each round.
+# 2. `locked m:` must retain and release its hidden mutex slot symmetrically
+#    on both normal fall-through and early return.
+import leakprobe as probe
+
+struct V:
+    pub label: String
+
+enum Opt[V]:
+    Some(V)
+    Nothing
+
+fn locked_round(mu: Mutex, i: Int) -> Int:
+    locked mu:
+        o := Opt.Some(V(label: "item-{i}"))
+        match o:
+            Opt.Some(v) => return v.label.len()
+            Opt.Nothing => return 0
+    return 0
+
+fn churn_round(mu: Mutex, i: Int):
+    mut n := locked_round(mu, i)
+    locked mu:
+        o := Opt.Some(V(label: "fall-{i}"))
+        match o:
+            Opt.Some(v) =>
+                n = n + v.label.len()
+            Opt.Nothing =>
+                n = n + 0
+    if n < 0:
+        print("impossible")
+
+fn main():
+    mu := Mutex()
+    n := probe.rounds()
+    mut i := 0
+    while i < n:
+        churn_round(mu, i)
+        i = i + 1
+    kb := probe.peak_kb()
+    print("{kb}")

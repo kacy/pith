@@ -1,0 +1,112 @@
+# Positive regression tests for pre-0.2.18 hardening fixes:
+# - C-3: diverging blocks in if / if-let / match expressions stay valid
+# - C-5: generic enum coerced to interface value specializes & dispatches cleanly
+# - C-6: locked evaluates mutex once on entry and unlocks that exact mutex on exit
+# - H-16: local variables shadowing struct, generic fn, or generic enum names
+# - H-17: generic enum type param shadowing a struct (`struct V` + `enum Opt[V]`)
+# - H-18: `==` / `!=` on non-generic boxed enum containing generic boxed enum
+# - H-19: type alias inside lambda and spawn explicit generic type arguments
+
+type Num = Int
+
+interface Label:
+    fn label() -> String
+
+struct Box[T]:
+    pub v: T
+
+struct S:
+    pub v: Int
+
+struct V:
+    pub name: String
+
+enum Opt[V]:
+    Some(V)
+    Nothing
+
+impl Label for Opt[V]:
+    fn label() -> String:
+        match self:
+            Opt.Some(_) => return "some"
+            Opt.Nothing => return "nothing"
+
+enum Wrapper:
+    Hold(Opt[String])
+    Empty
+
+fn id[T](x: T) -> T:
+    return x
+
+struct MuHolder:
+    pub mut mu: Mutex
+
+fn swap_holder_mutex(h: MuHolder):
+    h.mu = Mutex()
+
+fn test_c3_diverging(flag: Bool, opt: Int?) -> Int:
+    a := if flag: return 99 else: 10
+    b := if let v = opt: v else: return a + 1
+    c := match b:
+        0 =>
+            return 0
+        n => n * 2
+    return a + c
+
+fn spawn_alias_worker(n: Int) -> Int:
+    b := Box[Num](v: id[Num](n))
+    return b.v + 1
+
+fn main():
+    # C-3: diverging branches
+    print("{test_c3_diverging(true, none)}")
+    print("{test_c3_diverging(false, none)}")
+    print("{test_c3_diverging(false, 5)}")
+
+    # C-5: generic enum coerced to interface value
+    i1: Label := Opt.Some(42)
+    i2: Label := Opt[String].Nothing
+    print(i1.label())
+    print(i2.label())
+
+    # C-6: locked must unlock the mutex locked on entry even if helper swaps field
+    orig := Mutex()
+    holder := MuHolder(mu: orig)
+    locked holder.mu:
+        swap_holder_mutex(holder)
+    # If locked unlocked the new mutex instead of orig, this re-lock would deadlock.
+    locked orig:
+        print("c6-ok")
+
+    # H-16: local shadowing struct, generic fn, generic enum
+    S := 2
+    s_val := S(v: S + 1)
+    id := 5
+    id_val := id(id + 10)
+    Opt := 9
+    opt_val := Opt.Some(Opt + 1)
+    opt_out := match opt_val:
+        Opt.Some(n) => n
+        Opt.Nothing => -1
+    print("{s_val.v} {id_val} {opt_out}")
+
+    # H-17: struct V + enum Opt[V] instantiated at Opt[V]
+    ov := Opt.Some(V(name: "shadow-ok"))
+    match ov:
+        Opt.Some(v) => print(v.name)
+        Opt.Nothing => print("bad")
+
+    # H-18: == / != on non-generic boxed enum containing generic boxed enum
+    w1 := Wrapper.Hold(Opt.Some("hel" + "lo"))
+    w2 := Wrapper.Hold(Opt.Some("hello"))
+    w3 := Wrapper.Hold(Opt.Some("world"))
+    print("{w1 == w2} {w1 != w3}")
+
+    # H-19: type alias inside lambda and spawn explicit generic type args
+    base := 40
+    f := fn(x: Int) -> Int:
+        b := Box[Num](v: id[Num](x + base))
+        return b.v
+    print("{f(2)}")
+    t := spawn spawn_alias_worker(41)
+    print("{await t}")

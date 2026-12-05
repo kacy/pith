@@ -20,9 +20,18 @@ fn green_accept_and_connect_sockets_are_cloexec() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let accepted = accept_raw(listener.as_raw_fd());
+    let accepted = accept_raw(listener.as_raw_fd(), true);
     assert!(accepted >= 0, "accept: {}", std::io::Error::last_os_error());
     assert_eq!(cloexec_and_nonblocking(accepted), (true, true));
+
+    let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let accepted_blocking = accept_raw(listener.as_raw_fd(), false);
+    assert!(
+        accepted_blocking >= 0,
+        "blocking accept: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(cloexec_and_nonblocking(accepted_blocking), (true, false));
 
     let created = stream_socket(libc::AF_INET);
     assert!(created >= 0);
@@ -31,6 +40,7 @@ fn green_accept_and_connect_sockets_are_cloexec() {
     // SAFETY: closing the descriptors this test created.
     unsafe {
         libc::close(accepted);
+        libc::close(accepted_blocking);
         libc::close(created);
     }
 }

@@ -435,6 +435,8 @@ pub mut ir_defer_nodes: List[Int] := []
 pub mut ir_defer_is_err: List[Int] := []
 ## loop-variable slot snapshot in force where each defer was registered.
 pub mut ir_defer_loop_slots: List[Map[String, String]] := []
+## hidden mutex slot name for locked-stmt unlock defers, or "" for AST defers.
+pub mut ir_defer_unlock_slots: List[String] := []
 ## block-scope start offsets into ir_defer_nodes.
 pub mut ir_defer_scope_starts: List[Int] := []
 ## loop-entry base offsets into ir_defer_nodes.
@@ -535,6 +537,7 @@ pub struct IrFuncFrame:
     pub defer_nodes: List[Int]
     pub defer_is_err: List[Int]
     pub defer_loop_slots: List[Map[String, String]]
+    pub defer_unlock_slots: List[String]
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
     pub inflight_loop_base_stack: List[Int]
@@ -605,6 +608,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_nodes,
         ir_defer_is_err,
         ir_defer_loop_slots,
+        ir_defer_unlock_slots,
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
         ir_inflight_loop_base_stack,
@@ -671,6 +675,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_defer_nodes = []
     ir_defer_is_err = []
     ir_defer_loop_slots = []
+    ir_defer_unlock_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_inflight_loop_base_stack = []
@@ -742,6 +747,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_nodes = saved.defer_nodes
     ir_defer_is_err = saved.defer_is_err
     ir_defer_loop_slots = saved.defer_loop_slots
+    ir_defer_unlock_slots = saved.defer_unlock_slots
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
     ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
@@ -944,6 +950,7 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_defer_nodes = []
     ir_defer_is_err = []
     ir_defer_loop_slots = []
+    ir_defer_unlock_slots = []
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_inflight_loop_base_stack = []
@@ -1092,6 +1099,14 @@ pub fn ir_defer_register(stmt_idx: Int, is_err: Int):
     ir_defer_nodes.push(stmt_idx)
     ir_defer_is_err.push(is_err)
     ir_defer_loop_slots.push(ir_loop_var_slots.copy())
+    ir_defer_unlock_slots.push("")
+
+## register a `locked` block unlock-and-release defer for hidden mutex temp `slot`.
+pub fn ir_defer_register_unlock(slot: String):
+    ir_defer_nodes.push(-1)
+    ir_defer_is_err.push(0)
+    ir_defer_loop_slots.push({})
+    ir_defer_unlock_slots.push(slot)
 
 ## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():

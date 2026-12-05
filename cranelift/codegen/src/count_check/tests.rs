@@ -1972,3 +1972,155 @@ fn loop_borrows_catches_main_module_dtor_interface_release_and_rcall_kind() {
         "expected interface-typed release mid-loop to be flagged when a writing dtor exists"
     );
 }
+
+#[test]
+fn map_int_and_tuple_stack_cascade_releases_are_flagged_when_writing_drop_exists() {
+    // 1. `map_int` denotes integer keys with an arbitrary value type `V`, so
+    //    releasing a `map_int` mid-loop must be flagged when a writing Drop exists.
+    let map_int_ir = "
+        struct Item 1
+        func __dtor_Item 1 void
+        param p word
+        load 1 __g_xs
+        iconst 2 1
+        call 3 pith_list_push_int void 2 1 2
+        ret
+        endfunc
+        func bad_map_int_drop 0 void
+        mark kind __for_idx_1 int
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_v string
+        mark borrow __loopvar_1_v __for_iter_1
+        mark kind m map_int
+        iconst 10 0
+        funcref 11 __dtor_Item
+        call 12 pith_struct_set_dtor void 2 10 11
+        load 1 __g_xs
+        store __for_iter_1 1
+        iconst 2 0
+        store __for_idx_1 2
+        label L0
+        load 3 __for_idx_1
+        load 4 __for_iter_1
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_1_v 5
+        load 6 m
+        call 7 pith_map_release_handle void 1 6
+        load 8 __loopvar_1_v
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = map_int_ir.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        !problems.is_empty(),
+        "expected map_int release mid-loop to be flagged when a writing Drop exists"
+    );
+
+    // 2. `__tuple_stack_cascade_*` releases live payloads of stack-allocated
+    //    Optionals/Results: a cascade that calls `pith_struct_release` must
+    //    respect `has_writing_drop`, while a string-only cascade (`0s`) cannot
+    //    invoke any Drop and remains safe.
+    let stack_cascade_struct_ir = "
+        struct Item 1
+        func __dtor_Item 1 void
+        param p word
+        load 1 __g_xs
+        iconst 2 1
+        call 3 pith_list_push_int void 2 1 2
+        ret
+        endfunc
+        func __tuple_stack_cascade_u0 1 void
+        param p word
+        load 1 p
+        field 2 1 8 unknown ok
+        call 3 pith_struct_release void 1 2
+        ret
+        endfunc
+        func bad_stack_cascade 0 void
+        mark kind __for_idx_1 int
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_v string
+        mark borrow __loopvar_1_v __for_iter_1
+        mark kind opt tuple
+        iconst 10 0
+        funcref 11 __dtor_Item
+        call 12 pith_struct_set_dtor void 2 10 11
+        load 1 __g_xs
+        store __for_iter_1 1
+        iconst 2 0
+        store __for_idx_1 2
+        label L0
+        load 3 __for_idx_1
+        load 4 __for_iter_1
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_1_v 5
+        load 6 opt
+        call 7 __tuple_stack_cascade_u0 void 1 6
+        load 8 __loopvar_1_v
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = stack_cascade_struct_ir
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        !problems.is_empty(),
+        "expected struct-releasing __tuple_stack_cascade mid-loop to be flagged when a writing Drop exists"
+    );
+
+    let stack_cascade_str_ir = "
+        struct Item 1
+        func __dtor_Item 1 void
+        param p word
+        load 1 __g_xs
+        iconst 2 1
+        call 3 pith_list_push_int void 2 1 2
+        ret
+        endfunc
+        func __tuple_stack_cascade_0s 1 void
+        param p word
+        load 1 p
+        field 2 1 16 unknown err
+        call 3 pith_cstring_release void 1 2
+        ret
+        endfunc
+        func safe_stack_cascade 0 void
+        mark kind __for_idx_1 int
+        mark kind __for_iter_1 list
+        mark kind __loopvar_1_v string
+        mark borrow __loopvar_1_v __for_iter_1
+        mark kind res tuple
+        iconst 10 0
+        funcref 11 __dtor_Item
+        call 12 pith_struct_set_dtor void 2 10 11
+        load 1 __g_xs
+        store __for_iter_1 1
+        iconst 2 0
+        store __for_idx_1 2
+        label L0
+        load 3 __for_idx_1
+        load 4 __for_iter_1
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_1_v 5
+        load 6 res
+        call 7 __tuple_stack_cascade_0s void 1 6
+        load 8 __loopvar_1_v
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = stack_cascade_str_ir
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        problems.is_empty(),
+        "string-only __tuple_stack_cascade_0s cannot invoke Drop, got: {:?}",
+        problems
+    );
+}

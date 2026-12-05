@@ -251,6 +251,12 @@ extern "C" fn on_sigill(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
         if !uc.is_null() {
             // SAFETY: an SA_SIGINFO handler's third argument is the ucontext of
             // the interrupted code, and `pthread_sigmask` is async-signal-safe.
+            #[cfg(target_os = "openbsd")]
+            unsafe {
+                let mask = (*uc).sc_mask as libc::sigset_t;
+                libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
+            }
+            #[cfg(not(target_os = "openbsd"))]
             unsafe {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &(*uc).uc_sigmask, std::ptr::null_mut());
             }

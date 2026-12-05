@@ -6772,7 +6772,8 @@ impl Client:
                 h := parse_response_headers_all(parsed.head)
                 length := if parsed.kind == BodyFraming.Exact: parsed.content_length else: -1
                 reusable := self.keep_alives and not parsed.wants_close and parsed.status != 101 and not req_wants_close
-                return OpenResponse(status: parsed.status, content_type: h.content_type, headers: h.headers, set_cookie_headers: h.set_cookies, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: false, closed: false, raw_headers: h.raw_headers)
+                done := parsed.kind == BodyFraming.NoBody or (parsed.kind == BodyFraming.Exact and parsed.content_length == 0)
+                return OpenResponse(status: parsed.status, content_type: h.content_type, headers: h.headers, set_cookie_headers: h.set_cookies, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: done, closed: false, raw_headers: h.raw_headers)
             wire_close(c)
             if retried or not c.reused or head.err != NO_RESPONSE_MESSAGE or not request_replayable(req):
                 fail head.err
@@ -7292,6 +7293,9 @@ impl OpenResponse:
             if not self.next_chunk()!:
                 self.finished = true
                 return bytes.empty()
+        if kind == BodyFraming.Exact and self.left == 0:
+            self.finished = true
+            return bytes.empty()
         mut want := self.left
         if want > OPEN_RESPONSE_READ_BYTES:
             want = OPEN_RESPONSE_READ_BYTES
@@ -7352,6 +7356,16 @@ impl OpenResponse:
     # every value for `name` in wire order (case-insensitive).
     fn header_values(name: String) -> List[String]:
         return lookup_header_values(self.content_type, self.headers, self.set_cookie_headers, self.raw_headers, name)
+
+# close an unreturned plain-tcp socket when OpenResponse is dropped without
+# close() (e.g. when a streamed response producer is skipped because the
+# downstream client closed before response headers could be written).
+# tls.Conn closes itself via its own Drop impl.
+impl Drop for OpenResponse:
+    fn drop():
+        if not self.closed and not self.conn.use_tls:
+            self.closed = true
+            self.conn.stream.close()
 
 # whether a client request names Expect: 100-continue.
 fn request_expects_continue(req: ClientRequest) -> Bool:
@@ -8895,3 +8909,32 @@ test "http client isolates tls pool keys and keeps raw_headers authoritative":
     assert_eq(updated.header_value("X-Orig"), "1")
     assert_eq(updated.header_value("X-New"), "2")
     assert_eq(updated.header_value("Vary"), "Cookie")
+
+fn serve_empty_cl_test(listener: Int):
+    crlf := "\r" + "\n"
+    for _ in 0..2:
+        fd := tcp_accept(listener) catch:
+            return
+        _head := tcp_read(fd, 4096) catch ""
+        resp := "HTTP/1.1 200 OK" + crlf + "Content-Length: 0" + crlf + "Connection: close" + crlf + crlf
+        tcp_write(fd, resp) catch 0
+        tcp_close(fd)
+
+test "OpenResponse handles Content-Length 0 cleanly and Drop closes unclosed socket":
+    port := 18946
+    listener := tcp_listen("127.0.0.1", port)!
+    defer tcp_close(listener)
+    spawn serve_empty_cl_test(listener)
+
+    c := client().with_keep_alives(false)
+    req := ClientRequest("GET", "127.0.0.1", port, "/empty", {}, bytes.empty(), false, -1, 0, 0, "")
+    opened := c.open(req)!
+    assert_eq(opened.status, 200)
+    assert_eq(opened.content_length, 0)
+    body := opened.read_all(1024)!
+    assert(body.is_empty())
+    opened.close()
+
+    # second open is dropped without calling close(); Drop must close the fd.
+    dropped := c.open(req)!
+    assert_eq(dropped.status, 200)

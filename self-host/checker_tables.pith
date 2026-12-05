@@ -24,9 +24,11 @@ mut definition_of: Map[Int, Int] := {}
 # generic instance -> declaration node
 mut struct_instance_decl_idx: Map[Int, Int] := {}
 mut enum_instance_decl_idx: Map[Int, Int] := {}
-# mirror of generic struct instance tids and base names for interface implementer queries
+# mirror of generic struct and enum instance tids and base names for interface implementer queries
 mut table_struct_instance_tids: List[Int] := []
 mut table_struct_instance_base_name: Map[Int, String] := {}
+mut table_enum_instance_tids: List[Int] := []
+mut table_enum_instance_base_name: Map[Int, String] := {}
 
 # owning module paths for declarations (used for visibility, runtime buffers, generic drains)
 mut struct_decl_modules: Map[Int, String] := {}
@@ -49,6 +51,8 @@ pub struct CheckerTablesSnapshot:
     pub enum_instance_decl_idx: Map[Int, Int]
     pub struct_instance_tids: List[Int]
     pub struct_instance_base_name: Map[Int, String]
+    pub enum_instance_tids: List[Int]
+    pub enum_instance_base_name: Map[Int, String]
     pub struct_decl_modules: Map[Int, String]
     pub generic_declaration_modules: Map[Int, String]
     pub impl_method_modules: Map[Int, String]
@@ -63,6 +67,8 @@ pub fn reset_checker_tables():
     enum_instance_decl_idx.clear()
     table_struct_instance_tids.clear()
     table_struct_instance_base_name.clear()
+    table_enum_instance_tids.clear()
+    table_enum_instance_base_name.clear()
     struct_decl_modules.clear()
     generic_declaration_modules.clear()
     impl_method_modules.clear()
@@ -78,6 +84,8 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         enum_instance_decl_idx: enum_instance_decl_idx.copy(),
         struct_instance_tids: table_struct_instance_tids.copy(),
         struct_instance_base_name: table_struct_instance_base_name.copy(),
+        enum_instance_tids: table_enum_instance_tids.copy(),
+        enum_instance_base_name: table_enum_instance_base_name.copy(),
         struct_decl_modules: struct_decl_modules.copy(),
         generic_declaration_modules: generic_declaration_modules.copy(),
         impl_method_modules: impl_method_modules.copy(),
@@ -92,6 +100,8 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     enum_instance_decl_idx = s.enum_instance_decl_idx.copy()
     table_struct_instance_tids = s.struct_instance_tids.copy()
     table_struct_instance_base_name = s.struct_instance_base_name.copy()
+    table_enum_instance_tids = s.enum_instance_tids.copy()
+    table_enum_instance_base_name = s.enum_instance_base_name.copy()
     struct_decl_modules = s.struct_decl_modules.copy()
     generic_declaration_modules = s.generic_declaration_modules.copy()
     impl_method_modules = s.impl_method_modules.copy()
@@ -168,6 +178,12 @@ pub fn register_struct_instance_meta(tid: Int, decl_idx: Int, base_name: String)
 ## return the generic struct declaration node for instance `tid`, or -1.
 pub fn struct_instance_decl_of(tid: Int) -> Int:
     return struct_instance_decl_idx.get_default(tid, -1)
+
+## register generic enum instance `tid` with its declaration node and base name.
+pub fn register_enum_instance_meta(tid: Int, decl_idx: Int, base_name: String):
+    enum_instance_decl_idx.insert(tid, decl_idx)
+    table_enum_instance_tids.push(tid)
+    table_enum_instance_base_name.insert(tid, base_name)
 
 ## register generic enum instance `tid` with its declaration node.
 pub fn register_enum_instance_decl(tid: Int, decl_idx: Int):
@@ -304,6 +320,14 @@ pub fn interface_implementer_tids(iface_name: String) -> List[Int]:
         for inst_tid in table_struct_instance_tids:
             if table_struct_instance_base_name.contains_key(inst_tid):
                 inst_base := table_struct_instance_base_name[inst_tid]
+                mut matches := inst_base == impl_target
+                if not matches and not target_has_dot:
+                    matches = strip_generic_params(inst_base) == impl_target
+                if matches and not tids.contains(inst_tid):
+                    tids.push(inst_tid)
+        for inst_tid in table_enum_instance_tids:
+            if table_enum_instance_base_name.contains_key(inst_tid):
+                inst_base := table_enum_instance_base_name[inst_tid]
                 mut matches := inst_base == impl_target
                 if not matches and not target_has_dot:
                     matches = strip_generic_params(inst_base) == impl_target

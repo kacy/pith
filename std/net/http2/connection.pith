@@ -342,6 +342,9 @@ impl Connection:
     # never stall against an exhausted window), and when the response
     # completes. GOAWAY and RST_STREAM still fail the call directly.
     fn read_response(stream_id: Int) -> Response!:
+        return self.read_response_for(stream_id, none)!
+
+    fn read_response_for(stream_id: Int, client: Client?) -> Response!:
         body := bytes.buffer()
         defer body.free()
         mut acks := bytes.empty()
@@ -392,21 +395,41 @@ impl Connection:
             elif t == frames.FRAME_SETTINGS:
                 sf := frames.parse_settings(frame)!
                 if not sf.ack:
+                    if let c = client:
+                        apply_settings(c, sf.settings)!
+                    else:
+                        validate_peer_settings(sf.settings)!
+                        for s in sf.settings:
+                            if s.id == SETTINGS_HEADER_TABLE_SIZE:
+                                mut capped := s.value
+                                if capped > MAX_LOCAL_ENCODER_TABLE_SIZE:
+                                    capped = MAX_LOCAL_ENCODER_TABLE_SIZE
+                                self.set_encoder_table_size(capped)
                     acks = bytes.concat(acks, frames.frame_bytes(frames.settings_ack_frame())!)
             elif t == frames.FRAME_PING:
                 pf := frames.parse_ping(frame)!
                 if not pf.ack:
                     acks = bytes.concat(acks, frames.frame_bytes(frames.ping_ack_frame(pf.opaque)!)!)
+            elif t == frames.FRAME_WINDOW_UPDATE:
+                wu := frames.parse_window_update(frame)!
+                if wu.increment == 0:
+                    fail "http2: WINDOW_UPDATE with a zero increment"
+                if let c = client:
+                    grant_send_credit(c, wu.stream_id, wu.increment)!
             elif t == frames.FRAME_GOAWAY:
                 ga := frames.parse_goaway(frame)!
+                if let c = client:
+                    locked c.mu:
+                        c.going_away = true
+                        c.last_peer_stream = ga.last_stream_id
                 if ga.last_stream_id < stream_id:
                     fail "http2: server sent GOAWAY ({frames.error_name(ga.error_code)}) before serving stream {stream_id}"
             elif t == frames.FRAME_RST_STREAM:
                 rs := frames.parse_rst_stream(frame)!
                 if rs.stream_id == stream_id:
                     fail "http2: stream {stream_id} was reset by the peer ({frames.error_name(rs.error_code)})"
-            # WINDOW_UPDATE, PRIORITY, PUSH_PROMISE and unknown types need no
-            # action to complete a single response, so they are ignored here.
+            # PRIORITY, PUSH_PROMISE and unknown types need no action to
+            # complete a single response, so they are ignored here.
 
     # send a GET on the next client stream and read its response.
     fn request_get(authority: String, path: String) -> Response!:
@@ -736,6 +759,9 @@ pub struct Client:
     outbound: Channel[Bytes]
     closed: AtomicInt
     writer: Task[Int]
+    # closed by the writer task on exit so close() can wait briefly for a
+    # clean GOAWAY flush without hanging indefinitely on a stalled peer.
+    writer_done: Channel[Int]
     # closed by the reader on its way out, so close() can wait for it to stop
     # before the transport descriptor is released. an offline client runs no
     # reader, so its signal starts closed.
@@ -868,12 +894,13 @@ fn client_from_connection(conn: Connection) -> Client:
     credit: Map[Int, Channel[Int]] := {}
     outbound := Channel[Bytes](OUTBOUND_CAP)
     closed := AtomicInt(0)
+    writer_done := Channel[Int](1)
     reader_done := Channel[Int](1)
     # spawn the writer before the client exists so its handle can be stored. it
     # parks on `outbound` through the inline phase (inline calls write directly)
     # and is ready to drain it the moment the client promotes.
-    writer := spawn writer_loop(outbound, conn, closed)
-    client := Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, send_windows: windows, credit: credit, max_concurrent: 0, peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: outbound, closed: closed, writer: writer, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_INLINE, inline_busy: false, threaded: AtomicInt(0), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: Channel[Int](1), encode_mu: Mutex())
+    writer := spawn writer_loop(outbound, conn, closed, writer_done)
+    client := Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, send_windows: windows, credit: credit, max_concurrent: 0, peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: outbound, closed: closed, writer: writer, writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_INLINE, inline_busy: false, threaded: AtomicInt(0), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: Channel[Int](1), encode_mu: Mutex())
     # spawn the reader too, but it parks on `promote_gate` and reads nothing until
     # promotion releases it. spawning both tasks here — never from the request
     # path — keeps task startup off the hot path and has proven the reliable place
@@ -1307,7 +1334,8 @@ fn drain_coalesced(first: Bytes, outbound: Channel[Bytes]) -> Bytes:
 # hpack/DATA ordering — are unchanged. under concurrency many streams queue frames
 # between writer wakeups, collapsing a burst of one-record-per-frame writes into
 # one record and syscall.
-fn writer_loop(outbound: Channel[Bytes], conn: Connection, closed: AtomicInt) -> Int:
+fn writer_loop(outbound: Channel[Bytes], conn: Connection, closed: AtomicInt, writer_done: Channel[Int]) -> Int:
+    defer writer_done.close()
     while true:
         opt := outbound.recv()
         if opt == none:
@@ -1388,11 +1416,8 @@ fn assemble_response(inbox: Channel[StreamEvent]) -> Response!:
 fn assemble_response_until(inbox: Channel[StreamEvent], deadline_ms: Int) -> Response!:
     return assemble_response_core(inbox, true, deadline_ms)
 
-# apply the peer's SETTINGS (RFC 9113 §6.5.2), rejecting out-of-range values
-# before mutating connection state so a hostile peer cannot cause a 0-byte
-# CONTINUATION infinite loop, window overflow, or unbounded HPACK table growth.
-fn apply_settings(client: Client, settings: List[frames.Setting]) -> Bool!:
-    # validate all settings up front before applying any of them.
+# validate peer SETTINGS values (RFC 9113 §6.5.2) before mutating state.
+fn validate_peer_settings(settings: List[frames.Setting]) -> Bool!:
     for s in settings:
         if s.id == SETTINGS_ENABLE_PUSH:
             if s.value != 0 and s.value != 1:
@@ -1406,6 +1431,13 @@ fn apply_settings(client: Client, settings: List[frames.Setting]) -> Bool!:
         elif s.id == SETTINGS_HEADER_TABLE_SIZE:
             if s.value < 0:
                 fail "http2: invalid SETTINGS_HEADER_TABLE_SIZE"
+    return true
+
+# apply the peer's SETTINGS (RFC 9113 §6.5.2), rejecting out-of-range values
+# before mutating connection state so a hostile peer cannot cause a 0-byte
+# CONTINUATION infinite loop, window overflow, or unbounded HPACK table growth.
+fn apply_settings(client: Client, settings: List[frames.Setting]) -> Bool!:
+    validate_peer_settings(settings)!
     mut admit_more := false
     mut overflow := false
     mut credit_waiters: List[Channel[Int]] := []
@@ -1914,23 +1946,19 @@ impl Client:
     # the write never blocks on flow control before the response is read).
     fn inline_round_trip(fields: List[hpack.HeaderField], body: Bytes) -> Response!:
         has_body := body.len() > 0
-        # the inline lease makes this the sole user of the socket, the encoder
-        # and the decoder (the reader and writer stay parked until the client
-        # promotes), so no mutex is needed here.
+        # enforce peer header-list limit and account for connection send window
+        # so inline calls stay consistent with peer SETTINGS and later promotion.
+        locked self.mu:
+            if self.peer_max_header_list > 0 and header_list_size(fields) > self.peer_max_header_list:
+                fail "http2: request header list exceeds the peer's limit"
+            if has_body:
+                self.conn_send_window = self.conn_send_window - body.len()
         stream_id := self.take_stream_id()
         block := self.conn.encode_block(fields)
-        out := bytes.buffer_with_capacity(18 + block.len() + body.len())
-        errdefer out.free()
-        mut hflags := frames.FLAG_END_HEADERS
-        if not has_body:
-            hflags = hflags + frames.FLAG_END_STREAM
-        frames.write_frame_into(out, frames.FRAME_HEADERS, hflags, stream_id, block)!
-        if has_body:
-            # HEADERS and DATA ride one write (one tls record, one syscall)
-            # instead of a record each.
-            frames.write_frame_into(out, frames.FRAME_DATA, frames.FLAG_END_STREAM, stream_id, body)!
-        self.conn.send(out.take_bytes())!
-        return self.conn.read_response(stream_id)!
+        max_frame := self.peer_max_frame_size.load()
+        built := build_open_stream_wire(stream_id, block, body, not has_body, max_frame, has_body)!
+        self.conn.send(built.0)!
+        return self.conn.read_response_for(stream_id, self)!
 
     # send a request with the given header fields and body, and read its full
     # response. runs inline (synchronously on the caller) while the connection is
@@ -1943,13 +1971,19 @@ impl Client:
         # window, on a connection no other inline call is using. this is the
         # common grpc unary shape, and it avoids the pipeline entirely.
         if body.len() <= self.peer_max_frame_size.load() and self.try_begin_inline():
-            result := self.inline_round_trip(fields, body)
-            # release the lease before propagating, so an error never leaks it.
+            mut can_inline := true
+            locked self.mu:
+                if self.going_away or (body.len() > 0 and (body.len() > self.peer_initial_window or body.len() > self.conn_send_window)):
+                    can_inline = false
+            if can_inline:
+                result := self.inline_round_trip(fields, body)
+                # release the lease before propagating, so an error never leaks it.
+                self.end_inline()
+                if result.is_err:
+                    fail result.err
+                return result.ok
             self.end_inline()
-            if result.is_err:
-                fail result.err
-            return result.ok
-        # slow path: concurrency, or a body large enough to need flow control.
+        # slow path: concurrency, GOAWAY, or a body needing flow control.
         # bring up the pipeline (once) and multiplex.
         self.ensure_threaded()
         return self.threaded_request(fields, body)!
@@ -2084,12 +2118,22 @@ impl Client:
         self.promote_gate.close()
         send_goaway(self, frames.ERROR_NO_ERROR)
         self.outbound.close()
+        # allow a brief window for the writer to flush GOAWAY on a healthy
+        # socket; if the peer is stalled and the send buffer is full, shutting
+        # down the transport below unblocks the writer so close() never hangs.
+        flushed := select:
+            _w := self.writer_done.recv() => 1
+            timeout 200 => 0
+        if flushed == 0:
+            # writer did not flush within the grace window; transport shutdown
+            # below wakes it from any stalled socket write.
+            self.conn.shutdown_transport()
+        else:
+            self.conn.shutdown_transport()
+        # close every active stream inbox and credit channel before waiting for
+        # reader_done so a reader blocked on a full streaming inbox unblocks.
+        fail_all(self)
         await self.writer
-        # stop the reader before the transport goes away. shutdown ends its
-        # current and next read, and waiting for the done-signal means the
-        # reader has left on its own terms before close() retires the handle,
-        # rather than being returned by the close with an error.
-        self.conn.shutdown_transport()
         self.reader_done.recv()
         self.conn.close()
 
@@ -2268,11 +2312,13 @@ fn offline_client(conn: Connection) -> Client:
     credit: Map[Int, Channel[Int]] := {}
     gate := Channel[Int](1)
     gate.send(1)
-    # no reader task here, so the done-signal starts closed and close() does not
-    # wait on one that will never run.
+    # no reader or writer task here, so their done-signals start closed and
+    # close() does not wait on tasks that will never run.
+    writer_done := Channel[Int](1)
+    writer_done.close()
     reader_done := Channel[Int](1)
     reader_done.close()
-    return Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, send_windows: windows, credit: credit, max_concurrent: 0, peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: Channel[Bytes](OUTBOUND_CAP), closed: AtomicInt(0), writer: spawn idle_writer(), reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_THREADED, inline_busy: false, threaded: AtomicInt(1), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: gate, encode_mu: Mutex())
+    return Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, send_windows: windows, credit: credit, max_concurrent: 0, peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: Channel[Bytes](OUTBOUND_CAP), closed: AtomicInt(0), writer: spawn idle_writer(), writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_THREADED, inline_busy: false, threaded: AtomicInt(1), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: gate, encode_mu: Mutex())
 
 # pull the next event off an inbox, failing if the channel closed first.
 fn next_event(inbox: Channel[StreamEvent]) -> StreamEvent!:
@@ -3179,3 +3225,21 @@ test "closing an inline client does not deadlock subsequent requests":
     assert(res.is_err)
     client.ensure_threaded()
     client.close()
+
+test "inline client path applies peer SETTINGS and GOAWAY":
+    # Peer advertises SETTINGS_HEADER_TABLE_SIZE=0 and SETTINGS_MAX_HEADER_LIST_SIZE=128
+    # alongside the first inline response, then sends GOAWAY with last_stream_id=1.
+    settings_f := frames.settings_frame([frames.Setting(SETTINGS_HEADER_TABLE_SIZE, 0), frames.Setting(SETTINGS_MAX_HEADER_LIST_SIZE, 128)])!
+    resp_h := frames.headers_frame(1, header_block([hpack.header_field(":status", "200")]), true, true)
+    goaway_f := frames.goaway_frame(1, frames.ERROR_NO_ERROR, bytes.empty())!
+    wire := encode_frames([settings_f, goaway_f, resp_h])!
+    client := client_from_connection(connection_from_frames(wire))
+    defer client.close()
+    resp := client.get("localhost", "/")!
+    assert_eq(resp.status, 200)
+    locked client.mu:
+        assert_eq(client.peer_max_header_list, 128)
+        assert(client.going_away)
+    # Next request must observe GOAWAY and fail rather than opening stream 3.
+    second := client.get("localhost", "/")
+    assert(second.is_err)

@@ -117,16 +117,7 @@ pub unsafe extern "C" fn pith_unix_connect(path: *const i8) -> i64 {
 pub extern "C" fn pith_unix_accept(server: i64) -> i64 {
     #[cfg(unix)]
     {
-        use std::mem::ManuallyDrop;
-        use std::os::unix::io::{FromRawFd, IntoRawFd};
-        use std::os::unix::net::UnixListener;
-
-        accept_socket(server, false, |server_fd| {
-            // SAFETY: `accept_socket` holds the handle guard open; `ManuallyDrop`
-            // prevents closing `server_fd`.
-            let listener = ManuallyDrop::new(unsafe { UnixListener::from_raw_fd(server_fd) });
-            listener.accept().ok().map(|(stream, _)| stream.into_raw_fd())
-        })
+        accept_socket(server, false)
     }
     #[cfg(not(unix))]
     {

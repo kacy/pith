@@ -1,0 +1,19 @@
+# C-2: storing a guarded buffer under a different instance's lock or across
+# field-vs-global guards must be rejected with E276.
+guard g_mu:
+    mut items: List[Int] := [1]
+
+struct Bucket:
+    mu: Mutex
+    guard mu:
+        mut items: List[Int]
+
+fn main():
+    a := Bucket(mu: Mutex(), items: [1])
+    b := Bucket(mu: Mutex(), items: [2])
+    locked a.mu:
+        locked b.mu:
+            a.items = b.items
+    locked a.mu:
+        locked g_mu:
+            a.items = items

@@ -115,30 +115,41 @@ pub(super) fn stream_socket(family: libc::c_int) -> RawFd {
     cloexec_nonblocking(unsafe { libc::socket(family, libc::SOCK_STREAM, 0) })
 }
 
-/// accept one connection on `listener` as a non-blocking, close-on-exec
-/// descriptor, or a negative value with errno set.
+/// accept one connection on `listener` as a close-on-exec descriptor
+/// (non-blocking when `nonblocking` is true, blocking when false), or a
+/// negative value with errno set.
 #[cfg(target_os = "linux")]
-pub(super) fn accept_raw(listener: RawFd) -> RawFd {
+pub(super) fn accept_raw(listener: RawFd, nonblocking: bool) -> RawFd {
+    let flags = if nonblocking {
+        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK
+    } else {
+        libc::SOCK_CLOEXEC
+    };
     // SAFETY: accept on a listener fd the caller holds open; a null addr/len
     // asks the kernel not to report the peer address, which we don't need.
-    unsafe {
-        libc::accept4(
-            listener,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-        )
-    }
+    unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), flags) }
 }
 
-/// accept one connection on `listener` as a non-blocking, close-on-exec
-/// descriptor, or a negative value with errno set.
+/// accept one connection on `listener` as a close-on-exec descriptor
+/// (non-blocking when `nonblocking` is true, explicitly blocking when false
+/// because macOS/BSD inherit `O_NONBLOCK` from the listener), or a negative
+/// value with errno set.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn accept_raw(listener: RawFd) -> RawFd {
+pub(super) fn accept_raw(listener: RawFd, nonblocking: bool) -> RawFd {
     // SAFETY: as in the linux version.
-    cloexec_nonblocking(unsafe {
-        libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut())
-    })
+    let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd >= 0 {
+        // SAFETY: plain fcntl on a descriptor this process just accepted.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        if nonblocking {
+            crate::fdio::set_nonblocking(fd);
+        } else {
+            crate::fdio::clear_nonblocking(fd);
+        }
+    }
+    fd
 }
 
 /// set close-on-exec and non-blocking on `fd` if it is a descriptor, and
@@ -192,12 +203,11 @@ pub(super) fn widen_backlog(fd: RawFd) {
 }
 
 /// Finalize a newly bound listening socket: widen its accept backlog, enable
-/// non-blocking mode under the green backend, and register its handle.
+/// non-blocking mode on both backends (so `accept_socket` never blocks inside
+/// kernel `accept(2)` outside `NonGreenWaitGuard`), and register its handle.
 pub(super) fn finish_listener(fd: RawFd) -> i64 {
     widen_backlog(fd);
-    if is_green() {
-        crate::fdio::set_nonblocking(fd);
-    }
+    crate::fdio::set_nonblocking(fd);
     open_socket(fd)
 }
 
@@ -222,56 +232,40 @@ pub(super) fn finish_nonblocking_connect(
     open_socket(fd)
 }
 
-/// Shared accept loop for TCP and Unix listening sockets across both backends.
-pub(super) fn accept_socket(
-    server: i64,
-    set_nodelay: bool,
-    blocking_accept: impl FnOnce(RawFd) -> Option<RawFd>,
-) -> i64 {
+/// Shared non-blocking accept loop for TCP and Unix listening sockets across
+/// both backends. Always uses non-blocking `accept_raw` + `wait_guarded_active`
+/// so a peer RST, multi-acceptor contention, or shutdown/close race can never
+/// wedge a non-green thread inside a blocking `accept(2)` outside
+/// `NonGreenWaitGuard`. Accepted client sockets are non-blocking under the
+/// green backend and blocking under `PITH_GREEN=0`.
+pub(super) fn accept_socket(server: i64, set_nodelay: bool) -> i64 {
     let Some(listener) = socket(server) else {
         return 0;
     };
-    if !listener.is_active() {
-        return 0;
-    }
     let server_fd = listener.fd();
-
-    if is_green() {
-        loop {
-            if !listener.is_active() {
-                return 0;
-            }
-            let fd = accept_raw(server_fd);
-            if fd >= 0 {
-                if set_nodelay {
-                    set_nodelay_raw(fd);
-                }
-                return open_socket(fd);
-            }
-            let err = crate::fdio::errno();
-            if crate::fdio::is_would_block(err) {
-                if crate::fdio::wait_guarded_active(&listener, true, -1) != 1 {
-                    return 0;
-                }
-                continue;
-            }
-            if err == libc::EINTR {
-                continue;
-            }
+    let client_nonblocking = is_green();
+    loop {
+        if !listener.is_active() {
             return 0;
         }
-    }
-
-    if crate::fdio::wait_guarded_active(&listener, true, -1) != 1 {
+        let fd = accept_raw(server_fd, client_nonblocking);
+        if fd >= 0 {
+            if set_nodelay {
+                set_nodelay_raw(fd);
+            }
+            return open_socket(fd);
+        }
+        let err = crate::fdio::errno();
+        if crate::fdio::is_would_block(err) {
+            if crate::fdio::wait_guarded_active(&listener, true, -1) != 1 {
+                return 0;
+            }
+            continue;
+        }
+        if err == libc::EINTR {
+            continue;
+        }
         return 0;
-    }
-    let accepted = {
-        let _native = crate::cycle::native_bracket();
-        blocking_accept(server_fd)
-    };
-    match accepted {
-        Some(fd) => open_socket(fd),
-        None => 0,
     }
 }
 /// TCP close: retire the handle and close its descriptor.

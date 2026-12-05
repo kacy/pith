@@ -4,7 +4,7 @@
 from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
 from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
-from checker_tables import is_runtime_buffer_type
+from checker_tables import c_has_expr_type, is_runtime_buffer_type
 from types import get_type_info, get_type_name, is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
@@ -67,6 +67,24 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
         # method_call payload arguments.
         if node.children.len() > 0 and ir_variant_receiver_enum_name(node.children[0]).len() > 0:
             mut updated_free := ir_copy_names(free)
+            mut k := 1
+            while k < node.children.len():
+                updated_free = ir_find_free_vars_walk(node.children[k], bound, updated_free, blocked_names, locals)
+                k += 1
+            return updated_free
+    if node.kind == "call" and node.children.len() > 0:
+        callee_idx := node.children[0]
+        callee := get_node(callee_idx)
+        # explicit generic calls (`id[Num](x)`, `Box[Num](...)`, `x.m[Num](y)`)
+        # store type arguments as children of an untyped `index` callee; skip
+        # those type arguments so type aliases or type params are not captured.
+        if callee.kind == "index" and not c_has_expr_type(callee_idx):
+            mut updated_free := ir_copy_names(free)
+            if callee.children.len() > 0:
+                base_idx := callee.children[0]
+                base := get_node(base_idx)
+                if base.kind == "field_access" and base.children.len() > 0 and c_has_expr_type(base.children[0]):
+                    updated_free = ir_find_free_vars_walk(base.children[0], bound, updated_free, blocked_names, locals)
             mut k := 1
             while k < node.children.len():
                 updated_free = ir_find_free_vars_walk(node.children[k], bound, updated_free, blocked_names, locals)

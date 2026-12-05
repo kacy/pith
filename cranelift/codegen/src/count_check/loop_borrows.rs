@@ -137,7 +137,9 @@ fn register_raw_kinds<'a>(f: &Func<'a>) -> HashMap<&'a str, &'a str> {
                     | "pith_list_new_f64"
                     | "pith_list_new_int"
                     | "pith_list_new_bool" => "list_pod",
-                    "pith_map_new_i64" | "pith_map_new_int" => "map_int",
+                    "pith_map_new_cstr_val"
+                    | "pith_map_new_int_cstr_val"
+                    | "pith_map_new_bytes_cstr_val" => "map_string",
                     "pith_set_new_i64" | "pith_set_new_int" => "set_int",
                     "pith_cstring_split_once" => "opt_pod",
                     _ => strip_struct_prefix(ins[3]),
@@ -273,7 +275,6 @@ fn propagate_stored_container_kinds<'a>(
                     "list_string"
                         | "list_pod"
                         | "set_int"
-                        | "map_int"
                         | "map_string"
                         | "map_entries_pod"
                         | "opt_pod"
@@ -307,9 +308,21 @@ fn refine_pod_map_slots<'a>(
 ) {
     let mut map_slot_pod: HashMap<&'a str, bool> = HashMap::new();
     for ins in body {
-        if ins[0] == "call" && ins.len() >= 6 && matches!(ins[2], "map_get" | "map_get_strict") {
+        if ins[0] == "call"
+            && ins.len() >= 6
+            && matches!(
+                ins[2],
+                "map_get"
+                    | "map_get_strict"
+                    | "map_get_ikey_strict"
+                    | "map_get_bkey_strict"
+                    | "map_get_default"
+                    | "map_get_default_ikey"
+                    | "map_get_default_bkey"
+            )
+        {
             if let Some(&slot) = reg_source_slot.get(ins[5]) {
-                if slot_kinds.get(slot).copied() == Some("map") {
+                if matches!(slot_kinds.get(slot).copied(), Some("map" | "map_int")) {
                     let ok = is_pod_kind(ins[3]);
                     map_slot_pod
                         .entry(slot)
@@ -373,14 +386,16 @@ fn runtime_call_writes_with_drop(
             return false;
         }
         // Releasing a list/set/map whose elements are POD scalars/strings/bytes
-        // can never run a Drop destructor.
+        // can never run a Drop destructor. Note: `map_int` denotes integer keys
+        // with an arbitrary value type `V`, so it is NOT POD-valued unless
+        // refined to `map_string` from its constructor or getters.
         if callee.contains("list_release")
             || callee.contains("set_release")
             || callee.contains("map_release")
         {
             if matches!(
                 arg_raw_kind,
-                Some("list_string" | "list_pod" | "set_int" | "map_int" | "map_string")
+                Some("list_string" | "list_pod" | "set_int" | "map_string")
             ) {
                 return false;
             }
@@ -446,6 +461,18 @@ struct WriteAnalysis<'a, 'p> {
     fresh_per_fn: Vec<HashSet<&'a str>>,
 }
 
+/// True when `__tuple_stack_cascade_<sig>[_mN]` only releases leaf/non-Drop
+/// kinds (`0` scalar, `s` string, `b` bytes, `y` sync). Its body zeroes its
+/// own dead stack-tuple slots and cannot invoke any user `Drop`.
+fn tuple_stack_cascade_is_pod_only(callee: &str) -> bool {
+    let Some(pos) = callee.find(TUPLE_STACK_CASCADE) else {
+        return false;
+    };
+    let rest = &callee[pos + TUPLE_STACK_CASCADE.len()..];
+    let sig = rest.split('_').next().unwrap_or("");
+    !sig.is_empty() && sig.bytes().all(|b| matches!(b, b'0' | b's' | b'b' | b'y'))
+}
+
 impl<'a, 'p> WriteAnalysis<'a, 'p> {
     fn build(parsed: &'p ParsedIr<'a>) -> Self {
         let dtors = collect_dtors(&parsed.funcs);
@@ -497,10 +524,14 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
                     (ins.get(3), ins.get(6).copied())
                 };
                 let Some(&callee) = callee else { return true };
-                // An emitted release helper drops only its own argument unless a
-                // registered destructor in this program writes storage.
-                if is_emitted_unshare(callee) || callee.contains(TUPLE_STACK_CASCADE) {
+                // An emitted release helper (including stack-allocated result/optional
+                // cascades) drops only its own argument unless a registered destructor
+                // in this program writes storage.
+                if is_emitted_unshare(callee) {
                     return false;
+                }
+                if callee.contains(TUPLE_STACK_CASCADE) {
+                    return !tuple_stack_cascade_is_pod_only(callee) && self.has_writing_drop;
                 }
                 if is_emitted_release(callee) {
                     return self.has_writing_drop;

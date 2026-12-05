@@ -221,14 +221,31 @@ pub(crate) fn current_task() -> Option<TaskId> {
 }
 
 /// the green task running on this thread and the `(bottom, top)` bounds of its
-/// stack mapping, or `None` when no task runs here. async-signal-safe: only
-/// reads a thread-local cell, the scheduler's `OnceLock` and the lock-free arena.
+/// stack mapping (including the `PROT_NONE` guard page at `[bottom, bottom + page)`),
+/// or `None` when no task runs here. async-signal-safe: only reads a thread-local
+/// cell, the scheduler's `OnceLock` and the lock-free arena.
 pub(crate) fn running_task_stack_bounds() -> Option<(TaskId, usize, usize)> {
     let id = current_task()?;
     let block = SCHEDULER.get()?.sync.get(id)?;
     let bottom = block.stack_bottom.load(AtomicOrdering::Relaxed);
     let top = block.stack_top.load(AtomicOrdering::Relaxed);
     Some((id, bottom, top))
+}
+
+/// Usable (mapped `PROT_READ | PROT_WRITE`) `[low, high)` stack bounds for the
+/// currently executing green task, excluding the `PROT_NONE` guard page at the
+/// bottom of `corosensei::stack::DefaultStack`. Async-signal-safe.
+pub(crate) fn running_task_usable_stack_bounds() -> Option<(TaskId, usize, usize)> {
+    let (id, bottom, top) = running_task_stack_bounds()?;
+    if bottom == 0 {
+        return None;
+    }
+    let low = bottom.saturating_add(stack::guard_page_size());
+    if low < top {
+        Some((id, low, top))
+    } else {
+        None
+    }
 }
 
 /// the size of every green task's stack, in bytes.

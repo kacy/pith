@@ -93,7 +93,7 @@ main() {
 
     # replace only what a release ships, so a PITH_HOME that holds other files
     # keeps them
-    for entry in bin lib std LICENSE README.md; do
+    for entry in bin lib std docs LICENSE README.md; do
         [ -e "$stage/$entry" ] || continue
         rm -rf "${home:?}/$entry"
         mv "$stage/$entry" "$home/$entry"

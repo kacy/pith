@@ -444,10 +444,8 @@ pub(crate) unsafe fn extract_ucontext_pc_fp(ctx: *const libc::c_void) -> Option<
 /// Active stack `[low, high)` bounds for the currently executing green task or
 /// OS thread. Async-signal-safe when `allow_lazy_query == false`.
 pub(crate) fn active_stack_bounds(allow_lazy_query: bool) -> Option<(usize, usize)> {
-    if let Some((_, low, high)) = crate::concurrency::green::running_task_stack_bounds() {
-        if low > 0 && low < high {
-            return Some((low, high));
-        }
+    if let Some((_, low, high)) = crate::concurrency::green::running_task_usable_stack_bounds() {
+        return Some((low, high));
     }
     crate::stack_guard::current_thread_stack_bounds(allow_lazy_query)
 }

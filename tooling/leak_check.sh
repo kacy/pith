@@ -351,6 +351,7 @@ cases=(
   tests/leaks/leak_nested_pattern_payload
   tests/leaks/leak_generics_and_ergonomics
   tests/leaks/leak_if_expr_break_and_lambda_match
+  tests/leaks/leak_shadowed_tparam_enum
 )
 
 # a case file that never made it into the list above measures nothing and says

@@ -79,7 +79,12 @@ fn main() -> Int!:
     ed_priv := encoding.from_hex(ED_PKCS8)!
     id_tok := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u-leak\",\"aud\":\"client-fixed\",\"iat\":1800000000,\"exp\":1800003600,\"nonce\":\"nonce-fixed\"}}", ec_priv)!
 
-    n := probe.rounds()
+    # Each round performs ECDSA P-256 verification, Ed25519 signing, OS CSPRNG,
+    # SHA-256 PKCE, JSON parsing, and four TokenSource lifecycles, so scale
+    # down by 200 (1,000 vs 4,000 rounds at the gate's 200k/800k settings).
+    mut n := probe.rounds() / 200
+    if n < 1:
+        n = 1
     mut acc := 0
     mut i := 0
     while i < n:

@@ -253,3 +253,36 @@ fn self_host_dirs_never_probes_untrusted_relative_cwd_paths() {
     let dirs = crate::toolchain::self_host_dirs();
     assert!(!dirs.iter().any(|d| d == "./self-host" || d == "../self-host"), "{dirs:?}");
 }
+
+#[test]
+fn zero_arg_commands_use_manifest_root_when_present() {
+    let argv = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let default = Some("src/main.pith");
+    assert_eq!(
+        crate::args::parse_args_with_default(&argv(&["pith", "build", "-o", "app"]), default),
+        Ok(Command::Build {
+            path: "src/main.pith".to_string(),
+            output: Some("app".to_string()),
+        })
+    );
+    assert_eq!(
+        crate::args::parse_args_with_default(&argv(&["pith", "run"]), default),
+        Ok(Command::Run {
+            path: "src/main.pith".to_string(),
+        })
+    );
+    assert_eq!(
+        crate::args::parse_args_with_default(&argv(&["pith", "test", "--json"]), default),
+        Ok(Command::Test(TestOpts {
+            file: "src/main.pith".to_string(),
+            filter: None,
+            selected_tags: vec![],
+            excluded_tags: vec![],
+            json: true,
+        }))
+    );
+    assert_eq!(
+        crate::args::parse_args_with_default(&argv(&["pith", "check", "--json"]), default),
+        Ok(Command::Frontend(argv(&["check", "--json", "src/main.pith"])))
+    );
+}

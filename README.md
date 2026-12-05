@@ -388,6 +388,7 @@ docs/          architecture, ownership, errors, grammar, limitations
 `make status-audit` prints line counts, with comments and blank lines
 excluded. To change the compiler, start with
 [docs/architecture.md](docs/architecture.md). Read
+[docs/packages.md](docs/packages.md) for decentralized package management,
 [docs/contributing.md](docs/contributing.md) for the development loop,
 and [docs/testing.md](docs/testing.md) for how tests are written and
 run.

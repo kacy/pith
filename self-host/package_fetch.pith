@@ -1,0 +1,714 @@
+# package_fetch.pith — dirhash, global content-addressed cache, and fetchers
+#
+# Handles normalized directory tree hashing (sha256), hardened pure-Pith
+# HTTPS tarball downloading and tar/gzip extraction, and structured git
+# tag/ref/commit fetching. Imported ONLY by pith_main (never by ir_driver).
+
+from package_manifest import pm_join_path, pm_normalize_path, pm_safe_subdir, pm_is_valid_sha256_hash, pm_global_cache_dir, pm_cache_dir_for_hash, pm_sort_strings
+import std.bytes as bytes
+import std.compress.gzip as gzip
+import std.fs as fs
+import std.hash as hash
+import std.net.http as http
+import std.net.url as url_mod
+import std.os.path as paths
+import std.os.process as process
+
+PF_MAX_ARCHIVE_BYTES := 67108864
+PF_MAX_DECOMPRESSED_BYTES := 134217728
+PF_MAX_TAR_FILES := 10000
+PF_TAR_BLOCK_SIZE := 512
+PF_TAR_CHECKSUM_OFFSET := 148
+PF_MAX_REDIRECTS := 5
+PF_HTTP_TIMEOUT_MS := 30000
+
+## Result of fetching or verifying a cached package tree.
+pub struct FetchedTree:
+    pub dir: String
+    pub hash: String
+    pub rev: String
+
+## A single tag entry returned by `git ls-remote --tags`.
+pub struct GitTagEntry:
+    pub tag: String
+    pub rev: String
+
+struct TarParsedEntry:
+    name: String
+    is_dir: Bool
+    content_start: Int
+    size: Int
+
+# ---------------------------------------------------------------
+# Normalized Directory Hashing (dirhash)
+# ---------------------------------------------------------------
+
+fn pf_skip_dir_entry(name: String) -> Bool:
+    return name == ".git" or name == ".pith" or name == ".pith-build" or name == "target" or name == "zig-out"
+
+fn pf_collect_rel_files(root_dir: String, rel_dir: String, out: List[String]) -> Bool!:
+    cur_dir := if rel_dir.len() > 0: pm_join_path(root_dir, rel_dir) else: root_dir
+    if not fs.is_dir(cur_dir):
+        fail "directory not found: " + cur_dir
+    for name in fs.list(cur_dir):
+        if pf_skip_dir_entry(name):
+            continue
+        rel := if rel_dir.len() > 0: rel_dir + "/" + name else: name
+        full := pm_join_path(root_dir, rel)
+        if fs.is_dir(full):
+            pf_collect_rel_files(root_dir, rel, out)!
+        elif fs.is_file(full):
+            out.push(rel)
+    return true
+
+## Compute the deterministic normalized directory-tree hash (`sha256-<hex>`)
+## over all regular files in `root_dir`, sorted by relative path and ignoring
+## VCS/build directories (`.git`, `.pith`, `.pith-build`, `target`, `zig-out`).
+pub fn pf_compute_dirhash(root_dir: String) -> String!:
+    mut files: List[String] := []
+    pf_collect_rel_files(root_dir, "", files)!
+    ordered := pm_sort_strings(files)
+    mut lines: List[String] := []
+    for rel in ordered:
+        full := pm_join_path(root_dir, rel)
+        data := fs.read_bytes(full)!
+        digest := hash.sha256(data)
+        lines.push("F\t" + rel + "\t" + data.len().to_string() + "\t" + digest)
+    summary := lines.join("\n")
+    return "sha256-" + hash.sha256_string(summary)
+
+## Verify that an on-disk package tree matches `expected_hash`.
+pub fn pf_verify_dirhash(root_dir: String, expected_hash: String, label: String) -> Bool!:
+    if not pm_is_valid_sha256_hash(expected_hash):
+        fail "invalid expected hash '" + expected_hash + "' for " + label
+    if not fs.is_dir(root_dir):
+        fail "cached package directory missing for " + label + ": " + root_dir
+    actual := pf_compute_dirhash(root_dir)!
+    if actual != expected_hash.to_lower():
+        fail "hash mismatch for " + label + " (at " + root_dir + "):\n  expected: " + expected_hash.to_lower() + "\n  actual:   " + actual
+    return true
+
+## Copy a package tree into `dest_dir`, skipping VCS and build artifacts.
+pub fn pf_copy_package_tree(src_dir: String, dest_dir: String) -> Bool!:
+    if not fs.is_dir(src_dir):
+        fail "source directory not found: " + src_dir
+    if not fs.make_dirs(dest_dir):
+        fail "could not create directory: " + dest_dir
+    for name in fs.list(src_dir):
+        if pf_skip_dir_entry(name):
+            continue
+        src_item := pm_join_path(src_dir, name)
+        dst_item := pm_join_path(dest_dir, name)
+        if fs.is_dir(src_item):
+            pf_copy_package_tree(src_item, dst_item)!
+        elif fs.is_file(src_item):
+            data := fs.read_bytes(src_item)!
+            fs.write_bytes(dst_item, data)!
+    return true
+
+# ---------------------------------------------------------------
+# Hardened Tar Archive Extractor (ustar + GNU LongName + PAX)
+# ---------------------------------------------------------------
+
+fn pf_tar_is_zero_block(data: Bytes, offset: Int) -> Bool:
+    if offset + PF_TAR_BLOCK_SIZE > data.len():
+        return false
+    for i in 0..PF_TAR_BLOCK_SIZE:
+        if data[offset + i] != 0:
+            return false
+    return true
+
+fn pf_tar_padded_size(size: Int) -> Int:
+    rem := size % PF_TAR_BLOCK_SIZE
+    if rem == 0:
+        return size
+    return size + (PF_TAR_BLOCK_SIZE - rem)
+
+fn pf_tar_read_str(data: Bytes, offset: Int, width: Int) -> String!:
+    if offset + width > data.len():
+        fail "tar header truncated"
+    mut out := ""
+    for i in 0..width:
+        b := data[offset + i]
+        if b == 0:
+            return out
+        out = out + chr(b)
+    return out
+
+fn pf_tar_read_octal(data: Bytes, offset: Int, width: Int) -> Int!:
+    if offset + width > data.len():
+        fail "tar header truncated"
+    mut value := 0
+    mut seen := false
+    mut i := 0
+    while i < width:
+        b := data[offset + i]
+        if b == 0 or b == 32:
+            if seen:
+                return value
+            i += 1
+            continue
+        if b < 48 or b > 55:
+            fail "invalid tar octal header field"
+        seen = true
+        value = value * 8 + (b - 48)
+        i += 1
+    return value
+
+fn pf_tar_validate_checksum(data: Bytes, offset: Int) -> Bool!:
+    expected := pf_tar_read_octal(data, offset + PF_TAR_CHECKSUM_OFFSET, 8)!
+    mut sum := 0
+    for i in 0..PF_TAR_BLOCK_SIZE:
+        if i >= PF_TAR_CHECKSUM_OFFSET and i < PF_TAR_CHECKSUM_OFFSET + 8:
+            sum = sum + 32
+        else:
+            sum = sum + data[offset + i]
+    if expected != sum:
+        fail "tar header checksum mismatch"
+    return true
+
+fn pf_parse_pax_path(payload: Bytes) -> String:
+    text := bytes.to_string_utf8(payload) catch ""
+    mut pos := 0
+    while pos < text.len():
+        mut sp := pos
+        while sp < text.len() and text[sp] != " ":
+            sp += 1
+        if sp <= pos or sp >= text.len():
+            break
+        rec_len := parse_int(text.substring(pos, sp)) catch -1
+        if rec_len <= 0 or pos + rec_len > text.len():
+            break
+        rec := text.substring(sp + 1, pos + rec_len)
+        mut clean := rec
+        if clean.ends_with("\n"):
+            clean = clean.substring(0, clean.len() - 1)
+        if let pval = clean.strip_prefix("path="):
+            return pval
+        pos = pos + rec_len
+    return ""
+
+fn pf_clean_tar_path(raw: String) -> String!:
+    if raw.len() == 0:
+        fail "empty tar entry path"
+    if raw.contains("\\"):
+        fail "unsafe tar path containing backslash: " + raw
+    mut trimmed := raw
+    while trimmed.starts_with("./"):
+        trimmed = trimmed.substring(2, trimmed.len())
+    while trimmed.ends_with("/"):
+        trimmed = trimmed.substring(0, trimmed.len() - 1)
+    if trimmed.len() == 0 or trimmed == ".":
+        return ""
+    if trimmed.starts_with("/"):
+        fail "unsafe absolute tar path: " + raw
+    if trimmed.len() >= 2 and trimmed[1] == ":":
+        fail "unsafe drive-prefixed tar path: " + raw
+    for part in trimmed.split("/"):
+        if part == ".." or part == ".":
+            fail "unsafe tar path traversal: " + raw
+    return trimmed
+
+fn pf_common_top_dir(entries: List[TarParsedEntry]) -> String:
+    mut top := ""
+    mut has_nested := false
+    for e in entries:
+        slash := e.name.index_of("/")
+        mut first := e.name
+        if slash >= 0:
+            first = e.name.substring(0, slash)
+            has_nested = true
+        elif not e.is_dir:
+            # top-level loose file means there is no single enclosing dir
+            return ""
+        if top.len() == 0:
+            top = first
+        elif top != first:
+            return ""
+    if not has_nested:
+        return ""
+    return top
+
+## Safely extract a tar archive (ustar, GNU LongName, PAX) into `dest_dir`.
+## Rejects symlinks, hardlinks, device nodes, absolute paths, `..` traversal,
+## excess file counts, and excess extracted bytes before writing any files.
+pub fn pf_extract_tar_safe(tar_bytes: Bytes, dest_dir: String, strip_single_top_dir: Bool) -> Bool!:
+    mut entries: List[TarParsedEntry] := []
+    mut offset := 0
+    mut next_pax_path := ""
+    mut next_gnu_name := ""
+    mut total_bytes := 0
+    mut saw_eof := false
+
+    while offset + PF_TAR_BLOCK_SIZE <= tar_bytes.len():
+        if pf_tar_is_zero_block(tar_bytes, offset):
+            saw_eof = true
+            break
+        pf_tar_validate_checksum(tar_bytes, offset)!
+        raw_name := pf_tar_read_str(tar_bytes, offset, 100)!
+        size := pf_tar_read_octal(tar_bytes, offset + 124, 12)!
+        typeflag := tar_bytes[offset + 156]
+        prefix := pf_tar_read_str(tar_bytes, offset + 345, 155)!
+        content_start := offset + PF_TAR_BLOCK_SIZE
+        content_end := content_start + size
+        if content_end > tar_bytes.len():
+            fail "tar archive truncated"
+
+        # PAX global header (e.g. GitHub release tarballs) — skip safely
+        if typeflag == ord("g"):
+            offset = content_start + pf_tar_padded_size(size)
+            continue
+        # PAX per-file extended header
+        if typeflag == ord("x"):
+            if size > 65536:
+                fail "PAX extended header too large"
+            next_pax_path = pf_parse_pax_path(tar_bytes.slice(content_start, content_end))
+            offset = content_start + pf_tar_padded_size(size)
+            continue
+        # GNU LongName header
+        if typeflag == ord("L"):
+            if size > 65536:
+                fail "GNU long name header too large"
+            mut long_raw := bytes.to_string_utf8(tar_bytes.slice(content_start, content_end)) catch ""
+            while long_raw.len() > 0 and ord(long_raw[long_raw.len() - 1]) == 0:
+                long_raw = long_raw.substring(0, long_raw.len() - 1)
+            next_gnu_name = long_raw
+            offset = content_start + pf_tar_padded_size(size)
+            continue
+
+        # Only regular files ('0' or NUL) and directories ('5') are permitted
+        if typeflag != 0 and typeflag != ord("0") and typeflag != ord("5"):
+            fail "tar archive contains unsupported or unsafe entry type '" + chr(typeflag) + "' (symlinks, hardlinks, and device nodes are rejected)"
+
+        mut full_name := raw_name
+        if prefix.len() > 0:
+            full_name = prefix + "/" + raw_name
+        if next_gnu_name.len() > 0:
+            full_name = next_gnu_name
+            next_gnu_name = ""
+        if next_pax_path.len() > 0:
+            full_name = next_pax_path
+            next_pax_path = ""
+
+        is_dir := typeflag == ord("5") or full_name.ends_with("/")
+        cleaned := pf_clean_tar_path(full_name)!
+        if cleaned.len() > 0:
+            if entries.len() >= PF_MAX_TAR_FILES:
+                fail "tar archive exceeds maximum file count (" + PF_MAX_TAR_FILES.to_string() + ")"
+            if not is_dir:
+                total_bytes = total_bytes + size
+                if total_bytes > PF_MAX_DECOMPRESSED_BYTES:
+                    fail "tar archive exceeds maximum extracted size (" + PF_MAX_DECOMPRESSED_BYTES.to_string() + " bytes)"
+            entries.push(TarParsedEntry(cleaned, is_dir, content_start, size))
+
+        offset = content_start + pf_tar_padded_size(size)
+
+    if not saw_eof and offset < tar_bytes.len():
+        fail "tar archive truncated"
+
+    mut strip_prefix := ""
+    if strip_single_top_dir:
+        top := pf_common_top_dir(entries)
+        if top.len() > 0:
+            strip_prefix = top + "/"
+
+    if not fs.make_dirs(dest_dir):
+        fail "could not create extraction directory: " + dest_dir
+
+    for e in entries:
+        mut rel := e.name
+        if strip_prefix.len() > 0:
+            if rel + "/" == strip_prefix:
+                continue
+            if rel.starts_with(strip_prefix):
+                rel = rel.substring(strip_prefix.len(), rel.len())
+        if rel.len() == 0:
+            continue
+        out_path := pm_join_path(dest_dir, rel)
+        if e.is_dir:
+            if not fs.make_dirs(out_path):
+                fail "could not create directory: " + out_path
+        else:
+            parent := paths.dir(out_path)
+            if parent != "." and parent.len() > 0:
+                if not fs.make_dirs(parent):
+                    fail "could not create parent directory: " + parent
+            fs.write_bytes(out_path, tar_bytes.slice(e.content_start, e.content_start + e.size))!
+    return true
+
+# ---------------------------------------------------------------
+# Pure-Pith HTTP(S) Tarball Downloader
+# ---------------------------------------------------------------
+
+fn pf_is_loopback_host(host: String) -> Bool:
+    low := host.to_lower()
+    return low == "127.0.0.1" or low == "localhost" or low == "::1"
+
+fn pf_url_allowed(scheme: String, host: String, was_https: Bool) -> Bool!:
+    low := scheme.to_lower()
+    if low == "https":
+        return true
+    if low == "http":
+        if was_https and not pf_is_loopback_host(host):
+            fail "refused insecure redirect downgrade from https to http://" + host
+        if pf_is_loopback_host(host) or env("PITH_ALLOW_INSECURE_HTTP") == "1":
+            return true
+        fail "refused plain http:// URL (use https://, or set PITH_ALLOW_INSECURE_HTTP=1 for testing)"
+    fail "unsupported URL scheme '" + scheme + "' (expected https://)"
+
+fn pf_resolve_redirect_url(base_url: String, location: String) -> String:
+    loc := location.trim()
+    if loc.starts_with("https://") or loc.starts_with("http://"):
+        return loc
+    parsed := url_mod.parse(base_url)
+    scheme := url_mod.scheme(parsed).to_lower()
+    host := url_mod.host(parsed)
+    port := url_mod.port(parsed)
+    mut origin := scheme + "://" + host
+    if port > 0:
+        origin = origin + ":" + port.to_string()
+    if loc.starts_with("//"):
+        return scheme + ":" + loc
+    if loc.starts_with("/"):
+        return origin + loc
+    return origin + "/" + loc
+
+## Download raw bytes from an HTTPS (or loopback HTTP) URL with strict
+## redirect-downgrade protection and size/timeout bounds.
+pub fn pf_download_url(url_text: String) -> Bytes!:
+    mut current := url_text.trim()
+    mut was_https := false
+    mut hops := 0
+    while hops <= PF_MAX_REDIRECTS:
+        parsed := url_mod.parse(current)
+        scheme := url_mod.scheme(parsed).to_lower()
+        host := url_mod.host(parsed)
+        if host.len() == 0:
+            fail "invalid URL (missing host): " + current
+        pf_url_allowed(scheme, host, was_https)!
+        use_tls := scheme == "https"
+        if use_tls:
+            was_https = true
+        mut port := url_mod.port(parsed)
+        if port <= 0:
+            port = if use_tls: 443 else: 80
+        mut req_path := url_mod.path(parsed)
+        if req_path.len() == 0:
+            req_path = "/"
+        q := url_mod.query(parsed)
+        if q.len() > 0:
+            req_path = req_path + "?" + q
+
+        mut req := if use_tls: http.https_request_port("GET", host, port, req_path) else: http.get_request(host, port, req_path)
+        req = req.header("User-Agent", "pith-pkg").no_redirects().with_timeout(PF_HTTP_TIMEOUT_MS).with_max_response_body_bytes(PF_MAX_ARCHIVE_BYTES)
+        resp := if use_tls: req.send_tls()! else: req.send()!
+
+        if resp.status == 301 or resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308:
+            loc := resp.header_value("Location")
+            if loc.len() == 0:
+                fail "HTTP redirect without Location header from " + current
+            current = pf_resolve_redirect_url(current, loc)
+            hops += 1
+            continue
+
+        if resp.status != 200:
+            fail "HTTP " + resp.status.to_string() + " fetching " + current
+        return resp.body
+
+    fail "too many HTTP redirects fetching " + url_text
+
+fn pf_is_gzip_bytes(data: Bytes) -> Bool:
+    return data.len() >= 2 and data[0] == 31 and data[1] == 139
+
+fn pf_commit_staged_tree(stage_root: String, tree_dir: String, expected_hash: String, label: String, rev: String) -> FetchedTree!:
+    actual_hash := pf_compute_dirhash(tree_dir)!
+    if expected_hash.len() > 0 and actual_hash != expected_hash.to_lower():
+        _rm := fs.remove_tree(stage_root)
+        fail "hash mismatch for " + label + ":\n  expected: " + expected_hash.to_lower() + "\n  actual:   " + actual_hash
+
+    cache_dest := pm_cache_dir_for_hash(actual_hash)
+    if fs.is_dir(cache_dest):
+        _rm := fs.remove_tree(stage_root)
+        pf_verify_dirhash(cache_dest, actual_hash, label)!
+        return FetchedTree(cache_dest, actual_hash, rev)
+
+    moved := fs.rename(tree_dir, cache_dest)
+    if not moved:
+        # fallback across filesystems or concurrent race
+        if fs.is_dir(cache_dest):
+            _rm := fs.remove_tree(stage_root)
+            pf_verify_dirhash(cache_dest, actual_hash, label)!
+            return FetchedTree(cache_dest, actual_hash, rev)
+        pf_copy_package_tree(tree_dir, cache_dest)!
+    if stage_root != cache_dest and fs.exists(stage_root):
+        _rm := fs.remove_tree(stage_root)
+    return FetchedTree(cache_dest, actual_hash, rev)
+
+## Fetch (or reuse from global cache) a tarball URL dependency, verify its
+## normalized tree hash, and return its content-addressed cache directory.
+pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: String, offline: Bool) -> FetchedTree!:
+    if not pm_safe_subdir(subdir):
+        fail "invalid subdir '" + subdir + "' for " + url_text
+    if expected_hash.len() > 0:
+        cached := pm_cache_dir_for_hash(expected_hash)
+        if cached.len() > 0 and fs.is_dir(cached):
+            pf_verify_dirhash(cached, expected_hash, url_text)!
+            return FetchedTree(cached, expected_hash.to_lower(), "")
+    if offline:
+        fail "url dependency '" + url_text + "' is not in cache and --offline is set"
+
+    raw := pf_download_url(url_text)!
+    tar_data := if pf_is_gzip_bytes(raw): gzip.decompress_bounded(raw, PF_MAX_DECOMPRESSED_BYTES)! else: raw
+
+    cache_root := pm_global_cache_dir()
+    if not fs.make_dirs(cache_root):
+        fail "could not create package cache directory: " + cache_root
+    stage := fs.make_temp_dir_in(cache_root, ".stage-url-")!
+    extracted := pf_extract_tar_safe(tar_data, stage, true)
+    if extracted.is_err:
+        _rm := fs.remove_tree(stage)
+        fail "failed extracting archive from " + url_text + ": " + extracted.err
+
+    mut tree_dir := stage
+    if subdir.len() > 0:
+        tree_dir = pm_join_path(stage, subdir)
+        if not fs.is_dir(tree_dir):
+            _rm := fs.remove_tree(stage)
+            fail "subdir '" + subdir + "' not found in archive from " + url_text
+
+    return pf_commit_staged_tree(stage, tree_dir, expected_hash, url_text, "")
+
+# ---------------------------------------------------------------
+# Structured Git Fetcher (ls-remote + shallow commit checkout)
+# ---------------------------------------------------------------
+
+fn pf_validate_git_url(url: String) -> Bool!:
+    trimmed := url.trim()
+    if trimmed.len() == 0:
+        fail "empty git URL"
+    if trimmed.starts_with("-") or trimmed.contains("\n") or trimmed.contains("\r"):
+        fail "unsafe git URL: " + url
+    if trimmed.starts_with("https://") or trimmed.starts_with("ssh://") or trimmed.starts_with("git@") or trimmed.starts_with("file://"):
+        return true
+    if trimmed.starts_with("http://"):
+        parsed := url_mod.parse(trimmed)
+        if pf_is_loopback_host(url_mod.host(parsed)) or env("PITH_ALLOW_INSECURE_HTTP") == "1":
+            return true
+        fail "refused insecure http:// git URL (use https:// or ssh://)"
+    if trimmed.starts_with("/") or trimmed.starts_with("./") or trimmed.starts_with("../") or fs.is_dir(trimmed):
+        return true
+    fail "unsupported git URL scheme: " + url
+
+fn pf_validate_git_ref(label: String, value: String) -> Bool!:
+    if value.len() == 0:
+        return true
+    if value.starts_with("-") or value.contains(" ") or value.contains("\n") or value.contains("\r") or value.contains(".."):
+        fail "unsafe git " + label + ": " + value
+    return true
+
+fn pf_is_hex_sha(rev: String) -> Bool:
+    if rev.len() < 7 or rev.len() > 64:
+        return false
+    hex_chars := "0123456789abcdefABCDEF"
+    for ch in rev:
+        if not hex_chars.contains(ch):
+            return false
+    return true
+
+fn pf_run_git(cwd_dir: String, argv: List[String]) -> process.Output!:
+    mut cmd := process.command("git").args(argv).env("GIT_TERMINAL_PROMPT", "0")
+    if cwd_dir.len() > 0:
+        cmd = cmd.cwd(cwd_dir)
+    return cmd.output()
+
+## List all tags in a remote or local git repository (resolving annotated
+## tags via their peeled `^{}` commit SHAs).
+pub fn pf_git_list_tags(url: String) -> List[GitTagEntry]!:
+    pf_validate_git_url(url)!
+    out := pf_run_git("", ["ls-remote", "--tags", "--", url])!
+    if out.status != 0:
+        fail "git ls-remote --tags failed for " + url + ": " + out.stderr.trim()
+    mut rev_by_tag: Map[String, String] := {}
+    mut order: List[String] := []
+    peel_suffix := "^" + chr(123) + chr(125)
+    for line in out.stdout.split("\n"):
+        trimmed := line.trim()
+        if trimmed.len() == 0:
+            continue
+        if let kv = trimmed.split_once("\t"):
+            sha := kv.0.trim()
+            ref_path := kv.1.trim()
+            if let rest = ref_path.strip_prefix("refs/tags/"):
+                if rest.ends_with(peel_suffix):
+                    tag_name := rest.substring(0, rest.len() - 3)
+                    if not rev_by_tag.contains_key(tag_name):
+                        order.push(tag_name)
+                    rev_by_tag.insert(tag_name, sha)
+                else:
+                    if not rev_by_tag.contains_key(rest):
+                        order.push(rest)
+                        rev_by_tag.insert(rest, sha)
+    mut result: List[GitTagEntry] := []
+    for tag_name in order:
+        result.push(GitTagEntry(tag_name, rev_by_tag[tag_name]))
+    return result
+
+## Resolve a git tag, branch, or default HEAD to its exact commit SHA.
+pub fn pf_git_resolve_ref(url: String, ref_name: String, is_branch: Bool) -> String!:
+    pf_validate_git_url(url)!
+    pf_validate_git_ref("ref", ref_name)!
+    if ref_name.len() == 0:
+        out := pf_run_git("", ["ls-remote", "--", url, "HEAD"])!
+        if out.status != 0:
+            fail "git ls-remote HEAD failed for " + url + ": " + out.stderr.trim()
+        for line in out.stdout.split("\n"):
+            trimmed := line.trim()
+            if let kv = trimmed.split_once("\t"):
+                if kv.1.trim() == "HEAD":
+                    return kv.0.trim()
+        fail "could not resolve HEAD in git repo " + url
+
+    if is_branch:
+        target := "refs/heads/" + ref_name
+        out := pf_run_git("", ["ls-remote", "--heads", "--", url, target])!
+        if out.status != 0:
+            fail "git ls-remote branch '" + ref_name + "' failed for " + url + ": " + out.stderr.trim()
+        for line in out.stdout.split("\n"):
+            trimmed := line.trim()
+            if let kv = trimmed.split_once("\t"):
+                if kv.1.trim() == target:
+                    return kv.0.trim()
+        fail "branch '" + ref_name + "' not found in git repo " + url
+
+    # tag lookup: prefer peeled commit SHA (^{}) for annotated tags
+    direct_ref := "refs/tags/" + ref_name
+    peeled_ref := direct_ref + "^" + chr(123) + chr(125)
+    out := pf_run_git("", ["ls-remote", "--tags", "--", url, direct_ref, peeled_ref])!
+    if out.status != 0:
+        fail "git ls-remote tag '" + ref_name + "' failed for " + url + ": " + out.stderr.trim()
+    mut direct_sha := ""
+    mut peeled_sha := ""
+    for line in out.stdout.split("\n"):
+        trimmed := line.trim()
+        if let kv = trimmed.split_once("\t"):
+            ref_path := kv.1.trim()
+            if ref_path == peeled_ref:
+                peeled_sha = kv.0.trim()
+            elif ref_path == direct_ref:
+                direct_sha = kv.0.trim()
+    if peeled_sha.len() > 0:
+        return peeled_sha
+    if direct_sha.len() > 0:
+        return direct_sha
+    fail "tag '" + ref_name + "' not found in git repo " + url
+
+## Fetch (or reuse from global cache) an exact git commit SHA, strip `.git`,
+## select optional `subdir`, verify its dirhash, and install in global cache.
+pub fn pf_fetch_git_commit(url: String, rev: String, expected_hash: String, subdir: String, offline: Bool) -> FetchedTree!:
+    pf_validate_git_url(url)!
+    if not pf_is_hex_sha(rev):
+        fail "invalid git commit SHA '" + rev + "' for " + url
+    if not pm_safe_subdir(subdir):
+        fail "invalid subdir '" + subdir + "' for " + url
+
+    if expected_hash.len() > 0:
+        cached := pm_cache_dir_for_hash(expected_hash)
+        if cached.len() > 0 and fs.is_dir(cached):
+            pf_verify_dirhash(cached, expected_hash, url + "@" + rev)!
+            return FetchedTree(cached, expected_hash.to_lower(), rev)
+    if offline:
+        fail "git dependency '" + url + "' (" + rev + ") is not in cache and --offline is set"
+
+    cache_root := pm_global_cache_dir()
+    if not fs.make_dirs(cache_root):
+        fail "could not create package cache directory: " + cache_root
+    stage := fs.make_temp_dir_in(cache_root, ".stage-git-")!
+
+    init_out := pf_run_git(stage, ["init", "-q"])!
+    if init_out.status != 0:
+        _rm := fs.remove_tree(stage)
+        fail "git init failed: " + init_out.stderr.trim()
+
+    rem_out := pf_run_git(stage, ["remote", "add", "origin", "--", url])!
+    if rem_out.status != 0:
+        _rm := fs.remove_tree(stage)
+        fail "git remote add failed for " + url + ": " + rem_out.stderr.trim()
+
+    mut used_shallow := false
+    shallow := pf_run_git(stage, ["fetch", "--depth", "1", "origin", rev])!
+    if shallow.status == 0:
+        used_shallow = true
+    else:
+        full := pf_run_git(stage, ["fetch", "--tags", "origin"])!
+        if full.status != 0:
+            _rm := fs.remove_tree(stage)
+            fail "git fetch failed for " + url + " (" + rev + "): " + full.stderr.trim()
+
+    co := pf_run_git(stage, ["checkout", "--detach", "-q", rev])!
+    if co.status != 0:
+        if used_shallow:
+            co_fh := pf_run_git(stage, ["checkout", "--detach", "-q", "FETCH_HEAD"])!
+            if co_fh.status != 0:
+                _rm := fs.remove_tree(stage)
+                fail "git checkout failed for " + url + " (" + rev + "): " + co.stderr.trim()
+        else:
+            _rm := fs.remove_tree(stage)
+            fail "git checkout failed for " + url + " (" + rev + "): " + co.stderr.trim()
+
+    head_out := pf_run_git(stage, ["rev-parse", "HEAD"])!
+    actual_head := head_out.stdout.trim().to_lower()
+    if head_out.status != 0 or not actual_head.starts_with(rev.to_lower()):
+        _rm := fs.remove_tree(stage)
+        fail "git checkout produced commit '" + actual_head + "', expected '" + rev + "'"
+
+    _rm_git := fs.remove_tree(pm_join_path(stage, ".git"))
+    mut tree_dir := stage
+    if subdir.len() > 0:
+        tree_dir = pm_join_path(stage, subdir)
+        if not fs.is_dir(tree_dir):
+            _rm := fs.remove_tree(stage)
+            fail "subdir '" + subdir + "' not found in git repo " + url + " at " + rev
+
+    return pf_commit_staged_tree(stage, tree_dir, expected_hash, url + "@" + actual_head, actual_head)
+
+test "dirhash is deterministic and ignores .git and build dirs":
+    root := fs.make_temp_dir("pith-dirhash-")!
+    defer fs.remove_tree(root)
+    dir_a := pm_join_path(root, "a")
+    dir_b := pm_join_path(root, "b")
+    assert(fs.make_dirs(pm_join_path(dir_a, ".git")))
+    assert(fs.make_dirs(pm_join_path(dir_b, ".pith-build")))
+    assert(fs.write(pm_join_path(dir_a, "lib.pith"), "pub fn x() -> Int:\n    return 1\n")!)
+    assert(fs.write(pm_join_path(dir_a, ".git/HEAD"), "ref: refs/heads/main\n")!)
+    assert(fs.write(pm_join_path(dir_b, "lib.pith"), "pub fn x() -> Int:\n    return 1\n")!)
+    assert(fs.write(pm_join_path(dir_b, ".pith-build/tmp"), "ignored")!)
+
+    ha := pf_compute_dirhash(dir_a)!
+    hb := pf_compute_dirhash(dir_b)!
+    assert(pm_is_valid_sha256_hash(ha))
+    assert_eq(ha, hb)
+
+    assert(fs.write(pm_join_path(dir_b, "lib.pith"), "pub fn x() -> Int:\n    return 2\n")!)
+    hc := pf_compute_dirhash(dir_b)!
+    assert(ha != hc)
+
+test "safe tar extractor strips single top dir and rejects traversal":
+    root := fs.make_temp_dir("pith-tar-safe-")!
+    defer fs.remove_tree(root)
+    src := pm_join_path(root, "pkg-1.0.0")
+    assert(fs.make_dirs(src))
+    assert(fs.write(pm_join_path(src, "lib.pith"), "pub fn ok() -> Int:\n    return 7\n")!)
+
+    # build a valid tar archive using std.archive.tar-compatible format via tar tool or raw header
+    out_tar := pm_join_path(root, "pkg.tar")
+    tar_res := process.command("tar").args(["-cf", out_tar, "-C", root, "pkg-1.0.0"]).output()!
+    assert_eq(tar_res.status, 0)
+    archive_bytes := fs.read_bytes(out_tar)!
+
+    dest := pm_join_path(root, "extracted")
+    assert(pf_extract_tar_safe(archive_bytes, dest, true)!)
+    assert(fs.is_file(pm_join_path(dest, "lib.pith")))
+
+    assert(pf_clean_tar_path("../evil.pith").is_err)
+    assert(pf_clean_tar_path("/etc/passwd").is_err)
+    assert_eq(pf_clean_tar_path("./pkg/lib.pith")!, "pkg/lib.pith")

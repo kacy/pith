@@ -1,179 +1,41 @@
-# package_cli.pith — package manifest and dependency commands
+# package_cli.pith — decentralized package manager CLI commands
 
-from driver import get_directory, join_path, manifest_value_for_key, manifest_dependency_path, package_root_file, package_dependency_root, package_dependency_names
+from driver import get_directory, join_path, package_root_file, package_dependency_root, package_dependency_names
 from docgen import doc_extract, doc_format
+from package_manifest import PackageMetadata, DependencySpec, PackageManifest, LockedPackage, Lockfile, pm_join_path, pm_normalize_path, pm_safe_segment, pm_safe_subdir, pm_resolve_locked_package_dir, pm_sort_strings, pm_empty_dep_spec, pm_validate_dep_spec, pm_read_manifest, pm_read_lockfile, pm_format_lockfile, pm_upsert_manifest_dep, pm_remove_manifest_dep
+from package_fetch import pf_fetch_url_package, pf_git_list_tags, pf_git_resolve_ref, pf_fetch_git_commit
+from package_semver import select_mvs_version
+from package_resolve import ResolveOptions, pr_resolve_graph, pr_verify_frozen, pr_fetch_locked, pr_vendor_locked
+import std.fs as fs
+import std.os.path as paths
 
-# one entry from a manifest's dependency list: the name it is imported
-# under and the local path it resolves to. there is no version or
-# source field because dependencies are local paths only — there is no
-# registry to fetch from.
+## One entry from a manifest's dependency list: the name it is imported under
+## and the local path it resolves to.
 pub struct PackageDependency:
-    name: String
-    path: String
+    pub name: String
+    pub path: String
 
-# the entry source file `pith package check|test|lint|doc` should act on,
-# read from the `root = ` key of ./pith.toml and returned relative to the
-# current directory — so every package subcommand has to be run from the
-# package root. no pith.toml there prints an error and exits 1; a
-# manifest with no root key answers "lib.pith". table headers are not
-# tracked, so the first `root = ` line anywhere in the file wins.
+## Return the entry source file of the current directory's package from
+## `./pith.toml` (`root` key, defaulting to `"lib.pith"`).
 pub fn package_root_path() -> String!:
     if not file_exists("pith.toml"):
         print_err("error: pith.toml not found; run this command from a package root")
         exit(1)
-
-    manifest := read_file("pith.toml")!
-    for line in manifest.split("\n"):
-        root := manifest_value_for_key(line, "root")
-        if root.len() > 0:
-            return root
+    manifest := pm_read_manifest("pith.toml")!
+    if manifest.meta.root.len() > 0:
+        return manifest.meta.root
     return "lib.pith"
 
-fn package_manifest_path(package_root: String) -> String:
-    return join_path(package_root, "pith.toml")
-
-fn package_lock_path(package_root: String) -> String:
-    return join_path(package_root, "pith.lock")
-
-fn package_cache_dir(package_root: String) -> String:
-    return join_path(package_root, ".pith/packages")
-
-fn package_manifest_value(package_root: String, key: String) -> String!:
-    manifest_path := package_manifest_path(package_root)
-    if not file_exists(manifest_path):
+## Return the package root file when `./pith.toml` exists, or `""` otherwise.
+pub fn optional_package_root_path() -> String:
+    if not file_exists("pith.toml"):
         return ""
-    manifest := read_file(manifest_path)!
-    for line in manifest.split("\n"):
-        value := manifest_value_for_key(line, key)
-        if value.len() > 0:
-            return value
-    return ""
-
-fn package_manifest_dependencies(package_root: String) -> List[PackageDependency]!:
-    deps: List[PackageDependency] := []
-    manifest_path := package_manifest_path(package_root)
-    if not file_exists(manifest_path):
-        return deps
-    manifest := read_file(manifest_path)!
-    mut in_dependencies := false
-    for line in manifest.split("\n"):
-        trimmed := line.trim()
-        if trimmed.len() == 0 or trimmed.starts_with("#"):
-            continue
-        if trimmed.starts_with("[") and trimmed.ends_with("]"):
-            in_dependencies = trimmed == "[dependencies]"
-            continue
-        if in_dependencies:
-            if let kv = trimmed.split_once("="):
-                name := kv.0.trim()
-                dep_path := manifest_dependency_path(kv.1)
-                if name.len() > 0 and dep_path.len() > 0:
-                    deps.push(PackageDependency(name, dep_path))
-    return deps
-
-fn package_safe_segment(value: String) -> Bool:
-    if value.len() == 0:
-        return false
-    if value == "." or value == "..":
-        return false
-    allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-    for ch in value:
-        if not allowed.contains(ch):
-            return false
-    return true
-
-fn package_validate_cache_segment(label: String, value: String) -> String:
-    if not package_safe_segment(value):
-        print_err("error: invalid package " + label + " for cache path: " + value)
-        exit(1)
-    return value
-
-fn package_ensure_dir(path: String) -> Bool:
-    if dir_exists(path):
-        return true
-    if file_exists(path):
-        print_err("error: path is a file, not a directory: " + path)
-        exit(1)
-    parent := get_directory(path)
-    if parent != "." and parent != path:
-        package_ensure_dir(parent)
-    if not mkdir(path):
-        print_err("error: could not create directory: " + path)
-        exit(1)
-    return true
-
-fn package_copy_tree(from_path: String, to_path: String) -> Bool:
-    if dir_exists(from_path):
-        package_ensure_dir(to_path)
-        for entry in list_dir(from_path):
-            if entry == ".pith" or entry == ".git" or entry == ".pith-build" or entry == "target" or entry == "zig-out":
-                continue
-            package_copy_tree(join_path(from_path, entry), join_path(to_path, entry))
-        return true
-
-    if file_exists(from_path):
-        parent := get_directory(to_path)
-        if parent != ".":
-            package_ensure_dir(parent)
-        data := read_file_bytes(from_path)
-        if data.is_err:
-            print_err("error: could not read dependency file: " + from_path)
-            exit(1)
-        wrote := write_file_bytes(to_path, data.ok)
-        if wrote.is_err or not wrote.ok:
-            print_err("error: could not write cached dependency file: " + to_path)
-            exit(1)
-        return true
-
-    print_err("error: path does not exist: " + from_path)
-    exit(1)
-    return false
-
-fn package_dependency_version(dep_root: String) -> String!:
-    manifest_path := package_manifest_path(dep_root)
-    if not file_exists(manifest_path):
-        print_err("error: dependency manifest not found: " + manifest_path)
-        exit(1)
-    version := package_manifest_value(dep_root, "version")!
-    if version.len() == 0:
-        print_err("error: dependency version missing in: " + manifest_path)
-        exit(1)
-    return version
-
-fn package_dependency_manifest_name(dep_root: String) -> String!:
-    manifest_path := package_manifest_path(dep_root)
-    if not file_exists(manifest_path):
-        print_err("error: dependency manifest not found: " + manifest_path)
-        exit(1)
-    name := package_manifest_value(dep_root, "name")!
-    if name.len() == 0:
-        print_err("error: dependency name missing in: " + manifest_path)
-        exit(1)
-    return name
-
-fn package_cache_rel_path(dep: PackageDependency, version: String) -> String:
-    return ".pith/packages/" + dep.name + "-" + version
-
-fn package_lock_text(root: String, deps: List[PackageDependency], use_cache: Bool) -> String!:
-    nl := "\n"
-    mut out := "# generated by pith package lock" + nl
-    out = out + "[dependencies]" + nl
-    for dep in deps:
-        dep_root := join_path(root, dep.path)
-        package_validate_cache_segment("name", dep.name)
-        version := package_dependency_version(dep_root)!
-        package_validate_cache_segment("version", version)
-        mut lock_path := dep.path
-        if use_cache:
-            lock_path = package_cache_rel_path(dep, version)
-        mut dep_line := dep.name + " = " + chr(123)
-        dep_line = dep_line + " path = " + "\"" + lock_path + "\""
-        dep_line = dep_line + ", version = " + "\"" + version + "\""
-        if use_cache:
-            dep_line = dep_line + ", source = " + "\"" + dep.path + "\""
-        dep_line = dep_line + " " + chr(125)
-        out = out + dep_line + nl
-    return out
+    parsed := pm_read_manifest("pith.toml")
+    if parsed.is_err:
+        return "lib.pith"
+    if parsed.ok.meta.root.len() > 0:
+        return parsed.ok.meta.root
+    return "lib.pith"
 
 fn package_current_root() -> String!:
     if not file_exists("pith.toml"):
@@ -181,13 +43,19 @@ fn package_current_root() -> String!:
         exit(1)
     return "."
 
+fn package_manifest_path(package_root: String) -> String:
+    return join_path(package_root, "pith.toml")
+
+fn package_lock_path(package_root: String) -> String:
+    return join_path(package_root, "pith.lock")
+
 fn package_target_root(name: String) -> String!:
     current := package_current_root()!
     if name == "." or name == "":
         return current
     dep_root := package_dependency_root(current, name)
     if dep_root.len() == 0:
-        print_err("error: package dependency '" + name + "' not found in pith.toml")
+        print_err("error: package dependency '" + name + "' not found in pith.toml or pith.lock")
         exit(1)
     return dep_root
 
@@ -203,7 +71,7 @@ fn package_collect_files(root: String, rel: String, depth: Int) -> List[String]:
         dir = join_path(root, rel)
     if not dir_exists(dir):
         return files
-    entries := list_dir(dir)
+    entries := pm_sort_strings(list_dir(dir))
     for entry in entries:
         if package_skip_entry(entry):
             continue
@@ -220,23 +88,48 @@ fn package_collect_files(root: String, rel: String, depth: Int) -> List[String]:
 
 fn package_print_summary(root: String, label: String) -> String!:
     print("package: " + label)
-    name := package_manifest_value(root, "name")!
-    if name.len() > 0:
-        print("name: " + name)
-    version := package_manifest_value(root, "version")!
-    if version.len() > 0:
-        print("version: " + version)
-    description := package_manifest_value(root, "description")!
-    if description.len() > 0:
-        print("description: " + description)
-    license := package_manifest_value(root, "license")!
-    if license.len() > 0:
-        print("license: " + license)
+    manifest_path := package_manifest_path(root)
+    if file_exists(manifest_path):
+        m := pm_read_manifest(manifest_path)!
+        if m.meta.name.len() > 0:
+            print("name: " + m.meta.name)
+        if m.meta.version.len() > 0:
+            print("version: " + m.meta.version)
+        if m.meta.description.len() > 0:
+            print("description: " + m.meta.description)
+        if m.meta.license.len() > 0:
+            print("license: " + m.meta.license)
+        if m.meta.pith_req.len() > 0:
+            print("pith: " + m.meta.pith_req)
     print("root: " + package_root_file(root))
     return ""
 
 fn package_print_dependencies(root: String):
-    deps := package_dependency_names(root)
+    lock_path := package_lock_path(root)
+    if file_exists(lock_path):
+        parsed := pm_read_lockfile(lock_path)
+        if not parsed.is_err and parsed.ok.lock_version >= 1:
+            lock := parsed.ok
+            if lock.root_deps.len() == 0:
+                print("dependencies: none")
+                return
+            mut by_id: Map[String, LockedPackage] := {}
+            for pkg in lock.packages:
+                by_id.insert(pkg.id, pkg)
+            print("dependencies:")
+            for dep in pm_sort_strings(lock.root_deps.keys()):
+                pid := lock.root_deps[dep]
+                if by_id.contains_key(pid):
+                    pkg := by_id[pid]
+                    resolved_dir := pm_resolve_locked_package_dir(root, pkg)
+                    print("- " + dep + " (" + pkg.version + ", " + pkg.source_kind + ") -> " + resolved_dir)
+                else:
+                    print("- " + dep + " -> " + pid)
+            if lock.packages.len() > lock.root_deps.len():
+                print("transitive packages: " + lock.packages.len().to_string() + " total in pith.lock")
+            return
+
+    deps := pm_sort_strings(package_dependency_names(root))
     if deps.len() == 0:
         print("dependencies: none")
         return
@@ -263,82 +156,261 @@ fn package_print_api(root: String) -> String!:
     print(doc_format())
     return ""
 
-# `pith package deps`: print the current package's dependencies as
-# "- name -> root directory" lines, or "dependencies: none". the paths
-# come from the same table the compiler resolves imports against, so
-# after `pith package install` they point into .pith/packages rather than
-# at the source trees pith.toml names. exits 1 when the current directory
-# has no pith.toml. the returned "" carries nothing; output is printed.
+## Verify `--frozen` / `--offline` invariants before running a package build,
+## check, run, or test command.
+pub fn package_verify_flags(frozen: Bool, offline: Bool, pith_version: String) -> Bool!:
+    root := package_current_root()!
+    if frozen:
+        pr_verify_frozen(root, offline, pith_version)!
+    elif offline:
+        if file_exists(package_lock_path(root)):
+            _n := pr_fetch_locked(root, true)!
+    return true
+
+## `pith package deps`: list declared dependencies and their resolved paths.
 pub fn cmd_package_deps() -> String!:
     root := package_current_root()!
     package_print_dependencies(root)
     return ""
 
-# `pith package lock`: rewrite ./pith.lock from ./pith.toml, pinning each
-# dependency to the version read out of that dependency's own manifest.
-# the locked paths stay the ones pith.toml declared — nothing is copied
-# and no cache is consulted, which is the difference from install.
-# overwrites any existing lock without merging. exits 1 when a dependency
-# has no manifest, no version, or a name or version that would not be a
-# safe path segment.
+## `pith package lock`: resolve the full dependency graph (with MVS) and write
+## `pith.lock`.
 pub fn cmd_package_lock() -> String!:
+    return cmd_package_lock_with(false, false, "")
+
+## `pith package lock [--frozen] [--offline]`: resolve and write `pith.lock`,
+## or verify without modifying disk when `frozen` is true.
+pub fn cmd_package_lock_with(frozen: Bool, offline: Bool, pith_version: String) -> String!:
     root := package_current_root()!
-    deps := package_manifest_dependencies(root)!
-    write_file(package_lock_path(root), package_lock_text(root, deps, false)!)!
-    print("wrote pith.lock")
+    if frozen:
+        pr_verify_frozen(root, offline, pith_version)!
+        print("pith.lock is up to date and verified (--frozen)")
+        return ""
+    lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    print("wrote pith.lock (" + lock.packages.len().to_string() + " packages)")
     return ""
 
-# `pith package install`: copy every dependency tree into
-# .pith/packages/<name>-<version>, then write a pith.lock pointing at
-# those copies, so later builds read the cache instead of the paths
-# pith.toml names. a dependency already in the cache is left untouched
-# and reported "already installed" unless refresh is true, which deletes
-# the cached tree and copies it again — this is the only way to pick up
-# edits made to a path dependency. .pith, .git, .pith-build, target and
-# zig-out are skipped while copying. exits 1 when a dependency path is
-# missing, its manifest has no name or version, or the cache path is
-# occupied by a file.
+## `pith package update [name...]`: re-resolve tags/branches/versions and
+## rewrite `pith.lock`.
+pub fn cmd_package_update(names: List[String], offline: Bool, pith_version: String) -> String!:
+    root := package_current_root()!
+    update_all := names.len() == 0
+    lock := pr_resolve_graph(root, ResolveOptions(offline, update_all, names, pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    print("updated pith.lock (" + lock.packages.len().to_string() + " packages)")
+    return ""
+
+## `pith package fetch [--frozen] [--offline]`: ensure every locked dependency
+## is downloaded and hash-verified in the global cache.
+pub fn cmd_package_fetch(frozen: Bool, offline: Bool, pith_version: String) -> String!:
+    root := package_current_root()!
+    if not file_exists(package_lock_path(root)):
+        if frozen:
+            fail "--frozen requires pith.lock; run 'pith package lock' first"
+        lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
+        fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+        print("wrote pith.lock (" + lock.packages.len().to_string() + " packages)")
+        return ""
+    count := pr_fetch_locked(root, offline)!
+    if frozen:
+        pr_verify_frozen(root, offline, pith_version)!
+    print("fetched and verified " + count.to_string() + " packages")
+    return ""
+
+## `pith package vendor [--offline]`: copy all locked dependencies into
+## `.pith/vendor/` for air-gapped repositories.
+pub fn cmd_package_vendor(offline: Bool, pith_version: String) -> String!:
+    root := package_current_root()!
+    if not file_exists(package_lock_path(root)):
+        lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
+        fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    count := pr_vendor_locked(root, offline)!
+    print("vendored " + count.to_string() + " packages into .pith/vendor/")
+    return ""
+
+## `pith package install [--refresh]`: resolve/fetch all dependencies into the
+## global content-addressed cache and update `pith.lock`.
 pub fn cmd_package_install(refresh: Bool) -> String!:
+    return cmd_package_install_with(refresh, false, "")
+
+## `pith package install [--refresh] [--offline]` with compiler version check.
+pub fn cmd_package_install_with(refresh: Bool, offline: Bool, pith_version: String) -> String!:
     root := package_current_root()!
-    deps := package_manifest_dependencies(root)!
-    cache_dir := package_cache_dir(root)
-    package_ensure_dir(cache_dir)
-    for dep in deps:
-        dep_root := join_path(root, dep.path)
-        if not dir_exists(dep_root):
-            print_err("error: dependency path not found: " + dep.path)
-            exit(1)
-        manifest_name := package_dependency_manifest_name(dep_root)!
-        package_validate_cache_segment("name", manifest_name)
-        package_validate_cache_segment("name", dep.name)
-        version := package_dependency_version(dep_root)!
-        package_validate_cache_segment("version", version)
-        cache_rel := package_cache_rel_path(dep, version)
-        cache_root := join_path(root, cache_rel)
-        if dir_exists(cache_root):
-            if refresh:
-                if not fs_remove_tree(cache_root):
-                    print_err("error: could not refresh cached dependency: " + cache_rel)
-                    exit(1)
-            else:
-                print("already installed " + dep.name + " " + version + " -> " + cache_rel)
-                continue
-        elif file_exists(cache_root):
-            print_err("error: cache path is a file, not a directory: " + cache_rel)
-            exit(1)
-        package_copy_tree(dep_root, cache_root)
-        print("installed " + dep.name + " " + version + " -> " + cache_rel)
-    write_file(package_lock_path(root), package_lock_text(root, deps, true)!)!
-    print("wrote pith.lock")
+    lock := pr_resolve_graph(root, ResolveOptions(offline, refresh, [], pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    count := pr_fetch_locked(root, offline)!
+    print("installed " + count.to_string() + " packages and wrote pith.lock")
     return ""
 
-# `pith package inspect`: describe a package without opening it. name is
-# "." or "" for the package in the current directory, otherwise the name
-# of one of its declared dependencies — an unknown name prints an error
-# and exits 1. the default report is manifest summary, dependencies, the
-# .pith files found up to four directories deep, then the public api.
-# files_only wins when both flags are set. the api section documents only
-# the package's root file, not every module in it.
+fn package_looks_like_tarball_url(source: String) -> Bool:
+    low := source.to_lower()
+    if not (low.starts_with("https://") or low.starts_with("http://")):
+        return false
+    return low.ends_with(".tar.gz") or low.ends_with(".tgz") or low.ends_with(".tar")
+
+fn package_looks_like_git_source(source: String) -> Bool:
+    low := source.to_lower()
+    if low.starts_with("https://") or low.starts_with("http://") or low.starts_with("ssh://") or low.starts_with("git@") or low.starts_with("file://"):
+        return not package_looks_like_tarball_url(source)
+    if low.ends_with(".git"):
+        return true
+    return false
+
+fn package_infer_name_from_source(source: String) -> String:
+    mut base := paths.base(source)
+    if base.ends_with(".git"):
+        base = base.substring(0, base.len() - 4)
+    if base.ends_with(".tar.gz"):
+        base = base.substring(0, base.len() - 7)
+    elif base.ends_with(".tgz"):
+        base = base.substring(0, base.len() - 4)
+    elif base.ends_with(".tar"):
+        base = base.substring(0, base.len() - 4)
+    mut clean := ""
+    for ch in base:
+        if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_":
+            clean = clean + ch
+        elif ch == "-" or ch == ".":
+            clean = clean + "_"
+    if clean.len() == 0:
+        return "pkg"
+    return clean
+
+fn package_read_name_from_dir(dir: String, fallback: String) -> String:
+    mp := package_manifest_path(dir)
+    if file_exists(mp):
+        parsed := pm_read_manifest(mp)
+        if not parsed.is_err and parsed.ok.meta.name.len() > 0:
+            return parsed.ok.meta.name
+    return fallback
+
+## `pith package add <source> [--as <name>] [--version <range> | --tag <tag> |
+## --rev <sha> | --branch <branch>] [--subdir <dir>] [--hash <hash>] [--path <dir>]`
+pub fn cmd_package_add(add_args: List[String], pith_version: String) -> String!:
+    root := package_current_root()!
+    mut source := ""
+    mut explicit_name := ""
+    mut explicit_path := ""
+    mut ver_range := ""
+    mut tag := ""
+    mut rev := ""
+    mut branch := ""
+    mut subdir := ""
+    mut expected_hash := ""
+    mut offline := false
+
+    mut i := 0
+    while i < add_args.len():
+        arg := add_args[i]
+        if arg == "--as" and i + 1 < add_args.len():
+            explicit_name = add_args[i + 1]
+            i += 2
+        elif arg == "--path" and i + 1 < add_args.len():
+            explicit_path = add_args[i + 1]
+            i += 2
+        elif arg == "--version" and i + 1 < add_args.len():
+            ver_range = add_args[i + 1]
+            i += 2
+        elif arg == "--tag" and i + 1 < add_args.len():
+            tag = add_args[i + 1]
+            i += 2
+        elif arg == "--rev" and i + 1 < add_args.len():
+            rev = add_args[i + 1]
+            i += 2
+        elif arg == "--branch" and i + 1 < add_args.len():
+            branch = add_args[i + 1]
+            i += 2
+        elif arg == "--subdir" and i + 1 < add_args.len():
+            subdir = add_args[i + 1]
+            i += 2
+        elif arg == "--hash" and i + 1 < add_args.len():
+            expected_hash = add_args[i + 1]
+            i += 2
+        elif arg == "--offline":
+            offline = true
+            i += 1
+        elif arg.starts_with("-"):
+            fail "unknown option '" + arg + "' for 'pith package add'"
+        elif source.len() == 0:
+            source = arg
+            i += 1
+        else:
+            fail "unexpected argument '" + arg + "' for 'pith package add'"
+
+    if explicit_path.len() > 0 and source.len() == 0:
+        source = explicit_path
+    if source.len() == 0:
+        fail "usage: pith package add <source> [--as <name>] [--version <range>|--tag <tag>|--rev <sha>|--branch <branch>] [--subdir <dir>] [--hash <hash>]"
+    if not pm_safe_subdir(subdir):
+        fail "invalid --subdir '" + subdir + "'"
+
+    has_git_selector := ver_range.len() > 0 or tag.len() > 0 or rev.len() > 0 or branch.len() > 0
+    mut spec := pm_empty_dep_spec("tmp")
+    mut dep_name := explicit_name
+
+    if explicit_path.len() > 0 or (not has_git_selector and not package_looks_like_tarball_url(source) and not package_looks_like_git_source(source)):
+        # Local path dependency
+        target_dir := pm_normalize_path(pm_join_path(root, source))
+        if not fs.is_dir(target_dir):
+            fail "path dependency not found: " + source
+        if dep_name.len() == 0:
+            dep_name = package_read_name_from_dir(target_dir, package_infer_name_from_source(source))
+        spec = DependencySpec(dep_name, source, "", "", "", "", "", "", "", "")
+    elif package_looks_like_tarball_url(source) and not has_git_selector:
+        # Tarball URL dependency — fetch now to verify/compute dirhash and read package name
+        fetched := pf_fetch_url_package(source, expected_hash, subdir, offline)!
+        if dep_name.len() == 0:
+            dep_name = package_read_name_from_dir(fetched.dir, package_infer_name_from_source(source))
+        spec = DependencySpec(dep_name, "", "", "", "", "", "", subdir, source, fetched.hash)
+    else:
+        # Git dependency
+        mut resolved_rev := rev
+        if ver_range.len() > 0:
+            tag_entries := pf_git_list_tags(source)!
+            mut tag_names: List[String] := []
+            mut rev_by_tag: Map[String, String] := {}
+            for te in tag_entries:
+                tag_names.push(te.tag)
+                rev_by_tag.insert(te.tag, te.rev)
+            picked := select_mvs_version(tag_names, [ver_range])!
+            resolved_rev = rev_by_tag[picked]
+        elif tag.len() > 0:
+            resolved_rev = pf_git_resolve_ref(source, tag, false)!
+        elif branch.len() > 0:
+            resolved_rev = pf_git_resolve_ref(source, branch, true)!
+        elif resolved_rev.len() == 0:
+            resolved_rev = pf_git_resolve_ref(source, "", false)!
+        fetched := pf_fetch_git_commit(source, resolved_rev, expected_hash, subdir, offline)!
+        if dep_name.len() == 0:
+            dep_name = package_read_name_from_dir(fetched.dir, package_infer_name_from_source(source))
+        spec = DependencySpec(dep_name, "", source, tag, rev, branch, ver_range, subdir, "", expected_hash)
+
+    pm_validate_dep_spec(spec)!
+    manifest_text := read_file(package_manifest_path(root))!
+    updated_manifest := pm_upsert_manifest_dep(manifest_text, spec)
+    fs.write_atomic(package_manifest_path(root), updated_manifest)!
+
+    lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    print("added " + spec.name + " to pith.toml and pith.lock")
+    return ""
+
+## `pith package remove <name>`: remove a dependency from `pith.toml` and
+## prune orphaned transitive entries from `pith.lock`.
+pub fn cmd_package_remove(name: String, pith_version: String) -> String!:
+    root := package_current_root()!
+    manifest_text := read_file(package_manifest_path(root))!
+    res := pm_remove_manifest_dep(manifest_text, name)
+    if not res.1:
+        fail "dependency '" + name + "' not found in pith.toml"
+    fs.write_atomic(package_manifest_path(root), res.0)!
+    lock := pr_resolve_graph(root, ResolveOptions(false, false, [], pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    print("removed " + name + " from pith.toml and updated pith.lock")
+    return ""
+
+## `pith package inspect`: describe the current package or a direct dependency.
 pub fn cmd_package_inspect(name: String, api_only: Bool, files_only: Bool) -> String!:
     root := package_target_root(name)!
     if files_only:
@@ -351,11 +423,7 @@ pub fn cmd_package_inspect(name: String, api_only: Bool, files_only: Bool) -> St
     package_print_files(root)
     return package_print_api(root)
 
-# `pith package context`: the same material as inspect, laid out as
-# markdown sections for pasting into an agent's context, and with a fixed
-# list of the package commands added. name selects the package the same
-# way inspect does — "." for the current one, otherwise a declared
-# dependency, and exit 1 if there is no such dependency.
+## `pith package context`: emit a markdown summary of the package for agents.
 pub fn cmd_package_context(name: String) -> String!:
     root := package_target_root(name)!
     print("# pith package context")
@@ -363,9 +431,16 @@ pub fn cmd_package_context(name: String) -> String!:
     print("")
     print("## commands")
     print("- pith package check")
+    print("- pith package build")
+    print("- pith package run")
     print("- pith package test")
     print("- pith package lint")
     print("- pith package doc")
+    print("- pith package add <source>")
+    print("- pith package lock")
+    print("- pith package fetch")
+    print("- pith package update")
+    print("- pith package vendor")
     print("")
     print("## dependencies")
     package_print_dependencies(root)
@@ -376,15 +451,11 @@ pub fn cmd_package_context(name: String) -> String!:
     print("## public api")
     return package_print_api(root)
 
-# `pith new`: scaffold a package directory named `name` under the current
-# directory, containing pith.toml, AGENTS.md, .gitignore, Makefile,
-# README.md and a lib.pith holding one function and one test.
-# an existing directory of that name is never overwritten — it prints an
-# error and exits 1. the generated manifest starts at version "0.1.0".
+## `pith new`: scaffold a new package directory named `name`.
 pub fn cmd_new(name: String) -> String!:
     nl := "\n"
     tab := "\t"
-    if not package_safe_segment(name) or name.starts_with("-") or name.starts_with("."):
+    if not pm_safe_segment(name) or name.starts_with("-") or name.starts_with("."):
         print_err("error: invalid package name '" + name + "' (use letters, digits, '_', '-', or '.', not starting with '-' or '.')")
         exit(1)
     if dir_exists(name):
@@ -393,6 +464,8 @@ pub fn cmd_new(name: String) -> String!:
 
     mkdir(name)
 
+    ob := chr(123)
+    cb := chr(125)
     mut toml := "[package]" + nl
     toml = toml + "name = " + "\"" + name + "\"" + nl
     toml = toml + "version = " + "\"" + "0.1.0" + "\"" + nl
@@ -401,7 +474,8 @@ pub fn cmd_new(name: String) -> String!:
     toml = toml + "license = " + "\"" + "MIT" + "\"" + nl
     toml = toml + nl
     toml = toml + "[dependencies]" + nl
-    toml = toml + "# helper = " + chr(123) + " path = " + "\"" + "../helper" + "\"" + " " + chr(125) + nl
+    toml = toml + "# helper = " + ob + " path = " + "\"" + "../helper" + "\"" + " " + cb + nl
+    toml = toml + "# utils = " + ob + " git = " + "\"" + "https://github.com/org/utils.git" + "\"" + ", version = " + "\"" + "^1.0.0" + "\"" + " " + cb + nl
     write_file(name + "/pith.toml", toml)!
 
     mut agents := "# AGENTS.md" + nl
@@ -437,8 +511,6 @@ pub fn cmd_new(name: String) -> String!:
     mut gi := ".pith-build/" + nl
     write_file(name + "/.gitignore", gi)!
 
-    # the package is a library, so there is nothing to build on its own;
-    # a bare `make` type checks it
     mut mk := ".PHONY: check test fmt lint doc" + nl
     mk = mk + "PITH ?= pith" + nl
     mk = mk + nl

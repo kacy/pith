@@ -49,7 +49,7 @@ from lock_order import lint_lock_order
 from errors import render_diagnostics, render_diagnostics_for_path, render_diagnostics_json, has_errors, unreadable_source_message
 from docgen import doc_extract, doc_format, doc_format_json, doc_check, doc_search
 from doc_examples import check_examples
-from package_cli import package_root_path, cmd_package_deps, cmd_package_lock, cmd_package_install, cmd_package_inspect, cmd_package_context, cmd_new
+from package_cli import package_root_path, optional_package_root_path, package_verify_flags, cmd_package_deps, cmd_package_lock_with, cmd_package_update, cmd_package_fetch, cmd_package_vendor, cmd_package_install_with, cmd_package_add, cmd_package_remove, cmd_package_inspect, cmd_package_context, cmd_new
 from lsp_server import run_lsp_server
 import std.fs as fs
 import std.markdown as markdown
@@ -58,6 +58,8 @@ import std.os as os
 import std.os.path as paths
 import std.term as term
 import std.term.tty as tty
+
+PITH_VERSION := "0.2.17"
 
 # ---------------------------------------------------------------
 # native backend passthrough
@@ -421,31 +423,113 @@ fn cmd_doc_search(query: String) -> String!:
 # package command
 # ---------------------------------------------------------------
 
+fn split_package_mode_flags(tail: List[String]) -> (Bool, Bool, List[String]):
+    mut frozen := env("PITH_FROZEN") == "1"
+    mut offline := env("PITH_OFFLINE") == "1"
+    mut rest: List[String] := []
+    for arg in tail:
+        if arg == "--frozen":
+            frozen = true
+        elif arg == "--offline":
+            offline = true
+        else:
+            rest.push(arg)
+    return (frozen, offline, rest)
+
 fn cmd_package(action: String, args_list: List[String]) -> String!:
     root := package_root_path()!
+    tail := args_list.slice(3, args_list.len())
     if action == "check":
-        return cmd_check(root, false)
+        parsed := split_package_mode_flags(tail)
+        mut json_out := false
+        for arg in parsed.2:
+            if arg == "--json":
+                json_out = true
+            else:
+                print("usage: pith package check [--json] [--frozen] [--offline]")
+                exit(1)
+        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
+        return cmd_check(root, json_out)
+    if action == "build":
+        parsed := split_package_mode_flags(tail)
+        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
+        return cmd_build(root, parsed.2)
+    if action == "run":
+        parsed := split_package_mode_flags(tail)
+        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
+        return cmd_run(root, parsed.2)
     if action == "test":
-        return cmd_test(root, args_list.slice(3, args_list.len()))
+        parsed := split_package_mode_flags(tail)
+        _ok := package_verify_flags(parsed.0, parsed.1, PITH_VERSION)!
+        return cmd_test(root, parsed.2)
     if action == "lint":
-        if not cmd_lint(root, false):
+        mut json_out := false
+        for arg in tail:
+            if arg == "--json":
+                json_out = true
+            else:
+                print("usage: pith package lint [--json]")
+                exit(1)
+        if not cmd_lint(root, json_out):
             exit(1)
         return ""
     if action == "doc":
-        return cmd_doc(root, false)
+        if tail.len() == 0:
+            return cmd_doc(root, false)
+        if tail.len() == 1 and tail[0] == "--json":
+            return cmd_doc(root, true)
+        if tail.len() == 1 and tail[0] == "--check":
+            if not cmd_doc_check(root):
+                exit(1)
+            return ""
+        print("usage: pith package doc [--json|--check]")
+        exit(1)
     if action == "deps":
         return cmd_package_deps()
+    if action == "add":
+        return cmd_package_add(tail, PITH_VERSION)
+    if action == "remove":
+        if tail.len() != 1 or tail[0].starts_with("-"):
+            print("usage: pith package remove <name>")
+            exit(1)
+        return cmd_package_remove(tail[0], PITH_VERSION)
     if action == "lock":
-        return cmd_package_lock()
+        parsed := split_package_mode_flags(tail)
+        if parsed.2.len() > 0:
+            print("usage: pith package lock [--frozen] [--offline]")
+            exit(1)
+        return cmd_package_lock_with(parsed.0, parsed.1, PITH_VERSION)
+    if action == "update":
+        parsed := split_package_mode_flags(tail)
+        if parsed.0:
+            fail "--frozen cannot be combined with 'pith package update'"
+        for arg in parsed.2:
+            if arg.starts_with("-"):
+                print("usage: pith package update [name...] [--offline]")
+                exit(1)
+        return cmd_package_update(parsed.2, parsed.1, PITH_VERSION)
+    if action == "fetch":
+        parsed := split_package_mode_flags(tail)
+        if parsed.2.len() > 0:
+            print("usage: pith package fetch [--frozen] [--offline]")
+            exit(1)
+        return cmd_package_fetch(parsed.0, parsed.1, PITH_VERSION)
+    if action == "vendor":
+        parsed := split_package_mode_flags(tail)
+        if parsed.2.len() > 0:
+            print("usage: pith package vendor [--offline]")
+            exit(1)
+        return cmd_package_vendor(parsed.1, PITH_VERSION)
     if action == "install":
+        parsed := split_package_mode_flags(tail)
         mut refresh := false
-        if args_list.len() >= 4:
-            if args_list[3] == "--refresh":
+        for arg in parsed.2:
+            if arg == "--refresh":
                 refresh = true
             else:
-                print("usage: pith package install [--refresh]")
+                print("usage: pith package install [--refresh] [--offline]")
                 exit(1)
-        return cmd_package_install(refresh)
+        return cmd_package_install_with(refresh, parsed.1, PITH_VERSION)
     if action == "inspect":
         mut name := "."
         mut have_name := false
@@ -475,7 +559,7 @@ fn cmd_package(action: String, args_list: List[String]) -> String!:
             name = args_list[3]
         return cmd_package_context(name)
 
-    print("usage: pith package <check|test|lint|doc|deps|lock|install|inspect|context>")
+    print("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
     exit(1)
     return ""
 
@@ -509,8 +593,6 @@ fn cmd_parse(path: String) -> String!:
 # help / version
 # ---------------------------------------------------------------
 
-PITH_VERSION := "0.2.17"
-
 fn print_version():
     print("pith " + PITH_VERSION + " (self-hosted)")
 
@@ -537,14 +619,20 @@ fn print_help():
     print("  doc <topic>            show a guide from docs/ in the terminal, such as markdown")
     print("  doc <file.md>          show a markdown file in the terminal")
     print("  doc search <query>     search stdlib documentation")
-    print("  package check          type check package root")
-    print("  package test           run package root tests")
+    print("  package check          type check package root [--frozen] [--offline]")
+    print("  package build          build package root [-o <out>] [--frozen] [--offline]")
+    print("  package run            run package root [--frozen] [--offline]")
+    print("  package test           run package root tests [--frozen] [--offline]")
     print("  package lint           lint package root")
     print("  package doc            generate package root documentation")
     print("  package deps           list package dependencies")
-    print("  package lock           write pith.lock")
-    print("  package install        copy path dependencies into .pith/packages")
-    print("  package install --refresh recopy existing cached dependencies")
+    print("  package add <src>      add a path, git, or tarball dependency")
+    print("  package remove <name>  remove a dependency and update pith.lock")
+    print("  package lock           resolve dependencies and write pith.lock [--frozen] [--offline]")
+    print("  package update [name]  re-resolve tags/branches/versions in pith.lock")
+    print("  package fetch          download and verify locked packages [--frozen] [--offline]")
+    print("  package vendor         copy locked packages into .pith/vendor/")
+    print("  package install        fetch dependencies and write pith.lock [--refresh]")
     print("  package inspect [pkg]  inspect current package or dependency")
     print("  package context [pkg]  emit agent-readable package context")
     print("  new <name>             scaffold new package")
@@ -594,11 +682,24 @@ fn run_cli() -> String!:
         return ""
 
     if command == "check":
-        files := file_operands(a, "check", "--json")
+        json_flag := a.len() > 2 and a[2] == "--json"
+        start := if json_flag: 3 else: 2
+        mut files := a.slice(start, a.len())
+        if files.len() == 0:
+            pkg_root := optional_package_root_path()
+            if pkg_root.len() > 0:
+                files = [pkg_root]
+            else:
+                print("usage: pith check [--json] <file.pith>")
+                exit(1)
+        for f in files:
+            if f.starts_with("-"):
+                print_err("error: unknown option '" + f + "' for check")
+                exit(1)
         if files.len() > 1:
             print_err("error: check takes one file, and '" + files[1] + "' is a second one")
             exit(1)
-        _result := cmd_check(files[0], a[2] == "--json")!
+        _result := cmd_check(files[0], json_flag)!
         return ""
 
     # fmt and lint check every file given and fail when any of them fails
@@ -655,7 +756,7 @@ fn run_cli() -> String!:
 
     if command == "package":
         if a.len() < 3:
-            print("usage: pith package <check|test|lint|doc|deps|lock|install|inspect|context>")
+            print("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
             exit(1)
         _result := cmd_package(a[2], a)!
         return ""
@@ -671,6 +772,61 @@ fn run_cli() -> String!:
         exit(run_lsp_server(PITH_VERSION))
         return ""
 
+    if command == "build":
+        mut extra := a.slice(2, a.len())
+        mut has_file := false
+        mut bi := 0
+        while bi < extra.len():
+            if extra[bi] == "-o":
+                bi += 2
+            elif not extra[bi].starts_with("-"):
+                has_file = true
+                break
+            else:
+                bi += 1
+        if not has_file:
+            pkg_root := optional_package_root_path()
+            if pkg_root.len() > 0:
+                _result := cmd_build(pkg_root, extra)!
+                return ""
+            print("usage: pith build <file.pith> [-o <out>]")
+            exit(1)
+        _result := cmd_build(a[2], a.slice(3, a.len()))!
+        return ""
+
+    if command == "run":
+        if a.len() < 3:
+            pkg_root := optional_package_root_path()
+            if pkg_root.len() > 0:
+                _result := cmd_run(pkg_root, [])!
+                return ""
+            print("usage: pith run <file.pith>")
+            exit(1)
+        _result := cmd_run(a[2], a.slice(3, a.len()))!
+        return ""
+
+    if command == "test":
+        mut tail := a.slice(2, a.len())
+        mut has_file := false
+        mut ti := 0
+        while ti < tail.len():
+            if tail[ti] == "--filter" or tail[ti] == "--tag" or tail[ti] == "--exclude-tag":
+                ti += 2
+            elif not tail[ti].starts_with("-"):
+                has_file = true
+                break
+            else:
+                ti += 1
+        if not has_file:
+            pkg_root := optional_package_root_path()
+            if pkg_root.len() > 0:
+                _result := cmd_test(pkg_root, tail)!
+                return ""
+            print("usage: pith test <file.pith>")
+            exit(1)
+        _result := cmd_test(a[2], a.slice(3, a.len()))!
+        return ""
+
     if a.len() < 3:
         print("usage: pith " + command + " <file.pith>")
         exit(1)
@@ -679,15 +835,6 @@ fn run_cli() -> String!:
 
     if command == "lex":
         _result := cmd_lex(path)!
-
-    elif command == "build":
-        _result := cmd_build(path, a.slice(3, a.len()))!
-
-    elif command == "run":
-        _result := cmd_run(path, a.slice(3, a.len()))!
-
-    elif command == "test":
-        _result := cmd_test(path, a.slice(3, a.len()))!
 
     elif command == "parse":
         _result := cmd_parse(path)!

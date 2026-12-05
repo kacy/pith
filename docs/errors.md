@@ -14,7 +14,8 @@ and fix suggestion (if available).
 The lexer and parser do not have their own numeric ranges. General lex and
 parse diagnostics land in the E24x block alongside the checker's, covered by
 the four codes below (the parser also emits `E264` for malformed `where`
-clauses and `E274` for malformed `guard` blocks):
+clauses, `E274` for malformed `guard` blocks, and `E319` for an overflowing
+sharded `guard` count):
 
 | Code | Phase | What it covers |
 |------|-------|----------------|
@@ -590,7 +591,13 @@ error[E246]: 'imaginary_helper' is not declared by module 'helper'
 An `import` or `from ... import` names a module whose file cannot be
 found. Standard-library modules are imported with the `std.` prefix
 (`import std.fs as fs`, not `import fs`); local modules resolve
-relative to the importing file.
+relative to the importing file. When a project has a `pith.toml`, direct
+package dependencies resolve through `pith.lock` and `.pith/vendor/` or
+the package cache (see [docs/packages.md](packages.md)): a missing lockfile
+or uncached dependency triggers `E247` with a hint to run
+`pith package lock` / `pith package fetch`, and importing a transitive
+dependency not declared in the current package's own `pith.toml` also
+fails with `E247`.
 
 ```
 error[E247]: cannot find module 'fs'
@@ -963,7 +970,7 @@ error[E266]: 'items' names a module global that is read earlier in this function
 A `for` variable is exempt: the global remains reachable on either side of the
 loop.
 
-### E267: a generic instantiated at more than 64 distinct type sets
+### E267: generic instantiation limit exceeded
 
 A generic body is checked once per distinct set of concrete types the program
 asks for (see docs/generics.md). A generic that calls itself at a larger type
@@ -971,13 +978,18 @@ asks for (see docs/generics.md). A generic that calls itself at a larger type
 `List[List[T]]`, without end. The checker stops queueing the declaration after
 64 sets and reports it once.
 
+Recursive generic struct or enum type instantiation (for example a generic
+struct whose field expands into an ever-deeper instantiation of itself) is
+also capped at nesting depth 32 with `E267`.
+
 ```
 error[E267]: 'grow' is instantiated at more than 64 distinct type sets; a generic that calls itself at a larger type never stops
 ```
 
-It is not reported when the check is switched off (`PITH_CHECK_GENERIC_BODIES=off`
-or `silent`). The declaration is then left unchecked past the cap, as every
-generic body was before the check existed.
+The 64-set generic body limit is not reported when the check is switched off
+(`PITH_CHECK_GENERIC_BODIES=off` or `silent`); the declaration is then left
+unchecked past the cap, as every generic body was before the check existed.
+The depth-32 recursive generic type instantiation cap is always enforced.
 
 ### E268: invalid Drop implementation
 
@@ -989,9 +1001,9 @@ the impl is written in. The destructor spells the method symbol from the
 declaring module, and an enum, generic or not, releases tagged payloads rather
 than fields. A generic struct is allowed: each instance gets its own destructor,
 which calls the `drop` checked against that instance's type arguments. The impl
-must declare `fn drop()` with no parameters and no return value, since the
-runtime hands it the bare pointer and reads nothing back, and nothing else
-beside it.
+must declare `fn drop()` with no parameters, no return value, and no `holding`
+clause (since the runtime hands it the bare pointer from any release site and
+reads nothing back), and nothing else beside it.
 
 ```
 error[E268]: impl Drop for Shape: only a struct can implement Drop
@@ -1066,15 +1078,18 @@ error[E271]: 'p.next' is guarded by p.pick, which is not held here
 error[E271]: 'evict' must be called holding cache_mu, which is not held here
 ```
 
-### E272: a locked block's mutex
+### E272: invalid `locked` or `holding` mutex path
 
-`locked m:` takes `m` on entry and releases it at every exit from the block,
-which means evaluating `m` again at each exit. So `m` has to be a path that
-names the same `Mutex` every time: a variable, `self`, a field read off one,
-or a list element indexed by a variable or a literal. The body may not
-assign the path, a part of it, or an index variable in it, and may not
-rebind one of those names, since the unlock would then reach a different
-mutex. A `locked` block outside a function is rejected the same way.
+`locked m:` evaluates and saves a retained handle to `m` once on entry and
+unlocks that exact handle on every exit, while the checker requires `m` to be
+a stable, comparable path to a `Mutex` so static lock tracking stays sound: a
+variable, `self`, a field read off one, or a list element indexed by a
+variable or a literal. Inside a `locked` block (or a function with a
+`holding` clause), the body may not assign the path, a part of it, or an
+index variable in it, rebind one of those names, or mutate a `List[Mutex]` in
+place. `E272` is also reported for a `locked` block outside a function, a
+`holding` clause whose path is not a `Mutex` or `List[Mutex]`, and a `holding`
+clause declared on an interface method or interface impl.
 
 ```
 error[E272]: locked needs a Mutex, got Int
@@ -1398,9 +1413,10 @@ error[E309]: 'names' is a module global every task can reach, and its buffer is 
 
 The rule covers the whole program the file loads, so a library global is
 reported when a program that spawns uses it. A program spawns when a function
-in the entry file, or the top level of any module it loads (a global's
-initializer, a field default), holds a `spawn` or reaches a function that
-does. Code reaches a function by calling it or by naming it without a call:
+in the entry file, the top level of any module it loads (a global's
+initializer, a field default), or any `Drop.drop()` destructor in a loaded
+module holds a `spawn` or reaches a function that does. Code reaches a function
+by calling it or by naming it without a call:
 `f := lib.launch`, a struct field or a global holding it, an argument passing
 it. A named function may be called wherever the value goes, so it counts as
 reached where it is named. A call is resolved to its module's function, its

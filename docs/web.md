@@ -1161,8 +1161,8 @@ and connection timeout when negotiated via `listen_tls`):
 | --- | --- | --- |
 | Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
 | Net rapid stream resets | 256 (`MAX_RAPID_RESETS`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Header fields per request | 100 | The stream is reset with `ENHANCE_YOUR_CALM` |
-| Decoded header list per request | 64 KB, names plus values | The stream is reset with `ENHANCE_YOUR_CALM` |
+| Header fields per request | 100 | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`) |
+| Decoded header list per request | 64 KB, names plus values (tightened by `app.config.max_header_bytes` on `listen_tls`) | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`); if `max_header_bytes` is configured above 64 KB, the post-decode check caps at 64 KB and resets the stream with `ENHANCE_YOUR_CALM` |
 | Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
 | `CONTINUATION` frames per header block | 64 | The connection ends with `GOAWAY` |
 | Request body | `http.MAX_REQUEST_BODY` (10 MB) | The stream is reset with `ENHANCE_YOUR_CALM` |

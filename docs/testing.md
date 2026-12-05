@@ -10,7 +10,8 @@ test "scan maps rows into typed values":
     assert_eq(ids, [1, 2])
 ```
 
-Run the tests in a file with `pith test`:
+Run the tests in a file with `pith test` (or omit the file inside a directory
+with a `pith.toml` to run tests in the package's `root`):
 
 ```
 $ pith test std/sql.pith --filter scan
@@ -339,11 +340,14 @@ to stderr, so a reader takes the lines that parse as JSON and leaves the rest.
 `--filter` reads `PITH_TEST_FILTER`. A wrapper script that drives the tests
 sets those and needs to know nothing about the flags.
 
-The self-hosted compiler forwards every argument after the file to the same
-runner, so `self-host/pith_main test <file> --tag fast --json` selects the same
-tests as the native binary does. It spawns the backend without a shell, so a
-value carrying a space cannot travel as an argument and is refused by name; the
-environment variables above are the way to pass one through that entry point.
+Both the native binary and the self-hosted compiler forward test flags in any
+position (before or after the file, or with no file inside a package directory),
+so `self-host/pith_main test <file> --tag fast --json` and
+`self-host/pith_main test --tag fast --json <file>` select the same tests as
+the native binary does. The self-hosted compiler spawns the backend without a
+shell, so a value carrying a space cannot travel as an argument and is refused
+by name; the environment variables above are the way to pass one through that
+entry point.
 
 ## std.testing
 

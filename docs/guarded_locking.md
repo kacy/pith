@@ -460,15 +460,18 @@ Stages 1 to 3 are #1324, #1325 and the sharing lint after them. The build
 settled some questions this page left open and departed from it in places:
 
 - **Error codes.** E271 is an access or a call without the lock. E272 is a
-  `locked` or `holding` path that is not a path to a `Mutex`, or a `locked`
-  body that changes its own path, since the unlock re-reads the path at each
-  exit. E273 is a `locked` block on a path an enclosing block or the
-  function's `holding` already holds. E274 is a guard block's shape. E309 is
-  the sharing lint.
+  `locked` or `holding` path that is not a stable path to a `Mutex`, a `holding`
+  clause on an interface method or impl, or a `locked` body / `holding` function
+  that mutates its own path (including mutating a `List[Mutex]` in place): the
+  emitter evaluates and saves a retained mutex handle once on entry and unlocks
+  that handle on every exit, while the checker keeps the path stable so static
+  lock tracking stays sound. E273 is a `locked` block on a path an enclosing
+  block or the function's `holding` already holds. E274 is a guard block's
+  shape. E309 is the sharing lint.
 - **The mutex path.** `locked` and `holding` take a variable, `self`, a field
   read off one, or a list element indexed by a variable or a literal. A call
-  result such as `locked pick_lock():` is refused, because the path is
-  evaluated again to unlock.
+  result such as `locked pick_lock():` is refused, because static lock tracking
+  needs a comparable path.
 - **Guard blocks lower to plain declarations.** A module block becomes
   `m := Mutex()` and the globals; a struct block adds `m: Mutex = Mutex()` as
   the struct's last field, so a constructor call leaves it out. The emitter is
@@ -484,10 +487,13 @@ settled some questions this page left open and departed from it in places:
   error from `pith check`, `build`, `run` and `test`, which run it after the
   checker on a program that checked cleanly. `pith lint` still reports it.
 - **"A program that spawns".** A program spawns when a function in the entry
-  file holds a `spawn` or calls a function that does. A `spawn` merely present
-  in an imported module does not count, so the compiler, which imports
-  std.concurrent without spawning, is not flagged. Calls are resolved by
-  module: a plain name to the module's own function or a `from` import,
+  file, any loaded module's top-level initializers or field defaults, or any
+  `Drop.drop()` destructor in a loaded module holds a `spawn` or reaches a
+  function that does (by calling it or naming it as a function value). A
+  `spawn` merely present in an unreached function of an imported module does
+  not count, so the compiler, which imports std.concurrent without spawning,
+  is not flagged. Calls are resolved by module: a plain name to the module's
+  own function or a `from` import,
   `alias.f` through the import, and a method through its receiver's type. A
   method on a receiver whose type does not name the declaration, such as an
   interface, counts every method of that name. The lint first matched calls

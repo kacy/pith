@@ -17,8 +17,8 @@ attaches, and `std.net.tls.Config` is the first std type on it (the mechanism
 is described in docs/ownership.md, "Destructors"). Since then most of std has
 moved onto it: io readers, writers and buffers, files, processes, byte arrays,
 ECDH key pairs, WebSocket sessions, TLS connections and listeners, HTTP and
-HTTP/2 connections, the HTTP client's idle pool, and the database connections,
-transactions and statements. The survey below records what each type lost
+HTTP/2 connections, `http.OpenResponse`, the HTTP client's idle pool, and the
+database connections, transactions and statements. The survey below records what each type lost
 when a close was skipped before that; stage 2 says which types are done and
 which still close by hand.
 
@@ -220,14 +220,16 @@ same line outside. Generic structs can also implement `Drop`: each
 instantiation gets its own destructor calling the specialized `drop` checked
 against that instance's type arguments (see stage 4 below).
 
-**The emitter's documented bounded leaks change meaning.** The emitter
-deliberately does not release a `T!` or `T?` local passed as an argument, a
-tuple-typed register it cannot tie back to a literal, or an ok value consumed
-by `catch`, erring toward a leak over a double free. Under ARC that is a byte
-count. Under the hook it is also a `drop` that did not run. That is accepted,
-with the list in docs/ownership.md as the record of where: the shapes are rare,
-each is being closed on its own, and the alternative was to leave every
-forgotten close leaking so that the rare shape would not.
+**The emitter's documented bounded leaks change meaning.** Some bounded-leak
+shapes remain where the emitter errs toward a leak over a double free:
+non-qualifying `T?` locals (such as ones returned whole, matched with a variant
+pattern, or captured by a closure) and tuple-typed registers the emitter cannot
+tie back to a literal. (Borrowing callees, `T!` last-owner release through
+`__result_arg_release_*`, and `catch` / `unwrap_or` ok values no longer leak.)
+Under ARC that is a byte count. Under the hook it is also a `drop` that did not
+run. That is accepted, with the list in docs/ownership.md as the record of
+where: the shapes are rare, each is being closed on its own, and the alternative
+was to leave every forgotten close leaking so that the rare shape would not.
 
 **There is no type identity at a release site.** The header carries a
 destructor pointer and nothing else that identifies the type. Plain struct
@@ -409,8 +411,8 @@ and processes (through a shared `io.ProcessHandle` that pipe views keep
 alive), `ByteArray` and `X25519KeyPair`; WebSocket sessions (no close frame on
 drop); `tls.Conn` and `tls.Listener` (`conn_from_handle` and
 `listener_from_handle` were removed, and a dropped conn sends no close_notify);
-`http.ClientConn`, `http2.Connection`, the h2 server connection and the HTTP
-client's idle pool; `http2.Stream`, and with it the three gRPC stream types
+`http.ClientConn`, `http.OpenResponse`, `http2.Connection`, the h2 server
+connection and the HTTP client's idle pool; `http2.Stream`, and with it the three gRPC stream types
 (stream ids are never reused on a connection, so a drop of a stream the
 client already forgot finds nothing, and a dropped open stream queues its
 reset only when the send queue has room); `postgres.Conn`, `mysql.Conn`,
@@ -477,7 +479,8 @@ answers true for a `Drop` struct, the generated destructor calls the method at
 its head, the runtime runs the body under a guard count, and the tracer
 registration is unchanged because the method adds no edges. The checker
 refuses the shapes the destructor cannot call (E268): an enum, an impl outside
-the declaring module, or a `drop` with parameters or a return value.
+the declaring module, or a `drop` with parameters, a return value, or a
+`holding` clause.
 
 The collector question was settled conservatively. A garbage cycle that runs
 through a `Drop` struct is left alone and leaks, because running a `drop`

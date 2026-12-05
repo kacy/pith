@@ -1,0 +1,56 @@
+# xml_ops: parsing, querying, building, and validating XML with std.xml.
+#
+# reads an S3-style ListBucketResult XML response, queries nested items and
+# namespaces, builds a typed XML response with Element builders and Writer,
+# and verifies that XXE / DTD payloads are refused.
+
+import std.xml as xml
+
+fn bucket_listing_xml() -> String:
+    return [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        "  <Name>pith-artifacts</Name>",
+        "  <Prefix>releases/</Prefix>",
+        "  <IsTruncated>false</IsTruncated>",
+        "  <Contents>",
+        "    <Key>releases/v0.2.18/pith-linux-x86_64.tar.gz</Key>",
+        "    <Size>4821900</Size>",
+        "    <ETag>&quot;a1b2c3d4&quot;</ETag>",
+        "  </Contents>",
+        "  <Contents>",
+        "    <Key>releases/v0.2.18/checksums &amp; sigs.txt</Key>",
+        "    <Size>512</Size>",
+        "    <ETag>&quot;e5f60718&quot;</ETag>",
+        "  </Contents>",
+        "</ListBucketResult>",
+    ].join("\n")
+
+fn main() -> Int!:
+    doc := xml.parse(bucket_listing_xml())!
+    print("xml {doc.version} ({doc.encoding}): bucket={doc.root.child_text_or("Name", "")}")
+    print("prefix={doc.root.child_text_or("Prefix", "")}, truncated={doc.root.child_text_or("IsTruncated", "")}")
+
+    for item in doc.root.children_named("Contents"):
+        key := item.child_text_or("Key", "")
+        size := item.child_text_or("Size", "0")
+        etag := item.child_text_or("ETag", "")
+        print("  object: {key} ({size} bytes, etag={etag})")
+
+    # namespace-aware local lookup
+    ns_xml := "<s3:CopyObjectResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\"><s3:ETag>\"9b2cf535\"</s3:ETag></s3:CopyObjectResult>"
+    copied := xml.parse_element(ns_xml)!
+    print("namespace prefix={copied.prefix()}, local={copied.local_name()}, etag={copied.child_local_text_or("ETag", "")}")
+
+    # build and serialize an XML payload safely
+    reply := xml.element("Delete").with_child(xml.text_element("Quiet", "true")).with_child(xml.element("Object").with_child(xml.text_element("Key", "tmp/a & b <1>.log")))
+    print("")
+    print(xml.document(reply).to_pretty_string("  ")!)
+
+    # DTD / XXE payloads are rejected unconditionally
+    xxe := "<!DOCTYPE foo [<!ENTITY secret SYSTEM \"file:///etc/passwd\">]><foo>&secret;</foo>"
+    blocked := xml.parse(xxe)
+    if blocked.is_err:
+        print("")
+        print("xxe rejected: true")
+    return 0

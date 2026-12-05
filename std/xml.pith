@@ -1,0 +1,2297 @@
+# std.xml - Safe, bounded XML 1.0 parser, DOM, event stream, and writer
+#
+# Parse XML into a typed Element tree or stream events without building a DOM:
+#
+#   import std.xml as xml
+#
+#   doc := xml.parse("<bucket><key>logs/app.log</key><size>42</size></bucket>")!
+#   key := doc.root.child_text_or("key", "")
+#
+# Security defaults:
+#   - DTD declarations (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`,
+#     `<!NOTATION`) are rejected unconditionally, eliminating XXE and
+#     billion-laughs entity expansion attacks.
+#   - Only the five XML 1.0 predefined entities (`&lt;`, `&gt;`, `&amp;`,
+#     `&apos;`, `&quot;`) and numeric character references (`&#...;`, `&#x...;`)
+#     are expanded. Unknown named entities fail the parse.
+#   - Document size, element nesting depth, node/token count (including
+#     discarded comments and PIs), attribute count, name length, and text
+#     length are all bounded by default (configurable through `xml.options()`).
+#   - Parsing, `Element.text()`, and `Writer.write_element()` are iterative
+#     and depth-bounded so deeply nested trees cannot overflow the call stack.
+
+import std.bytes as bytes
+
+# ===============================================================
+# Limits and byte constants
+# ===============================================================
+
+## Largest XML document accepted by default (4 MiB).
+pub MAX_DOCUMENT_BYTES := 4194304
+
+## Deepest element nesting accepted by default.
+pub MAX_NESTING_DEPTH := 64
+
+## Maximum total elements, nodes, and skipped markup tokens in one parse.
+pub MAX_NODES := 262144
+
+## Maximum attributes on a single element.
+pub MAX_ATTRIBUTES := 256
+
+## Maximum byte length of an element name, attribute name, or PI target.
+pub MAX_NAME_BYTES := 4096
+
+## Maximum byte length of a single text, CDATA, comment, PI data, or attribute value.
+pub MAX_TEXT_BYTES := 1048576
+
+## Maximum byte length of a pretty-writer indentation unit.
+pub MAX_INDENT_BYTES := 64
+
+## Maximum depth traversed by `Element.text()` and `Writer.write_element()` (guards cyclic programmatic trees).
+pub MAX_TRAVERSAL_DEPTH := 512
+
+BYTE_TAB := 0x09
+BYTE_LF := 0x0A
+BYTE_CR := 0x0D
+BYTE_SPACE := 0x20
+BYTE_BANG := 0x21
+BYTE_DQUOTE := 0x22
+BYTE_HASH := 0x23
+BYTE_AMP := 0x26
+BYTE_SQUOTE := 0x27
+BYTE_DASH := 0x2D
+BYTE_DOT := 0x2E
+BYTE_SLASH := 0x2F
+BYTE_ZERO := 0x30
+BYTE_NINE := 0x39
+BYTE_COLON := 0x3A
+BYTE_SEMI := 0x3B
+BYTE_LT := 0x3C
+BYTE_EQ := 0x3D
+BYTE_GT := 0x3E
+BYTE_QUEST := 0x3F
+BYTE_UPPER_A := 0x41
+BYTE_UPPER_F := 0x46
+BYTE_UPPER_Z := 0x5A
+BYTE_RBRACKET := 0x5D
+BYTE_UNDERSCORE := 0x5F
+BYTE_LOWER_A := 0x61
+BYTE_LOWER_F := 0x66
+BYTE_LOWER_X := 0x78
+BYTE_LOWER_Z := 0x7A
+
+ATTR_SET_THRESHOLD := 8
+
+CDATA_PREFIX := bytes.from_string_utf8("[CDATA[")
+DOCTYPE_PREFIX := bytes.from_string_utf8("DOCTYPE")
+ENTITY_PREFIX := bytes.from_string_utf8("ENTITY")
+
+# ===============================================================
+# Public types
+# ===============================================================
+
+## Parser and event-stream limits and filtering options.
+pub struct Options:
+    pub max_document_bytes: Int
+    pub max_nesting_depth: Int
+    pub max_nodes: Int
+    pub max_attributes: Int
+    pub max_name_bytes: Int
+    pub max_text_bytes: Int
+    pub preserve_comments: Bool
+    pub preserve_pi: Bool
+    pub trim_text: Bool
+    pub drop_blank_text: Bool
+
+## Default parser options with safe bounds.
+pub fn options() -> Options:
+    return Options(
+        max_document_bytes: MAX_DOCUMENT_BYTES,
+        max_nesting_depth: MAX_NESTING_DEPTH,
+        max_nodes: MAX_NODES,
+        max_attributes: MAX_ATTRIBUTES,
+        max_name_bytes: MAX_NAME_BYTES,
+        max_text_bytes: MAX_TEXT_BYTES,
+        preserve_comments: false,
+        preserve_pi: false,
+        trim_text: false,
+        drop_blank_text: false,
+    )
+
+impl Options:
+    fn copy() -> Options:
+        return Options(
+            max_document_bytes: self.max_document_bytes,
+            max_nesting_depth: self.max_nesting_depth,
+            max_nodes: self.max_nodes,
+            max_attributes: self.max_attributes,
+            max_name_bytes: self.max_name_bytes,
+            max_text_bytes: self.max_text_bytes,
+            preserve_comments: self.preserve_comments,
+            preserve_pi: self.preserve_pi,
+            trim_text: self.trim_text,
+            drop_blank_text: self.drop_blank_text,
+        )
+
+    ## Set the maximum document byte size.
+    fn with_max_document_bytes(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_document_bytes = limit
+        return next
+
+    ## Set the maximum element nesting depth.
+    fn with_max_nesting_depth(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_nesting_depth = limit
+        return next
+
+    ## Set the maximum total nodes/tokens accepted in one parse.
+    fn with_max_nodes(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_nodes = limit
+        return next
+
+    ## Set the maximum attributes allowed on one element.
+    fn with_max_attributes(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_attributes = limit
+        return next
+
+    ## Set the maximum byte length of an element/attribute/PI name.
+    fn with_max_name_bytes(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_name_bytes = limit
+        return next
+
+    ## Set the maximum byte length of a single text, CDATA, comment, PI data, or attribute value.
+    fn with_max_text_bytes(limit: Int) -> Options:
+        mut next := self.copy()
+        next.max_text_bytes = limit
+        return next
+
+    ## Keep comment nodes/events instead of discarding them after validation.
+    fn with_preserve_comments(preserve: Bool) -> Options:
+        mut next := self.copy()
+        next.preserve_comments = preserve
+        return next
+
+    ## Keep processing instruction nodes/events instead of discarding them after validation.
+    fn with_preserve_pi(preserve: Bool) -> Options:
+        mut next := self.copy()
+        next.preserve_pi = preserve
+        return next
+
+    ## Trim leading and trailing ASCII XML whitespace from text nodes.
+    ## Text nodes that become empty after trimming are omitted.
+    fn with_trim_text(trim: Bool) -> Options:
+        mut next := self.copy()
+        next.trim_text = trim
+        return next
+
+    ## Omit text nodes containing only XML whitespace.
+    fn with_drop_blank_text(drop: Bool) -> Options:
+        mut next := self.copy()
+        next.drop_blank_text = drop
+        return next
+
+## One XML element attribute (`name="value"`).
+pub struct Attr:
+    pub name: String
+    pub value: String
+
+## Construct an `Attr`.
+pub fn attr(name: String, value: String) -> Attr:
+    return Attr(name: name, value: value)
+
+## One child node inside an XML element.
+pub enum Node:
+    Element(Element)
+    Text(String)
+    CData(String)
+    Comment(String)
+    PI(String, String)
+
+## An XML element with its tag name, ordered attributes, and child nodes.
+## Programmatic trees must remain acyclic.
+pub struct Element:
+    pub name: String
+    pub attrs: List[Attr]
+    pub children: List[Node]
+
+## A parsed XML document with optional declaration metadata and its single root element.
+pub struct Document:
+    pub version: String
+    pub encoding: String
+    pub standalone: String
+    pub root: Element
+
+## One streaming XML parser event.
+pub enum Event:
+    Decl(String, String, String)
+    Start(String, List[Attr])
+    Empty(String, List[Attr])
+    End(String)
+    Text(String)
+    CData(String)
+    Comment(String)
+    PI(String, String)
+
+## Construct an empty `Element`.
+pub fn element(name: String) -> Element:
+    return Element(name: name, attrs: [], children: [])
+
+## Construct an `Element` with explicit attributes and children.
+pub fn element_with(name: String, attrs: List[Attr], children: List[Node]) -> Element:
+    return Element(name: name, attrs: attrs, children: children)
+
+## Construct an `Element` containing a single text child.
+pub fn text_element(name: String, body: String) -> Element:
+    return Element(name: name, attrs: [], children: [Node.Text(body)])
+
+## Wrap a root `Element` in a `Document` with XML 1.0 UTF-8 declaration defaults.
+pub fn document(root: Element) -> Document:
+    return Document(version: "1.0", encoding: "UTF-8", standalone: "", root: root)
+
+# ===============================================================
+# XML 1.0 character classification, UTF-8, and error positions
+# ===============================================================
+
+fn is_xml_ws_byte(b: Int) -> Bool:
+    return b == BYTE_SPACE or b == BYTE_TAB or b == BYTE_LF or b == BYTE_CR
+
+fn is_ascii_forbidden(b: Int) -> Bool:
+    if b >= BYTE_SPACE:
+        return false
+    return b != BYTE_TAB and b != BYTE_LF and b != BYTE_CR
+
+fn is_valid_xml_char(cp: Int) -> Bool:
+    if cp == BYTE_TAB or cp == BYTE_LF or cp == BYTE_CR:
+        return true
+    if cp >= 0x20 and cp <= 0xD7FF:
+        return true
+    if cp >= 0xE000 and cp <= 0xFFFD:
+        return true
+    return cp >= 0x10000 and cp <= 0x10FFFF
+
+fn is_ascii_name_start(b: Int) -> Bool:
+    if b >= BYTE_UPPER_A and b <= BYTE_UPPER_Z:
+        return true
+    if b >= BYTE_LOWER_A and b <= BYTE_LOWER_Z:
+        return true
+    return b == BYTE_COLON or b == BYTE_UNDERSCORE
+
+fn is_ascii_name_char(b: Int) -> Bool:
+    if is_ascii_name_start(b):
+        return true
+    if b >= BYTE_ZERO and b <= BYTE_NINE:
+        return true
+    return b == BYTE_DASH or b == BYTE_DOT
+
+fn is_name_start_cp(cp: Int) -> Bool:
+    if cp < 128:
+        return is_ascii_name_start(cp)
+    if cp >= 0xC0 and cp <= 0xD6:
+        return true
+    if cp >= 0xD8 and cp <= 0xF6:
+        return true
+    if cp >= 0xF8 and cp <= 0x2FF:
+        return true
+    if cp >= 0x370 and cp <= 0x37D:
+        return true
+    if cp >= 0x37F and cp <= 0x1FFF:
+        return true
+    if cp == 0x200C or cp == 0x200D:
+        return true
+    if cp >= 0x2070 and cp <= 0x218F:
+        return true
+    if cp >= 0x2C00 and cp <= 0x2FEF:
+        return true
+    if cp >= 0x3001 and cp <= 0xD7FF:
+        return true
+    if cp >= 0xF900 and cp <= 0xFDCF:
+        return true
+    if cp >= 0xFDF0 and cp <= 0xFFFD:
+        return true
+    return cp >= 0x10000 and cp <= 0xEFFFF
+
+fn is_name_char_cp(cp: Int) -> Bool:
+    if cp < 128:
+        return is_ascii_name_char(cp)
+    if is_name_start_cp(cp):
+        return true
+    if cp == 0xB7:
+        return true
+    if cp >= 0x0300 and cp <= 0x036F:
+        return true
+    return cp == 0x203F or cp == 0x2040
+
+fn is_xml_target_ascii(name: String) -> Bool:
+    if name.len() != 3:
+        return false
+    raw := bytes.from_string_utf8(name)
+    c0 := raw[0]
+    c1 := raw[1]
+    c2 := raw[2]
+    return (c0 == 0x78 or c0 == 0x58) and (c1 == 0x6D or c1 == 0x4D) and (c2 == 0x6C or c2 == 0x4C)
+
+fn is_supported_encoding(enc: String) -> Bool:
+    lower_enc := enc.to_lower()
+    return lower_enc == "utf-8" or lower_enc == "utf8" or lower_enc == "us-ascii" or lower_enc == "ascii"
+
+# Cold-path formatter: compute 1-based line:col for error messages only when failing.
+fn format_pos(data: Bytes, offset: Int) -> String:
+    mut line := 1
+    mut col := 1
+    mut i := 0
+    limit := if offset < data.len(): offset else: data.len()
+    while i < limit:
+        b := data[i]
+        if b == BYTE_LF:
+            line += 1
+            col = 1
+            i += 1
+        elif b == BYTE_CR:
+            line += 1
+            col = 1
+            if i + 1 < limit and data[i + 1] == BYTE_LF:
+                i += 2
+            else:
+                i += 1
+        else:
+            col += 1
+            i += 1
+    return "line {line}, col {col} (byte {offset})"
+
+struct DecodedChar:
+    cp: Int
+    width: Int
+
+# Decode one UTF-8 scalar at `pos`, rejecting overlong encodings, surrogates,
+# truncated sequences, and out-of-range code points.
+fn decode_utf8_at(data: Bytes, pos: Int) -> DecodedChar!:
+    n := data.len()
+    if pos >= n:
+        fail "xml: unexpected end of input at {format_pos(data, pos)}"
+    b0 := data[pos]
+    if b0 < 128:
+        return DecodedChar(b0, 1)
+    if b0 >= 0xC2 and b0 <= 0xDF:
+        if pos + 1 >= n:
+            fail "xml: truncated UTF-8 sequence at {format_pos(data, pos)}"
+        b1 := data[pos + 1]
+        if b1 < 0x80 or b1 > 0xBF:
+            fail "xml: invalid UTF-8 continuation byte at {format_pos(data, pos)}"
+        return DecodedChar((b0 - 0xC0) * 64 + (b1 - 0x80), 2)
+    if b0 >= 0xE0 and b0 <= 0xEF:
+        if pos + 2 >= n:
+            fail "xml: truncated UTF-8 sequence at {format_pos(data, pos)}"
+        b1 := data[pos + 1]
+        b2 := data[pos + 2]
+        if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+            fail "xml: invalid UTF-8 continuation byte at {format_pos(data, pos)}"
+        cp := (b0 - 0xE0) * 4096 + (b1 - 0x80) * 64 + (b2 - 0x80)
+        if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF):
+            fail "xml: invalid UTF-8 scalar at {format_pos(data, pos)}"
+        return DecodedChar(cp, 3)
+    if b0 >= 0xF0 and b0 <= 0xF4:
+        if pos + 3 >= n:
+            fail "xml: truncated UTF-8 sequence at {format_pos(data, pos)}"
+        b1 := data[pos + 1]
+        b2 := data[pos + 2]
+        b3 := data[pos + 3]
+        if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+            fail "xml: invalid UTF-8 continuation byte at {format_pos(data, pos)}"
+        cp := (b0 - 0xF0) * 262144 + (b1 - 0x80) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+        if cp < 0x10000 or cp > 0x10FFFF:
+            fail "xml: invalid UTF-8 scalar at {format_pos(data, pos)}"
+        return DecodedChar(cp, 4)
+    fail "xml: invalid UTF-8 lead byte at {format_pos(data, pos)}"
+
+# Validate a non-ASCII UTF-8 XML 1.0 Char at `pos` and return its byte width.
+fn validate_non_ascii_xml_at(data: Bytes, pos: Int, context: String) -> Int!:
+    ch := decode_utf8_at(data, pos)!
+    if not is_valid_xml_char(ch.cp):
+        fail "xml: forbidden Unicode character {ch.cp} in {context} at {format_pos(data, pos)}"
+    return ch.width
+
+fn write_utf8_cp(buf: ByteBuffer, cp: Int) -> Int!:
+    if cp < 0x80:
+        buf.write_byte(cp)!
+        return 1
+    if cp < 0x800:
+        buf.write_byte(0xC0 + (cp / 64))!
+        buf.write_byte(0x80 + (cp % 64))!
+        return 2
+    if cp < 0x10000:
+        buf.write_byte(0xE0 + (cp / 4096))!
+        buf.write_byte(0x80 + ((cp / 64) % 64))!
+        buf.write_byte(0x80 + (cp % 64))!
+        return 3
+    buf.write_byte(0xF0 + (cp / 262144))!
+    buf.write_byte(0x80 + ((cp / 4096) % 64))!
+    buf.write_byte(0x80 + ((cp / 64) % 64))!
+    buf.write_byte(0x80 + (cp % 64))!
+    return 4
+
+## Return true if `name` is a valid non-empty XML 1.0 Name.
+pub fn is_valid_name(name: String) -> Bool:
+    if name.len() == 0:
+        return false
+    raw := bytes.from_string_utf8(name)
+    first := decode_utf8_at(raw, 0) catch:
+        return false
+    if not is_name_start_cp(first.cp):
+        return false
+    mut pos := first.width
+    while pos < raw.len():
+        ch := decode_utf8_at(raw, pos) catch:
+            return false
+        if not is_name_char_cp(ch.cp):
+            return false
+        pos += ch.width
+    return true
+
+fn validate_xml_bytes(raw: Bytes) -> Bool!:
+    mut pos := 0
+    while pos < raw.len():
+        b := raw[pos]
+        if b < 128:
+            if is_ascii_forbidden(b):
+                fail "xml: forbidden control character {b} at byte {pos}"
+            pos += 1
+        else:
+            pos += validate_non_ascii_xml_at(raw, pos, "content")!
+    return true
+
+fn validate_indent(indent: String) -> Bool!:
+    raw := bytes.from_string_utf8(indent)
+    if raw.len() > MAX_INDENT_BYTES:
+        fail "xml writer: indent exceeds maximum length ({MAX_INDENT_BYTES} bytes)"
+    mut i := 0
+    while i < raw.len():
+        b := raw[i]
+        if b != BYTE_SPACE and b != BYTE_TAB:
+            fail "xml writer: indent may contain only spaces and tabs"
+        i += 1
+    return true
+
+fn trim_slice_bounds(data: Bytes, start: Int, end: Int) -> (Int, Int):
+    mut lo := start
+    mut hi := end
+    while lo < hi and is_xml_ws_byte(data[lo]):
+        lo += 1
+    while hi > lo and is_xml_ws_byte(data[hi - 1]):
+        hi -= 1
+    return (lo, hi)
+
+fn slice_is_blank_ws(data: Bytes, start: Int, end: Int) -> Bool:
+    mut i := start
+    while i < end:
+        if not is_xml_ws_byte(data[i]):
+            return false
+        i += 1
+    return true
+
+# ===============================================================
+# Escaping
+# ===============================================================
+
+fn needs_escape(raw: Bytes, escape_quotes: Bool) -> Bool:
+    mut i := 0
+    while i < raw.len():
+        b := raw[i]
+        if b == BYTE_AMP or b == BYTE_LT or b == BYTE_GT or b == BYTE_CR:
+            return true
+        if escape_quotes and (b == BYTE_DQUOTE or b == BYTE_SQUOTE or b == BYTE_TAB or b == BYTE_LF):
+            return true
+        i += 1
+    return false
+
+fn escape_bytes_into(buf: ByteBuffer, raw: Bytes, escape_quotes: Bool):
+    n := raw.len()
+    mut run_start := 0
+    mut i := 0
+    while i < n:
+        b := raw[i]
+        mut rep := ""
+        if b == BYTE_AMP:
+            rep = "&amp;"
+        elif b == BYTE_LT:
+            rep = "&lt;"
+        elif b == BYTE_GT:
+            rep = "&gt;"
+        elif b == BYTE_CR:
+            rep = "&#13;"
+        elif escape_quotes and b == BYTE_DQUOTE:
+            rep = "&quot;"
+        elif escape_quotes and b == BYTE_SQUOTE:
+            rep = "&apos;"
+        elif escape_quotes and b == BYTE_TAB:
+            rep = "&#9;"
+        elif escape_quotes and b == BYTE_LF:
+            rep = "&#10;"
+        if rep.len() > 0:
+            if i > run_start:
+                buf.write_range(raw, run_start, i - run_start)
+            buf.write_string_utf8(rep) catch 0
+            run_start = i + 1
+        i += 1
+    if run_start < n:
+        buf.write_range(raw, run_start, n - run_start)
+
+## Escape XML character data (`&`, `<`, `>`, and `\r`).
+## Note: unlike `Writer`, this helper performs byte escaping only and does not
+## reject forbidden XML control characters.
+pub fn escape_text(input: String) -> String:
+    raw := bytes.from_string_utf8(input)
+    if not needs_escape(raw, false):
+        return input
+    buf := bytes.buffer_with_capacity(raw.len() + 16)
+    defer buf.free()
+    escape_bytes_into(buf, raw, false)
+    return buf.string()
+
+## Escape an XML attribute value (`&`, `<`, `>`, `"`, `'`, `\t`, `\n`, `\r`).
+## Note: unlike `Writer`, this helper performs byte escaping only and does not
+## reject forbidden XML control characters.
+pub fn escape_attr(input: String) -> String:
+    raw := bytes.from_string_utf8(input)
+    if not needs_escape(raw, true):
+        return input
+    buf := bytes.buffer_with_capacity(raw.len() + 16)
+    defer buf.free()
+    escape_bytes_into(buf, raw, true)
+    return buf.string()
+
+# ===============================================================
+# Parser core (single-pass iterative byte scanner)
+# ===============================================================
+
+struct Parser:
+    data: Bytes
+    len: Int
+    pos: Int
+    opts: Options
+    node_count: Int
+    open_tags: List[String]
+    seen_root: Bool
+    closed_root: Bool
+
+fn new_parser(data: Bytes, start: Int, opts: Options) -> Parser:
+    return Parser(
+        data: data,
+        len: data.len(),
+        pos: start,
+        opts: opts,
+        node_count: 0,
+        open_tags: [],
+        seen_root: false,
+        closed_root: false,
+    )
+
+fn check_options(opts: Options) -> Bool!:
+    if opts.max_document_bytes < 1:
+        fail "xml: max_document_bytes must be positive"
+    if opts.max_nesting_depth < 1:
+        fail "xml: max_nesting_depth must be positive"
+    if opts.max_nodes < 1:
+        fail "xml: max_nodes must be positive"
+    if opts.max_attributes < 0:
+        fail "xml: max_attributes must be non-negative"
+    if opts.max_name_bytes < 1:
+        fail "xml: max_name_bytes must be positive"
+    if opts.max_text_bytes < 0:
+        fail "xml: max_text_bytes must be non-negative"
+    return true
+
+fn bytes_match_ascii(data: Bytes, pos: Int, needle: Bytes) -> Bool:
+    nlen := needle.len()
+    if pos + nlen > data.len():
+        return false
+    mut i := 0
+    while i < nlen:
+        if data[pos + i] != needle[i]:
+            return false
+        i += 1
+    return true
+
+fn attr_list_contains(attrs: List[Attr], name: String) -> Bool:
+    for a in attrs:
+        if a.name == name:
+            return true
+    return false
+
+# Delimited construct kinds for `Parser.scan_delimited`.
+DELIM_COMMENT := 1
+DELIM_CDATA := 2
+DELIM_PI := 3
+
+impl Parser:
+    fn bump_node() -> Bool!:
+        self.node_count += 1
+        if self.node_count > self.opts.max_nodes:
+            fail "xml: document exceeds maximum node count ({self.opts.max_nodes}) at {format_pos(self.data, self.pos)}"
+        return true
+
+    fn skip_ws():
+        while self.pos < self.len and is_xml_ws_byte(self.data[self.pos]):
+            self.pos += 1
+
+    fn read_name() -> String!:
+        start := self.pos
+        if start >= self.len:
+            fail "xml: expected name at {format_pos(self.data, start)}"
+        b0 := self.data[start]
+        if b0 < 128:
+            if not is_ascii_name_start(b0):
+                fail "xml: invalid name start character at {format_pos(self.data, start)}"
+            self.pos += 1
+        else:
+            first := decode_utf8_at(self.data, start)!
+            if not is_name_start_cp(first.cp):
+                fail "xml: invalid name start character at {format_pos(self.data, start)}"
+            self.pos += first.width
+        while self.pos < self.len:
+            b := self.data[self.pos]
+            if b < 128:
+                if not is_ascii_name_char(b):
+                    break
+                self.pos += 1
+            else:
+                ch := decode_utf8_at(self.data, self.pos)!
+                if not is_name_char_cp(ch.cp):
+                    break
+                self.pos += ch.width
+            if self.pos - start > self.opts.max_name_bytes:
+                fail "xml: name exceeds maximum length ({self.opts.max_name_bytes} bytes) at {format_pos(self.data, start)}"
+        if self.pos - start > self.opts.max_name_bytes:
+            fail "xml: name exceeds maximum length ({self.opts.max_name_bytes} bytes) at {format_pos(self.data, start)}"
+        return bytes.substring_utf8(self.data, start, self.pos)!
+
+    # Decode `&...;` starting at `&` into `buf`, advancing `self.pos` past `;`.
+    # Enforces XML 1.0 predefined entities + bounded numeric character refs.
+    fn decode_entity_into(buf: ByteBuffer) -> Bool!:
+        amp := self.pos
+        self.pos += 1
+        if self.pos >= self.len:
+            fail "xml: unterminated entity reference at {format_pos(self.data, amp)}"
+        if self.data[self.pos] == BYTE_HASH:
+            self.pos += 1
+            if self.pos >= self.len:
+                fail "xml: unterminated character reference at {format_pos(self.data, amp)}"
+            mut is_hex := false
+            if self.data[self.pos] == BYTE_LOWER_X:
+                is_hex = true
+                self.pos += 1
+            mut value := 0
+            mut digits := 0
+            mut sig_digits := 0
+            while self.pos < self.len and self.data[self.pos] != BYTE_SEMI:
+                c := self.data[self.pos]
+                mut d := -1
+                if c >= BYTE_ZERO and c <= BYTE_NINE:
+                    d = c - BYTE_ZERO
+                elif is_hex and c >= BYTE_UPPER_A and c <= BYTE_UPPER_F:
+                    d = c - BYTE_UPPER_A + 10
+                elif is_hex and c >= BYTE_LOWER_A and c <= BYTE_LOWER_F:
+                    d = c - BYTE_LOWER_A + 10
+                if d < 0:
+                    fail "xml: invalid character reference at {format_pos(self.data, amp)}"
+                digits += 1
+                if digits > 32:
+                    fail "xml: character reference too long at {format_pos(self.data, amp)}"
+                if d != 0 or sig_digits > 0:
+                    sig_digits += 1
+                    if sig_digits > 10:
+                        fail "xml: character reference out of range at {format_pos(self.data, amp)}"
+                    if is_hex:
+                        value = value * 16 + d
+                    else:
+                        value = value * 10 + d
+                self.pos += 1
+            if self.pos >= self.len or self.data[self.pos] != BYTE_SEMI or digits == 0:
+                fail "xml: unterminated character reference at {format_pos(self.data, amp)}"
+            self.pos += 1
+            if not is_valid_xml_char(value):
+                fail "xml: illegal XML character reference {value} at {format_pos(self.data, amp)}"
+            _w := write_utf8_cp(buf, value)!
+            return true
+        name_start := self.pos
+        while self.pos < self.len and self.data[self.pos] != BYTE_SEMI:
+            if self.pos - name_start > 16:
+                fail "xml: unknown or unterminated entity at {format_pos(self.data, amp)}"
+            self.pos += 1
+        if self.pos >= self.len or self.data[self.pos] != BYTE_SEMI:
+            fail "xml: unterminated entity reference at {format_pos(self.data, amp)}"
+        ename := bytes.substring_utf8(self.data, name_start, self.pos)!
+        self.pos += 1
+        if ename == "lt":
+            buf.write_byte(BYTE_LT)!
+            return true
+        if ename == "gt":
+            buf.write_byte(BYTE_GT)!
+            return true
+        if ename == "amp":
+            buf.write_byte(BYTE_AMP)!
+            return true
+        if ename == "apos":
+            buf.write_byte(BYTE_SQUOTE)!
+            return true
+        if ename == "quot":
+            buf.write_byte(BYTE_DQUOTE)!
+            return true
+        fail "xml: unknown entity '&{ename};' at {format_pos(self.data, amp)} (custom DTD entities are disabled)"
+
+    # Raw quoted literal for XML declaration attributes (XML 1.0 §2.8 forbids entity/char refs).
+    fn read_xml_decl_value() -> String!:
+        if self.pos >= self.len:
+            fail "xml: expected attribute value in XML declaration at {format_pos(self.data, self.pos)}"
+        quote := self.data[self.pos]
+        if quote != BYTE_DQUOTE and quote != BYTE_SQUOTE:
+            fail "xml: XML declaration value must be quoted at {format_pos(self.data, self.pos)}"
+        self.pos += 1
+        start := self.pos
+        while self.pos < self.len and self.data[self.pos] != quote:
+            b := self.data[self.pos]
+            if b < 0x20 or b >= 0x7F or b == BYTE_AMP or b == BYTE_LT:
+                fail "xml: invalid character in XML declaration value at {format_pos(self.data, self.pos)}"
+            if self.pos - start > 64:
+                fail "xml: XML declaration value is too long at {format_pos(self.data, start)}"
+            self.pos += 1
+        if self.pos >= self.len or self.data[self.pos] != quote:
+            fail "xml: unterminated XML declaration value at {format_pos(self.data, start)}"
+        val := bytes.substring_utf8(self.data, start, self.pos)!
+        self.pos += 1
+        return val
+
+    # Parse an attribute value starting at opening quote (`"` or `'`).
+    # Normalizes literal whitespace (\t, \n, \r, \r\n -> space) per XML 1.0 §3.3.3.
+    fn read_attr_value() -> String!:
+        if self.pos >= self.len:
+            fail "xml: expected attribute value at {format_pos(self.data, self.pos)}"
+        quote := self.data[self.pos]
+        if quote != BYTE_DQUOTE and quote != BYTE_SQUOTE:
+            fail "xml: attribute value must be quoted at {format_pos(self.data, self.pos)}"
+        self.pos += 1
+        start := self.pos
+        mut scan := start
+        mut fast := true
+        while scan < self.len:
+            b := self.data[scan]
+            if b == quote:
+                break
+            if b < 128:
+                if b == BYTE_LT:
+                    fail "xml: '<' is not allowed inside attribute value at {format_pos(self.data, scan)}"
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} in attribute at {format_pos(self.data, scan)}"
+                if b == BYTE_AMP or b == BYTE_TAB or b == BYTE_LF or b == BYTE_CR:
+                    fast = false
+                    break
+                scan += 1
+            else:
+                scan += validate_non_ascii_xml_at(self.data, scan, "attribute")!
+            if scan - start > self.opts.max_text_bytes:
+                fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        if fast:
+            if scan >= self.len or self.data[scan] != quote:
+                fail "xml: unterminated attribute value at {format_pos(self.data, start)}"
+            self.pos = scan + 1
+            return bytes.substring_utf8(self.data, start, scan)!
+
+        # Slow path: copy already-validated prefix [start..scan) and continue from `scan`.
+        prefix_len := scan - start
+        buf := bytes.buffer_with_capacity(prefix_len + 64)
+        defer buf.free()
+        if prefix_len > 0:
+            buf.write_range(self.data, start, prefix_len)
+        self.pos = scan
+        mut run_start := scan
+        while self.pos < self.len:
+            b := self.data[self.pos]
+            if b == quote:
+                if self.pos > run_start:
+                    buf.write_range(self.data, run_start, self.pos - run_start)
+                if buf.len() > self.opts.max_text_bytes:
+                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                self.pos += 1
+                return buf.string()
+            if b == BYTE_LT:
+                fail "xml: '<' is not allowed inside attribute value at {format_pos(self.data, self.pos)}"
+            if b == BYTE_AMP:
+                if self.pos > run_start:
+                    buf.write_range(self.data, run_start, self.pos - run_start)
+                self.decode_entity_into(buf)!
+                if buf.len() > self.opts.max_text_bytes:
+                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                run_start = self.pos
+            elif b == BYTE_TAB or b == BYTE_LF or b == BYTE_CR:
+                if self.pos > run_start:
+                    buf.write_range(self.data, run_start, self.pos - run_start)
+                buf.write_byte(BYTE_SPACE)!
+                if b == BYTE_CR and self.pos + 1 < self.len and self.data[self.pos + 1] == BYTE_LF:
+                    self.pos += 2
+                else:
+                    self.pos += 1
+                if buf.len() > self.opts.max_text_bytes:
+                    fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                run_start = self.pos
+            elif b < 128:
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} in attribute at {format_pos(self.data, self.pos)}"
+                self.pos += 1
+            else:
+                self.pos += validate_non_ascii_xml_at(self.data, self.pos, "attribute")!
+            if buf.len() + (self.pos - run_start) > self.opts.max_text_bytes:
+                fail "xml: attribute value exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        fail "xml: unterminated attribute value at {format_pos(self.data, start)}"
+
+    # Read character data until the next `<` or EOF, rejecting `]]>` per XML 1.0 §2.4.
+    # Applies `trim_text` and `drop_blank_text` on the fast path before allocating a String.
+    fn read_text() -> String?!:
+        start := self.pos
+        mut scan := start
+        mut fast := true
+        while scan < self.len:
+            b := self.data[scan]
+            if b == BYTE_LT:
+                break
+            if b < 128:
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} in text at {format_pos(self.data, scan)}"
+                if b == BYTE_AMP or b == BYTE_CR:
+                    fast = false
+                    break
+                if b == BYTE_RBRACKET and scan + 2 < self.len and self.data[scan + 1] == BYTE_RBRACKET and self.data[scan + 2] == BYTE_GT:
+                    fail "xml: ']]>' is not allowed in character data at {format_pos(self.data, scan)}"
+                scan += 1
+            else:
+                scan += validate_non_ascii_xml_at(self.data, scan, "text")!
+            if scan - start > self.opts.max_text_bytes:
+                fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        if fast:
+            self.pos = scan
+            mut lo := start
+            mut hi := scan
+            if self.opts.trim_text:
+                bounds := trim_slice_bounds(self.data, lo, hi)
+                lo = bounds.0
+                hi = bounds.1
+                if lo == hi:
+                    return none
+            elif self.opts.drop_blank_text and slice_is_blank_ws(self.data, lo, hi):
+                return none
+            return bytes.substring_utf8(self.data, lo, hi)!
+
+        # Slow path: copy validated prefix [start..scan) and resume at `scan`.
+        prefix_len := scan - start
+        buf := bytes.buffer_with_capacity(prefix_len + 64)
+        defer buf.free()
+        if prefix_len > 0:
+            buf.write_range(self.data, start, prefix_len)
+        self.pos = scan
+        mut run_start := scan
+        while self.pos < self.len:
+            b := self.data[self.pos]
+            if b == BYTE_LT:
+                break
+            if b == BYTE_AMP:
+                if self.pos > run_start:
+                    buf.write_range(self.data, run_start, self.pos - run_start)
+                self.decode_entity_into(buf)!
+                if buf.len() > self.opts.max_text_bytes:
+                    fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                run_start = self.pos
+            elif b == BYTE_CR:
+                if self.pos > run_start:
+                    buf.write_range(self.data, run_start, self.pos - run_start)
+                buf.write_byte(BYTE_LF)!
+                if self.pos + 1 < self.len and self.data[self.pos + 1] == BYTE_LF:
+                    self.pos += 2
+                else:
+                    self.pos += 1
+                if buf.len() > self.opts.max_text_bytes:
+                    fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+                run_start = self.pos
+            elif b < 128:
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} in text at {format_pos(self.data, self.pos)}"
+                if b == BYTE_RBRACKET and self.pos + 2 < self.len and self.data[self.pos + 1] == BYTE_RBRACKET and self.data[self.pos + 2] == BYTE_GT:
+                    fail "xml: ']]>' is not allowed in character data at {format_pos(self.data, self.pos)}"
+                self.pos += 1
+            else:
+                self.pos += validate_non_ascii_xml_at(self.data, self.pos, "text")!
+            if buf.len() + (self.pos - run_start) > self.opts.max_text_bytes:
+                fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        if self.pos > run_start:
+            buf.write_range(self.data, run_start, self.pos - run_start)
+        if buf.len() > self.opts.max_text_bytes:
+            fail "xml: text node exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        decoded := buf.bytes()
+        mut lo := 0
+        mut hi := decoded.len()
+        if self.opts.trim_text:
+            bounds := trim_slice_bounds(decoded, lo, hi)
+            lo = bounds.0
+            hi = bounds.1
+            if lo == hi:
+                return none
+            return bytes.substring_utf8(decoded, lo, hi)!
+        if self.opts.drop_blank_text and slice_is_blank_ws(decoded, lo, hi):
+            return none
+        return buf.string()
+
+    # Unified bounded scanner for Comment (`-->`), CDATA (`]]>`), and PI (`?>`).
+    # Validates UTF-8, forbidden chars, and `max_text_bytes`. When `keep == false`,
+    # performs zero heap allocations. When `keep == true` and no `\r` is present,
+    # extracts a direct UTF-8 substring without allocating a ByteBuffer.
+    fn scan_delimited(kind: Int, keep: Bool) -> String!:
+        start := self.pos
+        label := if kind == DELIM_COMMENT: "comment" elif kind == DELIM_CDATA: "CDATA" else: "PI"
+        mut scan := start
+        mut out_len := 0
+        mut saw_cr := false
+        while scan < self.len:
+            b := self.data[scan]
+            if kind == DELIM_COMMENT and b == BYTE_DASH and scan + 1 < self.len and self.data[scan + 1] == BYTE_DASH:
+                if scan + 2 < self.len and self.data[scan + 2] == BYTE_GT:
+                    end_pos := scan
+                    self.pos = scan + 3
+                    if not keep:
+                        return ""
+                    if not saw_cr:
+                        return bytes.substring_utf8(self.data, start, end_pos)!
+                    return self.copy_cr_normalized(start, end_pos)!
+                fail "xml: '--' is not allowed inside XML comment at {format_pos(self.data, scan)}"
+            if kind == DELIM_CDATA and b == BYTE_RBRACKET and scan + 2 < self.len and self.data[scan + 1] == BYTE_RBRACKET and self.data[scan + 2] == BYTE_GT:
+                end_pos := scan
+                self.pos = scan + 3
+                if not keep:
+                    return ""
+                if not saw_cr:
+                    return bytes.substring_utf8(self.data, start, end_pos)!
+                return self.copy_cr_normalized(start, end_pos)!
+            if kind == DELIM_PI and b == BYTE_QUEST and scan + 1 < self.len and self.data[scan + 1] == BYTE_GT:
+                end_pos := scan
+                self.pos = scan + 2
+                if not keep:
+                    return ""
+                if not saw_cr:
+                    return bytes.substring_utf8(self.data, start, end_pos)!
+                return self.copy_cr_normalized(start, end_pos)!
+            if b == BYTE_CR:
+                saw_cr = true
+                out_len += 1
+                if scan + 1 < self.len and self.data[scan + 1] == BYTE_LF:
+                    scan += 2
+                else:
+                    scan += 1
+            elif b < 128:
+                if is_ascii_forbidden(b):
+                    fail "xml: forbidden control character {b} in {label} at {format_pos(self.data, scan)}"
+                out_len += 1
+                scan += 1
+            else:
+                w := validate_non_ascii_xml_at(self.data, scan, label)!
+                out_len += w
+                scan += w
+            if out_len > self.opts.max_text_bytes:
+                fail "xml: {label} exceeds maximum length ({self.opts.max_text_bytes} bytes) at {format_pos(self.data, start)}"
+        fail "xml: unterminated {label} starting at {format_pos(self.data, start)}"
+
+    fn copy_cr_normalized(start: Int, end_pos: Int) -> String!:
+        buf := bytes.buffer_with_capacity(end_pos - start)
+        defer buf.free()
+        mut run_start := start
+        mut i := start
+        while i < end_pos:
+            if self.data[i] == BYTE_CR:
+                if i > run_start:
+                    buf.write_range(self.data, run_start, i - run_start)
+                buf.write_byte(BYTE_LF)!
+                if i + 1 < end_pos and self.data[i + 1] == BYTE_LF:
+                    i += 2
+                else:
+                    i += 1
+                run_start = i
+            else:
+                i += 1
+        if end_pos > run_start:
+            buf.write_range(self.data, run_start, end_pos - run_start)
+        return buf.string()
+
+    # Parse `<?xml ...?>` at document start with `self.pos` right after `<?xml`.
+    fn read_xml_decl() -> Event!:
+        mut version := ""
+        mut encoding := ""
+        mut standalone := ""
+        mut stage := 0
+        mut saw_ws := false
+        while self.pos < self.len:
+            ws_before := self.pos
+            self.skip_ws()
+            if self.pos > ws_before:
+                saw_ws = true
+            if self.pos + 1 < self.len and self.data[self.pos] == BYTE_QUEST and self.data[self.pos + 1] == BYTE_GT:
+                self.pos += 2
+                if version.len() == 0:
+                    fail "xml: XML declaration is missing required 'version' attribute"
+                return Event.Decl(version, encoding, standalone)
+            if not saw_ws:
+                fail "xml: expected whitespace in XML declaration at {format_pos(self.data, self.pos)}"
+            saw_ws = false
+            key := self.read_name()!
+            self.skip_ws()
+            if self.pos >= self.len or self.data[self.pos] != BYTE_EQ:
+                fail "xml: expected '=' in XML declaration at {format_pos(self.data, self.pos)}"
+            self.pos += 1
+            self.skip_ws()
+            val := self.read_xml_decl_value()!
+            if key == "version":
+                if stage != 0:
+                    fail "xml: 'version' must be the first attribute in XML declaration"
+                if val != "1.0":
+                    fail "xml: unsupported XML version '{val}' (only 1.0 is supported)"
+                version = val
+                stage = 1
+            elif key == "encoding":
+                if stage != 1:
+                    fail "xml: 'encoding' is out of order in XML declaration"
+                if not is_supported_encoding(val):
+                    fail "xml: unsupported XML encoding '{val}' (only UTF-8 / ASCII is supported)"
+                encoding = val
+                stage = 2
+            elif key == "standalone":
+                if stage < 1 or stage > 2:
+                    fail "xml: 'standalone' is out of order in XML declaration"
+                if val != "yes" and val != "no":
+                    fail "xml: invalid standalone value '{val}' (expected 'yes' or 'no')"
+                standalone = val
+                stage = 3
+            else:
+                fail "xml: unexpected attribute '{key}' in XML declaration"
+        fail "xml: unterminated XML declaration"
+
+    # Parse `<?target data?>` with `self.pos` positioned right after `<?`.
+    fn read_pi(allow_xml_decl: Bool) -> Event!:
+        start := self.pos
+        target := self.read_name()!
+        if is_xml_target_ascii(target):
+            if allow_xml_decl and target == "xml":
+                return self.read_xml_decl()!
+            if target == "xml":
+                fail "xml: XML declaration is only allowed at the very start of the document at {format_pos(self.data, start)}"
+            fail "xml: reserved processing instruction target '<?{target}' at {format_pos(self.data, start)}"
+        if self.pos + 1 < self.len and self.data[self.pos] == BYTE_QUEST and self.data[self.pos + 1] == BYTE_GT:
+            self.pos += 2
+            return Event.PI(target, "")
+        if self.pos >= self.len or not is_xml_ws_byte(self.data[self.pos]):
+            fail "xml: expected whitespace or '?>' after PI target '{target}' at {format_pos(self.data, self.pos)}"
+        self.skip_ws()
+        data := self.scan_delimited(DELIM_PI, self.opts.preserve_pi)!
+        return Event.PI(target, data)
+
+    # Parse `<name attr="val" ...>` or `<name .../>` with `self.pos` right after `<`.
+    fn read_start_tag() -> Event!:
+        tag_pos := self.pos
+        if self.closed_root:
+            fail "xml: multiple root elements are not allowed at {format_pos(self.data, tag_pos)}"
+        if self.open_tags.len() >= self.opts.max_nesting_depth:
+            fail "xml: element nesting exceeds maximum depth ({self.opts.max_nesting_depth}) at {format_pos(self.data, tag_pos)}"
+        name := self.read_name()!
+        # Fast path for the common 0-attribute element (`<tag>` or `<tag/>`).
+        if self.pos < self.len:
+            b0 := self.data[self.pos]
+            if b0 == BYTE_GT:
+                self.pos += 1
+                self.seen_root = true
+                self.open_tags.push(name)
+                return Event.Start(name, [])
+            if b0 == BYTE_SLASH and self.pos + 1 < self.len and self.data[self.pos + 1] == BYTE_GT:
+                self.pos += 2
+                if self.open_tags.len() == 0:
+                    self.seen_root = true
+                    self.closed_root = true
+                return Event.Empty(name, [])
+
+        mut attrs: List[Attr] := []
+        mut seen_names: Set[String] := {}
+        mut using_set := false
+        while self.pos < self.len:
+            ws_before := self.pos
+            self.skip_ws()
+            if self.pos >= self.len:
+                fail "xml: unterminated start tag '<{name}' at {format_pos(self.data, tag_pos)}"
+            b := self.data[self.pos]
+            if b == BYTE_GT:
+                self.pos += 1
+                self.seen_root = true
+                self.open_tags.push(name)
+                return Event.Start(name, attrs)
+            if b == BYTE_SLASH:
+                if self.pos + 1 >= self.len or self.data[self.pos + 1] != BYTE_GT:
+                    fail "xml: expected '>' after '/' in empty tag '<{name}' at {format_pos(self.data, self.pos)}"
+                self.pos += 2
+                if self.open_tags.len() == 0:
+                    self.seen_root = true
+                    self.closed_root = true
+                return Event.Empty(name, attrs)
+            if self.pos == ws_before:
+                fail "xml: expected whitespace before attribute in '<{name}' at {format_pos(self.data, self.pos)}"
+            if attrs.len() >= self.opts.max_attributes:
+                fail "xml: element '<{name}>' exceeds maximum attribute count ({self.opts.max_attributes}) at {format_pos(self.data, self.pos)}"
+            aname := self.read_name()!
+            if using_set:
+                if seen_names.contains(aname):
+                    fail "xml: duplicate attribute '{aname}' on element '<{name}>' at {format_pos(self.data, self.pos)}"
+                seen_names.add(aname)
+            else:
+                if attr_list_contains(attrs, aname):
+                    fail "xml: duplicate attribute '{aname}' on element '<{name}>' at {format_pos(self.data, self.pos)}"
+                if attrs.len() + 1 >= ATTR_SET_THRESHOLD:
+                    for existing in attrs:
+                        seen_names.add(existing.name)
+                    seen_names.add(aname)
+                    using_set = true
+            self.skip_ws()
+            if self.pos >= self.len or self.data[self.pos] != BYTE_EQ:
+                fail "xml: expected '=' after attribute '{aname}' at {format_pos(self.data, self.pos)}"
+            self.pos += 1
+            self.skip_ws()
+            aval := self.read_attr_value()!
+            attrs.push(Attr(name: aname, value: aval))
+        fail "xml: unterminated start tag '<{name}' at {format_pos(self.data, tag_pos)}"
+
+    # Parse `</name>` with `self.pos` right after `</`.
+    fn read_end_tag() -> Event!:
+        tag_pos := self.pos
+        name := self.read_name()!
+        self.skip_ws()
+        if self.pos >= self.len or self.data[self.pos] != BYTE_GT:
+            fail "xml: expected '>' to close '</{name}' at {format_pos(self.data, self.pos)}"
+        self.pos += 1
+        if self.open_tags.len() == 0:
+            fail "xml: unexpected closing tag '</{name}>' with no matching open element at {format_pos(self.data, tag_pos)}"
+        expected := self.open_tags[self.open_tags.len() - 1]
+        self.open_tags.pop()
+        if expected != name:
+            fail "xml: mismatched closing tag '</{name}>', expected '</{expected}>' at {format_pos(self.data, tag_pos)}"
+        if self.open_tags.len() == 0:
+            self.closed_root = true
+        return Event.End(name)
+
+fn prepare_bytes(raw: Bytes, opts: Options) -> Int!:
+    check_options(opts)!
+    if raw.len() > opts.max_document_bytes:
+        fail "xml: document size {raw.len()} exceeds maximum ({opts.max_document_bytes} bytes)"
+    if raw.len() >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF:
+        return 3
+    return 0
+
+## Stream XML events from UTF-8 `Bytes` to `on_event` without building a DOM.
+## Stops early when `on_event` returns `false` (remaining unparsed bytes are not validated).
+## Returns the number of events delivered.
+pub fn each_event_bytes(input: Bytes, opts: Options, on_event: fn(Event) -> Bool!) -> Int!:
+    start := prepare_bytes(input, opts)!
+    mut p := new_parser(input, start, opts)
+    mut delivered := 0
+    mut at_doc_start := true
+    while p.pos < p.len:
+        if p.data[p.pos] == BYTE_LT:
+            is_first := at_doc_start
+            at_doc_start = false
+            if p.pos + 1 >= p.len:
+                fail "xml: unexpected '<' at end of input at {format_pos(p.data, p.pos)}"
+            next_b := p.data[p.pos + 1]
+            if next_b == BYTE_SLASH:
+                p.pos += 2
+                p.bump_node()!
+                ev := p.read_end_tag()!
+                delivered += 1
+                if not on_event(ev)!:
+                    return delivered
+            elif next_b == BYTE_QUEST:
+                p.pos += 2
+                p.bump_node()!
+                ev := p.read_pi(is_first)!
+                match ev:
+                    Event.Decl(_, _, _) =>
+                        delivered += 1
+                        if not on_event(ev)!:
+                            return delivered
+                    _ =>
+                        if opts.preserve_pi:
+                            delivered += 1
+                            if not on_event(ev)!:
+                                return delivered
+            elif next_b == BYTE_BANG:
+                if p.pos + 3 < p.len and p.data[p.pos + 2] == BYTE_DASH and p.data[p.pos + 3] == BYTE_DASH:
+                    p.pos += 4
+                    p.bump_node()!
+                    body := p.scan_delimited(DELIM_COMMENT, opts.preserve_comments)!
+                    if opts.preserve_comments:
+                        delivered += 1
+                        if not on_event(Event.Comment(body))!:
+                            return delivered
+                elif bytes_match_ascii(p.data, p.pos + 2, CDATA_PREFIX):
+                    if p.open_tags.len() == 0:
+                        fail "xml: CDATA section is not allowed outside root element at {format_pos(p.data, p.pos)}"
+                    p.pos += 9
+                    p.bump_node()!
+                    body := p.scan_delimited(DELIM_CDATA, true)!
+                    delivered += 1
+                    if not on_event(Event.CData(body))!:
+                        return delivered
+                elif bytes_match_ascii(p.data, p.pos + 2, DOCTYPE_PREFIX):
+                    fail "xml: DOCTYPE / DTD declarations are refused for security (XXE prevention) at {format_pos(p.data, p.pos)}"
+                elif bytes_match_ascii(p.data, p.pos + 2, ENTITY_PREFIX):
+                    fail "xml: ENTITY declarations are refused for security (XXE prevention) at {format_pos(p.data, p.pos)}"
+                else:
+                    fail "xml: DTD/markup declarations ('<!...') are refused for security at {format_pos(p.data, p.pos)}"
+            else:
+                p.pos += 1
+                p.bump_node()!
+                ev := p.read_start_tag()!
+                delivered += 1
+                if not on_event(ev)!:
+                    return delivered
+        else:
+            at_doc_start = false
+            if p.open_tags.len() == 0:
+                bad_pos := p.pos
+                p.skip_ws()
+                if p.pos == bad_pos:
+                    fail "xml: unexpected character data outside root element at {format_pos(p.data, bad_pos)}"
+            else:
+                maybe_text := p.read_text()!
+                if let emit_text = maybe_text:
+                    p.bump_node()!
+                    delivered += 1
+                    if not on_event(Event.Text(emit_text))!:
+                        return delivered
+    if p.open_tags.len() > 0:
+        unclosed := p.open_tags[p.open_tags.len() - 1]
+        fail "xml: unclosed element '<{unclosed}>' at end of input"
+    if not p.seen_root:
+        fail "xml: document has no root element"
+    return delivered
+
+## Stream XML events to `on_event` without building a DOM.
+## Stops early when `on_event` returns `false` (remaining unparsed text is not validated).
+## Returns the number of events delivered.
+pub fn each_event(input: String, opts: Options, on_event: fn(Event) -> Bool!) -> Int!:
+    return each_event_bytes(bytes.from_string_utf8(input), opts, on_event)!
+
+## Parse `input` into a list of streaming `Event` values using default options.
+pub fn parse_events(input: String) -> List[Event]!:
+    return parse_events_with(input, options())!
+
+## Parse `input` into a list of streaming `Event` values using custom `opts`.
+pub fn parse_events_with(input: String, opts: Options) -> List[Event]!:
+    mut events: List[Event] := []
+    _count := each_event(input, opts, fn(ev: Event) -> Bool!:
+        events.push(ev)
+        return true
+    )!
+    return events
+
+fn build_document_from_bytes(input: Bytes, opts: Options) -> Document!:
+    mut decl_info: List[String] := ["", "", ""]
+    mut stack: List[Element] := []
+    mut roots: List[Element] := []
+    _count := each_event_bytes(input, opts, fn(ev: Event) -> Bool!:
+        match ev:
+            Event.Decl(v, enc, sa) =>
+                decl_info[0] = v
+                decl_info[1] = enc
+                decl_info[2] = sa
+            Event.Start(name, attrs) =>
+                stack.push(Element(name: name, attrs: attrs, children: []))
+            Event.Empty(name, attrs) =>
+                elem := Element(name: name, attrs: attrs, children: [])
+                if stack.len() == 0:
+                    roots.push(elem)
+                else:
+                    stack[stack.len() - 1].children.push(Node.Element(elem))
+            Event.End(_) =>
+                if let done = stack.pop():
+                    if stack.len() == 0:
+                        roots.push(done)
+                    else:
+                        stack[stack.len() - 1].children.push(Node.Element(done))
+            Event.Text(s) =>
+                if stack.len() > 0:
+                    stack[stack.len() - 1].children.push(Node.Text(s))
+            Event.CData(s) =>
+                if stack.len() > 0:
+                    stack[stack.len() - 1].children.push(Node.CData(s))
+            Event.Comment(s) =>
+                if stack.len() > 0:
+                    stack[stack.len() - 1].children.push(Node.Comment(s))
+            Event.PI(t, d) =>
+                if stack.len() > 0:
+                    stack[stack.len() - 1].children.push(Node.PI(t, d))
+        return true
+    )!
+    if roots.len() != 1:
+        fail "xml: document must contain exactly one root element"
+    return Document(version: decl_info[0], encoding: decl_info[1], standalone: decl_info[2], root: roots[0])
+
+## Parse `input` into a `Document` using custom `opts`.
+pub fn parse_with(input: String, opts: Options) -> Document!:
+    return build_document_from_bytes(bytes.from_string_utf8(input), opts)!
+
+## Parse `input` into a `Document` using safe default options.
+pub fn parse(input: String) -> Document!:
+    return parse_with(input, options())!
+
+## Parse UTF-8 `Bytes` into a `Document` using custom `opts` (single-pass, zero intermediate String copy).
+pub fn parse_bytes_with(input: Bytes, opts: Options) -> Document!:
+    return build_document_from_bytes(input, opts)!
+
+## Parse UTF-8 `Bytes` into a `Document` using safe default options.
+pub fn parse_bytes(input: Bytes) -> Document!:
+    return parse_bytes_with(input, options())!
+
+## Parse `input` and return its root `Element`.
+pub fn parse_element(input: String) -> Element!:
+    doc := parse(input)!
+    return doc.root
+
+# ===============================================================
+# Element & Document navigation and construction helpers
+# ===============================================================
+
+fn split_local(name: String) -> String:
+    colon := name.index_of(":")
+    if colon < 0:
+        return name
+    return name.substring(colon + 1, name.len())
+
+fn split_prefix(name: String) -> String:
+    colon := name.index_of(":")
+    if colon < 0:
+        return ""
+    return name.substring(0, colon)
+
+fn local_name_eq(name: String, local: String) -> Bool:
+    colon := name.index_of(":")
+    if colon < 0:
+        return name == local
+    return name.len() - (colon + 1) == local.len() and name.ends_with(local)
+
+fn split_path_segments(path: String) -> List[String]:
+    if path.len() == 0:
+        return []
+    mut segs: List[String] := []
+    for seg in path.split("/"):
+        if seg.len() > 0:
+            segs.push(seg)
+    return segs
+
+fn find_all_by_segments(root: Element, path: String, use_local: Bool) -> List[Element]:
+    segs := split_path_segments(path)
+    if segs.len() == 0:
+        return []
+    mut frontier: List[Element] := [root]
+    for seg in segs:
+        mut next_frontier: List[Element] := []
+        for elem in frontier:
+            for node in elem.children:
+                match node:
+                    Node.Element(ch) =>
+                        matches := if use_local: local_name_eq(ch.name, seg) else: ch.name == seg
+                        if matches:
+                            next_frontier.push(ch)
+                    _ =>
+                        continue
+        frontier = next_frontier
+        if frontier.len() == 0:
+            return []
+    return frontier
+
+struct FindFrame:
+    elem: Element
+    depth: Int
+    child_idx: Int
+
+# Depth-first first-match search stopping as soon as one matching element is found.
+fn find_first_by_segments(root: Element, path: String, use_local: Bool) -> Element?:
+    segs := split_path_segments(path)
+    if segs.len() == 0:
+        return none
+    mut stack: List[FindFrame] := [FindFrame(elem: root, depth: 0, child_idx: 0)]
+    while stack.len() > 0:
+        top := stack.len() - 1
+        cur_elem := stack[top].elem
+        cur_depth := stack[top].depth
+        idx := stack[top].child_idx
+        if idx >= cur_elem.children.len():
+            stack.pop()
+            continue
+        stack[top].child_idx = idx + 1
+        node := cur_elem.children[idx]
+        match node:
+            Node.Element(ch) =>
+                seg := segs[cur_depth]
+                matches := if use_local: local_name_eq(ch.name, seg) else: ch.name == seg
+                if matches:
+                    if cur_depth + 1 == segs.len():
+                        return ch
+                    stack.push(FindFrame(elem: ch, depth: cur_depth + 1, child_idx: 0))
+            _ =>
+                continue
+    return none
+
+struct TextFrame:
+    node: Node
+    depth: Int
+
+impl Element:
+    ## Return the name after any namespace prefix (`"s3:Key"` -> `"Key"`).
+    fn local_name() -> String:
+        return split_local(self.name)
+
+    ## Return the namespace prefix before `:` (`"s3:Key"` -> `"s3"`), or `""`.
+    fn prefix() -> String:
+        return split_prefix(self.name)
+
+    ## Look up an attribute value by exact name.
+    fn attr(name: String) -> String?:
+        for a in self.attrs:
+            if a.name == name:
+                return a.value
+        return none
+
+    ## Look up an attribute value by exact name, or return `fallback`.
+    fn attr_or(name: String, fallback: String) -> String:
+        if let v = self.attr(name):
+            return v
+        return fallback
+
+    ## Return true if this element has an attribute named `name`.
+    fn has_attr(name: String) -> Bool:
+        return self.attr(name) != none
+
+    ## Return the concatenated text of all descendant `Text` and `CData` nodes (iterative).
+    fn text() -> String:
+        if self.children.len() == 0:
+            return ""
+        if self.children.len() == 1:
+            match self.children[0]:
+                Node.Text(s) => return s
+                Node.CData(s) => return s
+                Node.Comment(_) => return ""
+                Node.PI(_, _) => return ""
+                Node.Element(_) =>
+                    # fall through to iterative traversal
+                    _ignore := 0
+        buf := bytes.buffer()
+        defer buf.free()
+        mut stack: List[TextFrame] := []
+        mut i := self.children.len() - 1
+        while i >= 0:
+            stack.push(TextFrame(node: self.children[i], depth: 1))
+            i -= 1
+        while stack.len() > 0:
+            if let frame = stack.pop():
+                match frame.node:
+                    Node.Text(s) =>
+                        buf.write_string_utf8(s) catch 0
+                    Node.CData(s) =>
+                        buf.write_string_utf8(s) catch 0
+                    Node.Element(ch) =>
+                        if frame.depth < MAX_TRAVERSAL_DEPTH:
+                            mut j := ch.children.len() - 1
+                            while j >= 0:
+                                stack.push(TextFrame(node: ch.children[j], depth: frame.depth + 1))
+                                j -= 1
+                    _ =>
+                        continue
+        return buf.string()
+
+    ## Return the concatenated text of direct `Text` and `CData` children only.
+    fn direct_text() -> String:
+        if self.children.len() == 0:
+            return ""
+        if self.children.len() == 1:
+            match self.children[0]:
+                Node.Text(s) => return s
+                Node.CData(s) => return s
+                _ => return ""
+        buf := bytes.buffer()
+        defer buf.free()
+        for node in self.children:
+            match node:
+                Node.Text(s) =>
+                    buf.write_string_utf8(s) catch 0
+                Node.CData(s) =>
+                    buf.write_string_utf8(s) catch 0
+                _ =>
+                    continue
+        return buf.string()
+
+    ## Return all direct child elements.
+    fn elements() -> List[Element]:
+        mut out: List[Element] := []
+        for node in self.children:
+            match node:
+                Node.Element(ch) =>
+                    out.push(ch)
+                _ =>
+                    continue
+        return out
+
+    ## Return the first direct child element with exact name `name`.
+    fn child(name: String) -> Element?:
+        for node in self.children:
+            match node:
+                Node.Element(ch) =>
+                    if ch.name == name:
+                        return ch
+                _ =>
+                    continue
+        return none
+
+    ## Return the first direct child element whose `local_name()` equals `local`.
+    fn child_local(local: String) -> Element?:
+        for node in self.children:
+            match node:
+                Node.Element(ch) =>
+                    if local_name_eq(ch.name, local):
+                        return ch
+                _ =>
+                    continue
+        return none
+
+    ## Return all direct child elements with exact name `name`.
+    fn children_named(name: String) -> List[Element]:
+        mut out: List[Element] := []
+        for node in self.children:
+            match node:
+                Node.Element(ch) =>
+                    if ch.name == name:
+                        out.push(ch)
+                _ =>
+                    continue
+        return out
+
+    ## Return all direct child elements whose `local_name()` equals `local`.
+    fn children_local(local: String) -> List[Element]:
+        mut out: List[Element] := []
+        for node in self.children:
+            match node:
+                Node.Element(ch) =>
+                    if local_name_eq(ch.name, local):
+                        out.push(ch)
+                _ =>
+                    continue
+        return out
+
+    ## Return the text of the first direct child element named `name`.
+    fn child_text(name: String) -> String?:
+        if let ch = self.child(name):
+            return ch.text()
+        return none
+
+    ## Return the text of the first direct child element named `name`, or `fallback`.
+    fn child_text_or(name: String, fallback: String) -> String:
+        if let ch = self.child(name):
+            return ch.text()
+        return fallback
+
+    ## Return the text of the first direct child element whose `local_name()` equals `local`.
+    fn child_local_text(local: String) -> String?:
+        if let ch = self.child_local(local):
+            return ch.text()
+        return none
+
+    ## Return the text of the first direct child element matching `local`, or `fallback`.
+    fn child_local_text_or(local: String, fallback: String) -> String:
+        if let ch = self.child_local(local):
+            return ch.text()
+        return fallback
+
+    ## Find the first descendant element at a slash-separated exact-name path (e.g. `"Contents/Key"`).
+    fn find(path: String) -> Element?:
+        return find_first_by_segments(self, path, false)
+
+    ## Find all descendant elements matching a slash-separated exact-name path.
+    fn find_all(path: String) -> List[Element]:
+        return find_all_by_segments(self, path, false)
+
+    ## Find the first descendant element at a slash-separated local-name path.
+    fn find_local(path: String) -> Element?:
+        return find_first_by_segments(self, path, true)
+
+    ## Find all descendant elements matching a slash-separated local-name path.
+    fn find_all_local(path: String) -> List[Element]:
+        return find_all_by_segments(self, path, true)
+
+    ## Mutate this element in place to set attribute `name` (O(1) append when new; avoids O(N^2) copies).
+    fn add_attr(name: String, value: String):
+        mut i := 0
+        while i < self.attrs.len():
+            if self.attrs[i].name == name:
+                self.attrs[i] = Attr(name: name, value: value)
+                return
+            i += 1
+        self.attrs.push(Attr(name: name, value: value))
+
+    ## Mutate this element in place to append a child `Node` (O(1)).
+    fn add_node(node: Node):
+        self.children.push(node)
+
+    ## Mutate this element in place to append a child `Element` (O(1)).
+    fn add_child(child: Element):
+        self.children.push(Node.Element(child))
+
+    ## Mutate this element in place to append a `Text` node (O(1)).
+    fn add_text(body: String):
+        self.children.push(Node.Text(body))
+
+    ## Mutate this element in place to append a `CData` node (O(1)).
+    fn add_cdata(body: String):
+        self.children.push(Node.CData(body))
+
+    ## Mutate this element in place to append a `Comment` node (O(1)).
+    fn add_comment(body: String):
+        self.children.push(Node.Comment(body))
+
+    ## Return a copy of this element with attribute `name` set (updating if present).
+    ## For building large trees, prefer `add_*` or `Writer`.
+    fn with_attr(name: String, value: String) -> Element:
+        mut next_attrs: List[Attr] := []
+        mut replaced := false
+        for a in self.attrs:
+            if a.name == name:
+                next_attrs.push(Attr(name: name, value: value))
+                replaced = true
+            else:
+                next_attrs.push(a)
+        if not replaced:
+            next_attrs.push(Attr(name: name, value: value))
+        return Element(name: self.name, attrs: next_attrs, children: self.children.copy())
+
+    ## Return a copy of this element with an appended `Node`.
+    fn with_node(node: Node) -> Element:
+        mut next_children := self.children.copy()
+        next_children.push(node)
+        return Element(name: self.name, attrs: self.attrs.copy(), children: next_children)
+
+    ## Return a copy of this element with an appended child `Element`.
+    fn with_child(child: Element) -> Element:
+        return self.with_node(Node.Element(child))
+
+    ## Return a copy of this element with an appended `Text` node.
+    fn with_text(body: String) -> Element:
+        return self.with_node(Node.Text(body))
+
+    ## Return a copy of this element with an appended `CData` node.
+    fn with_cdata(body: String) -> Element:
+        return self.with_node(Node.CData(body))
+
+    ## Return a copy of this element with an appended `Comment` node.
+    fn with_comment(body: String) -> Element:
+        return self.with_node(Node.Comment(body))
+
+    ## Serialize this element as compact XML.
+    fn to_string() -> String!:
+        mut w := writer()
+        w.write_element(self)!
+        return w.finish()!
+
+    ## Serialize this element as indented XML using `indent` (spaces/tabs only) per nesting level.
+    fn to_pretty_string(indent: String) -> String!:
+        mut w := pretty_writer(indent)!
+        w.write_element(self)!
+        return w.finish()!
+
+impl Document:
+    ## Serialize this document (including XML declaration when `version` is non-empty) as compact XML.
+    fn to_string() -> String!:
+        mut w := writer()
+        if self.version.len() > 0:
+            w.decl_with(self.version, self.encoding, self.standalone)!
+        elif self.encoding.len() > 0 or self.standalone.len() > 0:
+            fail "xml writer: encoding/standalone requires a non-empty XML version"
+        w.write_element(self.root)!
+        return w.finish()!
+
+    ## Serialize this document as indented XML using `indent` (spaces/tabs only) per nesting level.
+    fn to_pretty_string(indent: String) -> String!:
+        mut w := pretty_writer(indent)!
+        if self.version.len() > 0:
+            w.decl_with(self.version, self.encoding, self.standalone)!
+        elif self.encoding.len() > 0 or self.standalone.len() > 0:
+            fail "xml writer: encoding/standalone requires a non-empty XML version"
+        w.write_element(self.root)!
+        return w.finish()!
+
+# ===============================================================
+# Validating XML writer (compact and pretty-printed)
+# ===============================================================
+
+## Safe XML writer that validates every call atomically before emitting bytes,
+## escapes values, enforces single-root document structure, and tracks open tags.
+pub struct Writer:
+    buf: ByteBuffer
+    open_tags: List[String]
+    tag_has_inline: List[Bool]
+    indent: String
+    pretty: Bool
+    has_output: Bool
+    seen_root: Bool
+    closed_root: Bool
+    finished: Bool
+    inline_depth: Int
+
+## Create a compact XML `Writer`.
+pub fn writer() -> Writer:
+    return Writer(
+        buf: bytes.buffer(),
+        open_tags: [],
+        tag_has_inline: [],
+        indent: "",
+        pretty: false,
+        has_output: false,
+        seen_root: false,
+        closed_root: false,
+        finished: false,
+        inline_depth: -1,
+    )
+
+## Create an indented XML `Writer` using `indent` per level (spaces and tabs only, max 64 bytes).
+pub fn pretty_writer(indent: String) -> Writer!:
+    validate_indent(indent)!
+    return Writer(
+        buf: bytes.buffer(),
+        open_tags: [],
+        tag_has_inline: [],
+        indent: indent,
+        pretty: indent.len() > 0,
+        has_output: false,
+        seen_root: false,
+        closed_root: false,
+        finished: false,
+        inline_depth: -1,
+    )
+
+struct WriteFrame:
+    elem: Element
+    next_child: Int
+
+fn elem_has_text_or_cdata(elem: Element) -> Bool:
+    for node in elem.children:
+        match node:
+            Node.Text(_) => return true
+            Node.CData(_) => return true
+            _ => continue
+    return false
+
+# Pre-validate all attributes and convert values to Bytes once before mutating Writer.buf.
+fn validate_attrs_for_write(attrs: List[Attr]) -> List[Bytes]!:
+    mut raw_vals: List[Bytes] := []
+    if attrs.len() == 0:
+        return raw_vals
+    if attrs.len() == 1:
+        a0 := attrs[0]
+        if not is_valid_name(a0.name):
+            fail "xml writer: invalid attribute name '{a0.name}'"
+        raw0 := bytes.from_string_utf8(a0.value)
+        validate_xml_bytes(raw0)!
+        raw_vals.push(raw0)
+        return raw_vals
+    mut seen: Set[String] := {}
+    use_set := attrs.len() > ATTR_SET_THRESHOLD
+    mut i := 0
+    while i < attrs.len():
+        a := attrs[i]
+        if not is_valid_name(a.name):
+            fail "xml writer: invalid attribute name '{a.name}'"
+        if use_set:
+            if seen.contains(a.name):
+                fail "xml writer: duplicate attribute '{a.name}'"
+            seen.add(a.name)
+        else:
+            mut j := 0
+            while j < i:
+                if attrs[j].name == a.name:
+                    fail "xml writer: duplicate attribute '{a.name}'"
+                j += 1
+        raw := bytes.from_string_utf8(a.value)
+        validate_xml_bytes(raw)!
+        raw_vals.push(raw)
+        i += 1
+    return raw_vals
+
+impl Writer:
+    fn ensure_open() -> Bool!:
+        if self.finished:
+            fail "xml writer: cannot write after finish()"
+        return true
+
+    fn write_indent(depth: Int):
+        if not self.pretty:
+            return
+        if self.has_output:
+            self.buf.write_byte(BYTE_LF) catch 0
+        for _ in 0..depth:
+            self.buf.write_string_utf8(self.indent) catch 0
+
+    fn emit_validated_attrs(attrs: List[Attr], raw_vals: List[Bytes]) -> Bool!:
+        mut i := 0
+        while i < attrs.len():
+            self.buf.write_byte(BYTE_SPACE)!
+            self.buf.write_string_utf8(attrs[i].name)!
+            self.buf.write_string_utf8("=\"")!
+            escape_bytes_into(self.buf, raw_vals[i], true)
+            self.buf.write_byte(BYTE_DQUOTE)!
+            i += 1
+        return true
+
+    ## Write `<?xml version="1.0" encoding="UTF-8"?>`.
+    fn decl() -> Bool!:
+        return self.decl_with("1.0", "UTF-8", "")!
+
+    ## Write an XML declaration with explicit version, encoding, and standalone values.
+    fn decl_with(version: String, encoding: String, standalone: String) -> Bool!:
+        self.ensure_open()!
+        if self.has_output or self.open_tags.len() > 0:
+            fail "xml writer: XML declaration must be written first"
+        if version != "1.0":
+            fail "xml writer: unsupported XML version '{version}'"
+        if encoding.len() > 0 and not is_supported_encoding(encoding):
+            fail "xml writer: unsupported encoding '{encoding}'"
+        if standalone.len() > 0 and standalone != "yes" and standalone != "no":
+            fail "xml writer: invalid standalone '{standalone}'"
+        self.buf.write_string_utf8("<?xml version=\"")!
+        self.buf.write_string_utf8(version)!
+        self.buf.write_byte(BYTE_DQUOTE)!
+        if encoding.len() > 0:
+            self.buf.write_string_utf8(" encoding=\"")!
+            self.buf.write_string_utf8(encoding)!
+            self.buf.write_byte(BYTE_DQUOTE)!
+        if standalone.len() > 0:
+            self.buf.write_string_utf8(" standalone=\"")!
+            self.buf.write_string_utf8(standalone)!
+            self.buf.write_byte(BYTE_DQUOTE)!
+        self.buf.write_string_utf8("?>")!
+        self.has_output = true
+        return true
+
+    ## Open a new element `<name ...>`.
+    fn start(name: String, attrs: List[Attr]) -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0 and self.closed_root:
+            fail "xml writer: multiple root elements are not allowed"
+        if self.open_tags.len() >= MAX_TRAVERSAL_DEPTH:
+            fail "xml writer: nesting exceeds maximum write depth ({MAX_TRAVERSAL_DEPTH})"
+        if not is_valid_name(name):
+            fail "xml writer: invalid element name '{name}'"
+        raw_vals := validate_attrs_for_write(attrs)!
+        if self.inline_depth < 0:
+            self.write_indent(self.open_tags.len())
+        self.buf.write_byte(BYTE_LT)!
+        self.buf.write_string_utf8(name)!
+        self.emit_validated_attrs(attrs, raw_vals)!
+        self.buf.write_byte(BYTE_GT)!
+        self.seen_root = true
+        self.open_tags.push(name)
+        self.tag_has_inline.push(false)
+        self.has_output = true
+        return true
+
+    ## Write a self-closing empty element `<name .../>`.
+    fn empty(name: String, attrs: List[Attr]) -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0 and self.closed_root:
+            fail "xml writer: multiple root elements are not allowed"
+        if self.open_tags.len() >= MAX_TRAVERSAL_DEPTH:
+            fail "xml writer: nesting exceeds maximum write depth ({MAX_TRAVERSAL_DEPTH})"
+        if not is_valid_name(name):
+            fail "xml writer: invalid element name '{name}'"
+        raw_vals := validate_attrs_for_write(attrs)!
+        if self.inline_depth < 0:
+            self.write_indent(self.open_tags.len())
+        self.buf.write_byte(BYTE_LT)!
+        self.buf.write_string_utf8(name)!
+        self.emit_validated_attrs(attrs, raw_vals)!
+        self.buf.write_string_utf8("/>")!
+        if self.open_tags.len() == 0:
+            self.seen_root = true
+            self.closed_root = true
+        self.has_output = true
+        return true
+
+    ## Close the most recently opened element (`</name>`).
+    fn end() -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0:
+            fail "xml writer: end() called with no open element"
+        top := self.open_tags.len() - 1
+        name := self.open_tags[top]
+        had_inline := self.tag_has_inline[top]
+        self.open_tags.pop()
+        self.tag_has_inline.pop()
+        if self.inline_depth < 0 and not had_inline:
+            self.write_indent(self.open_tags.len())
+        elif self.inline_depth >= 0 and self.open_tags.len() < self.inline_depth:
+            self.inline_depth = -1
+        self.buf.write_string_utf8("</")!
+        self.buf.write_string_utf8(name)!
+        self.buf.write_byte(BYTE_GT)!
+        if self.open_tags.len() == 0:
+            self.closed_root = true
+        self.has_output = true
+        return true
+
+    ## Write escaped character data inside an open element.
+    fn text(body: String) -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0:
+            fail "xml writer: text() cannot be written outside a root element"
+        raw := bytes.from_string_utf8(body)
+        validate_xml_bytes(raw)!
+        self.tag_has_inline[self.tag_has_inline.len() - 1] = true
+        escape_bytes_into(self.buf, raw, false)
+        self.has_output = true
+        return true
+
+    ## Write `<name ...>escaped body</name>` on a single line (even in pretty mode).
+    fn text_element(name: String, attrs: List[Attr], body: String) -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0 and self.closed_root:
+            fail "xml writer: multiple root elements are not allowed"
+        if self.open_tags.len() >= MAX_TRAVERSAL_DEPTH:
+            fail "xml writer: nesting exceeds maximum write depth ({MAX_TRAVERSAL_DEPTH})"
+        if not is_valid_name(name):
+            fail "xml writer: invalid element name '{name}'"
+        raw_vals := validate_attrs_for_write(attrs)!
+        raw_body := bytes.from_string_utf8(body)
+        validate_xml_bytes(raw_body)!
+        if self.inline_depth < 0:
+            self.write_indent(self.open_tags.len())
+        self.buf.write_byte(BYTE_LT)!
+        self.buf.write_string_utf8(name)!
+        self.emit_validated_attrs(attrs, raw_vals)!
+        self.buf.write_byte(BYTE_GT)!
+        escape_bytes_into(self.buf, raw_body, false)
+        self.buf.write_string_utf8("</")!
+        self.buf.write_string_utf8(name)!
+        self.buf.write_byte(BYTE_GT)!
+        if self.open_tags.len() == 0:
+            self.seen_root = true
+            self.closed_root = true
+        self.has_output = true
+        return true
+
+    ## Write `<![CDATA[body]]>` inside an open element, rejecting `]]>` and forbidden characters.
+    fn cdata(body: String) -> Bool!:
+        self.ensure_open()!
+        if self.open_tags.len() == 0:
+            fail "xml writer: cdata() cannot be written outside a root element"
+        raw := bytes.from_string_utf8(body)
+        validate_xml_bytes(raw)!
+        if body.contains("]]>"):
+            fail "xml writer: CDATA section cannot contain ']]>'"
+        self.tag_has_inline[self.tag_has_inline.len() - 1] = true
+        self.buf.write_string_utf8("<![CDATA[")!
+        self.buf.write_range(raw, 0, raw.len())
+        self.buf.write_string_utf8("]]>")!
+        self.has_output = true
+        return true
+
+    ## Write `<!--body-->`, rejecting `--` and a trailing `-`.
+    fn comment(body: String) -> Bool!:
+        self.ensure_open()!
+        raw := bytes.from_string_utf8(body)
+        validate_xml_bytes(raw)!
+        if body.contains("--") or body.ends_with("-"):
+            fail "xml writer: comment cannot contain '--' or end with '-'"
+        if self.inline_depth < 0:
+            self.write_indent(self.open_tags.len())
+        self.buf.write_string_utf8("<!--")!
+        self.buf.write_range(raw, 0, raw.len())
+        self.buf.write_string_utf8("-->")!
+        self.has_output = true
+        return true
+
+    ## Write `<?target data?>`, rejecting invalid or `xml` targets and `?>` in `data`.
+    fn pi(target: String, data: String) -> Bool!:
+        self.ensure_open()!
+        if not is_valid_name(target) or is_xml_target_ascii(target):
+            fail "xml writer: invalid PI target '{target}'"
+        raw := bytes.from_string_utf8(data)
+        validate_xml_bytes(raw)!
+        if data.contains("?>"):
+            fail "xml writer: PI data cannot contain '?>'"
+        if self.inline_depth < 0:
+            self.write_indent(self.open_tags.len())
+        self.buf.write_string_utf8("<?")!
+        self.buf.write_string_utf8(target)!
+        if raw.len() > 0:
+            self.buf.write_byte(BYTE_SPACE)!
+            self.buf.write_range(raw, 0, raw.len())
+        self.buf.write_string_utf8("?>")!
+        self.has_output = true
+        return true
+
+    ## Serialize an `Element` tree iteratively into this writer.
+    ## Switches to inline formatting whenever an element contains text or CDATA so
+    ## mixed content round-trips without injected whitespace.
+    fn write_element(root: Element) -> Bool!:
+        self.ensure_open()!
+        if root.children.len() == 0:
+            self.empty(root.name, root.attrs)!
+            return true
+        self.start(root.name, root.attrs)!
+        if self.inline_depth < 0 and elem_has_text_or_cdata(root):
+            self.inline_depth = self.open_tags.len()
+        mut frames: List[WriteFrame] := [WriteFrame(elem: root, next_child: 0)]
+        while frames.len() > 0:
+            top_idx := frames.len() - 1
+            cur_elem := frames[top_idx].elem
+            child_idx := frames[top_idx].next_child
+            if child_idx >= cur_elem.children.len():
+                frames.pop()
+                self.end()!
+                continue
+            frames[top_idx].next_child = child_idx + 1
+            node := cur_elem.children[child_idx]
+            match node:
+                Node.Text(s) =>
+                    self.text(s)!
+                Node.CData(s) =>
+                    self.cdata(s)!
+                Node.Comment(s) =>
+                    self.comment(s)!
+                Node.PI(t, d) =>
+                    self.pi(t, d)!
+                Node.Element(ch) =>
+                    if ch.children.len() == 0:
+                        self.empty(ch.name, ch.attrs)!
+                    else:
+                        self.start(ch.name, ch.attrs)!
+                        if self.inline_depth < 0 and elem_has_text_or_cdata(ch):
+                            self.inline_depth = self.open_tags.len()
+                        frames.push(WriteFrame(elem: ch, next_child: 0))
+        return true
+
+    ## Finalize and return the serialized XML string, failing if any open tags remain
+    ## or if no root element was written.
+    fn finish() -> String!:
+        self.ensure_open()!
+        if self.open_tags.len() > 0:
+            unclosed := self.open_tags[self.open_tags.len() - 1]
+            fail "xml writer: unclosed element '<{unclosed}>'"
+        if not self.seen_root:
+            fail "xml writer: cannot finish document with no root element"
+        self.finished = true
+        out := self.buf.string()
+        self.buf.free()
+        return out
+
+# ===============================================================
+# Tests
+# ===============================================================
+
+test "xml parses basic document, attributes, and nested elements":
+    src := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n  <Name>my-bucket</Name>\n  <IsTruncated>false</IsTruncated>\n  <Contents>\n    <Key>logs/2026 &amp; &quot;prod&quot;.log</Key>\n    <Size>1024</Size>\n  </Contents>\n  <Contents>\n    <Key>assets/logo.svg</Key>\n    <Size>2048</Size>\n  </Contents>\n</ListBucketResult>"
+    doc := parse(src)!
+    assert_eq(doc.version, "1.0")
+    assert_eq(doc.encoding, "UTF-8")
+    assert_eq(doc.root.name, "ListBucketResult")
+    assert_eq(doc.root.attr_or("xmlns", ""), "http://s3.amazonaws.com/doc/2006-03-01/")
+    assert_eq(doc.root.child_text_or("Name", ""), "my-bucket")
+    assert_eq(doc.root.child_text_or("IsTruncated", ""), "false")
+    items := doc.root.children_named("Contents")
+    assert_eq(items.len(), 2)
+    assert_eq(items[0].child_text_or("Key", ""), "logs/2026 & \"prod\".log")
+    assert_eq(items[0].child_text_or("Size", ""), "1024")
+    keys := doc.root.find_all("Contents/Key")
+    assert_eq(keys.len(), 2)
+    assert_eq(keys[1].text(), "assets/logo.svg")
+
+test "xml handles namespaces, local_name, and local path helpers":
+    src := "<s3:Response xmlns:s3=\"urn:s3\"><s3:Item id='7'><s3:Name>alpha</s3:Name></s3:Item></s3:Response>"
+    root := parse_element(src)!
+    assert_eq(root.prefix(), "s3")
+    assert_eq(root.local_name(), "Response")
+    assert_eq(root.child_local_text_or("Item", ""), "alpha")
+    found := root.find_local("Item/Name")
+    assert(found != none)
+    if let el = found:
+        assert_eq(el.text(), "alpha")
+    item := root.child_local("Item")
+    if let it = item:
+        assert_eq(it.attr_or("id", ""), "7")
+
+test "xml decodes predefined entities, decimal and hex numeric char refs, and CDATA":
+    src := "<root a=\"&lt;&gt;&amp;&apos;&quot;&#65;&#x2603;\">hi &lt;b&gt; &#10003; &#x1F680;<![CDATA[raw <tag> & &unknown;]]></root>"
+    root := parse_element(src)!
+    assert_eq(root.attr_or("a", ""), "<>&'\"A☃")
+    assert_eq(root.text(), "hi <b> ✓ 🚀raw <tag> & &unknown;")
+
+test "xml normalizes line endings and attribute whitespace per XML 1.0":
+    src := "<doc a=\"one\ttwo\r\nthree\rfour&#10;five\">line1\r\nline2\rline3</doc>"
+    root := parse_element(src)!
+    assert_eq(root.attr_or("a", ""), "one two three four\nfive")
+    assert_eq(root.text(), "line1\nline2\nline3")
+
+test "xml strips UTF-8 BOM and handles Unicode element names":
+    bom_buf := bytes.buffer()
+    bom_buf.write_byte(0xEF)!
+    bom_buf.write_byte(0xBB)!
+    bom_buf.write_byte(0xBF)!
+    bom := bom_buf.take_bytes()
+    body := bytes.from_string_utf8("<?xml version=\"1.0\"?><café naïve=\"oui\">日本語</café>")
+    doc := parse_bytes(bom.concat(body))!
+    assert_eq(doc.root.name, "café")
+    assert_eq(doc.root.attr_or("naïve", ""), "oui")
+    assert_eq(doc.root.text(), "日本語")
+
+test "xml rejects DTD, DOCTYPE, ENTITY, and unknown named entities (XXE prevention)":
+    assert(parse("<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><foo>&xxe;</foo>").is_err)
+    assert(parse("<!DOCTYPE html><html/>").is_err)
+    assert(parse("<!ENTITY a \"b\"><x/>").is_err)
+    assert(parse("<x>&nbsp;</x>").is_err)
+    assert(parse("<x a=\"&custom;\"/>").is_err)
+
+test "xml rejects malformed markup, decl entities, outside char refs, and illegal XML 1.0 characters":
+    assert(parse("").is_err)
+    assert(parse("   <!-- only comment -->  ").is_err)
+    assert(parse("<a/><b/>").is_err)
+    assert(parse("text<a/>").is_err)
+    assert(parse("<a/>trailing").is_err)
+    assert(parse("&#32;<a/>").is_err)
+    assert(parse("<a/>&#10;").is_err)
+    assert(parse("<a></b>").is_err)
+    assert(parse("<a><b></a></b>").is_err)
+    assert(parse("<a>").is_err)
+    assert(parse("<a k=\"1\" k=\"2\"/>").is_err)
+    assert(parse("<a k=\"x<y\"/>").is_err)
+    assert(parse("<a>bad]]>text</a>").is_err)
+    assert(parse("<a>&amp;]]></a>").is_err)
+    assert(parse("<a>]]&gt;]]&#62;</a>").is_ok)
+    assert(parse("<!-- bad -- comment --><a/>").is_err)
+    assert(parse("<!-- bad ---><a/>").is_err)
+    assert(parse("  <?xml version=\"1.0\"?><a/>").is_err)
+    assert(parse("<?XML foo?><a/>").is_err)
+    assert(parse("<a><?XML foo?></a>").is_err)
+    assert(parse("<?xml version=\"1.&#48;\"?><a/>").is_err)
+    assert(parse("<?xml version=\"1.0\" encoding=\"UTF&#45;8\"?><a/>").is_err)
+    assert(parse("<?xml version=\"2.0\"?><a/>").is_err)
+    assert(parse("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>").is_err)
+    assert(parse("<a x=\"&#0;\"/>").is_err)
+    assert(parse("<a>&#xD800;</a>").is_err)
+    assert(parse("<a>&#xFFFF;</a>").is_err)
+    assert(parse("<a>&#9999999999999999999;</a>").is_err)
+    assert(parse("<a>&#x110000;</a>").is_err)
+    assert(parse("<1bad/>").is_err)
+    assert(parse("<![CDATA[outside]]><a/>").is_err)
+
+test "xml enforces size, depth, node (including skipped comments/PIs), attr, name, and text limits":
+    deep_opts := options().with_max_nesting_depth(3)
+    assert(parse_with("<a><b><c/></b></a>", deep_opts).is_ok)
+    assert(parse_with("<a><b><c><d/></c></b></a>", deep_opts).is_err)
+
+    attr_opts := options().with_max_attributes(2)
+    assert(parse_with("<a x=\"1\" y=\"2\"/>", attr_opts).is_ok)
+    assert(parse_with("<a x=\"1\" y=\"2\" z=\"3\"/>", attr_opts).is_err)
+
+    size_opts := options().with_max_document_bytes(10)
+    assert(parse_with("<a/>", size_opts).is_ok)
+    assert(parse_with("<abcdefghi/>", size_opts).is_err)
+
+    name_opts := options().with_max_name_bytes(4)
+    assert(parse_with("<abcd/>", name_opts).is_ok)
+    assert(parse_with("<abcde/>", name_opts).is_err)
+
+    text_opts := options().with_max_text_bytes(5)
+    assert(parse_with("<a>hello</a>", text_opts).is_ok)
+    assert(parse_with("<a>hello!</a>", text_opts).is_err)
+
+    node_opts := options().with_max_nodes(3)
+    assert(parse_with("<a><b/></a>", node_opts).is_ok)
+    assert(parse_with("<a><b/><c/></a>", node_opts).is_err)
+    # Skipped comments and PIs still count toward max_nodes to prevent allocation/CPU DoS.
+    assert(parse_with("<a><!----><!----></a>", node_opts).is_err)
+    assert(parse_with("<a><?p?><?q?></a>", node_opts).is_err)
+
+test "xml streaming events and early termination work without building DOM":
+    src := "<feed><item>one</item><item>two</item><item>three</item></feed>"
+    mut seen_items: List[Int] := [0]
+    mut stopped_at: List[String] := [""]
+    _n := each_event(src, options(), fn(ev: Event) -> Bool!:
+        match ev:
+            Event.Start(name, _) =>
+                if name == "item":
+                    seen_items[0] = seen_items[0] + 1
+            Event.Text(t) =>
+                if seen_items[0] == 2:
+                    stopped_at[0] = t
+                    return false
+            _ =>
+                return true
+        return true
+    )!
+    assert_eq(seen_items[0], 2)
+    assert_eq(stopped_at[0], "two")
+
+test "xml options preserve comments/PIs and trim or drop blank text":
+    src := "<doc>\n  <!-- note -->\n  <?app run?>\n  <name>  ada  </name>\n</doc>"
+    opts := options().with_preserve_comments(true).with_preserve_pi(true).with_trim_text(true).with_drop_blank_text(true)
+    doc := parse_with(src, opts)!
+    assert_eq(doc.root.children.len(), 3)
+    assert_eq(doc.root.child_text_or("name", ""), "ada")
+
+test "xml writer preserves CR, mixed-content pretty printing, and atomic error recovery":
+    # CR escapes as &#13; so round-trip preserves exact bytes
+    cr_xml := text_element("line", "a\rb").to_string()!
+    assert_eq(cr_xml, "<line>a&#13;b</line>")
+    assert_eq(parse_element(cr_xml)!.text(), "a\rb")
+
+    # Mixed content stays inline in pretty mode so whitespace is not corrupted
+    mixed := parse_element("<doc><p>Hello <b>world</b>!</p></doc>")!
+    pretty_mixed := mixed.to_pretty_string("  ")!
+    assert_eq(parse_element(pretty_mixed)!.child_text_or("p", ""), "Hello world!")
+
+    # Atomic writer: failed calls never corrupt the buffer
+    mut w := writer()
+    assert(w.decl_with("1.0", "UTF-16", "").is_err)
+    assert(w.start("ok", [attr("a", "1"), attr("a", "2")]).is_err)
+    assert(w.text("outside").is_err)
+    assert(w.cdata("outside").is_err)
+    assert(w.finish().is_err)
+    w.decl()!
+    w.start("root", [attr("x", "1")])!
+    w.text("clean")!
+    w.end()!
+    assert(w.empty("second", []).is_err)
+    out := w.finish()!
+    assert_eq(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root x=\"1\">clean</root>")
+    assert(w.finish().is_err)
+
+test "xml pretty_writer rejects non-whitespace indent injection":
+    assert(pretty_writer("<injected/>").is_err)
+    assert(pretty_writer("..").is_err)
+    assert(pretty_writer("  ").is_ok)
+    assert(pretty_writer("\t").is_ok)
+    assert(element("a").to_pretty_string("<evil/>").is_err)
+
+test "xml writer and Element builders round-trip compact and pretty XML":
+    mut root := element("Error")
+    root.add_attr("code", "NoSuchKey")
+    root.add_child(text_element("Message", "Key <a & b> does not exist"))
+    root.add_child(element("Empty"))
+    compact := document(root).to_string()!
+    assert_eq(compact, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error code=\"NoSuchKey\"><Message>Key &lt;a &amp; b&gt; does not exist</Message><Empty/></Error>")
+    reparsed := parse(compact)!
+    assert_eq(reparsed.root.attr_or("code", ""), "NoSuchKey")
+    assert_eq(reparsed.root.child_text_or("Message", ""), "Key <a & b> does not exist")
+
+    pretty := root.to_pretty_string("  ")!
+    assert(pretty.contains("\n  <Message>Key &lt;a &amp; b&gt; does not exist</Message>\n  <Empty/>\n</Error>"))
+    reparsed_pretty := parse(pretty)!
+    assert_eq(reparsed_pretty.root.child_text_or("Message", ""), "Key <a & b> does not exist")

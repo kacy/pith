@@ -1,0 +1,55 @@
+# Leak gate for std.xml: repeated DOM parse, parse_bytes, streaming events,
+# query, write, and error-path rejections (including dropped unclosed Writers)
+# must hold flat memory with zero leaks.
+import leakprobe as probe
+import std.bytes as bytes
+import std.xml as xml
+
+SAMPLE := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"urn:s3\"><Name>bucket</Name><Contents><Key>a &amp; b &lt;1&gt;\r\nline</Key><Size>123</Size></Contents><Contents><Key>c/d</Key><Size>456</Size></Contents></ListBucketResult>"
+BAD_XXE := "<!DOCTYPE foo [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><foo>&x;</foo>"
+BAD_SLOW := "<a>&amp;prefix&#xD800;</a>"
+
+fn writer_error_round() -> Int:
+    mut w := xml.writer()
+    _a := w.start("ok", [xml.attr("x", "1"), xml.attr("x", "2")])
+    _b := w.start("open_not_closed", [])
+    return 1
+
+fn round(i: Int) -> Int:
+    doc := xml.parse(SAMPLE) catch:
+        return 0
+    mut total := doc.root.children_named("Contents").len()
+    for item in doc.root.children_named("Contents"):
+        total += item.child_text_or("Key", "").len()
+    out := doc.to_pretty_string("  ") catch ""
+    total += out.len()
+
+    bdoc := xml.parse_bytes(bytes.from_string_utf8(SAMPLE)) catch:
+        return total
+    total += bdoc.root.child_text_or("Name", "").len()
+
+    _n := xml.each_event(SAMPLE, xml.options().with_drop_blank_text(true), fn(ev: xml.Event) -> Bool!:
+        match ev:
+            xml.Event.Start(_, _) => return true
+            _ => return true
+    ) catch 0
+    total += _n
+
+    if xml.parse(BAD_XXE).is_err:
+        total += 1
+    if xml.parse(BAD_SLOW).is_err:
+        total += 1
+    total += writer_error_round()
+    return total + (i % 2)
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum += round(i)
+        i += 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

@@ -7,15 +7,18 @@ password at rest, `std.crypto.jwt` handles the session that follows,
 [docs/oauth2.md](oauth2.md)).
 `examples/auth.pith` runs the first two end to end,
 `examples/web_auth.pith` wires them into a `std.web` server (a login route
-that issues tokens and a middleware that guards everything else), and
-`examples/jwks_verify.pith` verifies against a key set an issuer publishes.
+that issues tokens and a middleware that guards everything else),
+`examples/jwks_verify.pith` verifies against a key set an issuer publishes,
+and `examples/oauth2_pkce_oidc.pith` / `examples/oauth2_service_account.pith`
+demonstrate OAuth 2.0 and OIDC client flows.
 
 For a browser instead of an API, the session is the better carrier: a token
 in a cookie cannot be revoked before it expires, and a server-side session
 can. `std.web.session`, `std.web.csrf` and `std.web.auth` are that path.
 `docs/web.md` covers them, and `examples/web_login.pith` runs a password
-login through all three. This file covers only the three crypto modules
-underneath.
+login through all three. This file covers the password, JWT, and JWKS
+modules underneath; see [docs/oauth2.md](oauth2.md) for OAuth 2.0 and
+OpenID Connect client flows.
 
 ## Hashing a password
 

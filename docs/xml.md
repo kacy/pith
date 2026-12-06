@@ -4,6 +4,12 @@
 zero-DOM streaming event API (`each_event` / `each_event_bytes`), and an
 atomic, validating compact/pretty writer.
 
+- `examples/xml_ops.pith` parses an S3-style listing, queries namespaced
+  elements, builds a pretty-printed request with `Writer`, and demonstrates
+  XXE rejection.
+- `examples/xml_streaming.pith` streams an Atom feed with `each_event` and
+  stops early without building a DOM.
+
 ```pith
 import std.xml as xml
 

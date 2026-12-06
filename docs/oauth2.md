@@ -3,8 +3,8 @@
 `std.crypto.oauth2` implements client-side OAuth 2.0 (RFC 6749, RFC 7636 PKCE,
 RFC 7523 JWT Bearer assertions, RFC 7009 token revocation) and OpenID Connect
 1.0 (Discovery and ID Token verification) on top of `std.crypto.jwt`,
-`std.crypto.jwks`, `std.crypto.random`, `std.crypto.subtle`, and
-`std.net.http`.
+`std.crypto.jwks` (see [docs/auth.md](auth.md)), `std.crypto.random`,
+`std.crypto.subtle`, and `std.net.http`.
 
 - `examples/oauth2_pkce_oidc.pith` runs a full local OIDC provider and client
   through Discovery, Authorization Code + PKCE (S256), ID Token verification,

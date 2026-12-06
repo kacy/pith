@@ -85,11 +85,11 @@ counts outside 0 to 63. The `wrapping_*` methods opt out
 
 ## Why you might want it
 
-**The whole stack is readable.** The standard library is 135 modules
-and 56,400 lines of Pith (excluding comments, blank lines, and colocated
+**The whole stack is readable.** The standard library is 137 modules
+and 59,700 lines of Pith (excluding comments, blank lines, and colocated
 tests): the TLS implementation, HTTP/1.1 and HTTP/2,
-WebSockets, gRPC, the database wire protocols, JSON, TOML, YAML,
-compression, hashing and a linear-time regex engine. When the language
+WebSockets, gRPC, the database wire protocols, JSON, TOML, YAML, XML,
+OAuth 2.0 / OIDC, compression, hashing and a linear-time regex engine. When the language
 could not express something well, the project added a language feature
 instead of wrapping a foreign library. The exceptions are in the Rust
 runtime: the cryptographic primitives (AEAD ciphers, key exchange,
@@ -303,7 +303,7 @@ everything rebuilds from source.
 
 ## The standard library
 
-The standard library has 135 modules, all written in Pith. The table
+The standard library has 137 modules, all written in Pith. The table
 lists the areas, each with the doc that covers it in the most depth:
 
 | Area | Modules | Read |
@@ -370,7 +370,7 @@ from greeter import greet
 make build            # native backend
 make self-host        # the compiler, compiled by itself
 make test             # the full suite
-make run-examples     # 128 deterministic example programs against snapshots
+make run-examples     # 132 deterministic example programs against snapshots
 make status-audit     # current corpus and size numbers
 ```
 
@@ -382,7 +382,7 @@ self-host/     the compiler, in pith: lexer, parser, checker,
 cranelift/     the native backend, in rust: ir consumer, codegen,
                runtime (arc, collections, net)
 std/           the standard library
-examples/      131 runnable programs (plus examples/gateway), 128 with expected output
+examples/      135 runnable programs (plus examples/gateway), 132 with expected output
 tests/         regression, invalid-program, leak, and golden fixtures
 tools/         real programs in pith: purl (http client), codegen, generators,
                fuzzers, a log analyzer, a worker pool

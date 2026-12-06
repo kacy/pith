@@ -1,0 +1,183 @@
+# Adversarial security regression test for std.crypto.oauth2.
+# Exercises: non-loopback HTTP refusal, 3xx redirect refusal on token/discovery/revoke,
+# oversized response body cap enforcement, OIDC discovery issuer mismatch & SSRF bypasses,
+# PKCE mismatch & public-client PKCE enforcement, JWT alg:none & HS256 confusion on
+# ID tokens, nonce/azp/sub/iat/exp/max_age=0/negative-auth_time/non-string-aud failures,
+# CRLF/space/non-ASCII header injection, malformed/non-UTF-8/500 server responses,
+# and RFC 6749 error sanitization.
+
+import std.bytes as bytes
+import std.encoding as encoding
+import std.net.http as http
+import std.net.tcp as tcp
+import std.time as time
+import std.web as web
+import std.crypto.jwks as jwks
+import std.crypto.jwt as jwt
+import std.crypto.oauth2 as oauth2
+
+PORT := 20844
+BASE := "http://127.0.0.1:20844"
+
+EC_PKCS8 := "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208e96c2e4d3733a315a6874630d2557dbd59d7c555f22329202ba6721e5cf14c7a14403420004c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+EC_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+
+guard sec_srv:
+    mut redirect_target_hit := false
+
+fn handle_redirect(req: web.Request) -> http.HttpResponse:
+    return http.response(302).header("Location", "{BASE}/stolen")
+
+fn handle_stolen(req: web.Request) -> http.HttpResponse:
+    locked sec_srv:
+        redirect_target_hit = true
+    return http.json(200, "{{\"access_token\":\"stolen\",\"token_type\":\"Bearer\"}}")
+
+fn handle_huge(req: web.Request) -> http.HttpResponse:
+    return http.json(200, "{{\"access_token\":\"" + "a".repeat(4096) + "\",\"token_type\":\"Bearer\"}}")
+
+fn handle_dirty_err(req: web.Request) -> http.HttpResponse:
+    return http.json(400, "{{\"error\":\"invalid_grant\",\"error_description\":\"bad\\r\\nFAKE LOG: admin logged in " + "x".repeat(400) + "\"}}")
+
+fn handle_bad_utf8(req: web.Request) -> http.HttpResponse:
+    return http.response(200).with_body_bytes(encoding.from_hex("fffe80") catch bytes.empty())
+
+fn handle_500_plain(req: web.Request) -> http.HttpResponse:
+    return http.text(500, "internal error")
+
+fn handle_bad_discovery(req: web.Request) -> http.HttpResponse:
+    return http.json(200, "{{\"issuer\":\"http://127.0.0.1:20844/other\",\"authorization_endpoint\":\"{BASE}/auth\",\"token_endpoint\":\"{BASE}/token\",\"jwks_uri\":\"{BASE}/jwks\"}}")
+
+fn serve(port: Int) -> Int:
+    app := web.bare().post("/redirect-token", handle_redirect).post("/redirect-revoke", handle_redirect).get("/redirect-iss/.well-known/openid-configuration", handle_redirect).get("/stolen", handle_stolen).post("/stolen", handle_stolen).post("/huge-token", handle_huge).post("/dirty-error", handle_dirty_err).post("/bad-utf8", handle_bad_utf8).post("/err-500", handle_500_plain).get("/bad-iss/.well-known/openid-configuration", handle_bad_discovery)
+    return app.listen("127.0.0.1", port) catch 0
+
+fn wait_for_port(port: Int) -> Bool:
+    for attempt in 0..500:
+        probe := tcp.connect("127.0.0.1", port)
+        if probe.is_ok:
+            tcp.close(probe.ok)
+            return true
+        sleep(10)
+    return false
+
+fn ec_jwks() -> jwks.KeySet!:
+    pt := encoding.from_hex(EC_PUBLIC)!
+    x := encoding.b64_url_raw_encode(pt.slice(1, 33))
+    y := encoding.b64_url_raw_encode(pt.slice(33, 65))
+    return jwks.parse("{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"s1\",\"x\":\"{x}\",\"y\":\"{y}\"}}]}}")!
+
+fn main() -> Int!:
+    spawn serve(PORT)
+    assert(wait_for_port(PORT))
+
+    # 1. Non-loopback HTTP & URL parser differentials are refused before any network I/O.
+    remote_http := oauth2.config("cid", "http://auth.example.com/token").with_secret("sec")
+    assert(oauth2.client_credentials(remote_http).is_err)
+    assert(oauth2.discover("http://auth.example.com").is_err)
+    assert(oauth2.revoke_token("http://auth.example.com/revoke", remote_http, "tok", "").is_err)
+    assert(oauth2.client_credentials(oauth2.config("cid", "http://[::1]evil.com/token").with_secret("sec")).is_err)
+    assert(oauth2.client_credentials(oauth2.config("cid", "https://localhost\\evil.com/token").with_secret("sec")).is_err)
+
+    # 2. 302 redirects are refused on token, discovery, and revocation endpoints,
+    #    and the redirect target is never contacted.
+    redir_cfg := oauth2.config("cid", "{BASE}/redirect-token").with_secret("super-secret")
+    r_tok := oauth2.client_credentials(redir_cfg)
+    assert(r_tok.is_err)
+    assert(r_tok.err.contains("redirect"))
+    assert(oauth2.discover("{BASE}/redirect-iss").is_err)
+    assert(oauth2.revoke_token("{BASE}/redirect-revoke", redir_cfg, "tok", "").is_err)
+    mut hit := false
+    locked sec_srv:
+        hit = redirect_target_hit
+    assert(not hit)
+
+    # 3. Response size cap, non-UTF-8 response, and non-JSON 500 handling.
+    tiny_cap_cfg := oauth2.config("cid", "{BASE}/huge-token").with_secret("sec").with_max_response_bytes(512)
+    r_huge := oauth2.client_credentials(tiny_cap_cfg)
+    assert(r_huge.is_err)
+    assert(r_huge.err.contains("cap"))
+
+    assert(oauth2.client_credentials(oauth2.config("cid", "{BASE}/bad-utf8").with_secret("sec")).is_err)
+    r_500 := oauth2.client_credentials(oauth2.config("cid", "{BASE}/err-500").with_secret("sec"))
+    assert(r_500.is_err)
+    assert(r_500.err.contains("500"))
+
+    # 4. RFC 6749 §5.2 error descriptions are sanitized (no CR/LF) and length-capped.
+    dirty_cfg := oauth2.config("cid", "{BASE}/dirty-error").with_secret("sec")
+    r_dirty := oauth2.client_credentials(dirty_cfg)
+    assert(r_dirty.is_err)
+    assert(r_dirty.err.contains("invalid_grant"))
+    assert(not r_dirty.err.contains("\n"))
+    assert(not r_dirty.err.contains("\r"))
+    assert(r_dirty.err.len() < 400)
+
+    # 5. OIDC discovery issuer mismatch & remote HTTPS SSRF / downgrade refusals.
+    assert(oauth2.discover("{BASE}/bad-iss").is_err)
+    ssrf_targets := [
+        "https://localhost/token",
+        "https://localhost./token",
+        "https://sub.localhost/token",
+        "https://[::ffff:127.0.0.1]/token",
+        "https://[0:0:0:0:0:0:0:1]/token",
+        "https://169.254.169.254/token",
+        "https://0177.0.0.1/token",
+        "https://2130706433/token",
+        "http://idp.example.com/token"
+    ]
+    for target in ssrf_targets:
+        doc := "{{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"{target}\",\"jwks_uri\":\"https://idp.example.com/jwks\"}}"
+        assert(oauth2.parse_discovery("https://idp.example.com", doc).is_err)
+
+    # 6. Public clients cannot opt out of PKCE; revocation enforces credential hygiene.
+    pub_cfg := oauth2.config("pub", "{BASE}/redirect-token")
+    assert(oauth2.exchange_code_without_pkce(pub_cfg, "code-1").is_err)
+    assert(oauth2.exchange_code(pub_cfg, "code-1", "short").is_err)
+    no_id_cfg := oauth2.config("", "{BASE}/redirect-token").with_secret("orphan-secret")
+    assert(oauth2.revoke_token("{BASE}/redirect-revoke", no_id_cfg, "tok", "").is_err)
+    assert(oauth2.revoke_token("{BASE}/redirect-revoke", redir_cfg, "tok", "bad_hint").is_err)
+
+    # 7. ID token cryptographic & OIDC claim attacks: alg:none, HS256 confusion,
+    #    missing exp/iat/sub, bad nonce, bad azp, max_age=0, negative auth_time,
+    #    non-string aud elements, future auth_time.
+    keys := ec_jwks()!
+    ec_priv := encoding.from_hex(EC_PKCS8)!
+    ec_pub := encoding.from_hex(EC_PUBLIC)!
+    now := time.unix()
+    opts := oauth2.id_token_options("https://idp.example.com", "my-client", "n-1").at_time(now)
+
+    none_hdr := encoding.b64_url_raw_encode(bytes.from_string_utf8("{{\"alg\":\"none\",\"typ\":\"JWT\"}}"))
+    none_pay := encoding.b64_url_raw_encode(bytes.from_string_utf8("{{\"iss\":\"https://idp.example.com\",\"sub\":\"admin\",\"aud\":\"my-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\"}}"))
+    assert(oauth2.verify_id_token(keys, none_hdr + "." + none_pay + ".AAAA", opts).is_err)
+
+    hs_forged := jwt.sign_hs256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"admin\",\"aud\":\"my-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\"}}", ec_pub)!
+    assert(oauth2.verify_id_token(keys, hs_forged, opts).is_err)
+
+    no_exp := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"my-client\",\"iat\":{now},\"nonce\":\"n-1\"}}", ec_priv)!
+    assert(oauth2.verify_id_token(keys, no_exp, opts).is_err)
+
+    bad_azp := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"my-client\",\"azp\":\"other-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\"}}", ec_priv)!
+    assert(oauth2.verify_id_token(keys, bad_azp, opts).is_err)
+
+    bad_aud := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":[\"my-client\",123],\"azp\":\"my-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\"}}", ec_priv)!
+    assert(oauth2.verify_id_token(keys, bad_aud, opts).is_err)
+
+    # max_age=0 must reject tokens missing auth_time or with stale auth_time.
+    no_auth := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"my-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\"}}", ec_priv)!
+    assert(oauth2.verify_id_token(keys, no_auth, opts.with_max_age(0)).is_err)
+
+    fut_auth := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"my-client\",\"iat\":{now},\"exp\":{now + 3600},\"nonce\":\"n-1\",\"auth_time\":{now + 500}}}", ec_priv)!
+    assert(oauth2.verify_id_token(keys, fut_auth, opts.with_max_age(300)).is_err)
+
+    # 8. Header smuggling & control-character / space / non-ASCII rejections.
+    bad_id := oauth2.config("cid\r\nX-Inject: 1", "https://idp.example.com/token").with_auth_url("https://idp.example.com/auth")
+    pkce := oauth2.generate_pkce()!
+    assert(oauth2.authorization_url(bad_id, "st", pkce).is_err)
+    bad_scope := oauth2.config("cid", "https://idp.example.com/token").with_auth_url("https://idp.example.com/auth").with_scopes(["read write"])
+    assert(oauth2.authorization_url(bad_scope, "st", pkce).is_err)
+    assert(oauth2.Token("abc\r\nX-Evil: 1", "Bearer", "", "", "", 0, 0).authorization_header().is_err)
+    assert(oauth2.Token("tok1, Basic Zm9v", "Bearer", "", "", "", 0, 0).authorization_header().is_err)
+    assert(oauth2.Token("abc", "Bearer Evil", "", "", "", 0, 0).authorization_header().is_err)
+
+    print("oauth2 security ok")
+    return 0

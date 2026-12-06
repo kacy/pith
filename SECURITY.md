@@ -117,6 +117,16 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
 - JWT: `alg: none` is refused, and the token's `alg` must match the
   one the caller names. Signature and token comparisons are constant
   time through `std.crypto.subtle`. See [docs/auth.md](docs/auth.md).
+- OAuth2 and OIDC: `std.crypto.oauth2` requires PKCE S256 and `state` by
+  default, compares `state`/`nonce`/PKCE in constant time, enforces
+  printable-ASCII `https://` URLs (allowing plain `http://` only on strict
+  canonical loopback hosts, and refusing `http://`, loopback, link-local /
+  IMDS, unspecified, and ambiguous numeric/IPv6 endpoints in remote HTTPS
+  OIDC discovery metadata), disables HTTP redirects on token/discovery/revocation
+  calls, enforces visible-ASCII bearer tokens, coalesces concurrent
+  `TokenSource` refreshes (singleflight), and validates `iss`, `aud`, `azp`,
+  `sub`, `iat`, `exp`, `nonce`, and `max_age` (including `max_age=0`) on ID
+  tokens. See [docs/oauth2.md](docs/oauth2.md).
 - Sessions and CSRF: session cookies are `HttpOnly`, `Secure` and
   `SameSite=Lax`. The CSRF middleware requires a token on unsafe
   methods.

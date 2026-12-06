@@ -313,7 +313,7 @@ lists the areas, each with the doc that covers it in the most depth:
 | Web apps | web: routing, middleware, sessions, CSRF, CORS, Markdown pages | [HTTP apps](docs/http_apps.md) |
 | Data | json, toml, yaml, xml, csv, protobuf, config, table | [YAML](docs/yaml.md), [XML](docs/xml.md) |
 | Exact numbers | bigint, decimal | [numbers](docs/numbers.md) |
-| Bytes and crypto | bytes, hash, checksum, encoding, crypto, bits, binary | [auth](docs/auth.md) |
+| Bytes and crypto | bytes, hash, checksum, encoding, crypto (password, jwt, jwks, oauth2), bits, binary | [auth](docs/auth.md), [OAuth2](docs/oauth2.md) |
 | Compression | gzip, zlib, zstd, tar, zip | |
 | Text | regex, scanner, fmt, html, template, markdown, text, strings | [Unicode](docs/unicode.md), [HTML](docs/html.md), [Markdown](docs/markdown.md) |
 | i18n | Locales, message catalogs, CLDR plural rules | [i18n](docs/i18n.md) |

@@ -1,8 +1,10 @@
 # Passwords and tokens
 
-Authentication in Pith is three modules. `std.crypto.password` handles the
-password at rest, `std.crypto.jwt` handles the session that follows, and
-`std.crypto.jwks` handles the tokens somebody else signed.
+Authentication in Pith is four modules. `std.crypto.password` handles the
+password at rest, `std.crypto.jwt` handles the session that follows,
+`std.crypto.jwks` handles the tokens somebody else signed, and
+`std.crypto.oauth2` handles OAuth 2.0 and OpenID Connect client flows (see
+[docs/oauth2.md](oauth2.md)).
 `examples/auth.pith` runs the first two end to end,
 `examples/web_auth.pith` wires them into a `std.web` server (a login route
 that issues tokens and a middleware that guards everything else), and

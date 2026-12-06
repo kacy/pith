@@ -1,0 +1,96 @@
+# Repeated offline OAuth 2.0 / OIDC operations inside one process to verify
+# zero memory leaks across PKCE, URL building, token & discovery parsing,
+# ID token verification, RFC 7523 assertion signing, every TokenSource mode
+# lifecycle (including TLS cache invalidation), and error paths.
+
+import std.encoding as encoding
+import std.crypto.jwks as jwks
+import std.crypto.jwt as jwt
+import std.crypto.oauth2 as oauth2
+import leakprobe as probe
+
+EC_PKCS8 := "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104208e96c2e4d3733a315a6874630d2557dbd59d7c555f22329202ba6721e5cf14c7a14403420004c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+EC_PUBLIC := "04c9cf1aff5814fc4bcc3a568fc9f653af15f167e93a62fbd94d48049bd96888f3a72f24f2be3d64c6055e73547e6d12e1e3f272c7edbad6ce19b5d79271de3dbe"
+ED_PKCS8 := "302e020100300506032b6570042204203c45f8def30c9ff29dd61917167a63c8f61e3e44a33b7605314216b213aed1a2"
+
+fn run_round(keys: jwks.KeySet, ec_priv: Bytes, ed_priv: Bytes, id_tok: String, i: Int) -> Int!:
+    cfg := oauth2.config("client-{i}", "https://idp.example.com/token").with_secret("sec:{i}/+").with_auth_url("https://idp.example.com/authorize").with_redirect_url("https://app.example.com/cb").with_scopes(["openid", "email"])
+    pkce := oauth2.generate_pkce()!
+    state := oauth2.generate_state()!
+    nonce := oauth2.generate_nonce()!
+    extra: Map[String, String] := {"prompt": "consent", "login_hint": "user@example.com"}
+    login_url := oauth2.authorization_url_with(cfg, state, pkce, nonce, extra)!
+    mut acc := login_url.len()
+
+    if oauth2.verify_pkce(pkce.verifier, pkce.challenge) and oauth2.verify_state(state, state):
+        acc += 1
+
+    tok_json := "{{\"access_token\":\"at-{i}\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-{i}\",\"scope\":\"openid email\"}}"
+    tok := oauth2.parse_token_response(tok_json, 1800000000)!
+    acc += tok.authorization_header()!.len()
+
+    disc_json := "{{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks\"}}"
+    meta := oauth2.parse_discovery("https://idp.example.com", disc_json)!
+    acc += meta.jwks_uri.len()
+
+    verified := oauth2.verify_id_token(keys, id_tok, oauth2.id_token_options("https://idp.example.com", "client-fixed", "nonce-fixed").at_time(1800000100))!
+    acc += verified.subject().len()
+
+    assertion := oauth2.jwt_assertion_eddsa("svc@example.com", "svc@example.com", "https://idp.example.com/token", "read", ed_priv, 1800000000, 3600)!
+    acc += assertion.len()
+
+    # Exercise static, refresh_token, client_credentials, and jwt_bearer TokenSource lifecycles
+    # including hot TLS hits, invalidation, and close cleanup.
+    s_static := oauth2.static_token_source(tok)
+    acc += s_static.authorization_header()!.len()
+    acc += s_static.authorization_header()!.len()
+    s_static.invalidate()
+    s_static.close()
+
+    live_tok := oauth2.Token("live-{i}", "Bearer", "rt-{i}", "", "openid", 3600, 2500000000)
+    s_rt := oauth2.refresh_token_source(cfg, live_tok)
+    acc += s_rt.authorization_header()!.len()
+    acc += s_rt.token()!.access_token.len()
+    s_rt.close()
+
+    s_cc := oauth2.client_credentials_source(cfg)
+    s_cc.close()
+
+    s_jwt := oauth2.jwt_bearer_eddsa_source("https://idp.example.com/token", "svc", "svc", "https://idp.example.com/token", ["read"], ed_priv)
+    s_jwt.close()
+
+    # Exercise error paths to ensure no leaks on failure exits.
+    if oauth2.parse_token_response("{{\"error\":\"invalid_grant\",\"error_description\":\"bad\"}}", 1800000000).is_err:
+        acc += 1
+    if oauth2.parse_discovery("https://idp.example.com", "{{\"issuer\":\"https://evil.example.com\"}}").is_err:
+        acc += 1
+    if oauth2.pkce_challenge("short").is_err:
+        acc += 1
+    if ec_priv.len() > 0:
+        acc += 1
+    return acc
+
+fn main() -> Int!:
+    pt := encoding.from_hex(EC_PUBLIC)!
+    x := encoding.b64_url_raw_encode(pt.slice(1, 33))
+    y := encoding.b64_url_raw_encode(pt.slice(33, 65))
+    keys := jwks.parse("{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"kid\":\"lk1\",\"x\":\"{x}\",\"y\":\"{y}\"}}]}}")!
+    ec_priv := encoding.from_hex(EC_PKCS8)!
+    ed_priv := encoding.from_hex(ED_PKCS8)!
+    id_tok := jwt.sign_es256("{{\"iss\":\"https://idp.example.com\",\"sub\":\"u-leak\",\"aud\":\"client-fixed\",\"iat\":1800000000,\"exp\":1800003600,\"nonce\":\"nonce-fixed\"}}", ec_priv)!
+
+    # Each round performs ECDSA P-256 verification, Ed25519 signing, OS CSPRNG,
+    # SHA-256 PKCE, JSON parsing, and four TokenSource lifecycles, so scale
+    # down by 200 (1,000 vs 4,000 rounds at the gate's 200k/800k settings).
+    mut n := probe.rounds() / 200
+    if n < 1:
+        n = 1
+    mut acc := 0
+    mut i := 0
+    while i < n:
+        acc += run_round(keys, ec_priv, ed_priv, id_tok, i)!
+        i += 1
+    if acc < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")
+    return 0

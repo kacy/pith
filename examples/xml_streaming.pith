@@ -1,0 +1,62 @@
+# xml_streaming: scanning an Atom feed with xml.each_event without building a DOM.
+#
+# demonstrates zero-DOM streaming and early termination: reads titles and links
+# from the first two entries of a feed and stops scanning before the rest.
+
+import std.xml as xml
+
+fn atom_feed_xml() -> String:
+    return [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\">",
+        "  <title>Pith Releases</title>",
+        "  <entry>",
+        "    <title>v0.2.18: Decentralized Packages</title>",
+        "    <link href=\"https://pithlang.org/releases/0.2.18\"/>",
+        "  </entry>",
+        "  <entry>",
+        "    <title>v0.2.17: Native Stack Traces &amp; kqueue</title>",
+        "    <link href=\"https://pithlang.org/releases/0.2.17\"/>",
+        "  </entry>",
+        "  <entry>",
+        "    <title>v0.2.16: std.markdown &amp; purl</title>",
+        "    <link href=\"https://pithlang.org/releases/0.2.16\"/>",
+        "  </entry>",
+        "</feed>",
+    ].join("\n")
+
+fn main() -> Int!:
+    mut state: List[Bool] := [false, false]
+    mut titles: List[String] := []
+    mut links: List[String] := []
+    opts := xml.options().with_drop_blank_text(true)
+    delivered := xml.each_event(atom_feed_xml(), opts, fn(ev: xml.Event) -> Bool!:
+        match ev:
+            xml.Event.Start(name, _) =>
+                if name == "entry":
+                    state[0] = true
+                elif state[0] and name == "title":
+                    state[1] = true
+            xml.Event.Empty(name, attrs) =>
+                if state[0] and name == "link":
+                    for a in attrs:
+                        if a.name == "href":
+                            links.push(a.value)
+            xml.Event.End(name) =>
+                if name == "title":
+                    state[1] = false
+                elif name == "entry":
+                    state[0] = false
+                    if titles.len() >= 2:
+                        return false
+            xml.Event.Text(body) =>
+                if state[1]:
+                    titles.push(body)
+            _ =>
+                return true
+        return true
+    )!
+    print("streamed {titles.len()} entries (stopped after {delivered} events)")
+    for i in 0..titles.len():
+        print("  {i + 1}. {titles[i]} -> {links[i]}")
+    return 0

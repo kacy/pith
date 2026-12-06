@@ -311,7 +311,7 @@ lists the areas, each with the doc that covers it in the most depth:
 | Networking | tcp, unix, dns, url, http, http2, websocket, tls, sse, grpc, socks5 | [TLS](docs/tls.md), [gRPC](docs/grpc.md), [web](docs/web.md) |
 | Databases | sql, postgres, mysql, redis, and `db` on top | [db](docs/db.md) |
 | Web apps | web: routing, middleware, sessions, CSRF, CORS, Markdown pages | [HTTP apps](docs/http_apps.md) |
-| Data | json, toml, yaml, csv, protobuf, config, table | [YAML](docs/yaml.md) |
+| Data | json, toml, yaml, xml, csv, protobuf, config, table | [YAML](docs/yaml.md), [XML](docs/xml.md) |
 | Exact numbers | bigint, decimal | [numbers](docs/numbers.md) |
 | Bytes and crypto | bytes, hash, checksum, encoding, crypto, bits, binary | [auth](docs/auth.md) |
 | Compression | gzip, zlib, zstd, tar, zip | |

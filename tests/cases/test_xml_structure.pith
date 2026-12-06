@@ -1,0 +1,134 @@
+# Regression suite: XML 1.0 structure, entities, namespaces, streaming, and writer.
+import std.bytes as bytes
+import std.xml as xml
+
+fn main() -> Int!:
+    # 1. Full declaration with standalone + comments + PIs + mixed content + CDATA
+    src := "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><!-- prolog --><?style href=\"a\"?><doc id=\"1\" xml:lang=\"en\">hello <!-- mid --><b>world</b><![CDATA[ & <raw>]]><?pi data?></doc><!-- epilog -->"
+    opts := xml.options().with_preserve_comments(true).with_preserve_pi(true)
+    doc := xml.parse_with(src, opts)!
+    assert_eq(doc.version, "1.0")
+    assert_eq(doc.encoding, "UTF-8")
+    assert_eq(doc.standalone, "yes")
+    assert_eq(doc.root.attr_or("id", ""), "1")
+    assert_eq(doc.root.attr_or("xml:lang", ""), "en")
+    assert(doc.root.has_attr("id"))
+    assert(not doc.root.has_attr("missing"))
+    assert_eq(doc.root.text(), "hello world & <raw>")
+    assert_eq(doc.root.direct_text(), "hello  & <raw>")
+    assert_eq(doc.root.elements().len(), 1)
+
+    # 2. All 5 predefined entities + decimal & hex char refs (BMP + astral + leading zeros)
+    ent := xml.parse_element("<e a=\"&lt;&gt;&amp;&apos;&quot;&#9;&#10;&#13;&#x41;&#x1F600;\">&lt;&gt;&amp;&apos;&quot;&#000065;&#x3B1;&#x1F680;]]&gt;]]&#62;</e>")!
+    assert_eq(ent.attr_or("a", ""), "<>&'\"\t\n\rA😀")
+    assert_eq(ent.text(), "<>&'\"Aα🚀]]>]]>")
+
+    # 3. Line ending normalization (\r\n and lone \r -> \n) in text, CDATA, comment, PI
+    norm_src := "<r><!-- a\r\nb\rc --><?t x\r\ny\rz ?>p\r\nq\rr<![CDATA[u\r\nv\rw]]></r>"
+    norm := xml.parse_with(norm_src, opts)!
+    assert_eq(norm.root.text(), "p\nq\nru\nv\nw")
+    match norm.root.children[0]:
+        xml.Node.Comment(c) => assert_eq(c, " a\nb\nc ")
+        _ => assert(false)
+    match norm.root.children[1]:
+        xml.Node.PI(t, d) =>
+            assert_eq(t, "t")
+            assert_eq(d, "x\ny\nz ")
+        _ => assert(false)
+
+    # 4. Self-closing root & >8 attributes (exercises Set path in both parser and writer)
+    many_attrs := "<empty a1='1' a2=\"2\" a3='3' a4='4' a5='5' a6='6' a7='7' a8='8' a9='9' a10='10'/>"
+    empty_doc := xml.parse(many_attrs)!
+    assert_eq(empty_doc.root.name, "empty")
+    assert_eq(empty_doc.root.attrs.len(), 10)
+    assert_eq(empty_doc.root.attr_or("a10", ""), "10")
+    rewritten_many := empty_doc.root.to_string()!
+    assert_eq(xml.parse_element(rewritten_many)!.attr_or("a9", ""), "9")
+
+    # 5. Deeply nested structure (within default 64 limit) round-trips iteratively
+    mut deep := ""
+    for i in 0..40:
+        deep = deep + "<n>"
+    deep = deep + "leaf"
+    for i in 0..40:
+        deep = deep + "</n>"
+    deep_doc := xml.parse(deep)!
+    assert_eq(deep_doc.root.text(), "leaf")
+    serialized_deep := deep_doc.to_string()!
+    assert_eq(xml.parse_element(serialized_deep)!.text(), "leaf")
+
+    # 6. Fluent + mutable Element builders & CR round-trip
+    mut built := xml.element("item").with_attr("k", "1").with_attr("k", "2").with_attr("v", "a\"b\nc")
+    built.add_text("x < y\rz")
+    built.add_cdata("raw&<>")
+    built.add_comment(" ok ")
+    out := built.to_string()!
+    assert_eq(out, "<item k=\"2\" v=\"a&quot;b&#10;c\">x &lt; y&#13;z<![CDATA[raw&<>]]><!-- ok --></item>")
+    reparsed := xml.parse_with(out, opts)!
+    assert_eq(reparsed.root.attr_or("k", ""), "2")
+    assert_eq(reparsed.root.attr_or("v", ""), "a\"b\nc")
+    assert_eq(reparsed.root.text(), "x < y\rzraw&<>")
+
+    # 7. Mixed-content pretty printing preserves exact text without injected newlines
+    mixed := xml.parse_element("<doc><p>Hello <b>world</b>!</p><q>a<!-- c -->b</q></doc>")!
+    pretty_mixed := mixed.to_pretty_string("  ")!
+    reparsed_mixed := xml.parse_element(pretty_mixed)!
+    assert_eq(reparsed_mixed.child_text_or("p", ""), "Hello world!")
+    assert_eq(reparsed_mixed.child_text_or("q", ""), "ab")
+
+    # 8. Streaming Writer compact and pretty (including inline start/text/end)
+    mut w := xml.pretty_writer("  ")!
+    w.decl()!
+    w.start("items", [])!
+    w.text_element("item", [xml.attr("id", "1")], "one & two")!
+    w.start("inline", [])!
+    w.text("no newline")!
+    w.end()!
+    w.empty("br", [])!
+    w.comment(" end ")!
+    w.pi("app", "ok")!
+    w.end()!
+    written := w.finish()!
+    assert(written.contains("<inline>no newline</inline>"))
+    checked := xml.parse_with(written, opts)!
+    assert_eq(checked.root.child_text_or("item", ""), "one & two")
+    assert_eq(checked.root.child_text_or("inline", ""), "no newline")
+    assert(checked.root.child("br") != none)
+
+    # 9. find / find_all / find_local / find_all_local (first-match DFS + all-match BFS)
+    tree := xml.parse_element("<ns:root><ns:g><ns:v>1</ns:v><ns:v>2</ns:v></ns:g><ns:g><ns:v>3</ns:v></ns:g></ns:root>")!
+    assert_eq(tree.find_all("ns:g/ns:v").len(), 3)
+    assert_eq(tree.find_all_local("g/v").len(), 3)
+    if let first_v = tree.find_local("g/v"):
+        assert_eq(first_v.text(), "1")
+    else:
+        assert(false)
+    assert(tree.find("missing/path") == none)
+    assert(tree.find("") == none)
+
+    # 10. parse_bytes and each_event_bytes with BOM and valid UTF-8
+    bom_buf := bytes.buffer()
+    bom_buf.write_byte(0xEF)!
+    bom_buf.write_byte(0xBB)!
+    bom_buf.write_byte(0xBF)!
+    bom_buf.write_string_utf8("<ok>✓</ok>")!
+    bom_bytes := bom_buf.take_bytes()
+    bom_doc := xml.parse_bytes(bom_bytes)!
+    assert_eq(bom_doc.root.text(), "✓")
+    ev_n := xml.each_event_bytes(bom_bytes, xml.options(), fn(ev: xml.Event) -> Bool!:
+        return true
+    )!
+    assert_eq(ev_n, 3)
+
+    # 11. escape_text and escape_attr fast-path and slow-path
+    assert_eq(xml.escape_text("plain"), "plain")
+    assert_eq(xml.escape_text("a<b&c>d\re"), "a&lt;b&amp;c&gt;d&#13;e")
+    assert_eq(xml.escape_attr("plain"), "plain")
+    assert_eq(xml.escape_attr("a\"b'c\td\ne\rf"), "a&quot;b&apos;c&#9;d&#10;e&#13;f")
+
+    # 12. parse_events returns complete ordered event sequence
+    evs := xml.parse_events("<?xml version=\"1.0\"?><a x=\"1\">hi<b/></a>")!
+    assert_eq(evs.len(), 5)
+
+    print("xml structure ok")
+    return 0

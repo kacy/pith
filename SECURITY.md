@@ -147,6 +147,13 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   bounded in memory.
 - YAML: no anchors, aliases or tags, with caps on depth and input
   size.
+- XML: `std.xml` rejects DTDs (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`,
+  `<!ATTLIST`, `<!NOTATION`) and unknown named entities unconditionally
+  (preventing XXE and billion-laughs entity expansion), validates XML 1.0
+  characters and UTF-8, caps document size, depth, node/token count (including
+  skipped comments and PIs), attributes, and name/text lengths, and runs
+  iteratively so nested inputs cannot overflow the stack. See
+  [docs/xml.md](docs/xml.md).
 - Databases: the Postgres and MySQL drivers send parameters
   separately from the query text, so values are never spliced into
   SQL.

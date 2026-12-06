@@ -1,0 +1,151 @@
+# Regression suite: XML security (XXE, billion laughs, limits, injection) and malformed inputs.
+import std.bytes as bytes
+import std.xml as xml
+
+fn expect_err(label: String, input: String):
+    res := xml.parse(input)
+    if res.is_ok:
+        print("FAIL expected error for: {label}")
+        assert(false)
+
+fn make_bytes(prefix: String, bad: List[Int], suffix: String) -> Bytes:
+    buf := bytes.buffer()
+    buf.write_string_utf8(prefix) catch 0
+    for b in bad:
+        buf.write_byte(b) catch 0
+    buf.write_string_utf8(suffix) catch 0
+    return buf.take_bytes()
+
+fn main() -> Int!:
+    # 1. XXE, billion laughs, DTD, parameter entities, unknown named entities
+    expect_err("xxe file", "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>")
+    expect_err("xxe external dtd", "<!DOCTYPE r SYSTEM \"http://evil.example/a.dtd\"><r/>")
+    expect_err("xxe public dtd", "<!DOCTYPE r PUBLIC \"-//W3C//DTD\" \"http://evil.example/a.dtd\"><r/>")
+    expect_err("billion laughs", "<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><lolz>&lol2;</lolz>")
+    expect_err("bare doctype", "<!DOCTYPE html><html/>")
+    expect_err("bare entity", "<!ENTITY a \"b\"><a/>")
+    expect_err("bare element decl", "<!ELEMENT a ANY><a/>")
+    expect_err("bare attlist", "<!ATTLIST a id ID #IMPLIED><a/>")
+    expect_err("unknown entity text", "<a>&unknown;</a>")
+    expect_err("unknown entity attr", "<a x=\"&unknown;\"/>")
+    expect_err("html entity nbsp", "<a>&nbsp;</a>")
+
+    # 2. Malformed UTF-8 (overlongs, surrogates, >0x10FFFF, truncated) and forbidden controls
+    assert(xml.parse_bytes(make_bytes("<a>", [0xFF], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xC0, 0xAF], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xE0, 0x80, 0xAF], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xED, 0xA0, 0x80], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xF4, 0x90, 0x80, 0x80], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a x=\"", [0xED, 0xA0, 0x80], "\"/>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<!-- ", [0xFF], " --><a/>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a><![CDATA[", [0xFF], "]]></a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<?p ", [0xFF], "?><a/>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0x00], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0x07], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xEF, 0xBF, 0xBE], "</a>")).is_err)
+    assert(xml.parse_bytes(make_bytes("<a>", [0xEF, 0xBF, 0xBF], "</a>")).is_err)
+
+    # 3. Numeric character reference abuse (NUL, C0, surrogate, FFFE/FFFF, overflow, empty)
+    expect_err("charref nul", "<a>&#0;</a>")
+    expect_err("charref hex nul", "<a>&#x0;</a>")
+    expect_err("charref bell", "<a>&#7;</a>")
+    expect_err("charref formfeed", "<a>&#12;</a>")
+    expect_err("charref surrogate low", "<a>&#xD800;</a>")
+    expect_err("charref surrogate high", "<a>&#xDFFF;</a>")
+    expect_err("charref fffe", "<a>&#xFFFE;</a>")
+    expect_err("charref ffff", "<a>&#xFFFF;</a>")
+    expect_err("charref above max unicode", "<a>&#x110000;</a>")
+    expect_err("charref huge overflow", "<a>&#9999999999999999999999999;</a>")
+    expect_err("charref huge zero run", "<a>&#00000000000000000000000000000000065;</a>")
+    expect_err("charref empty", "<a>&#;</a>")
+    expect_err("charref hex empty", "<a>&#x;</a>")
+    expect_err("charref bad hex", "<a>&#xZZ;</a>")
+    expect_err("charref missing semi", "<a>&#65</a>")
+
+    # 4. XML 1.0 syntax & well-formedness violations (including decl entities & outside char refs)
+    expect_err("empty", "")
+    expect_err("whitespace only", "   \n\t  ")
+    expect_err("comment only", "<!-- hi -->")
+    expect_err("two roots", "<a/><b/>")
+    expect_err("text before root", "hello<a/>")
+    expect_err("text after root", "<a/>hello")
+    expect_err("char ref before root", "&#32;<a/>")
+    expect_err("char ref after root", "<a/>&#10;")
+    expect_err("cdata outside root", "<![CDATA[x]]><a/>")
+    expect_err("unclosed root", "<a>")
+    expect_err("mismatched tags", "<a><b></a></b>")
+    expect_err("stray end tag", "</a>")
+    expect_err("duplicate attr", "<a x=\"1\" x=\"2\"/>")
+    expect_err("duplicate attr >8", "<a a1=\"1\" a2=\"2\" a3=\"3\" a4=\"4\" a5=\"5\" a6=\"6\" a7=\"7\" a8=\"8\" a9=\"9\" a2=\"dup\"/>")
+    expect_err("unquoted attr", "<a x=1/>")
+    expect_err("lt in attr", "<a x=\"a<b\"/>")
+    expect_err("missing space between attrs", "<a x=\"1\"y=\"2\"/>")
+    expect_err("cdata end in text fast", "<a>a]]>b</a>")
+    expect_err("cdata end in text slow", "<a>&amp;a]]>b</a>")
+    expect_err("double dash in comment", "<!-- a -- b --><a/>")
+    expect_err("triple dash close comment", "<!-- a ---><a/>")
+    expect_err("unterminated comment", "<!-- oops<a/>")
+    expect_err("unterminated cdata", "<a><![CDATA[oops</a>")
+    expect_err("unterminated pi", "<?pi oops<a/>")
+    expect_err("xml decl after space", " <?xml version=\"1.0\"?><a/>")
+    expect_err("xml decl after root", "<a/><?xml version=\"1.0\"?>")
+    expect_err("uppercase XML pi", "<?XML foo?><a/>")
+    expect_err("xml decl entity version", "<?xml version=\"1.&#48;\"?><a/>")
+    expect_err("xml decl entity encoding", "<?xml version=\"1.0\" encoding=\"UTF&#45;8\"?><a/>")
+    expect_err("xml decl entity standalone", "<?xml version=\"1.0\" standalone=\"&#121;es\"?><a/>")
+    expect_err("xml decl missing version", "<?xml encoding=\"UTF-8\"?><a/>")
+    expect_err("xml decl bad version", "<?xml version=\"1.1\"?><a/>")
+    expect_err("xml decl bad encoding", "<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>")
+    expect_err("xml decl bad standalone", "<?xml version=\"1.0\" standalone=\"maybe\"?><a/>")
+    expect_err("xml decl out of order", "<?xml encoding=\"UTF-8\" version=\"1.0\"?><a/>")
+    expect_err("bad tag start digit", "<1a/>")
+    expect_err("bad tag start dash", "<-a/>")
+    expect_err("trailing lt", "<a/><")
+
+    # 5. Depth / size / node (including skipped comments & PIs) / attr / options validation
+    mut over_depth := ""
+    for i in 0..65:
+        over_depth = over_depth + "<a>"
+    for i in 0..65:
+        over_depth = over_depth + "</a>"
+    assert(xml.parse(over_depth).is_err)
+
+    assert(xml.parse_with("<a><!----><!----><!----></a>", xml.options().with_max_nodes(4)).is_err)
+    assert(xml.parse_with("<a><?a?><?b?><?c?></a>", xml.options().with_max_nodes(4)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_attributes(0)).is_ok)
+    assert(xml.parse_with("<a x=\"1\"/>", xml.options().with_max_attributes(0)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_text_bytes(0)).is_ok)
+    assert(xml.parse_with("<a>x</a>", xml.options().with_max_text_bytes(0)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_document_bytes(0)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_nesting_depth(0)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_nodes(0)).is_err)
+    assert(xml.parse_with("<a/>", xml.options().with_max_name_bytes(0)).is_err)
+
+    # 6. Writer rejects injection, bad indent, multi-root, outside text, and recovers atomically
+    assert(xml.pretty_writer("<injected/>").is_err)
+    assert(xml.pretty_writer("   x").is_err)
+    assert(xml.element("a").to_pretty_string("<evil/>").is_err)
+    bad_doc := xml.Document(version: "", encoding: "UTF-8", standalone: "", root: xml.element("a"))
+    assert(bad_doc.to_string().is_err)
+
+    mut w := xml.writer()
+    assert(w.start("a><b", []).is_err)
+    assert(w.start("ok", [xml.attr("x=\"1\"", "2")]).is_err)
+    assert(w.start("ok", [xml.attr("x", "1"), xml.attr("x", "2")]).is_err)
+    assert(w.decl_with("2.0", "UTF-8", "").is_err)
+    assert(w.decl_with("1.0", "UTF-16", "").is_err)
+    assert(w.decl_with("1.0", "UTF-8", "true").is_err)
+    assert(w.text("outside").is_err)
+    assert(w.cdata("outside").is_err)
+    assert(w.end().is_err)
+    assert(w.finish().is_err)
+    # Atomic guarantee: writer still produces spotless XML after all those rejected calls
+    w.decl()!
+    w.empty("root", [xml.attr("ok", "1")])!
+    assert(w.empty("root2", []).is_err)
+    assert_eq(w.finish()!, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root ok=\"1\"/>")
+    assert(w.finish().is_err)
+    assert(w.comment("after finish").is_err)
+
+    print("xml malformed ok")
+    return 0

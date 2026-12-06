@@ -789,6 +789,33 @@ else
     bad "pith package add rollback (H5)" "$h5_out"
 fi
 
+# H6: pith new generates a clean starter package and a type-checked AGENTS.md
+mkdir -p "$TMPDIR/h6"
+set +e
+h6_new_out=$(cd "$TMPDIR/h6" && "$PITH_BIN" new agents_demo 2>&1)
+h6_new_rc=$?
+h6_doc_out=$(cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" doc --check AGENTS.md 2>&1)
+h6_doc_rc=$?
+h6_pkg_ok=0
+if [ "$h6_new_rc" -eq 0 ]; then
+    if (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package check >/dev/null 2>&1) && \
+       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package lint >/dev/null 2>&1) && \
+       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package test >/dev/null 2>&1) && \
+       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package doc --check >/dev/null 2>&1); then
+        h6_pkg_ok=1
+    fi
+fi
+set -e
+if [ "$h6_new_rc" -eq 0 ] && [ "$h6_doc_rc" -eq 0 ] && [ "$h6_pkg_ok" -eq 1 ] && \
+   echo "$h6_doc_out" | grep -q "2 pith blocks checked, 0 skipped" && \
+   grep -q 'This project (`agents_demo`)' "$TMPDIR/h6/agents_demo/AGENTS.md" && \
+   grep -q "Critical Rules" "$TMPDIR/h6/agents_demo/AGENTS.md" && \
+   grep -q "Standard Library Map" "$TMPDIR/h6/agents_demo/AGENTS.md"; then
+    ok "pith new scaffolds clean package with type-checked AGENTS.md"
+else
+    bad "pith new AGENTS.md verification (H6)" "$h6_new_out | $h6_doc_out | pkg_ok=$h6_pkg_ok"
+fi
+
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
     exit 1

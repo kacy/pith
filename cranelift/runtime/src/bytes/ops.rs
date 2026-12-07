@@ -293,22 +293,19 @@ pub unsafe extern "C" fn pith_bytes_eq(a: i64, b: i64) -> i64 {
     i64::from(eq)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn constant_time_eq_impl(a_bytes: &[u8], b_bytes: &[u8]) -> i64 {
-    let max_len = a_bytes.len().max(b_bytes.len());
-    // fold the length difference in without narrowing it: casting the xor to
-    // u8 dropped the high bits, so two inputs whose lengths differ by an exact
-    // multiple of 256 (e.g. 16 vs 272) started the accumulator at 0 and could
-    // then compare equal if the longer input's extra bytes were all zero.
-    let mut diff = ((a_bytes.len() ^ b_bytes.len() != 0) as u8) * 0xff;
-
-    for i in 0..max_len {
-        let left = a_bytes.get(i).copied().unwrap_or(0);
-        let right = b_bytes.get(i).copied().unwrap_or(0);
-        diff |= left ^ right;
+    if a_bytes.len() != b_bytes.len() {
+        return 0;
     }
-
-    i64::from(diff == 0)
+    let mut diff: u8 = 0;
+    for (&x, &y) in a_bytes.iter().zip(b_bytes.iter()) {
+        // Opaque barrier prevents LLVM from turning the XOR fold into a
+        // short-circuiting branch on secret bytes.
+        diff |= std::hint::black_box(x ^ y);
+    }
+    let diff = std::hint::black_box(diff);
+    i64::from((u16::from(diff).wrapping_sub(1) >> 8) & 1)
 }
 
 #[no_mangle]

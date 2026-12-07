@@ -1875,18 +1875,19 @@ impl BlockParser:
         return content.substring(rest, content.len())
 
 # the position of the `]` that ends a footnote definition's label at
-# `position`, `[^label]:`, or -1. the label is one or more bytes other than
-# `]`, spaces and tabs.
+# `position`, `[^label]:`, or -1. the label is 1..=MAX_LABEL_BYTES bytes with
+# no `]` and no ASCII whitespace or control characters (<= 0x20).
 fn scan_footnote_label(source: String, position: Int, limit: Int) -> Int:
     if position + 1 >= limit or ord(source[position]) != 91 or ord(source[position + 1]) != 94:
         return -1
     mut i := position + 2
-    while i < limit:
+    max_end := min(limit, position + 2 + MAX_LABEL_BYTES + 1)
+    while i < max_end:
         c := ord(source[i])
-        if c == 93 or c == 32 or c == 9:
+        if c == 93 or (c >= 0 and c <= 32):
             break
         i += 1
-    if i == position + 2 or i + 1 >= limit or ord(source[i]) != 93 or ord(source[i + 1]) != 58:
+    if i == position + 2 or i - (position + 2) > MAX_LABEL_BYTES or i + 1 >= limit or ord(source[i]) != 93 or ord(source[i + 1]) != 58:
         return -1
     return i
 
@@ -4431,3 +4432,14 @@ test "email autolink resets scheme state across a second at-sign":
     assert(page.contains("href=\"mailto:b.c@d.e\""))
     # dots from the abandoned domain must not validate a dotless second domain
     assert_eq(to_html("a@b.c@d"), "<p>a@b.c@d</p>\n")
+
+test "footnote label scanner caps length and rejects vertical tab/form feed":
+    long_label := "a".repeat(1200)
+    page_long := to_html("x[^" + long_label + "]\n\n[^" + long_label + "]: body")
+    assert(not page_long.contains("footnote-ref"))
+    ff_label := "a" + chr(12) + "b"
+    page_ff := to_html("x[^" + ff_label + "]\n\n[^" + ff_label + "]: body")
+    assert(not page_ff.contains("footnote-ref"))
+    vt_label := "a" + chr(11) + "b"
+    page_vt := to_html("x[^" + vt_label + "]\n\n[^" + vt_label + "]: body")
+    assert(not page_vt.contains("footnote-ref"))

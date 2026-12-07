@@ -8,7 +8,7 @@
 from package_manifest import PackageMetadata, DependencySpec, PackageManifest, LockedPackage, Lockfile, pm_join_path, pm_normalize_path, pm_abs_path, pm_sanitize_id_segment, pm_is_valid_sha256_hash, pm_vendor_dir_for_id, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
 from package_manifest_edit import pm_dep_source_kind, pm_validate_dep_spec, pm_format_lockfile
 from package_semver import parse_semver, format_semver, satisfies_range, select_mvs_version, check_toolchain_version
-from package_fetch import FetchedTree, GitTagEntry, pf_verify_dirhash, pf_copy_package_tree, pf_fetch_url_package, pf_git_list_tags, pf_git_resolve_ref, pf_fetch_git_commit
+from package_fetch import FetchedTree, GitTagEntry, pf_verify_dirhash, pf_copy_package_tree, pf_fetch_url_package, pf_git_list_tags, pf_git_resolve_ref, pf_fetch_git_commit, pf_validate_git_url
 import std.fs as fs
 import std.os as os
 import std.os.process as process
@@ -582,6 +582,53 @@ fn pr_verify_dep_against_locked(dep_alias: String, spec: DependencySpec, base_di
             fail "--frozen: url dependency '" + dep_alias + "' hash in pith.toml differs from pith.lock"
     return true
 
+# Compute the set of locked package IDs that are permitted to use local or
+# loopback sources: direct dependencies of the root package, targets of root
+# `[overrides]`, and transitive dependencies reachable solely through local
+# `path` packages. Remote (`git`/`url`) packages never grant local trust to
+# their transitive dependencies.
+fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], lock: Lockfile, pkg_by_id: Map[String, LockedPackage]) -> Map[String, Bool]:
+    mut trusted: Map[String, Bool] := {}
+    mut queue: List[String] := []
+    for dep_alias in lock.root_deps.keys():
+        tid := lock.root_deps[dep_alias]
+        if not trusted.contains_key(tid):
+            trusted.insert(tid, true)
+            queue.push(tid)
+    for pkg in lock.packages:
+        for dep_alias in pkg.deps.keys():
+            if overrides_by_name.contains_key(dep_alias):
+                tid := pkg.deps[dep_alias]
+                if not trusted.contains_key(tid):
+                    trusted.insert(tid, true)
+                    queue.push(tid)
+    mut qi := 0
+    while qi < queue.len():
+        cur_id := queue[qi]
+        qi += 1
+        if not pkg_by_id.contains_key(cur_id):
+            continue
+        cur_pkg := pkg_by_id[cur_id]
+        if cur_pkg.source_kind == "path":
+            for dep_alias in cur_pkg.deps.keys():
+                tid := cur_pkg.deps[dep_alias]
+                if not trusted.contains_key(tid):
+                    trusted.insert(tid, true)
+                    queue.push(tid)
+    return trusted
+
+fn pr_verify_locked_trust_boundary(pkg: LockedPackage, allow_local: Bool) -> Bool!:
+    if allow_local:
+        return true
+    if pkg.source_kind == "path":
+        fail "remote package graph cannot reference local path package '" + pkg.id + "'"
+    if pkg.source_kind == "git":
+        pf_validate_git_url(pkg.source, false)!
+    elif pkg.source_kind == "url":
+        if not pkg.source.trim().starts_with("https://"):
+            fail "remote locked package '" + pkg.id + "' cannot use non-https URL '" + pkg.source + "'"
+    return true
+
 ## Verify that `pith.lock` is structurally valid and agrees with `pith.toml`
 ## (including `[overrides]`) without touching the network or writing disk.
 pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lockfile!:
@@ -628,8 +675,10 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
         if not declared.contains_key(locked_name):
             fail "--frozen: dependency '" + locked_name + "' in pith.lock was removed from pith.toml"
 
-    # Verify all transitive edges exist in lock and respect root [overrides]
+    # Verify remote trust boundaries and all transitive edges exist and respect [overrides]
+    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id)
     for pkg in lock.packages:
+        pr_verify_locked_trust_boundary(pkg, local_trusted.contains_key(pkg.id))!
         pkg_dir := pm_resolve_locked_package_dir(norm_root, pkg)
         for dep_alias in pkg.deps.keys():
             target_id := pkg.deps[dep_alias]
@@ -668,18 +717,22 @@ pub fn pr_verify_frozen(root_dir: String, offline: Bool, pith_version: String) -
             pf_verify_dirhash(pdir, pkg.hash, pkg.id)!
         dep_m := pr_read_pkg_meta(pdir, pkg.name)!
         pr_check_pith_requirement(dep_m.meta, pkg.id, pith_version)!
-        # Verify local path dep manifests haven't drifted from locked transitive edges
-        if pkg.source_kind == "path":
-            mut dep_declared: Map[String, Bool] := {}
-            for d in dep_m.deps:
-                dep_declared.insert(d.name, true)
-                applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
-                if not pkg.deps.contains_key(d.name):
-                    fail "--frozen: transitive dependency '" + d.name + "' of '" + pkg.id + "' is missing from pith.lock"
-                pr_verify_dep_against_locked(d.name, applied.0, applied.1, root_abs, pkg_by_id[pkg.deps[d.name]])!
-            for locked_edge in pkg.deps.keys():
-                if not dep_declared.contains_key(locked_edge):
-                    fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
+        # Verify EVERY package's manifest (path, git, and url) matches its locked transitive edges
+        mut dep_declared: Map[String, Bool] := {}
+        for d in dep_m.deps:
+            pm_validate_dep_spec(d)!
+            dep_declared.insert(d.name, true)
+            applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
+            spec := applied.0
+            is_override := applied.2
+            if pkg.source_kind != "path" and not is_override and pm_dep_source_kind(spec) == "path":
+                fail "--frozen: remote package '" + pkg.id + "' cannot declare local path dependency '" + spec.name + "'"
+            if not pkg.deps.contains_key(d.name):
+                fail "--frozen: transitive dependency '" + d.name + "' of '" + pkg.id + "' is missing from pith.lock"
+            pr_verify_dep_against_locked(d.name, spec, applied.1, root_abs, pkg_by_id[pkg.deps[d.name]])!
+        for locked_edge in pkg.deps.keys():
+            if not dep_declared.contains_key(locked_edge):
+                fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
     return true
 
 ## Download and hash-verify every remote package listed in `pith.lock`.
@@ -690,8 +743,20 @@ pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
     if not file_exists(lock_path):
         fail "pith.lock not found; run 'pith package lock' first"
     lock := pm_read_lockfile(lock_path)!
+    mut overrides_by_name: Map[String, DependencySpec] := {}
+    manifest_path := pm_join_path(norm_root, "pith.toml")
+    if file_exists(manifest_path):
+        root_manifest := pm_read_manifest(manifest_path)!
+        for ov in root_manifest.overrides:
+            overrides_by_name.insert(ov.name, ov)
+    mut pkg_by_id: Map[String, LockedPackage] := {}
+    for pkg in lock.packages:
+        pkg_by_id.insert(pkg.id, pkg)
+    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id)
     mut count := 0
     for pkg in lock.packages:
+        allow_local := local_trusted.contains_key(pkg.id)
+        pr_verify_locked_trust_boundary(pkg, allow_local)!
         if pkg.source_kind != "path" and not pm_is_valid_sha256_hash(pkg.hash):
             fail "locked remote package '" + pkg.id + "' is missing a valid sha256 hash"
         vdir := pm_vendor_dir_for_id(norm_root, pkg.id)
@@ -706,10 +771,10 @@ pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
                 fail "path dependency '" + pkg.id + "' not found at '" + pkg.source + "'"
             count += 1
         elif pkg.source_kind == "git":
-            _tree := pf_fetch_git_commit(pkg.source, pkg.rev, pkg.hash, pkg.subdir, offline, true)!
+            _tree := pf_fetch_git_commit(pkg.source, pkg.rev, pkg.hash, pkg.subdir, offline, allow_local)!
             count += 1
         elif pkg.source_kind == "url":
-            _tree := pf_fetch_url_package(pkg.source, pkg.hash, pkg.subdir, offline, true)!
+            _tree := pf_fetch_url_package(pkg.source, pkg.hash, pkg.subdir, offline, allow_local)!
             count += 1
     return count
 

@@ -77,6 +77,7 @@ struct AliasSummary:
     mutated: List[String]
     escaped: List[String]
     stores: Map[String, List[String]]
+    multi_stores: List[String]
     param_calls: Map[String, List[String]]
     consumed: Map[String, String]
     sig: String
@@ -126,6 +127,8 @@ struct AliasFlow:
     block_nodes: Map[Int, Map[Int, Bool]]
     reported: Map[String, Bool]
     aliasing_guards: Map[String, Bool]
+    body_guard_peeks: Map[String, Bool]
+    current_body_decl: Int
     out: List[Diagnostic]
 
 # the state of one function's solve: the groups as a union-find over
@@ -144,6 +147,7 @@ struct AliasSolve:
     direct_esc: Map[String, Int]
     param_calls: List[AliasEvent]
     guarded_stores: List[AliasEvent]
+    multi_stored: Map[Int, Bool]
 
 # the builtin methods that take their result out of the receiver
 REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
@@ -159,7 +163,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, targets: {}, params_of: {}, callers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, out: [])
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, targets: {}, params_of: {}, callers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, body_guard_peeks: {}, current_body_decl: -1, out: [])
     for r, i in roots:
         note_alias_globals(af, r, i)
     for idx, k in af.fns.nodes:
@@ -179,7 +183,13 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
         at += 1
         queued.insert(bi, false)
         body := af.bodies[bi]
+        prev_ag := af.aliasing_guards.len()
         summary := alias_solve(af, body, false)
+        if af.aliasing_guards.len() > prev_ag:
+            for b_idx in 0..af.bodies.len():
+                if not queued[b_idx]:
+                    queued.insert(b_idx, true)
+                    queue.push(b_idx)
         if af.summaries.contains_key(body.decl) and af.summaries[body.decl].sig == summary.sig:
             continue
         af.summaries.insert(body.decl, summary)
@@ -258,14 +268,41 @@ fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block
 # value stored into it reads it, directly or through a local assigned from
 # it; a store that reads it some other way, such as through a call, is
 # refused.
+fn collect_non_removing_guard_peeks(af: AliasFlow, decl_prefix: String, idx: Int):
+    if idx < 0 or not node_may_share(af, idx):
+        return
+    node := get_node(idx)
+    if node.kind == "method_call" and node.children.len() > 0:
+        if REMOVING_METHODS.contains("," + node.value + ","):
+            return
+        t := guarded_type_key(node.children[0])
+        if t != "":
+            af.body_guard_peeks.insert(decl_prefix + t, true)
+    elif node.kind == "index" and node.children.len() > 0:
+        t := guarded_type_key(node.children[0])
+        if t != "":
+            af.body_guard_peeks.insert(decl_prefix + t, true)
+    else:
+        t := guarded_type_key(idx)
+        if t != "":
+            af.body_guard_peeks.insert(decl_prefix + t, true)
+    for child, i in node.children:
+        if i == 0 and node.kind == "call" and get_node(child).kind == "ident":
+            continue
+        collect_non_removing_guard_peeks(af, decl_prefix, arg_value(child))
+
 fn note_aliasing_guards(af: AliasFlow):
     for body in af.bodies:
+        decl_prefix := body.decl.to_string() + ":"
         mut assigned: Map[Int, List[Int]] := {}
         mut stored_defs: Map[Int, Map[Int, Bool]] := {}
         mut internal_alias: Map[Int, Bool] := {}
+        mut guard_stored_defs: Map[String, Map[Int, Bool]] := {}
         for ev in body.events:
             if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
                 assigned.get_or_insert(ev.a, []).push(ev.b)
+            if ev.kind == "alias" or ev.kind == "part" or ev.kind == "store" or ev.kind == "return" or ev.kind == "escape":
+                collect_non_removing_guard_peeks(af, decl_prefix, ev.b)
             elif ev.kind == "store":
                 an := get_node(ev.a)
                 if an.kind == "ident" and af.defs.contains_key(ev.a):
@@ -287,8 +324,20 @@ fn note_aliasing_guards(af: AliasFlow):
                 tkey := guarded_type_key(ev.a)
                 mut seen: Map[Int, Bool] := {}
                 mut seen_ia: Map[Int, Bool] := {}
-                if tkey != "" and ((lkey != "" and reads_guard(af, ev.b, lkey, assigned, seen)) or has_internal_alias(af, ev.b, assigned, internal_alias, seen_ia)):
-                    af.aliasing_guards.insert(tkey, true)
+                if tkey != "":
+                    if (lkey != "" and reads_guard(af, ev.b, lkey, assigned, seen)) or has_internal_alias(af, ev.b, assigned, internal_alias, seen_ia):
+                        af.aliasing_guards.insert(tkey, true)
+                    mut gdefs: List[Int] := []
+                    mut gseen: Map[Int, Bool] := {}
+                    collect_shared_defs(af, ev.b, assigned, gseen, gdefs)
+                    if not guard_stored_defs.contains_key(tkey):
+                        mut empty_gs: Map[Int, Bool] := {}
+                        guard_stored_defs.insert(tkey, empty_gs)
+                    for d in gdefs:
+                        if guard_stored_defs[tkey].contains_key(d):
+                            af.aliasing_guards.insert(tkey, true)
+                        else:
+                            guard_stored_defs[tkey].insert(d, true)
 
 fn collect_shared_defs(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], seen: Map[Int, Bool], out: List[Int]):
     if idx < 0 or not node_may_share(af, idx):
@@ -846,7 +895,8 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
             # a value taken out of a guarded collection is no longer in it,
             # and was fresh when it was stored, so nothing else holds it
             tkey := guarded_type_key(node.children[0])
-            if REMOVING_METHODS.contains("," + node.value + ",") and tkey != "" and not af.aliasing_guards.contains_key(tkey):
+            peek_key := af.current_body_decl.to_string() + ":" + tkey
+            if REMOVING_METHODS.contains("," + node.value + ",") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not af.body_guard_peeks.contains_key(peek_key):
                 return
             for child in node.children:
                 part_roots(af, arg_value(child), r)
@@ -1141,6 +1191,17 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                     record_param_call_arg(st, r, fwd_key, ev.site)
                 else:
                     mark_escaped(st, r, ev.site)
+        for key in s.multi_stores:
+            arg := call_arg(af, call, t, key)
+            if arg < 0 or content_safe(af, arg):
+                continue
+            if is_guarded_write(body, arg):
+                tkey := guarded_type_key(arg)
+                if tkey != "":
+                    af.aliasing_guards.insert(tkey, true)
+            else:
+                for h in alias_roots(af, st, arg).locals:
+                    st.multi_stored.insert(uf_find(st, h), true)
         for key, val in s.stores:
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
@@ -1159,7 +1220,8 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                         add_local_source(st.held_srcs, h, src)
 
 fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
-    st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, escs: {}, direct_mut: {}, direct_esc: {}, param_calls: [], guarded_stores: [])
+    af.current_body_decl = body.decl
+    st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, escs: {}, direct_mut: {}, direct_esc: {}, param_calls: [], guarded_stores: [], multi_stored: {})
     mut reassigned_params: Map[Int, Bool] := {}
     for ev in body.events:
         if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and body.initial.contains_key(ev.a):
@@ -1227,7 +1289,39 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)
                                     changed = true
+    # Detect duplicate stores of the same alias group into a container (or
+    # self-stores) and propagate them into `st.multi_stored` / `af.aliasing_guards`.
+    mut seen_edges: Map[String, Bool] := {}
+    for h, i in st.holders:
+        hr := uf_find(st, h)
+        dr := uf_find(st, st.held[i])
+        edge_key := "{hr}:{dr}"
+        if hr == dr or seen_edges.contains_key(edge_key) or st.multi_stored.contains_key(dr):
+            st.multi_stored.insert(hr, true)
+        else:
+            seen_edges.insert(edge_key, true)
     groups := alias_groups(st)
+    for ev in st.guarded_stores:
+        tkey := guarded_type_key(ev.a)
+        if tkey == "" or af.aliasing_guards.contains_key(tkey):
+            continue
+        lkey := guarded_lock_key(ev.a)
+        rv := alias_roots(af, st, ev.b)
+        mut aliases := false
+        for rg in reachable_groups(st, rv):
+            if st.multi_stored.contains_key(rg):
+                aliases = true
+            for src in list_of(groups.all, rg):
+                if source_of_guard(src, lkey):
+                    aliases = true
+        for src in rv.sources:
+            if source_of_guard(src, lkey):
+                aliases = true
+        for src in rv.held_sources:
+            if source_of_guard(src, lkey):
+                aliases = true
+        if aliases:
+            af.aliasing_guards.insert(tkey, true)
     consumed := judge_sinks(af, body, st, groups, report)
     # any unmutated non-parameter local stored into a frozen field (directly or
     # held inside a container/wrapper) now backs that frozen slot; record its
@@ -1375,7 +1469,7 @@ fn is_param_source(src: String) -> Bool:
     return src == "s" or src.starts_with("p")
 
 fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, consumed: Map[String, String]) -> AliasSummary:
-    s := AliasSummary(direct: [], content: [], mutated: [], escaped: [], stores: {}, param_calls: {}, consumed: consumed, sig: "")
+    s := AliasSummary(direct: [], content: [], mutated: [], escaped: [], stores: {}, multi_stores: [], param_calls: {}, consumed: consumed, sig: "")
     for root in g.members.keys():
         for src in list_of(g.own, root):
             if is_param_source(src):
@@ -1383,6 +1477,8 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                     push_source(s.mutated, src)
                 if g.escaped.contains_key(root):
                     push_source(s.escaped, src)
+                if st.multi_stored.contains_key(root):
+                    push_source(s.multi_stores, src)
                 for other in list_of(g.all, root):
                     if other != src:
                         if not s.stores.contains_key(src):
@@ -1431,7 +1527,7 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
         keys.push(k + "(" + s.param_calls[k].sort().join(",") + ")")
     for k, val in consumed:
         keys.push(k + ":" + val)
-    s.sig = s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + keys.sort().join(" ")
+    s.sig = s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + s.multi_stores.sort().join(",") + ";" + keys.sort().join(" ")
     return s
 
 fn local_name(d: Int) -> String:

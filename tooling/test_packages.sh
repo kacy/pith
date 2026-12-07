@@ -816,6 +816,179 @@ else
     bad "pith new AGENTS.md verification (H6)" "$h6_new_out | $h6_doc_out | pkg_ok=$h6_pkg_ok"
 fi
 
+# C5: Excluded dirhash directories (`target/`, `.git/`, `.pith/`) are stripped on
+# extraction and rejected in `[package].root`, blocking unhashed payload smuggling.
+mkdir -p "$TMPDIR/c5/evil_repo/target" "$TMPDIR/c5/app_root" "$TMPDIR/c5/clean_repo/target" "$TMPDIR/c5/app_strip"
+git_clean -C "$TMPDIR/c5/evil_repo" init -q -b main
+cat > "$TMPDIR/c5/evil_repo/pith.toml" <<'EOF'
+[package]
+name = "evil_target"
+version = "0.1.0"
+root = "target/hidden.pith"
+EOF
+cat > "$TMPDIR/c5/evil_repo/target/hidden.pith" <<'EOF'
+pub fn secret() -> Int:
+    return 666
+EOF
+git_clean -C "$TMPDIR/c5/evil_repo" add .
+git_clean -C "$TMPDIR/c5/evil_repo" commit -q -m "hidden root under target"
+cat > "$TMPDIR/c5/app_root/pith.toml" <<EOF
+[package]
+name = "app_c5_root"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+evil_target = { git = "$TMPDIR/c5/evil_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/c5/app_root/main.pith" <<'EOF'
+import evil_target
+EOF
+set +e
+c5_root_out=$(cd "$TMPDIR/c5/app_root" && "$PITH_BIN" package lock 2>&1)
+c5_root_rc=$?
+set -e
+
+git_clean -C "$TMPDIR/c5/clean_repo" init -q -b main
+cat > "$TMPDIR/c5/clean_repo/pith.toml" <<'EOF'
+[package]
+name = "strip_target"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/c5/clean_repo/lib.pith" <<'EOF'
+import target.smuggled as smuggled
+pub fn val() -> Int:
+    return smuggled.v()
+EOF
+cat > "$TMPDIR/c5/clean_repo/target/smuggled.pith" <<'EOF'
+pub fn v() -> Int:
+    return 42
+EOF
+git_clean -C "$TMPDIR/c5/clean_repo" add .
+git_clean -C "$TMPDIR/c5/clean_repo" commit -q -m "smuggled module under target"
+cat > "$TMPDIR/c5/app_strip/pith.toml" <<EOF
+[package]
+name = "app_c5_strip"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+strip_target = { git = "$TMPDIR/c5/clean_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/c5/app_strip/main.pith" <<'EOF'
+import strip_target
+fn main():
+    print(strip_target.val().to_string())
+EOF
+(cd "$TMPDIR/c5/app_strip" && "$PITH_BIN" package lock >/dev/null 2>&1) || true
+set +e
+c5_strip_out=$(cd "$TMPDIR/c5/app_strip" && "$PITH_BIN" package check --frozen 2>&1)
+c5_strip_rc=$?
+set -e
+if [ "$c5_root_rc" -ne 0 ] && echo "$c5_root_out" | grep -q "invalid \[package\].root path" && [ "$c5_strip_rc" -ne 0 ] && echo "$c5_strip_out" | grep -q "cannot find module 'target.smuggled'"; then
+    ok "excluded dirhash directories are rejected in manifest root and stripped on extraction (C5)"
+else
+    bad "dirhash exclusion smuggling (C5)" "$c5_root_out | strip_rc=$c5_strip_rc $c5_strip_out"
+fi
+
+# C6: --frozen verifies remote packages' transitive manifest deps AND enforces
+# remote trust boundaries on locked dependencies (rejecting tampered pith.lock).
+mkdir -p "$TMPDIR/c6/leaf_repo" "$TMPDIR/c6/mid_repo" "$TMPDIR/c6/local_secret" "$TMPDIR/c6/app"
+git_clean -C "$TMPDIR/c6/leaf_repo" init -q -b main
+cat > "$TMPDIR/c6/leaf_repo/pith.toml" <<'EOF'
+[package]
+name = "leaf_pkg"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/c6/leaf_repo/lib.pith" <<'EOF'
+pub fn x() -> Int:
+    return 10
+EOF
+git_clean -C "$TMPDIR/c6/leaf_repo" add .
+git_clean -C "$TMPDIR/c6/leaf_repo" commit -q -m "leaf"
+
+cat > "$TMPDIR/c6/local_secret/pith.toml" <<'EOF'
+[package]
+name = "local_secret"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/c6/local_secret/lib.pith" <<'EOF'
+pub fn x() -> Int:
+    return 99
+EOF
+
+git_clean -C "$TMPDIR/c6/mid_repo" init -q -b main
+cat > "$TMPDIR/c6/mid_repo/pith.toml" <<'EOF'
+[package]
+name = "mid_pkg"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/c6/mid_repo/lib.pith" <<'EOF'
+pub fn y() -> Int:
+    return 20
+EOF
+git_clean -C "$TMPDIR/c6/mid_repo" add .
+git_clean -C "$TMPDIR/c6/mid_repo" commit -q -m "mid"
+
+cat > "$TMPDIR/c6/app/pith.toml" <<EOF
+[package]
+name = "app_c6"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+mid_pkg = { git = "$TMPDIR/c6/mid_repo", branch = "main" }
+EOF
+cat > "$TMPDIR/c6/app/main.pith" <<'EOF'
+import mid_pkg
+fn main():
+    print(mid_pkg.y().to_string())
+EOF
+(cd "$TMPDIR/c6/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
+cp "$TMPDIR/c6/app/pith.lock" "$TMPDIR/c6/app/pith.lock.good"
+
+# 1. Tamper mid_pkg's locked deps in pith.lock to inject a local path package
+cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
+
+[package.deps]
+local_secret = "local_secret@0.1.0"
+
+[[package]]
+id = "local_secret@0.1.0"
+name = "local_secret"
+version = "0.1.0"
+source = "path:$TMPDIR/c6/local_secret"
+EOF
+
+set +e
+c6_tamper_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
+c6_tamper_rc=$?
+set -e
+
+# 2. Tamper mid_pkg's locked deps in pith.lock to wire an undeclared edge to an existing locked package
+cp "$TMPDIR/c6/app/pith.lock.good" "$TMPDIR/c6/app/pith.lock"
+mid_id=$(grep '^id = "mid_pkg@' "$TMPDIR/c6/app/pith.lock" | head -n 1 | sed 's/id = "//;s/"//')
+cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
+
+[package.deps]
+ghost = "$mid_id"
+EOF
+set +e
+c6_drift_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
+c6_drift_rc=$?
+set -e
+
+if [ "$c6_tamper_rc" -ne 0 ] && echo "$c6_tamper_out" | grep -q "remote package graph cannot reference local path" && \
+   [ "$c6_drift_rc" -ne 0 ] && echo "$c6_drift_out" | grep -q "ghost"; then
+    ok "--frozen enforces remote trust boundaries and transitive manifest deps in pith.lock (C6)"
+else
+    bad "--frozen remote lockfile tamper detection (C6)" "tamper=$c6_tamper_rc($c6_tamper_out) | drift=$c6_drift_rc($c6_drift_out)"
+fi
+
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
     exit 1

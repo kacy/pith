@@ -206,3 +206,29 @@ fn pith_json_format_float_handles_specials_and_lossless_roundtrip() {
         assert_eq!(reparsed.to_bits(), val.to_bits(), "round-trip for {got}");
     }
 }
+
+#[test]
+fn nested_fill_map_handles_many_mismatched_and_overridden_keys_in_order() {
+    // Construct a Map[String, Int] inside a struct field `m` with 2000 bad keys
+    // where the first bad key is later overridden by a valid int, verifying both
+    // linear-time tracking and document-order reporting of the earliest surviving error.
+    let mut doc = Vec::from(&b"{\"m\":{\"k0\":\"bad\",\"k1\":\"err1\""[..]);
+    for i in 2..2000usize {
+        doc.extend_from_slice(format!(",\"k{i}\":\"bad{i}\"").as_bytes());
+    }
+    doc.extend_from_slice(b",\"k0\":42}}");
+    let spec = b"mm(i)";
+    let dtors = DtorTable(&[]);
+    unsafe {
+        let struct_ptr = crate::runtime_core::pith_struct_alloc(1);
+        assert_ne!(struct_ptr, 0);
+        let target = ObjectTarget::from_raw(spec, struct_ptr);
+        let err = nested_fill_from_input(&doc, target, false, &dtors).unwrap_err();
+        assert_eq!(err, b"expected int element: m.k1");
+        let map_handle = *(struct_ptr as *const i64);
+        if map_handle != 0 {
+            crate::collections::map::pith_map_release_handle(map_handle);
+        }
+        crate::pith_struct_release(struct_ptr);
+    }
+}

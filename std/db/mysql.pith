@@ -95,21 +95,30 @@ impl Pin:
     fn take(ended: String) -> mysql.Conn!:
         mut found: mysql.Conn? := none
         mut done := false
+        mut is_broken := false
         locked self.mu:
             done = self.finished
-            found = self.conn
-            self.conn = none
+            is_broken = self.broken
+            if not done and not is_broken:
+                found = self.conn
+                self.conn = none
         if done:
             fail ended
+        if is_broken:
+            fail "db.mysql: the pinned connection is broken"
         if found == none:
             fail "db.mysql: the pinned connection is in use by another task"
         return found.value()
 
-    # hand the connection back once the statement is done. the pin keeps it, so
-    # the caller does not use it again.
+    # hand the connection back once the statement is done. if the pin already
+    # finished concurrently (e.g. close/rollback/Drop), discard the connection
+    # immediately so its pool permit is never leaked.
     fn put(conn: mysql.Conn):
         locked self.mu:
-            self.conn = conn
+            if not self.finished:
+                self.conn = conn
+                return
+        self.pool.discard(conn)
 
     # whether the pin has ended (committed, closed, or discarded).
     fn is_finished() -> Bool:
@@ -435,3 +444,17 @@ fn record(op: String, failed: Bool, elapsed_ms: Int):
     status := if failed: "err" else: "ok"
     metrics.counter("db_queries_total").labels(["driver", "mysql", "op", op, "status", status]).inc()
     metrics.histogram("db_query_duration_ms").labels(["driver", "mysql", "op", op]).observe(elapsed_ms.to_float())
+
+test "Pin.take rejects broken and finished pins":
+    pool := mysql.pool("127.0.0.1", 3306, "u", "p", "d", 1)
+    pin := Pin(conn: none, broken: false, finished: false, pool: pool)
+    pin.mark_broken()
+    r1 := pin.take(TX_ENDED)
+    assert(r1.is_err)
+    assert(r1.err.contains("broken"))
+    ended_conn := pin.finish()
+    assert(ended_conn == none)
+    r2 := pin.take(TX_ENDED)
+    assert(r2.is_err)
+    assert_eq(r2.err, TX_ENDED)
+    pool.close()

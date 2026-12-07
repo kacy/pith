@@ -7,7 +7,7 @@ use super::fast_paths::string_lit_addr;
 pub(super) use super::inliner::is_inline_candidate;
 pub(crate) use super::inliner::LOOP_KEEP_CALLS;
 use super::inliner::{define_with_inlining, BuiltFunc};
-use super::instrumentation::declare_sanitize_hooks;
+use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
 use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
 };
@@ -385,6 +385,16 @@ pub fn compile_from_ir_with_options(
         if !compiled_funcs.insert(function.name) {
             continue;
         }
+        if let Some(declared_nparam) = function.declared_nparam {
+            if function.params.len() != declared_nparam {
+                return Err(CompileError::ModuleError(format!(
+                    "IR consumer: function '{}' declares {} parameters, but has {} param directives",
+                    function.name,
+                    declared_nparam,
+                    function.params.len()
+                )));
+            }
+        }
         let param_names = &function.params;
         let param_kinds = &function.param_kinds;
         let filtered_body: Option<Vec<&str>> = match &live {
@@ -497,6 +507,7 @@ fn apply_text_pass(
 pub(super) fn emit_main_prologue(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, cranelift::codegen::ir::GlobalValue>,
     ctx: &ModuleCtx<'_>,
     tokenized: &[Vec<&str>],
 ) {
@@ -510,11 +521,9 @@ pub(super) fn emit_main_prologue(
         ctx.overflow_traps_data,
         ctx.runtime_funcs.get("pith_register_overflow_traps"),
     ) {
-        let table_gv = codegen
-            .module
-            .declare_data_in_func(table_id, builder.func);
+        let table_gv = cached_data_gv(codegen, builder, data_gv_cache, table_id);
         let table_addr = builder.ins().global_value(types::I64, table_gv);
-        let len_gv = codegen.module.declare_data_in_func(len_id, builder.func);
+        let len_gv = cached_data_gv(codegen, builder, data_gv_cache, len_id);
         let len_addr = builder.ins().global_value(types::I64, len_gv);
         let count = builder.ins().load(types::I64, MemFlags::trusted(), len_addr, 0);
         let reg_ref = codegen.module.declare_func_in_func(reg_id, builder.func);
@@ -524,7 +533,7 @@ pub(super) fn emit_main_prologue(
         ctx.symtab_desc_data,
         ctx.runtime_funcs.get("pith_register_symtab"),
     ) {
-        let desc_gv = codegen.module.declare_data_in_func(desc_id, builder.func);
+        let desc_gv = cached_data_gv(codegen, builder, data_gv_cache, desc_id);
         let desc_addr = builder.ins().global_value(types::I64, desc_gv);
         let reg_ref = codegen.module.declare_func_in_func(reg_id, builder.func);
         builder.ins().call(reg_ref, &[desc_addr]);
@@ -536,10 +545,8 @@ pub(super) fn emit_main_prologue(
         if let (Some(&g_data_id), Some(&s_data_id)) =
             (ctx.global_data.get(gname), ctx.string_lits.get(str_id))
         {
-            let s_addr = string_lit_addr(codegen, builder, s_data_id);
-            let g_gv = codegen
-                .module
-                .declare_data_in_func(g_data_id, builder.func);
+            let s_addr = string_lit_addr(codegen, builder, data_gv_cache, s_data_id);
+            let g_gv = cached_data_gv(codegen, builder, data_gv_cache, g_data_id);
             let g_addr = builder.ins().global_value(types::I64, g_gv);
             builder.ins().store(MemFlags::new(), s_addr, g_addr, 0);
         }

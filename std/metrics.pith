@@ -808,6 +808,7 @@ impl Histogram:
             return self
         shard := shard_of(self.name)
         mut found := new_hist_series(self.name, self.bare, self.pairs, effective)
+        mut replaced := false
         locked shard_mu[shard]:
             if histogram_series[shard].contains_key(self.name):
                 existing := histogram_series[shard][self.name]
@@ -815,8 +816,12 @@ impl Histogram:
                     found = existing
                 else:
                     histogram_series[shard].insert(self.name, found)
+                    replaced = true
             else:
                 histogram_series[shard].insert(self.name, found)
+                replaced = true
+        if replaced:
+            registry_epoch.fetch_add(1)
         return histogram_instrument(found)
 
     fn count() -> Int:
@@ -1397,3 +1402,22 @@ test "concurrent gauge adds are not lost":
     total := await ga + await gb + await gc + await gd
     assert_eq(total, 12000)
     assert_eq(gauge("level").value(), 12000.0)
+
+test "histogram buckets replacement invalidates cached snapshot view":
+    reset()
+    # Populate the cached snapshot view before replacing buckets
+    h := histogram("late_bucket_ms")
+    initial := snapshot()
+    assert(initial.len() >= 1)
+    h2 := h.buckets([1.0, 5.0])
+    h2.observe(2.0)
+    mut found := false
+    for s in snapshot():
+        if s.name == "late_bucket_ms":
+            found = true
+            assert_eq(s.bucket_bounds.len(), 2)
+            assert_eq(s.bucket_bounds[0], 1.0)
+            assert_eq(s.bucket_bounds[1], 5.0)
+            assert_eq(s.value, 1.0)
+            assert_eq(s.bucket_cumulative[1], 1)
+    assert(found)

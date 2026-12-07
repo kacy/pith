@@ -119,7 +119,7 @@ pub(super) fn block_on_channel<'a>(
             // that is safe because a stop that parks us there stops only
             // mutators, and the collection pass itself never takes a channel
             // lock.
-            let mut state = crate::sync::wait_native(cvar, state);
+            let mut state = crate::sync::wait_native(&inner.state, cvar, state);
             match role {
                 Role::Sender => state.os_senders_waiting -= 1,
                 Role::Receiver => state.os_receivers_waiting -= 1,
@@ -162,7 +162,7 @@ pub(super) fn block_on_buffered_recv<'a>(
     match green_task {
         None => {
             state.os_receivers_waiting += 1;
-            let mut state = crate::sync::wait_native(&inner.receivers, state);
+            let mut state = crate::sync::wait_native(&inner.state, &inner.receivers, state);
             state.os_receivers_waiting -= 1;
             drop(state);
             None

@@ -297,8 +297,9 @@ pub unsafe extern "C" fn pith_args() -> crate::collections::list::PithList {
     // SAFETY: Allocates a fresh string-tagged list.
     let list = unsafe { pith_list_new(8, 1) };
 
-    for arg in env::args() {
-        let arg_ptr = crate::pith_copy_bytes_to_cstring(arg.as_bytes());
+    for arg in env::args_os() {
+        let lossy = arg.to_string_lossy();
+        let arg_ptr = crate::pith_copy_bytes_to_cstring(lossy.as_bytes());
         // SAFETY: `list` is freshly allocated and `arg_ptr` is a valid heap cstring.
         unsafe {
             pith_list_push_value(list, arg_ptr as i64);

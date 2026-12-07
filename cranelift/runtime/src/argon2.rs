@@ -156,9 +156,29 @@ fn argon2(
         }
     }
     let tag = instance.extract_tag(tag_len);
-    // best-effort scrubbing of password-derived state
-    instance.memory.fill(ZERO_BLOCK);
+    // Volatile scrub so the compiler cannot dead-store-eliminate password state.
+    zeroize_blocks(&mut instance.memory);
     tag
+}
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_blocks(blocks: &mut [Block]) {
+    for blk in blocks.iter_mut() {
+        for word in blk.iter_mut() {
+            // SAFETY: `word` is a valid mutable reference to an initialized `u64`.
+            unsafe { std::ptr::write_volatile(word, 0) };
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The initial 64-byte digest H_0 (RFC 9106 section 3.2).
@@ -196,9 +216,10 @@ fn initial_hash(
         input.extend_from_slice(var);
     }
     let Some(digest) = blake2b::hash(64, b"", &input) else {
+        zeroize_bytes(&mut input);
         return Err("argon2 initial hash failed");
     };
-    input.fill(0);
+    zeroize_bytes(&mut input);
     let mut h0 = [0u8; 64];
     h0.copy_from_slice(&digest);
     Ok(h0)

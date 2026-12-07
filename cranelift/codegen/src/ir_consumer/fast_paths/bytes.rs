@@ -7,7 +7,7 @@ use super::cfg::{
 };
 use crate::ir_consumer::post_passes::loop_hoist;
 use crate::CodeGen;
-use cranelift::codegen::ir::{AliasRegion, Endianness, FuncRef};
+use cranelift::codegen::ir::{AliasRegion, Endianness, FuncRef, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::DataId;
 use pith_runtime::abi::{
@@ -16,6 +16,7 @@ use pith_runtime::abi::{
     BYTE_BUFFER_DATA_PTR_OFFSET, BYTE_BUFFER_HANDLE_ALIGN, BYTE_BUFFER_MAGIC,
     BYTE_BUFFER_MAGIC_OFFSET,
 };
+use std::collections::HashMap;
 
 /// Byte/word payload loads live in `AliasRegion::Heap` so Cranelift knows they
 /// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
@@ -30,11 +31,12 @@ const ELEM_LE_FLAGS: MemFlags = ELEM_FLAGS.with_endianness(Endianness::Little);
 fn bytes_header(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
 ) -> (Value, Value, Value) {
     let addressable = handle_is_addressable(builder, bytes, BYTES_HANDLE_ALIGN);
-    let sentinel = sentinel_addr(codegen, builder, sentinel_data);
+    let sentinel = sentinel_addr(codegen, builder, data_gv_cache, sentinel_data);
     let magic_base = builder.ins().select(addressable, bytes, sentinel);
     let flags = loop_hoist::HEADER_FLAGS;
     let magic = builder
@@ -57,6 +59,7 @@ fn bytes_header(
 pub(super) fn inline_bytes_get(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
     index: Value,
@@ -65,7 +68,8 @@ pub(super) fn inline_bytes_get(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let limit = builder.ins().select(valid, len, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, limit);
     exit_unless(builder, in_bounds, done, [zero]);
@@ -84,13 +88,15 @@ pub(super) fn inline_bytes_get(
 pub(super) fn inline_bytes_get_strict(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
     index: Value,
     fallback: FuncRef,
 ) -> Value {
     let (done, slow) = strict_path_blocks(builder);
-    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
     let limit = builder.ins().select(valid, len, zero);
     let out_of_bounds = builder
@@ -112,13 +118,15 @@ pub(super) fn inline_bytes_get_strict(
 pub(super) fn inline_bytes_field(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
     want_len: bool,
     fallback: FuncRef,
 ) -> Value {
     let (done, slow) = strict_path_blocks_1(builder);
-    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let invalid = builder.ins().icmp_imm(IntCC::Equal, valid, 0);
     let fast = builder.create_block();
     brif_with_i64_arg(builder, invalid, slow, bytes, fast);
@@ -133,16 +141,19 @@ pub(super) fn inline_bytes_field(
 /// Inline `bytes.read_word` for the common case (`count` in `1..=8` with
 /// `off + 8 <= len`) as one 8-byte load and mask, with hoistable header checks
 /// and a single unsigned range test on `off`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_bytes_read_word(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
     bytes: Value,
     off: Value,
     count: Value,
     fallback: FuncRef,
 ) -> Value {
-    let (valid, len, data_ptr) = bytes_header(codegen, builder, sentinel_data, bytes);
+    let (valid, len, data_ptr) =
+        bytes_header(codegen, builder, data_gv_cache, sentinel_data, bytes);
     let zero = builder.ins().iconst(types::I64, 0);
     let limit = builder.ins().select(valid, len, zero);
     // Valid offsets satisfy 0 <= off <= limit - 8 (i.e. off <u limit - 7 when

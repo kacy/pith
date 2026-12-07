@@ -1,0 +1,133 @@
+# Regression tests for C1 (Result.or_else borrowed/closure RC), C2 (borrowed
+# iterator for-loop pinning), C3 (spawn weak capture + wrapper RC cleanup),
+# C4 (if-let/match rebind retain-before-release under Drop), and select tuple
+# optional destructor + inflight tracking.
+
+fn make_ok(s: String) -> String!:
+    return s
+
+fn make_err(s: String) -> String!:
+    fail s
+
+fn recover_named(e: String) -> String!:
+    return "named:" + e
+
+fn test_c1_or_else() -> String:
+    mut last := ""
+    for i in 0..50:
+        prefix := "p" + i.to_string() + ":"
+        ok_res := make_ok("ok-" + i.to_string())
+        err_res := make_err("err-" + i.to_string())
+        # borrowed receiver on Ok path + inline closure capturing heap string
+        r1 := ok_res.or_else(fn(e: String) -> String! => make_ok(prefix + e))
+        # borrowed receiver on Err path + inline closure capturing heap string
+        r2 := err_res.or_else(fn(e: String) -> String! => make_ok(prefix + e))
+        # borrowed receiver + named handler
+        r3 := err_res.or_else(recover_named)
+        # owned receiver + inline closure
+        r4 := make_err("fresh-" + i.to_string()).or_else(fn(e: String) -> String! => make_ok(prefix + e))
+        # original borrowed results must remain intact after or_else
+        if ok_res.is_ok and r1.is_ok and r2.is_ok and r3.is_ok and r4.is_ok:
+            last = ok_res.ok + "|" + r1.ok + "|" + r2.ok + "|" + r3.ok + "|" + r4.ok
+    return last
+
+struct WordsIter:
+    items: List[String]
+    mut pos: Int
+
+impl WordsIter:
+    fn next() -> String?:
+        if self.pos >= self.items.len():
+            return none
+        w := self.items[self.pos]
+        self.pos = self.pos + 1
+        return w
+
+struct IterHolder:
+    mut it: WordsIter
+
+fn test_c2_borrowed_iter_reassign() -> String:
+    mut it := WordsIter(items: ["a", "b", "c"], pos: 0)
+    mut out1 := ""
+    for w in it:
+        if out1 == "":
+            it = WordsIter(items: ["replaced"], pos: 0)
+        out1 = out1 + w
+    holder := IterHolder(it: WordsIter(items: ["d", "e", "f"], pos: 0))
+    mut out2 := ""
+    for w in holder.it:
+        if out2 == "":
+            holder.it = WordsIter(items: ["other"], pos: 0)
+        out2 = out2 + w
+    return out1 + ":" + out2
+
+struct WeakNode:
+    label: String
+
+fn inspect_weak(w: WeakNode?) -> String:
+    if let n = w:
+        return "seen:" + n.label
+    return "gone"
+
+fn test_c3_spawn_weak_capture() -> String:
+    node := WeakNode(label: "alive")
+    weak w := node
+    t := spawn inspect_weak(w)
+    res := await t
+    return res
+
+struct DropClears:
+    items: List[DropClears]
+    name: String
+
+impl Drop for DropClears:
+    fn drop():
+        self.items.clear()
+
+fn test_c4_rebind_under_drop() -> String:
+    mut last_if := ""
+    mut last_match := ""
+    # if-let rebind of the same local `cur` across iterations where dropping
+    # the previous `cur` clears its `items` list containing the next `cur`!
+    mut cur_opt: DropClears? := DropClears(items: [DropClears(items: [], name: "child-if")], name: "parent-if")
+    for _ in 0..2:
+        if let cur = cur_opt:
+            last_if = cur.name
+            if cur.items.len() > 0:
+                cur_opt = cur.items[0]
+            else:
+                cur_opt = none
+    # match payload rebind of the same local `mcur` across iterations under Drop
+    mut m_opt: DropClears? := DropClears(items: [DropClears(items: [], name: "child-match")], name: "parent-match")
+    for _ in 0..2:
+        match m_opt:
+            none =>
+                last_match = "none"
+            mcur =>
+                last_match = mcur.name
+                if mcur.items.len() > 0:
+                    m_opt = mcur.items[0]
+                else:
+                    m_opt = none
+    return last_if + "|" + last_match
+
+fn recv_tuple_early(ch: Channel[(Int, String)]) -> String:
+    select:
+        pair := ch.recv() =>
+            if let p = pair:
+                return p.0.to_string() + ":" + p.1
+        default =>
+            return "empty"
+    return "done"
+
+fn test_select_tuple_early_return() -> String:
+    ch := Channel[(Int, String)](2)
+    ch.send((7, "tuple-ok"))
+    return recv_tuple_early(ch)
+
+fn main():
+    print("c1=" + test_c1_or_else())
+    print("c2=" + test_c2_borrowed_iter_reassign())
+    print("c3=" + test_c3_spawn_weak_capture())
+    print("c4=" + test_c4_rebind_under_drop())
+    print("sel=" + test_select_tuple_early_return())

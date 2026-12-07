@@ -56,15 +56,11 @@ fn lock_state(lock: &Mutex<WaitGroupState>) -> MutexGuard<'_, WaitGroupState> {
 }
 
 fn wait_state<'a>(
+    lock: &'a Mutex<WaitGroupState>,
     cvar: &Condvar,
     state: MutexGuard<'a, WaitGroupState>,
 ) -> MutexGuard<'a, WaitGroupState> {
-    // the wait is a native window for the cycle collector: no heap handle is
-    // read until the condvar hands the lock back. the bracket's exit runs
-    // holding the re-acquired waitgroup lock, which is safe: a stop that
-    // parks us there stops only mutators, and the collection pass itself
-    // never takes a waitgroup lock.
-    crate::sync::wait_native(cvar, state)
+    crate::sync::wait_native(lock, cvar, state)
 }
 
 /// wake every green task parked in `wait()` so it re-checks the counter. paired
@@ -88,7 +84,7 @@ fn block_on_wait<'a>(
     green_task: Option<usize>,
 ) -> MutexGuard<'a, WaitGroupState> {
     match green_task {
-        None => wait_state(cvar, state),
+        None => wait_state(lock, cvar, state),
         Some(id) => {
             state.green_waiters.push(id);
             drop(state);

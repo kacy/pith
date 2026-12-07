@@ -3,6 +3,19 @@
 
 use super::cstring::{pith_copy_bytes_to_cstring, preview_lossy};
 use super::cstring_ops::format_float;
+use std::io::Write;
+
+fn write_stdout_line(s: &str) {
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    let _ = writeln!(handle, "{}", s);
+}
+
+fn write_stderr_line(s: &str) {
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = writeln!(handle, "{}", s);
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_print(s: *const i8) {
@@ -11,9 +24,9 @@ pub unsafe extern "C" fn pith_print(s: *const i8) {
 }
 fn print_utf8_bytes(bytes: &[u8]) {
     if let Ok(str_ref) = std::str::from_utf8(bytes) {
-        println!("{}", str_ref);
+        write_stdout_line(str_ref);
     } else {
-        println!();
+        write_stdout_line("");
     }
 }
 
@@ -21,15 +34,15 @@ fn print_utf8_bytes(bytes: &[u8]) {
 pub unsafe extern "C" fn pith_print_cstr(ptr: *const i8) {
     // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
     if unsafe { crate::ffi_util::with_cstr_bytes(ptr, print_utf8_bytes) }.is_none() {
-        println!();
+        write_stdout_line("");
     }
 }
 
 fn eprint_utf8_bytes(bytes: &[u8]) {
     if let Ok(str_ref) = std::str::from_utf8(bytes) {
-        eprintln!("{}", str_ref);
+        write_stderr_line(str_ref);
     } else {
-        eprintln!();
+        write_stderr_line("");
     }
 }
 
@@ -37,12 +50,14 @@ fn eprint_utf8_bytes(bytes: &[u8]) {
 pub unsafe extern "C" fn pith_print_err(ptr: *const i8) {
     // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
     if unsafe { crate::ffi_util::with_cstr_bytes(ptr, eprint_utf8_bytes) }.is_none() {
-        eprintln!();
+        write_stderr_line("");
     }
 }
 
 fn report_main_error_msg(msg: &str) {
-    eprintln!("error: {}", msg);
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = writeln!(handle, "error: {}", msg);
 }
 
 /// Report an error escaping `main` and exit nonzero. The emitter calls this on
@@ -59,7 +74,7 @@ pub unsafe extern "C" fn pith_main_error_exit(err: i64, is_string: i64) -> i64 {
         false
     };
     if !printed {
-        eprintln!("error: main returned an error");
+        write_stderr_line("error: main returned an error");
     }
     // panic-guard: main returned an error; this is the process exit status for it.
     std::process::exit(1);
@@ -368,9 +383,7 @@ pub unsafe extern "C" fn pith_display_list(handle: i64, elem_kind: i64, sorted: 
     if sorted != 0 {
         match elem_kind {
             1 => values.sort_by(|a, b| {
-                f64::from_bits(*a as u64)
-                    .partial_cmp(&f64::from_bits(*b as u64))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                f64::from_bits(*a as u64).total_cmp(&f64::from_bits(*b as u64))
             }),
             3 => values.sort_by_key(|v| {
                 // SAFETY: Caller guarantees elements are valid C strings when `elem_kind == 3`.
@@ -431,17 +444,35 @@ pub extern "C" fn pith_float_to_bits(value: f64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_log_info(msg: *const i8) {
     // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[INFO] {s}")) };
+    unsafe {
+        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
+            let stderr = std::io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(handle, "[INFO] {s}");
+        })
+    };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_log_warn(msg: *const i8) {
     // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[WARN] {s}")) };
+    unsafe {
+        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
+            let stderr = std::io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(handle, "[WARN] {s}");
+        })
+    };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_log_error(msg: *const i8) {
     // SAFETY: `msg` is null or a valid null-terminated C string.
-    unsafe { crate::ffi_util::with_cstr_str_or_empty(msg, |s| eprintln!("[ERROR] {s}")) };
+    unsafe {
+        crate::ffi_util::with_cstr_str_or_empty(msg, |s| {
+            let stderr = std::io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(handle, "[ERROR] {s}");
+        })
+    };
 }

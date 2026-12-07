@@ -799,11 +799,92 @@ fn unknown_instruction_returns_compile_error() {
 #[test]
 fn count_marks_are_skipped_anywhere() {
     compile_ok_for_ir(
-        "mark global __g_x string\nfunc main 0 int\nparam p\nmark kind p string\niconst 1 0\nmark owns s string\nret 1\nmark mixed t\nendfunc\n",
+        "mark global __g_x string\nfunc main 1 int\nparam p\nmark kind p string\niconst 1 0\nmark owns s string\nret 1\nmark mixed t\nendfunc\n",
     );
     // only the whole word: `marked` is still an unknown instruction
     let err = compile_err_for_ir("func main 0 int\nmarked 1\nendfunc\n");
     assert!(err.contains("unknown or malformed instruction"));
+}
+
+#[test]
+fn mismatched_nparam_and_param_directives_returns_compile_error() {
+    let err = compile_err_for_ir(
+        "func helper 2 int\nparam a\niconst 1 0\nret 1\nendfunc\nfunc main 0 int\niconst 0 1\niconst 1 2\ncall 2 helper int 2 0 1\nret 2\nendfunc\n",
+    );
+    assert!(
+        err.contains("declares 2 parameters, but has 1 param directives"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn pith_list_new_i32_arg_compiles_with_ireduce() {
+    let ir = "func main 0 int\niconst 0 8\niconst 1 0\ncall 2 pith_list_new list 2 0 1\ncall 3 pith_list_release_handle void 1 2\niconst 4 0\nret 4\nendfunc\n";
+    let res = compile_with_runtime_for_ir(ir);
+    assert!(res.is_ok(), "expected pith_list_new IR to compile, got {res:?}");
+}
+
+#[test]
+fn closure_get_env_only_skips_validation_for_closure_param() {
+    let mut codegen = crate::create_codegen().expect("create codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("declare runtime functions");
+    let declared_funcs = HashMap::new();
+    let string_lits = HashMap::new();
+    let struct_names = HashSet::new();
+    let global_data = HashMap::new();
+    let str_globals = Vec::new();
+    let string_global_names = HashSet::new();
+    let bits_aliases = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &string_lits,
+        struct_names: &struct_names,
+        global_data: &global_data,
+        str_globals: &str_globals,
+        string_global_names: &string_global_names,
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &bits_aliases,
+    };
+    let body = ["iconst 1 0", "call 2 pith_closure_get_env int 2 0 1", "ret 2"];
+    let closure_fn = compile_ir_function(
+        &mut codegen,
+        &mctx,
+        "lam",
+        "int",
+        &["__closure".to_string()],
+        &["word".to_string()],
+        &body,
+    )
+    .expect("compile closure body");
+    let regular_fn = compile_ir_function(
+        &mut codegen,
+        &mctx,
+        "not_a_closure",
+        "int",
+        &["user_val".to_string()],
+        &["word".to_string()],
+        &body,
+    )
+    .expect("compile regular body");
+    let closure_clif = closure_fn.display().to_string();
+    let regular_clif = regular_fn.display().to_string();
+    assert!(
+        !closure_clif.contains("call "),
+        "closure body should inline own __closure env load without fallback call:\n{closure_clif}"
+    );
+    assert!(
+        regular_clif.contains("call "),
+        "non-closure function must validate handle and keep fallback call:\n{regular_clif}"
+    );
 }
 
 #[test]

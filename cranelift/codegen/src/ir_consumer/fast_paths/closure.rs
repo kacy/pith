@@ -19,21 +19,23 @@ use pith_runtime::abi::{
 use std::collections::HashMap;
 
 /// Inline a closure body's read of one of its captures (`pith_closure_get_env`).
-/// When reading the current function's own entry-param closure at a constant
-/// inline slot, reduces to a single load with no handle test.
+/// When reading the current closure function's own `__closure` entry parameter
+/// at a constant inline slot, reduces to a single load with no handle test.
 pub(super) fn inline_closure_get_env(
     builder: &mut FunctionBuilder<'_>,
     closure: Value,
     slot: Value,
     fallback: FuncRef,
+    first_param_is_closure: bool,
 ) -> Value {
     if let Some(slot_index) = iconst_of(builder.func, slot) {
-        let own_env = builder.func.layout.entry_block().is_some_and(|entry| {
-            matches!(
-                builder.func.dfg.value_def(closure),
-                cranelift::codegen::ir::ValueDef::Param(block, 0) if block == entry
-            )
-        });
+        let own_env = first_param_is_closure
+            && builder.func.layout.entry_block().is_some_and(|entry| {
+                matches!(
+                    builder.func.dfg.value_def(closure),
+                    cranelift::codegen::ir::ValueDef::Param(block, 0) if block == entry
+                )
+            });
         if (own_env || is_stack_built(builder.func, closure))
             && (0..PITH_CLOSURE_ENV_SLOTS as i64).contains(&slot_index)
         {

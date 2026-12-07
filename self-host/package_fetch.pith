@@ -51,6 +51,12 @@ struct PaxHeaderOverrides:
 fn pf_skip_dir_entry(name: String) -> Bool:
     return name == ".git" or name == ".pith" or name == ".pith-build" or name == "target" or name == "zig-out"
 
+fn pf_path_has_skipped_segment(rel: String) -> Bool:
+    for seg in rel.split("/"):
+        if pf_skip_dir_entry(seg):
+            return true
+    return false
+
 fn pf_collect_rel_files(root_dir: String, rel_dir: String, depth: Int, out: List[String]) -> Bool!:
     if depth > PF_MAX_WALK_DEPTH:
         fail "directory nesting exceeds maximum depth (" + PF_MAX_WALK_DEPTH.to_string() + ") in " + root_dir
@@ -390,7 +396,7 @@ fn pf_write_tar_entries(tar_bytes: Bytes, entries: List[TarParsedEntry], dest_di
                 continue
             if rel.starts_with(strip_prefix):
                 rel = rel.substring(strip_prefix.len(), rel.len())
-        if rel.len() == 0:
+        if rel.len() == 0 or pf_path_has_skipped_segment(rel):
             continue
         out_path := pm_join_path(dest_dir, rel)
         if e.is_dir:
@@ -595,7 +601,8 @@ pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: Str
 # Hardened Bare-Repo Git Fetcher (ls-remote + git archive)
 # ---------------------------------------------------------------
 
-fn pf_validate_git_url(url: String, allow_local_sources: Bool) -> Bool!:
+## Validate a git dependency URL against scheme and remote trust boundaries.
+pub fn pf_validate_git_url(url: String, allow_local_sources: Bool) -> Bool!:
     trimmed := url.trim()
     if trimmed.len() == 0:
         fail "empty git URL"
@@ -616,6 +623,17 @@ fn pf_validate_git_url(url: String, allow_local_sources: Bool) -> Bool!:
         return true
     fail "unsupported git URL scheme: " + url
 
+fn pf_git_allowed_protocols(clean_url: String, allow_local_protocols: Bool) -> String:
+    if clean_url.starts_with("https://"):
+        return "https"
+    if clean_url.starts_with("ssh://") or clean_url.starts_with("git@"):
+        return "ssh"
+    if allow_local_protocols and clean_url.starts_with("http://"):
+        return "http:https"
+    if allow_local_protocols:
+        return "file"
+    return "https:ssh"
+
 fn pf_validate_git_ref(label: String, value: String) -> Bool!:
     if value.len() == 0:
         return true
@@ -632,7 +650,7 @@ fn pf_is_hex_sha(rev: String) -> Bool:
             return false
     return true
 
-fn pf_run_git(cwd_dir: String, argv: List[String], allow_local_protocols: Bool) -> process.Output!:
+fn pf_run_git(cwd_dir: String, argv: List[String], protocols: String) -> process.Output!:
     mut hardened: List[String] := [
         "-c", "core.symlinks=false",
         "-c", "core.hooksPath=/dev/null",
@@ -641,9 +659,6 @@ fn pf_run_git(cwd_dir: String, argv: List[String], allow_local_protocols: Bool) 
         "-c", "protocol.ext.allow=never",
     ]
     hardened.extend(argv)
-    mut protocols := "https:ssh"
-    if allow_local_protocols:
-        protocols = "https:ssh:file:http"
     mut cmd := process.command("git").args(hardened).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("GIT_ALLOW_PROTOCOL", protocols)
     if cwd_dir.len() > 0:
         cmd = cmd.cwd(cwd_dir)
@@ -652,10 +667,12 @@ fn pf_run_git(cwd_dir: String, argv: List[String], allow_local_protocols: Bool) 
 ## List all tags in a remote or local git repository (resolving annotated
 ## tags via their peeled `^{}` commit SHAs).
 pub fn pf_git_list_tags(url: String, allow_local_sources: Bool) -> List[GitTagEntry]!:
-    pf_validate_git_url(url, allow_local_sources)!
-    out := pf_run_git("", ["ls-remote", "--tags", "--", url], allow_local_sources)!
+    clean_url := url.trim()
+    pf_validate_git_url(clean_url, allow_local_sources)!
+    protos := pf_git_allowed_protocols(clean_url, allow_local_sources)
+    out := pf_run_git("", ["ls-remote", "--tags", "--", clean_url], protos)!
     if out.status != 0:
-        fail "git ls-remote --tags failed for " + url + ": " + out.stderr.trim()
+        fail "git ls-remote --tags failed for " + clean_url + ": " + out.stderr.trim()
     mut rev_by_tag: Map[String, String] := {}
     mut order: List[String] := []
     peel_suffix := "^" + chr(123) + chr(125)
@@ -683,36 +700,38 @@ pub fn pf_git_list_tags(url: String, allow_local_sources: Bool) -> List[GitTagEn
 
 ## Resolve a git tag, branch, or default HEAD to its exact commit SHA.
 pub fn pf_git_resolve_ref(url: String, ref_name: String, is_branch: Bool, allow_local_sources: Bool) -> String!:
-    pf_validate_git_url(url, allow_local_sources)!
+    clean_url := url.trim()
+    pf_validate_git_url(clean_url, allow_local_sources)!
     pf_validate_git_ref("ref", ref_name)!
+    protos := pf_git_allowed_protocols(clean_url, allow_local_sources)
     if ref_name.len() == 0:
-        out := pf_run_git("", ["ls-remote", "--", url, "HEAD"], allow_local_sources)!
+        out := pf_run_git("", ["ls-remote", "--", clean_url, "HEAD"], protos)!
         if out.status != 0:
-            fail "git ls-remote HEAD failed for " + url + ": " + out.stderr.trim()
+            fail "git ls-remote HEAD failed for " + clean_url + ": " + out.stderr.trim()
         for line in out.stdout.split("\n"):
             trimmed := line.trim()
             if let kv = trimmed.split_once("\t"):
                 if kv.1.trim() == "HEAD":
                     return kv.0.trim()
-        fail "could not resolve HEAD in git repo " + url
+        fail "could not resolve HEAD in git repo " + clean_url
 
     if is_branch:
         target := "refs/heads/" + ref_name
-        out := pf_run_git("", ["ls-remote", "--heads", "--", url, target], allow_local_sources)!
+        out := pf_run_git("", ["ls-remote", "--heads", "--", clean_url, target], protos)!
         if out.status != 0:
-            fail "git ls-remote branch '" + ref_name + "' failed for " + url + ": " + out.stderr.trim()
+            fail "git ls-remote branch '" + ref_name + "' failed for " + clean_url + ": " + out.stderr.trim()
         for line in out.stdout.split("\n"):
             trimmed := line.trim()
             if let kv = trimmed.split_once("\t"):
                 if kv.1.trim() == target:
                     return kv.0.trim()
-        fail "branch '" + ref_name + "' not found in git repo " + url
+        fail "branch '" + ref_name + "' not found in git repo " + clean_url
 
     direct_ref := "refs/tags/" + ref_name
     peeled_ref := direct_ref + "^" + chr(123) + chr(125)
-    out := pf_run_git("", ["ls-remote", "--tags", "--", url, direct_ref, peeled_ref], allow_local_sources)!
+    out := pf_run_git("", ["ls-remote", "--tags", "--", clean_url, direct_ref, peeled_ref], protos)!
     if out.status != 0:
-        fail "git ls-remote tag '" + ref_name + "' failed for " + url + ": " + out.stderr.trim()
+        fail "git ls-remote tag '" + ref_name + "' failed for " + clean_url + ": " + out.stderr.trim()
     mut direct_sha := ""
     mut peeled_sha := ""
     for line in out.stdout.split("\n"):
@@ -727,85 +746,84 @@ pub fn pf_git_resolve_ref(url: String, ref_name: String, is_branch: Bool, allow_
         return peeled_sha
     if direct_sha.len() > 0:
         return direct_sha
-    fail "tag '" + ref_name + "' not found in git repo " + url
+    fail "tag '" + ref_name + "' not found in git repo " + clean_url
 
 ## Fetch (or reuse from global cache) an exact git commit SHA via a bare repo
 ## and `git archive` extracted through `pf_extract_tar_safe` (eliminating
 ## working-tree symlinks, hooks, and smudge filters), then verify its dirhash.
 pub fn pf_fetch_git_commit(url: String, rev: String, expected_hash: String, subdir: String, offline: Bool, allow_local_sources: Bool) -> FetchedTree!:
-    pf_validate_git_url(url, allow_local_sources)!
+    clean_url := url.trim()
+    pf_validate_git_url(clean_url, allow_local_sources)!
     if not pf_is_hex_sha(rev):
-        fail "invalid git commit SHA '" + rev + "' for " + url
+        fail "invalid git commit SHA '" + rev + "' for " + clean_url
     if not pm_safe_subdir(subdir):
-        fail "invalid subdir '" + subdir + "' for " + url
+        fail "invalid subdir '" + subdir + "' for " + clean_url
 
     if expected_hash.len() > 0:
         cached := pm_cache_dir_for_hash(expected_hash)
         if cached.len() > 0 and fs.is_dir(cached):
-            pf_verify_dirhash(cached, expected_hash, url + "@" + rev)!
+            pf_verify_dirhash(cached, expected_hash, clean_url + "@" + rev)!
             return FetchedTree(cached, expected_hash.to_lower(), rev)
     if offline:
-        fail "git dependency '" + url + "' (" + rev + ") is not in cache and --offline is set"
+        fail "git dependency '" + clean_url + "' (" + rev + ") is not in cache and --offline is set"
 
     cache_root := pm_global_cache_dir()
     if not fs.make_dirs(cache_root):
         fail "could not create package cache directory: " + cache_root
     stage := fs.make_temp_dir_in(cache_root, ".stage-git-")!
+    defer fs.remove_tree(stage)
     bare_dir := pm_join_path(stage, "repo.git")
     extract_dir := pm_join_path(stage, "tree")
     archive_file := pm_join_path(stage, "tree.tar")
+    protos := pf_git_allowed_protocols(clean_url, allow_local_sources)
 
-    init_out := pf_run_git("", ["init", "--bare", "-q", bare_dir], allow_local_sources)!
+    init_out := pf_run_git("", ["init", "--bare", "-q", bare_dir], protos)!
     if init_out.status != 0:
-        _rm := fs.remove_tree(stage)
         fail "git init --bare failed: " + init_out.stderr.trim()
 
-    rem_out := pf_run_git(bare_dir, ["remote", "add", "origin", "--", url], allow_local_sources)!
+    rem_out := pf_run_git(bare_dir, ["remote", "add", "origin", "--", clean_url], protos)!
     if rem_out.status != 0:
-        _rm := fs.remove_tree(stage)
-        fail "git remote add failed for " + url + ": " + rem_out.stderr.trim()
+        fail "git remote add failed for " + clean_url + ": " + rem_out.stderr.trim()
 
     mut used_shallow := false
-    shallow := pf_run_git(bare_dir, ["fetch", "--no-recurse-submodules", "--depth", "1", "origin", rev], allow_local_sources)!
+    shallow := pf_run_git(bare_dir, ["fetch", "--no-recurse-submodules", "--depth", "1", "origin", rev], protos)!
     if shallow.status == 0:
         used_shallow = true
     else:
-        full := pf_run_git(bare_dir, ["fetch", "--no-recurse-submodules", "--tags", "origin"], allow_local_sources)!
+        full := pf_run_git(bare_dir, ["fetch", "--no-recurse-submodules", "--tags", "origin"], protos)!
         if full.status != 0:
-            _rm := fs.remove_tree(stage)
-            fail "git fetch failed for " + url + " (" + rev + "): " + full.stderr.trim()
+            fail "git fetch failed for " + clean_url + " (" + rev + "): " + full.stderr.trim()
 
     commit_spec := rev + "^" + chr(123) + "commit" + chr(125)
-    mut verify_out := pf_run_git(bare_dir, ["rev-parse", "--verify", commit_spec], allow_local_sources)!
+    mut verify_out := pf_run_git(bare_dir, ["rev-parse", "--verify", commit_spec], protos)!
     if verify_out.status != 0 and used_shallow:
         fh_spec := "FETCH_HEAD^" + chr(123) + "commit" + chr(125)
-        verify_out = pf_run_git(bare_dir, ["rev-parse", "--verify", fh_spec], allow_local_sources)!
+        verify_out = pf_run_git(bare_dir, ["rev-parse", "--verify", fh_spec], protos)!
     actual_commit := verify_out.stdout.trim().to_lower()
     if verify_out.status != 0 or not actual_commit.starts_with(rev.to_lower()):
-        _rm := fs.remove_tree(stage)
         fail "git fetch resolved commit '" + actual_commit + "', expected '" + rev + "'"
 
-    arch_out := pf_run_git(bare_dir, ["archive", "--format=tar", "--output=" + archive_file, actual_commit], allow_local_sources)!
+    arch_out := pf_run_git(bare_dir, ["archive", "--format=tar", "--output=" + archive_file, actual_commit], protos)!
     if arch_out.status != 0:
-        _rm := fs.remove_tree(stage)
-        fail "git archive failed for " + url + " (" + actual_commit + "): " + arch_out.stderr.trim()
+        fail "git archive failed for " + clean_url + " (" + actual_commit + "): " + arch_out.stderr.trim()
+
+    arch_size := fs_file_size(archive_file)
+    if arch_size < 0 or arch_size > PF_MAX_DECOMPRESSED_BYTES:
+        fail "git archive for " + clean_url + " exceeds maximum size (" + PF_MAX_DECOMPRESSED_BYTES.to_string() + " bytes)"
 
     tar_bytes := fs.read_bytes(archive_file) catch:
-        _rm := fs.remove_tree(stage)
-        fail "failed reading git archive for " + url
+        fail "failed reading git archive for " + clean_url
     extracted := pf_extract_tar_safe(tar_bytes, extract_dir, false)
     if extracted.is_err:
-        _rm := fs.remove_tree(stage)
-        fail "unsafe or invalid git tree in " + url + "@" + actual_commit + ": " + extracted.err
+        fail "unsafe or invalid git tree in " + clean_url + "@" + actual_commit + ": " + extracted.err
 
     mut tree_dir := extract_dir
     if subdir.len() > 0:
         tree_dir = pm_join_path(extract_dir, subdir)
         if not fs.is_dir(tree_dir):
-            _rm := fs.remove_tree(stage)
-            fail "subdir '" + subdir + "' not found in git repo " + url + " at " + actual_commit
+            fail "subdir '" + subdir + "' not found in git repo " + clean_url + " at " + actual_commit
 
-    return pf_commit_staged_tree(stage, tree_dir, expected_hash, url + "@" + actual_commit, actual_commit)
+    return pf_commit_staged_tree(stage, tree_dir, expected_hash, clean_url + "@" + actual_commit, actual_commit)
 
 test "dirhash is deterministic and ignores .git and build dirs":
     root := fs.make_temp_dir("pith-dirhash-")!
@@ -858,3 +876,9 @@ test "safe tar extractor strips top dir, rejects traversal, control chars, and r
     # Redirect resolution brackets IPv6 and resolves relative paths
     assert_eq(pf_resolve_redirect_url("http://[::1]:8080/pkgs/a.tar.gz", "b.tar.gz")!, "http://[::1]:8080/pkgs/b.tar.gz")
     assert(pf_resolve_redirect_url("https://example.com/a", "ftp://evil/b").is_err)
+    # H7: https:// git fetches lock GIT_ALLOW_PROTOCOL strictly to https even when local sources are allowed
+    assert_eq(pf_git_allowed_protocols("https://github.com/org/repo.git", true), "https")
+    assert_eq(pf_git_allowed_protocols("https://github.com/org/repo.git", false), "https")
+    assert_eq(pf_git_allowed_protocols("/tmp/local-repo", true), "file")
+    assert(pf_validate_git_url("  https://github.com/org/repo.git  ", false).is_ok)
+    assert(pf_validate_git_url("file:///etc/passwd", false).is_err)

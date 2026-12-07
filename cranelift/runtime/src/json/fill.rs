@@ -369,7 +369,8 @@ fn nested_fill_map(
     dtors: &DtorTable<'_>,
     depth: usize,
 ) -> NestedFill {
-    let mut deferred: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut deferred: hashbrown::HashMap<Vec<u8>, (usize, Vec<u8>)> = hashbrown::HashMap::new();
+    let mut deferred_seq: usize = 0;
     let member_depth = depth + 1;
     let mut pos = skip_ws(input, pos + 1);
     let mut done = pos < input.len() && input[pos] == b'}';
@@ -391,9 +392,11 @@ fn nested_fill_map(
         }
         let (end, member_err) = nested_fill_member(input, pos, elem, path, &key, map, dtors, member_depth)?;
         // the last value under a key decides its error, as it decides its value
-        deferred.retain(|(k, _)| k.as_slice() != key.as_ref());
         if let Some(msg) = member_err {
-            deferred.push((key.into_owned(), msg));
+            deferred_seq += 1;
+            deferred.insert(key.into_owned(), (deferred_seq, msg));
+        } else if !deferred.is_empty() {
+            deferred.remove(key.as_ref());
         }
         pos = skip_ws(input, end);
         match input.get(pos) {
@@ -405,7 +408,11 @@ fn nested_fill_map(
             _ => return Err(NestedAbort::Malformed),
         }
     }
-    Ok((pos, deferred.into_iter().next().map(|(_, msg)| msg)))
+    let first_err = deferred
+        .into_values()
+        .min_by_key(|(seq, _)| *seq)
+        .map(|(_, msg)| msg);
+    Ok((pos, first_err))
 }
 
 /// Read one map member's value at `pos` (not whitespace, not the end) by

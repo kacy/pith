@@ -450,17 +450,29 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
                     captures.push(free_in_arg[j])
             i += 1
 
+    # decide which captures are weak while the ENCLOSING function's frame is active.
+    mut spawn_weak_caps: List[String] := []
+    for cap in captures:
+        if ir_name_is_weak_read(cap):
+            spawn_weak_caps.push(cap)
+
     enclosing_disp := ir_current_func_display_name
     spawn_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<spawn>" else: "<spawn>"
     spawn_line := call_node.line
     saved := ir_enter_nested_func()
     ir_current_func_display_name = spawn_disp
+    ir_weak_capture_names = spawn_weak_caps
     ir_emit_func_meta(wrapper_name, ir_current_source_file_id, spawn_line, spawn_disp)
     ir_emit_func_header(wrapper_name, 1, "unknown")
     ir_emit_lambda_hidden_param()
     ir_emit_lambda_capture_loads(captures)
+    ir_rc_prologue_captures = captures
+    ir_emit_rc_prologue(call_idx)
+    ir_rc_prologue_captures = []
+    ir_untrack_rc_locals(captures)
     result_r := ir_expr(call_idx)
     ir_emit_share_expr(result_r, call_idx)
+    ir_emit_rc_cleanup("")
     ir_emit("ret {result_r}")
     ir_emit_lambda_default_return()
     ir_leave_nested_func(saved)
@@ -3096,13 +3108,12 @@ fn ir_emit_for_range_stmt(node: Node, names: IrForBindingNames):
 # none; the value is read from the Some shell's slot 8 inside the loop.
 fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: String):
     iter_r := ir_expr(node.children[0])
-    # a fresh iterator (`for x in Range(0, n)`) belongs to the loop, which
-    # releases it at its end label and, for an early return inside the body,
-    # at the function's exit edges. a borrowed one is left to its owner. the
-    # loop used to drop it in every case, leaking one iterator per loop run.
-    mut iter_kind := ""
-    if not ir_expr_is_borrowed(node.children[0]):
-        iter_kind = ir_rc_kind(ir_infer_type(node.children[0]))
+    # hold a count on the iterator for the loop's lifetime (both fresh and
+    # borrowed iterators) so reassigning the binding or field inside the loop
+    # body cannot free the iterator while next() still reads __for_it.
+    iter_kind := ir_rc_kind(ir_infer_type(node.children[0]))
+    if iter_kind.len() > 0 and ir_expr_is_borrowed(node.children[0]):
+        ir_rc_retain_reg(iter_r, iter_kind)
     fid := ir_for_count
     ir_for_count += 1
     it_var := "__for_it_{fid}"

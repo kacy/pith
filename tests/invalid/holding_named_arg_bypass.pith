@@ -1,0 +1,15 @@
+# C8: swapped named arguments on a `holding b.mu` call must report E271 when
+# `b`'s lock is not held (as well as E314 for mismatched argument labels).
+struct Counter:
+    mu: Mutex
+    guard mu:
+        mut n: Int
+
+fn bump(a: Counter, b: Counter) holding b.mu:
+    b.n = b.n + 1
+
+fn main():
+    s1 := Counter(mu: Mutex(), n: 0)
+    s2 := Counter(mu: Mutex(), n: 0)
+    locked s1.mu:
+        bump(b: s2, a: s1)

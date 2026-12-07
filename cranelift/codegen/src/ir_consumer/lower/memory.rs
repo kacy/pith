@@ -7,12 +7,12 @@
 use super::FuncLowerer;
 use crate::ir_consumer::fast_paths::jump_with_i64_arg;
 use crate::ir_consumer::instrumentation::{
-    cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
+    cached_data_gv, cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
 };
 use crate::ir_consumer::ir::{get_reg, parse_reg};
 use crate::CompileError;
 use cranelift::prelude::*;
-use cranelift_module::{DataId, Module};
+use cranelift_module::DataId;
 use pith_runtime::abi::{
     CLOSURE_CYCLE_FLAGS_OFFSET, CLOSURE_ENV_TAGS_OFFSET, CLOSURE_FUNC_PTR_OFFSET, CLOSURE_MAGIC,
     CLOSURE_MAGIC_OFFSET, CLOSURE_OVERFLOW_OFFSET, CLOSURE_REF_COUNT_OFFSET, CLOSURE_SIZE,
@@ -23,10 +23,12 @@ use pith_runtime::abi::{
 impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     /// Load a module global slot with sanitizer read instrumentation.
     pub(super) fn load_global_value(&mut self, data_id: DataId) -> Value {
-        let gv = self
-            .codegen
-            .module
-            .declare_data_in_func(data_id, self.builder.func);
+        let gv = cached_data_gv(
+            self.codegen,
+            &mut self.builder,
+            &mut self.data_gv_cache,
+            data_id,
+        );
         let addr = self.builder.ins().global_value(types::I64, gv);
         emit_sanitize_check(
             self.codegen,
@@ -56,10 +58,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             }
         }
         if let Some(&data_id) = self.mctx.global_data.get(&name) {
-            let gv = self
-                .codegen
-                .module
-                .declare_data_in_func(data_id, self.builder.func);
+            let gv = cached_data_gv(
+                self.codegen,
+                &mut self.builder,
+                &mut self.data_gv_cache,
+                data_id,
+            );
             let addr = self.builder.ins().global_value(types::I64, gv);
             emit_sanitize_check(
                 self.codegen,

@@ -572,7 +572,7 @@ pub(crate) fn green_await(task_handle: i64) -> i64 {
                 // the wait is a native window for the cycle collector: an
                 // os-thread awaiter reads no heap handle until the condvar
                 // hands the join lock back.
-                waiters = crate::sync::wait_native(&block.joined, waiters);
+                waiters = crate::sync::wait_native(&block.join, &block.joined, waiters);
                 waiters.blocked -= 1;
             }
             Some(me) => {

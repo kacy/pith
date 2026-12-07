@@ -7,7 +7,7 @@ use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_list_get_opt, inline_list_set_value_branch,
     inline_runtime_call, is_noop_count_call, is_null_safe_release,
 };
-use crate::ir_consumer::instrumentation::{bitcast_float_args, cached_func_ref, runtime_func_ref};
+use crate::ir_consumer::instrumentation::{cached_func_ref, coerce_call_args, runtime_func_ref};
 use crate::ir_consumer::ir::{
     get_label, get_reg, normalize_runtime_result, parse_call_shape, parse_reg,
     retkind_expects_a_value,
@@ -306,7 +306,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 expected_params
             )));
         }
-        bitcast_float_args(&mut self.builder, fref, &mut args);
+        coerce_call_args(&mut self.builder, fref, &mut args);
         let call = self.builder.ins().call(fref, &args);
         let results = self.builder.func.dfg.inst_results(call);
         let &[flag_v, payload_v] = results else {
@@ -430,7 +430,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 sig.params.len()
             )));
         }
-        bitcast_float_args(&mut self.builder, fref, &mut args);
+        coerce_call_args(&mut self.builder, fref, &mut args);
         let guard_null = runtime_call && args.len() == 1 && is_null_safe_release(fname);
         let done_block = if guard_null {
             let call_block = self.builder.create_block();
@@ -581,6 +581,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                         inline_list_set_value_branch(
                             self.codegen,
                             &mut self.builder,
+                            &mut self.data_gv_cache,
                             sentinel,
                             [args[0], args[1], args[2]],
                             fallback,
@@ -598,9 +599,11 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.codegen,
             &mut self.builder,
             &mut self.func_ref_cache,
+            &mut self.data_gv_cache,
             self.mctx.runtime_funcs,
             self.mctx.runtime_switches,
             self.mctx.invalid_sentinel,
+            self.first_param_is_closure,
             fname,
             retkind,
             &args,

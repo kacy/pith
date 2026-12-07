@@ -1,0 +1,64 @@
+# Leak gate for C1 (`Result.or_else` with borrowed/owned receivers and capturing
+# closures) and C2 (`for x in it:` pinning borrowed iterators across loop body
+# reassignments).
+import leakprobe as probe
+
+fn mk_ok(s: String) -> String!:
+    return s
+
+fn mk_err(s: String) -> String!:
+    fail s
+
+fn named_recover(e: String) -> String!:
+    return "n:" + e
+
+struct SliceIter:
+    items: List[String]
+    mut pos: Int
+
+impl SliceIter:
+    fn next() -> String?:
+        if self.pos >= self.items.len():
+            return none
+        w := self.items[self.pos]
+        self.pos = self.pos + 1
+        return w
+
+fn churn_round(i: Int) -> Int:
+    prefix := "k" + i.to_string() + ":"
+    ok_res := mk_ok("ok-" + i.to_string())
+    err_res := mk_err("err-" + i.to_string())
+    r1 := ok_res.or_else(fn(e: String) -> String! => mk_ok(prefix + e))
+    r2 := err_res.or_else(fn(e: String) -> String! => mk_ok(prefix + e))
+    r3 := err_res.or_else(named_recover)
+    r4 := mk_err("fresh-" + i.to_string()).or_else(fn(e: String) -> String! => mk_ok(prefix + e))
+
+    mut it := SliceIter(items: ["a-" + i.to_string(), "b-" + i.to_string()], pos: 0)
+    mut count := 0
+    for w in it:
+        if count == 0:
+            it = SliceIter(items: ["replaced"], pos: 0)
+        count = count + w.len()
+
+    mut total := count
+    if r1.is_ok:
+        total = total + r1.ok.len()
+    if r2.is_ok:
+        total = total + r2.ok.len()
+    if r3.is_ok:
+        total = total + r3.ok.len()
+    if r4.is_ok:
+        total = total + r4.ok.len()
+    return total
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut sink := 0
+    while i < n:
+        sink = sink + churn_round(i)
+        i = i + 1
+    if sink < 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

@@ -1,0 +1,26 @@
+# C7.1: reading a guarded collection inside a loop must not be blessed as a
+# sole-owner "take" merely because the field is replaced after the loop ends.
+struct State:
+    mu: Mutex
+    guard mu:
+        mut items: List[Int]
+
+fn worker(s: State) -> Int:
+    locked s.mu:
+        return s.items.len()
+
+fn steal(s: State) -> List[Int]:
+    mut alias: List[Int] := []
+    locked s.mu:
+        for _ in 0..2:
+            alias = s.items
+            alias.push(1)
+        s.items = []
+    return alias
+
+fn main():
+    s := State(mu: Mutex(), items: [1])
+    t := spawn worker(s)
+    escaped := steal(s)
+    escaped.push(2)
+    print("{await t}")

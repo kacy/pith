@@ -1,0 +1,22 @@
+# C7.3: peeking a guarded collection via indexing in the same body as `pop()`
+# leaves an alias to the popped element; escaping the popped handle must fail.
+guard mu:
+    mut q: List[List[Int]] := []
+
+fn reader() -> Int:
+    locked mu:
+        return q.len()
+
+fn peek_and_pop() -> List[Int]:
+    locked mu:
+        q.push([1, 2])
+        _peek := q[0]
+        if let v = q.pop():
+            return v
+    return []
+
+fn main():
+    t := spawn reader()
+    escaped := peek_and_pop()
+    escaped.push(3)
+    print("{await t}")

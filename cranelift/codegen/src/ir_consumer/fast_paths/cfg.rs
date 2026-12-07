@@ -1,21 +1,22 @@
 //! Shared Cranelift CFG, branch, and magic-handle validation builders used
 //! across the inline fast-path modules (`list`, `bytes`, `cstring`, `closure`).
 
+use crate::ir_consumer::instrumentation::cached_data_gv;
 use crate::CodeGen;
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{FuncRef, GlobalValue};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, Module};
+use cranelift_module::DataId;
 use pith_runtime::abi::{STRUCT_FLAGS_FROM_DATA, STRUCT_SHARED_MASK};
+use std::collections::HashMap;
 
 /// Address of the zeroed `.rodata` `PITH_INVALID_HANDLE_SENTINEL` block.
 pub(super) fn sentinel_addr(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     sentinel_data: DataId,
 ) -> Value {
-    let gv = codegen
-        .module
-        .declare_data_in_func(sentinel_data, builder.func);
+    let gv = cached_data_gv(codegen, builder, data_gv_cache, sentinel_data);
     builder.ins().global_value(types::I64, gv)
 }
 

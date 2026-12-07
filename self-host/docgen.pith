@@ -211,7 +211,7 @@ fn find_doc_separator(s: String) -> Int:
         if s[j] == " ":
             if matches_at(s, j, " - "):
                 return j
-            if j + 5 <= s.len() and matches_at(s, j + 1, emdash):
+            if j + 5 <= s.len() and matches_at(s, j + 1, emdash) and s[j + 4] == " ":
                 return j
         j += 1
     return -1
@@ -477,3 +477,13 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
         output = output + "\n" + "  no results" + "\n"
 
     return output
+
+test "find_doc_separator requires trailing space after em-dash so multibyte UTF-8 is never split":
+    emdash := chr(226) + chr(128) + chr(148)
+    # Without trailing space before a 2-byte UTF-8 char ("é"), must NOT match
+    assert_eq(find_doc_separator("mod " + emdash + "é"), -1)
+    # With trailing space, matches at the leading space
+    assert_eq(find_doc_separator("mod " + emdash + " description"), 3)
+    # Extracting a header with no trailing space after em-dash does not abort
+    doc_extract("# mod " + emdash + "é\npub fn f() -> Int:\n    return 1\n")
+    assert_eq(d_mod_name, "mod " + emdash + "é")

@@ -1,0 +1,26 @@
+# C7.2: reading a mutable struct element out of a guarded list before replacing
+# the list still leaves an alias; it must not be ignored as an immutable scalar.
+struct Box:
+    mut n: Int
+
+struct State:
+    mu: Mutex
+    guard mu:
+        mut boxes: List[Box]
+
+fn worker(s: State) -> Int:
+    locked s.mu:
+        return s.boxes.len()
+
+fn main():
+    s := State(mu: Mutex(), boxes: [Box(n: 1)])
+    t := spawn worker(s)
+    mut b_alias: Box := Box(n: 0)
+    mut list_alias: List[Box] := []
+    locked s.mu:
+        b_alias = s.boxes[0]
+        list_alias = s.boxes
+        s.boxes = []
+    b_alias.n = 2
+    list_alias[0].n = 3
+    print("{await t}")

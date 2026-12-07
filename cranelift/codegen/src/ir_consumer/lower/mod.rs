@@ -21,7 +21,7 @@ use super::passes::scans::{
     scan_float_vars, scan_known_closures, scan_unpackable_opt_regs, RegKinds,
 };
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::{FuncRef, Function};
+use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
 use std::collections::{HashMap, HashSet};
@@ -55,10 +55,12 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) func_name: &'ir str,
     pub(super) func_retkind: &'ir str,
     pub(super) func_file_id: u32,
+    pub(super) first_param_is_closure: bool,
     pub(super) body_lines: &'ir [&'ir str],
     pub(super) tokenized: &'t [Vec<&'ir str>],
     pub(super) func_ref_cache: HashMap<FuncId, FuncRef>,
-    pub(super) preempt_flag_gv: Option<cranelift::codegen::ir::GlobalValue>,
+    pub(super) data_gv_cache: HashMap<DataId, GlobalValue>,
+    pub(super) preempt_flag_gv: Option<GlobalValue>,
     pub(super) regs: HashMap<usize, Value>,
     pub(super) kinds: RegKinds,
     pub(super) string_vars: HashSet<String>,
@@ -182,9 +184,10 @@ pub(super) fn compile_ir_function_with_loc(
     let block_params: Vec<Value> = builder.block_params(entry_block).to_vec();
     let mut regs: HashMap<usize, Value> = HashMap::new();
     let mut named_vars: HashMap<String, Variable> = HashMap::new();
+    let mut data_gv_cache: HashMap<DataId, GlobalValue> = HashMap::new();
 
     if func_name == "main" {
-        emit_main_prologue(codegen, &mut builder, mctx, &tokenized);
+        emit_main_prologue(codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
     }
 
     let initial_loc = pith_runtime::backtrace::pack_loc(func_file_id, func_def_line);
@@ -221,6 +224,7 @@ pub(super) fn compile_ir_function_with_loc(
         |name| mctx.declared_funcs.contains_key(name),
     );
 
+    let first_param_is_closure = param_names.first().map(String::as_str) == Some("__closure");
     let mut lowerer = FuncLowerer {
         codegen,
         mctx,
@@ -228,9 +232,11 @@ pub(super) fn compile_ir_function_with_loc(
         func_name,
         func_retkind,
         func_file_id,
+        first_param_is_closure,
         body_lines,
         tokenized: &tokenized,
         func_ref_cache: HashMap::new(),
+        data_gv_cache,
         preempt_flag_gv: None,
         regs,
         kinds: RegKinds::default(),
@@ -390,7 +396,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let reg = parse_reg(parts[1], line, self.func_name)?;
                 let str_idx = parts[2];
                 if let Some(&lit_id) = self.mctx.string_lits.get(str_idx) {
-                    let v = string_lit_addr(self.codegen, &mut self.builder, lit_id);
+                    let v = string_lit_addr(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.data_gv_cache,
+                        lit_id,
+                    );
                     self.literal_values.insert(v);
                     self.regs.insert(reg, v);
                 } else {

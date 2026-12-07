@@ -48,6 +48,8 @@
 # bounds how many are made.
 
 import std.bytes as bytes
+import std.crypto.random as random
+import std.encoding as encoding
 import std.net.http as http
 import std.web as web
 import std.web.session as session
@@ -58,6 +60,7 @@ import std.web.session as session
 # the token-guard shape in docs/web.md already uses, so a handler written
 # against one works unchanged against the other.
 SUBJECT_KEY := "auth.subject"
+CSRF_TOKEN_KEY := "csrf.token"
 pub REQUEST_VALUE := "user"
 
 # authentication bound to a session store: which store holds the subject, and
@@ -94,6 +97,14 @@ impl Guard:
     fn sign_in(req: web.Request, subject: String) -> Bool:
         if not self.store.rotate(req):
             return false
+        if self.store.get(req, CSRF_TOKEN_KEY).len() > 0:
+            # Rotate any pre-login CSRF token alongside the session ID so a
+            # pre-auth cookie-tossing attacker cannot reuse a known token post-login.
+            raw_csrf := random.bytes(32) catch:
+                return false
+            fresh_csrf := encoding.b64_url_raw_encode(raw_csrf)
+            if not self.store.set(req, CSRF_TOKEN_KEY, fresh_csrf):
+                return false
         return self.store.set(req, SUBJECT_KEY, subject)
 
     # end the session on the server. the response clears the cookie, so the
@@ -308,3 +319,20 @@ test "two guards over one store see the same sign-in":
 
     assert_eq(guarded(store, api, me_handler(api), request_with_cookie("GET", held)).status, 200)
     assert_eq(guarded(store, site, me_handler(site), request_with_cookie("GET", held)).status, 200)
+
+test "signing in rotates an existing csrf.token to prevent login CSRF fixation":
+    store := session.store(test_secret())!
+    protected := guard(store)
+
+    plant_csrf := fn(req: web.Request):
+        store.set(req, "csrf.token", "attacker-fixed-token")
+        return http.text(200, "planted")
+    planted := cookie_pair(open_route(store, plant_csrf, request_with_cookie("GET", "")))
+    after := cookie_pair(open_route(store, login_handler(protected, "ada"), request_with_cookie("POST", planted)))
+
+    read_csrf := fn(req: web.Request):
+        tok := store.get(req, "csrf.token")
+        return http.text(200, tok)
+    rotated := guarded(store, protected, read_csrf, request_with_cookie("GET", after)).body_text()!
+    assert(rotated.len() >= 32)
+    assert(rotated != "attacker-fixed-token")

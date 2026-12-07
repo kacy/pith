@@ -1045,6 +1045,34 @@ fn expr_mentions_guarded_or_tainted(idx: Int, path: String, tainted: Map[Int, Bo
             return true
     return false
 
+fn type_is_immutable_scalar_inner(tid: Int, seen: Map[Int, Bool]) -> Bool:
+    if tid < 0 or is_error_type(tid):
+        return true
+    if seen.contains_key(tid):
+        return false
+    info := get_type_info(tid)
+    if info.kind == "primitive":
+        return true
+    seen.insert(tid, true)
+    if info.kind == "optional" and info.inner >= 0:
+        return type_is_immutable_scalar_inner(info.inner, seen)
+    if info.kind == "result":
+        if info.inner >= 0 and not type_is_immutable_scalar_inner(info.inner, seen):
+            return false
+        if info.value_type >= 0 and not type_is_immutable_scalar_inner(info.value_type, seen):
+            return false
+        return true
+    if info.kind == "tuple":
+        for elem in info.elements:
+            if not type_is_immutable_scalar_inner(elem, seen):
+                return false
+        return true
+    return false
+
+fn type_is_immutable_scalar(tid: Int) -> Bool:
+    mut seen: Map[Int, Bool] := {}
+    return type_is_immutable_scalar_inner(tid, seen)
+
 fn expr_has_other_path_take(idx: Int, path: String, read_idx: Int, parent_idx: Int) -> Bool:
     if idx == read_idx:
         return false
@@ -1054,11 +1082,11 @@ fn expr_has_other_path_take(idx: Int, path: String, read_idx: Int, parent_idx: I
             if parent.kind == "assignment" and parent.children.len() >= 1 and parent.children[0] == idx:
                 return false
             if (parent.kind == "method_call" or parent.kind == "index" or parent.kind == "field_access") and parent.children.len() >= 1 and parent.children[0] == idx:
-                if not holds_shared_buffer_type(c_get_expr_type(parent_idx)):
+                if type_is_immutable_scalar(c_get_expr_type(parent_idx)):
                     return false
             if parent.kind == "for_stmt" and parent.children.len() >= 3 and parent.children[0] == idx:
-                if not holds_shared_buffer_type(c_get_expr_type(parent.children[2])):
-                    if parent.children.len() < 4 or not holds_shared_buffer_type(c_get_expr_type(parent.children[3])):
+                if type_is_immutable_scalar(c_get_expr_type(parent.children[2])):
+                    if parent.children.len() < 4 or type_is_immutable_scalar(c_get_expr_type(parent.children[3])):
                         return false
         return true
     for child in get_node(idx).children:
@@ -1177,6 +1205,9 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
             return false
         if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
             return true
+        found_kind := get_node(node.children[found]).kind
+        if found_kind == "while_stmt" or found_kind == "while_let" or found_kind == "for_stmt":
+            return false
         if stmt_may_exit_early(node.children[found]):
             return false
         # refuse a second take of the same path in the same statement or in

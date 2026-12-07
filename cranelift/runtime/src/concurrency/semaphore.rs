@@ -65,15 +65,11 @@ fn lock_state(lock: &Mutex<SemaphoreState>) -> MutexGuard<'_, SemaphoreState> {
 }
 
 fn wait_state<'a>(
+    lock: &'a Mutex<SemaphoreState>,
     cvar: &Condvar,
     state: MutexGuard<'a, SemaphoreState>,
 ) -> MutexGuard<'a, SemaphoreState> {
-    // the wait is a native window for the cycle collector: no heap handle is
-    // read until the condvar hands the lock back. the bracket's exit runs
-    // holding the re-acquired semaphore lock, which is safe: a stop that
-    // parks us there stops only mutators, and the collection pass itself
-    // never takes a semaphore lock.
-    crate::sync::wait_native(cvar, state)
+    crate::sync::wait_native(lock, cvar, state)
 }
 
 /// wake a single green task parked in `acquire()` so it re-checks the permit
@@ -97,7 +93,7 @@ fn block_on_acquire<'a>(
     green_task: Option<usize>,
 ) -> MutexGuard<'a, SemaphoreState> {
     match green_task {
-        None => wait_state(cvar, state),
+        None => wait_state(lock, cvar, state),
         Some(id) => {
             state.green_waiters.push_back(id);
             drop(state);

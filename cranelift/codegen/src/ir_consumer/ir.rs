@@ -128,6 +128,7 @@ pub(super) fn decode_string_literal(line: &str) -> String {
 /// kind, its parameter names in order, and its other lines.
 pub(super) struct IrFunction<'a> {
     pub(super) name: &'a str,
+    pub(super) declared_nparam: Option<usize>,
     pub(super) retkind: &'a str,
     pub(super) params: Vec<String>,
     /// what each param line says about the parameter's kind: "float",
@@ -151,7 +152,8 @@ pub(super) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
         let Some(name) = header.next() else {
             continue;
         };
-        let retkind = header.nth(1).unwrap_or("");
+        let declared_nparam = header.next().and_then(|tok| tok.parse::<usize>().ok());
+        let retkind = header.next().unwrap_or("");
         let mut params: Vec<String> = Vec::new();
         let mut param_kinds: Vec<String> = Vec::new();
         let mut body: Vec<&'a str> = Vec::new();
@@ -174,7 +176,7 @@ pub(super) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
             }
             i += 1;
         }
-        out.push(IrFunction { name, retkind, params, param_kinds, body });
+        out.push(IrFunction { name, declared_nparam, retkind, params, param_kinds, body });
     }
     out
 }

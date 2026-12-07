@@ -53,7 +53,8 @@ fn seal_impl(
     let Some((key, nonce)) = aead_key_nonce(alg, key, nonce) else {
         return 0;
     };
-    let mut out = plaintext.to_vec();
+    let mut out = Vec::with_capacity(plaintext.len() + alg.tag_len());
+    out.extend_from_slice(plaintext);
     if key
         .seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut out)
         .is_err()

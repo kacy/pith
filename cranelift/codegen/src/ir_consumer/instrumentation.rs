@@ -10,6 +10,20 @@ use pith_runtime::abi::{
 };
 use std::collections::HashMap;
 
+/// The `GlobalValue` the function being built addresses `data_id` through,
+/// declared in it on first use so Cranelift can CSE/GVN repeated references
+/// to the same global, sentinel, runtime switches byte, or string literal.
+pub(super) fn cached_data_gv(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    data_id: DataId,
+) -> GlobalValue {
+    *data_gv_cache
+        .entry(data_id)
+        .or_insert_with(|| codegen.module.declare_data_in_func(data_id, builder.func))
+}
+
 /// The reference the function being built calls `fid` through, declared in
 /// it on first use. A `FuncRef` belongs to one function, so the cache lives
 /// as long as one body does.
@@ -56,18 +70,24 @@ pub(crate) fn preempt_from_env(value: Option<&str>) -> bool {
     )
 }
 
-/// Floats travel as i64 bits in the IR. Bitcast each argument the callee's
-/// signature takes as an f64.
-pub(super) fn bitcast_float_args(builder: &mut FunctionBuilder<'_>, fref: FuncRef, args: &mut [Value]) {
+/// Coerce i64 IR call arguments to match the callee's ABI parameter types:
+/// bitcast floats (`F64`) and narrow integer arguments (`I8`/`I16`/`I32`).
+pub(super) fn coerce_call_args(
+    builder: &mut FunctionBuilder<'_>,
+    fref: FuncRef,
+    args: &mut [Value],
+) {
     let sig_ref = builder.func.dfg.ext_funcs[fref].signature;
-    let floats: Vec<bool> = builder.func.dfg.signatures[sig_ref]
+    let param_types: Vec<Type> = builder.func.dfg.signatures[sig_ref]
         .params
         .iter()
-        .map(|p| p.value_type == types::F64)
+        .map(|p| p.value_type)
         .collect();
-    for (arg, is_float) in args.iter_mut().zip(floats) {
-        if is_float {
+    for (arg, ty) in args.iter_mut().zip(param_types) {
+        if ty == types::F64 {
             *arg = builder.ins().bitcast(types::F64, MemFlags::new(), *arg);
+        } else if ty == types::I32 || ty == types::I16 || ty == types::I8 {
+            *arg = builder.ins().ireduce(ty, *arg);
         }
     }
 }

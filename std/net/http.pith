@@ -327,7 +327,9 @@ fn parse_cookie_map(header_value: String) -> Map[String, String]:
         if let kv = entry.split_once("="):
             name := kv.0.trim()
             value := kv.1.trim()
-            if name != "":
+            if name != "" and not cookies.contains_key(name):
+                # RFC 6265 §5.4: browsers send more-specific Path and earlier-created
+                # cookies first, so keep the first occurrence for duplicate names.
                 cookies.insert(name, value)
     return cookies
 
@@ -8938,3 +8940,8 @@ test "OpenResponse handles Content-Length 0 cleanly and Drop closes unclosed soc
     # second open is dropped without calling close(); Drop must close the fd.
     dropped := c.open(req)!
     assert_eq(dropped.status, 200)
+
+test "parse_cookie_map preserves first occurrence for duplicate cookie names":
+    cookies := parse_cookie_map("sid=first-specific; theme=dark; sid=second-broad")
+    assert_eq(cookies["sid"], "first-specific")
+    assert_eq(cookies["theme"], "dark")

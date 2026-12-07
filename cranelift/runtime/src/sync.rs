@@ -67,13 +67,23 @@ where
 /// wait on a std condvar inside a cycle-collector native window: an OS-thread
 /// waiter touches no heap handle while parked in the kernel, so a stop-the-world
 /// GC rendezvous must not wait for it to wake.
+///
+/// The re-acquired mutex guard is dropped *before* exiting the native window so
+/// that `exit_native()` never parks for GC while still holding `lock` (which
+/// would block another mutator trying to acquire `lock` and stall STW until
+/// timeout). The lock is re-acquired once back in the mutator state.
 #[inline]
 pub(crate) fn wait_native<'a, T>(
+    lock: &'a std::sync::Mutex<T>,
     cvar: &std::sync::Condvar,
     guard: std::sync::MutexGuard<'a, T>,
 ) -> std::sync::MutexGuard<'a, T> {
-    let _native = crate::cycle::native_bracket();
-    wait(cvar, guard)
+    {
+        let _native = crate::cycle::native_bracket();
+        let reacquired = wait(cvar, guard);
+        drop(reacquired);
+    }
+    self::lock(lock)
 }
 
 #[cfg(not(all(test, loom)))]

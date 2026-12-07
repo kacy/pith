@@ -178,7 +178,8 @@ fn run(guard_v: Guard, next: fn(web.Request) -> http.HttpResponse, req: web.Requ
     token := guard_v.store.get(req, TOKEN_KEY)
     if token.len() == 0:
         return resp
-    if req.raw.cookie_or(guard_v.cookie_v, "") == token:
+    existing_cookie := req.raw.cookie_or(guard_v.cookie_v, "")
+    if existing_cookie.len() > 0 and subtle.equal(bytes.from_string_utf8(existing_cookie), bytes.from_string_utf8(token)):
         # the browser already holds it; setting it again on every response is
         # a header nobody reads.
         return resp

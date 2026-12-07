@@ -26,11 +26,11 @@ use self::structs::{
     inline_struct_weak_load_field, inline_struct_weak_store_field,
 };
 use super::arith::{emit_int_fit, iconst_of};
-use super::instrumentation::runtime_func_ref;
+use super::instrumentation::{cached_data_gv, runtime_func_ref};
 use crate::{CodeGen, CompileError};
-use cranelift::codegen::ir::{Endianness, FuncRef, Function};
+use cranelift::codegen::ir::{Endianness, FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, FuncId, Module};
+use cranelift_module::{DataId, FuncId};
 use pith_runtime::abi::CSTRING_HEADER_SIZE;
 use std::collections::{HashMap, HashSet};
 
@@ -58,9 +58,10 @@ pub(super) fn is_null_safe_release(name: &str) -> bool {
 pub(super) fn string_lit_addr(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     lit: DataId,
 ) -> Value {
-    let gv = codegen.module.declare_data_in_func(lit, builder.func);
+    let gv = cached_data_gv(codegen, builder, data_gv_cache, lit);
     let base = builder.ins().global_value(types::I64, gv);
     builder.ins().iadd_imm(base, CSTRING_HEADER_SIZE as i64)
 }
@@ -100,9 +101,11 @@ pub(super) fn inline_runtime_call(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     runtime_funcs: &HashMap<String, FuncId>,
     runtime_switches: Option<DataId>,
     invalid_sentinel: Option<DataId>,
+    first_param_is_closure: bool,
     fname: &str,
     retkind: &str,
     args: &[Value],
@@ -119,13 +122,27 @@ pub(super) fn inline_runtime_call(
         if fname == "pith_struct_retain" && args.len() == 1 {
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_struct_retain(codegen, builder, switches_data, args[0], fallback);
+            inline_struct_retain(
+                codegen,
+                builder,
+                data_gv_cache,
+                switches_data,
+                args[0],
+                fallback,
+            );
             return Ok(Some(builder.ins().iconst(types::I64, 0)));
         }
         if fname == "pith_struct_release" && args.len() == 1 {
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_struct_release(codegen, builder, switches_data, args[0], fallback);
+            inline_struct_release(
+                codegen,
+                builder,
+                data_gv_cache,
+                switches_data,
+                args[0],
+                fallback,
+            );
             return Ok(Some(builder.ins().iconst(types::I64, 0)));
         }
     }
@@ -144,7 +161,16 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_list_set_value(codegen, builder, sentinel, args[0], args[1], args[2], fallback);
+            inline_list_set_value(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                args[2],
+                fallback,
+            );
             builder.ins().iconst(types::I64, 0)
         }
         ("pith_list_get_value_strict", 2)
@@ -160,7 +186,15 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_list_get_value_strict",
             )?;
-            inline_list_get_value_strict(codegen, builder, sentinel, args[0], args[1], fallback)
+            inline_list_get_value_strict(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                fallback,
+            )
         }
         ("pith_share_into", 3) => {
             let fallback = runtime_func_ref(
@@ -185,7 +219,15 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_struct_weak_upgrade",
             )?;
-            inline_struct_weak_load_field(codegen, builder, switches_data, args, upgrade, locked)
+            inline_struct_weak_load_field(
+                codegen,
+                builder,
+                data_gv_cache,
+                switches_data,
+                args,
+                upgrade,
+                locked,
+            )
         }
         ("pith_struct_weak_store_field", 3) => {
             let Some(switches_data) = runtime_switches else {
@@ -200,7 +242,15 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_struct_weak_release",
             )?;
-            inline_struct_weak_store_field(codegen, builder, switches_data, args, release, locked)
+            inline_struct_weak_store_field(
+                codegen,
+                builder,
+                data_gv_cache,
+                switches_data,
+                args,
+                release,
+                locked,
+            )
         }
         ("pith_closure_get_env", 2) => {
             let fallback = runtime_func_ref(
@@ -210,7 +260,7 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "pith_closure_get_env",
             )?;
-            inline_closure_get_env(builder, args[0], args[1], fallback)
+            inline_closure_get_env(builder, args[0], args[1], fallback, first_param_is_closure)
         }
         ("pith_closure_set_env", 3) => {
             let fallback = runtime_func_ref(
@@ -227,7 +277,7 @@ pub(super) fn inline_runtime_call(
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            inline_bytes_get(codegen, builder, sentinel, args[0], args[1])
+            inline_bytes_get(codegen, builder, data_gv_cache, sentinel, args[0], args[1])
         }
         ("bytes_get_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {
@@ -240,7 +290,15 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "bytes_get_strict",
             )?;
-            inline_bytes_get_strict(codegen, builder, sentinel, args[0], args[1], fallback)
+            inline_bytes_get_strict(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                fallback,
+            )
         }
         ("pith_bytes_data_ptr", 1) => {
             let Some(sentinel) = invalid_sentinel else {
@@ -248,7 +306,15 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_bytes_field(codegen, builder, sentinel, args[0], false, fallback)
+            inline_bytes_field(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                false,
+                fallback,
+            )
         }
         ("pith_store_u64", 3) => {
             let addr = builder.ins().iadd(args[0], args[1]);
@@ -287,7 +353,16 @@ pub(super) fn inline_runtime_call(
                 runtime_funcs,
                 "bytes_read_word",
             )?;
-            inline_bytes_read_word(codegen, builder, sentinel, args[0], args[1], args[2], fallback)
+            inline_bytes_read_word(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                args[2],
+                fallback,
+            )
         }
         ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => {
             let fallback = runtime_func_ref(
@@ -305,7 +380,15 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "byte_at")?;
-            inline_cstring_byte_at(codegen, builder, sentinel, args[0], args[1], fallback)
+            inline_cstring_byte_at(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                args[1],
+                fallback,
+            )
         }
         ("bytes_len", 1) => {
             let Some(sentinel) = invalid_sentinel else {
@@ -313,7 +396,15 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_bytes_field(codegen, builder, sentinel, args[0], true, fallback)
+            inline_bytes_field(
+                codegen,
+                builder,
+                data_gv_cache,
+                sentinel,
+                args[0],
+                true,
+                fallback,
+            )
         }
         ("pith_list_len", 1) => {
             let Some(sentinel) = invalid_sentinel else {
@@ -321,7 +412,7 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
-            inline_list_len(codegen, builder, sentinel, args[0], fallback)
+            inline_list_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
         ("Int8", 1) => emit_int_fit(builder, args[0], i8::MIN as i64, i8::MAX as i64),
         ("Int16", 1) => emit_int_fit(builder, args[0], i16::MIN as i64, i16::MAX as i64),
@@ -361,7 +452,7 @@ pub(super) fn inline_runtime_call(
             };
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "string_len")?;
-            inline_cstring_len(codegen, builder, sentinel, args[0], fallback)
+            inline_cstring_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
         ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {
             let Some(sentinel) = invalid_sentinel else {
@@ -370,6 +461,7 @@ pub(super) fn inline_runtime_call(
             inline_list_get_value(
                 codegen,
                 builder,
+                data_gv_cache,
                 sentinel,
                 args[0],
                 args[1],

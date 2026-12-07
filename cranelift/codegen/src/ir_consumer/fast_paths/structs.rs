@@ -9,16 +9,18 @@
 //! `PITH_LOCAL_COUNTS=0` transparently falls back to the runtime extern.
 
 use super::cfg::{join_with_fallback_call, jump_with_i64_arg, struct_shared_mark};
+use crate::ir_consumer::instrumentation::cached_data_gv;
 use crate::CodeGen;
-use cranelift::codegen::ir::FuncRef;
+use cranelift::codegen::ir::{FuncRef, GlobalValue};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, Module};
+use cranelift_module::DataId;
 use pith_runtime::abi::{
     STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_DTOR_GUARD, STRUCT_FLAGS_FROM_DATA,
     STRUCT_HEADER, STRUCT_MAGIC, STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK,
     STRUCT_STRONG_FROM_DATA, SWITCH_LOCAL_COUNTS, SWITCH_STRUCT_RELEASE_FAST_MASK,
     SWITCH_STRUCT_RETAIN_FAST_MASK,
 };
+use std::collections::HashMap;
 
 fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
     let big_enough =
@@ -33,12 +35,11 @@ fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> V
 fn switches_allow_local_fast(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     mask: u8,
 ) -> Value {
-    let gv = codegen
-        .module
-        .declare_data_in_func(switches_data, builder.func);
+    let gv = cached_data_gv(codegen, builder, data_gv_cache, switches_data);
     let addr = builder.ins().global_value(types::I64, gv);
     // Settled once in `.init_array` before `main`, so readonly+can_move lets
     // Cranelift hoist and deduplicate the load across loops and functions.
@@ -76,9 +77,11 @@ fn emit_local_alive_struct_header_ok(builder: &mut FunctionBuilder<'_>, ptr: Val
 /// Emit the two-stage `addressable & switches_ok` -> `local_alive_header_ok`
 /// guard shared by local weak-field operations, leaving `builder` positioned at
 /// `local`.
+#[allow(clippy::too_many_arguments)]
 fn enter_local_struct_fast_path(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     mask: u8,
     ptr: Value,
@@ -86,7 +89,8 @@ fn enter_local_struct_fast_path(
     slow: Block,
 ) {
     let addressable = ptr_is_struct_addressable(builder, ptr);
-    let switches_ok = switches_allow_local_fast(codegen, builder, switches_data, mask);
+    let switches_ok =
+        switches_allow_local_fast(codegen, builder, data_gv_cache, switches_data, mask);
     let pre_ok = builder.ins().band(addressable, switches_ok);
     let check_hdr = builder.create_block();
     builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
@@ -134,13 +138,19 @@ pub(super) fn inline_struct_set_dtor(
 pub(super) fn inline_struct_retain(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     ptr: Value,
     fallback: FuncRef,
 ) {
     let addressable = ptr_is_struct_addressable(builder, ptr);
-    let switches_ok =
-        switches_allow_local_fast(codegen, builder, switches_data, SWITCH_STRUCT_RETAIN_FAST_MASK);
+    let switches_ok = switches_allow_local_fast(
+        codegen,
+        builder,
+        data_gv_cache,
+        switches_data,
+        SWITCH_STRUCT_RETAIN_FAST_MASK,
+    );
     let pre_ok = builder.ins().band(addressable, switches_ok);
 
     let check_hdr = builder.create_block();
@@ -187,6 +197,7 @@ pub(super) fn inline_struct_retain(
 pub(super) fn inline_struct_release(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     ptr: Value,
     fallback: FuncRef,
@@ -206,6 +217,7 @@ pub(super) fn inline_struct_release(
     let switches_ok = switches_allow_local_fast(
         codegen,
         builder,
+        data_gv_cache,
         switches_data,
         SWITCH_STRUCT_RELEASE_FAST_MASK,
     );
@@ -279,9 +291,11 @@ pub(super) fn inline_share_into(
 
 /// Inline local `pith_struct_weak_load_field(ptr, offset)`: bypass the striped
 /// lock when `ptr` is live, unshared, and hooks are off.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_struct_weak_load_field(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     args: &[Value],
     upgrade: FuncRef,
@@ -294,6 +308,7 @@ pub(super) fn inline_struct_weak_load_field(
     enter_local_struct_fast_path(
         codegen,
         builder,
+        data_gv_cache,
         switches_data,
         SWITCH_STRUCT_RETAIN_FAST_MASK,
         args[0],
@@ -310,9 +325,11 @@ pub(super) fn inline_struct_weak_load_field(
 
 /// Inline local `pith_struct_weak_store_field(ptr, offset, val)`: bypass the
 /// striped lock when `ptr` is live, unshared, and hooks are off.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_struct_weak_store_field(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     switches_data: DataId,
     args: &[Value],
     release: FuncRef,
@@ -325,6 +342,7 @@ pub(super) fn inline_struct_weak_store_field(
     enter_local_struct_fast_path(
         codegen,
         builder,
+        data_gv_cache,
         switches_data,
         SWITCH_STRUCT_RETAIN_FAST_MASK,
         args[0],

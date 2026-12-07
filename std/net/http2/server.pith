@@ -78,11 +78,19 @@ MAX_FLOW_CONTROL_WINDOW := 2147483647
 MAX_LOCAL_ENCODER_TABLE_SIZE := 65536
 FLOW_CONTROL_OVERFLOW := "http2: flow-control window overflow"
 
-# CVE-2023-44487 (HTTP/2 Rapid Reset) guard: maximum net client-initiated
-# RST_STREAM frames without offsetting completed streams before the server
-# terminates the connection with GOAWAY(ENHANCE_YOUR_CALM).
+# CVE-2023-44487 / CVE-2025-8671 (HTTP/2 Rapid Reset & MadeYouReset) guard:
+# maximum net client- or server-initiated stream resets without offsetting
+# completed streams before terminating with GOAWAY(ENHANCE_YOUR_CALM).
 MAX_RAPID_RESETS := 256
 RAPID_RESET_ERROR := "http2: too many rapid stream resets"
+
+# CVE-2019-9512 / CVE-2019-9515 / CVE-2019-9518 guards: cap non-ACK control
+# frames (PING/SETTINGS) and consecutive empty non-END_STREAM DATA frames, and
+# fail fast instead of deadlocking when the outbound queue fills.
+MAX_CONTROL_FRAMES := 1024
+MAX_EMPTY_DATA_FRAMES := 64
+CONTROL_FLOOD_ERROR := "http2: control frame flood or stalled writer"
+CONTENT_LENGTH_MISMATCH := "http2: request body length does not match content-length"
 
 # the most streams the server will serve at once on one connection. advertised in
 # the server's SETTINGS and enforced by the reader: a new stream past the cap is
@@ -477,6 +485,11 @@ struct Server:
         mut active: List[Int]
         mut last_stream_id: Int
         mut rapid_resets: Int
+        mut control_frames: Int
+        mut empty_data_frames: Int
+        mut inflight_handlers: Int
+        half_closed_remote: Map[Int, Bool]
+        reset_streams: Map[Int, Bool]
         # send-side flow control (RFC 9113 §6.9): we may not send more
         # response DATA than the client's windows allow. `conn_send_window` is
         # the connection-level credit (starts at the default, grows only on a
@@ -499,14 +512,34 @@ impl Server:
     # also gets a send window (seeded at the client's advertised initial window)
     # and a credit channel, so the handler can stream a response body under flow
     # control once it runs.
-    fn register(stream_id: Int, inbox: Channel[StreamEvent]):
+    fn register(stream_id: Int, inbox: Channel[StreamEvent], end_stream: Bool = false):
         locked self.mu:
             self.streams.insert(stream_id, inbox)
             self.active.push(stream_id)
+            if end_stream:
+                self.half_closed_remote.insert(stream_id, true)
             self.send_windows.insert(stream_id, self.peer_initial_window)
             self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
             if stream_id > self.last_stream_id:
                 self.last_stream_id = stream_id
+
+    fn start_handler():
+        locked self.mu:
+            self.inflight_handlers += 1
+
+    fn mark_half_closed_remote(stream_id: Int):
+        locked self.mu:
+            self.half_closed_remote.insert(stream_id, true)
+
+    fn is_half_closed_remote(stream_id: Int) -> Bool:
+        locked self.mu:
+            res := self.half_closed_remote.contains_key(stream_id)
+            return res
+
+    fn is_reset(stream_id: Int) -> Bool:
+        locked self.mu:
+            res := self.reset_streams.contains_key(stream_id)
+            return res
 
     # drop a stream's send window and drain+close its credit channel under self.mu.
     fn close_send_credit_locked(stream_id: Int) holding self.mu:
@@ -519,31 +552,35 @@ impl Server:
             credit_ch.close()
             self.credit.remove(stream_id)
 
-    # drop a stream from the table once its handler is done (or it was reset). its
-    # send window is dropped and its credit channel closed, which wakes the body
-    # sender if it was blocked waiting on a window (it then gives up).
-    #
-    # the inbox is closed as well as removed. inbox_for() takes the inbox handle
-    # under the mutex and sends outside it, so a stream that ends in that window
-    # would otherwise leave the reader parked on a send into an inbox nobody will
-    # ever drain — and the reader is shared, so that one stream wedges every
-    # other stream on the connection along with its control frames. closing wakes
-    # the send, and a send into a closed channel is a no-op.
+    fn forget_locked(stream_id: Int) holding self.mu:
+        if self.streams.contains_key(stream_id):
+            self.streams[stream_id].close()
+            self.streams.remove(stream_id)
+        self.close_send_credit_locked(stream_id)
+        last_idx := self.active.len() - 1
+        mut idx := 0
+        while idx <= last_idx:
+            if self.active[idx] == stream_id:
+                if idx < last_idx:
+                    self.active[idx] = self.active[last_idx]
+                self.active.pop()
+                break
+            idx += 1
+
+    # drop a stream from the table once its handler is done (or it was reset).
     fn forget(stream_id: Int):
         locked self.mu:
-            if self.streams.contains_key(stream_id):
-                self.streams[stream_id].close()
-                self.streams.remove(stream_id)
-            self.close_send_credit_locked(stream_id)
-            last_idx := self.active.len() - 1
-            mut idx := 0
-            while idx <= last_idx:
-                if self.active[idx] == stream_id:
-                    if idx < last_idx:
-                        self.active[idx] = self.active[last_idx]
-                    self.active.pop()
-                    break
-                idx += 1
+            self.forget_locked(stream_id)
+
+    # called via defer when handle_stream exits: releases the inflight handler
+    # concurrency slot and cleans up per-stream tracking maps.
+    fn finish_handler(stream_id: Int):
+        locked self.mu:
+            if self.inflight_handlers > 0:
+                self.inflight_handlers -= 1
+            self.half_closed_remote.remove(stream_id)
+            self.reset_streams.remove(stream_id)
+            self.forget_locked(stream_id)
 
     # close only a stream's send-credit channel and drop its send window so a
     # handler task already past assemble_request and blocked in await_credit()
@@ -552,10 +589,12 @@ impl Server:
         locked self.mu:
             self.close_send_credit_locked(stream_id)
 
-    # how many streams are currently open, for the concurrency cap.
+    # how many streams or handlers are currently active, for the concurrency cap.
+    # keeping inflight_handlers in the max prevents MadeYouReset (CVE-2025-8671)
+    # from bypassing SERVER_MAX_CONCURRENT_STREAMS while handlers are still running.
     fn active_count() -> Int:
         locked self.mu:
-            n := self.active.len()
+            n := max(self.active.len(), self.inflight_handlers)
             return n
 
     # a stream's inbox, or none when the stream is already gone. the channel
@@ -568,26 +607,35 @@ impl Server:
             inbox = self.streams.get(stream_id)
         return inbox
 
-    # queue a pre-serialized control frame for the writer. the outbound queue is
-    # deeply buffered, so this effectively never blocks for the small control
-    # frames the reader produces; if the writer has fully wedged, applying
-    # backpressure to the reader is the correct response anyway.
-    #
-    # this uses a blocking send rather than try_send on purpose: a full outbound
-    # queue means the writer has wedged, and blocking then applies backpressure
-    # to the reader instead of silently dropping a control frame.
-    fn enqueue_frame(frame: frames.Frame):
+    # queue a pre-serialized control frame for the writer without ever blocking
+    # the reader task. returns false if the outbound queue is full or closed
+    # (CVE-2019-9512 / CVE-2019-9515 flood/stalled-peer defense).
+    fn enqueue_frame(frame: frames.Frame) -> Bool:
         wire := frames.frame_bytes(frame)
         if wire.is_err:
-            return
-        self.outbound.send(raw_item(wire.ok))
+            return true
+        return self.outbound.try_send(raw_item(wire.ok))
 
-    # reset a stream: tell the client and drop it from the table.
-    fn reset(stream_id: Int, error_code: Int):
+    # reset a stream, charging the rapid-reset budget so server-initiated resets
+    # triggered by malformed peer frames (CVE-2025-8671) cannot bypass limits.
+    # returns false if the reset budget or outbound queue was exceeded.
+    fn reset_checked(stream_id: Int, error_code: Int) -> Bool:
+        mut too_many := false
+        locked self.mu:
+            self.reset_streams.insert(stream_id, true)
+            self.rapid_resets += 1
+            if self.rapid_resets > MAX_RAPID_RESETS:
+                too_many = true
+            self.forget_locked(stream_id)
+        mut queued := true
         rst := frames.rst_stream_frame(stream_id, error_code)
         if not rst.is_err:
-            self.enqueue_frame(rst.ok)
-        self.forget(stream_id)
+            queued = self.enqueue_frame(rst.ok)
+        return queued and not too_many
+
+    # reset a stream from a handler task (best-effort; ignores connection cap).
+    fn reset(stream_id: Int, error_code: Int):
+        _ok := self.reset_checked(stream_id, error_code)
 
     # stop the socket, unless this connection has already wound down.
     #
@@ -612,6 +660,9 @@ impl Server:
         locked self.mu:
             if self.rapid_resets > 0:
                 self.rapid_resets -= 1
+            if self.control_frames > 0:
+                self.control_frames -= 1
+            self.empty_data_frames = 0
 
     fn cancel_active_streams():
         mut ids: List[Int] := []
@@ -994,13 +1045,31 @@ fn append_outbound_item(conn: ServerConn, out: bytes.ByteBuffer, item: Outbound,
         return 0
     return write_headers_into(conn, out, item.stream_id, item.fields, item.end_stream, max_frame)
 
+fn send_with_write_deadline(conn: ServerConn, timeout_ms: Int, data: Bytes) -> Int!:
+    fd := conn.socket_fd()
+    if fd > 0 and timeout_ms > 0:
+        tcp_set_write_deadline(fd, timeout_ms)
+    res := conn.send(data)
+    if fd > 0 and timeout_ms > 0:
+        tcp_set_write_deadline(fd, 0)
+    return res
+
+fn send_headers_with_write_deadline(conn: ServerConn, timeout_ms: Int, stream_id: Int, fields: List[hpack.HeaderField], end_stream: Bool, max_frame: Int) -> Int!:
+    fd := conn.socket_fd()
+    if fd > 0 and timeout_ms > 0:
+        tcp_set_write_deadline(fd, timeout_ms)
+    res := send_headers_bounded(conn, stream_id, fields, end_stream, max_frame)
+    if fd > 0 and timeout_ms > 0:
+        tcp_set_write_deadline(fd, 0)
+    return res
+
 # drain the outbound queue and write to the socket in order. it owns the send
 # direction — the socket and the hpack encoder — so no other task ever writes a
 # byte or encodes a header. frames already queued behind the first recv() are
 # coalesced into one buffer and flushed in a single transport write, preserving
 # FIFO order so hpack/DATA wire ordering is unchanged while collapsing per-frame
 # syscalls (HEADERS + DATA + TRAILERS and concurrent streams).
-fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt, peer_max_frame: AtomicInt) -> Int:
+fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt, peer_max_frame: AtomicInt, write_timeout_ms: Int) -> Int:
     mut failed := false
     while true:
         opt := outbound.recv()
@@ -1013,14 +1082,16 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
         next := outbound.try_recv()
         if next == none:
             if first.kind == OUT_RAW:
-                sent := conn.send(first.raw)
+                sent := send_with_write_deadline(conn, write_timeout_ms, first.raw)
                 if sent.is_err:
                     closed.store(1)
+                    conn.shutdown_transport()
                     failed = true
             else:
-                sent := send_headers_bounded(conn, first.stream_id, first.fields, first.end_stream, peer_max_frame.load())
+                sent := send_headers_with_write_deadline(conn, write_timeout_ms, first.stream_id, first.fields, first.end_stream, peer_max_frame.load())
                 if sent.is_err:
                     closed.store(1)
+                    conn.shutdown_transport()
                     failed = true
             continue
         buf := bytes.buffer_with_capacity(1024)
@@ -1038,11 +1109,13 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
         if build_err:
             buf.free()
             closed.store(1)
+            conn.shutdown_transport()
             failed = true
             continue
-        sent := conn.send(buf.take_bytes())
+        sent := send_with_write_deadline(conn, write_timeout_ms, buf.take_bytes())
         if sent.is_err:
             closed.store(1)
+            conn.shutdown_transport()
             failed = true
 
 # --- the handler task (one per stream) ---
@@ -1055,11 +1128,18 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
 fn assemble_request(inbox: Channel[StreamEvent]) -> http.HttpRequestBytes!:
     return assemble_request_with_limit(inbox, http.MAX_REQUEST_BODY)!
 
+fn declared_content_length(fields: List[hpack.HeaderField]) -> Int:
+    for field in fields:
+        if field.name == "content-length":
+            return parse_nonneg_decimal(field.value)
+    return -1
+
 fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int) -> http.HttpRequestBytes!:
     body := bytes.buffer()
     defer body.free()
     mut fields: List[hpack.HeaderField] := []
     mut got_headers := false
+    mut expected_cl := -1
     mut received := 0
     limit := if max_body_bytes > 0: max_body_bytes else: http.MAX_REQUEST_BODY
     while true:
@@ -1073,7 +1153,12 @@ fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int)
             if not got_headers:
                 fields = event.headers
                 got_headers = true
+                expected_cl = declared_content_length(fields)
+                if expected_cl > limit:
+                    fail BODY_TOO_LARGE
             if event.end:
+                if expected_cl >= 0 and received != expected_cl:
+                    fail CONTENT_LENGTH_MISMATCH
                 return build_request(fields, body.bytes())!
         elif event.is_data():
             # cap the accumulated body so an endless DATA stream cannot exhaust
@@ -1081,8 +1166,12 @@ fn assemble_request_with_limit(inbox: Channel[StreamEvent], max_body_bytes: Int)
             received = received + event.data.len()
             if received > limit:
                 fail BODY_TOO_LARGE
+            if expected_cl >= 0 and received > expected_cl:
+                fail CONTENT_LENGTH_MISMATCH
             body.write(event.data)!
             if event.end:
+                if expected_cl >= 0 and received != expected_cl:
+                    fail CONTENT_LENGTH_MISMATCH
                 return build_request(fields, body.bytes())!
 
 # what a streamed response's producer writes through: a DATA frame per piece,
@@ -1139,6 +1228,7 @@ fn send_streamed_response(server: Server, stream_id: Int, req: http.HttpRequestB
 # a streaming server hands the stream to the streaming handler instead of
 # buffering (handle_streaming_stream).
 fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
+    defer server.finish_handler(stream_id)
     # scope the json node pool to this one stream. a handler that parses the
     # request body allocates into per-task pool storage that nothing frees on
     # its own, and the response it hands back is bytes and strings — nothing
@@ -1152,14 +1242,19 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     result := assemble_request_with_limit(inbox, server.handlers.max_body_bytes)
     if result.is_err:
         # a body that outgrew the size cap gets an explicit stream reset so the
-        # client stops sending; any other failure (the client reset the stream, or
-        # it dropped) just drops the handler.
+        # client stops sending; a content-length mismatch gets PROTOCOL_ERROR;
+        # any other failure just drops the handler.
         if result.err == BODY_TOO_LARGE:
             server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
+        elif result.err == CONTENT_LENGTH_MISMATCH:
+            server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
         else:
             server.forget(stream_id)
         return
     response := http.call_isolated(server.handlers.handler, result.ok, http.handler_failed_response)
+    if server.is_reset(stream_id):
+        http.clear_pending_response_hooks()
+        return
     if http.response_is_streaming_for(response):
         send_streamed_response(server, stream_id, result.ok, response)
         return
@@ -1170,7 +1265,8 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     # fields), keeping the header list live.
     fields := response_fields(response)
     body := response.body
-    has_body := body.len() > 0
+    no_body := result.ok.method_text == "HEAD" or response.status < 200 or response.status == 204 or response.status == 304
+    has_body := body.len() > 0 and not no_body
     # trailers (a header block after the body) end the stream; grpc carries its
     # grpc-status here. flattened in the handler task, same as the headers.
     trailer_fields := response_trailer_fields(response)
@@ -1188,7 +1284,8 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
         # a second HEADERS block after the body is the trailers; it always ends
         # the stream. queued after the DATA on the same FIFO, so ordering holds.
         server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, trailer_fields, true))
-    server.note_completed_stream()
+    if not server.is_reset(stream_id):
+        server.note_completed_stream()
     server.forget(stream_id)
 
 # run one stream on the streaming path: read the request HEADERS off the inbox,
@@ -1246,6 +1343,24 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         df := frames.parse_data(frame)!
         if df.stream_id == 0:
             fail "http2: DATA frame on stream 0"
+        if server.is_half_closed_remote(df.stream_id):
+            if not server.reset_checked(df.stream_id, frames.ERROR_STREAM_CLOSED):
+                fail RAPID_RESET_ERROR
+            replenish(server, df.stream_id, frame.header.length, true)!
+            return true
+        # CVE-2019-9518: cap consecutive empty DATA frames without END_STREAM.
+        mut empty_flood := false
+        locked server.mu:
+            if df.data.len() == 0 and not df.end_stream:
+                server.empty_data_frames += 1
+                if server.empty_data_frames > MAX_EMPTY_DATA_FRAMES:
+                    empty_flood = true
+            else:
+                server.empty_data_frames = 0
+        if empty_flood:
+            fail CONTROL_FLOOD_ERROR
+        if df.end_stream:
+            server.mark_half_closed_remote(df.stream_id)
         mut delivered := false
         if let inbox = server.inbox_for(df.stream_id):
             if try_deliver(inbox, data_event(df.data, df.end_stream)):
@@ -1253,22 +1368,31 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             else:
                 # never block the single reader task on a stalled stream inbox
                 # (which would deadlock WINDOW_UPDATE reads for streaming handlers).
-                server.reset(df.stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
+                if not server.reset_checked(df.stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
+                    fail RAPID_RESET_ERROR
         # flow control counts the whole frame payload; replenish the connection
         # window always, and the stream window only if the stream stayed live.
         if delivered:
-            replenish(server, df.stream_id, frame.header.length, df.end_stream)
+            replenish(server, df.stream_id, frame.header.length, df.end_stream)!
         else:
-            replenish(server, df.stream_id, frame.header.length, true)
+            replenish(server, df.stream_id, frame.header.length, true)!
         return true
     if t == frames.FRAME_SETTINGS:
         sf := frames.parse_settings(frame)!
         if not sf.ack:
+            mut too_many_ctrl := false
+            locked server.mu:
+                server.control_frames += 1
+                if server.control_frames > MAX_CONTROL_FRAMES:
+                    too_many_ctrl = true
+            if too_many_ctrl:
+                fail CONTROL_FLOOD_ERROR
             # apply the client's limits (initial window, max frame size, header
             # table size) to our send side before acking them, so a response is
             # framed and gated to what the client accepts.
             apply_peer_settings(server, sf.settings)!
-            server.enqueue_frame(frames.settings_ack_frame())
+            if not server.enqueue_frame(frames.settings_ack_frame()):
+                fail CONTROL_FLOOD_ERROR
         return true
     if t == frames.FRAME_WINDOW_UPDATE:
         wu := frames.parse_window_update(frame)!
@@ -1279,7 +1403,15 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
     if t == frames.FRAME_PING:
         pf := frames.parse_ping(frame)!
         if not pf.ack:
-            server.enqueue_frame(frames.ping_ack_frame(pf.opaque)!)
+            mut too_many_ctrl := false
+            locked server.mu:
+                server.control_frames += 1
+                if server.control_frames > MAX_CONTROL_FRAMES:
+                    too_many_ctrl = true
+            if too_many_ctrl:
+                fail CONTROL_FLOOD_ERROR
+            if not server.enqueue_frame(frames.ping_ack_frame(pf.opaque)!):
+                fail CONTROL_FLOOD_ERROR
         return true
     if t == frames.FRAME_RST_STREAM:
         rs := frames.parse_rst_stream(frame)!
@@ -1287,6 +1419,7 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             fail "http2: RST_STREAM frame on stream 0"
         mut too_many_resets := false
         locked server.mu:
+            server.reset_streams.insert(rs.stream_id, true)
             server.rapid_resets += 1
             if server.rapid_resets > MAX_RAPID_RESETS:
                 too_many_resets = true
@@ -1438,6 +1571,20 @@ fn field_text_is_clean(text: String) -> Bool:
 fn header_fields_are_clean(fields: List[hpack.HeaderField]) -> Bool:
     return validate_header_block(fields, false)
 
+fn parse_nonneg_decimal(raw: String) -> Int:
+    n := raw.len()
+    if n == 0 or n > 18:
+        return -1
+    mut acc := 0
+    mut i := 0
+    while i < n:
+        b := ord(raw[i])
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i += 1
+    return acc
+
 fn validate_header_block(fields: List[hpack.HeaderField], is_trailer: Bool) -> Bool:
     mut seen_regular := false
     mut seen_method := false
@@ -1448,6 +1595,8 @@ fn validate_header_block(fields: List[hpack.HeaderField], is_trailer: Bool) -> B
     mut authority_val := ""
     mut seen_host := false
     mut host_val := ""
+    mut seen_cl := false
+    mut cl_val := -1
     for field in fields:
         if field.name.starts_with(":"):
             if is_trailer or seen_regular:
@@ -1487,6 +1636,16 @@ fn validate_header_block(fields: List[hpack.HeaderField], is_trailer: Bool) -> B
                     return false
                 seen_host = true
                 host_val = field.value
+            if field.name == "content-length":
+                if is_trailer:
+                    return false
+                parsed_cl := parse_nonneg_decimal(field.value)
+                if parsed_cl < 0:
+                    return false
+                if seen_cl and parsed_cl != cl_val:
+                    return false
+                seen_cl = true
+                cl_val = parsed_cl
     if not is_trailer:
         if not seen_method:
             return false
@@ -1508,12 +1667,14 @@ fn header_list_within_limits(fields: List[hpack.HeaderField]) -> Bool:
         total = total + field.name.len() + field.value.len()
     return total <= MAX_HEADER_LIST_BYTES
 
-fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.HeaderField], is_trailer: Bool) -> Bool:
+fn validate_or_reset_headers(server: Server, stream_id: Int, fields: List[hpack.HeaderField], is_trailer: Bool) -> Bool!:
     if not header_list_within_limits(fields):
-        server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
+        if not server.reset_checked(stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
+            fail RAPID_RESET_ERROR
         return false
     if not validate_header_block(fields, is_trailer):
-        server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+        if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
+            fail RAPID_RESET_ERROR
         return false
     return true
 
@@ -1529,23 +1690,33 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
     # a header block for a stream we already know is the request trailers.
     mut known := false
     mut last_sid := 0
+    mut half_closed := false
     locked server.mu:
         known = server.streams.contains_key(stream_id)
         last_sid = server.last_stream_id
+        half_closed = server.half_closed_remote.contains_key(stream_id)
     if known:
+        if half_closed:
+            if not server.reset_checked(stream_id, frames.ERROR_STREAM_CLOSED):
+                fail RAPID_RESET_ERROR
+            return true
         # RFC 9113 §8.1: a trailing HEADERS frame must end the stream.
         if not hf.end_stream:
-            server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+            if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
+                fail RAPID_RESET_ERROR
             return true
-        if not validate_or_reset_headers(server, stream_id, fields, true):
+        if not validate_or_reset_headers(server, stream_id, fields, true)!:
             return true
+        server.mark_half_closed_remote(stream_id)
         if let inbox = server.inbox_for(stream_id):
             if not try_deliver(inbox, headers_event(fields, hf.end_stream)):
-                server.reset(stream_id, frames.ERROR_ENHANCE_YOUR_CALM)
+                if not server.reset_checked(stream_id, frames.ERROR_ENHANCE_YOUR_CALM):
+                    fail RAPID_RESET_ERROR
         return true
     # client-initiated streams are odd (RFC 9113 §5.1.1); reject anything else.
     if stream_id % 2 == 0:
-        server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
+        if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
+            fail RAPID_RESET_ERROR
         return true
     # RFC 9113 §5.1.1: newly initiated stream ids must be strictly increasing.
     if stream_id <= last_sid:
@@ -1555,14 +1726,16 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
     locked server.mu:
         if stream_id > server.last_stream_id:
             server.last_stream_id = stream_id
-    if not validate_or_reset_headers(server, stream_id, fields, false):
+    if not validate_or_reset_headers(server, stream_id, fields, false)!:
         return true
     # enforce the advertised concurrency cap.
     if server.active_count() >= SERVER_MAX_CONCURRENT_STREAMS:
-        server.reset(stream_id, frames.ERROR_REFUSED_STREAM)
+        if not server.reset_checked(stream_id, frames.ERROR_REFUSED_STREAM):
+            fail RAPID_RESET_ERROR
         return true
     inbox := Channel[StreamEvent](STREAM_INBOX_CAP)
-    server.register(stream_id, inbox)
+    server.register(stream_id, inbox, hf.end_stream)
+    server.start_handler()
     # spawn the handler before delivering the first event: the inbox is buffered,
     # so try_send succeeds immediately without blocking the reader.
     spawn handle_stream(server, stream_id, inbox)
@@ -1573,16 +1746,19 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
 # grant flow-control credit for consumed body bytes: at the connection level
 # always, and at the stream level while the stream stays open. mirrors the
 # client's replenish, routed through the writer so the socket stays single-owner.
-fn replenish(server: Server, stream_id: Int, amount: Int, end_stream: Bool):
+fn replenish(server: Server, stream_id: Int, amount: Int, end_stream: Bool) -> Bool!:
     if amount <= 0:
-        return
+        return true
     conn_update := frames.window_update_frame(0, amount)
     if not conn_update.is_err:
-        server.enqueue_frame(conn_update.ok)
+        if not server.enqueue_frame(conn_update.ok):
+            fail CONTROL_FLOOD_ERROR
     if not end_stream:
         stream_update := frames.window_update_frame(stream_id, amount)
         if not stream_update.is_err:
-            server.enqueue_frame(stream_update.ok)
+            if not server.enqueue_frame(stream_update.ok):
+                fail CONTROL_FLOOD_ERROR
+    return true
 
 # the reader loop: read frames and dispatch until the client goes away, the
 # connection drops, or a frame cannot be processed (a connection-level protocol
@@ -1600,8 +1776,10 @@ fn run_reader(server: Server):
         if outcome.is_err:
             if outcome.err == FLOW_CONTROL_OVERFLOW:
                 send_goaway(server, frames.ERROR_FLOW_CONTROL_ERROR)
-            elif outcome.err == RAPID_RESET_ERROR:
+            elif outcome.err == RAPID_RESET_ERROR or outcome.err == CONTROL_FLOOD_ERROR:
                 send_goaway(server, frames.ERROR_ENHANCE_YOUR_CALM)
+                if outcome.err == CONTROL_FLOOD_ERROR:
+                    server.shutdown_transport_if_live()
             else:
                 send_goaway(server, frames.ERROR_PROTOCOL_ERROR)
             break
@@ -1618,7 +1796,7 @@ fn send_goaway(server: Server, error_code: Int):
         last = server.last_stream_id
     frame := frames.goaway_frame(last, error_code, bytes.empty())
     if not frame.is_err:
-        server.enqueue_frame(frame.ok)
+        _sent := server.enqueue_frame(frame.ok)
 
 # --- entry points ---
 
@@ -1752,14 +1930,17 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     outbound := Channel[Outbound](OUTBOUND_CAP)
     closed := AtomicInt(0)
     peer_max_frame := AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE)
-    writer := spawn writer_loop(conn, outbound, closed, peer_max_frame)
+    write_timeout_ms := if handlers.conn_timeout_ms > 0: handlers.conn_timeout_ms else: CONNECTION_TIMEOUT_MS
+    writer := spawn writer_loop(conn, outbound, closed, peer_max_frame, write_timeout_ms)
     streams: Map[Int, Channel[StreamEvent]] := {}
     ids: List[Int] := []
+    half_closed_remote: Map[Int, Bool] := {}
+    reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
-    server := Server(conn, handlers, outbound, closed, peer_max_frame, streams, ids, 0, 0, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
+    server := Server(conn, handlers, outbound, closed, peer_max_frame, streams, ids, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
     # the wind-down watches the shutdown flag for this connection's whole life and
     # stops when the connection does, so it is spawned rather than awaited.
     spawn drain_watch(server)
@@ -1982,9 +2163,11 @@ fn streaming_test_server(conn: ServerConn, handler: fn(ServerStream) -> Int) -> 
 fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
     streams: Map[Int, Channel[StreamEvent]] := {}
     ids: List[Int] := []
+    half_closed_remote: Map[Int, Bool] := {}
+    reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), streams, ids, 0, 0, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), streams, ids, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -2669,3 +2852,95 @@ test "RST_STREAM closes send-credit channel to unblock active response senders":
     # await_credit must immediately return false instead of blocking forever
     assert(not server.await_credit(1))
     server.forget(1)
+
+test "http2 server defends against control floods, empty DATA floods, and MadeYouReset":
+    # 1. PING flood trips CONTROL_FLOOD_ERROR without blocking when outbound fills
+    s1 := test_server(server_conn_from_bytes(bytes.empty()))
+    mut ping_tripped := false
+    mut i := 0
+    while i < MAX_CONTROL_FRAMES + 5:
+        res := handle_frame(s1, frames.ping_frame(bytes.from_string_utf8("12345678"))!)
+        if res.is_err:
+            assert_eq(res.err, CONTROL_FLOOD_ERROR)
+            ping_tripped = true
+            break
+        i += 1
+    assert(ping_tripped)
+
+    # 2. Consecutive empty non-END_STREAM DATA frames trip CONTROL_FLOOD_ERROR
+    s2 := test_server(server_conn_from_bytes(bytes.empty()))
+    inbox2 := Channel[StreamEvent](16)
+    s2.register(1, inbox2)
+    mut empty_tripped := false
+    mut j := 0
+    while j <= MAX_EMPTY_DATA_FRAMES + 2:
+        res := handle_frame(s2, frames.data_frame(1, bytes.empty(), false))
+        if res.is_err:
+            assert_eq(res.err, CONTROL_FLOOD_ERROR)
+            empty_tripped = true
+            break
+        j += 1
+    assert(empty_tripped)
+    s2.forget(1)
+
+    # 3. MadeYouReset: malformed frames on half-closed streams charge rapid_resets
+    #    and inflight_handlers keeps active_count occupied until finish_handler runs
+    s3 := test_server(server_conn_from_bytes(bytes.empty()))
+    mut myr_tripped := false
+    mut k := 0
+    while k <= MAX_RAPID_RESETS + 2:
+        sid := k * 2 + 1
+        inb := Channel[StreamEvent](4)
+        s3.register(sid, inb, true)
+        s3.start_handler()
+        # DATA on a half-closed (remote) stream triggers server-initiated reset
+        res := handle_frame(s3, frames.data_frame(sid, bytes.from_string_utf8("late"), true))
+        # Drain outbound so control flood doesn't fire before rapid_resets
+        mut drained := 0
+        while s3.outbound.try_recv() != none:
+            drained += 1
+        if res.is_err:
+            assert_eq(res.err, RAPID_RESET_ERROR)
+            myr_tripped = true
+            s3.finish_handler(sid)
+            break
+        # Stream was removed from active map, yet inflight_handlers still holds the slot
+        assert(s3.active_count() >= 1)
+        assert(s3.is_reset(sid))
+        s3.finish_handler(sid)
+        k += 1
+    assert(myr_tripped)
+    assert_eq(s3.active_count(), 0)
+
+test "http2 enforces content-length agreement and suppresses body on HEAD/204/304":
+    # Invalid or conflicting content-length headers fail validation
+    assert(not header_fields_are_clean([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "abc")]))
+    assert(not header_fields_are_clean([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5"), hpack.header_field("content-length", "6")]))
+    assert(header_fields_are_clean([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5"), hpack.header_field("content-length", "5")]))
+
+    # Body shorter or longer than declared content-length fails CONTENT_LENGTH_MISMATCH
+    short_in := Channel[StreamEvent](4)
+    short_in.send(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "5")], false))
+    short_in.send(data_event(bytes.from_string_utf8("hi"), true))
+    short_res := assemble_request_with_limit(short_in, 1024)
+    assert(short_res.is_err)
+    assert_eq(short_res.err, CONTENT_LENGTH_MISMATCH)
+
+    long_in := Channel[StreamEvent](4)
+    long_in.send(headers_event([hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field("content-length", "2")], false))
+    long_in.send(data_event(bytes.from_string_utf8("hello"), true))
+    long_res := assemble_request_with_limit(long_in, 1024)
+    assert(long_res.is_err)
+    assert_eq(long_res.err, CONTENT_LENGTH_MISMATCH)
+
+    # HEAD request suppresses response body and sets END_STREAM on HEADERS
+    s_head := test_server(server_conn_from_bytes(bytes.empty()))
+    head_in := Channel[StreamEvent](4)
+    s_head.register(1, head_in, true)
+    s_head.start_handler()
+    head_in.send(headers_event([hpack.header_field(":method", "HEAD"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "https"), hpack.header_field(":authority", "example.com")], true))
+    handle_stream(s_head, 1, head_in)
+    out_hdr := s_head.outbound.try_recv()
+    assert(out_hdr != none)
+    assert(out_hdr.value().end_stream)
+    assert(s_head.outbound.try_recv() == none)

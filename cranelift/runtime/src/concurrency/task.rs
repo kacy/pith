@@ -62,13 +62,6 @@ fn lock_shared(lock: &Mutex<TaskShared>) -> MutexGuard<'_, TaskShared> {
     crate::sync::lock(lock)
 }
 
-fn wait_shared<'a>(
-    cvar: &Condvar,
-    state: MutexGuard<'a, TaskShared>,
-) -> MutexGuard<'a, TaskShared> {
-    crate::sync::wait(cvar, state)
-}
-
 struct TaskState {
     handle: Option<JoinHandle<()>>,
     shared: Arc<(Mutex<TaskShared>, Condvar)>,
@@ -396,13 +389,7 @@ pub(crate) fn os_thread_await(task_handle: i64) -> i64 {
         let mut state = lock_shared(lock);
         while !state.done {
             state.waiters += 1;
-            // same shape as the channel wait: the condvar wait is a native
-            // window, and the exit runs while holding the re-acquired task
-            // lock. that is safe because the collection pass never takes one.
-            state = {
-                let _native = crate::cycle::native_bracket();
-                wait_shared(cvar, state)
-            };
+            state = crate::sync::wait_native(lock, cvar, state);
             state.waiters -= 1;
         }
         // the result carries the task's count on whatever it returned, so

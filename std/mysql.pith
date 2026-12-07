@@ -290,6 +290,9 @@ pub fn connect(host: String, port: Int, user: String, password: String, database
     if greeting.is_err:
         conn.close()
         fail greeting.err
+    if bytes.len(greeting.ok) > 0 and greeting.ok[0] == 255:
+        conn.close()
+        fail "mysql: " + err_text(greeting.ok)
     started := conn.authenticate(greeting.ok, user, password, database, 1)
     if started.is_err:
         conn.close()
@@ -308,6 +311,18 @@ pub fn connect_tls(host: String, port: Int, user: String, password: String, data
     if greeting.is_err:
         conn.close()
         fail greeting.err
+    if bytes.len(greeting.ok) > 0 and greeting.ok[0] == 255:
+        conn.close()
+        fail "mysql: " + err_text(greeting.ok)
+    # CVE-2011-0411 (STARTTLS response injection): reject any trailing
+    # plaintext bytes buffered after the initial greeting before upgrading to
+    # TLS, and reset the plaintext read buffer so post-TLS reads only come from
+    # the authenticated TLS session.
+    if conn.pos < bytes.len(conn.buf):
+        conn.close()
+        fail "mysql: unexpected trailing plaintext bytes before TLS upgrade"
+    conn.buf = bytes.empty()
+    conn.pos = 0
 
     ssl := bytes.buffer()
     ssl.write(le_int(CAPS_BASE + CAP_SSL, 4)) catch 0
@@ -1021,3 +1036,70 @@ test "reader rejects truncated or overflowing length-encoded strings and untermi
 test "cstring_bytes rejects embedded null bytes":
     assert(cstring_bytes("ok").is_ok)
     assert(cstring_bytes("bad" + chr(0) + "user").is_err)
+
+fn serve_mysql_raw_once(listener: Int, payload: Bytes):
+    fd := tcp_accept(listener) catch:
+        return
+    tcp_write_bytes(fd, payload) catch 0
+    tcp_close(fd)
+
+test "mysql connect rejects ERR greeting and connect_tls rejects trailing plaintext bytes":
+    # 1. ERR greeting (0xff) is rejected cleanly as a MySQL error
+    err_body := bytes.buffer()
+    defer err_body.free()
+    err_body.write_byte(255)!
+    err_body.write(le_int(1040, 2))!
+    err_body.write_string_utf8("#08004Too many connections")!
+    err_raw := err_body.bytes()
+    err_pkt := bytes.buffer()
+    defer err_pkt.free()
+    err_pkt.write(le_int(bytes.len(err_raw), 3))!
+    err_pkt.write_byte(0)!
+    err_pkt.write(err_raw)!
+
+    err_bytes := err_pkt.bytes()
+    l1 := tcp_listen("127.0.0.1", 18965)!
+    defer tcp_close(l1)
+    spawn serve_mysql_raw_once(l1, err_bytes)
+    r1 := connect("127.0.0.1", 18965, "u", "p", "d")
+    assert(r1.is_err)
+    assert(r1.err.contains("Too many connections"))
+
+    # 2. Trailing plaintext bytes appended after greeting before TLS upgrade (CVE-2011-0411)
+    greet := bytes.buffer()
+    defer greet.free()
+    greet.write_byte(10)!
+    greet.write_string_utf8("8.0.0")!
+    greet.write_byte(0)!
+    greet.write(le_int(1, 4))!
+    greet.write_string_utf8("12345678")!
+    greet.write_byte(0)!
+    greet.write(le_int(0xffff, 2))!
+    greet.write_byte(45)!
+    greet.write(le_int(2, 2))!
+    greet.write(le_int(0, 2))!
+    greet.write_byte(21)!
+    for _ in 0..10:
+        greet.write_byte(0)!
+    greet.write_string_utf8("901234567890")!
+    greet.write_byte(0)!
+    greet.write_string_utf8("mysql_native_password")!
+    greet.write_byte(0)!
+    greet_raw := greet.bytes()
+
+    smuggled := bytes.buffer()
+    defer smuggled.free()
+    smuggled.write(le_int(bytes.len(greet_raw), 3))!
+    smuggled.write_byte(0)!
+    smuggled.write(greet_raw)!
+    smuggled.write_string_utf8("SMUGGLED_PLAINTEXT")!
+
+    smuggled_bytes := smuggled.bytes()
+    l2 := tcp_listen("127.0.0.1", 18966)!
+    defer tcp_close(l2)
+    spawn serve_mysql_raw_once(l2, smuggled_bytes)
+    cfg := tls.client_config()!
+    defer cfg.close()
+    r2 := connect_tls("127.0.0.1", 18966, "u", "p", "d", "localhost", cfg)
+    assert(r2.is_err)
+    assert(r2.err.contains("trailing plaintext"))

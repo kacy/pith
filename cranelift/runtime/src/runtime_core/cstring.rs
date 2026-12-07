@@ -491,7 +491,7 @@ pub(crate) unsafe fn cstring_header_len(s: *const i8) -> Option<i64> {
     // SAFETY: `addr >= CSTRING_HEADER_SIZE` and 8-aligned; probe the header magic.
     let (base, magic) = unsafe {
         let base = (s as *const u8).sub(CSTRING_HEADER_SIZE);
-        let magic = (base as *const u32).read();
+        let magic = std::ptr::read_volatile(base as *const u32);
         (base, magic)
     };
     if magic != CSTRING_MAGIC && magic != CSTRING_STATIC_MAGIC {

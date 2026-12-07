@@ -73,6 +73,10 @@ fn make_child_context(parent: Context, deadline_ms: Int) -> (Context, CancelToke
     done_ch := Channel[Bool]()
     ctx := Context(done_ch, err, deadline_ms)
     token := CancelToken(done_ch, err)
+    pcode := parent.error_code()
+    if pcode != 0:
+        mark_context(done_ch, err, pcode)
+        return (ctx, token)
     spawn watch_parent(parent, done_ch, err)
     return (ctx, token)
 
@@ -84,11 +88,15 @@ fn mark_context(done_ch: Channel[Bool], err: AtomicInt, code: Int):
         done_ch.close()
 
 fn watch_parent(parent: Context, done_ch: Channel[Bool], err: AtomicInt):
-    parent.done().recv()
-    mut code := parent.error_code()
-    if code == 0:
-        code = 1
-    mark_context(done_ch, err, code)
+    while err.load() == 0:
+        code := parent.error_code()
+        if code != 0:
+            mark_context(done_ch, err, code)
+            return
+        if parent.done().is_closed():
+            mark_context(done_ch, err, 1)
+            return
+        time.delay(1)
 
 fn watch_deadline(done_ch: Channel[Bool], err: AtomicInt, at_ms: Int):
     while err.load() == 0:
@@ -498,3 +506,17 @@ test "concurrent blocking errors classify failures":
     assert_eq(failed.message, "boom")
     assert(WaitError.Cancelled.to_blocking().is_cancelled())
     assert(WaitError.DeadlineExceeded.to_blocking().is_deadline_exceeded())
+
+test "child context derived from cancelled parent cancels immediately and child cancel exits watcher":
+    p := with_cancel(background())
+    p.1.cancel()
+    child := with_cancel(p.0)
+    assert(child.0.is_cancelled())
+    assert_eq(child.0.error_code(), 1)
+
+    # Cancelling a child whose parent stays live closes the child's done_ch
+    # and lets watch_parent exit cleanly instead of parking forever.
+    c2 := with_cancel(background())
+    c2.1.cancel()
+    assert(c2.0.is_cancelled())
+    assert(c2.0.done().is_closed())

@@ -349,16 +349,15 @@ pub fn encode_traces(cfg: Target, spans: List[trace.Span]) -> Bytes!protobuf.Pro
 # --- metric encoding --------------------------------------------------------
 
 # encode a NumberDataPoint for a counter or gauge: time_unix_nano=3 (fixed64),
-# as_double=1 (double), attributes=7. metric values are floats, so as_double is
+# as_double=4 (double), attributes=7. metric values are floats, so as_double is
 # the right representation (integers ride along exactly).
 fn encode_number_point(value: Float, now_ns: Int, labels: List[String]) -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
-    w.write_double(1, value)!
+    defer w.free()
+    w.write_double(4, value)!
     w.write_fixed64(3, now_ns)!
     write_string_attributes(w, 7, labels)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.bytes()
 
 # encode a HistogramDataPoint: time_unix_nano=3 (fixed64), count=4 (fixed64),
 # sum=5 (double), bucket_counts=6 (repeated fixed64), explicit_bounds=7 (repeated
@@ -492,7 +491,12 @@ fn retry_after_ms(resp: http.HttpResponse) -> Int:
     retry_after := resp.header_value("Retry-After")
     if retry_after == "":
         return 0
-    return (parse_int(retry_after) catch 0) * 1000
+    secs := parse_int(retry_after) catch 0
+    if secs <= 0:
+        return 0
+    if secs > 60:
+        return 60000
+    return secs * 1000
 
 # POST an encoded protobuf body to a signal path (e.g. /v1/traces) on the
 # collector, returning the response. sends the target's configured headers, the
@@ -786,7 +790,7 @@ test "a counter encodes as a monotonic sum with an int data point":
         pr := protobuf.reader(point)
         while not pr.at_end():
             inner := pr.read_tag()!
-            if inner.field == 1:
+            if inner.field == 4:
                 as_double = pr.read_double()!
             else:
                 pr.skip(inner.wire)!
@@ -1169,3 +1173,25 @@ test "a non-tls grpc target fails with a clear message instead of breaking silen
     result := export_traces(cfg, [span])
     assert(result.is_err)
     assert(result.err.contains("h2c cleartext is unsupported"))
+
+test "number point encodes as_double on field 4 and Retry-After clamps without overflow":
+    pt := encode_number_point(0.75, 1000, [])!
+    r := protobuf.reader(pt)
+    mut got_double := 0.0
+    mut got_field4 := false
+    while not r.at_end():
+        t := r.read_tag()!
+        if t.field == 4:
+            got_field4 = true
+            got_double = r.read_double()!
+        else:
+            r.skip(t.wire)!
+    assert(got_field4)
+    assert_eq(got_double, 0.75)
+
+    huge_headers: Map[String, String] := {"Retry-After": "99999999999999999"}
+    huge := http.HttpResponse(429, "", huge_headers, bytes.empty(), [], {})
+    assert_eq(retry_after_ms(huge), 60000)
+    neg_headers: Map[String, String] := {"Retry-After": "-5"}
+    neg := http.HttpResponse(429, "", neg_headers, bytes.empty(), [], {})
+    assert_eq(retry_after_ms(neg), 0)

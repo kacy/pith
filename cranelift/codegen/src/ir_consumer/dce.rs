@@ -210,15 +210,31 @@ pub(super) fn collect_live_globals_and_strings(
         for line in body {
             let mut parts = line.split_whitespace();
             let Some(op) = parts.next() else { continue };
-            if op == "strref" {
-                let _reg = parts.next();
-                if let Some(sid) = parts.next() {
-                    s_used.insert(sid.to_string());
+            match op {
+                "strref" => {
+                    let _reg = parts.next();
+                    if let Some(sid) = parts.next() {
+                        if !s_used.contains(sid) {
+                            s_used.insert(sid.to_string());
+                        }
+                    }
                 }
-            } else {
-                for tok in parts {
-                    g_used.insert(tok.to_string());
+                "store" => {
+                    if let Some(name) = parts.next() {
+                        if !g_used.contains(name) {
+                            g_used.insert(name.to_string());
+                        }
+                    }
                 }
+                "load" | "call" => {
+                    let _reg = parts.next();
+                    if let Some(name) = parts.next() {
+                        if !g_used.contains(name) {
+                            g_used.insert(name.to_string());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

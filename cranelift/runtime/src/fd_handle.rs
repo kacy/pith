@@ -35,10 +35,10 @@
 //!   bits 27..0   users: calls currently holding a guard
 //! ```
 //!
-//! every transition is one compare-exchange on that word, which is what keeps
+//! every transition is one atomic operation on that word, which is what keeps
 //! a close and a release racing on the same number to exactly one `close(2)`.
 //! the check on the hot path is one load and one compare-exchange to take the
-//! guard, and one compare-exchange to drop it.
+//! guard, and one `fetch_sub` to drop it.
 //!
 //! a handle's generation starts at zero, so the first handle on a number is
 //! the number itself (the encoding task handles use for the same reason),
@@ -164,6 +164,127 @@ static WRITE_DEADLINES: Table = [const { AtomicPtr::new(std::ptr::null_mut()) };
 /// 0 when nothing is cached, 1 for no timeout, or the milliseconds plus one.
 static READ_TIMEOUTS: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
 static WRITE_TIMEOUTS: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
+/// bitmask of netpoll worker pollers that currently hold `fd` armed:
+/// bits `0..62` map directly to worker indices `0..62`, and bit `63`
+/// (`POLLER_OVERFLOW_BIT`) is set when any worker `>= 63` registers `fd` (so
+/// `netpoll::on_close` falls back to scanning all pollers only when needed).
+static POLLER_MASK: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
+/// most recent poller worker that registered a wait on `fd`:
+/// `(generation << 32) | (worker_idx + 1)`, or `0` when unset. Read by
+/// `netpoll::registry::dispatch_ready` so an orphaned poller can self-disarm
+/// `fd` without taking any cross-worker lock.
+static LAST_POLLER: Table = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
+
+/// Overflow bit in `POLLER_MASK` for worker indices `>= 63`.
+pub(crate) const POLLER_OVERFLOW_BIT: u64 = 1u64 << 63;
+
+#[inline]
+fn poller_bit(worker_idx: usize) -> u64 {
+    if worker_idx < 63 {
+        1u64 << worker_idx
+    } else {
+        POLLER_OVERFLOW_BIT
+    }
+}
+
+#[inline]
+fn current_gen(fd: usize) -> u64 {
+    slot(fd).map_or(0, |s| generation(s.load(Ordering::Acquire)))
+}
+
+/// Record that worker `worker_idx`'s poller now holds `fd` armed.
+///
+/// Uses `Ordering::SeqCst` to complete the Dekker handshake with
+/// `close`/`mark_shutdown` + `netpoll::on_close`: `register_io` sets the bit
+/// (`SeqCst`) before `wait_io` checks `live()` (`SeqCst`), while a closer
+/// clears `LIVE` / sets `SHUTDOWN` (`SeqCst`) before `on_close` reads
+/// `poller_mask(fd)` (`SeqCst`).
+pub(crate) fn mark_poller(fd: RawFd, worker_idx: usize) {
+    if fd < 0 {
+        return;
+    }
+    if let Some(slot) = slot_or_allocate_in(&POLLER_MASK, fd as usize) {
+        slot.fetch_or(poller_bit(worker_idx), Ordering::SeqCst);
+    }
+}
+
+/// Clear worker `worker_idx`'s bit in `POLLER_MASK[fd]` after removing `fd`
+/// from `poller(worker_idx).inner.fds` (must be called while holding that
+/// poller's `inner` lock). Workers `>= 63` share `POLLER_OVERFLOW_BIT`, so
+/// their bit is only cleared in `finish_close` once no guards remain.
+pub(crate) fn clear_poller(fd: RawFd, worker_idx: usize) {
+    if fd < 0 || worker_idx >= 63 {
+        return;
+    }
+    if let Some(slot) = slot_in(&POLLER_MASK, fd as usize) {
+        slot.fetch_and(!(1u64 << worker_idx), Ordering::SeqCst);
+    }
+}
+
+/// Read the bitmask of pollers holding `fd` (`SeqCst`, pairing with
+/// `mark_poller` and `slot_or_allocate_in`'s `SeqCst` chunk publish).
+pub(crate) fn poller_mask(fd: RawFd) -> u64 {
+    if fd < 0 {
+        return 0;
+    }
+    let fd = fd as usize;
+    let Some(head) = POLLER_MASK.get(fd / CHUNK) else {
+        return POLLER_OVERFLOW_BIT;
+    };
+    let chunk = head.load(Ordering::SeqCst);
+    if chunk.is_null() {
+        return 0;
+    }
+    // SAFETY: a non-null chunk pointer is a leaked `Box<[AtomicU64; CHUNK]>`
+    // published with `SeqCst`; `fd % CHUNK` is in bounds.
+    unsafe { &*chunk.add(fd % CHUNK) }.load(Ordering::SeqCst)
+}
+
+/// Record `worker_idx` as the most recent poller that registered a wait on `fd`.
+pub(crate) fn set_last_poller(fd: RawFd, worker_idx: usize) {
+    if fd < 0 || worker_idx >= u32::MAX as usize {
+        return;
+    }
+    let fd = fd as usize;
+    let desired = (current_gen(fd) << GEN_SHIFT) | ((worker_idx as u64) + 1);
+    if let Some(slot) = slot_or_allocate_in(&LAST_POLLER, fd) {
+        if slot.load(Ordering::Relaxed) != desired {
+            slot.store(desired, Ordering::Release);
+        }
+    }
+}
+
+/// Return the worker index that most recently registered a wait on `fd` for
+/// its current handle generation, if any.
+pub(crate) fn last_poller(fd: RawFd) -> Option<usize> {
+    if fd < 0 {
+        return None;
+    }
+    let fd = fd as usize;
+    let word = slot_in(&LAST_POLLER, fd)?.load(Ordering::Acquire);
+    if word == 0 || (word >> GEN_SHIFT) != current_gen(fd) {
+        return None;
+    }
+    let low = word & 0xffff_ffff;
+    if low == 0 {
+        None
+    } else {
+        Some((low - 1) as usize)
+    }
+}
+
+fn clear_poller_state(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    let fd = fd as usize;
+    if let Some(slot) = slot_in(&POLLER_MASK, fd) {
+        slot.store(0, Ordering::Release);
+    }
+    if let Some(slot) = slot_in(&LAST_POLLER, fd) {
+        slot.store(0, Ordering::Release);
+    }
+}
 
 /// the slot for `fd`, or `None` when it was never opened (a lookup does not
 /// allocate: a handle on a number that never had a chunk is stale by
@@ -200,7 +321,7 @@ fn slot_or_allocate_in(table: &'static Table, fd: usize) -> Option<&'static Atom
         match head.compare_exchange(
             std::ptr::null_mut(),
             fresh,
-            Ordering::AcqRel,
+            Ordering::SeqCst,
             Ordering::Acquire,
         ) {
             Ok(_) => chunk = fresh,
@@ -263,10 +384,12 @@ pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
         return 0;
     };
     // the previous handle on this number is dead, so nothing can set a
-    // deadline here again until the new handle is returned.
-    for table in [&READ_DEADLINES, &WRITE_DEADLINES] {
-        if let Some(deadline) = slot_in(table, fd) {
-            deadline.store(0, Ordering::Release);
+    // deadline or last-poller entry for the new generation until this handle
+    // is returned. Note: `POLLER_MASK` is NOT cleared here because
+    // `finish_nonblocking_connect` may arm `fd` in a poller before `open()`.
+    for table in [&READ_DEADLINES, &WRITE_DEADLINES, &LAST_POLLER] {
+        if let Some(word) = slot_in(table, fd) {
+            word.store(0, Ordering::Release);
         }
     }
     let mut word = slot.load(Ordering::Acquire);
@@ -297,6 +420,7 @@ pub(crate) fn open(fd: RawFd, kind: FdKind) -> i64 {
 pub(crate) struct Guard {
     fd: RawFd,
     handle: i64,
+    slot: &'static AtomicU64,
 }
 
 impl Guard {
@@ -310,7 +434,13 @@ impl Guard {
     /// landed while it slept ends the call with an error rather than a read
     /// of a socket that has been shut down.
     pub(crate) fn is_live(&self) -> bool {
-        is_live(self.handle)
+        // SeqCst completes the Dekker handshake with `wake_non_green_waiters`
+        // and `netpoll::on_close`: waiters publish their registration (`SeqCst`)
+        // before checking liveness here, while closers/shutdowns update `slot`
+        // (`SeqCst`) before reading waiter state (`SeqCst`). While `self` is
+        // alive, `users >= 1` prevents `finish_close` / `open` from changing
+        // the slot's generation.
+        (self.slot.load(Ordering::SeqCst) & LIVE) != 0
     }
 
     /// is the handle both open and not shut down via `pith_tcp_shutdown`?
@@ -318,13 +448,13 @@ impl Guard {
     /// macOS and BSDs where `shutdown(2)` on a listening socket fails with
     /// `ENOTCONN`.
     pub(crate) fn is_active(&self) -> bool {
-        is_active(self.handle)
+        (self.slot.load(Ordering::SeqCst) & (LIVE | SHUTDOWN)) == LIVE
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        release(self.fd, self.handle);
+        release_slot(self.fd, self.slot);
     }
 }
 
@@ -334,19 +464,13 @@ fn resolve_slot(handle: i64) -> Option<(usize, u64, &'static AtomicU64)> {
     Some((fd, generation, slot))
 }
 
-fn check_flags(handle: i64, required_set: u64, required_clear: u64) -> bool {
+#[cfg(test)]
+fn is_live(handle: i64) -> bool {
     let Some((_, generation, slot)) = resolve_slot(handle) else {
         return false;
     };
-    // SeqCst completes the Dekker handshake with `wake_non_green_waiters`:
-    // non-green waiters increment `NON_GREEN_WAITERS_COUNT` (SeqCst) before
-    // checking `live()` here, while closers/shutdowns update `slot` (SeqCst)
-    // before reading `NON_GREEN_WAITERS_COUNT` (SeqCst). Acquire (`LDAPR` on
-    // ARMv8.3+/Apple Silicon) would allow both sides to miss each other.
     let word = slot.load(Ordering::SeqCst);
-    generation == self::generation(word)
-        && (word & required_set) == required_set
-        && (word & required_clear) == 0
+    generation == self::generation(word) && (word & LIVE) != 0
 }
 
 /// take a hold on `handle` for a syscall of `kind`. `None` when the handle is
@@ -368,6 +492,7 @@ pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
                 return Some(Guard {
                     fd: fd as RawFd,
                     handle,
+                    slot,
                 })
             }
             Err(current) => word = current,
@@ -375,26 +500,13 @@ pub(crate) fn acquire(handle: i64, kind: FdKind) -> Option<Guard> {
     }
 }
 
-/// is `handle` open? true between its `open` and its `close`, whatever calls
-/// are in flight on it.
-pub(crate) fn is_live(handle: i64) -> bool {
-    check_flags(handle, LIVE, 0)
-}
-
-/// is `handle` open and not marked shut down?
-pub(crate) fn is_active(handle: i64) -> bool {
-    check_flags(handle, LIVE, SHUTDOWN)
-}
-
 /// mark the socket `guard` holds as shut down and wake every green reactor
 /// waiter and non-green `poll` waiter parked on its fd.
 pub(crate) fn mark_shutdown(guard: &Guard) {
-    let Some((_, generation, slot)) = resolve_slot(guard.handle) else {
-        return;
-    };
+    let slot = guard.slot;
     let mut word = slot.load(Ordering::Acquire);
     loop {
-        if generation != self::generation(word) || (word & LIVE) == 0 || (word & SHUTDOWN) != 0 {
+        if (word & LIVE) == 0 || (word & SHUTDOWN) != 0 {
             break;
         }
         match slot.compare_exchange_weak(word, word | SHUTDOWN, Ordering::SeqCst, Ordering::Acquire)
@@ -406,31 +518,20 @@ pub(crate) fn mark_shutdown(guard: &Guard) {
     wake_waiters(guard.fd());
 }
 
-/// drop one hold. the user count reaching zero on a handle that has been
-/// closed is the deferred close: this user was the one keeping the number
+/// drop one hold on `slot`. the user count reaching zero on a handle that has
+/// been closed is the deferred close: this user was the one keeping the number
 /// reserved, so it runs the `close(2)`.
-fn release(fd: RawFd, handle: i64) {
-    let Some((_, generation, slot)) = resolve_slot(handle) else {
-        return;
-    };
-    let mut word = slot.load(Ordering::Acquire);
-    loop {
-        if generation != self::generation(word) || users(word) == 0 {
-            // the number has moved on to another generation, or the count is
-            // already zero: a guard whose slot the bookkeeping lost. there is
-            // nothing safe to do with it, so it does nothing.
-            return;
-        }
-        let next = word - 1;
-        match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                if next & LIVE == 0 && users(next) == 0 {
-                    finish_close(fd);
-                }
-                return;
-            }
-            Err(current) => word = current,
-        }
+///
+/// While any hold is active `users` (bits 27..0) is `>= 1` and the generation
+/// cannot advance, so a single `fetch_sub(1, AcqRel)` can never borrow into
+/// `SHUTDOWN` / `OPENED` / `PIPE` / `LIVE` / `generation` and synchronizes
+/// every prior guard holder's syscall with `finish_close`.
+#[inline]
+fn release_slot(fd: RawFd, slot: &'static AtomicU64) {
+    let prev = slot.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(users(prev) > 0, "fd_handle user count underflow");
+    if (prev & LIVE) == 0 && users(prev) == 1 {
+        finish_close(fd);
     }
 }
 
@@ -440,6 +541,7 @@ fn release(fd: RawFd, handle: i64) {
 /// never left on a number the kernel is about to hand out again.
 fn finish_close(fd: RawFd) {
     netpoll::on_close(fd);
+    clear_poller_state(fd);
     // SAFETY: closing the fd this handle owned; no guard is alive on it, so no
     // syscall is in flight, and its slot is dead, so none can start.
     unsafe {
@@ -553,7 +655,7 @@ pub(crate) fn close(handle: i64) -> bool {
         let current_users = users(word);
         if current_users == 0 {
             let next = word & !LIVE;
-            match slot.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+            match slot.compare_exchange_weak(word, next, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
                     finish_close(fd as RawFd);
                     return true;
@@ -570,13 +672,13 @@ pub(crate) fn close(handle: i64) -> bool {
                     let raw_fd = fd as RawFd;
                     if next & PIPE == 0 {
                         // SAFETY: shutdown on an fd we hold a temporary user count on;
-                        // finish_close cannot run until release() drops our hold below.
+                        // finish_close cannot run until release_slot() drops our hold below.
                         unsafe {
                             libc::shutdown(raw_fd, libc::SHUT_RDWR);
                         }
                     }
                     wake_waiters(raw_fd);
-                    release(raw_fd, handle);
+                    release_slot(raw_fd, slot);
                     return true;
                 }
                 Err(current) => word = current,
@@ -775,5 +877,64 @@ mod tests {
         // allocated to find out.
         assert!(acquire((CHUNKS * CHUNK - 1) as i64, FdKind::Socket).is_none());
         assert_eq!(open(-1, FdKind::Socket), 0);
+    }
+
+    #[test]
+    fn poller_mask_tracks_workers_and_overflow() {
+        let fd: RawFd = 1208;
+        clear_poller_state(fd);
+        assert_eq!(poller_mask(fd), 0);
+        mark_poller(fd, 0);
+        mark_poller(fd, 5);
+        mark_poller(fd, 62);
+        assert_eq!(poller_mask(fd), (1u64 << 0) | (1u64 << 5) | (1u64 << 62));
+        clear_poller(fd, 5);
+        assert_eq!(poller_mask(fd), (1u64 << 0) | (1u64 << 62));
+        // Workers >= 63 set the shared overflow bit; clear_poller must not
+        // clear bit 63 while another >= 63 worker may still hold the fd.
+        mark_poller(fd, 63);
+        mark_poller(fd, 128);
+        assert_ne!(poller_mask(fd) & POLLER_OVERFLOW_BIT, 0);
+        clear_poller(fd, 63);
+        assert_ne!(poller_mask(fd) & POLLER_OVERFLOW_BIT, 0);
+        clear_poller_state(fd);
+        assert_eq!(poller_mask(fd), 0);
+    }
+
+    #[test]
+    fn last_poller_tracks_worker_and_invalidates_on_reopen() {
+        let fd = socket_on(1209);
+        let first = open(fd, FdKind::Socket);
+        assert_eq!(last_poller(fd), None);
+        set_last_poller(fd, 3);
+        assert_eq!(last_poller(fd), Some(3));
+        set_last_poller(fd, 7);
+        assert_eq!(last_poller(fd), Some(7));
+        assert!(close(first));
+        assert_eq!(last_poller(fd), None);
+
+        let again = socket_on(1209);
+        let second = open(again, FdKind::Socket);
+        assert_eq!(last_poller(fd), None);
+        set_last_poller(fd, 1);
+        assert_eq!(last_poller(fd), Some(1));
+        assert!(close(second));
+    }
+
+    #[test]
+    fn guard_fetch_sub_close_race_closes_fd_once() {
+        for _ in 0..64 {
+            let fd = socket_on(1210);
+            let handle = open(fd, FdKind::Socket);
+            let g1 = acquire(handle, FdKind::Socket).expect("live");
+            let g2 = acquire(handle, FdKind::Socket).expect("live");
+            assert!(g1.is_live() && g1.is_active());
+            let closer = std::thread::spawn(move || close(handle));
+            let dropper = std::thread::spawn(move || drop(g2));
+            drop(g1);
+            assert!(closer.join().expect("closer"));
+            dropper.join().expect("dropper");
+            assert!(!fd_is_open(fd));
+        }
     }
 }

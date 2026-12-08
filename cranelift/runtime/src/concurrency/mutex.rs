@@ -171,13 +171,34 @@ fn unlock_wake_waiters(m: &PithMutex) {
     }
 }
 
+/// Unlock a mutex whose pointer is already validated and kept alive by a
+/// retained owner count (used on `pith_isolate_call` unwind and by
+/// `unlock_mutex_ptr`).
+///
+/// # Safety
+/// `ptr` must point to a live `PithMutex` kept alive for the duration of this
+/// call (for example by the caller's handle count or a live `BlockCount`).
+#[inline(always)]
+pub(crate) unsafe fn unlock_raw(ptr: *const PithMutex) {
+    // SAFETY: Caller guarantees `ptr` is a live `PithMutex`.
+    let m = unsafe { &*ptr };
+    // wake any green tasks parked on this lock so they retry their acquire.
+    // only a parked green task sets state 2, so an unlock with no one waiting
+    // never takes the waiter lock. an os-thread waiter spins and needs no
+    // signal.
+    if m.state.swap(0, Ordering::Release) == 2 {
+        unlock_wake_waiters(m);
+    }
+}
+
 #[inline(always)]
 unsafe fn lock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
     // Declared outside the `&PithMutex` scope and kept alive across
     // `failure::note_lock` so:
     // 1. no `&PithMutex` borrow is live if `BlockCount::drop` frees the mutex,
-    // 2. `failure::note_lock` (which calls `pith_sync_retain`) cannot race
-    //    against the final release freeing `PithMutex` when `lock_contended` returns.
+    // 2. `failure::note_lock` (which takes a `BlockCount` on `header`) cannot
+    //    race against the final release freeing `PithMutex` when
+    //    `lock_contended` returns.
     let block = BlockCount::new(ptr as *const SyncHeader);
     {
         // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive by the
@@ -188,19 +209,19 @@ unsafe fn lock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
         }
     }
     // an isolated call that fails while holding the lock gives it back.
-    crate::failure::note_lock(handle_addr);
+    // SAFETY: `ptr` starts with `SyncHeader` and is kept alive by caller/`block`.
+    unsafe { crate::failure::note_lock(ptr as *const SyncHeader, handle_addr) };
 }
 
 #[inline(always)]
-fn unlock_mutex(m: &PithMutex, handle_addr: usize) {
-    crate::failure::note_unlock(handle_addr);
-    // wake any green tasks parked on this lock so they retry their acquire.
-    // only a parked green task sets state 2, so an unlock with no one waiting
-    // never takes the waiter lock. an os-thread waiter spins and needs no
-    // signal.
-    if m.state.swap(0, Ordering::Release) == 2 {
-        unlock_wake_waiters(m);
-    }
+unsafe fn unlock_mutex_ptr(ptr: *const PithMutex, handle_addr: usize) {
+    // Pop the catch-frame record before releasing the lock, keeping its
+    // retained `BlockCount` alive across `unlock_raw` so `ptr` stays valid
+    // even if another task dropped the last language-level owner concurrently.
+    let _held = crate::failure::note_unlock(handle_addr);
+    // SAFETY: `ptr` was validated by `with_sync_ptr` and is kept alive across
+    // this call by the caller's count or `_held`.
+    unsafe { unlock_raw(ptr) };
 }
 
 /// Lock the mutex
@@ -229,13 +250,14 @@ pub unsafe extern "C" fn pith_mutex_lock(handle: *mut PithMutexHandle) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_mutex_unlock(handle: *mut PithMutexHandle) {
     let addr = handle as usize;
-    // SAFETY: `handle` is validated by `with_sync_ref` before borrowing `PithMutex`.
+    // SAFETY: `handle` is validated by `with_sync_ptr`; `unlock_mutex_ptr`
+    // keeps any retained `BlockCount` alive across `unlock_raw`.
     unsafe {
-        sync_handle::with_sync_ref(
+        sync_handle::with_sync_ptr::<PithMutex, _>(
             handle as *const (),
             MUTEX_MAGIC,
             crate::quarantine::Op::Use,
-            |m| unlock_mutex(m, addr),
+            |ptr| unlock_mutex_ptr(ptr, addr),
         )
     };
 }

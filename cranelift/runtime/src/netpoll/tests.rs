@@ -2,6 +2,17 @@ use super::registry::*;
 use super::*;
 use std::collections::BinaryHeap;
 
+fn test_outcome(initial_state: u64) -> (&'static AtomicU64, u64) {
+    let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(pack_outcome(1, initial_state))));
+    (cell, 1)
+}
+
+fn outcome_state(cell: &AtomicU64, expected_seq: u64) -> u64 {
+    let word = cell.load(AtomicOrdering::Acquire);
+    assert_eq!(word >> SEQ_SHIFT, expected_seq);
+    word & STATE_MASK
+}
+
 #[test]
 fn deadline_ordering_is_soonest_first() {
     let now = Instant::now();
@@ -34,7 +45,7 @@ fn deadline_ordering_is_soonest_first() {
 fn on_close_wakes_parked_waiter_with_closed_outcome() {
     let poller = poller(0);
     let fd: RawFd = 424_242;
-    let outcome = Arc::new(AtomicI32::new(PENDING));
+    let (outcome, outcome_seq) = test_outcome(PENDING);
     {
         let mut inner = lock_inner(poller);
         let seq = inner.next_seq;
@@ -48,7 +59,8 @@ fn on_close_wakes_parked_waiter_with_closed_outcome() {
                 // on_close.
                 task: usize::MAX,
                 seq,
-                outcome: outcome.clone(),
+                outcome_seq,
+                outcome,
             },
         );
         inner.fds.insert(
@@ -58,13 +70,15 @@ fn on_close_wakes_parked_waiter_with_closed_outcome() {
                 armed: READY_READ,
             },
         );
+        crate::fd_handle::mark_poller(fd, 0);
     }
 
     on_close(fd);
 
     // the waiter's outcome was flipped to CLOSED (wait_io maps that to -1), and
     // the registry no longer holds the waiter or the fd.
-    assert_eq!(outcome.load(AtomicOrdering::Acquire), CLOSED);
+    assert_eq!(outcome_state(outcome, outcome_seq), CLOSED);
+    assert_eq!(crate::fd_handle::poller_mask(fd), 0);
     let inner = lock_inner(poller);
     assert!(inner.waiters.get(&(fd, Interest::Read)).is_none());
     assert!(inner.fds.get(&fd).is_none());
@@ -82,20 +96,20 @@ static TIMER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn timer_registers_expires_and_wakes() {
     let _guard = TIMER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let poller = poller(0);
-    let outcome = Arc::new(AtomicI32::new(PENDING));
+    let (outcome, outcome_seq) = test_outcome(PENDING);
     let at = Instant::now() + Duration::from_millis(5);
-    register_timer(poller, at, usize::MAX, &outcome);
+    register_timer(poller, at, usize::MAX, outcome_seq, outcome);
 
-    // identify our entry by its shared outcome cell, not by map emptiness:
+    // identify our entry by its outcome cell address, not by map emptiness:
     // the registry is global and other tests may hold entries of their own.
     let ours = |inner: &Inner| {
         inner
             .timers
             .values()
-            .any(|w| Arc::ptr_eq(&w.outcome, &outcome))
+            .any(|w| std::ptr::eq(w.outcome, outcome))
     };
 
-    let mut to_wake = Vec::new();
+    let mut to_wake = WakeBuf::new();
     {
         let mut inner = lock_inner(poller);
         assert!(ours(&inner));
@@ -103,14 +117,14 @@ fn timer_registers_expires_and_wakes() {
         // not due yet: the sweep leaves it alone.
         collect_expired(&mut inner, at - Duration::from_millis(1), &mut to_wake);
         assert!(to_wake.is_empty());
-        assert_eq!(outcome.load(AtomicOrdering::Acquire), PENDING);
+        assert_eq!(outcome_state(outcome, outcome_seq), PENDING);
 
         // due: it resolves to TIMED_OUT, queues the task, and cleans up.
         collect_expired(&mut inner, at, &mut to_wake);
         assert!(!ours(&inner));
     }
-    assert_eq!(to_wake, vec![usize::MAX]);
-    assert_eq!(outcome.load(AtomicOrdering::Acquire), TIMED_OUT);
+    assert_eq!(to_wake.into_vec(), vec![usize::MAX]);
+    assert_eq!(outcome_state(outcome, outcome_seq), TIMED_OUT);
 }
 
 // on_close must only close out a *pending* wait: a waiter a readiness or
@@ -120,7 +134,7 @@ fn timer_registers_expires_and_wakes() {
 fn on_close_leaves_already_resolved_waiter() {
     let poller = poller(0);
     let fd: RawFd = 424_243;
-    let outcome = Arc::new(AtomicI32::new(READY));
+    let (outcome, outcome_seq) = test_outcome(READY);
     {
         let mut inner = lock_inner(poller);
         let seq = inner.next_seq;
@@ -131,15 +145,17 @@ fn on_close_leaves_already_resolved_waiter() {
             Waiter {
                 task: usize::MAX,
                 seq,
-                outcome: outcome.clone(),
+                outcome_seq,
+                outcome,
             },
         );
+        crate::fd_handle::mark_poller(fd, 0);
     }
 
     on_close(fd);
 
     // still READY: on_close's compare_exchange only fires on a PENDING waiter.
-    assert_eq!(outcome.load(AtomicOrdering::Acquire), READY);
+    assert_eq!(outcome_state(outcome, outcome_seq), READY);
 }
 
 fn socket_pair() -> (RawFd, RawFd) {
@@ -155,6 +171,7 @@ fn deadlines_of_finished_waits_do_not_pile_up() {
     let mut inner = Inner::new();
     let far = Instant::now() + Duration::from_secs(60);
     let fd: RawFd = 424_250;
+    let (kept_outcome, kept_outcome_seq) = test_outcome(PENDING);
     // one wait stays pending the whole time, so its deadline must survive
     // every compaction.
     let kept = inner.next_seq;
@@ -165,54 +182,76 @@ fn deadlines_of_finished_waits_do_not_pile_up() {
         Waiter {
             task: usize::MAX,
             seq: kept,
-            outcome: Arc::new(AtomicI32::new(PENDING)),
+            outcome_seq: kept_outcome_seq,
+            outcome: kept_outcome,
         },
     );
     inner.push_deadline(Deadline {
         at: far,
         seq: kept,
-        target: DeadlineTarget::Io { fd: fd + 1, interest: Interest::Read },
+        target: DeadlineTarget::Io {
+            fd: fd + 1,
+            interest: Interest::Read,
+        },
     });
+    let shared_cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     for _ in 0..20_000 {
         // a wait that registers a deadline and then fires ready.
-        add_read_waiter(&mut inner, fd);
+        add_read_waiter(&mut inner, fd, shared_cell);
         let seq = inner.next_seq - 1;
         inner.push_deadline(Deadline {
             at: far,
             seq,
-            target: DeadlineTarget::Io { fd, interest: Interest::Read },
+            target: DeadlineTarget::Io {
+                fd,
+                interest: Interest::Read,
+            },
         });
         inner.waiters.remove(&(fd, Interest::Read));
     }
-    assert!(inner.deadlines.len() <= DEADLINE_COMPACT_MIN, "{} entries", inner.deadlines.len());
+    assert!(
+        inner.deadlines.len() <= DEADLINE_COMPACT_MIN,
+        "{} entries",
+        inner.deadlines.len()
+    );
     assert!(inner.deadlines.iter().any(|entry| entry.0.seq == kept));
 }
 
-fn add_read_waiter(inner: &mut Inner, fd: RawFd) {
+fn add_read_waiter(inner: &mut Inner, fd: RawFd, cell: &'static AtomicU64) {
     let seq = inner.next_seq;
     inner.next_seq += 1;
+    let outcome_seq = arm_outcome(cell);
     inner.push_waiter(
         fd,
         Interest::Read,
         Waiter {
             task: usize::MAX,
             seq,
-            outcome: Arc::new(AtomicI32::new(PENDING)),
+            outcome_seq,
+            outcome: cell,
         },
     );
 }
 
 /// what a poll does, minus the wait: collect the events queued on
-/// `poller` and hand each fd's to `take_event`, returning the tasks to wake.
-fn harvest(poller: &Poller, inner: &mut Inner) -> Vec<usize> {
-    harvest_for_test(poller, inner)
+/// `poller` and hand each fd's to `dispatch_ready`, returning the tasks to wake.
+fn harvest(poller: &Poller, worker_index: usize, inner: &mut Inner) -> Vec<usize> {
+    harvest_for_test(poller, worker_index, inner)
 }
 
 /// register a wait by task id; returns whether the task would park.
-fn wait(poller: &Poller, inner: &mut Inner, fd: RawFd, interest: Interest, task: usize) -> bool {
+fn wait(
+    poller: &Poller,
+    worker_index: usize,
+    inner: &mut Inner,
+    fd: RawFd,
+    interest: Interest,
+    task: usize,
+) -> bool {
+    let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     matches!(
-        register_io(poller, inner, fd, interest, None, task),
-        RegisterOutcome::Parked(_, _)
+        register_io(poller, worker_index, inner, fd, interest, None, task, cell),
+        RegisterOutcome::Parked { .. }
     )
 }
 
@@ -237,23 +276,31 @@ fn an_edge_before_the_wait_is_not_lost() {
     let poller = Poller::new();
     let (a, b) = socket_pair();
     let mut inner = lock_inner(&poller);
-    assert!(wait(&poller, &mut inner, a, Interest::Read, 1));
+    assert!(wait(&poller, 0, &mut inner, a, Interest::Read, 1));
     send_byte(b);
-    assert_eq!(harvest(&poller, &mut inner), vec![1]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![1]);
     assert_eq!(inner.waiting, 0);
 
     // data arrives while the task is running, not waiting.
     send_byte(b);
-    assert!(harvest(&poller, &mut inner).is_empty());
-    assert!(!wait(&poller, &mut inner, a, Interest::Read, 1), "the bit ends the wait");
+    assert!(harvest(&poller, 0, &mut inner).is_empty());
+    assert!(
+        !wait(&poller, 0, &mut inner, a, Interest::Read, 1),
+        "the bit ends the wait"
+    );
     assert_eq!(inner.waiting, 0);
-    assert!(wait(&poller, &mut inner, a, Interest::Read, 1), "the bit is consumed");
+    assert!(
+        wait(&poller, 0, &mut inner, a, Interest::Read, 1),
+        "the bit is consumed"
+    );
     assert_eq!(inner.waiting, 1);
 
     // the fd stays registered: a new edge still reaches the waiter.
     send_byte(b);
-    assert_eq!(harvest(&poller, &mut inner), vec![1]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![1]);
     drop(inner);
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller, 0, a, &mut to_wake);
     close_fds(&[a, b]);
 }
 
@@ -264,15 +311,15 @@ fn a_reader_and_a_writer_share_an_fd() {
     let poller = Poller::new();
     let (a, b) = socket_pair();
     let mut inner = lock_inner(&poller);
-    assert!(wait(&poller, &mut inner, a, Interest::Read, 1));
-    assert!(wait(&poller, &mut inner, a, Interest::Write, 2));
+    assert!(wait(&poller, 0, &mut inner, a, Interest::Read, 1));
+    assert!(wait(&poller, 0, &mut inner, a, Interest::Write, 2));
     // the add reports the socket as already writable, which wakes the
     // writer and leaves the reader parked.
-    assert_eq!(harvest(&poller, &mut inner), vec![2]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![2]);
     assert_eq!(inner.waiting, 1);
 
     send_byte(b);
-    assert_eq!(harvest(&poller, &mut inner), vec![1]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![1]);
     // On epoll, a single event reports all currently ready directions (so
     // EPOLLOUT is also set with no writer waiting). On kqueue, EVFILT_READ and
     // EVFILT_WRITE are separate edge filters so a read edge does not re-emit
@@ -284,9 +331,11 @@ fn a_reader_and_a_writer_share_an_fd() {
             inner.fds.get(&a).map(|reg| reg.ready & write_bit),
             Some(write_bit)
         );
-        assert!(!wait(&poller, &mut inner, a, Interest::Write, 2));
+        assert!(!wait(&poller, 0, &mut inner, a, Interest::Write, 2));
     }
     drop(inner);
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller, 0, a, &mut to_wake);
     close_fds(&[a, b]);
 }
 
@@ -301,20 +350,25 @@ fn pipe_read_end_registers_wakes_on_write_and_eof() {
     let mut inner = lock_inner(&poller);
     // Registering a read-only pipe end for Read must succeed on both epoll and
     // kqueue (kqueue arms EVFILT_READ lazily without attempting EVFILT_WRITE).
-    assert!(wait(&poller, &mut inner, read_end, Interest::Read, 10));
+    assert!(wait(&poller, 0, &mut inner, read_end, Interest::Read, 10));
     send_byte(write_end);
-    assert_eq!(harvest(&poller, &mut inner), vec![10]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![10]);
 
     // Drain the byte so the next wait blocks until EOF.
     let mut byte = 0u8;
     // SAFETY: reading one byte from our open pipe read end.
-    assert_eq!(unsafe { libc::read(read_end, &mut byte as *mut u8 as *mut libc::c_void, 1) }, 1);
-    assert!(wait(&poller, &mut inner, read_end, Interest::Read, 11));
+    assert_eq!(
+        unsafe { libc::read(read_end, &mut byte as *mut u8 as *mut libc::c_void, 1) },
+        1
+    );
+    assert!(wait(&poller, 0, &mut inner, read_end, Interest::Read, 11));
 
     // Closing the write end delivers hangup / EV_EOF and wakes the reader.
     close_fds(&[write_end]);
-    assert_eq!(harvest(&poller, &mut inner), vec![11]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![11]);
     drop(inner);
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller, 0, read_end, &mut to_wake);
     close_fds(&[read_end]);
 }
 
@@ -324,9 +378,9 @@ fn reactor_notify_wakes_blocking_poll() {
     let poller = poller(0);
     // Park a dummy timer far in the future so `idle_wait` enters the OS reactor
     // (`WAIT_REACTOR`: epoll_wait / kevent) rather than the condvar fast path.
-    let outcome = Arc::new(AtomicI32::new(PENDING));
+    let (outcome, outcome_seq) = test_outcome(PENDING);
     let far = Instant::now() + Duration::from_secs(60);
-    register_timer(poller, far, usize::MAX, &outcome);
+    register_timer(poller, far, usize::MAX, outcome_seq, outcome);
 
     let notifier = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(25));
@@ -345,8 +399,10 @@ fn reactor_notify_wakes_blocking_poll() {
 
     // Clean up our dummy timer so later tests do not see it.
     let mut inner = lock_inner(poller);
-    inner.timers.retain(|_, w| !Arc::ptr_eq(&w.outcome, &outcome));
-    inner.publish(&poller.busy);
+    inner
+        .timers
+        .retain(|_, w| !std::ptr::eq(w.outcome, outcome));
+    inner.publish(&poller.busy, &poller.nearest_deadline_ns);
 }
 
 // a close wakes the fd's waiters and takes it out of the set, with any
@@ -356,41 +412,193 @@ fn reactor_notify_wakes_blocking_poll() {
 fn a_closed_fd_number_is_registered_again() {
     let poller = Poller::new();
     let (a, b) = socket_pair();
+    let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     let mut inner = lock_inner(&poller);
-    let RegisterOutcome::Parked(_, outcome) =
-        register_io(&poller, &mut inner, a, Interest::Read, None, 1)
+    let RegisterOutcome::Parked { outcome_seq, .. } =
+        register_io(&poller, 0, &mut inner, a, Interest::Read, None, 1, cell)
     else {
         panic!("expected wait to park");
     };
     // the add reports the socket writable: a write bit with no writer.
-    assert!(harvest(&poller, &mut inner).is_empty());
+    assert!(harvest(&poller, 0, &mut inner).is_empty());
     drop(inner);
 
-    let mut to_wake = Vec::new();
-    close_in(&poller, a, &mut to_wake);
-    assert_eq!(to_wake, vec![1]);
-    assert_eq!(outcome.load(AtomicOrdering::Acquire), CLOSED);
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller, 0, a, &mut to_wake);
+    assert_eq!(to_wake.into_vec(), vec![1]);
+    assert_eq!(outcome_state(cell, outcome_seq), CLOSED);
     close_fds(&[a, b]);
 
     let (c, d) = socket_pair();
     let mut inner = lock_inner(&poller);
     assert!(!inner.fds.contains_key(&c));
     assert_eq!(inner.waiting, 0);
-    assert!(wait(&poller, &mut inner, c, Interest::Write, 3), "no bit survives the close");
-    assert_eq!(harvest(&poller, &mut inner), vec![3]);
-    assert!(wait(&poller, &mut inner, c, Interest::Read, 4));
+    assert!(
+        wait(&poller, 0, &mut inner, c, Interest::Write, 3),
+        "no bit survives the close"
+    );
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![3]);
+    assert!(wait(&poller, 0, &mut inner, c, Interest::Read, 4));
     send_byte(d);
-    assert_eq!(harvest(&poller, &mut inner), vec![4]);
+    assert_eq!(harvest(&poller, 0, &mut inner), vec![4]);
     drop(inner);
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller, 0, c, &mut to_wake);
     close_fds(&[c, d]);
 }
 
 #[test]
 fn failed_add_returns_failed_without_parking_waiter() {
     let poller = Poller::new();
+    let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
     let mut inner = lock_inner(&poller);
-    let reg = register_io(&poller, &mut inner, -1, Interest::Read, None, 99);
+    let reg = register_io(&poller, 0, &mut inner, -1, Interest::Read, None, 99, cell);
     assert!(matches!(reg, RegisterOutcome::Failed));
     assert_eq!(inner.waiting, 0);
     assert!(!inner.fds.contains_key(&-1));
+}
+
+#[test]
+fn orphan_self_disarm_removes_migrated_fd_from_old_poller() {
+    let poller0 = Poller::new();
+    let poller1 = Poller::new();
+    let (a, b) = socket_pair();
+
+    // First wait lands on worker 0; event arrives and wakes waiter on worker 0.
+    {
+        let mut inner0 = lock_inner(&poller0);
+        assert!(wait(&poller0, 0, &mut inner0, a, Interest::Read, 100));
+        send_byte(b);
+        assert_eq!(harvest(&poller0, 0, &mut inner0), vec![100]);
+        assert!(inner0.fds.contains_key(&a));
+    }
+    assert_ne!(crate::fd_handle::poller_mask(a) & (1u64 << 0), 0);
+    assert_eq!(crate::fd_handle::last_poller(a), Some(0));
+
+    // Drain the byte so subsequent writes trigger fresh edges.
+    let mut byte = 0u8;
+    // SAFETY: reading one byte from our open socket pair.
+    assert_eq!(
+        unsafe { libc::read(a, &mut byte as *mut u8 as *mut libc::c_void, 1) },
+        1
+    );
+
+    // Task migrates to worker 1 and registers a read wait on poller 1.
+    {
+        let mut inner1 = lock_inner(&poller1);
+        assert!(wait(&poller1, 1, &mut inner1, a, Interest::Read, 100));
+        // Consume initial writable edge if epoll emitted one.
+        let _ = harvest(&poller1, 1, &mut inner1);
+    }
+    assert_eq!(crate::fd_handle::last_poller(a), Some(1));
+    assert_eq!(
+        crate::fd_handle::poller_mask(a) & ((1u64 << 0) | (1u64 << 1)),
+        (1u64 << 0) | (1u64 << 1)
+    );
+
+    // Next readiness event arrives: poller 0 has no waiters and sees
+    // last_poller(a) == Some(1) != 0, so it self-disarms `a` and clears bit 0.
+    send_byte(b);
+    {
+        let mut inner0 = lock_inner(&poller0);
+        assert!(harvest(&poller0, 0, &mut inner0).is_empty());
+        assert!(!inner0.fds.contains_key(&a));
+        assert!(inner0.waiters.get(&(a, Interest::Read)).is_none());
+        assert!(inner0.waiters.get(&(a, Interest::Write)).is_none());
+    }
+    assert_eq!(crate::fd_handle::poller_mask(a) & (1u64 << 0), 0);
+    assert_ne!(crate::fd_handle::poller_mask(a) & (1u64 << 1), 0);
+
+    // Meanwhile poller 1 still wakes its waiter cleanly!
+    {
+        let mut inner1 = lock_inner(&poller1);
+        assert_eq!(harvest(&poller1, 1, &mut inner1), vec![100]);
+    }
+
+    let mut to_wake = WakeBuf::new();
+    close_in(&poller1, 1, a, &mut to_wake);
+    assert_eq!(crate::fd_handle::poller_mask(a), 0);
+    close_fds(&[a, b]);
+}
+
+#[test]
+fn wake_buf_inline_and_overflow_preserve_order() {
+    let mut empty = WakeBuf::new();
+    assert!(empty.is_empty());
+    empty.push(42);
+    assert!(!empty.is_empty());
+    assert_eq!(empty.into_vec(), vec![42]);
+
+    let mut exact = WakeBuf::new();
+    for i in 0..WAKE_BUF_INLINE {
+        exact.push(i);
+    }
+    assert_eq!(exact.into_vec(), (0..WAKE_BUF_INLINE).collect::<Vec<_>>());
+
+    let mut spilled = WakeBuf::new();
+    for i in 0..(WAKE_BUF_INLINE + 75) {
+        spilled.push(i * 3 + 1);
+    }
+    assert_eq!(
+        spilled.into_vec(),
+        (0..(WAKE_BUF_INLINE + 75))
+            .map(|i| i * 3 + 1)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn outcome_seq_prevents_stale_waiter_resolution() {
+    let cell: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    let seq1 = arm_outcome(cell);
+    let stale = Waiter {
+        task: 7,
+        seq: 1,
+        outcome_seq: seq1,
+        outcome: cell,
+    };
+    // Task moved on to its next wait on the same SyncBlock cell.
+    let seq2 = arm_outcome(cell);
+    assert_ne!(seq1, seq2);
+
+    let mut to_wake = WakeBuf::new();
+    stale.resolve(CLOSED, &mut to_wake);
+    assert!(to_wake.is_empty(), "stale waiter must not wake new wait");
+    assert_eq!(outcome_state(cell, seq2), PENDING);
+
+    let current = Waiter {
+        task: 7,
+        seq: 2,
+        outcome_seq: seq2,
+        outcome: cell,
+    };
+    current.resolve(READY, &mut to_wake);
+    assert_eq!(to_wake.into_vec(), vec![7]);
+    assert_eq!(outcome_state(cell, seq2), READY);
+}
+
+#[test]
+fn poll_ready_skips_inner_lock_when_no_events_and_deadline_future() {
+    let _guard = TIMER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let poller = poller(0);
+    let (outcome, outcome_seq) = test_outcome(PENDING);
+    let far = Instant::now() + Duration::from_secs(60);
+    register_timer(poller, far, usize::MAX, outcome_seq, outcome);
+    // Drain any prior eventfd wakeup left by earlier tests sharing worker 0.
+    let _ = poll_ready(0);
+
+    // Hold `poller(0).inner` while another thread calls `poll_ready(0)`.
+    // Because no kernel events are ready and `nearest_deadline_ns` is 60s away,
+    // `poll_ready(0)` must return `false` without attempting to lock `inner`.
+    let inner_guard = lock_inner(poller);
+    let probe = std::thread::spawn(|| poll_ready(0));
+    let woke = probe.join().expect("poll_ready panicked");
+    assert!(!woke);
+    drop(inner_guard);
+
+    let mut inner = lock_inner(poller);
+    inner
+        .timers
+        .retain(|_, w| !std::ptr::eq(w.outcome, outcome));
+    inner.publish(&poller.busy, &poller.nearest_deadline_ns);
 }

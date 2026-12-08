@@ -1626,7 +1626,13 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
         fail bad_request("malformed request line")
     pos += 1
     target_start := pos
-    while pos < n and head[pos] > 32 and head[pos] != 127:
+    mut query_pos := -1
+    while pos < n:
+        tb := head[pos]
+        if tb <= 32 or tb == 127:
+            break
+        if tb == 63 and query_pos < 0:
+            query_pos = pos
         pos += 1
     target_end := pos
     if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
@@ -1653,6 +1659,7 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
     mut path_end := target_end
     mut authority_start := -1
     mut authority_end := -1
+    mut query_start := -1
     first := head[target_start]
     if is_connect:
         # authority-form, and only for CONNECT
@@ -1662,11 +1669,15 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
         authority_end = target_end
         path_start = target_start
         path_end = target_start
+    elif first == 47:
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
     elif first == 42 and target_end == target_start + 1:
         # asterisk-form, and only for OPTIONS
         if not bytes_equal_text(head, 0, method_end, "OPTIONS"):
             fail bad_request("only OPTIONS may use the asterisk-form target")
-    elif first != 47:
+    else:
         # absolute-form: http or https, then the authority, which replaces Host
         mut i := target_start
         while i < target_end and head[i] != 58:
@@ -1682,14 +1693,9 @@ fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
         if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
             fail bad_request("malformed request target authority")
         path_start = authority_end
-    mut query_start := -1
-    if not is_connect:
-        mut q := path_start
-        while q < target_end and head[q] != 63:
-            q += 1
-        path_end = q
-        if q < target_end:
-            query_start = q + 1
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
 
     fields := scan_field_lines(head, pos)!
     if server:
@@ -4081,12 +4087,9 @@ fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
         if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
             fail bad_request("malformed request target authority")
         path_start = authority_end
-        mut q := path_start
-        while q < target_end and head[q] != 63:
-            q += 1
-        path_end = q
-        if q < target_end:
-            query_start = q + 1
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
 
     mut content_length := -1
     mut te_seen := false
@@ -4332,12 +4335,9 @@ fn read_server_request(conn: ServerConn, body_due: Int, rearm: Bool) -> ServerRe
         if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
             fail bad_request("malformed request target authority")
         path_start = authority_end
-        mut q := path_start
-        while q < target_end and head[q] != 63:
-            q += 1
-        path_end = q
-        if q < target_end:
-            query_start = q + 1
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
 
     mut content_length := -1
     mut host_count := 0
@@ -5859,8 +5859,10 @@ fn redirect_request(req: ClientRequest, resp: HttpResponse) -> ClientRequest!:
 
 # one http/1.1 client connection: a plain socket with its buffered reader,
 # or a tls session over the socket. `key` names the origin it was dialed for,
-# `idle_since` is when it last went idle on the mono_millis clock, and `reused`
-# is whether it has carried an exchange before the current one.
+# `idle_since` is when it last went idle on the mono_millis clock, `reused`
+# is whether it has carried an exchange before the current one, and
+# `has_read_deadline` / `has_write_deadline` track whether the socket currently
+# has an armed deadline so zero-deadline paths skip redundant FFI clears.
 struct WireConn:
     stream: TcpStream
     reader: BufferedBytesReader
@@ -5869,6 +5871,8 @@ struct WireConn:
     key: String
     mut idle_since: Int
     mut reused: Bool
+    mut has_read_deadline: Bool
+    mut has_write_deadline: Bool
 
 # a tls config that names none. config handles start at 0 and a Config
 # closes its handle when dropped, so a placeholder must use a handle that is
@@ -5877,7 +5881,7 @@ fn no_tls_config() -> tls.Config:
     return tls.Config(-1)
 
 fn plain_wire(stream: TcpStream, key: String) -> WireConn:
-    return WireConn(stream, io.acquire_tcp_bytes_reader(stream, 4096), tls.no_conn(), false, key, 0, false)
+    return WireConn(stream, io.acquire_tcp_bytes_reader(stream, 4096), tls.no_conn(), false, key, 0, false, false, false)
 
 # run the tls handshake over `stream`. the stream is closed when it fails.
 fn tls_wire(stream: TcpStream, server_name: String, config: tls.Config, key: String) -> WireConn!:
@@ -5885,7 +5889,7 @@ fn tls_wire(stream: TcpStream, server_name: String, config: tls.Config, key: Str
     if conn.is_err:
         stream.close()
         fail conn.err
-    return WireConn(stream, BufferedBytesReader(0), conn!, true, key, 0, false)
+    return WireConn(stream, BufferedBytesReader(0), conn!, true, key, 0, false, false, false)
 
 fn wire_source(c: WireConn) -> ByteSource:
     return ByteSource(c.reader, c.tls_conn, c.use_tls, c.stream.fd)
@@ -6556,15 +6560,28 @@ fn origin_key(use_tls: Bool, host: String, port: Int) -> String:
         return "https://{h}:{port}"
     return "http://{h}:{port}"
 
+# idle connections younger than this many ms skip the zero-timeout `poll(2)`
+# liveness probe on the first attempt of a replayable request (GET/HEAD/OPTIONS/
+# TRACE or request carrying an Idempotency-Key), because `open_untraced` and
+# `round_trip` automatically retry once with probing enabled on stale EOF.
+# Non-replayable requests (e.g. POST/PUT/DELETE without idempotency key) ALWAYS
+# run the `poll(0)` probe before writing.
+IDLE_FRESH_SKIP_PROBE_MS := 50
+
 # whether an idle connection can carry another request: it has not been idle
 # too long, and nothing is waiting to be read on it. an idle connection with
 # bytes to read has been closed by the server, or sent something no request
 # asked for, and is not used again.
-fn idle_conn_usable(c: WireConn, idle_timeout_ms: Int) -> Bool:
-    if idle_timeout_ms > 0 and time_mod.mono_millis() - c.idle_since >= idle_timeout_ms:
+fn idle_conn_usable(c: WireConn, idle_timeout_ms: Int, allow_skip_probe: Bool) -> Bool:
+    mut age := 0
+    if idle_timeout_ms > 0 or allow_skip_probe:
+        age = time_mod.mono_millis() - c.idle_since
+    if idle_timeout_ms > 0 and age >= idle_timeout_ms:
         return false
     if c.use_tls and c.tls_conn.pending_len() > 0:
         return false
+    if allow_skip_probe and age >= 0 and age < IDLE_FRESH_SKIP_PROBE_MS:
+        return true
     return tcp_wait_readable(c.stream.fd, 0) == 0
 
 # whether a request that failed on a reused connection before any of the
@@ -6947,34 +6964,35 @@ impl Client:
         if limit > 0:
             deadline = time_mod.mono_millis() + limit
         route := self.route_for(req)!
+        replayable := request_replayable(req)
         mut retried := false
         while true:
-            c := self.conn_for(req, route, deadline)!
+            c := self.conn_for(req, route, deadline, not retried and replayable)!
             head := self.send_for_head(c, req, route, deadline)
             if head.is_ok:
                 got := head.ok
                 parsed := got.0
                 req_wants_close := got.1
                 # the time limit was for the head
-                arm_deadline_at(c.stream.fd, 0, true)
+                arm_wire_deadline_at(c, 0, true)
                 h := parse_response_headers_all(parsed.head)
                 length := if parsed.kind == BodyFraming.Exact: parsed.content_length else: -1
                 reusable := self.keep_alives and not parsed.wants_close and parsed.status != 101 and not req_wants_close
                 done := parsed.kind == BodyFraming.NoBody or (parsed.kind == BodyFraming.Exact and parsed.content_length == 0)
                 return OpenResponse(status: parsed.status, content_type: h.content_type, headers: h.headers, set_cookie_headers: h.set_cookies, content_length: length, client: self, conn: c, src: wire_source(c), head: parsed, reusable: reusable, left: parsed.content_length, in_chunk: false, finished: done, closed: false, raw_headers: h.raw_headers)
             wire_close(c)
-            if retried or not c.reused or head.err != NO_RESPONSE_MESSAGE or not request_replayable(req):
+            if retried or not c.reused or head.err != NO_RESPONSE_MESSAGE or not replayable:
                 fail head.err
             retried = true
         fail NO_RESPONSE_MESSAGE
 
     # wait for the response head under both the client deadline and any
     # response_header_timeout_ms bound.
-    fn read_timed_response_head(src: ByteSource, method: String, deadline: Int) -> ResponseHead!:
+    fn read_timed_response_head(c: WireConn, src: ByteSource, method: String, deadline: Int) -> ResponseHead!:
         mut header_due := 0
         if self.response_header_timeout_ms > 0:
             header_due = time_mod.mono_millis() + self.response_header_timeout_ms
-        arm_deadline_at(src.socket, earliest_due(deadline, header_due), true)
+        arm_wire_deadline_at(c, earliest_due(deadline, header_due), true)
         arrived := source_wait_bytes(src) catch 0
         if arrived <= 0:
             fail client_timeout_failure(NO_RESPONSE_MESSAGE, deadline, header_due)
@@ -6986,14 +7004,13 @@ impl Client:
     # write `req` on `c` and read the response head. Expect: 100-continue is not
     # waited for here: the body goes with the head.
     fn send_for_head(c: WireConn, req: ClientRequest, route: ClientRoute, deadline: Int) -> (ResponseHead, Bool)!:
-        fd := c.stream.fd
         connection := if not self.keep_alives: "close" else: ""
         target := route_request_target(req, route)
         wire_req := apply_route_proxy_auth(req, route)
         built := request_wire_with_close(wire_req, target, connection, false)!
-        arm_deadline_at(fd, deadline, false)
+        arm_wire_deadline_at(c, deadline, false)
         client_write(c, built.0, deadline)!
-        head := self.read_timed_response_head(wire_source(c), req.method, deadline)!
+        head := self.read_timed_response_head(c, wire_source(c), req.method, deadline)!
         return (head, built.1)
 
     fn send_untraced(req: ClientRequest) -> HttpResponse!:
@@ -7038,9 +7055,10 @@ impl Client:
     # connection just as the request went out.
     fn round_trip(req: ClientRequest, writer: BufferedBytesWriter, streaming: Bool, deadline: Int) -> ClientResult!:
         route := self.route_for(req)!
+        replayable := request_replayable(req)
         mut retried := false
         while true:
-            c := self.conn_for(req, route, deadline)!
+            c := self.conn_for(req, route, deadline, not retried and replayable)!
             got := self.exchange(c, req, route, writer, streaming, deadline)
             if got.is_ok:
                 result := got!
@@ -7050,7 +7068,7 @@ impl Client:
                     wire_close(c)
                 return result
             wire_close(c)
-            if retried or not c.reused or got.err != NO_RESPONSE_MESSAGE or not request_replayable(req):
+            if retried or not c.reused or got.err != NO_RESPONSE_MESSAGE or not replayable:
                 fail got.err
             retried = true
         fail NO_RESPONSE_MESSAGE
@@ -7086,7 +7104,7 @@ impl Client:
         return ClientRoute(via, proxy_host, proxy_port, true, false, proxy_auth)
 
     # an idle connection for `route` that can carry a request, or a new one.
-    fn conn_for(req: ClientRequest, route: ClientRoute, deadline: Int) -> WireConn!:
+    fn conn_for(req: ClientRequest, route: ClientRoute, deadline: Int, allow_skip_probe: Bool) -> WireConn!:
         if not self.keep_alives:
             return self.dial(req, route, deadline)
         key := route.key
@@ -7095,7 +7113,7 @@ impl Client:
         probes := if sharded: POOL_SHARDS else: 1
         while true:
             mut found := false
-            mut c := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, key, 0, false)
+            mut c := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, key, 0, false, false, false)
             mut p := 0
             while p < probes:
                 idx := bit_and(start_shard + p, POOL_SHARDS - 1)
@@ -7114,7 +7132,7 @@ impl Client:
                 p += 1
             if not found:
                 return self.dial(req, route, deadline)
-            if idle_conn_usable(c, self.idle_conn_timeout_ms):
+            if idle_conn_usable(c, self.idle_conn_timeout_ms, allow_skip_probe):
                 if c.use_tls:
                     c.reused = true
                     return c
@@ -7144,8 +7162,9 @@ impl Client:
         stream := dialed!
         if not req.use_tls:
             return plain_wire(stream, key)
-        arm_deadline_at(stream.fd, deadline, true)
-        arm_deadline_at(stream.fd, deadline, false)
+        if deadline > 0:
+            arm_deadline_at(stream.fd, deadline, true)
+            arm_deadline_at(stream.fd, deadline, false)
         if route.tunnel:
             opened := open_tunnel(stream, req, route.proxy_auth)
             if opened.is_err:
@@ -7154,7 +7173,11 @@ impl Client:
         conn := self.handshake(stream, req, key)
         if conn.is_err:
             fail client_timeout_failure(conn.err, deadline, 0)
-        return conn!
+        out := conn!
+        if deadline > 0:
+            out.has_read_deadline = true
+            out.has_write_deadline = true
+        return out
 
     # run the tls handshake over a new connection, with tls_config or the
     # default config. the stream is closed when it fails.
@@ -7192,12 +7215,16 @@ impl Client:
         elif c.reader.cached_len() > 0:
             wire_close(c)
             return
-        tcp_set_read_deadline(c.stream.fd, 0)
-        tcp_set_write_deadline(c.stream.fd, 0)
+        if c.has_read_deadline:
+            tcp_set_read_deadline(c.stream.fd, 0)
+            c.has_read_deadline = false
+        if c.has_write_deadline:
+            tcp_set_write_deadline(c.stream.fd, 0)
+            c.has_write_deadline = false
         mut idle := c
         if not c.use_tls:
             io.release_tcp_bytes_reader(c.reader)
-            idle = WireConn(c.stream, BufferedBytesReader(0), c.tls_conn, false, c.key, 0, false)
+            idle = WireConn(c.stream, BufferedBytesReader(0), c.tls_conn, false, c.key, 0, false, false, false)
         idle.idle_since = time_mod.mono_millis()
         key := c.key
         mut max_total := self.max_idle_conns_per_host * 4
@@ -7207,10 +7234,10 @@ impl Client:
         if sharded:
             self.pool.sharded_used.store(1)
         base_s := if sharded: client_pool_stripe() else: 0
-        probes := if sharded: 4 else: 1
+        probes := if sharded: POOL_SHARDS else: 1
         mut stored := false
         mut has_evicted := false
-        mut evicted := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "", 0, false)
+        mut evicted := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "", 0, false, false, false)
         # once the connection is in the pool another task may take it, so
         # nothing here touches it after the push. total idle sockets are capped
         # at max(100, max_idle_conns_per_host * 4), evicting the oldest idle
@@ -7270,7 +7297,6 @@ impl Client:
     # response_header_timeout_ms from the end of the write when it is sooner,
     # and the body gets what is left before `deadline`.
     fn exchange(c: WireConn, req: ClientRequest, route: ClientRoute, writer: BufferedBytesWriter, streaming: Bool, deadline: Int) -> ClientResult!:
-        fd := c.stream.fd
         connection := if not self.keep_alives: "close" else: ""
         accept_gzip := self.compression and not streaming and req.method != "HEAD" and header_lookup(req.headers, "Range") == ""
         target := route_request_target(req, route)
@@ -7281,17 +7307,17 @@ impl Client:
             wire = request_head_bytes(wire_req, target, connection, accept_gzip)!
         else:
             wire = request_wire_bytes(wire_req, target, connection, accept_gzip)!
-        arm_deadline_at(fd, deadline, false)
+        arm_wire_deadline_at(c, deadline, false)
         client_write(c, wire, deadline)!
         src := wire_source(c)
         if expect:
-            early := self.await_continue(src, req, deadline)!
+            early := self.await_continue(c, src, req, deadline)!
             if early.status != 0:
                 # the final response came before the body went out
-                return self.finish_exchange(src, req, early, writer, streaming, deadline, accept_gzip, false)
+                return self.finish_exchange(c, src, req, early, writer, streaming, deadline, accept_gzip, false)
             client_write(c, request_body_bytes(req), deadline)!
-        parsed := self.read_timed_response_head(src, req.method, deadline)!
-        return self.finish_exchange(src, req, parsed, writer, streaming, deadline, accept_gzip, true)
+        parsed := self.read_timed_response_head(c, src, req.method, deadline)!
+        return self.finish_exchange(c, src, req, parsed, writer, streaming, deadline, accept_gzip, true)
 
     # read the body `parsed` frames and decide whether the connection can be
     # used again. `body_sent` is false when the request's body never went
@@ -7300,8 +7326,8 @@ impl Client:
     # each head reaches this as an argument rather than through a variable
     # that is reassigned: a struct value copied into a mut binding and then
     # replaced leaks a reference per exchange.
-    fn finish_exchange(src: ByteSource, req: ClientRequest, parsed: ResponseHead, writer: BufferedBytesWriter, streaming: Bool, deadline: Int, accept_gzip: Bool, body_sent: Bool) -> ClientResult!:
-        arm_deadline_at(src.socket, deadline, true)
+    fn finish_exchange(c: WireConn, src: ByteSource, req: ClientRequest, parsed: ResponseHead, writer: BufferedBytesWriter, streaming: Bool, deadline: Int, accept_gzip: Bool, body_sent: Bool) -> ClientResult!:
+        arm_wire_deadline_at(c, deadline, true)
         trailers: Map[String, String] := {}
         mut body := bytes.empty()
         mut body_size := 0
@@ -7332,10 +7358,10 @@ impl Client:
     # status 0 means the body should be sent: a 100 Continue arrived, or the
     # wait ran out. any other head is the final response, which arrived before
     # the body was sent. other interim responses are read and dropped.
-    fn await_continue(src: ByteSource, req: ClientRequest, deadline: Int) -> ResponseHead!:
+    fn await_continue(c: WireConn, src: ByteSource, req: ClientRequest, deadline: Int) -> ResponseHead!:
         send_body := ResponseHead(bytes.empty(), 0, 1, BodyFraming.NoBody, 0, false)
         due := earliest_due(deadline, time_mod.mono_millis() + self.expect_continue_timeout_ms)
-        arm_deadline_at(src.socket, due, true)
+        arm_wire_deadline_at(c, due, true)
         arrived := source_wait_bytes(src)
         if arrived.is_err:
             if deadline_passed(deadline):
@@ -7345,7 +7371,7 @@ impl Client:
             fail NO_RESPONSE_MESSAGE
         if (arrived!) <= 0:
             fail NO_RESPONSE_MESSAGE
-        arm_deadline_at(src.socket, deadline, true)
+        arm_wire_deadline_at(c, deadline, true)
         mut interim := 0
         while true:
             got := read_request_head(src, self.max_response_header_bytes)
@@ -7404,6 +7430,29 @@ fn arm_deadline_at(fd: Int, due: Int, read: Bool):
         tcp_set_read_deadline(fd, ms)
     else:
         tcp_set_write_deadline(fd, ms)
+
+# deadline helper for `WireConn` that tracks armed read/write state so
+# zero-deadline paths skip redundant `tcp_set_*_deadline(fd, 0)` FFI calls.
+fn arm_wire_deadline_at(c: WireConn, due: Int, read: Bool):
+    if due <= 0:
+        if read:
+            if c.has_read_deadline:
+                tcp_set_read_deadline(c.stream.fd, 0)
+                c.has_read_deadline = false
+        else:
+            if c.has_write_deadline:
+                tcp_set_write_deadline(c.stream.fd, 0)
+                c.has_write_deadline = false
+        return
+    mut ms := due - time_mod.mono_millis()
+    if ms < 1:
+        ms = 1
+    if read:
+        tcp_set_read_deadline(c.stream.fd, ms)
+        c.has_read_deadline = true
+    else:
+        tcp_set_write_deadline(c.stream.fd, ms)
+        c.has_write_deadline = true
 
 # the failure to report for `err`: the header timeout when `header_due` came
 # first and has passed, the client timeout when `deadline` has, else `err`.
@@ -9208,3 +9257,77 @@ test "redirect and direct routes strip Proxy-Authorization and multipart rejects
     assert(encode_multipart([bad_val_part], "valid-boundary").is_err)
     escaped := encode_multipart([multipart_file("a\"b", "c\\d\"e.txt", "text/plain", bytes.from_string_utf8("hi"))], "valid-boundary")!.to_string_utf8()!
     assert(escaped.contains("name=\"a\\\"b\"; filename=\"c\\\\d\\\"e.txt\""))
+
+test "fused target query scan matches RFC 9112 across all request-target forms":
+    # Origin-form with query (including a second '?' inside query) and without query
+    r1 := read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8("GET /items/42?a=1&b=x?y HTTP/1.1\r\nHost: ex\r\n\r\n")).buffered_chunked(128))!
+    assert_eq(r1.path()!, "/items/42")
+    assert_eq(r1.query()!, "a=1&b=x?y")
+    p1 := parse_request_head(bytes.from_string_utf8("GET /items/42?a=1&b=x?y HTTP/1.1\r\nHost: ex\r\n\r\n"), true)!
+    req1 := request_from_head(p1, bytes.empty())!
+    assert_eq(req1.path()!, "/items/42")
+    assert_eq(req1.query()!, "a=1&b=x?y")
+
+    # Absolute-form with path + query, empty path + query, and no query
+    abs_pq := bytes.from_string_utf8("GET http://proxy.example:8080/v1/search?q=pith&n=2 HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    r_abs1 := read_request_buffered_bytes(io.bytes_reader(abs_pq).buffered_chunked(128))!
+    assert_eq(r_abs1.path()!, "/v1/search")
+    assert_eq(r_abs1.query()!, "q=pith&n=2")
+    assert_eq(r_abs1.header("Host")!, "proxy.example:8080")
+    p_abs1 := request_from_head(parse_request_head(abs_pq, true)!, bytes.empty())!
+    assert_eq(p_abs1.path()!, "/v1/search")
+    assert_eq(p_abs1.query()!, "q=pith&n=2")
+    assert_eq(p_abs1.header("Host")!, "proxy.example:8080")
+
+    abs_q_only := bytes.from_string_utf8("GET https://api.example?flag=1 HTTP/1.1\r\nHost: ignored\r\n\r\n")
+    r_abs2 := read_request_buffered_bytes(io.bytes_reader(abs_q_only).buffered_chunked(128))!
+    assert_eq(r_abs2.path()!, "/")
+    assert_eq(r_abs2.query()!, "flag=1")
+    p_abs2 := request_from_head(parse_request_head(abs_q_only, true)!, bytes.empty())!
+    assert_eq(p_abs2.path()!, "/")
+    assert_eq(p_abs2.query()!, "flag=1")
+
+    # Empty authority before '?' must still be rejected as malformed authority
+    assert(parse_request_head(bytes.from_string_utf8("GET http://?bad HTTP/1.1\r\nHost: ex\r\n\r\n"), true).is_err)
+    assert(read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8("GET http://?bad HTTP/1.1\r\nHost: ex\r\n\r\n")).buffered_chunked(128)).is_err)
+
+    # CONNECT authority-form (rejects '?') and OPTIONS asterisk-form
+    p_conn := request_from_head(parse_request_head(bytes.from_string_utf8("CONNECT example.com:443 HTTP/1.1\r\n\r\n"), true)!, bytes.empty())!
+    assert_eq(p_conn.header("Host")!, "example.com:443")
+    assert_eq(p_conn.query()!, "")
+    assert(parse_request_head(bytes.from_string_utf8("CONNECT example.com:443?q=1 HTTP/1.1\r\n\r\n"), true).is_err)
+
+    p_opt := request_from_head(parse_request_head(bytes.from_string_utf8("OPTIONS * HTTP/1.1\r\nHost: ex\r\n\r\n"), true)!, bytes.empty())!
+    assert_eq(p_opt.path()!, "*")
+    assert_eq(p_opt.query()!, "")
+
+test "sharded put_idle probes all shards and WireConn tracks deadline flags":
+    # With max_idle_conns_per_host = 32 (2 per shard across 16 shards), a single
+    # task returning 32 idle connections must fill all 16 shards without
+    # prematurely closing connections after probing only 4 shards.
+    c := client().with_max_idle_conns_per_host(32)
+    for _ in 0..32:
+        w := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
+        c.put_idle(w)
+    assert_eq(c.idle_connections(), 32)
+    # One more beyond the per-host cap is rejected/closed, keeping total at 32.
+    extra := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
+    c.put_idle(extra)
+    assert_eq(c.idle_connections(), 32)
+    c.close_idle_connections()
+    assert_eq(c.idle_connections(), 0)
+
+    # WireConn deadline flag state machine
+    wc := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://dl:80", 0, false, false, false)
+    arm_wire_deadline_at(wc, 0, true)
+    arm_wire_deadline_at(wc, 0, false)
+    assert(not wc.has_read_deadline and not wc.has_write_deadline)
+    due := time_mod.mono_millis() + 5000
+    arm_wire_deadline_at(wc, due, true)
+    assert(wc.has_read_deadline and not wc.has_write_deadline)
+    arm_wire_deadline_at(wc, due, false)
+    assert(wc.has_read_deadline and wc.has_write_deadline)
+    arm_wire_deadline_at(wc, 0, true)
+    assert(not wc.has_read_deadline and wc.has_write_deadline)
+    arm_wire_deadline_at(wc, 0, false)
+    assert(not wc.has_read_deadline and not wc.has_write_deadline)

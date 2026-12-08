@@ -10,7 +10,8 @@
 //! such as pipe read ends never fail due to an unwanted `EVFILT_WRITE` filter
 //! and repeat waits on keep-alive sockets pay zero `kevent` syscalls.
 
-use super::registry::{dispatch_ready, Inner, Interest, READY_READ, READY_WRITE};
+use super::registry::{dispatch_ready, Inner, Interest, WakeBuf, READY_READ, READY_WRITE};
+use std::mem::MaybeUninit;
 use std::os::unix::io::RawFd;
 use std::time::Duration;
 
@@ -22,17 +23,17 @@ const WAKE_IDENT: libc::uintptr_t = 0;
 /// `tv_sec` values (over ~100_000_000 s) with `EINVAL`.
 const MAX_KEVENT_TIMEOUT_SECS: u64 = 86_400;
 
-const MAX_EVENTS: usize = 64;
+const MAX_EVENTS: usize = 128;
 
 pub(super) struct EventBuf {
-    events: [libc::kevent; MAX_EVENTS],
+    events: [MaybeUninit<libc::kevent>; MAX_EVENTS],
 }
 
 impl EventBuf {
+    #[inline]
     pub(super) fn new() -> Self {
-        // SAFETY: `libc::kevent` is a C POD struct valid to zero-initialize.
         Self {
-            events: unsafe { std::mem::zeroed() },
+            events: [const { MaybeUninit::uninit() }; MAX_EVENTS],
         }
     }
 }
@@ -149,30 +150,34 @@ impl SysPoller {
         let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
         ts.tv_sec = wait.as_secs().min(MAX_KEVENT_TIMEOUT_SECS) as _;
         ts.tv_nsec = wait.subsec_nanos() as _;
-        // SAFETY: `kq` lives for the process; `buf.events` and `ts` live on the stack.
+        // SAFETY: `kq` lives for the process; `buf.events` and `ts` live on the
+        // stack and `kevent` initializes the returned prefix `[..n]`.
         let n = unsafe {
             libc::kevent(
                 self.kq,
                 std::ptr::null(),
                 0 as _,
-                buf.events.as_mut_ptr(),
+                buf.events.as_mut_ptr().cast::<libc::kevent>(),
                 MAX_EVENTS as _,
                 &ts,
             )
         };
         // EINTR (or any transient error) reads as an empty wait.
-        n.max(0) as usize
+        (n.max(0) as usize).min(MAX_EVENTS)
     }
 
     pub(super) fn drain_events(
         &self,
+        worker_index: usize,
         buf: &EventBuf,
         count: usize,
         inner: &mut Inner,
-        to_wake: &mut Vec<usize>,
+        to_wake: &mut WakeBuf,
     ) -> bool {
         let mut notified = false;
-        for ev in buf.events.iter().take(count) {
+        for slot in buf.events.iter().take(count.min(MAX_EVENTS)) {
+            // SAFETY: `kevent` initialized the first `count` entries.
+            let ev = unsafe { slot.assume_init_ref() };
             if ev.filter == libc::EVFILT_USER && ev.ident == WAKE_IDENT {
                 notified = true;
                 continue;
@@ -186,7 +191,7 @@ impl SysPoller {
             } else if ev.filter == libc::EVFILT_WRITE {
                 ready_bits |= READY_WRITE;
             }
-            dispatch_ready(inner, fd, ready_bits, to_wake);
+            dispatch_ready(self, worker_index, inner, fd, ready_bits, to_wake);
         }
         notified
     }

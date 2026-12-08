@@ -5,8 +5,14 @@ use super::dce::{collect_live_globals_and_strings, filter_tracer_reg_body, live_
 use super::fast_paths::string_lit_addr;
 #[cfg(test)]
 pub(super) use super::inliner::is_inline_candidate;
-pub(crate) use super::inliner::LOOP_KEEP_CALLS;
+pub(crate) use super::inliner::{
+    LOOP_ALLOC_BYTES_CALLS, LOOP_ALLOC_CSTRING_CALLS, LOOP_ALLOC_LIST_CALLS, LOOP_KEEP_CALLS,
+    LOOP_PRESERVE_LIVE_CALLS, LOOP_RELEASE_BYTES_CALLS, LOOP_RELEASE_CSTRING_CALLS,
+    LOOP_RELEASE_LIST_CALLS, LOOP_RELEASE_OTHER_CALLS, LOOP_RETAIN_BYTES_CALLS,
+    LOOP_RETAIN_CSTRING_CALLS, LOOP_RETAIN_LIST_CALLS,
+};
 use super::inliner::{define_with_inlining, BuiltFunc};
+use super::post_passes::loop_hoist::HoistCallSets;
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
 use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
@@ -489,13 +495,41 @@ pub fn compile_from_ir_with_options(
         });
     }
 
-    let keep_calls: Vec<u32> = LOOP_KEEP_CALLS
-        .iter()
-        .filter_map(|name| runtime_funcs.get(*name))
-        .map(|id| id.as_u32())
-        .collect();
+    let resolve_ids = |names: &[&str]| -> Vec<u32> {
+        names
+            .iter()
+            .filter_map(|name| runtime_funcs.get(*name))
+            .map(|id| id.as_u32())
+            .collect()
+    };
+    let keep_calls = resolve_ids(LOOP_KEEP_CALLS);
+    let alloc_list = resolve_ids(LOOP_ALLOC_LIST_CALLS);
+    let alloc_bytes = resolve_ids(LOOP_ALLOC_BYTES_CALLS);
+    let alloc_cstring = resolve_ids(LOOP_ALLOC_CSTRING_CALLS);
+    let retain_list = resolve_ids(LOOP_RETAIN_LIST_CALLS);
+    let retain_bytes = resolve_ids(LOOP_RETAIN_BYTES_CALLS);
+    let retain_cstring = resolve_ids(LOOP_RETAIN_CSTRING_CALLS);
+    let release_list = resolve_ids(LOOP_RELEASE_LIST_CALLS);
+    let release_bytes = resolve_ids(LOOP_RELEASE_BYTES_CALLS);
+    let release_cstring = resolve_ids(LOOP_RELEASE_CSTRING_CALLS);
+    let release_other = resolve_ids(LOOP_RELEASE_OTHER_CALLS);
+    let preserve_live = resolve_ids(LOOP_PRESERVE_LIVE_CALLS);
+    let hoist_calls = HoistCallSets {
+        keep_calls: &keep_calls,
+        alloc_list: &alloc_list,
+        alloc_bytes: &alloc_bytes,
+        alloc_cstring: &alloc_cstring,
+        retain_list: &retain_list,
+        retain_bytes: &retain_bytes,
+        retain_cstring: &retain_cstring,
+        release_list: &release_list,
+        release_bytes: &release_bytes,
+        release_cstring: &release_cstring,
+        release_other: &release_other,
+        preserve_live: &preserve_live,
+    };
     let compiled_meta =
-        define_with_inlining(codegen, built, &keep_calls, options.inline_small_fns)?;
+        define_with_inlining(codegen, built, &hoist_calls, options.inline_small_fns)?;
     if let Some((table_id, len_id)) = overflow_traps_data {
         emit_overflow_trap_table(codegen, table_id, len_id, &compiled_meta.overflow_traps)?;
     }

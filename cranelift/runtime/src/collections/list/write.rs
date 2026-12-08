@@ -1,34 +1,13 @@
 //! List mutation entrypoints: push, insert, set, remove, clear, reverse.
 
 use super::read::strict_index_bad_handle;
+#[cfg(test)]
+use super::retain_element;
 use super::{
-    displaced_element, element_tag_from_code, release_element, release_taken_elements,
-    retain_element, take_elements_for_release, with_list_mut, with_list_mut_and_ref,
+    displaced_element, element_tag_from_code, list_magic_ok, release_element,
+    release_taken_elements, run_store_barrier, take_elements_for_release, with_list_mut,
     with_list_ref, ListImpl, ListTypeTag, PithList,
 };
-
-#[cfg(test)]
-#[inline(always)]
-unsafe fn list_push_bytes_impl(impl_ref: &mut ListImpl, elem: *const u8, elem_size: i64) {
-    crate::perf_stats!(PERF_LIST_PUSHES += 1);
-
-    // Verify element size matches
-    if impl_ref.elem_size != elem_size as usize {
-        eprintln!("pith: list element size mismatch");
-        return;
-    }
-
-    // Copy element data
-    // SAFETY: Caller guarantees `elem` points to `elem_size` readable bytes.
-    let elem_slice = unsafe { std::slice::from_raw_parts(elem, elem_size as usize) };
-
-    // The list holds one count per heap element, released again when the
-    // element leaves the list.
-    // SAFETY: Heap elements carry a valid handle for `impl_ref.type_tag`.
-    unsafe { retain_element(impl_ref.type_tag, ListImpl::read_i64_padded(elem_slice)) };
-
-    impl_ref.push(elem_slice);
-}
 
 /// Push element to end of list (internal/test helper).
 ///
@@ -42,8 +21,40 @@ pub(crate) unsafe fn pith_list_push(list: *mut PithList, elem: *const u8, elem_s
 
     // SAFETY: `list` is non-null per caller contract.
     let list_val = unsafe { *list };
-    // SAFETY: `with_list_mut` validates `list_val`; `elem` is readable for `elem_size` bytes.
-    unsafe { with_list_mut(list_val, |impl_ref| list_push_bytes_impl(impl_ref, elem, elem_size)) };
+    // SAFETY: Magic check validates `list_val.ptr` before inspecting metadata.
+    if !unsafe { list_magic_ok(list_val.ptr as *const ()) } {
+        return;
+    }
+    // SAFETY: Caller guarantees `elem` points to `elem_size` readable bytes.
+    let elem_slice = unsafe { std::slice::from_raw_parts(elem, elem_size as usize) };
+    let prep = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(list_val.ptr as *const ListImpl) };
+        if impl_ref.elem_size != elem_size as usize {
+            eprintln!("pith: list element size mismatch");
+            return;
+        }
+        (impl_ref.type_tag, impl_ref.is_shared(), impl_ref.uses_value_storage())
+    };
+    if prep.2 {
+        // SAFETY: No `&mut ListImpl` is live; value matches `prep.0`.
+        unsafe {
+            run_store_barrier(
+                prep.0,
+                ListTypeTag::Primitive,
+                prep.1,
+                false,
+                ListImpl::read_i64_padded(elem_slice),
+            );
+        }
+    } else if prep.0 != ListTypeTag::Primitive {
+        // SAFETY: No `&mut ListImpl` is live; value matches `prep.0`.
+        unsafe { retain_element(prep.0, ListImpl::read_i64_padded(elem_slice)) };
+    }
+    // SAFETY: `list_val.ptr` validated above; barrier does not free or resize `list_val`.
+    let impl_mut = unsafe { &mut *(list_val.ptr as *mut ListImpl) };
+    crate::perf_stats!(PERF_LIST_PUSHES += 1);
+    impl_mut.push(elem_slice);
 }
 
 /// Push an i64-sized value into a list using the list handle directly.
@@ -70,12 +81,19 @@ pub unsafe extern "C" fn pith_list_push_value_owned(list: PithList, value: i64) 
     unsafe { push_value_inner(list, value, true) };
 }
 
+/// Adopt `elem_tag` when the list is empty and untagged, returning the barrier
+/// metadata `(list_tag, extra_unadopted_tag, is_shared)` before releasing
+/// `&mut ListImpl` so the retain and share barrier run without aliasing UB.
 #[inline(always)]
-unsafe fn push_value_kind_impl(impl_ref: &mut ListImpl, value: i64, elem_tag: i64) {
-    crate::perf_stats!(PERF_LIST_PUSHES += 1);
-    // SAFETY: Caller passes a value matching `elem_tag`.
-    unsafe { borrowed_store_retains(impl_ref, value, elem_tag) };
-    impl_ref.push_value(value);
+fn prepare_kind_barrier(impl_ref: &mut ListImpl, elem_tag: i64) -> (ListTypeTag, ListTypeTag, bool) {
+    let tag = element_tag_from_code(elem_tag as i32);
+    let owns = impl_ref.adopt_element_tag(tag);
+    let extra = if !owns && tag != ListTypeTag::Primitive {
+        tag
+    } else {
+        ListTypeTag::Primitive
+    };
+    (impl_ref.type_tag, extra, impl_ref.is_shared())
 }
 
 /// Push a borrowed value of a named heap kind. The list adopts the kind when
@@ -86,16 +104,21 @@ unsafe fn push_value_kind_impl(impl_ref: &mut ListImpl, value: i64, elem_tag: i6
 /// * `list` must be a valid list handle.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_push_value_kind(list: PithList, value: i64, elem_tag: i64) {
-    // SAFETY: `with_list_mut` validates `list` before mutating it.
-    unsafe { with_list_mut(list, |impl_ref| push_value_kind_impl(impl_ref, value, elem_tag)) };
-}
-
-#[inline(always)]
-unsafe fn insert_value_kind_impl(impl_ref: &mut ListImpl, index: i64, value: i64, elem_tag: i64) {
-    crate::perf_stats!(PERF_LIST_INSERTS += 1);
-    // SAFETY: Caller passes a value matching `elem_tag`.
-    unsafe { borrowed_store_retains(impl_ref, value, elem_tag) };
-    impl_ref.insert_value_at(index.max(0) as usize, value);
+    // SAFETY: Magic check validates `list.ptr` before mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
+    }
+    let (tag, extra, is_shared) = {
+        // SAFETY: Magic validated above; borrow ends before `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        prepare_kind_barrier(impl_mut, elem_tag)
+    };
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `elem_tag`.
+    unsafe { run_store_barrier(tag, extra, is_shared, false, value) };
+    // SAFETY: `list.ptr` remains valid across `run_store_barrier`.
+    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+    crate::perf_stats!(PERF_LIST_PUSHES += 1);
+    impl_mut.push_value(value);
 }
 
 /// Insert a borrowed value of a named heap kind at an index.
@@ -109,34 +132,21 @@ pub unsafe extern "C" fn pith_list_insert_value_kind(
     value: i64,
     elem_tag: i64,
 ) {
-    // SAFETY: `with_list_mut` validates `list` before mutating it.
-    unsafe {
-        with_list_mut(list, |impl_ref| {
-            insert_value_kind_impl(impl_ref, index, value, elem_tag)
-        })
-    };
-}
-
-#[must_use]
-#[inline(always)]
-unsafe fn set_value_kind_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    value: i64,
-    elem_tag: i64,
-) -> Option<(ListTypeTag, i64)> {
-    crate::perf_stats!(PERF_LIST_SETS += 1);
-    let idx = index as usize;
-    if idx >= impl_ref.len() {
-        return None;
+    // SAFETY: Magic check validates `list.ptr` before mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
     }
-    // retain before dropping the count on what this displaces, so `l[i] = l[i]`
-    // cannot free the value mid-assignment.
-    // SAFETY: Caller passes a value matching `elem_tag`.
-    unsafe { borrowed_store_retains(impl_ref, value, elem_tag) };
-    let displaced = displaced_element(impl_ref, idx);
-    impl_ref.set_value(idx, value);
-    displaced.map(|raw| (impl_ref.type_tag, raw))
+    let (tag, extra, is_shared) = {
+        // SAFETY: Magic validated above; borrow ends before `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        prepare_kind_barrier(impl_mut, elem_tag)
+    };
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `elem_tag`.
+    unsafe { run_store_barrier(tag, extra, is_shared, false, value) };
+    // SAFETY: `list.ptr` remains valid across `run_store_barrier`.
+    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+    crate::perf_stats!(PERF_LIST_INSERTS += 1);
+    impl_mut.insert_value_at(index.max(0) as usize, value);
 }
 
 /// Overwrite an element with a borrowed value of a named heap kind. An index
@@ -152,62 +162,52 @@ pub unsafe extern "C" fn pith_list_set_value_kind(
     value: i64,
     elem_tag: i64,
 ) {
-    // SAFETY: `with_list_mut` validates `list`; release displaced element after borrow ends.
-    let displaced = unsafe {
-        with_list_mut(list, |impl_ref| {
-            set_value_kind_impl(impl_ref, index, value, elem_tag)
-        })
+    // SAFETY: Magic check validates `list.ptr` before mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
     }
-    .flatten();
+    let idx = index as usize;
+    let prep = {
+        // SAFETY: Magic validated above; borrow ends before `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        crate::perf_stats!(PERF_LIST_SETS += 1);
+        if idx >= impl_mut.len() {
+            return;
+        }
+        prepare_kind_barrier(impl_mut, elem_tag)
+    };
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `elem_tag`.
+    unsafe { run_store_barrier(prep.0, prep.1, prep.2, false, value) };
+    let displaced = {
+        // SAFETY: `list.ptr` remains valid across `run_store_barrier`; `idx` is still in bounds.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        let displaced = displaced_element(impl_mut, idx);
+        impl_mut.set_value(idx, value);
+        displaced.map(|raw| (impl_mut.type_tag, raw))
+    };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `list` under `tag`.
         unsafe { release_element(tag, raw) };
     }
 }
 
-/// The counts a borrowed value needs before it is stored under `elem_tag`.
-///
-/// The list takes its own count exactly as the plain store does. When it
-/// cannot own the kind (a non-empty list built for something else), the
-/// count the emitter used to add at the call site is added here instead, so
-/// the element still outlives the caller's local. That fallback is the leak
-/// this change removes everywhere else, and never a freed value.
-unsafe fn borrowed_store_retains(impl_ref: &mut ListImpl, value: i64, elem_tag: i64) {
-    let tag = element_tag_from_code(elem_tag as i32);
-    let owns = impl_ref.adopt_element_tag(tag);
-    // SAFETY: Caller passes a value matching `tag` (and `impl_ref.type_tag` if adopted).
-    unsafe { retain_element(impl_ref.type_tag, value) };
-    if !owns && tag != ListTypeTag::Primitive {
-        // SAFETY: Caller passes a value matching `tag`.
-        unsafe { retain_element(tag, value) };
-        if impl_ref
-            .cycle_flags
-            .load(std::sync::atomic::Ordering::Relaxed)
-            & crate::share::CONTAINER_SHARED_FLAG
-            != 0
-        {
-            // SAFETY: Caller passes a value matching `tag`.
-            unsafe { crate::share::share_value(value, tag) };
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn push_value_impl(impl_ref: &mut ListImpl, value: i64, takes_caller_count: bool) {
-    crate::perf_stats!(PERF_LIST_PUSHES += 1);
-    // a list of plain values owns no counts, which is the common push: the
-    // retain is a call, so it is only made for a kind that has one
-    if !takes_caller_count && impl_ref.type_tag != ListTypeTag::Primitive {
-        // SAFETY: Caller passes a value matching `impl_ref.type_tag`.
-        unsafe { retain_element(impl_ref.type_tag, value) };
-    }
-    impl_ref.push_value(value);
-}
-
 #[inline(always)]
 unsafe fn push_value_inner(list: PithList, value: i64, takes_caller_count: bool) {
-    // SAFETY: `with_list_mut` validates `list` before mutating it.
-    unsafe { with_list_mut(list, |impl_ref| push_value_impl(impl_ref, value, takes_caller_count)) };
+    // SAFETY: Magic check validates `list.ptr` before inspecting/mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
+    }
+    let (tag, is_shared) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
+        (impl_ref.type_tag, impl_ref.is_shared())
+    };
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `tag`.
+    unsafe { run_store_barrier(tag, ListTypeTag::Primitive, is_shared, takes_caller_count, value) };
+    // SAFETY: `list.ptr` remains valid across `run_store_barrier`.
+    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+    crate::perf_stats!(PERF_LIST_PUSHES += 1);
+    impl_mut.push_value(value);
 }
 
 /// Insert an element at an index, shifting the tail right. A negative
@@ -230,28 +230,22 @@ pub unsafe extern "C" fn pith_list_insert_value_owned(list: PithList, index: i64
     unsafe { insert_value_inner(list, index, value, true) };
 }
 
-#[inline(always)]
-unsafe fn insert_value_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    value: i64,
-    takes_caller_count: bool,
-) {
-    crate::perf_stats!(PERF_LIST_INSERTS += 1);
-    if !takes_caller_count {
-        // SAFETY: Caller passes a value matching `impl_ref.type_tag`.
-        unsafe { retain_element(impl_ref.type_tag, value) };
-    }
-    impl_ref.insert_value_at(index.max(0) as usize, value);
-}
-
 unsafe fn insert_value_inner(list: PithList, index: i64, value: i64, takes_caller_count: bool) {
-    // SAFETY: `with_list_mut` validates `list` before mutating it.
-    unsafe {
-        with_list_mut(list, |impl_ref| {
-            insert_value_impl(impl_ref, index, value, takes_caller_count)
-        })
+    // SAFETY: Magic check validates `list.ptr` before inspecting/mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
+    }
+    let (tag, is_shared) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
+        (impl_ref.type_tag, impl_ref.is_shared())
     };
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `tag`.
+    unsafe { run_store_barrier(tag, ListTypeTag::Primitive, is_shared, takes_caller_count, value) };
+    // SAFETY: `list.ptr` remains valid across `run_store_barrier`.
+    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+    crate::perf_stats!(PERF_LIST_INSERTS += 1);
+    impl_mut.insert_value_at(index.max(0) as usize, value);
 }
 
 /// Set element at index (value-based API, stores i64).
@@ -270,25 +264,6 @@ pub unsafe extern "C" fn pith_list_set_value_owned(list: PithList, index: i64, v
     unsafe { set_value_inner(list, index, value, true) };
 }
 
-#[must_use]
-#[inline(always)]
-unsafe fn set_scalar_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    value: i64,
-) -> Option<(ListTypeTag, i64)> {
-    if impl_ref.type_tag != ListTypeTag::Primitive {
-        // SAFETY: Preconditions forwarded from caller; reuse the active `&mut ListImpl`.
-        return unsafe { set_value_impl(impl_ref, index, value, false) };
-    }
-    crate::perf_stats!(PERF_LIST_SETS += 1);
-    let idx = index as usize;
-    if idx < impl_ref.len() {
-        impl_ref.set_value(idx, value);
-    }
-    None
-}
-
 /// Set an element the compiler knows is a scalar (an Int, Float, Bool or a
 /// plain enum tag). A list of scalars is primitive, so the word goes in as
 /// is, with nothing to retain or release: the call never frees anything or
@@ -297,58 +272,64 @@ unsafe fn set_scalar_impl(
 /// which a scalar never goes into, would still take the counting path.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_set_scalar(list: PithList, index: i64, value: i64) {
-    // SAFETY: `with_list_mut` validates `list`; release displaced element after borrow ends.
-    let displaced = unsafe { with_list_mut(list, |impl_ref| set_scalar_impl(impl_ref, index, value)) }
-        .flatten();
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `list` under `tag`.
-        unsafe { release_element(tag, raw) };
+    // SAFETY: Magic check validates `list.ptr` before inspecting/mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
     }
-}
-
-#[must_use]
-#[inline(always)]
-unsafe fn set_value_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    value: i64,
-    takes_caller_count: bool,
-) -> Option<(ListTypeTag, i64)> {
+    let is_primitive = {
+        // SAFETY: Magic validated above; short shared borrow ends before any mutation.
+        let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
+        impl_ref.type_tag == ListTypeTag::Primitive
+    };
+    if !is_primitive {
+        // SAFETY: Preconditions forwarded from caller.
+        unsafe { set_value_inner(list, index, value, false) };
+        return;
+    }
+    // SAFETY: `list.ptr` validated above and holds primitive elements (no retain/share/release).
+    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
     crate::perf_stats!(PERF_LIST_SETS += 1);
     let idx = index as usize;
-    if idx >= impl_ref.len() {
-        // an index outside the list stores nothing, so an owned value the
-        // caller handed over has nobody else to release it.
-        return if takes_caller_count {
-            Some((impl_ref.type_tag, value))
-        } else {
-            None
-        };
+    if idx < impl_mut.len() {
+        impl_mut.set_value(idx, value);
     }
-    // retain the incoming element before dropping the count on what it
-    // displaces, so `l[i] = l[i]` cannot free the value mid-assignment.
-    // an owned value is a buffer nobody else holds, so it can never be
-    // what it displaces and needs no count of its own.
-    if !takes_caller_count {
-        // SAFETY: Caller passes a value matching `impl_ref.type_tag`.
-        unsafe { retain_element(impl_ref.type_tag, value) };
-    }
-    let displaced = displaced_element(impl_ref, idx);
-    impl_ref.set_value(idx, value);
-    displaced.map(|raw| (impl_ref.type_tag, raw))
 }
 
 unsafe fn set_value_inner(list: PithList, index: i64, value: i64, takes_caller_count: bool) {
-    // SAFETY: `with_list_mut` validates `list`; release displaced element after borrow ends.
-    let displaced = unsafe {
-        with_list_mut(list, |impl_ref| {
-            set_value_impl(impl_ref, index, value, takes_caller_count)
-        })
+    // SAFETY: Magic check validates `list.ptr` before inspecting/mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
+        return;
     }
-    .flatten();
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `list` (or transferred by caller on OOB) under `tag`.
-        unsafe { release_element(tag, raw) };
+    let idx = index as usize;
+    let (tag, is_shared, in_bounds) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
+        (impl_ref.type_tag, impl_ref.is_shared(), idx < impl_ref.len())
+    };
+    crate::perf_stats!(PERF_LIST_SETS += 1);
+    if !in_bounds {
+        // an index outside the list stores nothing, so an owned value the
+        // caller handed over has nobody else to release it.
+        if takes_caller_count && tag != ListTypeTag::Primitive {
+            // SAFETY: Caller transferred ownership of `value` under `tag`.
+            unsafe { release_element(tag, value) };
+        }
+        return;
+    }
+    // retain/share the incoming element before dropping the count on what it
+    // displaces, and outside `&mut ListImpl` so cyclic writes never alias.
+    // SAFETY: No `&mut ListImpl` is live; `value` matches `tag`.
+    unsafe { run_store_barrier(tag, ListTypeTag::Primitive, is_shared, takes_caller_count, value) };
+    let displaced = {
+        // SAFETY: `list.ptr` remains valid across `run_store_barrier`; `idx` is in bounds.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        let displaced = displaced_element(impl_mut, idx);
+        impl_mut.set_value(idx, value);
+        displaced.map(|raw| (impl_mut.type_tag, raw))
+    };
+    if let Some((dtag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `list` under `dtag`.
+        unsafe { release_element(dtag, raw) };
     }
 }
 
@@ -472,39 +453,6 @@ pub unsafe extern "C" fn pith_list_set_value_kind_strict(
         pith_list_set_value_kind(list, index, value, elem_tag);
     }
 }
-#[cfg(test)]
-#[inline(always)]
-unsafe fn list_set_bytes_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-    elem: *const u8,
-    elem_size: i64,
-) -> (bool, Option<(ListTypeTag, i64)>) {
-    crate::perf_stats!(PERF_LIST_SETS += 1);
-
-    if index < 0 || index >= impl_ref.len() as i64 {
-        return (false, None);
-    }
-
-    if impl_ref.elem_size != elem_size as usize {
-        eprintln!("pith: list element size mismatch");
-        return (false, None);
-    }
-
-    // Copy new element
-    // SAFETY: Caller guarantees `elem` points to `elem_size` readable bytes.
-    let elem_slice = unsafe { std::slice::from_raw_parts(elem, elem_size as usize) };
-
-    // retain the incoming element before dropping the count on what it
-    // displaces, so `l[i] = l[i]` cannot free the value mid-assignment
-    // SAFETY: Heap elements carry a valid handle for `impl_ref.type_tag`.
-    unsafe { retain_element(impl_ref.type_tag, ListImpl::read_i64_padded(elem_slice)) };
-
-    let displaced = displaced_element(impl_ref, index as usize);
-    impl_ref.set(index as usize, elem_slice);
-    (true, displaced.map(|raw| (impl_ref.type_tag, raw)))
-}
-
 /// Set element at index (copies from elem buffer; test-only legacy helper).
 ///
 /// Returns true if successful, false if index out of bounds
@@ -518,21 +466,47 @@ pub(super) unsafe fn pith_list_set(
     if elem.is_null() {
         return false;
     }
-
-    // SAFETY: `with_list_mut` validates `list`; `elem` is readable for `elem_size` bytes.
-    let res = unsafe {
-        with_list_mut(list, |impl_ref| {
-            list_set_bytes_impl(impl_ref, index, elem, elem_size)
-        })
-    };
-    let Some((ok, displaced)) = res else {
+    // SAFETY: Magic check validates `list.ptr` before inspecting/mutating it.
+    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
         return false;
+    }
+    let prep = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
+        crate::perf_stats!(PERF_LIST_SETS += 1);
+        if index < 0 || index >= impl_ref.len() as i64 {
+            return false;
+        }
+        if impl_ref.elem_size != elem_size as usize {
+            eprintln!("pith: list element size mismatch");
+            return false;
+        }
+        (impl_ref.type_tag, impl_ref.is_shared(), impl_ref.uses_value_storage())
+    };
+    // SAFETY: Caller guarantees `elem` points to `elem_size` readable bytes.
+    let elem_slice = unsafe { std::slice::from_raw_parts(elem, elem_size as usize) };
+    let word = ListImpl::read_i64_padded(elem_slice);
+    // retain/share the incoming element before dropping the count on what it
+    // displaces, outside `&mut ListImpl` so `l[i] = l` cannot alias.
+    if prep.2 {
+        // SAFETY: No `&mut ListImpl` is live; value matches `prep.0`.
+        unsafe { run_store_barrier(prep.0, ListTypeTag::Primitive, prep.1, false, word) };
+    } else if prep.0 != ListTypeTag::Primitive {
+        // SAFETY: No `&mut ListImpl` is live; value matches `prep.0`.
+        unsafe { retain_element(prep.0, word) };
+    }
+    let displaced = {
+        // SAFETY: `list.ptr` remains valid across the barrier; `index` is still in bounds.
+        let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
+        let displaced = displaced_element(impl_mut, index as usize);
+        impl_mut.set(index as usize, elem_slice);
+        displaced.map(|raw| (impl_mut.type_tag, raw))
     };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `list` under `tag`; `&mut ListImpl` borrow has ended.
         unsafe { release_element(tag, raw) };
     }
-    ok
+    true
 }
 
 #[inline(always)]
@@ -604,85 +578,100 @@ pub(crate) unsafe fn pith_list_reverse(list: PithList) {
     unsafe { with_list_mut(list, list_reverse_impl) };
 }
 
-unsafe fn list_extend_distinct_impl(dst: &mut ListImpl, src: &ListImpl) {
-    if dst.elem_size != src.elem_size {
-        return;
-    }
-    if dst.uses_value_storage() {
-        let _ = dst.adopt_element_tag(src.type_tag);
-        let n = src.values8.len();
-        if n == 0 {
-            return;
-        }
-        crate::perf_stats!(PERF_LIST_PUSHES += n);
-        dst.values8.reserve(n);
-        // If `dst` could not adopt `src.type_tag` (e.g. non-empty untagged list),
-        // still retain and share under `src.type_tag` so copied heap elements
-        // never dangle or race (leak rather than UAF).
-        let retain_tag = if dst.type_tag != ListTypeTag::Primitive {
-            dst.type_tag
-        } else {
-            src.type_tag
-        };
-        let is_shared = dst
-            .cycle_flags
-            .load(std::sync::atomic::Ordering::Relaxed)
-            & crate::share::CONTAINER_SHARED_FLAG
-            != 0;
-        for &val in &src.values8 {
-            if retain_tag != ListTypeTag::Primitive {
-                // SAFETY: Elements in `src` match `retain_tag`.
-                unsafe { retain_element(retain_tag, val) };
-                if is_shared {
-                    // SAFETY: Elements in `src` match `retain_tag`.
-                    unsafe { crate::share::share_value(val, retain_tag) };
-                }
-            }
-            dst.values8.push(val);
-        }
-        dst.sync_value_view();
-    } else {
-        dst.elements.extend(src.elements.iter().cloned());
-    }
-}
-
-unsafe fn list_extend_same_impl(same: &mut ListImpl) {
-    if same.uses_value_storage() {
-        let n = same.values8.len();
-        if n == 0 {
-            return;
-        }
-        crate::perf_stats!(PERF_LIST_PUSHES += n);
-        same.values8.reserve(n);
-        let tag = same.type_tag;
-        for i in 0..n {
-            let val = same.values8[i];
-            if tag != ListTypeTag::Primitive {
-                // SAFETY: Elements in `same` match `same.type_tag`.
-                unsafe { retain_element(tag, val) };
-            }
-            same.share_stored(val);
-            same.values8.push(val);
-        }
-        same.sync_value_view();
-    } else {
-        let copy = same.elements.clone();
-        same.elements.extend(copy);
-    }
-}
-
 /// Append every element of `src` onto `dst`, retaining heap elements under
 /// `dst`'s element tag (and adopting `src`'s tag if `dst` is empty and
-/// untagged). Safely handles `dst == src` self-extension.
+/// untagged). Safely handles `dst == src` self-extension and cyclic graphs
+/// without aliasing `&mut ListImpl`.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_extend(dst: PithList, src: PithList) {
-    // SAFETY: `with_list_mut_and_ref` validates both handles without aliasing UB.
-    unsafe {
-        with_list_mut_and_ref(
-            dst,
-            src,
-            |d, s| list_extend_distinct_impl(d, s),
-            |same| list_extend_same_impl(same),
-        );
+    // SAFETY: Magic checks validate `dst` and `src` before dereferencing them.
+    if !unsafe { list_magic_ok(dst.ptr as *const ()) } {
+        return;
     }
+    if dst.ptr == src.ptr {
+        let (uses_vals, n, tag, is_shared) = {
+            // SAFETY: Magic validated above; short shared borrow ends before mutation.
+            let same = unsafe { &*(dst.ptr as *const ListImpl) };
+            let uses_vals = same.uses_value_storage();
+            let n = if uses_vals { same.values8.len() } else { same.elements.len() };
+            (uses_vals, n, same.type_tag, same.is_shared())
+        };
+        if n == 0 {
+            return;
+        }
+        if uses_vals {
+            crate::perf_stats!(PERF_LIST_PUSHES += n);
+            if tag != ListTypeTag::Primitive {
+                // SAFETY: Hold only `&ListImpl` (never `&mut`) across retain/share so
+                // cyclic self-references (`xs.push(xs); xs.extend(xs)`) are sound.
+                let same = unsafe { &*(dst.ptr as *const ListImpl) };
+                for &val in &same.values8 {
+                    // SAFETY: Elements in `same` match `tag`, and no `&mut ListImpl` is live.
+                    unsafe { run_store_barrier(tag, ListTypeTag::Primitive, is_shared, false, val) };
+                }
+            }
+            // SAFETY: Shared borrow ended above; no retain/share runs under `&mut`.
+            let same = unsafe { &mut *(dst.ptr as *mut ListImpl) };
+            same.values8.extend_from_within(..);
+            same.sync_value_view();
+        } else {
+            // SAFETY: Non-value byte-vec elements hold no counted handles.
+            let same = unsafe { &mut *(dst.ptr as *mut ListImpl) };
+            let copy = same.elements.clone();
+            same.elements.extend(copy);
+        }
+        return;
+    }
+
+    if !unsafe { list_magic_ok(src.ptr as *const ()) } {
+        return;
+    }
+    let (elem_size_match, uses_vals, n, src_tag) = {
+        // SAFETY: Both pointers validated above; shared borrows cannot conflict.
+        let dst_ref = unsafe { &*(dst.ptr as *const ListImpl) };
+        let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
+        let uses_vals = dst_ref.uses_value_storage();
+        let n = if uses_vals { src_ref.values8.len() } else { src_ref.elements.len() };
+        (dst_ref.elem_size == src_ref.elem_size, uses_vals, n, src_ref.type_tag)
+    };
+    if !elem_size_match || n == 0 {
+        return;
+    }
+    if !uses_vals {
+        // SAFETY: `dst` and `src` are validated, distinct, and hold raw byte vecs.
+        let dst_mut = unsafe { &mut *(dst.ptr as *mut ListImpl) };
+        let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
+        dst_mut.elements.extend(src_ref.elements.iter().cloned());
+        return;
+    }
+    // Adopt `src_tag` under a short `&mut dst` borrow that ends before retain/share.
+    let (retain_tag, is_shared) = {
+        // SAFETY: `dst` validated above; no other reference to `dst` exists here.
+        let dst_mut = unsafe { &mut *(dst.ptr as *mut ListImpl) };
+        let _ = dst_mut.adopt_element_tag(src_tag);
+        // If `dst` could not adopt `src_tag` (e.g. non-empty untagged list),
+        // still retain and share under `src_tag` so copied heap elements
+        // never dangle or race (leak rather than UAF).
+        let retain_tag = if dst_mut.type_tag != ListTypeTag::Primitive {
+            dst_mut.type_tag
+        } else {
+            src_tag
+        };
+        (retain_tag, dst_mut.is_shared())
+    };
+    crate::perf_stats!(PERF_LIST_PUSHES += n);
+    if retain_tag != ListTypeTag::Primitive {
+        // SAFETY: Only `&src` is live here (no `&mut dst`), so `src` containing `dst`
+        // (directly or transitively) cannot alias `&mut ListImpl`.
+        let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
+        for &val in &src_ref.values8 {
+            // SAFETY: Elements in `src_ref` match `retain_tag`.
+            unsafe { run_store_barrier(retain_tag, ListTypeTag::Primitive, is_shared, false, val) };
+        }
+    }
+    // SAFETY: `dst` and `src` are validated and distinct; no retain/share runs here.
+    let dst_mut = unsafe { &mut *(dst.ptr as *mut ListImpl) };
+    let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
+    dst_mut.values8.extend_from_slice(&src_ref.values8);
+    dst_mut.sync_value_view();
 }

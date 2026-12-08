@@ -230,6 +230,7 @@ pub fn compile_from_ir_with_options(
                         .declare_data(&data_name, Linkage::Local, true, false)
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
                     let mut desc = DataDescription::new();
+                    desc.set_align(8);
                     let init_val: i64 = if init_kind == "list"
                         || init_kind == "map"
                         || init_kind == "set"
@@ -337,14 +338,19 @@ pub fn compile_from_ir_with_options(
     // every function before any body compiles, since callers usually precede
     // the wrappers in the stream.
     let mut bits_aliases: HashMap<String, &'static str> = HashMap::new();
+    let mut seen_bits_names: HashSet<&str> = HashSet::new();
     for function in &functions {
+        // Match Pass 2's first-definition-wins rule if duplicate function names appear.
+        if !seen_bits_names.insert(function.name) {
+            continue;
+        }
         if let Some(op) = detect_bits_wrapper(
             &function.params,
             &function.body,
             &declared_funcs,
             &global_data,
         ) {
-            bits_aliases.entry(function.name.to_string()).or_insert(op);
+            bits_aliases.insert(function.name.to_string(), op);
         }
     }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
@@ -411,6 +417,7 @@ pub fn compile_from_ir_with_options(
             initial_body,
             function.name,
             param_names,
+            &function.param_kinds,
             &closure_opt_ctx,
             &declared_funcs,
             &global_data,

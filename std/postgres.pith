@@ -500,8 +500,12 @@ fn read_response(conn: Conn) -> QueryResult!:
                 err_msg = error_text(msg.payload)
         elif msg.mtype == 84:
             # RowDescription: field count, then a descriptor per field.
+            # reset metadata so a multi-statement simple query does not append
+            # columns from earlier result sets onto later ones.
             if plen < 2:
                 fail "postgres: truncated RowDescription message"
+            names = []
+            oids = []
             count := read_be(msg.payload, 0, 2)
             mut off := 2
             for f in 0..count:
@@ -681,6 +685,7 @@ pub fn exec_prepared(conn: Conn, name: String, params: List[String]) -> Int!:
 pub struct Pool:
     guard mu:
         mut idle: List[Conn]
+        mut closed: Bool
     host: String
     port: Int
     user: String
@@ -697,7 +702,7 @@ pub fn pool(host: String, port: Int, user: String, password: String, database: S
     slots := Channel[Bool](cap)
     for i in 0..cap:
         slots.send(true)
-    return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
+    return Pool(idle: [], closed: false, host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.
 fn clamp_open(max_open: Int) -> Int:
@@ -713,41 +718,45 @@ impl Pool:
     pub fn acquire() -> Conn!:
         self.slots.recv()
         mut reused: Conn? := none
+        mut is_closed := false
         locked self.mu:
-            n := self.idle.len()
-            if n > 0:
-                # taken out, so the pool no longer reaches it
-                last := n - 1
-                reused = self.idle[last]
-                self.idle.remove(last)
+            is_closed = self.closed
+            if not is_closed:
+                n := self.idle.len()
+                if n > 0:
+                    # taken out, so the pool no longer reaches it
+                    last := n - 1
+                    reused = self.idle[last]
+                    self.idle.remove(last)
+        if is_closed:
+            self.slots.try_send(true)
+            fail "postgres: pool is closed"
         if reused != none:
             return reused?
         fresh := connect(self.host, self.port, self.user, self.password, self.database)
         if fresh.is_err:
-            self.slots.send(true)
+            self.slots.try_send(true)
             fail fresh.err
         return fresh.ok
 
-    # return a connection for reuse, or close it if the pool is already full,
-    # then hand its slot back. the idle list is updated before the slot returns,
-    # so an acquirer woken by that slot finds the connection waiting for it and
-    # does not open a redundant one. a kept connection is not touched again
-    # once it is in the idle list, which another task may take it from.
+    # return a connection for reuse, or close it if the pool is already full or
+    # closed, then hand its slot back via non-blocking try_send so an extra or
+    # late release can never deadlock self.mu.
     pub fn release(conn: Conn):
         locked self.mu:
-            if self.idle.len() < self.max_open:
+            if not self.closed and self.idle.len() < self.max_open:
                 self.idle.push(conn)
-                self.slots.send(true)
+                self.slots.try_send(true)
                 return
         conn.close()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
     # close a checked-out connection that must not go back into rotation (it is
     # out of protocol sync after a failed statement) and hand its slot back. like
     # release it returns the slot, so a discarded connection never leaks the cap.
     pub fn discard(conn: Conn):
         conn.close()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
     # give up a checked-out connection without any network i/o: close its
     # socket and hand its slot back. a destructor uses this, since it must not
@@ -755,15 +764,14 @@ impl Pool:
     # returned, so the send never waits.
     pub fn abandon(conn: Conn):
         conn.abandon()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
-    # close every idle connection. a pool nobody closes needs no destructor of
-    # its own: when it goes, its idle list goes, and each connection in it
-    # closes its socket from its own destructor. a connection still checked out
-    # is its holder's to release, close or drop.
+    # close every idle connection and mark the pool closed so in-flight
+    # connections released afterwards are closed rather than cached.
     pub fn close():
         mut idle: List[Conn] := []
         locked self.mu:
+            self.closed = true
             idle = self.idle
             self.idle = []
         for conn in idle:
@@ -915,3 +923,68 @@ test "close records that it ran, so a second close and the drop do nothing":
 test "cstring rejects embedded null bytes":
     assert(cstring("ok").is_ok)
     assert(cstring("bad" + chr(0) + "user").is_err)
+
+test "postgres resets RowDescription metadata across multi-statement results and closes pools cleanly":
+    # Build two consecutive RowDescription ('T') + DataRow ('D') + ReadyForQuery ('Z')
+    wire := bytes.buffer()
+    defer wire.free()
+    # Statement 1: 1 column "first" (int4 oid 23), row value "10"
+    rd1 := bytes.buffer()
+    defer rd1.free()
+    rd1.write(be16(1))!
+    rd1.write_string_utf8("first")!
+    rd1.write_byte(0)!
+    rd1.write(be32(0))!
+    rd1.write(be16(1))!
+    rd1.write(be32(23))!
+    rd1.write(be16(4))!
+    rd1.write(be32(0))!
+    rd1.write(be16(0))!
+    rd1_b := rd1.bytes()
+    wire.write_byte(84)!
+    wire.write(be32(bytes.len(rd1_b) + 4))!
+    wire.write(rd1_b)!
+
+    # Statement 2: 1 column "second" (text oid 25), row value "hello"
+    rd2 := bytes.buffer()
+    defer rd2.free()
+    rd2.write(be16(1))!
+    rd2.write_string_utf8("second")!
+    rd2.write_byte(0)!
+    rd2.write(be32(0))!
+    rd2.write(be16(1))!
+    rd2.write(be32(25))!
+    rd2.write(be16(0))!
+    rd2.write(be32(0))!
+    rd2.write(be16(0))!
+    rd2_b := rd2.bytes()
+    wire.write_byte(84)!
+    wire.write(be32(bytes.len(rd2_b) + 4))!
+    wire.write(rd2_b)!
+
+    dr2 := bytes.buffer()
+    defer dr2.free()
+    dr2.write(be16(1))!
+    dr2.write(be32(5))!
+    dr2.write_string_utf8("hello")!
+    dr2_b := dr2.bytes()
+    wire.write_byte(68)!
+    wire.write(be32(bytes.len(dr2_b) + 4))!
+    wire.write(dr2_b)!
+
+    # ReadyForQuery ('Z', len=5, 'I')
+    wire.write_byte(90)!
+    wire.write(be32(5))!
+    wire.write_byte(73)!
+
+    conn := Conn(fd: -1, buf: wire.bytes(), pos: 0, session: none, closed: true)
+    res := read_response(conn)!
+    assert_eq(res.rows.len(), 1)
+    assert_eq(res.rows[0].text("second"), "hello")
+
+    p := pool("127.0.0.1", 1, "u", "p", "d", 1)
+    p.close()
+    assert(p.acquire().is_err)
+    p.release(Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, closed: false))
+    locked p.mu:
+        assert_eq(p.idle.len(), 0)

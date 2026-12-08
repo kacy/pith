@@ -413,10 +413,13 @@ fn render_console_field(field: Field) -> String:
         return console_plain(field.string_value)
     if field.key == "":
         return ""
+    mut key := field.key
+    if needs_console_quotes(key) or key.index_of("=") >= 0:
+        key = "\"" + console_escape(key) + "\""
     mut value := field_value_text(field)
     if field.kind == "string" and needs_console_quotes(value):
         value = "\"" + console_escape(value) + "\""
-    return field.key + "=" + value
+    return key + "=" + value
 
 fn render_console_fields(fields: List[Field]) -> String:
     mut parts: List[String] := []
@@ -438,7 +441,11 @@ fn json_field_value(field: Field) -> String:
     if field.kind == "int":
         return field.int_value.to_string()
     if field.kind == "float":
-        return field.float_value.to_string()
+        f := field.float_value
+        # RFC 8259 forbids NaN and +/-Infinity in JSON numbers.
+        if f != f or (f - f) != 0.0:
+            return "null"
+        return f.to_string()
     if field.kind == "bool":
         return field.bool_value.to_string()
     return "\"" + json_escape(field.string_value) + "\""
@@ -666,3 +673,15 @@ test "structured logger filters by local minimum level":
     assert(text.contains("visible"))
     assert(text.contains("\"" + "error" + "\"" + ":" + "\"" + "boom" + "\""))
     remove_file(path)
+
+test "logger escapes console field keys and serializes non-finite JSON floats as null":
+    bad_key := render_console_field(Field("k=1\ninjected", "string", "v", 0, 0.0, false))
+    assert(not bad_key.contains("\n"))
+    assert(bad_key.starts_with("\"k=1\\ninjected\"="))
+    nan_val := float_from_bits(9221120237041090560)
+    inf_val := float_from_bits(9218868437227405312)
+    ninf_val := float_from_bits(0 - 4503599627370496)
+    assert_eq(json_field_value(Field("x", "float", "", 0, nan_val, false)), "null")
+    assert_eq(json_field_value(Field("x", "float", "", 0, inf_val, false)), "null")
+    assert_eq(json_field_value(Field("x", "float", "", 0, ninf_val, false)), "null")
+    assert_eq(json_field_value(Field("x", "float", "", 0, 1.5, false)), "1.5")

@@ -7,7 +7,6 @@ import std.json as json
 import std.toml as toml
 import std.fs as fs
 import std.os.path as path
-import std.text.scanner as scanner
 
 ## config values flattened by dotted key.
 pub struct Config:
@@ -16,10 +15,6 @@ pub struct Config:
 ## error returned when config loading or required lookup fails.
 pub struct ConfigError:
     pub message: String
-
-struct ConfigStringScan:
-    value: String
-    position: Int
 
 # maximum nesting depth for the recursive flatteners. deep enough for any real
 # config, shallow enough that a hostile deeply-nested document can't overflow
@@ -44,50 +39,6 @@ fn config_set_scalar(out: Map[String, String], key: String, value: String):
     if key != "":
         out.insert(key, value)
 
-fn config_strip_comment(line: String) -> String:
-    mut in_string := false
-    for i in 0..line.len():
-        c := line[i]
-        if c == "\"":
-            in_string = not in_string
-        if c == "#" and not in_string:
-            return line.substring(0, i)
-    return line
-
-fn config_unquote(value: String) -> String:
-    if value.len() >= 2 and value[0] == "\"" and value[value.len() - 1] == "\"":
-        return value.substring(1, value.len() - 1)
-    return value
-
-fn config_store_toml_scalar(out: Map[String, String], key: String, raw_value: String):
-    value := raw_value.trim()
-    if value == "" or value.starts_with("["):
-        return
-    config_set_scalar(out, key, config_unquote(value))
-
-fn config_flatten_toml_text(out: Map[String, String], text: String):
-    mut section := ""
-    mut cur := scanner.new(text)
-    while not scanner.done(cur):
-        raw_line := scanner.take_line(cur)
-        cur = raw_line.cursor
-        line := config_strip_comment(raw_line.slice.text).trim()
-        if line == "":
-            continue
-        if line.starts_with("[") and line.ends_with("]"):
-            section = line.substring(1, line.len() - 1).trim()
-            continue
-        parts := line.split("=")
-        if parts.len() < 2:
-            continue
-        key := parts[0].trim()
-        mut raw_value := parts[1]
-        mut i := 2
-        while i < parts.len():
-            raw_value = raw_value + "=" + parts[i]
-            i += 1
-        config_store_toml_scalar(out, config_join_key(section, key), raw_value)
-
 fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: Int, depth: Int):
     if depth > CONFIG_MAX_DEPTH:
         return
@@ -105,119 +56,6 @@ fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: I
             config_set_scalar(out, child_key, toml.get_float(handle, key).to_string())
         elif kind == "bool":
             config_set_scalar(out, child_key, toml.get_bool(handle, key).to_string())
-
-fn config_json_skip_ws(input: String, position: Int) -> Int:
-    mut pos := position
-    while pos < input.len() and (input[pos] == " " or input[pos] == "\t" or input[pos] == "\n" or input[pos] == "\r"):
-        pos += 1
-    return pos
-
-fn config_json_read_string(input: String, position: Int) -> ConfigStringScan:
-    mut pos := position
-    if pos >= input.len() or input[pos] != "\"":
-        return ConfigStringScan("", pos)
-    # collect the pieces and join once at the end: appending each character
-    # to the result string recopied everything accumulated so far, which
-    # made reading a long string value quadratic in its length.
-    mut parts: List[String] := []
-    pos += 1
-    while pos < input.len():
-        if input[pos] == "\\":
-            if pos + 1 < input.len():
-                parts.push(input[pos + 1])
-                pos = pos + 2
-                continue
-        if input[pos] == "\"":
-            return ConfigStringScan(parts.join(""), pos + 1)
-        parts.push(input[pos])
-        pos += 1
-    return ConfigStringScan(parts.join(""), pos)
-
-fn config_json_starts_at(input: String, position: Int, text: String) -> Bool:
-    if position + text.len() > input.len():
-        return false
-    for i in 0..text.len():
-        if input[position + i] != text[i]:
-            return false
-    return true
-
-fn config_json_is_number_char(c: String) -> Bool:
-    if c >= "0" and c <= "9":
-        return true
-    return c == "-" or c == "+" or c == "." or c == "e" or c == "E"
-
-fn config_json_skip_array(input: String, position: Int) -> Int:
-    mut pos := position
-    mut depth := 0
-    while pos < input.len():
-        if input[pos] == "\"":
-            scan := config_json_read_string(input, pos)
-            pos = scan.position
-            continue
-        if input[pos] == "[":
-            depth += 1
-        elif input[pos] == "]":
-            depth -= 1
-            if depth <= 0:
-                return pos + 1
-        pos += 1
-    return pos
-
-fn config_json_flatten_value(input: String, position: Int, key: String, out: Map[String, String], depth: Int) -> Int:
-    mut pos := config_json_skip_ws(input, position)
-    if pos >= input.len():
-        return pos
-    if input[pos] == chr(123):
-        return config_json_flatten_object(input, pos, key, out, depth)
-    if input[pos] == "[":
-        return config_json_skip_array(input, pos)
-    if input[pos] == "\"":
-        scan := config_json_read_string(input, pos)
-        config_set_scalar(out, key, scan.value)
-        return scan.position
-    if config_json_starts_at(input, pos, "true"):
-        config_set_scalar(out, key, "true")
-        return pos + 4
-    if config_json_starts_at(input, pos, "false"):
-        config_set_scalar(out, key, "false")
-        return pos + 5
-    if config_json_starts_at(input, pos, "null"):
-        return pos + 4
-    start := pos
-    while pos < input.len() and config_json_is_number_char(input[pos]):
-        pos += 1
-    if pos > start:
-        config_set_scalar(out, key, input.substring(start, pos))
-    return pos
-
-fn config_json_flatten_object(input: String, position: Int, prefix: String, out: Map[String, String], depth: Int) -> Int:
-    # over-deep nesting bails out cleanly instead of recursing into a stack
-    # overflow. returning the end position stops the caller's scan.
-    if depth > CONFIG_MAX_DEPTH:
-        return input.len()
-    mut pos := config_json_skip_ws(input, position)
-    if pos >= input.len() or input[pos] != chr(123):
-        return pos
-    pos += 1
-    while pos < input.len():
-        pos = config_json_skip_ws(input, pos)
-        if pos >= input.len():
-            return pos
-        if input[pos] == chr(125):
-            return pos + 1
-        key_scan := config_json_read_string(input, pos)
-        key := key_scan.value
-        pos = config_json_skip_ws(input, key_scan.position)
-        if pos < input.len() and input[pos] == ":":
-            pos += 1
-        pos = config_json_flatten_value(input, pos, config_join_key(prefix, key), out, depth + 1)
-        pos = config_json_skip_ws(input, pos)
-        if pos < input.len() and input[pos] == ",":
-            pos += 1
-            continue
-        if pos < input.len() and input[pos] == chr(125):
-            return pos + 1
-    return pos
 
 fn config_flatten_json_object(out: Map[String, String], prefix: String, handle: Int, depth: Int):
     if depth > CONFIG_MAX_DEPTH:
@@ -268,16 +106,13 @@ pub fn dotted_key(prefix: String, key: String) -> String:
 
 ## parse toml text into a config.
 pub fn from_toml(text: String) -> Config!ConfigError:
-    # the parse is only here to reject malformed input — the values come from
-    # config_flatten_toml_text below, which scans the text directly. so the
-    # whole node tree is dead the moment we have checked it.
     scope := toml.open_scope()
     defer toml.close_scope(scope)
     root := toml.parse(text)
     if root < 0 or toml.type_of(root) != "table":
         fail config_fail("could not parse config")
     mut values: Map[String, String] := {}
-    config_flatten_toml_text(values, text)
+    config_flatten_toml_table(values, "", root, 0)
     return Config(values)
 
 ## read and parse a toml config file.
@@ -291,15 +126,13 @@ pub fn from_toml_file(file_path: String) -> Config!ConfigError:
 
 ## parse json text into a config.
 pub fn from_json(text: String) -> Config!ConfigError:
-    # same as from_toml: the parse validates, config_json_flatten_object scans
-    # the text, and the node tree is dead once the check passes.
     scope := json.open_scope()
     defer json.close_scope(scope)
     root := json.parse(text)
     if root < 0 or json.type_of(root) != "object":
         fail config_fail("could not parse config")
     mut values: Map[String, String] := {}
-    config_json_flatten_object(text, 0, "", values, 0)
+    config_flatten_json_object(values, "", root, 0)
     return Config(values)
 
 ## read and parse a json config file.
@@ -608,3 +441,20 @@ struct ConfigNestedServer:
     pub host: String
     pub port: Int
     pub tls: Bool
+
+test "config from_toml and from_json flatten parsed ASTs without scanner differentials":
+    q := "\""
+    nl := "\n"
+    lb := chr(123)
+    rb := chr(125)
+    # TOML string containing '#' must not be truncated as a comment, and invalid multiline string is rejected
+    t_cfg := from_toml("color = " + q + "#ff00aa" + q + nl + "[db]" + nl + "port = 5432" + nl)!
+    assert_eq(get_string(t_cfg, "color"), "#ff00aa")
+    assert_eq(get_int_or(t_cfg, "db.port", 0), 5432)
+    assert(from_toml("a = " + q + "x" + nl + "[sec]" + nl + "k = 1" + q + nl).is_err)
+
+    # JSON escapes and sibling keys after nested objects must all survive accurately
+    j_doc := lb + q + "a" + q + ":" + lb + q + "k" + q + ":" + q + "line1\\nline2" + q + rb + "," + q + "sibling" + q + ":" + q + "kept" + q + rb
+    j_cfg := from_json(j_doc)!
+    assert_eq(get_string(j_cfg, "a.k"), "line1\nline2")
+    assert_eq(get_string(j_cfg, "sibling"), "kept")

@@ -86,6 +86,7 @@ fn strip_toml_comment(raw: &str) -> &str {
 fn is_safe_package_root(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
+        || path.starts_with('-')
         || path.ends_with('/')
         || path.contains("//")
         || path.contains('\\')

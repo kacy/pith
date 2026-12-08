@@ -582,12 +582,35 @@ fn pr_verify_dep_against_locked(dep_alias: String, spec: DependencySpec, base_di
             fail "--frozen: url dependency '" + dep_alias + "' hash in pith.toml differs from pith.lock"
     return true
 
+# Compute the set of locked package IDs reachable from `[root]` dependencies.
+fn pr_reachable_package_ids(lock: Lockfile, pkg_by_id: Map[String, LockedPackage]) -> Map[String, Bool]:
+    mut reachable: Map[String, Bool] := {}
+    mut queue: List[String] := []
+    for dep_alias in lock.root_deps.keys():
+        tid := lock.root_deps[dep_alias]
+        if not reachable.contains_key(tid):
+            reachable.insert(tid, true)
+            queue.push(tid)
+    mut qi := 0
+    while qi < queue.len():
+        cur_id := queue[qi]
+        qi += 1
+        if not pkg_by_id.contains_key(cur_id):
+            continue
+        cur_pkg := pkg_by_id[cur_id]
+        for dep_alias in cur_pkg.deps.keys():
+            tid := cur_pkg.deps[dep_alias]
+            if not reachable.contains_key(tid):
+                reachable.insert(tid, true)
+                queue.push(tid)
+    return reachable
+
 # Compute the set of locked package IDs that are permitted to use local or
 # loopback sources: direct dependencies of the root package, targets of root
-# `[overrides]`, and transitive dependencies reachable solely through local
-# `path` packages. Remote (`git`/`url`) packages never grant local trust to
-# their transitive dependencies.
-fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], lock: Lockfile, pkg_by_id: Map[String, LockedPackage]) -> Map[String, Bool]:
+# `[overrides]` on reachable packages, and transitive dependencies reachable
+# solely through local `path` packages. Remote (`git`/`url`) packages never
+# grant local trust to their transitive dependencies.
+fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], lock: Lockfile, pkg_by_id: Map[String, LockedPackage], reachable: Map[String, Bool]) -> Map[String, Bool]:
     mut trusted: Map[String, Bool] := {}
     mut queue: List[String] := []
     for dep_alias in lock.root_deps.keys():
@@ -596,6 +619,8 @@ fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], 
             trusted.insert(tid, true)
             queue.push(tid)
     for pkg in lock.packages:
+        if not reachable.contains_key(pkg.id):
+            continue
         for dep_alias in pkg.deps.keys():
             if overrides_by_name.contains_key(dep_alias):
                 tid := pkg.deps[dep_alias]
@@ -675,8 +700,13 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
         if not declared.contains_key(locked_name):
             fail "--frozen: dependency '" + locked_name + "' in pith.lock was removed from pith.toml"
 
-    # Verify remote trust boundaries and all transitive edges exist and respect [overrides]
-    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id)
+    # Verify every locked package is reachable from [root], remote trust
+    # boundaries hold, and all transitive edges exist and respect [overrides].
+    reachable := pr_reachable_package_ids(lock, pkg_by_id)
+    for pkg in lock.packages:
+        if not reachable.contains_key(pkg.id):
+            fail "--frozen: unreachable orphan package '" + pkg.id + "' in pith.lock"
+    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id, reachable)
     for pkg in lock.packages:
         pr_verify_locked_trust_boundary(pkg, local_trusted.contains_key(pkg.id))!
         pkg_dir := pm_resolve_locked_package_dir(norm_root, pkg)
@@ -739,20 +769,66 @@ pub fn pr_verify_frozen(root_dir: String, offline: Bool, pith_version: String) -
 ## Returns the number of locked packages verified/fetched.
 pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
     norm_root := pm_normalize_path(root_dir)
+    root_abs := pm_abs_path(norm_root)
     lock_path := pm_join_path(norm_root, "pith.lock")
     if not file_exists(lock_path):
         fail "pith.lock not found; run 'pith package lock' first"
     lock := pm_read_lockfile(lock_path)!
     mut overrides_by_name: Map[String, DependencySpec] := {}
+    mut root_deps_by_name: Map[String, DependencySpec] := {}
     manifest_path := pm_join_path(norm_root, "pith.toml")
-    if file_exists(manifest_path):
+    has_manifest := file_exists(manifest_path)
+    if has_manifest:
         root_manifest := pm_read_manifest(manifest_path)!
         for ov in root_manifest.overrides:
+            pm_validate_dep_spec(ov)!
             overrides_by_name.insert(ov.name, ov)
+        for dep in root_manifest.deps:
+            pm_validate_dep_spec(dep)!
+            root_deps_by_name.insert(dep.name, dep)
     mut pkg_by_id: Map[String, LockedPackage] := {}
     for pkg in lock.packages:
         pkg_by_id.insert(pkg.id, pkg)
-    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id)
+    mut reachable: Map[String, Bool] := {}
+    if lock.lock_version == 1:
+        reachable = pr_reachable_package_ids(lock, pkg_by_id)
+        for pkg in lock.packages:
+            if not reachable.contains_key(pkg.id):
+                fail "unreachable orphan package '" + pkg.id + "' in pith.lock; run 'pith package lock'"
+    else:
+        for pkg in lock.packages:
+            reachable.insert(pkg.id, true)
+    # Only grant local trust to locked entries whose direct root or override
+    # relationship actually agrees with pith.toml (when present).
+    mut verified_root_deps: Map[String, String] := {}
+    for dep_alias in lock.root_deps.keys():
+        tid := lock.root_deps[dep_alias]
+        if not has_manifest:
+            continue
+        if root_deps_by_name.contains_key(dep_alias) and pkg_by_id.contains_key(tid):
+            applied := pr_apply_override(root_deps_by_name[dep_alias], norm_root, norm_root, overrides_by_name)
+            chk := pr_verify_dep_against_locked(dep_alias, applied.0, applied.1, root_abs, pkg_by_id[tid])
+            if not chk.is_err:
+                verified_root_deps.insert(dep_alias, tid)
+    mut verified_overrides: Map[String, DependencySpec] := {}
+    for ov_name in overrides_by_name.keys():
+        ov := overrides_by_name[ov_name]
+        mut all_match := true
+        for pkg in lock.packages:
+            if not reachable.contains_key(pkg.id):
+                continue
+            if pkg.deps.contains_key(ov_name):
+                tid := pkg.deps[ov_name]
+                if not pkg_by_id.contains_key(tid):
+                    all_match = false
+                else:
+                    chk := pr_verify_dep_against_locked(ov_name, ov, norm_root, root_abs, pkg_by_id[tid])
+                    if chk.is_err:
+                        all_match = false
+        if all_match:
+            verified_overrides.insert(ov_name, ov)
+    trust_lock := Lockfile(lock.lock_version, verified_root_deps, lock.packages)
+    local_trusted := pr_compute_local_trusted_ids(verified_overrides, trust_lock, pkg_by_id, reachable)
     mut count := 0
     for pkg in lock.packages:
         allow_local := local_trusted.contains_key(pkg.id)

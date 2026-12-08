@@ -18,7 +18,7 @@ use super::ir::{
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{keeps_nonneg, nonneg_vars, LENGTH_CALLS};
 use super::passes::scans::{
-    scan_float_vars, scan_known_closures, scan_unpackable_opt_regs, RegKinds,
+    scan_float_vars, scan_known_closures, scan_string_vars, scan_unpackable_opt_regs, RegKinds,
 };
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
@@ -195,16 +195,37 @@ pub(super) fn compile_ir_function_with_loc(
         builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));
     }
 
+    let mut entry_kinds = RegKinds::default();
     for (i, name) in param_names.iter().enumerate() {
         if i < block_params.len() {
             let var = builder.declare_var(types::I64);
             builder.def_var(var, block_params[i]);
             named_vars.insert(name.clone(), var);
             regs.insert(i, block_params[i]);
+            if let Some(kind) = param_kinds.get(i).map(String::as_str) {
+                entry_kinds.set(i, kind);
+            }
+        }
+    }
+
+    // Pre-declare every local variable written by any `store` in the function
+    // so loads in blocks that precede their dominating `store` in IR text order
+    // (or in unreachable labeled blocks) always resolve cleanly.
+    let mut zero_init: Option<Value> = None;
+    for parts in &tokenized {
+        if parts.len() >= 3 && parts[0] == "store" {
+            let name = parts[1];
+            if !mctx.global_data.contains_key(name) && !named_vars.contains_key(name) {
+                let var = builder.declare_var(types::I64);
+                let z = *zero_init.get_or_insert_with(|| builder.ins().iconst(types::I64, 0));
+                builder.def_var(var, z);
+                named_vars.insert(name.to_string(), var);
+            }
         }
     }
 
     let float_vars = scan_float_vars(param_names, param_kinds, &tokenized);
+    let string_vars = scan_string_vars(param_names, param_kinds, &tokenized, mctx.string_global_names);
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
     let inline_opt_regs = if mctx.fast_paths {
         scan_unpackable_opt_regs(&tokenized)
@@ -239,8 +260,8 @@ pub(super) fn compile_ir_function_with_loc(
         data_gv_cache,
         preempt_flag_gv: None,
         regs,
-        kinds: RegKinds::default(),
-        string_vars: HashSet::new(),
+        kinds: entry_kinds,
+        string_vars,
         float_vars,
         literal_values: HashSet::new(),
         named_vars,

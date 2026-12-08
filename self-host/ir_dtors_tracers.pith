@@ -219,6 +219,43 @@ pub fn ir_emit_tuple_cascade_helpers():
         ir_emit_tuple_cascade_helper(sig, false)
     for sig in ir_tuple_stack_cascade_sigs:
         ir_emit_tuple_cascade_helper(sig, true)
+        ir_emit_tuple_stack_cascade_tracer(sig)
+
+# tracer twin for `__tuple_stack_cascade_<sig>` so cycle collection and
+# `pith_share` traverse structs/containers stored inside Result boxes.
+fn ir_emit_tuple_stack_cascade_tracer(sig: String):
+    ok_kind := ir_tuple_dtor_code_kind(sig[0])
+    err_kind := ir_tuple_dtor_code_kind(sig.substring(1, 2))
+    if not ir_trace_kind_enabled(ok_kind) and not ir_trace_kind_enabled(err_kind):
+        return
+    pr := ir_emit_rc_walk_header(ir_tuple_stack_cascade_helper_name(sig) + "_trace")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    live_r := ir_reg()
+    ir_emit("neq {live_r} {pr} {zero_r}")
+    live_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {live_r} {live_l} {done_l}")
+    ir_emit_label(live_l)
+    flag_r := ir_reg()
+    ir_emit("field {flag_r} {pr} 0 bool is_ok")
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {flag_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    if ir_trace_kind_enabled(ok_kind):
+        ok_r := ir_reg()
+        ir_emit("field {ok_r} {pr} 8 unknown ok")
+        ir_rc_visit_reg(ok_r, ok_kind)
+    ir_emit("jmp " + done_l)
+    ir_emit_label(err_l)
+    if ir_trace_kind_enabled(err_kind):
+        err_r := ir_reg()
+        ir_emit("field {err_r} {pr} 16 unknown err")
+        ir_rc_visit_reg(err_r, err_kind)
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    ir_emit_zero_ret_endfunc()
 
 # a stack box (`tuple_stack`) is part of its function's frame: its helper drops
 # the payload the same way and leaves the shell where it is.
@@ -523,7 +560,8 @@ fn ir_emit_attach_dtor(struct_r: Int, raw_name: String):
 
 # --- module-level destructor, tracer, and enum-eq emitters -----------------
 
-## emit `__opt_dtor_tuple` when this module builds optional shells over tuples.
+## emit `__opt_dtor_tuple` and its tracer twin `__opt_trace_tuple` when this
+## module builds optional shells over tuples/optionals/results.
 pub fn ir_emit_optional_tuple_walks():
     if ir_optional_tuple_dtor_needed == false:
         return
@@ -540,6 +578,21 @@ pub fn ir_emit_optional_tuple_walks():
     ir_emit_label(live_l)
     ir_rc_release_reg(payload_r, "tuple")
     ir_emit_label(done_l)
+    ir_emit_zero_ret_endfunc()
+
+    tpr := ir_emit_rc_walk_header(ir_local_sym("__opt_trace_tuple"))
+    tz_r := ir_reg()
+    ir_emit("iconst {tz_r} 0")
+    tp_r := ir_reg()
+    ir_emit("field {tp_r} {tpr} 8 unknown value")
+    tlive_r := ir_reg()
+    ir_emit("neq {tlive_r} {tp_r} {tz_r}")
+    tlive_l := ir_label()
+    tdone_l := ir_label()
+    ir_emit("brif {tlive_r} {tlive_l} {tdone_l}")
+    ir_emit_label(tlive_l)
+    ir_rc_visit_reg(tp_r, "tuple")
+    ir_emit_label(tdone_l)
     ir_emit_zero_ret_endfunc()
 
 ## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`).
@@ -890,6 +943,13 @@ pub fn ir_emit_cc_register_tracers():
     opt_kinds := ["struct", "list", "map", "set", "closure"]
     for k in opt_kinds:
         ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_" + k), ir_local_sym("__opt_trace_" + k))
+    if ir_optional_tuple_dtor_needed:
+        ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_tuple"), ir_local_sym("__opt_trace_tuple"))
+    for sig in ir_tuple_stack_cascade_sigs:
+        ok_k := ir_tuple_dtor_code_kind(sig[0])
+        err_k := ir_tuple_dtor_code_kind(sig.substring(1, 2))
+        if ir_trace_kind_enabled(ok_k) or ir_trace_kind_enabled(err_k):
+            ir_emit_cc_register_pair(ir_tuple_stack_cascade_helper_name(sig), ir_tuple_stack_cascade_helper_name(sig) + "_trace")
     for sname in ir_struct_names.keys().sort():
         if sname.index_of("[") >= 0:
             continue

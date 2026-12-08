@@ -172,7 +172,8 @@ pub fn enter():
 ## `defer`, so a handler that fails still releases its count.
 pub fn leave():
     locked mu:
-        inflight_count -= 1
+        if inflight_count > 0:
+            inflight_count -= 1
 
 ## how many units of work are in flight right now.
 pub fn inflight() -> Int:
@@ -331,10 +332,14 @@ pub fn on_signals() -> Int!:
 # park until a shutdown signal arrives, then request the drain. a negative
 # return means nothing is armed, which `on_signals` has already ruled out.
 fn await_signal() -> Int:
-    sig := signal.wait_forever()
-    if sig > 0:
-        request()
-    return sig
+    while true:
+        sig := signal.wait_forever()
+        if sig < 0:
+            return sig
+        if sig == signal.SIGTERM or sig == signal.SIGINT or sig == signal.SIGHUP:
+            request()
+            return sig
+    return -1
 
 ## clear all shutdown state: the flag, the listener registry, the in-flight
 ## count, and the pending flushes. for tests and for a process that restarts its
@@ -521,3 +526,14 @@ test "the drain deadline defaults, is settable, and rejects nonsense":
     assert_eq(drain_deadline(), 2500)
     reset()
     assert_eq(drain_deadline(), DEFAULT_DRAIN_MS)
+
+test "leave never drives inflight count negative":
+    reset()
+    leave()
+    leave()
+    assert_eq(inflight(), 0)
+    enter()
+    assert_eq(inflight(), 1)
+    leave()
+    leave()
+    assert_eq(inflight(), 0)

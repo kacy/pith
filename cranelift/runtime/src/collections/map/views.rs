@@ -287,16 +287,17 @@ fn map_copy_impl(impl_ref: &MapImpl) -> i64 {
         cycle_flags: std::sync::atomic::AtomicU8::new(0),
     };
     if cloned.val_is_heap() {
+        let tag = cloned.val_tag;
         if let Some(fast) = &cloned.int_values8 {
             for &raw in fast.values() {
                 // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
-                unsafe { cloned.retain_value(raw) };
+                unsafe { crate::collections::list::retain_element(tag, raw) };
             }
         } else {
             for v in cloned.data.values() {
                 if let Some(raw) = v.word() {
                     // SAFETY: Cloned map carries `impl_ref.val_tag` and takes its own count per value.
-                    unsafe { cloned.retain_value(raw) };
+                    unsafe { crate::collections::list::retain_element(tag, raw) };
                 }
             }
         }

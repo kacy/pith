@@ -87,7 +87,7 @@ pub unsafe extern "C" fn pith_os_home_dir() -> *const i8 {
 #[no_mangle]
 pub unsafe extern "C" fn pith_os_set_env(name: *const i8, value: *const i8) -> i64 {
     // SAFETY: Caller guarantees `name` and `value` are null or valid null-terminated C strings.
-    i64::from(unsafe { with_cstr_str2(name, value, crate::env_overlay::set) }.is_some())
+    i64::from(unsafe { with_cstr_str2(name, value, crate::env_overlay::set) }.unwrap_or(false))
 }
 
 /// Remove an environment variable as the program sees it.
@@ -101,5 +101,5 @@ pub unsafe extern "C" fn pith_os_set_env(name: *const i8, value: *const i8) -> i
 #[no_mangle]
 pub unsafe extern "C" fn pith_os_unset_env(name: *const i8) -> i64 {
     // SAFETY: Caller guarantees `name` is null or a valid null-terminated C string.
-    i64::from(unsafe { with_cstr_str(name, crate::env_overlay::unset) }.is_some())
+    i64::from(unsafe { with_cstr_str(name, crate::env_overlay::unset) }.unwrap_or(false))
 }

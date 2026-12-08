@@ -330,13 +330,32 @@ pub fn add(left: Decimal, right: Decimal) -> Decimal:
 pub fn sub(left: Decimal, right: Decimal) -> Decimal:
     return add(left, negate(right))
 
+# the product, exactly, failing if the exact result cannot fit within
+# DECIMAL_MAX_SCALE even after trimming trailing fractional zeros.
+pub fn mul_checked(left: Decimal, right: Decimal) -> Decimal!:
+    if left.scale < 0 or right.scale < 0:
+        fail "decimal: negative scale in multiplication"
+    product := bigint.mul(left.unscaled, right.unscaled)
+    if left.scale <= DECIMAL_MAX_SCALE - right.scale:
+        return Decimal(unscaled: product, scale: left.scale + right.scale)
+    if bigint.is_zero(product):
+        return Decimal(unscaled: bigint.zero(), scale: DECIMAL_MAX_SCALE)
+    excess := (left.scale - DECIMAL_MAX_SCALE) + right.scale
+    if bigint.trailing_zeros(product) >= excess:
+        return Decimal(
+            unscaled: bigint.mul_pow10(product, 0 - excess),
+            scale: DECIMAL_MAX_SCALE)
+    fail "decimal: product scale exceeds the maximum of {DECIMAL_MAX_SCALE}"
+
 # the product, exactly. a product needs the sum of the two scales to stay
 # exact, so `1.05 * 1.05` is `1.1025` at scale 4 — rescale it afterwards if you
-# want it back at scale 2, and say how it should round.
+# want it back at scale 2, and say how it should round. enforces the module's
+# DECIMAL_MAX_SCALE ceiling rather than letting repeated multiplications wrap
+# `scale` negative.
 pub fn mul(left: Decimal, right: Decimal) -> Decimal:
-    return Decimal(
-        unscaled: bigint.mul(left.unscaled, right.unscaled),
-        scale: left.scale + right.scale)
+    checked := mul_checked(left, right)
+    assert(checked.is_ok)
+    return checked.ok
 
 # the sum of a list of values, exactly. an empty list sums to zero.
 pub fn sum(values: List[Decimal]) -> Decimal:
@@ -503,38 +522,81 @@ pub fn div_exact(left: Decimal, right: Decimal) -> Decimal!:
         return rescale(result, preferred, down())!
     return result
 
+# stable merge sort of recipient indices by descending absolute remainder
+# (tie-breaking by lower index), so allocate runs in O(n log n) even on large
+# weight lists and never depends on quadratic scans.
+fn sort_remainder_indices(indices: List[Int], abs_rems: List[bigint.BigInt]) -> List[Int]:
+    n := indices.len()
+    if n <= 1:
+        return indices
+    mid := n / 2
+    left := sort_remainder_indices(indices.slice(0, mid), abs_rems)
+    right := sort_remainder_indices(indices.slice(mid, n), abs_rems)
+    mut out: List[Int] := []
+    mut li := 0
+    mut ri := 0
+    while li < left.len() and ri < right.len():
+        lidx := left[li]
+        ridx := right[ri]
+        cmp := bigint.compare(abs_rems[lidx], abs_rems[ridx])
+        if cmp > 0 or (cmp == 0 and lidx < ridx):
+            out.push(lidx)
+            li += 1
+        else:
+            out.push(ridx)
+            ri += 1
+    while li < left.len():
+        out.push(left[li])
+        li += 1
+    while ri < right.len():
+        out.push(right[ri])
+        ri += 1
+    return out
+
 # split `total` into parts in the given proportions, losing nothing. the parts
 # sum back to exactly `total` at its own scale: the division's leftover minor
-# units are handed out one at a time to the largest shares first, which is how
-# an invoice splits a bill three ways without a cent going missing. fails on an
-# empty weight list, a negative weight, or weights that are all zero.
+# units are handed out one at a time to the largest remainders among nonzero
+# weights (ties go to the earliest index), which is how an invoice splits a
+# bill without a cent going missing or landing on a zero-weight recipient.
+# fails on an empty weight list, a negative weight, or weights that are all zero.
 pub fn allocate(total: Decimal, weights: List[Int]) -> List[Decimal]!:
     if weights.len() == 0:
         fail "decimal: allocate needs at least one weight"
-    mut divisor := 0
+    mut divisor := bigint.zero()
     for weight in weights:
         if weight < 0:
             fail "decimal: allocate needs non-negative weights, got {weight}"
-        divisor = divisor + weight
-    if divisor == 0:
+        divisor = bigint.add(divisor, bigint.from_int(weight))
+    if bigint.is_zero(divisor):
         fail "decimal: allocate needs at least one nonzero weight"
     unit := bigint.from_int(1)
     mut shares: List[Decimal] := []
+    mut abs_rems: List[bigint.BigInt] := []
+    mut nonzero_indices: List[Int] := []
     mut handed_out := bigint.zero()
-    for weight in weights:
-        parts := bigint.divmod(bigint.mul(total.unscaled, bigint.from_int(weight)), bigint.from_int(divisor))!
-        shares.push(Decimal(unscaled: parts.quotient, scale: total.scale))
-        handed_out = bigint.add(handed_out, parts.quotient)
-    mut leftover := bigint.sub(total.unscaled, handed_out)
-    for index in 0..shares.len():
-        if bigint.is_zero(leftover):
-            return shares
-        if bigint.sign_of(leftover) > 0:
-            shares[index] = Decimal(unscaled: bigint.add(shares[index].unscaled, unit), scale: total.scale)
-            leftover = bigint.sub(leftover, unit)
+    for i in 0..weights.len():
+        weight := weights[i]
+        if weight == 0:
+            shares.push(Decimal(unscaled: bigint.zero(), scale: total.scale))
+            abs_rems.push(bigint.zero())
         else:
-            shares[index] = Decimal(unscaled: bigint.sub(shares[index].unscaled, unit), scale: total.scale)
-            leftover = bigint.add(leftover, unit)
+            parts := bigint.divmod(bigint.mul(total.unscaled, bigint.from_int(weight)), divisor)!
+            shares.push(Decimal(unscaled: parts.quotient, scale: total.scale))
+            abs_rems.push(bigint.abs(parts.remainder))
+            nonzero_indices.push(i)
+            handed_out = bigint.add(handed_out, parts.quotient)
+    mut leftover := bigint.sub(total.unscaled, handed_out)
+    if not bigint.is_zero(leftover):
+        order := sort_remainder_indices(nonzero_indices, abs_rems)
+        for index in order:
+            if bigint.is_zero(leftover):
+                return shares
+            if bigint.sign_of(leftover) > 0:
+                shares[index] = Decimal(unscaled: bigint.add(shares[index].unscaled, unit), scale: total.scale)
+                leftover = bigint.sub(leftover, unit)
+            else:
+                shares[index] = Decimal(unscaled: bigint.sub(shares[index].unscaled, unit), scale: total.scale)
+                leftover = bigint.add(leftover, unit)
     return shares
 
 # --- conversion ---
@@ -827,3 +889,28 @@ test "constructors cover the minor-unit and bigint entry points":
     assert(from_int_scaled(1, -1).is_err)
     assert(from_bigint(bigint.one(), 20000).is_err)
     assert_eq(to_string(sum([])), "0")
+
+test "allocate handles huge weight sums without i64 overflow and skips zero-weight recipients":
+    huge_w := 9223372036854775800
+    halves := allocate(parse("1.00")!, [huge_w, huge_w])!
+    assert_eq(to_string(halves[0]), "0.50")
+    assert_eq(to_string(halves[1]), "0.50")
+
+    with_zero := allocate(parse("0.01")!, [0, 1])!
+    assert_eq(to_string(with_zero[0]), "0.00")
+    assert_eq(to_string(with_zero[1]), "0.01")
+
+    with_zero_neg := allocate(parse("-0.05")!, [0, 3, 7])!
+    assert_eq(to_string(with_zero_neg[0]), "0.00")
+    assert_eq(to_string(with_zero_neg[1]), "-0.02")
+    assert_eq(to_string(with_zero_neg[2]), "-0.03")
+
+test "mul_checked enforces DECIMAL_MAX_SCALE and trims exact trailing zeros when possible":
+    a := from_int_scaled(1, 10000)!
+    b := from_int_scaled(1, 10000)!
+    assert(mul_checked(a, b).is_err)
+    # 10000-scale * 10000-scale with 4000 trailing zeros fits exactly at scale 16383
+    z := from_int_scaled(0, 10000)!
+    prod_z := mul_checked(z, b)!
+    assert_eq(scale_of(prod_z), DECIMAL_MAX_SCALE)
+    assert(is_zero(prod_z))

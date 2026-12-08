@@ -187,10 +187,12 @@ fn apply_step_if(
 ///
 /// Returns `None` when the body is unchanged (zero allocations on unaffected
 /// functions).
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ir_consumer) fn optimize_closures(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
+    param_kinds: &[String],
     ctx: &ClosureOptCtx,
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
@@ -205,25 +207,41 @@ pub(in crate::ir_consumer) fn optimize_closures(
     // Step 1: Inline closure factories & higher-order combinators.
     if !ctx.inline_callees.is_empty() {
         apply_step_if(body, &mut owned, None, |b| {
-            inline_closure_calls(b, func_name, param_names, ctx, global_data, struct_names)
+            inline_closure_calls(
+                b,
+                func_name,
+                param_names,
+                param_kinds,
+                ctx,
+                global_data,
+                struct_names,
+            )
         });
     }
 
     // Step 2: Promote non-escaping uncounted `closure_ref` -> `closure_stack`.
     apply_step_if(body, &mut owned, Some("closure_ref "), |b| {
-        promote_nonescaping_closures(b, param_names, ctx, global_data)
+        promote_nonescaping_closures(b, param_names, ctx, global_data, struct_names)
     });
 
     // Step 3: Devirtualize provably monomorphic non-null `callc` -> direct `call`.
     apply_step_if(body, &mut owned, Some("callc "), |b| {
-        devirtualize_known_callc(b, param_names, ctx, declared_funcs, global_data)
+        devirtualize_known_callc(b, param_names, ctx, declared_funcs, global_data, struct_names)
     });
 
     // Step 4: Inline direct calls to tiny straight-line lambdas whose arg 0 is
     // a local `closure_stack`.
     if !ctx.inline_lambdas.is_empty() {
         apply_step_if(body, &mut owned, Some("closure_stack "), |b| {
-            inline_stack_lambda_calls(b, func_name, param_names, ctx, global_data, struct_names)
+            inline_stack_lambda_calls(
+                b,
+                func_name,
+                param_names,
+                param_kinds,
+                ctx,
+                global_data,
+                struct_names,
+            )
         });
     }
 

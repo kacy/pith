@@ -124,6 +124,16 @@ impl Pin:
                 return
         self.pool.discard(conn)
 
+    # atomically mark the pin broken and return the connection under one lock so
+    # no concurrent task can take the out-of-sync connection between put and mark_broken.
+    fn put_broken(conn: postgres.Conn):
+        locked self.mu:
+            self.broken = true
+            if not self.finished:
+                self.conn = conn
+                return
+        self.pool.discard(conn)
+
     # whether the pin has ended (committed, closed, or discarded).
     fn is_finished() -> Bool:
         locked self.mu:
@@ -157,6 +167,22 @@ impl Pin:
         conn := self.finish()
         if conn != none:
             self.pool.release(conn.value())
+
+    # end the pin while holding the checked-out connection and return it to the
+    # pool directly, without re-exposing it through `self.conn`.
+    fn finish_release(conn: postgres.Conn):
+        locked self.mu:
+            self.finished = true
+            self.conn = none
+        self.pool.release(conn)
+
+    # end the pin while holding the checked-out connection and discard it
+    # directly, without re-exposing it through `self.conn`.
+    fn finish_discard(conn: postgres.Conn):
+        locked self.mu:
+            self.finished = true
+            self.conn = none
+        self.pool.discard(conn)
 
     # end the pin and close its connection instead of reusing it, for when it
     # is out of protocol sync. its cap slot still returns to the pool.
@@ -214,10 +240,10 @@ impl Tx:
     fn run_query(text: String, params: List[String]) -> List[sql.Row]!:
         conn := self.pin.take(TX_ENDED)!
         attempt := postgres.query_params(conn, text, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         mut rows: List[sql.Row] := []
         for r in attempt.ok:
             rows.push(r)
@@ -226,10 +252,10 @@ impl Tx:
     fn run_exec(text: String, params: List[String]) -> db.ExecResult!:
         conn := self.pin.take(TX_ENDED)!
         attempt := postgres.exec_params(conn, text, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         return db.exec_result(attempt.ok, 0)
 
     # commit the transaction and return the connection to the pool. a
@@ -243,11 +269,10 @@ impl Tx:
             fail "db.postgres: transaction has a failed statement; rolled back"
         conn := self.pin.take(TX_ENDED)!
         committed := postgres.exec(conn, "commit")
-        self.pin.put(conn)
         if committed.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             fail committed.err
-        self.pin.release()
+        self.pin.finish_release(conn)
         return true
 
     # roll back the transaction, discarding its changes, and return the
@@ -265,11 +290,10 @@ impl Tx:
             return
         conn := taken.ok
         rolled := postgres.exec(conn, "rollback")
-        self.pin.put(conn)
         if rolled.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             return
-        self.pin.release()
+        self.pin.finish_release(conn)
 
 # a prepared statement: a connection pinned out of the pool with the statement
 # parsed on it. free it with close(); one dropped without close() has its
@@ -303,10 +327,10 @@ impl Stmt:
     fn run_query(params: List[String]) -> List[sql.Row]!:
         conn := self.pin.take(STMT_ENDED)!
         attempt := postgres.query_prepared(conn, PREPARED_NAME, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         mut rows: List[sql.Row] := []
         for r in attempt.ok:
             rows.push(r)
@@ -315,10 +339,10 @@ impl Stmt:
     fn run_exec(params: List[String]) -> db.ExecResult!:
         conn := self.pin.take(STMT_ENDED)!
         attempt := postgres.exec_prepared(conn, PREPARED_NAME, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         return db.exec_result(attempt.ok, 0)
 
     # deallocate the statement and return its connection to the pool. always safe
@@ -334,11 +358,10 @@ impl Stmt:
             return
         conn := taken.ok
         freed := postgres.exec(conn, "deallocate {PREPARED_NAME}")
-        self.pin.put(conn)
         if freed.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             return
-        self.pin.release()
+        self.pin.finish_release(conn)
 
 impl Db:
     # run a parameterized query and buffer its rows. `$1`, `$2`, ... bind to

@@ -28,10 +28,11 @@ fn cstring_header(
     s: Value,
 ) -> (Value, Value) {
     let header_size = CSTRING_HEADER_SIZE as i64;
+    let min_addr = header_size.max(4096);
     let align_mask = (CSTRING_ALIGN - 1) as i64;
     let big_enough = builder
         .ins()
-        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, s, header_size);
+        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, s, min_addr);
     let low_bits = builder.ins().band_imm(s, align_mask);
     let aligned = builder.ins().icmp_imm(IntCC::Equal, low_bits, 0);
     let addressable = builder.ins().band(big_enough, aligned);

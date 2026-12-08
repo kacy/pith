@@ -2124,3 +2124,84 @@ fn map_int_and_tuple_stack_cascade_releases_are_flagged_when_writing_drop_exists
         problems
     );
 }
+
+#[test]
+fn registered_tuple_stack_cascade_zeroing_own_slot_does_not_poison_has_writing_drop() {
+    let ir = "
+        func __tuple_stack_cascade_0s_m0 1 void
+        param p word
+        load 1 p
+        iconst 2 0
+        field 3 1 16 unknown err
+        call 4 pith_cstring_release void 1 3
+        sstore 1 2 2
+        ret
+        endfunc
+        func loop_with_struct_release 1 void
+        param xs word
+        mark kind __for_idx_0 int
+        mark kind __for_iter_0 list
+        mark kind __loopvar_0_job tuple
+        mark borrow __loopvar_0_job __for_iter_0
+        mark kind best tuple
+        iconst 10 3
+        call 11 pith_struct_alloc struct:tuple 1 10
+        funcref 12 __tuple_stack_cascade_0s_m0
+        call 13 pith_struct_set_dtor void 2 11 12
+        load 1 xs
+        store __for_iter_0 1
+        iconst 2 0
+        store __for_idx_0 2
+        label L0
+        load 3 __for_idx_0
+        load 4 __for_iter_0
+        call 5 pith_list_get_value unknown 2 4 3
+        store __loopvar_0_job 5
+        load 6 best
+        call 7 pith_struct_release void 1 6
+        load 8 __loopvar_0_job
+        jmp L0
+        endfunc
+    ";
+    let lines: Vec<&str> = ir
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let problems = crate::count_check::check_loop_borrows(&lines);
+    assert!(
+        problems.is_empty(),
+        "registered __tuple_stack_cascade_0s_m0 zeroing its own dead slot must not set has_writing_drop, got: {:?}",
+        problems
+    );
+}
+
+#[test]
+fn retained_borrowed_result_box_from_list_balances_when_reading_ok_field() {
+    let ir = "
+        func read_shared_result 1 int
+        param boxes word
+        mark kind boxes list
+        mark kind alias tuple
+        mark owns alias tuple
+        iconst 1 0
+        load 2 boxes
+        call 3 pith_list_get_value_strict tuple 2 2 1
+        call 4 pith_struct_retain void 1 3
+        store alias 3
+        load 5 alias
+        field 6 5 8 string ok
+        call 7 pith_cstring_len int 1 6
+        load 8 alias
+        call 9 pith_struct_release void 1 8
+        ret 7
+        endfunc
+    ";
+    let r = check(ir);
+    assert_eq!((r.passed, r.failed, r.undecided), (1, 0, 0), "{:?}", r);
+    // Dropping the release on alias must still be caught as a leak.
+    assert_eq!(
+        check(&without(ir, "call 9 pith_struct_release void 1 8")).failed,
+        1
+    );
+}

@@ -30,10 +30,14 @@ use std::collections::{HashMap, HashSet};
 /// this pass looks for. The table region keeps Cranelift's redundant-load pass
 /// from treating element stores as writes to a header while still letting
 /// releasing calls (`pith_bytes_release`, etc.) invalidate stale handles.
-pub(crate) const HEADER_FLAGS: MemFlags = MemFlags::new()
-    .with_notrap()
-    .with_can_move()
-    .with_alias_region(Some(AliasRegion::Table));
+///
+/// Deliberately omits `notrap` and `can_move`: header probes read from handles
+/// that may only be valid inside a dominating branch (e.g. `Result[Bytes, String]`
+/// `Ok` arm), so Cranelift's e-graph must never speculatively hoist them above
+/// dominating guards. Only `hoist_list_headers` moves them, and only from
+/// blocks guaranteed to execute unconditionally on every loop entry.
+pub(crate) const HEADER_FLAGS: MemFlags =
+    MemFlags::new().with_alias_region(Some(AliasRegion::Table));
 
 /// Hoist the list header reads in `func`'s loops that call nothing outside
 /// `keep_calls`, the module indexes of runtime functions that never change a
@@ -68,6 +72,11 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
             continue;
         };
         let copies = loop_copies(func, &cfg, &blocks);
+        // Only hoist from blocks guaranteed to execute unconditionally on every
+        // entry to `lp` (the header and any straight-line unconditional-jump
+        // chain inside `lp` starting from it). Never hoist speculatively out of
+        // conditionally executed branches or zero-trip loop bodies.
+        let guaranteed = guaranteed_entry_blocks(func, &loops, lp);
         let mut hoist = Hoist {
             func: &mut *func,
             loops: &loops,
@@ -75,7 +84,7 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
             at,
             copies,
         };
-        for &block in &blocks {
+        for block in guaranteed {
             let insts: Vec<Inst> = hoist.func.layout.block_insts(block).collect();
             for inst in insts {
                 if is_header_read(hoist.func, inst) {
@@ -84,6 +93,44 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
             }
         }
     }
+}
+
+/// Blocks inside `lp` that execute unconditionally on every entry to `lp`
+/// before any conditional branch or exit.
+fn guaranteed_entry_blocks(func: &Function, loops: &LoopAnalysis, lp: Loop) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = loops.loop_header(lp);
+    while loops.is_in_loop(cur, lp) && visited.insert(cur) {
+        out.push(cur);
+        // Stop if this block can trap/call before its terminator, or if its
+        // terminator is not an unconditional `jump` to a single successor.
+        let mut can_fallthrough = true;
+        let mut next_block = None;
+        for inst in func.layout.block_insts(cur) {
+            let data = &func.dfg.insts[inst];
+            let op = data.opcode();
+            if op == Opcode::Jump {
+                let dests = data.branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                if dests.len() == 1 {
+                    next_block = Some(dests[0].block(&func.dfg.value_lists));
+                }
+                break;
+            }
+            if op.is_branch() || op.is_terminator() || op.can_trap() || op.is_call() {
+                can_fallthrough = false;
+                break;
+            }
+        }
+        if !can_fallthrough {
+            break;
+        }
+        match next_block {
+            Some(nb) => cur = nb,
+            None => break,
+        }
+    }
+    out
 }
 
 /// Inside a loop, a variable the loop never assigns is still a parameter of
@@ -393,5 +440,79 @@ mod tests {
         hoist_list_headers(&mut func, &[42]);
         assert_eq!(count_header_loads(&func, entry), 1);
         assert_eq!(count_header_loads(&func, header), 0);
+    }
+
+    #[test]
+    fn refuses_speculative_hoist_from_conditional_loop_branch() {
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut builder_ctx);
+
+        let entry = builder.create_block();
+        let header = builder.create_block();
+        let guarded = builder.create_block();
+        let latch = builder.create_block();
+        let exit = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.append_block_param(header, types::I64); // maybe-invalid handle
+        builder.append_block_param(header, types::I64); // valid flag
+        builder.append_block_param(header, types::I64); // counter
+
+        builder.switch_to_block(entry);
+        let h_in = builder.block_params(entry)[0];
+        let flag_in = builder.block_params(entry)[1];
+        let n_in = builder.block_params(entry)[2];
+        builder.ins().jump(
+            header,
+            &[
+                BlockArg::Value(h_in),
+                BlockArg::Value(flag_in),
+                BlockArg::Value(n_in),
+            ],
+        );
+
+        builder.switch_to_block(header);
+        let h_phi = builder.block_params(header)[0];
+        let flag_phi = builder.block_params(header)[1];
+        let n_phi = builder.block_params(header)[2];
+        builder.ins().brif(flag_phi, guarded, &[], latch, &[]);
+
+        builder.switch_to_block(guarded);
+        let _len = builder.ins().load(types::I64, HEADER_FLAGS, h_phi, 16);
+        builder.ins().jump(latch, &[]);
+
+        builder.switch_to_block(latch);
+        let next = builder.ins().iadd_imm(n_phi, -1);
+        let cond = builder.ins().icmp_imm(IntCC::SignedGreaterThan, next, 0);
+        builder.ins().brif(
+            cond,
+            header,
+            &[
+                BlockArg::Value(h_phi),
+                BlockArg::Value(flag_phi),
+                BlockArg::Value(next),
+            ],
+            exit,
+            &[],
+        );
+
+        builder.switch_to_block(exit);
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[zero]);
+        builder.seal_all_blocks();
+        builder.finalize();
+
+        hoist_list_headers(&mut func, &[]);
+        assert_eq!(
+            count_header_loads(&func, entry),
+            0,
+            "must never speculatively hoist HEADER_FLAGS load out of conditional loop branch"
+        );
+        assert_eq!(count_header_loads(&func, guarded), 1);
     }
 }

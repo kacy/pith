@@ -89,6 +89,8 @@ RAPID_RESET_ERROR := "http2: too many rapid stream resets"
 # fail fast instead of deadlocking when the outbound queue fills.
 MAX_CONTROL_FRAMES := 1024
 MAX_EMPTY_DATA_FRAMES := 64
+MAX_IGNORED_FRAMES := 512
+SEND_CREDIT_TIMEOUT_MS := 30000
 CONTROL_FLOOD_ERROR := "http2: control frame flood or stalled writer"
 CONTENT_LENGTH_MISMATCH := "http2: request body length does not match content-length"
 
@@ -486,6 +488,7 @@ struct Server:
         mut last_stream_id: Int
         mut rapid_resets: Int
         mut control_frames: Int
+        mut ignored_frames: Int
         mut empty_data_frames: Int
         mut inflight_handlers: Int
         half_closed_remote: Map[Int, Bool]
@@ -529,7 +532,19 @@ impl Server:
 
     fn mark_half_closed_remote(stream_id: Int):
         locked self.mu:
-            self.half_closed_remote.insert(stream_id, true)
+            if self.streams.contains_key(stream_id):
+                self.half_closed_remote.insert(stream_id, true)
+
+    fn is_idle_client_stream(stream_id: Int) -> Bool:
+        locked self.mu:
+            idle := stream_id <= 0 or stream_id % 2 == 0 or (stream_id > self.last_stream_id and not self.streams.contains_key(stream_id) and not self.send_windows.contains_key(stream_id))
+            return idle
+
+    fn note_ignored_frame() -> Bool:
+        locked self.mu:
+            self.ignored_frames += 1
+            ok := self.ignored_frames <= MAX_IGNORED_FRAMES
+            return ok
 
     fn is_half_closed_remote(stream_id: Int) -> Bool:
         locked self.mu:
@@ -622,7 +637,11 @@ impl Server:
     fn reset_checked(stream_id: Int, error_code: Int) -> Bool:
         mut too_many := false
         locked self.mu:
-            self.reset_streams.insert(stream_id, true)
+            # only record reset_streams when an active handler exists to read it
+            # and remove it in finish_handler; otherwise rejected/closed stream
+            # IDs would accumulate unboundedly in the map for the connection's life.
+            if self.streams.contains_key(stream_id) or self.send_windows.contains_key(stream_id):
+                self.reset_streams.insert(stream_id, true)
             self.rapid_resets += 1
             if self.rapid_resets > MAX_RAPID_RESETS:
                 too_many = true
@@ -662,6 +681,8 @@ impl Server:
                 self.rapid_resets -= 1
             if self.control_frames > 0:
                 self.control_frames -= 1
+            if self.ignored_frames > 0:
+                self.ignored_frames -= 1
             self.empty_data_frames = 0
 
     fn cancel_active_streams():
@@ -688,6 +709,10 @@ impl Server:
                     self.credit[stream_id].close()
             empty: Map[Int, Channel[StreamEvent]] := {}
             self.streams = empty
+            empty_half: Map[Int, Bool] := {}
+            self.half_closed_remote = empty_half
+            empty_reset: Map[Int, Bool] := {}
+            self.reset_streams = empty_reset
             empty_windows: Map[Int, Int] := {}
             self.send_windows = empty_windows
             empty_credit: Map[Int, Channel[Int]] := {}
@@ -962,8 +987,9 @@ impl Server:
         locked self.mu:
             poke = self.credit.get(stream_id)
         if let ch = poke:
-            opt := ch.recv()
-            return opt != none
+            return select:
+                opt := ch.recv() => opt != none
+                timeout SEND_CREDIT_TIMEOUT_MS => false
         return false
 
 # apply an inbound WINDOW_UPDATE to our send windows and wake any body sender
@@ -1273,14 +1299,16 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     has_trailers := trailer_fields.len() > 0
     # queue the HEADERS first: END_STREAM rides on them only when nothing follows.
     server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, fields, not has_body and not has_trailers))
+    mut body_ok := true
     if has_body:
         # stream the body as flow-controlled DATA frames on this handler task, so a
         # response larger than the client's window is chunked and paused on the
         # window without ever blocking the writer. the DATA frames queue after the
         # HEADERS above (same task, one FIFO channel), so ordering holds. END_STREAM
         # rides on the last DATA frame only when no trailers follow.
-        send_stream_data(server, stream_id, body, not has_trailers)
-    if has_trailers:
+        sent := send_stream_data(server, stream_id, body, not has_trailers)
+        body_ok = sent == body.len()
+    if has_trailers and body_ok and not server.is_reset(stream_id):
         # a second HEADERS block after the body is the trailers; it always ends
         # the stream. queued after the DATA on the same FIFO, so ordering holds.
         server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, trailer_fields, true))
@@ -1343,6 +1371,8 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         df := frames.parse_data(frame)!
         if df.stream_id == 0:
             fail "http2: DATA frame on stream 0"
+        if server.is_idle_client_stream(df.stream_id):
+            fail "http2: DATA frame on idle stream"
         if server.is_half_closed_remote(df.stream_id):
             if not server.reset_checked(df.stream_id, frames.ERROR_STREAM_CLOSED):
                 fail RAPID_RESET_ERROR
@@ -1393,11 +1423,24 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
             apply_peer_settings(server, sf.settings)!
             if not server.enqueue_frame(frames.settings_ack_frame()):
                 fail CONTROL_FLOOD_ERROR
+        else:
+            if not server.note_ignored_frame():
+                fail CONTROL_FLOOD_ERROR
         return true
     if t == frames.FRAME_WINDOW_UPDATE:
         wu := frames.parse_window_update(frame)!
         if wu.increment == 0:
             fail "http2: WINDOW_UPDATE with a zero increment"
+        if wu.stream_id > 0:
+            if server.is_idle_client_stream(wu.stream_id):
+                fail "http2: WINDOW_UPDATE frame on idle stream"
+            mut known_send := false
+            locked server.mu:
+                known_send = server.send_windows.contains_key(wu.stream_id)
+            if not known_send:
+                if not server.note_ignored_frame():
+                    fail CONTROL_FLOOD_ERROR
+                return true
         grant_send_credit(server, wu.stream_id, wu.increment)!
         return true
     if t == frames.FRAME_PING:
@@ -1412,14 +1455,20 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
                 fail CONTROL_FLOOD_ERROR
             if not server.enqueue_frame(frames.ping_ack_frame(pf.opaque)!):
                 fail CONTROL_FLOOD_ERROR
+        else:
+            if not server.note_ignored_frame():
+                fail CONTROL_FLOOD_ERROR
         return true
     if t == frames.FRAME_RST_STREAM:
         rs := frames.parse_rst_stream(frame)!
         if rs.stream_id == 0:
             fail "http2: RST_STREAM frame on stream 0"
+        if server.is_idle_client_stream(rs.stream_id):
+            fail "http2: RST_STREAM frame on idle stream"
         mut too_many_resets := false
         locked server.mu:
-            server.reset_streams.insert(rs.stream_id, true)
+            if server.streams.contains_key(rs.stream_id) or server.send_windows.contains_key(rs.stream_id):
+                server.reset_streams.insert(rs.stream_id, true)
             server.rapid_resets += 1
             if server.rapid_resets > MAX_RAPID_RESETS:
                 too_many_resets = true
@@ -1436,8 +1485,15 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
     if t == frames.FRAME_GOAWAY:
         # the client is winding the connection down; stop reading.
         return false
-    # PRIORITY, PUSH_PROMISE, and unknown types need no action to serve requests,
-    # so they are ignored.
+    if t == frames.FRAME_PUSH_PROMISE:
+        fail "http2: client sent PUSH_PROMISE frame"
+    if t == frames.FRAME_CONTINUATION:
+        fail "http2: unsolicited CONTINUATION frame"
+    # PRIORITY and unknown extension frames need no action to serve requests,
+    # but are bounded so a client cannot keep the connection alive forever or
+    # burn CPU with an unbounded stream of ignored frames.
+    if not server.note_ignored_frame():
+        fail CONTROL_FLOOD_ERROR
     return true
 
 # apply the client's SETTINGS (RFC 9113 §6.5.2) to our send side, rejecting
@@ -1649,7 +1705,11 @@ fn validate_header_block(fields: List[hpack.HeaderField], is_trailer: Bool) -> B
     if not is_trailer:
         if not seen_method:
             return false
-        if method_val != "CONNECT":
+        if method_val == "CONNECT":
+            # RFC 9113 §8.5: CONNECT omits :scheme and :path and requires :authority.
+            if not seen_authority or authority_val.len() == 0 or seen_path or seen_scheme:
+                return false
+        else:
             if not seen_path or not seen_scheme:
                 return false
         # RFC 9113 §8.3.1: if both :authority and host are present, they must agree.
@@ -1940,7 +2000,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     credit: Map[Int, Channel[Int]] := {}
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
-    server := Server(conn, handlers, outbound, closed, peer_max_frame, streams, ids, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
+    server := Server(conn, handlers, outbound, closed, peer_max_frame, streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
     # the wind-down watches the shutdown flag for this connection's whole life and
     # stops when the connection does, so it is spawned rather than awaited.
     spawn drain_watch(server)
@@ -2167,7 +2227,7 @@ fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
     reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), streams, ids, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, send_windows, credit)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -2757,6 +2817,7 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
 
     # 3. Rapid Reset flood trips RAPID_RESET_ERROR -> GOAWAY(ENHANCE_YOUR_CALM).
     s3 := test_server(server_conn_from_bytes(bytes.empty()))
+    s3.register(1, Channel[StreamEvent](4))
     mut r := 0
     mut tripped := false
     while r <= MAX_RAPID_RESETS + 2:
@@ -2944,3 +3005,37 @@ test "http2 enforces content-length agreement and suppresses body on HEAD/204/30
     assert(out_hdr != none)
     assert(out_hdr.value().end_stream)
     assert(s_head.outbound.try_recv() == none)
+
+test "http2 server rejects idle DATA/RST/WINDOW_UPDATE, PUSH_PROMISE, unsolicited CONTINUATION, ignored floods, and bad CONNECT":
+    # NET-C1: idle DATA, RST_STREAM, and WINDOW_UPDATE fail with protocol error
+    # and never insert entries into half_closed_remote or reset_streams.
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    assert(handle_frame(s, frames.data_frame(1, bytes.empty(), true)).is_err)
+    assert(handle_frame(s, frames.rst_stream_frame(3, frames.ERROR_CANCEL)!).is_err)
+    assert(handle_frame(s, frames.window_update_frame(5, 10)!).is_err)
+    locked s.mu:
+        assert_eq(s.half_closed_remote.len(), 0)
+        assert_eq(s.reset_streams.len(), 0)
+
+    # NET-H1: client PUSH_PROMISE and unsolicited CONTINUATION fail protocol error.
+    assert(handle_frame(s, frames.push_promise_frame(1, 2, bytes.empty(), true)!).is_err)
+    assert(handle_frame(s, frames.continuation_frame(1, bytes.empty(), true)).is_err)
+
+    # NET-H1: ignored frame flood (e.g. SETTINGS ACK / PRIORITY) trips CONTROL_FLOOD_ERROR.
+    s_ign := test_server(server_conn_from_bytes(bytes.empty()))
+    mut ign_tripped := false
+    mut i := 0
+    while i <= MAX_IGNORED_FRAMES + 2:
+        res := handle_frame(s_ign, frames.settings_ack_frame())
+        if res.is_err:
+            assert_eq(res.err, CONTROL_FLOOD_ERROR)
+            ign_tripped = true
+            break
+        i += 1
+    assert(ign_tripped)
+
+    # NET-H5: CONNECT requires :authority and forbids :scheme / :path (RFC 9113 §8.5).
+    assert(not header_fields_are_clean([hpack.header_field(":method", "CONNECT")]))
+    assert(not header_fields_are_clean([hpack.header_field(":method", "CONNECT"), hpack.header_field(":authority", "example.com:443"), hpack.header_field(":path", "/")]))
+    assert(not header_fields_are_clean([hpack.header_field(":method", "CONNECT"), hpack.header_field(":authority", "example.com:443"), hpack.header_field(":scheme", "https")]))
+    assert(header_fields_are_clean([hpack.header_field(":method", "CONNECT"), hpack.header_field(":authority", "example.com:443")]))

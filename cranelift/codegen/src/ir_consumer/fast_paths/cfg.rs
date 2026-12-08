@@ -155,24 +155,27 @@ pub(super) fn strict_path_blocks(builder: &mut FunctionBuilder<'_>) -> (Block, B
     (done, slow)
 }
 
-/// Whether `handle` is non-null and `align`-aligned, in one compare:
-/// rotating the low s bits to the top (s = log2 align) turns an aligned
-/// non-null handle into a value in 1..2^(64-s), null into 0, and a
-/// misaligned handle into a value with a top bit set. Subtracting one then
-/// puts exactly the good handles below 2^(64-s) - 1 as unsigned values.
+/// Whether `handle` is outside the unmapped null page (`>= 4096`) and
+/// `align`-aligned, in one compare: rotating the low s bits to the top
+/// (`s = log2 align`) puts aligned handles in `(4096 >> s)..2^(64-s)`,
+/// small integers `< 4096` below `4096 >> s`, and misaligned handles with a
+/// high bit set. Subtracting `4096 >> s` puts exactly the plausible handles
+/// below `2^(64-s) - (4096 >> s)` as unsigned values.
 pub(super) fn handle_is_addressable(
     builder: &mut FunctionBuilder<'_>,
     handle: Value,
     align: i64,
 ) -> Value {
-    debug_assert!((align as u64).is_power_of_two());
+    const MIN_ADDR: u64 = 4096;
+    debug_assert!((align as u64).is_power_of_two() && (align as u64) <= MIN_ADDR);
     let shift = align.trailing_zeros() as i64;
+    let min_rot = MIN_ADDR >> shift;
     let rotated = builder.ins().rotr_imm(handle, shift);
-    let rotated_m1 = builder.ins().iadd_imm(rotated, -1);
-    let good_limit = ((1u64 << (64 - shift)) - 1) as i64;
+    let rotated_adj = builder.ins().iadd_imm(rotated, -(min_rot as i64));
+    let good_limit = ((1u64 << (64 - shift)) - min_rot) as i64;
     builder
         .ins()
-        .icmp_imm(IntCC::UnsignedLessThan, rotated_m1, good_limit)
+        .icmp_imm(IntCC::UnsignedLessThan, rotated_adj, good_limit)
 }
 
 /// Branch to `slow(handle)` unless `handle` is non-null, `align`-aligned, and

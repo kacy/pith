@@ -49,7 +49,7 @@ fn build_command_from_parts(
     cwd_text: String,
     keys: Vec<String>,
     values: Vec<String>,
-) -> Command {
+) -> Option<Command> {
     let mut command = Command::new(program_text);
     // before the per-command overrides below, so an override the caller named
     // wins over what the program set process-wide.
@@ -64,10 +64,13 @@ fn build_command_from_parts(
     }
 
     for (key, value) in keys.into_iter().zip(values.into_iter()) {
+        if !crate::env_overlay::is_valid_name(&key) || value.contains('\0') {
+            return None;
+        }
         command.env(key, value);
     }
 
-    command
+    Some(command)
 }
 
 unsafe fn pith_build_command(
@@ -87,7 +90,7 @@ unsafe fn pith_build_command(
     let keys = unsafe { pith_string_list_to_vec(env_keys) };
     // SAFETY: Preconditions forwarded from caller.
     let values = unsafe { pith_string_list_to_vec(env_values) };
-    Some(build_command_from_parts(program_text, args, cwd_text, keys, values))
+    build_command_from_parts(program_text, args, cwd_text, keys, values)
 }
 
 fn process_spawn_shell(cmd_str: &str) -> i64 {

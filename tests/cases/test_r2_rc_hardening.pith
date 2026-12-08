@@ -1,0 +1,150 @@
+# Round-2 audit Wave 3 runtime RC and sharing regressions (SH-C1..SH-C9).
+
+struct ResHolder:
+    mut res: String!
+
+struct Node:
+    name: String
+    weak parent: Node?
+
+struct DefaultBox:
+    mut label: String
+
+threadlocal mut g_default_box: DefaultBox := DefaultBox(label: "shared-default-label")
+
+fn get_default_box() -> DefaultBox:
+    return g_default_box
+
+struct WithDefault:
+    label: String = get_default_box().label
+    count: Int = 0
+
+threadlocal mut g_cb: fn() -> Int := fn() -> Int => 0
+
+threadlocal mut g_shared_list: List[String] := ["alpha", "beta", "gamma"]
+
+struct SharedPayload:
+    tag: String
+    mut hits: Int
+
+fn make_ok(n: Int) -> String!:
+    return "ok-{n}"
+
+fn make_err(n: Int) -> String!:
+    fail "err-{n}"
+
+fn recover_err(e: String) -> String!:
+    return "handled:" + e
+
+# SH-C2: returning a borrowed Result field across a defer must extract before cleanup
+mut defer_fired: Int := 0
+
+fn clobber_holder(h: ResHolder):
+    defer_fired += 1
+    h.res = make_err(99)
+
+fn borrow_res_with_defer() -> String!:
+    h := ResHolder(res: make_ok(7))
+    defer clobber_holder(h)
+    return h.res
+
+# SH-C3: weak field unwrap returned and passed directly as call argument
+fn take_node(n: Node) -> String:
+    return n.name
+
+fn unwrap_weak_field(child: Node) -> Node!:
+    return child.parent?
+
+fn check_weak_arg(child: Node) -> String!:
+    return take_node(child.parent?)
+
+# SH-C6: spawn returning a borrowed call result (s.to_string())
+fn echo_self(s: String) -> String:
+    return s.to_string()
+
+# SH-C8: owned list receiver from function mutated during filter callback
+fn get_shared_list() -> List[String]:
+    return g_shared_list
+
+# SH-C9: shared Optional[Tuple] and Result across tasks
+fn inspect_opt_tuple(opt: (SharedPayload, Int)?) -> Int:
+    if let pair = opt:
+        return pair.0.tag.len() + pair.1
+    return 0
+
+fn inspect_res_struct(res: SharedPayload!) -> Int:
+    if res.is_ok:
+        return res.ok.tag.len()
+    return 0
+
+fn main():
+    # SH-C1: shared Result boxes retrieved from containers across unwrap_or / or_else / catch
+    mut boxes: List[String!] := [make_ok(1), make_err(2)]
+    alias0 := boxes[0]
+    alias1 := boxes[1]
+    u0 := boxes[0].unwrap_or("fallback")
+    u1 := boxes[1].unwrap_or("fallback")
+    o0 := boxes[0].or_else(recover_err).unwrap_or("bad")
+    o1 := boxes[1].or_else(recover_err).unwrap_or("bad")
+    c0 := boxes[0] catch "caught"
+    c1 := boxes[1] catch "caught"
+    popped := boxes.pop().value().unwrap_or("pop-fallback")
+    print("c1:{u0}|{u1}|{o0}|{o1}|{c0}|{c1}|{popped}|{alias0.ok}|{alias1.err}")
+
+    # SH-C2: borrowed Result returned across defer that mutates holder
+    r2 := borrow_res_with_defer()
+    print("c2:{r2.ok}|{defer_fired}")
+
+    # SH-C3: weak field unwrap returned and passed as argument
+    root := Node(name: "root-node", parent: none)
+    child := Node(name: "child-node", parent: root)
+    got_parent := unwrap_weak_field(child) catch Node(name: "miss", parent: none)
+    via_arg := check_weak_arg(child) catch "miss"
+    print("c3:{got_parent.name}|{via_arg}")
+
+    # SH-C4: struct borrowed field default retained on construction
+    mut i := 0
+    while i < 8:
+        w := WithDefault()
+        g_default_box.label = "rebound-{i}"
+        if i == 0:
+            print("c4:{w.label}")
+        i += 1
+
+    # SH-C5: global closure reassigning its own global slot mid-call
+    captured := "alive-capture"
+    g_cb = fn() -> Int:
+        g_cb = fn() -> Int => 42
+        return captured.len()
+    v5a := g_cb()
+    v5b := g_cb()
+    print("c5:{v5a}|{v5b}")
+
+    # SH-C6: spawn returning borrowed call result
+    s6 := "spawned-string"
+    t6 := spawn echo_self(s6)
+    print("c6:{await t6}")
+
+    # SH-C7: select send widening Int -> Int? on Channel[Int?]
+    ch7 := Channel[Int?](2)
+    sent7 := select:
+        ch7.send(42) => 1
+        default => 0
+    recv7 := ch7.recv()
+    val7 := if let opt = recv7: opt.unwrap_or(-1) else: -2
+    print("c7:{sent7}|{val7}")
+
+    # SH-C8: get_shared_list().filter(...) mutating shared list during walk
+    kept := get_shared_list().filter(fn(item: String) -> Bool:
+        g_shared_list.clear()
+        return item.len() > 4
+    )
+    print("c8:{kept.len()}|{kept[0]}|{kept[1]}")
+
+    # SH-C9: Optional[(SharedPayload, Int)] and Result[SharedPayload, String] shared across spawn
+    p9 := SharedPayload(tag: "shared-node", hits: 1)
+    opt9: (SharedPayload, Int)? := (p9, 9)
+    res9: SharedPayload! := p9
+    t9a := spawn inspect_opt_tuple(opt9)
+    t9b := spawn inspect_res_struct(res9)
+    print("c9:{await t9a}|{await t9b}|{p9.tag}")

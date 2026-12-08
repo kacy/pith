@@ -255,6 +255,12 @@ pub(crate) fn abandon_mutator_slot(slot: Option<Arc<MutatorSlot>>) {
     }
 }
 
+/// Whether a stop-the-world pass is currently requesting mutators to halt.
+#[inline(always)]
+pub(crate) fn stop_requested() -> bool {
+    cycle_gc_enabled() && GC_STOP.load(Ordering::SeqCst)
+}
+
 /// A stop-the-world check for a mutator at a point where parking it is safe:
 /// no runtime lock held, and either no pith frame at all (a worker between
 /// tasks) or a frame frozen at a compiled safe-point. With the flag off this

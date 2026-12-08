@@ -496,6 +496,27 @@ impl<'a, 'p> WriteAnalysis<'a, 'p> {
                 if analysis.writers.contains(f.name) {
                     continue;
                 }
+                // Compiler-emitted Result unshare and cascade helpers only zero
+                // their own dead tuple slots and release payload fields; they
+                // cannot write live storage unless a user `Drop` writes storage
+                // (already tracked via `has_writing_drop`).
+                if is_emitted_unshare(f.name) {
+                    continue;
+                }
+                if f.name.contains(TUPLE_STACK_CASCADE) {
+                    if !tuple_stack_cascade_is_pod_only(f.name) && analysis.has_writing_drop {
+                        analysis.writers.insert(f.name);
+                        changed = true;
+                    }
+                    continue;
+                }
+                if is_emitted_release(f.name) {
+                    if analysis.has_writing_drop {
+                        analysis.writers.insert(f.name);
+                        changed = true;
+                    }
+                    continue;
+                }
                 if f.body.iter().any(|ins| analysis.instruction_writes(fi, ins)) {
                     analysis.writers.insert(f.name);
                     if analysis.dtors.all.contains(f.name) {

@@ -83,6 +83,7 @@ pub fn open_with(opts: Options) -> Terminal!:
         fail "stdin and stdout must be a terminal"
     if not tty.raw_enter():
         fail "could not enter raw mode"
+    errdefer tty.restore()
     tty.write_str(enter_sequence(opts))!
     dims := tty.size()!
     mut armed := [signal.SIGWINCH]
@@ -140,10 +141,12 @@ fn reader_loop(t: Terminal) -> Int:
         if data.len() == 0:
             if input.pending(p):
                 for ev in input.flush(p):
-                    t.events.send(ev)
+                    if not t.events.send(ev):
+                        return 0
         else:
             for ev in input.feed(p, data):
-                t.events.send(ev)
+                if not t.events.send(ev):
+                    return 0
     return 0
 
 # the signal task: SIGWINCH becomes Resize with the size already re-queried
@@ -163,9 +166,11 @@ fn signal_loop(t: Terminal) -> Int:
                 dims := r.ok
                 t.cols = dims.0
                 t.rows = dims.1
-                t.events.send(Event.Resize(dims.0, dims.1))
+                if not t.events.send(Event.Resize(dims.0, dims.1)):
+                    return 0
         else:
-            t.events.send(Event.Signal(sig))
+            if not t.events.send(Event.Signal(sig)):
+                return 0
     return 0
 
 impl Terminal:
@@ -201,6 +206,10 @@ impl Terminal:
             return
         self.closed = true
         self.running = false
+        # close the event channel before waiting on stopped so a reader or
+        # signal task parked on a full channel unblocks immediately instead
+        # of deadlocking close().
+        self.events.close()
         locked self.out_mu:
             self.pending_out = []
         tty.write_str(leave_sequence(self.opts)) catch 0

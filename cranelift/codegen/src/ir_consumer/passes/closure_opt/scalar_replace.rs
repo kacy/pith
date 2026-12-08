@@ -16,7 +16,7 @@ pub(super) fn forward_and_elim_stack_closures(
     let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
     let cfg = IrCfg::build(&parsed)?;
     let (reachable, dom) = cfg.compute_dominators();
-    let idx = BodyIndex::build(&parsed)?;
+    let idx = BodyIndex::build(&parsed, param_names.len())?;
     let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
 
     let mut rewrites: HashMap<usize, String> = HashMap::new();
@@ -105,6 +105,11 @@ pub(super) fn forward_and_elim_stack_closures(
                         }
                     }
                     "call" if p.len() == 7 && p[2] == "pith_closure_get_env" && p[4] == "2" => {
+                        // Rewriting a float/string-typed `get_env` to a plain `load`
+                        // can drop `RegKinds` when the captured register was untyped.
+                        if matches!(p[3], "float" | "string") {
+                            continue 'site;
+                        }
                         if p[5].parse::<usize>().ok() != Some(r) {
                             continue 'site;
                         }

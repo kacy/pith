@@ -6,7 +6,7 @@
 
 pub use crate::collections::key::{KeyFlavor as KeyType, KeyRef, OwnedKey as MapKey};
 use crate::collections::key::flavor_mismatch_exit;
-use crate::collections::list::{element_tag_from_code, retain_element, ListTypeTag};
+use crate::collections::list::{element_tag_from_code, ListTypeTag};
 use crate::handle_registry;
 use hashbrown::hash_map::EntryRef;
 use hashbrown::HashMap;
@@ -172,31 +172,18 @@ impl MapImpl {
         }
     }
 
-    /// Store `value` under a borrowed key, returning whatever it displaced.
-    ///
-    /// The probe runs against the caller's bytes; the map materialises its own
-    /// copy of the key only on the vacant arm, so an overwrite of a key the map
-    /// already holds allocates nothing for the key. An occupied entry keeps the
-    /// key it already has, exactly as `HashMap::insert` does.
-    /// Write barrier for storing a word into a map that another task may reach.
+    /// Whether another task can reach this map (write-barrier check; callers
+    /// must run `share::share_value` outside any `&mut MapImpl` borrow so
+    /// cyclic values never alias `&mut MapImpl`).
     #[inline(always)]
-    pub(super) fn share_value_if_shared(&self, word: i64) {
-        if self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed)
+    pub(super) fn is_shared(&self) -> bool {
+        self.cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
             & crate::share::CONTAINER_SHARED_FLAG
             != 0
-            && !matches!(self.val_tag, ListTypeTag::Primitive)
-        {
-            // SAFETY: Non-primitive map values match `self.val_tag`.
-            unsafe { crate::share::share_value(word, self.val_tag) };
-        }
     }
 
     pub(super) fn insert(&mut self, key: &KeyRef<'_>, value: MapVal) -> Option<MapVal> {
-        // the write barrier of a store: a value stored into a map other tasks
-        // can reach becomes reachable from them too (see `share.rs`)
-        if let Some(word) = value.word() {
-            self.share_value_if_shared(word);
-        }
         match self.data.entry_ref(key) {
             EntryRef::Occupied(mut entry) => Some(entry.insert(value)),
             EntryRef::Vacant(entry) => {
@@ -279,7 +266,6 @@ impl MapImpl {
     }
 
     pub(super) fn insert_int_value(&mut self, key: i64, value: i64) -> Option<i64> {
-        self.share_value_if_shared(value);
         match &mut self.int_values8 {
             Some(data) => data.insert(key, value),
             None => None,
@@ -330,18 +316,6 @@ impl MapImpl {
             return None;
         }
         Some((self.val_tag, raw))
-    }
-
-    /// Take the map's count on a value being stored.
-    ///
-    /// # Safety
-    /// `raw` must be a handle of the map's value kind.
-    unsafe fn retain_value(&self, raw: i64) {
-        if !self.val_is_heap() {
-            return;
-        }
-        // SAFETY: Caller passes a handle matching `self.val_tag`.
-        unsafe { retain_element(self.val_tag, raw) };
     }
 }
 

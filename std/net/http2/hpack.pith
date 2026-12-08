@@ -314,20 +314,32 @@ impl DynamicTable:
 
 # --- encoder ---
 
-# an hpack encoder: a dynamic table plus a Huffman policy.
+# an hpack encoder: a dynamic table plus a Huffman policy and any pending
+# RFC 7541 §4.2 dynamic table size updates to emit on the next header block.
 pub struct Encoder:
     mut table: DynamicTable
     use_huffman: Bool
+    mut pending_min_size: Int
+    mut pending_max_size: Int
+    mut has_pending_size: Bool
 
 # create an encoder. `use_huffman` Huffman-codes strings when that is shorter.
 pub fn new_encoder(max_size: Int, use_huffman: Bool) -> Encoder:
-    return Encoder(new_dynamic_table(max_size), use_huffman)
+    return Encoder(new_dynamic_table(max_size), use_huffman, -1, -1, false)
 
 impl Encoder:
-    # encode a header list into one header block. fields not already indexed
-    # are emitted with incremental indexing and added to the dynamic table.
+    # encode a header list into one header block. emits any pending dynamic
+    # table size updates first (RFC 7541 §4.2), then encodes fields not already
+    # indexed with incremental indexing and adds them to the dynamic table.
     fn encode(headers: List[HeaderField]) -> Bytes:
         out := bytes.buffer()
+        if self.has_pending_size:
+            if self.pending_min_size < self.pending_max_size:
+                write_integer(out, self.pending_min_size, 5, 32)
+            write_integer(out, self.pending_max_size, 5, 32)
+            self.has_pending_size = false
+            self.pending_min_size = -1
+            self.pending_max_size = -1
         for header in headers:
             full := self.table.find_full(header.name, header.value)
             if full > 0:
@@ -343,11 +355,17 @@ impl Encoder:
         out.free()
         return result
 
-    # bound the encoder's dynamic table, evicting to fit. a peer advertises this
-    # via SETTINGS_HEADER_TABLE_SIZE; keeping our table within it ensures the
-    # indices we emit stay valid for the peer's decoder.
+    # bound the encoder's dynamic table, evicting to fit and queuing an RFC 7541
+    # §4.2 Dynamic Table Size Update for the next emitted header block.
     fn set_max_table_size(new_max: Int):
-        self.table.set_max_size(new_max)
+        mut clamped := new_max
+        if clamped < 0:
+            clamped = 0
+        self.table.set_max_size(clamped)
+        if not self.has_pending_size or clamped < self.pending_min_size:
+            self.pending_min_size = clamped
+        self.pending_max_size = clamped
+        self.has_pending_size = true
 
 # --- decoder ---
 
@@ -665,3 +683,22 @@ test "hpack rejects mid-block or excessive dynamic table size updates":
     # Two leading updates (shrink then grow) followed by a field remain valid.
     fields := decoder.decode(encoding.from_hex("203fe11f82")!)!
     assert_eq(fields.len(), 1)
+
+test "hpack encoder emits RFC 7541 dynamic table size updates after set_max_table_size":
+    encoder := new_encoder(DEFAULT_HEADER_TABLE_SIZE, false)
+    decoder := new_decoder(DEFAULT_HEADER_TABLE_SIZE)
+    first := encoder.encode([HeaderField("x-keep", "v1")])
+    decoded1 := decoder.decode(first)!
+    assert_eq(decoded1.len(), 1)
+    assert(decoder.table.current_size() > 0)
+    # shrink to 0 then grow to 128 before the next block: RFC 7541 §4.2 requires
+    # emitting min (0) then max (128) so the peer decoder evicts in lockstep.
+    encoder.set_max_table_size(0)
+    encoder.set_max_table_size(128)
+    second := encoder.encode([HeaderField("x-after", "v2")])
+    assert_eq(bytes.get(second, 0), 32)
+    decoded2 := decoder.decode(second)!
+    assert_eq(decoded2.len(), 1)
+    assert_eq(decoded2[0].name, "x-after")
+    assert_eq(decoded2[0].value, "v2")
+    assert_eq(decoder.table.max_size, 128)

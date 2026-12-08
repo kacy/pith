@@ -35,6 +35,9 @@ mut struct_field_writes: Map[String, String] := {}
 # values handed to another task or carried out of a lock whose type may reach a reassigned field
 mut shared_field_sites: List[SharedFieldSite] := []
 mut shared_field_site_seen: Map[String, Bool] := {}
+# struct fields traversed by a `locked <path>:` header (must not be reassigned anywhere)
+mut locked_path_field_sites: List[LockedPathFieldSite] := []
+mut locked_path_field_site_seen: Map[String, Bool] := {}
 # names bound inside a `locked` block from a guarded value
 mut guarded_aliases: Map[Int, String] := {}
 # canonical lock identity for each entry in guarded_aliases ("" if mixed)
@@ -52,6 +55,8 @@ pub struct GuardStateSnapshot:
     pub struct_field_writes: Map[String, String]
     pub shared_field_sites: List[SharedFieldSite]
     pub shared_field_site_seen: Map[String, Bool]
+    pub locked_path_field_sites: List[LockedPathFieldSite]
+    pub locked_path_field_site_seen: Map[String, Bool]
     pub guarded_aliases: Map[Int, String]
     pub guarded_alias_keys: Map[Int, String]
     pub returns_parameter_cache: Map[Int, Bool]
@@ -66,6 +71,8 @@ pub fn reset_guard_state():
     struct_field_writes.clear()
     shared_field_sites.clear()
     shared_field_site_seen.clear()
+    locked_path_field_sites.clear()
+    locked_path_field_site_seen.clear()
     guarded_aliases.clear()
     guarded_alias_keys.clear()
     returns_parameter_cache.clear()
@@ -81,6 +88,8 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
         struct_field_writes: struct_field_writes.copy(),
         shared_field_sites: shared_field_sites.copy(),
         shared_field_site_seen: shared_field_site_seen.copy(),
+        locked_path_field_sites: locked_path_field_sites.copy(),
+        locked_path_field_site_seen: locked_path_field_site_seen.copy(),
         guarded_aliases: guarded_aliases.copy(),
         guarded_alias_keys: guarded_alias_keys.copy(),
         returns_parameter_cache: returns_parameter_cache.copy())
@@ -95,6 +104,8 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     struct_field_writes = s.struct_field_writes.copy()
     shared_field_sites = s.shared_field_sites.copy()
     shared_field_site_seen = s.shared_field_site_seen.copy()
+    locked_path_field_sites = s.locked_path_field_sites.copy()
+    locked_path_field_site_seen = s.locked_path_field_site_seen.copy()
     guarded_aliases = s.guarded_aliases.copy()
     guarded_alias_keys = s.guarded_alias_keys.copy()
     returns_parameter_cache = s.returns_parameter_cache.copy()
@@ -378,6 +389,60 @@ struct SharedFieldSite:
     lead: String
     file: String
 
+struct LockedPathFieldSite:
+    at: Int
+    tid: Int
+    field: String
+    path: String
+    file: String
+
+## return true when a dotted `locked` mutex path indexes through a mutable
+## container prefix (e.g. `locked boxes[0].mu:`), where a callee could swap the
+## container element while the block holds the original mutex.
+pub fn locked_path_has_indexed_prefix(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "field_access" and node.children.len() >= 1:
+        return locked_path_contains_index(node.children[0])
+    return false
+
+fn locked_path_contains_index(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "index":
+        return true
+    if node.kind == "field_access" and node.children.len() >= 1:
+        return locked_path_contains_index(node.children[0])
+    return false
+
+## record every struct field traversed by a `locked <path>:` mutex expression so
+## `shared_field_errors` can reject paths whose fields are reassigned elsewhere.
+pub fn note_locked_path_fields(mutex_idx: Int, path: String):
+    if not checker_is_reporting():
+        return
+    # Walk strictly the prefix before the final `.mu` mutex field: swapping a
+    # standalone `Mutex` field (`locked holder.mu:`) is safe because `locked`
+    # unlocks the saved entry handle, whereas swapping an intermediate prefix
+    # field (`locked h.b.mu:` -> `h.b = other`) lets guarded field accesses
+    # (`h.b.n`) inside the block reach an unlocked struct instance.
+    outer := get_node(mutex_idx)
+    if outer.kind != "field_access" or outer.children.len() < 1:
+        return
+    mut cur := outer.children[0]
+    while cur >= 0:
+        node := get_node(cur)
+        if node.kind == "field_access" and node.children.len() >= 1:
+            base := node.children[0]
+            tid := c_get_expr_type(base)
+            if tid >= 0 and not is_error_type(tid) and get_type_info(tid).kind == "struct":
+                key := "{mutex_idx}:{tid}:{node.value}"
+                if not locked_path_field_site_seen.contains_key(key):
+                    locked_path_field_site_seen.insert(key, true)
+                    locked_path_field_sites.push(LockedPathFieldSite(at: mutex_idx, tid: tid, field: node.value, path: path, file: checker_current_file_path()))
+            cur = base
+        elif node.kind == "index" and node.children.len() >= 1:
+            cur = node.children[0]
+        else:
+            break
+
 ## record the first post-init write site for struct field `fname` on `receiver_tid`.
 pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
     if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != "struct":
@@ -554,6 +619,12 @@ pub fn shared_field_errors() -> List[Diagnostic]:
             out.push(Diagnostic("error", "E248", site.lead + " this " + get_type_name(site.tid) + ": its field '" + found.0 + "' is reassigned at " + written_at + ", and a write while the other task reads it frees the value being read", site.file, node.line, node.col, "move '" + field + "' into a `guard` block, stop reassigning it once the value is built, or hand over a copy built in the call"))
         else:
             out.push(Diagnostic("error", site.code, site.lead + ", and its field '" + found.0 + "' is reassigned at " + written_at + ", so a write under the lock frees the value read after the block", site.file, node.line, node.col, "copy what is needed inside the block, move '" + field + "' into a `guard` block, or stop reassigning it once the value is built"))
+    for lsite in locked_path_field_sites:
+        wkey := field_write_key(lsite.tid, lsite.field)
+        if struct_field_writes.contains_key(wkey):
+            written_at := struct_field_writes[wkey]
+            node := get_node(lsite.at)
+            out.push(Diagnostic("error", "E272", "locked path '" + lsite.path + "' traverses field '" + lsite.field + "', which is reassigned at " + written_at + ", so a call inside the block could swap the mutex path", lsite.file, node.line, node.col, "bind the target to a local first (e.g. `b := h." + lsite.field + "`, then `locked b.mu:`), or stop reassigning '" + lsite.field + "'"))
     return out
 
 # ---------------------------------------------------------------
@@ -1193,6 +1264,17 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
         return true
     return false
 
+fn subtree_has_loop_containing(idx: Int, target: Int) -> Bool:
+    if not ast_subtree_contains(idx, target):
+        return false
+    node := get_node(idx)
+    if node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt":
+        return true
+    for child in node.children:
+        if subtree_has_loop_containing(child, target):
+            return true
+    return false
+
 fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
     node := get_node(idx)
     if node.kind == "block" or node.kind == "body":
@@ -1205,8 +1287,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
             return false
         if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
             return true
-        found_kind := get_node(node.children[found]).kind
-        if found_kind == "while_stmt" or found_kind == "while_let" or found_kind == "for_stmt":
+        if subtree_has_loop_containing(node.children[found], read_idx):
             return false
         if stmt_may_exit_early(node.children[found]):
             return false

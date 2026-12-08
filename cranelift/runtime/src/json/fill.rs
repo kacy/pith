@@ -6,11 +6,99 @@ use super::scanner::{
     NestedSep,
 };
 use super::spec::{
-    nested_element_error, nested_element_prefixed, nested_field_at, nested_field_error,
-    nested_kind_error_at, nested_lookup, nested_member_path, nested_next_pos, nested_prefixed_at,
-    nested_push_index, NestedAbort, SpecCursor, NESTED_MAX_DEPTH,
+    nested_field_at, nested_field_error, nested_kind_error_at, nested_lookup, nested_next_pos,
+    nested_prefixed_at, nested_push_index, NestedAbort, SpecCursor, NESTED_MAX_DEPTH,
 };
 use super::targets::{DtorTable, FieldBits, NestedFill, NestedList, NestedMap, ObjectTarget};
+
+/// One relative step under a list or map field, stored innermost-first so
+/// ancestor paths are never cloned per sibling element or map key.
+enum PathSeg {
+    Index(usize),
+    Key(Vec<u8>),
+}
+
+enum NestedErrBody {
+    Kind(u8),
+    Field(Vec<u8>),
+}
+
+/// Structured relative error returned by `nested_fill_list` and
+/// `nested_fill_map`. Formatted once at the enclosing struct field so even a
+/// hostile deeply-nested document with thousands of mismatched keys allocates
+/// at most O(input_len) error state.
+struct NestedErr {
+    rev_segs: Vec<PathSeg>,
+    body: NestedErrBody,
+}
+
+impl NestedErr {
+    fn kind_at_index(kind: u8, index: usize) -> Self {
+        Self {
+            rev_segs: vec![PathSeg::Index(index)],
+            body: NestedErrBody::Kind(kind),
+        }
+    }
+
+    fn field_at_index(index: usize, msg: Vec<u8>) -> Self {
+        Self {
+            rev_segs: vec![PathSeg::Index(index)],
+            body: NestedErrBody::Field(msg),
+        }
+    }
+
+    fn kind_at_key(kind: u8, key: Vec<u8>) -> Self {
+        Self {
+            rev_segs: vec![PathSeg::Key(key)],
+            body: NestedErrBody::Kind(kind),
+        }
+    }
+
+    fn field_at_key(key: Vec<u8>, msg: Vec<u8>) -> Self {
+        Self {
+            rev_segs: vec![PathSeg::Key(key)],
+            body: NestedErrBody::Field(msg),
+        }
+    }
+
+    fn prepend_index(mut self, index: usize) -> Self {
+        self.rev_segs.push(PathSeg::Index(index));
+        self
+    }
+
+    fn prepend_key(mut self, key: Vec<u8>) -> Self {
+        self.rev_segs.push(PathSeg::Key(key));
+        self
+    }
+
+    fn format_under(&self, root_name: &[u8]) -> Vec<u8> {
+        let mut path = root_name.to_vec();
+        for seg in self.rev_segs.iter().rev() {
+            match seg {
+                PathSeg::Index(i) => nested_push_index(&mut path, *i),
+                PathSeg::Key(k) => {
+                    path.push(b'.');
+                    path.extend_from_slice(k);
+                }
+            }
+        }
+        match &self.body {
+            NestedErrBody::Kind(kind) => nested_kind_error_at(*kind, &path),
+            NestedErrBody::Field(msg) => nested_prefixed_at(&path, msg),
+        }
+    }
+}
+
+/// Compact per-key error stored in `nested_fill_map`'s deferred table without
+/// copying ancestor paths or duplicating the map key.
+enum MemberErr {
+    Kind(u8),
+    Field(Vec<u8>),
+    Nested(NestedErr),
+}
+
+type NestedSubFill = Result<(usize, Option<NestedErr>), NestedAbort>;
+type MemberFill = Result<(usize, Option<MemberErr>), NestedAbort>;
 
 /// Fill the struct behind `target` from the object opening at `pos` (the byte
 /// is `{`). A key the spec knows writes its slot; one it does not is consumed
@@ -25,6 +113,17 @@ pub(super) fn nested_fill_object<'a>(
     target: ObjectTarget<'a>,
     dtors: &DtorTable<'_>,
     depth: usize,
+) -> NestedFill {
+    nested_fill_object_inner(input, pos, target, dtors, depth, true)
+}
+
+fn nested_fill_object_inner<'a>(
+    input: &[u8],
+    pos: usize,
+    target: ObjectTarget<'a>,
+    dtors: &DtorTable<'_>,
+    depth: usize,
+    record_err: bool,
 ) -> NestedFill {
     let spec = target.spec;
     let mut filled = FieldBits::new();
@@ -115,10 +214,13 @@ pub(super) fn nested_fill_object<'a>(
                         } else {
                             target.child_object(idx, sub_spec)
                         };
-                        let (end, sub_err) = nested_fill_object(input, pos, child, dtors, inner_depth)?;
-                        deferred.retain(|(slot_idx, _)| *slot_idx != idx);
-                        if let Some(msg) = sub_err {
-                            deferred.push((idx, msg));
+                        let (end, sub_err) =
+                            nested_fill_object_inner(input, pos, child, dtors, inner_depth, record_err)?;
+                        if record_err {
+                            deferred.retain(|(slot_idx, _)| *slot_idx != idx);
+                            if let Some(msg) = sub_err {
+                                deferred.push((idx, msg));
+                            }
                         }
                         pos = end;
                         ok = true;
@@ -135,10 +237,13 @@ pub(super) fn nested_fill_object<'a>(
                         // below releases the root and the list with it.
                         target.write_slot(idx, list.as_handle());
                         let name = &spec[field.name_start..field.name_end];
-                        let (end, elem_err) = nested_fill_list(input, pos, elem, name, list, dtors, inner_depth)?;
-                        deferred.retain(|(slot_idx, _)| *slot_idx != idx);
-                        if let Some(msg) = elem_err {
-                            deferred.push((idx, msg));
+                        let (end, elem_err) =
+                            nested_fill_list(input, pos, elem, list, dtors, inner_depth, record_err)?;
+                        if record_err {
+                            deferred.retain(|(slot_idx, _)| *slot_idx != idx);
+                            if let Some(err) = elem_err {
+                                deferred.push((idx, err.format_under(name)));
+                            }
                         }
                         pos = end;
                         ok = true;
@@ -155,10 +260,13 @@ pub(super) fn nested_fill_object<'a>(
                         // read, so a failure below cascades from the root.
                         target.write_slot(idx, map.as_handle());
                         let name = &spec[field.name_start..field.name_end];
-                        let (end, member_err) = nested_fill_map(input, pos, elem, name, map, dtors, inner_depth)?;
-                        deferred.retain(|(slot_idx, _)| *slot_idx != idx);
-                        if let Some(msg) = member_err {
-                            deferred.push((idx, msg));
+                        let (end, member_err) =
+                            nested_fill_map(input, pos, elem, map, dtors, inner_depth, record_err)?;
+                        if record_err {
+                            deferred.retain(|(slot_idx, _)| *slot_idx != idx);
+                            if let Some(err) = member_err {
+                                deferred.push((idx, err.format_under(name)));
+                            }
                         }
                         pos = end;
                         ok = true;
@@ -173,7 +281,9 @@ pub(super) fn nested_fill_object<'a>(
                 } else {
                     filled.clear(idx);
                     wrong.set(idx);
-                    deferred.retain(|(slot_idx, _)| *slot_idx != idx);
+                    if record_err {
+                        deferred.retain(|(slot_idx, _)| *slot_idx != idx);
+                    }
                 }
             }
         }
@@ -186,6 +296,10 @@ pub(super) fn nested_fill_object<'a>(
             }
             _ => return Err(NestedAbort::Malformed),
         }
+    }
+
+    if !record_err {
+        return Ok((pos, None));
     }
 
     // the fields in declaration order: a wrong type, then a miss, then
@@ -219,17 +333,18 @@ pub(super) fn nested_fill_object<'a>(
 /// position after the array and the first element error by position, if
 /// any; like a field error it waits with the caller, because a malformed
 /// byte anywhere in the document outranks it. Elements after a failed one
-/// are still read, so the grammar check covers the whole array.
+/// are still read, so the grammar check covers the whole array, but error
+/// recording is turned off once the first error is captured.
 fn nested_fill_list(
     input: &[u8],
     pos: usize,
     elem: &[u8],
-    path: &[u8],
     list: NestedList,
     dtors: &DtorTable<'_>,
     depth: usize,
-) -> NestedFill {
-    let mut first_err: Option<Vec<u8>> = None;
+    record_err: bool,
+) -> NestedSubFill {
+    let mut first_err: Option<NestedErr> = None;
     let elem_depth = depth + 1;
     let mut pos = skip_ws(input, pos + 1);
     if pos < input.len() && input[pos] == b']' {
@@ -243,8 +358,10 @@ fn nested_fill_list(
         if elem_depth > NESTED_MAX_DEPTH {
             return Err(NestedAbort::TooDeep);
         }
-        let (end, elem_err) = nested_fill_element(input, pos, elem, path, index, list, dtors, elem_depth)?;
-        if first_err.is_none() {
+        let want_err = record_err && first_err.is_none();
+        let (end, elem_err) =
+            nested_fill_element(input, pos, elem, index, list, dtors, elem_depth, want_err)?;
+        if want_err {
             first_err = elem_err;
         }
         match nested_after_value(input, end, b']')? {
@@ -256,25 +373,18 @@ fn nested_fill_list(
 }
 
 /// Read one array element at `pos` (not whitespace, not the end) by the
-/// element spec and push it into `list`. A scalar of the right kind is
-/// pushed by value or as a fresh string the list owns; a struct element is
-/// allocated with the destructor its `#<k>` names, pushed, and then filled
-/// in place, so the list owns it before its first field is read; a list
-/// element is built the same way through `nested_fill_list`. An element of
-/// the wrong kind is consumed with the parser's grammar and reported as
-/// `expected <kind> element: <path>[<index>]`; a struct element's own
-/// field error comes back as `<path>[<index>]: <its message>`.
+/// element spec and push it into `list`.
 #[allow(clippy::too_many_arguments)]
 fn nested_fill_element(
     input: &[u8],
     pos: usize,
     elem: &[u8],
-    path: &[u8],
     index: usize,
     list: NestedList,
     dtors: &DtorTable<'_>,
     depth: usize,
-) -> NestedFill {
+    record_err: bool,
+) -> NestedSubFill {
     let b = input[pos];
     let field = nested_field_at(elem, 0);
     match field.kind {
@@ -291,7 +401,10 @@ fn nested_fill_element(
                     list.push_value(value);
                     Ok((end, None))
                 }
-                None => Ok((end, Some(nested_element_error(b'i', path, index)))),
+                None => Ok((
+                    end,
+                    record_err.then(|| NestedErr::kind_at_index(b'i', index)),
+                )),
             }
         }
         b'f' if nested_is_number_start(b) => {
@@ -321,8 +434,11 @@ fn nested_fill_element(
             // the list takes the one count the allocation minted, before
             // any field of the element is read
             list.push_owned(sub.as_handle());
-            let (end, sub_err) = nested_fill_object(input, pos, sub, dtors, depth)?;
-            Ok((end, sub_err.map(|msg| nested_element_prefixed(path, index, &msg))))
+            let (end, sub_err) = nested_fill_object_inner(input, pos, sub, dtors, depth, record_err)?;
+            Ok((
+                end,
+                sub_err.map(|msg| NestedErr::field_at_index(index, msg)),
+            ))
         }
         b'l' if b == b'[' => {
             let inner_elem = &elem[field.sub_start..field.sub_end];
@@ -330,9 +446,9 @@ fn nested_fill_element(
                 return Err(NestedAbort::Malformed);
             };
             list.push_owned(inner.as_handle());
-            let mut inner_path = path.to_vec();
-            nested_push_index(&mut inner_path, index);
-            nested_fill_list(input, pos, inner_elem, &inner_path, inner, dtors, depth)
+            let (end, sub_err) =
+                nested_fill_list(input, pos, inner_elem, inner, dtors, depth, record_err)?;
+            Ok((end, sub_err.map(|err| err.prepend_index(index))))
         }
         b'm' if b == b'{' => {
             let inner_elem = &elem[field.sub_start..field.sub_end];
@@ -340,13 +456,16 @@ fn nested_fill_element(
                 return Err(NestedAbort::Malformed);
             };
             list.push_owned(inner.as_handle());
-            let mut inner_path = path.to_vec();
-            nested_push_index(&mut inner_path, index);
-            nested_fill_map(input, pos, inner_elem, &inner_path, inner, dtors, depth)
+            let (end, sub_err) =
+                nested_fill_map(input, pos, inner_elem, inner, dtors, depth, record_err)?;
+            Ok((end, sub_err.map(|err| err.prepend_index(index))))
         }
         kind => {
             let end = nested_skip_value(input, pos, depth)?;
-            Ok((end, Some(nested_element_error(kind, path, index))))
+            Ok((
+                end,
+                record_err.then(|| NestedErr::kind_at_index(kind, index)),
+            ))
         }
     }
 }
@@ -364,12 +483,12 @@ fn nested_fill_map(
     input: &[u8],
     pos: usize,
     elem: &[u8],
-    path: &[u8],
     map: NestedMap,
     dtors: &DtorTable<'_>,
     depth: usize,
-) -> NestedFill {
-    let mut deferred: hashbrown::HashMap<Vec<u8>, (usize, Vec<u8>)> = hashbrown::HashMap::new();
+    record_err: bool,
+) -> NestedSubFill {
+    let mut deferred: hashbrown::HashMap<Vec<u8>, (usize, MemberErr)> = hashbrown::HashMap::new();
     let mut deferred_seq: usize = 0;
     let member_depth = depth + 1;
     let mut pos = skip_ws(input, pos + 1);
@@ -390,13 +509,16 @@ fn nested_fill_map(
         if pos >= input.len() {
             return Err(NestedAbort::Malformed);
         }
-        let (end, member_err) = nested_fill_member(input, pos, elem, path, &key, map, dtors, member_depth)?;
+        let (end, member_err) =
+            nested_fill_member(input, pos, elem, &key, map, dtors, member_depth, record_err)?;
         // the last value under a key decides its error, as it decides its value
-        if let Some(msg) = member_err {
-            deferred_seq += 1;
-            deferred.insert(key.into_owned(), (deferred_seq, msg));
-        } else if !deferred.is_empty() {
-            deferred.remove(key.as_ref());
+        if record_err {
+            if let Some(err) = member_err {
+                deferred_seq += 1;
+                deferred.insert(key.into_owned(), (deferred_seq, err));
+            } else if !deferred.is_empty() {
+                deferred.remove(key.as_ref());
+            }
         }
         pos = skip_ws(input, end);
         match input.get(pos) {
@@ -409,33 +531,29 @@ fn nested_fill_map(
         }
     }
     let first_err = deferred
-        .into_values()
-        .min_by_key(|(seq, _)| *seq)
-        .map(|(_, msg)| msg);
+        .into_iter()
+        .min_by_key(|(_, (seq, _))| *seq)
+        .map(|(key, (_, err))| match err {
+            MemberErr::Kind(kind) => NestedErr::kind_at_key(kind, key),
+            MemberErr::Field(msg) => NestedErr::field_at_key(key, msg),
+            MemberErr::Nested(nested) => nested.prepend_key(key),
+        });
     Ok((pos, first_err))
 }
 
 /// Read one map member's value at `pos` (not whitespace, not the end) by
-/// the element spec and insert it under `key`. A scalar of the right kind
-/// is inserted by value or as a fresh string the map owns; a struct is
-/// allocated with the destructor its `#<k>` names, inserted, then filled
-/// in place; a list or a map value is built the same way through its
-/// filler. So the map owns every value before the value's first byte is
-/// read, and a failure anywhere below cascades from the root. A value of
-/// the wrong kind is consumed with the parser's grammar and reported as
-/// `expected <kind> element: <path>.<key>`; a struct's own field error
-/// comes back as `<path>.<key>: <its message>`.
+/// the element spec and insert it under `key`.
 #[allow(clippy::too_many_arguments)]
 fn nested_fill_member(
     input: &[u8],
     pos: usize,
     elem: &[u8],
-    path: &[u8],
     key: &[u8],
     map: NestedMap,
     dtors: &DtorTable<'_>,
     depth: usize,
-) -> NestedFill {
+    record_err: bool,
+) -> MemberFill {
     let b = input[pos];
     let field = nested_field_at(elem, 0);
     match field.kind {
@@ -452,7 +570,7 @@ fn nested_fill_member(
                     map.insert(elem, key, value);
                     Ok((end, None))
                 }
-                None => Ok((end, Some(nested_kind_error_at(b'i', &nested_member_path(path, key))))),
+                None => Ok((end, record_err.then_some(MemberErr::Kind(b'i')))),
             }
         }
         b'f' if nested_is_number_start(b) => {
@@ -482,8 +600,8 @@ fn nested_fill_member(
             // the map takes the one count the allocation minted, before
             // any field of the member is read
             map.insert(elem, key, sub.as_handle());
-            let (end, sub_err) = nested_fill_object(input, pos, sub, dtors, depth)?;
-            Ok((end, sub_err.map(|msg| nested_prefixed_at(&nested_member_path(path, key), &msg))))
+            let (end, sub_err) = nested_fill_object_inner(input, pos, sub, dtors, depth, record_err)?;
+            Ok((end, sub_err.map(MemberErr::Field)))
         }
         b'l' if b == b'[' => {
             let inner_elem = &elem[field.sub_start..field.sub_end];
@@ -491,7 +609,9 @@ fn nested_fill_member(
                 return Err(NestedAbort::Malformed);
             };
             map.insert(elem, key, inner.as_handle());
-            nested_fill_list(input, pos, inner_elem, &nested_member_path(path, key), inner, dtors, depth)
+            let (end, sub_err) =
+                nested_fill_list(input, pos, inner_elem, inner, dtors, depth, record_err)?;
+            Ok((end, sub_err.map(MemberErr::Nested)))
         }
         b'm' if b == b'{' => {
             let inner_elem = &elem[field.sub_start..field.sub_end];
@@ -499,11 +619,13 @@ fn nested_fill_member(
                 return Err(NestedAbort::Malformed);
             };
             map.insert(elem, key, inner.as_handle());
-            nested_fill_map(input, pos, inner_elem, &nested_member_path(path, key), inner, dtors, depth)
+            let (end, sub_err) =
+                nested_fill_map(input, pos, inner_elem, inner, dtors, depth, record_err)?;
+            Ok((end, sub_err.map(MemberErr::Nested)))
         }
         kind => {
             let end = nested_skip_value(input, pos, depth)?;
-            Ok((end, Some(nested_kind_error_at(kind, &nested_member_path(path, key)))))
+            Ok((end, record_err.then_some(MemberErr::Kind(kind))))
         }
     }
 }

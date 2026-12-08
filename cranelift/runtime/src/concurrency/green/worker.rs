@@ -411,8 +411,8 @@ pub(super) fn park(index: usize, timeout: Duration) -> bool {
     // never sleep.
     worker.parked.store(true, AtomicOrdering::SeqCst);
     sched.parked_workers.fetch_add(1, AtomicOrdering::SeqCst);
-    // one last check: if work appeared, don't sleep.
-    if has_any_work(index) {
+    // one last check: if work appeared or a cycle-GC stop is pending, don't sleep.
+    if has_any_work(index) || crate::cycle::stop_requested() {
         sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
         worker.parked.store(false, AtomicOrdering::SeqCst);
         return false;
@@ -423,7 +423,12 @@ pub(super) fn park(index: usize, timeout: Duration) -> bool {
         PARKED_WORKERS.fetch_add(1, AtomicOrdering::Relaxed);
         C_PARKS.fetch_add(1, AtomicOrdering::Relaxed);
     }
-    let timed_out = crate::netpoll::idle_wait(index, timeout);
+    // Mark the idle wait as a native bracket so STW counts this parked worker as
+    // stopped immediately even if `wake_pool()` raced past `worker.parked = true`.
+    let timed_out = {
+        let _native = crate::cycle::native_bracket();
+        crate::netpoll::idle_wait(index, timeout)
+    };
     sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
     worker.parked.store(false, AtomicOrdering::SeqCst);
     if stats_on() {

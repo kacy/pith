@@ -15,7 +15,9 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub(super) fn wake_collector_if_needed(len: usize) {
-    ensure_collector_thread();
+    if !ensure_collector_thread() {
+        return;
+    }
     if len >= collect_threshold() {
         GC_CTRL_CV.notify_all();
     }
@@ -45,7 +47,8 @@ static GC_CTRL: Mutex<GcControl> = Mutex::new(GcControl {
     last_force_ok: false,
 });
 static GC_CTRL_CV: Condvar = Condvar::new();
-static COLLECTOR_STARTED: AtomicBool = AtomicBool::new(false);
+static COLLECTOR_READY: AtomicBool = AtomicBool::new(false);
+static COLLECTOR_INIT: Mutex<()> = Mutex::new(());
 
 fn lock_ctrl() -> MutexGuard<'static, GcControl> {
     crate::sync::lock(&GC_CTRL)
@@ -54,20 +57,27 @@ fn lock_ctrl() -> MutexGuard<'static, GcControl> {
 const COLLECT_BACKOFF_START: Duration = Duration::from_millis(10);
 const COLLECT_BACKOFF_MAX: Duration = Duration::from_millis(500);
 
-pub(super) fn ensure_collector_thread() {
-    if COLLECTOR_STARTED.load(Ordering::Relaxed) {
-        return;
+pub(super) fn ensure_collector_thread() -> bool {
+    if COLLECTOR_READY.load(Ordering::Acquire) {
+        return true;
     }
-    if COLLECTOR_STARTED.swap(true, Ordering::SeqCst) {
-        return;
+    let _init = crate::sync::lock(&COLLECTOR_INIT);
+    if COLLECTOR_READY.load(Ordering::Acquire) {
+        return true;
     }
-    let spawned = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("pith-cycle-gc".into())
-        .spawn(collector_main);
-    if spawned.is_err() {
-        // no thread means no collections (cycles leak, the acceptable
-        // direction), and a later suspect may try again.
-        COLLECTOR_STARTED.store(false, Ordering::SeqCst);
+        .spawn(collector_main)
+    {
+        Ok(_) => {
+            COLLECTOR_READY.store(true, Ordering::Release);
+            true
+        }
+        Err(_) => {
+            // no thread means no collections (cycles leak, the acceptable
+            // direction), and a later caller may try again without hanging.
+            false
+        }
     }
 }
 
@@ -132,10 +142,9 @@ fn finish_forced(goal: u64, stopped: bool) {
 /// counts as stopped for the very collection it asked for.
 #[no_mangle]
 pub extern "C" fn pith_cycle_gc_collect_now() -> i64 {
-    if !cycle_gc_enabled() {
+    if !cycle_gc_enabled() || !ensure_collector_thread() {
         return 0;
     }
-    ensure_collector_thread();
     let mut ctrl = lock_ctrl();
     ctrl.force_pending += 1;
     let my_seq = ctrl.force_pending;

@@ -99,6 +99,7 @@ pub(crate) fn sleep_task(ms: i64, _task: usize) {
     if ms <= 0 {
         return;
     }
+    let _native = crate::cycle::native_bracket();
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
 }
 

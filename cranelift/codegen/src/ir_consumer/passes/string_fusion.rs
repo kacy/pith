@@ -460,8 +460,22 @@ pub(in crate::ir_consumer) fn fuse_int_parts(
         for (i, part) in parts.iter().enumerate() {
             let Some(&(made_at, number)) = made.get(part) else { continue };
             let Some(&[released_at]) = release_lines.get(part).map(Vec::as_slice) else { continue };
+            let number_redefined = (made_at + 1..j).any(|k| {
+                let q = &parsed[k];
+                match q.first().copied() {
+                    None
+                    | Some(
+                        "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark"
+                        | "param" | "loc",
+                    ) => false,
+                    Some("rcall") => q.get(1) == Some(&number) || q.get(2) == Some(&number),
+                    Some(op) if op.starts_with(';') => false,
+                    _ => q.get(1) == Some(&number),
+                }
+            });
             if made_at < j
                 && j < released_at
+                && !number_redefined
                 && mentions.get(part).copied() == Some(3)
                 && barriers_before[released_at] == barriers_before[made_at]
             {

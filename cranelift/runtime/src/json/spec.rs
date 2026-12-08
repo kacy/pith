@@ -238,6 +238,7 @@ pub(super) fn nested_kind_word(kind: u8) -> &'static [u8] {
 /// The message for an element of the wrong kind: `expected int element:
 /// xs[2]`, the field's kind word and the element's position under the
 /// field, so a caller can tell which element and which field.
+#[cfg(test)]
 pub(super) fn nested_element_error(kind: u8, path: &[u8], index: usize) -> Vec<u8> {
     let mut at = path.to_vec();
     nested_push_index(&mut at, index);
@@ -256,6 +257,7 @@ pub(super) fn nested_push_index(out: &mut Vec<u8>, index: usize) {
 /// scores.bob` and a struct member's own error `scores.bob: missing int
 /// field: x`. A key holding a dot is written as it is; the message is for
 /// reading, not for parsing back.
+#[cfg(test)]
 pub(super) fn nested_member_path(path: &[u8], key: &[u8]) -> Vec<u8> {
     let mut out = path.to_vec();
     out.push(b'.');
@@ -283,6 +285,7 @@ pub(super) fn nested_prefixed_at(path: &[u8], msg: &[u8]) -> Vec<u8> {
 
 /// A struct element's own error, placed under its position: `rows[1]:
 /// missing string field: name`. A list of lists nests the same way.
+#[cfg(test)]
 pub(super) fn nested_element_prefixed(path: &[u8], index: usize, msg: &[u8]) -> Vec<u8> {
     let mut at = path.to_vec();
     nested_push_index(&mut at, index);

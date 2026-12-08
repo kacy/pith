@@ -190,27 +190,30 @@ fn pf_tar_validate_checksum(data: Bytes, offset: Int) -> Bool!:
     return true
 
 fn pf_parse_pax_header(payload: Bytes) -> PaxHeaderOverrides!:
-    # Reject NUL bytes inside PAX payload before UTF-8 conversion
+    # Reject NUL bytes inside PAX payload before decoding
     for i in 0..payload.len():
         if payload[i] == 0:
             fail "unsafe NUL byte in PAX extended header"
-    text := bytes.to_string_utf8(payload)!
     mut out_path := ""
     mut out_size := -1
     mut pos := 0
-    while pos < text.len():
+    while pos < payload.len():
         mut sp := pos
-        while sp < text.len() and text[sp] != " ":
+        while sp < payload.len() and payload[sp] != 32:
+            if payload[sp] < 48 or payload[sp] > 57:
+                fail "invalid PAX record length"
             sp += 1
-        if sp <= pos or sp >= text.len():
+        if sp <= pos or sp >= payload.len():
             fail "malformed PAX extended header record"
-        rec_len := parse_int(text.substring(pos, sp)) catch:
+        len_str := bytes.to_string_utf8(payload.slice(pos, sp))!
+        rec_len := parse_int(len_str) catch:
             fail "invalid PAX record length"
-        if rec_len <= (sp - pos) + 1 or pos + rec_len > text.len():
+        if rec_len <= (sp - pos) + 1 or pos + rec_len > payload.len():
             fail "out-of-bounds PAX record length"
-        mut rec := text.substring(sp + 1, pos + rec_len)
-        if rec.ends_with("\n"):
-            rec = rec.substring(0, rec.len() - 1)
+        mut rec_end := pos + rec_len
+        if payload[rec_end - 1] == 10:
+            rec_end -= 1
+        rec := bytes.to_string_utf8(payload.slice(sp + 1, rec_end))!
         if rec.starts_with("path="):
             out_path = rec.substring(5, rec.len())
         elif rec.starts_with("size="):
@@ -882,3 +885,9 @@ test "safe tar extractor strips top dir, rejects traversal, control chars, and r
     assert_eq(pf_git_allowed_protocols("/tmp/local-repo", true), "file")
     assert(pf_validate_git_url("  https://github.com/org/repo.git  ", false).is_ok)
     assert(pf_validate_git_url("file:///etc/passwd", false).is_err)
+
+test "pax header parser handles multibyte utf-8 paths on raw byte lengths":
+    # "path=pkg/café.pith\n" is 20 bytes (é is 2 bytes in UTF-8), so record length is 23 ("23 " + 20)
+    rec := bytes.from_string_utf8("23 path=pkg/café.pith\n")
+    fields := pf_parse_pax_header(rec)!
+    assert_eq(fields.path, "pkg/café.pith")

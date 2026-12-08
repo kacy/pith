@@ -139,7 +139,7 @@ impl ListImpl {
     /// right: retagging would make every later store of the original kind
     /// retain and release as the wrong one. Refusing leaves the caller on the
     /// fallback, which is a leak.
-    fn adopt_element_tag(&mut self, tag: ListTypeTag) -> bool {
+    pub(super) fn adopt_element_tag(&mut self, tag: ListTypeTag) -> bool {
         if tag == ListTypeTag::Primitive {
             return false;
         }
@@ -176,7 +176,7 @@ impl ListImpl {
     }
 
     #[inline]
-    fn read_i64_padded(elem: &[u8]) -> i64 {
+    pub(super) fn read_i64_padded(elem: &[u8]) -> i64 {
         if elem.len() >= 8 {
             unsafe { std::ptr::read_unaligned(elem.as_ptr() as *const i64) }
         } else {
@@ -190,7 +190,6 @@ impl ListImpl {
     pub(super) fn push(&mut self, elem: &[u8]) {
         if self.uses_value_storage() {
             let value = Self::read_i64_padded(elem);
-            self.share_stored(value);
             self.values8.push(value);
             self.sync_value_view();
         } else {
@@ -198,26 +197,18 @@ impl ListImpl {
         }
     }
 
-    /// The write barrier of a store: a value stored into a list other tasks
-    /// can reach becomes reachable from them too (see `share.rs`).
+    /// Whether another task can reach this list (write-barrier check; callers
+    /// must run `share::share_value` outside any `&mut ListImpl` borrow so
+    /// cyclic elements never alias `&mut ListImpl`).
     #[inline(always)]
-    pub(super) fn share_stored(&self, value: i64) {
-        if self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed) & crate::share::CONTAINER_SHARED_FLAG != 0 {
-            self.share_stored_slow(value);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn share_stored_slow(&self, value: i64) {
-        if !matches!(self.type_tag, ListTypeTag::Primitive) {
-            // SAFETY: Non-primitive list elements match `self.type_tag`.
-            unsafe { crate::share::share_value(value, self.type_tag) };
-        }
+    pub(super) fn is_shared(&self) -> bool {
+        self.cycle_flags
+            .load(std::sync::atomic::Ordering::Relaxed)
+            & crate::share::CONTAINER_SHARED_FLAG
+            != 0
     }
 
     pub(super) fn insert_value_at(&mut self, index: usize, value: i64) {
-        self.share_stored(value);
         if self.uses_value_storage() {
             let idx = index.min(self.values8.len());
             self.values8.insert(idx, value);
@@ -232,7 +223,6 @@ impl ListImpl {
 
     #[inline(always)]
     pub(super) fn push_value(&mut self, value: i64) {
-        self.share_stored(value);
         if self.uses_value_storage() {
             if self.values8.capacity() == 0 {
                 self.values8 = crate::runtime_core::pool::list_buf_pool_take(8);
@@ -283,7 +273,6 @@ impl ListImpl {
         if self.uses_value_storage() {
             if index < self.values8.len() {
                 let value = Self::read_i64_padded(elem);
-                self.share_stored(value);
                 self.values8[index] = value;
             }
         } else if index < self.elements.len() {
@@ -292,7 +281,6 @@ impl ListImpl {
     }
 
     pub(super) fn set_value(&mut self, index: usize, value: i64) {
-        self.share_stored(value);
         if self.uses_value_storage() {
             if index < self.values8.len() {
                 self.values8[index] = value;
@@ -345,6 +333,45 @@ pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
         8 => ListTypeTag::Channel,
         9 => ListTypeTag::Sync,
         _ => ListTypeTag::Primitive,
+    }
+}
+
+/// Retain and share a value about to be stored into a container, strictly
+/// outside any `&mut` borrow of that container so direct or transitive cycles
+/// (e.g. `xs.push(xs)`, `m.insert(k, m)`, or a shared container receiving an
+/// indirect back-edge) never create overlapping `&mut` and `&` references.
+///
+/// # Safety
+/// `value` must be a valid handle for `tag` (when non-primitive) and `extra_tag`
+/// (when non-primitive), and callers must not hold any `&mut` reference to a
+/// container reachable from `value`.
+#[inline(always)]
+pub(crate) unsafe fn run_store_barrier(
+    tag: ListTypeTag,
+    extra_tag: ListTypeTag,
+    is_shared: bool,
+    takes_caller_count: bool,
+    value: i64,
+) {
+    if tag != ListTypeTag::Primitive {
+        if !takes_caller_count {
+            // SAFETY: Caller passes a value matching `tag` with no live `&mut` container borrow.
+            unsafe { retain_element(tag, value) };
+        }
+        if is_shared {
+            // SAFETY: Caller passes a value matching `tag` with no live `&mut` container borrow.
+            unsafe { crate::share::share_value(value, tag) };
+        }
+    }
+    if extra_tag != ListTypeTag::Primitive {
+        if !takes_caller_count {
+            // SAFETY: Caller passes a value matching `extra_tag` with no live `&mut` container borrow.
+            unsafe { retain_element(extra_tag, value) };
+        }
+        if is_shared {
+            // SAFETY: Caller passes a value matching `extra_tag` with no live `&mut` container borrow.
+            unsafe { crate::share::share_value(value, extra_tag) };
+        }
     }
 }
 

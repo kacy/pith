@@ -64,10 +64,26 @@ impl Reader:
         self.pos += 1
         return v
 
+    fn u8_checked() -> Int!:
+        if self.remaining() < 1:
+            fail "mysql: truncated packet"
+        v := bytes.get(self.data, self.pos)
+        self.pos += 1
+        return v
+
     fn le(width: Int) -> Int:
         if width < 0 or width > self.remaining():
             self.pos = self.data.len()
             return 0
+        mut value := 0
+        for i in 0..width:
+            value = bits.bor(value, bits.shl(bytes.get(self.data, self.pos + i), i * 8))
+        self.pos = self.pos + width
+        return value
+
+    fn le_checked(width: Int) -> Int!:
+        if width < 0 or width > self.remaining():
+            fail "mysql: truncated packet"
         mut value := 0
         for i in 0..width:
             value = bits.bor(value, bits.shl(bytes.get(self.data, self.pos + i), i * 8))
@@ -138,6 +154,9 @@ pub struct Conn:
     mut last_seq: Int
     mut closed: Bool
 
+# maximum reassembled size of a multi-packet MySQL server response (64 MiB).
+MAX_PACKET_BYTES := 67108864
+
 impl Conn:
     # read one chunk from the transport: the tls session when there is one,
     # the plain socket otherwise.
@@ -165,14 +184,30 @@ impl Conn:
         self.pos = self.pos + n
         return out
 
-    # read one packet, returning its payload. the 3-byte little-endian length
-    # and 1-byte sequence id are consumed; the sequence id is stashed in
-    # last_seq so an auth reply can echo the next one.
+    # read one logical packet, reassembling 0xFFFFFF continuation chunks when a
+    # response spans multiple 16 MiB packets. capped at MAX_PACKET_BYTES so a
+    # hostile server cannot exhaust memory.
     fn read_packet() -> Bytes!:
         head := self.recv_exact(4)!
         length := bytes.get(head, 0) + bytes.get(head, 1) * 256 + bytes.get(head, 2) * 65536
         self.last_seq = bytes.get(head, 3)
-        return self.recv_exact(length)!
+        if length < 16777215:
+            return self.recv_exact(length)!
+        acc := bytes.buffer()
+        errdefer acc.free()
+        first_chunk := self.recv_exact(length)!
+        acc.write(first_chunk)!
+        mut cur_len := length
+        while cur_len == 16777215:
+            next_head := self.recv_exact(4)!
+            cur_len = bytes.get(next_head, 0) + bytes.get(next_head, 1) * 256 + bytes.get(next_head, 2) * 65536
+            self.last_seq = bytes.get(next_head, 3)
+            if cur_len > MAX_PACKET_BYTES - acc.len():
+                fail "mysql: reassembled packet exceeds {MAX_PACKET_BYTES} byte limit"
+            if cur_len > 0:
+                chunk := self.recv_exact(cur_len)!
+                acc.write(chunk)!
+        return acc.take_bytes()
 
     # write raw bytes to the transport: the tls session when there is one,
     # the plain socket otherwise.
@@ -500,15 +535,16 @@ impl Iterator for Rows:
         self.pos += 1
         return row
 
-# a column's name and mysql type code, the two fields we need from a column
-# definition packet.
+# a column's name, mysql type code, and flags (e.g. UNSIGNED_FLAG 0x0020)
+# from a column definition packet.
 struct ColumnDef:
     name: String
     kind: Int
+    flags: Int
 
 # read and parse one column-definition packet: five length-encoded strings
 # (catalog, schema, table, org_table, name), the org_name, then fixed fields
-# up to the 1-byte type code.
+# including the 1-byte type code and 2-byte column flags.
 fn read_column_def(conn: Conn) -> ColumnDef!:
     col := conn.read_packet()!
     r := Reader(data: col, pos: 0)
@@ -518,10 +554,12 @@ fn read_column_def(conn: Conn) -> ColumnDef!:
     r.lenenc_str()!
     name := r.lenenc_str()!
     r.lenenc_str()!
-    r.skip(1)
-    r.skip(2)
-    r.skip(4)
-    return ColumnDef(name: name, kind: r.u8())
+    _fixed_len := r.u8_checked()!
+    _charset := r.le_checked(2)!
+    _col_len := r.le_checked(4)!
+    kind := r.u8_checked()!
+    flags := r.le_checked(2)!
+    return ColumnDef(name: name, kind: kind, flags: flags)
 
 # run a query through the text protocol and collect its rows.
 pub fn query(conn: Conn, text: String) -> Rows!:
@@ -531,6 +569,8 @@ pub fn query(conn: Conn, text: String) -> Rows!:
     conn.send_packet(0, cmd.take_bytes())!
 
     first := conn.read_packet()!
+    if bytes.len(first) == 0:
+        fail "mysql: empty query response packet"
     lead := bytes.get(first, 0)
     if lead == 255:
         fail "mysql: {err_text(first)}"
@@ -656,13 +696,19 @@ pub fn prepare(conn: Conn, text: String) -> Stmt!:
     conn.send_packet(0, cmd.take_bytes())!
 
     resp := conn.read_packet()!
+    if bytes.len(resp) == 0:
+        fail "mysql: empty prepare response packet"
     if bytes.get(resp, 0) == 255:
         fail "mysql: {err_text(resp)}"
     r := Reader(data: resp, pos: 0)
-    r.skip(1)
-    stmt_id := r.le(4)
-    num_columns := r.le(2)
-    num_params := r.le(2)
+    status := r.u8_checked()!
+    if status != 0:
+        fail "mysql: unexpected prepare response status {status}"
+    stmt_id := r.le_checked(4)!
+    num_columns := r.le_checked(2)!
+    num_params := r.le_checked(2)!
+    if num_columns > MAX_COLUMNS or num_params > MAX_COLUMNS:
+        fail "mysql: prepared statement column or parameter count out of range"
 
     if num_params > 0:
         skip_defs(conn, num_params)!
@@ -677,38 +723,103 @@ fn sign_extend(value: Int, width: Int) -> Int:
         return value - bits.shl(1, width * 8)
     return value
 
-# widen a 32-bit float's bit pattern into a 64-bit double, exact for normal
-# numbers, zero, and inf/nan. subnormal floats (vanishingly rare in stored data)
-# are not reconstructed precisely.
+# widen a 32-bit IEEE 754 float's bit pattern into an exact 64-bit double,
+# including normal numbers, subnormals, signed zero, and inf/nan.
 fn f32_to_f64(raw: Int) -> Float:
     sign := bits.band(bits.shr(raw, 31), 1)
     exp := bits.band(bits.shr(raw, 23), 255)
     mant := bits.band(raw, 8388607)
-    mant64 := bits.shl(mant, 29)
+    mut mant64 := bits.shl(mant, 29)
     mut exp64 := exp - 127 + 1023
     if exp == 255:
         exp64 = 2047
-    elif exp == 0 and mant == 0:
-        exp64 = 0
+    elif exp == 0:
+        if mant == 0:
+            exp64 = 0
+        else:
+            mut norm := mant
+            mut sub_exp := 897
+            while bits.band(norm, 8388608) == 0:
+                norm = bits.shl(norm, 1)
+                sub_exp -= 1
+            exp64 = sub_exp
+            mant64 = bits.shl(bits.band(norm, 8388607), 29)
     combined := bits.bor(bits.bor(bits.shl(sign, 63), bits.shl(exp64, 52)), mant64)
     return float_from_bits(combined)
 
-# decode one value from a binary result row by its mysql type: integers arrive
-# little-endian, float/double as raw ieee754 bits, everything else as a
-# length-encoded string.
-fn decode_binary(r: Reader, mysql_type: Int) -> sql.Value!:
+fn pad_uint(value: Int, width: Int) -> String:
+    mut s := value.to_string()
+    while s.len() < width:
+        s = "0" + s
+    return s
+
+fn decode_binary_datetime(r: Reader, mysql_type: Int) -> sql.Value!:
+    n := r.u8_checked()!
+    if n == 0:
+        if mysql_type == 10:
+            return sql.text("0000-00-00")
+        return sql.text("0000-00-00 00:00:00")
+    if n != 4 and n != 7 and n != 11:
+        fail "mysql: invalid binary datetime length {n}"
+    year := r.le_checked(2)!
+    month := r.u8_checked()!
+    day := r.u8_checked()!
+    date_part := pad_uint(year, 4) + "-" + pad_uint(month, 2) + "-" + pad_uint(day, 2)
+    if n == 4:
+        return sql.text(date_part)
+    hour := r.u8_checked()!
+    minute := r.u8_checked()!
+    second := r.u8_checked()!
+    dt := date_part + " " + pad_uint(hour, 2) + ":" + pad_uint(minute, 2) + ":" + pad_uint(second, 2)
+    if n == 7:
+        return sql.text(dt)
+    micros := r.le_checked(4)!
+    return sql.text(dt + "." + pad_uint(micros, 6))
+
+fn decode_binary_time(r: Reader) -> sql.Value!:
+    n := r.u8_checked()!
+    if n == 0:
+        return sql.text("00:00:00")
+    if n != 8 and n != 12:
+        fail "mysql: invalid binary time length {n}"
+    is_neg := r.u8_checked()!
+    days := r.le_checked(4)!
+    hours := r.u8_checked()!
+    minutes := r.u8_checked()!
+    seconds := r.u8_checked()!
+    total_hours := days * 24 + hours
+    prefix := if is_neg != 0: "-" else: ""
+    base := prefix + pad_uint(total_hours, 2) + ":" + pad_uint(minutes, 2) + ":" + pad_uint(seconds, 2)
+    if n == 8:
+        return sql.text(base)
+    micros := r.le_checked(4)!
+    return sql.text(base + "." + pad_uint(micros, 6))
+
+# decode one value from a binary result row by its mysql type and column flags:
+# integers arrive little-endian (unsigned when UNSIGNED_FLAG 0x0020 is set),
+# float/double as raw ieee754 bits, temporal types in MySQL's length-prefixed
+# binary struct layout, and everything else as a length-encoded string.
+fn decode_binary(r: Reader, mysql_type: Int, col_flags: Int) -> sql.Value!:
+    is_unsigned := bits.band(col_flags, 32) != 0
     if mysql_type == 1:
-        return sql.integer(sign_extend(r.u8(), 1))
+        v := r.u8_checked()!
+        return sql.integer(if is_unsigned: v else: sign_extend(v, 1))
     if mysql_type == 2 or mysql_type == 13:
-        return sql.integer(sign_extend(r.le(2), 2))
+        v := r.le_checked(2)!
+        return sql.integer(if is_unsigned or mysql_type == 13: v else: sign_extend(v, 2))
     if mysql_type == 3 or mysql_type == 9:
-        return sql.integer(sign_extend(r.le(4), 4))
+        v := r.le_checked(4)!
+        return sql.integer(if is_unsigned: v else: sign_extend(v, 4))
     if mysql_type == 8:
-        return sql.integer(r.le(8))
+        return sql.integer(r.le_checked(8)!)
     if mysql_type == 5:
-        return sql.real(float_from_bits(r.le(8)))
+        return sql.real(float_from_bits(r.le_checked(8)!))
     if mysql_type == 4:
-        return sql.real(f32_to_f64(r.le(4)))
+        return sql.real(f32_to_f64(r.le_checked(4)!))
+    if mysql_type == 7 or mysql_type == 10 or mysql_type == 12:
+        return decode_binary_datetime(r, mysql_type)!
+    if mysql_type == 11:
+        return decode_binary_time(r)!
     # the binary protocol sends a decimal as its text form too, so it decodes
     # exactly the same way as in a text result set rather than as a string.
     if mysql_type == 0 or mysql_type == 246:
@@ -754,6 +865,8 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
     conn.send_packet(0, build_execute(stmt, params))!
 
     first := conn.read_packet()!
+    if bytes.len(first) == 0:
+        fail "mysql: empty statement response packet"
     lead := bytes.get(first, 0)
     if lead == 255:
         fail "mysql: {err_text(first)}"
@@ -769,10 +882,12 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
         fail "mysql: column count {column_count} is out of range"
     mut names: List[String] := []
     mut types: List[Int] := []
+    mut flags: List[Int] := []
     for c in 0..column_count:
         def := read_column_def(conn)!
         names.push(def.name)
         types.push(def.kind)
+        flags.push(def.flags)
     eof_bin := conn.read_packet()!
     if bytes.len(eof_bin) > 0 and bytes.get(eof_bin, 0) == 255:
         fail "mysql: {err_text(eof_bin)}"
@@ -805,7 +920,7 @@ fn run_stmt(conn: Conn, stmt: Stmt, params: List[String]) -> BinaryResult!:
             if flag == 1:
                 values.push(sql.null_value())
             else:
-                values.push(decode_binary(r, types[column])!)
+                values.push(decode_binary(r, types[column], flags[column])!)
         rows.push(sql.row(values, names))
 
 # run a prepared statement, binding `params`, and collect its rows.
@@ -859,6 +974,7 @@ pub fn close_stmt(conn: Conn, stmt: Stmt) -> Bool!:
 pub struct Pool:
     guard mu:
         mut idle: List[Conn]
+        mut closed: Bool
     host: String
     port: Int
     user: String
@@ -874,7 +990,7 @@ pub fn pool(host: String, port: Int, user: String, password: String, database: S
     slots := Channel[Bool](cap)
     for i in 0..cap:
         slots.send(true)
-    return Pool(idle: [], host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
+    return Pool(idle: [], closed: false, host: host, port: port, user: user, password: password, database: database, max_open: cap, slots: slots)
 
 # a pool must allow at least one connection.
 fn clamp_open(max_open: Int) -> Int:
@@ -890,41 +1006,45 @@ impl Pool:
     pub fn acquire() -> Conn!:
         self.slots.recv()
         mut reused: Conn? := none
+        mut is_closed := false
         locked self.mu:
-            n := self.idle.len()
-            if n > 0:
-                # taken out, so the pool no longer reaches it
-                last := n - 1
-                reused = self.idle[last]
-                self.idle.remove(last)
+            is_closed = self.closed
+            if not is_closed:
+                n := self.idle.len()
+                if n > 0:
+                    # taken out, so the pool no longer reaches it
+                    last := n - 1
+                    reused = self.idle[last]
+                    self.idle.remove(last)
+        if is_closed:
+            self.slots.try_send(true)
+            fail "mysql: pool is closed"
         if reused != none:
             return reused?
         fresh := connect(self.host, self.port, self.user, self.password, self.database)
         if fresh.is_err:
-            self.slots.send(true)
+            self.slots.try_send(true)
             fail fresh.err
         return fresh.ok
 
-    # return a connection for reuse, or close it if the pool is already full,
-    # then hand its slot back. the idle list is updated before the slot returns,
-    # so an acquirer woken by that slot finds the connection waiting for it and
-    # does not open a redundant one. a kept connection is not touched again
-    # once it is in the idle list, which another task may take it from.
+    # return a connection for reuse, or close it if the pool is already full or
+    # closed, then hand its slot back via non-blocking try_send so an extra or
+    # late release can never deadlock self.mu.
     pub fn release(conn: Conn):
         locked self.mu:
-            if self.idle.len() < self.max_open:
+            if not self.closed and self.idle.len() < self.max_open:
                 self.idle.push(conn)
-                self.slots.send(true)
+                self.slots.try_send(true)
                 return
         conn.close()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
     # close a checked-out connection that must not go back into rotation (it is
     # out of protocol sync after a failed statement) and hand its slot back. like
     # release it returns the slot, so a discarded connection never leaks the cap.
     pub fn discard(conn: Conn):
         conn.close()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
     # give up a checked-out connection without any network i/o: close its
     # socket and hand its slot back. a destructor uses this, since it must not
@@ -932,15 +1052,14 @@ impl Pool:
     # returned, so the send never waits.
     pub fn abandon(conn: Conn):
         conn.abandon()
-        self.slots.send(true)
+        self.slots.try_send(true)
 
-    # close every idle connection. a pool nobody closes needs no destructor of
-    # its own: when it goes, its idle list goes, and each connection in it
-    # closes its socket from its own destructor. a connection still checked out
-    # is its holder's to release, close or drop.
+    # close every idle connection and mark the pool closed so in-flight
+    # connections released afterwards are closed rather than cached.
     pub fn close():
         mut idle: List[Conn] := []
         locked self.mu:
+            self.closed = true
             idle = self.idle
             self.idle = []
         for conn in idle:
@@ -1103,3 +1222,66 @@ test "mysql connect rejects ERR greeting and connect_tls rejects trailing plaint
     r2 := connect_tls("127.0.0.1", 18966, "u", "p", "d", "localhost", cfg)
     assert(r2.is_err)
     assert(r2.err.contains("trailing plaintext"))
+
+test "mysql binary decode honors UNSIGNED flag, temporal types, subnormal f32, and truncated rows":
+    # UNSIGNED TINY (255), UNSIGNED SHORT (65535), UNSIGNED INT (4294967295), YEAR (2026)
+    buf := bytes.buffer()
+    defer buf.free()
+    buf.write_byte(255)!
+    buf.write(le_int(65535, 2))!
+    buf.write(le_int(4294967295, 4))!
+    buf.write(le_int(2026, 2))!
+    r := Reader(data: buf.bytes(), pos: 0)
+    assert_eq(sql.row([decode_binary(r, 1, 32)!], ["a"]).as_int(0), 255)
+    assert_eq(sql.row([decode_binary(r, 2, 32)!], ["b"]).as_int(0), 65535)
+    assert_eq(sql.row([decode_binary(r, 3, 32)!], ["c"]).as_int(0), 4294967295)
+    assert_eq(sql.row([decode_binary(r, 13, 0)!], ["d"]).as_int(0), 2026)
+
+    # Signed vs unsigned TINY (-1 when UNSIGNED_FLAG is 0)
+    rs := Reader(data: encoding.from_hex("ff")!, pos: 0)
+    assert_eq(sql.row([decode_binary(rs, 1, 0)!], ["s"]).as_int(0), -1)
+
+    # Binary DATE (len 4), DATETIME with micros (len 11), negative TIME with days (len 12)
+    tbuf := bytes.buffer()
+    defer tbuf.free()
+    # DATE 2026-12-07
+    tbuf.write_byte(4)!
+    tbuf.write(le_int(2026, 2))!
+    tbuf.write_byte(12)!
+    tbuf.write_byte(7)!
+    # DATETIME 2026-12-07 09:05:03.000456
+    tbuf.write_byte(11)!
+    tbuf.write(le_int(2026, 2))!
+    tbuf.write_byte(12)!
+    tbuf.write_byte(7)!
+    tbuf.write_byte(9)!
+    tbuf.write_byte(5)!
+    tbuf.write_byte(3)!
+    tbuf.write(le_int(456, 4))!
+    # TIME -26:04:05.000010 (is_neg=1, days=1, hours=2, mins=4, secs=5, micros=10)
+    tbuf.write_byte(12)!
+    tbuf.write_byte(1)!
+    tbuf.write(le_int(1, 4))!
+    tbuf.write_byte(2)!
+    tbuf.write_byte(4)!
+    tbuf.write_byte(5)!
+    tbuf.write(le_int(10, 4))!
+    tr := Reader(data: tbuf.bytes(), pos: 0)
+    assert_eq(sql.row([decode_binary(tr, 10, 0)!], ["d"]).as_text(0), "2026-12-07")
+    assert_eq(sql.row([decode_binary(tr, 12, 0)!], ["dt"]).as_text(0), "2026-12-07 09:05:03.000456")
+    assert_eq(sql.row([decode_binary(tr, 11, 0)!], ["t"]).as_text(0), "-26:04:05.000010")
+
+    # Truncated binary integer must fail instead of returning 0
+    trunc := Reader(data: encoding.from_hex("0102")!, pos: 0)
+    assert(decode_binary(trunc, 3, 0).is_err)
+
+    # Subnormal f32 (raw=1 -> 2^-149 -> f64 exp=874, mant=0)
+    assert_eq(float_to_bits(f32_to_f64(1)), bits.shl(874, 52))
+
+    # Closed pool rejects acquire and drops late releases without deadlocking or caching
+    p := pool("127.0.0.1", 1, "u", "p", "d", 1)
+    p.close()
+    assert(p.acquire().is_err)
+    p.release(Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, last_seq: 0, closed: false))
+    locked p.mu:
+        assert_eq(p.idle.len(), 0)

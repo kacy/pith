@@ -408,7 +408,12 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
         else:
             default_idx := ir_struct_field_default_node(sname, field_name)
             if default_idx >= 0:
-                field_regs.push(ir_emit_field_default(sname, tid, field_name, default_idx, hooks))
+                dr := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
+                def_field_kind := ir_rc_kind(field_type)
+                if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
+                    ir_rc_retain_reg(dr, def_field_kind)
+                inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
+                field_regs.push(dr)
             else:
                 field_regs.push(ir_zero_reg())
         field_idx += 1
@@ -452,16 +457,27 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         inflight = inflight + ir_inflight_field_value(fr, pos_field_kind)
         field_regs.push(fr)
         field_idx += 1
-    ir_inflight_pop_n(inflight)
     total_fields := ir_ctor_field_count(sname, tid)
     while field_idx < total_fields:
         field_name := ir_ctor_field_name_at(sname, tid, field_idx)
         default_idx := ir_struct_field_default_node(sname, field_name)
-        if default_idx >= 0:
-            field_regs.push(ir_emit_field_default(sname, tid, field_name, default_idx, hooks))
+        if ir_struct_field_is_weak(sname, field_name):
+            if default_idx >= 0:
+                field_regs.push(ir_emit_weak_payload_with(default_idx, hooks))
+            else:
+                field_regs.push(ir_zero_reg())
+        elif default_idx >= 0:
+            ftype := ir_ctor_field_type_name(sname, tid, field_name)
+            dr := ir_emit_field_default(sname, tid, field_name, default_idx, hooks)
+            def_field_kind := ir_rc_kind(ftype)
+            if def_field_kind.len() > 0 and def_field_kind != "tuple" and ir_expr_is_borrowed(default_idx):
+                ir_rc_retain_reg(dr, def_field_kind)
+            inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
+            field_regs.push(dr)
         else:
             field_regs.push(ir_zero_reg())
         field_idx += 1
+    ir_inflight_pop_n(inflight)
 
     r := ir_reg()
     field_count_r := ir_reg()
@@ -828,15 +844,22 @@ fn ir_emit_select_send_probe(send_idx: Int, hooks: IrEmitHooks) -> Int:
     arg_idx := ir_method_call_arg_expr(send_node, 0)
     if arg_idx < 0:
         return ir_zero_reg()
-    val_r := hooks.emit_expr(arg_idx)
+    val_r := ir_emit_call_arg_with(arg_idx, hooks)
     # a send that lands hands the channel one count, the same as `ch.send(v)`:
-    # a borrowed value takes it here first. a probe that fails keeps the value,
-    # so that count, or an owned value's own, is dropped again; the probe is
-    # tried once per pass, and its value is evaluated afresh each time.
-    kind := ir_rc_kind(ir_infer_type(arg_idx))
-    if kind.len() > 0 and ir_expr_is_borrowed(arg_idx):
+    # a borrowed value takes it here first (unless widened to an optional, in
+    # which case `ir_emit_call_arg_with` already built an owned Some shell).
+    # a probe that fails keeps the value, so that count, or an owned value's
+    # own, is dropped again; the probe is tried once per pass, and its value
+    # is evaluated afresh each time.
+    widens_opt := c_argument_widens_to_optional(arg_idx)
+    kind := if widens_opt: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
+    if kind.len() > 0 and not widens_opt and ir_expr_is_borrowed(arg_idx):
         ir_rc_retain_reg(val_r, kind)
-    ir_emit_share_expr(val_r, arg_idx)
+    ir_attach_result_box_dtor(val_r, arg_idx)
+    if widens_opt:
+        ir_emit_call2(ir_reg(), "pith_share", "void", val_r, ir_emit_element_tag_const("tuple"))
+    else:
+        ir_emit_share_expr(val_r, arg_idx)
     r := ir_reg()
     ir_emit_call2(r, "pith_channel_try_send", "bool", ch_r, val_r)
     if kind.len() > 0:

@@ -1,0 +1,20 @@
+# SH-C11: enum-wrapped closure capturing a shared mutable list sent across a channel must trigger E248.
+enum Job:
+    Run(fn() -> Int)
+
+fn worker(ch: Channel[Job]) -> Int:
+    if let job = ch.recv():
+        return match job:
+            Job.Run(f) => f()
+    return 0
+
+fn main():
+    xs: List[Int] := [1]
+    ch := Channel[Job](1)
+    t := spawn worker(ch)
+    ch.send(Job.Run(fn() -> Int:
+        xs.push(2)
+        return xs.len()
+    ))
+    xs.push(3)
+    print("{await t}")

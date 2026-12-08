@@ -1022,12 +1022,7 @@ fn allocate_bytes_reader_handle(data: Bytes) -> Int:
 ## must free readers when the stream is done, or every request's
 ## buffers stay reachable forever.
 pub fn free_buffered_bytes_reader(reader: BufferedBytesReader):
-    if reader.handle <= 0:
-        return
-    if let existing = pooled_tcp_reader:
-        if reader.handle == existing.handle:
-            return
-    buffered_bytes_readers.remove(reader.handle)
+    release_tcp_bytes_reader(reader)
 
 ## drop a buffered writer's registry entries; the counterpart of
 ## free_buffered_bytes_reader for the write side.
@@ -1213,6 +1208,8 @@ fn write_all_string[W: Writer](writer: W, data: String) -> Int!:
         wrote := writer.write(remaining)!
         if wrote <= 0:
             fail "write returned 0"
+        if wrote < remaining.len() and bit_and(ord(remaining[wrote]), 192) == 128:
+            fail "partial write split a utf-8 character"
         total = total + wrote
         remaining = remaining_after_write(remaining, wrote)
     return total
@@ -1755,6 +1752,8 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
         sep0 := find_bytes_sep_from(cached0, cursor0, sep)
         if sep0 >= 0:
             end := if include_sep: sep0 + sep.len() else: sep0
+            if cap > 0 and (end - cursor0) > cap:
+                fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
             buffered_bytes_reader_consume(state, (sep0 + sep.len()) - cursor0)
             return cached0.slice(cursor0, end)
 
@@ -1770,6 +1769,9 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
             sep_pos := find_bytes_sep_from(cached, cursor, sep)
             if sep_pos >= 0:
                 prefix_len := sep_pos - cursor
+                add_len := if include_sep: prefix_len + sep.len() else: prefix_len
+                if cap > 0 and buf.len() + add_len > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 if prefix_len > 0:
                     if not buf.write_range(cached, cursor, prefix_len):
                         fail "buffered bytes read_until failed"
@@ -1781,12 +1783,16 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
             avail := cached.len() - cursor
             if avail > keep:
                 flush_len := avail - keep
+                if cap > 0 and buf.len() + flush_len > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 if not buf.write_range(cached, cursor, flush_len):
                     fail "buffered bytes read_until failed"
                 buffered_bytes_reader_consume(state, flush_len)
             filled := buffered_bytes_reader_fill(state)!
             if filled <= 0:
                 buffered_bytes_reader_drain_into(state, buf)!
+                if cap > 0 and buf.len() > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 return buf.take_bytes()
         return buf.take_bytes()
     return bytes.empty()
@@ -1842,6 +1848,8 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
         mut cursor := state.cursor
         mut end := head_end(cached, cursor)
         if end >= 0:
+            if cap > 0 and (end - cursor) > cap:
+                fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
             if end >= cached.len():
                 state.cache = bytes.empty()
                 state.cursor = 0
@@ -1855,6 +1863,8 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
             avail := cached.len() - cursor
             if avail > HEAD_END_OVERLAP:
                 flush_len := avail - HEAD_END_OVERLAP
+                if cap > 0 and buf.len() + flush_len > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 if not buf.write_range(cached, cursor, flush_len):
                     fail "buffered bytes read_head failed"
                 buffered_bytes_reader_consume(state, flush_len)
@@ -1863,11 +1873,15 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
             filled := buffered_bytes_reader_fill(state)!
             if filled <= 0:
                 buffered_bytes_reader_drain_into(state, buf)!
+                if cap > 0 and buf.len() > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 return buf.take_bytes()
             cached = state.cache
             cursor = state.cursor
             end = head_end(cached, cursor)
             if end >= 0:
+                if cap > 0 and buf.len() + (end - cursor) > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
                 if not buf.write_range(cached, cursor, end - cursor):
                     fail "buffered bytes read_head failed"
                 buffered_bytes_reader_consume(state, end - cursor)
@@ -3413,3 +3427,28 @@ test "process stdio stream wrappers satisfy io interfaces":
     # invalid fd reports a clean error instead of crashing
     bad := StdOut(-1)
     assert(bad.write_bytes(bytes.from_string_utf8("x")).is_err)
+
+test "bounded read_until and read_head enforce cap on cached fast path and EOF":
+    crlf := "\r" + "\n"
+    head_bytes := bytes.from_string_utf8("GET /long-path-here HTTP/1.1" + crlf + "Host: a" + crlf + crlf)
+    r1 := bytes_reader(head_bytes).buffered_chunked(4096)
+    defer r1.free()
+    # fill cache with the entire head on first read, then verify cap=16 rejects it
+    res1 := r1.read_head_bounded(16)
+    assert(res1.is_err)
+    assert(is_read_until_limit_error(res1.err))
+
+    # fast-path read_until_bytes_including_bounded rejects match beyond cap
+    r2 := bytes_reader(bytes.from_string_utf8("0123456789\nrest")).buffered_chunked(4096)
+    defer r2.free()
+    _prime := r2.read_bytes(1)!
+    res2 := r2.read_until_bytes_including_bounded(bytes.from_string_utf8("\n"), 4)
+    assert(res2.is_err)
+    assert(is_read_until_limit_error(res2.err))
+
+    # EOF without separator still enforces cap
+    r3 := bytes_reader(bytes.from_string_utf8("abcdefghij")).buffered_chunked(4)
+    defer r3.free()
+    res3 := r3.read_head_bounded(5)
+    assert(res3.is_err)
+    assert(is_read_until_limit_error(res3.err))

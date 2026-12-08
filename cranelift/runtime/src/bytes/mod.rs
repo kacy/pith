@@ -35,6 +35,36 @@ pub const BYTES_DATA_LEN_OFFSET: i32 = std::mem::offset_of!(PithBytes, data_len)
 pub const BYTES_MAGIC_OFFSET: i32 = std::mem::offset_of!(PithBytes, magic) as i32;
 pub const BYTES_HANDLE_ALIGN: i64 = std::mem::align_of::<PithBytes>() as i64;
 
+/// Switches that add diagnostic/quarantine work to bytes retain/release.
+const BYTES_RC_HOOKS: u8 = crate::switches::PERF_STATS | crate::switches::QUARANTINE;
+
+/// Validate `handle` as a `PithBytes` for `op` and borrow it for the duration of `f`.
+/// When `REPORT` is false (caller already verified quarantine is off), skips
+/// the out-of-line quarantine miss probe so unhooked retain/release stay frameless.
+#[inline(always)]
+unsafe fn with_bytes_obj_mode<const REPORT: bool, R>(
+    handle: i64,
+    op: crate::quarantine::Op,
+    f: impl FnOnce(&PithBytes) -> R,
+) -> Option<R> {
+    let ptr = handle as *const PithBytes;
+    if !crate::handle_registry::plausibly_aligned::<PithBytes>(ptr as *const ()) {
+        return None;
+    }
+    // SAFETY: `ptr` passed alignment validation; check magic word before dereferencing.
+    let valid = if REPORT {
+        unsafe { crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), BYTES_MAGIC, op) }
+    } else {
+        unsafe { std::ptr::addr_of!((*ptr).magic).read() == BYTES_MAGIC }
+    };
+    if !valid {
+        return None;
+    }
+    // SAFETY: Magic word matched `BYTES_MAGIC`; caller holds the handle live for the duration of `f`.
+    let bytes = unsafe { &*ptr };
+    Some(f(bytes))
+}
+
 /// Validate `handle` as a `PithBytes` for `op` and borrow it for the duration of `f`.
 ///
 /// The borrow cannot escape the closure.
@@ -44,18 +74,8 @@ pub(crate) unsafe fn with_bytes_obj_for<R>(
     op: crate::quarantine::Op,
     f: impl FnOnce(&PithBytes) -> R,
 ) -> Option<R> {
-    let ptr = handle as *const PithBytes;
-    if !crate::handle_registry::plausibly_aligned::<PithBytes>(ptr as *const ()) {
-        return None;
-    }
-    // SAFETY: `ptr` passed alignment validation; `magic_is` validates the magic word before dereferencing.
-    let valid = unsafe { crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), BYTES_MAGIC, op) };
-    if !valid {
-        return None;
-    }
-    // SAFETY: Magic word matched `BYTES_MAGIC`; caller holds the handle live for the duration of `f`.
-    let bytes = unsafe { &*ptr };
-    Some(f(bytes))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_bytes_obj_mode::<true, R>(handle, op, f) }
 }
 
 /// Validate `handle` as a `PithBytes` and borrow the object for the duration of `f`.
@@ -68,8 +88,13 @@ pub(crate) unsafe fn with_bytes_obj<R>(handle: i64, f: impl FnOnce(&PithBytes) -
 /// Validate `handle` as a `PithBytes` and borrow its byte slice for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_bytes<R>(handle: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_bytes_obj(handle, |b| f(b.data.as_slice())) }
+    // SAFETY: Preconditions forwarded from caller; for every live `PithBytes`,
+    // `(data_ptr, data_len)` caches `b.data.as_slice()` with a non-null `data_ptr`.
+    unsafe {
+        with_bytes_obj(handle, |b| {
+            f(std::slice::from_raw_parts(b.data_ptr, b.data_len))
+        })
+    }
 }
 
 /// Validate two `PithBytes` handles and borrow both slices for the duration of `f`.
@@ -185,13 +210,15 @@ pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
 }
 
 #[inline(always)]
-fn release_bytes_rc(b: &PithBytes) -> bool {
+fn release_bytes_rc<const HOOKED: bool>(b: &PithBytes) -> bool {
     let prev = crate::runtime_core::count_release(&b.rc);
     if prev > 1 {
         return false;
     }
     if prev == 0 {
-        crate::quarantine::over_release(crate::quarantine::Kind::Bytes);
+        if HOOKED {
+            crate::quarantine::over_release(crate::quarantine::Kind::Bytes);
+        }
         // over-release: put the count back and leave the object alone
         // rather than double-freeing
         b.rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -208,10 +235,25 @@ fn release_bytes_rc(b: &PithBytes) -> bool {
 /// rejects garbage).
 #[no_mangle]
 pub unsafe extern "C" fn pith_bytes_retain(handle: i64) {
-    crate::perf::perf_rc_op(crate::perf::RC_BYTES_RETAIN);
-    // SAFETY: `handle` is validated by `with_bytes_obj_for` before bumping its refcount.
+    if crate::switches::any(BYTES_RC_HOOKS) {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { bytes_retain_hooked(handle) };
+    }
+    // SAFETY: `handle` is validated by `with_bytes_obj_mode` before bumping its refcount.
     unsafe {
-        with_bytes_obj_for(handle, crate::quarantine::Op::Retain, |b| {
+        with_bytes_obj_mode::<false, _>(handle, crate::quarantine::Op::Retain, |b| {
+            b.rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn bytes_retain_hooked(handle: i64) {
+    crate::perf::perf_rc_op(crate::perf::RC_BYTES_RETAIN);
+    // SAFETY: `handle` is validated by `with_bytes_obj_mode` before bumping its refcount.
+    unsafe {
+        with_bytes_obj_mode::<true, _>(handle, crate::quarantine::Op::Retain, |b| {
             b.rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
@@ -223,22 +265,53 @@ pub unsafe extern "C" fn pith_bytes_retain(handle: i64) {
 /// handle must be a valid PithBytes handle or garbage.
 #[no_mangle]
 pub unsafe extern "C" fn pith_bytes_release(handle: i64) {
-    crate::perf::perf_rc_op(crate::perf::RC_BYTES_RELEASE);
-    // SAFETY: `handle` is validated by `with_bytes_obj_for`; the shared borrow
+    if crate::switches::any(BYTES_RC_HOOKS) {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { bytes_release_hooked(handle) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { bytes_release_impl::<false>(handle) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn bytes_release_hooked(handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { bytes_release_impl::<true>(handle) };
+}
+
+#[inline(always)]
+unsafe fn bytes_release_impl<const HOOKED: bool>(handle: i64) {
+    if HOOKED {
+        crate::perf::perf_rc_op(crate::perf::RC_BYTES_RELEASE);
+    }
+    // SAFETY: `handle` is validated by `with_bytes_obj_mode`; the shared borrow
     // ends before any mutation or deallocation below.
-    let should_free =
-        unsafe { with_bytes_obj_for(handle, crate::quarantine::Op::Release, release_bytes_rc) }
-            .unwrap_or(false);
+    let should_free = unsafe {
+        with_bytes_obj_mode::<HOOKED, _>(
+            handle,
+            crate::quarantine::Op::Release,
+            release_bytes_rc::<HOOKED>,
+        )
+    }
+    .unwrap_or(false);
     if !should_free {
         return;
     }
-    crate::perf_count(&crate::PERF_BYTES_FREES, 1);
-    let ptr = handle as *mut PithBytes;
+    // SAFETY: Last reference was released and no borrow of `ptr` remains live.
+    unsafe { bytes_free_last::<HOOKED>(handle as *mut PithBytes) };
+}
+
+#[inline(never)]
+unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
+    if HOOKED {
+        crate::perf_count(&crate::PERF_BYTES_FREES, 1);
+    }
     // SAFETY: Last reference was released and no borrow of `ptr` remains live.
     unsafe {
         // scrub the magic so stale handles fail the validity check
         (*ptr).magic = 0;
-        if !crate::quarantine::on() {
+        if !HOOKED || !crate::quarantine::on() {
             if (*ptr).data.capacity() > BYTES_POOL_MAX_CAP {
                 (*ptr).data = Vec::new();
             } else {
@@ -250,11 +323,15 @@ pub unsafe extern "C" fn pith_bytes_release(handle: i64) {
                 return;
             }
         }
-        crate::quarantine::free_box(
-            ptr,
-            std::ptr::addr_of_mut!((*ptr).magic),
-            crate::quarantine::Kind::Bytes,
-        );
+        if HOOKED {
+            crate::quarantine::free_box(
+                ptr,
+                std::ptr::addr_of_mut!((*ptr).magic),
+                crate::quarantine::Kind::Bytes,
+            );
+        } else {
+            drop(Box::from_raw(ptr));
+        }
     }
 }
 

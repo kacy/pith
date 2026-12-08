@@ -1483,3 +1483,107 @@ fn cyclic_shared_map_inserts_and_get_or_insert_maintain_counts() {
         pith_map_release_handle(imap);
     }
 }
+
+#[test]
+fn map_entries_preserves_ownership_and_refcounts_across_key_flavors() {
+    use crate::collections::list::{pith_list_get_value, pith_list_len, PithList};
+
+    unsafe {
+        // 1. Int-keyed map (int_values8) with cstring heap values.
+        let imap = pith_map_new_int_cstr_val().ptr as i64;
+        let v1 = crate::pith_copy_bytes_to_cstring(b"one");
+        let v2 = crate::pith_copy_bytes_to_cstring(b"two");
+        pith_map_insert_ikey(imap, 10, v1 as i64);
+        pith_map_insert_ikey(imap, 20, v2 as i64);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(2));
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v2), Some(2));
+
+        let pair = pith_map_entries(imap);
+        let keys = PithList { ptr: *(pair as *const i64) as *mut () };
+        let vals = PithList { ptr: *((pair as *const i64).add(1)) as *mut () };
+        assert_eq!(pith_list_len(keys), 2);
+        assert_eq!(pith_list_len(vals), 2);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(3));
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v2), Some(3));
+        let mut seen = std::collections::BTreeMap::new();
+        for i in 0..2 {
+            let k = pith_list_get_value(keys, i);
+            let v = pith_list_get_value(vals, i) as *const i8;
+            seen.insert(k, std::ffi::CStr::from_ptr(v).to_str().unwrap().to_string());
+        }
+        assert_eq!(seen.get(&10).map(String::as_str), Some("one"));
+        assert_eq!(seen.get(&20).map(String::as_str), Some("two"));
+        crate::runtime_core::pith_struct_release(pair);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(2));
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v2), Some(2));
+
+        // Clear int_values8 heap map via O(1) detached table and verify reuse stays on fast path.
+        pith_map_clear_handle(imap);
+        assert_eq!(pith_map_len_handle(imap), 0);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(1));
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v2), Some(1));
+        assert_eq!(with_map_ref_handle(imap, |m| m.uses_int_values8()), Some(true));
+        pith_map_insert_ikey(imap, 30, v1 as i64);
+        assert_eq!(pith_map_get_ikey(imap, 30), v1 as i64);
+        pith_map_release_handle(imap);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(1));
+
+        // 2. String-keyed map with cstring heap values: freshly minted keys have rc == 1.
+        let smap = pith_map_new_cstr_val().ptr as i64;
+        pith_map_insert_cstr(smap, c"k1".as_ptr(), v1 as i64);
+        pith_map_insert_cstr(smap, c"k2-long-key-over-twenty-two-bytes".as_ptr(), v2 as i64);
+        let spair = pith_map_entries(smap);
+        let skeys = PithList { ptr: *(spair as *const i64) as *mut () };
+        let svals = PithList { ptr: *((spair as *const i64).add(1)) as *mut () };
+        assert_eq!(pith_list_len(skeys), 2);
+        assert_eq!(pith_list_len(svals), 2);
+        let mut sseen = std::collections::BTreeMap::new();
+        for i in 0..2 {
+            let k = pith_list_get_value(skeys, i) as *const i8;
+            assert_eq!(crate::runtime_core::cstring_refcount_for_tests(k), Some(1));
+            let v = pith_list_get_value(svals, i) as *const i8;
+            sseen.insert(
+                std::ffi::CStr::from_ptr(k).to_str().unwrap().to_string(),
+                std::ffi::CStr::from_ptr(v).to_str().unwrap().to_string(),
+            );
+        }
+        assert_eq!(sseen.get("k1").map(String::as_str), Some("one"));
+        assert_eq!(
+            sseen.get("k2-long-key-over-twenty-two-bytes").map(String::as_str),
+            Some("two")
+        );
+        crate::runtime_core::pith_struct_release(spair);
+        pith_map_release_handle(smap);
+
+        // 3. Bytes-keyed map with cstring heap values.
+        let bmap = pith_map_new_bytes_cstr_val().ptr as i64;
+        let bk1 = crate::bytes::pith_bytes_from_slice(b"\x00ab");
+        let bk2 = crate::bytes::pith_bytes_from_slice(b"bytes-key-exceeding-inline-22-bytes");
+        pith_map_insert_bkey(bmap, bk1, v1 as i64);
+        pith_map_insert_bkey(bmap, bk2, v2 as i64);
+        let bpair = pith_map_entries(bmap);
+        let bkeys = PithList { ptr: *(bpair as *const i64) as *mut () };
+        let bvals = PithList { ptr: *((bpair as *const i64).add(1)) as *mut () };
+        assert_eq!(pith_list_len(bkeys), 2);
+        let mut bseen = std::collections::BTreeMap::new();
+        for i in 0..2 {
+            let k = pith_list_get_value(bkeys, i);
+            let v = pith_list_get_value(bvals, i) as *const i8;
+            let kbytes = crate::bytes::with_bytes(k, <[u8]>::to_vec).unwrap();
+            bseen.insert(kbytes, std::ffi::CStr::from_ptr(v).to_str().unwrap().to_string());
+        }
+        assert_eq!(bseen.get(b"\x00ab".as_slice()).map(String::as_str), Some("one"));
+        assert_eq!(
+            bseen.get(b"bytes-key-exceeding-inline-22-bytes".as_slice()).map(String::as_str),
+            Some("two")
+        );
+        crate::runtime_core::pith_struct_release(bpair);
+        pith_map_release_handle(bmap);
+        crate::bytes::pith_bytes_release(bk1);
+        crate::bytes::pith_bytes_release(bk2);
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v1), Some(1));
+        assert_eq!(crate::runtime_core::cstring_refcount_for_tests(v2), Some(1));
+        crate::pith_cstring_release(v1);
+        crate::pith_cstring_release(v2);
+    }
+}

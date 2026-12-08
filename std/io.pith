@@ -44,14 +44,6 @@ fn next_io_handle() -> Int:
 threadlocal mut string_reader_data: Map[Int, String] := {}
 threadlocal mut string_reader_offsets: Map[Int, Int] := {}
 
-# a string buffer is a handle onto one growable byte buffer (the runtime's
-# byte buffer, the same storage std.bytes builds on). each write appends its
-# bytes in place and the storage doubles as it fills, so building a string
-# of n bytes copies O(n) bytes in total; string() copies the whole content
-# out once per call. the map owns the byte buffer: the entry's removal on
-# close() is what frees it.
-threadlocal mut string_buffer_stores: Map[Int, ByteBuffer] := {}
-
 threadlocal mut bytes_reader_data: Map[Int, Bytes] := {}
 threadlocal mut bytes_reader_offsets: Map[Int, Int] := {}
 
@@ -151,8 +143,15 @@ threadlocal mut buffered_writers: Map[Int, BufferedWriterState] := {}
 struct StringReader:
     pub handle: Int
 
+# an in-memory text builder backed directly by one growable ByteBuffer.
+# each write appends bytes in place and the storage doubles as it fills, so
+# building a string of n bytes copies O(n) bytes in total; string() copies the
+# whole content out once per call. all aliases share this RC struct, so writes,
+# clear() and close() are immediately visible through every alias, and dropping
+# the last alias releases `buf` automatically on whichever task drops it.
 struct StringBuffer:
-    pub handle: Int
+    buf: ByteBuffer
+    mut closed: Bool
 
 struct BytesCursor:
     pub handle: Int
@@ -234,28 +233,51 @@ impl Drop for StringReader:
 
 impl StringBuffer:
     fn write(data: String) -> Int!:
-        return string_buffer_write(self, data)
+        if self.closed:
+            return 0
+        return self.buf.write_string_utf8(data)
 
     fn write_all(data: String) -> Int!:
         return write_all(self, data)
 
     fn write_line(data: String) -> Int!:
-        return string_buffer_write_line(self, data)
+        if self.closed:
+            return 0
+        wrote := self.buf.write_string_utf8(data)!
+        wrote_nl := self.buf.write_string_utf8("\n")!
+        return wrote + wrote_nl
 
     fn newline() -> Int!:
-        return string_buffer_write(self, "\n")
+        if self.closed:
+            return 0
+        return self.buf.write_string_utf8("\n")
 
+    # the accumulated text as a fresh string: one copy of the storage, taken
+    # verbatim (the buffer holds whatever bytes were written, valid utf-8 or
+    # not, so nothing is decoded). the copy is what keeps an earlier snapshot
+    # unchanged when the buffer is written to, cleared or closed afterwards.
     fn string() -> String:
-        return string_buffer_string(self)
+        if self.closed:
+            return ""
+        return self.buf.string()
 
     fn len() -> Int:
-        return string_buffer_len(self)
+        if self.closed:
+            return 0
+        return self.buf.len()
 
     fn is_empty() -> Bool:
-        return string_buffer_len(self) == 0
+        if self.closed:
+            return true
+        return self.buf.len() == 0
 
     fn clear():
-        string_buffer_clear(self)
+        # clearing a closed buffer must leave it closed. the storage keeps its
+        # capacity, so a buffer cleared and refilled in a loop stops allocating
+        # after the first fill.
+        if self.closed:
+            return
+        self.buf.clear()
 
     fn buffered() -> BufferedWriter:
         return buffered_writer(self, DEFAULT_CHUNK_SIZE)
@@ -265,21 +287,27 @@ impl StringBuffer:
 
 impl Writer for StringBuffer:
     fn write(data: String) -> Int!:
-        return string_buffer_write(self, data)
+        if self.closed:
+            return 0
+        return self.buf.write_string_utf8(data)
 
 impl Closer for StringBuffer:
-    # free the buffer's storage and drop its registry entry, discarding the
-    # accumulated text: read string() first. strings string() already
-    # returned are copies and stay valid. a write or clear after close
-    # leaves the buffer closed and reports nothing written; a second close
-    # is a no-op.
+    # free the buffer's storage and mark it closed, discarding the accumulated
+    # text: read string() first. strings string() already returned are copies
+    # and stay valid. a write or clear after close leaves the buffer closed
+    # and reports nothing written; a second close is a no-op.
     fn close():
-        close_string_buffer_state(self.handle)
+        if self.closed:
+            return
+        self.closed = true
+        # move the backing allocation out so a closed buffer whose alias stays
+        # in scope releases its accumulated storage immediately.
+        _discarded := self.buf.take_bytes()
 
-# a buffer nobody closes frees its storage when its last value dies.
+# a buffer nobody closes frees its ByteBuffer field when its last alias dies.
 impl Drop for StringBuffer:
     fn drop():
-        self.close()
+        self.closed = true
 
 impl BytesCursor:
     fn read_bytes(max_bytes: Int) -> Bytes!:
@@ -498,7 +526,7 @@ pub fn string_reader(data: String) -> StringReader:
 
 # build an in-memory string writer.
 pub fn string_buffer() -> StringBuffer:
-    return StringBuffer(allocate_string_buffer_handle())
+    return StringBuffer(bytes.buffer(), false)
 
 # build an in-memory bytes reader from raw bytes.
 pub fn bytes_reader(data: Bytes) -> BytesCursor:
@@ -680,45 +708,8 @@ fn close_process(process: Process):
 fn empty_string_parts() -> List[String]:
     return []
 
-fn string_buffer_len(buf: StringBuffer) -> Int:
-    if not string_buffer_stores.contains_key(buf.handle):
-        return 0
-    return string_buffer_stores[buf.handle].len()
-
-# the accumulated text as a fresh string: one copy of the storage, taken
-# verbatim (the buffer holds whatever bytes were written, valid utf-8 or
-# not, so nothing is decoded). the copy is what keeps an earlier snapshot
-# unchanged when the buffer is written to, cleared or closed afterwards.
-fn string_buffer_string(buf: StringBuffer) -> String:
-    if not string_buffer_stores.contains_key(buf.handle):
-        return ""
-    return string_buffer_stores[buf.handle].string()
-
-fn string_buffer_write_line(buf: StringBuffer, data: String) -> Int!:
-    wrote := string_buffer_write_internal(buf, data)
-    if wrote.is_err:
-        return wrote
-    wrote_nl := string_buffer_write_internal(buf, "\n")
-    if wrote_nl.is_err:
-        return wrote_nl
-    return wrote.ok + wrote_nl.ok
-
-fn string_buffer_reset(buf: StringBuffer):
-    # see string_buffer_write_internal: clearing a closed buffer must not
-    # re-register it. the storage keeps its capacity, so a buffer that is
-    # cleared and refilled in a loop stops allocating after the first fill.
-    if not string_buffer_stores.contains_key(buf.handle):
-        return
-    string_buffer_stores[buf.handle].clear()
-
-fn string_buffer_clear(buf: StringBuffer):
-    string_buffer_reset(buf)
-
 fn string_reader_read(reader: StringReader, max_bytes: Int) -> String!:
     return string_reader_read_internal(reader, max_bytes)
-
-fn string_buffer_write(buf: StringBuffer, data: String) -> Int!:
-    return string_buffer_write_internal(buf, data)
 
 fn bytes_cursor_read(reader: BytesCursor, max_bytes: Int) -> Bytes!:
     return bytes_cursor_read_internal(reader, max_bytes)
@@ -1009,11 +1000,6 @@ fn allocate_string_reader_handle(data: String) -> Int:
     string_reader_offsets.insert(handle, 0)
     return handle
 
-fn allocate_string_buffer_handle() -> Int:
-    handle := next_io_handle()
-    string_buffer_stores.insert(handle, bytes.buffer())
-    return handle
-
 fn allocate_bytes_reader_handle(data: Bytes) -> Int:
     handle := next_io_handle()
     bytes_reader_data.insert(handle, data)
@@ -1045,11 +1031,6 @@ pub fn free_buffered_bytes_writer(writer: BufferedBytesWriter):
 fn close_string_reader_state(handle: Int):
     string_reader_data.remove(handle)
     string_reader_offsets.remove(handle)
-
-fn close_string_buffer_state(handle: Int):
-    if not string_buffer_stores.contains_key(handle):
-        return
-    string_buffer_stores.remove(handle)
 
 fn close_bytes_cursor_state(handle: Int):
     bytes_reader_data.remove(handle)
@@ -1417,15 +1398,6 @@ fn string_reader_read_internal(reader: StringReader, max_bytes: Int) -> String!:
     chunk := data.substring(offset, end)
     string_reader_offsets.insert(reader.handle, end)
     return chunk
-
-fn string_buffer_write_internal(buf: StringBuffer, data: String) -> Int!:
-    # a closed buffer stays closed: writing must not re-create the registry
-    # entry close() removed, so it reports nothing written instead.
-    if not string_buffer_stores.contains_key(buf.handle):
-        return 0
-    # the bytes go straight into the storage; nothing is allocated for the
-    # write itself, and the builtin answers with the count it appended.
-    return string_buffer_stores[buf.handle].write_string_utf8(data)
 
 fn bytes_after_write(data: Bytes, wrote: Int) -> Bytes:
     if wrote >= data.len():
@@ -3374,7 +3346,7 @@ test "io string buffer survives repeated create, write and close cycles":
 
 # how many entries the registries hold on this task, across every map.
 fn registry_entries() -> Int:
-    return string_reader_data.len() + string_reader_offsets.len() + string_buffer_stores.len() + bytes_reader_data.len() + bytes_reader_offsets.len() + buffered_bytes_readers.len() + buffered_bytes_writers.len() + buffered_readers.len() + buffered_writers.len()
+    return string_reader_data.len() + string_reader_offsets.len() + bytes_reader_data.len() + bytes_reader_offsets.len() + buffered_bytes_readers.len() + buffered_bytes_writers.len() + buffered_readers.len() + buffered_writers.len()
 
 # one of each registry type, used and then let go without a close or a free.
 fn abandon_one_of_each(i: Int) -> Int!:
@@ -3492,3 +3464,21 @@ test "buffered writers accumulate many small writes in linear time":
         bw.write_bytes(chunk)!
     bw.flush()!
     assert_eq(target_bytes.bytes().len(), 8000)
+
+fn build_string_buffer_on_worker(prefix: String) -> StringBuffer:
+    buf := string_buffer()
+    buf.write(prefix) catch 0
+    buf.write("-worker") catch 0
+    return buf
+
+test "io string buffer transfers cleanly across tasks":
+    task := spawn build_string_buffer_on_worker("alpha")
+    buf := await task
+    assert_eq(buf.string(), "alpha-worker")
+    assert_eq(buf.write("-main")!, 5)
+    assert_eq(buf.string(), "alpha-worker-main")
+    alias := buf
+    buf.close()
+    assert_eq(alias.write("after")!, 0)
+    assert_eq(alias.string(), "")
+    assert(alias.is_empty())

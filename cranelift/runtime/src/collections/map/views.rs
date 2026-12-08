@@ -195,65 +195,81 @@ fn pack_entries_pair(keys_ptr: i64, vals_ptr: i64) -> i64 {
 }
 
 fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
-    use crate::collections::list::{pith_list_new, pith_list_push_value, pith_list_push_value_owned};
+    use crate::collections::list::{list_from_words, ListTypeTag};
 
     if let Some(fast) = &impl_ref.int_values8 {
-        // SAFETY: Allocates key list (int) and value list matching `impl_ref.val_tag`.
-        let keys = unsafe { pith_list_new(8, 0) };
-        let vals = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
+        let len = fast.len();
+        let mut keys_vec = Vec::with_capacity(len);
+        let mut vals_vec = Vec::with_capacity(len);
         for (&k, &v) in fast {
-            // SAFETY: Both lists are freshly allocated and `vals` retains each heap value.
-            unsafe {
-                pith_list_push_value(keys, k);
-                pith_list_push_value(vals, v);
-            }
+            keys_vec.push(k);
+            vals_vec.push(v);
         }
+        // SAFETY: Primitive i64 keys need no retain; every value word matches `impl_ref.val_tag`.
+        let keys = unsafe { list_from_words(keys_vec, ListTypeTag::Primitive, false) };
+        let vals = unsafe { list_from_words(vals_vec, impl_ref.val_tag, true) };
         return pack_entries_pair(keys.ptr as i64, vals.ptr as i64);
     }
 
+    let len = impl_ref.data.len();
+    let mut keys_vec = Vec::with_capacity(len);
+    let mut vals_vec = Vec::with_capacity(len);
     let key_tag = match impl_ref.key_type {
-        KeyType::Int => 0,
-        KeyType::String => 1,
-        KeyType::Bytes => 5,
-    };
-    // SAFETY: Allocates key list matching `key_type` and value list matching `val_tag`.
-    let keys = unsafe { pith_list_new(8, key_tag) };
-    let vals = unsafe { pith_list_new(8, impl_ref.val_tag as i32) };
-
-    for (k, v) in &impl_ref.data {
-        match (impl_ref.key_type, k) {
-            (KeyType::Int, MapKey::Int(n)) => {
-                // SAFETY: `keys` is primitive-tagged.
-                unsafe { pith_list_push_value(keys, *n) };
+        KeyType::Int => {
+            for (k, v) in &impl_ref.data {
+                let MapKey::Int(n) = k else {
+                    crate::collections::key::flavor_mismatch_exit(
+                        "map",
+                        "keys",
+                        impl_ref.key_type,
+                        impl_ref.key_type,
+                        "pith_map_entries",
+                    );
+                };
+                keys_vec.push(*n);
+                vals_vec.push(v.word().unwrap_or(0));
             }
-            (KeyType::String, _) if k.as_string_bytes().is_some() => {
-                if let Some(bytes) = k.as_string_bytes() {
-                    let ptr = crate::pith_copy_bytes_to_cstring(bytes);
-                    // SAFETY: `keys` is string-tagged and takes ownership of the fresh string.
-                    unsafe { pith_list_push_value_owned(keys, ptr as i64) };
-                }
-            }
-            (KeyType::Bytes, _) if k.as_bytes_slice().is_some() => {
-                if let Some(bytes) = k.as_bytes_slice() {
-                    let handle = crate::bytes::pith_bytes_from_vec(bytes.to_vec());
-                    // SAFETY: `keys` is bytes-tagged and takes ownership of the fresh bytes object.
-                    unsafe { pith_list_push_value_owned(keys, handle) };
-                }
-            }
-            _ => {
-                crate::collections::key::flavor_mismatch_exit(
-                    "map",
-                    "keys",
-                    impl_ref.key_type,
-                    impl_ref.key_type,
-                    "pith_map_entries",
-                );
-            }
+            ListTypeTag::Primitive
         }
-        // SAFETY: `vals` carries `impl_ref.val_tag` and retains each heap value.
-        unsafe { pith_list_push_value(vals, v.word().unwrap_or(0)) };
-    }
+        KeyType::String => {
+            for (k, v) in &impl_ref.data {
+                let Some(bytes) = k.as_string_bytes() else {
+                    crate::collections::key::flavor_mismatch_exit(
+                        "map",
+                        "keys",
+                        impl_ref.key_type,
+                        impl_ref.key_type,
+                        "pith_map_entries",
+                    );
+                };
+                keys_vec.push(crate::pith_copy_bytes_to_cstring(bytes) as i64);
+                vals_vec.push(v.word().unwrap_or(0));
+            }
+            ListTypeTag::String
+        }
+        KeyType::Bytes => {
+            for (k, v) in &impl_ref.data {
+                let Some(bytes) = k.as_bytes_slice() else {
+                    crate::collections::key::flavor_mismatch_exit(
+                        "map",
+                        "keys",
+                        impl_ref.key_type,
+                        impl_ref.key_type,
+                        "pith_map_entries",
+                    );
+                };
+                keys_vec.push(crate::bytes::pith_bytes_from_slice(bytes));
+                vals_vec.push(v.word().unwrap_or(0));
+            }
+            ListTypeTag::Bytes
+        }
+    };
 
+    // SAFETY: Every key word matches `key_tag` and is either a primitive i64 or a freshly
+    // allocated owned cstring/bytes handle (`retain = false`).
+    let keys = unsafe { list_from_words(keys_vec, key_tag, false) };
+    // SAFETY: Every value word comes from `impl_ref` and matches `impl_ref.val_tag` (`retain = true`).
+    let vals = unsafe { list_from_words(vals_vec, impl_ref.val_tag, true) };
     pack_entries_pair(keys.ptr as i64, vals.ptr as i64)
 }
 

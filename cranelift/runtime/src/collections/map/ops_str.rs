@@ -161,13 +161,21 @@ unsafe fn insert_cstr_inner(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn trace_map_get(map_key: &KeyRef<'_>, v: i64) {
+    if map_trace_enabled() {
+        eprintln!("map_get {} -> {:p}", map_key.display(), v as *const i8);
+    }
+}
+
 #[inline(always)]
 fn map_get_cstr_traced(impl_ref: &MapImpl, map_key: &KeyRef<'_>) -> i64 {
     let Some(v) = get_keyed(impl_ref, map_key) else {
         return 0;
     };
-    if impl_ref.val_is_heap() && map_trace_enabled() {
-        eprintln!("map_get {} -> {:p}", map_key.display(), v as *const i8);
+    if crate::switches::any(crate::switches::MAP_TRACE) && impl_ref.val_is_heap() {
+        trace_map_get(map_key, v);
     }
     v
 }

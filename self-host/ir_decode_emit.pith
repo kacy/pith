@@ -1451,20 +1451,13 @@ fn ir_json_decode_all_required_scalar(target_info: TypeInfo) -> Bool:
             return false
     return true
 
-fn ir_json_decode_has_string(target_info: TypeInfo) -> Bool:
-    for field_name, i in target_info.fields:
-        field_tid := ir_struct_field_tid_at(target_info.name, i, target_info.field_types[i])
-        if ir_json_field_type_char(field_tid) == "s":
-            return true
-    return false
-
 fn ir_emit_json_decode_scan_fields(input_r: Int, target_info: TypeInfo, index_idx: Int) -> Int:
     n := target_info.fields.len()
     struct_r := ir_reg()
     count_r := ir_reg()
     ir_emit("iconst {count_r} {n}")
     ir_emit_call1(struct_r, "__struct_alloc", "struct:" + target_info.name, count_r)
-    if ir_json_decode_has_string(target_info):
+    if ir_struct_needs_dtor(target_info.name):
         dtor_r := ir_reg()
         ir_emit("funcref " + dtor_r.to_string() + " " + ir_local_sym("__dtor_" + ir_struct_base_name(target_info.name)))
         ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {struct_r} {dtor_r}")

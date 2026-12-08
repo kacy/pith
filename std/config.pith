@@ -60,9 +60,8 @@ fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: I
 fn config_flatten_json_object(out: Map[String, String], prefix: String, handle: Int, depth: Int):
     if depth > CONFIG_MAX_DEPTH:
         return
-    for key in json.object_keys(handle):
+    for key, value in json.object_entries(handle):
         child_key := config_join_key(prefix, key)
-        value := json.object_get(handle, key)
         kind := json.type_of(value)
         if kind == "object":
             config_flatten_json_object(out, child_key, value, depth + 1)
@@ -458,3 +457,15 @@ test "config from_toml and from_json flatten parsed ASTs without scanner differe
     j_cfg := from_json(j_doc)!
     assert_eq(get_string(j_cfg, "a.k"), "line1\nline2")
     assert_eq(get_string(j_cfg, "sibling"), "kept")
+
+test "config from_json flattens large objects in linear time":
+    q := "\""
+    lb := chr(123)
+    rb := chr(125)
+    mut parts: List[String] := []
+    for i in 0..4000:
+        parts.push(q + "k" + i.to_string() + q + ":" + i.to_string())
+    doc := lb + parts.join(",") + rb
+    cfg := from_json(doc)!
+    assert_eq(get_int_or(cfg, "k0", -1), 0)
+    assert_eq(get_int_or(cfg, "k3999", -1), 3999)

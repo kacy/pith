@@ -1,0 +1,35 @@
+# CHK-C4: E248 closure task-flow must track (a) generic struct wrapping and
+# (b) aliased and helper-mutated closure containers.
+struct Job[T]:
+    f: T
+
+fn wrap[T](x: T) -> Job[T]:
+    return Job(f: x)
+
+fn run_job(j: Job[fn()]):
+    cb := j.f
+    cb()
+
+fn add_cb(cbs: List[fn()], cb: fn()):
+    cbs.push(cb)
+
+fn run_all(cbs: List[fn()]):
+    for cb in cbs:
+        cb()
+
+fn main():
+    mut a: List[Int] := [1]
+    j := wrap(fn():
+        a.push(2)
+    )
+    t1 := spawn run_job(j)
+    await t1
+
+    mut b: List[Int] := [3]
+    mut cbs: List[fn()] := []
+    add_cb(cbs, fn():
+        b.push(4)
+    )
+    alias := cbs
+    t2 := spawn run_all(alias)
+    await t2

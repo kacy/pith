@@ -856,3 +856,434 @@ fn worker_stack_cache_keeps_local_floor_before_donating_to_shared_pool() {
     assert!(spilled.is_empty());
     assert_eq!(cache.stacks.len(), WORKER_STACK_MIN + 1);
 }
+
+// --- RT-C2: in-coroutine task teardown tests -------------------------------
+
+unsafe extern "C" fn recv_channel_dtor(ptr: i64) {
+    let fields = ptr as *const i64;
+    let ch = unsafe { *fields };
+    let out_slot = unsafe { *fields.add(1) } as *const AtomicI64;
+    let opt = unsafe { crate::concurrency::channel::pith_channel_recv(ch) };
+    let val = if opt != 0 {
+        let v = unsafe { *((opt as *const i64).add(1)) };
+        unsafe { crate::runtime_core::pith_struct_release(opt) };
+        v
+    } else {
+        -1
+    };
+    if !out_slot.is_null() {
+        unsafe { &*out_slot }.store(val, AtomicOrdering::SeqCst);
+    }
+}
+
+unsafe extern "C" fn lock_mutex_dtor(ptr: i64) {
+    let fields = ptr as *const i64;
+    let mutex = unsafe { *fields } as *mut crate::concurrency::mutex::PithMutexHandle;
+    let done_flag = unsafe { *fields.add(1) } as *const AtomicBool;
+    unsafe {
+        crate::concurrency::mutex::pith_mutex_lock(mutex);
+        crate::concurrency::mutex::pith_mutex_unlock(mutex);
+    }
+    if !done_flag.is_null() {
+        unsafe { &*done_flag }.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+fn spawn_unqueued_with_closure(closure: i64, body: impl FnOnce() -> i64 + 'static) -> (TaskId, i64) {
+    let stack = corosensei::stack::DefaultStack::new(DEFAULT_STACK_SIZE).expect("stack");
+    let coro = build_task_coroutine(stack, body);
+    let id = alloc_id();
+    let generation = scheduler()
+        .sync
+        .ensure(id)
+        .arm(SendCoroutine(coro), StackBounds::UNKNOWN, closure);
+    (id, make_handle(id, generation))
+}
+
+#[test]
+fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
+    use crate::collections::list::ListTypeTag;
+    use crate::concurrency::channel::{pith_channel_new, pith_channel_release, pith_channel_send};
+    use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+    use crate::runtime_core::{
+        pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
+        pith_tls_set_tagged,
+    };
+
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _chan_serial = crate::concurrency::channel::test_serial_lock();
+    set_current_worker(Some(0));
+    while take_pinned_on_0().is_some() {}
+
+    let ch = pith_channel_new(1, 0);
+    let m = pith_mutex_new();
+    unsafe { pith_mutex_lock(m) }; // held until task C unlocks it
+
+    let recv_out = Box::new(AtomicI64::new(0));
+    let recv_out_ptr = (&*recv_out as *const AtomicI64) as i64;
+    let mutex_done = Box::new(AtomicBool::new(false));
+    let mutex_done_ptr = (&*mutex_done as *const AtomicBool) as i64;
+
+    // Closure captures a struct whose Drop blocks on `pith_channel_recv(ch)`.
+    let closure_drop = unsafe { pith_struct_alloc(2) };
+    unsafe {
+        pith_struct_set_dtor(closure_drop, recv_channel_dtor as *const () as usize as i64);
+        *(closure_drop as *mut i64) = ch;
+        *((closure_drop as *mut i64).add(1)) = recv_out_ptr;
+    }
+    let closure = pith_closure_new(0x1000);
+    unsafe { pith_closure_set_env_rc(closure, 0, closure_drop, crate::child_kind::STRUCT as i64) };
+
+    // Task body stores a struct in TLS whose Drop blocks on `pith_mutex_lock(m)`.
+    let m_addr = m as usize as i64;
+    let (a, a_handle) = spawn_unqueued_with_closure(closure, move || {
+        unsafe {
+            let tls_drop = pith_struct_alloc(2);
+            pith_struct_set_dtor(tls_drop, lock_mutex_dtor as *const () as usize as i64);
+            *(tls_drop as *mut i64) = m_addr;
+            *((tls_drop as *mut i64).add(1)) = mutex_done_ptr;
+            pith_tls_set_tagged(0, tls_drop, ListTypeTag::Struct as i64);
+        }
+        123
+    });
+
+    // Resume 1: body returns -> closure Drop parks on empty channel `ch`.
+    run_task(a);
+    assert_eq!(state_of(a), S_PARKED, "closure Drop must park green task on empty channel");
+    assert_eq!(green_is_done(a_handle), 0, "J_DONE must wait until teardown finishes");
+
+    // On the SAME worker 0, another task feeds `ch`.
+    let b = push_ready_task(task_running(1, move || {
+        assert_eq!(unsafe { pith_channel_send(ch, 555) }, 1);
+    }));
+    run_task(b);
+    assert_eq!(completion(b), Some(1));
+    assert_eq!(take_pinned_on_0(), Some(a), "channel send must wake task a");
+
+    // Resume 2: closure Drop receives 555 and finishes -> TLS Drop parks on locked mutex `m`.
+    run_task(a);
+    assert_eq!(recv_out.load(AtomicOrdering::SeqCst), 555);
+    assert_eq!(state_of(a), S_PARKED, "TLS Drop must park green task on locked mutex");
+    assert!(!mutex_done.load(AtomicOrdering::SeqCst));
+
+    // On the SAME worker 0, unlock `m` and resume `a` to completion.
+    unsafe { pith_mutex_unlock(m) };
+    assert_eq!(take_pinned_on_0(), Some(a), "mutex unlock must wake task a");
+    run_task(a);
+    assert!(mutex_done.load(AtomicOrdering::SeqCst));
+    assert_eq!(green_await(a_handle), 123);
+
+    unsafe {
+        pith_channel_release(ch);
+        crate::concurrency::sync_handle::pith_sync_release(m as i64);
+    }
+    set_current_worker(None);
+}
+
+const SINGLE_WORKER_TEARDOWN_CHILD: &str = "PITH_GREEN_SINGLE_WORKER_TEARDOWN";
+
+#[test]
+fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() {
+    if std::env::var(SINGLE_WORKER_TEARDOWN_CHILD).is_ok() {
+        use crate::collections::list::ListTypeTag;
+        use crate::concurrency::channel::{pith_channel_new, pith_channel_release, pith_channel_send};
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::runtime_core::{
+            pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
+            pith_tls_set_tagged,
+        };
+
+        assert_eq!(pool_size(), 1, "child must run with PITH_GREEN_WORKERS=1");
+        let ch = pith_channel_new(1, 0);
+        let m = pith_mutex_new();
+        unsafe { pith_mutex_lock(m) };
+
+        let recv_out = Box::new(AtomicI64::new(0));
+        let recv_out_ptr = (&*recv_out as *const AtomicI64) as i64;
+        let mutex_done = Box::new(AtomicBool::new(false));
+        let mutex_done_ptr = (&*mutex_done as *const AtomicBool) as i64;
+
+        let closure_drop = unsafe { pith_struct_alloc(2) };
+        unsafe {
+            pith_struct_set_dtor(closure_drop, recv_channel_dtor as *const () as usize as i64);
+            *(closure_drop as *mut i64) = ch;
+            *((closure_drop as *mut i64).add(1)) = recv_out_ptr;
+        }
+        let closure = pith_closure_new(0x1000);
+        unsafe {
+            pith_closure_set_env_rc(closure, 0, closure_drop, crate::child_kind::STRUCT as i64);
+        }
+
+        let m_addr = m as usize as i64;
+        let t1 = green_spawn_with(closure, move || {
+            unsafe {
+                let tls_drop = pith_struct_alloc(2);
+                pith_struct_set_dtor(tls_drop, lock_mutex_dtor as *const () as usize as i64);
+                *(tls_drop as *mut i64) = m_addr;
+                *((tls_drop as *mut i64).add(1)) = mutex_done_ptr;
+                pith_tls_set_tagged(0, tls_drop, ListTypeTag::Struct as i64);
+            }
+            777
+        });
+        let t2 = green_spawn_with(0, move || {
+            assert_eq!(unsafe { pith_channel_send(ch, 888) }, 1);
+            unsafe { pith_mutex_unlock(m_addr as *mut crate::concurrency::mutex::PithMutexHandle) };
+            1
+        });
+        assert_eq!(green_await(t2), 1);
+        assert_eq!(green_await(t1), 777);
+        assert_eq!(recv_out.load(AtomicOrdering::SeqCst), 888);
+        assert!(mutex_done.load(AtomicOrdering::SeqCst));
+        unsafe {
+            pith_channel_release(ch);
+            crate::concurrency::sync_handle::pith_sync_release(m as i64);
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "concurrency::green::tests::single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(SINGLE_WORKER_TEARDOWN_CHILD, "1")
+        .env("PITH_GREEN_WORKERS", "1")
+        .spawn()
+        .expect("spawn child");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("1-worker green pool deadlocked when closure/TLS Drop blocked");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "child failed with status {status:?}");
+}
+
+static TEARDOWN_TLS_READ_VALUE: AtomicI64 = AtomicI64::new(0);
+static TEARDOWN_TLS_TASK_PRESENT: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_TLS_RUNNING_TASK_SET: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_TLS_REDRAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn count_redrain_dtor(_ptr: i64) {
+    TEARDOWN_TLS_REDRAIN_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
+}
+
+extern "C" fn init_redrain_struct_thunk() -> i64 {
+    let s = unsafe { crate::runtime_core::pith_struct_alloc(1) };
+    unsafe {
+        crate::runtime_core::pith_struct_set_dtor(
+            s,
+            count_redrain_dtor as *const () as usize as i64,
+        );
+    }
+    s
+}
+
+extern "C" fn fallback_zero_thunk() -> i64 {
+    -999
+}
+
+unsafe extern "C" fn closure_tls_access_dtor(_ptr: i64) {
+    use crate::collections::list::ListTypeTag;
+    if let Some(id) = current_task() {
+        TEARDOWN_TLS_TASK_PRESENT.store(true, AtomicOrdering::SeqCst);
+        if let Some(w) = current_worker() {
+            if scheduler().workers[w].running_task.load(AtomicOrdering::Acquire) == id + 1 {
+                TEARDOWN_TLS_RUNNING_TASK_SET.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+    }
+    // Read task's own TLS slot 100 (must return 42, not -999).
+    let v = unsafe {
+        crate::runtime_core::pith_tls_get_or_init(
+            100,
+            fallback_zero_thunk as *const () as usize as i64,
+        )
+    };
+    TEARDOWN_TLS_READ_VALUE.store(v, AtomicOrdering::SeqCst);
+    // Write a new struct into TLS slot 102; the task's TLS drain must release it.
+    let s = init_redrain_struct_thunk();
+    unsafe { crate::runtime_core::pith_tls_set_tagged(102, s, ListTypeTag::Struct as i64) };
+}
+
+unsafe extern "C" fn tls_repopulate_dtor(_ptr: i64) {
+    use crate::collections::list::ListTypeTag;
+    // Lazily initialize another TLS slot 103 during TLS teardown pass 1.
+    let _ = unsafe {
+        crate::runtime_core::pith_tls_get_or_init_tagged(
+            103,
+            init_redrain_struct_thunk as *const () as usize as i64,
+            ListTypeTag::Struct as i64,
+        )
+    };
+}
+
+#[test]
+fn teardown_drop_tls_access_stays_isolated_and_redrains_without_leaking_to_worker() {
+    use crate::collections::list::ListTypeTag;
+    use crate::runtime_core::{
+        pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
+        pith_tls_set, pith_tls_set_tagged, thread_tls_clear_for_tests, thread_tls_get_for_tests,
+    };
+
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    set_current_worker(Some(0));
+    thread_tls_clear_for_tests();
+
+    TEARDOWN_TLS_READ_VALUE.store(0, AtomicOrdering::SeqCst);
+    TEARDOWN_TLS_TASK_PRESENT.store(false, AtomicOrdering::SeqCst);
+    TEARDOWN_TLS_RUNNING_TASK_SET.store(false, AtomicOrdering::SeqCst);
+    TEARDOWN_TLS_REDRAIN_COUNT.store(0, AtomicOrdering::SeqCst);
+
+    let closure_s = unsafe { pith_struct_alloc(1) };
+    unsafe {
+        pith_struct_set_dtor(
+            closure_s,
+            closure_tls_access_dtor as *const () as usize as i64,
+        );
+    }
+    let closure = pith_closure_new(0x1000);
+    unsafe { pith_closure_set_env_rc(closure, 0, closure_s, crate::child_kind::STRUCT as i64) };
+
+    let (id, handle) = spawn_unqueued_with_closure(closure, || {
+        unsafe {
+            pith_tls_set(100, 42);
+            let s = pith_struct_alloc(1);
+            pith_struct_set_dtor(s, tls_repopulate_dtor as *const () as usize as i64);
+            pith_tls_set_tagged(101, s, ListTypeTag::Struct as i64);
+        }
+        11
+    });
+
+    run_task(id);
+    assert_eq!(green_await(handle), 11);
+
+    assert!(
+        TEARDOWN_TLS_TASK_PRESENT.load(AtomicOrdering::SeqCst),
+        "closure Drop must see current_task() == Some(id)"
+    );
+    assert!(
+        TEARDOWN_TLS_RUNNING_TASK_SET.load(AtomicOrdering::SeqCst),
+        "closure Drop must run while worker.running_task == id + 1"
+    );
+    assert_eq!(
+        TEARDOWN_TLS_READ_VALUE.load(AtomicOrdering::SeqCst),
+        42,
+        "closure Drop must read this task's TLS value"
+    );
+    assert_eq!(
+        TEARDOWN_TLS_REDRAIN_COUNT.load(AtomicOrdering::SeqCst),
+        2,
+        "both slot 102 (set by closure Drop) and slot 103 (initialized by TLS Drop) must be re-drained and dropped"
+    );
+    for slot in [100, 101, 102, 103] {
+        assert_eq!(
+            thread_tls_get_for_tests(slot),
+            None,
+            "task teardown Drop must never leak slot {slot} into worker OS thread TLS_GLOBALS"
+        );
+    }
+    assert!(
+        unsafe { (*sync_block(id).unwrap().tls.get()).is_empty() },
+        "task TlsMap must be completely empty after teardown"
+    );
+    set_current_worker(None);
+}
+
+static PANIC_TEARDOWN_SURVIVOR_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C-unwind" fn panicking_test_dtor(_ptr: i64) {
+    panic!("intentional panic inside teardown Drop");
+}
+
+unsafe extern "C" fn survivor_test_dtor(_ptr: i64) {
+    PANIC_TEARDOWN_SURVIVOR_DROPS.fetch_add(1, AtomicOrdering::SeqCst);
+}
+
+#[test]
+fn panic_during_teardown_still_completes_join_and_keeps_worker_alive() {
+    use crate::collections::list::ListTypeTag;
+    use crate::runtime_core::{
+        pith_closure_new, pith_closure_set_env_rc, pith_struct_alloc, pith_struct_set_dtor,
+        pith_tls_set_tagged,
+    };
+
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    set_current_worker(Some(0));
+    PANIC_TEARDOWN_SURVIVOR_DROPS.store(0, AtomicOrdering::SeqCst);
+
+    // Case 1: normal return, but both closure Drop and TLS slot 0 Drop panic;
+    // TLS slot 1 must still drop, J_DONE must publish, and worker survives.
+    let c_drop = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(c_drop, panicking_test_dtor as *const () as usize as i64) };
+    let closure = pith_closure_new(0x1000);
+    unsafe { pith_closure_set_env_rc(closure, 0, c_drop, crate::child_kind::STRUCT as i64) };
+
+    let (id1, handle1) = spawn_unqueued_with_closure(closure, || {
+        unsafe {
+            let s0 = pith_struct_alloc(1);
+            pith_struct_set_dtor(s0, panicking_test_dtor as *const () as usize as i64);
+            pith_tls_set_tagged(0, s0, ListTypeTag::Struct as i64);
+            let s1 = pith_struct_alloc(1);
+            pith_struct_set_dtor(s1, survivor_test_dtor as *const () as usize as i64);
+            pith_tls_set_tagged(1, s1, ListTypeTag::Struct as i64);
+        }
+        91
+    });
+    run_task(id1);
+    assert_eq!(green_is_done(handle1), 1, "J_DONE must be published despite teardown panics");
+    assert_eq!(green_await(handle1), 91);
+    assert_eq!(
+        PANIC_TEARDOWN_SURVIVOR_DROPS.load(AtomicOrdering::SeqCst),
+        1,
+        "later TLS slot must still drop after an earlier slot panicked"
+    );
+
+    // Case 2: body itself panics AND closure Drop + TLS Drop also panic (must not double-panic abort).
+    let c_drop2 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(c_drop2, panicking_test_dtor as *const () as usize as i64) };
+    let closure2 = pith_closure_new(0x1000);
+    unsafe { pith_closure_set_env_rc(closure2, 0, c_drop2, crate::child_kind::STRUCT as i64) };
+    let (id2, handle2) = spawn_unqueued_with_closure(closure2, || {
+        unsafe {
+            let s0 = pith_struct_alloc(1);
+            pith_struct_set_dtor(s0, panicking_test_dtor as *const () as usize as i64);
+            pith_tls_set_tagged(0, s0, ListTypeTag::Struct as i64);
+        }
+        panic!("body panic followed by panicking teardown");
+    });
+    run_task(id2);
+    assert_eq!(green_is_done(handle2), 1);
+    assert_eq!(green_await(handle2), 0);
+
+    // Case 3: finish_task fallback path when a raw coroutine bypassed in-coroutine teardown.
+    let c_drop3 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(c_drop3, panicking_test_dtor as *const () as usize as i64) };
+    let closure3 = pith_closure_new(0x1000);
+    unsafe { pith_closure_set_env_rc(closure3, 0, c_drop3, crate::child_kind::STRUCT as i64) };
+    let id3 = alloc_id();
+    let gen3 = scheduler()
+        .sync
+        .ensure(id3)
+        .arm(SendCoroutine(returning(55)), StackBounds::UNKNOWN, closure3);
+    let handle3 = make_handle(id3, gen3);
+    run_task(id3);
+    assert_eq!(green_is_done(handle3), 1, "finish_task fallback must still publish J_DONE");
+    assert_eq!(green_await(handle3), 55);
+
+    // Worker still runs subsequent tasks normally.
+    let (id4, handle4) = spawn_unqueued(returning(99));
+    run_task(id4);
+    assert_eq!(green_await(handle4), 99);
+
+    set_current_worker(None);
+}

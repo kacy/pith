@@ -486,73 +486,26 @@ fn handle_has_type_in(pool: JsonPool, handle: Int, kind: JsonKind) -> Bool:
     slot := node_slot_in(pool, handle)
     return slot >= 0 and pool.node_kinds[slot] == kind
 
-fn scan_whitespace(c: String) -> Bool:
-    return c == " " or c == "\t" or c == "\n" or c == "\r"
-
-fn scan_object_key_matches(input: String, key: String, pos: Int) -> Bool:
-    quote := "\""
-    if pos < 0 or pos >= input.len() or input[pos] != quote:
-        return false
-    if pos + key.len() + 1 >= input.len():
-        return false
-    for i in 0..key.len():
-        if input[pos + 1 + i] != key[i]:
-            return false
-    return input[pos + key.len() + 1] == quote
-
-fn scan_object_value_start(input: String, key: String) -> Int:
-    mut key_pos := -1
-    mut scan_pos := 0
-    while scan_pos < input.len():
-        if scan_object_key_matches(input, key, scan_pos):
-            key_pos = scan_pos
-            break
-        scan_pos += 1
-    if key_pos < 0:
-        return -1
-    mut pos := key_pos + key.len() + 2
-    while pos < input.len() and scan_whitespace(input[pos]):
-        pos += 1
-    if pos >= input.len() or input[pos] != ":":
-        return -1
-    pos += 1
-    while pos < input.len() and scan_whitespace(input[pos]):
-        pos += 1
-    if pos >= input.len():
-        return -1
-    return pos
-
 fn json_scan_object_string(input: String, key: String) -> String:
-    mut pos := scan_object_value_start(input, key)
-    if pos < 0 or input[pos] != "\"":
+    data := bytes.from_string_utf8(input)
+    found := json_byte_find_field_value(data, key)
+    if not found.ok or not found.found:
         return ""
-    pos += 1
-    start := pos
-    while pos < input.len():
-        if input[pos] == "\\":
-            pos = pos + 2
-            continue
-        if input[pos] == "\"":
-            return input.substring(start, pos)
-        pos += 1
-    return ""
+    value := json_byte_read_string(data, found.pos)
+    if not value.ok:
+        return ""
+    return value.value
 
 fn json_scan_object_int_or(input: String, key: String, default_value: Int) -> Int:
-    mut pos := scan_object_value_start(input, key)
-    if pos < 0:
+    data := bytes.from_string_utf8(input)
+    found := json_byte_find_field_value(data, key)
+    if not found.ok or not found.found:
         return default_value
-    start := pos
-    if input[pos] == "-":
-        pos += 1
-    digits_start := pos
-    while pos < input.len() and input[pos] >= "0" and input[pos] <= "9":
-        pos += 1
-    if pos == digits_start:
+    end := json_byte_number_span_end(data, found.pos)
+    value := json_byte_read_int(data, found.pos)
+    if not value.ok or value.next_pos != end:
         return default_value
-    parsed := parse_int(input.substring(start, pos))
-    if parsed.is_err:
-        return default_value
-    return parsed.ok
+    return value.value
 
 fn json_scalar_object(ok: Bool) -> JsonScalarObject:
     mut string_values_map: Map[String, String] := {}
@@ -851,6 +804,8 @@ fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
         return JsonByteFieldPos(pos == input.len(), false, pos)
 
     key_bytes := bytes.from_string_utf8(key)
+    mut found := false
+    mut found_pos := -1
     while pos < input.len():
         key_quote_pos := pos
         span := json_byte_string_span(input, pos)
@@ -864,14 +819,19 @@ fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
             return JsonByteFieldPos(false, false, pos)
         # the common case compares the key bytes in place; a key with an
         # escape falls back to a full decoded read so it still matches.
+        # keep scanning to the end so the LAST matching key wins (matching
+        # json.parse/object_get) and trailing syntax is validated.
         mut matched := false
         if span.escaped:
             slow := json_byte_read_string(input, key_quote_pos)
+            if not slow.ok:
+                return JsonByteFieldPos(false, false, key_quote_pos)
             matched = slow.value == key
         else:
             matched = json_span_equals(input, span.start, span.end, key_bytes)
         if matched:
-            return JsonByteFieldPos(true, true, pos)
+            found = true
+            found_pos = pos
 
         pos = json_byte_skip_scalar_value(input, pos)
         if pos < 0:
@@ -882,7 +842,9 @@ fn json_byte_find_field_value(input: Bytes, key: String) -> JsonByteFieldPos:
             continue
         if pos < input.len() and input[pos] == 125:
             pos = json_byte_skip_whitespace(input, pos + 1)
-            return JsonByteFieldPos(pos == input.len(), false, pos)
+            if pos == input.len():
+                return JsonByteFieldPos(true, found, found_pos)
+            return JsonByteFieldPos(false, false, pos)
         return JsonByteFieldPos(false, false, pos)
     return JsonByteFieldPos(false, false, pos)
 
@@ -912,8 +874,9 @@ fn json_scan_required_int_bytes(input: Bytes, key: String) -> Int!JsonDecodeErro
         fail json_invalid_object_error()
     if not found.found:
         fail json_missing_field_error("int", key)
+    end := json_byte_number_span_end(input, found.pos)
     value := json_byte_read_int(input, found.pos)
-    if not value.ok:
+    if not value.ok or value.next_pos != end:
         fail json_wrong_field_error("int", key)
     return value.value
 
@@ -940,6 +903,12 @@ fn json_scan_required_bool_bytes(input: Bytes, key: String) -> Bool!JsonDecodeEr
         return false
     fail json_wrong_field_error("bool", key)
 
+fn json_scalar_clear_key(result: JsonScalarObject, key: String):
+    result.strings.remove(key)
+    result.ints.remove(key)
+    result.bools.remove(key)
+    result.floats.remove(key)
+
 fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
     result := json_scalar_object(true)
     mut pos := json_byte_skip_whitespace(input, 0)
@@ -947,7 +916,10 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
         return json_scalar_object(false)
     pos = json_byte_skip_whitespace(input, pos + 1)
     if pos < input.len() and input[pos] == 125:
-        return result
+        pos = json_byte_skip_whitespace(input, pos + 1)
+        if pos == input.len():
+            return result
+        return json_scalar_object(false)
 
     while pos < input.len():
         key := json_byte_read_string(input, pos)
@@ -966,6 +938,7 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             value := json_byte_read_string(input, pos)
             if not value.ok:
                 return json_scalar_object(false)
+            json_scalar_clear_key(result, key.value)
             result.strings.insert(key.value, value.value)
             pos = value.next_pos
             handled = true
@@ -981,23 +954,28 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
                 value := json_float_of_text(text.ok)
                 if not value.ok:
                     return json_scalar_object(false)
+                json_scalar_clear_key(result, key.value)
                 result.floats.insert(key.value, value.value)
             else:
                 value := json_byte_read_int(input, pos)
                 if not value.ok or value.next_pos != end:
                     return json_scalar_object(false)
+                json_scalar_clear_key(result, key.value)
                 result.ints.insert(key.value, value.value)
             pos = end
             handled = true
         if not handled and json_byte_match_literal(input, pos, "true"):
+            json_scalar_clear_key(result, key.value)
             result.bools.insert(key.value, true)
             pos = pos + 4
             handled = true
         if not handled and json_byte_match_literal(input, pos, "false"):
+            json_scalar_clear_key(result, key.value)
             result.bools.insert(key.value, false)
             pos = pos + 5
             handled = true
         if not handled and json_byte_match_literal(input, pos, "null"):
+            json_scalar_clear_key(result, key.value)
             pos = pos + 4
             handled = true
         if not handled and (b == 123 or b == 91):
@@ -1006,6 +984,7 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             skipped := json_byte_skip_nested(input, pos, 1)
             if skipped < 0:
                 return json_scalar_object(false)
+            json_scalar_clear_key(result, key.value)
             pos = skipped
             handled = true
         if not handled:
@@ -2625,6 +2604,34 @@ pub fn member_path(path: String, key: String) -> String:
 pub fn path_decode_error(path: String, err: JsonDecodeError) -> JsonDecodeError:
     return JsonDecodeError(path + ": " + err.message)
 
+# Returns all unique key/value pairs in an object in linear time (last value
+# wins on duplicate keys, matching object_get).
+pub fn object_entries(handle: Int) -> Map[String, Int]:
+    mut entries: Map[String, Int] := {}
+    pool := json_pool
+    slot := node_slot_in(pool, handle)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
+        return entries
+    obj_idx := pool.node_payloads[slot]
+    start := pool.object_starts[obj_idx]
+    if start >= 0:
+        flat_keys := pool.flat_obj_keys
+        flat_vals := pool.flat_obj_vals
+        count := pool.object_lens[obj_idx]
+        mut i := 0
+        while i < count:
+            entries.insert(flat_keys[start + i], flat_vals[start + i])
+            i += 1
+        return entries
+    dyn_slot := -1 - start
+    keys := pool.dyn_obj_keys[dyn_slot]
+    vals := pool.dyn_obj_vals[dyn_slot]
+    mut i := 0
+    while i < keys.len():
+        entries.insert(keys[i], vals[i])
+        i += 1
+    return entries
+
 # Returns the list of keys in an object (deduplicated, insertion order).
 pub fn object_keys(handle: Int) -> List[String]:
     return json_object_keys(handle)
@@ -3958,3 +3965,33 @@ test "json float encoding handles non-finite, lossless round-trip, and cyclic de
     array_push(cyc, cyc)
     assert(encode_bytes(cyc).is_err)
     assert_eq(encode(cyc), "null")
+
+test "json fast scanners reject trailing garbage, respect last-wins, and skip string values":
+    dq := "\""
+    lb := chr(123)
+    rb := chr(125)
+    # empty object with trailing garbage must be rejected
+    assert(not scan_object_scalars(lb + rb + " trailing").ok)
+    assert(not scan_object_scalars(lb + dq + "a" + dq + ":1" + rb + " junk").ok)
+    # duplicate keys: last wins across scan_object_string, scan_object_int_or,
+    # scan_object_scalars, and object_entries (matching parse/object_get)
+    dup := lb + dq + "role" + dq + ":" + dq + "user" + dq + "," + dq + "role" + dq + ":" + dq + "admin" + dq + rb
+    assert_eq(scan_object_string(dup, "role"), "admin")
+    assert_eq(scan_object_scalars(dup).strings["role"], "admin")
+    assert_eq(object_get_string(parse(dup), "role"), "admin")
+    # cross-type duplicate key clears stale scalar maps
+    xtype := lb + dq + "v" + dq + ":42," + dq + "v" + dq + ":" + dq + "now_str" + dq + rb
+    xsc := scan_object_scalars(xtype)
+    assert(xsc.ok)
+    assert_eq(xsc.strings["v"], "now_str")
+    assert(not xsc.ints.contains_key("v"))
+    # string value containing fake key syntax must not fool scan_object_string/int_or
+    spoof := lb + dq + "note" + dq + ":" + dq + "\\\"role\\\":\\\"admin\\\",\\\"n\\\":999" + dq + "," + dq + "role" + dq + ":" + dq + "guest" + dq + "," + dq + "n" + dq + ":7" + rb
+    assert_eq(scan_object_string(spoof, "role"), "guest")
+    assert_eq(scan_object_int_or(spoof, "n", -1), 7)
+    # escaped string values are unescaped by scan_object_string
+    esc := lb + dq + "msg" + dq + ":" + dq + "a\\nb\\u00e9" + dq + rb
+    assert_eq(scan_object_string(esc, "msg"), "a\nbé")
+    # float value is not truncated as an int by scan_object_int_or
+    flt := lb + dq + "n" + dq + ":12.5" + rb
+    assert_eq(scan_object_int_or(flt, "n", -1), -1)

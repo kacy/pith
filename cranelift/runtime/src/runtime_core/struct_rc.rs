@@ -268,11 +268,20 @@ pub(super) unsafe fn with_struct_header_for<const REPORT: bool, R>(
     op: crate::quarantine::Op,
     f: impl FnOnce(&StructHeader) -> R,
 ) -> Option<R> {
-    if ptr == 0 || (ptr as u64) % 8 != 0 {
+    // Reject the null page (`0..4096`) matching codegen's `handle_is_addressable`
+    // floor so small aligned integers in `32..4096` can never dereference unmapped
+    // low addresses.
+    const MIN_STRUCT_ADDR: usize = if STRUCT_HEADER > 4096 {
+        STRUCT_HEADER
+    } else {
+        4096
+    };
+    let addr = ptr as usize;
+    if addr < MIN_STRUCT_ADDR || addr % 8 != 0 {
         return None;
     }
-    let base = (ptr as usize).checked_sub(STRUCT_HEADER)? as *const StructHeader;
-    // SAFETY: `ptr` is non-null, 8-aligned, and `>= STRUCT_HEADER`; read magic at offset 0.
+    let base = (addr - STRUCT_HEADER) as *const StructHeader;
+    // SAFETY: `ptr` is outside the null page (`>= 4096.max(STRUCT_HEADER)`) and 8-aligned; read magic at offset 0.
     let magic = unsafe { std::ptr::addr_of!((*base).magic).read() };
     if magic != STRUCT_MAGIC {
         if REPORT {
@@ -490,10 +499,13 @@ pub unsafe extern "C" fn pith_struct_strong_count(ptr: i64) -> i64 {
 /// struct's rc fields), marks the value dead, and drops the implicit weak
 /// unit, which frees the allocation unless a weak reference still holds it.
 ///
+/// Internal Rust entrypoint without an `extern "C"` nounwind barrier so
+/// `catch_unwind` around task/TLS teardown can contain panicking destructors.
+///
 /// # Safety
 /// ptr must be a pith_struct_alloc result or garbage (magic-checked).
-#[no_mangle]
-pub unsafe extern "C" fn pith_struct_release(ptr: i64) {
+#[inline(always)]
+pub(crate) unsafe fn release_struct(ptr: i64) {
     let switches = crate::switches::get();
     if switches & STRUCT_RELEASE_HOOKS != 0 {
         // SAFETY: Preconditions forwarded from caller.
@@ -501,6 +513,18 @@ pub unsafe extern "C" fn pith_struct_release(ptr: i64) {
     }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { struct_release::<false>(ptr, switches) };
+}
+
+/// Drop one owner; the last strong release runs the destructor (releasing the
+/// struct's rc fields), marks the value dead, and drops the implicit weak
+/// unit, which frees the allocation unless a weak reference still holds it.
+///
+/// # Safety
+/// ptr must be a pith_struct_alloc result or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_struct_release(ptr: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_struct(ptr) };
 }
 
 // the switches that add work to a struct release, kept out of line for the
@@ -649,18 +673,28 @@ unsafe fn struct_release<const HOOKED: bool>(ptr: i64, switches: u8) {
             unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
         }
         StructReleaseStep::RunDtor(dtor) => {
-            // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C" fn(i64)`.
+            struct FinishGuard<const HOOKED: bool> {
+                ptr: i64,
+                switches: u8,
+            }
+            impl<const HOOKED: bool> Drop for FinishGuard<HOOKED> {
+                fn drop(&mut self) {
+                    let base = (self.ptr as usize - STRUCT_HEADER) as *const StructHeader;
+                    // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
+                    let should_free =
+                        unsafe { struct_release_finish::<HOOKED>(&*base, self.ptr, self.switches) };
+                    if should_free {
+                        // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+                        unsafe { free_struct_header_if::<HOOKED>(self.ptr, self.switches) };
+                    }
+                }
+            }
+            let _finish = FinishGuard::<HOOKED> { ptr, switches };
+            // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
             // panic-guard: calling a compiler-emitted struct destructor from its header slot.
-            let f: unsafe extern "C" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
+            let f: unsafe extern "C-unwind" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
             // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
             unsafe { f(ptr) };
-            let base = (ptr as usize - STRUCT_HEADER) as *const StructHeader;
-            // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
-            let should_free = unsafe { struct_release_finish::<HOOKED>(&*base, ptr, switches) };
-            if should_free {
-                // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
-                unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
-            }
         }
     }
 }

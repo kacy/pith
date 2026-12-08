@@ -35,20 +35,18 @@ fn ir_parse_match_arm(arm: Node) -> IrMatchArm:
         j += 1
     return IrMatchArm(pat_idx, guard_idx, body_idx)
 
-# pin the subject just evaluated, when the caller asked for it: drop what the
-# slot still holds from an earlier pass (a loop, or an arm that left by break
-# or continue), then take a count on this subject. returns the slot, or "".
-fn ir_take_match_pin(subj_r: Int) -> String:
-    slot := ir_match_pin_slot
-    kind := ir_match_pin_slot_kind
-    ir_match_pin_slot = ""
+# pin the subject just evaluated, when the caller asked for it: retain the new
+# subject and store it BEFORE releasing what the slot held from an earlier pass
+# (a loop, or an arm that left by break or continue), so a self-rebind or
+# re-entrant Drop never frees `subj_r` before it is retained. returns the slot, or "".
+fn ir_take_match_pin(subj_r: Int, slot: String, kind: String) -> String:
     if slot.len() == 0:
         return ""
     old_r := ir_reg()
     ir_emit("load {old_r} {slot}")
-    ir_rc_release_reg(old_r, kind)
     ir_rc_retain_reg(subj_r, kind)
     ir_emit("store {slot} {subj_r}")
+    ir_rc_release_reg(old_r, kind)
     return slot
 
 # drop the pin at the match's merge and clear the slot, so the exit cleanup
@@ -73,7 +71,16 @@ fn ir_emit_match_arm_enter(arm: IrMatchArm, subj_r: Int, subj_type: String, subj
     ir_emit_label(cand_l)
     ir_emit_match_bindings(arm.pat_idx, subj_r, subj_type)
     if arm.guard_idx >= 0:
+        mut guard_inflight_kind := ""
+        if subj_release.len() > 0:
+            guard_inflight_kind = subj_release
+        elif alias_release.len() > 0:
+            guard_inflight_kind = alias_release
+        if guard_inflight_kind.len() > 0:
+            alias_track(subj_r, guard_inflight_kind, true)
         g_r := hooks.emit_expr(arm.guard_idx)
+        if guard_inflight_kind.len() > 0:
+            alias_track(subj_r, guard_inflight_kind, false)
         body_l := ir_label()
         ir_emit("brif {g_r} {body_l} {next_l}")
         ir_emit_label(body_l)
@@ -270,9 +277,13 @@ fn ir_match_subject_release_kind(node: Node, subj_type: String, subj_owned: Bool
 ## subject the arms only read through a bare binding (tracked in flight during
 ## each arm via alias_track and freed on fall-through via alias_free).
 pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)):
+    req_pin_slot := ir_match_pin_slot
+    req_pin_kind := ir_match_pin_slot_kind
+    ir_match_pin_slot = ""
+    ir_match_pin_slot_kind = ""
     subj_r := hooks.emit_expr(node.children[0])
     # every arm returns, so the exit cleanup is what releases a pin here
-    ir_take_match_pin(subj_r)
+    ir_take_match_pin(subj_r, req_pin_slot, req_pin_kind)
     subj_type := ir_checked_type(node.children[0])
     saved_subj_tid := ir_match_enter(c_get_expr_type(node.children[0]))
     subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned)
@@ -685,9 +696,12 @@ pub fn ir_emit_match_arm_body(body_idx: Int, result_temp: String, hooks: IrEmitH
 ## lower a match used as an expression. hooks.emit_value emits an arm's value
 ## and hooks.emit_expr emits the subject and guards.
 pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)) -> Int:
-    subj_r := hooks.emit_expr(node.children[0])
+    req_pin_slot := ir_match_pin_slot
     pin_kind := ir_match_pin_slot_kind
-    pin_slot := ir_take_match_pin(subj_r)
+    ir_match_pin_slot = ""
+    ir_match_pin_slot_kind = ""
+    subj_r := hooks.emit_expr(node.children[0])
+    pin_slot := ir_take_match_pin(subj_r, req_pin_slot, pin_kind)
     subj_type := ir_checked_type(node.children[0])
     saved_subj_tid := ir_match_enter(c_get_expr_type(node.children[0]))
     subj_release := ir_match_subject_release_kind(node, subj_type, subj_owned)

@@ -1,0 +1,52 @@
+# CHK-C7(a) & (c): Guarded lock-escape bypasses via:
+# (a) aliasing guard + whole take (`out = a; a = []`)
+# (c1) internal alias smuggling via `extend(dup_list())` + `pop()`
+# (c2) internal alias smuggling via `guarded_init` (`Holder(qs: [v, v])`) + `pop()`
+guard mu_a:
+    mut a: List[Int] := [1]
+    mut b: List[Int] := [2]
+
+guard mu_c:
+    mut q: List[List[Int]] := []
+
+struct Holder:
+    guard mu:
+        mut qs: List[List[Int]]
+
+fn dup_list() -> List[List[Int]]:
+    v := [7]
+    return [v, v]
+
+fn alias_and_take() -> List[Int]:
+    mut out: List[Int] := []
+    locked mu_a:
+        b = a
+    locked mu_a:
+        out = a
+        a = []
+    return out
+
+fn extend_and_pop() -> List[Int]?:
+    mut out: List[Int]? := none
+    locked mu_c:
+        q.extend(dup_list())
+        out = q.pop()
+    return out
+
+fn init_and_pop() -> List[Int]?:
+    v := [9]
+    h := Holder(qs: [v, v])
+    mut out: List[Int]? := none
+    locked h.mu:
+        out = h.qs.pop()
+    return out
+
+fn worker(x: Int) -> Int:
+    return x
+
+fn main():
+    t := spawn worker(1)
+    r1 := alias_and_take()
+    r2 := extend_and_pop()
+    r3 := init_and_pop()
+    print((r1.len() + r2.unwrap_or([]).len() + r3.unwrap_or([]).len() + await t).to_string())

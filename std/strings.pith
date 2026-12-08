@@ -225,25 +225,27 @@ pub struct SplitPair:
     pub left: String
     pub right: String
 
+fn is_space_byte(code: Int) -> Bool:
+    return code == 32 or code == 9 or code == 10 or code == 13 or code == 12
+
 # splits by line breaks and supports LF, CRLF, and CR.
 pub fn split_lines(s: String) -> List[String]:
     mut result: List[String] := []
-    mut current := ""
+    n := s.len()
+    mut start := 0
     mut i := 0
-    while i < s.len():
-        c := s[i]
-        if c == "\n":
-            result.push(current)
-            current = ""
-        elif c == "\r":
-            result.push(current)
-            current = ""
-            if i + 1 < s.len() and s[i + 1] == "\n":
+    while i < n:
+        b := bit_and(ord(s[i]), 255)
+        if b == 10:
+            result.push(s.substring(start, i))
+            start = i + 1
+        elif b == 13:
+            result.push(s.substring(start, i))
+            if i + 1 < n and bit_and(ord(s[i + 1]), 255) == 10:
                 i += 1
-        else:
-            current = current + c
+            start = i + 1
         i += 1
-    result.push(current)
+    result.push(s.substring(start, n))
     return result
 
 fn ends_with_line_break(s: String) -> Bool:
@@ -283,17 +285,17 @@ pub fn lines_keep_empty(s: String) -> List[String]:
 # splits on runs of whitespace and drops empty entries.
 pub fn words(s: String) -> List[String]:
     mut result: List[String] := []
-    mut current := ""
-    for i in 0..s.len():
-        c := s[i]
-        if is_space(c):
-            if current.len() > 0:
-                result.push(current)
-                current = ""
-        else:
-            current = current + c
-    if current.len() > 0:
-        result.push(current)
+    n := s.len()
+    mut start := -1
+    for i in 0..n:
+        if is_space_byte(bit_and(ord(s[i]), 255)):
+            if start >= 0:
+                result.push(s.substring(start, i))
+                start = -1
+        elif start < 0:
+            start = i
+    if start >= 0:
+        result.push(s.substring(start, n))
     return result
 
 # collapse runs of whitespace to single spaces and trim the ends.
@@ -806,3 +808,23 @@ test "split_keep_empty preserves leading, trailing, and consecutive empty fields
     assert_eq(split_keep_empty("a----b", "--").join("|"), "a||b")
     assert_eq(split_keep_empty("abc", ",").join("|"), "abc")
     assert_eq(split_keep_empty("a,b", "").join("|"), "a,b")
+
+test "common_prefix handles equal and full-prefix strings without aborting":
+    assert_eq(common_prefix(["abc", "abc"]), "abc")
+    assert_eq(common_prefix(["ab", "abc"]), "ab")
+    assert_eq(common_prefix(["abc", "ab"]), "ab")
+    assert_eq(common_prefix(["", "abc"]), "")
+    assert_eq(common_prefix(["Ärger", "Ärger"]), "Ärger")
+
+test "split_lines and words stay linear on large inputs and preserve utf8":
+    long_line := repeat("a", 8000)
+    got_lines := split_lines(long_line + "\r\n" + "Ärger" + "\r" + "日本語")
+    assert_eq(got_lines.len(), 3)
+    assert_eq(got_lines[0].len(), 8000)
+    assert_eq(got_lines[1], "Ärger")
+    assert_eq(got_lines[2], "日本語")
+    got_words := words("  " + long_line + "\tÄrger  日本語  ")
+    assert_eq(got_words.len(), 3)
+    assert_eq(got_words[0].len(), 8000)
+    assert_eq(got_words[1], "Ärger")
+    assert_eq(got_words[2], "日本語")

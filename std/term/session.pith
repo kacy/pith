@@ -54,10 +54,13 @@ pub fn default_options() -> Options:
 # instead: entering it arms an exit hook that restores the terminal.
 pub struct Terminal:
     pub events: Channel[Event]
-    mut cols: Int
-    mut rows: Int
-    mut running: Bool
-    mut closed: Bool
+    # lifecycle flags shared across caller, reader, and signal tasks
+    running: AtomicInt
+    closed: AtomicInt
+    # last known terminal dimensions, updated by the signal task
+    guard size_mu:
+        mut cols: Int
+        mut rows: Int
     # the reader and signal tasks, done once each has stopped
     stopped: WaitGroup
     # fixed when the session opens; the reader task reads them
@@ -74,6 +77,9 @@ IDLE_READ_MS := 500
 pub fn open() -> Terminal!:
     return open_with(default_options())!
 
+fn leave_terminal_modes(opts: Options):
+    tty.write_str(leave_sequence(opts)) catch 0
+
 # open the terminal: verify stdin and stdout are a tty, enter raw mode,
 # apply the requested modes, hide the hardware cursor, query the size, arm
 # the resize signal plus any extras, and start the reader and signal tasks.
@@ -85,11 +91,12 @@ pub fn open_with(opts: Options) -> Terminal!:
         fail "could not enter raw mode"
     errdefer tty.restore()
     tty.write_str(enter_sequence(opts))!
+    errdefer leave_terminal_modes(opts)
     dims := tty.size()!
     mut armed := [signal.SIGWINCH]
     armed.extend(opts.signals)
     signal.notify(armed)!
-    t := Terminal(events: Channel[Event](64), cols: dims.0, rows: dims.1, running: true, closed: false, opts: opts, pending_out: [], stopped: WaitGroup())
+    t := Terminal(events: Channel[Event](64), running: AtomicInt(1), closed: AtomicInt(0), cols: dims.0, rows: dims.1, opts: opts, pending_out: [], stopped: WaitGroup())
     t.stopped.add(2)
     spawn reader_loop(t)
     spawn signal_loop(t)
@@ -130,11 +137,11 @@ fn leave_sequence(opts: Options) -> String:
 fn reader_loop(t: Terminal) -> Int:
     defer t.stopped.done()
     p := input.parser()
-    while t.running:
+    while t.running.load() != 0:
         wait_ms := if input.pending(p): t.opts.esc_timeout_ms else: IDLE_READ_MS
         r := tty.read(4096, wait_ms)
         if not r.is_ok:
-            if t.running:
+            if t.running.load() != 0:
                 t.events.send(Event.Closed)
             return 0
         data := r.ok
@@ -154,18 +161,19 @@ fn reader_loop(t: Terminal) -> Int:
 # the event is read); any other armed signal is passed through.
 fn signal_loop(t: Terminal) -> Int:
     defer t.stopped.done()
-    while t.running:
+    while t.running.load() != 0:
         sig := signal.wait(IDLE_READ_MS)
         if sig <= 0:
             continue
-        if not t.running:
+        if t.running.load() == 0:
             return 0
         if sig == signal.SIGWINCH:
             r := tty.size()
             if r.is_ok:
                 dims := r.ok
-                t.cols = dims.0
-                t.rows = dims.1
+                locked t.size_mu:
+                    t.cols = dims.0
+                    t.rows = dims.1
                 if not t.events.send(Event.Resize(dims.0, dims.1)):
                     return 0
         else:
@@ -177,7 +185,8 @@ impl Terminal:
     # the last known terminal size as (cols, rows), updated before each
     # Resize event is delivered.
     fn size() -> (Int, Int):
-        return (self.cols, self.rows)
+        locked self.size_mu:
+            return (self.cols, self.rows)
 
     # queue output; nothing reaches the terminal until flush(). a frame is
     # composed of many small writes, and one syscall per frame beats one
@@ -202,17 +211,16 @@ impl Terminal:
     # both run. the tasks poll every half second, so close can take up to
     # that long to fully reap them.
     fn close():
-        if self.closed:
+        if not self.closed.compare_set(0, 1):
             return
-        self.closed = true
-        self.running = false
+        self.running.store(0)
         # close the event channel before waiting on stopped so a reader or
         # signal task parked on a full channel unblocks immediately instead
         # of deadlocking close().
         self.events.close()
         locked self.out_mu:
             self.pending_out = []
-        tty.write_str(leave_sequence(self.opts)) catch 0
+        leave_terminal_modes(self.opts)
         tty.restore()
         self.stopped.wait()
 
@@ -249,3 +257,16 @@ test "minimal options produce minimal sequences":
     e := chr(27)
     assert_eq(enter_sequence(bare), e + "[?25l")
     assert_eq(leave_sequence(bare), e + "[?25h")
+
+test "terminal size and lifecycle state are synchronized":
+    t := Terminal(events: Channel[Event](4), running: AtomicInt(1), closed: AtomicInt(0), cols: 80, rows: 24, opts: default_options(), pending_out: [], stopped: WaitGroup())
+    assert_eq(t.size().0, 80)
+    assert_eq(t.size().1, 24)
+    locked t.size_mu:
+        t.cols = 120
+        t.rows = 40
+    assert_eq(t.size().0, 120)
+    assert_eq(t.size().1, 40)
+    assert_eq(t.running.load(), 1)
+    assert(t.closed.compare_set(0, 1))
+    assert_eq(t.closed.compare_set(0, 1), false)

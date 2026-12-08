@@ -462,13 +462,13 @@ pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
 pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
     match tag {
         ListTypeTag::String => unsafe { crate::pith_cstring_release(raw as *const i8) },
-        ListTypeTag::List => unsafe { pith_list_release_handle(raw) },
-        ListTypeTag::Map => unsafe { crate::collections::map::pith_map_release_handle(raw) },
-        ListTypeTag::Struct => unsafe { crate::runtime_core::pith_struct_release(raw) },
+        ListTypeTag::List => unsafe { release_list(raw) },
+        ListTypeTag::Map => unsafe { crate::collections::map::release_map(raw) },
+        ListTypeTag::Struct => unsafe { crate::runtime_core::release_struct(raw) },
         ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_release(raw) },
-        ListTypeTag::Closure => unsafe { crate::runtime_core::pith_closure_release(raw) },
+        ListTypeTag::Closure => unsafe { crate::runtime_core::release_closure(raw) },
         ListTypeTag::Set => unsafe { crate::collections::set::pith_set_release_handle(raw) },
-        ListTypeTag::Channel => unsafe { crate::concurrency::channel::pith_channel_release(raw) },
+        ListTypeTag::Channel => unsafe { crate::concurrency::channel::release_channel(raw) },
         ListTypeTag::Sync => unsafe { crate::concurrency::sync_handle::pith_sync_release(raw) },
         ListTypeTag::Primitive => {}
     }

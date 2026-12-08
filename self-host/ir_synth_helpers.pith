@@ -7,21 +7,22 @@
 # live in ir_count_marks.pith.
 
 from ast import Node, get_node, node_child, node_kind
-from checker import c_argument_widens_to_optional, c_get_expr_type
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type
+from checker_equality import types_structurally_equal
 from types import TID_NONE, get_type_info
 from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
 from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import ir_closure_return_kinds, ir_count_marks, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rc_locals, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types
-from ir_types import ir_alias_target_node, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
-from ir_symbols import ir_ident_callee, ir_resolve_type_node
-from ir_primitives import ir_binary_simple_ir_op, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_weak_read, ir_is_float_arithmetic, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
+from ir_state import ir_active_generic_concrete_types, ir_active_generic_params, ir_closure_return_kinds, ir_count_marks, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rc_locals, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types
+from ir_types import ir_alias_target_node, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_strip_type_args, ir_type_from_tid
+from ir_symbols import ir_ident_callee, ir_resolve_type_node, ir_specialize_type_name
+from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
 from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
-from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_variant, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor, ir_emit_result_box_release, ir_expr_is_borrowed, ir_extraction_retains, ir_let_unwraps_variant, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_rc_local_kind, ir_release_owned_operand, ir_release_owned_optional_operand
 from ir_count_marks import ir_count_mark_kind, ir_emit_count_marks
 
 # build a Some that owns its payload. the payload arrives owned either way: a
@@ -98,7 +99,7 @@ fn ir_closure_capture_tag(kind: String) -> Int:
 
 # a stack closure is never released, so it takes no count on what it
 # captures: `borrowed` stores every capture untagged.
-pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borrowed: Bool):
+pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borrowed: Bool, result_cap_tids: Map[String, Int]):
     for capture_name, i in captures:
         cap_val := ir_reg()
         # this reads the enclosing scope, so a captured loop variable has to
@@ -119,8 +120,12 @@ pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borr
         if ir_name_is_weak_read(capture_name):
             cap_kind = "weak"
         if cap_kind.len() > 0 and not borrowed:
-            if cap_kind == "tuple" and ir_tuple_local_tid.contains_key(capture_name):
-                ir_attach_result_box_dtor_for_tid(cap_val, ir_tuple_local_tid[capture_name])
+            if cap_kind == "tuple":
+                mut res_tid := ir_tuple_local_tid.get_default(capture_name, -1)
+                if res_tid < 0:
+                    res_tid = result_cap_tids.get_default(capture_name, -1)
+                if res_tid >= 0:
+                    ir_attach_result_box_dtor_for_tid(cap_val, res_tid)
             ir_rc_retain_reg(cap_val, cap_kind)
             tag_r := ir_reg()
             ir_emit("iconst {tag_r} {ir_closure_capture_tag(cap_kind)}")
@@ -214,7 +219,7 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
         # assert_eq or a generic container without silently getting identity.
         # Optional type ids are not interned (add_type_info doesn't dedupe),
         # so match by inner type rather than by tid.
-        if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and left_info.inner == right_info.inner:
+        if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
             ir_emit_optional_optional_compare(r, op, left_r, right_r, left_tid)
             ir_release_owned_optional_operand(node.children[0], left_r)
             ir_release_owned_optional_operand(node.children[1], right_r)
@@ -265,6 +270,8 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
             ir_release_owned_operand(node.children[1], right_r, right_type)
         elif is_bytes_op:
             ir_emit_call2(r, "bytes_eq", "bool", left_r, right_r)
+            ir_release_owned_operand(node.children[0], left_r, left_type)
+            ir_release_owned_operand(node.children[1], right_r, right_type)
         else:
             enum_eq_sym := ir_binary_enum_eq_symbol(node)
             if enum_eq_sym.len() > 0:
@@ -275,7 +282,14 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
                 ir_release_owned_operand(node.children[0], left_r, left_type)
                 ir_release_owned_operand(node.children[1], right_r, right_type)
             else:
-                ir_emit_simple_binary(r, "eq", left_r, right_r)
+                left_tid := c_get_expr_type(node.children[0])
+                if left_tid >= 0 and (get_type_info(left_tid).kind == "tuple" or get_type_info(left_tid).kind == "result"):
+                    eq_r := ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
+                    ir_emit("add {r} {eq_r} {ir_zero_reg()}")
+                    ir_release_owned_operand(node.children[0], left_r, left_type)
+                    ir_release_owned_operand(node.children[1], right_r, right_type)
+                else:
+                    ir_emit_simple_binary(r, "eq", left_r, right_r)
     elif op == "neq":
         enum_eq_sym := ir_binary_enum_eq_symbol(node)
         if enum_eq_sym.len() > 0:
@@ -287,10 +301,19 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
             ir_release_owned_operand(node.children[0], left_r, left_type)
             ir_release_owned_operand(node.children[1], right_r, right_type)
         else:
-            ir_emit_binary_neq(r, left_r, right_r, is_str_op, is_bytes_op)
-            if is_str_op:
+            left_tid := c_get_expr_type(node.children[0])
+            if not is_str_op and not is_bytes_op and left_tid >= 0 and (get_type_info(left_tid).kind == "tuple" or get_type_info(left_tid).kind == "result"):
+                eq_r := ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
+                zr := ir_reg()
+                ir_emit("iconst {zr} 0")
+                ir_emit("eq {r} {eq_r} {zr}")
                 ir_release_owned_operand(node.children[0], left_r, left_type)
                 ir_release_owned_operand(node.children[1], right_r, right_type)
+            else:
+                ir_emit_binary_neq(r, left_r, right_r, is_str_op, is_bytes_op)
+                if is_str_op or is_bytes_op:
+                    ir_release_owned_operand(node.children[0], left_r, left_type)
+                    ir_release_owned_operand(node.children[1], right_r, right_type)
     else:
         simple_op := ir_binary_simple_ir_op(op)
         if simple_op.len() > 0:
@@ -415,21 +438,45 @@ fn ir_assert_eq_kind_code(kind: String) -> Int:
 # call that compared handles and did not exit, so it passed on equal strings and
 # failed on equal-content ones, in silence either way.
 pub fn ir_emit_test_assert_eq(node: Node, arg_regs: List[Int], want_equal: Bool) -> Int:
-    cmp_r := ir_reg()
     kind := ir_assert_eq_kind(ir_assert_eq_operand_type(node, 1), ir_assert_eq_operand_type(node, 2))
-    # compare by value: bytes and lists otherwise compare heap handles, so two
-    # equal-content collections would wrongly differ. maps/sets fall through to
-    # identity for now (assert_eq on them is uncommon).
-    if kind == "string":
-        ir_emit_call2(cmp_r, "__str_eq", "bool", arg_regs[0], arg_regs[1])
-    elif kind == "bytes":
-        ir_emit_call2(cmp_r, "bytes_eq", "bool", arg_regs[0], arg_regs[1])
-    elif kind == "list_string":
-        ir_emit_call2(cmp_r, "pith_list_eq_string", "bool", arg_regs[0], arg_regs[1])
-    elif kind == "list":
-        ir_emit_call2(cmp_r, "pith_list_eq_scalar", "bool", arg_regs[0], arg_regs[1])
+    lhs_idx := ir_call_arg_expr_index(node.children[1])
+    rhs_idx := ir_call_arg_expr_index(node.children[2])
+    lhs_node := get_node(lhs_idx)
+    rhs_node := get_node(rhs_idx)
+    lhs_tid := c_get_expr_type(lhs_idx)
+    rhs_tid := c_get_expr_type(rhs_idx)
+    lhs_is_opt := lhs_tid >= 0 and get_type_info(lhs_tid).kind == "optional"
+    rhs_is_opt := rhs_tid >= 0 and get_type_info(rhs_tid).kind == "optional"
+    mut cmp_r := -1
+    if lhs_node.kind == "none_lit" and rhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_none_compare(cmp_r, "eq", arg_regs[1])
+    elif rhs_node.kind == "none_lit" and lhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_none_compare(cmp_r, "eq", arg_regs[0])
+    elif lhs_is_opt and rhs_is_opt:
+        cmp_r = ir_reg()
+        ir_emit_optional_optional_compare(cmp_r, "eq", arg_regs[0], arg_regs[1], lhs_tid)
+    elif lhs_is_opt and rhs_tid >= 0:
+        cmp_r = ir_reg()
+        ir_emit_optional_plain_compare(cmp_r, "eq", arg_regs[0], arg_regs[1], lhs_tid)
+    elif rhs_is_opt and lhs_tid >= 0:
+        cmp_r = ir_reg()
+        ir_emit_optional_plain_compare(cmp_r, "eq", arg_regs[1], arg_regs[0], rhs_tid)
+    elif lhs_tid >= 0:
+        cmp_r = ir_emit_value_eq_for_tid(lhs_tid, arg_regs[0], arg_regs[1])
     else:
-        ir_emit_simple_binary(cmp_r, "eq", arg_regs[0], arg_regs[1])
+        cmp_r = ir_reg()
+        if kind == "string":
+            ir_emit_call2(cmp_r, "__str_eq", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "bytes":
+            ir_emit_call2(cmp_r, "bytes_eq", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "list_string":
+            ir_emit_call2(cmp_r, "pith_list_eq_string", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "list":
+            ir_emit_call2(cmp_r, "pith_list_eq_scalar", "bool", arg_regs[0], arg_regs[1])
+        else:
+            ir_emit_simple_binary(cmp_r, "eq", arg_regs[0], arg_regs[1])
     ok_l := ir_label()
     fail_l := ir_label()
     if want_equal:
@@ -485,14 +532,26 @@ pub fn ir_emit_index_search_to_optional(raw_r: Int) -> Int:
 # what lets a free release values that were never received. a payload the tables
 # do not count (a plain value, or a type this body cannot resolve) is tag 0,
 # which frees nothing.
-pub fn ir_push_channel_ctor_args(arg_regs: List[Int], explicit_generic_types: List[String]):
+pub fn ir_push_channel_ctor_args(call_idx: Int, arg_regs: List[Int], explicit_generic_types: List[String]):
     if arg_regs.len() == 0:
         zero_r := ir_reg()
         ir_emit("iconst {zero_r} 0")
         arg_regs.push(zero_r)
     mut payload_tag := 0
-    if explicit_generic_types.len() > 0:
-        payload_tag = ir_element_tag_code(ir_rc_kind(explicit_generic_types[0]))
+    call_tid := c_get_expr_type(call_idx)
+    if call_tid >= 0 and get_type_info(call_tid).kind == "channel":
+        inner_tid := get_type_info(call_tid).inner
+        if inner_tid >= 0 and get_type_info(inner_tid).kind != "type_param":
+            payload_tag = ir_element_tag_code(ir_rc_kind(ir_type_from_tid(inner_tid)))
+    if payload_tag == 0 and explicit_generic_types.len() > 0:
+        mut elem_name := ir_substitute_type_name(explicit_generic_types[0])
+        spec := ir_specialize_type_name(elem_name, ir_active_generic_params, ir_active_generic_concrete_types)
+        if spec.len() > 0:
+            elem_name = spec
+        mut rc_k := ir_rc_kind(elem_name)
+        if rc_k.len() == 0:
+            rc_k = ir_rc_kind(ir_resolve_type_hint(elem_name))
+        payload_tag = ir_element_tag_code(rc_k)
     tag_r := ir_reg()
     ir_emit("iconst {tag_r} {payload_tag}")
     arg_regs.push(tag_r)
@@ -517,8 +576,9 @@ pub fn ir_emit_tuple_literal_stores(tuple_r: Int, elem_regs: List[Int], elem_nod
             # borrow needs a retain, mirroring struct construction. the
             # tuple's destructor releases the slot on free either way. a
             # widened element is the shell built for it, which is fresh.
-            if tuple_kind.len() > 0 and ir_expr_is_borrowed(elem_nodes[i]) and not c_argument_widens_to_optional(elem_nodes[i]):
+            if tuple_kind.len() > 0 and ir_expr_is_borrowed(elem_nodes[i]) and not c_argument_widens_to_optional(elem_nodes[i]) and not c_argument_widens_to_result(elem_nodes[i]):
                 ir_rc_retain_reg(elem_reg, tuple_kind)
+            ir_attach_result_box_dtor(elem_reg, elem_nodes[i])
         ir_emit("sstore {tuple_r} {i} {elem_reg}")
 
 fn ir_emit_result_tuple(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:

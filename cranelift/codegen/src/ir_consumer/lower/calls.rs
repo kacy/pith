@@ -335,8 +335,10 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
 
     /// Try lowering a non-escaping optional getter (`pith_list_get_opt` or a
     /// register-pair getter) or its paired virtual-shell release.
+    #[allow(clippy::too_many_arguments)]
     fn try_lower_virtual_opt(
         &mut self,
+        line: &str,
         reg: usize,
         fname: &str,
         nargs: usize,
@@ -346,13 +348,11 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
     ) -> Result<bool, CompileError> {
         if fname == "pith_list_get_opt"
             && nargs == 2
-            && parts.len() > arg_start + 1
             && !name_is_shadowed
             && self.inline_opt_regs.contains(&reg)
         {
-            let list = get_reg(&self.regs, parts[arg_start])?;
-            let index = get_reg(&self.regs, parts[arg_start + 1])?;
-            let pair = inline_list_get_opt(&mut self.builder, list, index);
+            let args = self.collect_call_args("call", line, parts, arg_start, 2)?;
+            let pair = inline_list_get_opt(&mut self.builder, args[0], args[1]);
             self.virtual_opts.insert(reg, pair);
             self.regs.remove(&reg);
             self.kinds.clear(reg);
@@ -363,13 +363,26 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             .filter(|_| !name_is_shadowed && self.inline_opt_regs.contains(&reg))
         {
             if let Some(&fid) = self.mctx.runtime_funcs.get(pair_name) {
-                let args = self.collect_call_args("call", "", parts, arg_start, nargs)?;
+                let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
                 let fref = cached_func_ref(
                     self.codegen,
                     &mut self.builder,
                     &mut self.func_ref_cache,
                     fid,
                 );
+                let expected_params = self.builder.func.dfg.signatures
+                    [self.builder.func.dfg.ext_funcs[fref].signature]
+                    .params
+                    .len();
+                if args.len() != expected_params {
+                    return Err(CompileError::ModuleError(format!(
+                        "ir consumer: call to '{}' in {} passes {} args, expected {}",
+                        fname,
+                        self.func_name,
+                        args.len(),
+                        expected_params
+                    )));
+                }
                 let call = self.builder.ins().call(fref, &args);
                 let &[flag, value] = self.builder.func.dfg.inst_results(call) else {
                     return Err(CompileError::ModuleError(format!(
@@ -385,9 +398,17 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         }
 
         // Release of a virtualized tuple is a no-op.
-        if fname == "pith_struct_release" && nargs == 1 && parts.len() > arg_start {
+        if !name_is_shadowed
+            && fname == "pith_struct_release"
+            && nargs == 1
+            && parts.len() > arg_start
+        {
             if let Ok(arg_reg) = parts[arg_start].parse::<usize>() {
                 if self.virtual_opts.contains_key(&arg_reg) {
+                    let zero = self.builder.ins().iconst(types::I64, 0);
+                    self.regs.insert(reg, zero);
+                    self.kinds.clear(reg);
+                    self.virtual_opts.remove(&reg);
                     return Ok(true);
                 }
             }
@@ -520,7 +541,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             || self.named_vars.contains_key(fname)
             || self.mctx.global_data.contains_key(fname);
 
-        if self.try_lower_virtual_opt(reg, fname, nargs, parts, arg_start, name_is_shadowed)? {
+        if self.try_lower_virtual_opt(line, reg, fname, nargs, parts, arg_start, name_is_shadowed)?
+        {
             return Ok(());
         }
 
@@ -619,6 +641,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             None
         } else if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
             Some(fid)
+        } else if self.mctx.global_data.contains_key(fname) {
+            None
         } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
             runtime_call = true;
             Some(fid)

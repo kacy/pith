@@ -25,9 +25,21 @@ use ring::{EnqueueStatus, Ring};
 use crate::concurrency::green;
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
+#[cfg(test)]
+pub(crate) fn test_serial_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::sync::lock(&tests::SERIAL)
+}
+
+#[cfg(test)]
+pub(crate) use handle::deposit_detached_for_tests;
+pub(crate) use handle::{
+    cycle_channel_children, cycle_channel_free_dead, cycle_channel_guard_strong,
+    cycle_channel_release_elements, cycle_channel_strong_count, cycle_clear_channel_buffered,
+    cycle_drop_channel_shell, release_channel,
+};
 pub use handle::{pith_channel_release, pith_channel_retain};
 
 /// round-robin start for `pith_select_next_index`, so a `select` over several
@@ -55,6 +67,7 @@ pub extern "C" fn pith_channel_new(capacity: i64, payload_tag: i64) -> i64 {
     let ptr = Box::into_raw(Box::new(TaggedChannel {
         magic: CHANNEL_MAGIC,
         payload_tag: payload_tag.clamp(0, 255) as u8,
+        cycle_flags: AtomicU8::new(0),
         capacity: cap as u32,
         // the creator's count
         refs: AtomicUsize::new(1),

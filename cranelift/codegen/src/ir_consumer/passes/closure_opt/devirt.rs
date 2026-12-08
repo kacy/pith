@@ -198,14 +198,16 @@ fn try_devirt_callc(
 ) -> Option<String> {
     let cls_r = p[2].parse::<usize>().ok()?;
     let nargs = p[4].parse::<usize>().ok()?;
+    let end = 5usize.checked_add(nargs)?;
+    let direct_nargs = 1usize.checked_add(nargs)?;
     let retkind = p[3];
-    if retkind == "void" || p.len() != 5 + nargs {
+    if retkind == "void" || p.len() != end {
         return None;
     }
     let ClosureFact::Known(target) = regs.get(&cls_r).copied()? else {
         return None;
     };
-    if ctx.direct_call_targets.get(target).copied() != Some(1 + nargs)
+    if ctx.direct_call_targets.get(target).copied() != Some(direct_nargs)
         || !declared_funcs.contains_key(target)
         || local_vars.contains(target)
         || global_data.contains_key(target)
@@ -213,8 +215,11 @@ fn try_devirt_callc(
     {
         return None;
     }
-    let mut direct = format!("call {} {} {} {} {}", p[1], target, retkind, 1 + nargs, p[2]);
-    for arg in &p[5..5 + nargs] {
+    let mut direct = format!(
+        "call {} {} {} {} {}",
+        p[1], target, retkind, direct_nargs, p[2]
+    );
+    for arg in &p[5..end] {
         direct.push(' ');
         direct.push_str(arg);
     }

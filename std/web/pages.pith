@@ -49,9 +49,9 @@
 #     request can never name another kind of file.
 #   - nothing outside `dir`: a `..` segment is redirected to the clean path
 #     before the route runs, as for static files, and a segment that still
-#     starts with `.` (an encoded `..`, or a hidden file) gets 404. a NUL byte
-#     gets 400. symbolic links under `dir` are followed, as static files
-#     follow them.
+#     starts with `.` (an encoded `..`, or a hidden file), an encoded slash
+#     (`%2F`/`%5C`), or a symbolic link resolving outside `dir` gets 404. a NUL
+#     byte gets 400.
 #   - at most MAX_PAGE_BYTES of markdown. a larger file, front matter that
 #     does not parse, or a layout that fails to render gets 500, and the
 #     reason goes to the log.
@@ -108,10 +108,12 @@ fn serve(site: Site, req: web.Request) -> http.HttpResponse:
     name := matched_rest(req)
     if name.contains(chr(0)):
         return http.bad_request_response()
+    request_path := req.path()
+    if http.path_has_encoded_slash(request_path):
+        return http.not_found_response()
     found := find_page(site.dir, name)
     if found.file == "":
         return http.not_found_response()
-    request_path := req.path()
     if found.directory != request_path.ends_with("/"):
         return canonical_redirect(req, request_path, found.directory)
     page := render_page(site.layout, found.file)
@@ -150,10 +152,14 @@ fn find_page(dir: String, name: String) -> Found:
             segments.push(segment)
     base := path.join(dir, segments.join("/"))
     if segments.len() > 0 and fs.is_file(base + ".md"):
-        return Found(file: base + ".md", directory: false)
+        if http.path_within_root(dir, base + ".md"):
+            return Found(file: base + ".md", directory: false)
+        return Found(file: "", directory: false)
     index := path.join(base, "index.md")
     if fs.is_file(index):
-        return Found(file: index, directory: true)
+        if http.path_within_root(dir, index):
+            return Found(file: index, directory: true)
+        return Found(file: "", directory: false)
     return Found(file: "", directory: false)
 
 # the 301 to a page's canonical path: with a trailing slash for a directory,
@@ -328,3 +334,22 @@ test "a page path cannot leave its directory or name a hidden file":
     assert_eq(find_page("/nonexistent-dir", "a/../../b").file, "")
     assert_eq(find_page("/nonexistent-dir", ".git/config").file, "")
     assert_eq(find_page("/nonexistent-dir", "a/.hidden").file, "")
+
+test "pages rejects encoded slashes and cannot bypass group auth":
+    root := fs.make_temp_dir("pith-pages-r3-")!
+    defer fs.remove_all(root)
+    fs.make_dirs(root + "/internal")
+    fs.write(root + "/internal/secret.md", "# Secret\n")!
+    layout := template.compile(LAYOUT)!
+    deny := fn(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse => http.text(403, "blocked")
+    app := web.bare().group("/docs/internal", deny).get("/docs/*path", handler(root, layout))
+
+    # encoded slash triggers group auth (403)
+    req1 := http.build_http_request(bytes.from_string_utf8("GET /docs/internal%2Fsecret HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    assert_eq(app.serve(req1).status, 403)
+    # even without group auth, pages rejects encoded slashes with 404
+    open_app := web.bare().get("/docs/*path", handler(root, layout))
+    req2 := http.build_http_request(bytes.from_string_utf8("GET /docs/internal%2Fsecret HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    assert_eq(open_app.serve(req2).status, 404)
+    req3 := http.build_http_request(bytes.from_string_utf8("GET /docs/internal/secret HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    assert_eq(open_app.serve(req3).status, 200)

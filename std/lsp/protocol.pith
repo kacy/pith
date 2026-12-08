@@ -42,10 +42,10 @@ pub REQUEST_CANCELLED := -32800
 
 # one classified json-rpc message. kind is "request", "notification",
 # "response", or "invalid". ids may be integers or strings on the wire:
-# id holds an integer id (-1 when absent), id_text holds a string id
-# ("" otherwise), and id_is_text records which one applies. method is ""
-# for responses, params is a json handle or -1 when absent, and error_text
-# says why a message is invalid.
+# id holds an integer id (when has_int_id is true; -1 otherwise), id_text
+# holds a string id ("" otherwise), and id_is_text records whether the id
+# is a string. method is "" for responses, params is a json handle or -1
+# when absent, and error_text says why a message is invalid.
 pub struct Message:
     pub kind: String
     pub id: Int
@@ -54,9 +54,10 @@ pub struct Message:
     pub method: String
     pub params: Int
     pub error_text: String
+    pub has_int_id: Bool
 
 fn invalid(reason: String) -> Message:
-    return Message("invalid", -1, "", false, "", -1, reason)
+    return Message("invalid", -1, "", false, "", -1, reason, false)
 
 # classify a message body per json-rpc 2.0: a request has a method and an
 # id, a notification a method and no id, a response an id plus a result or
@@ -74,12 +75,14 @@ pub fn parse_message(body: String) -> Message:
     mut id := -1
     mut id_text := ""
     mut id_is_text := false
+    mut has_int_id := false
     mut has_id := false
     id_handle := json.object_get(root, "id")
     if id_handle >= 0:
         id_type := json.type_of(id_handle)
         if id_type == "int":
             id = json.get_int(id_handle)
+            has_int_id = true
             has_id = true
         elif id_type == "string":
             id_text = json.get_string(id_handle)
@@ -97,50 +100,82 @@ pub fn parse_message(body: String) -> Message:
             return invalid("method is not a string")
         method := json.get_string(method_handle)
         if has_id:
-            return Message("request", id, id_text, id_is_text, method, params, "")
-        return Message("notification", id, id_text, id_is_text, method, params, "")
+            return Message("request", id, id_text, id_is_text, method, params, "", has_int_id)
+        return Message("notification", id, id_text, id_is_text, method, params, "", has_int_id)
     if has_id and (json.object_has(root, "result") or json.object_has(root, "error")):
-        return Message("response", id, id_text, id_is_text, "", -1, "")
+        return Message("response", id, id_text, id_is_text, "", -1, "", has_int_id)
     return invalid("not a request, notification, or response")
 
 # an id json node matching how the id arrived: a string node when
-# id_is_text, an integer node otherwise. a negative integer id stands
-# for "no id was decodable" and encodes as the spec's null id, which is
-# how an error response answers an unparsable request.
-fn id_node(id: Int, id_text: String, id_is_text: Bool) -> Int:
+# id_is_text, an integer node when has_int_id is true (preserving negative
+# integer ids), or null otherwise.
+fn id_node_with_flag(id: Int, has_int_id: Bool, id_text: String, id_is_text: Bool) -> Int:
     if id_is_text:
         return json.make_string(id_text)
-    if id < 0:
-        return json.make_null()
-    return json.make_int(id)
+    if has_int_id:
+        return json.make_int(id)
+    return json.make_null()
+
+fn id_node_opt(id: Int?, id_text: String, id_is_text: Bool) -> Int:
+    if id_is_text:
+        return json.make_string(id_text)
+    if let int_id = id:
+        return json.make_int(int_id)
+    return json.make_null()
 
 fn envelope() -> Int:
     obj := json.make_object()
     json.object_set(obj, "jsonrpc", json.make_string("2.0"))
     return obj
 
-# an encoded success response. result is a json handle; pass -1 for a null
-# result — the spec requires the result member even when there is nothing
-# to say.
-pub fn response_body(id: Int, id_text: String, id_is_text: Bool, result: Int) -> String:
+fn encode_response_with_id_node(id_val: Int, result: Int) -> String:
     obj := envelope()
-    json.object_set(obj, "id", id_node(id, id_text, id_is_text))
+    json.object_set(obj, "id", id_val)
     if result < 0:
         json.object_set(obj, "result", json.make_null())
     else:
         json.object_set(obj, "result", result)
     return json.encode(obj)
 
-# an encoded error response carrying one of the code constants above (or
-# any method-specific code) and a human-readable message.
-pub fn error_body(id: Int, id_text: String, id_is_text: Bool, code: Int, message: String) -> String:
+fn encode_error_with_id_node(id_val: Int, code: Int, message: String) -> String:
     obj := envelope()
-    json.object_set(obj, "id", id_node(id, id_text, id_is_text))
+    json.object_set(obj, "id", id_val)
     err := json.make_object()
     json.object_set(err, "code", json.make_int(code))
     json.object_set(err, "message", json.make_string(message))
     json.object_set(obj, "error", err)
     return json.encode(obj)
+
+# an encoded success response. result is a json handle; pass -1 for a null
+# result — the spec requires the result member even when there is nothing
+# to say. preserves negative integer ids as integers.
+pub fn response_body(id: Int, id_text: String, id_is_text: Bool, result: Int) -> String:
+    return encode_response_with_id_node(id_node_with_flag(id, not id_is_text, id_text, id_is_text), result)
+
+# an encoded success response built directly from a parsed Message,
+# preserving string, integer (including negative and -1), or null ids.
+pub fn response_for(msg: Message, result: Int) -> String:
+    return encode_response_with_id_node(id_node_with_flag(msg.id, msg.has_int_id, msg.id_text, msg.id_is_text), result)
+
+# an encoded success response taking an optional integer id (none encodes null).
+pub fn response_body_opt(id: Int?, id_text: String, id_is_text: Bool, result: Int) -> String:
+    return encode_response_with_id_node(id_node_opt(id, id_text, id_is_text), result)
+
+# an encoded error response carrying one of the code constants above (or
+# any method-specific code) and a human-readable message. preserves negative
+# integer ids except the legacy -1 sentinel (for callers without a parsed
+# Message; prefer error_for or error_body_opt when -1 may be a real id).
+pub fn error_body(id: Int, id_text: String, id_is_text: Bool, code: Int, message: String) -> String:
+    return encode_error_with_id_node(id_node_with_flag(id, not id_is_text and id != -1, id_text, id_is_text), code, message)
+
+# an encoded error response built directly from a parsed Message,
+# preserving string, integer (including -1 and any negative int), or null ids.
+pub fn error_for(msg: Message, code: Int, message: String) -> String:
+    return encode_error_with_id_node(id_node_with_flag(msg.id, msg.has_int_id, msg.id_text, msg.id_is_text), code, message)
+
+# an encoded error response taking an optional integer id (none encodes null).
+pub fn error_body_opt(id: Int?, id_text: String, id_is_text: Bool, code: Int, message: String) -> String:
+    return encode_error_with_id_node(id_node_opt(id, id_text, id_is_text), code, message)
 
 # an encoded notification: a method with no id, so no reply is expected.
 # params is a json handle; pass -1 to omit the member.
@@ -251,3 +286,27 @@ test "an error body carries the code and message":
     assert(err >= 0)
     assert_eq(json.object_get_int(err, "code"), -32601)
     assert_eq(json.object_get_string(err, "message"), "unknown method")
+
+test "negative integer json-rpc ids are preserved without becoming null":
+    neg_req := parse_message("{{\"jsonrpc\":\"2.0\",\"id\":-5,\"method\":\"hover\"}}")
+    assert_eq(neg_req.kind, "request")
+    assert_eq(neg_req.id, -5)
+    assert(neg_req.has_int_id)
+    assert(not neg_req.id_is_text)
+    resp := response_body(neg_req.id, neg_req.id_text, neg_req.id_is_text, json.make_int(1))
+    assert(resp.contains("\"id\":-5"))
+    parsed_resp := parse_message(resp)
+    assert_eq(parsed_resp.id, -5)
+    assert(parsed_resp.has_int_id)
+
+    err_neg := error_body(-42, "", false, INVALID_PARAMS, "bad")
+    assert(err_neg.contains("\"id\":-42"))
+
+    # -1 as an explicit json-rpc integer id round-trips via response_for/error_for and *_opt
+    minus_one := parse_message("{{\"jsonrpc\":\"2.0\",\"id\":-1,\"method\":\"ping\"}}")
+    assert_eq(minus_one.id, -1)
+    assert(minus_one.has_int_id)
+    assert(response_for(minus_one, -1).contains("\"id\":-1"))
+    assert(error_for(minus_one, INTERNAL_ERROR, "boom").contains("\"id\":-1"))
+    assert(error_body_opt(-1, "", false, INTERNAL_ERROR, "boom").contains("\"id\":-1"))
+    assert(error_body_opt(none, "", false, PARSE_ERROR, "bad").contains("\"id\":null"))

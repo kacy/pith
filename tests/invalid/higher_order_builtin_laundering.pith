@@ -1,0 +1,43 @@
+# CHK-C5: Higher-order builtin methods must not launder shared, guarded, or frozen buffers.
+guard mu:
+    mut g_list: List[Int] := [1, 2]
+
+struct Config:
+    frozen items: List[Int]
+
+fn touch(xs: List[Int]):
+    xs.push(1)
+
+fn fail_list() -> List[Int]!:
+    fail "nope"
+
+fn id_list(x: List[Int]) -> List[Int]:
+    return x
+
+fn leak_guarded() -> List[Int]:
+    mut out: List[Int] := []
+    locked mu:
+        local_ref := g_list
+        out = [local_ref].map(id_list)[0]
+    return out
+
+fn mutate_frozen(cfg: Config) -> Int!:
+    res := fail_list()
+    laundered := res.or_else(fn(e: String) -> List[Int]!:
+        return cfg.items
+    )!
+    laundered.push(9)
+    return laundered.len()
+
+fn main():
+    shared := [1, 2, 3]
+    laundered := [0].map(fn(x: Int) -> List[Int] => shared)[0]
+    t := spawn touch(laundered)
+    shared.push(4)
+    await t
+
+    leaked := leak_guarded()
+    print(leaked.len().to_string())
+
+    cfg := Config(items: [10, 20])
+    _r := mutate_frozen(cfg)

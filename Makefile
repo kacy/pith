@@ -2196,7 +2196,7 @@ cli-regressions-self-only:
 	out=$$(cd "$$tmpdir/elsewhere" && env -u PITH_HOME -u PITH_NATIVE lone/pith_main run away.pith 2>&1); \
 	status=$$?; \
 	set -e; \
-	if [ $$status -eq 1 ] && echo "$$out" | grep -q "cannot find the native pith backend; tried ./target/release/pith, ../target/release/pith, lone/../target/release/pith"; then pass=$$((pass+1)); echo "ok   a missing backend names the paths tried"; else echo "FAIL a missing backend names the paths tried"; echo "$$out"; fail=$$((fail+1)); fi; \
+	if [ $$status -eq 1 ] && echo "$$out" | grep -Fq "cannot find the native pith backend; tried lone/../target/release/pith, lone/../bin/pith, lone/pith" && ! echo "$$out" | grep -Fq " ./target/release/pith"; then pass=$$((pass+1)); echo "ok   a missing backend names the paths tried"; else echo "FAIL a missing backend names the paths tried"; echo "$$out"; fail=$$((fail+1)); fi; \
 	set +e; \
 	out=$$(PITH_NATIVE="$$tmpdir/no_backend" ./self-host/pith_main run "$$tmpdir/elsewhere/away.pith" 2>&1); \
 	status=$$?; \

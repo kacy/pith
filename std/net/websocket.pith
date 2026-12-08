@@ -210,11 +210,22 @@ fn header_equals(value: Bytes, expected: String) -> Bool:
     return text.trim().to_lower() == expected.to_lower()
 fn bytes_equals_text(value: Bytes, expected: String) -> Bool:
     return header_text(value) == expected
+fn is_valid_websocket_key(value: Bytes) -> Bool:
+    text := header_text(value).trim()
+    if text.len() != 24 or not text.ends_with("=="):
+        return false
+    decoded := encoding.b64_decode(text)
+    if decoded.is_err:
+        return false
+    return decoded.ok.len() == 16
+
 # returns true when an http request is a valid websocket upgrade request.
 pub fn is_upgrade_request(req: HttpRequestBytes) -> Bool:
     if not bytes_equals_text(req.method_bytes(), "GET"):
         return false
-    if req.header_bytes("Sec-WebSocket-Key").is_empty():
+    if req.version_text != "HTTP/1.1":
+        return false
+    if not is_valid_websocket_key(req.header_bytes("Sec-WebSocket-Key")):
         return false
     if not header_equals(req.header_bytes("Upgrade"), "websocket"):
         return false
@@ -538,11 +549,26 @@ fn frame_payload_length(data: Bytes) -> Int!:
 fn apply_mask(payload: Bytes, mask_key: Bytes) -> Bytes!:
     if mask_key.len() != 4:
         fail "websocket mask key must be 4 bytes"
-    buf := bytes.buffer_with_capacity(payload.len())
-    defer buf.free()
-    for i in 0..payload.len():
+    n := payload.len()
+    if n == 0:
+        return bytes.empty()
+    buf := bytes.buffer_with_capacity(n)
+    errdefer buf.free()
+    m0 := mask_key[0]
+    m1 := mask_key[1]
+    m2 := mask_key[2]
+    m3 := mask_key[3]
+    mask32 := bits.bor(bits.bor(m0, bits.shl(m1, 8)), bits.bor(bits.shl(m2, 16), bits.shl(m3, 24)))
+    mask64 := bits.bor(mask32, bits.shl(mask32, 32))
+    mut i := 0
+    while i + 8 <= n:
+        word := bytes.read_word(payload, i, 8)
+        buf.write_word(bits.xor(word, mask64), 8)
+        i = i + 8
+    while i < n:
         buf.write_byte(bits.xor(payload[i], mask_key[i % 4]))!
-    return buf.bytes()
+        i += 1
+    return buf.take_bytes()
 fn frame_mask_key(data: Bytes, header_size: Int) -> Bytes:
     return data.slice(header_size - 4, header_size)
 
@@ -582,6 +608,20 @@ fn validate_close_payload(payload: Bytes) -> Int!:
     if payload.len() > 2:
         payload.slice(2, payload.len()).to_string_utf8()!
     return code
+fn validate_frame_header_rules(header: FrameHeader) -> Int!:
+    if has_reserved_bits(header.first_byte):
+        fail "websocket reserved bits are not supported"
+    if is_reserved_opcode(header.opcode):
+        fail "websocket reserved opcode"
+    if is_control_opcode(header.opcode):
+        if not header.fin:
+            fail "websocket control frames must be final"
+        if header.payload_len > MAX_CONTROL_PAYLOAD:
+            fail "websocket control frame payload too large"
+    elif header.opcode != OP_CONTINUATION and not is_data_opcode(header.opcode):
+        fail "unsupported websocket opcode"
+    return header.opcode
+
 fn validate_frame_rules(first_byte: Int, fin: Bool, opcode: Int, payload: Bytes) -> Int!:
     if has_reserved_bits(first_byte):
         fail "websocket reserved bits are not supported"
@@ -597,14 +637,18 @@ fn validate_frame_rules(first_byte: Int, fin: Bool, opcode: Int, payload: Bytes)
     elif opcode != OP_CONTINUATION and not is_data_opcode(opcode):
         fail "unsupported websocket opcode"
     return opcode
-fn validate_frame_direction(ws: WebSocket, frame: WebSocketFrame) -> Int!:
-    if ws.client:
-        if frame.masked:
+
+fn validate_mask_direction(is_client: Bool, masked: Bool) -> Int!:
+    if is_client:
+        if masked:
             fail "server websocket frames must not be masked"
         return 0
-    if not frame.masked:
+    if not masked:
         fail "client websocket frames must be masked"
     return 0
+
+fn validate_frame_direction(ws: WebSocket, frame: WebSocketFrame) -> Int!:
+    return validate_mask_direction(ws.client, frame.masked)
 fn is_control_opcode(opcode: Int) -> Bool:
     return opcode == OP_CLOSE or opcode == OP_PING or opcode == OP_PONG
 # parses one raw websocket frame.
@@ -625,9 +669,9 @@ pub fn frame_bytes(opcode: Int, payload: Bytes) -> Bytes!:
     return frame_bytes_with_fin(opcode, payload, true)
 fn frame_bytes_with_fin(opcode: Int, payload: Bytes, fin: Bool) -> Bytes!:
     buf := bytes.buffer_with_capacity(payload.len() + 14)
-    defer buf.free()
+    errdefer buf.free()
     append_frame(buf, opcode, payload, fin, bytes.empty())!
-    return buf.bytes()
+    return buf.take_bytes()
 
 # append one frame to `buf`: masked with `mask_key` when it is not empty, as a
 # client's frames are, and unmasked when it is.
@@ -671,9 +715,9 @@ fn masked_frame_bytes_with_fin(opcode: Int, payload: Bytes, mask_key: Bytes, fin
     if mask_key.len() != 4:
         fail "websocket mask key must be 4 bytes"
     buf := bytes.buffer_with_capacity(payload.len() + 14)
-    defer buf.free()
+    errdefer buf.free()
     append_frame(buf, opcode, payload, fin, mask_key)!
-    return buf.bytes()
+    return buf.take_bytes()
 # builds one masked client text frame.
 pub fn client_text_frame_bytes(text: String, mask_key: Bytes) -> Bytes!:
     return masked_frame_bytes(OP_TEXT, bytes.from_string_utf8(text), mask_key)
@@ -697,26 +741,56 @@ fn read_exact_bytes(reader: BytesReader, count: Int) -> Bytes!:
     if first.len() == count:
         return first
     buf := bytes.buffer_with_capacity(count)
-    defer buf.free()
+    errdefer buf.free()
     buf.write(first)!
     while buf.len() < count:
         chunk := reader.read_bytes(count - buf.len())!
         if chunk.is_empty():
             fail "websocket frame truncated"
         buf.write(chunk)!
-    return buf.bytes()
+    return buf.take_bytes()
+
+fn read_frame_validated(reader: BytesReader, check_direction: Bool, is_client: Bool) -> WebSocketFrame!:
+    start := read_exact_bytes(reader, 2)!
+    first_byte := start[0]
+    second_byte := start[1]
+    if has_reserved_bits(first_byte):
+        fail "websocket reserved bits are not supported"
+    opcode := bits.band(first_byte, 15)
+    fin := bits.band(first_byte, 128) != 0
+    if is_reserved_opcode(opcode):
+        fail "websocket reserved opcode"
+    if is_control_opcode(opcode):
+        if not fin:
+            fail "websocket control frames must be final"
+        if frame_length_code(second_byte) > MAX_CONTROL_PAYLOAD:
+            fail "websocket control frame payload too large"
+    elif opcode != OP_CONTINUATION and not is_data_opcode(opcode):
+        fail "unsupported websocket opcode"
+    masked := frame_is_masked(second_byte)
+    if check_direction:
+        validate_mask_direction(is_client, masked)!
+    mut extra_header := frame_extended_length_size(second_byte)!
+    if masked:
+        extra_header = extra_header + 4
+    mut header_bytes := start
+    if extra_header > 0:
+        header_bytes = start.concat(read_exact_bytes(reader, extra_header)!)
+    header := parse_frame_header(header_bytes)!
+    validate_frame_header_rules(header)!
+    if header.payload_len > MAX_MESSAGE_BYTES:
+        fail "websocket frame exceeds the maximum size"
+    payload := read_exact_bytes(reader, header.payload_len)!
+    mut decoded_payload := payload
+    if header.masked:
+        decoded_payload = apply_mask(payload, frame_mask_key(header_bytes, header.header_size))!
+    if header.opcode == OP_CLOSE:
+        validate_close_payload(decoded_payload)!
+    return WebSocketFrame(header.fin, header.opcode, header.masked, decoded_payload)
+
 ## reads one full websocket frame from a reader, buffered or not.
 pub fn read_frame_buffered(reader: BytesReader) -> WebSocketFrame!:
-    start := read_exact_bytes(reader, 2)!
-    mut extra_header := frame_extended_length_size(start[1])!
-    if frame_is_masked(start[1]):
-        extra_header = extra_header + 4
-    header := start.concat(read_exact_bytes(reader, extra_header)!)
-    payload_len := frame_payload_length(header)!
-    if payload_len > MAX_MESSAGE_BYTES:
-        fail "websocket frame exceeds the maximum size"
-    payload := read_exact_bytes(reader, payload_len)!
-    return parse_frame(header.concat(payload))
+    return read_frame_validated(reader, false, false)
 # append one frame of this session's: a client masks each frame with a fresh
 # key, a server sends it as is.
 fn append_session_frame(ws: WebSocket, buf: ByteBuffer, opcode: Int, payload: Bytes, fin: Bool) -> Int!:
@@ -735,9 +809,9 @@ fn transmit(ws: WebSocket, wire: Bytes) -> Int!:
 
 fn send_frame(ws: WebSocket, opcode: Int, payload: Bytes, fin: Bool) -> Int!:
     buf := bytes.buffer_with_capacity(payload.len() + 14)
-    defer buf.free()
+    errdefer buf.free()
     append_session_frame(ws, buf, opcode, payload, fin)!
-    transmit(ws, buf.bytes())!
+    transmit(ws, buf.take_bytes())!
     return payload.len()
 
 fn handle_control_frame(ws: WebSocket, frame: WebSocketFrame) -> Bool!:
@@ -764,9 +838,19 @@ fn enforce_message_limits(ws: WebSocket, message_buf: ByteBuffer, fragments: Int
     ws.close(WS_CLOSE_MESSAGE_TOO_BIG, "message too big") catch 0
     fail "websocket message exceeds the maximum size"
 
-# cap on consecutive control frames (PING/PONG) between data frames so a peer
-# sending endless 2-byte unsolicited PONG frames cannot pin receive_message().
+# cap on consecutive control frames (PING/PONG) between non-empty data frames
+# and total control frames during a single message assembly so a peer interleaving
+# 0-byte continuation fragments with PING/PONG cannot amplify control traffic.
 MAX_CONSECUTIVE_CONTROL_FRAMES := 64
+MAX_CONTROL_FRAMES_PER_MESSAGE := 256
+WS_CLOSE_INVALID_PAYLOAD := 1007
+
+fn finish_received_message(ws: WebSocket, opcode: Int, payload: Bytes) -> WebSocketMessage!:
+    if opcode == OP_TEXT:
+        if payload.to_string_utf8().is_err:
+            ws.close(WS_CLOSE_INVALID_PAYLOAD, "invalid utf-8") catch 0
+            fail "websocket text message is not valid utf-8"
+    return WebSocketMessage(opcode, payload)
 
 fn receive_message(ws: WebSocket) -> WebSocketMessage!:
     if ws.is_closed():
@@ -774,19 +858,22 @@ fn receive_message(ws: WebSocket) -> WebSocketMessage!:
     mut message_opcode := OP_CONTINUATION
     mut message_buf := bytes.buffer()
     # the reassembly buffer is a native allocation arc won't reclaim; free it on
-    # every exit. the returned message copies its bytes, so freeing after is safe.
+    # every exit. the returned message takes or copies its bytes safely.
     defer message_buf.free()
     mut fragments := 0
     mut control_frames := 0
+    mut total_control_frames := 0
     while true:
-        frame := read_frame_buffered(ws.reader)!
-        validate_frame_direction(ws, frame)!
+        frame := read_frame_validated(ws.reader, true, ws.client)!
         if handle_control_frame(ws, frame)!:
             control_frames += 1
-            if control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES:
+            total_control_frames += 1
+            if control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES or total_control_frames > MAX_CONTROL_FRAMES_PER_MESSAGE:
                 fail "too many consecutive websocket control frames"
             continue
-        control_frames = 0
+        # Only reset consecutive control-frame count when actual payload bytes advance.
+        if frame.payload.len() > 0:
+            control_frames = 0
         if frame.opcode == OP_CONTINUATION:
             if message_opcode == OP_CONTINUATION:
                 fail "unexpected websocket continuation frame"
@@ -794,12 +881,12 @@ fn receive_message(ws: WebSocket) -> WebSocketMessage!:
             fragments += 1
             enforce_message_limits(ws, message_buf, fragments)!
             if frame.fin:
-                return WebSocketMessage(message_opcode, message_buf.bytes())
+                return finish_received_message(ws, message_opcode, message_buf.take_bytes())
             continue
         if message_opcode != OP_CONTINUATION:
             fail "websocket message interrupted by a new data frame"
         if frame.fin:
-            return WebSocketMessage(frame.opcode, frame.payload)
+            return finish_received_message(ws, frame.opcode, frame.payload)
         message_opcode = frame.opcode
         message_buf.write(frame.payload)!
         fragments += 1
@@ -811,7 +898,7 @@ fn send_message(ws: WebSocket, opcode: Int, payload: Bytes) -> Int!:
         return send_frame(ws, opcode, payload, true)
     fragments := (payload.len() + DEFAULT_MESSAGE_FRAGMENT_SIZE - 1) / DEFAULT_MESSAGE_FRAGMENT_SIZE
     buf := bytes.buffer_with_capacity(payload.len() + fragments * 14)
-    defer buf.free()
+    errdefer buf.free()
     mut offset := 0
     mut frame_opcode := opcode
     while offset < payload.len():
@@ -821,7 +908,7 @@ fn send_message(ws: WebSocket, opcode: Int, payload: Bytes) -> Int!:
         append_session_frame(ws, buf, frame_opcode, payload.slice(offset, end), end == payload.len())!
         frame_opcode = OP_CONTINUATION
         offset = end
-    transmit(ws, buf.bytes())!
+    transmit(ws, buf.take_bytes())!
     return payload.len()
 impl WebSocket:
     fn recv() -> Bytes!:
@@ -1026,3 +1113,92 @@ test "websocket supports 64-bit extended frame lengths and rejects invalid high-
     for b in [130, 127, 0, 0, 0, 1, 0, 0, 0, 0]:
         too_big_buf.write_byte(b)!
     assert(parse_frame_header(too_big_buf.bytes()).is_err)
+
+test "websocket blocks empty-continuation control-frame amplification and validates headers before reading payload":
+    # 1. Interleaving 0-byte continuation frames must NOT reset control_frames counter.
+    frames := bytes.buffer()
+    defer frames.free()
+    frames.write(frame_bytes_with_fin(OP_BINARY, bytes.from_string_utf8("x"), false)!)!
+    for round in 0..70:
+        frames.write(pong_frame(bytes.empty())!)!
+        if round % 32 == 31:
+            frames.write(frame_bytes_with_fin(OP_CONTINUATION, bytes.empty(), false)!)!
+    frames.write(frame_bytes_with_fin(OP_CONTINUATION, bytes.empty(), true)!)!
+    sink := io.memory_writer()
+    ws := from_buffered(io.bytes_reader(frames.bytes()).buffered_chunked(256), sink.buffered(), true)
+    res := ws.recv()
+    assert(res.is_err)
+    assert(res.err.contains("too many consecutive websocket control frames"))
+
+    # 2. Invalid header claiming a 10 MiB payload fails BEFORE attempting to read payload bytes.
+    # Oversized PING control frame (opcode=9, len=126 -> 2-byte ext len, NO payload supplied!)
+    bad_ping := bytes.buffer()
+    defer bad_ping.free()
+    bad_ping.write_byte(137)! # FIN=1, opcode=9 (PING)
+    bad_ping.write_byte(126)! # extended 16-bit length (> 125)
+    r_ping := read_frame_buffered(io.bytes_reader(bad_ping.bytes()).buffered_chunked(16))
+    assert(r_ping.is_err)
+    assert(r_ping.err.contains("control frame payload too large"))
+
+    # Reserved bit set + 10 MiB claimed length, with NO payload bytes supplied
+    bad_rsv := bytes.buffer()
+    defer bad_rsv.free()
+    bad_rsv.write_byte(194)! # FIN=1, RSV1=1, opcode=2
+    bad_rsv.write_byte(127)!
+    r_rsv := read_frame_buffered(io.bytes_reader(bad_rsv.bytes()).buffered_chunked(16))
+    assert(r_rsv.is_err)
+    assert(r_rsv.err.contains("reserved bits"))
+
+    # Unmasked client frame claiming 10 MiB rejected before reading payload
+    bad_dir := bytes.buffer()
+    defer bad_dir.free()
+    bad_dir.write_byte(130)! # FIN=1, opcode=2
+    bad_dir.write_byte(127)! # unmasked, 64-bit length (no payload supplied)
+    sink2 := io.memory_writer()
+    srv_ws := from_buffered(io.bytes_reader(bad_dir.bytes()).buffered_chunked(16), sink2.buffered(), false)
+    r_dir := srv_ws.recv()
+    assert(r_dir.is_err)
+    assert(r_dir.err.contains("must be masked"))
+
+test "websocket recv validates utf-8 on OP_TEXT, upgrade validates key and version, apply_mask is bit-exact":
+    # 1. Invalid UTF-8 in OP_TEXT fails WebSocket.recv() (and sends close 1007), while OP_BINARY allows it
+    bad_utf8 := encoding.from_hex("fffe80")!
+    sink := io.memory_writer()
+    ws_txt := from_buffered(io.bytes_reader(frame_bytes(OP_TEXT, bad_utf8)!).buffered_chunked(64), sink.buffered(), true)
+    r_txt := ws_txt.recv()
+    assert(r_txt.is_err)
+    assert(r_txt.err.contains("utf-8"))
+    close_f := parse_frame(sink.bytes())!
+    assert_eq(close_f.close_code()!, 1007)
+
+    sink_bin := io.memory_writer()
+    ws_bin := from_buffered(io.bytes_reader(frame_bytes(OP_BINARY, bad_utf8)!).buffered_chunked(64), sink_bin.buffered(), true)
+    assert(bytes.eq(ws_bin.recv()!, bad_utf8))
+
+    # 2. is_upgrade_request requires HTTP/1.1 and canonical 16-byte base64 Sec-WebSocket-Key
+    crlf := "\r" + "\n"
+    http10 := "GET /ws HTTP/1.0" + crlf + "Host: h" + crlf + "Upgrade: websocket" + crlf + "Connection: Upgrade" + crlf + "Sec-WebSocket-Version: 13" + crlf + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" + crlf + crlf
+    req10 := http.read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(http10)).buffered_chunked(64))!
+    assert(not is_upgrade_request(req10))
+
+    bad_key := "GET /ws HTTP/1.1" + crlf + "Host: h" + crlf + "Upgrade: websocket" + crlf + "Connection: Upgrade" + crlf + "Sec-WebSocket-Version: 13" + crlf + "Sec-WebSocket-Key: short" + crlf + crlf
+    req_bk := http.read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(bad_key)).buffered_chunked(64))!
+    assert(not is_upgrade_request(req_bk))
+
+    bad_b64 := "GET /ws HTTP/1.1" + crlf + "Host: h" + crlf + "Upgrade: websocket" + crlf + "Connection: Upgrade" + crlf + "Sec-WebSocket-Version: 13" + crlf + "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==" + crlf + crlf
+    req_b64 := http.read_request_buffered_bytes(io.bytes_reader(bytes.from_string_utf8(bad_b64)).buffered_chunked(64))!
+    assert(not is_upgrade_request(req_b64))
+
+    # 3. 8-byte batched apply_mask matches byte-by-byte XOR across all lengths and high-bit masks
+    mask := encoding.from_hex("ff80aa55")!
+    for size in [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65]:
+        src := bytes.buffer_with_capacity(size)
+        defer src.free()
+        for idx in 0..size:
+            src.write_byte((idx * 37 + 129) % 256)!
+        raw := src.bytes()
+        masked := apply_mask(raw, mask)!
+        assert_eq(masked.len(), size)
+        for idx in 0..size:
+            assert_eq(masked[idx], bits.xor(raw[idx], mask[idx % 4]))
+        assert(bytes.eq(apply_mask(masked, mask)!, raw))

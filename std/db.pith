@@ -52,6 +52,21 @@ pub struct Dsn:
 # of concurrent green tasks; raise it for a busy service.
 pub DEFAULT_POOL_SIZE := 8
 
+# redact userinfo credentials from a database url so errors and logs never leak
+# usernames, passwords, or tokens.
+pub fn redact_url(url: String) -> String:
+    mut prefix := ""
+    mut rest := url
+    if let sp = url.split_once("://"):
+        prefix = sp.0 + "://"
+        rest = sp.1
+    slash := rest.index_of("/")
+    before_slash := if slash >= 0: rest.substring(0, slash) else: rest
+    cred_at := before_slash.last_index_of("@")
+    if cred_at < 0:
+        return url
+    return prefix + "***@" + rest.substring(cred_at + 1, rest.len())
+
 # parse a database url into its parts. the shape is
 #   scheme://[user[:password]@]host[:port][/dbname][?pool=N]
 # where scheme is postgres, postgresql, or mysql. the port defaults per driver
@@ -67,32 +82,36 @@ pub fn parse_url(url: String) -> Dsn!:
     # rather than fold into a comment cleanup.
     scheme_parts := url.split_once("://")
     if scheme_parts == none:
-        fail "db: url has no scheme: {url}"
+        fail "db: url has no scheme: {redact_url(url)}"
     driver := normalize_driver(scheme_parts.value().0)!
     mut rest := scheme_parts.value().1
 
-    # split authority from path/query before peeling '?' so a '?' inside a
-    # password (userinfo) cannot swallow the host or bypass TLS query checks.
+    # split authority from path/query after userinfo (`@`), taking whichever of
+    # '/' or '?' appears first in host/path/query. this preserves '?' inside a
+    # password while preventing a '/' inside a query value (such as
+    # ?sslrootcert=/etc/ca.pem with no /dbname) from swallowing the query.
     mut pool_size := DEFAULT_POOL_SIZE
     mut authority := rest
     mut dbname := ""
     mut query := ""
     slash := rest.index_of("/")
-    if slash >= 0:
-        authority = rest.substring(0, slash)
-        tail := rest.substring(slash + 1, rest.len())
+    before_slash := if slash >= 0: rest.substring(0, slash) else: rest
+    userinfo_at := before_slash.last_index_of("@")
+    search_from := if userinfo_at >= 0: userinfo_at + 1 else: 0
+    after_cred := rest.substring(search_from, rest.len())
+    rel_slash := after_cred.index_of("/")
+    rel_q := after_cred.index_of("?")
+    if rel_q >= 0 and (rel_slash < 0 or rel_q < rel_slash):
+        authority = rest.substring(0, search_from + rel_q)
+        query = after_cred.substring(rel_q + 1, after_cred.len())
+    elif rel_slash >= 0:
+        authority = rest.substring(0, search_from + rel_slash)
+        tail := after_cred.substring(rel_slash + 1, after_cred.len())
         if let qparts = tail.split_once("?"):
             dbname = qparts.0
             query = qparts.1
         else:
             dbname = tail
-    else:
-        last_at := rest.last_index_of("@")
-        search_from := if last_at >= 0: last_at + 1 else: 0
-        after_at := rest.substring(search_from, rest.len())
-        if let qparts = after_at.split_once("?"):
-            authority = rest.substring(0, search_from) + qparts.0
-            query = qparts.1
     if query.len() > 0:
         pool_size = pool_from_query(query, pool_size)!
 
@@ -116,19 +135,25 @@ pub fn parse_url(url: String) -> Dsn!:
     if hostport.starts_with("["):
         close_idx := hostport.index_of("]")
         if close_idx < 0:
-            fail "db: unclosed ipv6 host bracket: {url}"
+            fail "db: unclosed ipv6 host bracket: {redact_url(url)}"
         host = hostport.substring(1, close_idx)
         after_bracket := hostport.substring(close_idx + 1, hostport.len())
         if after_bracket.len() > 0:
             if not after_bracket.starts_with(":"):
-                fail "db: invalid port after ipv6 host: {url}"
-            port = parse_int(after_bracket.substring(1, after_bracket.len()))!
+                fail "db: invalid port after ipv6 host: {redact_url(url)}"
+            port_res := parse_int(after_bracket.substring(1, after_bracket.len()))
+            if port_res.is_err or port_res.ok < 1 or port_res.ok > 65535:
+                fail "db: invalid port in url: {redact_url(url)}"
+            port = port_res.ok
     else:
         if let hparts = hostport.split_once(":"):
             host = hparts.0
-            port = parse_int(hparts.1)!
+            port_res := parse_int(hparts.1)
+            if port_res.is_err or port_res.ok < 1 or port_res.ok > 65535:
+                fail "db: invalid port in url"
+            port = port_res.ok
     if host.len() == 0:
-        fail "db: url has no host: {url}"
+        fail "db: url has no host: {redact_url(url)}"
 
     return Dsn(driver: driver, user: user, password: password, host: host, port: port, dbname: dbname, pool_size: pool_size)
 
@@ -273,3 +298,28 @@ test "parse_url preserves question marks in passwords and parses bracketed IPv6 
     assert_eq(v6_def.host, "::1")
     assert_eq(v6_def.port, 3306)
     assert(parse_url("postgres://[::1/app").is_err)
+
+test "parse_url handles slash inside query without dbname and redacts credentials in errors":
+    # '/' inside ?query without /dbname must NOT bypass TLS rejection or corrupt host/dbname
+    assert(parse_url("postgres://host:5432?sslrootcert=/etc/ca.pem").is_err)
+    assert(parse_url("postgres://alice:p?ss@host:5432?sslrootcert=/etc/ca.pem").is_err)
+    dsn := parse_url("postgres://alice:p?ss@db.internal:5433?pool=5&note=a/b")!
+    assert_eq(dsn.user, "alice")
+    assert_eq(dsn.password, "p?ss")
+    assert_eq(dsn.host, "db.internal")
+    assert_eq(dsn.port, 5433)
+    assert_eq(dsn.dbname, "")
+    assert_eq(dsn.pool_size, 5)
+
+    # Error messages must NEVER leak passwords or userinfo
+    e1 := parse_url("alice:s3cr3t@localhost:5432/app")
+    assert(e1.is_err and not e1.err.contains("s3cr3t") and not e1.err.contains("alice"))
+    e2 := parse_url("postgres://alice:s3cr3t@[::1/app")
+    assert(e2.is_err and not e2.err.contains("s3cr3t") and not e2.err.contains("alice"))
+    e3 := parse_url("postgres://alice:s3cr3t@[::1]bad/app")
+    assert(e3.is_err and not e3.err.contains("s3cr3t") and not e3.err.contains("alice"))
+    e4 := parse_url("postgres://alice:s3cr3t@/app")
+    assert(e4.is_err and not e4.err.contains("s3cr3t") and not e4.err.contains("alice"))
+    e5 := parse_url("postgres://alice:s3cr3t/app")
+    assert(e5.is_err and not e5.err.contains("s3cr3t"))
+    assert_eq(redact_url("postgres://alice:s3cr3t@db.internal:5432/app"), "postgres://***@db.internal:5432/app")

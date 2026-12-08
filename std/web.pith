@@ -40,6 +40,7 @@
 # when you want the framework and none of that — e.g. a benchmark.
 
 import std.net.http as http
+import std.net.url as url_mod
 import std.resilience as resilience
 import std.net.http2.server as http2server
 import std.net.http2.frames as frames
@@ -692,22 +693,75 @@ fn params_for(route: Route, parts: List[String]) -> Map[String, String]:
             params.insert(name, http.segment_param(parts, route.segments, name))
     return params
 
-# true when a path, split into `parts`, lives under the prefix split into
-# `prefix_parts`: the prefix itself, or anything below it. "/api" scopes
-# "/api" and "/api/me" but not "/apiary".
-#
-# this compares path segments with segment_matches, exactly as the router
-# matches routes, so the two never disagree. a raw `starts_with` would miss
-# "/%61pi/me", which reaches a route under "/api", and the guard would be
-# skipped. a path with empty segments, such as "//api/me", is redirected to
-# its clean form before it gets here.
-fn path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
+fn raw_path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
     if parts.len() < prefix_parts.len():
         return false
     for i in 0..prefix_parts.len():
         if not http.segment_matches(parts[i], prefix_parts[i]):
             return false
     return true
+
+fn exact_parts_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
+    if parts.len() < prefix_parts.len():
+        return false
+    for i in 0..prefix_parts.len():
+        if parts[i] != prefix_parts[i]:
+            return false
+    return true
+
+fn parts_have_escape(parts: List[String]) -> Bool:
+    for part in parts:
+        if part.index_of("%") >= 0:
+            return true
+    return false
+
+fn decoded_split_parts(parts: List[String]) -> List[String]:
+    mut out: List[String] := []
+    for part in parts:
+        dec := if part.index_of("%") >= 0: url_mod.decode_path(part) else: part
+        for sub in dec.split("/"):
+            if sub != "":
+                out.push(sub)
+    return out
+
+fn resolved_decoded_parts(parts: List[String]) -> List[String]:
+    mut kept: List[String] := []
+    mut depth := 0
+    for seg in parts:
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth < kept.len():
+            kept[depth] = seg
+        else:
+            kept.push(seg)
+        depth += 1
+    mut out: List[String] := []
+    for i in 0..depth:
+        out.push(kept[i])
+    return out
+
+# true when a path, split into `parts`, lives under the prefix split into
+# `prefix_parts`: the prefix itself, or anything below it. "/api" scopes
+# "/api" and "/api/me" but not "/apiary".
+#
+# this compares raw segments with segment_matches, and when any segment carries
+# percent-escapes it also checks the decoded slash-split (and dot-resolved)
+# segment views so an encoded slash (`%2F`) on a wildcard route (`*name`,
+# `App.static`, `pages.handler`) can never slip past a deeper `app.group(...)`
+# middleware guard.
+fn path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
+    if raw_path_in_scope(parts, prefix_parts):
+        return true
+    if not parts_have_escape(parts):
+        return false
+    expanded := decoded_split_parts(parts)
+    if exact_parts_in_scope(expanded, prefix_parts):
+        return true
+    return exact_parts_in_scope(resolved_decoded_parts(expanded), prefix_parts)
 
 # the middleware onion for a path split into `parts`: app-wide first, then any
 # group middleware whose prefix covers it, so a group guard runs inside the
@@ -1920,3 +1974,15 @@ test "trapping handler and overriding middleware disarm pending response hooks":
     replaced := http.text(403, "forbidden")
     assert(not http.response_is_streaming_for(replaced))
     assert(not http.response_is_streaming())
+
+test "group middleware cannot be bypassed via percent-encoded slashes on wildcard or static routes":
+    deny := fn(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse => http.text(403, "blocked")
+    app := bare().group("/files/private", deny).get("/files/*path", fn(req: Request) => http.text(200, "allowed:" + req.param("path")))
+
+    for target in ["/files/private/secret.txt", "/files/private%2Fsecret.txt", "/files/private%2fsecret.txt", "/files/%2Fprivate%2Fsecret.txt", "/files/pub%2F..%2Fprivate%2Fsecret.txt"]:
+        req := http.build_http_request(bytes.from_string_utf8("GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+        resp := app.serve(req)
+        assert_eq(resp.status, 403)
+
+    ok_req := http.build_http_request(bytes.from_string_utf8("GET /files/public/ok.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    assert_eq(app.serve(ok_req).status, 200)

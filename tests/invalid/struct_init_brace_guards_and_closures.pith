@@ -1,0 +1,59 @@
+# CHK-C2: brace-syntax struct literals (`Foo{...}`) must enforce guarded_init,
+# frozen_init, struct defaults, and closure-field E248 task-flow tracking.
+mut shared_default: List[Int] := [1]
+
+fn get_shared() -> List[Int]:
+    return shared_default
+
+struct GuardedBox:
+    guard mu:
+        mut items: List[Int]
+
+struct FrozenBox:
+    frozen items: List[Int]
+
+struct WithDefault:
+    tag: Int
+    items: List[Int] = get_shared()
+
+struct Job:
+    cb: fn()
+
+fn touch_guard(b: GuardedBox):
+    locked b.mu:
+        b.items.push(9)
+
+fn read_frozen(b: FrozenBox) -> Int:
+    return b.items.len()
+
+fn use_default(d: WithDefault) -> Int:
+    return d.items.len()
+
+fn run_job(j: Job):
+    f := j.cb
+    f()
+
+fn main():
+    xs := [1, 2]
+    gb := GuardedBox{xs}
+    t1 := spawn touch_guard(gb)
+    xs.push(3)
+    await t1
+
+    ys := [4, 5]
+    fb := FrozenBox{ys}
+    t2 := spawn read_frozen(fb)
+    ys.push(6)
+    await t2
+
+    wd := WithDefault{1}
+    t3 := spawn use_default(wd)
+    shared_default.push(7)
+    await t3
+
+    mut zs: List[Int] := [8]
+    cb := fn():
+        zs.push(9)
+    j := Job{cb}
+    t4 := spawn run_job(j)
+    await t4

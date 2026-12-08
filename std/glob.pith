@@ -129,15 +129,21 @@ fn glob_match_paths(matches: List[GlobMatch]) -> List[String]:
         out.push(item.path)
     return out
 
-fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions) -> List[GlobMatch]!:
+# cap recursive directory traversal depth so symlink cycles fail cleanly
+# instead of overflowing the stack, matching std.fs.walk.
+MAX_WALK_DEPTH := 128
+
+fn glob_find_into(out: List[GlobMatch], root: String, current: String, include: List[String], exclude: List[String], opts: GlobOptions, depth: Int) -> List[GlobMatch]!:
+    if depth > MAX_WALK_DEPTH:
+        fail "maximum directory walk depth exceeded (possible symlink cycle): " + current
     for entry in fs.read_dir(current)!:
         if glob_should_skip(entry, opts):
             continue
-        depth := glob_depth(root, entry.path)
-        if opts.max_depth > 0 and depth > opts.max_depth:
+        entry_depth := depth + 1
+        if opts.max_depth > 0 and entry_depth > opts.max_depth:
             continue
         if entry.is_dir:
-            glob_find_into(out, root, entry.path, include, exclude, opts)!
+            glob_find_into(out, root, entry.path, include, exclude, opts, entry_depth)!
         else:
             include_pattern := glob_any_match(include, entry.path)
             if include_pattern != "":
@@ -149,7 +155,7 @@ fn glob_find_matches_checked(root: String, include: List[String], exclude: List[
     if not fs.exists(root):
         fail "path does not exist: " + root
     mut out: List[GlobMatch] := []
-    glob_find_into(out, root, root, include, exclude, options)!
+    glob_find_into(out, root, root, include, exclude, options, 0)!
     return out
 
 # find matching files under root using default options.
@@ -184,3 +190,14 @@ test "glob finds files and skips ignored dirs":
     assert(glob_contains(found, path.join(path.join(root, "src"), "lib.pith")))
 
     fs.remove_tree(root)
+
+test "glob stops cleanly at MAX_WALK_DEPTH on deeply nested or cyclic trees":
+    root := fs.make_temp_dir("pith-std-glob-depth-")!
+    defer fs.remove_tree(root)
+    mut cur := root
+    for i in 0..132:
+        cur = path.join(cur, "d")
+    fs.make_dirs(cur)
+    res := find(root, [path.join(root, "**/*.pith")])
+    assert(res.is_err)
+    assert(res.err.contains("depth exceeded"))

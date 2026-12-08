@@ -52,7 +52,7 @@ pub struct Db:
 pub fn open(url: String) -> Db!:
     dsn := db.parse_url(url)!
     if dsn.driver != "mysql":
-        fail "db.mysql: url is not a mysql url: {url}"
+        fail "db.mysql: url is not a mysql url: {db.redact_url(url)}"
     return Db(pool: mysql.pool(dsn.host, dsn.port, dsn.user, dsn.password, dsn.dbname, dsn.pool_size))
 
 # --- pinned connections (transactions and prepared statements) ---
@@ -481,3 +481,10 @@ test "Pin.take rejects broken and finished pins":
     assert(r2.is_err)
     assert_eq(r2.err, TX_ENDED)
     pool.close()
+
+test "open redacts credentials on driver mismatch":
+    res := open("postgres://alice:supersecret@127.0.0.1:5432/app")
+    assert(res.is_err)
+    assert(not res.err.contains("supersecret"))
+    assert(not res.err.contains("alice"))
+    assert(res.err.contains("***@"))

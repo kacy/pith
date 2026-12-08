@@ -419,6 +419,20 @@ fn wait_with(target: WaitTarget<'_>, read: bool, timeout_ms: i64) -> i64 {
     }
 }
 
+/// Convert a kernel `timeval` returned by `getsockopt(SO_RCVTIMEO/SO_SNDTIMEO)`
+/// into milliseconds, returning `-1` when unset (`0, 0`), rounding positive
+/// sub-millisecond timeouts up to `1`, and saturating large values to
+/// `MAX_WAIT_MS` without signed overflow.
+pub(super) fn timeval_to_timeout_ms(tv: libc::timeval) -> i64 {
+    if tv.tv_sec == 0 && tv.tv_usec == 0 {
+        return -1;
+    }
+    let ms = (tv.tv_sec as i64)
+        .saturating_mul(1000)
+        .saturating_add((tv.tv_usec as i64).max(0) / 1000);
+    std::cmp::max(1, ms).min(MAX_WAIT_MS)
+}
+
 /// read one of the socket timeout options off `fd` as milliseconds, returning
 /// `-1` for "no deadline". that covers the option being unset, the fd not
 /// being a socket, and the call failing for any other reason. `-1` is the safe
@@ -447,11 +461,7 @@ pub(super) fn socket_timeout_ms(fd: i64, option: libc::c_int) -> i64 {
     if rc != 0 {
         return -1;
     }
-    if tv.tv_sec == 0 && tv.tv_usec == 0 {
-        return -1;
-    }
-    let ms = (tv.tv_sec as i64).saturating_mul(1000) + (tv.tv_usec as i64) / 1000;
-    std::cmp::max(1, ms).min(MAX_WAIT_MS)
+    timeval_to_timeout_ms(tv)
 }
 /// `channel.timeout_ms` for the fd `guard` holds, read from the kernel once
 /// per handle and cached after that. `pith_tcp_set_timeout` forgets the cached

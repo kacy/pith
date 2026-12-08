@@ -239,15 +239,19 @@ pub unsafe extern "C" fn pith_spawn(closure_handle: i64) -> i64 {
 /// `closure_handle` must be a valid Pith closure handle whose ownership was
 /// transferred to the task.
 unsafe fn run_task_closure(closure_handle: i64) -> i64 {
-    // SAFETY: `closure_handle` is a valid closure handle kept alive until released below.
-    let result = unsafe { super::scheduler::invoke_closure(closure_handle) };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `closure_handle` is a valid closure handle kept alive until released below.
+        unsafe { super::scheduler::invoke_closure(closure_handle) }
+    }));
     // the body has run, so release the one closure reference the task owned.
     // otherwise every spawned task leaks its closure environment (the emitter
     // moves the closure into `spawn` and never releases it). mirrors the green
-    // backend's release in `finish_task`.
-    // SAFETY: Task owned one reference to `closure_handle` transferred by `spawn`.
-    unsafe { crate::pith_closure_release(closure_handle) };
-    result
+    // backend's release in `teardown_task_in_coroutine`.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Task owned one reference to `closure_handle` transferred by `spawn`.
+        unsafe { crate::runtime_core::release_closure(closure_handle) };
+    }));
+    outcome.unwrap_or(0)
 }
 
 fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
@@ -285,11 +289,13 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
     let spawned = std::thread::Builder::new().spawn(move || {
         crate::cycle::adopt_mutator_slot(cycle_slot);
         crate::stack_guard::enter_thread();
-        // Contain Rust panics so TLS cleanup, completion publication, and slab
-        // reclamation always run and `os_thread_await` can never deadlock on
-        // `!state.done`.
+        // Contain Rust panics across both the task body and TLS teardown so
+        // completion publication and slab reclamation always run and
+        // `os_thread_await` can never deadlock on `!state.done`.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(0);
-        crate::runtime_core::release_thread_tls();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            crate::runtime_core::release_thread_tls,
+        ));
         // publish completion to awaiters (condvar).
         {
             let (lock, cvar) = &*shared_clone;
@@ -611,6 +617,37 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(2)).ok(),
             Some(0),
             "os_thread_await must unblock and return 0 if the task panics"
+        );
+        joiner.join().unwrap();
+    }
+
+    unsafe extern "C-unwind" fn os_panicking_tls_dtor(_ptr: i64) {
+        panic!("intentional panic inside OS-thread TLS Drop");
+    }
+
+    #[test]
+    fn os_thread_await_unblocks_when_tls_drop_panics() {
+        use crate::collections::list::ListTypeTag;
+        use crate::runtime_core::{pith_struct_alloc, pith_struct_set_dtor, pith_tls_set_tagged};
+
+        let task = os_thread_spawn_with(|| {
+            unsafe {
+                let s = pith_struct_alloc(1);
+                pith_struct_set_dtor(s, os_panicking_tls_dtor as *const () as usize as i64);
+                pith_tls_set_tagged(0, s, ListTypeTag::Struct as i64);
+            }
+            77
+        });
+        assert_ne!(task, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            let res = os_thread_await(task);
+            let _ = tx.send(res);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).ok(),
+            Some(77),
+            "os_thread_await must unblock even when release_thread_tls panics"
         );
         joiner.join().unwrap();
     }

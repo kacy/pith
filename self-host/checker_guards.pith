@@ -174,16 +174,53 @@ pub fn guard_of_value(value: String) -> String:
         return rest.substring(0, sp)
     return rest
 
-# whether a mutex path is held: the path itself, or for a guard that is a
-# list of mutexes, any element of it. module init runs before any task, so
-# code outside a function or closure needs no lock.
+# whether a mutex path is held. module init runs before any task, so code
+# outside a function or closure needs no lock.
 pub fn path_is_held(path: String, scope_id: Int) -> Bool:
     if get_scope_return_type(scope_id) == -1 and guard_lambda_depth == 0:
         return true
     for held in locked_paths:
-        if held == path or held.starts_with(path + "["):
+        if held == path:
             return true
     return false
+
+## true when either the whole sharded guard `guard_key` is held (via `holding`)
+## or every shard `0..shard_count-1` is simultaneously locked.
+pub fn all_shards_are_held(guard_key: String, shard_count: Int, scope_id: Int) -> Bool:
+    if path_is_held(guard_key, scope_id):
+        return true
+    if shard_count <= 0:
+        return false
+    mut i := 0
+    while i < shard_count:
+        if not path_is_held(guard_key + "[" + i.to_string() + "]", scope_id):
+            return false
+        i += 1
+    return true
+
+## canonical (display_text, lock_key) pair for a shard index expression
+## (identifier or integer literal), or ("", "") when not a matchable shard key.
+pub fn shard_index_key_pair(idx: Int) -> (String, String):
+    if idx < 0:
+        return ("", "")
+    key := get_node(idx)
+    if key.kind == "ident":
+        return (key.value, locked_path_ident_str(idx, key.value, true))
+    if key.kind == "int_lit":
+        return (key.value, key.value)
+    return ("", "")
+
+## report E271 at `at` unless either all shards of `guard_key` are held or the
+## specific matching shard `guard_key[idx_key]` is currently held in `scope_id`.
+pub fn require_sharded_held_key(at: Int, what: String, guard_path: String, guard_key: String, shard_count: Int, idx_text: String, idx_key: String, scope_id: Int):
+    if all_shards_are_held(guard_key, shard_count, scope_id):
+        return
+    if idx_key != "" and path_is_held(guard_key + "[" + idx_key + "]", scope_id):
+        return
+    if idx_text != "":
+        report_error_with_fix_at(at, "E271", what + " (shard [" + idx_text + "]), which is not held here", "wrap the access in `locked " + guard_path + "[" + idx_text + "]:`, or hold all shards of " + guard_path)
+    else:
+        report_error_with_fix_at(at, "E271", what + ", which requires holding all shards or indexing by the locked shard", "index with the same shard key as `locked " + guard_path + "[k]:`, or declare the function `holding " + guard_path + "`")
 
 ## report E271 at `at` unless mutex `key` is currently held in `scope_id`.
 ## `path` is the human-readable mutex spelling for the diagnostic message.
@@ -688,6 +725,15 @@ fn check_frozen_writes(idx: Int):
         frozen := frozen_field_on_path(node.children[0])
         if frozen != "":
             report_error_with_fix_at(node.children[0], "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
+    if node.kind == "call" and node.children.len() >= 2 and get_node(node.children[0]).kind == "ident":
+        bname := get_node(node.children[0]).value
+        if (bname == "sha256_blocks" or bname == "sha512_blocks") and called_declaration(idx) < 0:
+            mut arg0 := node.children[1]
+            if get_node(arg0).kind == "arg" and get_node(arg0).children.len() > 0:
+                arg0 = get_node(arg0).children[0]
+            frozen := frozen_field_on_path(arg0)
+            if frozen != "":
+                report_error_with_fix_at(arg0, "E275", "'" + frozen + "' is frozen, so it cannot be changed in place", "build a new value with the change, or drop `frozen` and keep the field in a guard block")
     for child in node.children:
         check_frozen_writes(child)
 
@@ -1199,6 +1245,36 @@ fn stmt_mutates_ident(idx: Int, name: String) -> Bool:
             return true
     return false
 
+# true when `idx` may mutate, reorder, replace, or pass to a call the container
+# at `base` (e.g. `queues.reverse()`, `queues.insert(...)`, `queues[0] = ...`,
+# `queues = ...`, `shuffle(queues)`), invalidating an index-based `remove(k)`.
+fn stmt_mutates_container(idx: Int, base: String) -> Bool:
+    if base == "":
+        return false
+    node := get_node(idx)
+    if node.kind == "lambda":
+        return false
+    if node.kind == "assignment" and node.children.len() >= 1:
+        lhs_text := locked_path_text(node.children[0])
+        if lhs_text == base or lhs_text.starts_with(base + "["):
+            return true
+    if node.kind == "method_call" and node.children.len() >= 1:
+        recv_text := locked_path_text(node.children[0])
+        if recv_text == base and (COLLECTION_MUTATORS.contains("," + node.value + ",") or called_declaration(idx) >= 0):
+            return true
+    if node.kind == "call" and node.children.len() >= 1:
+        for child, i in node.children:
+            if i >= 1:
+                mut av := child
+                if get_node(av).kind == "arg" and get_node(av).children.len() > 0:
+                    av = get_node(av).children[0]
+                if locked_path_text(av) == base:
+                    return true
+    for child in node.children:
+        if stmt_mutates_container(child, base):
+            return true
+    return false
+
 fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) -> Bool:
     if base == "":
         return false
@@ -1235,14 +1311,14 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
                 return false
             if stmt_may_exit_early(child):
                 return false
-            if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(child, remove_key):
+            if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(child, remove_key)) or stmt_mutates_container(child, cur_base)):
                 cur_base = ""
         return false
     if node.kind == "if_stmt" and node.children.len() >= 3:
         if stmt_may_exit_early(node.children[0]) or expr_has_other_path_take(node.children[0], path, read_idx, idx):
             return false
         mut branch_base := remove_base
-        if branch_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[0], remove_key):
+        if branch_base != "" and ((remove_key_is_ident and stmt_mutates_ident(node.children[0], remove_key)) or stmt_mutates_container(node.children[0], branch_base)):
             branch_base = ""
         last_child := get_node(node.children[node.children.len() - 1])
         if last_child.kind != "else":
@@ -1256,6 +1332,8 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
             elif branch.kind == "elif" and branch.children.len() >= 2:
                 if stmt_may_exit_early(branch.children[0]) or expr_has_other_path_take(branch.children[0], path, read_idx, node.children[ci]):
                     return false
+                if branch_base != "" and ((remove_key_is_ident and stmt_mutates_ident(branch.children[0], remove_key)) or stmt_mutates_container(branch.children[0], branch_base)):
+                    branch_base = ""
                 if not stmt_replaces_unconditionally(branch.children[1], path, read_idx, branch_base, remove_key, remove_key_is_ident, tainted):
                     return false
             else:
@@ -1304,7 +1382,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
                 return false
             prev -= 1
         mut cur_base := remove_base
-        if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(node.children[found], remove_key):
+        if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(node.children[found], remove_key)) or stmt_mutates_container(node.children[found], cur_base)):
             cur_base = ""
         mut j := found + 1
         while j < node.children.len():
@@ -1315,7 +1393,7 @@ fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base:
                 return false
             if stmt_may_exit_early(stmt):
                 return false
-            if cur_base != "" and remove_key_is_ident and stmt_mutates_ident(stmt, remove_key):
+            if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(stmt, remove_key)) or stmt_mutates_container(stmt, cur_base)):
                 cur_base = ""
             j += 1
         return false

@@ -126,6 +126,11 @@ impl FuncCheck<'_, '_> {
                 out.result_shells.insert(k.clone());
             }
         }
+        for o in &st.stack_shells {
+            if let Some(k) = key_of.get(o.as_str()) {
+                out.stack_shells.insert(k.clone());
+            }
+        }
         for o in &st.stack_closures {
             if let Some(k) = key_of.get(o.as_str()) {
                 out.stack_closures.insert(k.clone());
@@ -135,6 +140,20 @@ impl FuncCheck<'_, '_> {
             let (base, off) = field.rsplit_once(':').unwrap_or((field.as_str(), ""));
             if let Some(k) = key_of.get(base) {
                 out.owned_fields.insert(format!("{k}:{off}"));
+            } else if st.stack_shells.contains(base)
+                && st.counts.get(base).copied().unwrap_or(0) == 0
+            {
+                let from = self
+                    .origins
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| base.to_string());
+                self.push_problem(
+                    ProblemKind::Other,
+                    format!(
+                        "stack shell `{base}` is dropped at {at} with unreleased owned field `{field}` (leak), from `{from}`"
+                    ),
+                );
             }
         }
         for field in &st.borrowed_shell_fields {
@@ -201,6 +220,7 @@ impl FuncCheck<'_, '_> {
         st.emptied = canon.emptied.clone();
         st.shells = canon.shells.clone();
         st.result_shells = canon.result_shells.clone();
+        st.stack_shells = canon.stack_shells.clone();
         st.stack_closures = canon.stack_closures.clone();
         st.none_is_null = canon.none_is_null.clone();
         st.owned_fields = canon.owned_fields.clone();

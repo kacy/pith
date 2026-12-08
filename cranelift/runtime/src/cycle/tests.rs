@@ -1301,3 +1301,429 @@ fn a_forced_collect_with_the_flag_off_reports_failure_immediately() {
     force_enabled_for_tests(false);
     assert_eq!(pith_cycle_gc_collect_now(), 0);
 }
+
+// --- channel tracing & user-drop rescue tests (RT-C1) ------------------
+
+static CHANNEL_DROP_CALLS: AtomicU64 = AtomicU64::new(0);
+static CHANNEL_DROP_ON_COLLECTOR: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn channel_test_user_drop_dtor(_ptr: i64) {
+    if super::stw::on_collector() {
+        CHANNEL_DROP_ON_COLLECTOR.store(true, Ordering::SeqCst);
+    }
+    CHANNEL_DROP_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// dtor for a 2-field box: field 0 = struct, field 1 = channel.
+unsafe extern "C" fn struct_with_channel_dtor(ptr: i64) {
+    let fields = ptr as *const i64;
+    let next = unsafe { *fields };
+    let ch = unsafe { *fields.add(1) };
+    if next != 0 {
+        unsafe { pith_struct_release(next) };
+    }
+    if ch != 0 {
+        unsafe { crate::concurrency::channel::pith_channel_release(ch) };
+    }
+}
+
+extern "C" fn struct_with_channel_tracer(ptr: i64) {
+    let fields = ptr as *const i64;
+    let next = unsafe { *fields };
+    let ch = unsafe { *fields.add(1) };
+    pith_cc_visit(next, crate::child_kind::STRUCT as i64);
+    pith_cc_visit(ch, crate::child_kind::CHANNEL as i64);
+}
+
+/// dtor for a 2-field box: field 0 = struct, field 1 = list.
+unsafe extern "C" fn struct_with_list_dtor(ptr: i64) {
+    let fields = ptr as *const i64;
+    let next = unsafe { *fields };
+    let list = unsafe { *fields.add(1) };
+    if next != 0 {
+        unsafe { pith_struct_release(next) };
+    }
+    if list != 0 {
+        unsafe { crate::collections::list::pith_list_release_handle(list) };
+    }
+}
+
+extern "C" fn struct_with_list_tracer(ptr: i64) {
+    let fields = ptr as *const i64;
+    let next = unsafe { *fields };
+    let list = unsafe { *fields.add(1) };
+    pith_cc_visit(next, crate::child_kind::STRUCT as i64);
+    pith_cc_visit(list, crate::child_kind::LIST as i64);
+}
+
+/// dtor for a 1-field box whose field holds a channel.
+unsafe extern "C" fn channel_holder_dtor(ptr: i64) {
+    let ch = unsafe { *(ptr as *const i64) };
+    if ch != 0 {
+        unsafe { crate::concurrency::channel::pith_channel_release(ch) };
+    }
+}
+
+extern "C" fn channel_holder_tracer(ptr: i64) {
+    let ch = unsafe { *(ptr as *const i64) };
+    pith_cc_visit(ch, crate::child_kind::CHANNEL as i64);
+}
+
+#[test]
+fn channel_children_and_list_channel_code_are_traced_for_cycle_gc() {
+    use crate::child_kind::{CHANNEL as CHILD_KIND_CHANNEL, STRUCT as CK_STRUCT};
+    use crate::collections::list::{cycle_child_code, ListTypeTag};
+    use crate::concurrency::channel::{
+        deposit_detached_for_tests, pith_channel_new, pith_channel_release, pith_channel_send,
+        test_serial_lock,
+    };
+    let _chan_serial = test_serial_lock();
+
+    assert_eq!(
+        cycle_child_code(ListTypeTag::Channel),
+        Some(CHILD_KIND_CHANNEL),
+        "List[Channel[T]] and Map[K, Channel[T]] must report channel children"
+    );
+
+    // Buffered Channel[Struct]: children_of reports queued struct payloads non-destructively.
+    let s1 = unsafe { pith_struct_alloc(1) };
+    let s2 = unsafe { pith_struct_alloc(1) };
+    let ch = pith_channel_new(4, ListTypeTag::Struct as i64);
+    assert_eq!(unsafe { pith_channel_send(ch, s1) }, 1);
+    assert_eq!(unsafe { pith_channel_send(ch, s2) }, 1);
+    let children = unsafe { children_of(ch as usize, CHILD_KIND_CHANNEL) };
+    assert_eq!(children, vec![(s1 as usize, CK_STRUCT), (s2 as usize, CK_STRUCT)]);
+    // Non-destructive: calling children_of again sees the exact same queued payloads.
+    let children_again = unsafe { children_of(ch as usize, CHILD_KIND_CHANNEL) };
+    assert_eq!(children_again, vec![(s1 as usize, CK_STRUCT), (s2 as usize, CK_STRUCT)]);
+    unsafe { pith_channel_release(ch) };
+
+    // Unbuffered Channel[Struct] with Detached pending value: children_of reports it.
+    let s3 = unsafe { pith_struct_alloc(1) };
+    let unbuf = pith_channel_new(0, ListTypeTag::Struct as i64);
+    unsafe { deposit_detached_for_tests(unbuf, s3) };
+    let unbuf_children = unsafe { children_of(unbuf as usize, CHILD_KIND_CHANNEL) };
+    assert_eq!(unbuf_children, vec![(s3 as usize, CK_STRUCT)]);
+    unsafe { pith_channel_release(unbuf) };
+}
+
+#[test]
+fn trial_deletion_keeps_cycle_reaching_user_drop_through_channel() {
+    use crate::child_kind::CHANNEL as CHILD_KIND_CHANNEL;
+    let _guard = locked();
+    const FAKE_DROP_DTOR: usize = 0xdead_beef_0099;
+    crate::sync::lock(&USER_DROPS).insert(FAKE_DROP_DTOR);
+
+    // Cycle 1 <-> 2 holds channel 3 which buffers user-Drop struct 4.
+    let graph: HashMap<usize, (i64, Vec<(usize, u8)>)> = HashMap::from([
+        (1, (1, vec![(2, CHILD_KIND_STRUCT), (3, CHILD_KIND_CHANNEL)])),
+        (2, (1, vec![(1, CHILD_KIND_STRUCT)])),
+        (3, (1, vec![(4, CHILD_KIND_STRUCT)])),
+        (4, (1, vec![])),
+    ]);
+    let whites = run_trial_deletion(
+        &[(1, CHILD_KIND_STRUCT)],
+        |nodes, ptr, kind| {
+            if nodes.contains_key(&ptr) {
+                return true;
+            }
+            let Some((count, children)) = graph.get(&ptr) else {
+                return false;
+            };
+            nodes.insert(
+                ptr,
+                Node {
+                    kind,
+                    count: *count,
+                    color: Color::Fresh,
+                    children: children.clone(),
+                },
+            );
+            true
+        },
+        |ptr| if ptr == 4 { FAKE_DROP_DTOR as u64 } else { 0 },
+    );
+    crate::sync::lock(&USER_DROPS).remove(&FAKE_DROP_DTOR);
+    assert!(
+        whites.is_empty(),
+        "cycle reaching a user-Drop struct through a channel must be rescued, got whites: {whites:?}"
+    );
+}
+
+#[test]
+#[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
+fn a_garbage_cycle_holding_buffered_channel_with_user_drop_does_not_drop_during_stw() {
+    use crate::collections::list::ListTypeTag;
+    use crate::concurrency::channel::{
+        cycle_channel_strong_count, pith_channel_new, pith_channel_release, pith_channel_send,
+    };
+    let _guard = locked();
+    force_enabled_for_tests(true);
+    set_stop_timeout_for_tests(50);
+    reset_for_tests();
+
+    CHANNEL_DROP_CALLS.store(0, Ordering::SeqCst);
+    CHANNEL_DROP_ON_COLLECTOR.store(false, Ordering::SeqCst);
+
+    let dtor_addr = channel_test_user_drop_dtor as *const () as usize as i64;
+    pith_cc_register_user_drop(dtor_addr);
+    pith_cc_register_tracer(
+        struct_with_channel_dtor as *const () as usize as i64,
+        struct_with_channel_tracer as *const () as usize as i64,
+    );
+    pith_cc_register_tracer(
+        ring_dtor as *const () as usize as i64,
+        ring_tracer as *const () as usize as i64,
+    );
+
+    // Build non-Drop cycle a <-> b where a holds a buffered Channel[DropStruct].
+    let drop_s = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(drop_s, dtor_addr) };
+    let ch = pith_channel_new(2, ListTypeTag::Struct as i64);
+    assert_eq!(unsafe { pith_channel_send(ch, drop_s) }, 1); // channel owns drop_s
+
+    let a = unsafe { pith_struct_alloc(2) };
+    let b = unsafe { pith_struct_alloc(1) };
+    unsafe {
+        pith_struct_set_dtor(a, struct_with_channel_dtor as *const () as usize as i64);
+        pith_struct_set_dtor(b, ring_dtor as *const () as usize as i64);
+        *(a as *mut i64) = b; // transfers b's count to a.0
+        *((a as *mut i64).add(1)) = ch; // transfers ch's count to a.1
+        pith_struct_retain(a);
+        *(b as *mut i64) = a; // b.0 holds a
+        pith_struct_weak_retain(a);
+        pith_struct_weak_retain(drop_s);
+        // Drop last external count on a -> buffers a as a suspect.
+        pith_struct_release(a);
+    }
+
+    let whites_before = CYCLE_WHITES_FREED.load(Ordering::Relaxed);
+    if !collect_eventually() {
+        skip_congested("channel buffered user-drop rescue test");
+        return;
+    }
+    assert!(
+        !CHANNEL_DROP_ON_COLLECTOR.load(Ordering::SeqCst),
+        "user Drop must NEVER execute on the collector thread during STW"
+    );
+    assert_eq!(
+        CHANNEL_DROP_CALLS.load(Ordering::SeqCst),
+        0,
+        "garbage cycle reaching user Drop through Channel must be rescued during STW"
+    );
+    assert_eq!(
+        CYCLE_WHITES_FREED.load(Ordering::Relaxed) - whites_before,
+        0
+    );
+    assert_eq!(unsafe { crate::runtime_core::cycle_struct_alive(a) }, Some(true));
+    assert_eq!(unsafe { crate::runtime_core::cycle_struct_alive(drop_s) }, Some(true));
+    assert_eq!(unsafe { cycle_channel_strong_count(ch) }, Some(1));
+
+    // Break the cycle outside STW and verify Drop runs normally now.
+    force_enabled_for_tests(false);
+    reset_for_tests();
+    unsafe {
+        *(a as *mut i64) = 0;
+        *((a as *mut i64).add(1)) = 0;
+        pith_struct_release(b); // releases a, freeing a & b
+        pith_channel_release(ch); // drains ring, dropping drop_s outside STW
+        pith_struct_weak_release(a);
+        pith_struct_weak_release(drop_s);
+    }
+    assert_eq!(CHANNEL_DROP_CALLS.load(Ordering::SeqCst), 1);
+    assert!(!CHANNEL_DROP_ON_COLLECTOR.load(Ordering::SeqCst));
+}
+
+#[test]
+#[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
+fn a_garbage_cycle_holding_unbuffered_detached_channel_with_user_drop_is_left_alone() {
+    use crate::collections::list::ListTypeTag;
+    use crate::concurrency::channel::{
+        deposit_detached_for_tests, pith_channel_new, pith_channel_release,
+    };
+    let _guard = locked();
+    force_enabled_for_tests(true);
+    set_stop_timeout_for_tests(50);
+    reset_for_tests();
+
+    CHANNEL_DROP_CALLS.store(0, Ordering::SeqCst);
+    CHANNEL_DROP_ON_COLLECTOR.store(false, Ordering::SeqCst);
+
+    let dtor_addr = channel_test_user_drop_dtor as *const () as usize as i64;
+    pith_cc_register_user_drop(dtor_addr);
+    pith_cc_register_tracer(
+        struct_with_channel_dtor as *const () as usize as i64,
+        struct_with_channel_tracer as *const () as usize as i64,
+    );
+    pith_cc_register_tracer(
+        ring_dtor as *const () as usize as i64,
+        ring_tracer as *const () as usize as i64,
+    );
+
+    let drop_s = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(drop_s, dtor_addr) };
+    let ch = pith_channel_new(0, ListTypeTag::Struct as i64);
+    unsafe { deposit_detached_for_tests(ch, drop_s) };
+
+    let a = unsafe { pith_struct_alloc(2) };
+    let b = unsafe { pith_struct_alloc(1) };
+    unsafe {
+        pith_struct_set_dtor(a, struct_with_channel_dtor as *const () as usize as i64);
+        pith_struct_set_dtor(b, ring_dtor as *const () as usize as i64);
+        *(a as *mut i64) = b;
+        *((a as *mut i64).add(1)) = ch;
+        pith_struct_retain(a);
+        *(b as *mut i64) = a;
+        pith_struct_release(a);
+    }
+
+    if !collect_eventually() {
+        skip_congested("channel unbuffered detached user-drop rescue test");
+        return;
+    }
+    assert!(!CHANNEL_DROP_ON_COLLECTOR.load(Ordering::SeqCst));
+    assert_eq!(CHANNEL_DROP_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe { crate::runtime_core::cycle_struct_alive(drop_s) }, Some(true));
+
+    force_enabled_for_tests(false);
+    reset_for_tests();
+    unsafe {
+        *(a as *mut i64) = 0;
+        *((a as *mut i64).add(1)) = 0;
+        pith_struct_release(b);
+        pith_channel_release(ch);
+    }
+    assert_eq!(CHANNEL_DROP_CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
+fn a_garbage_cycle_holding_list_of_channels_with_user_drop_is_left_alone() {
+    use crate::collections::list::{pith_list_new, ListTypeTag};
+    use crate::concurrency::channel::{pith_channel_new, pith_channel_release, pith_channel_send};
+    let _guard = locked();
+    force_enabled_for_tests(true);
+    set_stop_timeout_for_tests(50);
+    reset_for_tests();
+
+    CHANNEL_DROP_CALLS.store(0, Ordering::SeqCst);
+    CHANNEL_DROP_ON_COLLECTOR.store(false, Ordering::SeqCst);
+
+    let dtor_addr = channel_test_user_drop_dtor as *const () as usize as i64;
+    pith_cc_register_user_drop(dtor_addr);
+    pith_cc_register_tracer(
+        struct_with_list_dtor as *const () as usize as i64,
+        struct_with_list_tracer as *const () as usize as i64,
+    );
+    pith_cc_register_tracer(
+        ring_dtor as *const () as usize as i64,
+        ring_tracer as *const () as usize as i64,
+    );
+
+    let drop_s = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(drop_s, dtor_addr) };
+    let ch = pith_channel_new(1, ListTypeTag::Struct as i64);
+    assert_eq!(unsafe { pith_channel_send(ch, drop_s) }, 1);
+    let list = unsafe { pith_list_new(8, ListTypeTag::Channel as i32) };
+    unsafe {
+        pith_list_push_value(list, ch); // list retains ch
+        pith_channel_release(ch); // list is sole owner of ch
+    }
+
+    let a = unsafe { pith_struct_alloc(2) };
+    let b = unsafe { pith_struct_alloc(1) };
+    unsafe {
+        pith_struct_set_dtor(a, struct_with_list_dtor as *const () as usize as i64);
+        pith_struct_set_dtor(b, ring_dtor as *const () as usize as i64);
+        *(a as *mut i64) = b;
+        *((a as *mut i64).add(1)) = list.ptr as i64;
+        pith_struct_retain(a);
+        *(b as *mut i64) = a;
+        pith_struct_release(a);
+    }
+
+    if !collect_eventually() {
+        skip_congested("list-of-channels user-drop rescue test");
+        return;
+    }
+    assert!(!CHANNEL_DROP_ON_COLLECTOR.load(Ordering::SeqCst));
+    assert_eq!(CHANNEL_DROP_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe { crate::runtime_core::cycle_struct_alive(drop_s) }, Some(true));
+
+    force_enabled_for_tests(false);
+    reset_for_tests();
+    unsafe {
+        *(a as *mut i64) = 0;
+        *((a as *mut i64).add(1)) = 0;
+        pith_struct_release(b);
+        pith_list_release(list);
+    }
+    assert_eq!(CHANNEL_DROP_CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
+fn a_drop_free_cycle_through_a_channel_is_collected() {
+    use crate::collections::list::ListTypeTag;
+    use crate::concurrency::channel::{
+        cycle_channel_strong_count, pith_channel_new, pith_channel_release, pith_channel_retain,
+        pith_channel_send,
+    };
+    let _guard = locked();
+    force_enabled_for_tests(true);
+    set_stop_timeout_for_tests(50);
+    reset_for_tests();
+
+    pith_cc_register_tracer(
+        channel_holder_dtor as *const () as usize as i64,
+        channel_holder_tracer as *const () as usize as i64,
+    );
+
+    // Cycle: s owns ch, ch buffers s. Release s first, run a pass while ch is
+    // still held externally (so s is drained from suspects and stays black),
+    // then drop ch last so ONLY ch enters the suspect buffer.
+    let s = unsafe { pith_struct_alloc(1) };
+    let ch = pith_channel_new(2, ListTypeTag::Struct as i64);
+    unsafe {
+        pith_struct_set_dtor(s, channel_holder_dtor as *const () as usize as i64);
+        pith_channel_retain(ch); // one count for s, one external count for us
+        *(s as *mut i64) = ch;
+        assert_eq!(pith_channel_send(ch, s), 1); // transfers s's count into ch's ring
+        pith_struct_weak_retain(s);
+    }
+
+    // Drop the last external handle to ch (2 -> 1): ch itself must enter SUSPECTS.
+    unsafe { pith_channel_release(ch) };
+    assert_eq!(suspect_count_for_tests(ch as usize), 1);
+
+    let whites_before = CYCLE_WHITES_FREED.load(Ordering::Relaxed);
+    if !collect_eventually() {
+        skip_congested("drop-free cycle through channel test");
+        return;
+    }
+    assert_eq!(unsafe { pith_struct_weak_upgrade(s) }, 0, "struct half reclaimed");
+    assert_eq!(
+        unsafe { cycle_channel_strong_count(ch) },
+        None,
+        "channel half reclaimed"
+    );
+    assert_eq!(
+        CYCLE_WHITES_FREED.load(Ordering::Relaxed) - whites_before,
+        2,
+        "both struct and channel collected"
+    );
+
+    // Second pass drains any graveyard shell safely without double-freeing.
+    if !collect_eventually() {
+        skip_congested("drop-free cycle through channel second pass");
+        return;
+    }
+    assert_eq!(
+        CYCLE_WHITES_FREED.load(Ordering::Relaxed) - whites_before,
+        2
+    );
+
+    unsafe { pith_struct_weak_release(s) };
+    force_enabled_for_tests(false);
+    reset_for_tests();
+}

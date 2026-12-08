@@ -19,9 +19,14 @@
 fn format_int_base(n: Int, base: Int) -> String:
     if n == 0:
         return "0"
-    if n < 0:
-        return "-" + format_int_base(-n, base)
     digits := "0123456789abcdef"
+    if n < 0:
+        # divide before negating so i64::MIN (-2^63) never overflows unary -
+        q := -(n / base)
+        rem := -(n % base)
+        if q == 0:
+            return "-" + digits[rem]
+        return "-" + format_int_base(q, base) + digits[rem]
     mut val := n
     mut result := ""
     while val > 0:
@@ -274,3 +279,13 @@ test "format handles escaped and missing placeholders":
     right_escape := chr(125) + chr(125)
     assert_eq(format(left_escape + slot + right_escape, ["x"]), chr(123) + "x" + chr(125))
     assert_eq(format("left " + slot, []), "left " + slot)
+
+test "integer formatters handle i64 min without overflowing":
+    i64_min := bit_shl(1, 63)
+    assert_eq(hex(i64_min), "-8000000000000000")
+    assert_eq(oct(i64_min), "-1000000000000000000000")
+    assert_eq(bin(i64_min), "-1000000000000000000000000000000000000000000000000000000000000000")
+    assert_eq(hex(-1), "-1")
+    assert_eq(hex(-255), "-ff")
+    assert_eq(oct(-8), "-10")
+    assert_eq(bin(-5), "-101")

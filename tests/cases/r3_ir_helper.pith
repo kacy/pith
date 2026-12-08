@@ -1,0 +1,23 @@
+# Helper module for test_r3_ir_rc.pith (IR-C2 & IR-H1).
+
+## Inner struct holding a label string.
+pub struct InnerBox:
+    pub label: String
+
+## Outer struct holding an `InnerBox` and tag string.
+pub struct OuterBox:
+    pub inner: InnerBox
+    pub tag: String
+
+## Imported module global holding a nested struct whose children must be
+## marked shared during `__init_globals_*` (requiring tracers registered first).
+pub SHARED_OUTER: OuterBox := OuterBox(inner: InnerBox(label: "from-import"), tag: "outer")
+
+# IR-H1: module-private threadlocals accessed from an exported generic function.
+threadlocal mut MOD_TLS_COUNTER: Int := 100
+threadlocal mut MOD_TLS_TAG: String := "mod-tls"
+
+## Increment module-private threadlocal counter and return `(x, counter, tag)`.
+pub fn bump_tls[T](x: T) -> (T, Int, String):
+    MOD_TLS_COUNTER += 1
+    return (x, MOD_TLS_COUNTER, MOD_TLS_TAG)

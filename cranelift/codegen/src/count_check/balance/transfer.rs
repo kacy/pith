@@ -271,6 +271,8 @@ impl FuncCheck<'_, '_> {
                 if into_shell && !held {
                     if val_obj.is_some() {
                         st.borrowed_shell_fields.insert(field.clone());
+                    } else {
+                        st.borrowed_shell_fields.remove(&field);
                     }
                     if st.owned_fields.remove(&field) && !st.emptied.remove(&field) {
                         self.push_problem(
@@ -413,6 +415,7 @@ impl FuncCheck<'_, '_> {
             "tuple_stack" if ins.len() >= 2 => {
                 let o = self.new_obj(st, 0);
                 st.shells.insert(o.clone());
+                st.stack_shells.insert(o.clone());
                 st.regs.insert(ins[1].to_string(), Val::Obj(o));
                 Ok(false)
             }
@@ -465,6 +468,21 @@ impl FuncCheck<'_, '_> {
         if callee.contains(TUPLE_STACK_CASCADE) {
             if let Some(Val::Obj(o)) = args.first().map(|a| self.val(st, a)) {
                 let prefix = format!("{o}:");
+                let bad_borrowed: Vec<String> = st
+                    .borrowed_shell_fields
+                    .iter()
+                    .filter(|f| f.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                st.borrowed_shell_fields.retain(|f| !f.starts_with(&prefix));
+                for bf in bad_borrowed {
+                    self.push_problem(
+                        ProblemKind::OverRelease,
+                        format!(
+                            "{callee} cascades over stack shell `{o}` holding borrowed field `{bf}`"
+                        ),
+                    );
+                }
                 st.owned_fields.retain(|f| !f.starts_with(&prefix));
                 st.field_of.retain(|_, (f, _)| !f.starts_with(&prefix));
             }
@@ -497,7 +515,33 @@ impl FuncCheck<'_, '_> {
         }
         if is_emitted_release(callee) {
             if let Some(a) = args.first() {
+                let target_obj = match self.val(st, a) {
+                    Val::Obj(o) => Some(o),
+                    _ => None,
+                };
                 self.take(st, a, callee)?;
+                if let Some(o) = target_obj {
+                    let prefix = format!("{o}:");
+                    let bad_borrowed: Vec<String> = st
+                        .borrowed_shell_fields
+                        .iter()
+                        .filter(|f| f.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    st.borrowed_shell_fields.retain(|f| !f.starts_with(&prefix));
+                    for bf in bad_borrowed {
+                        self.push_problem(
+                            ProblemKind::OverRelease,
+                            format!(
+                                "{callee} releases shell `{o}` holding borrowed field `{bf}`"
+                            ),
+                        );
+                    }
+                    if st.counts.get(&o).copied().unwrap_or(0) <= 0 {
+                        st.owned_fields.retain(|f| !f.starts_with(&prefix));
+                        st.field_of.retain(|_, (f, _)| !f.starts_with(&prefix));
+                    }
+                }
             }
             st.regs.insert(dst.to_string(), Val::Plain);
             return Ok(());
@@ -797,6 +841,22 @@ impl FuncCheck<'_, '_> {
                 if !forwarded_plain {
                     *counts.entry(o).or_insert(0) -= 1;
                 }
+            }
+        }
+        for field in &st.owned_fields {
+            let (base, _) = field.rsplit_once(':').unwrap_or((field.as_str(), ""));
+            if st.stack_shells.contains(base) && counts.get(base).copied().unwrap_or(0) == 0 {
+                let from = self
+                    .origins
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| base.to_string());
+                self.push_problem(
+                    ProblemKind::Other,
+                    format!(
+                        "returns with stack shell `{base}` still holding owned field `{field}` (leak), from `{from}`"
+                    ),
+                );
             }
         }
         let mut global_holds: HashMap<&String, i64> = HashMap::new();

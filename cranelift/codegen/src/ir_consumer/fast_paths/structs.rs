@@ -23,10 +23,11 @@ use pith_runtime::abi::{
 use std::collections::HashMap;
 
 fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
+    let min_addr = (STRUCT_HEADER as i64).max(4096);
     let big_enough =
         builder
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ptr, STRUCT_HEADER as i64);
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ptr, min_addr);
     let low_bits = builder.ins().band_imm(ptr, 7);
     let aligned = builder.ins().icmp_imm(IntCC::Equal, low_bits, 0);
     builder.ins().band(big_enough, aligned)

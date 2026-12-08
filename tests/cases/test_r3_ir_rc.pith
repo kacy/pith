@@ -1,0 +1,566 @@
+# Round-3 audit IR lowering, RC lifecycle, destructors & cycle tracers regressions
+# covering IR-C1..C16 and IR-H1..H6.
+import r3_ir_helper as helper
+import std.bytes as bytes
+import std.json as json
+
+# --- Shared test types and drop counters ---
+
+mut drop_count: Int := 0
+mut flat_drop_count: Int := 0
+
+struct DropPayload:
+    tag: String
+
+impl Drop for DropPayload:
+    fn drop():
+        drop_count += 1
+
+struct FlatDrop:
+    pub a: Int
+    pub b: Bool
+
+impl Drop for FlatDrop:
+    fn drop():
+        flat_drop_count += 1
+
+struct StrHolder:
+    mut s: String
+    mut opt: String?
+    mut items: List[String]
+
+struct ResHolder:
+    mut res: String!
+
+struct DropMutator:
+    h: StrHolder
+
+impl Drop for DropMutator:
+    fn drop():
+        self.h.s = "clobbered"
+        self.h.items.clear()
+
+struct FnHolder:
+    f_float: fn(Float) -> Float
+    f_str: fn(String) -> String
+
+interface Greeter:
+    fn greet(prefix: String, suffix: String) -> String
+
+struct SimpleGreeter:
+    name: String
+
+impl Greeter for SimpleGreeter:
+    fn greet(prefix: String, suffix: String) -> String:
+        return "{prefix}:{self.name}:{suffix}"
+
+enum GenBox[T]:
+    Empty
+    Full(T)
+
+enum RichVal:
+    Data(Bytes)
+    Opt(Int?)
+    Flt(Float)
+    Pair((Int, String))
+    Items(List[Int])
+    Table(Map[String, Int])
+    Tags(Set[String])
+    Res(String!)
+    Nested(GenBox[String])
+
+# --- IR-C11 & IR-H6: module global & TLS initializers with Result & match ---
+
+fn make_opt_seed(flag: Bool) -> String?:
+    if flag:
+        return "seeded-val"
+    return none
+
+GLOB_MATCH: String := match make_opt_seed(true):
+    v => "g:" + v
+    none => "g:none"
+
+threadlocal mut TLS_MATCH: String := match make_opt_seed(true):
+    v => "t:" + v
+    none => "t:none"
+
+threadlocal mut TLS_RES: String! := "tls-ok"
+
+threadlocal mut TLS_DROP_RES: DropPayload! := DropPayload(tag: "tls-drop-init")
+
+GLOB_RES: DropPayload! := DropPayload(tag: "glob-init")
+
+# --- Helper functions ---
+
+fn make_ok_str(s: String) -> String!:
+    return s
+
+fn make_err_str(e: String) -> String!:
+    fail e
+
+fn make_drop_res(tag: String) -> DropPayload!:
+    return DropPayload(tag: tag)
+
+fn make_nested_ok(s: String) -> (String!)!:
+    inner := make_ok_str(s)
+    return inner
+
+fn make_nested_inner_err(e: String) -> (String!)!:
+    inner := make_err_str(e)
+    return inner
+
+fn make_nested_outer_err(e: String) -> (String!)!:
+    fail e
+
+fn make_nested_direct_call(s: String) -> (String!)!:
+    return make_ok_str(s)
+
+fn make_res_holder(s: String) -> ResHolder:
+    return ResHolder(res: make_ok_str(s))
+
+fn make_res_list(s: String) -> List[String!]:
+    return [make_ok_str(s)]
+
+fn make_opt_list(s: String) -> List[String?]:
+    return [s, none]
+
+fn make_opt_holder(s: String) -> StrHolder?:
+    return StrHolder(s: s, opt: none, items: [])
+
+fn read_opt_holder_field(s: String) -> String!:
+    return make_opt_holder(s)?.s
+
+fn make_str_list() -> List[String]:
+    return ["x", "y"]
+
+fn make_bytes_val(s: String) -> Bytes:
+    return bytes.from_string_utf8(s)
+
+# IR-C1 helpers
+fn recv_opt_list_sum(c: Channel[List[Int]?]) -> Int:
+    got := c.recv()
+    if let xs = got:
+        if let inner = xs:
+            return inner[0] + inner[1] + inner[2]
+    return -1
+
+fn c1_drop_buffered_channels():
+    ch_res := Channel[DropPayload!](2)
+    ch_res.send(make_drop_res("c1-res"))
+    ch_res.close()
+    ch_opt_res := Channel[(DropPayload!)?](2)
+    ch_opt_res.send(make_drop_res("c1-opt-res"))
+    ch_opt_res.close()
+
+# IR-C2 helpers
+fn read_imported_label() -> String:
+    return helper.SHARED_OUTER.inner.label
+
+fn read_imported_tag() -> String:
+    return helper.SHARED_OUTER.tag
+
+# IR-C3: lambda param/local shadowing outer Int param & global
+C3_GLOBAL: Int := 77
+
+fn c3_shadow_param(n: Int) -> Int:
+    f := fn() -> Int:
+        n := "hello-world"
+        return n.len()
+    return n + f()
+
+fn c3_shadow_global() -> Int:
+    g := fn() -> Int:
+        C3_GLOBAL := 5
+        return C3_GLOBAL
+    return C3_GLOBAL + g()
+
+# IR-C4 & IR-C5: nested Result extraction & statement-position discard on borrowed Result
+fn test_c4_c5() -> String!:
+    r := make_nested_ok("c4-nested")
+    v1 := (r!)!
+    v2 := (r!)!
+    # IR-C5: statement-position r! on borrowed nested Result must NOT free inner box
+    r!
+    v3 := r.ok.ok
+    opt_res: (String!)? := make_ok_str("c4-opt")
+    v4 := (opt_res?)!
+    v5 := (opt_res?)!
+    v6 := make_res_holder("c4-field").res!
+    v7 := make_res_list("c4-idx")[0]!
+    return "{v1}|{v2}|{v3}|{v4}|{v5}|{v6}|{v7}"
+
+# IR-C9: re-entrant Drop via storage keeper & borrow range
+fn sneaky_drop(h: StrHolder) -> String:
+    _t := DropMutator(h: h)
+    return "-after"
+
+fn test_c9() -> String:
+    h := StrHolder(s: "original", opt: none, items: ["item0", "item1"])
+    combined := h.s + sneaky_drop(h)
+    # Borrow-range check with map.remove dropping a DropMutator
+    h2 := StrHolder(s: "keep", opt: none, items: ["alive-elem"])
+    mut m: Map[String, DropMutator] := {}
+    m.insert("k", DropMutator(h: h2))
+    xs := h2.items
+    k := xs[0]
+    m.remove("k")
+    return "{combined}|{h.s}|{k}|{h2.items.len()}"
+
+# IR-C10: match-pin release-before-retain, nested match, and mutating guard
+fn mutate_holder(h: StrHolder) -> Bool:
+    h.s = "guard-mutated"
+    return false
+
+fn mutate_opt_holder(h: StrHolder) -> Bool:
+    h.opt = none
+    return false
+
+fn test_c10() -> String:
+    # 1. Loop self-rebind match pin
+    h1 := StrHolder(s: "loop-val", opt: none, items: [])
+    mut acc := ""
+    mut i := 0
+    while i < 3:
+        match h1.s:
+            v =>
+                h1.s = v
+                acc = v
+        i += 1
+    # 2. Nested match with pinned subjects
+    outer_h := StrHolder(s: "outer-s", opt: none, items: [])
+    inner_h := StrHolder(s: "inner-s", opt: none, items: [])
+    mut nested_out := ""
+    match outer_h.s:
+        ov =>
+            mut inner_v := ""
+            match inner_h.s:
+                iv =>
+                    inner_h.s = "inner-mut"
+                    inner_v = iv
+            outer_h.s = "outer-mut"
+            nested_out = "{ov}+{inner_v}"
+    # 3. Mutating guard on non-optional and optional borrowed subject
+    gh := StrHolder(s: "guard-orig", opt: "opt-orig", items: [])
+    g1 := match gh.s:
+        x if mutate_holder(gh) => "bad:" + x
+        y => y
+    g2 := match gh.opt:
+        x if mutate_opt_holder(gh) => "bad:" + x
+        y => y
+        none => "none"
+    return "{acc}|{nested_out}|{g1}|{g2}"
+
+# IR-C11 helpers
+fn ret_opt_drop_res() -> (DropPayload!)?:
+    return make_drop_res("ret-opt")
+
+fn make_cap_closure(r: DropPayload!) -> fn() -> Int:
+    outer := fn() -> fn() -> Int:
+        return fn() -> Int:
+            if r.is_ok:
+                return r.ok.tag.len()
+            return 0
+    return outer()
+
+fn make_nested_shared_res() -> (helper.OuterBox!)!:
+    inner: helper.OuterBox! := helper.OuterBox(inner: helper.InnerBox(label: "nested-shared"), tag: "top")
+    return inner
+
+fn read_nested_shared(r: (helper.OuterBox!)!) -> String:
+    if r.is_ok and r.ok.is_ok:
+        return r.ok.ok.inner.label
+    return "bad"
+
+# IR-C13: spawn local/param/shadowed closure
+fn shadowed_fn(x: Int) -> Int:
+    return x + 900
+
+fn spawn_param_closure(cb: fn(Int) -> Int) -> Int:
+    return await spawn cb(20)
+
+# IR-H2: generic Channel[T] constructor
+fn make_gen_chan[T](n: Int) -> Channel[T]:
+    return Channel[T](n)
+
+fn h2_drop_gen_chan():
+    gch := make_gen_chan[DropPayload](2)
+    gch.send(DropPayload(tag: "gen-ch"))
+    gch.close()
+
+# IR-H3 helper: JSON decode FlatDrop with impl Drop
+fn decode_flat_drop() -> Int!:
+    dq := chr(34)
+    doc := chr(123) + dq + "a" + dq + ":7," + dq + "b" + dq + ":true" + chr(125)
+    res := json.decode_text[FlatDrop](doc)
+    if res.is_ok:
+        return res.ok.a
+    fail "decode failed"
+
+# IR-H4: early-exit inflight cleanup sites
+fn fail_str() -> String!:
+    fail "boom"
+
+fn fail_int() -> Int!:
+    fail "boom-int"
+
+fn fail_fn() -> (fn(Int) -> Int)!:
+    fail "boom-fn"
+
+fn fail_opt_str() -> String?:
+    return none
+
+fn h4_reduce() -> Int!:
+    xs := [1, 2, 3]
+    return xs.reduce(fail_int()!, fn(a: Int, b: Int) -> Int => a + b)
+
+fn h4_unwrap_or_pair() -> String!:
+    return make_err_str("e").unwrap_or(fail_str()!)
+
+fn h4_indirect_call() -> String!:
+    return (fn(s: String) -> String => s)(fail_str()!)
+
+fn h4_iface_call() -> String!:
+    g: Greeter := SimpleGreeter(name: "w")
+    return g.greet("a-" + "b", fail_str()!)
+
+fn h4_opt_unwrap_or() -> String!:
+    return fail_opt_str().unwrap_or(fail_str()!)
+
+fn h4_closure_field() -> String!:
+    fh := FnHolder(f_float: fn(x: Float) -> Float => x, f_str: fn(s: String) -> String => s)
+    return fh.f_str(fail_str()!)
+
+fn h4_tuple_widen() -> ((String?, String))!:
+    s := "wide-" + "opt"
+    return (s, fail_str()!)
+
+fn h4_index_store() -> Int!:
+    mut m: Map[String, String] := {}
+    m["k-" + "1"] = fail_str()!
+    return 0
+
+fn h4_match_guard() -> Int!:
+    return match make_opt_holder("owned"):
+        h if fail_int()! > 0 => h.s.len()
+        _ => 0
+
+fn h4_match_guard_result() -> Int!:
+    return match make_ok_str("owned"):
+        r if fail_int()! > 0 => r.ok.len()
+        _ => 0
+
+fn h4_list_map() -> List[Int]!:
+    xs: List[Int] := [1, 2]
+    return xs.map(fail_fn()!)
+
+fn test_h4_early_exits() -> String:
+    r1 := h4_reduce()
+    r2 := h4_unwrap_or_pair()
+    r3 := h4_indirect_call()
+    r4 := h4_iface_call()
+    r5 := h4_opt_unwrap_or()
+    r6 := h4_closure_field()
+    r7 := h4_tuple_widen()
+    r8 := h4_index_store()
+    r9 := h4_match_guard()
+    r9b := h4_match_guard_result()
+    r10 := h4_list_map()
+    ok_count := (if r1.is_err: 1 else: 0) + (if r2.is_err: 1 else: 0) + (if r3.is_err: 1 else: 0) + (if r4.is_err: 1 else: 0) + (if r5.is_err: 1 else: 0) + (if r6.is_err: 1 else: 0) + (if r7.is_err: 1 else: 0) + (if r8.is_err: 1 else: 0) + (if r9.is_err: 1 else: 0) + (if r9b.is_err: 1 else: 0) + (if r10.is_err: 1 else: 0)
+    return "h4:{ok_count}"
+
+# IR-H5: pinned string index & owned select channel receiver
+fn calc_idx(h: StrHolder) -> Int:
+    h.s = "replaced-str"
+    return 1
+
+fn make_ready_chan(v: String) -> Channel[String]:
+    ch := Channel[String](1)
+    ch.send(v)
+    return ch
+
+fn main():
+    # IR-C1: Channel.send optional widening + Result dtor on channel close + failed try_send/send cleanup
+    ch_opt_list := Channel[List[Int]?](2)
+    ch_opt_list.send([10, 20, 30])
+    t_c1 := spawn recv_opt_list_sum(ch_opt_list)
+    c1_sum := await t_c1
+    before_c1 := drop_count
+    c1_drop_buffered_channels()
+    # Closed-channel send / full-channel try_send must release their value count
+    ch_closed := Channel[DropPayload](1)
+    ch_closed.close()
+    _sent_closed := ch_closed.send(DropPayload(tag: "closed-send"))
+    _try_closed := ch_closed.try_send(DropPayload(tag: "closed-try"))
+    c1_drops := drop_count - before_c1
+    print("c1:{c1_sum}|{c1_drops}")
+
+    # IR-C2: imported module global struct children shared before __init_globals_*
+    t_c2a := spawn read_imported_label()
+    t_c2b := spawn read_imported_tag()
+    print("c2:{await t_c2a}|{await t_c2b}")
+
+    # IR-C3: lambda boundary isolation in RC prepass & local names
+    print("c3:{c3_shadow_param(10)}|{c3_shadow_global()}")
+
+    # IR-C4 & IR-C5: extraction operand class & statement discard on borrowed Result
+    c45 := test_c4_c5() catch "err"
+    print("c45:{c45}")
+
+    # IR-C6: catch / unwrap_or returning borrowed Result
+    c6_inner := make_ok_str("c6-inner")
+    c6_x := make_nested_outer_err("e") catch c6_inner
+    c6_y := make_nested_outer_err("e").unwrap_or(c6_inner)
+    c6_outer := make_nested_ok("c6-outer")
+    c6_z := c6_outer catch make_ok_str("unused")
+    c6_w := c6_outer.unwrap_or(make_ok_str("unused"))
+    print("c6:{c6_x.ok}|{c6_y.ok}|{c6_inner.ok}|{c6_z.ok}|{c6_w.ok}|{c6_outer.ok.ok}")
+
+    # IR-C7: Optional[Optional[T]] & Optional[Result[T, E]] container getters
+    mut xs_opt := make_opt_list("c7-a")
+    got_opt := xs_opt.get(0)
+    xs_opt.clear()
+    mut xs_res := make_res_list("c7-b")
+    got_res := xs_res.get(0)
+    xs_res.clear()
+    owned_opt_v := make_opt_list("c7-c").get(0).value().unwrap_or("miss")
+    owned_res_v := make_res_list("c7-d").get(0).value().unwrap_or("miss")
+    print("c7:{got_opt.value().unwrap_or("miss")}|{got_res.value().unwrap_or("miss")}|{owned_opt_v}|{owned_res_v}")
+
+    # IR-C8: list.reduce with Tuple / Optional / Result accumulators (empty borrowed + non-empty)
+    empty_ints: List[Int] := []
+    t_init := (1, "t-init")
+    t_empty := empty_ints.reduce(t_init, fn(acc: (Int, String), x: Int) -> (Int, String) => (acc.0 + x, acc.1))
+    t_full := [2, 3].reduce((0, "t"), fn(acc: (Int, String), x: Int) -> (Int, String) => (acc.0 + x, "{acc.1}-{x}"))
+    opt_init: String? := "o-init"
+    opt_none: String? := none
+    opt_empty := empty_ints.reduce(opt_init, fn(acc: String?, x: Int) -> String? => acc)
+    opt_full := [1, 2].reduce(opt_none, fn(acc: String?, x: Int) -> String? => "o-{x}")
+    res_init := make_ok_str("r-init")
+    res_empty := empty_ints.reduce(res_init, fn(acc: String!, x: Int) -> String! => acc)
+    res_full := [1, 2].reduce(make_ok_str("r0"), fn(acc: String!, x: Int) -> String! => make_ok_str("r-{x}"))
+    print("c8:{t_init.1}|{t_empty.1}|{t_full.0}:{t_full.1}|{opt_init.unwrap_or("n")}|{opt_empty.unwrap_or("n")}|{opt_full.unwrap_or("n")}|{res_init.ok}|{res_empty.ok}|{res_full.ok}")
+
+    # IR-C9: re-entrant Drop safety
+    print("c9:{test_c9()}")
+
+    # IR-C10: match pin fixes
+    print("c10:{test_c10()}")
+
+    # IR-C11: Result box dtor & share coverage + TLS result_type
+    tls_r_before := TLS_RES.ok
+    TLS_RES = make_ok_str("tls-updated")
+    tls_r_after := TLS_RES.ok
+    before_c11 := drop_count
+    _glob_r_tag := GLOB_RES.ok.tag
+    TLS_DROP_RES = make_drop_res("tls-drop-replaced")
+    _opt_res := ret_opt_drop_res()
+    _tup_res := (make_drop_res("tup-res"), 1)
+    cap_fn := make_cap_closure(make_drop_res("cap-res"))
+    cap_len := cap_fn()
+    mapped_res := [1, 2].map(fn(x: Int) -> DropPayload! => make_drop_res("map-{x}"))
+    mapped_len := mapped_res.len()
+    shared_nested := make_nested_shared_res()
+    nested_task_out := await spawn read_nested_shared(shared_nested)
+    print("c11:{tls_r_before}|{tls_r_after}|{cap_len}|{mapped_len}|{nested_task_out}|{drop_count >= before_c11 + 1}")
+
+    # IR-C12: nested Result[Result[T, E1], E2] returning inner Result
+    n_ok := make_nested_ok("inner-ok")
+    n_dir := make_nested_direct_call("direct-ok")
+    n_ierr := make_nested_inner_err("inner-err")
+    n_oerr := make_nested_outer_err("outer-err")
+    print("c12:{n_ok.is_ok}:{n_ok.ok.ok}|{n_dir.is_ok}:{n_dir.ok.ok}|{n_ierr.is_ok}:{n_ierr.ok.is_err}:{n_ierr.ok.err}|{n_oerr.is_err}:{n_oerr.err}")
+
+    # IR-C13: spawn local / param / shadowed closure
+    bump := 7
+    local_fn := fn(x: Int) -> Int => x + bump
+    shadowed_fn := fn(x: Int) -> Int => x + 3
+    s1 := await spawn local_fn(10)
+    s2 := spawn_param_closure(local_fn)
+    s3 := await spawn shadowed_fn(10)
+    print("c13:{s1}|{s2}|{s3}")
+
+    # IR-C14: closure-field call returning Float and String
+    fh := FnHolder(f_float: fn(x: Float) -> Float => x * 2.0, f_str: fn(s: String) -> String => s + "!")
+    fv := fh.f_float(1.5)
+    sv := fh.f_str("hi")
+    print("c14:{fv}|{sv}")
+
+    # IR-C15: structural equality on boxed enums, generic enums, nested optionals, assert_eq
+    e_bytes := RichVal.Data(make_bytes_val("abc")) == RichVal.Data(make_bytes_val("abc"))
+    e_opt := RichVal.Opt(42) == RichVal.Opt(42)
+    e_flt := RichVal.Flt(0.0) == RichVal.Flt(-0.0)
+    e_pair := RichVal.Pair((1, "a")) == RichVal.Pair((1, "a"))
+    e_list := RichVal.Items([1, 2]) == RichVal.Items([1, 2])
+    mut m1: Map[String, Int] := {}
+    m1.insert("k", 9)
+    mut m2: Map[String, Int] := {}
+    m2.insert("k", 9)
+    e_map := RichVal.Table(m1) == RichVal.Table(m2)
+    mut set1: Set[String] := {}
+    set1.add("s")
+    mut set2: Set[String] := {}
+    set2.add("s")
+    e_set := RichVal.Tags(set1) == RichVal.Tags(set2)
+    e_res := RichVal.Res(make_ok_str("ok")) == RichVal.Res(make_ok_str("ok"))
+    e_gen := RichVal.Nested(GenBox[String].Full("x")) == RichVal.Nested(GenBox[String].Full("x"))
+    e_gen_neq := RichVal.Nested(GenBox[String].Full("x")) != RichVal.Nested(GenBox[String].Full("y"))
+    oi1: Int? := 7
+    oi2: Int? := 7
+    oo1: (Int?)? := oi1
+    oo2: (Int?)? := oi2
+    oo_none: (Int?)? := none
+    op1: (Int, Int)? := (3, 4)
+    op2: (Int, Int)? := (3, 4)
+    op_none: (Int, Int)? := none
+    ol1: List[Int]? := [5, 6]
+    ol2: List[Int]? := [5, 6]
+    ol_none: List[Int]? := none
+    assert_eq(oo1, oo2)
+    assert_ne(oo1, oo_none)
+    assert_eq(op1, op2)
+    assert_ne(op1, op_none)
+    assert_eq(ol1, ol2)
+    assert_ne(ol1, ol_none)
+    assert_eq(RichVal.Pair((1, "a")), RichVal.Pair((1, "a")))
+    assert_ne(RichVal.Pair((1, "a")), RichVal.Pair((1, "b")))
+    assert_eq(GenBox[String].Full("z"), GenBox[String].Full("z"))
+    print("c15:{e_bytes}|{e_opt}|{e_flt}|{e_pair}|{e_list}|{e_map}|{e_set}|{e_res}|{e_gen}|{e_gen_neq}|{oo1 == oo2}|{oo1 == oo_none}|{op1 == op2}|{op1 == op_none}")
+
+    # IR-C16: owned temp receivers, Bytes eq, opt?.field, tuple.0, Result.ok, borrowed Result.unwrap_or(fresh)
+    c16_empty := make_str_list().is_empty()
+    c16_beq := make_bytes_val("zz") == make_bytes_val("zz")
+    c16_optf := read_opt_holder_field("of") catch "miss"
+    c16_tup0 := ("a" + "b", "c" + "d").0
+    c16_rok := make_res_holder("rok").res.ok
+    c16_ris := make_res_holder("ris").res.is_ok
+    b_err := make_err_str("e")
+    c16_uor := b_err.unwrap_or("fresh-" + "fb")
+    print("c16:{c16_empty}|{c16_beq}|{c16_optf}|{c16_tup0}|{c16_rok}|{c16_ris}|{c16_uor}")
+
+    # IR-H1: cross-module generic accessing module-private threadlocal
+    h1a := helper.bump_tls[String]("one")
+    h1b := helper.bump_tls[Int](2)
+    print("h1:{h1a.0}:{h1a.1}:{h1a.2}|{h1b.0}:{h1b.1}:{h1b.2}")
+
+    # IR-H2: generic Channel[T] constructor tags payload
+    before_h2 := drop_count
+    h2_drop_gen_chan()
+    print("h2:{drop_count - before_h2}")
+
+    # IR-H3: flat scalar JSON-decoded struct with impl Drop attaches destructor
+    before_h3 := flat_drop_count
+    h3_val := decode_flat_drop() catch -1
+    print("h3:{h3_val}|{flat_drop_count - before_h3}")
+
+    # IR-H4: inflight early exits
+    print(test_h4_early_exits())
+
+    # IR-H5: pinned string index & owned select channel receiver
+    h5 := StrHolder(s: "abc", opt: none, items: [])
+    h5_ch := h5.s[calc_idx(h5)]
+    h5_sel := select:
+        v := make_ready_chan("sel-ok").recv() => v.unwrap_or("none")
+    print("h5:{h5_ch}|{h5.s}|{h5_sel}")
+
+    # IR-H6: module global & TLS match initializers
+    print("h6:{GLOB_MATCH}|{TLS_MATCH}")

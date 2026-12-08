@@ -7,12 +7,12 @@
 from ast import Node, get_node
 from checker import c_get_expr_type
 from lexer import int_literal_value
-from types import get_type_info, get_type_name
+from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_boxed_enums, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor
-from ir_types import ir_is_declared_callable, ir_retkind, ir_resolve_type_hint, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
+from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor
+from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_retkind, ir_resolve_type_hint, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
 # Call & label emission
@@ -471,60 +471,491 @@ pub fn ir_emit_optional_optional_compare(result_reg: Int, op: String, left_r: In
     info := get_type_info(opt_tid)
     lf := ir_optional_flag_field(left_r)
     rf := ir_optional_flag_field(right_r)
-    lv := ir_optional_value_field(left_r, opt_tid)
-    rv := ir_optional_value_field(right_r, opt_tid)
     flag_eq := ir_reg()
     ir_emit("eq {flag_eq} {lf} {rf}")
-    val_eq := ir_emit_inner_value_eq(info.inner, lv, rv)
+    res_slot := ir_new_temp_name("opt_eq")
+    false_l := ir_label()
+    same_flag_l := ir_label()
+    both_some_l := ir_label()
+    both_none_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {flag_eq} {same_flag_l} {false_l}")
+    ir_emit_label(false_l)
     zero_r := ir_reg()
     ir_emit("iconst {zero_r} 0")
-    both_none := ir_reg()
-    ir_emit("eq {both_none} {lf} {zero_r}")
-    tail := ir_reg()
-    ir_emit("or {tail} {both_none} {val_eq}")
-    ir_emit_guarded_eq(result_reg, op, flag_eq, tail)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(same_flag_l)
+    ir_emit("brif {lf} {both_some_l} {both_none_l}")
+    ir_emit_label(both_none_l)
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(both_some_l)
+    lv := ir_optional_value_field(left_r, opt_tid)
+    rv := ir_optional_value_field(right_r, opt_tid)
+    val_eq := ir_emit_value_eq_for_tid(info.inner, lv, rv)
+    ir_emit("store {res_slot} {val_eq}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    if op == "eq":
+        ir_emit("load {result_reg} {res_slot}")
+    else:
+        eq_r := ir_reg()
+        ir_emit("load {eq_r} {res_slot}")
+        one_inv := ir_reg()
+        ir_emit("iconst {one_inv} 1")
+        ir_emit("neq {result_reg} {eq_r} {one_inv}")
 
 ## emit `opt == plain_val` or `opt != plain_val`.
 pub fn ir_emit_optional_plain_compare(result_reg: Int, op: String, opt_r: Int, plain_r: Int, opt_tid: Int):
     info := get_type_info(opt_tid)
     flag := ir_optional_flag_field(opt_r)
+    res_slot := ir_new_temp_name("opt_peq")
+    some_l := ir_label()
+    none_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {flag} {some_l} {none_l}")
+    ir_emit_label(none_l)
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(some_l)
     value := ir_optional_value_field(opt_r, opt_tid)
-    val_eq := ir_emit_inner_value_eq(info.inner, value, plain_r)
-    ir_emit_guarded_eq(result_reg, op, flag, val_eq)
+    val_eq := ir_emit_value_eq_for_tid(info.inner, value, plain_r)
+    ir_emit("store {res_slot} {val_eq}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    if op == "eq":
+        ir_emit("load {result_reg} {res_slot}")
+    else:
+        eq_r := ir_reg()
+        ir_emit("load {eq_r} {res_slot}")
+        one_inv := ir_reg()
+        ir_emit("iconst {one_inv} 1")
+        ir_emit("neq {result_reg} {eq_r} {one_inv}")
+
+fn ir_emit_tuple_value_eq(elements: List[Int], a_r: Int, b_r: Int) -> Int:
+    res_slot := ir_new_temp_name("tup_eq")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    false_l := ir_label()
+    true_l := ir_label()
+    done_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {a_r} {zero_r}")
+    a_null_l := ir_label()
+    a_ok_l := ir_label()
+    ir_emit("brif {na_r} {a_null_l} {a_ok_l}")
+    ir_emit_label(a_null_l)
+    nb_null_r := ir_reg()
+    ir_emit("eq {nb_null_r} {b_r} {zero_r}")
+    ir_emit("brif {nb_null_r} {true_l} {false_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {b_r} {zero_r}")
+    both_ok_l := ir_label()
+    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
+    ir_emit_label(both_ok_l)
+    for elem_tid, i in elements:
+        elem_load_kind := if ir_type_from_tid(elem_tid) == "float": "float" else: "unknown"
+        ea := ir_reg()
+        ir_emit("field {ea} {a_r} {i * 8} {elem_load_kind} __t{i}")
+        eb := ir_reg()
+        ir_emit("field {eb} {b_r} {i * 8} {elem_load_kind} __t{i}")
+        cmp_r := ir_emit_value_eq_for_tid(elem_tid, ea, eb)
+        next_l := ir_label()
+        ir_emit("brif {cmp_r} {next_l} {false_l}")
+        ir_emit_label(next_l)
+    ir_emit("jmp " + true_l)
+    ir_emit_label(false_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(true_l)
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {res_slot}")
+    return out_r
+
+fn ir_emit_result_value_eq(ok_tid: Int, err_tid: Int, a_r: Int, b_r: Int) -> Int:
+    res_slot := ir_new_temp_name("res_eq")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    false_l := ir_label()
+    true_l := ir_label()
+    done_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {a_r} {zero_r}")
+    a_null_l := ir_label()
+    a_ok_l := ir_label()
+    ir_emit("brif {na_r} {a_null_l} {a_ok_l}")
+    ir_emit_label(a_null_l)
+    nb_null_r := ir_reg()
+    ir_emit("eq {nb_null_r} {b_r} {zero_r}")
+    ir_emit("brif {nb_null_r} {true_l} {false_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {b_r} {zero_r}")
+    both_ok_l := ir_label()
+    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
+    ir_emit_label(both_ok_l)
+    fa := ir_reg()
+    ir_emit("field {fa} {a_r} 0 bool is_ok")
+    fb := ir_reg()
+    ir_emit("field {fb} {b_r} 0 bool is_ok")
+    same_flag := ir_reg()
+    ir_emit("eq {same_flag} {fa} {fb}")
+    check_payload_l := ir_label()
+    ir_emit("brif {same_flag} {check_payload_l} {false_l}")
+    ir_emit_label(check_payload_l)
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {fa} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    ok_load_kind := if ok_tid >= 0 and ir_type_from_tid(ok_tid) == "float": "float" else: "unknown"
+    oa := ir_reg()
+    ir_emit("field {oa} {a_r} 8 {ok_load_kind} ok")
+    ob := ir_reg()
+    ir_emit("field {ob} {b_r} 8 {ok_load_kind} ok")
+    ok_eq := if ok_tid >= 0: ir_emit_value_eq_for_tid(ok_tid, oa, ob) else: ir_emit_plain_eq(oa, ob)
+    ir_emit("store {res_slot} {ok_eq}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(err_l)
+    err_load_kind := if err_tid >= 0 and ir_type_from_tid(err_tid) == "float": "float" else: "unknown"
+    ea := ir_reg()
+    ir_emit("field {ea} {a_r} 16 {err_load_kind} err")
+    eb := ir_reg()
+    ir_emit("field {eb} {b_r} 16 {err_load_kind} err")
+    err_eq := if err_tid >= 0: ir_emit_value_eq_for_tid(err_tid, ea, eb) else: ir_emit_plain_eq(ea, eb)
+    ir_emit("store {res_slot} {err_eq}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(false_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(true_l)
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {res_slot}")
+    return out_r
+
+fn ir_emit_plain_eq(a_r: Int, b_r: Int) -> Int:
+    r := ir_reg()
+    ir_emit("eq {r} {a_r} {b_r}")
+    return r
+
+fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
+    elem_kind := if elem_tid >= 0: ir_type_from_tid(elem_tid) else: ""
+    if elem_kind == "string":
+        r := ir_reg()
+        ir_emit_call2(r, "pith_list_eq_string", "bool", a_r, b_r)
+        return r
+    if elem_kind == "int" or elem_kind == "bool":
+        r := ir_reg()
+        ir_emit_call2(r, "pith_list_eq_scalar", "bool", a_r, b_r)
+        return r
+    res_slot := ir_new_temp_name("list_eq")
+    idx_slot := ir_new_temp_name("list_eq_i")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    false_l := ir_label()
+    true_l := ir_label()
+    done_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {a_r} {zero_r}")
+    a_null_l := ir_label()
+    a_ok_l := ir_label()
+    ir_emit("brif {na_r} {a_null_l} {a_ok_l}")
+    ir_emit_label(a_null_l)
+    nb_null_r := ir_reg()
+    ir_emit("eq {nb_null_r} {b_r} {zero_r}")
+    ir_emit("brif {nb_null_r} {true_l} {false_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {b_r} {zero_r}")
+    both_ok_l := ir_label()
+    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
+    ir_emit_label(both_ok_l)
+    la := ir_reg()
+    ir_emit_call1(la, "pith_list_len", "int", a_r)
+    lb := ir_reg()
+    ir_emit_call1(lb, "pith_list_len", "int", b_r)
+    len_eq := ir_reg()
+    ir_emit("eq {len_eq} {la} {lb}")
+    loop_init_l := ir_label()
+    ir_emit("brif {len_eq} {loop_init_l} {false_l}")
+    ir_emit_label(loop_init_l)
+    ir_emit("store {idx_slot} {zero_r}")
+    loop_l := ir_label()
+    body_l := ir_label()
+    ir_emit_label(loop_l)
+    i_r := ir_reg()
+    ir_emit("load {i_r} {idx_slot}")
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {i_r} {la}")
+    ir_emit("brif {more_r} {body_l} {true_l}")
+    ir_emit_label(body_l)
+    elem_ret := if elem_kind == "float": "float" else: "unknown"
+    ea := ir_reg()
+    ir_emit_call2(ea, "__list_get", elem_ret, a_r, i_r)
+    eb := ir_reg()
+    ir_emit_call2(eb, "__list_get", elem_ret, b_r, i_r)
+    item_eq := if elem_tid >= 0: ir_emit_value_eq_for_tid(elem_tid, ea, eb) else: ir_emit_plain_eq(ea, eb)
+    step_l := ir_label()
+    ir_emit("brif {item_eq} {step_l} {false_l}")
+    ir_emit_label(step_l)
+    next_i := ir_reg()
+    ir_emit("add {next_i} {i_r} {one_r}")
+    ir_emit("store {idx_slot} {next_i}")
+    ir_emit("jmp " + loop_l)
+    ir_emit_label(false_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(true_l)
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {res_slot}")
+    return out_r
+
+fn ir_emit_set_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
+    elem_kind := if elem_tid >= 0: ir_type_from_tid(elem_tid) else: "string"
+    mut to_list_fn := "__set_to_list"
+    mut contains_fn := "set_contains"
+    mut key_ret := "string"
+    if elem_kind == "int":
+        to_list_fn = "__set_to_list_int"
+        contains_fn = "set_contains_int"
+        key_ret = "int"
+    elif elem_kind == "bytes":
+        to_list_fn = "__set_to_list_bytes"
+        contains_fn = "set_contains_bytes"
+        key_ret = "bytes"
+    res_slot := ir_new_temp_name("set_eq")
+    idx_slot := ir_new_temp_name("set_eq_i")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    false_l := ir_label()
+    true_l := ir_label()
+    done_l := ir_label()
+    same_ptr := ir_reg()
+    ir_emit("eq {same_ptr} {a_r} {b_r}")
+    not_same_l := ir_label()
+    ir_emit("brif {same_ptr} {true_l} {not_same_l}")
+    ir_emit_label(not_same_l)
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {a_r} {zero_r}")
+    a_ok_l := ir_label()
+    ir_emit("brif {na_r} {false_l} {a_ok_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {b_r} {zero_r}")
+    both_ok_l := ir_label()
+    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
+    ir_emit_label(both_ok_l)
+    la := ir_reg()
+    ir_emit_call1(la, "set_len", "int", a_r)
+    lb := ir_reg()
+    ir_emit_call1(lb, "set_len", "int", b_r)
+    len_eq := ir_reg()
+    ir_emit("eq {len_eq} {la} {lb}")
+    scan_l := ir_label()
+    ir_emit("brif {len_eq} {scan_l} {false_l}")
+    ir_emit_label(scan_l)
+    items_r := ir_reg()
+    ir_emit_call1(items_r, to_list_fn, "list", a_r)
+    ir_emit("store {idx_slot} {zero_r}")
+    ir_emit("store {res_slot} {one_r}")
+    loop_l := ir_label()
+    body_l := ir_label()
+    miss_l := ir_label()
+    cleanup_l := ir_label()
+    ir_emit_label(loop_l)
+    i_r := ir_reg()
+    ir_emit("load {i_r} {idx_slot}")
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {i_r} {la}")
+    ir_emit("brif {more_r} {body_l} {cleanup_l}")
+    ir_emit_label(body_l)
+    k_r := ir_reg()
+    ir_emit_call2(k_r, "__list_get", key_ret, items_r, i_r)
+    has_r := ir_reg()
+    ir_emit_call2(has_r, contains_fn, "bool", b_r, k_r)
+    step_l := ir_label()
+    ir_emit("brif {has_r} {step_l} {miss_l}")
+    ir_emit_label(step_l)
+    next_i := ir_reg()
+    ir_emit("add {next_i} {i_r} {one_r}")
+    ir_emit("store {idx_slot} {next_i}")
+    ir_emit("jmp " + loop_l)
+    ir_emit_label(miss_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + cleanup_l)
+    ir_emit_label(cleanup_l)
+    ir_rc_release_reg(items_r, "list")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(false_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(true_l)
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {res_slot}")
+    return out_r
+
+fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
+    key_kind := if key_tid >= 0: ir_type_from_tid(key_tid) else: "string"
+    val_kind := if val_tid >= 0: ir_type_from_tid(val_tid) else: "unknown"
+    mut keys_fn := "map_keys"
+    mut contains_fn := "map_contains_key"
+    mut get_fn := "map_get_strict"
+    mut key_ret := "string"
+    if key_kind == "int":
+        keys_fn = "map_keys_ikey"
+        contains_fn = "map_contains_ikey"
+        get_fn = "map_get_ikey_strict"
+        key_ret = "int"
+    elif key_kind == "bytes":
+        keys_fn = "map_keys_bkey"
+        contains_fn = "map_contains_bkey"
+        get_fn = "map_get_bkey_strict"
+        key_ret = "bytes"
+    res_slot := ir_new_temp_name("map_eq")
+    idx_slot := ir_new_temp_name("map_eq_i")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    false_l := ir_label()
+    true_l := ir_label()
+    done_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {a_r} {zero_r}")
+    a_null_l := ir_label()
+    a_ok_l := ir_label()
+    ir_emit("brif {na_r} {a_null_l} {a_ok_l}")
+    ir_emit_label(a_null_l)
+    nb_null_r := ir_reg()
+    ir_emit("eq {nb_null_r} {b_r} {zero_r}")
+    ir_emit("brif {nb_null_r} {true_l} {false_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {b_r} {zero_r}")
+    both_ok_l := ir_label()
+    ir_emit("brif {nb_r} {false_l} {both_ok_l}")
+    ir_emit_label(both_ok_l)
+    la := ir_reg()
+    ir_emit_call1(la, "map_len", "int", a_r)
+    lb := ir_reg()
+    ir_emit_call1(lb, "map_len", "int", b_r)
+    len_eq := ir_reg()
+    ir_emit("eq {len_eq} {la} {lb}")
+    scan_l := ir_label()
+    ir_emit("brif {len_eq} {scan_l} {false_l}")
+    ir_emit_label(scan_l)
+    keys_r := ir_reg()
+    ir_emit_call1(keys_r, keys_fn, "list", a_r)
+    ir_emit("store {idx_slot} {zero_r}")
+    ir_emit("store {res_slot} {one_r}")
+    loop_l := ir_label()
+    body_l := ir_label()
+    val_cmp_l := ir_label()
+    miss_l := ir_label()
+    cleanup_l := ir_label()
+    ir_emit_label(loop_l)
+    i_r := ir_reg()
+    ir_emit("load {i_r} {idx_slot}")
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {i_r} {la}")
+    ir_emit("brif {more_r} {body_l} {cleanup_l}")
+    ir_emit_label(body_l)
+    k_r := ir_reg()
+    ir_emit_call2(k_r, "__list_get", key_ret, keys_r, i_r)
+    has_r := ir_reg()
+    ir_emit_call2(has_r, contains_fn, "bool", b_r, k_r)
+    ir_emit("brif {has_r} {val_cmp_l} {miss_l}")
+    ir_emit_label(val_cmp_l)
+    val_ret := if val_kind == "float": "float" else: "unknown"
+    va := ir_reg()
+    ir_emit_call2(va, get_fn, val_ret, a_r, k_r)
+    vb := ir_reg()
+    ir_emit_call2(vb, get_fn, val_ret, b_r, k_r)
+    veq := if val_tid >= 0: ir_emit_value_eq_for_tid(val_tid, va, vb) else: ir_emit_plain_eq(va, vb)
+    step_l := ir_label()
+    ir_emit("brif {veq} {step_l} {miss_l}")
+    ir_emit_label(step_l)
+    next_i := ir_reg()
+    ir_emit("add {next_i} {i_r} {one_r}")
+    ir_emit("store {idx_slot} {next_i}")
+    ir_emit("jmp " + loop_l)
+    ir_emit_label(miss_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + cleanup_l)
+    ir_emit_label(cleanup_l)
+    ir_rc_release_reg(keys_r, "list")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(false_l)
+    ir_emit("store {res_slot} {zero_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(true_l)
+    ir_emit("store {res_slot} {one_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {res_slot}")
+    return out_r
 
 ## emit equality matching Pith `==` semantics for type `tid`.
 pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
+    if tid < 0:
+        return ir_emit_plain_eq(a_r, b_r)
     info := get_type_info(tid)
     if info.kind == "optional":
         out_r := ir_reg()
         ir_emit_optional_optional_compare(out_r, "eq", a_r, b_r, tid)
         return out_r
+    if info.kind == "tuple" and info.elements.len() > 0:
+        return ir_emit_tuple_value_eq(info.elements, a_r, b_r)
+    if info.kind == "result":
+        return ir_emit_result_value_eq(info.inner, info.value_type, a_r, b_r)
+    if info.kind == "list":
+        return ir_emit_list_value_eq(info.inner, a_r, b_r)
+    if info.kind == "set":
+        return ir_emit_set_value_eq(info.inner, a_r, b_r)
+    if info.kind == "map":
+        return ir_emit_map_value_eq(info.key_type, info.value_type, a_r, b_r)
     return ir_emit_inner_value_eq(tid, a_r, b_r)
 
 fn ir_emit_inner_value_eq(inner_tid: Int, a_r: Int, b_r: Int) -> Int:
     inner_kind := ir_type_from_tid(inner_tid)
-    inner_name := get_type_name(inner_tid)
+    enum_eq_sym := ir_enum_eq_symbol_for_tid(inner_tid)
     val_eq := ir_reg()
     if inner_kind == "string":
         str_eq_name := ir_runtime_call_name("__str_eq")
         ir_emit("call {val_eq} {str_eq_name} bool 2 {a_r} {b_r}")
     elif inner_kind == "bytes":
         ir_emit_call2(val_eq, "bytes_eq", "bool", a_r, b_r)
-    elif ir_boxed_enums.contains_key(inner_name):
-        ir_emit_call2(val_eq, ir_local_sym("__enum_eq_" + inner_name), "bool", a_r, b_r)
+    elif enum_eq_sym.len() > 0:
+        ir_emit_call2(val_eq, enum_eq_sym, "bool", a_r, b_r)
     else:
         ir_emit("eq {val_eq} {a_r} {b_r}")
     return val_eq
-
-fn ir_emit_guarded_eq(result_reg: Int, op: String, guard_r: Int, val_eq_r: Int):
-    if op == "eq":
-        ir_emit("and {result_reg} {guard_r} {val_eq_r}")
-    else:
-        eq_result := ir_reg()
-        ir_emit("and {eq_result} {guard_r} {val_eq_r}")
-        one_r := ir_reg()
-        ir_emit("iconst {one_r} 1")
-        ir_emit("neq {result_reg} {eq_result} {one_r}")
 
 fn ir_emit_some_shell(value_r: Int) -> Int:
     flag_r := ir_reg()

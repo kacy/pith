@@ -422,6 +422,41 @@ fn ensure_workers_started() {
     });
 }
 
+pub(super) fn build_task_coroutine(
+    stack: corosensei::stack::DefaultStack,
+    body: impl FnOnce() -> i64 + 'static,
+) -> TaskCoroutine {
+    TaskCoroutine::with_stack(
+        stack,
+        move |yielder: &TaskYielder, _input: ()| -> i64 {
+            // publish this coroutine's yielder into the task's own sync block so
+            // pith code running on this stack can suspend the task (via
+            // park_current). this runs once, on the first resume (the body's
+            // top does not run again after a suspend), and the pointer stays
+            // valid for the whole life of the body, so once is enough.
+            let _finish = publish_yielder(yielder as *const TaskYielder);
+            let id = current_task();
+            // Run `body` inside `catch_unwind` so that even on panic, unwinding
+            // finishes (resetting this thread's panic count to 0) BEFORE
+            // `teardown_task_in_coroutine` runs destructors that may park and
+            // migrate across workers.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            if let Some(id) = id {
+                teardown_task_in_coroutine(id);
+            }
+            match outcome {
+                Ok(result) => result,
+                Err(payload) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(payload);
+                    }));
+                    0
+                }
+            }
+        },
+    )
+}
+
 fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -> i64 {
     ensure_workers_started();
 
@@ -432,18 +467,7 @@ fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -
     // so refcount retain/release stays balanced across the boundary.
     let stack = take_stack();
     let bounds = StackBounds::of(&stack);
-    let coro = TaskCoroutine::with_stack(
-        stack,
-        move |yielder: &TaskYielder, _input: ()| -> i64 {
-            // publish this coroutine's yielder into the task's own sync block so
-            // pith code running on this stack can suspend the task (via
-            // park_current). this runs once, on the first resume (the body's
-            // top does not run again after a suspend), and the pointer stays
-            // valid for the whole life of the body, so once is enough.
-            let _finish = publish_yielder(yielder as *const TaskYielder);
-            body()
-        },
-    );
+    let coro = build_task_coroutine(stack, body);
 
     let id = alloc_id();
     let generation = scheduler().sync.ensure(id).arm(SendCoroutine(coro), bounds, closure_handle);

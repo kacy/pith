@@ -1,7 +1,10 @@
 //! Suspect buffer and graveyard queues for trial-deletion cycle collection.
 
 use super::thread::wake_collector_if_needed;
-use super::{CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_MAP, CYCLE_KIND_STRUCT, CYCLE_SUSPECT_CAP};
+use super::{
+    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_MAP, CYCLE_KIND_STRUCT,
+    CYCLE_SUSPECT_CAP,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -55,6 +58,10 @@ pub(super) unsafe fn discard_suspect(ptr: usize, kind: u8) {
         CYCLE_KIND_MAP => {
             // SAFETY: Caller guarantees `ptr` came from a buffered map entry.
             unsafe { crate::collections::map::cycle_clear_map_buffered(ptr as i64) }
+        }
+        CYCLE_KIND_CHANNEL => {
+            // SAFETY: Caller guarantees `ptr` came from a buffered channel entry.
+            unsafe { crate::concurrency::channel::cycle_clear_channel_buffered(ptr as i64) }
         }
         _ => {}
     }

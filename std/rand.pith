@@ -44,47 +44,32 @@ pub fn choice_string(list: List[String]) -> String:
         return ""
     return list[random_int(0, n - 1)]
 
-# Returns a copy of the list with two positions swapped.
-fn swap_copy(list: List[Int], left: Int, right: Int) -> List[Int]:
-    if left == right:
-        return list
-    mut result: List[Int] := []
-    for item, i in list:
-        if i == left:
-            result.push(list[right])
-        elif i == right:
-            result.push(list[left])
-        else:
-            result.push(item)
-    return result
-
-# Return a shuffled copy (Fisher-Yates on a copied list)
+# Return a shuffled copy (Fisher-Yates in place on a copied list, O(N))
 pub fn shuffle(list: List[Int]) -> List[Int]:
     n := list.len()
-    if n <= 1:
-        return list
     mut result: List[Int] := []
     result.extend(list)
-    # Fisher-Yates shuffle on the copied list
+    if n <= 1:
+        return result
     mut i := n - 1
     while i > 0:
         j := random_int(0, i)
-        result = swap_copy(result, i, j)
+        if i != j:
+            tmp := result[i]
+            result[i] = result[j]
+            result[j] = tmp
         i -= 1
     return result
 
 # Return k random elements without replacement
 pub fn sample(list: List[Int], k: Int) -> List[Int]:
+    if k <= 0 or list.len() == 0:
+        return []
     shuffled := shuffle(list)
-    mut result: List[Int] := []
     mut count := k
     if count > shuffled.len():
         count = shuffled.len()
-    for item, i in shuffled:
-        if i >= count:
-            break
-        result.push(item)
-    return result
+    return shuffled.slice(0, count)
 
 # ===============================================================
 # Utilities
@@ -124,3 +109,21 @@ test "rand list helpers handle empty and bounded lists":
     assert_eq(shuffled.len(), 3)
     assert_eq(sampled.len(), 2)
     assert_eq(sample([1, 2], 5).len(), 2)
+
+test "shuffle and sample scale linearly and do not mutate input":
+    seed(42)
+    mut xs: List[Int] := []
+    for i in 0..5000:
+        xs.push(i)
+    shuffled := shuffle(xs)
+    assert_eq(shuffled.len(), 5000)
+    assert_eq(xs[0], 0)
+    assert_eq(xs[4999], 4999)
+    mut sum_in := 0
+    mut sum_out := 0
+    for i in 0..5000:
+        sum_in += xs[i]
+        sum_out += shuffled[i]
+    assert_eq(sum_in, sum_out)
+    assert_eq(sample(xs, 10).len(), 10)
+    assert_eq(sample(xs, 0).len(), 0)

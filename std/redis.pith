@@ -73,25 +73,40 @@ fn reply_is_error(r: Reply) -> Bool:
         Reply.Error(_) => true
         _ => false
 
+# index of the first CRLF at or after `start` inside a growable ByteBuffer,
+# or -1 when not yet present.
+fn find_crlf_in_buf(buf: bytes.ByteBuffer, start: Int) -> Int:
+    mut i := start
+    if i < 0:
+        i = 0
+    limit := buf.len() - 1
+    while i < limit:
+        if buf.get(i) == CR and buf.get(i + 1) == LF:
+            return i
+        i += 1
+    return -1
+
 # a connection to a redis server. `buf` holds the bytes read off the socket
 # that have not been parsed yet, and `pos` is how far into them the parser has
 # got. the cursor is what keeps the client linear: consuming a line or a
-# payload only moves `pos`, and the bytes already consumed are dropped in one
-# step when the next read comes in, so no byte of a reply is copied twice.
+# payload only moves `pos`, and slow multi-read lines accumulate inside a
+# single growable ByteBuffer so trickled chunks stay O(N).
 #
 # a Client is the one owner of its socket: nothing rebuilds one from a bare
 # fd, so closing or dropping it cannot reach a socket another value uses.
-# `closed` records that close() or the destructor ran.
+# `closed` records that close() or the destructor ran; `broken` records an
+# unrecoverable framing/I/O failure so pooled or reused clients never desync.
 pub struct Client:
     fd: Int
     mut buf: Bytes
     mut pos: Int
     mut closed: Bool
+    mut broken: Bool
 
 # open a connection to a redis server.
 pub fn connect(host: String, port: Int) -> Client!:
     fd := tcp_connect(host, port)!
-    return Client(fd: fd, buf: bytes.empty(), pos: 0, closed: false)
+    return Client(fd: fd, buf: bytes.empty(), pos: 0, closed: false, broken: false)
 
 impl Client:
     # bytes read off the socket that the parser has not consumed yet.
@@ -107,20 +122,6 @@ impl Client:
             fail "redis: reply is not valid utf-8"
         return decoded.ok
 
-    # pull one more chunk from the socket into the buffer; false at end of
-    # stream. the consumed prefix is dropped here, once per read, rather than
-    # on every parse step.
-    fn fill() -> Bool!:
-        chunk := tcp_read_bytes(self.fd, READ_CHUNK)!
-        if chunk.len() == 0:
-            return false
-        if self.buffered() == 0:
-            self.buf = chunk
-        else:
-            self.buf = self.buf.slice(self.pos, self.buf.len()).concat(chunk)
-        self.pos = 0
-        return true
-
     # index of the first CRLF at or after `start`, or -1 when there is none in
     # the bytes read so far.
     fn find_crlf(start: Int) -> Int:
@@ -134,27 +135,62 @@ impl Client:
             i += 1
         return -1
 
-    # read one CRLF-terminated line, returning it without the terminator.
-    fn read_line() -> String!:
-        mut idx := self.find_crlf(self.pos)
-        while idx < 0:
+    # gather socket chunks into one growable ByteBuffer until CRLF arrives.
+    # appending into ByteBuffer is amortized O(1), avoiding O(N^2) prefix
+    # recopying under 1-byte-at-a-time trickles.
+    fn read_line_buffered() -> (Bytes, Int)!:
+        acc := bytes.buffer()
+        errdefer acc.free()
+        rem := self.buffered()
+        if rem > 0:
+            if not acc.write_range(self.buf, self.pos, rem):
+                self.broken = true
+                fail "redis: buffered range is outside the read buffer"
+        self.buf = bytes.empty()
+        self.pos = 0
+        mut crlf_idx := -1
+        while crlf_idx < 0:
             # a server that never sends the terminator must not grow the buffer
             # without bound.
-            if self.buffered() > MAX_LINE_LEN:
+            if acc.len() > MAX_LINE_LEN:
+                self.broken = true
                 fail "redis: reply line exceeds maximum length"
-            searched := self.buffered()
-            if not self.fill()!:
+            prev_len := acc.len()
+            chunk_res := tcp_read_bytes(self.fd, READ_CHUNK)
+            if chunk_res.is_err:
+                self.broken = true
+                fail chunk_res.err
+            chunk := chunk_res.ok
+            if chunk.len() == 0:
+                self.broken = true
                 fail "redis: connection closed"
+            acc.write(chunk)!
             # resume one byte back, so a CR that was the last byte of the
             # previous read still pairs with the LF that follows it. every
             # other byte is looked at once, whatever sizes the reply arrives in.
-            mut resume := self.pos + searched - 1
-            if resume < self.pos:
-                resume = self.pos
-            idx = self.find_crlf(resume)
-        line := self.text(self.pos, idx)!
-        self.pos = idx + 2
-        return line
+            mut resume := prev_len - 1
+            if resume < 0:
+                resume = 0
+            crlf_idx = find_crlf_in_buf(acc, resume)
+        if crlf_idx > MAX_LINE_LEN:
+            self.broken = true
+            fail "redis: reply line exceeds maximum length"
+        return (acc.take_bytes(), crlf_idx)
+
+    # read one CRLF-terminated line, returning it without the terminator.
+    fn read_line() -> String!:
+        idx := self.find_crlf(self.pos)
+        if idx >= 0:
+            if idx - self.pos > MAX_LINE_LEN:
+                self.broken = true
+                fail "redis: reply line exceeds maximum length"
+            start := self.pos
+            self.pos = idx + 2
+            return self.text(start, idx)!
+        pair := self.read_line_buffered()!
+        self.buf = pair.0
+        self.pos = pair.1 + 2
+        return self.text(0, pair.1)!
 
     # read exactly `count` payload bytes plus the trailing CRLF.
     # advances `self.pos` before UTF-8 validation and validates the trailing
@@ -164,15 +200,21 @@ impl Client:
         if self.buffered() >= need:
             start := self.pos
             self.pos = start + need
+            has_crlf := bytes.get(self.buf, start + count) == CR and bytes.get(self.buf, start + count + 1) == LF
+            if not has_crlf:
+                self.broken = true
             data := self.text(start, start + count)!
-            if bytes.get(self.buf, start + count) != CR or bytes.get(self.buf, start + count + 1) != LF:
+            if not has_crlf:
                 fail "redis: malformed bulk string terminator"
             return data
         gathered := self.read_payload_bytes(count)!
+        has_crlf := bytes.get(gathered, count) == CR and bytes.get(gathered, count + 1) == LF
+        if not has_crlf:
+            self.broken = true
         payload := bytes.substring_utf8(gathered, 0, count)
         if payload.is_err:
             fail "redis: reply is not valid utf-8"
-        if bytes.get(gathered, count) != CR or bytes.get(gathered, count + 1) != LF:
+        if not has_crlf:
             fail "redis: malformed bulk string terminator"
         return payload.ok
 
@@ -196,6 +238,7 @@ impl Client:
             # here would mean the cursor and the buffer had come apart. say so
             # rather than carry on having silently dropped the head of a reply.
             if not out.write_range(self.buf, self.pos, got):
+                self.broken = true
                 fail "redis: buffered range is outside the read buffer"
         self.buf = bytes.empty()
         self.pos = 0
@@ -203,8 +246,13 @@ impl Client:
             mut want := need - got
             if want > PAYLOAD_CHUNK:
                 want = PAYLOAD_CHUNK
-            chunk := tcp_read_bytes(self.fd, want)!
+            chunk_res := tcp_read_bytes(self.fd, want)
+            if chunk_res.is_err:
+                self.broken = true
+                fail chunk_res.err
+            chunk := chunk_res.ok
             if chunk.len() == 0:
+                self.broken = true
                 fail "redis: connection closed"
             out.write(chunk)!
             got = got + chunk.len()
@@ -223,6 +271,7 @@ impl Client:
     # can't overflow the native stack.
     fn read_reply_at(depth: Int, budget: List[Int]) -> Reply!:
         if depth > MAX_REPLY_DEPTH:
+            self.broken = true
             fail "redis: reply nesting too deep"
         line := self.read_line()!
         # read_line returns what came before the terminator, so a bare CRLF
@@ -230,6 +279,7 @@ impl Client:
         # empty one stops the process — and a malformed reply must fail the call
         # rather than take the program down with it.
         if line.len() == 0:
+            self.broken = true
             fail "redis: empty reply line"
         tag := line[0]
         # every reply tag is one ascii byte, and that has to be established
@@ -240,6 +290,7 @@ impl Client:
         # reply in this parser came back as an ordinary error. the reply comes
         # off a socket, so the server decides which one it is.
         if tag != "+" and tag != "-" and tag != ":" and tag != "$" and tag != "*":
+            self.broken = true
             fail "redis: unexpected reply: {line}"
         body := line.substring(1, line.len())
         if tag == "+":
@@ -247,25 +298,53 @@ impl Client:
         if tag == "-":
             return Reply.Error(body)
         if tag == ":":
-            return Reply.Integer(parse_int(body)!)
+            parsed := parse_int(body)
+            if parsed.is_err:
+                self.broken = true
+                fail parsed.err
+            return Reply.Integer(parsed.ok)
         if tag == "$":
-            n := parse_int(body)!
+            parsed := parse_int(body)
+            if parsed.is_err:
+                self.broken = true
+                fail parsed.err
+            n := parsed.ok
             if n < 0:
                 return Reply.Nil
             if n > MAX_BULK_LEN:
+                self.broken = true
                 fail "redis: bulk string exceeds maximum length"
             return Reply.Bulk(self.read_payload(n)!)
         if tag == "*":
-            n := parse_int(body)!
+            parsed := parse_int(body)
+            if parsed.is_err:
+                self.broken = true
+                fail parsed.err
+            n := parsed.ok
             if n < 0:
                 return Reply.Nil
             if n > MAX_ARRAY_ITEMS or n > budget[0]:
+                self.broken = true
                 fail "redis: array exceeds maximum length"
             budget[0] = budget[0] - n
             mut items: List[String] := []
+            mut first_err := ""
             for i in 0..n:
-                items.push(reply_text(self.read_reply_at(depth + 1, budget)!))
+                elem := self.read_reply_at(depth + 1, budget)
+                if elem.is_err:
+                    if first_err == "":
+                        first_err = elem.err
+                    if self.broken:
+                        fail first_err
+                    # non-UTF-8 element left the wire cursor cleanly after its
+                    # terminator; keep draining the remaining array elements so
+                    # the connection stays synchronized for the next command.
+                elif first_err == "":
+                    items.push(reply_text(elem.ok))
+            if first_err != "":
+                fail first_err
             return Reply.Array(items)
+        self.broken = true
         fail "redis: unexpected reply: {line}"
 
     # send a command as a RESP array of bulk strings, then read one reply. a
@@ -274,13 +353,18 @@ impl Client:
     pub fn command(args: List[String]) -> Reply!:
         if args.len() == 0:
             fail "redis: empty command"
+        if self.closed or self.broken:
+            fail "redis: connection is broken"
         # build the RESP array through a piece list joined once: concatenating
         # each argument onto a growing string is quadratic in the total command
         # size, which bites on a pipeline or a bulk value.
         mut parts: List[String] := ["*{args.len()}\r\n"]
         for a in args:
             parts.push("${a.len()}\r\n{a}\r\n")
-        tcp.write_all(self.fd, parts.join(""))!
+        wrote := tcp.write_all(self.fd, parts.join(""))
+        if wrote.is_err:
+            self.broken = true
+            fail wrote.err
         reply := self.read_reply()!
         if reply_is_error(reply):
             fail "redis: {reply_text(reply)}"
@@ -362,57 +446,76 @@ impl Drop for Client:
 
 # a small connection pool: hand out live clients and take them back for reuse,
 # so callers skip the tcp connect on every command. it keeps up to `max_idle`
-# clients around; extras are closed on release. a pool nobody closes needs no
-# destructor of its own: its idle clients close from theirs when it goes.
+# clients around; extras are closed on release. its idle list is guarded by
+# `mu` so multiple tasks may share one Pool safely. a pool nobody closes needs
+# no destructor of its own: its idle clients close from theirs when it goes.
 pub struct Pool:
-    mut idle: List[Client]
+    guard mu:
+        mut idle: List[Client]
+        mut closed: Bool
     host: String
     port: Int
     max_idle: Int
 
 # create a pool that dials the given server, opening clients lazily.
 pub fn pool(host: String, port: Int, max_idle: Int) -> Pool:
-    return Pool(idle: [], host: host, port: port, max_idle: max_idle)
+    return Pool(idle: [], closed: false, host: host, port: port, max_idle: max_idle)
 
 impl Pool:
     # take a client from the pool, opening a fresh one if none are idle.
     pub fn acquire() -> Client!:
-        n := self.idle.len()
-        if n > 0:
-            client := self.idle[n - 1]
-            self.idle = self.idle.slice(0, n - 1)
-            return client
+        mut reused: Client? := none
+        mut is_closed := false
+        locked self.mu:
+            is_closed = self.closed
+            if not is_closed:
+                reused = self.idle.pop()
+        if is_closed:
+            fail "redis: pool is closed"
+        if reused != none:
+            return reused.value()
         return connect(self.host, self.port)!
 
-    # return a client for reuse, or close it if the pool is already full.
+    # return a client for reuse, or close it if the pool is already full,
+    # closed, or the client is closed/broken.
     pub fn release(client: Client):
-        if self.idle.len() < self.max_idle:
-            self.idle.push(client)
-        else:
+        if client.closed or client.broken:
             client.close()
+            return
+        locked self.mu:
+            if not self.closed and self.idle.len() < self.max_idle:
+                self.idle.push(client)
+                return
+        client.close()
 
-    # close every idle client.
+    # close every idle client and mark the pool closed so subsequent acquires
+    # fail and late releases are closed rather than cached.
     pub fn close():
-        for client in self.idle:
+        mut to_close: List[Client] := []
+        locked self.mu:
+            self.closed = true
+            to_close = self.idle
+            self.idle = []
+        for client in to_close:
             client.close()
-        self.idle = []
 
 test "close records that it ran, so a second close and the drop do nothing":
     # fd -1 names no socket, so tcp_close on it is a no-op either way; what is
     # checked is the flag a later close and the destructor read.
-    client := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false)
+    client := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false)
     client.close()
     assert(client.closed)
     client.close()
     assert(client.closed)
 
 test "redis validates empty command, bulk CRLF, utf-8 desync safety, and nested array budget":
-    c0 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: true)
+    c0 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: true, broken: false)
     assert(c0.command([]).is_err)
 
-    # Malformed bulk terminator (missing CRLF) fails cleanly
-    bad_term := Client(fd: -1, buf: bytes.from_string_utf8("$2\r\nhiXX"), pos: 0, closed: true)
+    # Malformed bulk terminator (missing CRLF) fails cleanly and marks connection broken
+    bad_term := Client(fd: -1, buf: bytes.from_string_utf8("$2\r\nhiXX"), pos: 0, closed: true, broken: false)
     assert(bad_term.read_reply().is_err)
+    assert(bad_term.broken)
 
     # Non-UTF-8 bulk reply fails cleanly AND advances pos past the payload+CRLF
     # so the next reply on the stream parses cleanly without desyncing.
@@ -422,7 +525,66 @@ test "redis validates empty command, bulk CRLF, utf-8 desync safety, and nested 
     raw.write_byte(255)!
     raw.write_byte(254)!
     raw.write_string_utf8("\r\n+OK\r\n")!
-    c_utf8 := Client(fd: -1, buf: raw.bytes(), pos: 0, closed: true)
+    c_utf8 := Client(fd: -1, buf: raw.bytes(), pos: 0, closed: true, broken: false)
     assert(c_utf8.read_reply().is_err)
+    assert(not c_utf8.broken)
     next := c_utf8.read_reply()!
     assert_eq(reply_text(next), "OK")
+
+test "redis drains mid-array non-UTF-8 without desync, rejects broken clients, and synchronizes Pool with O(1) pop":
+    # 1. Mid-array non-UTF-8 element drains remaining elements so the next reply is not desynced
+    arr_raw := bytes.buffer()
+    defer arr_raw.free()
+    arr_raw.write_string_utf8("*3\r\n$2\r\n")!
+    arr_raw.write_byte(255)!
+    arr_raw.write_byte(254)!
+    arr_raw.write_string_utf8("\r\n+elem2\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n+AFTER\r\n")!
+    c_arr := Client(fd: -1, buf: arr_raw.bytes(), pos: 0, closed: true, broken: false)
+    r_arr := c_arr.read_reply()
+    assert(r_arr.is_err)
+    assert(not c_arr.broken)
+    after := c_arr.read_reply()!
+    assert_eq(reply_text(after), "AFTER")
+
+    # 2. Mid-array framing error poisons the client immediately instead of continuing
+    bad_arr := Client(fd: -1, buf: bytes.from_string_utf8("*2\r\n$2\r\nhiXX+AFTER\r\n"), pos: 0, closed: false, broken: false)
+    assert(bad_arr.read_reply().is_err)
+    assert(bad_arr.broken)
+    assert(bad_arr.command(["PING"]).is_err)
+
+    # 3. ByteBuffer incremental CRLF scan handles 1-byte trickles across 16KB in O(N)
+    trickle := bytes.buffer()
+    defer trickle.free()
+    mut crlf_pos := -1
+    for i in 0..16384:
+        prev := trickle.len()
+        trickle.write_byte(97)!
+        mut resume := prev - 1
+        if resume < 0:
+            resume = 0
+        crlf_pos = find_crlf_in_buf(trickle, resume)
+        assert_eq(crlf_pos, -1)
+    trickle.write_byte(CR)!
+    assert_eq(find_crlf_in_buf(trickle, trickle.len() - 2), -1)
+    trickle.write_byte(LF)!
+    assert_eq(find_crlf_in_buf(trickle, trickle.len() - 2), 16384)
+
+    # 4. Pool uses mutex + O(1) pop, drops broken/closed clients, and rejects acquire after close
+    p := pool("127.0.0.1", 1, 2)
+    c1 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false)
+    c2 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false)
+    c_broken := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: true)
+    p.release(c_broken)
+    locked p.mu:
+        assert_eq(p.idle.len(), 0)
+    p.release(c1)
+    p.release(c2)
+    got1 := p.acquire()!
+    got2 := p.acquire()!
+    p.release(got1)
+    p.release(got2)
+    p.close()
+    assert(p.acquire().is_err)
+    p.release(Client(fd: -1, buf: bytes.empty(), pos: 0, closed: false, broken: false))
+    locked p.mu:
+        assert_eq(p.idle.len(), 0)

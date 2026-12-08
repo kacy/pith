@@ -207,7 +207,7 @@ fn unbuffered_send_fails_when_closed_undelivered() {
     }
 }
 
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 fn frees() -> usize {
     TEST_FREES.load(Ordering::Relaxed)
 }

@@ -50,6 +50,15 @@ fn first_delim_index(s: String, start: Int, len: Int, a: Int, b: Int, c: Int) ->
         i += 1
     return len
 
+fn first_authority_delim_index(s: String, start: Int, len: Int) -> Int:
+    mut i := start
+    while i < len:
+        ch := ord(s[i])
+        if ch == 47 or ch == 92 or ch == 63 or ch == 35:
+            return i
+        i += 1
+    return len
+
 # Parses a URL string into its components.
 # Supports: scheme://[userinfo@]host[:port]/path?query#fragment, including
 # bracketed IPv6 host literals like http://[::1]:8080/path.
@@ -87,9 +96,11 @@ pub fn parse(input: String) -> URL:
         r_scheme = input.substring(0, scheme_end)
         pos = scheme_end + 3
 
-    # authority: up to / ? # or end
+    # authority: up to / \ ? # or end. stopping at '\' matches WHATWG URL
+    # parsing and prevents `https://evil.com\@trusted.com/` userinfo/host
+    # confusion.
     auth_start := pos
-    host_end := first_delim_index(input, pos, input.len(), ord("/"), ord("?"), ord("#"))
+    host_end := first_authority_delim_index(input, pos, input.len())
 
     # optional userinfo before the last '@' inside the authority
     mut at := -1
@@ -105,6 +116,7 @@ pub fn parse(input: String) -> URL:
 
     # host and optional :port; bracketed IPv6 literals ([::1]:8080) keep their
     # colons inside the brackets rather than splitting on the first ':'.
+    mut invalid_authority := false
     mut colon := -1
     if host_start < host_end and ord(input[host_start]) == ord("["):
         mut close := -1
@@ -114,45 +126,63 @@ pub fn parse(input: String) -> URL:
                 close = i
                 break
             i += 1
-        if close > host_start:
-            r_host = input.substring(host_start + 1, close)
-            if close + 1 < host_end and ord(input[close + 1]) == ord(":"):
+        if close > host_start + 1:
+            if close + 1 == host_end:
+                r_host = input.substring(host_start + 1, close)
+            elif ord(input[close + 1]) == ord(":"):
+                r_host = input.substring(host_start + 1, close)
                 colon = close + 1
+            else:
+                invalid_authority = true
         else:
-            r_host = input.substring(host_start, host_end)
+            invalid_authority = true
     else:
         i = host_start
         while i < host_end:
-            if ord(input[i]) == ord(":"):
+            b := ord(input[i])
+            if b == ord(":"):
                 colon = i
                 break
-            i += 1
-        if colon >= 0:
-            r_host = input.substring(host_start, colon)
-        else:
-            r_host = input.substring(host_start, host_end)
-
-    if colon >= 0:
-        # parse port number. valid ports are 0-65535 and must consist solely of
-        # ASCII digits; empty, non-digit, or out-of-range ports leave port unset (-1).
-        mut port_val := 0
-        mut port_digits := 0
-        mut port_valid := true
-        i = colon + 1
-        while i < host_end:
-            b := ord(input[i])
-            if b >= ord("0") and b <= ord("9"):
-                port_digits += 1
-                if port_val > 65535:
-                    port_valid = false
-                else:
-                    port_val = port_val * 10 + (b - ord("0"))
-            else:
-                port_valid = false
+            if b == ord("[") or b == ord("]") or b <= 32 or b == 127:
+                invalid_authority = true
                 break
             i += 1
-        if port_valid and port_digits > 0 and port_val <= 65535:
-            r_port = port_val
+        if not invalid_authority:
+            if colon >= 0:
+                r_host = input.substring(host_start, colon)
+            else:
+                r_host = input.substring(host_start, host_end)
+
+    if not invalid_authority and colon >= 0:
+        # parse port number. valid ports are 0-65535 and must consist solely of
+        # ASCII digits. an empty port (`host:/path`) leaves port unset (-1) per
+        # RFC 3986; a non-empty invalid or out-of-range port invalidates the
+        # authority so callers do not silently fall back to a default port.
+        if colon + 1 < host_end:
+            mut port_val := 0
+            mut port_digits := 0
+            mut port_valid := true
+            i = colon + 1
+            while i < host_end:
+                b := ord(input[i])
+                if b >= ord("0") and b <= ord("9"):
+                    port_digits += 1
+                    if port_val > 65535:
+                        port_valid = false
+                    else:
+                        port_val = port_val * 10 + (b - ord("0"))
+                else:
+                    port_valid = false
+                    break
+                i += 1
+            if port_valid and port_digits > 0 and port_val <= 65535:
+                r_port = port_val
+            else:
+                invalid_authority = true
+    if invalid_authority:
+        r_userinfo = ""
+        r_host = ""
+        r_port = -1
     pos = host_end
 
     # path: up to ? # or end
@@ -216,8 +246,8 @@ pub fn path_len(input: String) -> Int:
             break
         i += 1
 
-    host_end := first_delim_index(input, pos, n, ord("/"), ord("?"), ord("#"))
-    if host_end >= n or input[host_end] != "/":
+    host_end := first_authority_delim_index(input, pos, n)
+    if host_end >= n or (input[host_end] != "/" and input[host_end] != "\\"):
         return 0
 
     path_end := first_delim_index(input, host_end, n, ord("?"), ord("#"), -1)
@@ -434,12 +464,37 @@ test "url parse handles userinfo, bracketed ipv6, and invalid ports":
     assert_eq(to_string(v6_auth), "http://bob:pw@[2001:db8::1]/status")
 
     bad_port := parse("http://example.com:80abc/path")
-    assert_eq(host(bad_port), "example.com")
+    assert_eq(host(bad_port), "")
     assert_eq(port(bad_port), -1)
+
+    too_big_port := parse("http://example.com:70000/path")
+    assert_eq(host(too_big_port), "")
+    assert_eq(port(too_big_port), -1)
+
+    double_port := parse("http://example.com:80:443/path")
+    assert_eq(host(double_port), "")
+    assert_eq(port(double_port), -1)
 
     empty_port := parse("http://example.com:/path")
     assert_eq(host(empty_port), "example.com")
     assert_eq(port(empty_port), -1)
+
+    # backslash stops authority so userinfo@host cannot be confused across `\`
+    bs_url := parse("https://evil.com\\@trusted.com/path")
+    assert_eq(host(bs_url), "evil.com")
+    assert_eq(userinfo(bs_url), "")
+
+    # trailing text after IPv6 `]` or unclosed `[` invalidates authority
+    v6_trail := parse("http://[::1]evil.com/path")
+    assert_eq(host(v6_trail), "")
+    assert_eq(port(v6_trail), -1)
+
+    v6_unclosed := parse("http://[::1/path")
+    assert_eq(host(v6_unclosed), "")
+    assert_eq(port(v6_unclosed), -1)
+
+    v6_empty := parse("http://[]/path")
+    assert_eq(host(v6_empty), "")
 
     rel_with_nested_url := parse("/redirect?next=https://evil.example/a")
     assert_eq(scheme(rel_with_nested_url), "")

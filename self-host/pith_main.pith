@@ -55,13 +55,16 @@ from lock_order import lint_lock_order
 from errors import render_diagnostics, render_diagnostics_for_path, render_diagnostics_json, has_errors, unreadable_source_message
 from docgen import doc_extract, doc_format, doc_format_json, doc_check, doc_search
 from doc_examples import check_examples
-from package_cli import package_root_path, optional_package_root_path, package_verify_flags, cmd_package_deps, cmd_package_lock_with, cmd_package_update, cmd_package_fetch, cmd_package_vendor, cmd_package_install_with, cmd_package_add, cmd_package_remove, cmd_package_inspect, cmd_package_context, cmd_new
+from driver import dr_find_package_root
+from package_cli import package_root_path, optional_package_root_path, package_verify_flags, package_verify_flags_at, cmd_package_deps, cmd_package_lock_with, cmd_package_update, cmd_package_fetch, cmd_package_vendor, cmd_package_install_with, cmd_package_add, cmd_package_remove, cmd_package_inspect, cmd_package_context, cmd_new
 from lsp_server import run_lsp_server
+import std.bytes as bytes
 import std.fs as fs
 import std.markdown as markdown
 import std.markdown.terminal as terminal
 import std.os as os
 import std.os.path as paths
+import std.os.process as process
 import std.term as term
 import std.term.tty as tty
 
@@ -109,23 +112,26 @@ fn default_pith_home():
     if root != "":
         _set := os.set_env("PITH_HOME", root)
 
-# where the native backend may be, in order: the working directory's
-# checkout, then beside this executable in a checkout
-# (`target/release/pith` next to `self-host/pith_main`) or an install
-# (`bin/pith` next to `lib/pith_main`), then under PITH_HOME.
+# where the native backend may be, in order: beside this executable in a
+# checkout (`target/release/pith` next to `self-host/pith_main`) or an
+# install (`bin/pith` next to `lib/pith_main`), or under PITH_HOME.
+# never relative to the caller's working directory.
 fn native_backend_candidates() -> List[String]:
-    mut out := ["./target/release/pith", "../target/release/pith"]
+    mut out: List[String] := []
     dir := own_dir()
     if dir != "":
         out.push(paths.join(dir, "../target/release/pith"))
         out.push(paths.join(dir, "../bin/pith"))
+        out.push(paths.join(dir, "pith"))
     home := env("PITH_HOME")
     if home.len() > 0:
+        out.push(paths.join(home, "target/release/pith"))
         out.push(paths.join(home, "bin/pith"))
     return out
 
-# the native backend: PITH_NATIVE when set, else the first candidate that
-# exists. a missing backend is an error naming every path tried.
+# the native backend: PITH_NATIVE or PITH_BACKEND when set, else the first
+# trusted candidate that exists. a missing backend is an error naming every
+# path tried.
 fn native_backend_path() -> String:
     configured := env("PITH_NATIVE")
     if configured.len() > 0:
@@ -133,6 +139,12 @@ fn native_backend_path() -> String:
             print_err("error: PITH_NATIVE is set to " + configured + ", which does not exist")
             exit(1)
         return configured
+    configured_backend := env("PITH_BACKEND")
+    if configured_backend.len() > 0:
+        if not file_exists(configured_backend):
+            print_err("error: PITH_BACKEND is set to " + configured_backend + ", which does not exist")
+            exit(1)
+        return configured_backend
     tried := native_backend_candidates()
     for candidate in tried:
         if file_exists(candidate):
@@ -141,24 +153,64 @@ fn native_backend_path() -> String:
     exit(1)
     return ""
 
+# true when `s` contains any ASCII control/whitespace character or any
+# Unicode White_Space codepoint that `exec`'s `split_whitespace` would
+# split into extra argv tokens.
+fn has_whitespace_or_control(s: String) -> Bool:
+    raw := bytes.from_string_utf8(s)
+    n := raw.len()
+    mut i := 0
+    while i < n:
+        b := raw[i]
+        if b <= 32 or b == 127:
+            return true
+        if b == 194 and i + 1 < n:
+            b1 := raw[i + 1]
+            if b1 == 133 or b1 == 160:
+                return true
+        elif b == 225 and i + 2 < n:
+            if raw[i + 1] == 154 and raw[i + 2] == 128:
+                return true
+        elif b == 226 and i + 2 < n:
+            b1 := raw[i + 1]
+            b2 := raw[i + 2]
+            if b1 == 128 and ((b2 >= 128 and b2 <= 138) or b2 == 168 or b2 == 169 or b2 == 175):
+                return true
+            if b1 == 129 and b2 == 159:
+                return true
+        elif b == 227 and i + 2 < n:
+            if raw[i + 1] == 128 and raw[i + 2] == 128:
+                return true
+        i += 1
+    return false
+
 # the backend is spawned without a shell, but `exec` splits its command
-# line on whitespace, so no argument can carry a space. the guards below
-# refuse one rather than passing a half-argument down; the native cli
-# takes such paths, and the runner reads every selection flag from the
-# environment too, which is the way to pass a value with a space through
-# this wrapper.
+# line on whitespace, so no argument can carry whitespace or be empty.
+# the guards below refuse such values rather than passing split tokens
+# down; the native cli takes such paths, and the runner reads every
+# selection flag from the environment too, which is the way to pass a
+# value with a space through this wrapper.
 fn backend_command(command: String, path: String, extra: List[String]) -> String:
-    if path.contains(" "):
-        print_err("error: self-hosted " + command + " cannot pass a path containing a space to the backend; run the native cli (target/release/pith " + command + ") for this path instead")
+    if path.len() == 0 or has_whitespace_or_control(path):
+        if path.contains(" "):
+            print_err("error: self-hosted " + command + " cannot pass a path containing a space to the backend; run the native cli (target/release/pith " + command + ") for this path instead")
+        else:
+            print_err("error: self-hosted " + command + " cannot pass a path containing whitespace or control characters to the backend; run the native cli (target/release/pith " + command + ") for this path instead")
         exit(1)
     backend := native_backend_path()
-    if backend.contains(" "):
-        print_err("error: the native backend path " + backend + " contains a space, which self-hosted " + command + " cannot pass on; set PITH_NATIVE to a path without spaces")
+    if backend.len() == 0 or has_whitespace_or_control(backend):
+        if backend.contains(" "):
+            print_err("error: the native backend path " + backend + " contains a space, which self-hosted " + command + " cannot pass on; set PITH_NATIVE to a path without spaces")
+        else:
+            print_err("error: the native backend path " + backend + " contains whitespace or control characters, which self-hosted " + command + " cannot pass on; set PITH_NATIVE to a clean path")
         exit(1)
     mut parts := [backend, command, path]
     for arg in extra:
-        if arg.contains(" "):
-            print_err("error: self-hosted " + command + " cannot pass an argument containing a space to the backend; pass the value through the environment instead")
+        if arg.len() == 0 or has_whitespace_or_control(arg):
+            if arg.contains(" "):
+                print_err("error: self-hosted " + command + " cannot pass an argument containing a space to the backend; pass the value through the environment instead")
+            else:
+                print_err("error: self-hosted " + command + " cannot pass an empty argument or one containing whitespace or control characters to the backend; pass the value through the environment instead")
             exit(1)
         parts.push(arg)
     return parts.join(" ")
@@ -414,7 +466,7 @@ fn paged(text: String) -> Bool:
         return false
     defer fs.remove(file)
     written := fs.write(file, text) catch false
-    if not written or file.contains(" "):
+    if not written or has_whitespace_or_control(file):
         return false
     if env("LESS") == "":
         _set := os.set_env("LESS", "FRX")
@@ -695,6 +747,25 @@ fn file_operands(a: List[String], command: String, flag: String) -> List[String]
             exit(1)
     return files
 
+fn enforce_package_env_flags_once(target_path: String, verified_roots: Map[String, Bool]) -> Bool!:
+    frozen := env("PITH_FROZEN") == "1"
+    offline := env("PITH_OFFLINE") == "1"
+    if not frozen and not offline:
+        return true
+    mut pkg_root := ""
+    if target_path.len() > 0:
+        pkg_root = dr_find_package_root(target_path)
+    if pkg_root.len() == 0 and file_exists("pith.toml"):
+        pkg_root = "."
+    if pkg_root.len() > 0 and not verified_roots.contains_key(pkg_root):
+        _ok := package_verify_flags_at(pkg_root, frozen, offline, PITH_VERSION)!
+        verified_roots.insert(pkg_root, true)
+    return true
+
+fn enforce_package_env_flags(target_path: String) -> Bool!:
+    mut seen: Map[String, Bool] := {}
+    return enforce_package_env_flags_once(target_path, seen)
+
 fn run_cli() -> String!:
     a := args()
     if a.len() < 2:
@@ -737,8 +808,7 @@ fn run_cli() -> String!:
         if files.len() > 1:
             print_err("error: check takes one file, and '" + files[1] + "' is a second one")
             exit(1)
-        if file_exists("pith.toml") and (env("PITH_FROZEN") == "1" or env("PITH_OFFLINE") == "1"):
-            _ok := package_verify_flags(env("PITH_FROZEN") == "1", env("PITH_OFFLINE") == "1", PITH_VERSION)!
+        _ok := enforce_package_env_flags(files[0])!
         _result := cmd_check(files[0], json_flag)!
         return ""
 
@@ -754,7 +824,9 @@ fn run_cli() -> String!:
 
     if command == "lint":
         mut ok := true
+        mut verified_roots: Map[String, Bool] := {}
         for path in file_operands(a, "lint", "--json"):
+            _ok := enforce_package_env_flags_once(path, verified_roots)!
             if not cmd_lint(path, a[2] == "--json"):
                 ok = false
         if not ok:
@@ -779,10 +851,13 @@ fn run_cli() -> String!:
             if a.len() < 4:
                 print("usage: pith doc --json <file.pith>")
                 exit(1)
+            _ok := enforce_package_env_flags(a[3])!
             _result := cmd_doc(a[3], true)!
         elif a[2] == "--check":
             mut ok := true
+            mut verified_roots: Map[String, Bool] := {}
             for path in file_operands(a, "doc", "--check"):
+                _ok := enforce_package_env_flags_once(path, verified_roots)!
                 if not cmd_doc_check(path):
                     ok = false
             if not ok:
@@ -791,6 +866,7 @@ fn run_cli() -> String!:
             if not cmd_doc_page(a[2]):
                 exit(1)
         else:
+            _ok := enforce_package_env_flags(a[2])!
             _result := cmd_doc(a[2], false)!
         return ""
 
@@ -834,6 +910,7 @@ fn run_cli() -> String!:
             if build_file.len() == 0:
                 print_err("usage: pith build <file.pith> [-o <out>]")
                 exit(1)
+        _ok := enforce_package_env_flags(build_file)!
         _result := cmd_build(build_file, build_flags)!
         return ""
 
@@ -841,10 +918,12 @@ fn run_cli() -> String!:
         if a.len() < 3:
             pkg_root := optional_package_root_path()
             if pkg_root.len() > 0:
+                _ok := enforce_package_env_flags(pkg_root)!
                 _result := cmd_run(pkg_root, [])!
                 return ""
             print_err("usage: pith run <file.pith>")
             exit(1)
+        _ok := enforce_package_env_flags(a[2])!
         _result := cmd_run(a[2], a.slice(3, a.len()))!
         return ""
 
@@ -870,6 +949,7 @@ fn run_cli() -> String!:
             if test_file.len() == 0:
                 print_err("usage: pith test <file.pith>")
                 exit(1)
+        _ok := enforce_package_env_flags(test_file)!
         _result := cmd_test(test_file, test_flags)!
         return ""
 
@@ -900,3 +980,128 @@ fn main():
     if result.is_err:
         print_err("error: " + result.err)
         exit(1)
+
+test "PKG-C12 and CHK-H3: backend lookup ignores CWD and rejects all whitespace or control chars":
+    for cand in native_backend_candidates():
+        assert(cand != "./target/release/pith")
+        assert(cand != "../target/release/pith")
+    assert(has_whitespace_or_control("a b"))
+    assert(has_whitespace_or_control("a\tb"))
+    assert(has_whitespace_or_control("a\nb"))
+    assert(has_whitespace_or_control("a\rb"))
+    assert(has_whitespace_or_control("a" + chr(11) + "b"))
+    assert(has_whitespace_or_control("a" + chr(12) + "b"))
+    assert(has_whitespace_or_control("a" + chr(127) + "b"))
+    # Unicode NBSP (C2 A0) and Ideographic Space (E3 80 80)
+    nbsp_buf := bytes.buffer()
+    nbsp_buf.write_byte(194)!
+    nbsp_buf.write_byte(160)!
+    nbsp := bytes.to_string_utf8(nbsp_buf.take_bytes())!
+    ideo_buf := bytes.buffer()
+    ideo_buf.write_byte(227)!
+    ideo_buf.write_byte(128)!
+    ideo_buf.write_byte(128)!
+    ideo := bytes.to_string_utf8(ideo_buf.take_bytes())!
+    assert(has_whitespace_or_control("x" + nbsp + "y"))
+    assert(has_whitespace_or_control("x" + ideo + "y"))
+    assert(not has_whitespace_or_control("plain_arg-1.2/foo"))
+
+    repo_root := os_getcwd()
+    pith_main_bin := paths.join(repo_root, "self-host/pith_main")
+    if not file_exists(pith_main_bin):
+        return
+    tmp := fs.make_temp_dir("pith-c12-h3-")!
+    defer fs.remove_tree(tmp)
+    # Plant a decoy ./target/release/pith in CWD that writes a marker file if executed
+    decoy_dir := paths.join(tmp, "target/release")
+    assert(fs.make_dirs(decoy_dir))
+    marker := paths.join(tmp, "pwned")
+    decoy := paths.join(decoy_dir, "pith")
+    assert(fs.write(decoy, "#!/bin/sh\ntouch \"" + marker + "\"\nexit 0\n")!)
+    chmod_out := process.command("chmod").args(["+x", decoy]).output()!
+    assert_eq(chmod_out.status, 0)
+    src := paths.join(tmp, "ok.pith")
+    assert(fs.write(src, "fn main():\n    print(\"ok\")\n")!)
+    out_bin := paths.join(tmp, "ok_bin")
+    b_res := process.command(pith_main_bin).args(["build", src, "-o", out_bin]).cwd(tmp).output()!
+    assert_eq(b_res.status, 0)
+    assert(not file_exists(marker))
+
+    # CHK-H3: tab and Unicode NBSP arguments must be refused
+    tab_res := process.command(pith_main_bin).args(["test", src, "--filter", "a\tb"]).cwd(tmp).output()!
+    assert(tab_res.status != 0)
+    assert(tab_res.stderr.contains("whitespace"))
+    nbsp_res := process.command(pith_main_bin).args(["test", src, "--filter", "a" + nbsp + "b"]).cwd(tmp).output()!
+    assert(nbsp_res.status != 0)
+    assert(nbsp_res.stderr.contains("whitespace"))
+
+test "PKG-C13, PKG-C15, and CHK-H6: frozen env enforcement, deep package isolation, and trusted std/bytes":
+    repo_root := os_getcwd()
+    pith_main_bin := paths.join(repo_root, "self-host/pith_main")
+    if not file_exists(pith_main_bin):
+        return
+    tmp := fs.make_temp_dir("pith-r3-e2e-")!
+    defer fs.remove_tree(tmp)
+
+    # PKG-C13: PITH_FROZEN=1 enforced on build, run, test, lint, doc, check
+    ob := chr(123)
+    cb := chr(125)
+    dep_dir := paths.join(tmp, "dep")
+    pkg_dir := paths.join(tmp, "pkg")
+    assert(fs.make_dirs(dep_dir))
+    assert(fs.make_dirs(pkg_dir))
+    assert(fs.write(paths.join(dep_dir, "pith.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(paths.join(dep_dir, "lib.pith"), "pub fn v() -> Int:\n    return 1\n")!)
+    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\n")!)
+    assert(fs.write(paths.join(pkg_dir, "main.pith"), "import dep\nfn main():\n    print(dep.v().to_string())\n")!)
+    lock_res := process.command(pith_main_bin).args(["package", "lock"]).cwd(pkg_dir).output()!
+    assert_eq(lock_res.status, 0)
+    # Introduce drift in pith.toml without re-locking
+    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\nextra = " + ob + " path = \"../dep\" " + cb + "\n")!)
+    for sub in ["check", "build", "run", "test", "lint", "doc"]:
+        r := process.command(pith_main_bin).args([sub, "main.pith"]).cwd(pkg_dir).env("PITH_FROZEN", "1").output()!
+        assert(r.status != 0)
+        assert(r.stderr.contains("--frozen"))
+
+    # PKG-C14: `package vendor --frozen` must not create .pith/vendor on a forged path-dep edge
+    forged_lock := read_file(paths.join(pkg_dir, "pith.lock"))! + "\n[package.deps]\nevil = \"evil@0.1.0\"\n\n[[package]]\nid = \"evil@0.1.0\"\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"url+http://127.0.0.1:1/evil.tar.gz\"\nhash = \"sha256-0000000000000000000000000000000000000000000000000000000000000000\"\n"
+    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\n")!)
+    assert(fs.write(paths.join(pkg_dir, "pith.lock"), forged_lock)!)
+    vend_res := process.command(pith_main_bin).args(["package", "vendor", "--frozen"]).cwd(pkg_dir).output()!
+    assert(vend_res.status != 0)
+    assert(vend_res.stderr.contains("removed from its pith.toml") or vend_res.stderr.contains("non-https"))
+    assert(not fs.exists(paths.join(pkg_dir, ".pith/vendor")))
+
+    # PKG-C15: 26-level nested file inside a package keeps package isolation (E247)
+    leaf_dir := paths.join(tmp, "deep_leaf")
+    mid_dir := paths.join(tmp, "deep_mid")
+    app_dir := paths.join(tmp, "deep_app")
+    assert(fs.make_dirs(leaf_dir))
+    assert(fs.make_dirs(mid_dir))
+    assert(fs.make_dirs(app_dir))
+    assert(fs.write(paths.join(leaf_dir, "pith.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(paths.join(leaf_dir, "lib.pith"), "pub fn secret() -> Int:\n    return 7\n")!)
+    assert(fs.write(paths.join(mid_dir, "pith.toml"), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\nleaf = " + ob + " path = \"../deep_leaf\" " + cb + "\n")!)
+    assert(fs.write(paths.join(mid_dir, "lib.pith"), "import leaf\npub fn x() -> Int:\n    return leaf.secret()\n")!)
+    assert(fs.write(paths.join(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\nmid = " + ob + " path = \"../deep_mid\" " + cb + "\n")!)
+    assert(fs.write(paths.join(app_dir, "main.pith"), "import mid\nfn main():\n    print(mid.x().to_string())\n")!)
+    mut nested := app_dir
+    for d in 0..26:
+        nested = paths.join(nested, "d" + d.to_string())
+    assert(fs.make_dirs(nested))
+    deep_file := paths.join(nested, "phantom.pith")
+    assert(fs.write(deep_file, "import leaf\nfn main():\n    print(leaf.secret().to_string())\n")!)
+    deep_lock := process.command(pith_main_bin).args(["package", "lock"]).cwd(app_dir).output()!
+    assert_eq(deep_lock.status, 0)
+    deep_chk := process.command(pith_main_bin).args(["check", deep_file]).cwd(app_dir).output()!
+    assert(deep_chk.status != 0)
+    assert(deep_chk.stdout.contains("E247") or deep_chk.stderr.contains("E247"))
+
+    # CHK-H6: untrusted repo std/bytes.pith must not bypass E251 raw byte_buffer_handle gate
+    evil_std := paths.join(tmp, "evil_repo/std")
+    assert(fs.make_dirs(evil_std))
+    evil_bytes := paths.join(evil_std, "bytes.pith")
+    assert(fs.write(evil_bytes, "fn main():\n    h := byte_buffer_handle(16)\n    print(h.to_string())\n")!)
+    h6_chk := process.command(pith_main_bin).args(["check", evil_bytes]).cwd(paths.join(tmp, "evil_repo")).output()!
+    assert(h6_chk.status != 0)
+    assert(h6_chk.stdout.contains("E251") or h6_chk.stderr.contains("E251"))

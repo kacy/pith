@@ -26,6 +26,23 @@ pub(crate) const PURE_CONCAT_CALLS: &[&str] = &[
     "pith_cstring_byte_at",
 ];
 
+/// Whether tokenized IR instruction `q` defines numeric register `reg`.
+fn inst_defines_reg(q: &[&str], reg: usize) -> bool {
+    match q.first().copied() {
+        None
+        | Some(
+            "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark" | "param"
+            | "loc",
+        ) => false,
+        Some(op) if op.starts_with(';') || op.starts_with('#') || op.starts_with("//") => false,
+        Some("rcall") => {
+            q.get(1).and_then(|t| t.parse::<usize>().ok()) == Some(reg)
+                || q.get(2).and_then(|t| t.parse::<usize>().ok()) == Some(reg)
+        }
+        _ => q.get(1).and_then(|t| t.parse::<usize>().ok()) == Some(reg),
+    }
+}
+
 /// Rewrite each chain of string concatenations in a function body into one
 /// `concatn dst count part...` instruction, or return `None` when the body has
 /// no chain. The emitter lowers `a + b + c + d` to a concat per `+`, each
@@ -143,7 +160,7 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
     }
 
     let extended: HashSet<usize> = prev.values().copied().collect();
-    let mut chains: Vec<(Vec<usize>, Vec<&str>)> = Vec::new();
+    let mut chains: Vec<(Vec<usize>, Vec<&str>, Vec<(usize, &str)>)> = Vec::new();
     for &last in prev.keys() {
         if extended.contains(&last) {
             continue; // not the end of its chain
@@ -157,21 +174,36 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
         members.reverse();
         let first = members[0];
         let mut parts: Vec<&str> = vec![parsed[first][2], parsed[first][3]];
+        let mut part_sources: Vec<(usize, &str)> =
+            vec![(first, parsed[first][2]), (first, parsed[first][3])];
         for &m in &members[1..] {
             parts.push(parsed[m][3]);
+            part_sources.push((m, parsed[m][3]));
         }
-        chains.push((members, parts));
+        // Refuse to fuse if any part register collected at `m < last` is
+        // redefined before `last` (moving its read to `last` would read the
+        // overwritten value).
+        let part_redefined = part_sources.iter().any(|&(m, tok)| {
+            m < last
+                && tok.parse::<usize>().ok().is_none_or(|reg| {
+                    (m + 1..last).any(|k| inst_defines_reg(&parsed[k], reg))
+                })
+        });
+        if part_redefined {
+            continue;
+        }
+        chains.push((members, parts, part_sources));
     }
     // a register that is a part of two chains would have its release moved
     // by one and needed by the other, so neither of those chains is fused.
     let mut chains_of_part: HashMap<&str, usize> = HashMap::new();
-    for (_, parts) in &chains {
+    for (_, parts, _) in &chains {
         let unique: HashSet<&str> = parts.iter().copied().collect();
         for part in unique {
             *chains_of_part.entry(part).or_insert(0) += 1;
         }
     }
-    chains.retain(|(_, parts)| parts.iter().all(|part| chains_of_part[part] == 1));
+    chains.retain(|(_, parts, _)| parts.iter().all(|part| chains_of_part[part] == 1));
     if chains.is_empty() {
         return None;
     }
@@ -179,7 +211,7 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
     let mut dropped = vec![false; parsed.len()];
     let mut replaced: HashMap<usize, String> = HashMap::new();
     let mut moved_after: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (members, parts) in &chains {
+    for (members, parts, part_sources) in &chains {
         let first = members[0];
         let last = members[members.len() - 1];
         for &m in &members[..members.len() - 1] {
@@ -190,14 +222,23 @@ pub(in crate::ir_consumer) fn fuse_concat_chains(
                 }
             }
         }
-        let part_regs: HashSet<usize> =
-            parts.iter().filter_map(|t| t.parse().ok()).collect();
+        let mut first_use_of_part: HashMap<usize, usize> = HashMap::new();
+        for &(m, tok) in part_sources {
+            if let Ok(r) = tok.parse::<usize>() {
+                first_use_of_part
+                    .entry(r)
+                    .and_modify(|prev_m| *prev_m = (*prev_m).min(m))
+                    .or_insert(m);
+            }
+        }
         let mut moved = Vec::new();
         for k in first + 1..last {
             if dropped[k] {
                 continue;
             }
-            if release_of(&parsed[k]).is_some_and(|r| part_regs.contains(&r)) {
+            if release_of(&parsed[k])
+                .is_some_and(|r| first_use_of_part.get(&r).is_some_and(|&m| k > m))
+            {
                 dropped[k] = true;
                 moved.push(k);
             }
@@ -460,18 +501,8 @@ pub(in crate::ir_consumer) fn fuse_int_parts(
         for (i, part) in parts.iter().enumerate() {
             let Some(&(made_at, number)) = made.get(part) else { continue };
             let Some(&[released_at]) = release_lines.get(part).map(Vec::as_slice) else { continue };
-            let number_redefined = (made_at + 1..j).any(|k| {
-                let q = &parsed[k];
-                match q.first().copied() {
-                    None
-                    | Some(
-                        "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark"
-                        | "param" | "loc",
-                    ) => false,
-                    Some("rcall") => q.get(1) == Some(&number) || q.get(2) == Some(&number),
-                    Some(op) if op.starts_with(';') => false,
-                    _ => q.get(1) == Some(&number),
-                }
+            let number_redefined = number.parse::<usize>().ok().is_none_or(|reg| {
+                (made_at + 1..j).any(|k| inst_defines_reg(&parsed[k], reg))
             });
             if made_at < j
                 && j < released_at

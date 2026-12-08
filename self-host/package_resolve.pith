@@ -546,6 +546,25 @@ pub fn pr_resolve_graph_seeded(root_dir: String, opts: ResolveOptions, tag_cache
 # --frozen Verification, Fetching & Atomic Vendoring
 # ---------------------------------------------------------------
 
+fn pr_is_full_hex_rev(rev: String) -> Bool:
+    if rev.len() != 40 and rev.len() != 64:
+        return false
+    hex_chars := "0123456789abcdefABCDEF"
+    for ch in rev:
+        if not hex_chars.contains(ch):
+            return false
+    return true
+
+fn pr_verify_pkg_version(pkg: LockedPackage, pdir: String, dep_m: PackageManifest) -> Bool!:
+    has_manifest := file_exists(pm_join_path(pdir, "pith.toml"))
+    if has_manifest and dep_m.meta.version.len() > 0:
+        if pkg.version != dep_m.meta.version:
+            fail "--frozen: locked version '" + pkg.version + "' for '" + pkg.id + "' does not match manifest version '" + dep_m.meta.version + "'"
+    elif pkg.source_kind != "git" or pkg.git_ref.len() > 0:
+        if pkg.version != "0.0.0":
+            fail "--frozen: locked version '" + pkg.version + "' for '" + pkg.id + "' does not match manifest version '0.0.0'"
+    return true
+
 fn pr_verify_dep_against_locked(dep_alias: String, spec: DependencySpec, base_dir: String, root_abs: String, locked: LockedPackage) -> Bool!:
     kind := pm_dep_source_kind(spec)
     if locked.source_kind != kind:
@@ -557,22 +576,35 @@ fn pr_verify_dep_against_locked(dep_alias: String, spec: DependencySpec, base_di
     elif kind == "git":
         if locked.source != spec.git or locked.subdir != spec.subdir:
             fail "--frozen: git dependency '" + dep_alias + "' source or subdir changed"
-        if spec.rev.len() > 0 and not locked.rev.starts_with(spec.rev):
-            fail "--frozen: git dependency '" + dep_alias + "' rev changed"
-        if spec.branch.len() > 0 and locked.git_ref != "branch:" + spec.branch:
-            fail "--frozen: git dependency '" + dep_alias + "' branch changed (lock has '" + locked.git_ref + "', manifest has 'branch:" + spec.branch + "')"
-        if spec.tag.len() > 0:
+        if not pr_is_full_hex_rev(locked.rev):
+            fail "--frozen: git dependency '" + dep_alias + "' has invalid locked commit rev '" + locked.rev + "'"
+        if spec.rev.len() > 0:
+            if not locked.rev.to_lower().starts_with(spec.rev.to_lower()):
+                fail "--frozen: git dependency '" + dep_alias + "' rev changed"
+            if locked.git_ref.len() > 0:
+                fail "--frozen: git dependency '" + dep_alias + "' selector changed (lock has '" + locked.git_ref + "', manifest pins rev)"
+        elif spec.branch.len() > 0:
+            if locked.git_ref != "branch:" + spec.branch:
+                fail "--frozen: git dependency '" + dep_alias + "' branch changed (lock has '" + locked.git_ref + "', manifest has 'branch:" + spec.branch + "')"
+        elif spec.tag.len() > 0:
             sv := parse_semver(spec.tag)
             if not sv.is_err:
                 if locked.version != format_semver(sv.ok):
                     fail "--frozen: git dependency '" + dep_alias + "' tag changed (lock has " + locked.version + ", manifest has " + spec.tag + ")"
+                if locked.git_ref.len() > 0 and locked.git_ref != "tag:" + spec.tag:
+                    fail "--frozen: git dependency '" + dep_alias + "' selector changed (lock has '" + locked.git_ref + "', manifest has tag '" + spec.tag + "')"
             elif locked.git_ref != "tag:" + spec.tag:
                 fail "--frozen: git dependency '" + dep_alias + "' tag changed (lock has '" + locked.git_ref + "', manifest has 'tag:" + spec.tag + "')"
-        if spec.version.len() > 0:
+        elif spec.version.len() > 0:
+            if locked.git_ref.len() > 0:
+                fail "--frozen: git dependency '" + dep_alias + "' selector changed (lock has '" + locked.git_ref + "', manifest specifies version '" + spec.version + "')"
             lv := parse_semver(locked.version) catch:
                 fail "--frozen: locked version '" + locked.version + "' for '" + dep_alias + "' is not valid semver"
             if not satisfies_range(lv, spec.version)!:
                 fail "--frozen: locked version " + locked.version + " for '" + dep_alias + "' does not satisfy " + spec.version
+        else:
+            if locked.git_ref != "HEAD":
+                fail "--frozen: git dependency '" + dep_alias + "' ref changed (lock has '" + locked.git_ref + "', manifest has default HEAD)"
         if spec.hash.len() > 0 and locked.hash.to_lower() != spec.hash.to_lower():
             fail "--frozen: git dependency '" + dep_alias + "' hash in pith.toml differs from pith.lock"
     elif kind == "url":
@@ -608,9 +640,10 @@ fn pr_reachable_package_ids(lock: Lockfile, pkg_by_id: Map[String, LockedPackage
 # Compute the set of locked package IDs that are permitted to use local or
 # loopback sources: direct dependencies of the root package, targets of root
 # `[overrides]` on reachable packages, and transitive dependencies reachable
-# solely through local `path` packages. Remote (`git`/`url`) packages never
-# grant local trust to their transitive dependencies.
-fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], lock: Lockfile, pkg_by_id: Map[String, LockedPackage], reachable: Map[String, Bool]) -> Map[String, Bool]:
+# solely through local `path` packages whose actual on-disk `pith.toml`
+# manifests declare and match those edges. Remote (`git`/`url`) packages and
+# forged lockfile edges never grant local trust.
+fn pr_compute_verified_local_trusted_ids(norm_root: String, root_abs: String, overrides_by_name: Map[String, DependencySpec], lock: Lockfile, pkg_by_id: Map[String, LockedPackage], reachable: Map[String, Bool]) -> Map[String, Bool]:
     mut trusted: Map[String, Bool] := {}
     mut queue: List[String] := []
     for dep_alias in lock.root_deps.keys():
@@ -635,12 +668,48 @@ fn pr_compute_local_trusted_ids(overrides_by_name: Map[String, DependencySpec], 
             continue
         cur_pkg := pkg_by_id[cur_id]
         if cur_pkg.source_kind == "path":
-            for dep_alias in cur_pkg.deps.keys():
-                tid := cur_pkg.deps[dep_alias]
-                if not trusted.contains_key(tid):
+            pdir := pm_resolve_locked_package_dir(norm_root, cur_pkg)
+            if pdir.len() == 0 or not fs.is_dir(pdir):
+                continue
+            dep_m_res := pr_read_pkg_meta(pdir, cur_pkg.name)
+            if dep_m_res.is_err:
+                continue
+            for d in dep_m_res.ok.deps:
+                if not cur_pkg.deps.contains_key(d.name):
+                    continue
+                tid := cur_pkg.deps[d.name]
+                if not pkg_by_id.contains_key(tid):
+                    continue
+                applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
+                chk := pr_verify_dep_against_locked(d.name, applied.0, applied.1, root_abs, pkg_by_id[tid])
+                if not chk.is_err and not trusted.contains_key(tid):
                     trusted.insert(tid, true)
                     queue.push(tid)
     return trusted
+
+fn pr_verify_pkg_manifest_against_lock(norm_root: String, root_abs: String, pkg: LockedPackage, pdir: String, pkg_by_id: Map[String, LockedPackage], overrides_by_name: Map[String, DependencySpec], pith_version: String) -> Bool!:
+    dep_m := pr_read_pkg_meta(pdir, pkg.name)!
+    pr_check_pith_requirement(dep_m.meta, pkg.id, pith_version)!
+    pr_verify_pkg_version(pkg, pdir, dep_m)!
+    mut dep_declared: Map[String, Bool] := {}
+    for d in dep_m.deps:
+        pm_validate_dep_spec(d)!
+        dep_declared.insert(d.name, true)
+        applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
+        spec := applied.0
+        is_override := applied.2
+        if pkg.source_kind != "path" and not is_override and pm_dep_source_kind(spec) == "path":
+            fail "--frozen: remote package '" + pkg.id + "' cannot declare local path dependency '" + spec.name + "'"
+        if not pkg.deps.contains_key(d.name):
+            fail "--frozen: transitive dependency '" + d.name + "' of '" + pkg.id + "' is missing from pith.lock"
+        tid := pkg.deps[d.name]
+        if not pkg_by_id.contains_key(tid):
+            fail "--frozen: transitive dependency '" + tid + "' of '" + pkg.id + "' is missing from pith.lock"
+        pr_verify_dep_against_locked(d.name, spec, applied.1, root_abs, pkg_by_id[tid])!
+    for locked_edge in pkg.deps.keys():
+        if not dep_declared.contains_key(locked_edge):
+            fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
+    return true
 
 fn pr_verify_locked_trust_boundary(pkg: LockedPackage, allow_local: Bool) -> Bool!:
     if allow_local:
@@ -706,7 +775,7 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
     for pkg in lock.packages:
         if not reachable.contains_key(pkg.id):
             fail "--frozen: unreachable orphan package '" + pkg.id + "' in pith.lock"
-    local_trusted := pr_compute_local_trusted_ids(overrides_by_name, lock, pkg_by_id, reachable)
+    local_trusted := pr_compute_verified_local_trusted_ids(norm_root, root_abs, overrides_by_name, lock, pkg_by_id, reachable)
     for pkg in lock.packages:
         pr_verify_locked_trust_boundary(pkg, local_trusted.contains_key(pkg.id))!
         pkg_dir := pm_resolve_locked_package_dir(norm_root, pkg)
@@ -718,6 +787,10 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
                 ov := overrides_by_name[dep_alias]
                 if pkg_dir.len() == 0 or ov.path.len() == 0 or pm_abs_path(pkg_dir) != pm_abs_path(pm_join_path(norm_root, ov.path)):
                     pr_verify_dep_against_locked(dep_alias, ov, norm_root, root_abs, pkg_by_id[target_id])!
+        if pkg.source_kind == "path":
+            if pkg_dir.len() == 0 or not fs.is_dir(pkg_dir):
+                fail "--frozen: path dependency '" + pkg.id + "' not found at '" + pkg.source + "'"
+            pr_verify_pkg_manifest_against_lock(norm_root, root_abs, pkg, pkg_dir, pkg_by_id, overrides_by_name, pith_version)!
     return lock
 
 ## Verify that `pith.lock` matches `pith.toml` (including `[overrides]` and
@@ -745,24 +818,7 @@ pub fn pr_verify_frozen(root_dir: String, offline: Bool, pith_version: String) -
             fail "--frozen: locked package '" + pkg.id + "' is not fetched; run 'pith package fetch --frozen'"
         if pkg.source_kind != "path":
             pf_verify_dirhash(pdir, pkg.hash, pkg.id)!
-        dep_m := pr_read_pkg_meta(pdir, pkg.name)!
-        pr_check_pith_requirement(dep_m.meta, pkg.id, pith_version)!
-        # Verify EVERY package's manifest (path, git, and url) matches its locked transitive edges
-        mut dep_declared: Map[String, Bool] := {}
-        for d in dep_m.deps:
-            pm_validate_dep_spec(d)!
-            dep_declared.insert(d.name, true)
-            applied := pr_apply_override(d, pdir, norm_root, overrides_by_name)
-            spec := applied.0
-            is_override := applied.2
-            if pkg.source_kind != "path" and not is_override and pm_dep_source_kind(spec) == "path":
-                fail "--frozen: remote package '" + pkg.id + "' cannot declare local path dependency '" + spec.name + "'"
-            if not pkg.deps.contains_key(d.name):
-                fail "--frozen: transitive dependency '" + d.name + "' of '" + pkg.id + "' is missing from pith.lock"
-            pr_verify_dep_against_locked(d.name, spec, applied.1, root_abs, pkg_by_id[pkg.deps[d.name]])!
-        for locked_edge in pkg.deps.keys():
-            if not dep_declared.contains_key(locked_edge):
-                fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
+        pr_verify_pkg_manifest_against_lock(norm_root, root_abs, pkg, pdir, pkg_by_id, overrides_by_name, pith_version)!
     return true
 
 ## Download and hash-verify every remote package listed in `pith.lock`.
@@ -828,7 +884,7 @@ pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
         if all_match:
             verified_overrides.insert(ov_name, ov)
     trust_lock := Lockfile(lock.lock_version, verified_root_deps, lock.packages)
-    local_trusted := pr_compute_local_trusted_ids(verified_overrides, trust_lock, pkg_by_id, reachable)
+    local_trusted := pr_compute_verified_local_trusted_ids(norm_root, root_abs, verified_overrides, trust_lock, pkg_by_id, reachable)
     mut count := 0
     for pkg in lock.packages:
         allow_local := local_trusted.contains_key(pkg.id)
@@ -959,3 +1015,95 @@ test "MVS resolves transitive git version ranges and picks minimum compatible ta
     assert(pr_verify_frozen(app_dir, true, "0.2.17")!)
     assert_eq(pr_vendor_locked(app_dir, true)!, 2)
     assert(fs.is_dir(pm_vendor_dir_for_id(app_dir, "leaf@1.2.0")))
+
+test "PKG-C14: forged transitive edges under path deps are rejected before fetch or vendor":
+    tmp := fs.make_temp_dir("pith-pkg-c14-")!
+    defer fs.remove_tree(tmp)
+    prev_cache := env("PITH_CACHE_DIR")
+    _set := os.set_env("PITH_CACHE_DIR", pm_join_path(tmp, "cache"))
+    defer os.set_env("PITH_CACHE_DIR", prev_cache)
+
+    local_a := pm_join_path(tmp, "local_a")
+    app_dir := pm_join_path(tmp, "app")
+    assert(fs.make_dirs(local_a))
+    assert(fs.make_dirs(app_dir))
+    assert(fs.write(pm_join_path(local_a, "pith.toml"), "[package]\nname = \"local_a\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(pm_join_path(local_a, "lib.pith"), "pub fn v() -> Int:\n    return 1\n")!)
+    ob := chr(123)
+    cb := chr(125)
+    assert(fs.write(pm_join_path(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\nlocal_a = " + ob + " path = \"../local_a\" " + cb + "\n")!)
+    assert(fs.write(pm_join_path(app_dir, "lib.pith"), "import local_a\n")!)
+
+    good_lock := pr_resolve_graph(app_dir, ResolveOptions(false, false, [], "0.2.17"))!
+    good_text := pm_format_lockfile(good_lock)
+    fake_hash := "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+
+    # Case 1: forged http://127.0.0.1 edge under local_a must fail frozen manifest
+    # verification AND must NOT receive allow_local in pr_fetch_locked
+    forged_http := good_text + "\n[package.deps]\nevil = \"evil@0.1.0\"\n\n[[package]]\nid = \"evil@0.1.0\"\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"url+http://127.0.0.1:1/evil.tar.gz\"\nhash = \"" + fake_hash + "\"\n"
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), forged_http)!)
+    res_manifest := pr_verify_frozen_manifest(app_dir, "0.2.17")
+    assert(res_manifest.is_err)
+    assert(res_manifest.err.contains("removed from its pith.toml") or res_manifest.err.contains("non-https"))
+    res_fetch := pr_fetch_locked(app_dir, false)
+    assert(res_fetch.is_err)
+    assert(res_fetch.err.contains("non-https"))
+
+    # Case 2: forged https:// edge under local_a must fail pr_verify_frozen_manifest before any fetch
+    forged_https := good_text + "\n[package.deps]\nevil = \"evil@0.1.0\"\n\n[[package]]\nid = \"evil@0.1.0\"\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"url+https://invalid.invalid/evil.tar.gz\"\nhash = \"" + fake_hash + "\"\n"
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), forged_https)!)
+    res_https := pr_verify_frozen_manifest(app_dir, "0.2.17")
+    assert(res_https.is_err)
+    assert(res_https.err.contains("removed from its pith.toml"))
+
+test "CHK-H4: frozen verification rejects short git rev, wrong HEAD ref, and spoofed version":
+    tmp := fs.make_temp_dir("pith-chk-h4-")!
+    defer fs.remove_tree(tmp)
+    prev_cache := env("PITH_CACHE_DIR")
+    _set := os.set_env("PITH_CACHE_DIR", pm_join_path(tmp, "cache"))
+    defer os.set_env("PITH_CACHE_DIR", prev_cache)
+
+    repo := pm_join_path(tmp, "repo")
+    app_dir := pm_join_path(tmp, "app")
+    assert(fs.make_dirs(repo))
+    assert(fs.make_dirs(app_dir))
+    pr_test_git(repo, ["init", "-q", "-b", "main"])
+    assert(fs.write(pm_join_path(repo, "pith.toml"), "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nroot = \"lib.pith\"\n")!)
+    assert(fs.write(pm_join_path(repo, "lib.pith"), "pub fn v() -> Int:\n    return 1\n")!)
+    pr_test_git(repo, ["add", "."])
+    pr_test_git(repo, ["commit", "-q", "-m", "v1"])
+
+    ob := chr(123)
+    cb := chr(125)
+    assert(fs.write(pm_join_path(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\ndep = " + ob + " git = \"" + repo + "\" " + cb + "\n")!)
+    assert(fs.write(pm_join_path(app_dir, "lib.pith"), "import dep\n")!)
+
+    lock := pr_resolve_graph(app_dir, ResolveOptions(false, false, [], "0.2.17"))!
+    good_text := pm_format_lockfile(lock)
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), good_text)!)
+    assert(pr_verify_frozen(app_dir, true, "0.2.17")!)
+
+    # 1. Tamper ref from HEAD to branch:evil
+    bad_ref := good_text.replace("ref = \"HEAD\"", "ref = \"branch:evil\"")
+    assert(bad_ref != good_text)
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), bad_ref)!)
+    r_ref := pr_verify_frozen(app_dir, true, "0.2.17")
+    assert(r_ref.is_err)
+    assert(r_ref.err.contains("default HEAD"))
+
+    # 2. Tamper rev to a short/invalid rev
+    rev_val := lock.packages[0].rev
+    bad_rev := good_text.replace("rev = \"" + rev_val + "\"", "rev = \"abc1234\"")
+    assert(bad_rev != good_text)
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), bad_rev)!)
+    r_rev := pr_verify_frozen(app_dir, true, "0.2.17")
+    assert(r_rev.is_err)
+    assert(r_rev.err.contains("invalid locked commit rev"))
+
+    # 3. Tamper version from 1.0.0 to 2.0.0
+    bad_ver := good_text.replace("version = \"1.0.0\"", "version = \"2.0.0\"")
+    assert(bad_ver != good_text)
+    assert(fs.write(pm_join_path(app_dir, "pith.lock"), bad_ver)!)
+    r_ver := pr_verify_frozen(app_dir, true, "0.2.17")
+    assert(r_ver.is_err)
+    assert(r_ver.err.contains("does not match manifest version"))

@@ -291,6 +291,12 @@ fn read_ip_address(data: Bytes, value: DerValue) -> String!:
     body := value_bytes(data, value)
     if body.len() == 4:
         return "{body[0]}.{body[1]}.{body[2]}.{body[3]}"
+    if body.len() == 16:
+        hex := encoding.to_hex(body)
+        mut groups: List[String] := []
+        for i in 0..8:
+            groups.push(hex.substring(i * 4, i * 4 + 4))
+        return groups.join(":")
     return encoding.to_hex(body)
 
 fn parse_san(data: Bytes, extn_value: DerValue, dns_names: List[String], ip_addresses: List[String]) -> Bool!:
@@ -554,9 +560,15 @@ fn parse_tbs(data: Bytes, tbs: DerValue, outer_sig_alg_der: Bytes, signature_val
     mut digital_signature := false
     mut has_path_len := false
     mut path_len := 0
+    mut seen_extensions := false
     while pos < tbs.value_end:
         child := read_value_in(data, pos, tbs.value_end)!
         if child.tag == TAG_EXTENSIONS:
+            if version < 3:
+                fail "extensions are only permitted in v3 certificates"
+            if seen_extensions:
+                fail "duplicate extensions block in tbs certificate"
+            seen_extensions = true
             parsed := parse_extensions(data, child, dns_names, ip_addresses, eku_oids, permitted_dns, excluded_dns, permitted_ip, excluded_ip)!
             is_ca = parsed.is_ca
             has_eku = parsed.has_eku
@@ -565,7 +577,7 @@ fn parse_tbs(data: Bytes, tbs: DerValue, outer_sig_alg_der: Bytes, signature_val
             digital_signature = parsed.digital_signature
             has_path_len = parsed.has_path_len
             path_len = parsed.path_len
-        elif not skip_optional_tbs_field(child.tag):
+        elif seen_extensions or not skip_optional_tbs_field(child.tag):
             fail "unexpected tbs certificate field"
         pos = child.next
 
@@ -645,9 +657,10 @@ pub fn matches_hostname(cert: Certificate, host: String) -> Bool:
             if ip.to_lower() == target:
                 return true
         return false
+    target_dns := normalize_dns_label(target)
     for name in cert.dns_names:
-        pattern := name.to_lower()
-        if pattern == target or wildcard_matches(pattern, target):
+        pattern := normalize_dns_label(name)
+        if pattern == target_dns or wildcard_matches(pattern, target_dns):
             return true
     # deliberately NO Common Name fallback. RFC 9525 (and every modern TLS
     # client since ~2017) matches a hostname only against subjectAltName; a
@@ -691,12 +704,24 @@ fn leaf_permits_server_auth(cert: Certificate) -> Bool:
 fn leaf_permits_client_auth(cert: Certificate) -> Bool:
     return cert_permits_eku(cert, OID_CLIENT_AUTH)
 
+fn normalize_dns_label(text: String) -> String:
+    s := text.to_lower()
+    if s.len() > 1 and s.ends_with(".") and not s.ends_with(".."):
+        return s.substring(0, s.len() - 1)
+    return s
+
+fn strip_all_trailing_dots(text: String) -> String:
+    mut s := text.to_lower()
+    while s.len() > 1 and s.ends_with("."):
+        s = s.substring(0, s.len() - 1)
+    return s
+
 # rfc 5280 dnsname constraint match: a constraint of "example.com" matches
 # "example.com" and any subdomain; a leading-dot constraint (".example.com")
 # matches subdomains only. an empty constraint matches everything.
 fn dns_constraint_matches(constraint: String, name: String) -> Bool:
-    c := constraint.to_lower()
-    n := name.to_lower()
+    c := normalize_dns_label(constraint)
+    n := normalize_dns_label(name)
     if c == "":
         return true
     if c.starts_with("."):
@@ -706,10 +731,10 @@ fn dns_constraint_matches(constraint: String, name: String) -> Bool:
     return n.ends_with("." + c)
 
 fn dns_excluded_matches(constraint: String, name: String) -> Bool:
-    if dns_constraint_matches(constraint, name):
+    c := strip_all_trailing_dots(constraint)
+    n := strip_all_trailing_dots(name)
+    if dns_constraint_matches(c, n):
         return true
-    c := constraint.to_lower()
-    n := name.to_lower()
     # a wildcard SAN like `*.example.com` covers `secret.example.com`; reject it
     # if the excluded constraint falls within the wildcard's covered label.
     if n.starts_with("*."):
@@ -837,18 +862,14 @@ fn parse_ipv6_bytes(raw: String) -> Bytes:
     return out.bytes()
 
 # parse an ip san or host string back to its raw bytes: a dotted-quad to 4
-# bytes, colon-hex ipv6 (with optional brackets and :: compression) to 16
-# bytes, or the 32-char hex form read_ip_address emits for ipv6 to 16 bytes.
-# returns empty on anything it cannot parse.
+# bytes, or colon-hex ipv6 (with optional brackets and :: compression) to 16
+# bytes. returns empty on anything it cannot parse (including plain 32-char hex
+# hostnames without `:`).
 fn ip_string_to_bytes(text: String) -> Bytes:
     if text.contains(":"):
         return parse_ipv6_bytes(text)
     if text.contains("."):
         return parse_ipv4_bytes(text)
-    if text.len() == 32:
-        decoded := encoding.from_hex(text)
-        if decoded.is_ok and decoded.ok.len() == 16:
-            return decoded.ok
     return bytes.empty()
 
 # whether an ip address falls inside a name-constraint subtree base, which is
@@ -999,9 +1020,13 @@ fn verify_signature_for_algorithm(cert: Certificate, issuer: Certificate) -> Boo
         return signature.verify_rsa_pkcs1_sha256(issuer.subject_public_key, cert.tbs_der, cert.signature)
     if cert.signature_algorithm == "1.2.840.113549.1.1.12":
         return signature.verify_rsa_pkcs1_sha384(issuer.subject_public_key, cert.tbs_der, cert.signature)
+    if cert.signature_algorithm == "1.2.840.113549.1.1.13":
+        return signature.verify_rsa_pkcs1_sha512(issuer.subject_public_key, cert.tbs_der, cert.signature)
     if cert.signature_algorithm == "1.2.840.10045.4.3.2":
         return signature.verify_ecdsa_p256_sha256_asn1(issuer.subject_public_key, cert.tbs_der, cert.signature)
     if cert.signature_algorithm == "1.2.840.10045.4.3.3":
+        if issuer.subject_public_key.len() == 65:
+            return signature.verify_ecdsa_p256_sha384_asn1(issuer.subject_public_key, cert.tbs_der, cert.signature)
         return signature.verify_ecdsa_p384_sha384_asn1(issuer.subject_public_key, cert.tbs_der, cert.signature)
     if cert.signature_algorithm == "1.3.101.112":
         return signature.verify_ed25519(issuer.subject_public_key, cert.tbs_der, cert.signature)
@@ -1501,15 +1526,24 @@ test "x509 wildcard excluded constraints and ipv6 san matching work":
     assert(dns_excluded_matches("secret.example.com", "*.example.com"))
     assert(dns_excluded_matches(".example.com", "*.example.com"))
     assert(dns_excluded_matches("example.com", "*.example.com"))
+    assert(dns_excluded_matches("secret.example.com", "secret.example.com."))
+    assert(dns_excluded_matches("secret.example.com", "secret.example.com.."))
+    assert(dns_excluded_matches("example.com", "sub.example.com."))
+    assert(dns_excluded_matches("secret.example.com", "*.example.com."))
+    assert(dns_excluded_matches("secret.example.com.", "*.example.com"))
     assert(not dns_excluded_matches("secret.example.com", "*.other.example.com"))
     assert(not dns_excluded_matches("other.net", "*.example.com"))
-    # canonical ipv6 byte parsing matches compressed, bracketed, ipv4-mapped, and 32-char hex
+    # canonical ipv6 byte parsing matches compressed, bracketed, ipv4-mapped, and full colon-hex
     loopback := ip_string_to_bytes("::1")
     assert_eq(loopback.len(), 16)
     assert(bytes.eq(loopback, ip_string_to_bytes("[::1]")))
-    assert(bytes.eq(loopback, ip_string_to_bytes("00000000000000000000000000000001")))
+    assert(bytes.eq(loopback, ip_string_to_bytes("0000:0000:0000:0000:0000:0000:0000:0001")))
     assert(bytes.eq(ip_string_to_bytes("2001:db8::1"), ip_string_to_bytes("2001:0db8:0000:0000:0000:0000:0000:0001")))
-    assert(bytes.eq(ip_string_to_bytes("::ffff:127.0.0.1"), ip_string_to_bytes("00000000000000000000ffff7f000001")))
+    assert(bytes.eq(ip_string_to_bytes("::ffff:127.0.0.1"), ip_string_to_bytes("0000:0000:0000:0000:0000:ffff:7f00:0001")))
+    # plain 32-char hex strings without colons are hostnames, never IPv6 addresses
+    assert_eq(ip_string_to_bytes("00000000000000000000000000000001").len(), 0)
+    assert_eq(ip_string_to_bytes("deadbeefdeadbeefdeadbeefdeadbeef").len(), 0)
+    assert_eq(read_ip_address(loopback, DerValue(TAG_IP_ADDRESS, 0, 0, loopback.len(), loopback.len(), false))!, "0000:0000:0000:0000:0000:0000:0000:0001")
     assert_eq(ip_string_to_bytes("not::an::ip").len(), 0)
     assert_eq(ip_string_to_bytes("127..0.0.1").len(), 0)
     assert_eq(ip_string_to_bytes(".127.0.0.1").len(), 0)
@@ -1517,6 +1551,14 @@ test "x509 wildcard excluded constraints and ipv6 san matching work":
     assert_eq(ip_string_to_bytes("0127.0.0.1").len(), 0)
     assert_eq(ip_string_to_bytes("1:::2").len(), 0)
     assert(not host_is_ip("127..0.0.1"))
+    # a 32-hex hostname matches a DNS SAN and does not match an IPv6 SAN
+    base := parse_pem(read_file("tests/live/fixtures/localhost.crt")!)!
+    hex_host := "00000000000000000000000000000001"
+    ipv6_only := Certificate(base.der, base.tbs_der, base.subject_public_key_info, base.subject_public_key, base.signature, base.version, base.serial_hex, base.signature_algorithm, base.public_key_algorithm, base.issuer_common_name, base.subject_common_name, base.not_before, base.not_after, [], ["0000:0000:0000:0000:0000:0000:0000:0001"], false, base.issuer_dn, base.subject_dn, false, [], [], [], false, false, false, false, 0, [], [])
+    assert(ipv6_only.matches_hostname("::1"))
+    assert(not ipv6_only.matches_hostname(hex_host))
+    dns_hex := Certificate(base.der, base.tbs_der, base.subject_public_key_info, base.subject_public_key, base.signature, base.version, base.serial_hex, base.signature_algorithm, base.public_key_algorithm, base.issuer_common_name, base.subject_common_name, base.not_before, base.not_after, [hex_host], [], false, base.issuer_dn, base.subject_dn, false, [], [], [], false, false, false, false, 0, [], [])
+    assert(dns_hex.matches_hostname(hex_host))
 
 test "x509 oid decoder rejects non-minimal 0x80, truncated 0x80, and 64-bit overflow":
     # non-minimal leading 0x80 subidentifier (06 03 2a 80 01)
@@ -1618,3 +1660,26 @@ test "x509 wildcard matching requires at least two suffix labels":
     assert(not wildcard_matches("*.com.", "bank.com."))
     assert(not wildcard_matches("*.*.example.com", "a.b.example.com"))
     assert(not wildcard_matches("a.*.example.com", "a.b.example.com"))
+
+test "x509 rejects extensions in v1/v2 certs and duplicate extensions blocks in tbs":
+    cert := parse_pem(read_file("tests/live/fixtures/localhost.crt")!)!
+    outer := expect_tag_in(cert.der, 0, cert.der.len(), TAG_SEQUENCE)!
+    tbs := expect_tag_in(cert.der, outer.value_start, outer.value_end, TAG_SEQUENCE)!
+    outer_alg := expect_tag_in(cert.der, tbs.next, outer.value_end, TAG_SEQUENCE)!
+    outer_alg_der := cert.der.slice(outer_alg.header_start, outer_alg.next)
+    # 1. Downgrade version byte from v3 (02) to v2 (01) in TBS while keeping [3] Extensions
+    ver_wrap := expect_tag_in(cert.der, tbs.value_start, tbs.value_end, 160)!
+    ver_int := expect_tag_in(cert.der, ver_wrap.value_start, ver_wrap.value_end, TAG_INTEGER)!
+    v2_buf := bytes.buffer_with_capacity(cert.der.len())
+    defer v2_buf.free()
+    for i in 0..cert.der.len():
+        if i == ver_int.value_start:
+            v2_buf.write_byte(1)!
+        else:
+            v2_buf.write_byte(cert.der[i])!
+    assert(parse_der(v2_buf.bytes()).is_err)
+    # 2. Append a duplicate empty [3] EXPLICIT Extensions (a3 02 30 00) to TBS body
+    extra := encoding.from_hex("a3023000")!
+    dup_body := cert.der.slice(tbs.value_start, tbs.value_end).concat(extra)
+    dup_tbs_val := DerValue(TAG_SEQUENCE, 0, 0, dup_body.len(), dup_body.len(), true)
+    assert(parse_tbs(dup_body, dup_tbs_val, outer_alg_der, cert.signature).is_err)

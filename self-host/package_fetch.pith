@@ -208,7 +208,7 @@ fn pf_parse_pax_header(payload: Bytes) -> PaxHeaderOverrides!:
         len_str := bytes.to_string_utf8(payload.slice(pos, sp))!
         rec_len := parse_int(len_str) catch:
             fail "invalid PAX record length"
-        if rec_len <= (sp - pos) + 1 or pos + rec_len > payload.len():
+        if rec_len <= (sp - pos) + 1 or rec_len > payload.len() - pos:
             fail "out-of-bounds PAX record length"
         mut rec_end := pos + rec_len
         if payload[rec_end - 1] == 10:
@@ -330,9 +330,9 @@ fn pf_parse_tar_entries(tar_bytes: Bytes) -> List[TarParsedEntry]!:
         if next_pax.size >= 0 and typeflag != ord("g") and typeflag != ord("x") and typeflag != ord("L"):
             size = next_pax.size
         content_start := offset + PF_TAR_BLOCK_SIZE
-        content_end := content_start + size
-        if size < 0 or content_end > tar_bytes.len():
+        if size < 0 or size > tar_bytes.len() - content_start:
             fail "tar archive truncated"
+        content_end := content_start + size
 
         # PAX global header (e.g. GitHub release tarballs & git archive)
         if typeflag == ord("g"):
@@ -653,7 +653,7 @@ fn pf_is_hex_sha(rev: String) -> Bool:
             return false
     return true
 
-fn pf_run_git(cwd_dir: String, argv: List[String], protocols: String) -> process.Output!:
+fn pf_build_git_command(cwd_dir: String, argv: List[String], protocols: String) -> process.Command:
     mut hardened: List[String] := [
         "-c", "core.symlinks=false",
         "-c", "core.hooksPath=/dev/null",
@@ -665,7 +665,37 @@ fn pf_run_git(cwd_dir: String, argv: List[String], protocols: String) -> process
     mut cmd := process.command("git").args(hardened).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("GIT_ALLOW_PROTOCOL", protocols)
     if cwd_dir.len() > 0:
         cmd = cmd.cwd(cwd_dir)
-    return cmd.output()
+    return cmd
+
+fn pf_run_git(cwd_dir: String, argv: List[String], protocols: String) -> process.Output!:
+    return pf_build_git_command(cwd_dir, argv, protocols).output()
+
+fn pf_run_git_archive_bounded(bare_dir: String, commit: String, protocols: String, max_bytes: Int, label: String) -> Bytes!:
+    proc := pf_build_git_command(bare_dir, ["archive", "--format=tar", commit], protocols).start()!
+    defer proc.close()
+    stdout := proc.stdout()
+    buf := bytes.buffer()
+    mut total := 0
+    while true:
+        remaining := max_bytes - total
+        chunk_cap := if remaining + 1 < 65536: remaining + 1 else: 65536
+        chunk := stdout.read_bytes(chunk_cap) catch:
+            _k := proc.kill()
+            _w := proc.wait()
+            fail "failed reading git archive for " + label
+        if chunk.len() == 0:
+            break
+        total += chunk.len()
+        if total > max_bytes:
+            _k := proc.kill()
+            _w := proc.wait()
+            fail "git archive for " + label + " exceeds maximum size (" + max_bytes.to_string() + " bytes)"
+        buf.write(chunk)!
+    err_text := proc.stderr().read(4096) catch ""
+    status := proc.wait()
+    if status != 0:
+        fail "git archive failed for " + label + " (" + commit + "): " + err_text.trim()
+    return buf.take_bytes()
 
 ## List all tags in a remote or local git repository (resolving annotated
 ## tags via their peeled `^{}` commit SHAs).
@@ -777,7 +807,6 @@ pub fn pf_fetch_git_commit(url: String, rev: String, expected_hash: String, subd
     defer fs.remove_tree(stage)
     bare_dir := pm_join_path(stage, "repo.git")
     extract_dir := pm_join_path(stage, "tree")
-    archive_file := pm_join_path(stage, "tree.tar")
     protos := pf_git_allowed_protocols(clean_url, allow_local_sources)
 
     init_out := pf_run_git("", ["init", "--bare", "-q", bare_dir], protos)!
@@ -806,16 +835,7 @@ pub fn pf_fetch_git_commit(url: String, rev: String, expected_hash: String, subd
     if verify_out.status != 0 or not actual_commit.starts_with(rev.to_lower()):
         fail "git fetch resolved commit '" + actual_commit + "', expected '" + rev + "'"
 
-    arch_out := pf_run_git(bare_dir, ["archive", "--format=tar", "--output=" + archive_file, actual_commit], protos)!
-    if arch_out.status != 0:
-        fail "git archive failed for " + clean_url + " (" + actual_commit + "): " + arch_out.stderr.trim()
-
-    arch_size := fs_file_size(archive_file)
-    if arch_size < 0 or arch_size > PF_MAX_DECOMPRESSED_BYTES:
-        fail "git archive for " + clean_url + " exceeds maximum size (" + PF_MAX_DECOMPRESSED_BYTES.to_string() + " bytes)"
-
-    tar_bytes := fs.read_bytes(archive_file) catch:
-        fail "failed reading git archive for " + clean_url
+    tar_bytes := pf_run_git_archive_bounded(bare_dir, actual_commit, protos, PF_MAX_DECOMPRESSED_BYTES, clean_url)!
     extracted := pf_extract_tar_safe(tar_bytes, extract_dir, false)
     if extracted.is_err:
         fail "unsafe or invalid git tree in " + clean_url + "@" + actual_commit + ": " + extracted.err
@@ -891,3 +911,41 @@ test "pax header parser handles multibyte utf-8 paths on raw byte lengths":
     rec := bytes.from_string_utf8("23 path=pkg/café.pith\n")
     fields := pf_parse_pax_header(rec)!
     assert_eq(fields.path, "pkg/café.pith")
+
+test "pax header parser rejects i64 max overflow record length":
+    # First valid 6-byte record advances pos to 6, so pos + 9223372036854775807
+    # would wrap negative if checked with `pos + rec_len > payload.len()`.
+    bad := bytes.from_string_utf8("6 a=b\n9223372036854775807 x=y\n")
+    assert(pf_parse_pax_header(bad).is_err)
+
+test "bounded git archive streaming rejects oversized archives and accepts small ones":
+    root := fs.make_temp_dir("pith-git-arch-cap-")!
+    defer fs.remove_tree(root)
+    work := pm_join_path(root, "work")
+    bare := pm_join_path(root, "bare.git")
+    assert(fs.make_dirs(work))
+    g1 := process.command("git").args(["-c", "commit.gpgsign=false", "init", "-q", "-b", "main"]).cwd(work).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output()!
+    assert_eq(g1.status, 0)
+    mut big := ""
+    for i in 0..256:
+        big = big + "0123456789abcdef"
+    assert(fs.write(pm_join_path(work, "data.txt"), big)!)
+    g2 := process.command("git").args(["add", "."]).cwd(work).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output()!
+    assert_eq(g2.status, 0)
+    g3 := process.command("git").args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]).cwd(work).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e").output()!
+    assert_eq(g3.status, 0)
+    g4 := process.command("git").args(["clone", "--bare", "-q", work, bare]).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output()!
+    assert_eq(g4.status, 0)
+    rev_out := process.command("git").args(["rev-parse", "HEAD"]).cwd(bare).output()!
+    assert_eq(rev_out.status, 0)
+    commit := rev_out.stdout.trim()
+
+    too_big := pf_run_git_archive_bounded(bare, commit, "file", 512, "test-repo")
+    assert(too_big.is_err)
+    assert(too_big.err.contains("exceeds maximum size"))
+
+    ok_bytes := pf_run_git_archive_bounded(bare, commit, "file", 65536, "test-repo")!
+    assert(ok_bytes.len() > 4096)
+    out_dir := pm_join_path(root, "out")
+    assert(pf_extract_tar_safe(ok_bytes, out_dir, false)!)
+    assert(fs.is_file(pm_join_path(out_dir, "data.txt")))

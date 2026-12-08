@@ -63,6 +63,9 @@ pub(super) struct State {
     pub(super) shells: BTreeSet<String>,
     /// 3-slot result-box shells (`is_ok`, `ok`, `err`)
     pub(super) result_shells: BTreeSet<String>,
+    /// stack-allocated tuple shells (`tuple_stack`): hold count 0 themselves, so
+    /// any remaining `owned_fields` on one at `ret` or when dropped in `canon` is a leak
+    pub(super) stack_shells: BTreeSet<String>,
     /// stack-allocated closures (`closure_stack`): never released, so storing
     /// a counted capture via `pith_closure_set_env_rc` leaks it
     pub(super) stack_closures: BTreeSet<String>,
@@ -121,6 +124,7 @@ pub(super) struct Canon {
     pub(super) emptied: BTreeSet<String>,
     pub(super) shells: BTreeSet<String>,
     pub(super) result_shells: BTreeSet<String>,
+    pub(super) stack_shells: BTreeSet<String>,
     pub(super) stack_closures: BTreeSet<String>,
     pub(super) none_is_null: BTreeSet<String>,
     pub(super) owned_fields: BTreeSet<String>,
@@ -156,6 +160,7 @@ pub(super) fn join(a: &Canon, b: &Canon, leaks: &mut Vec<String>, mismatches: &m
         emptied: a.emptied.clone(),
         shells: a.shells.union(&b.shells).cloned().collect(),
         result_shells: a.result_shells.union(&b.result_shells).cloned().collect(),
+        stack_shells: a.stack_shells.union(&b.stack_shells).cloned().collect(),
         stack_closures: a.stack_closures.union(&b.stack_closures).cloned().collect(),
         // a receive's no-shell none holds only where both paths got the value
         // from a receive: an optional of another kind can be a real none shell

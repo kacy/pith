@@ -140,19 +140,23 @@ pub(super) fn inst_reg_use_indices(parts: &[&str]) -> Option<RegUses> {
         "appendn" if parts.len() >= 5 => Some(RegUses::Range(3, parts.len())),
         "salloc" if parts.len() >= 4 => {
             let nargs: usize = parts[3].parse().ok()?;
-            (parts.len() >= 4 + nargs).then_some(RegUses::Range(4, 4 + nargs))
+            let end = 4usize.checked_add(nargs)?;
+            (parts.len() >= end).then_some(RegUses::Range(4, end))
         }
         "call" if parts.len() >= 5 => {
             let nargs: usize = parts[4].parse().ok()?;
-            (parts.len() >= 5 + nargs).then_some(RegUses::Range(5, 5 + nargs))
+            let end = 5usize.checked_add(nargs)?;
+            (parts.len() >= end).then_some(RegUses::Range(5, end))
         }
         "callc" | "calli" if parts.len() >= 5 => {
             let nargs: usize = parts[4].parse().ok()?;
-            (parts.len() >= 5 + nargs).then_some(RegUses::TargetAndRange(2, 5, 5 + nargs))
+            let end = 5usize.checked_add(nargs)?;
+            (parts.len() >= end).then_some(RegUses::TargetAndRange(2, 5, end))
         }
         "rcall" if parts.len() >= 6 => {
             let nargs: usize = parts[5].parse().ok()?;
-            (parts.len() >= 6 + nargs).then_some(RegUses::Range(6, 6 + nargs))
+            let end = 6usize.checked_add(nargs)?;
+            (parts.len() >= end).then_some(RegUses::Range(6, end))
         }
         _ => None,
     }

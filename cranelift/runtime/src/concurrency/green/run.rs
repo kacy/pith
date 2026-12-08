@@ -33,6 +33,53 @@ pub(crate) fn after_yield(word: u64) -> (u64, Requeue) {
     }
 }
 
+/// release the task's owned closure and drain its per-task `TlsMap` while still
+/// running on the task's own coroutine stack (`current_task() == Some(id)`,
+/// `ACTIVE_TLS` pointing at `block.tls`, `worker.running_task != 0`).
+///
+/// running teardown here rather than on the worker OS thread in `finish_task`
+/// means:
+/// - a `Drop` that blocks on a channel, mutex, await, sleep, or socket I/O
+///   parks this green task cleanly instead of deadlocking the worker OS thread;
+/// - a `Drop` that reads or sets a `threadlocal` global stays isolated to this
+///   task's `TlsMap` (and is cleaned up by the re-drain loop) rather than
+///   polluting the worker OS thread's `TLS_GLOBALS`;
+/// - a panicking `Drop` is caught inside the coroutine so remaining slots still
+///   drain and `finish_task` always publishes `J_DONE`.
+pub(super) fn teardown_task_in_coroutine(id: TaskId) {
+    let Some(block) = sync_block(id) else {
+        return;
+    };
+    // SAFETY: this task holds the Running claim on `block` (whose address in
+    // the immortal arena never moves). Taking `closure` out first guarantees
+    // `finish_task` will not double-release it even if teardown parks, migrates
+    // to another worker, or panics.
+    let closure = unsafe { std::mem::take(&mut *block.closure.get()) };
+    if closure != 0 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Task owned one reference to `closure` transferred by `spawn`.
+            unsafe { crate::runtime_core::release_closure(closure) };
+        }));
+    }
+    // Drain `block.tls` in bounded passes until empty so any `threadlocal`
+    // lazily initialized or set by a closure or TLS `Drop` is also released.
+    // Re-borrow `block.tls` fresh on each pass so no `&mut TlsMap` borrow lives
+    // across a destructor (which may touch TLS re-entrantly or migrate workers).
+    for _ in 0..crate::runtime_core::MAX_TLS_TEARDOWN_PASSES {
+        // SAFETY: Exclusive access to `block.tls` while this task runs; borrow
+        // ends immediately after `take_values()`.
+        let values = unsafe { (*block.tls.get()).take_values() };
+        if values.is_empty() {
+            break;
+        }
+        crate::runtime_core::release_finished_tls(values);
+    }
+    // Clear any residual slots after the bounded cap so block reuse always sees
+    // an empty `TlsMap` even if a pathological `Drop` kept re-populating it.
+    // SAFETY: Exclusive access to `block.tls`.
+    let _ = unsafe { (*block.tls.get()).take_values() };
+}
+
 /// record a task's completion and unblock everyone awaiting it.
 ///
 /// both `run_task` completion paths come here, a clean return and the panic
@@ -48,9 +95,11 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
     // first (and is overwritten) or fails, reloads and sees Done.
     block.word.store(S_DONE, AtomicOrdering::Release);
 
-    // the body has returned, so the closure that held its captured arguments
-    // and the task's threadlocal values can go. the emitter hands the closure
-    // to `spawn` without releasing it, so the task owns its one count.
+    // Fallback cleanup only: normal tasks already released `closure` and
+    // drained `block.tls` inside the coroutine via `teardown_task_in_coroutine`.
+    // Wrap any residual cleanup (e.g. a task whose coroutine never ran
+    // teardown) in `catch_unwind` so `J_DONE` is ALWAYS published and awaiters
+    // never hang.
     //
     // SAFETY: this worker still holds the claim it took to resume the task.
     // nothing else touches these cells until the task is retired below or by
@@ -58,10 +107,16 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
     let (closure, tls_values) =
         unsafe { (std::mem::take(&mut *block.closure.get()), (*block.tls.get()).take_values()) };
     if closure != 0 {
-        // SAFETY: Task owned one reference to `closure` transferred by `spawn`.
-        unsafe { crate::pith_closure_release(closure) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Task owned one reference to `closure` transferred by `spawn`.
+            unsafe { crate::runtime_core::release_closure(closure) };
+        }));
     }
-    crate::runtime_core::release_finished_tls(tls_values);
+    if !tls_values.is_empty() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::runtime_core::release_finished_tls(tls_values);
+        }));
+    }
 
     block.join_result.store(result, AtomicOrdering::Relaxed);
     let mut state = block.join_state.load(AtomicOrdering::Acquire);

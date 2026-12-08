@@ -4,7 +4,7 @@ use super::park::lock_state;
 use super::ring::{Ring, Slot};
 use crate::handle_registry;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// An in-flight unbuffered rendezvous deposit.
@@ -144,6 +144,10 @@ pub(super) const MAX_CHANNEL_CAPACITY: i64 = 1 << 24;
 /// measured at about 14% of os-thread channel throughput, all of it in the
 /// per-operation guard. stale handles are caught by the magic word (see
 /// `CHANNEL_MAGIC`).
+/// Bit 0 of `TaggedChannel::cycle_flags`: this channel sits in the cycle
+/// collector's suspect buffer.
+pub(super) const CHANNEL_BUFFERED_FLAG: u8 = 1;
+
 #[repr(C)]
 pub(super) struct TaggedChannel {
     pub(super) magic: u32,
@@ -152,6 +156,9 @@ pub(super) struct TaggedChannel {
     /// free with values still queued releases each by this tag; 0 means a plain
     /// value with nothing to release.
     pub(super) payload_tag: u8,
+    /// Bit 0: this channel sits in the cycle collector's suspect buffer.
+    /// Occupies existing padding between `payload_tag` and `capacity`.
+    pub(super) cycle_flags: AtomicU8,
     /// the requested capacity, fixed at construction.
     pub(super) capacity: u32,
     /// owners: one per binding, field, element, or capture holding the handle
@@ -289,6 +296,20 @@ impl Drop for ParkCount {
 /// released and the caller must free the channel.
 #[inline(always)]
 pub(super) fn dec_count(t: &TaggedChannel) -> bool {
+    // cycle-gc suspect hook, before our count is given up: while we still
+    // hold it the channel cannot die under the hook (see `maybe_suspect_struct`
+    // in runtime_core for why the ordering matters). Channels whose payload
+    // cannot hold cycle edges skip the hook.
+    if crate::cycle::cycle_gc_enabled()
+        && t.refs.load(Ordering::Relaxed) > 1
+        && crate::collections::list::cycle_child_code(
+            crate::collections::list::element_tag_from_code(t.payload_tag as i32),
+        )
+        .is_some()
+    {
+        // SAFETY: Caller still holds a strong count so `t` stays live across the hook.
+        unsafe { maybe_suspect_channel(t) };
+    }
     let prev = t.refs.fetch_sub(1, Ordering::Release);
     if prev > 1 {
         return false;
@@ -304,46 +325,254 @@ pub(super) fn dec_count(t: &TaggedChannel) -> bool {
     true
 }
 
-/// Release any queued non-primitive payloads on a quiescent channel being freed.
-pub(super) fn drain_channel_elements(t: &TaggedChannel) {
+/// Mark a channel as a cycle suspect and hand it to the buffer. Cold and
+/// outlined so the release fast path stays frameless with the flag off.
+#[cold]
+#[inline(never)]
+unsafe fn maybe_suspect_channel(t: &TaggedChannel) {
+    if t.cycle_flags
+        .fetch_or(CHANNEL_BUFFERED_FLAG, Ordering::Relaxed)
+        & CHANNEL_BUFFERED_FLAG
+        != 0
+    {
+        return; // already buffered
+    }
+    let ptr = t as *const TaggedChannel as usize;
+    // SAFETY: Caller holds a strong count on `t` so it stays live across `cycle_suspect`.
+    unsafe { crate::cycle::cycle_suspect(ptr, crate::cycle::CYCLE_KIND_CHANNEL) };
+}
+
+/// Drop a channel's buffered mark (overflow, or a collector drain). Magic-
+/// checked, so a channel that already died and was freed is a no-op.
+pub(crate) unsafe fn cycle_clear_channel_buffered(handle: i64) {
+    // SAFETY: `with_channel` validates alignment and magic before clearing its buffered bit.
+    unsafe {
+        with_channel(handle, |t| {
+            t.cycle_flags
+                .fetch_and(!CHANNEL_BUFFERED_FLAG, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Detach any queued non-primitive payloads on a quiescent channel so the
+/// caller can scrub magic and retire/free the shell before running element
+/// destructors.
+fn take_channel_elements(t: &TaggedChannel) -> (crate::collections::list::ListTypeTag, Vec<i64>) {
     let tag = crate::collections::list::element_tag_from_code(t.payload_tag as i32);
     if matches!(tag, crate::collections::list::ListTypeTag::Primitive) {
-        return;
+        return (tag, Vec::new());
     }
+    let mut vals = Vec::new();
     if let Some(ring) = &t.inner.ring {
         while let Some(v) = ring.try_dequeue() {
-            // SAFETY: Channel owned one refcount on each queued payload matching `tag`.
-            unsafe { crate::collections::list::release_element(tag, v) };
+            vals.push(v);
+        }
+    } else if let Some(PendingValue::Detached(v)) = lock_state(&t.inner.state).pending_value.take() {
+        vals.push(v);
+    }
+    (tag, vals)
+}
+
+/// Non-blocking variant of [`take_channel_elements`] used by the cycle
+/// collector under STW: never takes a blocking mutex.
+fn take_channel_elements_nonblocking(
+    t: &TaggedChannel,
+) -> (crate::collections::list::ListTypeTag, Vec<i64>) {
+    let tag = crate::collections::list::element_tag_from_code(t.payload_tag as i32);
+    if matches!(tag, crate::collections::list::ListTypeTag::Primitive) {
+        return (tag, Vec::new());
+    }
+    let mut vals = Vec::new();
+    if let Some(ring) = &t.inner.ring {
+        while let Some(v) = ring.try_dequeue() {
+            vals.push(v);
+        }
+    } else {
+        let state_guard = match t.inner.state.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut state) = state_guard {
+            if matches!(state.pending_value, Some(PendingValue::Detached(_))) {
+                if let Some(PendingValue::Detached(v)) = state.pending_value.take() {
+                    vals.push(v);
+                }
+            }
         }
     }
-    if let Some(p) = lock_state(&t.inner.state).pending_value.take() {
-        // SAFETY: Channel owned one refcount on the pending payload matching `tag`.
-        unsafe { crate::collections::list::release_element(tag, p.value()) };
+    (tag, vals)
+}
+
+/// Free a dead channel's box, or quarantine it.
+unsafe fn drop_channel_shell(p: *mut TaggedChannel) {
+    // SAFETY: Caller passes a valid `Box::into_raw` `TaggedChannel` pointer whose
+    // magic is already scrubbed and whose queued elements have been detached.
+    unsafe {
+        let magic = std::ptr::addr_of_mut!((*p).magic);
+        crate::quarantine::free_box(p, magic, crate::quarantine::Kind::Channel);
     }
 }
 
 /// nothing names the body any more (no owner, no parked call), so the ring is
 /// quiescent and the drain is exact. values a program never received are
+/// detached before scrubbing magic and retiring/freeing the shell, then
 /// released by the payload tag; a payload that is itself a channel releases
 /// through this same path, which holds no lock, so that is fine.
 pub(super) unsafe fn free_channel(p: *mut TaggedChannel) {
-    let bytes = {
+    let (buffered, bytes, tag, vals) = {
         // SAFETY: Caller guarantees `p` is quiescent with no remaining owners.
         let t = unsafe { &*p };
-        drain_channel_elements(t);
-        channel_bytes(t.capacity as usize)
+        let buffered = crate::cycle::cycle_gc_enabled()
+            && t.cycle_flags.load(Ordering::Relaxed) & CHANNEL_BUFFERED_FLAG != 0;
+        let (tag, vals) = take_channel_elements(t);
+        let bytes = channel_bytes(t.capacity as usize);
+        (buffered, bytes, tag, vals)
     };
     // a stale handle must fail validation from here on
     // SAFETY: No references to `*p` remain; `p` came from `Box::into_raw`.
-    unsafe {
-        (*p).magic = 0;
-        let magic = std::ptr::addr_of_mut!((*p).magic);
-        crate::quarantine::free_box(p, magic, crate::quarantine::Kind::Channel);
-    }
+    unsafe { (*p).magic = 0 };
     crate::perf_count(&crate::PERF_CHANNEL_FREES, 1);
     crate::perf_count(&crate::PERF_CHANNEL_FREED_BYTES, bytes);
     #[cfg(test)]
     TEST_FREES.fetch_add(1, Ordering::Relaxed);
+    if buffered {
+        crate::cycle::graveyard_defer(p as usize, crate::cycle::CYCLE_KIND_CHANNEL);
+    } else {
+        // SAFETY: Magic scrubbed and not deferred to graveyard.
+        unsafe { drop_channel_shell(p) };
+    }
+    for v in vals {
+        // SAFETY: Channel owned one refcount on each detached payload matching `tag`.
+        unsafe { crate::collections::list::release_element(tag, v) };
+    }
+}
+
+// --- collector-facing accessors ---------------------------------------------
+//
+// the collection pass runs with the world stopped; these inspect the channel
+// without ever acquiring a blocking lock, and magic-check every handle so a
+// bad edge degrades to None or a no-op.
+
+/// The channel's current reference count, or `None` when the handle no longer
+/// validates (the channel died into the graveyard) or is already at zero.
+pub(crate) unsafe fn cycle_channel_strong_count(handle: i64) -> Option<i64> {
+    // SAFETY: `with_channel` validates alignment and `CHANNEL_MAGIC`.
+    unsafe {
+        with_channel(handle, |t| {
+            let count = t.refs.load(Ordering::Relaxed);
+            if count > 0 { Some(count as i64) } else { None }
+        })
+    }
+    .flatten()
+}
+
+/// Add `delta` to the channel's reference count: the collector's teardown guard.
+pub(crate) unsafe fn cycle_channel_guard_strong(handle: i64, delta: usize) {
+    // SAFETY: `with_channel` validates alignment and `CHANNEL_MAGIC`.
+    unsafe {
+        with_channel(handle, |t| {
+            t.refs.fetch_add(delta, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Report every cycle-graph payload currently owned by the channel, as
+/// `(value, child_kind)`. Called under STW; never takes a blocking lock.
+pub(crate) unsafe fn cycle_channel_children(handle: i64, f: &mut dyn FnMut(i64, u8)) {
+    // SAFETY: `with_channel` validates alignment and `CHANNEL_MAGIC`.
+    unsafe {
+        with_channel(handle, |t| {
+            let tag = crate::collections::list::element_tag_from_code(t.payload_tag as i32);
+            let Some(code) = crate::collections::list::cycle_child_code(tag) else {
+                return;
+            };
+            if let Some(ring) = &t.inner.ring {
+                ring.visit_queued(&mut |v| {
+                    if v != 0 {
+                        f(v, code);
+                    }
+                });
+            } else {
+                // Unbuffered channel: only `PendingValue::Detached` is owned by the
+                // channel (`Blocking` is still owned by the parked sender's frame).
+                // Use `try_lock` so the collector never blocks on a mutator lock under
+                // STW; a contended lock implies an active caller holding an external
+                // count on `t`, so `t` stays black regardless.
+                let state = match t.inner.state.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(state) = state {
+                    if let Some(PendingValue::Detached(v)) = state.pending_value {
+                        if v != 0 {
+                            f(v, code);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// The destruction body of a garbage channel: detach queued/detached payloads
+/// without blocking, then release each after the borrow ends.
+pub(crate) unsafe fn cycle_channel_release_elements(handle: i64) {
+    // SAFETY: Collector holds the world stopped; `with_channel` validates `handle`.
+    let taken = unsafe { with_channel(handle, take_channel_elements_nonblocking) };
+    if let Some((tag, vals)) = taken {
+        for v in vals {
+            // SAFETY: Channel owned one refcount on each detached payload matching `tag`.
+            unsafe { crate::collections::list::release_element(tag, v) };
+        }
+    }
+}
+
+/// Free a garbage channel's shell: the tail of `free_channel` minus the payload
+/// cascade, which `cycle_channel_release_elements` already ran. A shell
+/// re-buffered during teardown parks in the graveyard so the fresh suspect
+/// entry never dangles.
+pub(crate) unsafe fn cycle_channel_free_dead(handle: i64) {
+    let read_meta = |t: &TaggedChannel| {
+        let buffered = t.cycle_flags.load(Ordering::Relaxed) & CHANNEL_BUFFERED_FLAG != 0;
+        let bytes = channel_bytes(t.capacity as usize);
+        (buffered, bytes)
+    };
+    // SAFETY: `with_channel` validates `handle` and scopes the borrow before free.
+    let Some((buffered, bytes)) = (unsafe { with_channel(handle, read_meta) }) else {
+        return;
+    };
+    let p = handle as *mut TaggedChannel;
+    // SAFETY: Borrow ended above; collector owns this dead channel exclusively.
+    unsafe { (*p).magic = 0 };
+    crate::perf_count(&crate::PERF_CHANNEL_FREES, 1);
+    crate::perf_count(&crate::PERF_CHANNEL_FREED_BYTES, bytes);
+    #[cfg(test)]
+    TEST_FREES.fetch_add(1, Ordering::Relaxed);
+    if buffered && crate::cycle::cycle_gc_enabled() {
+        crate::cycle::graveyard_defer(handle as usize, crate::cycle::CYCLE_KIND_CHANNEL);
+        return;
+    }
+    // SAFETY: Magic scrubbed and not deferred to graveyard.
+    unsafe { drop_channel_shell(p) };
+}
+
+/// Drop a channel shell the graveyard parked: payloads already released and
+/// magic already scrubbed; only the box remains.
+pub(crate) unsafe fn cycle_drop_channel_shell(ptr: usize) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { drop_channel_shell(ptr as *mut TaggedChannel) };
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn deposit_detached_for_tests(handle: i64, value: i64) {
+    // SAFETY: Test-only helper depositing a detached pending payload on an unbuffered channel.
+    unsafe {
+        with_channel(handle, |t| {
+            lock_state(&t.inner.state).pending_value = Some(PendingValue::Detached(value));
+        });
+    }
 }
 #[inline(always)]
 pub(super) fn retain_channel(t: &TaggedChannel) {
@@ -358,16 +587,24 @@ pub unsafe extern "C" fn pith_channel_retain(handle: i64) {
     unsafe { with_channel_for(handle, crate::quarantine::Op::Retain, retain_channel) };
 }
 
-/// One owner fewer; the last owner frees the channel, releasing any values
-/// still queued by the payload tag.
-#[no_mangle]
-pub unsafe extern "C" fn pith_channel_release(handle: i64) {
+/// One owner fewer (internal Rust entrypoint without an `extern "C"` nounwind
+/// barrier so `catch_unwind` around task/TLS teardown can contain panicking
+/// payload destructors).
+pub(crate) unsafe fn release_channel(handle: i64) {
     // SAFETY: `handle` is validated by `with_channel_for` before borrowing its refcount.
     if unsafe { with_channel_for(handle, crate::quarantine::Op::Release, dec_count) } == Some(true)
     {
         // SAFETY: `dec_count` released the last count and the borrow of `TaggedChannel` has ended.
         unsafe { free_channel(handle as *mut TaggedChannel) };
     }
+}
+
+/// One owner fewer; the last owner frees the channel, releasing any values
+/// still queued by the payload tag.
+#[no_mangle]
+pub unsafe extern "C" fn pith_channel_release(handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_channel(handle) };
 }
 
 /// every byte one channel asks the allocator for: the channel and its ring's

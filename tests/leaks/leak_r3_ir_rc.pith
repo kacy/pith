@@ -1,0 +1,125 @@
+# Round-3 audit leak check: list.reduce Tuple/Optional/Result accumulators (IR-C8),
+# list.is_empty / Bytes == / opt?.field / tuple.0 / Result.ok / Result.unwrap_or(fresh) (IR-C16),
+# Channel[T] generic close & failed send/try_send cleanup (IR-H2), inflight early exits (IR-H4),
+# pinned string index & owned select channel receiver (IR-H5).
+import leakprobe as probe
+import std.bytes as bytes
+
+struct BoxStr:
+    mut label: String
+
+struct ResBox:
+    res: String!
+
+fn make_ok(i: Int) -> String!:
+    return "ok-{i}"
+
+fn make_err(i: Int) -> String!:
+    fail "err-{i}"
+
+fn make_res_box(i: Int) -> ResBox:
+    return ResBox(res: make_ok(i))
+
+fn make_opt_box(i: Int) -> BoxStr?:
+    return BoxStr(label: "opt-{i}")
+
+fn make_list(i: Int) -> List[String]:
+    return ["a-{i}", "b-{i}"]
+
+fn make_gen_chan[T](n: Int) -> Channel[T]:
+    return Channel[T](n)
+
+fn calc_idx(b: BoxStr) -> Int:
+    b.label = "next"
+    return 1
+
+fn fail_str(i: Int) -> String!:
+    fail "e-{i}"
+
+fn early_exit_round(i: Int) -> Int!:
+    mut m: Map[String, String] := {}
+    m["k-{i}"] = fail_str(i)!
+    return 0
+
+fn early_exit_tuple(i: Int) -> ((String?, String))!:
+    s := "wide-{i}"
+    return (s, fail_str(i)!)
+
+fn early_exit_guard(i: Int) -> Int!:
+    return match make_opt_box(i):
+        b if fail_str(i)!.len() > 0 => b.label.len()
+        _ => 0
+
+fn early_exit_guard_result(i: Int) -> Int!:
+    return match make_ok(i):
+        r if fail_str(i)!.len() > 0 => r.ok.len()
+        _ => 0
+
+fn opt_field_read(i: Int) -> String!:
+    return make_opt_box(i)?.label
+
+fn make_ready_chan(s: String) -> Channel[String]:
+    ch := Channel[String](1)
+    ch.send(s)
+    return ch
+
+fn churn_round(i: Int) -> Int:
+    mut acc := 0
+
+    # IR-C8: list.reduce with Tuple, Optional, Result accumulators
+    nums := [1, 2, 3]
+    tup := nums.reduce((0, "t-{i}"), fn(a: (Int, String), x: Int) -> (Int, String) => (a.0 + x, "u-{i}-{x}"))
+    opt_none: String? := none
+    opt := nums.reduce(opt_none, fn(a: String?, x: Int) -> String? => "o-{i}-{x}")
+    res := nums.reduce(make_ok(i), fn(a: String!, x: Int) -> String! => make_ok(i + x))
+    acc += tup.0 + tup.1.len() + opt.unwrap_or("").len() + res.unwrap_or("").len()
+
+    # IR-C16: list.is_empty, Bytes ==/!=, opt?.field, tuple.0, owned Result.ok/.is_ok, borrowed Result.unwrap_or(fresh)
+    if not make_list(i).is_empty():
+        acc += 1
+    if bytes.from_string_utf8("b-{i}") == bytes.from_string_utf8("b-{i}"):
+        acc += 1
+    if bytes.from_string_utf8("b-{i}") != bytes.from_string_utf8("c-{i}"):
+        acc += 1
+    acc += (opt_field_read(i) catch "").len()
+    acc += ("x-{i}" + "!", "y-{i}" + "!").0.len()
+    if make_res_box(i).res.is_ok:
+        acc += 1
+    acc += make_res_box(i).res.ok.len()
+    b_err := make_err(i)
+    acc += b_err.unwrap_or("fb-{i}").len()
+
+    # IR-H2 + channel failed send/try_send cleanup
+    gch := make_gen_chan[String](1)
+    gch.send("ch-{i}")
+    _full := gch.try_send("overflow-{i}")
+    gch.close()
+    _closed := gch.send("after-close-{i}")
+
+    # IR-H4: inflight early exits
+    _e1 := early_exit_round(i) catch 0
+    _e2 := early_exit_tuple(i) catch (none, "")
+    _e3 := early_exit_guard(i) catch 0
+    _e3b := early_exit_guard_result(i) catch 0
+
+    # IR-H5: pinned string index & owned select channel receiver
+    hb := BoxStr(label: "abc-{i}")
+    ch_str := hb.label[calc_idx(hb)]
+    acc += ch_str.len()
+    sel_v := select:
+        v := make_ready_chan("sel-{i}").recv() => v.unwrap_or("")
+    acc += sel_v.len()
+
+    return acc
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    mut i := 0
+    while i < n:
+        total += churn_round(i)
+        i += 1
+    if total < 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

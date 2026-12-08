@@ -2,7 +2,7 @@
 
 use super::cstring::pith_cstring_release;
 use super::pool::{closure_pool_return, closure_pool_take};
-use super::struct_rc::pith_struct_release;
+use super::struct_rc::release_struct;
 use super::struct_weak::pith_struct_weak_release;
 use crate::child_kind::{
     BYTES as CLOSURE_TAG_BYTES, CHANNEL as CLOSURE_TAG_CHANNEL, CLOSURE as CLOSURE_TAG_CLOSURE,
@@ -275,14 +275,14 @@ pub(super) unsafe fn release_captured_value(value: i64, tag: u8) {
     // SAFETY: Caller guarantees `value` holds one refcount of the kind named by `tag`.
     match tag {
         CLOSURE_TAG_STRING => unsafe { pith_cstring_release(value as *const i8) },
-        CLOSURE_TAG_LIST => unsafe { crate::collections::list::pith_list_release_handle(value) },
-        CLOSURE_TAG_MAP => unsafe { crate::collections::map::pith_map_release_handle(value) },
+        CLOSURE_TAG_LIST => unsafe { crate::collections::list::release_list(value) },
+        CLOSURE_TAG_MAP => unsafe { crate::collections::map::release_map(value) },
         CLOSURE_TAG_SET => unsafe { crate::collections::set::pith_set_release_handle(value) },
         CLOSURE_TAG_BYTES => unsafe { crate::bytes::pith_bytes_release(value) },
-        CLOSURE_TAG_STRUCT => unsafe { pith_struct_release(value) },
-        CLOSURE_TAG_CLOSURE => unsafe { pith_closure_release(value) },
+        CLOSURE_TAG_STRUCT => unsafe { release_struct(value) },
+        CLOSURE_TAG_CLOSURE => unsafe { release_closure(value) },
         CLOSURE_TAG_WEAK => unsafe { pith_struct_weak_release(value) },
-        CLOSURE_TAG_CHANNEL => unsafe { crate::concurrency::channel::pith_channel_release(value) },
+        CLOSURE_TAG_CHANNEL => unsafe { crate::concurrency::channel::release_channel(value) },
         CLOSURE_TAG_SYNC => unsafe { crate::concurrency::sync_handle::pith_sync_release(value) },
         _ => {}
     }
@@ -402,14 +402,13 @@ fn closure_release_step(closure: &PithClosure) -> ClosureReleaseAction {
     ClosureReleaseAction::Retire
 }
 
-/// Drop one owner; the last release drops the counts the closure took
-/// on its captured values, then frees the closure. Closures once
-/// allocated with no release path at all, and leaked their environments.
+/// Drop one owner; internal Rust entrypoint without an `extern "C"` nounwind
+/// barrier so `catch_unwind` around task/TLS teardown can contain panicking
+/// captured destructors.
 ///
 /// # Safety
 /// handle must be a valid closure handle or garbage (magic-checked).
-#[no_mangle]
-pub unsafe extern "C" fn pith_closure_release(handle: i64) {
+pub(crate) unsafe fn release_closure(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_CLOSURE_RELEASE);
     // SAFETY: `handle` is validated by `with_closure_for` before decrementing its refcount.
     let action = unsafe { with_closure_for(handle, crate::quarantine::Op::Release, closure_release_step) };
@@ -439,6 +438,18 @@ pub unsafe extern "C" fn pith_closure_release(handle: i64) {
             }
         }
     }
+}
+
+/// Drop one owner; the last release drops the counts the closure took
+/// on its captured values, then frees the closure. Closures once
+/// allocated with no release path at all, and leaked their environments.
+///
+/// # Safety
+/// handle must be a valid closure handle or garbage (magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_closure_release(handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_closure(handle) };
 }
 
 /// The end of a closure whose captures are already released: scrub the

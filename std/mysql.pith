@@ -157,6 +157,24 @@ pub struct Conn:
 # maximum reassembled size of a multi-packet MySQL server response (64 MiB).
 MAX_PACKET_BYTES := 67108864
 
+# encode one MySQL packet header (3-byte little-endian length + 1-byte wrapped
+# sequence id) followed by its payload.
+fn encode_packet(seq: Int, payload: Bytes) -> Bytes!:
+    # the packet length is a 3-byte field. a payload at or past 0xFFFFFF
+    # would need the protocol's continuation framing (0xFFFFFF chunks),
+    # which this driver does not implement — and le_int would silently
+    # truncate the length mod 2^24, letting the server read the overflow
+    # bytes as a fresh packet (arbitrary sql smuggled past a bound param).
+    # refuse it loudly instead.
+    if bytes.len(payload) >= 16777215:
+        fail "mysql: packet payload of {bytes.len(payload)} bytes exceeds the 16 MiB single-packet limit"
+    out := bytes.buffer()
+    errdefer out.free()
+    out.write(le_int(bytes.len(payload), 3))!
+    out.write_byte(bits.band(seq, 255))!
+    out.write(payload)!
+    return out.take_bytes()
+
 impl Conn:
     # read one chunk from the transport: the tls session when there is one,
     # the plain socket otherwise.
@@ -217,19 +235,7 @@ impl Conn:
         return tcp.write_all_bytes(self.fd, data)!
 
     fn send_packet(seq: Int, payload: Bytes) -> Int!:
-        # the packet length is a 3-byte field. a payload at or past 0xFFFFFF
-        # would need the protocol's continuation framing (0xFFFFFF chunks),
-        # which this driver does not implement — and le_int would silently
-        # truncate the length mod 2^24, letting the server read the overflow
-        # bytes as a fresh packet (arbitrary sql smuggled past a bound param).
-        # refuse it loudly instead.
-        if bytes.len(payload) >= 16777215:
-            fail "mysql: packet payload of {bytes.len(payload)} bytes exceeds the 16 MiB single-packet limit"
-        out := bytes.buffer()
-        out.write(le_int(bytes.len(payload), 3)) catch 0
-        out.write_byte(seq) catch 0
-        out.write(payload) catch 0
-        return self.send_raw(out.take_bytes())!
+        return self.send_raw(encode_packet(seq, payload)!)!
 
     # close the connection: end the tls session (with its close_notify alert)
     # when there is one, then close the socket. a second call does nothing.
@@ -451,7 +457,7 @@ impl Conn:
                 mut switch_salt := bytes.slice(reply, r.pos, bytes.len(reply))
                 if switch_salt.len() > 20:
                     switch_salt = bytes.slice(switch_salt, 0, 20)
-                self.send_packet(self.last_seq + 1, scramble_for(switch_plugin, password, switch_salt)!)!
+                self.send_packet(bits.band(self.last_seq + 1, 255), scramble_for(switch_plugin, password, switch_salt)!)!
             elif marker == 1:
                 if bytes.len(reply) < 2:
                     fail "mysql: truncated auth data packet"
@@ -461,7 +467,7 @@ impl Conn:
                 elif sub == 4:
                     if self.session == none:
                         fail "mysql: caching_sha2_password full auth needs tls"
-                    self.send_packet(self.last_seq + 1, cstring_bytes(password)!)!
+                    self.send_packet(bits.band(self.last_seq + 1, 255), cstring_bytes(password)!)!
                 else:
                     fail "mysql: unexpected auth data {sub}"
             else:
@@ -795,6 +801,16 @@ fn decode_binary_time(r: Reader) -> sql.Value!:
     micros := r.le_checked(4)!
     return sql.text(base + "." + pad_uint(micros, 6))
 
+# format an unsigned 64-bit integer whose bit 63 is set (stored as a negative
+# two's-complement Int) as its exact base-10 string without signed overflow.
+fn u64_to_decimal(v: Int) -> String:
+    lo := bits.band(v, 9223372036854775807)
+    ones := (lo % 10) + 8
+    carry := ones / 10
+    last_digit := ones % 10
+    hi := (lo / 10) + 922337203685477580 + carry
+    return "{hi}{last_digit}"
+
 # decode one value from a binary result row by its mysql type and column flags:
 # integers arrive little-endian (unsigned when UNSIGNED_FLAG 0x0020 is set),
 # float/double as raw ieee754 bits, temporal types in MySQL's length-prefixed
@@ -811,7 +827,10 @@ fn decode_binary(r: Reader, mysql_type: Int, col_flags: Int) -> sql.Value!:
         v := r.le_checked(4)!
         return sql.integer(if is_unsigned: v else: sign_extend(v, 4))
     if mysql_type == 8:
-        return sql.integer(r.le_checked(8)!)
+        v := r.le_checked(8)!
+        if is_unsigned and v < 0:
+            return sql.text(u64_to_decimal(v))
+        return sql.integer(v)
     if mysql_type == 5:
         return sql.real(float_from_bits(r.le_checked(8)!))
     if mysql_type == 4:
@@ -1285,3 +1304,46 @@ test "mysql binary decode honors UNSIGNED flag, temporal types, subnormal f32, a
     p.release(Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, last_seq: 0, closed: false))
     locked p.mu:
         assert_eq(p.idle.len(), 0)
+
+test "mysql binary BIGINT UNSIGNED preserves values above i64 max and packet seq wraps mod 256":
+    # BIGINT UNSIGNED: 0, 2^63-1 stay integers; 2^63, 2^63+2, 2^64-1 decode as exact unsigned text
+    u_buf := bytes.buffer()
+    defer u_buf.free()
+    u_buf.write(le_int(0, 8))!
+    u_buf.write(le_int(9223372036854775807, 8))!
+    u_buf.write(le_int(bits.shl(1, 63), 8))!
+    u_buf.write(le_int(bits.bor(bits.shl(1, 63), 2), 8))!
+    u_buf.write(le_int(-1, 8))!
+    ur := Reader(data: u_buf.bytes(), pos: 0)
+    assert_eq(sql.row([decode_binary(ur, 8, 32)!], ["u0"]).as_int(0), 0)
+    assert_eq(sql.row([decode_binary(ur, 8, 32)!], ["umax_s"]).as_int(0), 9223372036854775807)
+    assert_eq(sql.row([decode_binary(ur, 8, 32)!], ["u2p63"]).as_text(0), "9223372036854775808")
+    assert_eq(sql.row([decode_binary(ur, 8, 32)!], ["u2p63_2"]).as_text(0), "9223372036854775810")
+    assert_eq(sql.row([decode_binary(ur, 8, 32)!], ["u2p64m1"]).as_text(0), "18446744073709551615")
+
+    # Signed BIGINT keeps negative values as signed integers
+    s_buf := bytes.buffer()
+    defer s_buf.free()
+    s_buf.write(le_int(-1, 8))!
+    s_buf.write(le_int(bits.shl(1, 63), 8))!
+    sr := Reader(data: s_buf.bytes(), pos: 0)
+    assert_eq(sql.row([decode_binary(sr, 8, 0)!], ["sm1"]).as_int(0), -1)
+    assert_eq(sql.row([decode_binary(sr, 8, 0)!], ["smin"]).as_int(0), bits.shl(1, 63))
+
+    # Sequence number wrapping: seq == 256 wraps cleanly to 0 without dropping the header byte
+    payload := bytes.from_string_utf8("abc")
+    p255 := encode_packet(255, payload)!
+    assert_eq(bytes.len(p255), 7)
+    assert_eq(bytes.get(p255, 0), 3)
+    assert_eq(bytes.get(p255, 3), 255)
+    assert_eq(bytes.get(p255, 4), 97)
+
+    p256 := encode_packet(256, payload)!
+    assert_eq(bytes.len(p256), 7)
+    assert_eq(bytes.get(p256, 0), 3)
+    assert_eq(bytes.get(p256, 3), 0)
+    assert_eq(bytes.get(p256, 4), 97)
+
+    p513 := encode_packet(513, payload)!
+    assert_eq(bytes.len(p513), 7)
+    assert_eq(bytes.get(p513, 3), 1)

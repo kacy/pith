@@ -160,6 +160,14 @@ fn scheme_matches_certificate_key(scheme: Int, key_algorithm: String) -> Bool:
     if scheme == tls13.SIG_ED25519:
         return key_algorithm == OID_ED25519
     return key_algorithm == OID_RSA_ENCRYPTION
+
+# RFC 5246 §7.4.2: in TLS 1.2 the negotiated cipher suite's authentication
+# algorithm (ECDHE_ECDSA vs ECDHE_RSA) must match the server leaf certificate's
+# public key type.
+fn tls12_suite_matches_certificate_key(cipher: Int, key_algorithm: String) -> Bool:
+    if tls12.suite_is_ecdsa(cipher):
+        return key_algorithm == OID_EC_PUBLIC_KEY
+    return key_algorithm == OID_RSA_ENCRYPTION
 TLS_GROUP_X25519 := 29
 TLS_GROUP_SECP256R1 := 23
 TLS_GROUP_SECP384R1 := 24
@@ -839,6 +847,8 @@ fn native_read_record(stream: TcpStream) -> tls13.Record!:
     header := stream.read_exact_bytes(5)!
     if header.len() != 5:
         fail "truncated tls record header"
+    content_type := checked_binary(binary.read_u8_at(header, 0))!
+    version := checked_binary(binary.read_u16_be_at(header, 1))!
     length := checked_binary(binary.read_u16_be_at(header, 3))!
     # bound the record before reading its body so a hostile peer cannot make us
     # buffer up to 64 kib per record (rfc 8446 §5.2 caps ciphertext at 2^14+256).
@@ -847,7 +857,7 @@ fn native_read_record(stream: TcpStream) -> tls13.Record!:
     payload := stream.read_exact_bytes(length)!
     if payload.len() != length:
         fail "truncated tls record payload"
-    return tls13.decode_record(header.concat(payload))!
+    return tls13.Record(content_type, version, payload)
 
 fn native_write_all(stream: TcpStream, data: Bytes) -> Int!:
     return stream.write_all_bytes(data)
@@ -953,6 +963,11 @@ fn open_conn_record(version: Int, cipher: Int, key: Bytes, iv: Bytes, sequence: 
             fail "tls record overflow"
         return opened
     return open_record_for_cipher(cipher, key, iv, sequence, record)
+
+fn open_conn_record_parts(version: Int, cipher: Int, key: Bytes, iv: Bytes, sequence: Int, record: tls13.Record) -> tls13.Record!:
+    if version == TLS_VERSION_13:
+        return tls13.open_application_payload(cipher, key, iv, sequence, record.content_type, record.payload)
+    return open_conn_record(version, cipher, key, iv, sequence, record_bytes(record)!)
 
 fn seal_conn_record(version: Int, cipher: Int, key: Bytes, iv: Bytes, sequence: Int, content_type: Int, plaintext: Bytes) -> Bytes!:
     if version == TLS_VERSION_12:
@@ -1835,6 +1850,8 @@ fn native_client_handshake_tls12(stream: TcpStream, server_name: String, config:
             # configs that skip verification (rfc 5280 §4.2.1.3).
             if certs[0].has_key_usage and not certs[0].digital_signature:
                 fail refuse_with(stream, ALERT_BAD_CERTIFICATE, "server certificate key usage does not permit signing")
+            if not tls12_suite_matches_certificate_key(cipher, certs[0].public_key_algorithm):
+                fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls 1.2 cipher suite auth does not match the server certificate key type")
             signed_data := tls12.server_key_exchange_signed_data(client_random, server_random, ske.signed_params)
             if not scheme_matches_certificate_key(ske.signature_scheme, certs[0].public_key_algorithm):
                 fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls signature scheme does not match the certificate key type")
@@ -2008,6 +2025,8 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             flight_ready = true
         else:
             # --- HelloRetryRequest (rfc 8446 §4.1.4) ---
+            if config_max_is_tls12(config):
+                fail refuse_with(stream, ALERT_PROTOCOL_VERSION, "tls server sent hello retry request but this config requires tls 1.2")
             if hrr_suite != 0:
                 fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "second tls hello retry request")
             if tls13.handshakes_encoded_len(server_messages) != hello_buf.len() or server_messages.len() > 1:
@@ -2077,6 +2096,8 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
         return native_client_handshake_tls12(stream, server_name, config, client_random, session_id, keypair, p256pair, server_messages[0], transcript_buf, server_flight_prefix, not config_max_is_tls12(config))
     if negotiated != TLS_VERSION_13:
         fail refuse_with(stream, ALERT_PROTOCOL_VERSION, "server negotiated an unsupported tls version")
+    if config_max_is_tls12(config):
+        fail refuse_with(stream, ALERT_PROTOCOL_VERSION, "server negotiated tls 1.3 but this config requires tls 1.2")
     if hello_buf.len() != 4 + server_messages[0].body.len():
         # a 1.3 server's flight after the ServerHello is encrypted; plaintext
         # handshake bytes past the hello have no legitimate reading.
@@ -2092,6 +2113,8 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             fail refuse_with(stream, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered tls server hello extension")
     server_hello := tls13.parse_server_hello(server_messages[0].body) catch:
         fail refuse_with(stream, ALERT_DECODE_ERROR, "malformed tls server hello")
+    if server_hello.cipher_suite != TLS_CIPHER_AES_128_GCM_SHA256 and server_hello.cipher_suite != TLS_CIPHER_AES_256_GCM_SHA384 and server_hello.cipher_suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256:
+        fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "server selected an unoffered tls 1.3 cipher suite")
     if hrr_suite != 0 and server_hello.cipher_suite != hrr_suite:
         # rfc 8446 §4.1.4: the suite must not change between the retry request
         # and the hello that follows it.
@@ -3220,18 +3243,20 @@ fn send_conn_fatal_alert(cs: NativeConnState, description: Int) -> Int!:
     # and eof stay alert-free — the peer is gone. `lead` is the start of the
     # header when the caller already read it.
 fn read_conn_record_alerting(cs: NativeConnState, stream: TcpStream, lead: Bytes) -> tls13.Record!:
-    header := lead.concat(stream.read_exact_bytes(5 - lead.len())!)
+    mut header := lead
+    if lead.len() < 5:
+        header = lead.concat(stream.read_exact_bytes(5 - lead.len())!)
     if header.len() != 5:
         fail "truncated tls record header"
+    content_type := checked_binary(binary.read_u8_at(header, 0))!
+    version := checked_binary(binary.read_u16_be_at(header, 1))!
     length := checked_binary(binary.read_u16_be_at(header, 3))!
     if length > tls13.MAX_CIPHERTEXT_RECORD:
         fail conn_refuse_with(cs, ALERT_RECORD_OVERFLOW, "tls record overflow")
     payload := stream.read_exact_bytes(length)!
     if payload.len() != length:
         fail "truncated tls record payload"
-    record := tls13.decode_record(header.concat(payload)) catch:
-        fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "malformed tls record")
-    return record
+    return tls13.Record(content_type, version, payload)
 
 # prepend to the connection's pending tail, under the same lock the read path
 # takes: pending is read-side state that the record loop also writes, so a
@@ -3318,7 +3343,7 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
             fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "unexpected tls record after handshake")
         seq := cs.read_seq
         cs.read_seq = seq + 1
-        opened := open_conn_record(cs.version, cipher, cs.read_key, cs.read_iv, seq, record_bytes(record)!)
+        opened := open_conn_record_parts(cs.version, cipher, cs.read_key, cs.read_iv, seq, record)
         if opened.is_err:
             # an oversized plaintext is a protocol violation with its own
             # alert; everything else that fails to open is a bad tag.
@@ -4876,3 +4901,139 @@ test "SNI config selector enforces require_tls13 even when default listener conf
     assert(r.is_err)
     srv_msg := done.recv().unwrap_or("")
     assert(srv_msg.contains("tls version"))
+
+fn tls_test_pick_listener(start: Int) -> (Int, Int)!:
+    mut port := start
+    while port < start + 200:
+        res := tcp_listen("127.0.0.1", port)
+        if res.is_ok:
+            return (res.ok, port)
+        port += 1
+    fail "no free test port"
+
+fn tls_test_raw_server_tls13_sh(lfd: Int, cipher: Int, done: Channel[Int]):
+    fd := tcp_accept(lfd) catch -1
+    if fd >= 0:
+        stream := io.from_fd(fd)
+        ch_rec := native_read_record(stream) catch tls13.Record(0, 0, bytes.empty())
+        ch_msgs := tls13.decode_handshakes(ch_rec.payload) catch []
+        mut sid := bytes.empty()
+        if ch_msgs.len() > 0:
+            ch := tls13.parse_client_hello_lenient(ch_msgs[0].body)
+            if ch.is_ok:
+                sid = ch.ok.session_id
+        kp := ecdh.x25519_keypair() catch:
+            tcp_close(fd)
+            done.send(1)
+            return
+        defer kp.close()
+        srv_rand := random.bytes(32) catch bytes.empty()
+        sh := tls13.encode_server_hello_with_options(srv_rand, sid, cipher, kp.public_key, TLS_GROUP_X25519, -1) catch bytes.empty()
+        rec := tls13.encode_record(TLS_CONTENT_HANDSHAKE, sh) catch bytes.empty()
+        native_write_all(stream, rec) catch 0
+        tcp_close(fd)
+    done.send(1)
+
+fn tls_test_raw_server_tls13_hrr(lfd: Int, done: Channel[Int]):
+    fd := tcp_accept(lfd) catch -1
+    if fd >= 0:
+        stream := io.from_fd(fd)
+        ch_rec := native_read_record(stream) catch tls13.Record(0, 0, bytes.empty())
+        ch_msgs := tls13.decode_handshakes(ch_rec.payload) catch []
+        mut sid := bytes.empty()
+        if ch_msgs.len() > 0:
+            ch := tls13.parse_client_hello_lenient(ch_msgs[0].body)
+            if ch.is_ok:
+                sid = ch.ok.session_id
+        hrr := tls13.encode_hello_retry_request(sid, TLS_CIPHER_AES_128_GCM_SHA256, TLS_GROUP_SECP384R1) catch bytes.empty()
+        rec := tls13.encode_record(TLS_CONTENT_HANDSHAKE, hrr) catch bytes.empty()
+        native_write_all(stream, rec) catch 0
+        tcp_close(fd)
+    done.send(1)
+
+fn tls_test_raw_server_tls12_mismatched_auth(lfd: Int, cert_der: Bytes, key_der: Bytes, done: Channel[Int]):
+    fd := tcp_accept(lfd) catch -1
+    if fd >= 0:
+        stream := io.from_fd(fd)
+        ch_rec := native_read_record(stream) catch tls13.Record(0, 0, bytes.empty())
+        ch_msgs := tls13.decode_handshakes(ch_rec.payload) catch []
+        mut cli_rand := bytes.empty()
+        if ch_msgs.len() > 0:
+            ch := tls13.parse_client_hello_lenient(ch_msgs[0].body)
+            if ch.is_ok:
+                cli_rand = ch.ok.random
+        kp := ecdh.x25519_keypair() catch:
+            tcp_close(fd)
+            done.send(1)
+            return
+        defer kp.close()
+        srv_rand := random.bytes(32) catch bytes.empty()
+        # Negotiate an ECDHE_ECDSA suite (0xC02B) while sending an RSA cert + RSA signature!
+        sh_body := tls12.encode_server_hello(srv_rand, bytes.empty(), tls12.TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, "", true, true) catch bytes.empty()
+        sh_msg := tls13.encode_handshake(TLS_HANDSHAKE_SERVER_HELLO, sh_body) catch bytes.empty()
+        cert_body := tls12.encode_certificate_message([cert_der]) catch bytes.empty()
+        cert_msg := tls13.encode_handshake(tls12.TLS12_CERTIFICATE, cert_body) catch bytes.empty()
+        params := tls12.server_key_exchange_params(tls12.NAMED_CURVE_X25519, kp.public_key) catch bytes.empty()
+        signed_data := tls12.server_key_exchange_signed_data(cli_rand, srv_rand, params)
+        sig := signature.sign_rsa_pss_sha256_pkcs8(key_der, signed_data) catch bytes.empty()
+        ske_body := tls12.encode_server_key_exchange(tls12.NAMED_CURVE_X25519, kp.public_key, TLS_SIG_RSA_PSS_RSAE_SHA256, sig) catch bytes.empty()
+        ske_msg := tls13.encode_handshake(tls12.TLS12_SERVER_KEY_EXCHANGE, ske_body) catch bytes.empty()
+        done_msg := tls13.encode_handshake(tls12.TLS12_SERVER_HELLO_DONE, bytes.empty()) catch bytes.empty()
+        flight := bytes.concat(bytes.concat(sh_msg, cert_msg), bytes.concat(ske_msg, done_msg))
+        rec := tls13.encode_record(TLS_CONTENT_HANDSHAKE, flight) catch bytes.empty()
+        native_write_all(stream, rec) catch 0
+        tcp_close(fd)
+    done.send(1)
+
+test "require_tls12 rejects tls 1.3 ServerHello and HRR, unoffered 1.3 cipher rejected, tls12 auth bound to cert key":
+    # Unit check on TLS 1.2 cipher suite auth binding
+    assert(tls12_suite_matches_certificate_key(tls12.TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, OID_EC_PUBLIC_KEY))
+    assert(not tls12_suite_matches_certificate_key(tls12.TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, OID_RSA_ENCRYPTION))
+    assert(tls12_suite_matches_certificate_key(tls12.TLS12_ECDHE_RSA_AES128_GCM_SHA256, OID_RSA_ENCRYPTION))
+    assert(not tls12_suite_matches_certificate_key(tls12.TLS12_ECDHE_RSA_AES128_GCM_SHA256, OID_EC_PUBLIC_KEY))
+
+    # 1. require_tls12() rejects a server responding with a TLS 1.3 ServerHello
+    p1 := tls_test_pick_listener(19200)!
+    defer tcp_close(p1.0)
+    d1 := Channel[Int](1)
+    spawn tls_test_raw_server_tls13_sh(p1.0, TLS_CIPHER_AES_128_GCM_SHA256, d1)
+    cli12 := client_config_with_ca_file("tests/live/fixtures/localhost-ca.crt")!.require_tls12()
+    defer cli12.close()
+    r1 := dial_with_config("127.0.0.1", p1.1, "localhost", cli12)
+    assert(r1.is_err)
+    assert(r1.err.contains("requires tls 1.2"))
+    d1.recv()
+
+    # 2. require_tls12() rejects a TLS 1.3 HelloRetryRequest
+    p2 := tls_test_pick_listener(19210)!
+    defer tcp_close(p2.0)
+    d2 := Channel[Int](1)
+    spawn tls_test_raw_server_tls13_hrr(p2.0, d2)
+    r2 := dial_with_config("127.0.0.1", p2.1, "localhost", cli12)
+    assert(r2.is_err)
+    assert(r2.err.contains("requires tls 1.2"))
+    d2.recv()
+
+    # 3. TLS 1.3 client rejects an unoffered cipher suite (0x1304 TLS_AES_128_CCM_SHA256)
+    p3 := tls_test_pick_listener(19220)!
+    defer tcp_close(p3.0)
+    d3 := Channel[Int](1)
+    spawn tls_test_raw_server_tls13_sh(p3.0, 4868, d3)
+    cli13 := client_config_with_ca_file("tests/live/fixtures/localhost-ca.crt")!
+    defer cli13.close()
+    r3 := dial_with_config("127.0.0.1", p3.1, "localhost", cli13)
+    assert(r3.is_err)
+    assert(r3.err.contains("unoffered tls 1.3 cipher suite"))
+    d3.recv()
+
+    # 4. TLS 1.2 client rejects ECDHE_ECDSA suite paired with RSA certificate + valid RSA SKE signature
+    p4 := tls_test_pick_listener(19230)!
+    defer tcp_close(p4.0)
+    d4 := Channel[Int](1)
+    cert_ders := certificate_ders_from_pem(read_file("tests/live/fixtures/localhost.crt")!, "missing cert")!
+    key_der := encoding.pem_decode(read_file("tests/live/fixtures/localhost.key")!)!.body
+    spawn tls_test_raw_server_tls12_mismatched_auth(p4.0, cert_ders[0], key_der, d4)
+    r4 := dial_with_config("127.0.0.1", p4.1, "localhost", cli12)
+    assert(r4.is_err)
+    assert(r4.err.contains("cipher suite auth does not match"))
+    d4.recv()

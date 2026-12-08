@@ -14,9 +14,9 @@ from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_ty
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
-from ir_storage_emit import ir_begin_func_local_names, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
+from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
-from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_value_mentions_name
+from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
 
 # release an in-flight register by the kind it went in with. `result:TID` is a
 # result box this frame owns: it has no destructor, so its payload is dropped
@@ -302,10 +302,16 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
         # the ok arm hands out the payload's count as the box or pair dies,
         # and the fallback arm retains a borrowed fallback. on a named result
         # its string payload keeps the retain-at-escape convention.
-        if mname == "unwrap_or" and node.children.len() > 0 and ir_extraction_operand_class(node.children[0]) == "owned":
+        # Result.unwrap_or hands out an owned value for every heap ok-payload
+        # kind (including String), whether the receiver is owned or borrowed:
+        # on a borrowed receiver the ok arm retains the payload and the
+        # fallback arm transfers a fresh fallback (or retains a borrowed one),
+        # so fresh String fallbacks are never leaked.
+        if mname == "unwrap_or" and node.children.len() > 0:
             result_tid := c_get_expr_type(node.children[0])
             if result_tid >= 0 and get_type_info(result_tid).kind == "result":
-                return false
+                if ir_rc_kind(ir_result_field_kind(result_tid, "ok")).len() > 0:
+                    return false
         if (mname == "unwrap_or" or mname == "value") and node.children.len() > 0:
             extract_recv_tid := c_get_expr_type(node.children[0])
             if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "optional":
@@ -632,9 +638,6 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
     inner_tid := get_type_info(opt_tid).inner
     if inner_tid < 0:
         return ""
-    inner_kind := get_type_info(inner_tid).kind
-    if inner_kind == "optional" or inner_kind == "result":
-        return ""
     return ir_rc_kind(ir_type_from_tid(inner_tid))
 
 # the rc payload kind of the optional shell a TRANSFERRING runtime getter
@@ -691,12 +694,25 @@ pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_typ
 # the shell and never the last owner of what is inside it.
 fn ir_shell_producer_transfers(idx: Int) -> Bool:
     node := get_node(idx)
+    if node.kind == "catch_expr" or node.kind == "catch_block":
+        out_tid := c_get_expr_type(idx)
+        if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
+            return false
+        return true
     if node.kind != "method_call" or node.children.len() == 0:
         return true
     mname := ir_plain_method_name(node.value)
     if mname == "value" or mname == "unwrap_or":
         extract_recv_tid := c_get_expr_type(node.children[0])
         if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "optional":
+            return false
+        if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "result":
+            out_tid := c_get_expr_type(idx)
+            if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
+                return false
+    if mname == "reduce":
+        out_tid := c_get_expr_type(idx)
+        if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
             return false
     if ir_resolve_module_alias_method_call_name(idx).len() > 0:
         return true
@@ -982,6 +998,8 @@ fn ir_prepass_poison_uncounted_pat_binds(pat_idx: Int, names: List[String], pois
 # collected name really does hold owned counts.
 fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String]):
     node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return
     if ir_is_binding_kind(node.kind):
         parts := ir_collect_bind_parts(node)
         if parts.name.len() > 0:
@@ -1126,18 +1144,21 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
     node := get_node(match_idx)
     subj_idx := node.children[0]
     tid := c_get_expr_type(subj_idx)
-    if tid < 0 or get_type_info(tid).kind == "optional":
+    if tid < 0:
         return ""
+    is_optional := get_type_info(tid).kind == "optional"
     kind := ir_rc_kind(ir_type_from_tid(tid))
     if kind.len() == 0 or node_kind(subj_idx) == "self" or not ir_expr_is_borrowed(subj_idx):
         return ""
     mut i := 1
     while i < node.children.len():
         arm := get_node(node.children[i])
-        if arm.children.len() > 0 and ir_pattern_binds_view(arm.children[0]):
+        if arm.children.len() > 0:
+            binds_view := not is_optional and ir_pattern_binds_view(arm.children[0])
             mut j := 1
             while j < arm.children.len():
-                if ir_match_arm_part_may_drop(arm.children[j], subj_idx):
+                part_is_guard := node_kind(arm.children[j]) == "guard"
+                if (binds_view or part_is_guard) and ir_match_arm_part_may_drop(arm.children[j], subj_idx):
                     return kind
                 j += 1
         i += 1
@@ -1172,6 +1193,8 @@ fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
 # release-on-reassign and exit cleanup stay balanced with the caller.
 fn ir_collect_reassigned_string_params(idx: Int, names: List[String]):
     node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return
     mut target := ""
     if node.kind == "assign":
         target = node.value
@@ -1230,6 +1253,8 @@ fn ir_borrowed_element_binds(body_idx: Int, stats: IrBodyNameStats) -> List[Stri
 
 fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, names: List[String]):
     node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return
     for i in 0..node.children.len():
         child := node.children[i]
         if ir_bind_can_borrow_element(node, i, stats):
@@ -1287,7 +1312,7 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
     if node.children.len() == 0:
         return true
     if kind == "method_call":
-        if not ir_borrow_method_is_safe(idx):
+        if not ir_borrow_method_is_safe(idx) or ir_node_type_may_drop(idx):
             return false
     elif kind == "call":
         callee := get_node(node.children[0])
@@ -1295,16 +1320,30 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
         if not ["print", "ord", "chr"].contains(callee.value):
             return false
+        if ir_node_type_may_drop(idx):
+            return false
     elif kind == "assignment":
         target := get_node(node.children[0])
         if target.kind == "ident" and target.value == src:
             return false
         if target.kind == "index" and target.children.len() > 0 and ir_infer_type(target.children[0]).starts_with("list"):
             return false
+        if ir_node_type_may_drop(node.children[0]):
+            return false
+        if node.children.len() > 1 and ir_node_type_may_drop(node.children[1]):
+            return false
     elif kind == "assign":
         if node.value == src or node.children.len() >= 2:
             return false
-    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "if_stmt", "then", "elif", "else", "block", "binding", "bind", "return", "if_expr", "elif_branch"].contains(kind):
+        if ir_type_name_may_drop(ir_lookup_name_type(node.value)):
+            return false
+        if node.children.len() > 0 and ir_node_type_may_drop(node.children[0]):
+            return false
+    elif ir_is_binding_kind(kind):
+        parts := ir_collect_bind_parts(node)
+        if parts.val_idx >= 0 and ir_node_type_may_drop(parts.val_idx):
+            return false
+    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
         if not loops_ok or not ["while", "while_stmt", "break", "continue"].contains(kind):
             return false
     for child in node.children:
@@ -1312,15 +1351,20 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
     return true
 
-# a builtin method that cannot drop a list element: any method on a map, a
-# set or a string, and the read-only ones on a list.
+# a builtin method that cannot drop a list element: any method on a set or a
+# string, read-only methods on a list, and map methods (excluding evicting
+# `insert`/`remove` when the map's value type can run a re-entrant `Drop`).
 fn ir_borrow_method_is_safe(idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() == 0 or ir_resolve_module_alias_method_call_name(idx).len() > 0:
         return false
     recv_type := ir_infer_type(node.children[0])
-    if recv_type.starts_with("map") or recv_type.starts_with("set") or recv_type == "string":
-        return ["contains_key", "contains", "insert", "get", "remove", "len", "add", "starts_with", "ends_with", "index_of", "is_empty"].contains(node.value)
+    if recv_type.starts_with("map"):
+        if (node.value == "insert" or node.value == "remove") and ir_node_type_may_drop(node.children[0]):
+            return false
+        return ["contains_key", "contains", "insert", "get", "remove", "len", "is_empty"].contains(node.value)
+    if recv_type.starts_with("set") or recv_type == "string":
+        return ["contains", "len", "add", "starts_with", "ends_with", "index_of", "is_empty"].contains(node.value)
     if recv_type.starts_with("list"):
         return ["len", "contains", "is_empty"].contains(node.value)
     return false
@@ -1361,6 +1405,8 @@ fn ir_lambda_can_stack_bind(lambda_idx: Int) -> Bool:
 
 fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[String]):
     node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return
     if ir_is_binding_kind(node.kind) and not node.value.contains(" "):
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and node_kind(parts.val_idx) == "lambda" and ir_rc_local_kind(parts.name) == "closure":
@@ -1369,6 +1415,56 @@ fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[
                 names.push(name)
     for child in node.children:
         ir_collect_stack_closure_binds(child, stats, names)
+
+## emit the owned-local RC prologue for a multi-root function body (such as
+## `__init_globals`, which lowers multiple global initializer expressions).
+pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
+    ir_begin_func_local_names_nodes(nodes)
+    mut poisoned: List[String] := []
+    for node_idx in nodes:
+        if node_idx >= 0:
+            ir_collect_reassigned_string_params(node_idx, ir_rc_locals)
+            ir_collect_rc_bind_names(node_idx, ir_rc_locals, poisoned)
+    ir_kinded_rc_binds = []
+    ir_kinded_release_symbol = ir_local_sym("__kinded_release_m" + ir_module_count.to_string())
+    if poisoned.len() > 0:
+        mut kept: List[String] := []
+        mut kept_kinds: List[String] := []
+        mut pi := 0
+        while pi < ir_rc_locals.len():
+            pname := ir_rc_locals[pi]
+            if not poisoned.contains(pname):
+                kept.push(pname)
+                if pi < ir_rc_local_kinds.len():
+                    kept_kinds.push(ir_rc_local_kinds[pi])
+                else:
+                    kept_kinds.push("string")
+            elif not ir_rc_prologue_captures.contains(pname):
+                ir_kinded_rc_binds.push(pname)
+            pi += 1
+        ir_rc_locals = kept
+        ir_rc_local_kinds = kept_kinds
+        ir_untracked_rc_binds = poisoned
+    ir_stack_closure_names = []
+    ir_stack_closure_regs = []
+    ir_fn_arg_lambda_symbols = {}
+    ir_tuple_cascade_names = []
+    ir_stack_tuple_names = []
+    mut i := 0
+    while i < ir_rc_locals.len():
+        name := ir_rc_locals[i]
+        z := ir_reg()
+        ir_emit("iconst {z} 0")
+        ir_emit_name_store(name, z)
+        i += 1
+    for kname in ir_kinded_rc_binds:
+        z := ir_reg()
+        ir_emit("iconst {z} 0")
+        ir_emit("store {kname} {z}")
+        code_r := ir_reg()
+        ir_emit("iconst {code_r} 0")
+        ir_emit("store {ir_kinded_tag_slot(kname)} {code_r}")
+    ir_task_owner_locals = []
 
 # the owned-local prologue: collect the body's rc locals, zero-store each one
 # and retain reassigned params (params are locals under the same rule, so the
@@ -1760,9 +1856,16 @@ pub fn ir_attach_result_box_dtor_for_tid(box_r: Int, tid: Int):
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, fr)
 
 ## attach the cascade destructor to a Result box register for `val_idx` when
-## it holds a non-widened Result value.
+## it holds a non-widened Result value or a value widened into a Result box
+## (including double-widening into `Result[T?, E]`).
 pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
-    if val_idx < 0 or c_argument_widens_to_optional(val_idx):
+    if val_idx < 0:
+        return
+    widened_res_tid := c_result_widening_target(val_idx)
+    if widened_res_tid >= 0:
+        ir_attach_result_box_dtor_for_tid(box_r, widened_res_tid)
+        return
+    if c_argument_widens_to_optional(val_idx):
         return
     ir_attach_result_box_dtor_for_tid(box_r, c_get_expr_type(val_idx))
 
@@ -2085,8 +2188,13 @@ fn ir_expr_is_fresh_result_box(expr_idx: Int) -> Bool:
     if expr_idx < 0:
         return false
     en := get_node(expr_idx)
+    if en.kind == "grouped" and en.children.len() > 0:
+        return ir_expr_is_fresh_result_box(en.children[0])
     if en.kind != "call" and en.kind != "method_call" and en.kind != "await":
-        return false
+        if en.kind != "field_access" and en.kind != "index" and en.kind != "try" and en.kind != "try_expr" and en.kind != "unwrap" and en.kind != "catch_expr" and en.kind != "catch_block" and not ir_is_branching_expr_kind(en.kind):
+            return false
+        if ir_expr_is_borrowed(expr_idx):
+            return false
     if ir_value_extraction_is_uncounted(expr_idx):
         return false
     tid := c_get_expr_type(expr_idx)
@@ -2221,6 +2329,13 @@ pub fn ir_higher_order_walk_list(list_idx: Int, list_r: Int, may_drop: Bool) -> 
 
 fn ir_higher_order_walks_copy(list_idx: Int, may_drop: Bool) -> Bool:
     return may_drop and node_kind(list_idx) != "list"
+
+## true when `ir_higher_order_walk_list` hands back an owned list handle that
+## must be tracked in `ir_inflight` across later higher-order argument expressions.
+pub fn ir_higher_order_walk_list_owned(list_idx: Int, may_drop: Bool) -> Bool:
+    if ir_higher_order_walks_copy(list_idx, may_drop):
+        return true
+    return ir_owned_operand_kind(list_idx, ir_infer_type(list_idx)).len() > 0
 
 # release the walked copy or the owned list, the function argument's pin and
 # the function argument itself once the loop is done. the owned list was
@@ -2382,7 +2497,7 @@ fn ir_value_extraction_is_uncounted(recv_idx: Int) -> Bool:
 # the node kinds that can produce an owned struct for a field read to consume.
 # the rest of the test is ir_expr_is_borrowed's answer and the rc kind.
 fn ir_field_receiver_kind_can_own(kind: String) -> Bool:
-    if kind == "call" or kind == "method_call" or kind == "struct_init":
+    if kind == "call" or kind == "method_call" or kind == "struct_init" or kind == "tuple":
         return true
     if ir_is_branching_expr_kind(kind) or kind == "await":
         return true
@@ -2394,7 +2509,7 @@ fn ir_field_receiver_kind_can_own(kind: String) -> Bool:
     # through the ownership check that follows.
     if kind == "index":
         return true
-    return kind == "try" or kind == "try_expr"
+    return kind == "try" or kind == "try_expr" or kind == "unwrap"
 
 # true when a field access's receiver is a fresh value nothing else names: a
 # call or method result, a struct construction, or an unwrap that built its
@@ -2499,7 +2614,13 @@ pub fn ir_extraction_operand_class(idx: Int) -> String:
         return ir_extraction_operand_class(node.children[0])
     if node.kind == "call" or node.kind == "method_call" or node.kind == "await":
         return "owned"
-    if node.kind == "ident" or node.kind == "field_access" or node.kind == "index":
+    if node.kind == "ident":
+        return "borrowed"
+    if node.kind == "field_access" or node.kind == "index":
+        if not ir_expr_is_borrowed(idx):
+            return "owned"
+        return "borrowed"
+    if (node.kind == "try" or node.kind == "try_expr" or node.kind == "unwrap") and ir_expr_is_borrowed(idx):
         return "borrowed"
     if ir_is_branching_expr_kind(node.kind) and ir_expr_is_borrowed(idx):
         return "borrowed"

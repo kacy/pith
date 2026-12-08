@@ -539,25 +539,31 @@ pub fn ir_rc_kind(type_hint: String) -> String:
         return "struct"
     return ""
 
-## boxed-enum equality helper symbol for an equality node, or "" when neither
-## side is a boxed enum. generic enum instances (`Opt[String]`, `Chain[String]`)
-## register a per-instance helper so resolved `String` and nested-enum payloads
-## compare by content rather than pointer identity.
-pub fn ir_binary_enum_eq_symbol(node: Node) -> String:
-    mut tid := c_get_expr_type(node.children[0])
-    mut full := if tid >= 0: get_type_name(tid) else: ""
-    mut base := ir_struct_base_name(full)
+## boxed-enum equality helper symbol for a resolved type id, or "" when `tid`
+## is not a boxed enum. generic enum instances register a per-instance helper so
+## resolved payloads compare structurally rather than by pointer identity.
+pub fn ir_enum_eq_symbol_for_tid(tid: Int) -> String:
+    if tid < 0:
+        return ""
+    full := get_type_name(tid)
+    base := ir_struct_base_name(full)
     if not ir_boxed_enums.contains_key(base):
-        tid = c_get_expr_type(node.children[1])
-        full = if tid >= 0: get_type_name(tid) else: ""
-        base = ir_struct_base_name(full)
-        if not ir_boxed_enums.contains_key(base):
-            return ""
+        return ""
     if full.contains("["):
         sym := ir_local_sym("__enum_eq_" + ir_sanitize_symbol(full))
         ir_generic_enum_eq_tids.insert(sym, tid)
         return sym
     return ir_local_sym("__enum_eq_" + base)
+
+## boxed-enum equality helper symbol for an equality node, or "" when neither
+## side is a boxed enum. generic enum instances (`Opt[String]`, `Chain[String]`)
+## register a per-instance helper so resolved `String` and nested-enum payloads
+## compare by content rather than pointer identity.
+pub fn ir_binary_enum_eq_symbol(node: Node) -> String:
+    left_sym := ir_enum_eq_symbol_for_tid(c_get_expr_type(node.children[0]))
+    if left_sym.len() > 0:
+        return left_sym
+    return ir_enum_eq_symbol_for_tid(c_get_expr_type(node.children[1]))
 
 ## RC field kind of a declared field or variant payload on `decl_name`,
 ## returning "" for unresolved generic type parameters.

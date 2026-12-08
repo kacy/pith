@@ -105,6 +105,26 @@ impl Ring {
         enq.saturating_sub(deq)
     }
 
+    /// non-destructively visit every committed payload currently queued in the
+    /// ring. called only by the cycle collector while the world is stopped, so
+    /// no mutator is concurrently enqueuing or dequeuing.
+    pub(super) fn visit_queued(&self, f: &mut dyn FnMut(i64)) {
+        let enq = self.enqueue_pos.0.load(Ordering::Acquire) & !CLOSED_BIT;
+        let deq = self.dequeue_pos.0.load(Ordering::Acquire);
+        let count = enq.saturating_sub(deq).min(self.buffer.len());
+        for offset in 0..count {
+            let pos = deq.wrapping_add(offset);
+            let slot = &self.buffer[pos & self.mask];
+            if slot.sequence.load(Ordering::Acquire) == pos.wrapping_add(1) {
+                // SAFETY: `sequence == pos + 1` Acquire-synchronized with the
+                // enqueuer's Release store, and mutators are stopped under STW
+                // so no concurrent dequeuer or enqueuer can mutate `slot.cell`.
+                let value = unsafe { *slot.cell.get() };
+                f(value);
+            }
+        }
+    }
+
     /// lock-free enqueue: rejects closed channels atomically via `CLOSED_BIT`
     /// in `enqueue_pos`, eliminating both the send-vs-close race and the extra
     /// `SeqCst` load on the fast path.

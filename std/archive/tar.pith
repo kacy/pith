@@ -243,12 +243,14 @@ fn tar_write_entry(out: ByteBuffer, name: String, content: Bytes, is_dir: Bool) 
 fn tar_entry_from_header(data: Bytes, offset: Int) -> TarEntry!:
     tar_validate_header(data, offset)!
     name := tar_read_string_field(data, offset, 100)!
+    prefix := tar_read_string_field(data, offset + 345, 155)!
+    full_name := if prefix != "": prefix + "/" + name else: name
     size := tar_read_octal_field(data, offset + 124, 12)!
     typeflag := data[offset + 156]
-    is_dir := typeflag == ord(TYPE_DIR) or name.ends_with("/")
+    is_dir := typeflag == ord(TYPE_DIR) or full_name.ends_with("/")
     if typeflag != 0 and typeflag != ord(TYPE_FILE) and typeflag != ord(TYPE_DIR):
         fail "unsupported tar entry type"
-    return TarEntry(tar_safe_name(name)!, size, is_dir)
+    return TarEntry(tar_safe_name(full_name)!, size, is_dir)
 
 # list entries in a tar archive.
 pub fn list(data: Bytes) -> List[TarEntry]!:
@@ -409,3 +411,29 @@ test "tar reads the gnu magic":
     entries := list(tar_bytes_from_list(archive)!)!
     assert_eq(entries.len(), 1)
     assert_eq(entries[0].name, "notes.txt")
+
+fn tar_test_prefixed_archive(prefix: String, name: String) -> Bytes!:
+    mut header: List[Int] := []
+    built := tar_build_header(name, 0, false)!
+    for i in 0..built.len():
+        header.push(built[i])
+    for i in 0..prefix.len():
+        header[345 + i] = ord(prefix[i])
+    for i in 0..8:
+        header[TAR_CHECKSUM_OFFSET + i] = 32
+    tar_set_checksum_field(header, tar_header_checksum(header))!
+    mut archive := header
+    for i in 0..BLOCK_SIZE * 2:
+        archive.push(0)
+    return tar_bytes_from_list(archive)!
+
+test "tar combines posix ustar prefix with name and rejects unsafe prefixes":
+    prefixed := tar_test_prefixed_archive("deep/dir/path", "hello.txt")!
+    entries := list(prefixed)!
+    assert_eq(entries.len(), 1)
+    assert_eq(entries[0].name, "deep/dir/path/hello.txt")
+
+    traversal := tar_test_prefixed_archive("..", "evil.txt")!
+    assert(list(traversal).is_err)
+    absolute := tar_test_prefixed_archive("/etc", "passwd")!
+    assert(list(absolute).is_err)

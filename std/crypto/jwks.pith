@@ -214,6 +214,19 @@ fn algorithm_for(kty: String, crv: String, stated: String, kid: String) -> Strin
         fail "jwks key '" + kid + "' is symmetric; a key set is public, and a shared secret in one lets anyone who reads it sign"
     fail "jwks key '" + kid + "' has the unsupported key type " + kty
 
+fn is_unsupported_key(kty: String, crv: String, stated: String) -> Bool:
+    if kty == "RSA":
+        return stated == "RS384" or stated == "RS512" or stated == "PS384" or stated == "PS512" or stated == "RSA-OAEP" or stated == "RSA-OAEP-256" or stated == "RSA-OAEP-384" or stated == "RSA-OAEP-512" or stated == "RSA1_5"
+    if kty == "EC":
+        if crv.len() == 0 or crv == "P-256":
+            return false
+        return stated.len() == 0 or stated.starts_with("ES") or stated.starts_with("ECDH")
+    if kty == "OKP":
+        if crv.len() == 0 or crv == "Ed25519":
+            return false
+        return stated.len() == 0 or stated == "EdDSA" or stated.starts_with("ECDH")
+    return false
+
 fn fail_alg(kid: String, stated: String) -> String!:
     fail "jwks key '" + kid + "' claims the algorithm " + stated + ", which its key type does not verify"
 
@@ -290,7 +303,13 @@ pub fn parse(document: String) -> KeySet!:
         if use.len() > 0 and use != "sig":
             continue
         kty := json.object_get_string(node, "kty")
+        if kty.len() == 0:
+            fail "a jwks key has no kty"
         if kty != "RSA" and kty != "EC" and kty != "OKP" and kty != "oct":
+            continue
+        crv := json.object_get_string(node, "crv")
+        stated_alg := json.object_get_string(node, "alg")
+        if is_unsupported_key(kty, crv, stated_alg):
             continue
         out.push(read_key(node)!)
     if out.len() == 0:
@@ -882,6 +901,22 @@ test "a key of a type this verifier does not implement is skipped, not fatal":
 
     assert_eq(set.keys.len(), 1)
     assert_eq(set.keys[0].kid, "ec-1")
+
+test "unsupported curves and algorithms are skipped alongside supported keys":
+    p384 := "{{\"kty\":\"EC\",\"crv\":\"P-384\",\"alg\":\"ES384\",\"kid\":\"ec-384\",\"x\":\"abc\",\"y\":\"def\"}}"
+    p521 := "{{\"kty\":\"EC\",\"crv\":\"P-521\",\"kid\":\"ec-521\",\"x\":\"abc\",\"y\":\"def\"}}"
+    ed448 := "{{\"kty\":\"OKP\",\"crv\":\"Ed448\",\"kid\":\"ed-448\",\"x\":\"abc\"}}"
+    rs384 := "{{\"kty\":\"RSA\",\"alg\":\"RS384\",\"kid\":\"rsa-384\",\"n\":\"" + RSA_N + "\",\"e\":\"" + RSA_E + "\"}}"
+    rs512 := "{{\"kty\":\"RSA\",\"alg\":\"RS512\",\"kid\":\"rsa-512\",\"n\":\"" + RSA_N + "\",\"e\":\"" + RSA_E + "\"}}"
+    document := "{{\"keys\":[" + p384 + "," + p521 + "," + ed448 + "," + rs384 + "," + rs512 + "," + es256_key("ec-1") + "]}}"
+    set := parse(document)!
+
+    assert_eq(set.keys.len(), 1)
+    assert_eq(set.keys[0].kid, "ec-1")
+    assert(set.verify(ES256_TOKEN, at(RFC7515_INSTANT)).is_ok)
+    # a key with a mismatched alg for an unsupported curve still fails
+    bad := "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-384\",\"alg\":\"HS256\",\"kid\":\"bad\"}}," + es256_key("ec-1") + "]}}"
+    assert(parse(bad).is_err)
 
 test "malformed documents fail cleanly":
     assert(parse("").is_err)

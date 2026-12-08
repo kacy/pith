@@ -347,15 +347,30 @@ pub fn mul_checked(left: Decimal, right: Decimal) -> Decimal!:
             scale: DECIMAL_MAX_SCALE)
     fail "decimal: product scale exceeds the maximum of {DECIMAL_MAX_SCALE}"
 
-# the product, exactly. a product needs the sum of the two scales to stay
-# exact, so `1.05 * 1.05` is `1.1025` at scale 4 — rescale it afterwards if you
-# want it back at scale 2, and say how it should round. enforces the module's
-# DECIMAL_MAX_SCALE ceiling rather than letting repeated multiplications wrap
-# `scale` negative.
+# the product, keeping exact scale whenever `left.scale + right.scale` fits
+# within DECIMAL_MAX_SCALE (after trimming trailing zeros). when two valid
+# high-scale decimals exceed DECIMAL_MAX_SCALE, rounds smoothly to
+# DECIMAL_MAX_SCALE using half-even rather than aborting; use `mul_checked`
+# when exactness past the ceiling must fail explicitly.
 pub fn mul(left: Decimal, right: Decimal) -> Decimal:
     checked := mul_checked(left, right)
-    assert(checked.is_ok)
-    return checked.ok
+    if checked.is_ok:
+        return checked.ok
+    product := bigint.mul(left.unscaled, right.unscaled)
+    if bigint.is_zero(product):
+        return Decimal(unscaled: bigint.zero(), scale: DECIMAL_MAX_SCALE)
+    excess := (left.scale - DECIMAL_MAX_SCALE) + right.scale
+    if excess <= 0:
+        return Decimal(unscaled: product, scale: max(0, left.scale + right.scale))
+    parts := bigint.divmod_pow10(product, excess) catch:
+        return Decimal(unscaled: bigint.zero(), scale: DECIMAL_MAX_SCALE)
+    mut quotient := parts.quotient
+    divisor := bigint.ten_pow(excess) catch:
+        return Decimal(unscaled: quotient, scale: DECIMAL_MAX_SCALE)
+    prod_sign := bigint.sign_of(product)
+    if half_even().rounds_away(prod_sign, quotient, parts.remainder, divisor):
+        quotient = step_away(quotient, prod_sign)
+    return Decimal(unscaled: quotient, scale: DECIMAL_MAX_SCALE)
 
 # the sum of a list of values, exactly. an empty list sums to zero.
 pub fn sum(values: List[Decimal]) -> Decimal:
@@ -914,3 +929,22 @@ test "mul_checked enforces DECIMAL_MAX_SCALE and trims exact trailing zeros when
     prod_z := mul_checked(z, b)!
     assert_eq(scale_of(prod_z), DECIMAL_MAX_SCALE)
     assert(is_zero(prod_z))
+
+test "mul rounds smoothly to DECIMAL_MAX_SCALE instead of aborting on high-scale inputs":
+    a := from_int_scaled(1, 10000)!
+    b := from_int_scaled(1, 10000)!
+    prod := mul(a, b)
+    assert_eq(scale_of(prod), DECIMAL_MAX_SCALE)
+    assert(is_zero(prod))
+    # half-even midpoint rounding when excess == 1:
+    # 15 * 10^-16384 -> rounds to 2 * 10^-16383 (odd 1 -> even 2)
+    # 25 * 10^-16384 -> rounds to 2 * 10^-16383 (even 2 stays 2)
+    x1 := from_int_scaled(15, 10000)!
+    x2 := from_int_scaled(25, 10000)!
+    y := from_int_scaled(1, 6384)!
+    r1 := mul(x1, y)
+    r2 := mul(x2, y)
+    assert_eq(scale_of(r1), DECIMAL_MAX_SCALE)
+    assert_eq(scale_of(r2), DECIMAL_MAX_SCALE)
+    assert_eq(bigint.to_string(unscaled_of(r1)), "2")
+    assert_eq(bigint.to_string(unscaled_of(r2)), "2")

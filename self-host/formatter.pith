@@ -179,6 +179,12 @@ fn format_code_line(line: String) -> String:
                 output = output + ch
                 i += 1
                 continue
+            if ch == "\\" and i + 1 < line.len():
+                # escaped char inside interpolation (e.g. `\"` or `\}`) — copy
+                # both chars so `\"` does not open an unclosed `interp_quote`
+                output = output + ch + line[i + 1]
+                i = i + 2
+                continue
             if ch == "\"" or ch == chr(39):
                 interp_quote = ch
                 output = output + ch
@@ -633,3 +639,20 @@ test "scientific notation floats and escaped braces in strings survive formattin
     nested_src := "fn k() -> String:" + nl + "    return " + q + lb + "f(" + q + rb + q + ")" + rb + q + "+" + q + "z" + q + nl
     nested := fmt_source(nested_src)
     assert(nested.contains(q + lb + "f(" + q + rb + q + ")" + rb + q + " + " + q + "z" + q))
+
+test "escaped quotes in string interpolation do not corrupt following string literals":
+    nl := "\n"
+    lb := chr(123)
+    rb := chr(125)
+    q := "\""
+    bs := "\\"
+    # `return "{f(\"x\")}" + "a+b"` must keep `"a+b"` untouched (not `"a + b"`)
+    src := "fn f(s: String) -> String:" + nl + "    return " + q + lb + "f(" + bs + q + "x" + bs + q + ")" + rb + q + "+" + q + "a+b" + q + nl
+    out := fmt_source(src)
+    assert(out.contains(q + lb + "f(" + bs + q + "x" + bs + q + ")" + rb + q + " + " + q + "a+b" + q))
+    assert(fmt_source(out) == out)
+    # escaped closing brace `\{` / `\}` inside escaped-quote interpolation
+    src2 := "fn g() -> String:" + nl + "    return " + q + lb + "f(" + bs + q + "a" + bs + rb + "b" + bs + q + ")" + rb + q + "+" + q + "x-y" + q + nl
+    out2 := fmt_source(src2)
+    assert(out2.contains(q + " + " + q + "x-y" + q))
+    assert(fmt_source(out2) == out2)

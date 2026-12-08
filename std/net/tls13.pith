@@ -503,7 +503,7 @@ fn sequence_nonce(static_iv: Bytes, sequence: Int) -> Bytes!:
     if sequence < 0:
         fail "tls sequence must be non-negative"
     out := bytes.buffer_with_capacity(12)
-    defer out.free()
+    errdefer out.free()
     mut i := 0
     while i < 12:
         mut seq_byte := 0
@@ -512,17 +512,17 @@ fn sequence_nonce(static_iv: Bytes, sequence: Int) -> Bytes!:
             seq_byte = bits.band(bits.shr(sequence, shift), 255)
         out.write_byte(bits.xor(static_iv[i], seq_byte))!
         i += 1
-    return out.bytes()
+    return out.take_bytes()
 
 # the outer header of a protected record. it doubles as the aead additional
 # data (rfc 8446 §5.2), so seal and open build it from the ciphertext length.
 fn record_header(content_type: Int, length: Int) -> Bytes!:
     out := bytes.buffer_with_capacity(5)
-    defer out.free()
+    errdefer out.free()
     write_u8(out, content_type)!
     write_u16_be(out, TLS_LEGACY_VERSION)!
     write_u16_be(out, length)!
-    return out.bytes()
+    return out.take_bytes()
 
 # TLSInnerPlaintext without padding: the content, then its real content type,
 # which the outer header hides behind application_data.
@@ -530,10 +530,10 @@ fn inner_plaintext(content_type: Int, plaintext: Bytes) -> Bytes!:
     if not valid_content_type(content_type):
         fail "invalid tls inner content type"
     out := bytes.buffer_with_capacity(plaintext.len() + 1)
-    defer out.free()
+    errdefer out.free()
     out.write(plaintext)!
     write_u8(out, content_type)!
-    return out.bytes()
+    return out.take_bytes()
 
 fn open_inner_plaintext(data: Bytes) -> Record!:
     if data.len() == 0:
@@ -663,12 +663,12 @@ pub fn encode_record_with_version(content_type: Int, record_version: Int, payloa
     if payload.len() > MAX_PLAINTEXT_RECORD:
         fail "tls record payload too large"
     out := bytes.buffer_with_capacity(payload.len() + 5)
-    defer out.free()
+    errdefer out.free()
     write_u8(out, content_type)!
     write_u16_be(out, record_version)!
     write_u16_be(out, payload.len())!
     out.write(payload)!
-    return out.bytes()
+    return out.take_bytes()
 
 # the record version of an initial ClientHello (rfc 8446 §5.1): 0x0301.
 pub INITIAL_RECORD_VERSION := 769
@@ -701,11 +701,11 @@ pub fn encode_handshake(message_type: Int, body: Bytes) -> Bytes!:
     if message_type < 0 or message_type > 255:
         fail "invalid handshake message type"
     out := bytes.buffer_with_capacity(body.len() + 4)
-    defer out.free()
+    errdefer out.free()
     write_u8(out, message_type)!
     write_u24_be(out, body.len())!
     out.write(body)!
-    return out.bytes()
+    return out.take_bytes()
 
 # decode handshake messages from a handshake record payload.
 pub fn decode_handshakes(data: Bytes) -> List[HandshakeMessage]!:
@@ -821,8 +821,9 @@ fn client_extensions_offering_tls12(server_name: String, x25519_public_key: Byte
     out.write(extended_master_secret_extension()!)!
     out.write(renegotiation_info_extension()!)!
     out.write(ec_point_formats_extension()!)!
-    out.write(psk_key_exchange_modes_extension([PSK_MODE_DHE_KE])!)!
-    out.write(key_share_client_extension(x25519_public_key, p256_public_key)!)!
+    if offer_tls13:
+        out.write(psk_key_exchange_modes_extension([PSK_MODE_DHE_KE])!)!
+        out.write(key_share_client_extension(x25519_public_key, p256_public_key)!)!
     return out.bytes()
 
 # Encode a ClientHello that offers TLS 1.3 and, as a fallback, the TLS 1.2 suites
@@ -2414,6 +2415,25 @@ pub fn seal_application_chacha20_poly1305(key: Bytes, static_iv: Bytes, sequence
 pub fn open_application_chacha20_poly1305(key: Bytes, static_iv: Bytes, sequence: Int, record: Bytes) -> Record!:
     return open_record_with_chacha(key, static_iv, sequence, record)
 
+# Open a pre-parsed TLS 1.3 protected record directly from its outer content
+# type and ciphertext payload, avoiding re-framing and re-parsing the 5-byte
+# TLS record header on the hot read path.
+pub fn open_application_payload(cipher: Int, key: Bytes, static_iv: Bytes, sequence: Int, outer_content_type: Int, payload: Bytes) -> Record!:
+    if outer_content_type != CONTENT_APPLICATION_DATA:
+        fail "expected tls application data record"
+    header := record_header(CONTENT_APPLICATION_DATA, payload.len())!
+    nonce := sequence_nonce(static_iv, sequence)!
+    mut inner := bytes.empty()
+    if cipher == CIPHER_TLS_AES_128_GCM_SHA256:
+        inner = aead.aes_128_gcm_open(key, nonce, header, payload)!
+    elif cipher == CIPHER_TLS_AES_256_GCM_SHA384:
+        inner = aead.aes_256_gcm_open(key, nonce, header, payload)!
+    elif cipher == CIPHER_TLS_CHACHA20_POLY1305_SHA256:
+        inner = aead.chacha20_poly1305_open(key, nonce, header, payload)!
+    else:
+        fail "unsupported tls cipher suite"
+    return open_inner_plaintext(inner)
+
 test "tls13 encodes and decodes records":
     payload := bytes.from_string_utf8("hello")
     encoded := encode_record(CONTENT_HANDSHAKE, payload)!
@@ -2792,3 +2812,25 @@ test "tls13 sha-384 psk binder input matches parsed client hello":
     assert_eq(parsed.psk_binder.len(), 48)
     assert(bytes.eq(parsed.psk_binder, binder))
     assert(bytes.eq(parsed.psk_binder_input, binder_input))
+
+test "tls12-only client hello omits tls 1.3 key_share and psk_key_exchange_modes":
+    rand := encoding.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!
+    xpub := encoding.from_hex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")!
+    ch12 := encode_client_hello_offering_tls12("example.com", rand, bytes.empty(), xpub, bytes.empty(), ["http/1.1"], [49199], false)!
+    body12 := decode_handshakes(ch12)![0].body
+    lenient12 := parse_client_hello_lenient(body12)!
+    assert(not lenient12.supported_versions.contains(TLS13_VERSION))
+    assert(lenient12.supported_versions.contains(TLS_LEGACY_VERSION))
+    assert(not lenient12.key_share_present)
+    # verify parse_client_hello_extensions sees neither key_share nor psk_key_exchange_modes
+    assert(parse_client_hello(body12).is_err)
+    ch12_exts := client_extensions_offering_tls12("example.com", xpub, bytes.empty(), ["http/1.1"], false)!
+    parsed_exts := parse_client_hello_extensions(body12, ch12_exts)!
+    assert_eq(parsed_exts.key_share.group, 0)
+    assert(not parsed_exts.psk_mode_dhe)
+
+    ch_both := encode_client_hello_offering_tls12("example.com", rand, bytes.empty(), xpub, bytes.empty(), ["http/1.1"], [49199], true)!
+    parsed_both := parse_client_hello(decode_handshakes(ch_both)![0].body)!
+    assert(parsed_both.supported_versions.contains(TLS13_VERSION))
+    assert_eq(parsed_both.key_share.len(), 32)
+    assert(parsed_both.psk_mode_dhe)

@@ -116,7 +116,7 @@ pub(in crate::ir_consumer) fn is_unpackable_opt_def(parts: &[&str]) -> bool {
     let Ok(nargs) = parts[4].parse::<usize>() else {
         return false;
     };
-    parts.len() == 5 + nargs
+    5usize.checked_add(nargs) == Some(parts.len())
         && ((parts[2] == "pith_list_get_opt" && nargs == 2) || opt_getter_pair(parts[2]).is_some())
 }
 
@@ -299,26 +299,31 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
 /// not type its locals, so this infers them: a variable stored from the
 /// result of a float instruction is a float. A parameter is a float when its
 /// param line says `float`; one whose line names no kind (e.g. a lambda
-/// parameter) is inferred as float only when a register loaded from it is
-/// directly consumed by a float operation or a float-taking runtime call
-/// (queried directly from the ABI table in `runtime_imports`), so an Int
-/// parameter in a lambda that also touches Floats is never poisoned.
-/// Then three rounds propagate the kind through loads, float-typed consumers,
-/// integer-spelled arithmetic on a float operand, and stores.
+/// parameter) is inferred as float only when a register loaded from it (or its
+/// implicit entry register) is directly consumed by a float operation or an
+/// unshadowed float-taking runtime call (queried directly from the ABI table
+/// in `runtime_imports`), so an Int parameter in a lambda that also touches
+/// Floats is never poisoned.
+/// Iterates to a fixed point over the function body, killing redefined
+/// registers on non-float definitions in each pass.
 pub(in crate::ir_consumer) fn scan_float_vars(
     param_names: &[String],
     param_kinds: &[String],
     tokenized: &[Vec<&str>],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+    struct_names: &HashSet<String>,
 ) -> HashSet<String> {
     let mut float_vars: HashSet<String> = HashSet::new();
-    let mut float_source_regs: HashSet<usize> = HashSet::new();
     let mut unannotated_params: HashSet<&str> = HashSet::new();
+    let mut local_vars: HashSet<&str> = HashSet::new();
     for (i, name) in param_names.iter().enumerate() {
+        local_vars.insert(name.as_str());
         match param_kinds.get(i).map(String::as_str) {
             Some("float") => {
                 float_vars.insert(name.clone());
             }
-            Some("word") => {}
+            Some("word" | "string") => {}
             _ => {
                 if name != "__closure" {
                     unannotated_params.insert(name.as_str());
@@ -326,89 +331,85 @@ pub(in crate::ir_consumer) fn scan_float_vars(
             }
         }
     }
-
-    let mut reg_from_param: HashMap<usize, &str> = HashMap::new();
     for p in tokenized {
-        if p.is_empty() {
-            continue;
-        }
-        match p[0] {
-            "fconst" | "fadd" | "fsub" | "fmul" | "fdiv" if p.len() >= 2 => {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    float_source_regs.insert(r);
-                }
-            }
-            "call" if p.len() >= 5 => {
-                if p[3] == "float" || runtime_returns_float(p[2]) {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        float_source_regs.insert(r);
-                    }
-                }
-            }
-            "callc" | "calli" if p.len() >= 5 && p[3] == "float" => {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    float_source_regs.insert(r);
-                }
-            }
-            "rcall" if p.len() >= 6 && p[4] == "float" => {
-                if let Ok(r) = p[2].parse::<usize>() {
-                    float_source_regs.insert(r);
-                }
-            }
-            "field" if p.len() >= 6 && p[4] == "float" => {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    float_source_regs.insert(r);
-                }
-            }
-            "optval" if p.len() >= 4 && p[3] == "float" => {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    float_source_regs.insert(r);
-                }
-            }
-            "load" if p.len() >= 3 => {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    if unannotated_params.contains(p[2]) {
-                        reg_from_param.insert(r, p[2]);
-                    }
-                }
-            }
-            "store" if p.len() >= 3 => {
-                if let Ok(r) = p[2].parse::<usize>() {
-                    if float_source_regs.contains(&r) {
-                        float_vars.insert(p[1].to_string());
-                    }
-                }
-            }
-            _ => {}
+        if p.len() >= 3 && p[0] == "store" {
+            local_vars.insert(p[1]);
         }
     }
+    let is_shadowed = |fname: &str| {
+        declared_funcs.contains_key(fname)
+            || global_data.contains_key(fname)
+            || struct_names.contains(fname)
+            || local_vars.contains(fname)
+    };
 
-    for _ in 0..3 {
-        // a load of a float variable yields a float
-        for p in tokenized {
-            if p.len() >= 3 && p[0] == "load" {
-                if let Ok(r) = p[1].parse::<usize>() {
-                    if float_vars.contains(p[2]) {
-                        float_source_regs.insert(r);
-                    }
-                }
+    loop {
+        let mut changed = false;
+        let mut float_regs: HashSet<usize> = HashSet::new();
+        let mut reg_from_param: HashMap<usize, &str> = HashMap::new();
+        for (i, name) in param_names.iter().enumerate() {
+            if float_vars.contains(name) {
+                float_regs.insert(i);
+            }
+            if unannotated_params.contains(name.as_str()) {
+                reg_from_param.insert(i, name.as_str());
             }
         }
-        // Infer unannotated params from direct float consumers, and propagate
-        // float kind through integer-spelled arithmetic on a float operand.
+
         for p in tokenized {
-            if p.is_empty() {
+            if p.is_empty()
+                || p[0].starts_with(';')
+                || p[0].starts_with('#')
+                || p[0].starts_with("//")
+                || matches!(
+                    p[0],
+                    "loc" | "mark" | "label" | "jmp" | "brif" | "ret" | "ret2" | "sstore" | "param"
+                )
+            {
                 continue;
             }
             match p[0] {
+                "store" if p.len() >= 3 => {
+                    if let Ok(r) = p[2].parse::<usize>() {
+                        if float_regs.contains(&r) && float_vars.insert(p[1].to_string()) {
+                            changed = true;
+                        }
+                    }
+                }
+                "load" if p.len() >= 3 => {
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        if float_vars.contains(p[2]) {
+                            float_regs.insert(r);
+                        } else {
+                            float_regs.remove(&r);
+                        }
+                        if unannotated_params.contains(p[2]) {
+                            reg_from_param.insert(r, p[2]);
+                        } else {
+                            reg_from_param.remove(&r);
+                        }
+                    }
+                }
+                "fconst" if p.len() >= 2 => {
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        float_regs.insert(r);
+                        reg_from_param.remove(&r);
+                    }
+                }
                 "fadd" | "fsub" | "fmul" | "fdiv" if p.len() >= 4 => {
                     for tok in [p[2], p[3]] {
                         if let Ok(r) = tok.parse::<usize>() {
                             if let Some(&pname) = reg_from_param.get(&r) {
-                                float_vars.insert(pname.to_string());
-                                float_source_regs.insert(r);
+                                if float_vars.insert(pname.to_string()) {
+                                    changed = true;
+                                }
+                                float_regs.insert(r);
                             }
                         }
+                    }
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        float_regs.insert(r);
+                        reg_from_param.remove(&r);
                     }
                 }
                 op if p.len() >= 4
@@ -419,60 +420,123 @@ pub(in crate::ir_consumer) fn scan_float_vars(
                 {
                     let a_reg = p[2].parse::<usize>().ok();
                     let b_reg = p[3].parse::<usize>().ok();
-                    let a_float = a_reg.is_some_and(|r| float_source_regs.contains(&r));
-                    let b_float = b_reg.is_some_and(|r| float_source_regs.contains(&r));
+                    let a_float = a_reg.is_some_and(|r| float_regs.contains(&r));
+                    let b_float = b_reg.is_some_and(|r| float_regs.contains(&r));
                     if a_float && !b_float {
                         if let Some(r) = b_reg {
                             if let Some(&pname) = reg_from_param.get(&r) {
-                                float_vars.insert(pname.to_string());
-                                float_source_regs.insert(r);
+                                if float_vars.insert(pname.to_string()) {
+                                    changed = true;
+                                }
+                                float_regs.insert(r);
                             }
                         }
                     } else if b_float && !a_float {
                         if let Some(r) = a_reg {
                             if let Some(&pname) = reg_from_param.get(&r) {
-                                float_vars.insert(pname.to_string());
-                                float_source_regs.insert(r);
+                                if float_vars.insert(pname.to_string()) {
+                                    changed = true;
+                                }
+                                float_regs.insert(r);
                             }
                         }
                     }
-                    if (a_float || b_float)
-                        && matches!(plain_arith_op(op), "mul" | "div" | "add" | "sub")
-                    {
-                        if let Ok(r) = p[1].parse::<usize>() {
-                            float_source_regs.insert(r);
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if (a_float || b_float)
+                            && matches!(plain_arith_op(op), "mul" | "div" | "add" | "sub")
+                        {
+                            float_regs.insert(dst);
+                        } else {
+                            float_regs.remove(&dst);
                         }
+                        reg_from_param.remove(&dst);
                     }
                 }
-                "call" if p.len() >= 6 => {
+                "call" if p.len() >= 5 => {
                     let fname = p[2];
-                    if let Ok(nargs) = p[4].parse::<usize>() {
-                        for j in 0..nargs {
-                            if let Some(tok) = p.get(5 + j) {
+                    let shadowed = is_shadowed(fname);
+                    if !shadowed {
+                        if let Ok(nargs) = p[4].parse::<usize>() {
+                            for (j, tok) in p[5..].iter().take(nargs).enumerate() {
                                 if runtime_param_is_float(fname, j) {
                                     if let Ok(r) = tok.parse::<usize>() {
                                         if let Some(&pname) = reg_from_param.get(&r) {
-                                            float_vars.insert(pname.to_string());
-                                            float_source_regs.insert(r);
+                                            if float_vars.insert(pname.to_string()) {
+                                                changed = true;
+                                            }
+                                            float_regs.insert(r);
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        let returns_float = (!struct_names.contains(fname) && p[3] == "float")
+                            || (!shadowed && runtime_returns_float(fname));
+                        if returns_float {
+                            float_regs.insert(dst);
+                        } else {
+                            float_regs.remove(&dst);
+                        }
+                        reg_from_param.remove(&dst);
+                    }
                 }
-                _ => {}
-            }
-        }
-        // Store propagation
-        for p in tokenized {
-            if p.len() >= 3 && p[0] == "store" {
-                if let Ok(r) = p[2].parse::<usize>() {
-                    if float_source_regs.contains(&r) {
-                        float_vars.insert(p[1].to_string());
+                "callc" | "calli" if p.len() >= 5 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[3] == "float" {
+                            float_regs.insert(dst);
+                        } else {
+                            float_regs.remove(&dst);
+                        }
+                        reg_from_param.remove(&dst);
+                    }
+                }
+                "rcall" if p.len() >= 6 => {
+                    if let Ok(flag_r) = p[1].parse::<usize>() {
+                        float_regs.remove(&flag_r);
+                        reg_from_param.remove(&flag_r);
+                    }
+                    if let Ok(val_r) = p[2].parse::<usize>() {
+                        if p[4] == "float" {
+                            float_regs.insert(val_r);
+                        } else {
+                            float_regs.remove(&val_r);
+                        }
+                        reg_from_param.remove(&val_r);
+                    }
+                }
+                "field" if p.len() >= 6 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[4] == "float" {
+                            float_regs.insert(dst);
+                        } else {
+                            float_regs.remove(&dst);
+                        }
+                        reg_from_param.remove(&dst);
+                    }
+                }
+                "optval" if p.len() >= 4 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[3] == "float" {
+                            float_regs.insert(dst);
+                        } else {
+                            float_regs.remove(&dst);
+                        }
+                        reg_from_param.remove(&dst);
+                    }
+                }
+                _ => {
+                    if let Some(Ok(dst)) = p.get(1).map(|t| t.parse::<usize>()) {
+                        float_regs.remove(&dst);
+                        reg_from_param.remove(&dst);
                     }
                 }
             }
+        }
+
+        if !changed {
+            break;
         }
     }
 
@@ -483,6 +547,8 @@ pub(in crate::ir_consumer) fn scan_float_vars(
 /// `scan_float_vars` so a string variable initialized after a text-order branch
 /// or overwritten with an `unknown`-kind value (such as a prologue zero-init)
 /// retains its string kind across the whole function.
+/// Iterates to a fixed point and clears redefined registers on non-string
+/// definitions in each pass.
 pub(in crate::ir_consumer) fn scan_string_vars(
     param_names: &[String],
     param_kinds: &[String],
@@ -490,62 +556,124 @@ pub(in crate::ir_consumer) fn scan_string_vars(
     string_global_names: &HashSet<String>,
 ) -> HashSet<String> {
     let mut string_vars: HashSet<String> = HashSet::new();
-    let mut string_source_regs: HashSet<usize> = HashSet::new();
+    let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
     for (i, name) in param_names.iter().enumerate() {
         if param_kinds.get(i).map(String::as_str) == Some("string") {
             string_vars.insert(name.clone());
-            string_source_regs.insert(i);
         }
     }
 
-    for p in tokenized {
-        if p.is_empty() {
-            continue;
-        }
-        let dst_reg = match p[0] {
-            "strref" | "concat" | "concatn" | "appendn" if p.len() >= 2 => {
-                p[1].parse::<usize>().ok()
-            }
-            "call" | "callc" | "calli" if p.len() >= 5 && p[3] == "string" => {
-                p[1].parse::<usize>().ok()
-            }
-            "rcall" if p.len() >= 6 && p[4] == "string" => p[2].parse::<usize>().ok(),
-            "field" if p.len() >= 6 && p[4] == "string" => p[1].parse::<usize>().ok(),
-            "optval" if p.len() >= 4 && p[3] == "string" => p[1].parse::<usize>().ok(),
-            "load" if p.len() >= 3 && string_global_names.contains(p[2]) => {
-                p[1].parse::<usize>().ok()
-            }
-            _ => None,
-        };
-        if let Some(r) = dst_reg {
-            string_source_regs.insert(r);
-        } else if p[0] == "store" && p.len() >= 3 {
-            if let Ok(r) = p[2].parse::<usize>() {
-                if string_source_regs.contains(&r) {
-                    string_vars.insert(p[1].to_string());
-                }
+    loop {
+        let mut changed = false;
+        let mut string_regs: HashSet<usize> = HashSet::new();
+        for (i, name) in param_names.iter().enumerate() {
+            if string_vars.contains(name) {
+                string_regs.insert(i);
             }
         }
-    }
 
-    for _ in 0..3 {
         for p in tokenized {
-            if p.len() >= 3 && p[0] == "load" {
-                if string_vars.contains(p[2]) || string_global_names.contains(p[2]) {
+            if p.is_empty()
+                || p[0].starts_with(';')
+                || p[0].starts_with('#')
+                || p[0].starts_with("//")
+                || matches!(
+                    p[0],
+                    "loc" | "mark" | "label" | "jmp" | "brif" | "ret" | "ret2" | "sstore" | "param"
+                )
+            {
+                continue;
+            }
+            match p[0] {
+                "store" if p.len() >= 3 => {
+                    if let Ok(r) = p[2].parse::<usize>() {
+                        if string_regs.contains(&r) && string_vars.insert(p[1].to_string()) {
+                            changed = true;
+                        }
+                    }
+                }
+                "load" if p.len() >= 3 => {
                     if let Ok(r) = p[1].parse::<usize>() {
-                        string_source_regs.insert(r);
+                        let is_str = string_vars.contains(p[2])
+                            || (!param_set.contains(p[2]) && string_global_names.contains(p[2]));
+                        if is_str {
+                            string_regs.insert(r);
+                        } else {
+                            string_regs.remove(&r);
+                        }
+                    }
+                }
+                "strref" | "concat" | "concatn" | "appendn" if p.len() >= 2 => {
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        string_regs.insert(r);
+                    }
+                }
+                op if p.len() >= 4 && plain_arith_op(op) == "add" => {
+                    let both_str = p[2]
+                        .parse::<usize>()
+                        .ok()
+                        .is_some_and(|r| string_regs.contains(&r))
+                        && p[3]
+                            .parse::<usize>()
+                            .ok()
+                            .is_some_and(|r| string_regs.contains(&r));
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if both_str {
+                            string_regs.insert(dst);
+                        } else {
+                            string_regs.remove(&dst);
+                        }
+                    }
+                }
+                "call" | "callc" | "calli" if p.len() >= 5 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[3] == "string" {
+                            string_regs.insert(dst);
+                        } else {
+                            string_regs.remove(&dst);
+                        }
+                    }
+                }
+                "rcall" if p.len() >= 6 => {
+                    if let Ok(flag_r) = p[1].parse::<usize>() {
+                        string_regs.remove(&flag_r);
+                    }
+                    if let Ok(val_r) = p[2].parse::<usize>() {
+                        if p[4] == "string" {
+                            string_regs.insert(val_r);
+                        } else {
+                            string_regs.remove(&val_r);
+                        }
+                    }
+                }
+                "field" if p.len() >= 6 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[4] == "string" {
+                            string_regs.insert(dst);
+                        } else {
+                            string_regs.remove(&dst);
+                        }
+                    }
+                }
+                "optval" if p.len() >= 4 => {
+                    if let Ok(dst) = p[1].parse::<usize>() {
+                        if p[3] == "string" {
+                            string_regs.insert(dst);
+                        } else {
+                            string_regs.remove(&dst);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(Ok(dst)) = p.get(1).map(|t| t.parse::<usize>()) {
+                        string_regs.remove(&dst);
                     }
                 }
             }
         }
-        for p in tokenized {
-            if p.len() >= 3 && p[0] == "store" {
-                if let Ok(r) = p[2].parse::<usize>() {
-                    if string_source_regs.contains(&r) {
-                        string_vars.insert(p[1].to_string());
-                    }
-                }
-            }
+
+        if !changed {
+            break;
         }
     }
 

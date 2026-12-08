@@ -3,7 +3,6 @@
 
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
 use crate::runtime_core::optional_from;
-use std::mem::MaybeUninit;
 
 fn index_of_impl(h_bytes: &[u8], n_bytes: &[u8]) -> i64 {
     match crate::substring::find(h_bytes, n_bytes) {
@@ -301,13 +300,15 @@ fn pad_left_impl(bytes: &[u8], width: i64, fill_byte: u8) -> *mut i8 {
         return crate::pith_copy_bytes_to_cstring(bytes);
     }
     let pad = w - bytes.len();
-    // SAFETY: `pith_alloc_cstring(w)` returns a fresh writable buffer of `w` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(w) };
-    // SAFETY: `ptr` points to `w` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, w) };
-    out[..pad].fill(MaybeUninit::new(fill_byte));
-    for (dst, &b) in out[pad..].iter_mut().zip(bytes) {
-        dst.write(b);
+    // SAFETY: `try_alloc_cstring(w)` returns a fresh writable buffer of `w` bytes plus NUL, or `None` on OOM.
+    let Some(ptr) = (unsafe { crate::runtime_core::try_alloc_cstring(w) }) else {
+        crate::failure::fail_static("string padding allocation failed");
+    };
+    // SAFETY: `ptr` points to `w` writable bytes that do not alias `bytes`.
+    unsafe {
+        let dst = ptr as *mut u8;
+        std::ptr::write_bytes(dst, fill_byte, pad);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(pad), bytes.len());
     }
     ptr
 }
@@ -320,22 +321,23 @@ fn pad_right_impl(bytes: &[u8], width: i64, fill_byte: u8) -> *mut i8 {
     if !crate::runtime_core::cstring_len_valid(w) {
         return crate::pith_copy_bytes_to_cstring(bytes);
     }
-    // SAFETY: `pith_alloc_cstring(w)` returns a fresh writable buffer of `w` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(w) };
-    // SAFETY: `ptr` points to `w` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, w) };
-    for (dst, &b) in out[..bytes.len()].iter_mut().zip(bytes) {
-        dst.write(b);
+    let pad = w - bytes.len();
+    // SAFETY: `try_alloc_cstring(w)` returns a fresh writable buffer of `w` bytes plus NUL, or `None` on OOM.
+    let Some(ptr) = (unsafe { crate::runtime_core::try_alloc_cstring(w) }) else {
+        crate::failure::fail_static("string padding allocation failed");
+    };
+    // SAFETY: `ptr` points to `w` writable bytes that do not alias `bytes`.
+    unsafe {
+        let dst = ptr as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        std::ptr::write_bytes(dst.add(bytes.len()), fill_byte, pad);
     }
-    out[bytes.len()..].fill(MaybeUninit::new(fill_byte));
     ptr
 }
 
 fn repeat_impl(bytes: &[u8], n: i64) -> *mut i8 {
     let len = bytes.len();
-    // an empty string repeats to the empty string at any count. the copy
-    // loop below runs once per repetition, so a huge count of nothing used
-    // to spin for as long as the count said.
+    // an empty string repeats to the empty string at any count.
     if n <= 0 || len == 0 {
         return crate::pith_cstring_empty();
     }
@@ -345,14 +347,28 @@ fn repeat_impl(bytes: &[u8], n: i64) -> *mut i8 {
     else {
         return crate::pith_cstring_empty();
     };
-    // SAFETY: `pith_alloc_cstring(total_len)` returns a fresh writable buffer of
-    // `total_len` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(total_len) };
-    for i in 0..n as usize {
-        // SAFETY: `i * len + len <= total_len`; source and fresh dest do not alias.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const i8, ptr.add(i * len), len);
-        }
+    // SAFETY: `try_alloc_cstring(total_len)` returns a fresh writable buffer of
+    // `total_len` bytes plus NUL, or `None` on OOM.
+    let Some(ptr) = (unsafe { crate::runtime_core::try_alloc_cstring(total_len) }) else {
+        crate::failure::fail_static("string repeat allocation failed");
+    };
+    let dst = ptr as *mut u8;
+    if len == 1 {
+        // SAFETY: `dst` points to `total_len` writable bytes.
+        unsafe { std::ptr::write_bytes(dst, bytes[0], total_len) };
+        return ptr;
+    }
+    // Seed the first copy, then double the filled prefix on each step so
+    // copying takes O(log n) calls instead of n linear copies.
+    // SAFETY: `len <= total_len`; source `bytes` and fresh `dst` do not alias.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
+    let mut filled = len;
+    while filled < total_len {
+        let step = filled.min(total_len - filled);
+        // SAFETY: `[0..step)` is initialized, `[filled..filled + step)` lies
+        // inside `0..total_len`, and `step <= filled` guarantees disjointness.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), step) };
+        filled += step;
     }
     ptr
 }
@@ -550,6 +566,74 @@ mod tests {
 
             assert_eq!(pith_cstring_split_once(c"no-delim".as_ptr(), slash), 0);
             assert_eq!(pith_cstring_split_once(std::ptr::null(), slash), 0);
+        }
+    }
+
+    #[test]
+    fn repeat_single_byte_and_multibyte_doubling_copy_match_stdlib() {
+        for pat in ["x", "ab", "abc", "1234", "hello!", "é", "日本語"] {
+            for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
+                assert_eq!(
+                    repeat(pat, count),
+                    pat.repeat(count as usize).as_bytes(),
+                    "repeat({pat:?}, {count})"
+                );
+            }
+        }
+    }
+
+    extern "C" fn isolated_huge_repeat(_closure: i64) -> i64 {
+        let s = c"a".as_ptr();
+        let _ = unsafe { pith_cstring_repeat(s, 1i64 << 50) };
+        0
+    }
+
+    extern "C" fn isolated_huge_pad_left(_closure: i64) -> i64 {
+        let s = c"a".as_ptr();
+        let fill = c" ".as_ptr();
+        let _ = unsafe { pith_cstring_pad_left(s, 1i64 << 50, fill) };
+        0
+    }
+
+    extern "C" fn isolated_huge_pad_right(_closure: i64) -> i64 {
+        let s = c"a".as_ptr();
+        let fill = c" ".as_ptr();
+        let _ = unsafe { pith_cstring_pad_right(s, 1i64 << 50, fill) };
+        0
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn isolate_call_catches_oom_in_repeat_and_pad_without_exiting() {
+        for (label, func, expected_substr) in [
+            (
+                "repeat",
+                isolated_huge_repeat as extern "C" fn(i64) -> i64,
+                "repeat allocation failed",
+            ),
+            (
+                "pad_left",
+                isolated_huge_pad_left as extern "C" fn(i64) -> i64,
+                "padding allocation failed",
+            ),
+            (
+                "pad_right",
+                isolated_huge_pad_right as extern "C" fn(i64) -> i64,
+                "padding allocation failed",
+            ),
+        ] {
+            let closure = crate::runtime_core::pith_closure_new(func as *const () as usize as i64);
+            let msg_ptr = unsafe { crate::failure::pith_isolate_call(closure) };
+            let msg = unsafe { with_cstr_bytes(msg_ptr, |b| String::from_utf8_lossy(b).into_owned()) }
+                .unwrap_or_default();
+            unsafe {
+                crate::pith_cstring_release(msg_ptr);
+                crate::runtime_core::pith_closure_release(closure);
+            }
+            assert!(
+                msg.contains(expected_substr),
+                "{label}: expected error containing {expected_substr:?}, got {msg:?}"
+            );
         }
     }
 }

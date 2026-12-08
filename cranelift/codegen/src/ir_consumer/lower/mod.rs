@@ -224,7 +224,14 @@ pub(super) fn compile_ir_function_with_loc(
         }
     }
 
-    let float_vars = scan_float_vars(param_names, param_kinds, &tokenized);
+    let float_vars = scan_float_vars(
+        param_names,
+        param_kinds,
+        &tokenized,
+        mctx.declared_funcs,
+        mctx.global_data,
+        mctx.struct_names,
+    );
     let string_vars = scan_string_vars(param_names, param_kinds, &tokenized, mctx.string_global_names);
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
     let inline_opt_regs = if mctx.fast_paths {

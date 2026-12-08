@@ -1076,6 +1076,14 @@ fn flush_url_attr(out: RenderOut):
         full_url := out.url_raw.join("")
         if full_url != "" and html.safe_url(full_url) != full_url:
             keep = false
+        if keep:
+            # decode HTML character references across the full rendered
+            # attribute value so a literal `&` before `<%= %>` (for example
+            # `<a href="<%= a %>&<%= b %>">` with `#58;alert(1)` or
+            # `colon;alert(1)`) is inspected the way a browser decodes it.
+            decoded_rendered := decode_html_entities_for_url(out.url_rendered.join(""))
+            if decoded_rendered != "" and html.safe_url(decoded_rendered) != decoded_rendered:
+                keep = false
     if keep:
         for i in 0..out.url_rendered.len():
             piece := out.url_rendered[i]
@@ -1500,6 +1508,15 @@ test "a url is checked as a whole across prefixes, suffixes, entities, and multi
     assert_eq(render_string("<a href=\"<%= s %><% if c %>:alert(1)<% end %>\">", context().set("s", "javascript").set_bool("c", false))!, "<a href=\"javascript\">")
     chars := list().push_text("java").push_text("script:").push_text("alert(1)")
     assert_eq(render_string("<a href=\"<% for ch in chars %><%= ch %><% end %>\">", context().set_child("chars", chars))!, "<a href=\"about:blank\">")
+    # literal `&` / `&#` combined with dynamic `<%= %>` cannot smuggle an entity-encoded scheme or protocol-relative url
+    assert_eq(render_string("<a href=\"<%= a %>&<%= b %>\">", context().set("a", "javascript").set("b", "#58;alert(1)"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=\"<%= a %>&<%= b %>\">", context().set("a", "javascript").set("b", "#x3a;alert(1)"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=\"<%= a %>&<%= b %>\">", context().set("a", "javascript").set("b", "colon;alert(1)"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=\"<%= a %>&#<%= b %>\">", context().set("a", "javascript").set("b", "58alert(1)"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=\"/&<%= b %>\">", context().set("b", "sol;evil.example"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=\"/&<%= b %>\">", context().set("b", "bsol;evil.example"))!, "<a href=\"about:blank\">")
+    assert_eq(render_string("<a href=<%= a %>&<%= b %>;alert(1)>", context().set("a", "javascript").set("b", "colon"))!, "<a href=about&#58;blank>")
+    assert_eq(render_string("<a href=\"https://example.com/?a=1&<%= b %>\">", context().set("b", "c=2"))!, "<a href=\"https://example.com/?a=1&c=2\">")
 
 test "html tokenizer handles multibyte utf-8 without slicing mid-character":
     ctx := context().set("x", "<b>")

@@ -217,7 +217,7 @@ pub fn ir_is_list_runtime_type(obj_type: String) -> Bool:
     return obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:")
 
 ## emit the loop behind `xs.map(f)`.
-pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, result_kind: String, elem_kind: String, mapped_kind: String, idx_name: String) -> Int:
+pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, result_kind: String, elem_kind: String, mapped_kind: String, mapped_dtor_sym: String, idx_name: String) -> Int:
     result_r := ir_reg()
     ir_emit_call0_raw(result_r, ctor, result_kind)
     len_r := ir_reg()
@@ -241,6 +241,10 @@ pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, res
     ir_emit("load {fn_r} {mapper_name}")
     mapped_r := ir_reg()
     ir_emit_callc_text_raw(mapped_r, fn_r, mapped_kind, 1, " {item_r}")
+    if mapped_dtor_sym.len() > 0:
+        dtor_r := ir_reg()
+        ir_emit("funcref {dtor_r} {mapped_dtor_sym}")
+        ir_emit_call2_raw(ir_reg(), "pith_struct_set_dtor", "void", mapped_r, dtor_r)
     ir_emit_call2_raw(ir_reg(), "pith_list_push_value_owned", "void", result_r, mapped_r)
     ir_emit_list_loop_step(idx_name, i_r, loop_l)
     ir_emit("label " + done_l)
@@ -282,7 +286,7 @@ pub fn ir_emit_list_filter_loop(list_r: Int, ctor: String, keep_name: String, re
     return result_r
 
 ## emit the loop behind `xs.reduce(init, f)`.
-pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: String, elem_kind: String, result_kind: String, acc_rc: String, idx_name: String) -> Int:
+pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: String, elem_kind: String, result_kind: String, acc_rc: String, acc_release_sym: String, idx_name: String) -> Int:
     len_r := ir_reg()
     ir_emit_call1_raw(len_r, "pith_list_len", "int", list_r)
     zero_r := ir_reg()
@@ -307,7 +311,9 @@ pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: Str
     next_acc_r := ir_reg()
     ir_emit_callc_text_raw(next_acc_r, fn_r, result_kind, 2, " {acc_r} {item_r}")
     ir_emit("store {acc_name} {next_acc_r}")
-    if acc_rc.len() > 0:
+    if acc_release_sym.len() > 0:
+        ir_emit_call1_raw(ir_reg(), acc_release_sym, "void", acc_r)
+    elif acc_rc.len() > 0:
         ir_rc_release_reg(acc_r, acc_rc)
     ir_emit_list_loop_step(idx_name, i_r, loop_l)
     ir_emit("label " + done_l)

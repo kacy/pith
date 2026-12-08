@@ -1,0 +1,35 @@
+# CHK-C1: pub fn impl methods and interface default methods must not bypass E248 closure task-flow analysis.
+struct Runner:
+    id: Int
+
+fn run_cb(f: fn()):
+    f()
+
+impl Runner:
+    pub fn go(f: fn()):
+        t := spawn run_cb(f)
+        await t
+
+interface Spawner:
+    fn launch(f: fn()):
+        t := spawn run_cb(f)
+        await t
+
+struct MySpawner:
+    id: Int
+
+impl Spawner for MySpawner:
+    fn id_val() -> Int:
+        return self.id
+
+fn main():
+    mut a: List[Int] := [1]
+    r := Runner(1)
+    r.go(fn():
+        a.push(2)
+    )
+    mut b: List[Int] := [3]
+    s := MySpawner(2)
+    s.launch(fn():
+        b.push(4)
+    )

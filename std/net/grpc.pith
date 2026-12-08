@@ -474,8 +474,8 @@ fn grpc_result(http_status: Int, headers: List[hpack.HeaderField], trailers: Lis
     return parse_message(body)!
 
 # the grpc-status: from the trailers if present, else the initial headers (a
-# trailers-only error response), else derived from the http status (grpc
-# requires 200, so anything else is an error).
+# trailers-only error response). an absent grpc-status is always GRPC_UNKNOWN
+# (even when HTTP status is 200), never silently GRPC_OK.
 fn status_from(headers: List[hpack.HeaderField], trailers: List[hpack.HeaderField], http_status: Int) -> Int:
     for f in trailers:
         if f.name == "grpc-status":
@@ -485,7 +485,7 @@ fn status_from(headers: List[hpack.HeaderField], trailers: List[hpack.HeaderFiel
             return parse_status(f.value)
     if http_status != 200:
         return GRPC_UNKNOWN
-    return GRPC_OK
+    return GRPC_UNKNOWN
 
 # the grpc-message (the human-readable error detail), from the trailers or the
 # initial headers; "" when the server sends none. the value arrives
@@ -558,21 +558,21 @@ fn percent_nibble(c: String) -> Int:
         return ord(c) - 65 + 10
     return -1
 
-# parse a decimal grpc-status value; an empty or non-numeric value reads as 0.
-# an absurdly large value that would overflow i64 reads as UNKNOWN (2).
+# parse a decimal grpc-status value; an empty, negative, non-numeric, or
+# overflowing value reads as UNKNOWN (2) rather than silently OK (0).
 fn parse_status(text: String) -> Int:
-    if text == "0":
-        return 0
     n := text.len()
+    if n == 0:
+        return GRPC_UNKNOWN
     mut value := 0
     mut i := 0
     while i < n:
         c := ord(text[i])
         if c < 48 or c > 57:
-            return value
+            return GRPC_UNKNOWN
         digit := c - 48
         if value > (9223372036854775807 - digit) / 10:
-            return 2
+            return GRPC_UNKNOWN
         value = (value * 10) + digit
         i += 1
     return value
@@ -808,13 +808,18 @@ impl StreamReader:
     fn finished() -> Bool:
         return self.done
 
-    # the terminal grpc-status, from the trailers (or the initial headers / the
-    # http status), read once the stream has finished.
+    fn remaining() -> Int:
+        locked self.recv_mu:
+            return self.deframer.remaining()
+
+    # the terminal grpc-status, from the trailers (or the initial headers),
+    # read once the stream has finished.
     fn final_status() -> Int:
         locked self.headers_mu:
-            mut http_status := parse_status(find_header(self.headers, ":status"))
-            if http_status == 0:
-                http_status = 200
+            status_hdr := find_header(self.headers, ":status")
+            mut http_status := 200
+            if status_hdr != "":
+                http_status = parse_status(status_hdr)
             return status_from(self.headers, self.trailers, http_status)
 
     fn final_message() -> String:
@@ -824,17 +829,23 @@ impl StreamReader:
 # pull one message from an in-progress stream: hand back a buffered message if the
 # reader has one, else read stream events until a message completes or the stream
 # ends. a StreamMessage with `done` true (empty) marks the end; a non-OK terminal
-# grpc-status or a reset fails. shared by the server-, client- and
-# bidi-streaming receive paths.
+# grpc-status, a truncated trailing frame, or a reset fails. shared by the
+# server-, client- and bidi-streaming receive paths.
+fn finish_stream_reader(reader: StreamReader) -> StreamMessage!GrpcError:
+    status := reader.final_status()
+    if status != GRPC_OK:
+        fail GrpcError(status, reader.final_message())
+    leftover := reader.remaining()
+    if leftover > 0:
+        fail GrpcError(GRPC_INTERNAL, "grpc: stream ended with {leftover} trailing bytes of an incomplete message")
+    return StreamMessage(true, bytes.empty())
+
 fn recv_stream_message(stream: http2.Stream, reader: StreamReader) -> StreamMessage!GrpcError:
     while true:
         if reader.ready():
             return StreamMessage(false, reader.take()!)
         if reader.finished():
-            status := reader.final_status()
-            if status != GRPC_OK:
-                fail GrpcError(status, reader.final_message())
-            return StreamMessage(true, bytes.empty())
+            return finish_stream_reader(reader)!
         evr := stream.recv()
         if evr.is_err:
             fail GrpcError(GRPC_UNAVAILABLE, "grpc: connection closed mid-stream")
@@ -1098,7 +1109,11 @@ test "parse_status reads a decimal grpc-status":
     assert_eq(parse_status("0"), 0)
     assert_eq(parse_status("5"), 5)
     assert_eq(parse_status("16"), 16)
-    assert_eq(parse_status(""), 0)
+    assert_eq(parse_status(""), GRPC_UNKNOWN)
+    assert_eq(parse_status("abc"), GRPC_UNKNOWN)
+    assert_eq(parse_status("-1"), GRPC_UNKNOWN)
+    assert_eq(parse_status("0abc"), GRPC_UNKNOWN)
+    assert_eq(parse_status("5 "), GRPC_UNKNOWN)
 
 test "status_name maps the standard codes":
     assert_eq(status_name(GRPC_OK), "OK")
@@ -1850,6 +1865,11 @@ impl GrpcStream:
                 if self.deframer.ready():
                     return StreamMessage(false, self.deframer.next()!)
             if self.request_done:
+                mut leftover := 0
+                locked self.recv_mu:
+                    leftover = self.deframer.remaining()
+                if leftover > 0:
+                    fail GrpcError(GRPC_INTERNAL, "grpc: request stream ended with {leftover} trailing bytes of an incomplete message")
                 return StreamMessage(true, bytes.empty())
             # never park waiting on the peer once the framework's half of the
             # grace period has begun: whatever the client has not sent by then is
@@ -2292,3 +2312,33 @@ test "grpc server enforces HTTP POST and application/grpc content-type":
     ok_req := http.build_http_request(ok_head, frame_message(bytes.from_string_utf8("hi")))!
     r200 := grpc_unary_response(ok_req, grpc_echo_ok)
     assert_eq(r200.status, 200)
+
+test "absent or malformed grpc-status fails with GRPC_UNKNOWN and truncated stream fails":
+    # 1. HTTP 200 with NO grpc-status header/trailer must NOT return GRPC_OK
+    missing := grpc_result(200, [hpack.header_field(":status", "200")], [], frame_message(bytes.from_string_utf8("hi")))
+    assert(missing.is_err)
+    assert_eq(missing.err.status, GRPC_UNKNOWN)
+
+    # 2. Non-numeric / empty / negative grpc-status fails with GRPC_UNKNOWN
+    for bad_val in ["", "ok", "-1", "0x0", "0 "]:
+        res := grpc_result(200, [], [hpack.header_field("grpc-status", bad_val)], frame_message(bytes.empty()))
+        assert(res.is_err)
+        assert_eq(res.err.status, GRPC_UNKNOWN)
+
+    # 3. StreamReader with truncated trailing bytes after a complete frame reports remaining() > 0
+    r := new_stream_reader()
+    full := frame_message(bytes.from_string_utf8("one"))
+    partial := frame_message(bytes.from_string_utf8("truncated")).slice(0, 7)
+    r.feed(http2.headers_event([hpack.header_field(":status", "200")], false))!
+    r.feed(http2.data_event(full.concat(partial), false))!
+    r.feed(http2.headers_event([hpack.header_field("grpc-status", "0")], true))!
+    assert(r.ready())
+    assert_eq(r.take()!.to_string_utf8()!, "one")
+    assert(not r.ready())
+    assert(r.finished())
+    assert_eq(r.final_status(), GRPC_OK)
+    assert_eq(r.remaining(), 7)
+    # Verify stream completion rejects leftover bytes as GRPC_INTERNAL
+    trunc_res := finish_stream_reader(r)
+    assert(trunc_res.is_err)
+    assert_eq(trunc_res.err.status, GRPC_INTERNAL)

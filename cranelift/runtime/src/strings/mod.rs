@@ -356,61 +356,122 @@ pub unsafe extern "C" fn pith_float_format(value: f64, precision: i64) -> i64 {
     crate::runtime_core::pith_copy_bytes_to_cstring(text.as_bytes()) as i64
 }
 
+/// Fill `dst..dst + count * pattern.len()` with `count` copies of non-empty `pattern`
+/// using `write_bytes` for 1-byte patterns and doubling-copy for multi-byte patterns.
+///
+/// # Safety
+/// `pattern` must be non-empty, and `dst` must point to at least `count * pattern.len()`
+/// writable bytes that do not alias `pattern`.
+unsafe fn write_repeated_pattern(dst: *mut u8, pattern: &[u8], count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let pat_len = pattern.len();
+    let total = count * pat_len;
+    if pat_len == 1 {
+        // SAFETY: Caller guarantees `dst` has `total` writable bytes.
+        unsafe { std::ptr::write_bytes(dst, pattern[0], total) };
+        return total;
+    }
+    // SAFETY: `pat_len <= total` and `dst` does not alias `pattern`.
+    unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), dst, pat_len) };
+    let mut filled = pat_len;
+    while filled < total {
+        let step = filled.min(total - filled);
+        // SAFETY: `[0..step)` is initialized and disjoint from `[filled..filled + step)`.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), step) };
+        filled += step;
+    }
+    total
+}
+
 fn format_pad_impl(bytes: &[u8], width: i64, align: i64, fill: i64) -> i64 {
     let text = String::from_utf8_lossy(bytes);
     let width = width.max(0) as usize;
     let fill_ch = (fill as u8) as char;
     let char_count = text.chars().count();
     if char_count >= width {
-        return crate::runtime_core::pith_copy_bytes_to_cstring(text.as_bytes()) as i64;
+        let len = text.len();
+        // SAFETY: `try_alloc_cstring(len)` returns a fresh writable buffer of `len` bytes plus NUL.
+        let Some(ptr) = (unsafe { crate::runtime_core::try_alloc_cstring(len) }) else {
+            drop(text);
+            crate::failure::fail_static("format padding allocation failed");
+        };
+        // SAFETY: `ptr` points to `len` writable bytes that do not alias `text`.
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr as *mut u8, len) };
+        return ptr as i64;
     }
     let pad = width - char_count;
     let mut fill_buf = [0u8; 4];
     let fill_bytes = fill_ch.encode_utf8(&mut fill_buf).as_bytes();
     let Some(pad_bytes) = pad.checked_mul(fill_bytes.len()) else {
+        drop(text);
         crate::failure::fail_static("format padding width overflow");
     };
     let Some(total_bytes) = text.len().checked_add(pad_bytes) else {
+        drop(text);
         crate::failure::fail_static("format padding width overflow");
     };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(total_bytes).is_err() {
+    // SAFETY: `try_alloc_cstring(total_bytes)` returns a fresh writable buffer of
+    // `total_bytes` bytes plus NUL, or `None` on overflow/OOM (single allocation).
+    let Some(ptr) = (unsafe { crate::runtime_core::try_alloc_cstring(total_bytes) }) else {
+        drop(text);
         crate::failure::fail_static("format padding allocation failed");
-    }
-    let push_pad = |buf: &mut Vec<u8>, count: usize| {
-        if fill_bytes.len() == 1 {
-            buf.resize(buf.len() + count, fill_bytes[0]);
-        } else {
-            for _ in 0..count {
-                buf.extend_from_slice(fill_bytes);
-            }
-        }
     };
+    let dst = ptr as *mut u8;
+    let text_bytes = text.as_bytes();
+    let mut pos = 0usize;
     match align as u8 {
         b'<' => {
-            out.extend_from_slice(text.as_bytes());
-            push_pad(&mut out, pad);
+            // SAFETY: `text_bytes.len() + pad * fill_bytes.len() == total_bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(text_bytes.as_ptr(), dst.add(pos), text_bytes.len());
+                pos += text_bytes.len();
+                pos += write_repeated_pattern(dst.add(pos), fill_bytes, pad);
+            }
         }
         b'^' => {
             let left = pad / 2;
             let right = pad - left;
-            push_pad(&mut out, left);
-            out.extend_from_slice(text.as_bytes());
-            push_pad(&mut out, right);
+            // SAFETY: `(left + right) * fill_bytes.len() + text_bytes.len() == total_bytes`.
+            unsafe {
+                pos += write_repeated_pattern(dst.add(pos), fill_bytes, left);
+                std::ptr::copy_nonoverlapping(text_bytes.as_ptr(), dst.add(pos), text_bytes.len());
+                pos += text_bytes.len();
+                pos += write_repeated_pattern(dst.add(pos), fill_bytes, right);
+            }
         }
         _ => {
             // right alignment; zero-fill tucks behind a leading sign
             if fill_ch == '0' && (text.starts_with('-') || text.starts_with('+')) {
-                out.push(text.as_bytes()[0]);
-                push_pad(&mut out, pad);
-                out.extend_from_slice(&text.as_bytes()[1..]);
+                // SAFETY: `1 + pad * fill_bytes.len() + (text_bytes.len() - 1) == total_bytes`.
+                unsafe {
+                    *dst.add(pos) = text_bytes[0];
+                    pos += 1;
+                    pos += write_repeated_pattern(dst.add(pos), fill_bytes, pad);
+                    std::ptr::copy_nonoverlapping(
+                        text_bytes.as_ptr().add(1),
+                        dst.add(pos),
+                        text_bytes.len() - 1,
+                    );
+                    pos += text_bytes.len() - 1;
+                }
             } else {
-                push_pad(&mut out, pad);
-                out.extend_from_slice(text.as_bytes());
+                // SAFETY: `pad * fill_bytes.len() + text_bytes.len() == total_bytes`.
+                unsafe {
+                    pos += write_repeated_pattern(dst.add(pos), fill_bytes, pad);
+                    std::ptr::copy_nonoverlapping(
+                        text_bytes.as_ptr(),
+                        dst.add(pos),
+                        text_bytes.len(),
+                    );
+                    pos += text_bytes.len();
+                }
             }
         }
     }
-    crate::runtime_core::pith_copy_bytes_to_cstring(&out) as i64
+    debug_assert_eq!(pos, total_bytes);
+    ptr as i64
 }
 
 /// Pad a string to a width: align is '<', '>', or '^' as a byte, fill
@@ -775,5 +836,69 @@ mod tests {
         assert_eq!(split_exact("a\n\nb", "\n"), vec!["a", "", "b"]);
         assert_eq!(split_exact("a----b", "--"), vec!["a", "", "b"]);
         assert_eq!(split_exact("aaa", "aa"), vec!["", "a"]);
+    }
+
+    fn fmt_pad(text: &str, width: i64, align: u8, fill: u8) -> String {
+        let t = std::ffi::CString::new(text).unwrap();
+        unsafe {
+            let out = pith_format_pad(t.as_ptr() as i64, width, align as i64, fill as i64) as *mut i8;
+            let s = String::from_utf8(with_cstr_bytes(out, <[u8]>::to_vec).unwrap()).unwrap();
+            crate::pith_cstring_release(out);
+            s
+        }
+    }
+
+    #[test]
+    fn format_pad_direct_cstring_matches_alignments_and_multibyte_fill() {
+        assert_eq!(fmt_pad("hi", 5, b'<', b'.'), "hi...");
+        assert_eq!(fmt_pad("hi", 5, b'>', b'.'), "...hi");
+        assert_eq!(fmt_pad("hi", 5, b'^', b'.'), ".hi..");
+        assert_eq!(fmt_pad("-42", 6, b'>', b'0'), "-00042");
+        assert_eq!(fmt_pad("+7", 4, b'>', b'0'), "+007");
+        assert_eq!(fmt_pad("already", 3, b'>', b' '), "already");
+        // Byte 0xA0 encodes as 2-byte UTF-8 U+00A0 (NBSP)
+        assert_eq!(fmt_pad("x", 6, b'<', 0xA0), format!("x{}", "\u{00A0}".repeat(5)));
+    }
+
+    extern "C" fn isolated_huge_format_pad(_closure: i64) -> i64 {
+        let s = c"a".as_ptr() as i64;
+        let _ = unsafe { pith_format_pad(s, 1i64 << 50, b'>' as i64, b' ' as i64) };
+        0
+    }
+
+    extern "C" fn isolated_overflow_format_pad(_closure: i64) -> i64 {
+        let s = c"a".as_ptr() as i64;
+        let _ = unsafe { pith_format_pad(s, i64::MAX, b'>' as i64, 0xA0) };
+        0
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn isolate_call_catches_oom_and_overflow_in_format_pad_without_exiting() {
+        for (label, func, expected) in [
+            (
+                "huge",
+                isolated_huge_format_pad as extern "C" fn(i64) -> i64,
+                "format padding allocation failed",
+            ),
+            (
+                "overflow",
+                isolated_overflow_format_pad as extern "C" fn(i64) -> i64,
+                "format padding allocation failed",
+            ),
+        ] {
+            let closure = crate::runtime_core::pith_closure_new(func as *const () as usize as i64);
+            let msg_ptr = unsafe { crate::failure::pith_isolate_call(closure) };
+            let msg = unsafe { with_cstr_bytes(msg_ptr, |b| String::from_utf8_lossy(b).into_owned()) }
+                .unwrap_or_default();
+            unsafe {
+                crate::pith_cstring_release(msg_ptr);
+                crate::runtime_core::pith_closure_release(closure);
+            }
+            assert!(
+                msg.contains(expected),
+                "{label}: expected error containing {expected:?}, got {msg:?}"
+            );
+        }
     }
 }

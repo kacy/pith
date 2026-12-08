@@ -2205,3 +2205,347 @@ fn retained_borrowed_result_box_from_list_balances_when_reading_ok_field() {
         1
     );
 }
+
+#[test]
+fn tuple_stack_leaks_and_cascade_borrowed_field_over_releases_are_reported() {
+    // CG-C7(a): `tuple_stack` with an owned field that returns without cascading leaks.
+    let leak_at_ret = "
+        func leak_stack_tuple 0 void
+        mark kind x int
+        tuple_stack 1 2
+        iconst 2 42
+        call 3 int_to_string string 1 2
+        sstore 1 1 3
+        ret
+        endfunc
+    ";
+    let r = check(leak_at_ret);
+    assert_eq!(r.failed, 1, "expected tuple_stack leak at ret: {r:?}");
+
+    // `tuple_stack` with an owned field dropped across a block boundary in `canon` leaks.
+    let leak_at_canon = "
+        func leak_stack_tuple_canon 0 void
+        mark kind x int
+        tuple_stack 1 2
+        iconst 2 42
+        call 3 int_to_string string 1 2
+        sstore 1 1 3
+        iconst 1 0
+        jmp L1
+        label L1
+        ret
+        endfunc
+    ";
+    let r = check(leak_at_canon);
+    assert_eq!(r.failed, 1, "expected tuple_stack leak at canon: {r:?}");
+
+    // Properly cascaded `tuple_stack` balances cleanly.
+    let balanced_stack_tuple = "
+        func ok_stack_tuple 0 void
+        mark kind x int
+        tuple_stack 1 2
+        iconst 2 42
+        call 3 int_to_string string 1 2
+        sstore 1 1 3
+        call 4 __tuple_stack_cascade_0s void 1 1
+        ret
+        endfunc
+    ";
+    let r = check(balanced_stack_tuple);
+    assert_eq!((r.passed, r.failed, r.undecided), (1, 0, 0), "{r:?}");
+
+    // CG-C7(b): borrowed (unretained) param stored into `tuple_stack` + `__tuple_stack_cascade_*`
+    // is reported as OverRelease.
+    let borrowed_stack_cascade = "
+        func bad_stack_cascade_borrow 1 void
+        param s word
+        mark kind s string
+        tuple_stack 1 2
+        load 2 s
+        sstore 1 1 2
+        call 3 __tuple_stack_cascade_0s void 1 1
+        ret
+        endfunc
+    ";
+    let r = check(borrowed_stack_cascade);
+    assert_eq!(
+        r.failed, 1,
+        "expected OverRelease for borrowed field in __tuple_stack_cascade: {r:?}"
+    );
+
+    // Borrowed (unretained) param stored into heap tuple shell + `__tuple_cascade_*`
+    // is reported as OverRelease.
+    let borrowed_heap_cascade = "
+        func bad_heap_cascade_borrow 1 void
+        param s word
+        mark kind s string
+        iconst 1 2
+        call 2 pith_struct_alloc struct:tuple 1 1
+        load 3 s
+        sstore 2 1 3
+        call 4 __tuple_cascade_0s void 1 2
+        ret
+        endfunc
+    ";
+    let r = check(borrowed_heap_cascade);
+    assert_eq!(
+        r.failed, 1,
+        "expected OverRelease for borrowed field in __tuple_cascade: {r:?}"
+    );
+}
+
+#[test]
+fn split_blocks_truncates_dead_code_after_terminator() {
+    // CG-C7(c): dead instructions between `jmp L2` and `label L1` must not corrupt CFG
+    // edges (previously the trailing `iconst 9 0` turned `jmp L2` into a fallthrough to L1!).
+    let ir = "
+        func dead_after_jmp 0 void
+        mark kind x int
+        iconst 1 1
+        call 2 int_to_string string 1 1
+        jmp L2
+        iconst 9 0
+        label L1
+        call 3 pith_cstring_release void 1 2
+        ret
+        label L2
+        ret
+        endfunc
+    ";
+    let r = check(ir);
+    assert_eq!(
+        r.failed, 1,
+        "L2 leaks reg 2; dead iconst after jmp L2 must not redirect control to L1: {r:?}"
+    );
+
+    // Conversely, dead over-release after `jmp L2` must NOT execute or corrupt edges.
+    let dead_ok = "
+        func dead_release_after_jmp 0 void
+        mark kind x int
+        iconst 1 1
+        call 2 int_to_string string 1 1
+        jmp L2
+        call 9 pith_cstring_release void 1 2
+        jmp L1
+        label L1
+        ret
+        label L2
+        call 3 pith_cstring_release void 1 2
+        ret
+        endfunc
+    ";
+    let r = check(dead_ok);
+    assert_eq!(
+        (r.passed, r.failed, r.undecided),
+        (1, 0, 0),
+        "dead instructions after jmp L2 must be truncated: {r:?}"
+    );
+}
+
+#[test]
+fn loop_borrows_catches_released_or_consumed_retain_local_alias_and_optflag() {
+    // CG-H3(1): retain followed by release before list_clear + use must be caught.
+    let retain_then_release = "
+        func bad_rel 1 void
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_item string
+        mark borrow __loopvar_1_item xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value string 2 11 10
+        store __loopvar_1_item 12
+        load 1 __loopvar_1_item
+        call 2 pith_cstring_retain void 1 1
+        call 3 pith_cstring_release void 1 1
+        load 4 xs
+        call 5 list_clear void 1 4
+        call 6 print void 1 1
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = retain_then_release
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        check_loop_borrows(&lines).len(),
+        1,
+        "retain followed by release must clear out_ret"
+    );
+
+    // CG-H3(2): retain followed by consuming call (`pith_channel_send`) before list_clear + use.
+    let retain_then_consume = "
+        func bad_consume 2 void
+        param xs word
+        param ch word
+        mark kind xs list
+        mark kind ch channel
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_item string
+        mark borrow __loopvar_1_item xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value string 2 11 10
+        store __loopvar_1_item 12
+        load 1 __loopvar_1_item
+        call 2 pith_cstring_retain void 1 1
+        load 3 ch
+        call 4 pith_channel_send int 2 3 1
+        load 5 xs
+        call 6 list_clear void 1 5
+        call 7 print void 1 1
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = retain_then_consume
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        check_loop_borrows(&lines).len(),
+        1,
+        "retain consumed by pith_channel_send must clear out_ret"
+    );
+
+    // Emitted release (`__tuple_cascade_*`) must also clear out_ret.
+    let retain_then_emitted_rel = "
+        func bad_emitted_rel 1 void
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_item tuple
+        mark borrow __loopvar_1_item xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value tuple 2 11 10
+        store __loopvar_1_item 12
+        load 1 __loopvar_1_item
+        call 2 pith_struct_retain void 1 1
+        call 3 __tuple_cascade_0s void 1 1
+        load 4 xs
+        call 5 list_clear void 1 4
+        call 6 print void 1 1
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = retain_then_emitted_rel
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        check_loop_borrows(&lines).len(),
+        1,
+        "retain followed by emitted release must clear out_ret"
+    );
+
+    // CG-H3(3): unretained borrow stored into local `alias`, then `list_clear`, then `load alias`.
+    let local_alias = "
+        func bad_alias 1 void
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_item string
+        mark borrow __loopvar_1_item xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value string 2 11 10
+        store __loopvar_1_item 12
+        load 1 __loopvar_1_item
+        store alias 1
+        load 2 xs
+        call 3 list_clear void 1 2
+        load 4 alias
+        call 5 print void 1 4
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = local_alias
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        check_loop_borrows(&lines).len(),
+        1,
+        "unretained borrowed alias via store/load must be flagged"
+    );
+
+    // Retained copy stored into local `owned`, then `list_clear`, then `load owned` is SAFE.
+    let retained_copy_safe = "
+        func ok_owned_copy 1 void
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_item string
+        mark borrow __loopvar_1_item xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value string 2 11 10
+        store __loopvar_1_item 12
+        load 1 __loopvar_1_item
+        call 2 pith_cstring_retain void 1 1
+        store owned 1
+        load 3 xs
+        call 4 list_clear void 1 3
+        load 5 owned
+        call 6 print void 1 5
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = retained_copy_safe
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(
+        check_loop_borrows(&lines).is_empty(),
+        "retained local copy must not false-positive"
+    );
+
+    // CG-H3(4): `optflag` reading unretained borrowed register after `list_clear` is caught.
+    let optflag_use = "
+        func bad_optflag 1 void
+        param xs word
+        mark kind xs list
+        mark kind __for_idx_1 int
+        mark kind __loopvar_1_opt tuple
+        mark borrow __loopvar_1_opt xs
+        label L0
+        load 10 __for_idx_1
+        load 11 xs
+        call 12 pith_list_get_value tuple 2 11 10
+        store __loopvar_1_opt 12
+        load 1 __loopvar_1_opt
+        load 2 xs
+        call 3 list_clear void 1 2
+        optflag 4 1
+        jmp L0
+        ret
+        endfunc
+    ";
+    let lines: Vec<&str> = optflag_use
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        check_loop_borrows(&lines).len(),
+        1,
+        "optflag using borrowed register after list_clear must be flagged"
+    );
+}

@@ -5,12 +5,12 @@ from ast import Node, get_node, node_child, node_child_count, node_count, node_k
 from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, is_runtime_buffer_type
-from types import get_type_info, get_type_name, is_error_type
+from types import get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_is_known_returning_func
-from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_index_offsets_scanned, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
-from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_type_from_tid
+from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_index_offsets_scanned, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
+from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
@@ -784,12 +784,86 @@ fn ir_is_pure_builtin(name: String) -> Bool:
         return true
     return ["print", "print_err", "ord", "chr", "abs", "min", "max", "clamp", "sqrt", "floor", "ceil", "round", "pow", "fmt_float", "pith_json_format_float", "parse_int", "parse_float", "float_to_bits", "float_from_bits", "bit_not", "bit_and", "bit_or", "bit_xor", "bit_shl", "bit_shr", "bit_rotl32", "bit_rotr32", "bit_rotl64", "bit_rotr64", "bytes_eq", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_concat", "bytes_to_string_utf8", "bytes_substring_utf8", "bytes_from_string_utf8", "crypto_constant_time_eq"].contains(name)
 
+fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
+    if tid < 0 or is_error_type(tid):
+        return ir_struct_drop_symbols.len() > 0
+    if visited.contains(tid):
+        return false
+    info := get_type_info(tid)
+    k := info.kind
+    if k == "primitive" or k == "none" or k == "void" or k == "set":
+        return false
+    # an interface value, closure, or unresolved type parameter can hide a
+    # Drop-implementing concrete type defined in another module.
+    if k == "interface" or k == "function" or k == "type_param":
+        return true
+    if ir_struct_drop_symbols.len() == 0:
+        return false
+    visited.add(tid)
+    if k == "struct":
+        if ir_struct_drop_symbol(info.name).len() > 0:
+            return true
+        for ftid in info.field_types:
+            if ir_tid_may_drop_walk(ftid, visited):
+                return true
+        return false
+    if k == "enum":
+        for vlist in info.variant_types:
+            for vtid in vlist:
+                if ir_tid_may_drop_walk(vtid, visited):
+                    return true
+        return false
+    if k == "optional" or k == "list" or k == "channel" or k == "task":
+        return ir_tid_may_drop_walk(info.inner, visited)
+    if k == "map":
+        return ir_tid_may_drop_walk(info.value_type, visited) or ir_tid_may_drop_walk(info.key_type, visited)
+    if k == "result":
+        return ir_tid_may_drop_walk(info.inner, visited) or ir_tid_may_drop_walk(info.value_type, visited)
+    if k == "tuple":
+        for etid in info.elements:
+            if ir_tid_may_drop_walk(etid, visited):
+                return true
+        return false
+    return true
+
+## true when dropping a value of type `tid` can transitively invoke a user `Drop.drop`.
+pub fn ir_tid_may_drop(tid: Int) -> Bool:
+    mut visited: Set[Int] := {}
+    return ir_tid_may_drop_walk(tid, visited)
+
+## true when dropping a value of emitter type hint `raw_name` can invoke a user `Drop.drop`.
+pub fn ir_type_name_may_drop(raw_name: String) -> Bool:
+    if raw_name == "int" or raw_name == "float" or raw_name == "bool" or raw_name == "string" or raw_name == "bytes" or raw_name == "void":
+        return false
+    if raw_name == "set" or raw_name == "set_int" or raw_name == "set_bytes" or raw_name == "list_string":
+        return false
+    if raw_name == "closure":
+        return true
+    if ir_struct_drop_symbols.len() == 0:
+        return false
+    tid := lookup_type_id(raw_name)
+    if tid >= 0:
+        return ir_tid_may_drop(tid)
+    if ir_struct_drop_symbol(raw_name).len() > 0:
+        return true
+    return true
+
+## true when dropping the value of expression node `expr_idx` can invoke a user `Drop.drop`.
+pub fn ir_node_type_may_drop(expr_idx: Int) -> Bool:
+    if expr_idx < 0:
+        return false
+    tid := c_get_expr_type(expr_idx)
+    if tid >= 0 and not is_error_type(tid):
+        return ir_tid_may_drop(tid)
+    return ir_type_name_may_drop(ir_infer_type(expr_idx))
+
 # true when nothing in the subtree can drop a value that a field, a container
 # element or a global holds: no write to any of them, no container method that
-# evicts an element, no spawn, await or select, and calls only to pure
-# builtins and recorded keepers. a loop is allowed even though its back edge
-# can yield, because another task can only reach the same value if the two
-# share it without a lock, which docs/ownership.md leaves to the program.
+# evicts an element, no spawn, await or select, no creation/drop of a type that
+# can run a re-entrant `Drop.drop`, and calls only to pure builtins and recorded
+# keepers. a loop is allowed even though its back edge can yield, because
+# another task can only reach the same value if the two share it without a lock,
+# which docs/ownership.md leaves to the program.
 #
 # decl_idx and body_idx name the function, to tell its locals from globals
 # when assigned; a decl_idx below 0 asks the emitter's live locals instead.
@@ -798,8 +872,9 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
     kind := node.kind
     if kind == "lambda":
         # a closure built here runs only if something calls it, and a call
-        # through a function value is refused below
-        return true
+        # through a function value is refused below; when Drop types exist,
+        # the closure's env release itself could run a captured Drop.
+        return ir_struct_drop_symbols.len() == 0
     if kind == "spawn" or kind == "await" or kind == "select":
         return false
     if ir_keeper_pass_cas:
@@ -812,12 +887,38 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
                 if not ir_subtree_keeps_storage(child, decl_idx, body_idx):
                     return false
             return true
+    if kind == "struct_init" or kind == "list" or kind == "map" or kind == "tuple":
+        if ir_node_type_may_drop(idx):
+            return false
+    elif ir_is_binding_kind(kind):
+        parts := ir_collect_bind_parts(node)
+        if parts.val_idx >= 0 and ir_node_type_may_drop(parts.val_idx):
+            return false
+    elif kind == "match_expr" or kind == "try" or kind == "try_expr" or kind == "unwrap" or kind == "catch_expr" or kind == "catch_block":
+        if (node.children.len() > 0 and ir_node_type_may_drop(node.children[0])) or ir_node_type_may_drop(idx):
+            return false
+    elif kind == "if_let" or kind == "if_let_expr" or kind == "while_let" or kind == "elif_let_branch":
+        if node.children.len() > 1 and ir_node_type_may_drop(node.children[1]):
+            return false
+    elif kind == "for_stmt":
+        for fc in node.children:
+            fck := node_kind(fc)
+            if fck != "loop_var" and fck != "block" and fck != "body" and ir_node_type_may_drop(fc):
+                return false
     if kind == "assignment":
         target := get_node(node.children[0])
         if target.kind != "ident" or not ir_name_is_bound_in(target.value, decl_idx, body_idx):
             return false
+        if ir_node_type_may_drop(node.children[0]):
+            return false
+        if node.children.len() > 1 and ir_node_type_may_drop(node.children[1]):
+            return false
     elif kind == "assign":
         if node.children.len() >= 2 or not ir_name_is_bound_in(node.value, decl_idx, body_idx):
+            return false
+        if node.children.len() > 0 and ir_node_type_may_drop(node.children[0]):
+            return false
+        if ir_type_name_may_drop(ir_lookup_name_type(node.value)):
             return false
     elif kind == "call":
         callee := get_node(node.children[0])
@@ -829,12 +930,16 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
                 return false
         elif not ir_is_pure_builtin(callee.value):
             return false
+        if ir_node_type_may_drop(idx):
+            return false
     elif kind == "method_call":
         callee_sym := ir_tuple_method_call_symbol(idx, node)
         if callee_sym.len() > 0:
             if not ir_is_storage_keeper(callee_sym):
                 return false
         elif not ir_method_keeps_storage(idx):
+            return false
+        if ir_node_type_may_drop(idx):
             return false
     for child in node.children:
         if not ir_subtree_keeps_storage(child, decl_idx, body_idx):
@@ -882,6 +987,8 @@ fn ir_name_is_bound_in(name: String, decl_idx: Int, body_idx: Int) -> Bool:
 ## subtree binds name.
 pub fn ir_subtree_binds_name(idx: Int, name: String) -> Bool:
     node := get_node(idx)
+    if node.kind == "lambda" or node.kind == "spawn":
+        return false
     if ir_is_binding_kind(node.kind) and ir_collect_bind_parts(node).name == name:
         return true
     for child in node.children:

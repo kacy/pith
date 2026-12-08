@@ -498,11 +498,24 @@ fn read_response(conn: Conn) -> QueryResult!:
             # so the connection stays synchronized for subsequent queries.
             if err_msg == "":
                 err_msg = error_text(msg.payload)
+        elif msg.mtype == 71 or msg.mtype == 87:
+            # CopyInResponse ('G') / CopyBothResponse ('W'): this client does not
+            # stream COPY input. send CopyFail ('f') so the server exits COPY mode
+            # and replies with ErrorResponse + ReadyForQuery instead of hanging.
+            copy_err := "COPY IN is not supported"
+            if err_msg == "":
+                err_msg = copy_err
+            fail_payload := cstring(copy_err)!
+            sent := conn.send(102, fail_payload)
+            if sent.is_err:
+                conn.abandon()
+                fail "postgres: {copy_err}"
         elif msg.mtype == 84:
             # RowDescription: field count, then a descriptor per field.
             # reset metadata so a multi-statement simple query does not append
             # columns from earlier result sets onto later ones.
             if plen < 2:
+                conn.abandon()
                 fail "postgres: truncated RowDescription message"
             names = []
             oids = []
@@ -513,8 +526,16 @@ fn read_response(conn: Conn) -> QueryResult!:
                 while off < plen and bytes.get(msg.payload, off) != 0:
                     off += 1
                 if off >= plen or off + 19 > plen:
+                    conn.abandon()
                     fail "postgres: truncated RowDescription field"
-                names.push(bytes.to_string_utf8(bytes.slice(msg.payload, start, off))!)
+                name_res := bytes.to_string_utf8(bytes.slice(msg.payload, start, off))
+                if name_res.is_err:
+                    if err_msg == "":
+                        err_msg = name_res.err
+                    names = []
+                    oids = []
+                    break
+                names.push(name_res.ok)
                 # skip null + table_oid(4) + col(2), then read type_oid(4)
                 oids.push(read_be(msg.payload, off + 7, 4))
                 # advance past name-null(1) + 18 fixed descriptor bytes
@@ -522,33 +543,47 @@ fn read_response(conn: Conn) -> QueryResult!:
         elif msg.mtype == 68:
             # DataRow: field count, then length-prefixed values (text format).
             if plen < 2:
+                conn.abandon()
                 fail "postgres: truncated DataRow message"
             count := read_be(msg.payload, 0, 2)
             mut values: List[sql.Value] := []
             mut off := 2
+            mut row_ok := err_msg == ""
             for c in 0..count:
                 if off + 4 > plen:
+                    conn.abandon()
                     fail "postgres: truncated DataRow field length"
                 vlen := read_be(msg.payload, off, 4)
                 off = off + 4
                 if vlen == bits.mask32(-1):
-                    values.push(sql.null_value())
+                    if row_ok:
+                        values.push(sql.null_value())
                 else:
                     # any length other than the NULL sentinel must fit inside
                     # the message; a forged one would swallow the rest of the
                     # row or push `off` out of range.
                     if vlen < 0 or vlen > plen - off:
+                        conn.abandon()
                         fail "postgres: DataRow field length {vlen} overruns the message"
-                    raw := bytes.to_string_utf8(bytes.slice(msg.payload, off, off + vlen))!
-                    # a hostile/buggy server can send a DataRow with more fields
-                    # than the RowDescription declared; indexing oids past its end
-                    # would crash, so fall back to a text oid for the extras.
-                    mut col_oid := 0
-                    if c < oids.len():
-                        col_oid = oids[c]
-                    values.push(decode_value(raw, col_oid))
+                    if row_ok:
+                        raw_res := bytes.to_string_utf8(bytes.slice(msg.payload, off, off + vlen))
+                        if raw_res.is_err:
+                            # record the decode error and keep draining until
+                            # ReadyForQuery ('Z') so the connection stays in sync.
+                            if err_msg == "":
+                                err_msg = raw_res.err
+                            row_ok = false
+                        else:
+                            # a hostile/buggy server can send a DataRow with more fields
+                            # than the RowDescription declared; indexing oids past its end
+                            # would crash, so fall back to a text oid for the extras.
+                            mut col_oid := 0
+                            if c < oids.len():
+                                col_oid = oids[c]
+                            values.push(decode_value(raw_res.ok, col_oid))
                     off = off + vlen
-            rows.push(sql.row(values, names))
+            if row_ok:
+                rows.push(sql.row(values, names))
         elif msg.mtype == 67:
             # CommandComplete
             affected = command_affected(msg.payload)
@@ -611,6 +646,10 @@ impl Conn:
     # Parse/Bind/Describe/Execute/Sync for one parameterized statement using the
     # unnamed statement and portal, so nothing is left prepared on the server.
     fn send_extended(text: String, params: List[String]) -> Bool!:
+        # validate parameter count before sending Parse so an oversized
+        # parameter list never leaves an unsynced Parse message on the wire.
+        if params.len() > 65535:
+            fail "postgres: too many query parameters (maximum is 65535)"
         self.send_parse("", text)!
         self.send_bind_execute("", params)!
         return true
@@ -743,6 +782,9 @@ impl Pool:
     # closed, then hand its slot back via non-blocking try_send so an extra or
     # late release can never deadlock self.mu.
     pub fn release(conn: Conn):
+        if conn.closed:
+            self.slots.try_send(true)
+            return
         locked self.mu:
             if not self.closed and self.idle.len() < self.max_open:
                 self.idle.push(conn)
@@ -988,3 +1030,129 @@ test "postgres resets RowDescription metadata across multi-statement results and
     p.release(Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, closed: false))
     locked p.mu:
         assert_eq(p.idle.len(), 0)
+
+test "postgres guards oversized params before Parse, aborts COPY IN/BOTH, and drains non-UTF-8 rows to ReadyForQuery":
+    # 1. Over-limit params must fail before send_parse touches the socket
+    mut big_params: List[String] := []
+    for i in 0..65536:
+        big_params.push("x")
+    c_params := Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, closed: true)
+    r_params := c_params.send_extended("select $1", big_params)
+    assert(r_params.is_err)
+    assert(r_params.err.contains("too many query parameters"))
+
+    # 2. CopyInResponse ('G' = 71) and CopyBothResponse ('W' = 87) must fail cleanly instead of hanging
+    copy_in := bytes.buffer()
+    defer copy_in.free()
+    copy_in.write_byte(71)!
+    copy_in.write(be32(7))!
+    copy_in.write_byte(0)!
+    copy_in.write(be16(0))!
+    c_copy_in := Conn(fd: -1, buf: copy_in.bytes(), pos: 0, session: none, closed: false)
+    r_copy_in := read_response(c_copy_in)
+    assert(r_copy_in.is_err)
+    assert(r_copy_in.err.contains("COPY IN"))
+
+    copy_both := bytes.buffer()
+    defer copy_both.free()
+    copy_both.write_byte(87)!
+    copy_both.write(be32(7))!
+    copy_both.write_byte(0)!
+    copy_both.write(be16(0))!
+    c_copy_both := Conn(fd: -1, buf: copy_both.bytes(), pos: 0, session: none, closed: false)
+    r_copy_both := read_response(c_copy_both)
+    assert(r_copy_both.is_err)
+    assert(r_copy_both.err.contains("COPY IN"))
+
+    # 3. Non-UTF-8 DataRow drains through ReadyForQuery so the next query stays in sync
+    wire := bytes.buffer()
+    defer wire.free()
+    # Query 1: RowDescription("name"), bad UTF-8 DataRow, stale DataRow, CommandComplete, ReadyForQuery
+    rd1 := bytes.buffer()
+    defer rd1.free()
+    rd1.write(be16(1))!
+    rd1.write_string_utf8("name")!
+    rd1.write_byte(0)!
+    rd1.write(be32(0))!
+    rd1.write(be16(1))!
+    rd1.write(be32(25))!
+    rd1.write(be16(0))!
+    rd1.write(be32(0))!
+    rd1.write(be16(0))!
+    rd1_b := rd1.bytes()
+    wire.write_byte(84)!
+    wire.write(be32(bytes.len(rd1_b) + 4))!
+    wire.write(rd1_b)!
+
+    bad_row := bytes.buffer()
+    defer bad_row.free()
+    bad_row.write(be16(1))!
+    bad_row.write(be32(2))!
+    bad_row.write_byte(255)!
+    bad_row.write_byte(254)!
+    bad_row_b := bad_row.bytes()
+    wire.write_byte(68)!
+    wire.write(be32(bytes.len(bad_row_b) + 4))!
+    wire.write(bad_row_b)!
+
+    stale_row := bytes.buffer()
+    defer stale_row.free()
+    stale_row.write(be16(1))!
+    stale_row.write(be32(5))!
+    stale_row.write_string_utf8("stale")!
+    stale_row_b := stale_row.bytes()
+    wire.write_byte(68)!
+    wire.write(be32(bytes.len(stale_row_b) + 4))!
+    wire.write(stale_row_b)!
+
+    cc1 := cstring("SELECT 2")!
+    wire.write_byte(67)!
+    wire.write(be32(bytes.len(cc1) + 4))!
+    wire.write(cc1)!
+    wire.write_byte(90)!
+    wire.write(be32(5))!
+    wire.write_byte(73)!
+
+    # Query 2: RowDescription("ok"), DataRow("fresh"), ReadyForQuery
+    rd2 := bytes.buffer()
+    defer rd2.free()
+    rd2.write(be16(1))!
+    rd2.write_string_utf8("ok")!
+    rd2.write_byte(0)!
+    rd2.write(be32(0))!
+    rd2.write(be16(1))!
+    rd2.write(be32(25))!
+    rd2.write(be16(0))!
+    rd2.write(be32(0))!
+    rd2.write(be16(0))!
+    rd2_b := rd2.bytes()
+    wire.write_byte(84)!
+    wire.write(be32(bytes.len(rd2_b) + 4))!
+    wire.write(rd2_b)!
+
+    fresh_row := bytes.buffer()
+    defer fresh_row.free()
+    fresh_row.write(be16(1))!
+    fresh_row.write(be32(5))!
+    fresh_row.write_string_utf8("fresh")!
+    fresh_row_b := fresh_row.bytes()
+    wire.write_byte(68)!
+    wire.write(be32(bytes.len(fresh_row_b) + 4))!
+    wire.write(fresh_row_b)!
+    wire.write_byte(90)!
+    wire.write(be32(5))!
+    wire.write_byte(73)!
+
+    c_utf8 := Conn(fd: -1, buf: wire.bytes(), pos: 0, session: none, closed: true)
+    r1 := read_response(c_utf8)
+    assert(r1.is_err)
+    r2 := read_response(c_utf8)!
+    assert_eq(r2.rows.len(), 1)
+    assert_eq(r2.rows[0].text("ok"), "fresh")
+
+    # 4. Pool.release does not re-cache closed/abandoned connections
+    open_pool := pool("127.0.0.1", 1, "u", "p", "d", 2)
+    open_pool.release(Conn(fd: -1, buf: bytes.empty(), pos: 0, session: none, closed: true))
+    locked open_pool.mu:
+        assert_eq(open_pool.idle.len(), 0)
+    open_pool.close()

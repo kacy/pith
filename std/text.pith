@@ -222,17 +222,11 @@ pub fn is_boundary(s: String, byte_index: Int) -> Bool:
 pub fn floor_boundary(s: String, byte_index: Int) -> Int:
     if byte_index <= 0:
         return 0
+    if byte_index >= s.len():
+        return s.len()
     mut position := byte_index
-    if position > s.len():
-        position = s.len()
-    mut scanning := true
-    while scanning:
-        if position <= 0:
-            scanning = false
-        elif is_continuation_byte(raw_byte(s, position)):
-            position -= 1
-        else:
-            scanning = false
+    while position > 0 and is_continuation_byte(raw_byte(s, position)):
+        position -= 1
     return position
 
 # round a byte offset up to the start of the next character, or to the end of
@@ -574,29 +568,69 @@ fn decompose_into(code_point: Int, out: List[Int]):
 # marks that attach to the same base in different ways have different
 # combining classes, and the standard fixes an order for them so that two
 # spellings of the same text agree. only adjacent marks with different
-# non-zero classes may swap, which makes this a stable sort -- and since runs
-# of marks are almost always one or two long, an insertion pass is the right
-# shape.
+# non-zero classes may swap, which is a stable sort by combining class within
+# each contiguous run of non-starters. classes are looked up once per code
+# point; short runs sort in place and long runs use a linear stable counting
+# sort over the 256 possible canonical combining classes so adversarial mark
+# runs never degrade to O(N^2).
 fn canonical_order(points: List[Int]):
-    mut index := 1
-    while index < points.len():
-        current := points[index]
-        current_class := combining_class(current)
-        if current_class != 0:
-            mut at := index
-            mut moving := true
-            while moving:
-                if at <= 0:
-                    moving = false
-                else:
-                    previous_class := combining_class(points[at - 1])
-                    if previous_class == 0 or previous_class <= current_class:
-                        moving = false
-                    else:
-                        points[at] = points[at - 1]
+    n := points.len()
+    mut index := 0
+    while index < n:
+        first_class := combining_class(points[index])
+        if first_class == 0:
+            index += 1
+            continue
+        run_start := index
+        mut run_classes: List[Int] := [first_class]
+        mut run_end := index + 1
+        while run_end < n:
+            c := combining_class(points[run_end])
+            if c == 0:
+                break
+            run_classes.push(c)
+            run_end += 1
+        run_len := run_end - run_start
+        if run_len > 1:
+            if run_len <= 16:
+                mut j := 1
+                while j < run_len:
+                    cur_pt := points[run_start + j]
+                    cur_cls := run_classes[j]
+                    mut at := j
+                    while at > 0 and run_classes[at - 1] > cur_cls:
+                        points[run_start + at] = points[run_start + at - 1]
+                        run_classes[at] = run_classes[at - 1]
                         at -= 1
-            points[at] = current
-        index += 1
+                    points[run_start + at] = cur_pt
+                    run_classes[at] = cur_cls
+                    j += 1
+            else:
+                # stable counting sort over canonical combining classes 0..255
+                mut counts: List[Int] := []
+                for b in 0..256:
+                    counts.push(0)
+                for k in 0..run_len:
+                    cls := run_classes[k]
+                    bucket := if cls < 0: 0 elif cls > 255: 255 else: cls
+                    counts[bucket] = counts[bucket] + 1
+                mut offsets: List[Int] := []
+                mut total := 0
+                for b in 0..256:
+                    offsets.push(total)
+                    total += counts[b]
+                mut sorted: List[Int] := []
+                for k in 0..run_len:
+                    sorted.push(0)
+                for k in 0..run_len:
+                    cls := run_classes[k]
+                    bucket := if cls < 0: 0 elif cls > 255: 255 else: cls
+                    dest := offsets[bucket]
+                    sorted[dest] = points[run_start + k]
+                    offsets[bucket] = dest + 1
+                for k in 0..run_len:
+                    points[run_start + k] = sorted[k]
+        index = run_end
 
 # the code point that this pair composes to, or -1 when the pair does not
 # compose.
@@ -932,3 +966,33 @@ test "repairs undecodable bytes":
     assert_eq(is_valid(sanitize("a" + chr(255) + "b")), true)
     # a lead byte whose continuation was cut away
     assert_eq(sanitize(chr(195)), "�")
+
+test "floor_boundary handles end and past-end offsets without out-of-bounds":
+    assert_eq(floor_boundary("", 0), 0)
+    assert_eq(floor_boundary("", 5), 0)
+    assert_eq(floor_boundary("abc", 3), 3)
+    assert_eq(floor_boundary("abc", 10), 3)
+    assert_eq(floor_boundary("Ärger", 6), 6)
+    assert_eq(floor_boundary("Ärger", 99), 6)
+
+test "canonical_order sorts long runs of combining marks in linear time stably":
+    # 2000 alternating U+0301 (ccc 230) and U+0323 (ccc 220), plus a distinct
+    # ccc 230 mark (U+0300) to verify stability within equal classes.
+    acute := chr(204) + chr(129)
+    grave := chr(204) + chr(128)
+    dot_below := chr(204) + chr(163)
+    mut parts: List[String] := ["x", grave]
+    for i in 0..1000:
+        parts.push(acute)
+        parts.push(dot_below)
+    normalized := normalize(parts.join(""))
+    cps := code_points(normalized)
+    assert_eq(cps.len(), 2002)
+    assert_eq(cps[0], 120)
+    # all 1000 dot_below (U+0323 = 803, ccc 220) come first
+    assert_eq(cps[1], 803)
+    assert_eq(cps[1000], 803)
+    # stability: grave (U+0300 = 768, ccc 230) stays before all acutes (U+0301 = 769)
+    assert_eq(cps[1001], 768)
+    assert_eq(cps[1002], 769)
+    assert_eq(cps[2001], 769)

@@ -173,26 +173,40 @@ fn to_number(s: String) -> Int:
         digit := bit_and(ord(s[position]), 255) - 48
         if digit < 0 or digit > 9:
             return -1
+        if value > 922337203685477580 or (value == 922337203685477580 and digit > 7):
+            return -1
         value = (value * 10) + digit
     return value
 
 # read a quality value such as "0.8" as thousandths, so the comparison stays
-# in integers.
+# in integers. per RFC 9110, valid qvalues are 0..1 with at most 3 fractional
+# digits; invalid or overflowing values are rejected as 0.
 fn quality_to_thousandths(value: String) -> Int:
     trimmed := value.trim()
     if trimmed == "":
         return 1000
-    parts := trimmed.split(".")
-    mut whole := 0
-    if parts.len() > 0:
-        whole = to_number(parts[0])
-    mut fraction := 0
-    if parts.len() > 1:
-        fraction = to_number(strings.first_n(parts[1] + "000", 3))
-    if whole < 0:
-        whole = 0
+    dot := trimmed.index_of(".")
+    mut whole_str := trimmed
+    mut frac_str := ""
+    if dot >= 0:
+        whole_str = trimmed.substring(0, dot)
+        frac_str = trimmed.substring(dot + 1, trimmed.len())
+        if frac_str.contains("."):
+            return 0
+    if whole_str != "0" and whole_str != "1":
+        return 0
+    whole := if whole_str == "1": 1 else: 0
+    if frac_str == "":
+        return whole * 1000
+    if frac_str.len() > 3:
+        return 0
+    if to_number(frac_str) < 0:
+        return 0
+    fraction := to_number(strings.first_n(frac_str + "000", 3))
     if fraction < 0:
-        fraction = 0
+        return 0
+    if whole == 1 and fraction > 0:
+        return 0
     return (whole * 1000) + fraction
 
 # ---------------------------------------------------------------------------
@@ -250,9 +264,21 @@ fn relation_holds(relation: String, value: Int) -> Bool:
     negate := rest.starts_with("!")
     ranges := rest.substring(1, rest.len())
 
-    mut left := if operand == "n" or operand == "i": value else: 0
-    if modulus > 0:
-        left = left % modulus
+    i64_min := -9223372036854775807 - 1
+    if (operand == "n" or operand == "i") and value == i64_min and modulus == 0:
+        # |i64::MIN| = 2^63 exceeds every representable i64 range bound.
+        if negate:
+            return true
+        return false
+
+    mut left := 0
+    if operand == "n" or operand == "i":
+        if value == i64_min:
+            # 2^63 % modulus == ((i64::MAX % modulus) + 1) % modulus
+            left = ((9223372036854775807 % modulus) + 1) % modulus
+        else:
+            abs_val := if value < 0: -value else: value
+            left = if modulus > 0: abs_val % modulus else: abs_val
 
     mut inside := false
     for part in ranges.split(","):
@@ -365,27 +391,35 @@ fn close_brace() -> String:
 # translator who mistypes a name should see it in the output, not silently
 # lose the value.
 pub fn interpolate(template: String, values: Map[String, String]) -> String:
-    mut out := ""
+    n := template.len()
+    mut parts: List[String] := []
+    mut run_start := 0
     mut position := 0
-    while position < template.len():
-        if template[position] == open_brace() and template.contains(close_brace()):
+    while position < n:
+        if bit_and(ord(template[position]), 255) == 123:
             closing := find_closing(template, position)
-            if closing > position:
-                name := template.substring(position + 1, closing)
-                if values.contains_key(name):
-                    out = out + values[name]
-                else:
-                    out = out + template.substring(position, closing + 1)
-                position = closing + 1
-                continue
-        out = out + template[position]
-        position += 1
-    return out
+            if closing < 0:
+                break
+            name := template.substring(position + 1, closing)
+            if values.contains_key(name):
+                if run_start < position:
+                    parts.push(template.substring(run_start, position))
+                parts.push(values[name])
+                run_start = closing + 1
+            position = closing + 1
+        else:
+            position += 1
+    if run_start == 0:
+        return template
+    if run_start < n:
+        parts.push(template.substring(run_start, n))
+    return parts.join("")
 
 fn find_closing(template: String, start: Int) -> Int:
+    n := template.len()
     mut position := start + 1
-    while position < template.len():
-        if template[position] == close_brace():
+    while position < n:
+        if bit_and(ord(template[position]), 255) == 125:
             return position
         position += 1
     return -1
@@ -593,3 +627,39 @@ test "a missing plural form falls back rather than showing a key":
     assert_eq(plural(messages, "ru", "items", 1, empty), "1 штук")
     assert_eq(plural(messages, "ru", "items", 5, empty), "5 штук")
     assert_eq(plural(messages, "ru", "nothing", 5, empty), "nothing")
+
+test "accept-language rejects huge and invalid qvalues without overflowing":
+    huge := parse_accept_language("fr;q=99999999999999999999999999, en;q=0.5, de;q=9223372036854775, es;q=1.5, it;q=0.1234, ja;q=1.000")
+    assert_eq(huge.len(), 2)
+    assert_eq(huge[0], "ja")
+    assert_eq(huge[1], "en")
+    assert_eq(parse_accept_language("en;q=0.1.2, de;q=.5, fr;q=2").len(), 0)
+
+test "plural categories evaluate absolute values for negative counts including i64 min":
+    assert_eq(plural_category("en", -1), "one")
+    assert_eq(plural_category("en", -2), "other")
+    assert_eq(plural_category("pl", -1), "one")
+    assert_eq(plural_category("pl", -2), "few")
+    assert_eq(plural_category("pl", -5), "many")
+    assert_eq(plural_category("pl", -22), "few")
+    assert_eq(plural_category("ru", -21), "one")
+    assert_eq(plural_category("ar", -2), "two")
+    i64_min := -9223372036854775807 - 1
+    assert_eq(plural_category("en", i64_min), "other")
+    # 2^63 ends in ...808: mod 10 = 8, mod 100 = 8 -> polish "many"
+    assert_eq(plural_category("pl", i64_min), "many")
+
+test "interpolate handles large templates and unclosed braces in linear time":
+    mut values: Map[String, String] := {}
+    values.insert("x", "OK")
+    mut big_parts: List[String] := []
+    for i in 0..2000:
+        big_parts.push("abc-{{x}}-")
+    big := big_parts.join("")
+    rendered := interpolate(big, values)
+    assert_eq(rendered.len(), 2000 * 7)
+    mut unclosed_parts: List[String] := []
+    for i in 0..4000:
+        unclosed_parts.push(open_brace())
+    unclosed := unclosed_parts.join("")
+    assert_eq(interpolate(unclosed, values), unclosed)

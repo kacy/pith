@@ -98,15 +98,19 @@ pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
 pub mut ir_interface_type_ids: Map[String, Int] := {}
 ## "InstanceType.method" -> specialized method IR symbol (persistent across modules).
 pub mut ir_impl_method_specializations: Map[String, String] := {}
-## imported module startup initializers (`__init_globals_*` and `__cc_register_tracers_m*`)
-## collected in emission order so the entry module's `main` invokes them directly.
+## imported module global initializers (`__init_globals_*`) collected in
+## emission order so the entry module's `main` invokes them after all tracers.
 pub mut ir_startup_init_funcs: List[String] := []
+## imported module tracer registration functions (`__cc_register_tracers_m*`)
+## collected in emission order so every tracer is registered before any global init.
+pub mut ir_startup_tracer_funcs: List[String] := []
 
 # --- public driver configuration setters ---
 
-## clear the cross-module startup initializer list before a new combined build.
+## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
     ir_startup_init_funcs = []
+    ir_startup_tracer_funcs = []
 
 ## declare the direct import roots and paths for the next emit_ir call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
@@ -351,6 +355,8 @@ pub mut ir_current_func_return_kind := ""
 pub mut ir_current_func_optional_inner_kind := ""
 ## true when the current function returns a Result (`T!` or `T!E`).
 pub mut ir_current_func_returns_result := false
+## nesting depth of Result layers on the current function's return type (0 for non-Result, 1 for `T!`, 2 for `Result[Result[...], ...]`).
+pub mut ir_current_func_result_depth := 0
 ## true when index/key/.value() misses propagate as String errors.
 pub mut ir_current_func_miss_fails := false
 ## true when the current function uses the two-register result ABI (ret2).
@@ -501,6 +507,7 @@ pub struct IrFuncFrame:
     pub current_func_return_kind: String
     pub current_func_optional_inner_kind: String
     pub current_func_returns_result: Bool
+    pub current_func_result_depth: Int
     pub current_func_miss_fails: Bool
     pub result_abi_pair_return: Bool
     pub last_was_ret: Bool
@@ -572,6 +579,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_current_func_return_kind,
         ir_current_func_optional_inner_kind,
         ir_current_func_returns_result,
+        ir_current_func_result_depth,
         ir_current_func_miss_fails,
         ir_result_abi_pair_return,
         ir_last_was_ret,
@@ -639,6 +647,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_current_func_return_kind = ""
     ir_current_func_optional_inner_kind = ""
     ir_current_func_returns_result = false
+    ir_current_func_result_depth = 0
     ir_current_func_miss_fails = false
     ir_result_abi_pair_return = false
     ir_last_was_ret = false
@@ -711,6 +720,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_current_func_return_kind = saved.current_func_return_kind
     ir_current_func_optional_inner_kind = saved.current_func_optional_inner_kind
     ir_current_func_returns_result = saved.current_func_returns_result
+    ir_current_func_result_depth = saved.current_func_result_depth
     ir_current_func_miss_fails = saved.current_func_miss_fails
     ir_result_abi_pair_return = saved.result_abi_pair_return
     ir_last_was_ret = saved.last_was_ret
@@ -912,6 +922,7 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_current_func_return_kind = ret_type
     ir_current_func_optional_inner_kind = ""
     ir_current_func_returns_result = false
+    ir_current_func_result_depth = 0
     ir_current_func_miss_fails = false
     ir_set_pair_return(ret_type == "result_reg")
     ir_last_was_ret = false

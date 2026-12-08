@@ -132,7 +132,7 @@ pub(super) struct IrFunction<'a> {
     pub(super) retkind: &'a str,
     pub(super) params: Vec<String>,
     /// what each param line says about the parameter's kind: "float",
-    /// "word" (never a Float), or "" when the emitter did not know
+    /// "word" (never a Float), "string", or "" when the emitter did not know
     pub(super) param_kinds: Vec<String>,
     pub(super) body: Vec<&'a str>,
 }
@@ -166,8 +166,8 @@ pub(super) fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
                 }
                 (Some("param"), Some(param)) => {
                     params.push(param.to_string());
-                    let kind = match lines[i].split_whitespace().last() {
-                        Some(k @ ("float" | "word")) => k,
+                    let kind = match parts.next() {
+                        Some(k @ ("float" | "word" | "string")) => k,
                         _ => "",
                     };
                     param_kinds.push(kind.to_string());

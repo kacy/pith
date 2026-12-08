@@ -26,7 +26,8 @@ from checker_modules import module_generic_target_name, module_default_alias, mo
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
-from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, require_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from driver import dr_is_trusted_std_bytes_file
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -260,6 +261,10 @@ mut c_shadow_seen_names: List[String] := []
 mut drop_escape_reason: String := ""
 mut drop_escape_memo: Map[String, Int] := {}
 mut drop_escape_memo_reason: Map[String, String] := {}
+mut interface_default_method_decls: Map[Int, Bool] := {}
+mut missing_return_reported: Map[Int, Bool] := {}
+mut current_checked_root_idx := -1
+mut current_checked_fn_idx := -1
 
 # per-function weak-binding and closure-capture tracking
 mut fn_bound_names: List[String] := []
@@ -287,6 +292,10 @@ mut checking_direct_callee_idx := -1
 # so inline arms of a tail match undergo full return-type validation.
 mut checking_tail_match_node := -1
 mut checking_tail_match_return_type := -1
+# index base & key AST nodes currently being checked, so sharded guard checks
+# (`guard mus[N]:`) verify that `g[idx]` matches the held shard `mus[idx]`.
+mut checking_indexed_base_idx := -1
+mut checking_indexed_key_idx := -1
 
 # ---------------------------------------------------------------
 # initialization
@@ -373,6 +382,10 @@ pub fn initialize_checker(file_path: String):
     drop_escape_reason = ""
     drop_escape_memo.clear()
     drop_escape_memo_reason.clear()
+    interface_default_method_decls.clear()
+    missing_return_reported.clear()
+    current_checked_root_idx = -1
+    current_checked_fn_idx = -1
     fn_bound_names.clear()
     fn_weak_names.clear()
     checker_lambda_depth = 0
@@ -381,6 +394,8 @@ pub fn initialize_checker(file_path: String):
     checking_direct_callee_idx = -1
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
+    checking_indexed_base_idx = -1
+    checking_indexed_key_idx = -1
     closure_capture_names.clear()
     closure_capture_scopes.clear()
     closure_rebind_names.clear()
@@ -1324,6 +1339,8 @@ fn register_interface_declaration(node_idx: Int, node: Node):
         cn := get_node(child)
         if cn.kind == "fn_decl" or cn.kind == "fn_sig":
             register_impl_method_module(child, current_checker_module_path)
+            if cn.kind == "fn_decl":
+                interface_default_method_decls.insert(child, true)
             if fn_decl_has_holding(child):
                 report_error_at(child, "E272", "interface method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
 
@@ -2007,11 +2024,13 @@ fn binding_is_mutable(value: String) -> Bool:
 # concrete types until something instantiates it — so a mistake inside
 # one is not reported by this pass.
 pub fn c_check_all(root_idx: Int):
+    prev_root := current_checked_root_idx
+    current_checked_root_idx = root_idx
     collect_module_global_names(root_idx)
     root := get_node(root_idx)
     for child in root.children:
         check_top_level_declarations(child)
-    check_drop_escapes(root)
+    current_checked_root_idx = prev_root
 
 # every module-level binding this file declares, by name. collected before
 # any body is checked, so a global written below the function that shadows it
@@ -2256,7 +2275,12 @@ fn check_declaration(node_idx: Int):
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
+        prev_fn := current_checked_fn_idx
+        current_checked_fn_idx = node_idx
         check_function_declaration(node)
+        current_checked_fn_idx = prev_fn
+    elif node.kind == "struct_decl" and declaration_has_generic_params(node):
+        check_generic_struct_non_param_fields(node)
     elif node.kind == "binding":
         check_binding_statement(node_idx, current_scope)
     elif node.kind == "impl_decl":
@@ -2264,6 +2288,29 @@ fn check_declaration(node_idx: Int):
     elif node.kind == "test_decl":
         check_test_declaration(node)
     check_missing_returns(node_idx)
+
+fn check_generic_struct_non_param_fields(node: Node):
+    generic_params := collect_generic_parameter_names(node)
+    for child in node.children:
+        cn := get_node(child)
+        if cn.kind != "field" or cn.children.len() == 0:
+            continue
+        if type_node_mentions(cn.children[0], generic_params):
+            continue
+        fname := binding_name(cn.value)
+        ftid := resolve_type_implementation(cn.children[0])
+        if cn.value.contains(" weak"):
+            check_weak_field(fname, ftid)
+        if cn.children.len() > 1:
+            note_literal_target(cn.children[1], ftid)
+            enter_guard_lambda()
+            default_tid := c_check_expr(cn.children[1], current_scope)
+            leave_guard_lambda()
+            if is_error_type(default_tid):
+                propagate_empty_collection_literal(cn.children[1], ftid)
+            if not optional_target_accepts_value(cn.children[1], default_tid, ftid) and not is_error_type(default_tid) and not is_error_type(ftid) and default_tid != ftid:
+                if not types_structurally_equal(default_tid, ftid):
+                    report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + get_type_name(ftid) + ", got " + get_type_name(default_tid))
 
 # ---------------------------------------------------------------
 # pass 2 — function checking
@@ -2316,7 +2363,12 @@ fn check_block_statement(node: Node, scope_id: Int):
 # zero return, so a path that fell off the end handed back 0, an empty list,
 # none, or a null struct whose first field read crashed.
 fn check_missing_returns(decl_idx: Int):
+    if not checker_is_reporting():
+        return
     for site in missing_return_sites(decl_idx):
+        if missing_return_reported.contains_key(site.node):
+            continue
+        missing_return_reported.insert(site.node, true)
         report_error_with_fix_at(site.node, "E270", site.message, "end every path with return or fail")
 
 # ---------------------------------------------------------------
@@ -2406,6 +2458,7 @@ fn check_implementation_declaration(node: Node):
                     # a default the impl didn't override: type-check it here
                     if not is_generic_target and is_impl_own_method(node, method_start, mn.value) == false:
                         check_method_body(concrete_name, concrete_tid, member, mn)
+                        check_missing_returns(member)
                 elif mn.kind == "fn_sig":
                     # an abstract method: the impl must provide it directly.
                     # catching it here names the gap at the impl block instead
@@ -2534,12 +2587,14 @@ fn check_generic_drops():
                 drain_generic_body_worklist()
                 # Re-bind call targets to this exact specialization before the
                 # escape walk in case worklist draining walked another instance.
+                saved_cache := ct.swap_expression_type_cache_fresh()
                 c_check_method_specialization(m, tid, false)
                 drop_escape_memo = {}
                 drop_escape_memo_reason = {}
                 prev := enter_module_context(declaration_module(m))
                 drop_escape_walk(drop_escape_body(get_node(m)), ["self"], false, true)
                 enter_module_context(prev)
+                ct.restore_expression_type_cache(saved_cache)
 
 # the instances built so far of the struct whose drop is `m`
 fn generic_drop_instances(m: Int) -> List[Int]:
@@ -2588,7 +2643,8 @@ fn drop_escape_walk(idx: Int, aliases: List[String], closure: Bool, top: Bool) -
         if node.kind == "field_access":
             return true
         if node.kind == "method_call":
-            if not drop_escape_lend(idx, called_declaration(idx), "self", node.value, top):
+            recv_tid := c_get_expr_type(node.children[0])
+            if not drop_escape_lend(idx, called_declaration(idx), recv_tid, c_generic_call_subst(idx), "self", node.value, top):
                 return false
             return drop_escape_args(idx, node, aliases, top)
         if node.kind == "assignment" and node.children.len() == 2:
@@ -2617,6 +2673,8 @@ fn drop_escape_children(node: Node, start: Int, aliases: List[String], closure: 
 # the position, E314)
 fn drop_escape_args(idx: Int, node: Node, aliases: List[String], top: Bool) -> Bool:
     decl := called_declaration(idx)
+    recv_tid := if node.kind == "method_call" and node.children.len() > 0: c_get_expr_type(node.children[0]) else: -1
+    call_tids := c_generic_call_subst(idx)
     mut i := 1
     while i < node.children.len():
         arg := get_node(node.children[i])
@@ -2624,7 +2682,7 @@ fn drop_escape_args(idx: Int, node: Node, aliases: List[String], top: Bool) -> B
         if arg.kind == "arg" and arg.children.len() > 0:
             expr = arg.children[0]
         if drop_escape_is_alias(get_node(expr), aliases):
-            if not drop_escape_lend(expr, decl, drop_escape_param_name(decl, i - 1), drop_escape_callee_name(node), top):
+            if not drop_escape_lend(expr, decl, recv_tid, call_tids, drop_escape_param_name(decl, i - 1), drop_escape_callee_name(node), top):
                 return false
         elif not drop_escape_walk(expr, aliases, false, top):
             return false
@@ -2653,17 +2711,49 @@ fn drop_escape_param_name(decl: Int, pos: Int) -> String:
     return ""
 
 # lend the dying value to parameter `pname` of declaration `decl` (`self`
-# for a method's receiver): fine when that body keeps to the same rule
-fn drop_escape_lend(site: Int, decl: Int, pname: String, callee: String, top: Bool) -> Bool:
+# for a method's receiver): fine when that body keeps to the same rule.
+# re-checks generic functions, methods of generic structs, and inherited
+# interface defaults at the call site's exact `(self_tid, call_tids)` so
+# another specialization's stale `definition_of` entries can never mask an escape.
+fn drop_escape_lend(site: Int, decl: Int, self_tid: Int, call_tids: List[Int], pname: String, callee: String, top: Bool) -> Bool:
     mut body := -1
     if decl >= 0:
         body = drop_escape_body(get_node(decl))
     if body < 0 or pname == "":
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
-    key := "{decl}:{pname}"
+    decl_node := get_node(decl)
+    is_generic_decl := declaration_has_generic_params(decl_node)
+    is_generic_owner := self_tid >= 0 and not is_error_type(self_tid) and generic_instance_decl_of(self_tid) >= 0
+    is_iface_default := self_tid >= 0 and not is_error_type(self_tid) and interface_default_method_decls.contains_key(decl)
+    mut method_tids := call_tids
+    if is_generic_decl and is_generic_owner:
+        owner_len := generic_instance_args_of(self_tid).len()
+        if method_tids.len() > owner_len:
+            method_tids = method_tids.slice(owner_len, method_tids.len())
+    if is_generic_decl and method_tids.len() == 0:
+        return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
+    key := "{decl}:{self_tid}:{encode_tid_list(method_tids)}:{pname}"
     if not drop_escape_memo.contains_key(key):
         drop_escape_memo.insert(key, 1)
-        if not drop_escape_walk(body, [pname], false, false):
+        mut ok := true
+        if is_generic_decl:
+            saved_cache := ct.swap_expression_type_cache_fresh()
+            c_check_specialization(decl, self_tid, method_tids, false)
+            ok = drop_escape_walk(body, [pname], false, false)
+            ct.restore_expression_type_cache(saved_cache)
+        elif is_generic_owner:
+            saved_cache := ct.swap_expression_type_cache_fresh()
+            c_check_method_specialization(decl, self_tid, false)
+            ok = drop_escape_walk(body, [pname], false, false)
+            ct.restore_expression_type_cache(saved_cache)
+        elif is_iface_default:
+            saved_cache := ct.swap_expression_type_cache_fresh()
+            c_check_method_body_for(decl, self_tid, false)
+            ok = drop_escape_walk(body, [pname], false, false)
+            ct.restore_expression_type_cache(saved_cache)
+        else:
+            ok = drop_escape_walk(body, [pname], false, false)
+        if not ok:
             drop_escape_memo.insert(key, 2)
             drop_escape_memo_reason.insert(key, drop_escape_reason)
     if drop_escape_memo[key] == 1:
@@ -2867,6 +2957,21 @@ fn module_guard_key_for(decl_idx: Int, name: String) -> String:
     if d >= 0:
         return "#" + d.to_string()
     return owner + ":" + name
+
+fn guard_shard_count_for(decl_idx: Int, guard_name: String) -> Int:
+    mut owner := binding_module_of_decl(decl_idx)
+    if owner == "":
+        owner = declaration_module(decl_idx)
+    d := lookup_binding_decl_node_in_module(0, guard_name, owner)
+    if d < 0:
+        return 0
+    gnode := get_node(d)
+    if gnode.kind != "binding" or gnode.children.len() == 0:
+        return 0
+    init := get_node(gnode.children[gnode.children.len() - 1])
+    if init.kind == "list":
+        return init.children.len()
+    return 0
 
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
@@ -3176,6 +3281,12 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
                 continue
             path = src + need.substring(cut, need.len())
             key = locked_path_key(source) + need.substring(cut, need.len())
+        if source < 0 and not need.contains("[") and not need.contains("."):
+            shard_count := guard_shard_count_for(decl_idx, root)
+            if shard_count > 0:
+                if not all_shards_are_held(key, shard_count, scope_id):
+                    report_error_with_fix_at(call_idx, "E271", "'" + decl.value + "' must be called holding all shards of " + path + ", which are not all held here", "lock every shard of " + path + ", or mark the caller `holding " + path + "`")
+                continue
         require_held_key(call_idx, "'" + decl.value + "' must be called holding " + path, path, key, scope_id)
 
 # `locked m: body` lowers to `m.lock()`, the body, and `m.unlock()` at every
@@ -4017,6 +4128,149 @@ fn check_fail_statement(node: Node, scope_id: Int):
 # if statement
 # ---------------------------------------------------------------
 
+fn resolve_module_const_int(expr_idx: Int, root_idx: Int) -> Int:
+    e := get_node(expr_idx)
+    if e.kind == "int_lit":
+        return parse_integer_string(e.value)
+    if e.kind == "ident" and root_idx >= 0:
+        root := get_node(root_idx)
+        for child in root.children:
+            mut cn := get_node(child)
+            if cn.kind == "pub" and cn.children.len() > 0:
+                cn = get_node(cn.children[0])
+            if cn.kind == "binding" and not cn.value.contains("mut") and extract_binding_name(cn.value) == e.value and cn.children.len() > 0:
+                init := get_node(cn.children[cn.children.len() - 1])
+                if init.kind == "int_lit":
+                    return parse_integer_string(init.value)
+    return -1
+
+fn expr_is_param_plus_one(expr_idx: Int, param_name: String) -> Bool:
+    e := get_node(expr_idx)
+    if e.kind != "binary" or e.value != "add" or e.children.len() != 2:
+        return false
+    lhs := get_node(e.children[0])
+    rhs := get_node(e.children[1])
+    return lhs.kind == "ident" and lhs.value == param_name and rhs.kind == "int_lit" and rhs.value == "1"
+
+fn inductive_fn_call_sites_valid(idx: Int, skip_fn_idx: Int, fn_name: String, param_pos: Int, param_name: String, inside_fn: Bool) -> Bool:
+    if idx == skip_fn_idx:
+        return true
+    n := get_node(idx)
+    if n.kind == "call" and n.children.len() > 0:
+        callee := get_node(n.children[0])
+        if callee.kind == "ident" and callee.value == fn_name:
+            if n.children.len() <= 1 + param_pos:
+                return false
+            mut arg_idx := n.children[1 + param_pos]
+            if get_node(arg_idx).kind == "arg" and get_node(arg_idx).children.len() > 0:
+                arg_idx = get_node(arg_idx).children[0]
+            if inside_fn:
+                if not expr_is_param_plus_one(arg_idx, param_name):
+                    return false
+            else:
+                arg := get_node(arg_idx)
+                if arg.kind != "int_lit" or arg.value != "0":
+                    return false
+            mut ci := 1
+            while ci < n.children.len():
+                if not inductive_fn_call_sites_valid(n.children[ci], skip_fn_idx, fn_name, param_pos, param_name, inside_fn):
+                    return false
+                ci += 1
+            return true
+    if n.kind == "ident" and n.value == fn_name:
+        return false
+    if n.kind == "field_access" and n.value == fn_name:
+        return false
+    for child in n.children:
+        if not inductive_fn_call_sites_valid(child, skip_fn_idx, fn_name, param_pos, param_name, inside_fn):
+            return false
+    return true
+
+# verify the inductive all-shard acquisition pattern: a private top-level
+# `fn f(i: Int, ...): locked mu[i]: if i + 1 < N: f(i + 1, ...) else: ...`
+# whose external calls in the module all pass 0 and whose recursive calls
+# all pass i + 1, with N >= shard_count(mu). in the false branches of
+# `i + 1 < N`, all N shards of `mu` are provably held in ascending order.
+fn inductive_all_shards_guard_key(if_node: Node, scope_id: Int) -> String:
+    if current_checked_fn_idx < 0 or current_checked_root_idx < 0 or if_node.children.len() < 3:
+        return ""
+    fn_node := get_node(current_checked_fn_idx)
+    if fn_node.kind != "fn_decl" or declaration_has_generic_params(fn_node):
+        return ""
+    mut is_private_top_level := false
+    for top in get_node(current_checked_root_idx).children:
+        if top == current_checked_fn_idx:
+            is_private_top_level = true
+            break
+    if not is_private_top_level:
+        return ""
+    cond := get_node(if_node.children[0])
+    if cond.kind != "binary" or cond.value != "lt" or cond.children.len() != 2:
+        return ""
+    lhs := get_node(cond.children[0])
+    if lhs.kind != "binary" or lhs.value != "add" or lhs.children.len() != 2:
+        return ""
+    pnode := get_node(lhs.children[0])
+    one := get_node(lhs.children[1])
+    if pnode.kind != "ident" or one.kind != "int_lit" or one.value != "1":
+        return ""
+    param_name := pnode.value
+    bound_val := resolve_module_const_int(cond.children[1], current_checked_root_idx)
+    if bound_val <= 0:
+        return ""
+    mut param_pos := -1
+    mut param_decl_idx := -1
+    mut fn_body_idx := -1
+    mut pi := 0
+    for child in fn_node.children:
+        cn := get_node(child)
+        if cn.kind == "param":
+            if extract_binding_name(cn.value) == param_name:
+                if cn.value.contains("mut"):
+                    return ""
+                param_pos = pi
+                param_decl_idx = child
+            pi += 1
+        elif cn.kind == "body":
+            fn_body_idx = child
+    if param_pos < 0 or fn_body_idx < 0:
+        return ""
+    if lookup_binding_decl_node(scope_id, param_name) != param_decl_idx:
+        return ""
+    body := get_node(fn_body_idx)
+    if body.children.len() == 0:
+        return ""
+    blk := get_node(body.children[0])
+    if blk.kind != "block" or blk.children.len() != 1:
+        return ""
+    lstmt := get_node(blk.children[0])
+    if lstmt.kind != "locked_stmt" or lstmt.children.len() < 4:
+        return ""
+    mexpr := get_node(lstmt.children[0])
+    if mexpr.kind != "index" or mexpr.children.len() < 2:
+        return ""
+    gbase := get_node(mexpr.children[0])
+    gidx := get_node(mexpr.children[1])
+    if gbase.kind != "ident" or gidx.kind != "ident" or gidx.value != param_name:
+        return ""
+    mut g_decl := lookup_binding_decl_node_in_module(0, gbase.value, current_checker_module_path)
+    if g_decl < 0:
+        g_decl = lookup_binding_decl_node(current_scope, gbase.value)
+    shard_count := guard_shard_count_for(g_decl, gbase.value)
+    if shard_count <= 0 or bound_val < shard_count:
+        return ""
+    g_key := locked_path_key(mexpr.children[0])
+    idx_pair := shard_index_key_pair(mexpr.children[1])
+    if g_key == "" or idx_pair.1 == "":
+        return ""
+    if not path_is_held(g_key + "[" + idx_pair.1 + "]", scope_id):
+        return ""
+    if not inductive_fn_call_sites_valid(fn_body_idx, -1, fn_node.value, param_pos, param_name, true):
+        return ""
+    if not inductive_fn_call_sites_valid(current_checked_root_idx, current_checked_fn_idx, fn_node.value, param_pos, param_name, false):
+        return ""
+    return g_key
+
 fn check_if_statement(node: Node, scope_id: Int):
     # children: [condition, then, elif..., else?]
     if node.children.len() < 2:
@@ -4035,6 +4289,9 @@ fn check_if_statement(node: Node, scope_id: Int):
             block := get_node(then_node.children[0])
             if block.kind == "block":
                 check_block_statement(block, then_scope)
+    inductive_guard_key := inductive_all_shards_guard_key(node, scope_id)
+    if inductive_guard_key != "":
+        push_locked_path(inductive_guard_key)
     # check elif and else branches (skip first 2: condition + then)
     mut skip_if := 2
     for child in node.children:
@@ -4064,6 +4321,8 @@ fn check_if_statement(node: Node, scope_id: Int):
                 eblock := get_node(cn.children[0])
                 if eblock.kind == "block":
                     check_block_statement(eblock, else_scope)
+    if inductive_guard_key != "":
+        pop_locked_path()
 
 # ---------------------------------------------------------------
 # while statement
@@ -5565,7 +5824,15 @@ fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope
     if decl.kind == "binding":
         guard := guard_of_value(decl.value)
         if guard != "":
-            require_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, module_guard_key_for(decl_idx, guard), scope_id)
+            guard_key := module_guard_key_for(decl_idx, guard)
+            shard_count := guard_shard_count_for(decl_idx, guard)
+            if shard_count > 0:
+                mut idx_pair := ("", "")
+                if node_idx == checking_indexed_base_idx and checking_indexed_key_idx >= 0:
+                    idx_pair = shard_index_key_pair(checking_indexed_key_idx)
+                require_sharded_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, guard_key, shard_count, idx_pair.0, idx_pair.1, scope_id)
+            else:
+                require_held_key(node_idx, "'" + name + "' is guarded by " + guard, guard, guard_key, scope_id)
     elif name != "self" and node_idx != checking_direct_callee_idx and fn_decl_has_holding(decl_idx):
         report_error_with_fix_at(node_idx, "E271", "'" + name + "' declares holding and cannot be used as a function value", "call '" + name + "' directly while holding its lock, or wrap the call in a closure that locks it")
 
@@ -7232,14 +7499,13 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 return recv_info.inner
             check_argument_type(arg_indices[0], recv_info.inner, scope_id)
             return recv_info.inner
-        dispatch_type = recv_info.inner
-        recv_info = get_type_info(dispatch_type)
+        report_error_with_fix("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
+        return TID_ERR
     elif recv_info.kind == "result":
-        result_method := check_result_method_call(method_name, recv_info, arg_indices, scope_id)
-        if is_error_type(result_method) == false:
-            return result_method
-        dispatch_type = recv_info.inner
-        recv_info = get_type_info(dispatch_type)
+        if method_name == "to_string" or method_name == "unwrap_or" or method_name == "or_else":
+            return check_result_method_call(method_name, recv_info, arg_indices, scope_id)
+        report_error_with_fix("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
+        return TID_ERR
 
     # type arguments written at the call (`x.describe[Int](v)`) belong to a
     # user-declared method with type parameters of its own, and the method
@@ -8223,14 +8489,22 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             return obj_info.value_type
         report_error("E209", "result has no field '" + field_name + "'")
         return TID_ERR
-    # a payload-free variant (Shape.Dot). any other name is refused here:
-    # it used to type as the enum and reach the emitter, which had no
-    # variant to lower it to.
+    # a payload-free variant (Shape.Dot) on the enum type itself. accessing a
+    # payload variant without arguments or accessing a variant on an enum value
+    # instance is rejected here.
     if obj_info.kind == "enum":
-        if obj_info.variants.contains(field_name) == false:
-            report_error_at_name(node_idx, "E212", get_type_name(obj_type) + " has no variant '" + field_name + "'")
+        is_enum_type_ref := ct.definition_of_contains(obj_node_idx) and get_node(ct.definition_of_get(obj_node_idx)).kind == "enum_decl"
+        if not is_enum_type_ref:
+            report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
             return TID_ERR
-        return obj_type
+        for vi in 0..obj_info.variants.len():
+            if obj_info.variants[vi] == field_name:
+                if vi < obj_info.variant_types.len() and obj_info.variant_types[vi].len() > 0:
+                    report_error_at_name(node_idx, "E207", field_name + " expects " + obj_info.variant_types[vi].len().to_string() + " arguments, got 0")
+                    return TID_ERR
+                return obj_type
+        report_error_at_name(node_idx, "E212", get_type_name(obj_type) + " has no variant '" + field_name + "'")
+        return TID_ERR
     report_error("E209", get_type_name(obj_type) + " has no field '" + field_name + "'")
     return TID_ERR
 
@@ -8290,19 +8564,25 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
     # reads as the real problem.
     if indexes_a_generic_method(node, scope_id):
         return TID_ERR
-    mut obj_type := c_check_expr(node.children[0], scope_id)
     idx_type := c_check_expr(node.children[1], scope_id)
+    saved_idx_base := checking_indexed_base_idx
+    saved_idx_key := checking_indexed_key_idx
+    checking_indexed_base_idx = node.children[0]
+    checking_indexed_key_idx = node.children[1]
+    obj_type := c_check_expr(node.children[0], scope_id)
+    checking_indexed_base_idx = saved_idx_base
+    checking_indexed_key_idx = saved_idx_key
     if is_error_type(obj_type):
         return TID_ERR
     if is_error_type(idx_type):
         return TID_ERR
-    mut obj_info := get_type_info(obj_type)
+    obj_info := get_type_info(obj_type)
     if obj_info.kind == "optional":
-        obj_type = obj_info.inner
-        obj_info = get_type_info(obj_type)
+        report_error_with_fix("E217", "cannot index optional type " + get_type_name(obj_type) + " directly", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
+        return TID_ERR
     elif obj_info.kind == "result":
-        obj_type = obj_info.inner
-        obj_info = get_type_info(obj_type)
+        report_error_with_fix("E217", "cannot index result type " + get_type_name(obj_type) + " directly", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
+        return TID_ERR
     # string indexing
     if obj_type == tid_string:
         if is_integer_type(idx_type) == false:
@@ -9790,11 +10070,12 @@ fn spawn_arg_shares_collection(expr_idx: Int) -> Bool:
     return holds_shared_buffer_type(c_get_expr_type(expr_idx))
 
 # whether the code being checked is std.bytes, imported or checked as the root
-# file (its own tests run that way)
+# file (its own tests run that way — matched strictly against the trusted
+# toolchain's std/bytes.pith, never an untrusted repository's std/bytes.pith)
 fn in_std_bytes() -> Bool:
     if current_checker_module_path == "std.bytes":
         return true
-    return current_checker_module_path == "" and checker_current_file_path().ends_with("std/bytes.pith")
+    return current_checker_module_path == "" and dr_is_trusted_std_bytes_file(checker_current_file_path())
 
 fn check_await_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 1:
@@ -9873,6 +10154,8 @@ fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
             if cn.children.len() > 0:
                 ftid := resolve_type_with_substitution_map(cn.children[0], generic_params, type_args)
                 field_types.push(ftid)
+                if cn.value.contains(" weak"):
+                    check_weak_field(fname, ftid)
                 if cn.children.len() > 1:
                     struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
             else:
@@ -9938,6 +10221,7 @@ pub fn c_run(root_idx: Int, file_path: String) -> List[Diagnostic]:
     c_register_all(root_idx)
     c_check_all(root_idx)
     drain_generic_body_worklist()
+    check_drop_escapes(get_node(root_idx))
     check_generic_drops()
     return checker_get_diagnostics()
 
@@ -9950,6 +10234,7 @@ pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
     c_register_all(root_idx)
     c_check_all(root_idx)
     drain_generic_body_worklist()
+    check_drop_escapes(get_node(root_idx))
     check_generic_drops()
     module_aliases = saved_aliases
     return checker_get_diagnostics()
@@ -10154,6 +10439,7 @@ fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_ty
             param_idx += 1
         elif cn.kind == "body":
             check_body_holding(decl_node, child, fn_scope)
+    check_missing_returns(decl_idx)
 
 ## walk a generic function's body, or a generic method's, with the method's
 ## own type parameters resolving to `concrete_tids`. `self_tid` is the owner
@@ -10429,6 +10715,8 @@ pub struct CheckerSnapshot:
     pub drop_escape_reason: String
     pub drop_escape_memo: Map[String, Int]
     pub drop_escape_memo_reason: Map[String, String]
+    pub interface_default_method_decls: Map[Int, Bool]
+    pub missing_return_reported: Map[Int, Bool]
     pub fn_bound_names: List[String]
     pub fn_weak_names: List[String]
     pub checker_lambda_depth: Int
@@ -10516,6 +10804,8 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         drop_escape_reason: drop_escape_reason,
         drop_escape_memo: drop_escape_memo.copy(),
         drop_escape_memo_reason: drop_escape_memo_reason.copy(),
+        interface_default_method_decls: interface_default_method_decls.copy(),
+        missing_return_reported: missing_return_reported.copy(),
         fn_bound_names: fn_bound_names.copy(),
         fn_weak_names: fn_weak_names.copy(),
         checker_lambda_depth: checker_lambda_depth,
@@ -10605,6 +10895,8 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     drop_escape_reason = s.drop_escape_reason
     drop_escape_memo = s.drop_escape_memo.copy()
     drop_escape_memo_reason = s.drop_escape_memo_reason.copy()
+    interface_default_method_decls = s.interface_default_method_decls.copy()
+    missing_return_reported = s.missing_return_reported.copy()
     fn_bound_names = s.fn_bound_names.copy()
     fn_weak_names = s.fn_weak_names.copy()
     checker_lambda_depth = s.checker_lambda_depth
@@ -10613,6 +10905,8 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checking_direct_callee_idx = -1
     checking_tail_match_node = -1
     checking_tail_match_return_type = -1
+    checking_indexed_base_idx = -1
+    checking_indexed_key_idx = -1
     closure_capture_names = s.closure_capture_names.copy()
     closure_capture_scopes = s.closure_capture_scopes.copy()
     closure_rebind_names = s.closure_rebind_names.copy()

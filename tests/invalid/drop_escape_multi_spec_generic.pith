@@ -1,0 +1,33 @@
+# CHK-C10: Drop escape via multi-specialized generic helper must not be masked
+# by a later safe specialization overwriting global definition_of.
+mut stash: List[Box] := []
+
+interface Escapable:
+    fn do_escape()
+
+struct Box:
+    id: Int
+
+struct Safe:
+    id: Int
+
+impl Escapable for Box:
+    fn do_escape():
+        stash.push(self)
+
+impl Escapable for Safe:
+    fn do_escape():
+        print(self.id.to_string())
+
+fn call_escape[T: Escapable](x: T):
+    x.do_escape()
+
+impl Drop for Box:
+    fn drop():
+        call_escape(self)
+
+fn main():
+    b := Box(1)
+    s := Safe(2)
+    call_escape(s)
+    print(b.id.to_string())

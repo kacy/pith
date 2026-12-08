@@ -5,7 +5,7 @@
 # without introducing an import cycle.
 
 from ast import Node, get_node
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
 from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
@@ -19,7 +19,7 @@ from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count,
 from ir_analysis import ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_keeps_storage
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_list, ir_emit_display_map, ir_emit_display_struct, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
-from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_variant_alloc
+from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_select_offset, ir_emit_select_wait, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id
 
 # lower a weak field's incoming value to the bare target pointer it should
@@ -800,11 +800,18 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
             # through the optional machinery.
             elem_regs.push(ir_emit_optional_none_value())
             elem_pins.push("")
-        elif c_argument_widens_to_optional(child):
-            # a plain value stored into an optional slot is wrapped in its
-            # Some, as an argument to an optional parameter is
-            elem_regs.push(ir_emit_value_for_target_with(child, "tuple", hooks))
+        elif c_argument_widens_to_optional(child) or c_argument_widens_to_result(child):
+            # a plain value stored into an optional/result slot is wrapped in
+            # its Some/Ok box, and tracked in flight so an early exit in a
+            # later tuple element releases it cleanly.
+            elem_r := ir_emit_value_for_target_with(child, "tuple", hooks)
+            elem_regs.push(elem_r)
             elem_pins.push("")
+            if c_argument_widens_to_result(child):
+                ir_inflight_push(elem_r, "result:" + c_result_widening_target(child).to_string())
+            else:
+                ir_inflight_push(elem_r, "tuple")
+            inflight += 1
         else:
             elem_r := hooks.emit_expr(child)
             elem_regs.push(elem_r)
@@ -824,9 +831,12 @@ fn ir_emit_select_recv_probe(recv_idx: Int, hooks: IrEmitHooks) -> Int:
     recv_node := get_node(recv_idx)
     if recv_node.kind != "method_call" or recv_node.children.len() == 0:
         return ir_zero_reg()
-    ch_r := hooks.emit_expr(recv_node.children[0])
+    ch_idx := recv_node.children[0]
+    ch_r := hooks.emit_expr(ch_idx)
     r := ir_reg()
     ir_emit_call1(r, "pith_channel_try_recv", "tuple", ch_r)
+    if not ir_expr_is_borrowed(ch_idx):
+        ir_rc_release_reg(ch_r, "channel")
     # the runtime builds the shell without a destructor, as it does for a
     # plain receive (ir_runtime_opt_producer_payload_kind)
     payload_kind := ir_runtime_opt_producer_payload_kind(recv_idx, "pith_channel_try_recv", ir_method_receiver_type(recv_node))
@@ -840,28 +850,41 @@ fn ir_emit_select_send_probe(send_idx: Int, hooks: IrEmitHooks) -> Int:
     send_node := get_node(send_idx)
     if send_node.kind != "method_call" or send_node.children.len() == 0:
         return ir_zero_reg()
-    ch_r := hooks.emit_expr(send_node.children[0])
+    ch_idx := send_node.children[0]
+    ch_r := hooks.emit_expr(ch_idx)
+    ch_owned := not ir_expr_is_borrowed(ch_idx)
+    if ch_owned:
+        ir_inflight_push(ch_r, "channel")
     arg_idx := ir_method_call_arg_expr(send_node, 0)
     if arg_idx < 0:
+        if ch_owned:
+            ir_inflight_drop(ch_r)
+            ir_rc_release_reg(ch_r, "channel")
         return ir_zero_reg()
     val_r := ir_emit_call_arg_with(arg_idx, hooks)
+    if ch_owned:
+        ir_inflight_drop(ch_r)
     # a send that lands hands the channel one count, the same as `ch.send(v)`:
-    # a borrowed value takes it here first (unless widened to an optional, in
-    # which case `ir_emit_call_arg_with` already built an owned Some shell).
+    # a borrowed value takes it here first (unless widened to an optional/result,
+    # in which case `ir_emit_call_arg_with` already built an owned shell).
     # a probe that fails keeps the value, so that count, or an owned value's
     # own, is dropped again; the probe is tried once per pass, and its value
     # is evaluated afresh each time.
     widens_opt := c_argument_widens_to_optional(arg_idx)
-    kind := if widens_opt: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
-    if kind.len() > 0 and not widens_opt and ir_expr_is_borrowed(arg_idx):
+    widens_res := c_argument_widens_to_result(arg_idx)
+    widens_box := widens_opt or widens_res
+    kind := if widens_box: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
+    if kind.len() > 0 and not widens_box and ir_expr_is_borrowed(arg_idx):
         ir_rc_retain_reg(val_r, kind)
     ir_attach_result_box_dtor(val_r, arg_idx)
-    if widens_opt:
-        ir_emit_call2(ir_reg(), "pith_share", "void", val_r, ir_emit_element_tag_const("tuple"))
+    if widens_box:
+        ir_emit_share_reg(val_r, "tuple")
     else:
         ir_emit_share_expr(val_r, arg_idx)
     r := ir_reg()
     ir_emit_call2(r, "pith_channel_try_send", "bool", ch_r, val_r)
+    if ch_owned:
+        ir_rc_release_reg(ch_r, "channel")
     if kind.len() > 0:
         sent_l := ir_label()
         failed_l := ir_label()

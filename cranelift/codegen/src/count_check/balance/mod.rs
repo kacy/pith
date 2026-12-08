@@ -259,12 +259,39 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
     pub(super) fn new_obj(&mut self, st: &mut State, count: i64) -> String {
         let o = format!("r{}", self.current_dst);
         let slot_held = st.slots.values().any(|v| *v == Val::Obj(o.clone()));
-        if !slot_held && st.counts.get(&o).copied().unwrap_or(0) > 0 {
-            let from = self.origins.get(&o).cloned().unwrap_or_default();
-            self.push_problem(
-                ProblemKind::Other,
-                format!("a count is still held when `{from}` runs again (leak)"),
-            );
+        if !slot_held {
+            if st.counts.get(&o).copied().unwrap_or(0) > 0 {
+                let from = self.origins.get(&o).cloned().unwrap_or_default();
+                self.push_problem(
+                    ProblemKind::Other,
+                    format!("a count is still held when `{from}` runs again (leak)"),
+                );
+            }
+            if st.stack_shells.contains(&o) && st.counts.get(&o).copied().unwrap_or(0) == 0 {
+                let prefix = format!("{o}:");
+                let leaked: Vec<String> = st
+                    .owned_fields
+                    .iter()
+                    .filter(|f| f.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for field in leaked {
+                    let from = self.origins.get(&o).cloned().unwrap_or_else(|| o.clone());
+                    self.push_problem(
+                        ProblemKind::Other,
+                        format!(
+                            "stack shell `{o}` still holds owned field `{field}` when `{from}` runs again (leak)"
+                        ),
+                    );
+                }
+            }
+            let prefix = format!("{o}:");
+            st.stack_shells.remove(&o);
+            st.shells.remove(&o);
+            st.result_shells.remove(&o);
+            st.stack_closures.remove(&o);
+            st.owned_fields.retain(|f| !f.starts_with(&prefix));
+            st.borrowed_shell_fields.retain(|f| !f.starts_with(&prefix));
         }
         st.counts.insert(o.clone(), count);
         st.maybe_null.remove(&o);
@@ -411,13 +438,19 @@ impl<'a, 'f> FuncCheck<'a, 'f> {
                         if let Some((ref obj, kind)) = tag_test {
                             match (kind, i) {
                                 (TagTest::ResultOk, 0) | (TagTest::ResultNotOk, 1) => {
-                                    side.owned_fields.remove(&format!("{obj}:2"));
+                                    let dead = format!("{obj}:2");
+                                    side.owned_fields.remove(&dead);
+                                    side.borrowed_shell_fields.remove(&dead);
                                 }
                                 (TagTest::ResultOk, 1) | (TagTest::ResultNotOk, 0) => {
-                                    side.owned_fields.remove(&format!("{obj}:1"));
+                                    let dead = format!("{obj}:1");
+                                    side.owned_fields.remove(&dead);
+                                    side.borrowed_shell_fields.remove(&dead);
                                 }
                                 (TagTest::OptSome, 1) | (TagTest::OptNone, 0) => {
-                                    side.owned_fields.remove(&format!("{obj}:1"));
+                                    let dead = format!("{obj}:1");
+                                    side.owned_fields.remove(&dead);
+                                    side.borrowed_shell_fields.remove(&dead);
                                 }
                                 _ => {}
                             }

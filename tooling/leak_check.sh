@@ -356,6 +356,7 @@ cases=(
   tests/leaks/leak_shadowed_tparam_enum
   tests/leaks/leak_result_or_else_and_iter
   tests/leaks/leak_r2_result_and_default_rc
+  tests/leaks/leak_r3_ir_rc
 )
 
 # a case file that never made it into the list above measures nothing and says

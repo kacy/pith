@@ -94,6 +94,11 @@ pub fn compile_from_ir_with_options(
     let functions = ir_functions(&lines);
     let live = live_functions(&functions);
     let is_live = |name: &str| live.as_ref().map_or(true, |set| set.contains(name));
+    let live_func_names: HashSet<&str> = functions
+        .iter()
+        .filter(|f| is_live(f.name))
+        .map(|f| f.name)
+        .collect();
     let (live_globals, mut live_strings) =
         collect_live_globals_and_strings(&functions, live.as_ref());
 
@@ -219,8 +224,11 @@ pub fn compile_from_ir_with_options(
                 if global_is_live && !global_data.contains_key(&gname) {
                     let init_kind = parts[2];
                     use cranelift_module::DataDescription;
-                    // Rename global if it conflicts with a function name
-                    let data_name = if declared_funcs.contains_key(&gname) {
+                    // Rename global if it conflicts with a function name or existing symbol
+                    let data_name = if declared_funcs.contains_key(&gname)
+                        || live_func_names.contains(gname.as_str())
+                        || codegen.module.get_name(&gname).is_some()
+                    {
                         format!("{GLOBAL_SHADOW_PREFIX}{gname}")
                     } else {
                         gname.clone()
@@ -354,7 +362,13 @@ pub fn compile_from_ir_with_options(
         }
     }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
-        build_closure_opt_ctx(&functions, &declared_funcs, &global_data, &struct_names)
+        build_closure_opt_ctx(
+            &functions,
+            &declared_funcs,
+            &global_data,
+            &struct_names,
+            &string_global_names,
+        )
     } else {
         ClosureOptCtx::empty()
     };
@@ -422,6 +436,7 @@ pub fn compile_from_ir_with_options(
             &declared_funcs,
             &global_data,
             &struct_names,
+            &string_global_names,
         );
         apply_text_pass(&mut owned_body, initial_body, |lines| {
             fuse_concat_chains(lines, param_names, &declared_funcs, &global_data)
@@ -571,10 +586,28 @@ pub(super) fn emit_main_prologue(
     });
     if !body_callees.contains(INIT_GLOBALS) {
         if let Some(&init_id) = ctx.declared_funcs.get(INIT_GLOBALS) {
-            let init_ref = codegen.module.declare_func_in_func(init_id, builder.func);
-            builder.ins().call(init_ref, &[]);
+            emit_zero_arg_startup_call(codegen, builder, init_id);
         }
     }
+}
+
+fn emit_zero_arg_startup_call(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    fid: FuncId,
+) {
+    if !codegen
+        .module
+        .declarations()
+        .get_function_decl(fid)
+        .signature
+        .params
+        .is_empty()
+    {
+        return;
+    }
+    let fref = codegen.module.declare_func_in_func(fid, builder.func);
+    builder.ins().call(fref, &[]);
 }
 
 fn emit_matching_startup_calls(
@@ -591,7 +624,6 @@ fn emit_matching_startup_calls(
         .collect();
     matching.sort_by_key(|(name, _)| (name.len(), *name));
     for (_, fid) in matching {
-        let fref = codegen.module.declare_func_in_func(fid, builder.func);
-        builder.ins().call(fref, &[]);
+        emit_zero_arg_startup_call(codegen, builder, fid);
     }
 }

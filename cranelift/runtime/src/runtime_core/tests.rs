@@ -757,3 +757,20 @@ fn pith_display_list_does_not_panic_on_nan_floats() {
         pith_list_release_handle(l.ptr as i64);
     }
 }
+
+#[test]
+fn struct_header_validation_rejects_null_page_aligned_integers() {
+    unsafe {
+        for ptr in [0i64, 8, 16, 32, 64, 512, 4088] {
+            assert_eq!(pith_struct_strong_count(ptr), 0);
+            assert_eq!(pith_struct_weak_upgrade(ptr), 0);
+            assert!(!struct_is_shared(ptr));
+            assert_eq!(cycle_struct_alive(ptr), None);
+            pith_struct_retain(ptr);
+            pith_struct_release(ptr);
+            pith_struct_weak_retain(ptr);
+            pith_struct_weak_release(ptr);
+            pith_struct_set_dtor(ptr, 0x1000);
+        }
+    }
+}

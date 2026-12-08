@@ -15,7 +15,8 @@ fn build_ctx_and_opt(
         .collect();
     let globals: HashMap<String, DataId> = HashMap::new();
     let structs: HashSet<String> = struct_list.iter().map(|s| (*s).to_string()).collect();
-    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
+    let str_globals: HashSet<String> = HashSet::new();
+    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs, &str_globals);
     let target = funcs.iter().find(|f| f.name == target_fn).unwrap();
     let opt = optimize_closures(
         &target.body,
@@ -26,6 +27,7 @@ fn build_ctx_and_opt(
         &declared,
         &globals,
         &structs,
+        &str_globals,
     );
     (ctx, opt)
 }
@@ -492,9 +494,351 @@ endfunc";
     let funcs = ir_functions(&lines);
     let target = &funcs[0];
     let globals = HashMap::new();
-    let res = forward_and_elim_stack_closures(&target.body, &target.params, &globals);
+    let res = forward_and_elim_stack_closures(
+        &target.body,
+        &target.params,
+        &target.param_kinds,
+        &HashMap::new(),
+        &globals,
+        &HashSet::new(),
+        &HashSet::new(),
+    );
     assert!(
         res.is_none(),
         "scalar replacement must skip string/float-typed pith_closure_get_env"
+    );
+}
+
+#[test]
+fn inline_emits_prologue_store_for_multidef_readonly_param() {
+    // CG-C4(a): read-only param `p` loaded into multi-def register `1` (reg_defs[1] == 2)
+    // cannot elide `load 1 p`, so expand_inline_callee MUST emit the prologue store.
+    let ir = "\
+func __lambda_0 2 int
+param __closure word
+param p word
+load 1 p
+iconst 2 10
+add 3 1 2
+iconst 1 99
+add 4 3 1
+ret 4
+endfunc
+func caller 1 int
+param a word
+closure_ref 1 __lambda_0
+store f 1
+load 2 f
+load 3 a
+callc 4 2 int 1 3
+load 5 f
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    let joined = opt.expect("expected inlining").join("\n");
+    assert!(
+        joined.contains("store __inl_1000_p 3"),
+        "must emit prologue store for read-only param with multi-def load:\n{joined}"
+    );
+    // Verify the whole module compiles cleanly through Cranelift.
+    let full_ir = format!("{ir}\nfunc main 0 int\niconst 1 5\ncall 2 caller int 1 1\nret 2\nendfunc\n");
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime = crate::declare_runtime_functions(&mut codegen.module).expect("runtime");
+    crate::ir_consumer::compile_from_ir(&mut codegen, &full_ir, &runtime)
+        .expect("inlined multi-def read-only param must compile cleanly");
+}
+
+#[test]
+fn inline_rejects_local_shadowed_call_even_when_declared_func_exists() {
+    // CG-C4(b): callee defines local `helper` and calls `helper`, while top-level
+    // `func helper` also exists. `lower_call` resolves `named_vars` before `declared_funcs`,
+    // so inlining must be rejected.
+    let ir = "\
+func helper 1 int
+param x word
+load 1 x
+ret 1
+endfunc
+func __lambda_0 2 int
+param __closure word
+param f word
+load 1 f
+store helper 1
+iconst 2 7
+call 3 helper int 1 2
+ret 3
+endfunc
+func caller 1 int
+param g word
+closure_ref 1 __lambda_0
+store c 1
+load 2 c
+load 3 g
+callc 4 2 int 1 3
+load 5 c
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let (ctx, _) = build_ctx_and_opt(ir, "caller", &[]);
+    assert!(
+        !ctx.inline_callees.contains_key("__lambda_0")
+            && !ctx.inline_lambdas.contains_key("__lambda_0"),
+        "must reject callee whose `call helper` is shadowed by callee local `helper`"
+    );
+}
+
+#[test]
+fn inline_blocks_regkinds_leaks_across_string_globals_deep_chains_float_arith_and_unannotated_params()
+{
+    // CG-C4(c):
+    // 1. Callee using `runtime_param_is_float` (`to_int`) on unannotated param `x` is rejected.
+    let unann_callee_ir = "\
+func __lambda_ti 2 int
+param __closure word
+param x
+load 1 x
+call 2 to_int int 1 1
+ret 2
+endfunc
+func caller 1 int
+param x word
+closure_ref 1 __lambda_ti
+store c 1
+load 2 c
+load 3 x
+callc 4 2 int 1 3
+load 5 c
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let (ctx, _) = build_ctx_and_opt(unann_callee_ir, "caller", &[]);
+    assert!(
+        !ctx.inline_callees.contains_key("__lambda_ti")
+            && !ctx.inline_lambdas.contains_key("__lambda_ti"),
+        "callee calling runtime_param_is_float on unannotated param must not be inlined"
+    );
+
+    // 2. Caller passing a register derived from >3 hops of float-promoted `add`
+    //    or from a `string_global_names` global must NOT inline into untyped callee.
+    let caller_leak_ir = "\
+func __lambda_id 2 int
+param __closure word
+param x word
+load 1 x
+iconst 2 1
+add 3 1 2
+ret 3
+endfunc
+func caller_float 0 int
+fconst 1 1.5
+iconst 2 0
+add 3 1 2
+store v1 3
+load 4 v1
+store v2 4
+load 5 v2
+store v3 5
+load 6 v3
+store v4 6
+load 7 v4
+closure_ref 8 __lambda_id
+store c 8
+load 9 c
+callc 10 9 int 1 7
+load 11 c
+call 12 pith_closure_release void 1 11
+ret 10
+endfunc
+func caller_str_global 0 int
+load 1 g_str
+closure_ref 2 __lambda_id
+store c 2
+load 3 c
+callc 4 3 int 1 1
+load 5 c
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let lines: Vec<&str> = caller_leak_ir.lines().collect();
+    let funcs = ir_functions(&lines);
+    let declared: HashMap<String, FuncId> = funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.to_string(), FuncId::from_u32(i as u32)))
+        .collect();
+    let mut globals = HashMap::new();
+    globals.insert("g_str".to_string(), DataId::from_u32(1));
+    let mut str_globals = HashSet::new();
+    str_globals.insert("g_str".to_string());
+    let structs = HashSet::new();
+    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs, &str_globals);
+    assert!(ctx.inline_lambdas.contains_key("__lambda_id"));
+
+    let cf = funcs.iter().find(|f| f.name == "caller_float").unwrap();
+    let opt_f = optimize_closures(
+        &cf.body,
+        cf.name,
+        &cf.params,
+        &cf.param_kinds,
+        &ctx,
+        &declared,
+        &globals,
+        &structs,
+        &str_globals,
+    )
+    .expect("devirt/stack promote runs")
+    .join("\n");
+    assert!(
+        opt_f.contains("call 10 __lambda_id"),
+        "deep float-promoted arg must block lambda inlining:\n{opt_f}"
+    );
+
+    let cs = funcs.iter().find(|f| f.name == "caller_str_global").unwrap();
+    let opt_s = optimize_closures(
+        &cs.body,
+        cs.name,
+        &cs.params,
+        &cs.param_kinds,
+        &ctx,
+        &declared,
+        &globals,
+        &structs,
+        &str_globals,
+    )
+    .expect("devirt/stack promote runs")
+    .join("\n");
+    assert!(
+        opt_s.contains("call 4 __lambda_id"),
+        "string global arg must block lambda inlining:\n{opt_s}"
+    );
+}
+
+#[test]
+fn closure_opt_handles_nargs_overflow_without_panicking() {
+    // CG-H1: huge `nargs = usize::MAX` must not panic in `ir_cfg`, `inline`, `devirt`, `stack_promote`.
+    let ir = "\
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+ret 1
+endfunc
+func caller 1 int
+param x word
+closure_ref 1 __lambda_0
+callc 2 1 int 18446744073709551615 0
+call 3 __lambda_0 int 18446744073709551615 1
+ret 2
+endfunc";
+    let _ = build_ctx_and_opt(ir, "caller", &[]);
+}
+
+#[test]
+fn scalar_replace_checks_set_env_dst_unused_store_dominance_and_reverse_regkinds() {
+    // CG-H5(1): `set_env` dst reg 3 is read by `ret 3` -> must skip scalar replacement.
+    let used_set_env_dst = "\
+func caller 1 int
+param x word
+closure_stack 1 __lambda_0
+iconst 2 0
+call 3 pith_closure_set_env void 3 1 2 0
+call 4 pith_closure_get_env int 2 1 2
+ret 3
+endfunc";
+    let lines: Vec<&str> = used_set_env_dst.lines().collect();
+    let funcs = ir_functions(&lines);
+    let res = forward_and_elim_stack_closures(
+        &funcs[0].body,
+        &funcs[0].params,
+        &funcs[0].param_kinds,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(
+        res.is_none(),
+        "must skip scalar replacement when set_env dst register has a use"
+    );
+
+    // CG-H5(2): `load 4 f` feeding `get_env` occurs BEFORE `store f 1` (not dominated by store).
+    let undominated_load = "\
+func caller 1 int
+param x word
+closure_stack 1 __lambda_0
+iconst 2 0
+call 3 pith_closure_set_env void 3 1 2 0
+load 4 f
+call 5 pith_closure_get_env int 2 4 2
+store f 1
+ret 5
+endfunc";
+    let lines: Vec<&str> = undominated_load.lines().collect();
+    let funcs = ir_functions(&lines);
+    let res = forward_and_elim_stack_closures(
+        &funcs[0].body,
+        &funcs[0].params,
+        &funcs[0].param_kinds,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(
+        res.is_none(),
+        "must skip scalar replacement when store sole_var does not dominate load feeding get_env"
+    );
+
+    // CG-H5(3): reverse RegKinds leak: `val_r` carries `float` or `string` kind while
+    // `get_env` has untyped (`int`/`unknown`) retkind -> must skip scalar replacement.
+    let reverse_float_leak = "\
+func caller 0 int
+fconst 5 2.5
+closure_stack 1 __lambda_0
+iconst 2 0
+call 3 pith_closure_set_env void 3 1 2 5
+call 4 pith_closure_get_env int 2 1 2
+ret 4
+endfunc";
+    let lines: Vec<&str> = reverse_float_leak.lines().collect();
+    let funcs = ir_functions(&lines);
+    let res = forward_and_elim_stack_closures(
+        &funcs[0].body,
+        &funcs[0].params,
+        &funcs[0].param_kinds,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(
+        res.is_none(),
+        "must skip scalar replacement when float val_r flows into untyped get_env"
+    );
+
+    let reverse_string_leak = "\
+func caller 0 int
+strref 5 m0s0
+closure_stack 1 __lambda_0
+iconst 2 0
+call 3 pith_closure_set_env void 3 1 2 5
+call 4 pith_closure_get_env unknown 2 1 2
+ret 4
+endfunc";
+    let lines: Vec<&str> = reverse_string_leak.lines().collect();
+    let funcs = ir_functions(&lines);
+    let res = forward_and_elim_stack_closures(
+        &funcs[0].body,
+        &funcs[0].params,
+        &funcs[0].param_kinds,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(
+        res.is_none(),
+        "must skip scalar replacement when string val_r flows into untyped get_env"
     );
 }

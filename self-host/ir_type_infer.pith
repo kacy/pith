@@ -6,7 +6,7 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, generic_base_identity, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import c_has_expr_type
-from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name
+from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_import_target_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name
@@ -1745,17 +1745,75 @@ pub fn ir_fn_miss_fails(fn_idx: Int) -> Bool:
                     return rn.children.len() < 2 or ir_resolve_type_node(rn.children[1]) == "string"
     return false
 
-## fn returns result.
-pub fn ir_fn_returns_result(fn_idx: Int) -> Bool:
+## nesting depth of Result layers on `tid` (0 for non-Result, 1 for `T!`, 2 for `Result[Result[...], ...]`).
+pub fn ir_tid_result_depth(tid: Int) -> Int:
+    mut depth := 0
+    mut cur := tid
+    while cur >= 0 and get_type_info(cur).kind == "result":
+        depth += 1
+        cur = get_type_info(cur).inner
+    return depth
+
+fn ir_type_name_result_depth(raw: String) -> Int:
+    tid := lookup_type_id(raw)
+    if tid >= 0:
+        return ir_tid_result_depth(tid)
+    mut depth := 0
+    mut cur := raw.trim()
+    while true:
+        if cur.starts_with("Result[") and cur.ends_with("]"):
+            depth += 1
+            inner := cur.substring(7, cur.len() - 1)
+            mut nest := 0
+            mut split_at := inner.len()
+            for ci in 0..inner.len():
+                ch := inner[ci]
+                if ch == "[" or ch == "(":
+                    nest += 1
+                elif ch == "]" or ch == ")":
+                    nest -= 1
+                elif ch == "," and nest == 0:
+                    split_at = ci
+                    break
+            cur = inner.substring(0, split_at).trim()
+        elif cur.ends_with("!"):
+            depth += 1
+            cur = cur.substring(0, cur.len() - 1).trim()
+        else:
+            break
+    return depth
+
+fn ir_type_node_result_depth(type_idx: Int) -> Int:
+    rn := get_node(ir_alias_target_node(type_idx))
+    if rn.kind == "result_type" or (rn.kind == "generic_type" and rn.value == "Result"):
+        if rn.children.len() > 0:
+            return 1 + ir_type_node_result_depth(rn.children[0])
+        return 1
+    if rn.kind == "type":
+        mut subst := ir_substitute_type_name(rn.value)
+        if subst == rn.value:
+            spec := ir_specialize_type_name(rn.value, ir_active_generic_params, ir_active_generic_concrete_types)
+            if spec.len() > 0:
+                subst = spec
+        if subst != rn.value:
+            return ir_type_name_result_depth(subst)
+    return 0
+
+## nesting depth of Result layers on a function/lambda declaration's return clause.
+pub fn ir_fn_return_result_depth(fn_idx: Int) -> Int:
     node := get_node(fn_idx)
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "returns":
             for returns_child in cn.children:
-                rn := get_node(ir_alias_target_node(returns_child))
-                if rn.kind == "result_type":
-                    return true
-    return false
+                depth := ir_type_node_result_depth(returns_child)
+                if depth > 0:
+                    return depth
+    return 0
+
+## fn returns result.
+pub fn ir_fn_returns_result(fn_idx: Int) -> Bool:
+    return ir_fn_return_result_depth(fn_idx) > 0
 
 ## lookup impl method name.
 pub fn ir_lookup_impl_method_name(type_name: String, method_name: String) -> String:
@@ -1949,8 +2007,12 @@ fn ir_resolve_explicit_generic_type_arg(type_idx: Int) -> String:
         resolved := ir_specialize_type_name(type_node.value, ir_active_generic_params, ir_active_generic_concrete_types)
         if resolved.len() > 0:
             return resolved
+        impl_resolved := ir_substitute_type_name(type_node.value)
+        if impl_resolved != type_node.value:
+            return ir_resolve_type_hint(impl_resolved)
         return ir_resolve_type_hint(type_node.value)
-    return ir_resolve_type_node_with_subst(type_idx, ir_active_generic_params, ir_active_generic_concrete_types)
+    out := ir_resolve_type_node_with_subst(type_idx, ir_active_generic_params, ir_active_generic_concrete_types)
+    return ir_substitute_type_name(out)
 
 ## explicit generic concrete types.
 pub fn ir_explicit_generic_concrete_types(index_node: Node) -> List[String]:

@@ -226,16 +226,21 @@ fn package_print_api(root: String) -> String!:
     print(doc_format())
     return ""
 
-## Verify `--frozen` / `--offline` invariants before running a package build,
-## check, run, test, lint, or doc command.
-pub fn package_verify_flags(frozen: Bool, offline: Bool, pith_version: String) -> Bool!:
-    root := package_current_root()!
+## Verify `--frozen` / `--offline` invariants for the package rooted at `root`
+## before running a build, check, run, test, lint, or doc command.
+pub fn package_verify_flags_at(root: String, frozen: Bool, offline: Bool, pith_version: String) -> Bool!:
     if frozen:
         pr_verify_frozen(root, offline, pith_version)!
     elif offline:
         if file_exists(package_lock_path(root)):
             _n := pr_fetch_locked(root, true)!
     return true
+
+## Verify `--frozen` / `--offline` invariants before running a package build,
+## check, run, test, lint, or doc command.
+pub fn package_verify_flags(frozen: Bool, offline: Bool, pith_version: String) -> Bool!:
+    root := package_current_root()!
+    return package_verify_flags_at(root, frozen, offline, pith_version)
 
 ## `pith package deps`: list declared dependencies, overrides, and resolved locations.
 pub fn cmd_package_deps() -> String!:
@@ -345,12 +350,15 @@ pub fn cmd_package_vendor(frozen: Bool, offline: Bool, pith_version: String) -> 
     lock_path := package_lock_path(root)
     if frozen:
         _lock := pr_verify_frozen_manifest(root, pith_version)!
-    elif not file_exists(lock_path):
+        _fetched := pr_fetch_locked(root, offline)!
+        pr_verify_frozen(root, offline, pith_version)!
+        count := pr_vendor_locked(root, true)!
+        print("vendored " + count.to_string() + " packages into .pith/vendor/")
+        return ""
+    if not file_exists(lock_path):
         lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
         fs.write_atomic(lock_path, pm_format_lockfile(lock))!
     count := pr_vendor_locked(root, offline)!
-    if frozen:
-        pr_verify_frozen(root, offline, pith_version)!
     print("vendored " + count.to_string() + " packages into .pith/vendor/")
     return ""
 

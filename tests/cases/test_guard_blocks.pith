@@ -2,7 +2,7 @@
 # under `guard m:` are reached inside `locked m:` or in a function marked
 # `holding m`; struct fields under `guard pick:` the same way through
 # `self.pick` or any other path to the value. `guard m[n]:` declares n
-# mutexes, and holding any of them reaches the data under it.
+# mutexes, and holding `m[k]` reaches shard `k` under it.
 guard counts_mu:
     mut total: Int := 0
     mut by_task: Map[Int, Int] := {}
@@ -55,8 +55,11 @@ fn main():
         await task
     locked counts_mu:
         print("total {total}, tasks {by_task.len()}, task 3 {by_task[3]}")
-    locked shard_mu[0]:
-        print("shards {shard_hits[0]} {shard_hits[1]} {shard_hits[2]} {shard_hits[3]}")
+    mut counts: List[Int] := []
+    for s in 0..4:
+        locked shard_mu[s]:
+            counts.push(shard_hits[s])
+    print("shards {counts[0]} {counts[1]} {counts[2]} {counts[3]}")
     # the constructor leaves out the guard's mutex, which defaults to a new one
     p := Pool(3, 0)
     print("picks {p.choose()} {p.choose()} {p.choose()} {p.choose()}")

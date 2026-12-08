@@ -61,7 +61,7 @@ pub fn position(reader: Reader) -> Int:
 pub fn remaining(reader: Reader) -> Int:
     data := reader_bytes(reader)
     pos := reader_pos(reader)
-    if pos >= data.len():
+    if pos < 0 or pos >= data.len():
         return 0
     return data.len() - pos
 
@@ -69,9 +69,11 @@ pub fn remaining(reader: Reader) -> Int:
 pub fn skip(reader: Reader, count: Int) -> Bool!BinaryError:
     if count < 0:
         fail binary_fail("skip count out of range")
-    if remaining(reader) < count:
+    pos := reader_pos(reader)
+    data := reader_bytes(reader)
+    if pos < 0 or pos > data.len() or count > data.len() - pos:
         fail binary_fail("unexpected end of bytes")
-    set_reader_pos(reader, reader_pos(reader) + count)
+    set_reader_pos(reader, pos + count)
     return true
 
 # read one byte at an absolute offset.
@@ -203,7 +205,7 @@ pub fn read_bytes(reader: Reader, count: Int) -> Bytes!BinaryError:
         fail binary_fail("byte count out of range")
     pos := reader_pos(reader)
     data := reader_bytes(reader)
-    if pos + count > data.len():
+    if pos < 0 or pos > data.len() or count > data.len() - pos:
         fail binary_fail("unexpected end of bytes")
     set_reader_pos(reader, pos + count)
     return data.slice(pos, pos + count)
@@ -214,7 +216,7 @@ pub fn peek_bytes(reader: Reader, count: Int) -> Bytes!BinaryError:
         fail binary_fail("byte count out of range")
     pos := reader_pos(reader)
     data := reader_bytes(reader)
-    if pos + count > data.len():
+    if pos < 0 or pos > data.len() or count > data.len() - pos:
         fail binary_fail("unexpected end of bytes")
     return data.slice(pos, pos + count)
 
@@ -226,6 +228,8 @@ pub fn peek_u8(reader: Reader) -> Int!BinaryError:
 pub fn read_until_zero(reader: Reader) -> Bytes!BinaryError:
     data := reader_bytes(reader)
     pos := reader_pos(reader)
+    if pos < 0 or pos >= data.len():
+        fail binary_fail("zero terminator not found")
     mut end := pos
     while end < data.len():
         if data[end] == 0:
@@ -401,3 +405,12 @@ test "binary reader skips and reads zero-terminated bytes":
     zero_text := read_until_zero(zero_reader)!.to_string_utf8()!
     assert_eq(zero_text, "abc")
     assert_eq(position(zero_reader), 4)
+
+test "binary read_bytes and peek_bytes guard against count overflow":
+    r := reader(bytes.from_string_utf8("abcd"))
+    assert_eq(read_u8(r)!, 97)
+    huge := 9223372036854775807
+    assert(read_bytes(r, huge).is_err)
+    assert(peek_bytes(r, huge).is_err)
+    assert(skip(r, huge).is_err)
+    assert_eq(position(r), 1)

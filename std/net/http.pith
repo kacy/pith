@@ -243,8 +243,20 @@ fn normalize_path(path: String) -> String:
         return path
     return "/" + path
 
+fn escape_quoted_string_value(text: String) -> String:
+    out := bytes.buffer_with_capacity(text.len() + 4)
+    defer out.free()
+    for i in 0..text.len():
+        b := ord(text[i])
+        if b < 32 or b == 127:
+            continue
+        if b == 34 or b == 92:
+            out.write_byte(92) catch 0
+        out.write_byte(b) catch 0
+    return out.bytes().to_string_utf8() catch ""
+
 fn quoted_filename(name: String) -> String:
-    return "\"" + name + "\""
+    return "\"" + escape_quoted_string_value(name) + "\""
 
 fn fallback_download_name(file_path: String) -> String:
     name := path_mod.base(file_path)
@@ -537,10 +549,37 @@ fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
         pos = multipart_consume_newline(body, pos)
     return parts
 
-fn multipart_content_disposition(part: MultipartPart) -> String:
-    mut out := "form-data; name=" + "\"" + part.name + "\""
+fn has_header_crlf_or_nul(text: String) -> Bool:
+    for i in 0..text.len():
+        b := ord(text[i])
+        if b == 0 or b == 10 or b == 13:
+            return true
+    return false
+
+fn is_valid_multipart_header_name(name: String) -> Bool:
+    if name.len() == 0:
+        return false
+    for i in 0..name.len():
+        b := ord(name[i])
+        ok := (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+        if not ok:
+            return false
+    return true
+
+fn validate_multipart_boundary(boundary: String) -> Bool!:
+    if boundary == "" or boundary.len() > 70 or boundary[boundary.len() - 1] == " ":
+        fail "multipart boundary is invalid"
+    for i in 0..boundary.len():
+        if not is_multipart_bchar(ord(boundary[i])):
+            fail "multipart boundary is invalid"
+    return true
+
+fn multipart_content_disposition(part: MultipartPart) -> String!:
+    if has_header_crlf_or_nul(part.name) or has_header_crlf_or_nul(part.filename):
+        fail "multipart part name or filename contains control characters"
+    mut out := "form-data; name=\"" + escape_quoted_string_value(part.name) + "\""
     if part.filename != "":
-        out = out + "; filename=" + "\"" + part.filename + "\""
+        out = out + "; filename=\"" + escape_quoted_string_value(part.filename) + "\""
     return out
 
 fn multipart_random_boundary() -> String!:
@@ -548,17 +587,23 @@ fn multipart_random_boundary() -> String!:
     return "pith-boundary-" + id.replace("-", "")
 
 fn encode_multipart(parts: List[MultipartPart], boundary: String) -> Bytes!:
+    validate_multipart_boundary(boundary)!
     crlf := "\r" + "\n"
     out := bytes.buffer()
     errdefer out.free()
     for part in parts:
+        disposition := multipart_content_disposition(part)!
+        if has_header_crlf_or_nul(part.content_type):
+            fail "multipart part content-type contains control characters"
         out.write_string_utf8("--" + boundary + crlf)!
-        out.write_string_utf8("Content-Disposition: " + multipart_content_disposition(part) + crlf)!
+        out.write_string_utf8("Content-Disposition: " + disposition + crlf)!
         if part.content_type != "":
             out.write_string_utf8("Content-Type: " + part.content_type + crlf)!
         for key, val in part.headers:
             if header_key_matches(key, "Content-Disposition") or header_key_matches(key, "Content-Type"):
                 continue
+            if not is_valid_multipart_header_name(key) or has_header_crlf_or_nul(val):
+                fail "multipart part header is invalid"
             out.write_string_utf8(key + ": " + val + crlf)!
         out.write_string_utf8(crlf)!
         out.write(part.body)!
@@ -638,6 +683,23 @@ pub fn path_segments(path: String) -> List[String]:
             start = i + 1
         i += 1
     return parts
+
+# True when `path` contains a percent-encoded path separator (`%2F`/`%2f` or
+# `%5C`/`%5c`). Used by static file and markdown page handlers so an encoded
+# slash cannot create path-segment differentials against route or group scopes.
+pub fn path_has_encoded_slash(path: String) -> Bool:
+    n := path.len()
+    mut i := 0
+    while i + 2 < n:
+        if ord(path[i]) == 37:
+            b1 := ord(path[i + 1])
+            b2 := ord(path[i + 2])
+            if b1 == 50 and (b2 == 70 or b2 == 102):
+                return true
+            if b1 == 53 and (b2 == 67 or b2 == 99):
+                return true
+        i += 1
+    return false
 
 # true when the raw path segment `segment` names `literal` once
 # percent-decoded, so "caf%C3%A9" matches "café" and "%61pi" matches "api". a
@@ -4971,13 +5033,57 @@ fn content_range(start: Int, length: Int, size: Int) -> String:
 
     return "bytes {start}-{start + length - 1}/{size}"
 
+# read all planned ranges from `file_path` in a single forward pass so a
+# multi-range request never reads more than one pass of the file regardless of
+# how many ranges (up to MAX_RANGES) are requested or how they are ordered.
+fn read_file_ranges_single_pass(file_path: String, plan: RangePlan) -> List[Bytes]!:
+    k := plan.starts.len()
+    mut bufs: List[ByteBuffer] := []
+    mut max_end := 0
+    for i in 0..k:
+        bufs.push(bytes.buffer_with_capacity(plan.lengths[i]))
+        end := plan.starts[i] + plan.lengths[i]
+        if end > max_end:
+            max_end = end
+    file := fs.open(file_path)!
+    defer file.close()
+    reader := file.buffered_bytes_reader_chunked(FILE_READ_CHUNK)
+    defer reader.free()
+    mut offset := 0
+    while offset < max_end:
+        to_read := min(FILE_READ_CHUNK, max_end - offset)
+        chunk := reader.read_bytes(to_read)!
+        if chunk.is_empty():
+            fail "file ended before the requested range: " + file_path
+        chunk_end := offset + chunk.len()
+        for i in 0..k:
+            r_start := plan.starts[i]
+            r_end := r_start + plan.lengths[i]
+            lo := if offset > r_start: offset else: r_start
+            hi := if chunk_end < r_end: chunk_end else: r_end
+            if lo < hi:
+                bufs[i].write_range(chunk, lo - offset, hi - lo)
+        offset = chunk_end
+    mut results: List[Bytes] := []
+    for i in 0..k:
+        if bufs[i].len() != plan.lengths[i]:
+            fail "file ended before the requested range: " + file_path
+        results.push(bufs[i].take_bytes())
+    return results
+
 # a multipart/byteranges body (rfc 9110 14.6) holding each planned range.
 fn byteranges_body(src: ContentSource, plan: RangePlan, content_type: String, boundary: String) -> Bytes!:
+    mut range_slices: List[Bytes] := []
+    if src.file_path == "":
+        for i in 0..plan.starts.len():
+            range_slices.push(src.data.slice(plan.starts[i], plan.starts[i] + plan.lengths[i]))
+    else:
+        range_slices = read_file_ranges_single_pass(src.file_path, plan)!
     out := bytes.buffer()
     errdefer out.free()
     for i in 0..plan.starts.len():
         out.write_string_utf8("--" + boundary + "\r\nContent-Type: " + content_type + "\r\nContent-Range: " + content_range(plan.starts[i], plan.lengths[i], src.size) + "\r\n\r\n")!
-        out.write(source_range(src, plan.starts[i], plan.lengths[i])!)!
+        out.write(range_slices[i])!
         out.write_string_utf8("\r\n")!
     out.write_string_utf8("--" + boundary + "--\r\n")!
     return out.take_bytes()
@@ -5068,15 +5174,75 @@ pub fn serve_file(req: HttpRequestBytes, file_path: String) -> HttpResponse:
     modified := fs.modified(file_path) catch 0
     return answer_content(req, file_path, modified, ContentSource(file_path, bytes.empty(), meta.size)) catch server_error_response()
 
+fn run_argv_stdout(program: String, argv: List[String]) -> String!:
+    empty: List[String] := []
+    handle := process_output_argv(program, argv, "", empty, empty)!
+    defer process_output_close(handle)
+    if process_output_status(handle) != 0:
+        fail "command failed: " + program
+    return process_output_stdout(handle)
+
+fn canonicalize_existing_path(p: String) -> String!:
+    if p == "" or p.index_of(chr(0)) >= 0:
+        fail "invalid path"
+    mut resolved := run_argv_stdout("realpath", ["--", p])!
+    if resolved.ends_with("\n"):
+        resolved = resolved.substring(0, resolved.len() - 1)
+    if resolved == "" or not resolved.starts_with("/"):
+        fail "invalid canonical path"
+    return resolved
+
+# True when `target` resolves (after following all symlinks) to `root` itself
+# or a descendant strictly inside `root`. Fails closed when either path is
+# missing or cannot be canonicalized.
+pub fn path_within_root(root: String, target: String) -> Bool:
+    if root == "" or target == "" or root.index_of(chr(0)) >= 0 or target.index_of(chr(0)) >= 0:
+        return false
+    if not fs.exists(root) or not fs.exists(target):
+        return false
+    mut canon_root := ""
+    mut canon_target := ""
+    if root.index_of("\n") < 0 and target.index_of("\n") < 0:
+        mut text := run_argv_stdout("realpath", ["--", root, target]) catch:
+            return false
+        if text.ends_with("\n"):
+            text = text.substring(0, text.len() - 1)
+        nl := text.index_of("\n")
+        if nl <= 0:
+            return false
+        canon_root = text.substring(0, nl)
+        canon_target = text.substring(nl + 1, text.len())
+        if canon_target.index_of("\n") >= 0:
+            canon_root = canonicalize_existing_path(root) catch:
+                return false
+            canon_target = canonicalize_existing_path(target) catch:
+                return false
+    else:
+        canon_root = canonicalize_existing_path(root) catch:
+            return false
+        canon_target = canonicalize_existing_path(target) catch:
+            return false
+    if not canon_root.starts_with("/") or not canon_target.starts_with("/"):
+        return false
+    if canon_root == "/":
+        return true
+    if canon_target == canon_root:
+        return true
+    return canon_target.starts_with(canon_root + "/")
+
 # answer `req` with the file `name` names under the directory `root`, as
 # net/http's FileServer does. `name` is a "/"-separated path relative to
 # root, already percent-decoded, such as a `*path` route parameter. a name
-# with a ".." segment gets 404 and one holding a NUL byte 400, so nothing
-# outside root is ever read. a directory is answered with its index.html, or
-# 404 when it has none; directories are never listed.
+# with a ".." segment, an encoded path separator in the request path, or a
+# symlink resolving outside `root` gets 404, and one holding a NUL byte 400,
+# so nothing outside root is ever read. a directory is answered with its
+# index.html, or 404 when it has none; directories are never listed.
 pub fn serve_dir(req: HttpRequestBytes, root: String, name: String) -> HttpResponse:
     if name.index_of(chr(0)) >= 0:
         return bad_request_response()
+    raw_path := req.path() catch ""
+    if path_has_encoded_slash(raw_path):
+        return not_found_response()
     for segment in name.split("/"):
         if segment == "..":
             return not_found_response()
@@ -5085,6 +5251,8 @@ pub fn serve_dir(req: HttpRequestBytes, root: String, name: String) -> HttpRespo
         target = path_mod.join(root, name)
     if fs.is_dir(target):
         target = path_mod.join(target, "index.html")
+    if not path_within_root(root, target):
+        return not_found_response()
     return serve_file(req, target)
 
 # sends a chunked response head so callers can stream chunks without buffering the whole body.
@@ -5679,9 +5847,11 @@ fn redirect_request(req: ClientRequest, resp: HttpResponse) -> ClientRequest!:
     mut next_sni := req.server_name
     if request_origin_changed(req, next_use_tls, next_host, next_port):
         next_headers = header_without(next_headers, "Authorization")
+        next_headers = header_without(next_headers, "Proxy-Authorization")
         next_headers = header_without(next_headers, "Cookie")
         next_headers = header_without(next_headers, "Host")
         next_extra = header_fields_without(next_extra, "Authorization")
+        next_extra = header_fields_without(next_extra, "Proxy-Authorization")
         next_extra = header_fields_without(next_extra, "Cookie")
         next_extra = header_fields_without(next_extra, "Host")
         next_sni = ""
@@ -6537,10 +6707,10 @@ fn proxy_for(proxy: String, no_proxy: String, host: String, port: Int) -> String
     return proxy
 
 # return `req` with Proxy-Authorization added for plain proxy requests when the
-# proxy url carried credentials, or removed inside an HTTPS CONNECT tunnel so
-# proxy credentials are never sent to the origin server.
+# proxy url carried credentials, or removed on direct connections and inside an
+# HTTPS CONNECT tunnel so proxy credentials are never sent to an origin server.
 fn apply_route_proxy_auth(req: ClientRequest, route: ClientRoute) -> ClientRequest:
-    if route.tunnel and (header_lookup(req.headers, "Proxy-Authorization") != "" or header_fields_has(req.extra_headers, "Proxy-Authorization")):
+    if not route.absolute and (header_lookup(req.headers, "Proxy-Authorization") != "" or header_fields_has(req.extra_headers, "Proxy-Authorization")):
         mut next_headers: Map[String, String] := {}
         for k, val in req.headers:
             if k.to_lower() != "proxy-authorization":
@@ -8976,3 +9146,65 @@ test "multipart boundary enforces RFC 2046 cap and bchar alphabet and scans line
     parts := parse_multipart_parts(bytes.from_string_utf8(payload), b)!
     assert_eq(parts.len(), 1)
     assert_eq(parts[0].body.len(), 4000)
+
+test "serve_dir rejects symlinks escaping root, encoded slashes, and reads multi-range in one pass":
+    base := fs.make_temp_dir("pith-http-static-r3-")!
+    defer fs.remove_all(base)
+    root := path_mod.join(base, "pub")
+    fs.make_dirs(path_mod.join(root, "private"))
+    fs.write(path_mod.join(root, "ok.txt"), "0123456789abcdef")!
+    fs.write(path_mod.join(root, "private/secret.txt"), "top-secret")!
+    outside := path_mod.join(base, "outside.txt")
+    fs.write(outside, "outside-secret")!
+    # create a symlink inside root pointing outside root and one pointing inside root
+    run_argv_stdout("ln", ["-s", outside, path_mod.join(root, "escape.txt")])!
+    run_argv_stdout("ln", ["-s", path_mod.join(root, "ok.txt"), path_mod.join(root, "inside.txt")])!
+
+    req_escape := build_http_request(bytes.from_string_utf8("GET /static/escape.txt HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    assert_eq(serve_dir(req_escape, root, "escape.txt").status, 404)
+
+    req_inside := build_http_request(bytes.from_string_utf8("GET /static/inside.txt HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    inside_resp := serve_dir(req_inside, root, "inside.txt")
+    assert_eq(inside_resp.status, 200)
+    assert_eq(inside_resp.body_text()!, "0123456789abcdef")
+
+    req_enc := build_http_request(bytes.from_string_utf8("GET /static/private%2Fsecret.txt HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
+    assert_eq(serve_dir(req_enc, root, "private/secret.txt").status, 404)
+
+    # out-of-order and overlapping file ranges are extracted accurately in a single pass
+    req_ranges := build_http_request(bytes.from_string_utf8("GET /static/ok.txt HTTP/1.1\r\nHost: h\r\nRange: bytes=10-15, 0-3, 2-5\r\n\r\n"), bytes.empty())!
+    range_resp := serve_dir(req_ranges, root, "ok.txt")
+    assert_eq(range_resp.status, 206)
+    body := range_resp.body_text()!
+    p1 := body.index_of("abcdef")
+    p2 := body.index_of("0123")
+    p3 := body.index_of("2345")
+    assert(p1 > 0 and p2 > p1 and p3 > p2)
+
+test "redirect and direct routes strip Proxy-Authorization and multipart rejects injection":
+    # Proxy-Authorization stripped on cross-origin redirect and direct routes
+    orig := get_request("a.example", 80, "/start").header("Proxy-Authorization", "Basic c2VjcmV0").add_header("Proxy-Authorization", "Basic ZXh0cmE=")
+    redir_resp := response(302).header("Location", "http://b.example/next")
+    next_req := redirect_request(orig, redir_resp)!
+    assert_eq(header_lookup(next_req.headers, "Proxy-Authorization"), "")
+    assert_eq(next_req.header_values("Proxy-Authorization").len(), 0)
+
+    direct_route := ClientRoute("k", "a.example", 80, false, false, "")
+    direct_wire := apply_route_proxy_auth(orig, direct_route)
+    assert_eq(header_lookup(direct_wire.headers, "Proxy-Authorization"), "")
+    assert_eq(direct_wire.header_values("Proxy-Authorization").len(), 0)
+
+    # quoted_filename escapes quotes/backslashes and strips CR/LF/NUL
+    assert_eq(quoted_filename("a\"b\\c\r\nX-Inject: 1"), "\"a\\\"b\\\\cX-Inject: 1\"")
+
+    # encode_multipart rejects CRLF/NUL in name, filename, content_type, headers, and boundary
+    assert(encode_multipart([multipart_field("a\r\nX: 1", "v")], "valid-boundary").is_err)
+    assert(encode_multipart([multipart_file("f", "bad\r\nname", "text/plain", bytes.empty())], "valid-boundary").is_err)
+    assert(encode_multipart([multipart_file("f", "ok.txt", "text/plain\r\nX: 1", bytes.empty())], "valid-boundary").is_err)
+    assert(encode_multipart([multipart_field("ok", "v")], "bad\r\nboundary").is_err)
+    bad_hdr_part := MultipartPart("ok", "", "text/plain", {"Bad Name": "v"}, bytes.empty())
+    assert(encode_multipart([bad_hdr_part], "valid-boundary").is_err)
+    bad_val_part := MultipartPart("ok", "", "text/plain", {"X-Test": "v\r\nEvil: 1"}, bytes.empty())
+    assert(encode_multipart([bad_val_part], "valid-boundary").is_err)
+    escaped := encode_multipart([multipart_file("a\"b", "c\\d\"e.txt", "text/plain", bytes.from_string_utf8("hi"))], "valid-boundary")!.to_string_utf8()!
+    assert(escaped.contains("name=\"a\\\"b\"; filename=\"c\\\\d\\\"e.txt\""))

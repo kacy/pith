@@ -430,7 +430,7 @@ fn dr_abs_path(raw: String) -> String:
 pub fn dr_find_package_root(source_path: String) -> String:
     mut dir := get_directory(source_path)
     mut depth := 0
-    while depth < 20:
+    while depth < 256:
         if file_exists(dr_manifest_path(dir)):
             return dir
         parent := get_directory(dir)
@@ -482,9 +482,10 @@ fn dr_next_unlocked_pkg_id(dep_name: String) -> String:
 fn dr_find_owner_package_id(source_path: String) -> String:
     if package_id_by_abs_dir.len() == 0:
         return ""
-    mut dir := dr_abs_path(get_directory(source_path))
+    src_dir := dr_abs_path(get_directory(source_path))
+    mut dir := src_dir
     mut depth := 0
-    while depth < 24:
+    while depth < 256:
         if package_id_by_abs_dir.contains_key(dir):
             return package_id_by_abs_dir[dir]
         parent := get_directory(dir)
@@ -492,7 +493,16 @@ fn dr_find_owner_package_id(source_path: String) -> String:
             break
         dir = parent
         depth += 1
-    return ""
+    # Belt-and-suspenders longest-prefix match so arbitrary directory nesting
+    # can never evade package ownership and isolation rules.
+    mut best_len := -1
+    mut best_id := ""
+    for pkg_abs in package_id_by_abs_dir.keys():
+        if src_dir == pkg_abs or src_dir.starts_with(pkg_abs + "/"):
+            if pkg_abs.len() > best_len:
+                best_len = pkg_abs.len()
+                best_id = package_id_by_abs_dir[pkg_abs]
+    return best_id
 
 fn dr_canonical_module_path(mod_path: String, file_path: String) -> String:
     if mod_path.starts_with("std.") or mod_path == "std":
@@ -787,9 +797,64 @@ pub fn package_dependency_names(package_root: String) -> List[String]:
 fn dots_to_slashes(mod_path: String) -> String:
     return mod_path.replace(".", "/")
 
-## the toolchain root whose std/ lives at or above `start_dir`, else the
-## installed one.
+fn dr_own_dir() -> String:
+    a := args()
+    if a.len() == 0:
+        return ""
+    mut exe := a[0]
+    if not exe.contains("/"):
+        path_env := env("PATH")
+        mut found := ""
+        for entry in path_env.split(":"):
+            if entry.len() == 0:
+                continue
+            cand := pm_join_path(entry, exe)
+            if file_exists(cand):
+                found = cand
+                break
+        exe = found
+    if exe.len() == 0:
+        return ""
+    return get_directory(exe)
+
+## the trusted toolchain root whose `std/` comes from `PITH_HOME` or paths
+## relative to the running compiler binary (`own_dir/std`, `own_dir/../std`,
+## `own_dir/../../std`), or "" if none exists.
+pub fn dr_trusted_stdlib_root() -> String:
+    home := env("PITH_HOME")
+    if home.len() > 0 and dir_exists(home + "/std"):
+        return home
+    dir := dr_own_dir()
+    if dir.len() > 0:
+        if dir_exists(pm_join_path(dir, "std")):
+            return pm_normalize_path(dir)
+        parent := pm_normalize_path(pm_join_path(dir, ".."))
+        if dir_exists(pm_join_path(parent, "std")):
+            return parent
+        grand := pm_normalize_path(pm_join_path(dir, "../.."))
+        if dir_exists(pm_join_path(grand, "std")):
+            return grand
+    return ""
+
+## true only when `file_path` resolves to the trusted toolchain's `std/bytes.pith`,
+## preventing an untrusted repository's `std/bytes.pith` from bypassing E251.
+pub fn dr_is_trusted_std_bytes_file(file_path: String) -> Bool:
+    if file_path.len() == 0:
+        return false
+    root := dr_trusted_stdlib_root()
+    if root.len() == 0:
+        return false
+    trusted := dr_abs_path(pm_join_path(root, "std/bytes.pith"))
+    actual := dr_abs_path(file_path)
+    return actual == trusted
+
+## the toolchain root whose std/ is used: the trusted toolchain root first
+## (`PITH_HOME` or compiler-binary-relative), falling back to walking upward
+## from `start_dir` only when no trusted toolchain root is available.
 pub fn dr_find_stdlib_root_from_dir(start_dir: String) -> String:
+    trusted := dr_trusted_stdlib_root()
+    if trusted.len() > 0:
+        return trusted
     mut dir := start_dir
     if dir == "":
         dir = "."
@@ -811,21 +876,15 @@ pub fn dr_find_stdlib_root_from_dir(start_dir: String) -> String:
             break
         dir = parent
         depth += 1
-    return installed_stdlib_root()
+    return ""
 
-## the toolchain root whose std/ a file at `source_path` imports from:
-## the nearest directory above it that holds std/, else the installed one.
+## the toolchain root whose std/ a file at `source_path` imports from.
 pub fn dr_find_stdlib_root(source_path: String) -> String:
     return dr_find_stdlib_root_from_dir(get_directory(source_path))
 
-# the stdlib of an installed toolchain. the `pith` command sets PITH_HOME
-# when it runs from an install, so a program outside any checkout still
-# finds std. a checkout's own std/ wins, because the walk above runs first.
+## the stdlib root of an installed or compiler-relative toolchain, or "".
 pub fn installed_stdlib_root() -> String:
-    home := env("PITH_HOME")
-    if home.len() > 0 and dir_exists(home + "/std"):
-        return home
-    return ""
+    return dr_trusted_stdlib_root()
 
 # the line and column of each import declaration in `imports`, as two
 # parallel lists, for the E247 report resolve_import_list makes when one

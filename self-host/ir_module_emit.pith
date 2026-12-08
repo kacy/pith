@@ -2,21 +2,21 @@
 # specialization, global-init, and TLS-thunk emission driver (emit_ir).
 
 from ast import Node, get_node
-from checker import c_check_method_body_for, c_check_method_specialization, c_check_specialization, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_root_items
 from ir_builder import ir_builder_lines, ir_claim_preseed_error_strings, ir_claim_string_root, ir_emit, ir_emit_func_meta, ir_emit_string_table, ir_intern_file, ir_reg, ir_str
-from ir_state import IrDecodeHooks, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_current_source_file_id, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_startup_init_funcs, ir_tail_match_node, ir_test_source_file, ir_tuple_walk_root
+from ir_state import IrDecodeHooks, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_current_source_file_id, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_local_names, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_emitted_specializations, ir_generic_method_owners, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_startup_init_funcs, ir_tail_match_node, ir_test_source_file, ir_tuple_walk_root
 from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_sanitize_symbol, ir_type_from_tid
 from ir_symbols import ir_decode_generic_spec_subst_tids, ir_decode_type_list, ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node, ir_tid_symbol_spelling
 from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_config_decode_specialization_body, ir_emit_handle_decode_path_specialization_body, ir_emit_handle_decode_specialization_body, ir_emit_handle_decode_text_path_specialization_body, ir_emit_handle_decode_text_specialization_body, ir_emit_json_decode_object_specialization_body, ir_emit_json_decode_path_specialization_body, ir_emit_json_decode_specialization_body, ir_is_config_decode_specialization, ir_is_handle_decode_path_specialization, ir_is_handle_decode_specialization, ir_is_handle_decode_text_path_specialization, ir_is_handle_decode_text_specialization, ir_is_json_decode_object_specialization, ir_is_json_decode_path_specialization, ir_is_json_decode_specialization, ir_json_intern_nested_specs
-from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc
-from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_identity_type, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
+from ir_storage_emit import ir_begin_func_local_names, ir_emit_func_header, ir_emit_zero_ret_endfunc
+from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_identity_type, ir_infer_type, ir_inherited_default_indices, ir_map_init_target, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
-from ir_rc_lifecycle import ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
 from ir_dtors_tracers import ir_emit_cc_register_tracers, ir_emit_enum_eq_fns, ir_emit_enum_walks, ir_emit_generic_enum_eq_fns, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
@@ -144,11 +144,12 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
         ret_type = ir_extract_return_type(idx)
     ir_prepare_func_emission(ret_type)
     ir_current_func_optional_inner_kind = ir_specialized_optional_inner(idx, inst_tid)
-    ir_current_func_returns_result = ir_fn_returns_result(idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_current_impl_type = instance_type
     ir_current_impl_subst_params = params
     ir_current_impl_subst_args = arg_names
+    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
+    ir_current_func_returns_result = ir_current_func_result_depth > 0
     # type-check the method against this instance before emitting it (see
     # ir_emit_generic_specialization); the prologue's bind prepass then reads
     # real tids for the body's nodes.
@@ -274,6 +275,7 @@ fn ir_emit_generic_specialization(key: String):
     if ir_current_func_optional_inner_kind.len() == 0:
         ir_current_func_optional_inner_kind = param_return_inner
     ir_current_func_returns_result = ir_fn_returns_result(decl_idx)
+    ir_current_func_result_depth = ir_fn_return_result_depth(decl_idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
     saved_source_file_id := ir_current_source_file_id
     saved_display_name := ir_current_func_display_name
@@ -428,6 +430,7 @@ fn ir_func(idx: Int):
     ir_current_arc_func = sym
     ir_current_func_optional_inner_kind = ir_extract_optional_inner_type(idx)
     ir_current_func_returns_result = ir_fn_returns_result(idx)
+    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_emitting_main_body = bare_name == "main" and ir_current_module_path.len() == 0
     header_ret_type := if ir_main_returns_exit_code(): "int" else: ret_type
@@ -464,6 +467,7 @@ fn ir_impl_func(idx: Int, impl_type: String):
     # payload is reclaimed correctly for heap-typed bindings
     ir_current_func_optional_inner_kind = ir_resolve_assoc_type(impl_type, ir_extract_optional_inner_type(idx))
     ir_current_func_returns_result = ir_fn_returns_result(idx)
+    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
     ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_current_impl_type = impl_type
     ir_current_arc_func = full_name
@@ -501,26 +505,29 @@ fn ir_emit_tls_thunks(root: Node):
             target = ir_infer_type(parts.val_idx)
         ir_prepare_func_emission(target)
         ir_emit_func_header(ir_local_sym("__tlsinit_" + gname), 0, target)
+        ir_emit_rc_prologue(parts.val_idx)
         gtarget := ir_map_init_target(gname, target)
         r := ir_emit_value_for_target(parts.val_idx, gtarget)
         gkind := ir_rc_kind(target)
         if gkind.len() > 0 and gtarget != "tuple" and ir_expr_is_borrowed(parts.val_idx):
             ir_rc_retain_reg(r, gkind)
+        ir_attach_result_box_dtor(r, parts.val_idx)
+        ir_emit_rc_cleanup("")
         ir_emit("ret {r}")
         ir_emit("endfunc")
 
 fn ir_emit_init_globals(root: Node):
-    mut has_runtime_inits := false
+    mut init_val_nodes: List[Int] := []
     for child in root.children:
         cn := ir_unwrap_pub_node(child)
         if ir_is_binding_kind(cn.kind) and ir_global_needs_runtime_init(cn):
-            has_runtime_inits = true
-    if not has_runtime_inits:
+            parts := ir_collect_bind_parts(cn)
+            if parts.val_idx >= 0:
+                init_val_nodes.push(parts.val_idx)
+    if init_val_nodes.len() == 0:
         return
 
-    # a global initializer is not inside any function's name scope: every
-    # bare name in one is a global.
-    ir_func_local_names = {}
+    ir_prepare_func_emission("int")
     mut init_name := "__init_globals"
     if ir_current_module_path.len() > 0:
         init_name = ir_local_sym("__init_globals_" + ir_module_count.to_string())
@@ -530,11 +537,17 @@ fn ir_emit_init_globals(root: Node):
     ir_current_func_display_name = ir_display_name("__init_globals")
     ir_emit_func_meta(init_name, ir_current_source_file_id, 0, ir_current_func_display_name)
     ir_emit_func_header(init_name, 0, "int")
+    ir_emit_rc_prologue_nodes(init_val_nodes)
+    all_init_locals := ir_func_local_names
     for child in root.children:
         cn := ir_unwrap_pub_node(child)
         if ir_is_binding_kind(cn.kind) and ir_global_needs_runtime_init(cn):
             gname := ir_binding_name(cn)
             parts := ir_collect_bind_parts(cn)
+            # scope bare-name local resolution to just this initializer's own
+            # inner bindings (`match`/`if let`) so a pattern binding in one
+            # global initializer cannot shadow another global read elsewhere.
+            ir_begin_func_local_names(parts.val_idx)
             mut target := ""
             if parts.type_idx >= 0:
                 target = ir_resolve_type_node(parts.type_idx)
@@ -545,11 +558,18 @@ fn ir_emit_init_globals(root: Node):
             gkind := ir_rc_kind(target)
             if gkind.len() > 0 and gtarget != "tuple" and ir_expr_is_borrowed(parts.val_idx):
                 ir_rc_retain_reg(r, gkind)
-            if gkind.len() > 0:
+            ir_attach_result_box_dtor(r, parts.val_idx)
+            if c_argument_widens_to_optional(parts.val_idx) and not c_argument_widens_to_result(parts.val_idx):
+                ir_emit_share_reg(r, "tuple")
+            elif gkind == "tuple" or c_result_widening_target(parts.val_idx) >= 0:
+                ir_emit_share_expr(r, parts.val_idx)
+            elif gkind.len() > 0:
                 ir_emit_share_reg(r, gkind)
             else:
                 ir_emit_share_expr(r, parts.val_idx)
             ir_emit("store {ir_current_global_symbol(gname)} {r}")
+    ir_func_local_names = all_init_locals
+    ir_emit_rc_cleanup("")
     ir_emit_zero_ret_endfunc()
 
 fn ir_emit_top_level_items(root_idx: Int, root: Node):

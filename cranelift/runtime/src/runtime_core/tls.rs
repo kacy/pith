@@ -86,26 +86,41 @@ impl TlsMap {
     }
 }
 
-/// Drop the counts a finished task's or thread's threadlocal values held. A
-/// destructor this runs sees no task of its own, so a threadlocal it reads
-/// resolves to the worker's map, as anything else running there would.
+/// Maximum number of re-drain passes when releasing per-task or per-thread
+/// `threadlocal` values, so a `Drop` that populates another `threadlocal` slot
+/// is cleaned up without risking an infinite loop from a pathological `Drop`.
+pub(crate) const MAX_TLS_TEARDOWN_PASSES: usize = 16;
+
+/// Drop the counts a finished task's or thread's threadlocal values held.
+/// Each slot release is wrapped in `catch_unwind` so a panicking destructor
+/// cannot skip remaining slots or prevent task completion from publishing.
 pub(crate) fn release_finished_tls(values: Vec<(i64, u8)>) {
     for (value, tag) in values {
         let tag = crate::collections::list::element_tag_from_code(tag as i32);
-        // SAFETY: Task is finished; mark value shared and drop the slot's owned refcount.
-        unsafe {
-            // the release runs after the task is gone, outside any task, so
-            // what it drops is no longer its builder's alone
-            crate::share::share_value(value, tag);
-            crate::collections::list::release_element(tag, value);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Task/thread is finishing; mark value shared and drop the
+            // slot's owned refcount.
+            unsafe {
+                crate::share::share_value(value, tag);
+                crate::collections::list::release_element(tag, value);
+            }
+        }));
     }
 }
 
 /// The os-thread backend's half: a task's thread is about to exit, and its
-/// threadlocal map would be dropped with the counts still held.
+/// threadlocal map would be dropped with the counts still held. Loops in
+/// bounded passes so a `Drop` that re-populates a `threadlocal` slot is also
+/// cleaned up.
 pub(crate) fn release_thread_tls() {
-    release_finished_tls(take_thread_tls());
+    for _ in 0..MAX_TLS_TEARDOWN_PASSES {
+        let values = take_thread_tls();
+        if values.is_empty() {
+            break;
+        }
+        release_finished_tls(values);
+    }
+    let _ = take_thread_tls();
 }
 
 /// the thread-local touch behind its own call, like `tls_globals_get`: no
@@ -159,18 +174,21 @@ fn thread_tls_install() {
 }
 
 /// Under the green backend, the map backing the currently-running task's
-/// `threadlocal` globals, or `None` on the default os-thread path (and on any
-/// green worker moment with no task active). Returning `None` means the caller
-/// falls back to the per-OS-thread `TLS_GLOBALS`, so the os-thread path is
-/// untouched: one worker OS thread per task there means per-OS-thread already is
-/// per-task. Under green, one worker runs many tasks, so we must route to the
-/// task's own map instead of sharing the worker's.
+/// `threadlocal` globals, or `None` on the os-thread path (and on any green
+/// worker moment with no task active). Returning `None` means the caller falls
+/// back to the per-OS-thread `TLS_GLOBALS`.
 fn green_task_tls() -> Option<*mut TlsMap> {
-    use crate::concurrency::scheduler::{backend, Backend};
-    if backend() != Backend::Green {
-        return None;
-    }
     crate::concurrency::green::current_task_tls()
+}
+
+#[cfg(test)]
+pub(crate) fn thread_tls_get_for_tests(slot: i64) -> Option<i64> {
+    tls_globals_get(slot)
+}
+
+#[cfg(test)]
+pub(crate) fn thread_tls_clear_for_tests() {
+    let _ = take_thread_tls();
 }
 
 /// Read this thread's value for a threadlocal global, initializing it on first

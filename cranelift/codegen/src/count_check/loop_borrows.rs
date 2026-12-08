@@ -1,9 +1,9 @@
 //! Borrowed loop-variable safety analysis.
 
 use super::ir::{Func, ParsedIr};
-use super::{is_emitted_release, is_emitted_unshare};
+use super::{is_emitted_release, is_emitted_unshare, RETAINS};
 use crate::ir_symbols::{FOR_IDX_PREFIX, LOOPVAR_PREFIX, TUPLE_STACK_CASCADE};
-use crate::runtime_ownership::runtime_ownership;
+use crate::runtime_ownership::{runtime_ownership, ArgOwnership};
 use std::collections::{HashMap, HashSet};
 
 // ---- the borrow rule, first part: loop variables ----
@@ -636,17 +636,21 @@ fn find_loop_body_region<'a, 'b>(body: &'b [Vec<&'a str>], var: &str) -> Option<
 
 fn inst_uses_borrowed(
     ins: &[&str],
-    var: &str,
-    loaded_regs: &HashSet<&str>,
+    borrowed_slots: &HashSet<&str>,
+    borrowed_regs: &HashSet<&str>,
     retained: &HashSet<&str>,
 ) -> bool {
-    if ins[0] == "load" && ins.get(2) == Some(&var) {
+    if ins[0] == "load"
+        && ins
+            .get(2)
+            .is_some_and(|slot| borrowed_slots.contains(slot))
+    {
         return true;
     }
-    if loaded_regs.is_empty() {
+    if borrowed_regs.is_empty() {
         return false;
     }
-    let is_borrowed = |op: &str| loaded_regs.contains(op) && !retained.contains(op);
+    let is_borrowed = |op: &str| borrowed_regs.contains(op) && !retained.contains(op);
     let operands: &[&str] = match ins[0] {
         "call" | "calli" if ins.len() > 5 => &ins[5..],
         "callc" if ins.len() >= 5 => {
@@ -656,7 +660,7 @@ fn inst_uses_borrowed(
         "rcall" if ins.len() > 6 => &ins[6..],
         "store" if ins.len() >= 3 => &ins[2..3],
         "sstore" if ins.len() >= 4 => &[ins[1], ins[3]],
-        "field" | "optval" if ins.len() >= 3 => &ins[2..3],
+        "field" | "optval" | "optflag" if ins.len() >= 3 => &ins[2..3],
         "concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div"
             if ins.len() >= 4 =>
         {
@@ -671,21 +675,14 @@ fn inst_uses_borrowed(
 }
 
 /// Forward CFG dataflow over `region`: returns the index of a reaching
-/// storage-writing instruction if any unretained read of `var` (or a register
-/// loaded from `var`) is reachable after it.
+/// storage-writing instruction if any unretained read of `var` (or any local
+/// alias / register holding an unretained copy of `var`) is reachable after it.
 fn find_dropping_writer_before_use<'a>(
     analysis: &WriteAnalysis<'a, '_>,
     fi: usize,
     region: &[Vec<&'a str>],
-    var: &str,
+    var: &'a str,
 ) -> Option<usize> {
-    // SSA register names are unique per function, so a reg loaded from `var`
-    // always holds the borrowed value.
-    let loaded_regs: HashSet<&str> = region
-        .iter()
-        .filter(|ins| ins[0] == "load" && ins.len() >= 3 && ins[2] == var)
-        .map(|ins| ins[1])
-        .collect();
     let label_pos: HashMap<&str, usize> = region
         .iter()
         .enumerate()
@@ -696,10 +693,13 @@ fn find_dropping_writer_before_use<'a>(
     let rlen = region.len();
     let mut in_writer: Vec<Option<usize>> = vec![None; rlen];
     let mut reachable: Vec<bool> = vec![false; rlen];
-    let mut must_retained: Vec<Option<HashSet<&str>>> = vec![None; rlen];
+    let mut must_retained: Vec<Option<HashSet<&'a str>>> = vec![None; rlen];
+    let mut may_borrowed_slots: Vec<HashSet<&'a str>> = vec![HashSet::new(); rlen];
+    let mut may_borrowed_regs: Vec<HashSet<&'a str>> = vec![HashSet::new(); rlen];
     if rlen > 0 {
         reachable[0] = true;
         must_retained[0] = Some(HashSet::new());
+        may_borrowed_slots[0].insert(var);
     }
 
     let mut changed = true;
@@ -712,14 +712,96 @@ fn find_dropping_writer_before_use<'a>(
             let ins = &region[i];
             let out_w = in_writer[i].or_else(|| analysis.instruction_writes(fi, ins).then_some(i));
             let mut out_ret = must_retained[i].clone().unwrap_or_default();
-            if in_writer[i].is_none()
-                && ins[0] == "call"
-                && ins.len() >= 6
-                && ins[2].contains("retain")
-                && loaded_regs.contains(ins[5])
-            {
-                out_ret.insert(ins[5]);
+            let mut out_slots = may_borrowed_slots[i].clone();
+            let mut out_regs = may_borrowed_regs[i].clone();
+
+            match ins[0] {
+                "load" if ins.len() >= 3 => {
+                    if out_slots.contains(ins[2]) {
+                        out_regs.insert(ins[1]);
+                    } else {
+                        out_regs.remove(ins[1]);
+                    }
+                    out_ret.remove(ins[1]);
+                }
+                "store" if ins.len() >= 3 => {
+                    if out_regs.contains(ins[2]) && !out_ret.contains(ins[2]) {
+                        out_slots.insert(ins[1]);
+                    } else if ins[1] != var {
+                        out_slots.remove(ins[1]);
+                    }
+                }
+                "call" if ins.len() >= 5 => {
+                    let callee = ins[2];
+                    if ins.len() >= 6 && RETAINS.contains(&callee) {
+                        if in_writer[i].is_none() {
+                            out_ret.insert(ins[5]);
+                        }
+                    } else if ins.len() >= 6
+                        && (callee.contains("release")
+                            || is_emitted_release(callee)
+                            || is_emitted_unshare(callee)
+                            || callee.contains(TUPLE_STACK_CASCADE))
+                    {
+                        out_ret.remove(ins[5]);
+                    } else if !analysis.parsed.user_funcs.contains(callee) {
+                        if let Some(row) = runtime_ownership(callee) {
+                            let args = &ins[5..];
+                            for (idx, arg_own) in row.args.iter().enumerate() {
+                                if *arg_own == ArgOwnership::Consume {
+                                    if let Some(&arg) = args.get(idx) {
+                                        out_ret.remove(arg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_regs.remove(ins[1]);
+                    out_ret.remove(ins[1]);
+                }
+                "rcall" if ins.len() >= 6 => {
+                    let callee = ins[3];
+                    if !analysis.parsed.user_funcs.contains(callee) {
+                        if let Some(row) = runtime_ownership(callee) {
+                            let args = &ins[6..];
+                            for (idx, arg_own) in row.args.iter().enumerate() {
+                                if *arg_own == ArgOwnership::Consume {
+                                    if let Some(&arg) = args.get(idx) {
+                                        out_ret.remove(arg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_regs.remove(ins[1]);
+                    out_ret.remove(ins[1]);
+                    out_regs.remove(ins[2]);
+                    out_ret.remove(ins[2]);
+                }
+                "sstore" if ins.len() >= 4 => {
+                    out_ret.remove(ins[3]);
+                }
+                "salloc" if ins.len() >= 4 => {
+                    for &arg in &ins[4..] {
+                        out_ret.remove(arg);
+                    }
+                    out_regs.remove(ins[1]);
+                    out_ret.remove(ins[1]);
+                }
+                "appendn" if ins.len() >= 4 => {
+                    out_ret.remove(ins[3]);
+                    out_regs.remove(ins[1]);
+                    out_ret.remove(ins[1]);
+                }
+                "label" | "jmp" | "brif" | "ret" | "ret2" | "mark" | "loc" | "param" => {}
+                _ => {
+                    if ins.len() >= 2 {
+                        out_regs.remove(ins[1]);
+                        out_ret.remove(ins[1]);
+                    }
+                }
             }
+
             let succs = region_succs(ins, i, rlen, &label_pos);
             for s in succs.into_iter().flatten() {
                 if !reachable[s] {
@@ -729,6 +811,16 @@ fn find_dropping_writer_before_use<'a>(
                 if in_writer[s].is_none() && out_w.is_some() {
                     in_writer[s] = out_w;
                     changed = true;
+                }
+                for &slot in &out_slots {
+                    if may_borrowed_slots[s].insert(slot) {
+                        changed = true;
+                    }
+                }
+                for &reg in &out_regs {
+                    if may_borrowed_regs[s].insert(reg) {
+                        changed = true;
+                    }
                 }
                 match &mut must_retained[s] {
                     None => {
@@ -754,7 +846,12 @@ fn find_dropping_writer_before_use<'a>(
         }
         if let Some(w) = in_writer[i] {
             let retained = must_retained[i].as_ref().unwrap_or(&empty_set);
-            if inst_uses_borrowed(&region[i], var, &loaded_regs, retained) {
+            if inst_uses_borrowed(
+                &region[i],
+                &may_borrowed_slots[i],
+                &may_borrowed_regs[i],
+                retained,
+            ) {
                 return Some(w);
             }
         }

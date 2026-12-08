@@ -6,6 +6,7 @@
 # of re-walking every module AST four times.
 
 from ast import Node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
+from checker import c_generic_node_tids
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
@@ -261,17 +262,24 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
     if node.kind == "method_call":
         if called_declaration(idx) >= 0:
             return false
+        mut rtids: List[Int] := []
         rtid := c_get_expr_type(node.children[0])
-        if is_error_type(rtid):
-            return false
-        rinfo := get_type_info(rtid)
-        if rinfo.kind != "struct":
-            return false
-        mut fi := 0
-        while fi < rinfo.fields.len():
-            if rinfo.fields[fi] == node.value and fi < rinfo.field_types.len():
-                return get_type_info(rinfo.field_types[fi]).kind == "function"
-            fi += 1
+        if not is_error_type(rtid):
+            rtids.push(rtid)
+        else:
+            rtids = c_generic_node_tids(node.children[0])
+        for t in rtids:
+            if is_error_type(t):
+                continue
+            rinfo := get_type_info(t)
+            if rinfo.kind != "struct":
+                continue
+            mut fi := 0
+            while fi < rinfo.fields.len():
+                if rinfo.fields[fi] == node.value and fi < rinfo.field_types.len():
+                    if get_type_info(rinfo.field_types[fi]).kind == "function":
+                        return true
+                fi += 1
         return false
     if node.kind != "call":
         return false
@@ -280,32 +288,57 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
         return defs.contains_key(callee) and get_node(defs[callee]).kind != "fn_decl"
     if called_declaration(idx) >= 0:
         return false
-    return get_type_info(c_get_expr_type(callee)).kind == "function"
-
-## whether a call builds a struct: its callee names the struct type it returns.
-pub fn is_struct_literal(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.children.len() == 0:
-        return false
-    tid := c_get_expr_type(idx)
-    if is_error_type(tid) or get_type_info(tid).kind != "struct":
-        return false
-    name := strip_generic_params(get_type_name(tid))
-    if node.kind == "call":
-        mut callee := get_node(node.children[0])
-        if callee.kind == "index" and callee.children.len() > 0:
-            callee_tid := c_get_expr_type(node.children[0])
-            if not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
-                return false
-            callee = get_node(callee.children[0])
-        if callee.value == "":
-            return false
-        return name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)
-    if node.kind == "method_call":
-        if called_declaration(idx) >= 0 or not is_error_type(c_get_expr_type(node.children[0])):
-            return false
-        return name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value)
+    ctid := c_get_expr_type(callee)
+    if not is_error_type(ctid):
+        return get_type_info(ctid).kind == "function"
+    for gt in c_generic_node_tids(callee):
+        if not is_error_type(gt) and get_type_info(gt).kind == "function":
+            return true
     return false
+
+## struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
+## `Foo{...}`), consulting generic specialization types when `idx` sits inside
+## a generic body.
+pub fn struct_literal_tids(idx: Int) -> List[Int]:
+    mut out: List[Int] := []
+    node := get_node(idx)
+    mut tids: List[Int] := []
+    tid := c_get_expr_type(idx)
+    if not is_error_type(tid):
+        tids.push(tid)
+    else:
+        tids = c_generic_node_tids(idx)
+    if node.kind == "struct_init":
+        for t in tids:
+            if not is_error_type(t) and get_type_info(t).kind == "struct" and not out.contains(t):
+                out.push(t)
+        return out
+    if node.children.len() == 0:
+        return out
+    for t in tids:
+        if is_error_type(t) or get_type_info(t).kind != "struct":
+            continue
+        name := strip_generic_params(get_type_name(t))
+        if node.kind == "call":
+            mut callee := get_node(node.children[0])
+            if callee.kind == "index" and callee.children.len() > 0:
+                callee_tid := c_get_expr_type(node.children[0])
+                if not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
+                    continue
+                callee = get_node(callee.children[0])
+            if callee.value != "" and (name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)):
+                if not out.contains(t):
+                    out.push(t)
+        elif node.kind == "method_call":
+            if called_declaration(idx) < 0 and is_error_type(c_get_expr_type(node.children[0])):
+                if name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value):
+                    if not out.contains(t):
+                        out.push(t)
+    return out
+
+## whether a call or brace-init expression builds a struct.
+pub fn is_struct_literal(idx: Int) -> Bool:
+    return struct_literal_tids(idx).len() > 0
 
 ## the parameter an argument binds: by name for a named argument, else by
 ## position, or -1.

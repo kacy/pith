@@ -259,9 +259,10 @@ pub unsafe extern "C" fn pith_map_retain_handle(handle: i64) {
     }
 }
 
-/// Release a map handle; frees the map and its owned values at zero.
-#[no_mangle]
-pub unsafe extern "C" fn pith_map_release_handle(handle: i64) {
+/// Release a map handle (internal Rust entrypoint without an `extern "C"`
+/// nounwind barrier so `catch_unwind` around task/TLS teardown can contain
+/// panicking value destructors).
+pub(crate) unsafe fn release_map(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_MAP_RELEASE);
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
@@ -269,4 +270,11 @@ pub unsafe extern "C" fn pith_map_release_handle(handle: i64) {
             ptr: handle as *mut (),
         });
     }
+}
+
+/// Release a map handle; frees the map and its owned values at zero.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_release_handle(handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_map(handle) };
 }

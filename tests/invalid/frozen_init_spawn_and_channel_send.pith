@@ -1,0 +1,27 @@
+# CHK-C3: frozen field init followed by spawn writer(xs) or ch.send(xs) must be rejected.
+struct Wrapper:
+    frozen items: List[Int]
+
+fn writer(xs: List[Int]):
+    xs.push(99)
+
+fn reader(ch: Channel[List[Int]]) -> Int:
+    if let xs = ch.recv():
+        xs.push(88)
+        return xs.len()
+    return 0
+
+fn main():
+    xs := [1, 2]
+    w := Wrapper(items: xs)
+    t1 := spawn writer(xs)
+    print(w.items.len().to_string())
+    await t1
+
+    ys := [3, 4]
+    w2 := Wrapper(items: ys)
+    ch := Channel[List[Int]](1)
+    t2 := spawn reader(ch)
+    ch.send(ys)
+    print(w2.items.len().to_string())
+    await t2

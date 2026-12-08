@@ -57,7 +57,9 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 self.float_vars.insert(name.clone());
             }
         }
-        if let Some(&data_id) = self.mctx.global_data.get(&name) {
+        if let Some(&var) = self.named_vars.get(&name) {
+            self.builder.def_var(var, val);
+        } else if let Some(&data_id) = self.mctx.global_data.get(&name) {
             let gv = cached_data_gv(
                 self.codegen,
                 &mut self.builder,
@@ -76,14 +78,9 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             );
             self.builder.ins().store(MemFlags::new(), val, addr, 0);
         } else {
-            let var = if let Some(&v) = self.named_vars.get(&name) {
-                v
-            } else {
-                let v = self.builder.declare_var(types::I64);
-                self.named_vars.insert(name, v);
-                v
-            };
-            self.builder.def_var(var, val);
+            let v = self.builder.declare_var(types::I64);
+            self.named_vars.insert(name, v);
+            self.builder.def_var(v, val);
         }
         Ok(())
     }
@@ -91,12 +88,14 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     pub(super) fn lower_load(&mut self, line: &str, parts: &[&'ir str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let name = parts[2];
-        if let Some(&data_id) = self.mctx.global_data.get(name) {
-            let val = self.load_global_value(data_id);
-            self.regs.insert(reg, val);
-        } else if let Some(&var) = self.named_vars.get(name) {
+        let mut loaded_global = false;
+        if let Some(&var) = self.named_vars.get(name) {
             let val = self.builder.use_var(var);
             self.regs.insert(reg, val);
+        } else if let Some(&data_id) = self.mctx.global_data.get(name) {
+            let val = self.load_global_value(data_id);
+            self.regs.insert(reg, val);
+            loaded_global = true;
         } else if self.mctx.struct_names.contains(name) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);
@@ -107,7 +106,9 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             )));
         }
         self.kinds.clear(reg);
-        if self.string_vars.contains(name) || self.mctx.string_global_names.contains(name) {
+        if self.string_vars.contains(name)
+            || (loaded_global && self.mctx.string_global_names.contains(name))
+        {
             self.kinds.strings.insert(reg);
         }
         if self.float_vars.contains(name) {

@@ -136,6 +136,7 @@ pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
         ListTypeTag::Set => Some(child_kind::SET),
         ListTypeTag::Struct => Some(child_kind::STRUCT),
         ListTypeTag::Closure => Some(child_kind::CLOSURE),
+        ListTypeTag::Channel => Some(child_kind::CHANNEL),
         _ => None,
     }
 }
@@ -262,9 +263,10 @@ pub unsafe extern "C" fn pith_list_retain_handle(handle: i64) {
     }
 }
 
-/// Release a list handle; frees the list and its owned elements at zero.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_release_handle(handle: i64) {
+/// Release a list handle (internal Rust entrypoint without an `extern "C"`
+/// nounwind barrier so `catch_unwind` around task/TLS teardown can contain
+/// panicking element destructors).
+pub(crate) unsafe fn release_list(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_LIST_RELEASE);
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
@@ -272,4 +274,11 @@ pub unsafe extern "C" fn pith_list_release_handle(handle: i64) {
             ptr: handle as *mut (),
         });
     }
+}
+
+/// Release a list handle; frees the list and its owned elements at zero.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_release_handle(handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { release_list(handle) };
 }

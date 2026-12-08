@@ -84,11 +84,23 @@ pub(crate) fn hoist_list_headers(func: &mut Function, keep_calls: &[u32]) {
             at,
             copies,
         };
-        for block in guaranteed {
+        'blocks: for block in guaranteed {
             let insts: Vec<Inst> = hoist.func.layout.block_insts(block).collect();
             for inst in insts {
                 if is_header_read(hoist.func, inst) {
-                    hoist.try_inst(inst);
+                    if !hoist.try_inst(inst) {
+                        // This header read stayed in the block and may trap, so
+                        // do not hoist any later header read past it.
+                        break 'blocks;
+                    }
+                    continue;
+                }
+                let op = hoist.func.dfg.insts[inst].opcode();
+                if op == Opcode::Jump {
+                    break;
+                }
+                if op.can_trap() || op.is_call() || op.is_branch() || op.is_terminator() {
+                    break 'blocks;
                 }
             }
         }
@@ -514,5 +526,135 @@ mod tests {
             "must never speculatively hoist HEADER_FLAGS load out of conditional loop branch"
         );
         assert_eq!(count_header_loads(&func, guarded), 1);
+    }
+
+    #[test]
+    fn refuses_hoist_past_trap_or_call_in_header_block() {
+        // CG-C5: a HEADER_FLAGS load after a trapping instruction (`trapnz`) or
+        // after a `keep_call` inside the loop header block must NEVER be hoisted
+        // above it, while a HEADER_FLAGS load before the barrier may still hoist.
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let callee_sig =
+            func.import_signature(Signature::new(cranelift::codegen::isa::CallConv::SystemV));
+        let uref = func.declare_imported_user_function(UserExternalName::new(0, 42));
+        let ext = func.import_function(cranelift::codegen::ir::ExtFuncData {
+            name: ExternalName::User(uref),
+            signature: callee_sig,
+            colocated: false,
+            patchable: false,
+        });
+
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut builder_ctx);
+
+        let entry = builder.create_block();
+        let header = builder.create_block();
+        let exit = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.append_block_param(header, types::I64);
+        builder.append_block_param(header, types::I64);
+
+        builder.switch_to_block(entry);
+        let list_in = builder.block_params(entry)[0];
+        let n_in = builder.block_params(entry)[1];
+        builder
+            .ins()
+            .jump(header, &[BlockArg::Value(list_in), BlockArg::Value(n_in)]);
+
+        builder.switch_to_block(header);
+        let list_phi = builder.block_params(header)[0];
+        let count_phi = builder.block_params(header)[1];
+        // Load BEFORE the trap/call may hoist.
+        let _before = builder.ins().load(types::I64, HEADER_FLAGS, list_phi, 8);
+        // Trap check inside the header block.
+        let is_zero = builder.ins().icmp_imm(IntCC::Equal, count_phi, 0);
+        builder
+            .ins()
+            .trapnz(is_zero, cranelift::codegen::ir::TrapCode::unwrap_user(1));
+        // Load AFTER the trap must NOT hoist.
+        let _after_trap = builder.ins().load(types::I64, HEADER_FLAGS, list_phi, 16);
+        let next = builder.ins().iadd_imm(count_phi, -1);
+        let cond = builder.ins().icmp_imm(IntCC::SignedGreaterThan, next, 0);
+        builder.ins().brif(
+            cond,
+            header,
+            &[BlockArg::Value(list_phi), BlockArg::Value(next)],
+            exit,
+            &[],
+        );
+
+        builder.switch_to_block(exit);
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[zero]);
+        builder.seal_all_blocks();
+        builder.finalize();
+
+        hoist_list_headers(&mut func, &[42]);
+        assert_eq!(count_header_loads(&func, entry), 1);
+        assert_eq!(
+            count_header_loads(&func, header),
+            1,
+            "HEADER_FLAGS load after trapnz in header block must not hoist"
+        );
+
+        // Now test a HEADER_FLAGS load after a `keep_call` inside the header block.
+        let mut func2 = Function::new();
+        func2.signature.params.push(AbiParam::new(types::I64));
+        func2.signature.params.push(AbiParam::new(types::I64));
+        func2.signature.returns.push(AbiParam::new(types::I64));
+        let sig2 =
+            func2.import_signature(Signature::new(cranelift::codegen::isa::CallConv::SystemV));
+        let uref2 = func2.declare_imported_user_function(UserExternalName::new(0, 42));
+        let ext2 = func2.import_function(cranelift::codegen::ir::ExtFuncData {
+            name: ExternalName::User(uref2),
+            signature: sig2,
+            colocated: false,
+            patchable: false,
+        });
+        let _ = ext;
+        let mut bctx2 = FunctionBuilderContext::new();
+        let mut b2 = FunctionBuilder::new(&mut func2, &mut bctx2);
+        let entry2 = b2.create_block();
+        let header2 = b2.create_block();
+        let exit2 = b2.create_block();
+        b2.append_block_params_for_function_params(entry2);
+        b2.append_block_param(header2, types::I64);
+        b2.append_block_param(header2, types::I64);
+        b2.switch_to_block(entry2);
+        let l2 = b2.block_params(entry2)[0];
+        let n2 = b2.block_params(entry2)[1];
+        b2.ins()
+            .jump(header2, &[BlockArg::Value(l2), BlockArg::Value(n2)]);
+        b2.switch_to_block(header2);
+        let lp2 = b2.block_params(header2)[0];
+        let cp2 = b2.block_params(header2)[1];
+        b2.ins().call(ext2, &[]);
+        let _after_call = b2.ins().load(types::I64, HEADER_FLAGS, lp2, 16);
+        let next2 = b2.ins().iadd_imm(cp2, -1);
+        let cond2 = b2.ins().icmp_imm(IntCC::SignedGreaterThan, next2, 0);
+        b2.ins().brif(
+            cond2,
+            header2,
+            &[BlockArg::Value(lp2), BlockArg::Value(next2)],
+            exit2,
+            &[],
+        );
+        b2.switch_to_block(exit2);
+        let z2 = b2.ins().iconst(types::I64, 0);
+        b2.ins().return_(&[z2]);
+        b2.seal_all_blocks();
+        b2.finalize();
+
+        hoist_list_headers(&mut func2, &[42]);
+        assert_eq!(
+            count_header_loads(&func2, entry2),
+            0,
+            "HEADER_FLAGS load after call in header block must not hoist"
+        );
+        assert_eq!(count_header_loads(&func2, header2), 1);
     }
 }

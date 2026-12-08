@@ -10,14 +10,22 @@ pub(super) fn split_blocks<'a, 'b>(
 ) -> (Vec<Vec<&'b [&'a str]>>, Vec<Vec<usize>>, Vec<String>) {
     let mut names: Vec<String> = vec!["entry".to_string()];
     let mut blocks: Vec<Vec<&'b [&'a str]>> = vec![Vec::new()];
+    let mut terminated = false;
     for ins in body {
         if ins[0] == "label" && ins.len() >= 2 {
             names.push(ins[1].to_string());
             blocks.push(Vec::new());
+            terminated = false;
+            continue;
+        }
+        if terminated {
             continue;
         }
         if let Some(block) = blocks.last_mut() {
             block.push(ins.as_slice());
+        }
+        if matches!(ins[0], "jmp" | "brif" | "ret" | "ret2") {
+            terminated = true;
         }
     }
     let index: HashMap<&str, usize> = names

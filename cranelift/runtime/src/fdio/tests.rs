@@ -621,3 +621,47 @@ fn wake_signal_signals_drains_and_closes_descriptors_on_drop() {
     drop(guard);
     close(b);
 }
+
+#[test]
+fn timeval_to_timeout_ms_saturates_without_signed_overflow() {
+    // Boundary where `(tv_sec * 1000) + (tv_usec / 1000)` previously overflowed
+    // signed i64 (panicking in debug or wrapping to negative -> 1ms in release).
+    let boundary = libc::timeval {
+        tv_sec: (i64::MAX / 1000) as libc::time_t,
+        tv_usec: 808_000 as libc::suseconds_t,
+    };
+    assert_eq!(timeval_to_timeout_ms(boundary), MAX_WAIT_MS);
+
+    let max_tv = libc::timeval {
+        tv_sec: i64::MAX as libc::time_t,
+        tv_usec: 999_999 as libc::suseconds_t,
+    };
+    assert_eq!(timeval_to_timeout_ms(max_tv), MAX_WAIT_MS);
+
+    let unset = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    assert_eq!(timeval_to_timeout_ms(unset), -1);
+
+    let sub_ms = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 500,
+    };
+    assert_eq!(timeval_to_timeout_ms(sub_ms), 1);
+
+    let neg_usec = libc::timeval {
+        tv_sec: 2,
+        tv_usec: -500_000 as libc::suseconds_t,
+    };
+    assert_eq!(timeval_to_timeout_ms(neg_usec), 2000);
+
+    // Setting an extreme timeout on a real socket clamps cleanly to MAX_WAIT_MS.
+    let (a, b) = socket_pair();
+    set_nonblocking(a);
+    crate::network::pith_tcp_set_timeout(fd_handle::open(a, FdKind::Socket), i64::MAX);
+    let read_back = Channel::Socket.timeout_ms(a as i64, true);
+    assert_eq!(read_back, MAX_WAIT_MS);
+    close(a);
+    close(b);
+}

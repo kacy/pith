@@ -11,8 +11,9 @@
 # each is reported once. the checker reports what it finds as error E270
 # and the linter as a warning under the same code.
 
-from ast import Node, get_node, unwrap_pub, unwrap_arm_expr
+from ast import Node, get_node, unwrap_pub, unwrap_arm_expr, binding_name
 from checker_tables import definition_of_contains, definition_of_get
+from scope import has_user_module_binding
 
 ## one path that falls off: the node to report at and what to say
 pub struct MissingReturn:
@@ -35,23 +36,49 @@ pub fn missing_return_sites(decl_idx: Int) -> List[MissingReturn]:
             if member.kind == "fn_decl":
                 function_sites(member_idx, member, sites)
     elif decl.kind == "test_decl" or decl.kind == "binding" or decl.kind == "threadlocal":
+        outer_shadow := has_user_module_binding("exit")
         for child in decl.children:
-            closure_sites(child, sites)
+            closure_sites(child, outer_shadow, sites)
     return sites
+
+# true when `decl_node` (a function or lambda) declares a parameter, local
+# binding, or pattern binding named `exit` (syntactic fallback for unchecked
+# generic bodies and interface defaults where `definition_of` is not populated).
+fn subtree_binds_exit(idx: Int) -> Bool:
+    node := get_node(idx)
+    if (node.kind == "param" or node.kind == "binding") and binding_name(node.value) == "exit":
+        return true
+    if (node.kind == "pat_binding" or node.kind == "loop_var" or node.kind == "loop_index") and node.value == "exit":
+        return true
+    if node.kind == "lambda":
+        return false
+    for child in node.children:
+        if subtree_binds_exit(child):
+            return true
+    return false
+
+fn fn_shadows_exit(decl: Node) -> Bool:
+    if has_user_module_binding("exit"):
+        return true
+    for child in decl.children:
+        if subtree_binds_exit(child):
+            return true
+    return false
 
 fn function_sites(decl_idx: Int, decl: Node, sites: List[MissingReturn]):
     mut declares_value := false
+    exit_shadowed := fn_shadows_exit(decl)
     for child in decl.children:
         cn := get_node(child)
         if cn.kind == "param":
-            closure_sites(child, sites)
+            closure_sites(child, exit_shadowed, sites)
         elif cn.kind == "returns":
             declares_value = returns_node_names_a_value(cn)
         elif cn.kind == "body":
-            closure_sites(child, sites)
+            closure_sites(child, exit_shadowed, sites)
             if declares_value and cn.children.len() > 0:
                 block := get_node(cn.children[0])
-                if block.kind == "block" and body_always_returns(block) == false:
+                if block.kind == "block" and body_always_returns(block, exit_shadowed) == false:
                     # at the last statement, where the path falls off
                     mut at := decl_idx
                     if block.children.len() > 0:
@@ -66,8 +93,8 @@ fn returns_node_names_a_value(returns_node: Node) -> Bool:
 # a function body ending in a match returns the match's value: an inline
 # arm returns its expression (ir_function_tail_match), and a block arm has
 # to leave on its own
-fn body_always_returns(block: Node) -> Bool:
-    if block_always_leaves(block):
+fn body_always_returns(block: Node, exit_shadowed: Bool) -> Bool:
+    if block_always_leaves(block, exit_shadowed):
         return true
     if block.children.len() == 0:
         return false
@@ -83,16 +110,20 @@ fn body_always_returns(block: Node) -> Bool:
         if arm.kind != "arm" or arm.children.len() < 2:
             return false
         body := get_node(arm.children[arm.children.len() - 1])
-        if body.kind == "block" and block_always_leaves(body) == false:
+        if body.kind == "block" and block_always_leaves(body, exit_shadowed) == false:
             return false
     return true
 
 # closures with a block body anywhere under the node: one that declares a
 # return type, or returns a value somewhere, has to return on every path
-fn closure_sites(idx: Int, sites: List[MissingReturn]):
+fn closure_sites(idx: Int, outer_exit_shadowed: Bool, sites: List[MissingReturn]):
     node := get_node(idx)
+    mut local_shadow := outer_exit_shadowed
+    if node.kind == "lambda":
+        if not local_shadow and fn_shadows_exit(node):
+            local_shadow = true
     for child in node.children:
-        closure_sites(child, sites)
+        closure_sites(child, local_shadow, sites)
     if node.kind != "lambda" or node.children.len() == 0:
         return
     body := get_node(node.children[node.children.len() - 1])
@@ -105,7 +136,7 @@ fn closure_sites(idx: Int, sites: List[MissingReturn]):
             declares_value = returns_node_names_a_value(cn)
     if declares_value == false:
         declares_value = block_returns_a_value(body)
-    if declares_value and block_always_leaves(body) == false:
+    if declares_value and block_always_leaves(body, local_shadow) == false:
         sites.push(MissingReturn(idx, "this closure returns a value, but a path through its body reaches the end without returning one"))
 
 # a `return <value>` in the block's own function, not in a closure inside it
@@ -121,12 +152,12 @@ fn block_returns_a_value(node: Node) -> Bool:
 
 # whether control can never run past the end of the block: some statement
 # in it always leaves the function (what follows that one is unreachable)
-fn block_always_leaves(block: Node) -> Bool:
-    return children_always_exit(block, false)
+fn block_always_leaves(block: Node, exit_shadowed: Bool) -> Bool:
+    return children_always_exit(block, false, exit_shadowed)
 
-fn children_always_exit(node: Node, count_loop_jumps: Bool) -> Bool:
+fn children_always_exit(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     for child in node.children:
-        if statement_always_exits(child, count_loop_jumps):
+        if statement_always_exits(child, count_loop_jumps, exit_shadowed):
             return true
     return false
 
@@ -136,16 +167,16 @@ fn children_always_exit(node: Node, count_loop_jumps: Bool) -> Bool:
 ## builtin exit never comes back. break and continue stay inside the
 ## function, so they do not count.
 pub fn statement_always_leaves(idx: Int) -> Bool:
-    return statement_always_exits(idx, false)
+    return statement_always_exits(idx, false, has_user_module_binding("exit"))
 
 ## true when control can never fall through to the enclosing expression or
 ## following statement: includes `return`, `fail`, `exit(...)`, AND `break` /
 ## `continue` (used when checking whether an `if` / `if let` / `match` branch
 ## produces a value).
 pub fn statement_always_diverges(idx: Int) -> Bool:
-    return statement_always_exits(idx, true)
+    return statement_always_exits(idx, true, has_user_module_binding("exit"))
 
-fn statement_always_exits(idx: Int, count_loop_jumps: Bool) -> Bool:
+fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     node := get_node(idx)
     kind := node.kind
     if kind == "return" or kind == "fail":
@@ -153,15 +184,15 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool) -> Bool:
     if count_loop_jumps and (kind == "break" or kind == "continue"):
         return true
     if kind == "block" or kind == "then" or kind == "else":
-        return children_always_exit(node, count_loop_jumps)
+        return children_always_exit(node, count_loop_jumps, exit_shadowed)
     if kind == "locked_stmt":
-        return node.children.len() >= 4 and statement_always_exits(node.children[3], count_loop_jumps)
+        return node.children.len() >= 4 and statement_always_exits(node.children[3], count_loop_jumps, exit_shadowed)
     if kind == "if_stmt":
-        return if_always_exits(node, count_loop_jumps)
+        return if_always_exits(node, count_loop_jumps, exit_shadowed)
     if kind == "if_let":
         if node.children.len() < 4:
             return false
-        return statement_always_exits(node.children[2], count_loop_jumps) and statement_always_exits(node.children[3], count_loop_jumps)
+        return statement_always_exits(node.children[2], count_loop_jumps, exit_shadowed) and statement_always_exits(node.children[3], count_loop_jumps, exit_shadowed)
     if kind == "if_expr" or kind == "if_let_expr":
         first_branch := if kind == "if_let_expr": 2 else: 1
         if node.children.len() <= first_branch + 1:
@@ -175,12 +206,12 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool) -> Bool:
                 b = get_node(child).children[1]
             elif ck == "elif_let_branch":
                 b = get_node(child).children[2]
-            if not statement_always_exits(b, count_loop_jumps):
+            if not statement_always_exits(b, count_loop_jumps, exit_shadowed):
                 return false
             i += 1
         return true
     if kind == "match_expr":
-        return match_always_exits(node, count_loop_jumps)
+        return match_always_exits(node, count_loop_jumps, exit_shadowed)
     if kind == "while_stmt":
         if node.children.len() < 2:
             return false
@@ -196,12 +227,14 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool) -> Bool:
         if callee.kind != "ident" or callee.value != "exit":
             return false
         # A user function, parameter, or local shadowing `exit` CAN return.
+        if exit_shadowed:
+            return false
         if definition_of_contains(callee_idx) and definition_of_get(callee_idx) >= 0:
             return false
         return true
     return false
 
-fn match_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
+fn match_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     if node.children.len() < 2:
         return false
     mut skip := 1
@@ -216,11 +249,11 @@ fn match_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
         bn := get_node(body_idx)
         if bn.kind == "body" and bn.children.len() == 0:
             return false
-        if not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps):
+        if not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps, exit_shadowed):
             return false
     return true
 
-fn if_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
+fn if_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     # children: [condition, then, elif..., else?]
     if node.children.len() < 3:
         return false
@@ -237,7 +270,7 @@ fn if_always_exits(node: Node, count_loop_jumps: Bool) -> Bool:
         block_pos := if branch.kind == "elif": 1 else: 0
         if branch.children.len() <= block_pos:
             return false
-        if not statement_always_exits(branch.children[block_pos], count_loop_jumps):
+        if not statement_always_exits(branch.children[block_pos], count_loop_jumps, exit_shadowed):
             return false
     return has_else
 

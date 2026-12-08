@@ -11,7 +11,7 @@
 #   code := process.run_shell("ls -la")
 
 from std.io import ProcessHandle, ProcessStdin, ProcessStdout, ProcessStderr, buffered_writer
-from std.concurrent import Context, BlockingError, WaitError, blocking_failed
+from std.concurrent import Context, BlockingError, WaitError, blocking_failed, background, with_timeout
 import std.bytes as bytes
 import std.time as time
 
@@ -30,6 +30,10 @@ pub struct Command:
 # child or kills it.
 pub struct Process:
     pub handle: ProcessHandle
+    wait_started: AtomicInt
+    wait_done: Channel[Int]
+    wait_code: AtomicInt
+    wait_finished: AtomicInt
 
 # captured process output. status is the exit code, or 128 plus the signal
 # number when a signal ended the child, as a shell reports it.
@@ -97,14 +101,28 @@ impl Command:
     fn output_ctx(ctx: Context) -> Output!BlockingError:
         return output_ctx(self, ctx)
 
-fn wait_worker(process: Process) -> Int:
-    return process.wait()
+fn make_process(handle_id: Int) -> Process:
+    return Process(ProcessHandle(handle_id), AtomicInt(0), Channel[Int](1), AtomicInt(-1), AtomicInt(0))
 
-fn read_stdout_worker(process: Process) -> String!:
-    return process.stdout().read_all()
+fn run_single_waiter(handle_id: Int, done: Channel[Int], code_cell: AtomicInt, finished: AtomicInt):
+    code := process_wait(handle_id)
+    code_cell.store(code)
+    finished.store(1)
+    done.try_send(code)
+    done.close()
 
-fn read_stderr_worker(process: Process) -> String!:
-    return process.stderr().read_all()
+fn ensure_waiter(process: Process):
+    if process.wait_started.compare_set(0, 1):
+        task := spawn run_single_waiter(process.handle.id, process.wait_done, process.wait_code, process.wait_finished)
+        task.detach()
+
+fn read_stdout_into(process: Process, ch: Channel[String!]):
+    ch.send(process.stdout().read_all())
+    ch.close()
+
+fn read_stderr_into(process: Process, ch: Channel[String!]):
+    ch.send(process.stderr().read_all())
+    ch.close()
 
 fn wait_error(ctx: Context) -> WaitError:
     if ctx.error_code() == 2:
@@ -118,18 +136,29 @@ fn start_or_fail(cmd: Command) -> Process!BlockingError:
     return started.ok
 
 # waits for a process while respecting cancellation and deadlines.
+# at most one waiter task is ever spawned per Process, so repeated timeouts
+# never leak tasks or race against a subsequent wait().
 pub fn wait_ctx(process: Process, ctx: Context) -> Int!WaitError:
-    task := spawn wait_worker(process)
-    while not task.is_done():
+    if process.wait_finished.load() != 0:
+        return process.wait_code.load()
+    if ctx.is_cancelled():
+        fail wait_error(ctx)
+    ensure_waiter(process)
+    while true:
+        if process.wait_finished.load() != 0:
+            return process.wait_code.load()
         if ctx.is_cancelled():
             fail wait_error(ctx)
-        time.delay(1)
-    return await task
+        picked := select:
+            done_val := process.wait_done.recv() => 1
+            timeout 1 => 0
+        if picked == 1 or process.wait_finished.load() != 0:
+            return process.wait_code.load()
 
 # starts a process without waiting for it.
 pub fn start(cmd: Command) -> Process!:
     handle := process_spawn_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values)!
-    return Process(ProcessHandle(handle))
+    return make_process(handle)
 
 # runs a command and returns its exit status.
 pub fn run(cmd: Command) -> Int!:
@@ -171,28 +200,57 @@ pub fn text_trimmed(cmd: Command) -> String!ExitError:
         fail out.err
     return out.ok.stdout.trim()
 
+fn recv_pipe_ctx(ch: Channel[String!], ctx: Context) -> String?!BlockingError:
+    while true:
+        picked := select:
+            got := ch.recv() => (1, got)
+            timeout 1 => (0, none)
+        if picked.0 == 1:
+            if let res = picked.1:
+                if res.is_err:
+                    fail blocking_failed(res.err)
+                return res.ok
+            return ""
+        if ctx.is_cancelled():
+            fail wait_error(ctx).to_blocking()
+        if ch.is_closed():
+            return ""
+
 # runs a command with cancellation and captures stdout and stderr.
 pub fn output_ctx(cmd: Command, ctx: Context) -> Output!BlockingError:
+    if ctx.is_cancelled():
+        fail wait_error(ctx).to_blocking()
     process := start_or_fail(cmd)!
     defer process.close()
-    stdout_task := spawn read_stdout_worker(process)
-    stderr_task := spawn read_stderr_worker(process)
+    stdout_ch := Channel[String!](1)
+    stderr_ch := Channel[String!](1)
+    stdout_task := spawn read_stdout_into(process, stdout_ch)
+    stderr_task := spawn read_stderr_into(process, stderr_ch)
     wait_result := process.wait_ctx(ctx)
     if wait_result.is_err:
         process.kill()
         process.wait()
+        # close parent pipe ends before joining reader tasks so a grandchild
+        # process that inherited stdout/stderr cannot deadlock past the deadline.
+        process.close()
         await stdout_task
         await stderr_task
         fail wait_result.err.to_blocking()
-    # both readers are awaited before either result is checked, so a failed
-    # stdout read does not leave the stderr reader running unawaited.
-    stdout := await stdout_task
-    stderr := await stderr_task
+    stdout := recv_pipe_ctx(stdout_ch, ctx)
     if stdout.is_err:
-        fail blocking_failed(stdout.err)
+        process.close()
+        await stdout_task
+        await stderr_task
+        fail stdout.err
+    stderr := recv_pipe_ctx(stderr_ch, ctx)
     if stderr.is_err:
-        fail blocking_failed(stderr.err)
-    return Output(wait_result.ok, stdout.ok, stderr.ok)
+        process.close()
+        await stdout_task
+        await stderr_task
+        fail stderr.err
+    await stdout_task
+    await stderr_task
+    return Output(wait_result.ok, stdout.ok.unwrap_or(""), stderr.ok.unwrap_or(""))
 
 impl Process:
     fn stdin() -> ProcessStdin:
@@ -205,7 +263,17 @@ impl Process:
         return ProcessStderr(self.handle)
 
     fn wait() -> Int:
-        return process_wait(self.handle.id)
+        if self.wait_finished.load() != 0:
+            return self.wait_code.load()
+        if self.wait_started.compare_set(0, 1):
+            code := process_wait(self.handle.id)
+            self.wait_code.store(code)
+            self.wait_finished.store(1)
+            self.wait_done.try_send(code)
+            self.wait_done.close()
+            return code
+        self.wait_done.recv()
+        return self.wait_code.load()
 
     fn wait_ctx(ctx: Context) -> Int!WaitError:
         return wait_ctx(self, ctx)
@@ -241,7 +309,7 @@ impl Output:
 
 # starts a shell command as a child process.
 pub fn start_shell(command_text: String) -> Process!:
-    return Process(ProcessHandle(process_spawn(command_text)!))
+    return make_process(process_spawn(command_text)!)
 
 # runs a shell command and returns its exit status, or 128 plus the signal
 # number when a signal ended it.
@@ -302,3 +370,36 @@ test "process stdin takes a buffered writer that flushes before the close":
     assert_eq(counter.stdout().read_all()!.trim(), "2")
     assert_eq(counter.wait(), 0)
     counter.close()
+
+test "wait_ctx reuses a single waiter across timeouts and output_ctx respects deadline with grandchild pipes":
+    # repeated wait_ctx timeouts must not leak waiters or race with subsequent wait()
+    child := command("sh").args(["-c", "sleep 2"]).start()!
+    for i in 0..3:
+        pair := with_timeout(background(), 10)
+        res := child.wait_ctx(pair.0)
+        assert(res.is_err)
+        assert(res.err == WaitError.DeadlineExceeded)
+    child.kill()
+    code := child.wait()
+    assert(code != 0)
+    # second wait() is idempotent and returns the same cached exit code
+    assert_eq(child.wait(), code)
+    child.close()
+
+    # grandchild holding stdout/stderr open must not deadlock output_ctx past deadline
+    start_ms := time.now()
+    pair1 := with_timeout(background(), 40)
+    r1 := command("sh").args(["-c", "(sleep 5) & sleep 5"]).output_ctx(pair1.0)
+    elapsed1 := time.now() - start_ms
+    assert(r1.is_err)
+    assert(r1.err.is_deadline_exceeded())
+    assert(elapsed1 < 2000)
+
+    # child exits immediately while grandchild still holds stdout open
+    start_ms2 := time.now()
+    pair2 := with_timeout(background(), 40)
+    r2 := command("sh").args(["-c", "(sleep 5) &"]).output_ctx(pair2.0)
+    elapsed2 := time.now() - start_ms2
+    assert(r2.is_err)
+    assert(r2.err.is_deadline_exceeded())
+    assert(elapsed2 < 2000)

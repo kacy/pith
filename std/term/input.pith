@@ -263,15 +263,19 @@ fn csi_byte(p: Parser, b: Int, out: List[Event]):
     else:
         p.seq.push(b)
 
+CSI_PARAM_MAX := 1000000000
+
 # split the collected csi parameter bytes into numbers. "1;5" -> [1, 5];
-# an empty or missing field reads as 0.
+# an empty or missing field reads as 0. huge numbers saturate safely.
 fn csi_params(p: Parser) -> List[Int]:
     mut params: List[Int] := []
     mut cur := 0
     mut any := false
     for b in p.seq:
         if b >= 48 and b <= 57:
-            cur = cur * 10 + (b - 48)
+            if cur < CSI_PARAM_MAX:
+                next := cur * 10 + (b - 48)
+                cur = if next > CSI_PARAM_MAX: CSI_PARAM_MAX else: next
             any = true
         elif b == 59:
             params.push(cur)
@@ -628,3 +632,20 @@ test "key names order modifiers and cover named keys":
     assert_eq(key_name(Key(code: KeyCode.Tab, mods: MOD_SHIFT)), "shift+tab")
     assert_eq(key_name(Key(code: KeyCode.F(11), mods: 0)), "f11")
     assert_eq(key_name(Key(code: KeyCode.PageDown, mods: 0)), "pgdn")
+
+test "huge csi parameters saturate instead of overflowing":
+    p := parser()
+    # ESC [ 999999999999999999999999999999 A (30 digits)
+    mut seq: List[Int] := [27, 91]
+    for i in 0..30:
+        seq.push(57)
+    seq.push(65)
+    assert_eq(one(p, seq), "key:up")
+    # SGR mouse with huge coordinates also saturates safely
+    mut mouse: List[Int] := [27, 91, 60, 48, 59]
+    for i in 0..25:
+        mouse.push(57)
+    mouse.push(59)
+    mouse.push(49)
+    mouse.push(77)
+    assert(one(p, mouse).starts_with("mouse:press:0@"))

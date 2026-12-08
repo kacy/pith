@@ -211,12 +211,11 @@ fn read_integer(reader: binary.Reader, prefix_bits: Int, first: Int) -> Int!:
 # write a string literal, Huffman-coding it when that is shorter and allowed.
 fn write_string(out: ByteBuffer, text: String, use_huffman: Bool):
     raw := bytes.from_string_utf8(text)
-    if use_huffman:
+    if use_huffman and huffman.encoded_length(raw) < raw.len():
         encoded := huffman.encode(raw)
-        if encoded.len() < raw.len():
-            write_integer(out, encoded.len(), 7, 128)
-            out.write(encoded) catch 0
-            return
+        write_integer(out, encoded.len(), 7, 128)
+        out.write(encoded) catch 0
+        return
     write_integer(out, raw.len(), 7, 0)
     out.write(raw) catch 0
 
@@ -232,30 +231,56 @@ fn read_string(reader: binary.Reader) -> String!:
 
 # --- dynamic table (RFC 7541 §2.3.2, §4) ---
 
-# a connection's dynamic table: newest entry last, with size accounting.
+# a connection's dynamic table: O(1) circular ring buffer with size accounting.
+# `head` points to the oldest live entry and `count` is the number of live
+# entries; newest is at `(head + count - 1) % entries.len()`.
 # `limit` is the largest size the owner ever advertised; an inbound size-update
 # may shrink or grow `max_size` up to it, but never past it (RFC 7541 §6.3).
 pub struct DynamicTable:
     mut entries: List[HeaderField]
+    mut head: Int
+    mut count: Int
     mut size: Int
     mut max_size: Int
     limit: Int
 
 # create an empty dynamic table with the given maximum size in octets.
 pub fn new_dynamic_table(max_size: Int) -> DynamicTable:
-    return DynamicTable([], 0, max_size, max_size)
+    return DynamicTable([], 0, 0, 0, max_size, max_size)
 
 impl DynamicTable:
+    # the number of live entries in the dynamic table.
+    fn len() -> Int:
+        return self.count
+
     # the current table size in octets.
     fn current_size() -> Int:
         return self.size
 
     # evict oldest entries until `incoming` more octets would fit.
     fn evict_to_fit(incoming: Int):
-        while self.size + incoming > self.max_size and self.entries.len() > 0:
-            oldest := self.entries[0]
+        cap := self.entries.len()
+        while self.size + incoming > self.max_size and self.count > 0:
+            oldest := self.entries[self.head]
             self.size = self.size - (oldest.name.len() + oldest.value.len() + ENTRY_OVERHEAD)
-            self.entries.remove(0)
+            self.entries[self.head] = HeaderField("", "")
+            self.head = (self.head + 1) % cap
+            self.count -= 1
+        if self.count == 0:
+            self.head = 0
+
+    fn ensure_slot():
+        old_cap := self.entries.len()
+        if self.count < old_cap:
+            return
+        new_cap := if old_cap == 0: 16 else: old_cap * 2
+        mut grown: List[HeaderField] := []
+        for i in 0..self.count:
+            grown.push(self.entries[(self.head + i) % old_cap])
+        while grown.len() < new_cap:
+            grown.push(HeaderField("", ""))
+        self.entries = grown
+        self.head = 0
 
     # insert a field, evicting as needed. an entry larger than the whole table
     # empties it and is not stored (RFC 7541 §4.4).
@@ -264,7 +289,10 @@ impl DynamicTable:
         self.evict_to_fit(incoming)
         if incoming > self.max_size:
             return
-        self.entries.push(HeaderField(name, value))
+        self.ensure_slot()
+        slot := (self.head + self.count) % self.entries.len()
+        self.entries[slot] = HeaderField(name, value)
+        self.count += 1
         self.size = self.size + incoming
 
     # apply a dynamic table size update, evicting to the new bound.
@@ -280,9 +308,10 @@ impl DynamicTable:
         if index <= table.len():
             return table[index - 1]
         position := index - table.len()
-        if position > self.entries.len():
+        if position > self.count:
             fail "hpack index is out of range"
-        return self.entries[self.entries.len() - position]
+        slot := (self.head + self.count - position) % self.entries.len()
+        return self.entries[slot]
 
     # the hpack index of an exact name/value match, or 0 if none. the (small)
     # dynamic table is scanned first and the static table answers from its map.
@@ -291,9 +320,10 @@ impl DynamicTable:
     # a pair with a static full entry never enters the dynamic table. dynamic
     # first means the common steady-state hit never builds a key string.
     fn find_full(name: String, value: String) -> Int:
+        cap := self.entries.len()
         mut position := 1
-        while position <= self.entries.len():
-            entry := self.entries[self.entries.len() - position]
+        while position <= self.count:
+            entry := self.entries[(self.head + self.count - position) % cap]
             if entry.name == name and entry.value == value:
                 return STATIC_TABLE_LEN + position
             position += 1
@@ -304,9 +334,10 @@ impl DynamicTable:
     fn find_name(name: String) -> Int:
         if static_name_index.contains_key(name):
             return static_name_index[name]
+        cap := self.entries.len()
         mut position := 1
-        while position <= self.entries.len():
-            entry := self.entries[self.entries.len() - position]
+        while position <= self.count:
+            entry := self.entries[(self.head + self.count - position) % cap]
             if entry.name == name:
                 return STATIC_TABLE_LEN + position
             position += 1
@@ -333,6 +364,7 @@ impl Encoder:
     # indexed with incremental indexing and adds them to the dynamic table.
     fn encode(headers: List[HeaderField]) -> Bytes:
         out := bytes.buffer()
+        defer out.free()
         if self.has_pending_size:
             if self.pending_min_size < self.pending_max_size:
                 write_integer(out, self.pending_min_size, 5, 32)
@@ -351,9 +383,7 @@ impl Encoder:
                     write_string(out, header.name, self.use_huffman)
                 write_string(out, header.value, self.use_huffman)
                 self.table.add(header.name, header.value)
-        result := out.bytes()
-        out.free()
-        return result
+        return out.take_bytes()
 
     # bound the encoder's dynamic table, evicting to fit and queuing an RFC 7541
     # §4.2 Dynamic Table Size Update for the next emitted header block.
@@ -632,7 +662,7 @@ test "hpack dynamic table evicts oldest entries to fit":
     table.add("custom-key", "custom-value")
     # three entries: 57 + 53 + 54 = 164 octets, all fit under 256.
     assert_eq(table.current_size(), 164)
-    assert_eq(table.entries.len(), 3)
+    assert_eq(table.len(), 3)
     # a 110-octet entry forces eviction of the two oldest (57 + 53).
     table.add("x-big", "0123456789012345678901234567890123456789012345678901234567890123456789012")
     assert(table.current_size() <= 256)
@@ -644,7 +674,19 @@ test "hpack an entry larger than the table empties it":
     table.add("cache-control", "no-cache")
     # 8 + 8 + 32 = 48 octets exceeds the 40-octet table, so nothing is stored.
     assert_eq(table.current_size(), 0)
-    assert_eq(table.entries.len(), 0)
+    assert_eq(table.len(), 0)
+
+test "hpack ring buffer survives wraparound, growth, and eviction":
+    encoder := new_encoder(512, true)
+    decoder := new_decoder(512)
+    for i in 0..80:
+        hdrs := [field("x-k-" + i.to_string(), "val-" + i.to_string()), field("x-repeat", "same")]
+        decoded := decoder.decode(encoder.encode(hdrs))!
+        assert_eq(decoded.len(), 2)
+        assert_eq(decoded[0].name, "x-k-" + i.to_string())
+        assert_eq(decoded[0].value, "val-" + i.to_string())
+        assert_eq(decoded[1].value, "same")
+        assert_eq(encoder.table.current_size(), decoder.table.current_size())
 
 test "hpack applies a dynamic table size update from the stream":
     decoder := new_decoder(DEFAULT_HEADER_TABLE_SIZE)

@@ -190,19 +190,38 @@ pub fn abs_float(x: Float) -> Float:
 # ===============================================================
 
 fn reduce_angle(x: Float) -> Float:
+    inf := 1.0 / 0.0
+    if x != x or x == inf or x == 0.0 - inf:
+        return 0.0 / 0.0
     pi := PI()
     tau := pi * 2.0
-    mut val := x
-    while val > pi:
-        val = val - tau
     negpi := 0.0 - pi
-    while val < negpi:
+    mut val := x
+    mut iter := 0
+    while (val > pi or val < negpi) and iter < 32:
+        mut k := 0.0
+        if val > 1.0e15:
+            k = floor(val / tau)
+        elif val < 0.0 - 1.0e15:
+            k = 0.0 - floor((0.0 - val) / tau)
+        else:
+            k = floor(val / tau + 0.5)
+        if k == 0.0:
+            break
+        half := k * pi
+        val = (val - half) - half
+        iter += 1
+    if val > pi:
+        val = val - tau
+    elif val < negpi:
         val = val + tau
     return val
 
 # sin via Taylor: x - x^3/3! + x^5/5! - ...
 pub fn sin(x: Float) -> Float:
     val := reduce_angle(x)
+    if val != val:
+        return val
     v2 := val * val
     mut term := val
     mut sum := val
@@ -219,6 +238,8 @@ pub fn sin(x: Float) -> Float:
 # cos via Taylor: 1 - x^2/2! + x^4/4! - ...
 pub fn cos(x: Float) -> Float:
     val := reduce_angle(x)
+    if val != val:
+        return val
     v2 := val * val
     mut term := 1.0
     mut sum := 1.0
@@ -234,6 +255,9 @@ pub fn cos(x: Float) -> Float:
 
 # tangent, computed as sin/cos.
 pub fn tan(x: Float) -> Float:
+    inf := 1.0 / 0.0
+    if x != x or x == inf or x == 0.0 - inf:
+        return 0.0 / 0.0
     c := cos(x)
     if abs_float(c) < 0.0000000001:
         return 1.0 / 0.0
@@ -370,3 +394,27 @@ test "math scalar helpers handle signs and triangles":
     assert_eq(sign(0.0), 0.0)
     assert_eq(abs_float(0.0 - 4.0), 4.0)
     assert(abs_float(hypot(3.0, 4.0) - 5.0) < 0.001)
+
+test "math trig handles infinities, nan, and huge finite angles without hanging":
+    inf := 1.0 / 0.0
+    ninf := 0.0 - inf
+    nan := 0.0 / 0.0
+    assert(sin(inf) != sin(inf))
+    assert(sin(ninf) != sin(ninf))
+    assert(sin(nan) != sin(nan))
+    assert(cos(inf) != cos(inf))
+    assert(cos(ninf) != cos(ninf))
+    assert(cos(nan) != cos(nan))
+    assert(tan(inf) != tan(inf))
+    assert(tan(ninf) != tan(ninf))
+    assert(tan(nan) != tan(nan))
+    s_huge := sin(1.0e20)
+    c_huge := cos(1.0e20)
+    assert(abs_float(s_huge) <= 1.0001)
+    assert(abs_float(c_huge) <= 1.0001)
+    s_max := sin(1.0e308)
+    c_min := cos(0.0 - 1.0e308)
+    assert(abs_float(s_max) <= 1.0001)
+    assert(abs_float(c_min) <= 1.0001)
+    assert(abs_float(sin(1000.0 * PI())) < 0.001)
+    assert(abs_float(cos(1000.0 * PI()) - 1.0) < 0.001)

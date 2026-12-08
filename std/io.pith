@@ -107,7 +107,8 @@ struct BufferedBytesReaderState:
 struct BufferedBytesWriterState:
     target: BytesWriter
     chunk_size: Int
-    cache: Bytes
+    mut cache: List[Bytes]
+    mut cache_len: Int
 
 threadlocal mut buffered_bytes_readers: Map[Int, BufferedBytesReaderState] := {}
 threadlocal mut pooled_tcp_reader: BufferedBytesReader? := none
@@ -140,7 +141,8 @@ struct BufferedReaderState:
 struct BufferedWriterState:
     target: TextTarget
     chunk_size: Int
-    cache: String
+    mut cache: List[String]
+    mut cache_len: Int
 
 threadlocal mut buffered_readers: Map[Int, BufferedReaderState] := {}
 
@@ -549,7 +551,7 @@ pub fn release_tcp_bytes_reader(reader: BufferedBytesReader):
 # `chunk_size` bytes, or the default chunk size when that is 0 or less.
 pub fn buffered_bytes_writer(target: BytesWriter, chunk_size: Int) -> BufferedBytesWriter:
     handle := next_io_handle()
-    buffered_bytes_writers.insert(handle, BufferedBytesWriterState(target, normalized_chunk_size(chunk_size), bytes.empty()))
+    buffered_bytes_writers.insert(handle, BufferedBytesWriterState(target, normalized_chunk_size(chunk_size), [], 0))
     return BufferedBytesWriter(handle)
 
 # a buffered text reader over any text source, filling `chunk_size` bytes at a
@@ -563,7 +565,7 @@ pub fn buffered_reader(source: TextSource, chunk_size: Int) -> BufferedReader:
 # `chunk_size` bytes.
 pub fn buffered_writer(target: TextTarget, chunk_size: Int) -> BufferedWriter:
     handle := next_io_handle()
-    buffered_writers.insert(handle, BufferedWriterState(target, normalized_chunk_size(chunk_size), ""))
+    buffered_writers.insert(handle, BufferedWriterState(target, normalized_chunk_size(chunk_size), [], 0))
     return BufferedWriter(handle)
 
 fn decode_utf8(data: Bytes) -> String!:
@@ -1929,13 +1931,25 @@ fn buffered_bytes_reader_drain_into(state: BufferedBytesReaderState, buf: ByteBu
             fail "buffered bytes drain failed"
     return avail
 
+fn join_bytes_parts(parts: List[Bytes], total_len: Int) -> Bytes:
+    if parts.len() == 0:
+        return bytes.empty()
+    if parts.len() == 1:
+        return parts[0]
+    buf := bytes.buffer_with_capacity(total_len)
+    for part in parts:
+        buf.write(part) catch 0
+    return buf.take_bytes()
+
 fn buffered_bytes_writer_write_internal(writer: BufferedBytesWriter, data: Bytes) -> Int!:
     if not buffered_bytes_writers.contains_key(writer.handle):
         return 0
     state := buffered_bytes_writers[writer.handle]
 
-    state.cache = state.cache.concat(data)
-    if state.cache.len() >= state.chunk_size:
+    if not data.is_empty():
+        state.cache.push(data)
+        state.cache_len = state.cache_len + data.len()
+    if state.cache_len >= state.chunk_size:
         buffered_bytes_writer_flush_state(state)!
     return data.len()
 
@@ -1947,10 +1961,11 @@ fn buffered_bytes_writer_flush_internal(writer: BufferedBytesWriter) -> Int!:
 # send what a writer holds to its target. the held bytes are let go of
 # before the write, so a failed write does not leave them to go out again.
 fn buffered_bytes_writer_flush_state(state: BufferedBytesWriterState) -> Int!:
-    cached := state.cache
-    if cached.is_empty():
+    if state.cache_len == 0:
         return 0
-    state.cache = bytes.empty()
+    cached := join_bytes_parts(state.cache, state.cache_len)
+    state.cache = []
+    state.cache_len = 0
     return write_all_bytes_to(state.target, cached)!
 
 # write_all_bytes followed by flush. with nothing buffered, the data goes
@@ -1958,7 +1973,7 @@ fn buffered_bytes_writer_flush_state(state: BufferedBytesWriterState) -> Int!:
 fn buffered_bytes_writer_write_all_flush(writer: BufferedBytesWriter, data: Bytes) -> Int!:
     if buffered_bytes_writers.contains_key(writer.handle) and not data.is_empty():
         state := buffered_bytes_writers[writer.handle]
-        if state.cache.is_empty():
+        if state.cache_len == 0:
             return write_all_bytes_to(state.target, data)!
     written := write_all_bytes_to(writer, data)!
     buffered_bytes_writer_flush_internal(writer)!
@@ -2311,8 +2326,10 @@ fn buffered_text_write(writer: BufferedWriter, data: String) -> Int!:
     if not buffered_writers.contains_key(writer.handle):
         return 0
     state := buffered_writers[writer.handle]
-    state.cache = state.cache + data
-    if state.cache.len() >= state.chunk_size:
+    if data.len() > 0:
+        state.cache.push(data)
+        state.cache_len = state.cache_len + data.len()
+    if state.cache_len >= state.chunk_size:
         buffered_text_flush_state(state)!
     return data.len()
 
@@ -2320,8 +2337,10 @@ fn buffered_text_write_ctx(writer: BufferedWriter, ctx: Context, data: String) -
     if not buffered_writers.contains_key(writer.handle):
         return 0
     state := buffered_writers[writer.handle]
-    state.cache = state.cache + data
-    if state.cache.len() >= state.chunk_size:
+    if data.len() > 0:
+        state.cache.push(data)
+        state.cache_len = state.cache_len + data.len()
+    if state.cache_len >= state.chunk_size:
         buffered_text_flush_state_ctx(state, ctx)!
     return data.len()
 
@@ -2338,19 +2357,21 @@ fn buffered_text_flush_ctx(writer: BufferedWriter, ctx: Context) -> Int!Blocking
 # send what a writer holds to its target. the text stays held until the write
 # succeeds.
 fn buffered_text_flush_state(state: BufferedWriterState) -> Int!:
-    cached := state.cache
-    if cached.len() == 0:
+    if state.cache_len == 0:
         return 0
+    cached := join_parts(state.cache)
     wrote := state.target.write_all(cached)!
-    state.cache = ""
+    state.cache = []
+    state.cache_len = 0
     return wrote
 
 fn buffered_text_flush_state_ctx(state: BufferedWriterState, ctx: Context) -> Int!BlockingError:
-    cached := state.cache
-    if cached.len() == 0:
+    if state.cache_len == 0:
         return 0
+    cached := join_parts(state.cache)
     wrote := state.target.write_all_ctx(ctx, cached)!
-    state.cache = ""
+    state.cache = []
+    state.cache_len = 0
     return wrote
 
 impl BufferedReader:
@@ -3452,3 +3473,22 @@ test "bounded read_until and read_head enforce cap on cached fast path and EOF":
     res3 := r3.read_head_bounded(5)
     assert(res3.is_err)
     assert(is_read_until_limit_error(res3.err))
+
+test "buffered writers accumulate many small writes in linear time":
+    target_str := string_buffer()
+    defer target_str.close()
+    tw := buffered_writer(target_str, 65536)
+    defer tw.close()
+    for i in 0..4000:
+        tw.write("ab")!
+    tw.flush()!
+    assert_eq(target_str.string().len(), 8000)
+
+    target_bytes := memory_writer()
+    bw := buffered_bytes_writer(target_bytes, 65536)
+    defer bw.free()
+    chunk := bytes.from_string_utf8("cd")
+    for i in 0..4000:
+        bw.write_bytes(chunk)!
+    bw.flush()!
+    assert_eq(target_bytes.bytes().len(), 8000)

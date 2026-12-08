@@ -196,7 +196,7 @@ fn is_safe_stack_closure_use(
             }
             let nargs_ok = p[4]
                 .parse::<usize>()
-                .is_ok_and(|n| n >= 1 && p.len() == 5 + n);
+                .is_ok_and(|n| n >= 1 && 5usize.checked_add(n) == Some(p.len()));
             nargs_ok
                 && p[5].parse::<usize>().ok() == Some(r)
                 && p[6..].iter().all(|a| a.parse::<usize>().ok() != Some(r))

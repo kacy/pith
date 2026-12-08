@@ -209,6 +209,62 @@ pub(crate) unsafe fn pith_alloc_cstring(data_len: usize) -> *mut i8 {
     alloc_cstring_raw(data_len)
 }
 
+/// Fallible heap cstring allocator: allocates a headered cstring for `data_len`
+/// bytes (refcount 1, trailing NUL written), returning `None` instead of
+/// aborting the process if `data_len` overflows size-class/layout bounds or if
+/// the system allocator rejects the request (OOM).
+pub(crate) unsafe fn try_alloc_cstring(data_len: usize) -> Option<*mut i8> {
+    if crate::switches::any(CSTRING_HOOKS) {
+        return try_alloc_cstring_hooked(data_len);
+    }
+    try_alloc_cstring_impl::<false>(data_len)
+}
+
+#[cold]
+#[inline(never)]
+fn try_alloc_cstring_hooked(data_len: usize) -> Option<*mut i8> {
+    try_alloc_cstring_impl::<true>(data_len)
+}
+
+#[inline(always)]
+fn try_alloc_cstring_impl<const HOOKED: bool>(data_len: usize) -> Option<*mut i8> {
+    let size = cstring_alloc_size_checked(data_len)?;
+    let layout = Layout::from_size_align(size, CSTRING_ALIGN).ok()?;
+    // SAFETY: `size >= CSTRING_HEADER_SIZE + 1 > 0` (at least 24), so `layout` has non-zero size.
+    let base = unsafe {
+        let pooled = super::pool::cstring_pool_take(size);
+        if !pooled.is_null() {
+            pooled
+        } else {
+            let ptr = std::alloc::alloc(layout);
+            if ptr.is_null() {
+                return None;
+            }
+            ptr
+        }
+    };
+    if HOOKED {
+        crate::alloc_sites::record("string");
+        crate::perf_count(&crate::PERF_CSTRING_ALLOCS, 1);
+    }
+    // SAFETY: `base` points to an 8-aligned writable block of `size >= CSTRING_HEADER_SIZE + data_len + 1`
+    // bytes; initialize header and trailing NUL.
+    let data = unsafe {
+        (base as *mut u32).write(CSTRING_MAGIC);
+        (base.add(4) as *mut u32).write(1);
+        (base.add(8) as *mut u64).write(data_len as u64);
+        let data = base.add(CSTRING_HEADER_SIZE) as *mut i8;
+        *data.add(data_len) = 0;
+        data
+    };
+    if HOOKED {
+        if let Some(reg) = leak_scan_registry() {
+            crate::sync::lock(reg).push(data as usize);
+        }
+    }
+    Some(data)
+}
+
 #[inline(always)]
 pub(super) fn alloc_cstring_raw(data_len: usize) -> *mut i8 {
     if crate::switches::any(CSTRING_HOOKS) {

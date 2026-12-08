@@ -106,15 +106,13 @@ fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
         if not escaped:
             return bytes.substring_utf8(data, trimmed_start + 1, trimmed_end - 1) catch ""
     out := bytes.buffer()
-    mut field_start := start
-    mut quoted := false
     mut in_quotes := false
-    mut i := start
-    while i < end:
+    mut i := trimmed_start
+    while i < trimmed_end:
         c := data[i]
         if in_quotes:
             if c == CSV_QUOTE:
-                if i + 1 < end and data[i + 1] == CSV_QUOTE:
+                if i + 1 < trimmed_end and data[i + 1] == CSV_QUOTE:
                     out.write_byte(CSV_QUOTE)
                     i += 1
                 else:
@@ -124,14 +122,10 @@ fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
         else:
             if c == CSV_QUOTE:
                 in_quotes = true
-                quoted = true
-                if field_start < i:
-                    out.write(data.slice(field_start, i))
             else:
-                if quoted:
-                    out.write_byte(c)
+                out.write_byte(c)
         i += 1
-    return (out.take_bytes().to_string_utf8() catch "").trim()
+    return out.take_bytes().to_string_utf8() catch ""
 
 fn csv_row_field_count(row: Row) -> Int:
     return row.starts.len()
@@ -528,3 +522,18 @@ test "csv handles quoted non-numeric ints, multiline quoted fields, and max 64-b
     assert_eq(parsed.len(), 2)
     assert_eq(parsed[0][1], "line1" + nl + "line2")
     assert_eq(parsed[1][0], "d")
+
+test "csv preserves inner spaces in escaped quoted fields and stays linear on many quotes":
+    q := "\""
+    spaced := parse("  " + q + "  hello " + q + q + "world" + q + q + "  " + q + "  ")
+    assert_eq(spaced.len(), 1)
+    assert_eq(spaced[0][0], "  hello " + q + "world" + q + "  ")
+
+    # adversarial alternating quotes must stay O(N) in time and memory
+    mut parts: List[String] := []
+    for i in 0..4000:
+        parts.push("a" + q + "b" + q)
+    hostile := parts.join("")
+    rows := parse(hostile)
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0][0].len(), 8000)

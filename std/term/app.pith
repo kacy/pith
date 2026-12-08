@@ -290,14 +290,14 @@ fn close_terminal(t: session.Terminal):
     t.close()
 
 # wait briefly for one event, so timers keep firing on an idle keyboard.
-# the placeholder for a timed-out wait is FocusIn with a sentinel meaning:
-# callers treat it as "no event" and it never reaches the application.
-fn wait_terminal_event(t: session.Terminal) -> Event:
+# returns none when the 20ms poll expires with no event so genuine FocusIn
+# events are never conflated with idle timeouts.
+fn wait_terminal_event(t: session.Terminal) -> Event?:
     picked := select:
         ev := t.events.recv() => (1, ev)
         timeout 20 => (0, none)
     if picked.0 == 0:
-        return Event.FocusIn
+        return none
     # a recv that yields nothing means the channel itself is gone; report it
     # as Closed so the loop quits instead of spinning on a dead session.
     return picked.1.unwrap_or(Event.Closed)
@@ -307,14 +307,11 @@ fn paint_terminal(t: session.Terminal, chunk: String) -> Int!:
     t.flush()!
     return 0
 
-# classify one event for the run loop: (idle, quit, full_repaint). matching
-# on the event stays out of the generic body for the same reason as the
-# session calls above — payload bindings in a re-emitted generic body do
-# not survive the trip into the caller's module.
-fn classify_event(got: Event, ctrl_c_quits: Bool) -> (Bool, Bool, Bool):
-    idle := match got:
-        Event.FocusIn => true
-        _ => false
+# classify one event for the run loop: (quit, full_repaint). matching on the
+# event stays out of the generic body for the same reason as the session calls
+# above — payload bindings in a re-emitted generic body do not survive the trip
+# into the caller's module.
+fn classify_event(got: Event, ctrl_c_quits: Bool) -> (Bool, Bool):
     quit_now := match got:
         Event.KeyPress(k) => ctrl_c_quits and input.key_name(k) == "ctrl+c"
         Event.Closed => true
@@ -322,7 +319,7 @@ fn classify_event(got: Event, ctrl_c_quits: Bool) -> (Bool, Bool, Bool):
     full := match got:
         Event.Resize(_, _) => true
         _ => false
-    return (idle, quit_now, full)
+    return (quit_now, full)
 
 # run with explicit options.
 pub fn run_with[A: App](application: A, opts: RunOpts) -> Int!:
@@ -339,12 +336,12 @@ pub fn run_with[A: App](application: A, opts: RunOpts) -> Int!:
         fire_due(application, eng, time(), opts.max_chain)
         if eng.stopped:
             return 0
-        got := wait_terminal_event(t)
-        cls := classify_event(got, opts.ctrl_c_quits)
-        full := cls.2
-        if not cls.0:
-            if cls.1:
+        mut full := false
+        if let got = wait_terminal_event(t):
+            cls := classify_event(got, opts.ctrl_c_quits)
+            if cls.0:
                 return 0
+            full = cls.1
             interpret(application, application.on_event(got), eng, time(), opts.max_chain)
             if eng.stopped:
                 return 0
@@ -469,3 +466,16 @@ test "bindings match canonical key names":
     assert(quit_binding.matches(input.Key(code: input.KeyCode.Char("q"), mods: 0)))
     assert(quit_binding.matches(input.Key(code: input.KeyCode.Char("c"), mods: input.MOD_CTRL)))
     assert_eq(quit_binding.matches(input.Key(code: input.KeyCode.Char("x"), mods: 0)), false)
+
+test "classify_event preserves FocusIn and distinguishes quit and resize":
+    focus_in := classify_event(Event.FocusIn, true)
+    assert_eq(focus_in.0, false)
+    assert_eq(focus_in.1, false)
+    closed := classify_event(Event.Closed, true)
+    assert_eq(closed.0, true)
+    resized := classify_event(Event.Resize(80, 24), true)
+    assert_eq(resized.0, false)
+    assert_eq(resized.1, true)
+    ctrl_c := Event.KeyPress(input.Key(code: input.KeyCode.Char("c"), mods: input.MOD_CTRL))
+    assert_eq(classify_event(ctrl_c, true).0, true)
+    assert_eq(classify_event(ctrl_c, false).0, false)

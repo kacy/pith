@@ -192,7 +192,9 @@ pub extern "C" fn pith_tcp_set_timeout(conn: i64, ms: i64) {
 
     // SAFETY: `guard` keeps `guard.fd()` open and `ManuallyDrop` prevents closing it.
     let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(guard.fd()) });
-    let dur = (ms > 0).then(|| std::time::Duration::from_millis(ms as u64));
+    let dur = (ms > 0).then(|| {
+        std::time::Duration::from_millis(ms.min(crate::fdio::MAX_WAIT_MS) as u64)
+    });
     let _ = stream.set_read_timeout(dur);
     // the next wait reads the value back, as the kernel rounded it.
     fd_handle::cache_timeout(&guard, false, None);

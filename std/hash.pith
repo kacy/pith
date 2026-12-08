@@ -214,7 +214,7 @@ fn sha_load_words64_tail(w: List[Int], tail: List[Int], off: Int):
 # hash state, a..h the working variables, w the message schedule and k the
 # round constants. `ih0..ih7` are the initial hash value, and `words` is how
 # many state words the digest prints (7 for sha-224, 8 for sha-256).
-fn sha2_32(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> String:
+fn sha2_32_raw(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> Bytes:
     mut h0 := ih0
     mut h1 := ih1
     mut h2 := ih2
@@ -377,17 +377,25 @@ fn sha2_32(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: 
         h7 = bits.band(h7 + h, 4294967295)
         block = block + 64
 
-    mut out := word32_to_hex(h0) + word32_to_hex(h1) + word32_to_hex(h2) + word32_to_hex(h3) + word32_to_hex(h4) + word32_to_hex(h5) + word32_to_hex(h6)
+    out := bytes.buffer_with_capacity(words * 4)
+    out.write_word(bits.bor(swap32(h0), bits.shl(swap32(h1), 32)), 8)
+    out.write_word(bits.bor(swap32(h2), bits.shl(swap32(h3), 32)), 8)
+    out.write_word(bits.bor(swap32(h4), bits.shl(swap32(h5), 32)), 8)
     if words > 7:
-        out = out + word32_to_hex(h7)
-    return out
+        out.write_word(bits.bor(swap32(h6), bits.shl(swap32(h7), 32)), 8)
+    else:
+        out.write_word(swap32(h6), 4)
+    return out.take_bytes()
+
+fn sha2_32(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> String:
+    return encoding.to_hex(sha2_32_raw(input, ih0, ih1, ih2, ih3, ih4, ih5, ih6, ih7, words, hardware))
 
 # the 64-bit sha-2 core behind sha-384 and sha-512, shaped like sha2_32
 # with 128-byte blocks and 80 rounds. when `hardware` is true, whole blocks go
 # through the runtime's native `sha512_blocks` kernel first; tests pass false
 # to keep the pith block loop verified alongside it. sha2_64_reference below is
 # the definition this replaced, kept as the randomized test's oracle.
-fn sha2_64(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> String:
+fn sha2_64_raw(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> Bytes:
     mut h0 := ih0
     mut h1 := ih1
     mut h2 := ih2
@@ -545,12 +553,21 @@ fn sha2_64(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: 
         h7 = h7.wrapping_add(h)
         block = block + 128
 
-    mut out := word64_to_hex(h0) + word64_to_hex(h1) + word64_to_hex(h2) + word64_to_hex(h3) + word64_to_hex(h4) + word64_to_hex(h5)
+    out := bytes.buffer_with_capacity(words * 8)
+    out.write_word(swap64(h0), 8)
+    out.write_word(swap64(h1), 8)
+    out.write_word(swap64(h2), 8)
+    out.write_word(swap64(h3), 8)
+    out.write_word(swap64(h4), 8)
+    out.write_word(swap64(h5), 8)
     if words > 6:
-        out = out + word64_to_hex(h6)
+        out.write_word(swap64(h6), 8)
     if words > 7:
-        out = out + word64_to_hex(h7)
-    return out
+        out.write_word(swap64(h7), 8)
+    return out.take_bytes()
+
+fn sha2_64(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: Int, ih5: Int, ih6: Int, ih7: Int, words: Int, hardware: Bool) -> String:
+    return encoding.to_hex(sha2_64_raw(input, ih0, ih1, ih2, ih3, ih4, ih5, ih6, ih7, words, hardware))
 
 # the copy-everything-into-a-list sha2_32 this module shipped before the
 # kernels read the input directly, kept verbatim so the randomized test
@@ -740,11 +757,11 @@ fn sha2_64_reference(input: Bytes, ih0: Int, ih1: Int, ih2: Int, ih3: Int, ih4: 
 
 # compute a sha-256 digest and return it as lowercase hex.
 pub fn sha256(input: Bytes) -> String:
-    return sha2_32(input, 1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225, 8, true)
+    return encoding.to_hex(sha256_bytes(input))
 
 # compute a sha-256 digest and return raw bytes.
 pub fn sha256_bytes(input: Bytes) -> Bytes:
-    return encoding.from_hex(sha256(input)) catch bytes.empty()
+    return sha2_32_raw(input, 1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225, 8, true)
 
 # compute a sha-256 digest and return lowercase hex.
 pub fn sha256_hex(input: Bytes) -> String:
@@ -756,11 +773,11 @@ pub fn sha256_string(input: String) -> String:
 
 # compute a sha-224 digest and return it as lowercase hex.
 pub fn sha224(input: Bytes) -> String:
-    return sha2_32(input, 3238371032, 914150663, 812702999, 4144912697, 4290775857, 1750603025, 1694076839, 3204075428, 7, true)
+    return encoding.to_hex(sha224_bytes(input))
 
 # compute a sha-224 digest and return raw bytes.
 pub fn sha224_bytes(input: Bytes) -> Bytes:
-    return encoding.from_hex(sha224(input)) catch bytes.empty()
+    return sha2_32_raw(input, 3238371032, 914150663, 812702999, 4144912697, 4290775857, 1750603025, 1694076839, 3204075428, 7, true)
 
 # hash a utf-8 string with sha-224.
 pub fn sha224_string(input: String) -> String:
@@ -768,11 +785,11 @@ pub fn sha224_string(input: String) -> String:
 
 # compute a sha-512 digest and return it as lowercase hex.
 pub fn sha512(input: Bytes) -> String:
-    return sha2_64(input, 7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809, 8, true)
+    return encoding.to_hex(sha512_bytes(input))
 
 # compute a sha-512 digest and return raw bytes.
 pub fn sha512_bytes(input: Bytes) -> Bytes:
-    return encoding.from_hex(sha512(input)) catch bytes.empty()
+    return sha2_64_raw(input, 7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809, 8, true)
 
 # compute a sha-512 digest and return lowercase hex.
 pub fn sha512_hex(input: Bytes) -> String:
@@ -784,11 +801,11 @@ pub fn sha512_string(input: String) -> String:
 
 # compute a sha-384 digest and return it as lowercase hex.
 pub fn sha384(input: Bytes) -> String:
-    return sha2_64(input, -3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257, 7436329637833083697, -8163818279084223215, -2662702644619276377, 5167115440072839076, 6, true)
+    return encoding.to_hex(sha384_bytes(input))
 
 # compute a sha-384 digest and return raw bytes.
 pub fn sha384_bytes(input: Bytes) -> Bytes:
-    return encoding.from_hex(sha384(input)) catch bytes.empty()
+    return sha2_64_raw(input, -3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257, 7436329637833083697, -8163818279084223215, -2662702644619276377, 5167115440072839076, 6, true)
 
 # compute a sha-384 digest and return lowercase hex.
 pub fn sha384_hex(input: Bytes) -> String:
@@ -855,8 +872,7 @@ K3 := 3395469782
 fn add32(a: Int, b: Int) -> Int:
     return bits.mask32(a + b)
 
-## hash bytes with sha-1.
-pub fn sha1(input: Bytes) -> String:
+fn sha1_raw(input: Bytes) -> Bytes:
     mut h0 := 1732584193
     mut h1 := 4023233417
     mut h2 := 2562383102
@@ -925,7 +941,15 @@ pub fn sha1(input: Bytes) -> String:
         h4 = bits.band(h4 + e, 4294967295)
         block = block + 64
 
-    return word32_to_hex(h0) + word32_to_hex(h1) + word32_to_hex(h2) + word32_to_hex(h3) + word32_to_hex(h4)
+    out := bytes.buffer_with_capacity(20)
+    out.write_word(bits.bor(swap32(h0), bits.shl(swap32(h1), 32)), 8)
+    out.write_word(bits.bor(swap32(h2), bits.shl(swap32(h3), 32)), 8)
+    out.write_word(swap32(h4), 4)
+    return out.take_bytes()
+
+## hash bytes with sha-1.
+pub fn sha1(input: Bytes) -> String:
+    return encoding.to_hex(sha1_raw(input))
 
 # the copy-everything-into-a-list sha-1 this module shipped before the
 # kernel read the input directly, kept verbatim as the randomized test's
@@ -1014,7 +1038,7 @@ fn sha1_reference(input: Bytes) -> String:
 
 # compute a sha-1 digest and return raw bytes.
 pub fn sha1_bytes(input: Bytes) -> Bytes:
-    return encoding.from_hex(sha1(input)) catch bytes.empty()
+    return sha1_raw(input)
 
 # compute a sha-1 digest and return lowercase hex.
 pub fn sha1_hex(input: Bytes) -> String:

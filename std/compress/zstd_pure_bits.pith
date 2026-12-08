@@ -24,13 +24,13 @@ WINDOW_UNSET := 1099511627776
 # and used to cost eleven loop iterations, each with a divide and a modulo.
 # bytes past the end of the data read as zero.
 fn extract_bounded(data: Bytes, at: Int, n: Int, end_byte: Int) -> Int:
-    first := at / 8
-    shift := at % 8
-    need := (shift + n + 7) / 8
+    first := bits.shr(at, 3)
+    shift := bits.band(at, 7)
+    need := bits.shr(shift + n + 7, 3)
     # the in-bounds span is one word read; the byte loop survives only for
     # the tail, where bytes past `end_byte` must read as zero
     if first + need <= end_byte:
-        return bits.band(bits.shr(bytes.read_word(data, first, need), shift), bits.shl(1, n) - 1)
+        return bits.band(bits.shr(bytes_read_word(data, first, need), shift), bits.shl(1, n) - 1)
     mut word := 0
     mut k := need - 1
     while k >= 0:
@@ -52,7 +52,7 @@ fn extract(data: Bytes, at: Int, n: Int) -> Int:
 ## a backward bitstream over data[start..end). `pos` is an absolute bit index
 ## (bit i lives at byte i/8, lsb-first); reads move it down toward start*8.
 pub struct BackReader:
-    data: Bytes
+    pub data: Bytes
     pub start_bit: Int
     pub end_byte: Int
     pub pos: Int
@@ -106,14 +106,14 @@ impl BackReader:
     # reload the window so [at, at+n) sits at its top, leaving the rest of
     # the sixty-four bits below for the reads that follow.
     fn refill(at: Int, n: Int):
-        mut byte_index := (at + n) / 8 - 7
+        mut byte_index := bits.shr(at + n, 3) - 7
         if byte_index < 0:
             byte_index = 0
-        self.window_base = byte_index * 8
+        self.window_base = bits.shl(byte_index, 3)
         # one word read when the window sits fully inside [0, end_byte); the
         # byte loop remains for the tail, whose missing bytes read as zero
         if byte_index + 8 <= self.end_byte:
-            self.window = bytes.read_word(self.data, byte_index, 8)
+            self.window = bytes_read_word(self.data, byte_index, 8)
             return
         mut word := 0
         mut k := 7
@@ -294,7 +294,7 @@ impl BitPacker:
         # thirty-two bits, so the accumulator holds sixty-three worst case
         # and one extern call covers four bytes of output
         if self.nbits >= 32:
-            self.out.write_word(bits.band(self.acc, 4294967295), 4)
+            self.out.write_word(self.acc, 4)
             self.acc = bits.shr(self.acc, 32)
             self.nbits = self.nbits - 32
 
@@ -303,7 +303,7 @@ impl BitPacker:
     ## stream is in the buffer.
     fn finish():
         acc := bits.bor(self.acc, bits.shl(1, self.nbits))
-        self.out.write_word(acc, (self.nbits + 8) / 8)
+        self.out.write_word(acc, bits.shr(self.nbits + 8, 3))
         self.acc = 0
         self.nbits = 0
 

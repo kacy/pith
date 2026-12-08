@@ -78,9 +78,9 @@ pub fn build_decode_table(counts: List[Int], log: Int) -> FseTable:
         mut n := counts[s]
         while n > 0:
             symbol_of[pos] = s
-            pos = (pos + step) % size
+            pos = bits.band(pos + step, mask)
             while pos > high:
-                pos = (pos + step) % size
+                pos = bits.band(pos + step, mask)
             n -= 1
         s += 1
 
@@ -116,11 +116,27 @@ pub fn build_decode_table(counts: List[Int], log: Int) -> FseTable:
 
 # floor(log2(v)) + 1 for v>=1, i.e. the number of significant bits; 0 for v=0.
 fn bit_length(v: Int) -> Int:
-    mut n := 0
+    if v <= 0:
+        return 0
     mut x := v
-    while x > 0:
+    mut n := 1
+    if x >= 4294967296:
+        x = bits.shr(x, 32)
+        n = n + 32
+    if x >= 65536:
+        x = bits.shr(x, 16)
+        n = n + 16
+    if x >= 256:
+        x = bits.shr(x, 8)
+        n = n + 8
+    if x >= 16:
+        x = bits.shr(x, 4)
+        n = n + 4
+    if x >= 4:
+        x = bits.shr(x, 2)
+        n = n + 2
+    if x >= 2:
         n += 1
-        x = bits.shr(x, 1)
     return n
 
 ## an fse decoder positioned in a backward stream. init reads `log` bits for
@@ -511,6 +527,12 @@ test "bit_length matches floor-log2 plus one":
     assert_eq(bit_length(3), 2)
     assert_eq(bit_length(7), 3)
     assert_eq(bit_length(8), 4)
+    assert_eq(bit_length(255), 8)
+    assert_eq(bit_length(256), 9)
+    assert_eq(bit_length(65535), 16)
+    assert_eq(bit_length(65536), 17)
+    assert_eq(bit_length(4294967295), 32)
+    assert_eq(bit_length(4294967296), 33)
 
 test "an accuracy log past the table's limit is refused":
     # a balanced description at log 10, one past the largest a literal or

@@ -50,11 +50,27 @@ pub fn entry_nbits(entry: Int) -> Int:
 
 # floor(log2(v)) + 1 for v >= 1; 0 for v == 0.
 fn bit_length(v: Int) -> Int:
-    mut n := 0
+    if v <= 0:
+        return 0
     mut x := v
-    while x > 0:
+    mut n := 1
+    if x >= 4294967296:
+        x = bits.shr(x, 32)
+        n = n + 32
+    if x >= 65536:
+        x = bits.shr(x, 16)
+        n = n + 16
+    if x >= 256:
+        x = bits.shr(x, 8)
+        n = n + 8
+    if x >= 16:
+        x = bits.shr(x, 4)
+        n = n + 4
+    if x >= 4:
+        x = bits.shr(x, 2)
+        n = n + 2
+    if x >= 2:
         n += 1
-        x = bits.shr(x, 1)
     return n
 
 ## complete a weight list by inferring the last symbol's weight, then build
@@ -139,29 +155,69 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
 ## buffer as it goes avoids a second per-byte pass over an intermediate list.
 pub fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, out: ByteBuffer) -> Int!:
     # the loop runs once per literal byte, so the reader's window arithmetic
-    # is inlined here rather than paid as two method calls (peek, skip) per
-    # byte — the peek is a shift and a mask against a local window, and only
-    # a window miss or the stream tail goes back through the reader. the
-    # locals mirror BackReader's fields; pos is written back at every cold
-    # call and at the end so the reader stays coherent.
+    # is inlined here rather than paid as method calls per byte. MAX_TABLE_LOG
+    # is 11, so four symbols consume at most 44 bits — easily inside one 64-bit
+    # window refill. we unroll four symbols per refill check while at least
+    # 4 * log bits remain, packing four decoded bytes at a time and flushing
+    # eight bytes per write_word call, then finish the tail one symbol at a time.
     log := table.log
     entries := table.entries
+    data := reader.data
+    end_byte := reader.end_byte
     start_bit := reader.start_bit
     mask := bits.shl(1, log) - 1
     mut pos := reader.pos
     mut window := reader.window
     mut window_base := reader.window_base
-    # decoded symbols pack into an integer, low byte first, and flush eight
-    # at a time: one write_word call in place of eight write_byte calls,
-    # and the extern call was most of each byte's cost.
     mut acc := 0
     mut shift := 0
-    for i in 0..count:
+    mut i := 0
+    four_log := bits.shl(log, 2)
+    fast_floor := start_bit + four_log
+    if log > 0:
+        while i + 4 <= count and pos >= fast_floor:
+            if pos - four_log < window_base or pos > window_base + 64:
+                byte_index := bits.shr(pos, 3) - 7
+                if byte_index >= 0 and byte_index + 8 <= end_byte:
+                    window = bytes_read_word(data, byte_index, 8)
+                    window_base = bits.shl(byte_index, 3)
+                else:
+                    reader.refill(pos - four_log, four_log)
+                    window = reader.window
+                    window_base = reader.window_base
+            mut rel := pos - window_base - log
+            e0 := entries[bits.band(bits.shr(window, rel), mask)]
+            nb0 := bits.band(e0, 255)
+            rel = rel - nb0
+            e1 := entries[bits.band(bits.shr(window, rel), mask)]
+            nb1 := bits.band(e1, 255)
+            rel = rel - nb1
+            e2 := entries[bits.band(bits.shr(window, rel), mask)]
+            nb2 := bits.band(e2, 255)
+            rel = rel - nb2
+            e3 := entries[bits.band(bits.shr(window, rel), mask)]
+            nb3 := bits.band(e3, 255)
+            rel = rel - nb3
+            if nb0 == 0 or nb1 == 0 or nb2 == 0 or nb3 == 0:
+                fail "zstd: huffman code has no symbol"
+            pos = window_base + rel + log
+            quad := bits.bor(
+                bits.bor(bits.shr(e0, 8), bits.shl(bits.shr(e1, 8), 8)),
+                bits.bor(bits.shl(bits.shr(e2, 8), 16), bits.shl(bits.shr(e3, 8), 24))
+            )
+            if shift == 0:
+                acc = quad
+                shift = 32
+            else:
+                out.write_word(bits.bor(acc, bits.shl(quad, 32)), 8)
+                acc = 0
+                shift = 0
+            i = i + 4
+    while i < count:
         at := pos - log
         mut peeked := 0
         if at >= start_bit:
             if at < window_base or at + log > window_base + 64:
-                # cold: refill through the reader, then re-adopt its window
                 reader.refill(at, log)
                 window = reader.window
                 window_base = reader.window_base
@@ -169,6 +225,8 @@ pub fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: In
         else:
             # cold tail: bits below the stream's start read as zero
             reader.pos = pos
+            reader.window = window
+            reader.window_base = window_base
             peeked = reader.peek(log)
         entry := entries[peeked]
         nbits := bits.band(entry, 255)
@@ -183,17 +241,20 @@ pub fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: In
         pos = pos - nbits
         if pos < start_bit:
             fail "zstd: truncated huffman bitstream"
+        i += 1
     if shift > 0:
-        out.write_word(acc, shift / 8)
+        out.write_word(acc, bits.shr(shift, 3))
     reader.pos = pos
+    reader.window = window
+    reader.window_base = window_base
     return count
 
 ## the same, collected into a list — for tests and small callers.
 pub fn decode_stream(table: HuffTable, reader: stream.BackReader, count: Int) -> List[Int]!:
-    mut buf := bytes.buffer()
-    defer buf.free()
+    mut buf := bytes.buffer_with_capacity(count)
+    errdefer buf.free()
     decode_stream_into(table, reader, count, buf)!
-    data := buf.bytes()
+    data := buf.take_bytes()
     mut out: List[Int] := []
     for i in 0..data.len():
         out.push(data[i])
@@ -281,14 +342,14 @@ pub fn read_tree_description(data: Bytes, off: Int, end: Int) -> TreeDescription
     return TreeDescription(build_table(weights)!, 1 + header)
 
 fn read_le16(data: Bytes, off: Int) -> Int:
-    return bits.bor(data[off], bits.shl(data[off + 1], 8))
+    return bytes_read_word(data, off, 2)
 
 ## decode the huffman-coded literals in [start, end) against `table`,
 ## producing exactly `regenerated` bytes. four-stream layouts open with a
 ## six-byte jump table giving the first three stream lengths; the output
 ## splits into four equal segments, the last taking the remainder.
 pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, regenerated: Int, streams: Int) -> Bytes!:
-    mut out := bytes.buffer()
+    mut out := bytes.buffer_with_capacity(regenerated)
     errdefer out.free()
 
     if streams == 1:
@@ -296,9 +357,7 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
         if not reader.ok:
             fail "zstd: malformed literals stream"
         decode_stream_into(table, reader, regenerated, out)!
-        result := out.bytes()
-        out.free()
-        return result
+        return out.take_bytes()
 
     if start + 6 > end:
         fail "zstd: truncated literals jump table"
@@ -330,9 +389,7 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
 
     if produced != regenerated:
         fail "zstd: literals streams produced the wrong length"
-    result := out.bytes()
-    out.free()
-    return result
+    return out.take_bytes()
 
 ## a parsed literals section header.
 pub struct LiteralsHeader:
@@ -343,12 +400,7 @@ pub struct LiteralsHeader:
     pub header_len: Int
 
 fn read_le(data: Bytes, off: Int, count: Int) -> Int:
-    mut value := 0
-    mut i := count - 1
-    while i >= 0:
-        value = bits.bor(bits.shl(value, 8), data[off + i])
-        i -= 1
-    return value
+    return bytes_read_word(data, off, count)
 
 ## parse the literals section header at `off`, failing if it runs past `end`.
 pub fn parse_literals_header_bounded(data: Bytes, off: Int, end: Int) -> LiteralsHeader!:
@@ -547,3 +599,26 @@ test "build_table rejects more than 255 weights and out-of-range weights":
     assert(build_table(too_many).is_err)
     assert(build_table([MAX_TABLE_LOG + 1]).is_err)
     assert(build_table([-1]).is_err)
+
+test "unrolled decode_stream_into matches across lengths and max table log":
+    # max log 11 table: weights 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1 -> sum 1024+512+...+2+1+1 = 2048?
+    # wait: 2^9 + 2^8 + 2^7 + 2^6 + 2^5 + 2^4 + 2^3 + 2^2 + 2^1 + 2^0 + 2^0 = 512+256+128+64+32+16+8+4+2+1+1 = 1024;
+    # remainder = 1024 -> inferred weight 11 (code length 1), log = 11!
+    weights := [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1]
+    table := build_table(weights)!
+    assert_eq(table.log, 11)
+    for count in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257]:
+        mut syms: List[Int] := []
+        mut i := 0
+        while i < count:
+            syms.push((i * 7 + i / 3) % 12)
+            i += 1
+        data := encode_symbols(table, syms)
+        reader := stream.back_reader(data, 0, data.len())
+        assert(reader.ok)
+        decoded := decode_stream(table, reader, count)!
+        assert_eq(decoded.len(), count)
+        i = 0
+        while i < count:
+            assert_eq(decoded[i], syms[i])
+            i += 1

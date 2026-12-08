@@ -15,7 +15,6 @@
 
 import std.bits as bits
 import std.bytes as bytes
-import std.compress.zstd_pure_bits as stream
 import std.compress.zstd_pure_fse as fse
 import std.compress.zstd_pure_huffman as huffman
 import std.compress.zstd_pure_sequences as sequences
@@ -32,13 +31,40 @@ pub BLOCK_MAX := 131072
 STEP_VALUE_MASK := 1048575
 STEP_WIDTH_SHIFT := 20
 
+fn make_zeros(n: Int) -> List[Int]:
+    mut out: List[Int] := []
+    mut i := 0
+    while i < n:
+        out.push(0)
+        i += 1
+    return out
+
+ZEROS_256 := make_zeros(256)
+ZEROS_1024 := make_zeros(1024)
+
 # floor(log2(v)) + 1 for v >= 1; 0 for v == 0.
 fn bit_length(v: Int) -> Int:
-    mut n := 0
+    if v <= 0:
+        return 0
     mut x := v
-    while x > 0:
+    mut n := 1
+    if x >= 4294967296:
+        x = bits.shr(x, 32)
+        n = n + 32
+    if x >= 65536:
+        x = bits.shr(x, 16)
+        n = n + 16
+    if x >= 256:
+        x = bits.shr(x, 8)
+        n = n + 8
+    if x >= 16:
+        x = bits.shr(x, 4)
+        n = n + 4
+    if x >= 4:
+        x = bits.shr(x, 2)
+        n = n + 2
+    if x >= 2:
         n += 1
-        x = bits.shr(x, 1)
     return n
 
 # the window log the frame header advertises: the smallest power of two
@@ -87,7 +113,7 @@ fn all_same(raw: Bytes, start: Int, end: Int) -> Bool:
     pattern := first.wrapping_mul(72340172838076673)
     mut i := start
     while i + 8 <= end:
-        if bytes.read_word(raw, i, 8) != pattern:
+        if bytes_read_word(raw, i, 8) != pattern:
             return false
         i = i + 8
     while i < end:
@@ -182,10 +208,7 @@ fn limited_lengths(hist: List[Int], max_len: Int) -> List[Int]:
     # the first 2(n-1) items pay for the code; each time a symbol's leaf
     # appears inside one, its code grows a bit.
     mut lengths: List[Int] := []
-    mut z := 0
-    while z < 256:
-        lengths.push(0)
-        z += 1
+    lengths.extend(ZEROS_256)
     take := 2 * (n - 1)
     mut work: List[Int] := []
     for t in 0..take:
@@ -212,18 +235,48 @@ fn write_plain_lit_header(out: ByteBuffer, kind: Int, size: Int):
         out.write_word(bits.bor(bits.bor(bits.shl(size, 4), 12), kind), 3)
 
 # huffman-encode lit[start..end) into a backward stream appended to `out`,
-# one code per byte, and return how many bytes it took. the packer wants
-# the deepest field first, and the deepest field is the last literal, so
-# the walk runs backward — the bytes it lays down are identical either way.
-fn encode_hstream(lit: Bytes, start: Int, end: Int, codes: List[Int], lengths: List[Int], out: ByteBuffer) -> Int:
+# one code per byte, and return how many bytes it took. `packed_codes[sym]`
+# holds `(code << 8) | length`. keeps acc/nbits in locals and loads four
+# bytes per word, flushing 5 bytes whenever nbits >= 40 (max 39 + 2*11 = 61 < 64).
+fn encode_hstream(lit: Bytes, start: Int, end: Int, packed_codes: List[Int], out: ByteBuffer) -> Int:
     before := out.len()
-    p := stream.bit_packer(out)
+    mut acc := 0
+    mut nbits := 0
     mut i := end - 1
+    while i - 3 >= start:
+        w := bytes_read_word(lit, i - 3, 4)
+        p3 := packed_codes[bits.shr(w, 24)]
+        acc = bits.bor(acc, bits.shl(bits.shr(p3, 8), nbits))
+        nbits = nbits + bits.band(p3, 255)
+        p2 := packed_codes[bits.band(bits.shr(w, 16), 255)]
+        acc = bits.bor(acc, bits.shl(bits.shr(p2, 8), nbits))
+        nbits = nbits + bits.band(p2, 255)
+        if nbits >= 40:
+            out.write_word(acc, 5)
+            acc = bits.shr(acc, 40)
+            nbits = nbits - 40
+        p1 := packed_codes[bits.band(bits.shr(w, 8), 255)]
+        acc = bits.bor(acc, bits.shl(bits.shr(p1, 8), nbits))
+        nbits = nbits + bits.band(p1, 255)
+        p0 := packed_codes[bits.band(w, 255)]
+        acc = bits.bor(acc, bits.shl(bits.shr(p0, 8), nbits))
+        nbits = nbits + bits.band(p0, 255)
+        if nbits >= 40:
+            out.write_word(acc, 5)
+            acc = bits.shr(acc, 40)
+            nbits = nbits - 40
+        i = i - 4
     while i >= start:
-        sym := lit[i]
-        p.push(codes[sym], lengths[sym])
+        p := packed_codes[lit[i]]
+        acc = bits.bor(acc, bits.shl(bits.shr(p, 8), nbits))
+        nbits = nbits + bits.band(p, 255)
+        if nbits >= 40:
+            out.write_word(acc, 5)
+            acc = bits.shr(acc, 40)
+            nbits = nbits - 40
         i -= 1
-    p.finish()
+    acc = bits.bor(acc, bits.shl(1, nbits))
+    out.write_word(acc, bits.shr(nbits + 8, 3))
     return out.len() - before
 
 # append a list of byte values to the buffer.
@@ -289,6 +342,53 @@ fn normalize_weight_counts(freq: List[Int], log: Int) -> List[Int]:
         sum -= 1
     return counts
 
+# flattened FSE encode table: replaces List[List[Int]] per-symbol slot lists
+# with one contiguous `flat_slots` array and per-symbol `meta` packing
+# `(offset_in_flat << 24) | (count << 8) | wider_nb`. zero inner list
+# allocations on build, and one flat array load per symbol during fse_path.
+struct FseEncodeTable:
+    log: Int
+    meta: List[Int]
+    flat_slots: List[Int]
+
+fn build_fse_encode_table(counts: List[Int], log: Int) -> FseEncodeTable:
+    table := fse.build_decode_table(counts, log)
+    num_syms := counts.len()
+    size := table.entries.len()
+    mut meta: List[Int] := []
+    mut write_pos: List[Int] := []
+    mut cursor := 0
+    mut s := 0
+    while s < num_syms:
+        mut c := counts[s]
+        if c < 0:
+            c = 1
+        mut w := 0
+        if c > 0:
+            w = log - (bit_length(c) - 1)
+        meta.push(bits.shl(cursor, 24) + bits.shl(c, 8) + w)
+        write_pos.push(cursor)
+        cursor = cursor + c
+        s += 1
+    mut flat_slots: List[Int] := []
+    mut i := 0
+    while i < size:
+        flat_slots.push(0)
+        i += 1
+    entries := table.entries
+    i = 0
+    while i < size:
+        sym := fse.entry_symbol(entries[i])
+        p := write_pos[sym]
+        flat_slots[p] = i
+        write_pos[sym] = p + 1
+        i += 1
+    return FseEncodeTable(log, meta, flat_slots)
+
+PREDEF_LL_ENC := build_fse_encode_table(sequences.ll_default(), sequences.LL_DEFAULT_LOG)
+PREDEF_OF_ENC := build_fse_encode_table(sequences.of_default(), sequences.OF_DEFAULT_LOG)
+PREDEF_ML_ENC := build_fse_encode_table(sequences.ml_default(), sequences.ML_DEFAULT_LOG)
+
 # the fse-coded huffman weight description: a normalized-count table over
 # the weight values, then a backward stream carrying two interleaved fse
 # states — even-position weights ride one, odd-position the other, exactly
@@ -321,7 +421,7 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
     log := 6
     counts := normalize_weight_counts(freq, log)
     desc := fse.write_ncount(counts, log)
-    slots := fse.build_encode_states(counts, log)
+    enc := build_fse_encode_table(counts, log)
 
     mut even: List[Int] := []
     mut odd: List[Int] := []
@@ -330,45 +430,110 @@ fn fse_weight_description(weights: List[Int]) -> Bytes!:
             even.push(weights[i])
         else:
             odd.push(weights[i])
-    widths := slot_widths(slots, log)
-    even_path := fse_path(even, log, slots, widths)!
-    odd_path := fse_path(odd, log, slots, widths)!
+    even_path := fse_path_flat(even, enc)!
+    odd_path := fse_path_flat(odd, enc)!
 
-    # description then stream, packed into one body so its total length —
-    # which the one-byte header must carry — is just the body's length
-    mut body := bytes.buffer()
-    defer body.free()
-    write_byte_list(body, desc)
-    p := stream.bit_packer(body)
-    # transitions interleave in emit order: the advance after weight k
-    # belongs to k's own chain, and the last weight's precursor over-reads.
-    # the packer takes them deepest-first, so the walk runs backward and
-    # the two init states come last.
+    # reserve byte 0 for the one-byte total length header, then patch in place
+    # and take_bytes() directly with zero extra buffer copy.
+    mut out := bytes.buffer_with_capacity(desc.len() + n + 8)
+    errdefer out.free()
+    out.write_byte(0)
+    write_byte_list(out, desc)
+    mut acc := 0
+    mut nbits := 0
     ne := even.len()
     no := odd.len()
+    even_steps := even_path.1
+    odd_steps := odd_path.1
     mut k := n - 3
     while k >= 0:
-        # fse_path returns its steps back to front: step t is symbol index
-        # m - 2 - t, so a symbol index q reads at m - 2 - q
         mut step := 0
-        if k % 2 == 0:
-            step = even_path.1[ne - 2 - k / 2]
+        if bits.band(k, 1) == 0:
+            step = even_steps[ne - 2 - bits.shr(k, 1)]
         else:
-            step = odd_path.1[no - 2 - k / 2]
-        p.push(bits.band(step, STEP_VALUE_MASK), bits.shr(step, STEP_WIDTH_SHIFT))
+            step = odd_steps[no - 2 - bits.shr(k, 1)]
+        acc = bits.bor(acc, bits.shl(bits.band(step, STEP_VALUE_MASK), nbits))
+        nbits = nbits + bits.shr(step, STEP_WIDTH_SHIFT)
+        if nbits >= 32:
+            out.write_word(acc, 4)
+            acc = bits.shr(acc, 32)
+            nbits = nbits - 32
         k -= 1
-    p.push(odd_path.0, log)
-    p.push(even_path.0, log)
-    p.finish()
+    acc = bits.bor(acc, bits.shl(odd_path.0, nbits))
+    nbits = nbits + log
+    acc = bits.bor(acc, bits.shl(even_path.0, nbits))
+    nbits = nbits + log
+    if nbits >= 32:
+        out.write_word(acc, 4)
+        acc = bits.shr(acc, 32)
+        nbits = nbits - 32
+    acc = bits.bor(acc, bits.shl(1, nbits))
+    out.write_word(acc, bits.shr(nbits + 8, 3))
 
-    total := body.len()
+    total := out.len() - 1
     if total >= 128:
+        out.free()
         return bytes.empty()
-    mut out := bytes.buffer_with_capacity(1 + total)
-    defer out.free()
-    out.write_byte(total)
-    out.write(body.bytes())!
-    return out.bytes()
+    out.set(0, total)
+    return out.take_bytes()
+
+fn build_huffman_payload(lit: Bytes, reg: Int, last: Int, weights: List[Int], packed_codes: List[Int], fse_tree: Bytes, direct_len: Int) -> (Bytes, Int, Int)!:
+    mut payload := bytes.buffer_with_capacity(reg)
+    errdefer payload.free()
+    if direct_len > 0 and (fse_tree.len() == 0 or direct_len <= fse_tree.len()):
+        payload.write_byte(127 + last)
+        mut wi := 0
+        while wi < last:
+            mut b := bits.shl(weights[wi], 4)
+            if wi + 1 < last:
+                b = bits.bor(b, weights[wi + 1])
+            payload.write_byte(b)
+            wi = wi + 2
+    elif fse_tree.len() > 0:
+        payload.write(fse_tree)!
+    else:
+        payload.free()
+        return (bytes.empty(), 0, 0)
+
+    # one stream while the sizes fit the one-stream header form; four
+    # streams (with the six-byte jump table) beyond that
+    streams := if reg > 1023: 4 else: 1
+    if streams == 1:
+        encode_hstream(lit, 0, reg, packed_codes, payload)
+    else:
+        seg := (reg + 3) / 4
+        jump := payload.len()
+        payload.write_word(0, 6)
+        n1 := encode_hstream(lit, 0, seg, packed_codes, payload)
+        n2 := encode_hstream(lit, seg, 2 * seg, packed_codes, payload)
+        n3 := encode_hstream(lit, 2 * seg, 3 * seg, packed_codes, payload)
+        encode_hstream(lit, 3 * seg, reg, packed_codes, payload)
+        if n1 > 65535 or n2 > 65535 or n3 > 65535:
+            payload.free()
+            return (bytes.empty(), 0, 0)
+        payload.set(jump, bits.band(n1, 255))
+        payload.set(jump + 1, bits.shr(n1, 8))
+        payload.set(jump + 2, bits.band(n2, 255))
+        payload.set(jump + 3, bits.shr(n2, 8))
+        payload.set(jump + 4, bits.band(n3, 255))
+        payload.set(jump + 5, bits.shr(n3, 8))
+
+    comp := payload.len()
+    mut header_len := 3
+    if streams == 4:
+        if reg > 16383 or comp > 16383:
+            header_len = 5
+        elif reg > 1023 or comp > 1023:
+            header_len = 4
+    mut raw_header := 3
+    if reg <= 31:
+        raw_header = 1
+    elif reg <= 4095:
+        raw_header = 2
+    if header_len + comp >= raw_header + reg:
+        payload.free()
+        return (bytes.empty(), 0, 0)
+    return (payload.take_bytes(), streams, header_len)
 
 # build a huffman-compressed literals section: header, weight description
 # (direct or fse-coded, whichever is shorter), and one or four backward
@@ -381,12 +546,31 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
         return bytes.empty()
 
     mut hist: List[Int] := []
-    mut z := 0
-    while z < 256:
-        hist.push(0)
-        z += 1
-    for i in 0..reg:
-        hist[lit[i]] = hist[lit[i]] + 1
+    hist.extend(ZEROS_256)
+    mut hi := 0
+    while hi + 8 <= reg:
+        w := bytes_read_word(lit, hi, 8)
+        b0 := bits.band(w, 255)
+        hist[b0] = hist[b0] + 1
+        b1 := bits.band(bits.shr(w, 8), 255)
+        hist[b1] = hist[b1] + 1
+        b2 := bits.band(bits.shr(w, 16), 255)
+        hist[b2] = hist[b2] + 1
+        b3 := bits.band(bits.shr(w, 24), 255)
+        hist[b3] = hist[b3] + 1
+        b4 := bits.band(bits.shr(w, 32), 255)
+        hist[b4] = hist[b4] + 1
+        b5 := bits.band(bits.shr(w, 40), 255)
+        hist[b5] = hist[b5] + 1
+        b6 := bits.band(bits.shr(w, 48), 255)
+        hist[b6] = hist[b6] + 1
+        b7 := bits.shr(w, 56)
+        hist[b7] = hist[b7] + 1
+        hi = hi + 8
+    while hi < reg:
+        b := lit[hi]
+        hist[b] = hist[b] + 1
+        hi += 1
 
     lengths := limited_lengths(hist, huffman.MAX_TABLE_LOG)
     if lengths.len() == 0:
@@ -418,6 +602,11 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
     pair := huffman.build_codes(table)
     codes := pair.0
     code_lengths := pair.1
+    mut packed_codes: List[Int] := []
+    s = 0
+    while s < 256:
+        packed_codes.push(bits.shl(codes[s], 8) + code_lengths[s])
+        s += 1
 
     # tree description: the direct form (count byte, 4-bit weights packed
     # high first) exists only up to 128 explicit weights; the fse form
@@ -426,65 +615,17 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
     mut direct_len := 1 + (last + 1) / 2
     if last > 128:
         direct_len = 0
-    mut payload := bytes.buffer()
-    defer payload.free()
-    if direct_len > 0 and (fse_tree.len() == 0 or direct_len <= fse_tree.len()):
-        payload.write_byte(127 + last)
-        mut wi := 0
-        while wi < last:
-            mut b := bits.shl(weights[wi], 4)
-            if wi + 1 < last:
-                b = bits.bor(b, weights[wi + 1])
-            payload.write_byte(b)
-            wi = wi + 2
-    elif fse_tree.len() > 0:
-        payload.write(fse_tree)!
-    else:
-        return bytes.empty()
 
-    # one stream while the sizes fit the one-stream header form; four
-    # streams (with the six-byte jump table) beyond that
-    streams := if reg > 1023: 4 else: 1
-    if streams == 1:
-        encode_hstream(lit, 0, reg, codes, code_lengths, payload)
-    else:
-        # the six-byte jump table names the first three stream sizes, which
-        # are only known once they are packed. reserve it and patch it in
-        # place rather than packing each stream into a buffer of its own.
-        seg := (reg + 3) / 4
-        jump := payload.len()
-        payload.write_word(0, 6)
-        n1 := encode_hstream(lit, 0, seg, codes, code_lengths, payload)
-        n2 := encode_hstream(lit, seg, 2 * seg, codes, code_lengths, payload)
-        n3 := encode_hstream(lit, 2 * seg, 3 * seg, codes, code_lengths, payload)
-        encode_hstream(lit, 3 * seg, reg, codes, code_lengths, payload)
-        if n1 > 65535 or n2 > 65535 or n3 > 65535:
-            return bytes.empty()
-        payload.set(jump, bits.band(n1, 255))
-        payload.set(jump + 1, bits.shr(n1, 8))
-        payload.set(jump + 2, bits.band(n2, 255))
-        payload.set(jump + 3, bits.shr(n2, 8))
-        payload.set(jump + 4, bits.band(n3, 255))
-        payload.set(jump + 5, bits.shr(n3, 8))
-
-    comp := payload.len()
-    mut header_len := 3
-    if streams == 4:
-        if reg > 16383 or comp > 16383:
-            header_len = 5
-        elif reg > 1023 or comp > 1023:
-            header_len = 4
-    # compare against the raw form of the same section before committing
-    mut raw_header := 3
-    if reg <= 31:
-        raw_header = 1
-    elif reg <= 4095:
-        raw_header = 2
-    if header_len + comp >= raw_header + reg:
+    built := build_huffman_payload(lit, reg, last, weights, packed_codes, fse_tree, direct_len)!
+    payload_bytes := built.0
+    if payload_bytes.len() == 0:
         return bytes.empty()
+    streams := built.1
+    header_len := built.2
+    comp := payload_bytes.len()
 
     mut section := bytes.buffer_with_capacity(header_len + comp)
-    defer section.free()
+    errdefer section.free()
     if streams == 1:
         section.write_word(bits.bor(bits.bor(bits.shl(comp, 14), bits.shl(reg, 4)), huffman.LITERALS_COMPRESSED), 3)
     elif header_len == 3:
@@ -493,24 +634,26 @@ fn huffman_literals_section(lit: Bytes) -> Bytes!:
         section.write_word(bits.bor(bits.bor(bits.bor(bits.shl(comp, 18), bits.shl(reg, 4)), 8), huffman.LITERALS_COMPRESSED), 4)
     else:
         section.write_word(bits.bor(bits.bor(bits.bor(bits.shl(comp, 22), bits.shl(reg, 4)), 12), huffman.LITERALS_COMPRESSED), 5)
-    section.write(payload.bytes())!
-    return section.bytes()
+    section.write(payload_bytes)!
+    return section.take_bytes()
 
 # the best encoding of a literals section: rle for a repeated byte,
 # huffman when it pays, raw otherwise.
 fn literals_section(lit: Bytes) -> Bytes!:
-    mut out := bytes.buffer()
-    defer out.free()
     if lit.len() >= 2 and all_same(lit, 0, lit.len()):
+        mut out := bytes.buffer_with_capacity(4)
+        errdefer out.free()
         write_plain_lit_header(out, huffman.LITERALS_RLE, lit.len())
         out.write_byte(lit[0])
-        return out.bytes()
+        return out.take_bytes()
     packed := huffman_literals_section(lit)!
     if packed.len() > 0:
         return packed
+    mut out := bytes.buffer_with_capacity(3 + lit.len())
+    errdefer out.free()
     write_plain_lit_header(out, huffman.LITERALS_RAW, lit.len())
     out.write(lit)!
-    return out.bytes()
+    return out.take_bytes()
 
 # ---------------------------------------------------------------
 # sequences — lazy lz77 over the frame, coded with per-block fse tables
@@ -552,22 +695,13 @@ fn code_width(packed: Int) -> Int:
 fn code_extra(packed: Int) -> Int:
     return bits.shr(packed, 16)
 
-# the literal-length field for a length. the first sixteen lengths code to
-# themselves and carry no extra bits, so the common one packs to itself —
-# which is also why a zero literal length is a packed zero, the test the
-# offset coder needs.
+# the literal-length field for a length. O(1) table lookup in zstd_pure_sequences.
 fn ll_code_packed(value: Int) -> Int:
-    if value < 16:
-        return value
-    c := sequences.ll_code_for(value)
-    return c.0 + bits.shl(c.2, 8) + bits.shl(value - c.1, 16)
+    return sequences.ll_code_packed_for(value)
 
 # the match-length field for a length, on the same plan.
 fn ml_code_packed(value: Int) -> Int:
-    if value < 35:
-        return value - 3
-    c := sequences.ml_code_for(value)
-    return c.0 + bits.shl(c.2, 8) + bits.shl(value - c.1, 16)
+    return sequences.ml_code_packed_for(value)
 
 # the offset field for a coded offset value. its symbol is the position of
 # the value's high bit, and the bits below that high bit are the extras —
@@ -581,7 +715,19 @@ fn of_code_packed(value: Int) -> Int:
 # this block's bytes, no more.
 fn match_length(raw: Bytes, src: Int, at: Int, have: Int, end: Int) -> Int:
     mut len := have
-    while at + len + 8 <= end and bytes.read_word(raw, src + len, 8) == bytes.read_word(raw, at + len, 8):
+    while at + len + 8 <= end:
+        diff := bits.xor(bytes_read_word(raw, src + len, 8), bytes_read_word(raw, at + len, 8))
+        if diff != 0:
+            mut d := diff
+            if bits.band(d, 4294967295) == 0:
+                d = bits.shr(d, 32)
+                len = len + 4
+            if bits.band(d, 65535) == 0:
+                d = bits.shr(d, 16)
+                len = len + 2
+            if bits.band(d, 255) == 0:
+                len += 1
+            return len
         len = len + 8
     while at + len < end and raw[src + len] == raw[at + len]:
         len += 1
@@ -614,13 +760,11 @@ LAZY_BIAS := 2
 fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int, head: List[Int], reps: List[Int], ll_codes: List[Int], ml_codes: List[Int], of_codes: List[Int], lit: ByteBuffer) -> Int!:
     mut i := start
     mut anchor := start
-    # the offset a repeat code would name. `reps` is this block's working
-    # copy of the decoder's repeat history, advanced here as each sequence
-    # is coded, so the finder's idea of the previous offset and the one the
-    # stream will carry are the same thing by construction.
-    mut rep := reps[0]
+    mut r0 := reps[0]
+    mut r1 := reps[1]
+    mut r2 := reps[2]
     while i + 4 <= end:
-        word := bytes.read_word(raw, i, 4)
+        word := bytes_read_word(raw, i, 4)
         h := hash4(word, hash_shift)
         cand := head[h] - 1
         head[h] = i + 1
@@ -629,16 +773,16 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
         mut best_off := 0
         # a repeat only codes cheaply when the sequence carries literals —
         # with none, the codes shift up one and name a different slot
-        if i > anchor and i >= rep and rep <= window and bytes.read_word(raw, i - rep, 4) == word:
-            best_len = match_length(raw, i - rep, i, 4, end)
-            best_off = rep
-        if cand >= 0 and i - cand <= window and bytes.read_word(raw, cand, 4) == word:
+        if i > anchor and i >= r0 and r0 <= window and bytes_read_word(raw, i - r0, 4) == word:
+            best_len = match_length(raw, i - r0, i, 4, end)
+            best_off = r0
+        if cand >= 0 and i - cand <= window and bytes_read_word(raw, cand, 4) == word:
             fresh := match_length(raw, cand, i, 4, end)
             if fresh > best_len + REPEAT_BIAS or best_len == 0:
                 best_len = fresh
                 best_off = i - cand
         if best_len == 0:
-            i += 1
+            i = i + 1 + bits.shr(i - anchor, 6)
             continue
 
         # lazy: if the next position starts a clearly longer match, drop
@@ -646,89 +790,121 @@ fn find_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int
         # byte at a time terminates, and long matches are left alone
         # because they almost never improve.
         if best_len < 32 and i + 5 <= end:
-            ahead := bytes.read_word(raw, i + 1, 4)
+            ahead := bytes_read_word(raw, i + 1, 4)
             acand := head[hash4(ahead, hash_shift)] - 1
-            if acand >= 0 and i + 1 - acand <= window and bytes.read_word(raw, acand, 4) == ahead:
+            if acand >= 0 and i + 1 - acand <= window and bytes_read_word(raw, acand, 4) == ahead:
                 if match_length(raw, acand, i + 1, 4, end) > best_len + LAZY_BIAS:
                     i += 1
                     continue
 
-        ll_codes.push(ll_code_packed(i - anchor))
-        ml_codes.push(ml_code_packed(best_len))
-        value := offset_value_for(best_off, i == anchor, reps)
-        # the history must now hold the offset this sequence actually used;
-        # anything else means the encoder and the decoder disagree about
-        # what a repeat code means, which is a bug, not a recoverable state
-        if reps[0] != best_off:
-            fail "zstd: offset value {value} left the repeat history at {reps[0]}, wanted {best_off}"
+        ll_codes.push(sequences.ll_code_packed_for(i - anchor))
+        ml_codes.push(sequences.ml_code_packed_for(best_len))
+        # code best_off against the repeat history in local registers,
+        # mirroring offset_value_for / resolve_offset exactly.
+        mut value := best_off + 3
+        if i > anchor:
+            if best_off == r0:
+                value = 1
+            elif best_off == r1:
+                r1 = r0
+                r0 = best_off
+                value = 2
+            elif best_off == r2:
+                r2 = r1
+                r1 = r0
+                r0 = best_off
+                value = 3
+            else:
+                r2 = r1
+                r1 = r0
+                r0 = best_off
+        else:
+            if best_off == r1:
+                r1 = r0
+                r0 = best_off
+                value = 1
+            elif best_off == r2:
+                r2 = r1
+                r1 = r0
+                r0 = best_off
+                value = 2
+            elif r0 > 1 and best_off == r0 - 1:
+                r2 = r1
+                r1 = r0
+                r0 = best_off
+                value = 3
+            else:
+                r2 = r1
+                r1 = r0
+                r0 = best_off
         of_codes.push(of_code_packed(value))
         if i > anchor:
             lit.write_range(raw, anchor, i - anchor)
-        rep = best_off
-        # index the skipped positions too, or a long match would leave
-        # a hole no later match can reach into
-        mut p := i + 1
         stop := i + best_len
-        while p + 4 <= end and p < stop:
-            head[hash4(bytes.read_word(raw, p, 4), hash_shift)] = p + 1
-            p += 1
+        if best_len <= 8:
+            mut p := i + 1
+            while p + 4 <= end and p < stop:
+                head[hash4(bytes_read_word(raw, p, 4), hash_shift)] = p + 1
+                p += 1
+        else:
+            # skip dense interior hash insertions on long matches; indexing the
+            # boundaries keeps later matches anchored without hashing every byte
+            # of a multi-kilobyte run.
+            if i + 5 <= end:
+                head[hash4(bytes_read_word(raw, i + 1, 4), hash_shift)] = i + 2
+            if i + 6 <= end:
+                head[hash4(bytes_read_word(raw, i + 2, 4), hash_shift)] = i + 3
+            if stop - 2 > i + 2 and stop + 2 <= end:
+                head[hash4(bytes_read_word(raw, stop - 2, 4), hash_shift)] = stop - 1
+            if stop - 1 > i + 2 and stop + 3 <= end:
+                head[hash4(bytes_read_word(raw, stop - 1, 4), hash_shift)] = stop
         i = stop
         anchor = stop
     if end > anchor:
         lit.write_range(raw, anchor, end - anchor)
+    reps[0] = r0
+    reps[1] = r1
+    reps[2] = r2
     return 0
 
-# walk one fse stream backward and pick the state path that will decode to
-# `symbols`: the last symbol takes its lowest slot, and each earlier symbol
-# takes the slot whose bit-window reaches the state after it. returns the
-# initial state plus the packed transition steps.
-#
-# the steps come out back to front, which is the order the writer consumes
-# them in, so they are pushed as produced rather than pre-sized and
-# assigned: step `t` belongs to symbol index `n - 2 - t`.
-#
-# the slot is computed, not searched. build_decode_table hands a symbol's
-# t-th slot the running counter `c + t`, where c is how many slots the
-# symbol has, and gives that slot the window
-# [(counter << nb) - size, ((counter + 1) << nb) - size) with
-# nb = log - floor(log2(counter)). those windows tile [0, size) exactly,
-# so the counter covering a target state S is just (S + size) >> nb — two
-# candidate widths, since a counter in [c, 2c) straddles one power of two.
-# scanning every slot instead cost this loop a third of the encoder.
-fn fse_path(symbols: List[Int], log: Int, slots: List[List[Int]], widths: List[Int]) -> (Int, List[Int])!:
+fn find_block_sequences(raw: Bytes, start: Int, end: Int, window: Int, hash_shift: Int, head: List[Int], reps: List[Int], ll_codes: List[Int], ml_codes: List[Int], of_codes: List[Int]) -> Bytes!:
+    mut lit := bytes.buffer_with_capacity(end - start)
+    errdefer lit.free()
+    find_sequences(raw, start, end, window, hash_shift, head, reps, ll_codes, ml_codes, of_codes, lit)!
+    return lit.take_bytes()
+
+# walk one fse stream backward against a flattened FseEncodeTable and pick the
+# state path that will decode to `symbols`: the last symbol takes its lowest
+# slot, and each earlier symbol takes the slot whose bit-window reaches the
+# state after it. returns the initial state plus the packed transition steps.
+fn fse_path_flat(symbols: List[Int], enc: FseEncodeTable) -> (Int, List[Int])!:
     n := symbols.len()
+    log := enc.log
     size := bits.shl(1, log)
+    meta := enc.meta
+    flat_slots := enc.flat_slots
     mut steps: List[Int] := []
-    mut next_state := slots[code_symbol(symbols[n - 1])][0]
+    last_sym := bits.band(symbols[n - 1], 255)
+    last_m := meta[last_sym]
+    if bits.band(bits.shr(last_m, 8), 65535) == 0:
+        fail "zstd: symbol {last_sym} has no state in the table coding it"
+    mut next_state := flat_slots[bits.shr(last_m, 24)]
     mut k := n - 1
     while k >= 1:
-        sym := code_symbol(symbols[k - 1])
-        packed := widths[sym]
-        count := bits.shr(packed, 8)
+        sym := bits.band(symbols[k - 1], 255)
+        m := meta[sym]
+        count := bits.band(bits.shr(m, 8), 65535)
         if count == 0:
             fail "zstd: symbol {sym} has no state in the table coding it"
-        # the wider window first; a counter below the symbol's first one
-        # means the state belongs to the narrower half
-        mut nb := bits.band(packed, 255)
+        mut nb := bits.band(m, 255)
         mut counter := bits.shr(next_state + size, nb)
         if counter < count:
             nb -= 1
             counter = bits.shr(next_state + size, nb)
         steps.push(next_state - bits.shl(counter, nb) + size + bits.shl(nb, STEP_WIDTH_SHIFT))
-        next_state = slots[sym][counter - count]
+        next_state = flat_slots[bits.shr(m, 24) + counter - count]
         k -= 1
     return (next_state, steps)
-
-# per symbol, how many slots it owns and the wider of the two bit-widths
-# those slots use, packed as count << 8 | width. fse_path needs both for
-# every symbol it walks, and recomputing floor(log2(count)) per sequence
-# cost more than the walk itself once the tables reached nine bits.
-fn slot_widths(slots: List[List[Int]], log: Int) -> List[Int]:
-    mut out: List[Int] := []
-    for sl in slots:
-        c := sl.len()
-        out.push(bits.shl(c, 8) + log - (bit_length(c) - 1))
-    return out
 
 # the offset value that codes `offset` most cheaply: a repeat code (1-3)
 # when the history allows one, the literal form (offset + 3) otherwise.
@@ -934,8 +1110,8 @@ fn histogram(codes: List[Int], span: Int) -> List[Int]:
 fn sequences_section(ll_codes: List[Int], ml_codes: List[Int], of_codes: List[Int]) -> Bytes!:
     count := ll_codes.len()
     mut i := 0
-    mut out := bytes.buffer()
-    defer out.free()
+    mut out := bytes.buffer_with_capacity(count * 4 + 64)
+    errdefer out.free()
 
     # a table shaped to this block's own distribution, where it earns its
     # description; the predefined one otherwise. either way the encode
@@ -960,44 +1136,152 @@ fn sequences_section(ll_codes: List[Int], ml_codes: List[Int], of_codes: List[In
     write_byte_list(out, of_plan.desc)
     write_byte_list(out, ml_plan.desc)
 
-    ll_slots := fse.build_encode_states(ll_plan.counts, ll_plan.log)
-    of_slots := fse.build_encode_states(of_plan.counts, of_plan.log)
-    ml_slots := fse.build_encode_states(ml_plan.counts, ml_plan.log)
-    ll_path := fse_path(ll_codes, ll_plan.log, ll_slots, slot_widths(ll_slots, ll_plan.log))!
-    of_path := fse_path(of_codes, of_plan.log, of_slots, slot_widths(of_slots, of_plan.log))!
-    ml_path := fse_path(ml_codes, ml_plan.log, ml_slots, slot_widths(ml_slots, ml_plan.log))!
+    ll_enc := if ll_plan.mode == 0: PREDEF_LL_ENC else: build_fse_encode_table(ll_plan.counts, ll_plan.log)
+    of_enc := if of_plan.mode == 0: PREDEF_OF_ENC else: build_fse_encode_table(of_plan.counts, of_plan.log)
+    ml_enc := if ml_plan.mode == 0: PREDEF_ML_ENC else: build_fse_encode_table(ml_plan.counts, ml_plan.log)
+    ll_meta := ll_enc.meta
+    ll_slots := ll_enc.flat_slots
+    ll_log := ll_enc.log
+    ll_size := bits.shl(1, ll_log)
+    of_meta := of_enc.meta
+    of_slots := of_enc.flat_slots
+    of_log := of_enc.log
+    of_size := bits.shl(1, of_log)
+    ml_meta := ml_enc.meta
+    ml_slots := ml_enc.flat_slots
+    ml_log := ml_enc.log
+    ml_size := bits.shl(1, ml_log)
 
-    # the packer lays bytes down deepest-first, so the whole stream is
-    # emitted in reverse: last sequence first, and the three init states —
-    # which the decoder reads first — last of all
-    p := stream.bit_packer(out)
-    i = count - 1
+    # fuse the backward FSE state walk directly into bit packing: both walk
+    # sequences in reverse (count - 1 down to 0), so we never materialize the
+    # three intermediate step lists and load each code word once.
+    last_idx := count - 1
+    lc_last := ll_codes[last_idx]
+    mc_last := ml_codes[last_idx]
+    oc_last := of_codes[last_idx]
+    lm0 := ll_meta[bits.band(lc_last, 255)]
+    if bits.band(bits.shr(lm0, 8), 65535) == 0:
+        fail "zstd: symbol {bits.band(lc_last, 255)} has no state in the table coding it"
+    mut ll_state := ll_slots[bits.shr(lm0, 24)]
+    mm0 := ml_meta[bits.band(mc_last, 255)]
+    if bits.band(bits.shr(mm0, 8), 65535) == 0:
+        fail "zstd: symbol {bits.band(mc_last, 255)} has no state in the table coding it"
+    mut ml_state := ml_slots[bits.shr(mm0, 24)]
+    om0 := of_meta[bits.band(oc_last, 255)]
+    if bits.band(bits.shr(om0, 8), 65535) == 0:
+        fail "zstd: symbol {bits.band(oc_last, 255)} has no state in the table coding it"
+    mut of_state := of_slots[bits.shr(om0, 24)]
+
+    mut acc := 0
+    mut nbits := 0
+    lw0 := bits.band(bits.shr(lc_last, 8), 255)
+    if lw0 > 0:
+        acc = bits.bor(acc, bits.shl(bits.shr(lc_last, 16), nbits))
+        nbits = nbits + lw0
+    mw0 := bits.band(bits.shr(mc_last, 8), 255)
+    if mw0 > 0:
+        acc = bits.bor(acc, bits.shl(bits.shr(mc_last, 16), nbits))
+        nbits = nbits + mw0
+    if nbits >= 32:
+        out.write_word(acc, 4)
+        acc = bits.shr(acc, 32)
+        nbits = nbits - 32
+    ow0 := bits.band(bits.shr(oc_last, 8), 255)
+    if ow0 > 0:
+        acc = bits.bor(acc, bits.shl(bits.shr(oc_last, 16), nbits))
+        nbits = nbits + ow0
+        if nbits >= 32:
+            out.write_word(acc, 4)
+            acc = bits.shr(acc, 32)
+            nbits = nbits - 32
+
+    i = count - 2
     while i >= 0:
-        if i + 1 < count:
-            t := count - 2 - i
-            of_step := of_path.1[t]
-            p.push(bits.band(of_step, STEP_VALUE_MASK), bits.shr(of_step, STEP_WIDTH_SHIFT))
-            ml_step := ml_path.1[t]
-            p.push(bits.band(ml_step, STEP_VALUE_MASK), bits.shr(ml_step, STEP_WIDTH_SHIFT))
-            ll_step := ll_path.1[t]
-            p.push(bits.band(ll_step, STEP_VALUE_MASK), bits.shr(ll_step, STEP_WIDTH_SHIFT))
-        # lengths under their first code carry no extra bits at all, so the
-        # common sequence pushes one field here instead of three
         lc := ll_codes[i]
-        if code_width(lc) > 0:
-            p.push(code_extra(lc), code_width(lc))
         mc := ml_codes[i]
-        if code_width(mc) > 0:
-            p.push(code_extra(mc), code_width(mc))
         oc := of_codes[i]
-        if code_width(oc) > 0:
-            p.push(code_extra(oc), code_width(oc))
+
+        of_sym := bits.band(oc, 255)
+        om := of_meta[of_sym]
+        ocnt := bits.band(bits.shr(om, 8), 65535)
+        if ocnt == 0:
+            fail "zstd: symbol {of_sym} has no state in the table coding it"
+        mut onb := bits.band(om, 255)
+        mut octr := bits.shr(of_state + of_size, onb)
+        if octr < ocnt:
+            onb -= 1
+            octr = bits.shr(of_state + of_size, onb)
+        acc = bits.bor(acc, bits.shl(of_state - bits.shl(octr, onb) + of_size, nbits))
+        nbits = nbits + onb
+        of_state = of_slots[bits.shr(om, 24) + octr - ocnt]
+
+        ml_sym := bits.band(mc, 255)
+        mm := ml_meta[ml_sym]
+        mcnt := bits.band(bits.shr(mm, 8), 65535)
+        if mcnt == 0:
+            fail "zstd: symbol {ml_sym} has no state in the table coding it"
+        mut mnb := bits.band(mm, 255)
+        mut mctr := bits.shr(ml_state + ml_size, mnb)
+        if mctr < mcnt:
+            mnb -= 1
+            mctr = bits.shr(ml_state + ml_size, mnb)
+        acc = bits.bor(acc, bits.shl(ml_state - bits.shl(mctr, mnb) + ml_size, nbits))
+        nbits = nbits + mnb
+        ml_state = ml_slots[bits.shr(mm, 24) + mctr - mcnt]
+
+        ll_sym := bits.band(lc, 255)
+        lm := ll_meta[ll_sym]
+        lcnt := bits.band(bits.shr(lm, 8), 65535)
+        if lcnt == 0:
+            fail "zstd: symbol {ll_sym} has no state in the table coding it"
+        mut lnb := bits.band(lm, 255)
+        mut lctr := bits.shr(ll_state + ll_size, lnb)
+        if lctr < lcnt:
+            lnb -= 1
+            lctr = bits.shr(ll_state + ll_size, lnb)
+        acc = bits.bor(acc, bits.shl(ll_state - bits.shl(lctr, lnb) + ll_size, nbits))
+        nbits = nbits + lnb
+        ll_state = ll_slots[bits.shr(lm, 24) + lctr - lcnt]
+
+        if nbits >= 32:
+            out.write_word(acc, 4)
+            acc = bits.shr(acc, 32)
+            nbits = nbits - 32
+
+        lw := bits.band(bits.shr(lc, 8), 255)
+        if lw > 0:
+            acc = bits.bor(acc, bits.shl(bits.shr(lc, 16), nbits))
+            nbits = nbits + lw
+        mw := bits.band(bits.shr(mc, 8), 255)
+        if mw > 0:
+            acc = bits.bor(acc, bits.shl(bits.shr(mc, 16), nbits))
+            nbits = nbits + mw
+        if nbits >= 32:
+            out.write_word(acc, 4)
+            acc = bits.shr(acc, 32)
+            nbits = nbits - 32
+        ow := bits.band(bits.shr(oc, 8), 255)
+        if ow > 0:
+            acc = bits.bor(acc, bits.shl(bits.shr(oc, 16), nbits))
+            nbits = nbits + ow
+            if nbits >= 32:
+                out.write_word(acc, 4)
+                acc = bits.shr(acc, 32)
+                nbits = nbits - 32
         i -= 1
-    p.push(ml_path.0, ml_plan.log)
-    p.push(of_path.0, of_plan.log)
-    p.push(ll_path.0, ll_plan.log)
-    p.finish()
-    return out.bytes()
+    acc = bits.bor(acc, bits.shl(ml_state, nbits))
+    nbits = nbits + ml_log
+    acc = bits.bor(acc, bits.shl(of_state, nbits))
+    nbits = nbits + of_log
+    acc = bits.bor(acc, bits.shl(ll_state, nbits))
+    nbits = nbits + ll_log
+    if nbits >= 32:
+        out.write_word(acc, 4)
+        acc = bits.shr(acc, 32)
+        nbits = nbits - 32
+    acc = bits.bor(acc, bits.shl(1, nbits))
+    out.write_word(acc, bits.shr(nbits + 8, 3))
+    return out.take_bytes()
 
 # emit one block for raw[start..end): rle when the chunk is one repeated
 # byte, a compressed block when the entropy tiers shrink it, stored raw
@@ -1014,34 +1298,35 @@ fn emit_block(raw: Bytes, start: Int, end: Int, last: Bool, window: Int, hash_sh
     mut ll_codes: List[Int] := []
     mut ml_codes: List[Int] := []
     mut of_codes: List[Int] := []
-    mut lit := bytes.buffer_with_capacity(end - start)
-    defer lit.free()
     # the finder codes offsets as it goes, so it needs the repeat history —
     # but only a working copy of it: a block that ends up raw or rle leaves
     # the decoder's history untouched, so this one is committed at the end
     # or thrown away
     mut work_reps := [reps[0], reps[1], reps[2]]
-    find_sequences(raw, start, end, window, hash_shift, head, work_reps, ll_codes, ml_codes, of_codes, lit)!
+    lit_bytes := find_block_sequences(raw, start, end, window, hash_shift, head, work_reps, ll_codes, ml_codes, of_codes)!
 
-    lit_section := literals_section(lit.bytes())!
-    mut seq_section := bytes.empty()
+    lit_section := literals_section(lit_bytes)!
     if ll_codes.len() == 0:
-        # a literals-only block: the sequence section is one zero count byte
-        mut zero := bytes.buffer()
-        zero.write_byte(0)
-        seq_section = zero.take_bytes()
+        body := lit_section.len() + 1
+        if body < end - start:
+            write_block_header(out, frame.BLOCK_COMPRESSED, body, last)
+            out.write(lit_section)!
+            out.write_byte(0)
+            reps[0] = work_reps[0]
+            reps[1] = work_reps[1]
+            reps[2] = work_reps[2]
+            return 0
     else:
-        seq_section = sequences_section(ll_codes, ml_codes, of_codes)!
-
-    body := lit_section.len() + seq_section.len()
-    if body < end - start:
-        write_block_header(out, frame.BLOCK_COMPRESSED, body, last)
-        out.write(lit_section)!
-        out.write(seq_section)!
-        reps[0] = work_reps[0]
-        reps[1] = work_reps[1]
-        reps[2] = work_reps[2]
-        return 0
+        seq_section := sequences_section(ll_codes, ml_codes, of_codes)!
+        body := lit_section.len() + seq_section.len()
+        if body < end - start:
+            write_block_header(out, frame.BLOCK_COMPRESSED, body, last)
+            out.write(lit_section)!
+            out.write(seq_section)!
+            reps[0] = work_reps[0]
+            reps[1] = work_reps[1]
+            reps[2] = work_reps[2]
+            return 0
     write_block_header(out, frame.BLOCK_RAW, end - start, last)
     out.write_range(raw, start, end - start)
     return 0
@@ -1064,8 +1349,8 @@ pub fn compress_checked(raw: Bytes) -> Bytes!:
     buckets := bits.shl(1, hash_bits_for(raw.len()))
     hash_shift := 32 - hash_bits_for(raw.len())
     mut head: List[Int] := []
-    for z in 0..buckets:
-        head.push(0)
+    while head.len() < buckets:
+        head.extend(ZEROS_1024)
     # the repeat-offset history starts where every decoder starts it
     mut reps := [1, 4, 8]
 

@@ -86,7 +86,7 @@ counts outside 0 to 63. The `wrapping_*` methods opt out
 ## Why you might want it
 
 **The whole stack is readable.** The standard library is 137 modules
-and 59,700 lines of Pith (excluding comments, blank lines, and colocated
+and 61,500 lines of Pith (excluding comments, blank lines, and colocated
 tests): the TLS implementation, HTTP/1.1 and HTTP/2,
 WebSockets, gRPC, the database wire protocols, JSON, TOML, YAML, XML,
 OAuth 2.0 / OIDC, compression, hashing and a linear-time regex engine. When the language
@@ -289,7 +289,8 @@ make self-host
 ```
 
 `pith new` scaffolds a library package with a `pith.toml`, a `Makefile`,
-a test and an `AGENTS.md`. `make self-host` builds the self-hosted
+a test, and an `AGENTS.md` written as a self-contained language, stdlib,
+and workflow guide for coding agents. `make self-host` builds the self-hosted
 compiler (`check`, `fmt`, `lint`, `doc`, `lsp`, `new`, `package`):
 
 ```

@@ -390,7 +390,9 @@ both bind. In MB/s:
 
 These are medians of three rounds, each running the three arms in turn,
 pinned to one core. Output size as a share of libzstd level 3: Pith 106-119%,
-ruzstd 131-146%.
+ruzstd 131-146%. On `main`, the runtime's `libzstd` decompression wrapper now
+uses `Decoder::with_buffer`, checks `get_frame_content_size` upfront, and
+bounds `window_log_max` based on `max_out`.
 
 ### gRPC
 
@@ -748,22 +750,23 @@ plain forwarding, an ES256 bearer token checked at the edge, and a backend
 killed partway through a run. The full 3-arm tables, the changes behind them
 and what they cost are in [examples/gateway/README.md](../examples/gateway/README.md).
 
-The 2026-12-01 sweep (`8be8cae5`, the setup above, three rotated 8-second
-trials per row) measured these for plain forwarding:
+The 2026-12-04 sweep (the setup above, after #1550 and the readability
+refactor, three rotated 8-second trials per row) measured these for plain
+forwarding:
 
 | conns | pith req/s | go req/s | rust req/s | pith p99 | go p99 | rust p99 | pith / go / rust peak rss |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 64 | 624k | 296k | 551k | 191 µs | 910 µs | 704 µs | 14 / 28 / 15 MB |
-| 256 | 680k | 410k | 802k | 809 µs | 4.34 ms | 550 µs | 20 / 45 / 25 MB |
-| 1024 | 641k | 357k | 964k | 3.01 ms | 20.6 ms | 2.37 ms | 37 / 103 / 64 MB |
+| 64 | 611k | 291k | 577k | 0.20 ms | 1.00 ms | 0.29 ms | 10.7 / 30.0 / 12.8 MB |
+| 256 | 657k | 410k | 799k | 0.65 ms | 4.35 ms | 0.53 ms | 17.5 / 45.0 / 24.4 MB |
+| 1024 | 607k | 359k | 950k | 2.98 ms | 20.5 ms | 2.08 ms | 41.6 / 102 / 67.2 MB |
 
-With an ES256 token checked at the edge, Pith handles 2.15x Go's rate at 64
-connections (199k vs 92k, Rust 236k) and 1.25-1.27x Go at 256 and 1024
-(201k vs 160k and 193k vs 151k; Rust 248k and 252k), with lower p99 than both
-Go and Rust at 64 and 1024 connections (0.61 and 8.34 ms vs Go 3.27 and 20.7 ms,
-Rust 0.66 and 9.98 ms). With a backend killed a third of the way through, none
+With an ES256 token checked at the edge, Pith handles 2.05x Go's rate at 64
+connections (195k vs 95k, Rust 235k) and 1.22-1.25x Go at 256 and 1024
+(195k vs 160k and 188k vs 151k; Rust 246k and 251k), with lower p99 than both
+Go and Rust at 64 and 1024 connections (0.61 and 8.71 ms vs Go 3.21 and 19.6 ms,
+Rust 0.71 and 10.8 ms). With a backend killed a third of the way through, none
 of the three failed a request, and Pith kept 1024-connection failover p99 at
-3.13 ms vs 20.4 ms (Go) and 20.3 ms (Rust) at 40 MB vs 104 MB / 90 MB RSS.
+3.29 ms vs 20.4 ms (Go) and 24.6 ms (Rust) at 44.7 MB vs 104 MB / 91.3 MB RSS.
 
 ## Catalog service benchmark
 

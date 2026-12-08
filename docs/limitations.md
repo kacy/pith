@@ -10,10 +10,11 @@ out of date, and a fix to it is welcome.
 - **A variant pattern must be qualified**. Write `Color.Red`, not `Red`, or
   `colors.Color.Red` for an enum another module declares. A bare
   name in a pattern is a binding that matches every value, so one that names a
-  variant of the matched enum is rejected (E228). `==` on enums
-  with payloads compares tags and then payloads, strings by content and nested
-  enums recursively, but a struct payload compares by identity:
-  `Box.Holds(P(1)) == Box.Holds(P(1))` is false.
+  variant of the matched enum is rejected (E228). `==` and `!=` on enums
+  with payloads compare tags and then payloads structurally, comparing `String`,
+  `Bytes`, `Float`, nested and generic enums, optionals, tuples, results,
+  lists, sets, and maps by content; only structs (and interface values) compare
+  by identity: `Box.Holds(P(1)) == Box.Holds(P(1))` is false.
 - **`==` is refused on lists, maps and sets**. It would compare the
   handles, so the checker reports E217 instead. Use `lists_equal` or
   `sets_equal` from `std.collections`, or compare a map's length and look up
@@ -42,6 +43,10 @@ out of date, and a fix to it is welcome.
   - Ordering operators: `o < 5` on an `Int?` is E217. `==` and `!=` do widen;
     `o == 5` is true only when `o` holds `5`.
   - A set element or a map key. See the next entry.
+- **`Optional` (`T?`) and `Result` (`T!`) never silently auto-unwrap**. Calling
+  an inner type's method directly on an `Optional` or `Result` without
+  unwrapping is rejected with E209, and indexing one directly is rejected with
+  E217. Unwrap first with `if let`, `match`, `!`, or `unwrap_or`.
 - **Set elements and map keys must be ints, strings or bytes**. `Set[T]` and
   `Map[K, V]` hash those three kinds only, and any other element or key type
   (an optional, `Float`, `Bool`, a struct, an enum, a tuple, a container, a
@@ -117,7 +122,8 @@ out of date, and a fix to it is welcome.
   wrong for some type its bound admits is reported only when a caller reaches
   that type. `pith check` names the specialization (`... in bad[String]`).
 - **Destructor limits**. The cycle collector does not collect a garbage cycle
-  that runs through a `Drop` struct, so that cycle leaks. See docs/ownership.md.
+  that runs through or transitively reaches a `Drop` struct, so that cycle
+  leaks. See docs/ownership.md.
 
 ## Standard library
 
@@ -135,10 +141,12 @@ out of date, and a fix to it is welcome.
   and a dropped `std.db` transaction is rolled back by closing its connection.
   A dropped stream that is still open queues its reset only when the
   connection's send queue has room. Call `close()` where the peer must see a
-  clean end. A few types still close by hand: `http2.Client` and
+  clean end. `concurrent.Group` also implements `Drop` to stop its
+  parent-context watcher task, though callers still call `wait()` or `cancel()`
+  for its spawned tasks. A few types still close by hand: `http2.Client` and
   `term.session.Terminal` (whose own tasks keep them alive), `TcpStream` (a
   view over a socket another value owns), parser scopes
-  (`open_scope`/`close_scope`), and `concurrent.Ticker`/`Group`/`CancelToken`.
+  (`open_scope`/`close_scope`), and `concurrent.Ticker`/`CancelToken`.
   `pith lint` flags a local of a type without a destructor that is never closed
   (E307). docs/destructors_roadmap.md tracks the rest.
 - **Testing has no benchmarks**. `pith test` runs `test` blocks with
@@ -241,11 +249,12 @@ out of date, and a fix to it is welcome.
   no reactor yet (`PITH_GREEN=1` opts in there, but a green task waiting on a
   socket blocks its whole worker).
 - **A call with no yield point holds its worker**. Sockets, DNS, file reads
-  and writes, child processes and sleeps all park the task. The cheap
-  filesystem calls (`exists`, `size`, `rename`, `mkdir`, removing one file) run
-  on the worker, so on a slow network mount they hold every task on it until
-  they return. A file call from inside a task pays a thread handoff that a call
-  from `main` does not.
+  and writes, child processes, sleeps, Argon2id password hashing, and OS CA
+  bundle loading all park the task (Argon2id and OS CA loading are offloaded
+  to `CRYPTO_POOL`). The cheap filesystem calls (`exists`, `size`, `rename`,
+  `mkdir`, removing one file) run on the worker, so on a slow network mount
+  they hold every task on it until they return. A file call from inside a task
+  pays a thread handoff that a call from `main` does not.
 - **A green task's stack does not grow**. It is 1 MiB unless
   `PITH_GREEN_STACK_KB` sets another size, and recursion that needs more
   stops the process with a stack overflow report.

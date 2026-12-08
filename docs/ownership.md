@@ -76,8 +76,12 @@ Variables:
   `return ch` and `x := ch` retain as they always did.
 - A list loop owns its variable the same way when the body could drop
   an element: when it writes a field, an element or a global, calls a
-  container method that evicts an element, or calls code not proven to
-  avoid all of those (`ir_subtree_keeps_storage`). Without the count,
+  container method that evicts an element, constructs, binds, matches,
+  unwraps, or drops a value whose type can transitively invoke a user
+  `Drop.drop()` (`ir_tid_may_drop`, including interfaces, closures, and type
+  parameters whenever any `Drop` type exists, since re-entrant `Drop` can
+  mutate or evict storage), or calls code not proven to avoid all of those
+  (`ir_subtree_keeps_storage`). Without the count,
   `for s in xs: xs.clear()` freed `s` while the body still read it. Such
   a loop also stops at the list's current length, so an element the body
   removed is never read from an emptied slot, while the length taken at
@@ -86,9 +90,11 @@ Variables:
 - A catch-all arm (`x => ...`) and the names in a tuple pattern are views
   of the match subject and take no count of their own. When the subject is
   borrowed and an arm could drop it, the match pins the subject in a hidden
-  local for its length (`ir_match_pin_kind`). An arm can drop it when it
-  writes a field, an element or a global, calls code not proven to keep
-  storage, or rebinds the local the subject was read from. The merge
+  local for its length (`ir_match_pin_kind`). An arm can drop it when
+  `ir_subtree_keeps_storage` returns `false` (it writes a field, an element
+  or a global, touches a value whose type may transitively invoke a user
+  `Drop.drop()`, or calls code not proven to keep storage), or when it
+  rebinds the local the subject was read from. The merge
   releases the pin. A return leaves it to the exit cleanup, and a break or
   a continue leaves it to the next pass through the match. Without the pin,
   `match h.c: x => h.c = other` freed `x` while the arm still read it. A
@@ -120,10 +126,11 @@ Call arguments:
   borrow alone left the owner's count as the only one, and a callee that
   overwrote the field, evicted the element or reassigned the global freed
   its own parameter. A builtin, or a function recorded by
-  `ir_record_storage_keepers` as writing no field, element or global,
-  cannot do that, so its arguments are not pinned. A local, a parameter or
-  a global that is not `mut` is never pinned, since nothing outside the
-  calling frame can rebind it.
+  `ir_record_storage_keepers` as writing no field, element or global and
+  touching no value whose type may transitively invoke a user `Drop.drop()`
+  (`ir_subtree_keeps_storage`), cannot do that, so its arguments are not
+  pinned. A local, a parameter or a global that is not `mut` is never pinned,
+  since nothing outside the calling frame can rebind it.
 - An unlock, a `done`, a semaphore release or an `AtomicInt` store or
   `compare_set` lets another task take a lock the caller held and replace
   what the caller read under it, so a callee that makes one is not a
@@ -209,12 +216,14 @@ Call arguments:
   integers, which is a map that owns no counts at all, and the runtime
   exits loudly if it is ever handed a counted one.
 - A channel send is a store into a counted container, so a borrowed value
-  sent takes a count there (`ir_channel_send_needs_retain`). Whoever
-  receives the value consumes that count (the receive hands its optional
-  shell a destructor for the payload). Otherwise the channel's own free
-  consumes it: the free drains whatever was never received and releases
-  each value by the payload tag the constructor recorded. An owned value
-  transfers.
+  sent takes a count there (`ir_channel_send_needs_retain`), and an owned
+  value transfers. `pith_channel_send` and `pith_channel_try_send` consume
+  that transferred or retained count only on success (`1`): whoever receives
+  the value consumes the count (the receive hands its optional shell a
+  destructor for the payload), or the channel's own free drains whatever was
+  never received and releases each value by the payload tag the constructor
+  recorded. When send returns `0` (a full or closed channel), the call site
+  (and a failed `select` send probe) releases that count instead.
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.
   `m.get_default(k, d)` returns `d` unchanged when the key is missing and
@@ -286,11 +295,14 @@ Lambdas and function values:
   a copy of the list, which counts every element, and pins the function.
   Without the copy, `o.items.map(f)` where `f` replaces `o.items` freed the
   list in the middle of the walk.
-- A list nothing else holds (`xs.map(f)` as the receiver of `.filter(g)`,
-  a literal, a call result) can't be dropped by anyone, so it is walked as
-  it is and released once the walk is done. It used to be walked and never
-  released, so every chained `map`, `filter` and `reduce` leaked its
-  receiver.
+- An owned receiver (a list literal, `xs.map(f)` as the receiver of
+  `.filter(g)`, or a call result like `get_list()`) is released once the walk
+  is done; it used to be walked and never released, so every chained `map`,
+  `filter` and `reduce` leaked its receiver. When the callback may drop
+  storage, only a list literal (`[...]`) is walked in place: any other
+  receiver (including a call result like `xs.map(f)` or `get_list()`, which
+  may return a retained handle to a shared global or field) walks a
+  `list_slice_copy` and releases the original owned receiver.
 - A reduce's accumulator holds one count of its value. A borrowed initial
   value takes one before the walk, and each step releases the value it
   handed the function once the function has returned the next one, so the
@@ -499,14 +511,19 @@ gaps are all bounded leaks rather than dangling pointers:
   suspects accumulate (`PITH_CYCLE_GC_THRESHOLD`, default 4096), or on
   demand from `std.concurrent.gc_collect()`, which waits for the attempt
   and reports whether it ran. `std.concurrent.gc_stats()` prints the
-  collector's counters. Some shapes stay uncollectable even with the
-  flag on and degrade to the leak they always were: a cycle through a
-  channel's buffer (a channel holds raw handles, not counted edges), a
-  cycle through a task handle, and a cycle through a container that
-  never learned its element kind. None of those edges are visible to
-  the collector's tracers. With the flag off (the default), the only
-  cost is one predicted branch per release, and cycles behave exactly
-  as this section always described: they leak, bounded, never dangling.
+  collector's counters. `Channel[T]` holds counted edges by `payload_tag`
+  (including detached unbuffered values), buffers itself as a suspect
+  (`CYCLE_KIND_CHANNEL`) on non-zero release, and traces buffered payloads
+  alongside `List[Channel]`, `Map[K, Channel]`, and closure captures. Some
+  shapes stay uncollectable even with the flag on and degrade to the leak
+  they always were: a cycle whose only edge to a `Channel` lives in a
+  compiler-generated struct, enum, tuple, or optional tracer (those tracers
+  do not yet emit channel visits), a cycle through a task handle, a cycle
+  through an untagged container that never learned its element kind, and any
+  cycle running through or transitively reaching a `Drop` struct. With the
+  flag off (the default), the only cost is one predicted branch per release,
+  and cycles behave exactly as this section always described: they leak,
+  bounded, never dangling.
 
   The flag stays off by default on measured grounds (2026-08-16, five
   interleaved trials per bench, flag off vs on with the same binaries).
@@ -776,16 +793,17 @@ first, then releases the RC fields exactly as it always did. Every
 field is still live while `drop` runs, so it can read them. The same body
 runs when a value dies inside a container, an optional, a struct field or
 a closure environment, because the destructor pointer sits in the object's
-header rather than on any binding. The cycle collector does not run it
-for a member of a garbage cycle. It frees every member of a cycle in one
-pass, and a `drop` that ran inside that pass could reach another member
-through a strong field and keep it past the free. So a garbage cycle that
-runs through a `Drop` struct is left alone and leaks, along with
-everything that struct reaches. A `Drop` struct the collector reaches
-only through a cycle member's field, outside any cycle, dies by an
-ordinary release when that member is freed, and its `drop` runs then. A
-weak reference read during that pass answers none for a cycle member,
-the same as for a value whose `drop` is running.
+header rather than on any binding. The cycle collector does not run it during
+a collection pass. It frees every member of a cycle in one stop-the-world
+pass, and a `drop` running inside that pass could reach another member through
+a strong field and keep it past the free, or run arbitrary code while the
+world is stopped. `keep_user_drops` builds reverse edges among white nodes and
+blackens every white `Drop` struct, every white ancestor that can transitively
+reach one, and everything reachable from them. A `Drop` struct outside a cycle
+reached by a cycle member is not freed during stop-the-world: the entire cycle
+reaching it is blackened and leaks instead, along with everything reachable
+from it. A weak reference read during that pass answers none for a collected
+cycle member, the same as for a value whose `drop` is running.
 
 There are two rules for a `drop` body. First, `self` must not escape it,
 since the value is freed the moment `drop` returns, and the checker
@@ -824,8 +842,9 @@ from `std.bytes`, so no copy or made-up number can reach the memory (E251).
 
 The io readers, writers and buffers, files, processes, byte buffers and
 byte arrays, ECDH key pairs, TLS configs, connections and listeners, HTTP,
-HTTP/2 and Unix connections and streams, WebSocket sessions, and database
-handles implement `Drop`. What each io type releases is listed in
+HTTP/2 and Unix connections and streams, WebSocket sessions, database
+handles, and `std.concurrent.Group` (which stops its parent-context watcher
+task on drop) implement `Drop`. What each io type releases is listed in
 docs/io_foundation.md, and the full set across std is in
 docs/destructors_roadmap.md ("stage 2").
 
@@ -1044,11 +1063,15 @@ struct Router:
 The router in std.web, a request's header and query maps, a metrics series'
 labels and an HTTP/2 pool's connection list are frozen. In a program that
 spawns tasks, the value is followed past the field too: changing it through
-a local it was copied into, a parameter it was passed as, or a value that
-holds it is refused (E275), and so is storing it into a value a caller
-handed in. A frozen field may hold a module global's buffer, or another
-frozen field's, since no name may change either. `frozen` is a keyword only
-before a field name, so a variable named `frozen` still works.
+a local it was copied into, a parameter it was passed as, a value that holds
+it, or an in-place builtin such as `sha256_blocks` or `sha512_blocks` is
+refused (E275), and so is storing it into a value a caller handed in or
+laundering it through a higher-order builtin such as `map` or `or_else`
+(E275). Initializing a `frozen` field from a local buffer and then handing it
+to `spawn` or `ch.send` while the local stays reachable is rejected as well
+(E248). A frozen field may hold a module global's buffer, or another frozen
+field's, since no name may change either. `frozen` is a keyword only before a
+field name, so a variable named `frozen` still works.
 
 ## Finding a use after free
 

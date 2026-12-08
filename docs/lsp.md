@@ -87,12 +87,17 @@ what `pith check` reports.
 
 ## How it works
 
-One loop on the main task reads stdin with a timeout, feeds a frame
-reader (`std.lsp.transport`), and handles each message synchronously,
-writing every response frame immediately. There are no spawned tasks in
-v1: a single task cannot starve itself, and green tasks waiting on fd 0
-hit a Linux `epoll` limitation when stdin is a regular file. Edits do not
-touch disk. Document text is routed to the compiler through the
+One loop on the main task reads stdin with a timeout, feeds a `FrameReader`
+(`std.lsp.transport`), and handles each message synchronously, writing every
+response frame immediately. `FrameReader` queues incoming chunks in O(1),
+caps header blocks at 16 KiB and total buffered bytes at `16 KiB + 64 MiB`,
+rejects duplicate `Content-Length` headers, and releases its buffered bytes
+if the stream poisons. On the JSON-RPC layer (`std.lsp.protocol`),
+`Message.has_int_id` and the `response_for`, `error_for`, and `*_body_opt`
+helpers preserve negative integer JSON-RPC IDs (including `-1`). There are no
+spawned tasks in v1: a single task cannot starve itself, and green tasks
+waiting on fd 0 hit a Linux `epoll` limitation when stdin is a regular file.
+Edits do not touch disk. Document text is routed to the compiler through the
 driver's source overlays, so unsaved buffers are checked as they are.
 
 When a document changes, the server marks it dirty and shortens its
@@ -246,7 +251,8 @@ What the split says:
 On the worst-case file a further cost sits outside these phases
 entirely: full-document sync ships the whole 500 KB buffer in every
 didChange, and decoding that frame and copying the text into the
-overlay takes 500-1400 ms before any phase above starts. At that size
+overlay takes 500-1400 ms before any phase above starts (even with
+`FrameReader` queuing incoming chunks in O(1)). At that size
 the protocol costs more than the front end does.
 
 ### The syntax fast lane

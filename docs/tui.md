@@ -72,7 +72,10 @@ type explicitly, since the parameter cannot be inferred from nothing.
 
 This runtime is single-tasked: command work runs between frames and timers
 fire from the event loop, so a `perform` closure that blocks holds the
-next frame back exactly as long as it runs. Keep them quick.
+next frame back exactly as long as it runs. Keep them quick. Idle polling
+uses `Event?` (`none` on timeout) rather than an `Event.FocusIn` sentinel, so
+genuine `Event.FocusIn` events reach `App.on_event` when focus reporting is
+enabled.
 
 ### Testing an application
 

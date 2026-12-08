@@ -43,8 +43,9 @@ this parser implements the part configuration actually uses:
 - Plain scalars, resolved against the YAML 1.2 core schema. `null`, `~`
   and an empty value are null. `true` and `false`, along with their
   `True` and `TRUE` spellings, are booleans. Integers can be decimal,
-  `0x` or `0o`. Floats are decimal with an optional exponent. Anything
-  else is a string.
+  `0x` or `0o`. Floats follow the strict YAML 1.2 decimal float grammar
+  with an optional exponent, so malformed forms such as `1e`, `3e-`,
+  `1e3.4`, `e5`, and `.e5` stay strings. Anything else is a string.
 - Single-quoted scalars, where `''` is a literal quote and a backslash
   is just a backslash.
 - Double-quoted scalars, with the `\n`, `\t`, `\r`, `\0`, `\a`, `\b`,
@@ -57,8 +58,10 @@ this parser implements the part configuration actually uses:
 - Block scalars, literal `|` and folded `>`, with the strip (`-`) and
   keep (`+`) chomping indicators. Clipping is the default.
 - Multiple documents separated by `---`, with `...` as an optional end
-  marker. `parse` returns the first document; `parse_all` returns a
-  sequence node holding one root per document.
+  marker. Unseparated trailing content after a document fails to parse.
+  `parse` returns the first document; `parse_all` (and `parse_documents`)
+  returns every document while enforcing `MAX_NODES` across the stream and
+  `MAX_COLLECTION_ENTRIES` (65,536 documents).
 - A document that is a single scalar, or that is empty, which is null.
 
 ### About `yes` and `no`
@@ -99,8 +102,8 @@ constant you can read for yourself:
 | --- | --- | --- |
 | `MAX_DOCUMENT_BYTES` | 4 MiB | An oversized document, refused before any parsing happens. This is the same ceiling `std.net.grpc` puts on a message. |
 | `MAX_NESTING_DEPTH` | 64 | A file of nothing but indentation or brackets. Indentation drives recursion here, and a stack overflow is a `SIGSEGV` that no error handler can catch, so the parser has to stop short of one rather than recover from it. |
-| `MAX_NODES` | 262144 | A document under the size cap that still asks for an enormous number of tiny nodes. |
-| `MAX_COLLECTION_ENTRIES` | 65536 | One mapping or sequence growing without bound. |
+| `MAX_NODES` | 262144 | A document or multi-document stream (`parse_documents`) under the size cap that still asks for an enormous number of tiny nodes. |
+| `MAX_COLLECTION_ENTRIES` | 65536 | One mapping, one sequence, or a `parse_documents` stream growing past 65,536 entries or documents. |
 | `MAX_SCALAR_BYTES` | 1 MiB | One scalar, including a folded block scalar's body. |
 | `MAX_KEY_BYTES` | 4096 | A document that is one enormous key. |
 
@@ -123,7 +126,9 @@ yaml.has(root, "port")
 ```
 
 `require_string`, `require_int` and `require_bool` are the same lookups
-with a `YamlDecodeError` instead of a fallback.
+with a `YamlDecodeError` instead of a fallback. On duplicate mapping keys,
+lookups (`get_*`, `require_*`, and `decode[T]`) use last-wins semantics
+(matching `scan_scalars`), while `keys(root)` keeps document order.
 
 Sequence elements have no key to look them up by, so read them straight
 off the handle:

@@ -473,10 +473,11 @@ What it serves:
 - Only Markdown. A page is found by adding `.md` or `/index.md` to the path,
   so a request cannot name any other file.
 - Nothing outside the directory. A `..` segment is redirected to the clean
-  path before the route runs, as it is for static files. A segment that still
-  starts with `.`, such as a `..` behind an encoded slash or a hidden file,
-  gets 404, and a NUL byte gets 400. Symbolic links are followed, as they are
-  for static files.
+  path before the route runs, as it is for static files. Any percent-encoded
+  path separator (`%2F`/`%2f` or `%5C`/`%5c`) or segment starting with `.`
+  (such as a hidden file) gets 404, and a NUL byte gets 400. Symbolic links are
+  checked with `realpath` and followed only when they resolve inside `dir`;
+  symlinks resolving outside `dir` get 404.
 - At most `pages.MAX_PAGE_BYTES`, 1 MiB, of Markdown. A larger file, front
   matter that does not parse, or a layout that fails to render gets 500, and
   the reason goes to the log.
@@ -491,7 +492,10 @@ Served this way on the development machine, this file (10 KB) takes about
 0.27 ms a request and `docs/web.md` (55 KB) about 1.4 ms.
 
 `std.toml` does not parse dates yet, so TOML front matter with a bare date
-fails to parse. Quote the date or use YAML.
+fails to parse; quote the date or use YAML. It supports TOML v1.0 basic-string
+and quoted-key unescaping, rejects raw CR/LF, `\`+newline escapes in basic
+strings, and line smuggling, and reclaims allocated pool nodes automatically
+when `parse` fails.
 
 ## A docs site in twenty-five lines
 
@@ -630,8 +634,11 @@ These bounds make that hold:
 - Parentheses nest at most 32 deep in a link destination, as in cmark, which
   bounds how far a failed destination scan can reach.
 - A footnote definition counts toward `MAX_NESTING` the way a block quote
-  does, and a footnote label is at most 999 bytes, as a link label is, so a
-  run of nested `[^` brackets cannot make each `]` scan the whole run.
+  does, and `MAX_LABEL_BYTES` (999 bytes) is enforced on both footnote
+  references and footnote definitions, as on link labels, so a run of nested
+  `[^` brackets cannot make each `]` scan the whole run. Footnote labels also
+  reject all ASCII control and whitespace bytes `<= 0x20` (including `\v` and
+  `\f`).
 - An extended autolink's domain is rejected for an underscore in its last
   two segments only when it has ten segments or fewer, the cap cmark-gfm
   added so that a run of failing candidates stays linear.

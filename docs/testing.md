@@ -345,9 +345,12 @@ position (before or after the file, or with no file inside a package directory),
 so `self-host/pith_main test <file> --tag fast --json` and
 `self-host/pith_main test --tag fast --json <file>` select the same tests as
 the native binary does. The self-hosted compiler spawns the backend without a
-shell, so a value carrying a space cannot travel as an argument and is refused
-by name; the environment variables above are the way to pass one through that
-entry point.
+shell, refusing empty arguments, all ASCII control and whitespace bytes
+(`<= 32` and `127`), and Unicode `White_Space` characters by name; the
+environment variables above are the way to pass values containing whitespace
+through that entry point. `pith_main` also no longer searches
+`./target/release/pith` relative to the current working directory, and it
+enforces `PITH_FROZEN=1` and `PITH_OFFLINE=1` on `test`.
 
 ## std.testing
 
@@ -477,11 +480,15 @@ silently swallowing the rest of the file.
 
 Prefer `runtime_fatal!` over `panic!` for a condition the runtime cannot
 recover from. A panic on a runtime thread does not reliably stop the process:
-`run_task` catches every panic a green task raises, so a panic anywhere the
-spawn path reaches kills the task with `join.done` never set and hangs its
-awaiters forever, and a panic inside a `Once` poisons it for every later caller.
-`runtime_fatal!` prints a `pith runtime error:` line and exits, which is one
-diagnosable death instead of a silent wedge.
+`run_task` catches panics around task execution and coroutine/fallback teardown
+with `catch_unwind` and runs `finish_task(id, 0)`, so `J_DONE` is published and
+awaiters unblock with `0` (`os_thread_spawn_with` similarly wraps the task body
+and TLS teardown in `catch_unwind` and publishes `done`). That avoids hanging
+awaiters, but a caught task panic silently turns a fatal invariant violation
+into a `0` return, while a panic inside a `Once` poisons it for every later
+caller or kills a non-task thread without a clean exit. `runtime_fatal!` prints
+a `pith runtime error:` line and exits immediately, which is one diagnosable
+death instead of a silent `0` return or a poisoned primitive.
 
 ## The leak growth gate
 

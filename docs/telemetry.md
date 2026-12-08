@@ -62,10 +62,11 @@ latency.observe(0.234)
 `labels(["k1", "v1", "k2", "v2"])` takes a flat key/value list and returns an
 instrument bound to that label set. Each distinct set accumulates on its own, so
 the two `orders_total` lines above are separate series that render under one
-`# TYPE` line. `buckets([...])` sets a histogram's boundaries (choose them before
-the first observation; the default is a 1..5000 ladder) and hands back the
-instrument to record into, since the boundaries decide how many bucket cells
-the series has. `describe(help, unit)` attaches a `# HELP` line and feeds the
+`# TYPE` line. `.buckets([...])` sets a histogram's boundaries (choose them
+before the first observation; the default is a 1..5000 ladder), bumps
+`registry_epoch` so cached snapshot views update immediately, and hands back
+the instrument to record into, since the boundaries decide how many bucket
+cells the series has. `describe(help, unit)` attaches a `# HELP` line and feeds the
 OTLP description and unit. Whole-number values still render cleanly: a count
 reads `5`, not `5.0`.
 
@@ -273,7 +274,8 @@ The exporter batches in the background: it drains finished spans on the span
 interval, POSTs a metric snapshot on the metric interval, and does one final
 flush on `shutdown()`. It retries transient failures (a timeout, a dropped
 connection, `429`, or any `5xx`) with exponential backoff, honoring a
-`Retry-After` header; a permanent `4xx` is dropped without retry. Spans that
+`Retry-After` header clamped to `0..=60` seconds (`0..=60000 ms`); a permanent
+`4xx` is dropped without retry. Spans that
 finish faster than the collector drains them are capped, so a burst can't grow
 the buffer without bound.
 
@@ -333,6 +335,8 @@ Calling `obs.shutdown()` by hand does the same thing for a program with no
 server: it stops the exporter and waits (up to 5 seconds) for the final export
 instead of guessing at how long it takes.
 
+In `std.shutdown`, `shutdown.leave()` clamps `inflight_count` at `0`, and
+`await_signal()` ignores signals other than `SIGTERM`, `SIGINT`, and `SIGHUP`.
 See [docs/signals.md](signals.md) for the drain itself.
 
 ## What isn't here yet
@@ -341,7 +345,9 @@ See [docs/signals.md](signals.md) for the drain itself.
   the active span. It has no dependency on `std.trace`, so a record emitted
   inside a `trace.start()` span carries no trace or span ID of its own. To
   correlate logs with traces, pass the IDs into the logger yourself with
-  `logger.trace_context(trace_id, span_id)`.
+  `logger.trace_context(trace_id, span_id)`. In `std.log`, console field keys
+  containing whitespace, control characters, or `=` are quoted and escaped,
+  and non-finite floats serialize as `null` in JSON output.
 - **gRPC without TLS**: the OTLP/gRPC transport requires TLS. The gRPC client
   can speak cleartext h2c (`grpc.dial_h2c`), but the exporter does not use it,
   so a bare local collector on `:4317` is unreachable. Use `http/protobuf` or an

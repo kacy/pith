@@ -17,7 +17,9 @@ for file in files:
 ```
 
 By default it skips hidden entries and common build folders like `.git`,
-`.pith-build`, `target`, `zig-cache`, `zig-out`, and `.zig-cache`.
+`.pith-build`, `target`, `zig-cache`, `zig-out`, and `.zig-cache`, and caps
+recursive directory traversal at `MAX_WALK_DEPTH = 128` (matching
+`std.fs.walk`).
 
 Use `find_matches` when you need to know which pattern matched a file, and
 `find_excluding` when a tool has include and exclude patterns.
@@ -117,13 +119,17 @@ if m.kind == "request":
     reply := protocol.response_body(m.id, m.id_text, m.id_is_text, result)
 ```
 
-The reader tolerates what editors actually send (case-insensitive header
-names, extra headers like Content-Type, bare `\n` line endings) and
-poisons itself with a message from `error()` when a header block is
-malformed or declares a body over 64 MiB, so a corrupt length cannot
-balloon memory. `parse_message` classifies bodies as request,
-notification, response, or invalid with a reason, and the `*_body`
-builders produce the matching outgoing envelopes.
+The reader queues incoming chunks in O(1), tolerates what editors actually send
+(case-insensitive header names, extra headers like Content-Type, bare `\n` line
+endings), and poisons itself with a message from `error()` (releasing its
+buffered bytes immediately) when a header block exceeds 16 KiB, repeats
+`Content-Length`, is malformed, declares a body over 64 MiB, or pushes total
+buffered data past `16 KiB + 64 MiB`, so a corrupt length cannot balloon
+memory. `parse_message` classifies bodies as request, notification, response,
+or invalid with a reason, setting `Message.has_int_id` so integer IDs are
+distinguished from absent IDs even when negative (including `-1`). Use
+`response_for`, `error_for`, and the `*_body_opt` builders (alongside the
+`*_body` builders) to preserve negative integer IDs in outgoing envelopes.
 
 ## Pith source: lexing and highlighting
 

@@ -16,6 +16,12 @@ pith check
 pith test
 ```
 
+`pith new` creates `pith.toml`, `lib.pith` (with a starter test), `Makefile`,
+`README.md`, `.gitignore`, and `AGENTS.md`. The generated `AGENTS.md` is a
+zero-prior-knowledge guide for coding agents covering the build/check/test
+loop, language rules, the standard library map, and `pith doc` / `pith package`
+discovery.
+
 Inside any directory containing `pith.toml`, `pith check`, `pith build`,
 `pith run`, and `pith test` default to the package's `root` file (`lib.pith`
 unless set otherwise) when no source file argument is given.
@@ -209,13 +215,20 @@ Two compiler rules make multi-package graphs safe:
 
 - **`--frozen`** (or `PITH_FROZEN=1`): verifies that `pith.toml` and `pith.lock`
   agree and that every locked package matches its `sha256-...` dirhash on disk.
-  Never rewrites `pith.lock` (refused on `remove`, `update`, and
-  `install --refresh`). Enforced on `pith package <cmd>` (and via
-  `PITH_FROZEN=1` on top-level `pith check`). Use this in CI.
+  Before fetching or vendoring, it also rejects orphan lockfile entries,
+  non-40/64-character hex Git revisions, selector/ref/version drift, and forged
+  transitive edges under local `path` dependencies. Never rewrites `pith.lock`
+  (refused on `remove`, `update`, and `install --refresh`). Enforced on
+  `pith package <cmd>`, on top-level `check`, `lint`, and `doc` via both `pith`
+  and `pith_main`, and on top-level `build`, `run`, and `test` via `pith_main`
+  (native `pith` invokes `ir_driver` directly for top-level `build`/`run`/`test`,
+  so CI using native `pith` should run `pith package build/run/test --frozen --offline`).
 - **`--offline`** (or `PITH_OFFLINE=1`): forbids all network and Git remote
   operations, resolving strictly from `.pith/vendor/` and the local cache.
-  Enforced on `pith package <cmd>` (and via `PITH_OFFLINE=1` on top-level
-  `pith check`).
+  Enforced with the same scope as `PITH_FROZEN=1`: `pith package <cmd>`,
+  top-level `check`, `lint`, and `doc` via both `pith` and `pith_main`, and
+  top-level `build`, `run`, and `test` via `pith_main` (use
+  `pith package build/run/test --frozen --offline` with native `pith`).
 - **`pith package vendor`**: atomically copies every locked package into
   `.pith/vendor/` (verifying hashes). When `.pith/vendor/<id>` exists, the
   compiler prefers it over both the global cache and live local paths, enabling
@@ -239,22 +252,31 @@ pith package test --frozen --offline
   `pith.toml` (and `[overrides]`) can reference local host paths.
 - **Hardened archive extraction**: The pure-Pith tar/gzip extractor enforces
   download (64 MiB), decompressed output (128 MiB), and file count (10,000)
-  caps, validates headers, path cleanliness (no control characters, no `//`),
-  and case-insensitive file/directory collision rules in a pre-pass before
-  writing to disk. It supports POSIX ustar prefixes, PAX headers (`path=` and
-  `size=`), and GNU long names, and rejects symlinks, hardlinks, device nodes,
-  absolute paths, and `..` traversal.
+  caps, skips `.git`, `.pith`, `.pith-build`, `target`, and `zig-out` entries,
+  validates headers, path cleanliness (no control characters, no `//`), and
+  case-insensitive file/directory collision rules in a pre-pass before writing
+  to disk. It supports POSIX ustar prefixes, PAX headers (`path=` and `size=`,
+  parsed in raw bytes with overflow-checked lengths), and GNU long names, and
+  rejects symlinks, hardlinks, device nodes, absolute paths, and `..`
+  traversal.
 - **Bare-repo `git archive` (no working-tree checkout)**: Git dependencies are
-  fetched into a temporary bare repository with `core.symlinks=false`,
-  `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`,
-  `protocol.ext.allow=never`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`,
-  and `--no-recurse-submodules`, verified with `git rev-parse --verify`, and
-  exported via `git archive --format=tar` straight through the hardened tar
-  extractor. Symlinks committed in Git repositories are rejected automatically
-  and checkout hooks/smudge filters never execute.
+  fetched into a temporary bare repository with per-scheme `GIT_ALLOW_PROTOCOL`,
+  `core.symlinks=false`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
+  `submodule.recurse=false`, `protocol.ext.allow=never`,
+  `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, and
+  `--no-recurse-submodules`, verified with `git rev-parse --verify`, and
+  exported via incremental bounded `git archive --format=tar` streaming
+  (capped at 128 MiB) straight through the hardened tar extractor. Symlinks
+  committed in Git repositories are rejected automatically and checkout
+  hooks/smudge filters never execute.
 - **Contained package entrypoints**: `[package].root` and `subdir` must be safe
-  relative paths inside the package directory; absolute or `..` paths are
-  rejected.
+  relative paths inside the package directory; absolute paths, `..` traversal,
+  skipped dirhash segments (`.git`, `.pith`, `.pith-build`, `target`,
+  `zig-out`), and leading `-` are rejected.
+- **Lockfile and module isolation checks**: Lockfile loading rejects empty or
+  duplicate package IDs and colliding `.pith/vendor/` directory names, and
+  direct-dependency visibility (`E247`) resolves arbitrary-depth package paths
+  by walking up to depth 256 with a longest-prefix containment fallback.
 - **No build scripts**: Fetching or locking a package never executes untrusted
   code from the dependency.
 

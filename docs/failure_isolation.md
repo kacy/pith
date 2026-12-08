@@ -32,13 +32,16 @@ never stops the process on its own.
 | `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map/ops.rs` (plus `ops_int.rs`, `ops_bytes.rs`, and `fused.rs` for integer/bytes lookups and fused updates) |
 | `s[i]` and `b[i]` out of range | `pith_cstring_char_at_strict` in `strings/mod.rs`, `pith_bytes_get_strict` in `bytes/ops.rs` (the latter also inlined via `inline_bytes_get_strict` in `ir_consumer/fast_paths/bytes.rs`) |
 | `substring` cutting a character in half | `report_split` in `strings/mod.rs` |
+| String repeat or padding width overflow or allocation failure (`repeat`, `pad_left`, `pad_right`, `format_pad`) | Recoverable failure via `fail_static`, caught by `isolate_call` |
+| `ByteBuffer` capacity allocation failure | Recoverable failure via `fail_static`, caught by `isolate_call` |
+| `WaitGroup` counter overflow | Recoverable failure via `fail_static`, caught by `isolate_call` |
 
-The other `exit(1)` sites in the runtime stay as they are: a failed
-allocation, an invalid layout, a call the compiler could not resolve (codes
-3, 4 and 5), an invalid or freed handle, a type mismatch between a collection
-and the operation the compiler emitted for it, and the quarantine report.
-Those are compiler bugs or memory corruption, and continuing past them is not
-safe.
+The other `exit(1)` sites in the runtime stay as they are: general allocator
+OOM outside those fallible paths, an invalid layout, a call the compiler could
+not resolve (codes 3, 4 and 5), an invalid or freed handle, a type mismatch
+between a collection and the operation the compiler emitted for it, and the
+quarantine report. Those are out-of-memory conditions, compiler bugs, or memory
+corruption, and continuing past them is not safe.
 
 ## How handlers run
 

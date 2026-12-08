@@ -36,10 +36,12 @@ password.verify("something else", stored)                # false
 ```
 
 The salt is fresh OS randomness on every call, so hashing the same password
-twice gives two different strings. The comparison at the end of `verify` goes
-through `std.crypto.subtle`, so it looks at every byte whether or not the first
-one matched. A comparison that returns early leaks how much of the tag was
-right, one request at a time.
+twice gives two different strings. Temporary Argon2id and BLAKE2b buffers are
+cleared with volatile zeroization before release. The comparison at the end of
+`verify` goes through `std.crypto.subtle` (guarded with `#[inline(never)]` and
+`black_box` so the compiler cannot fold or short-circuit it), so it looks at
+every byte whether or not the first one matched. A comparison that returns
+early leaks how much of the tag was right, one request at a time.
 
 `verify` returns a `Bool` instead of a result. A hash it cannot parse is a
 failed verification, which is the only safe reading: an API that returned an
@@ -236,16 +238,19 @@ that is all it does. This is the same shape `std.crypto.jwt` already has,
 extended one step out, so a rotated key set cannot introduce an algorithm
 either.
 
-A symmetric key in a key set (`kty: oct`) is refused outright, and the whole
-parse fails instead of skipping it. A key set is a public document; a shared
-secret in one hands every reader the ability to sign. A JWK that claims an
-algorithm its key type cannot verify (`kty: RSA` with `alg: ES256`) is
-refused for the same reason: it describes something that does not exist,
-and the interesting question is who wrote it.
+A JWK missing `kty` or carrying a symmetric key (`kty: oct`) is refused
+outright, and the whole parse fails instead of skipping it. A key set is a
+public document; a shared secret in one hands every reader the ability to sign.
+A JWK that claims an algorithm from a different key family (`kty: RSA` with
+`alg: ES256`) is refused for the same reason: it describes something that does
+not exist, and the interesting question is who wrote it.
 
-Keys of a type this module does not implement, and keys marked `use: enc`,
-are skipped instead of being fatal: an issuer publishing one key you can use
-and one you cannot is publishing a set you can still use.
+`jwks.parse` skips keys of a type this module does not implement, keys marked
+`use: enc`, keys with unsupported curves (non-P-256 `EC`, non-Ed25519 `OKP`),
+and keys declaring unsupported algorithms (`RS384`, `RS512`, `PS384`, `PS512`,
+`ES384`, `ES512`, `RSA-OAEP*`, `ECDH*`) when paired with their matching key
+family, instead of treating them as fatal: an issuer publishing one key you can
+use and one you cannot is publishing a set you can still use.
 
 ### Rotation
 

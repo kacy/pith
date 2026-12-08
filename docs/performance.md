@@ -56,6 +56,25 @@ several call- and register-pressured workloads (such as `ast_eval` `198` to
 `210 ms`, `http_head_read` `295` to `308 ms`, `cyclic_graph` `221` to `237 ms`,
 and `substring_search` `41` to `47.6 ms`).
 
+### Subsequent hardening optimizations (#1558-#1560)
+
+After the 2026-12-04 full-suite run above, the Round 1-3 hardening passes
+(#1558-#1560) landed the following runtime, codegen, and standard library
+optimizations on `main` (not yet reflected in a fresh full-suite sweep):
+
+- **Codegen and runtime**: cached `GlobalValue` handles per function during IR
+  lowering, zero-copy AEAD sealing, `zstd` decompression via
+  `Decoder::with_buffer` (removing the redundant 128 KiB `BufReader`), and
+  `Arc<File>` in `host_fs` to avoid per-chunk `try_clone()` syscalls.
+- **Networking and protocols**: zero-copy TLS record reading and TLS 1.3
+  application payload decryption, a 256-state 4-bit nibble HPACK Huffman DFA
+  and O(1) circular-ring HPACK dynamic table, and 8-byte word WebSocket
+  masking.
+- **Text, I/O, and codecs**: O(N) `strings.split_lines` and `strings.words`,
+  O(N) `io.BufferedWriter` and `io.BufferedBytesWriter`, O(N)
+  `text.normalize` combining-mark sorting, and O(N) `csv` quoted-field
+  decoding.
+
 On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
 (`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness
 fixes in `tight_loop.rs` and `closure_calls.rs`. A five-batch optimization

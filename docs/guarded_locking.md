@@ -280,7 +280,8 @@ The registry keeps eight mutexes in a list, and `shard_mu[i]` guards element
 `i` of several map lists. The checker cannot match an index expression at one
 site to an index expression at another, so a guard over a `List[Mutex]` is
 checked at the list level: any `locked shard_mu[k]:` satisfies an access to
-data in the `shard_mu` block.
+data in the `shard_mu` block. Per-index shard tracking later superseded this
+list-level check (see "As built").
 
 Before:
 
@@ -305,7 +306,8 @@ fn register_description(bare: String, help: String, unit: String):
 This is weaker than the single-mutex case: holding shard 3 and touching
 element 5 compiles. It still catches the unlocked access, which is the bug
 that has happened, and the comment in std/metrics.pith that describes the
-invariant stays.
+invariant stays. Per-index shard tracking later closed this weakening (see "As
+built").
 
 ## What the checker enforces
 
@@ -327,7 +329,8 @@ function and shrinks on leaving the block.
 
 What the checker does not do:
 
-- It does not know which index of a `List[Mutex]` is held.
+- It does not know which index of a `List[Mutex]` is held. Per-index shard
+  tracking later closed this gap (see "As built").
 - It does not follow a hand-written `lock()`. An access to guarded data after
   `m.lock()` and before `m.unlock()` is still an error, and the fix is the
   `locked` block.
@@ -459,17 +462,25 @@ must be green before the next stage merges.
 Stages 1 to 3 are #1324, #1325 and the sharing lint after them. The build
 settled some questions this page left open and departed from it in places:
 
-- **Error codes.** E271 is an access or a call without the lock. E272 is a
-  `locked` or `holding` path that is not a stable path to a `Mutex`, a `holding`
-  clause on an interface method or impl, or a `locked` body / `holding` function
-  that mutates its own path (including mutating a `List[Mutex]` in place): the
+- **Error codes.** E271 is an access or a call without the lock;
+  `check_holding_call` matches named arguments by label as well as position so
+  swapped named arguments cannot bypass E271. E272 is a `locked` or `holding`
+  path that is not a stable path to a `Mutex`, a `holding` clause on an
+  interface method or impl, or a `locked` body / `holding` function that
+  mutates its own path (including mutating a `List[Mutex]` in place): the
   emitter evaluates and saves a retained mutex handle once on entry and unlocks
   that handle on every exit, while the checker keeps the path stable so static
-  lock tracking stays sound. E273 is a `locked` block on a path an enclosing
-  block or the function's `holding` already holds. E274 is a guard block's
-  shape. E309 is the sharing lint.
+  lock tracking stays sound. E272 also rejects a `locked` path starting at a
+  mutable module global (`locked g.mu:`), indexing through a mutable container
+  prefix (`locked boxes[0].mu:`), or traversing an intermediate struct field
+  reassigned anywhere in the program (`locked h.b.mu:`). E273 is a `locked`
+  block on a path an enclosing block or the function's `holding` already holds.
+  E274 is a guard block's shape, including capping a sharded guard's count at
+  4,096. E309 is the sharing lint.
 - **The mutex path.** `locked` and `holding` take a variable, `self`, a field
-  read off one, or a list element indexed by a variable or a literal. A call
+  read off one, or a list element indexed by a variable or a literal, excluding
+  paths rooted at a mutable module global, indexing through a mutable container
+  prefix, or traversing a reassigned intermediate struct field (E272). A call
   result such as `locked pick_lock():` is refused, because static lock tracking
   needs a comparable path.
 - **Guard blocks lower to plain declarations.** A module block becomes
@@ -479,10 +490,15 @@ settled some questions this page left open and departed from it in places:
 - **Guarded globals are private.** A `pub` global in a guard block is E274,
   since no other module can name the mutex. A sharded guard is for module
   globals only, and a generic struct cannot have a guard block.
-- **`holding` on a list.** `holding shard_mu` on a `List[Mutex]` is satisfied by
-  holding any element, which lets a whole-registry operation run under every
-  shard: std/metrics.pith takes all eight by a recursion that nests eight
-  `locked` blocks, in index order.
+- **`holding` on a list and per-index shards.** Holding a single shard no
+  longer satisfies `holding shard_mu`, unindexed access, or cross-shard access.
+  Indexed access `g[k]` requires holding the matching shard `locked
+  shard_mu[k]:` (matching identifier or integer literal) or all shards.
+  `holding shard_mu` and unindexed access require holding all shards: declaring
+  `holding shard_mu`, locking every shard `0..N-1`, or using the
+  checker-verified inductive all-shard recursion pattern (`std/metrics.pith`
+  takes all eight shards by nesting `locked shard_mu[i]: if i + 1 < N: f(i + 1,
+  ...) else: ...`, which proves all `N` shards are held in the `else` branch).
 - **The sharing rule is an error.** E309 started as a lint and is now an
   error from `pith check`, `build`, `run` and `test`, which run it after the
   checker on a program that checked cleanly. `pith lint` still reports it.

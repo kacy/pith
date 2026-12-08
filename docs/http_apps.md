@@ -41,6 +41,9 @@ Use these helpers instead of reparsing strings by hand:
   `req.post_form_value(...)` (see [forms](#forms))
 - `req.basic_auth()`
 
+Cookie helpers follow RFC 6265 §5.4 first-wins semantics when a request carries
+duplicate cookie names.
+
 `matches_path` and `path_param` follow the same rules as `std.web`'s router.
 The path is split on its literal `/` characters and each segment is
 percent-decoded after that, so an encoded slash (`%2F`) never splits a
@@ -172,6 +175,13 @@ req := http.post_request("example.test", 80, "/upload").multipart_body(parts)!
 ```
 
 If you want a stable boundary for tests, use `multipart_body_with_boundary(...)`.
+
+Multipart boundaries are validated against RFC 2046 §5.1.1 (1 to 70 `bchar`
+characters with no trailing space), and parsing uses O(N) LF-anchored boundary
+scanning. On the encoding side, `encode_multipart` rejects CR, LF, and NUL
+bytes in field names, filenames, and part headers, and escapes `"` and `\` in
+`Content-Disposition` parameters (as `send_download_path` also does for
+download filenames).
 
 ## Forms
 
@@ -437,7 +447,7 @@ http.send_download_path(writer, http.response(200), "build/report.json", "report
 
 `send_static_path(...)` guesses a content type from the file extension.
 `send_download_path(...)` does the same thing and adds a normal attachment
-`Content-Disposition` header.
+`Content-Disposition` header (escaping `"` and `\` in the filename parameter).
 
 If you want the client side of that flow, stream a response body straight into
 an output file:
@@ -589,9 +599,14 @@ response, the `501` that `take_connection` returns is sent instead.
 
 To serve a WebSocket session yourself, return
 `websocket.take_connection(req, session)` from `std.net.websocket`. It checks
-that the request is an upgrade (a `400` if not), writes the handshake over the
-taken connection and runs `session` with a `websocket.WebSocket`.
-`examples/http_websocket_app.pith` does this from a std.web route.
+that the request is a valid HTTP/1.1 upgrade with a canonical 16-byte Base64
+`Sec-WebSocket-Key` (a `400` if not), writes the handshake over the taken
+connection and runs `session` with a `websocket.WebSocket`. Frame headers are
+validated before payloads are read, `OP_TEXT` messages validate UTF-8 (closing
+with `1007` on invalid UTF-8), control frames are capped at 64 consecutive
+(reset only on non-empty data frames) and 256 per message, and payload masking
+runs in 8-byte words. `examples/http_websocket_app.pith` does this from a
+std.web route.
 
 ## Serving files and content
 
@@ -634,14 +649,17 @@ asks for more than 32 ranges, or adds up to more than the content. `HEAD`
 ignores `Range` and gets the headers of the full answer with no body.
 
 `serve_file` reads only the bytes it sends, so a `304`, a `HEAD` or a small
-range does not read the whole file. A path that is not a regular file gets
-`404`, and one with a NUL byte `400`.
+range does not read the whole file, and multi-range requests read all ranges in
+a single forward pass. A path that is not a regular file gets `404`, and one
+with a NUL byte `400`.
 
 `http.serve_dir(req, root, name)` serves `name` relative to `root`, as
 net/http's `FileServer` does. `name` is already percent-decoded, such as a
-`*path` route parameter. A `..` segment gets `404`, so nothing outside `root`
-is read, and a directory gets its `index.html` or `404`. Directories are never
-listed. `web.App.static` is built on it.
+`*path` route parameter. Any `..` segment or percent-encoded path separator
+(`%2F`/`%2f` or `%5C`/`%5c`) gets `404`, and resolved targets are checked with
+`realpath` so symlinks resolving outside `root` also get `404` (only symlinks
+staying inside `root` are followed). A directory gets its `index.html` or
+`404`, and directories are never listed. `web.App.static` is built on it.
 
 `http.detect_content_type(bytes)` is the sniffer on its own, in the spirit of
 net/http's `DetectContentType`. It knows HTML, XML, JSON, PDF, PNG, JPEG, GIF,
@@ -823,11 +841,11 @@ The client follows `301`, `302`, `303`, `307` and `308` as net/http does.
 `307` and `308` resend the method and the body. `301`, `302` and `303` turn
 any method other than `GET` and `HEAD` into `GET` and drop the body. A
 relative `Location` is resolved against the current URL. A redirect to
-another scheme, host or port drops `Authorization` and `Cookie`. net/http
-keeps them when only the port changes, or when the new host is a subdomain
-of the old one. A redirect without a `Location` is returned as the response.
-Past `max_redirects`, the request fails with
-`http: stopped after 10 redirects`.
+another scheme, host or port drops `Authorization`, `Proxy-Authorization`,
+`Cookie`, and `Host`. net/http keeps `Authorization` and `Cookie` when only the
+port changes, or when the new host is a subdomain of the old one. A redirect
+without a `Location` is returned as the response. Past `max_redirects`, the
+request fails with `http: stopped after 10 redirects`.
 
 ### Request bodies
 
@@ -849,9 +867,10 @@ HTTPS request opens a `CONNECT` tunnel through the proxy, and TLS to the
 origin runs inside the tunnel. Only plain HTTP proxies are supported here
 (standalone SOCKS5 dialing lives in `std.net.socks5`). Credentials in the
 proxy URL (`http://user:pass@proxy:3128`) or an explicit `Proxy-Authorization`
-header on the request are sent to the proxy on plain requests and `CONNECT`
-tunnels, and stripped from the tunneled origin request so they never leak to
-the target server.
+header on the request are sent to the proxy on plain absolute-form HTTP
+requests and `CONNECT` tunnel handshakes, and `Proxy-Authorization` is stripped
+on all non-absolute-form routes (both direct/`NO_PROXY` routes and HTTPS
+`CONNECT` tunnels) so proxy credentials never leak to the target server.
 
 `with_env_proxy(true)` reads `HTTP_PROXY` for HTTP URLs and `HTTPS_PROXY`
 for HTTPS URLs (or their lowercase forms) on each request, with net/http's

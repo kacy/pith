@@ -119,7 +119,8 @@ for ev in input.feed(p, chunk):
 ```
 
 It decodes printable and control keys, arrows and function keys in both
-their CSI and SS3 forms with xterm modifier parameters, SGR-encoded mouse
+their CSI and SS3 forms with xterm modifier parameters (CSI numeric parameters
+saturate at `1_000_000_000` instead of overflowing `Int`), SGR-encoded mouse
 reports on 0-based cells, bracketed paste as one event (the terminator is
 matched incrementally, so a paste split across reads still closes), focus
 changes, and UTF-8 characters split across feeds. `key_name` renders the
@@ -172,8 +173,12 @@ fn main() -> Int!:
 The stream carries keys, mouse, pastes, focus changes, `Resize` with the new
 size already queried, `Signal` for extras armed through `Options.signals`,
 and one final `Closed` when the terminal goes away. Output goes through the
-session's buffered `write`/`flush`, one syscall per frame. `close()` undoes
-everything in reverse order and is idempotent; call it from a `defer` so it
+session's buffered `write`/`flush`, one syscall per frame. `open_with` uses
+`errdefer` to restore raw and terminal modes on error, and `Terminal` guards
+its flags with `AtomicInt` and its `cols`/`rows` dimensions with `size_mu`.
+`close()` uses atomic `compare_set` for idempotency, closes `events` before
+`stopped.wait()` so the reader and signal tasks unblock even when the channel
+is full, and undoes everything in reverse order; call it from a `defer` so it
 runs on every exit path.
 
 The session deliberately leaves out two things. It does not own time (an

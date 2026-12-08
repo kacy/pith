@@ -84,7 +84,10 @@ each segment after that. So:
   uses one as a file name has to check it, as `http.serve_dir` does.
 
 Group prefixes are compared the same way, so `/%61pi/me` is inside
-`group("/api", guard)`.
+`group("/api", guard)`. Whenever `%` appears in the request path,
+`app.group(...)` scope matching also checks decoded slash-split and
+dot-resolved segments, so encodings such as `%2F` or `%2F..%2F` cannot bypass
+a deeper group guard.
 
 ### Canonical paths
 
@@ -289,7 +292,9 @@ handle after its scope closed reports `invalid` instead of another document's
 value, because node IDs are never reused.
 
 `std.toml` has the same pool and the same `open_scope`/`close_scope`, for
-configuration that gets reloaded instead of read once at startup.
+configuration that gets reloaded instead of read once at startup. Like
+`yaml.parse`, `toml.parse` automatically reclaims allocated pool nodes on
+parse failure.
 
 ## Responses
 
@@ -377,10 +382,14 @@ app := web.new().get("/ws", upgrade)
 Once the handler returns, the server writes the `101` handshake and calls the
 session function on the connection's task, over the reader and writer
 `http.take_connection` hands over (see docs/http_apps.md). The connection
-closes when the function returns. A request that is not a WebSocket upgrade
+closes when the function returns. A request that is not a valid HTTP/1.1
+WebSocket upgrade (including a canonical 16-byte Base64 `Sec-WebSocket-Key`)
 gets a `400` instead. `websocket.accept_io(req, reader, writer)` is the same
 upgrade for code that already holds an `io.BytesReader` and an
-`io.BytesWriter`.
+`io.BytesWriter`. Frame headers are validated before reading payloads,
+`OP_TEXT` messages validate UTF-8 (closing with `1007` on invalid UTF-8),
+control frames are capped at 64 consecutive (reset only on non-empty data
+frames) and 256 per message, and payload masking runs in 8-byte words.
 
 A session can be shared between tasks. Any task may call `send`,
 `send_text`, `ping` or `close` on it, and each message goes out under a lock
@@ -609,7 +618,8 @@ fn me(req: web.Request) -> http.HttpResponse:
     return http.text(200, "hello " + guard.user(req))
 ```
 
-- `guard.sign_in(req, subject)`: rotate the session ID, then record who the
+- `guard.sign_in(req, subject)`: rotate the session ID, rotate any existing
+  `csrf.token` to a fresh 32-byte random base64url token, and record who the
   caller is. This is what a successful password check ends with. It returns
   false when the session store is full
 - `guard.sign_out(req)`: end the session on the server
@@ -627,8 +637,10 @@ that to a 303 at the login page, which is what a browser app wants and what a
 `fetch()` caller cannot do anything useful with. Leave it alone for a JSON
 API.
 
-`sign_in` rotates before it writes, which is the session fixation defence
-spelled once in the one place every login goes through. Having a session is
+`sign_in` calls `store.rotate(req)` before it writes, and right after that it
+explicitly rotates any existing `csrf.token` to a fresh 32-byte random
+base64url token. That blocks both session fixation and pre-auth login CSRF
+fixation in the one place every login goes through. Having a session is
 not the same as being signed in: an anonymous visitor with a shopping cart has
 one, and the guard turns them away all the same.
 
@@ -681,8 +693,8 @@ against lives in the session.
 `GET`, `HEAD`, `OPTIONS` and `TRACE` pass through untouched. Everything else
 must present the token, in the `X-CSRF-Token` header or in a `csrf_token`
 form field (both a urlencoded and a multipart body are read), and gets a 403
-if it does not. The comparison goes through `std.crypto.subtle`, so it looks
-at every byte whether or not the first one matched.
+if it does not. The comparison goes through `std.crypto.subtle.equal`, so it
+looks at every byte whether or not the first one matched.
 
 A handler that renders a form asks for the token:
 
@@ -692,10 +704,13 @@ fn render_form(req: web.Request) -> http.HttpResponse:
 ```
 
 `protection.token(req)` returns the session's token, minting one (and with
-it the session) if there is none yet. Asking twice returns the same token,
-and it survives `store.rotate(req)`, so a login in the middle of a form's
-life does not strand it. The middleware then mirrors the token into a
-readable cookie on the way out, so a fetch-based front end can read it from
+it the session) if there is none yet. Asking twice returns the same token.
+Bare `store.rotate(req)` preserves session keys (including `csrf.token`),
+whereas `guard.sign_in(req, subject)` explicitly rotates any existing
+`csrf.token` to a fresh 32-byte random base64url token right after
+`store.rotate(req)` to block pre-auth login CSRF fixation. The CSRF middleware
+then mirrors the current (or newly rotated) token into a readable response
+cookie on the way out, so a fetch-based front end can read it from
 `document.cookie` and put it in the header without a round trip.
 
 `.header_name(n)`, `.field_name(n)` and `.cookie_name(n)` rename the three
@@ -838,7 +853,8 @@ middleware. Each answer comes from `http.serve_dir`, which adds:
   `If-Match` and `If-Unmodified-Since`, evaluated in the order of RFC 9110
   13.2.2
 - `Accept-Ranges: bytes` and range requests. One range gets `206` with
-  `Content-Range`, several get `206` with a `multipart/byteranges` body, and
+  `Content-Range`, several get `206` with a `multipart/byteranges` body
+  (reading all requested ranges in a single forward pass), and
   a range no byte of the file satisfies gets `416` with
   `Content-Range: bytes */size`. `If-Range` is honored. `HEAD` ignores
   `Range`, as RFC 9110 14.2 requires
@@ -852,9 +868,10 @@ file.
 
 Nothing outside `root` is ever read. A `..` segment, plain or encoded, is
 redirected to the canonical path before the route runs (see [canonical
-paths](#canonical-paths)). A `..` that reaches the handler through an encoded
-slash, such as `..%2Fsecret`, gets `404`, and a NUL byte gets `400`. Symbolic
-links under `root` are followed, as they are in net/http.
+paths](#canonical-paths)). Any percent-encoded separator (`%2F`/`%2f` or
+`%5C`/`%5c`) gets `404`, and a NUL byte gets `400`. Symbolic links under `root`
+are checked with `realpath` and followed only when they resolve inside `root`;
+symlinks resolving outside `root` get `404`.
 
 ## Markdown pages
 
@@ -869,9 +886,11 @@ import std.web.pages as pages
 app := web.new().get("/docs/*path", pages.handler("docs", layout))
 ```
 
-It keeps the rules of static files: nothing outside the directory is read, a
-symbolic link is followed, and the validators and conditional requests come
-from `http.serve_content`. Only `.md` files are ever opened. The layout writes
+It keeps the rules of static files: nothing outside the directory is read, any
+percent-encoded separator (`%2F` or `%5C`) or symbolic link resolving outside
+`dir` gets `404` (only symlinks staying inside `dir` are followed), and the
+validators and conditional requests come from `http.serve_content`. Only `.md`
+files are ever opened. The layout writes
 the body with `<%md content %>`, so it needs no `<%raw %>`.
 [docs/markdown.md](markdown.md#pages-in-stdweb) covers the layout's context
 and the rest.
@@ -1160,23 +1179,35 @@ and connection timeout when negotiated via `listen_tls`):
 | Limit | Value | Past it |
 | --- | --- | --- |
 | Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
-| Net rapid stream resets | 256 (`MAX_RAPID_RESETS`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Net rapid stream resets | 256 (`MAX_RAPID_RESETS`, counting client and server resets) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Control frames without offsetting progress | 1024 (`MAX_CONTROL_FRAMES`: non-ACK `PING`/`SETTINGS`, small or unmatched `WINDOW_UPDATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Ignored frames per connection | 512 (`MAX_IGNORED_FRAMES`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Empty `DATA` frames without `END_STREAM` | 64 (`MAX_EMPTY_DATA_FRAMES`, CVE-2019-9518) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Header fields per request | 100 | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`) |
 | Decoded header list per request | 64 KB, names plus values (tightened by `app.config.max_header_bytes` on `listen_tls`) | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`); if `max_header_bytes` is configured above 64 KB, the post-decode check caps at 64 KB and resets the stream with `ENHANCE_YOUR_CALM` |
 | Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
 | `CONTINUATION` frames per header block | 64 | The connection ends with `GOAWAY` |
 | Request body | `http.MAX_REQUEST_BODY` (10 MB) | The stream is reset with `ENHANCE_YOUR_CALM` |
-| Outbound frame queue per connection | 256 | Handlers and the reader wait for the writer |
+| Outbound frame queue per connection | 256 | The reader uses non-blocking `try_send` and fails fast with `GOAWAY` (`ENHANCE_YOUR_CALM`) when full; handlers still wait on `send`, and `writer_loop` enforces the connection timeout as a per-write deadline |
+| Send flow-control credit wait | 30 s (`SEND_CREDIT_TIMEOUT_MS`) | The stalled stream is reset with `RST_STREAM` (`CANCEL`) |
 | Connections, across every HTTP/2 listener in the process | 512 | The accept loop waits for one to finish |
 | Socket inactivity | 120 s | The connection is dropped |
 
-A stream counts against the 128 until its handler returns, including after
-the client resets it. A client that opens and immediately resets streams (the
-Rapid Reset attack) cannot keep more than 128 handlers running on one
-connection (streams past that are refused with `REFUSED_STREAM`), and a
-connection whose net client-initiated `RST_STREAM` count without offsetting
-completed streams exceeds `MAX_RAPID_RESETS` (256) is closed with `GOAWAY`
-(`ENHANCE_YOUR_CALM`).
+A stream holds its `inflight_handlers` slot against the 128-stream cap until
+its handler finishes, including after a reset. A client that opens and
+immediately resets streams (Rapid Reset) or provokes server-initiated resets
+(MadeYouReset, CVE-2025-8671) cannot keep more than 128 handlers running on one
+connection (streams past that are refused with `REFUSED_STREAM`), and
+`MAX_RAPID_RESETS` (256) counts both client-initiated `RST_STREAM` frames and
+server-initiated stream resets without offsetting completed streams before
+closing the connection with `GOAWAY` (`ENHANCE_YOUR_CALM`).
+
+The server also rejects client `PUSH_PROMISE` frames, unsolicited
+`CONTINUATION` frames, and `DATA`, `RST_STREAM`, or `WINDOW_UPDATE` frames on
+idle streams with `PROTOCOL_ERROR`, along with invalid `content-length`
+values and `CONNECT` requests. Response bodies are suppressed on the wire for
+`HEAD`, `1xx`, `204`, and `304` responses. HPACK uses an O(1) circular-ring
+dynamic table and a 256-state nibble Huffman DFA.
 
 ## Graceful shutdown
 
@@ -1251,7 +1282,9 @@ every call, so that a syntax error is a failure to boot instead of a 500.
 A `<%= %>` in element text or a quoted attribute is HTML-escaped. One in an
 unquoted attribute has every character that could end the attribute turned
 into an entity. One in a URL attribute such as `href` or `src` is checked with
-`html.safe_url` first, so `javascript:`, `data:` and `//other.host` become
+`html.safe_url` first, after `std.template` decodes HTML character references
+across the combined literal and `<%= %>` attribute value, so `javascript:`,
+`data:` and `//other.host` (including entity-encoded or split spellings) become
 `about:blank`. Compile refuses a `<%= %>` where escaping cannot help: inside
 `<script>` or `<style>`, in an `on...` event handler, `style` or `srcdoc`
 attribute, or in a tag or attribute name.

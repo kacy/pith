@@ -118,7 +118,7 @@ per-value destructor could never have helped here, because there is no value.
 | Type | Closer | Lost when skipped | Double close |
 |---|---|---|---|
 | `concurrent.Ticker` | `stop()` | The ticker worker task runs for the life of the process | Safe |
-| `concurrent.Group` | `wait()` or `cancel()` | The tasks and the semaphore stay outstanding | Not re-entrant |
+| `concurrent.Group` | `wait()` or `cancel()`; `Drop` stops its parent-context watcher task | Spawned tasks and the semaphore stay outstanding until `wait()` or `cancel()` | Not re-entrant |
 | `concurrent.CancelToken` | `cancel()` | The parent and deadline watcher tasks and the done channel stay live | Safe |
 | `bytes.ByteBuffer` | Its destructor; `free()` and `take_bytes()` empty it early | Nothing: the destructor frees it | Safe |
 | `protobuf.Writer` | Its destructor (via `ByteBuffer`); `free()` empties it early | Nothing: the wrapped `ByteBuffer`'s destructor frees it | Safe |
@@ -422,7 +422,9 @@ gone). The io registry handles come from one process-wide counter, so a drop
 on another task finds nothing. `ByteBuffer` frees its storage on drop:
 `take_bytes()` leaves an empty buffer behind instead of freeing it, so the
 destructor has nothing to record. `unix.UnixListener` and `unix.UnixStream`
-close their sockets on drop too. Still closed by hand: `http2.Client`, which
+close their sockets on drop too, and `concurrent.Group` implements `Drop` to
+stop its parent-context watcher task (its spawned tasks still require `wait()`
+or `cancel()`). Still closed by hand: `http2.Client`, which
 its reader and writer tasks hold; `term.session.Terminal`, whose tasks hold it
 and whose close writes to the TTY; and `TcpStream`, which is a view of a socket
 another value owns. The text below is the plan as it was written.
@@ -482,18 +484,20 @@ refuses the shapes the destructor cannot call (E268): an enum, an impl outside
 the declaring module, or a `drop` with parameters, a return value, or a
 `holding` clause.
 
-The collector question was settled conservatively. A garbage cycle that runs
-through a `Drop` struct is left alone and leaks, because running a `drop`
-inside the sweep pass could reach another cycle member through a strong field
-and keep it past the free (`keep_user_drops` in `cycle/collect.rs`). A `Drop` struct
-outside any cycle, reached only through a cycle member's field, dies by an
-ordinary release when that member is freed, and its `drop` runs then (see
-docs/ownership.md, "Destructors").
+The collector question was settled conservatively. `keep_user_drops` in
+`cycle/collect.rs` builds reverse edges among white nodes and blackens every
+white `Drop` struct, every white ancestor that can transitively reach one, and
+everything reachable from them. Any garbage cycle that runs through or
+transitively reaches a `Drop` struct is left alone and leaks instead of freeing
+it during stop-the-world, avoiding running a `drop` inside the sweep pass while
+the world is stopped (see docs/ownership.md, "Destructors").
 
 A generic struct is on the hook. Each instance gets its own destructor, keyed
 by its field kinds and its specialized drop symbol, which calls the drop
-checked against that instance's type arguments. The checker walks a generic
-drop against every instance built and applies E318 after the first. What is
-left on the compiler side is the bounded leaks above. A struct literal that
-sets a private field outside its module is refused (E251), so a second value
-cannot be built over a live handle.
+checked against that instance's type arguments. `check_generic_drops()` tracks
+walked specializations by `"{m}:{tid}"` and runs the E318 escape walk on every
+distinct instantiation of a generic `Drop` struct, re-checking generic helpers,
+generic-struct methods, and inherited interface defaults at each call site's
+exact specialization. What is left on the compiler side is the bounded leaks
+above. A struct literal that sets a private field outside its module is refused
+(E251), so a second value cannot be built over a live handle.

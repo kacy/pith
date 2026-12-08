@@ -154,7 +154,9 @@ A function needs a return type annotation but doesn't have one.
 
 ### E207: wrong number of arguments
 
-A function call has too many or too few arguments.
+A function call has too many or too few arguments. Referencing a
+payload-carrying enum variant without arguments (`Shape.Circle`) reports `E207`
+as well.
 
 ```
 error[E207]: expected 2 arguments, got 3
@@ -176,7 +178,9 @@ error[E209]: field 'z' not found on type 'Point'
         ^
 ```
 
-The same code covers a missing method, and a method call that writes type
+The same code covers a missing method, calling an inner type's method directly
+on an `Optional` or `Result` without unwrapping it first, accessing a variant
+on an enum value instance (`s.Unit`), and a method call that writes type
 arguments on a name the receiver's type does not declare as a method with
 type parameters, such as a builtin (`s.len[Int]()`) or a field.
 
@@ -256,6 +260,9 @@ error[E217]: operator == is not defined on a list: it would compare identity, no
                ^
   fix: compare the contents with `lists_equal(a, b)` from std.collections, or `assert_eq(a, b)` in a test
 ```
+
+Indexing an `Optional` or `Result` directly without unwrapping it first also
+reports `E217`.
 
 ### E218: match guard must be Bool
 
@@ -618,13 +625,16 @@ enum payload holding a collection counts as the collection.
 A value may cross only when nothing else holds what it holds:
 
 - A value built in the call is fresh when what it is built from is: a
-  literal, a struct or an enum variant built from fresh parts, or the result
-  of a function whose result holds no buffer of its arguments, of a global or
-  of anything the checker cannot follow. `Box(items: xs)` holds `xs`, and so
-  does the result of a function that returns its parameter or builds a struct
-  around it. A copy is fresh as far as it copies: `.copy()` (or `copy_list`) of a
-  `List[Int]` is fresh, while a copy of a `List[List[Int]]` shares the inner
-  lists.
+  literal, a struct (call-syntax `Box(items: xs)` or brace-syntax `Foo{...}`,
+  including omitted struct field defaults) or an enum variant built from fresh
+  parts, or the result of a function whose result holds no buffer of its
+  arguments, of a global or of anything the checker cannot follow.
+  `Box(items: xs)` holds `xs`, and so does the result of a function that
+  returns its parameter or builds a struct around it. Initializing a `frozen`
+  field from a local buffer and then handing the struct (or buffer) to `spawn`
+  or `ch.send` while the local stays reachable is refused as well. A copy is
+  fresh as far as it copies: `.copy()` (or `copy_list`) of a `List[Int]` is
+  fresh, while a copy of a `List[List[Int]]` shares the inner lists.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the
@@ -637,9 +647,10 @@ A value may cross only when nothing else holds what it holds:
 A spawn evaluates its arguments on the new task, so an argument that reads a
 local, such as `spawn total(copy_list(xs))`, reads `xs` there while this
 scope may change it. It is refused unless the local is moved or nothing
-changes it; make the copy before the spawn and hand over the copy. A field
-path or an element (`acct.inbox`, `xs[0]`) is judged by its type, since the
-value that holds it still does.
+changes it (in-place builtins such as `sha256_blocks` and `sha512_blocks` count
+as mutations of their first `List[Int]` argument); make the copy before the
+spawn and hand over the copy. A field path or an element (`acct.inbox`,
+`xs[0]`) is judged by its type, since the value that holds it still does.
 
 An interface value can hold any type that implements its interface, so a held
 one is refused when any implementing type reaches a collection outside a
@@ -744,7 +755,10 @@ reaches another task when it is a spawn's argument or callee, a sent value, a
 value a module global holds in a program that spawns, a field of a struct
 that crosses to a task, or a capture of another closure that does, or when it
 flows into a parameter, a field, a local or a function result that reaches
-one of those. Such a closure may not capture a collection, or a struct that
+one of those. That flow tracking also follows closures through `pub fn` impl
+methods, inherited interface default methods, generic struct wrapping, aliased
+closure containers, enum payloads, tail match arms, and higher-order builtin
+callbacks. Such a closure may not capture a collection, or a struct that
 reaches one outside a `guard` block or reaches a counted field some code
 reassigns. A closure a spawned function returns was made on that task and
 runs on the one that awaits it, so it is judged the same way. A closure made
@@ -809,7 +823,9 @@ The same code refuses two other encapsulation violations:
   outside the module that declared the struct (`ByteArray(handle: 7)` or
   `a.handle`), so code cannot copy or forge a private resource handle.
 - Calling the raw-handle `byte_buffer_*` runtime builtins outside `std.bytes`,
-  which owns `ByteBuffer` and `ByteArray`.
+  which owns `ByteBuffer` and `ByteArray`. The exemption checks strictly
+  against the trusted toolchain's `std/bytes.pith`, never a local untrusted
+  repo's `std/bytes.pith`.
 
 Mark the function or field `pub` if it is meant to be part of the module's
 surface, or call the public entry point that wraps it.
@@ -1041,15 +1057,17 @@ message for `T!`, and a null struct that crashed on its first field read.
 There is no implicit `none` or ok, so `-> T?` and `-> T!` follow the same
 rule.
 
-A path returns when it ends in `return` or `fail`, in a call to `exit`, or in
-a `while true` loop with no `break` for it. An `if` or `if let` (statement or
-expression) returns when it has an `else` and every branch returns or diverges,
-and a `match` when every arm does. A `match`
+A path returns when it ends in `return` or `fail`, in a call to the builtin
+`exit` (a user function, parameter, or local shadowing `exit` is never treated
+as diverging), or in a `while true` loop with no `break` for it. An `if` or
+`if let` (statement or expression) returns when it has an `else` and every
+branch returns or diverges, and a `match` when every arm does. A `match`
 that is the last statement of the body returns its value: an inline arm
 (`Color.Red => "red"`) returns its expression, and a block arm has to return
 on its own. A closure with a block body follows the same rule when it
-declares a return type or returns a value on some path. `pith lint` reports
-the same code as a warning.
+declares a return type or returns a value on some path. `E270` also checks
+specialized generic bodies and inherited interface default methods. `pith lint`
+reports the same code as a warning.
 
 ```
 error[E270]: 'mk' declares a return type, but a path through its body reaches the end without returning a value
@@ -1065,11 +1083,20 @@ A read counts, since reading a map while another task inserts into it is as
 unsafe as the write. A struct field under `guard pick:` needs `pick` held on
 the same value, so `p.next` needs `p.pick`, and the value has to be reached
 through a path the checker can compare: a variable, `self`, or a field read
-off one. A call to a function marked `holding m` needs `m` held at the call;
-a path rooted at `self` is read off the receiver, and one rooted at a
-parameter off that argument. A closure body runs when it is called, so the
-locks held where it is made do not count inside it. Code outside a function
-runs at module init, before any task, and needs no lock.
+off one. For a sharded guard (`guard m[N]:`), the checker tracks which shard
+index is held: indexed access `g[k]` requires holding the matching shard
+`locked m[k]:` (matching identifier or integer literal) or all shards, while
+unindexed access or calling a `holding m` function requires holding all shards
+(via `holding m`, locking every shard `0..N-1`, or the checker-verified
+inductive all-shard recursion pattern). A call to a function marked
+`holding m` needs `m` held at the call; a path rooted at `self` is read off
+the receiver, and one rooted at a parameter off that argument, matching named
+arguments by label as well as position so swapped named arguments cannot
+bypass the check. A closure body runs when it is called, so the locks held
+where it is made do not count inside it. Code outside a function runs at
+module init, before any task, and needs no lock; struct field defaults
+(including non-`T` defaults on generic structs) run when a struct is
+constructed and do not count as module-init code.
 
 ```
 error[E271]: 'cache' is guarded by cache_mu, which is not held here
@@ -1084,12 +1111,15 @@ error[E271]: 'evict' must be called holding cache_mu, which is not held here
 unlocks that exact handle on every exit, while the checker requires `m` to be
 a stable, comparable path to a `Mutex` so static lock tracking stays sound: a
 variable, `self`, a field read off one, or a list element indexed by a
-variable or a literal. Inside a `locked` block (or a function with a
-`holding` clause), the body may not assign the path, a part of it, or an
-index variable in it, rebind one of those names, or mutate a `List[Mutex]` in
-place. `E272` is also reported for a `locked` block outside a function, a
-`holding` clause whose path is not a `Mutex` or `List[Mutex]`, and a `holding`
-clause declared on an interface method or interface impl.
+variable or a literal. `E272` also rejects a `locked` path starting at a
+mutable module global (`locked g.mu:`), indexing through a mutable container
+prefix (`locked boxes[0].mu:`), or traversing an intermediate struct field
+reassigned anywhere in the program (`locked h.b.mu:`). Inside a `locked` block
+(or a function with a `holding` clause), the body may not assign the path, a
+part of it, or an index variable in it, rebind one of those names, or mutate a
+`List[Mutex]` in place. `E272` is also reported for a `locked` block outside a
+function, a `holding` clause whose path is not a `Mutex` or `List[Mutex]`, and
+a `holding` clause declared on an interface method or interface impl.
 
 ```
 error[E272]: locked needs a Mutex, got Int
@@ -1116,9 +1146,10 @@ error[E273]: 'm' is already held by an enclosing locked block, and locking it ag
 
 A module guard block holds only `mut` globals, and none of them may be `pub`,
 since another module could not take the mutex. A sharded guard,
-`guard m[n]:`, needs a count of at least 1 and is only allowed on module
-globals. A guard block is not allowed in a generic struct, and a field inside a
-guard block cannot be `frozen` (a frozen field is immutable and needs no lock).
+`guard m[n]:`, needs a count between 1 and 4,096 inclusive and is only allowed
+on module globals. A guard block is not allowed in a generic struct, and a
+field inside a guard block cannot be `frozen` (a frozen field is immutable and
+needs no lock).
 
 ```
 error[E274]: a guarded global cannot be pub, since another module could not take its mutex
@@ -1132,16 +1163,17 @@ error[E274]: field 'x' cannot be both frozen and inside a guard block
 
 A field declared `frozen` is set when its struct is built and never changed
 after (see docs/ownership.md, "frozen fields"). Reassigning it, assigning to
-one of its elements, or calling a method that changes it in place (`push`,
-`insert`, `remove` and the like) through a path that runs through it is
-refused. Build a new struct with the changed value, or drop `frozen` and keep
-the field in a `guard` block.
+one of its elements, or calling a method or in-place builtin that changes it in
+place (`push`, `insert`, `remove`, `sha256_blocks`, `sha512_blocks`, and the
+like) through a path that runs through it is refused. Build a new struct with
+the changed value, or drop `frozen` and keep the field in a `guard` block.
 
 In a program that spawns tasks, a frozen field's value may not be changed
 through another name either: a local the value was copied into, a parameter
-it was passed as, or a value that holds it. Nor may it be stored into a value
-a caller handed in, or go where the checker cannot follow it, such as a
-closure's argument.
+it was passed as, a value that holds it, or `sha256_blocks`/`sha512_blocks` on
+a frozen `List[Int]`. Nor may it be stored into a value a caller handed in,
+laundered through a higher-order builtin (`map`, `or_else`, and the like), or
+go where the checker cannot follow it, such as a closure's argument.
 
 ```
 error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
@@ -1203,8 +1235,14 @@ A block that moves the value out and gives the field a new one, `out =
 self.items` then `self.items = []`, is a take and is allowed, since the guard
 no longer reaches the old buffer. So is reading an element and removing it
 in the same block (`v = xs[k]` then `xs.remove(k)`), and `take` on a guarded
-map. A value that never changes after it is built belongs in a `frozen`
-field instead of a guard.
+map. Those `take` and read-plus-remove exemptions do not apply if the container
+is mutated or reordered between the read and `remove(k)`, if the read runs
+inside a loop with replacement outside, or if the guard aliases another buffer
+or holds internal duplicates. Guarded values are also tracked through
+higher-order builtins (`map`, `or_else`, and the like) and brace-syntax struct
+literals (`Foo{...}`), so neither can move a guarded buffer out of its lock. A
+value that never changes after it is built belongs in a `frozen` field instead
+of a guard.
 
 A value stored into a guarded collection is reached under the lock from then
 on, so nothing outside the lock may still hold it. It must be fresh or a
@@ -1424,9 +1462,10 @@ import or, for a method, its receiver's type; a method on a receiver whose
 type does not say whose method it is, such as an interface, counts every
 method of that name. A library that spawns in a function the program never
 calls or names does not make the program spawn. A write is an assignment
-rooted at the global (`g = x`, `g[k] = x`, `g.f = x`) or a call of a mutating
-method on it (`push`, `insert`, `remove`, `clear` and the like), through the
-global's name or any other.
+rooted at the global (`g = x`, `g[k] = x`, `g.f = x`), a call of a mutating
+method on it (`push`, `insert`, `remove`, `clear` and the like), or a call to
+`sha256_blocks` or `sha512_blocks` (which mutate their first `List[Int]`
+argument in place), through the global's name or any other.
 
 A global that is built once and only read afterwards needs no lock. Build it in
 its own initializer, `catalog := seeded()`, rather than in a function called
@@ -1612,9 +1651,11 @@ field values `drop` copies out are ordinary values and may go anywhere (see
 docs/ownership.md, "destructors").
 
 The `drop` of a generic struct is checked the same way. Its body has concrete
-types only per instance, so the checker walks it against every instance the
-program builds and then applies this rule once, after the first instance. A
-generic struct that no code ever builds has no destructor and is not checked.
+types only per instance, so `check_generic_drops()` runs the escape walk for
+every distinct instantiation of a generic `Drop` struct the program builds,
+re-checking generic helpers, generic-struct methods, and inherited interface
+defaults at each call site's exact specialization. A generic struct that no
+code ever builds has no destructor and is not checked.
 
 ```
 error[E318]: `self` escapes drop: it is passed to 'remember', where it is passed to 'store', where at line 20 it is passed to 'push', whose body the checker cannot follow; the value is freed when drop returns

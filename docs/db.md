@@ -43,7 +43,14 @@ password, and `?pool=N` size are all optional. `pool` caps how many connections
 the pool may have open at once; it defaults to 8. Once the pool is at the cap, a
 query waits for a connection to come back instead of opening another.
 
-`std.db.parse_url` exposes the parsed parts as a `Dsn` if you want them directly.
+URL parsing accepts bracketed IPv6 hosts (such as `[::1]:5432`), `?` inside
+passwords, and `/` inside query values when no `/dbname` path is given. TLS/SSL
+query options (`sslmode`, `ssl`, `tls`) fail closed rather than silently
+falling back to plaintext because `std.db` has no TLS dialer of its own; use
+the driver's `connect_tls` directly for encrypted connections.
+`std.db.parse_url` exposes the parsed parts as a `Dsn` if you want them
+directly, and `std.db.redact_url` masks credentials as `***@` in error
+messages.
 
 ## Queries and parameters
 
@@ -202,16 +209,18 @@ rules.
 
 `rollback` never fails, so it drops straight onto the error path. It is also
 safe after a statement has already failed: such a statement leaves its connection
-out of protocol sync, so `rollback` discards the connection instead of returning
-it to the pool, and a `commit` on that transaction fails instead of pretending
-to succeed.
+out of protocol sync, so the `Pin` is atomically marked broken. Subsequent calls
+fail with `"the pinned connection is broken"`, `rollback` discards the
+connection instead of returning it to the pool, and a `commit` on that
+transaction fails instead of pretending to succeed.
 
 A `Tx` that goes away without `commit` or `rollback` is rolled back by its
 destructor. The destructor cannot send `rollback`, because it must not do
 network I/O, so it closes the pinned connection instead and returns its slot to
-the pool. The server rolls back a transaction whose client has gone. This is a
-backstop: the connection is lost instead of reused, so finish a transaction
-explicitly on every path you can.
+the pool. Both explicit `finish` and `Drop` coordinate atomically on the pin, so
+concurrent finish/drop never double-returns a pool permit. The server rolls back
+a transaction whose client has gone. This is a backstop: the connection is lost
+instead of reused, so finish a transaction explicitly on every path you can.
 
 `Tx` exposes the same `query` and `exec` as `Db`, so typed reads and
 `ExecResult` writes work exactly as they do outside a transaction.
@@ -232,11 +241,13 @@ stmt.close()
 ```
 
 A `Stmt` holds its connection for its whole lifetime, so close it when you are
-done; a long-lived one keeps a connection out of the pool. A `Stmt` that goes
-away without `close` has its connection closed by its destructor, which frees
-the statement on the server and returns the slot, but loses the connection.
-Use a prepared statement on a hot path; plain `query`/`exec` already bind
-parameters safely for everything else.
+done; a long-lived one keeps a connection out of the pool. Like `Tx`, it uses
+an atomic `Pin` so a failed statement marks the connection broken (later calls
+fail with `"the pinned connection is broken"`) and concurrent finish and `Drop`
+remain permit-safe. A `Stmt` that goes away without `close` has its connection
+closed by its destructor, which frees the statement on the server and returns
+the slot, but loses the connection. Use a prepared statement on a hot path;
+plain `query`/`exec` already bind parameters safely for everything else.
 
 ## Pooling and concurrency
 
@@ -248,8 +259,17 @@ returned to the pool.
 
 The pool is guarded by a mutex, so many green tasks can share one `Db` and call
 `query`/`exec` concurrently. At most `pool` of them hold a connection at a time;
-the rest wait their turn. `close` drains the pool, closing every idle
-connection.
+the rest wait their turn, and permit return uses non-blocking `slots.try_send`.
+`Pool.close()` marks Postgres, MySQL, and Redis pools closed and drains every
+idle connection: subsequent `acquire()` calls fail, and a late `release()`
+closes the returned connection instead of pooling it.
+
+`std.redis.Pool` is synchronized under a mutex as well, pops idle clients in
+O(1) via `idle.pop()`, and rejects broken or closed clients on return.
+`std.redis.Client` validates trailing CRLF on RESP bulk replies, drains
+non-UTF-8 or mid-array error replies so the stream stays synchronized, enforces
+a shared `MAX_ARRAY_ITEMS` budget across nested arrays, and reads RESP lines in
+O(N) via `ByteBuffer`.
 
 A `Db` that is never closed still gives its sockets back. When the last copy
 of it goes (and every `Tx` and `Stmt` opened from it), the pool goes too, and
@@ -276,3 +296,16 @@ drivers: `std.postgres.connect_tls` and `std.mysql.connect_tls` take a
 `tls.Config` and a server name, and `std.db` has no TLS path of its own.
 `std.db` is the path most applications want; use the driver directly when you
 need an encrypted connection or the extra control.
+
+Both drivers enforce wire-level hardening:
+
+- `std.mysql` rejects trailing plaintext bytes buffered after STARTTLS before
+  upgrading to TLS, handles `0xff` ERR greeting packets, and reassembles
+  multi-packet responses up to 64 MiB with mod-256 sequence IDs. Binary row
+  decoding honors `UNSIGNED_FLAG` (returning `BIGINT UNSIGNED >= 2^63` as
+  decimal text), decodes temporal `DATE`/`DATETIME`/`TIMESTAMP`/`TIME` columns
+  and subnormal `f32` values, and rejects truncated fields.
+- `std.postgres` resets `RowDescription` across multi-statement queries, fails
+  unexpected `CopyInResponse` and `CopyBothResponse` exchanges cleanly via
+  `CopyFail`, checks `params.len() <= 65535` before sending `Parse`, and drains
+  non-UTF-8 replies through `ReadyForQuery`.

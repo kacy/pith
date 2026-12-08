@@ -24,7 +24,7 @@ tasks, or reach runtime memory they do not own:
 | Code | What it refuses |
 |---|---|
 | E248 | Handing a task (by spawn, closure capture or channel send) a value whose buffer the sender still holds |
-| E251 | Naming a private field outside its module, or a raw-handle `byte_buffer_*` builtin outside `std.bytes` |
+| E251 | Naming a private field or calling a private function outside its module, or calling a raw-handle `byte_buffer_*` builtin outside the trusted toolchain's `std/bytes.pith` (resolved from `PITH_HOME` or relative to the compiler binary, never an untrusted local repo copy) |
 | E271 | Touching a guarded field without holding its lock |
 | E276 | A guarded buffer that is still reachable after the lock is released |
 | E309 | A module global that every task can reach and that is changed after init |
@@ -72,6 +72,7 @@ variable must be set at build time and at run time. `pith run` and
 | Expression depth | 25,000 levels | E242 (`self-host/parser.pith`) |
 | Block nesting | 1,000 levels | E242 (`self-host/parser.pith`) |
 | Type nesting | 128 levels | E233 (`self-host/checker.pith`) |
+| Sharded guard count (`guard m[N]:`) | 4,096 shards | E274 (`self-host/parser.pith`) |
 | Diagnostics printed | 100 per run | A closing note gives the number left out |
 
 Nesting counts brackets, prefix operators such as `-` and `not`, and
@@ -113,10 +114,16 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   See [docs/tls.md](docs/tls.md).
 - Passwords: Argon2id with m=19456 KiB, t=2, p=1. Costs parsed from
   a stored hash are capped, so a crafted hash cannot force a huge
-  allocation.
+  allocation. Argon2id and BLAKE2b volatile-zeroize intermediate secret
+  buffers on every exit path through RAII guards (`write_volatile` plus a
+  `SeqCst` fence), and Argon2id hashing (along with OS CA loading) runs on
+  a dedicated 4-thread blocking pool (`CRYPTO_POOL`) so it does not stall
+  green workers.
 - JWT: `alg: none` is refused, and the token's `alg` must match the
   one the caller names. Signature and token comparisons are constant
-  time through `std.crypto.subtle`. See [docs/auth.md](docs/auth.md).
+  time through `std.crypto.subtle` (`constant_time_eq`, backed by
+  `#[inline(never)]` and `std::hint::black_box` barriers). See
+  [docs/auth.md](docs/auth.md).
 - OAuth2 and OIDC: `std.crypto.oauth2` requires PKCE S256 and `state` by
   default, compares `state`/`nonce`/PKCE in constant time, enforces
   printable-ASCII `https://` URLs (allowing plain `http://` only on strict
@@ -128,8 +135,11 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   `sub`, `iat`, `exp`, `nonce`, and `max_age` (including `max_age=0`) on ID
   tokens. See [docs/oauth2.md](docs/oauth2.md).
 - Sessions and CSRF: session cookies are `HttpOnly`, `Secure` and
-  `SameSite=Lax`. The CSRF middleware requires a token on unsafe
-  methods.
+  `SameSite=Lax`. `Guard.sign_in` rotates any existing pre-login
+  `csrf.token` alongside the session ID to block login CSRF fixation,
+  and the CSRF middleware requires a token on unsafe methods and
+  compares cookie and session tokens in constant time through
+  `std.crypto.subtle.equal`.
 - HTTP/1.1: a request with both `Content-Length` and
   `Transfer-Encoding`, conflicting `Content-Length`, or
   obsolete header folding is refused. Oversized bodies, oversized
@@ -138,19 +148,32 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   408. A chunk size is checked against the body limit before it is read,
   and a size near the largest Int gets 413 instead of overflowing. A
   response with such a size fails the client's request the same way.
-- HTTP/2: at most 128 concurrent streams per connection, capped
-  header lists, and a stream past the cap is refused, so rapid stream
-  resets cannot pile up handlers. See [docs/web.md](docs/web.md).
-- Templates: a `<%= %>` value is escaped for where it lands. A URL
-  attribute value goes through `html.safe_url`, an unquoted attribute
-  value has every delimiter encoded, and compile refuses a value inside
-  `<script>`, `<style>`, an event handler, `style` or `srcdoc`.
-  See [docs/html.md](docs/html.md).
-- Markdown: `std.markdown` shows raw HTML as text and checks link and
-  image URLs after decoding them, unless the options turn that off. A
-  template's `<%md %>` always uses those defaults and compiles only in
-  element text. `std.web.pages` opens only `.md` files under its
-  directory, capped at 1 MiB. See [docs/markdown.md](docs/markdown.md).
+- HTTP/2: at most 128 concurrent streams per connection (counting
+  `inflight_handlers` against the cap) and capped header lists, with
+  a 64 KiB cap on the local HPACK encoder table. Rapid-reset defenses
+  (CVE-2023-44487 / CVE-2025-8671) enforce `MAX_RAPID_RESETS = 256`
+  across both client- and server-initiated stream resets; flood caps
+  (CVE-2019-9512, CVE-2019-9515, CVE-2019-9518) bound control, empty
+  DATA, and ignored frames (`MAX_CONTROL_FRAMES = 1024`,
+  `MAX_EMPTY_DATA_FRAMES = 64`, `MAX_IGNORED_FRAMES = 512`); and
+  non-blocking outbound enqueues from the reader fail fast with
+  `GOAWAY(ENHANCE_YOUR_CALM)`. See [docs/web.md](docs/web.md).
+- Templates: a `<%= %>` value is escaped for where it lands. URL
+  attribute sanitization decodes HTML character references across
+  combined literal and `<%= %>` fragments before `html.safe_url`
+  checks, an unquoted attribute value has every delimiter encoded, and
+  compile refuses a value inside `<script>`, `<style>`, an event
+  handler, `style` or `srcdoc`. See [docs/html.md](docs/html.md).
+- Markdown and static paths: `std.markdown` shows raw HTML as text and
+  checks link and image URLs after decoding them, unless the options
+  turn that off. A template's `<%md %>` always uses those defaults and
+  compiles only in element text. `std.web.pages` opens only `.md` files
+  under its directory (capped at 1 MiB); both `serve_dir` and
+  `std.web.pages` reject percent-encoded path separators (`%2F`/`%5C`,
+  returning 404) and symlinks that resolve outside their root directory
+  (`realpath`), and `app.group(...)` matches against decoded and
+  dot-resolved paths so encoded slashes cannot bypass group middleware.
+  See [docs/markdown.md](docs/markdown.md).
 - Regex: `std.regex` runs a precompiled DFA, one-pass capture fast paths, a
   Pike VM, and a 2-pass checkpointed scan with UTF-8 boundary enforcement on
   `OP_SAVE` and no backtracking, so matching stays linear in the input and
@@ -166,7 +189,13 @@ See [docs/failure_isolation.md](docs/failure_isolation.md).
   [docs/xml.md](docs/xml.md).
 - Databases: the Postgres and MySQL drivers send parameters
   separately from the query text, so values are never spliced into
-  SQL.
+  SQL. `std.db` redacts credentials from connection URLs before
+  emitting parse or driver-mismatch errors, and MySQL `connect_tls`
+  rejects trailing pre-TLS plaintext bytes before upgrading to TLS.
+- Compression (zstd): `zstd` decompression checks `get_frame_content_size`
+  upfront against `max_out` and caps `window_log_max` at 8 MiB
+  (`windowLog = 23`) when `max_out <= 8 MiB`, scaling up to 128 MiB
+  only when `max_out > 8 MiB`.
 
 Two defaults need care:
 
@@ -194,21 +223,35 @@ from dependencies:
   root manifest (and `[overrides]`) may reference local paths.
 - Hardened archive extraction: the pure-Pith tar/gzip extractor enforces caps on
   download size (64 MiB), decompressed output (128 MiB), and file count
-  (10,000), validates path cleanliness (no control characters, no `//`, no
-  absolute paths or `..` traversal) and case-insensitive file/directory
-  collisions in a pre-pass before writing to disk, and rejects symlinks,
-  hardlinks, and device nodes.
+  (10,000), skips `.git`, `.pith`, `.pith-build`, `target`, and `zig-out`
+  entries, parses PAX record lengths in raw bytes with overflow checks,
+  validates path cleanliness (no control characters, no `//`, no absolute
+  paths or `..` traversal) and case-insensitive file/directory collisions in
+  a pre-pass before writing to disk, and rejects symlinks, hardlinks, and
+  device nodes.
 - Bare-repo Git export: Git dependencies fetch into a temporary bare repository
-  with `core.symlinks=false`, `core.hooksPath=/dev/null`,
-  `core.fsmonitor=false`, `submodule.recurse=false`, `protocol.ext.allow=never`,
+  with per-scheme `GIT_ALLOW_PROTOCOL`, `core.symlinks=false`,
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
+  `submodule.recurse=false`, `protocol.ext.allow=never`,
   `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, and
   `--no-recurse-submodules`, verify revisions with `git rev-parse --verify`, and
-  export via `git archive --format=tar` through the hardened tar extractor so
-  hooks, smudge filters, and committed symlinks never run or land on disk.
-- Integrity and isolation: `[package].root` and `subdir` must stay inside the
-  package directory, locked packages are verified with normalized SHA-256
-  directory hashes (`--frozen` / `PITH_FROZEN=1`), and fetching or locking never
-  runs build scripts. Covered offline by `tooling/test_packages.sh` (part of
+  stream `git archive --format=tar` incrementally (capped at 128 MiB) through
+  the hardened tar extractor so hooks, smudge filters, and committed symlinks
+  never run or land on disk.
+- Integrity and isolation: `[package].root`, `subdir`, and module paths must
+  stay inside the package directory and cannot contain skipped dirhash
+  segments or a leading `-`. Locked packages are verified with normalized
+  SHA-256 directory hashes; lockfile verification rejects empty or duplicate
+  IDs, vendor-directory collisions, orphan packages, non-40/64-character hex
+  Git revisions, and selector, ref, or version drift, and validates local
+  `path` manifests before trusting local dependency edges. `PITH_FROZEN=1`
+  and `PITH_OFFLINE=1` are enforced across `pith package` commands, top-level
+  `check`, `lint`, and `doc`, and `pith_main` `build`, `run`, and `test`.
+  `pith_main` never resolves a native backend from the current working
+  directory and rejects arguments containing whitespace or control
+  characters. Direct-dependency isolation (`E247`) walks up to depth 256 with
+  a longest-prefix containment fallback, and fetching or locking never runs
+  build scripts. Covered offline by `tooling/test_packages.sh` (part of
   `make cli-regressions-only`). See [docs/packages.md](docs/packages.md).
 
 ## Container

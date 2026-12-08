@@ -105,7 +105,9 @@ rounds to a zero of the text's sign. The errors are:
 
 So a successful `parse_float` is always a finite number. `std.env.float_or` and
 `std.config.get_float_or` read through it and return their fallback exactly
-when it fails. `parse_int`'s errors are `invalid integer` and `integer
+when it fails (`std.config.from_toml` and `std.config.from_json` flatten parsed
+ASTs directly, eliminating separate-scanner differentials and O(N^2) JSON
+flattening). `parse_int`'s errors are `invalid integer` and `integer
 overflow`.
 
 ## Why money is never a Float
@@ -167,9 +169,13 @@ changes an answer, only how the value reads. `strip_trailing_zeros` drops it whe
 the shorter form is what you want.
 
 Addition and subtraction take the wider of the two scales, so no digit of either
-operand is dropped. Multiplication takes the sum of the two scales, because that
-is what an exact product needs: `1.05 * 1.05` is `1.1025` at scale 4. Rescale it
-when you want it back at scale 2, and say how it should round.
+operand is dropped. Multiplication takes the sum of the two scales when it fits
+within `DECIMAL_MAX_SCALE` (16383): `1.05 * 1.05` is `1.1025` at scale 4. If
+two valid high-scale decimals would exceed `DECIMAL_MAX_SCALE`, `decimal.mul`
+trims trailing fractional zeros when needed and rounds with `half_even` at
+scale 16383; `decimal.mul_checked` fails explicitly when the exact product
+scale cannot fit within `DECIMAL_MAX_SCALE`. Rescale a product when you want it
+back at a lower scale such as 2, and say how it should round.
 
 ### There is no conversion from Float
 
@@ -233,7 +239,10 @@ shares := decimal.allocate(decimal.parse("10.00")!, [1, 1, 1])!
 # 3.34, 3.33, 3.33
 ```
 
-The weights are integer proportions, so `[3, 7]` splits 30/70.
+The weights are integer proportions, so `[3, 7]` splits 30/70. Weight sums use
+`BigInt` (avoiding `i64` overflow), and leftover minor units are distributed in
+O(n log n) by largest absolute remainder (ties broken by earliest index) among
+nonzero-weight recipients only.
 
 ## std.bigint
 
@@ -302,9 +311,12 @@ See [docs/db.md](db.md) for the rest of the database surface.
 
 ## Limits
 
-`Decimal` caps its scale at 16383, which is Postgres's own ceiling on a
-numeric's display scale, and `parse` refuses an exponent that would expand past
-a million digits instead of letting untrusted input turn into an allocation.
+`Decimal` caps its scale at `DECIMAL_MAX_SCALE` (16383), which is Postgres's
+own ceiling on a numeric's display scale (`decimal.mul` trims trailing
+fractional zeros when needed and rounds with `half_even` at 16383 if a product
+exceeds it, while `decimal.mul_checked` fails explicitly). `parse` refuses an
+exponent that would expand past a million digits instead of letting untrusted
+input turn into an allocation.
 `bigint.ten_pow` and `bigint.pow` refuse a result past 1.8 million digits for
 the same reason. These types are meant for money and measurements; computing a
 constant to a million places is outside what they are for.

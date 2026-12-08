@@ -165,8 +165,11 @@ The selector receives `ClientHelloInfo` with:
 It returns the server config that should handle that connection.
 
 So one selector can choose between different certificate chains, different
-ALPN lists, and different client-auth policies just by returning a different
-`server_config(...)` value.
+ALPN lists, different version policies, and different client-auth policies just
+by returning a different `server_config(...)` value. SNI config selection runs
+before TLS 1.2 eligibility checks, so a virtual-host config with
+`require_tls13()` rejects TLS 1.2 clients with a fatal `protocol_version` alert
+even when the default listener config permits TLS 1.2.
 
 ```pith
 api_cfg := tls.server_config("certs/api.crt", "certs/api.key")!.with_alpn(["pith.rpc"])
@@ -326,6 +329,10 @@ There are also small wrappers on `Conn` for the common cases:
 - `ip_addresses`
 - `is_ca`
 
+In `peer_ip_addresses` and `ip_addresses`, 16-byte IPv6 SAN entries format as
+8 colon-separated 4-hex-digit groups (never bare 32-character hex), and plain
+32-character hex hostnames without `:` are not parsed as IPv6 addresses.
+
 `version_name()` returns `tls1.3` or `tls1.2` for native connections.
 `cipher_suite_name()` returns one of:
 - `TLS_AES_128_GCM_SHA256` (1.3)
@@ -341,12 +348,15 @@ There are also small wrappers on `Conn` for the common cases:
 Handshake messages fragment across records in both directions. Flights larger
 than one record's plaintext ceiling (a certificate chain past 2^14 bytes, say)
 split on the wire, and messages a peer fragments (to any size, down to one byte
-per record) reassemble on read, during the handshake and after it.
+per record) reassemble on read, during the handshake and after it. The record
+layer uses zero-copy record reading and decrypts TLS 1.3 application payloads
+in place.
 
 HelloRetryRequest (RFC 8446 §4.1.4) works on both sides. The client honors a
 cookie retry, echoing the cookie in a second hello and rebuilding the
 transcript over the synthetic message_hash. It refuses a retry that changes
-nothing, duplicates an extension, or arrives twice. The server sends a retry
+nothing, duplicates an extension, or arrives twice, and rejects any unoffered
+TLS 1.3 cipher suite with `illegal_parameter`. The server sends a retry
 when a client advertises a group it can serve but offers no usable key share,
 and verifies a resumption binder in the second hello over the retry
 transcript.
@@ -356,7 +366,10 @@ ECDHE key exchange uses X25519, NIST P-256 (secp256r1), or NIST P-384
 X25519 and P-256 and prefers X25519; secp384r1 is advertised without a share,
 and a server that insists on it asks via HelloRetryRequest. The server keys with
 whichever group the client sent a share for, so a client restricted to P-256
-(as some FIPS deployments are) still negotiates.
+(as some FIPS deployments are) still negotiates. On TLS 1.2, the cipher suite
+is bound to the leaf certificate's key OID (`ECDHE_ECDSA` vs `ECDHE_RSA`,
+rejecting any mismatch with `illegal_parameter`), and empty TLS 1.2 handshake
+records are rejected with `decode_error`.
 
 ## Verification hooks
 
@@ -481,11 +494,19 @@ hello's legacy_version must also be at least 0x0303, the value RFC 8446 froze
 it at), `handshake_failure` when the version was fine but no common cipher
 suite, signature algorithm, or required extension could be agreed,
 `no_application_protocol` for an ALPN mismatch, `illegal_parameter` for an
-unusable key share or a client signature algorithm that does not match its
-certificate, `unknown_ca` and `certificate_expired` for a client chain that
-does not verify, `decrypt_error` for a PSK binder that does not validate
-against a recognized ticket (RFC 8446 §4.2.11.2 requires the abort), and
-`decode_error` / `record_overflow` / `unexpected_message` for malformed input.
+unusable key share, an unoffered TLS 1.3 cipher suite, a TLS 1.2 leaf key OID
+mismatch against `ECDHE_ECDSA`/`ECDHE_RSA`, or a client signature algorithm that
+does not match its certificate, `unknown_ca` and `certificate_expired` for a
+client chain that does not verify, `decrypt_error` for a PSK binder that does
+not validate against a recognized ticket (RFC 8446 §4.2.11.2 requires the
+abort), and `decode_error` / `record_overflow` / `unexpected_message` for
+malformed input (including empty TLS 1.2 handshake records).
+
+X.509 parsing and chain verification reject `[3] Extensions` blocks in v1 and
+v2 certificates, duplicate extensions blocks, and trailing fields; normalize
+trailing dots during hostname and `NameConstraints` checks; and support
+RSA-PKCS1-SHA512 and ECDSA P-256 with SHA-384 certificate signatures alongside
+the SHA-256 and RSA-PSS schemes.
 
 The 1.2 fallback engages only when the client actually offered TLS 1.2,
 through supported_versions when present or legacy_version otherwise. It is
@@ -508,9 +529,13 @@ equivalent of a minimum version of 1.3:
 cfg := tls.client_config_with_ca_file("certs/root-ca.pem")!.require_tls13()
 ```
 
-`require_tls12()` is the inverse: it caps a config at TLS 1.2, so the client
-offers only the fallback and never negotiates 1.3. The two are mutually
-exclusive; if both are set on one config, `require_tls12()` wins.
+`require_tls12()` is the inverse: it caps a config at TLS 1.2, omitting TLS 1.3
+extensions (`key_share`, `psk_key_exchange_modes`) from ClientHello and
+rejecting a TLS 1.3 `ServerHello` or `HelloRetryRequest` with
+`protocol_version`. Do not set both `require_tls13()` and `require_tls12()` on
+one config: `require_tls12()` does not win; ClientHello offers only TLS 1.2 and
+any TLS 1.2 `ServerHello` is then rejected by the `require_tls13` check with
+`protocol_version`, so setting both rejects every version.
 
 The 1.2 fallback (v1) refuses session resumption and renegotiation.
 Client-certificate auth, SNI-based server config selection, and ALPN all work

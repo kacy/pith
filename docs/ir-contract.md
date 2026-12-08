@@ -45,9 +45,11 @@ runtime_abi HASH            optional top-level ABI hash stamped by PITH_DUMP_IR
 string N "content"          a string literal. N is its index; strref refers back to it.
 func NAME NPARAM RETTYPE     opens a function. NPARAM is the parameter count.
 param NAME [KIND]            names one parameter, in order (inside the func body).
-                             KIND is `float` for a Float parameter and `word`
-                             for one that is never a Float; without it the
-                             consumer infers the kind from the body.
+                             KIND (strictly parsed from the third whitespace token)
+                             is `float` for a Float parameter, `string` for a
+                             String parameter, or `word` for one that is never a
+                             Float; without it the consumer infers the kind from
+                             the body.
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
@@ -226,27 +228,33 @@ field REG OBJ INDEX               legacy short form: INDEX is a field index,
 sstore STRUCT_REG FIELD_IDX VALUE_REG   store VALUE into field FIELD_IDX of a struct.
 ```
 
-`VARNAME` is one flat namespace, and the consumer resolves it against the
-module-level globals before the function's own variables, so a global and a
-local of the same spelling would name the same storage. The emitter keeps them
-apart by spelling: non-colliding locals, parameters, and pattern bindings reach
-the IR under their written name, colliding nested/sibling/rebound local
-bindings are alpha-renamed to `__sh_<decl_idx>_<name>` by
+`VARNAME` is one flat namespace: `lower_store` and `lower_load` resolve
+`named_vars` (parameters and local variables) before `global_data`. Parameters
+always enter `named_vars` and shadow a module-level global of the same
+spelling, while `store`-only locals enter `named_vars` only when the name is
+not already in `global_data`. The emitter also keeps globals and locals apart
+by spelling: non-colliding locals, parameters, and pattern bindings reach the
+IR under their written name, colliding nested/sibling/rebound local bindings
+are alpha-renamed to `__sh_<decl_idx>_<name>` by
 `self-host/ir_alpha_rename.pith`, and globals are declared and reached under
-`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in a
-source file produces those spellings, so globals and locals never collide, and
-`ir_current_global_symbol` / `ir_global_storage_symbol` are the single places
-the global mapping is applied.
+`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in
+a source file produces those spellings, so globals and locals never collide,
+and `ir_current_global_symbol` / `ir_global_storage_symbol` are the single
+places the global mapping is applied.
 
 Every imported module emits its own module-prefixed function, global,
 destructor, tracer, lambda, and initializer symbols directly during lowering
-(`ir_local_sym` in `self-host/ir_state.pith`). Imported startup initializers
-(`<mod>___init_globals_<N>` and `<mod>___cc_register_tracers_m<N>`) are
-recorded into `ir_startup_init_funcs` as modules emit and invoked directly at
-the head of the entry module's `main` (and `pith test` main) via
-`ir_emit_startup_calls`; `ir_driver` simply concatenates module line streams,
-deduplicates repeated function bodies, and validates the combined IR without
-post-hoc textual rewriting.
+(`ir_local_sym` in `self-host/ir_state.pith`). As modules emit, startup global
+initializers (`<mod>___init_globals_<N>`) are recorded into
+`ir_startup_init_funcs` and tracer registrars
+(`<mod>___cc_register_tracers_m<N>`) are split into
+`ir_startup_tracer_funcs`. At the head of the entry module's `main` (and
+`pith test` main), `ir_emit_startup_calls` invokes every module's
+`__cc_register_tracers_m*` strictly before any `__init_globals*` so
+`pith_share` calls during global initialization always see registered
+tracers. `ir_driver` simply concatenates module line streams, deduplicates
+repeated function bodies, and validates the combined IR without post-hoc
+textual rewriting.
 
 **Function values**
 
@@ -366,7 +374,10 @@ is counted as undecided and doesn't fail the target. Across the 883-program
 corpus (2026-12-04), 443,199 checked function instances balance, 0 are
 unbalanced, and 150 are undecided (99.97% balanced), with undecided cases
 limited to generic method calls without a summary, slots read past a join,
-values of unsettled kind, and raw word slots in JSON decoders.
+values of unsettled kind, and raw word slots in JSON decoders. Subsequent
+hardening strengthened the checker with `tuple_stack` stack-shell leak
+detection and `loop_borrows` tracking across local aliases, `optflag` reads,
+and consuming calls.
 
 The checker models the register-pair ABI (`rcall`, `ret2`): the payload holds
 one count, the ok value's or the error's, and a plain ok payload holds it
@@ -553,8 +564,8 @@ IR/runtime boundary for different purposes:
 | `6` | `Closure` | `STRUCT` (struct, boxed enum, tuple) |
 | `7` | `Set` | `CLOSURE` |
 | `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
-| `9` | `Sync` | `CHANNEL` (kinded-local release only) |
-| `10` | - | `SYNC` (kinded-local release only) |
+| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL`, closure environments, and kinded-local release) |
+| `10` | - | `SYNC` (closure environments and kinded-local release) |
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the Cranelift consumer, and the count checker
@@ -627,6 +638,7 @@ cover these cases:
 - A malformed `store`, `call`, or `field`
 - A register reference that was never assigned, or a non-numeric register token
 - A `func` whose name collides with a runtime declaration
+- A `func` whose declared `NPARAM` disagrees with its `param` directive count (`module.rs`)
 - A `call` whose retkind promises a value when the callee returns nothing. Every
   IR-declared function returns a value (one i64, or a two-value register pair),
   so this can only mean the emitter's idea

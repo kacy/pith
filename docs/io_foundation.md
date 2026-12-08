@@ -103,7 +103,9 @@ The loop has to get one subtlety right: the resume runs on **bytes**, never on
 text. A send buffer fills at whatever byte offset it fills at, and that offset
 can be in the middle of a multi-byte character. A `String` cannot be cut there
 (slicing one at a non-boundary offset stops the process), so the text
-`write_all` helpers encode once and resume through their bytes counterpart.
+`write_all` helpers encode once and resume through their bytes counterpart,
+and the generic `write_all_string` helper cleanly rejects partial writes
+landing on a UTF-8 continuation byte.
 
 ## A read waits forever unless you say otherwise
 
@@ -130,7 +132,10 @@ task for good.
 The deadline does not reach a pipe. `SO_RCVTIMEO` is a socket option, so a
 child process's stdout has no deadline to set and a read on it waits for the
 child. Bound a child with `process.run_ctx`/`output_ctx` and a context deadline
-instead.
+instead: `wait_ctx` spawns at most one shared waiter task per `Process`, and
+`output_ctx` checks context cancellation while draining pipes and closes parent
+pipe ends on timeout or error so grandchildren holding pipes open cannot hang
+past the deadline.
 
 Nothing sets a deadline for you: a fresh connection has no read deadline, on
 either backend. `connect` hands back a socket that waits indefinitely, so a
@@ -209,18 +214,24 @@ source read itself. Every text buffered reader and writer (`BufferedReader` and
 string buffer and a file never block, so their `_ctx` calls check the context
 once and then do the plain call.
 
-Two properties are worth knowing when reading that code, because both are easy
+Three properties are worth knowing when reading that code, because all are easy
 to lose:
 
 - **The result is gathered, not appended.** A Pith `String` is immutable, so
   growing one in a loop rebuilds it on every step and reading n bytes costs on
-  the order of n squared. Each read collects its pieces and joins them once.
+  the order of n squared. Each read collects its pieces and joins them once,
+  and both `BufferedWriter` and `BufferedBytesWriter` queue pending writes in
+  a list for an O(N) flush instead of rebuilding a buffer on each write.
 - **The buffer has a read cursor.** Consuming from the front moves an integer
   and does not re-slice the bytes behind it. Without that, taking a 60-byte line
   out of a 4 KiB buffer copies the remaining 4 KiB, and reading that buffer one
   byte at a time copies it 4096 times. The consumed prefix is dropped in one
   step when the next chunk arrives, which is also what keeps the buffer from
   growing without bound.
+- **Bounded reads enforce `cap` on every path.** `read_until_*_bounded` and
+  `read_head_bounded` check their byte `cap` both on the cached fast path (when
+  the delimiter is already buffered) and at EOF (when input ends without the
+  delimiter).
 
 `read_line` returns the line without its terminator, and strips a CR before the
 LF so a CRLF stream reads the same as an LF one. It tests the last **byte** for

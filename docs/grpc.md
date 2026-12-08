@@ -131,9 +131,13 @@ fn main() -> Int!:
 ```
 
 `serve_Catalog` blocks and serves connections concurrently on the green-thread
-runtime. It takes a handler per RPC, in proto order. A request for an unknown
-method comes back as `UNIMPLEMENTED`, and a request that fails to decode comes
-back as `INVALID_ARGUMENT`. You write no code for either.
+runtime. It takes a handler per RPC, in proto order. Before any handler runs,
+the server validates that the HTTP method is `POST` (otherwise replying `405
+Method Not Allowed` with `Allow: POST`) and that `Content-Type` is
+`application/grpc` (exact, or followed by `+` or `;`; otherwise replying
+`415 Unsupported Media Type`). A request for an unknown method comes back as
+`UNIMPLEMENTED`, and a request that fails to decode comes back as
+`INVALID_ARGUMENT`. You write no code for either.
 
 In a streaming RPC, each streamed side of the handler becomes a `List`. A
 server-streaming handler returns one, a client-streaming handler receives one,
@@ -238,9 +242,11 @@ fn main() -> Int!:
 
 A call that returns a non-OK status fails with a `grpc.GrpcError` carrying the
 status code and message. The same `NOT_FOUND` your handler raised arrives here
-as `err.status == grpc.GRPC_NOT_FOUND`. The calls sit in their own function
-because `!` only propagates an error of the enclosing function's error type,
-and `dial_h2c` fails with a `String`, not a `GrpcError`.
+as `err.status == grpc.GRPC_NOT_FOUND`. An absent, malformed, negative, or
+non-numeric `grpc-status` trailer fails with `GRPC_UNKNOWN` (never `GRPC_OK`).
+The calls sit in their own function because `!` only propagates an error of
+the enclosing function's error type, and `dial_h2c` fails with a `String`, not
+a `GrpcError`.
 
 ### Streaming calls
 
@@ -257,8 +263,11 @@ the drop also resets it, provided the connection's send queue has room.
 response and returns a `<Svc><Rpc>Reply`, the client-side mirror of the
 server's `<Svc><Rpc>Recv`. `done` is false with the decoded `message`, or true
 once the server has finished the stream with OK (`message` is then an
-all-default value). A non-OK status or a reset fails with the `GrpcError`,
-and a reply that does not decode fails with `INTERNAL`. A bidi client can use
+all-default value). A non-OK status or a reset fails with the `GrpcError` (an
+absent, malformed, negative, or non-numeric `grpc-status` fails with
+`GRPC_UNKNOWN`), and a reply that does not decode or leaves trailing incomplete
+message bytes at end of stream fails with `GRPC_INTERNAL` (even after
+`grpc-status: 0`). A bidi client can use
 `recv()` to talk turn by turn, reading each answer before it composes the next
 request:
 
@@ -364,13 +373,22 @@ too low.
 | HTTP/2 frame payload | 16 KiB, the `SETTINGS_MAX_FRAME_SIZE` the server advertises | The connection is closed with a `FRAME_SIZE_ERROR` GOAWAY, refused from the frame header before any payload is buffered |
 | Unary response on a dialed channel | `grpc.MAX_MESSAGE_BYTES` plus its 5-byte prefix | `RESOURCE_EXHAUSTED`; the HTTP/2 stream is cancelled as soon as the body passes it |
 | Concurrent streams per connection | 128 | `REFUSED_STREAM` |
+| HTTP/2 server rapid resets | 256 (`MAX_RAPID_RESETS`, client and server resets) | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| HTTP/2 server control / ignored / empty `DATA` frames | 1024 (`MAX_CONTROL_FRAMES`) / 512 (`MAX_IGNORED_FRAMES`) / 64 (`MAX_EMPTY_DATA_FRAMES`) | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| HTTP/2 server send credit wait | 30 s | Stream reset with `RST_STREAM` (`CANCEL`) |
+| HTTP/2 client control frames / ACK buffer | 1024 (`MAX_CLIENT_CONTROL_FRAMES`) / 4 KiB ACK buffer cap | Connection closed with error |
+| HTTP/2 client send credit wait | 30 s fallback timeout | Stalled stream cancelled with `RST_STREAM` (`CANCEL`) |
 | Concurrent connections (shared across all HTTP/2 and gRPC listeners in the process) | 512 | The accept loop waits for one to end |
 | Idle socket | 2 minutes | The connection is dropped |
 
 A body that is not framed cleanly (truncated, a length prefix that runs past
 what arrived, or bytes that were never framed at all) fails with
 `INVALID_ARGUMENT` instead of decoding as an all-default message. A unary
-request carrying more than one message fails the same way.
+request carrying more than one message fails the same way. On streaming
+requests or responses, trailing incomplete message bytes at end of stream fail
+with `GRPC_INTERNAL` (even after `grpc-status: 0`), and an absent, malformed,
+negative, or non-numeric `grpc-status` fails with `GRPC_UNKNOWN` (never
+`GRPC_OK`).
 
 ## Interceptors
 

@@ -289,8 +289,12 @@ The block takes the mutex on entry and releases it on every way out of the
 block: the end of the block, `return`, `fail`, a `!` that propagates, `break`
 and `continue`. The release runs after the block's own `defer`s. The mutex
 must be a variable, a field, or a list element indexed by a variable or a
-literal, and the block may not change it (E272). A `locked` block inside
-another one on the same mutex is a deadlock and a compile error (E273).
+literal, and the block may not change it (E272). `E272` also rejects a `locked`
+path starting at a mutable module global (`locked g.mu:`), indexing through a
+mutable container prefix (`locked boxes[0].mu:`), or traversing an intermediate
+struct field reassigned anywhere in the program (`locked h.b.mu:`). A `locked`
+block inside another one on the same mutex is a deadlock and a compile error
+(E273).
 
 A `guard` block ties the mutex to the data it protects, and the checker
 then refuses any access to that data without the lock (E271):
@@ -344,7 +348,10 @@ variable over it, an `if let` binding of it, the result of `get` or `unwrap`
 on it, the result of a function that returns its argument, and any value
 built around it. Moving it out and giving the field a new value, as a drain
 does, is allowed, as is reading an element and removing it in the same block,
-and so is storing it back under the same guard.
+and so is storing it back under the same guard. Those drain and read-plus-remove
+exemptions are rejected if the container is mutated or reordered between the
+read and `remove(k)`, if the read runs inside a loop with replacement outside,
+or if the guard aliases another buffer or holds internal duplicates.
 
 The other way round, a value stored into a guarded collection must not stay
 reachable outside the lock (E276). It is built in the call, or a local the
@@ -355,8 +362,14 @@ belongs in a `frozen` field (see docs/ownership.md), which any task reads with
 no lock.
 
 `guard shard_mu[8]:` declares a list of eight mutexes, for state split into
-shards. Holding any element of the list reaches the data under it, since the
-checker does not track which index is which.
+shards (the shard count `N` is capped at 4,096, E274). The checker tracks which
+shard index is held: indexed access `g[k]` requires holding the matching shard
+`locked shard_mu[k]:` (matching identifier or integer literal) or all shards.
+Unindexed access or calling a `holding shard_mu` function requires holding all
+shards, via `holding shard_mu`, locking every shard `0..N-1`, or the
+checker-verified inductive all-shard recursion
+`fn f(i: Int, ...): locked mu[i]: if i + 1 < N: f(i + 1, ...) else: ...`,
+which proves all `N` shards are held in the `else` branch.
 
 `rooms_mu.lock()` and `rooms_mu.unlock()` are still there for a lock that
 has to be released partway through or held across a call boundary. `locked`
@@ -554,15 +567,19 @@ and `std.prometheus`'s scrape timeout. A socket with no deadline set, which is
 most of them, waits indefinitely as it always has, and a child process's pipe
 has no such deadline to set at all.
 
-Name resolution and file I/O get there by a different route. `getaddrinfo` is
-synchronous and there is nothing to poll, and a regular file is always reported
-ready by `epoll` and `kqueue` however slow the disk behind it is, so neither
-can yield to the reactor. Instead the call goes to a small pool of ordinary
-blocking threads (four at most, started on demand, one pool for lookups and one
-for files) and the task parks until a pool thread answers. The worker stays
-free for the whole call, so a dial no longer has a blocking step sitting in
-front of its non-blocking one, and a task that writes a log line no longer stops
-every other task on its worker while it does.
+Name resolution, file I/O, and slow crypto or certificate calls get there by a
+different route. `getaddrinfo` is synchronous and there is nothing to poll, a
+regular file is always reported ready by `epoll` and `kqueue` however slow the
+disk behind it is, and Argon2id password hashing or OS CA bundle loading would
+otherwise block a green worker, so none of them can yield to the reactor
+directly. Instead the call goes to a small pool of ordinary blocking threads
+(four at most, started on demand: one pool for lookups, one for files, and a
+dedicated 4-thread `CRYPTO_POOL` named `"pith-crypto"` that offloads Argon2id
+password hashing and OS CA bundle loading off green workers) and the task parks
+until a pool thread answers. The worker stays free for the whole call, so a
+dial no longer has a blocking step sitting in front of its non-blocking one, a
+task that writes a log line no longer stops every other task on its worker, and
+Argon2id or CA loading no longer stalls sibling tasks on the same worker.
 
 Child processes take neither route. A pipe is pollable where a regular file is
 not, so `ProcessStdout.read` and its siblings park on the reactor the way a

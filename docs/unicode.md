@@ -60,7 +60,8 @@ Three things do prove it:
   without thinking about it.
 - **An ASCII prefix or suffix you matched.** `starts_with("Bearer ")` proves
   offset 7 is a boundary; `ends_with("Z")` proves `len - 1` is.
-- **A boundary helper.** `text.floor_boundary`, `text.ceil_boundary`,
+- **A boundary helper.** `text.floor_boundary` (which safely clamps any
+  `byte_index >= s.len()` to `s.len()`), `text.ceil_boundary`,
   `text.byte_offset_of` and the `std.text` slicing functions answer the question
   directly.
 
@@ -223,7 +224,9 @@ text.eq_fold_normalized(typed, stored)
 Only NFC is implemented. NFD, NFKC and NFKD are not. NFC is the form to store
 and compare. The compatibility forms discard information (they flatten a
 fullwidth letter and its ASCII form into the same string), which is the wrong
-default for text you are keeping.
+default for text you are keeping. During canonical ordering, `canonical_order`
+switches to an O(R) stable counting sort over the 256 combining classes for
+mark runs longer than 16.
 
 ## Graphemes, for anything a person reads
 

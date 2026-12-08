@@ -22,15 +22,24 @@ const INLINE_MAX_INSTS: usize = 36;
 /// Runtime functions a loop may call and still have its list header reads hoisted.
 pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_green_maybe_yield",
+    "bit_not",
     "pith_list_get_value_strict",
     "pith_list_len",
     "pith_list_set_scalar",
     "pith_list_set_scalar_strict",
     "pith_list_set_scalar_checked",
+    "pith_list_retain_handle",
     "bytes_read_word",
     "bytes_get_strict",
     "bytes_len",
+    "bytes_is_empty",
+    "bytes_eq",
     "pith_bytes_data_ptr",
+    "pith_bytes_retain",
+    "byte_buffer_write_word",
+    "byte_buffer_write_byte",
+    "byte_buffer_write_range",
+    "byte_buffer_copy_within",
     "byte_at",
     "string_len",
     "pith_cstring_eq",
@@ -39,6 +48,100 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_gt",
     "pith_cstring_lte",
     "pith_cstring_gte",
+    "pith_cstring_is_empty",
+    "pith_cstring_starts_with",
+    "pith_cstring_ends_with",
+    "pith_cstring_contains",
+    "pith_cstring_index_of",
+    "pith_cstring_last_index_of",
+    "pith_cstring_index_of_any",
+    "pith_cstring_retain",
+    "pith_struct_retain",
+    "pith_closure_retain",
+    "pith_sync_retain",
+];
+
+/// Non-mutating runtime constructors that return a freshly allocated, live
+/// `List` handle (magic at offset 0) without freeing or modifying any other handle.
+pub(crate) const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
+    "pith_list_new",
+    "pith_list_new_default",
+    "pith_list_new_cstr",
+    "pith_list_new_nested_list",
+    "pith_list_new_nested_map",
+    "pith_list_new_struct",
+    "pith_list_new_bytes",
+    "pith_list_new_closure",
+    "pith_list_new_set",
+    "pith_list_new_channel",
+    "pith_list_new_sync",
+    "pith_list_of",
+    "list_slice_copy",
+    "list_copy",
+    "list_sort_copy",
+    "list_sort_strings_copy",
+];
+
+/// Non-mutating runtime constructors that return a freshly allocated, live
+/// `Bytes` handle (magic at `BYTES_MAGIC_OFFSET`) without freeing or modifying
+/// any other handle.
+pub(crate) const LOOP_ALLOC_BYTES_CALLS: &[&str] = &[
+    "bytes_from_string_utf8",
+    "bytes_slice",
+    "bytes_concat",
+];
+
+/// Non-mutating runtime constructors that return a freshly allocated, live
+/// `CString` handle (magic at `CSTRING_MAGIC_OFFSET`) without freeing or
+/// modifying any other handle.
+pub(crate) const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
+    "pith_cstring_from_raw",
+    "pith_cstring_substring",
+    "bytes_to_string_utf8",
+    "bytes_substring_utf8",
+    "int_to_string",
+    "float_to_string",
+    "list_join",
+    "list_join_int",
+];
+
+/// Runtime retain calls that validate/dereference their `List` handle argument
+/// and bump its refcount without mutating headers or freeing any handle.
+pub(crate) const LOOP_RETAIN_LIST_CALLS: &[&str] = &["pith_list_retain_handle"];
+
+/// Runtime retain calls that validate/dereference their `Bytes` handle argument
+/// and bump its refcount without mutating headers or freeing any handle.
+pub(crate) const LOOP_RETAIN_BYTES_CALLS: &[&str] = &["pith_bytes_retain"];
+
+/// Runtime retain calls that validate/dereference their `CString` handle argument
+/// and bump its refcount without mutating headers or freeing any handle.
+pub(crate) const LOOP_RETAIN_CSTRING_CALLS: &[&str] = &["pith_cstring_retain"];
+
+/// Runtime release calls for `List` handles (no-op on `0` and non-freeing when
+/// this function holds an unmatched retain credit on the handle).
+pub(crate) const LOOP_RELEASE_LIST_CALLS: &[&str] = &["pith_list_release_handle"];
+
+/// Runtime release calls for `Bytes` handles.
+pub(crate) const LOOP_RELEASE_BYTES_CALLS: &[&str] = &["pith_bytes_release"];
+
+/// Runtime release calls for `CString` handles.
+pub(crate) const LOOP_RELEASE_CSTRING_CALLS: &[&str] = &["pith_cstring_release"];
+
+/// Other runtime release calls that are guaranteed no-ops when passed `0`.
+pub(crate) const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
+    "pith_struct_release",
+    "pith_closure_release",
+    "pith_sync_release",
+];
+
+/// Runtime calls that may grow/mutate a list's length/data pointer (so cached
+/// header field values must be invalidated) without freeing any existing handle
+/// or consuming any caller-owned reference count.
+pub(crate) const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
+    "pith_list_push_value",
+    "list_push_kind",
+    "byte_buffer_new",
+    "byte_buffer_with_capacity",
 ];
 
 pub(super) struct BuiltFunc {
@@ -62,7 +165,7 @@ type InlineBodies = HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>;
 pub(super) fn define_with_inlining(
     codegen: &mut CodeGen,
     built: Vec<BuiltFunc>,
-    keep_calls: &[u32],
+    hoist_calls: &loop_hoist::HoistCallSets<'_>,
     enabled: bool,
 ) -> Result<CompiledMetadata, CompileError> {
     let bodies = if enabled {
@@ -95,7 +198,7 @@ pub(super) fn define_with_inlining(
             stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
         }
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
-        loop_hoist::hoist_list_headers(&mut ctx.func, keep_calls);
+        loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, hoist_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
 
         if let Some(code) = ctx.compiled_code() {

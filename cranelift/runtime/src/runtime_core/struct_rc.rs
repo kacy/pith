@@ -509,10 +509,10 @@ pub(crate) unsafe fn release_struct(ptr: i64) {
     let switches = crate::switches::get();
     if switches & STRUCT_RELEASE_HOOKS != 0 {
         // SAFETY: Preconditions forwarded from caller.
-        return unsafe { struct_release_hooked(ptr, switches) };
+        return unsafe { struct_release_hooked::<true>(ptr, switches) };
     }
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { struct_release::<false>(ptr, switches) };
+    unsafe { struct_release::<false, true>(ptr, switches) };
 }
 
 /// Drop one owner; the last strong release runs the destructor (releasing the
@@ -523,8 +523,13 @@ pub(crate) unsafe fn release_struct(ptr: i64) {
 /// ptr must be a pith_struct_alloc result or garbage (magic-checked).
 #[no_mangle]
 pub unsafe extern "C" fn pith_struct_release(ptr: i64) {
+    let switches = crate::switches::get();
+    if switches & STRUCT_RELEASE_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_release_hooked::<false>(ptr, switches) };
+    }
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { release_struct(ptr) };
+    unsafe { struct_release::<false, false>(ptr, switches) };
 }
 
 // the switches that add work to a struct release, kept out of line for the
@@ -536,9 +541,9 @@ const STRUCT_RELEASE_HOOKS: u8 = crate::switches::PERF_STATS
 
 #[cold]
 #[inline(never)]
-unsafe fn struct_release_hooked(ptr: i64, switches: u8) {
+unsafe fn struct_release_hooked<const UNWINDABLE: bool>(ptr: i64, switches: u8) {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { struct_release::<true>(ptr, switches) };
+    unsafe { struct_release::<true, UNWINDABLE>(ptr, switches) };
 }
 
 enum StructReleaseStep {
@@ -658,7 +663,7 @@ unsafe fn struct_release_step<const HOOKED: bool>(
 }
 
 #[inline(always)]
-unsafe fn struct_release<const HOOKED: bool>(ptr: i64, switches: u8) {
+unsafe fn struct_release<const HOOKED: bool, const UNWINDABLE: bool>(ptr: i64, switches: u8) {
     if HOOKED {
         crate::perf::count_rc_op(switches, crate::perf::RC_STRUCT_RELEASE);
     }
@@ -673,28 +678,44 @@ unsafe fn struct_release<const HOOKED: bool>(ptr: i64, switches: u8) {
             unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
         }
         StructReleaseStep::RunDtor(dtor) => {
-            struct FinishGuard<const HOOKED: bool> {
-                ptr: i64,
-                switches: u8,
-            }
-            impl<const HOOKED: bool> Drop for FinishGuard<HOOKED> {
-                fn drop(&mut self) {
-                    let base = (self.ptr as usize - STRUCT_HEADER) as *const StructHeader;
-                    // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
-                    let should_free =
-                        unsafe { struct_release_finish::<HOOKED>(&*base, self.ptr, self.switches) };
-                    if should_free {
-                        // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
-                        unsafe { free_struct_header_if::<HOOKED>(self.ptr, self.switches) };
+            if UNWINDABLE {
+                struct FinishGuard<const HOOKED: bool> {
+                    ptr: i64,
+                    switches: u8,
+                }
+                impl<const HOOKED: bool> Drop for FinishGuard<HOOKED> {
+                    fn drop(&mut self) {
+                        let base = (self.ptr as usize - STRUCT_HEADER) as *const StructHeader;
+                        // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
+                        let should_free = unsafe {
+                            struct_release_finish::<HOOKED>(&*base, self.ptr, self.switches)
+                        };
+                        if should_free {
+                            // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+                            unsafe { free_struct_header_if::<HOOKED>(self.ptr, self.switches) };
+                        }
                     }
                 }
+                let _finish = FinishGuard::<HOOKED> { ptr, switches };
+                // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
+                // panic-guard: calling a compiler-emitted struct destructor from its header slot.
+                let f: unsafe extern "C-unwind" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
+                // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
+                unsafe { f(ptr) };
+            } else {
+                // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
+                // panic-guard: calling a compiler-emitted struct destructor from its header slot.
+                let f: unsafe extern "C" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
+                // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
+                unsafe { f(ptr) };
+                let base = (ptr as usize - STRUCT_HEADER) as *const StructHeader;
+                // SAFETY: The implicit weak unit keeps the header alive across `f(ptr)`.
+                let should_free = unsafe { struct_release_finish::<HOOKED>(&*base, ptr, switches) };
+                if should_free {
+                    // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+                    unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
+                }
             }
-            let _finish = FinishGuard::<HOOKED> { ptr, switches };
-            // SAFETY: Header's `dtor` slot was written by `pith_struct_set_dtor` with a compiled `extern "C"` fn(i64).
-            // panic-guard: calling a compiler-emitted struct destructor from its header slot.
-            let f: unsafe extern "C-unwind" fn(i64) = unsafe { std::mem::transmute(dtor as usize) };
-            // SAFETY: `dtor` is the compiled destructor for `ptr`, running under `STRUCT_DTOR_GUARD`.
-            unsafe { f(ptr) };
         }
     }
 }

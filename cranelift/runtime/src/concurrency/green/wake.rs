@@ -329,45 +329,58 @@ pub(super) fn any_stealable() -> bool {
     !sched.injector.is_empty_seqcst() || sched.workers.iter().any(|w| !w.local.is_empty_seqcst())
 }
 
+/// relaxed hint counterpart to `any_stealable`, used only by `spin_for_work`
+/// before parking. never used for Dekker park/searcher handshakes.
+pub(super) fn any_stealable_relaxed() -> bool {
+    let sched = scheduler();
+    !sched.injector.is_empty_relaxed() || sched.workers.iter().any(|w| !w.local.is_empty_relaxed())
+}
+
+/// push a woken task onto worker `owner`'s shared `pinned` FIFO and publish
+/// its updated lengths (`SeqCst` for `pinned_total`, pairing with `park()`'s
+/// `has_any_work`).
+fn push_pinned_fifo(owner: usize, id: TaskId) {
+    let worker = &scheduler().workers[owner];
+    let mut pinned = match worker.pinned.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            if stats_on() {
+                C_PINNED.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            crate::sync::lock(&worker.pinned)
+        }
+    };
+    pinned.push(id);
+    let len = pinned.total_len();
+    worker.pinned_total.store(len, AtomicOrdering::SeqCst);
+    worker.pinned_fifo.store(len, AtomicOrdering::Relaxed);
+}
+
 /// re-enqueue a *woken started* task onto its owner worker's pinned queue and
 /// wake the pool. this is the only path a task that has already resumed takes
 /// back into scheduling, and it always targets the owner recorded in the
 /// task's word: the worker that first ran it, or a worker that has since
 /// taken it over (a migrating wake in `claim_parked`, or `steal_pinned`).
 pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
-    let sched = scheduler();
-    {
-        let m = &sched.workers[owner].pinned;
-        let mut pinned = match m.try_lock() {
-            Ok(g) => g,
-            Err(_) => {
-                if stats_on() {
-                    C_PINNED.fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                crate::sync::lock(m)
-            }
-        };
-        // wake affinity: when the waker is the owner worker itself, the woken
-        // task is usually the other half of a handoff the current task just
-        // completed, so ask to run it next, while its data is hot, instead of
-        // behind every earlier wake. it goes in the single `next` slot, so the
-        // second such wake displaces the first to the back of the fifo: a
-        // ping-ponging pair yields the slot on every exchange and cannot starve
-        // the tasks queued behind it (preemption cannot rescue that shape:
-        // each half re-parks long before it overruns a quantum). cross-worker
-        // wakes are plain fifo.
-        if current_worker() == Some(owner) {
-            pinned.push_next(id);
-        } else {
-            pinned.push(id);
+    // wake affinity fast path: when the waker is the owner worker itself (with
+    // its real `CACHE_OWNER` set), place `id` directly into its lock-free
+    // owner-private `runnext` slot. the woken task is usually the other half
+    // of a handoff the current task just completed, so running it next keeps
+    // its data cache-hot with zero locks and zero atomics. a second same-worker
+    // wake while `runnext` is occupied displaces the previous task to the back
+    // of the shared `pinned` FIFO. because the calling thread IS worker `owner`
+    // and is actively running, `wake_worker(owner)` is unnecessary — the worker
+    // will drain `runnext` before it can ever park.
+    if let Some(displaced) = with_worker_cache(owner, |cache| cache.push_runnext(id)) {
+        if let Some(prev) = displaced {
+            push_pinned_fifo(owner, prev);
         }
-        sched.workers[owner]
-            .pinned_total
-            .store(pinned.total_len(), AtomicOrdering::SeqCst);
-        sched.workers[owner]
-            .pinned_fifo
-            .store(pinned.queue.len(), AtomicOrdering::Relaxed);
+        return;
     }
+
+    // cross-worker wake, non-worker wake, or test thread posing as a worker
+    // without `CACHE_OWNER`: enqueue onto the owner's shared `pinned` FIFO.
+    push_pinned_fifo(owner, id);
     // nudge only the owner. a peer steals from a pinned queue only once the
     // owner has been stuck in one task, so waking a peer here would mostly
     // find nothing to take, and a pipeline whose tasks share one worker leaves

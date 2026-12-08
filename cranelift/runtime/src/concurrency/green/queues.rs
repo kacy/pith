@@ -3,66 +3,41 @@
 
 use super::*;
 
-/// how many times running the affinity slot can win over the fifo before the
-/// fifo gets a turn. high enough that an ordinary handoff never notices it, low
-/// enough that a task queued behind a busy pair waits a bounded number of
-/// exchanges rather than an unbounded one.
-pub(super) const MAX_AFFINITY_STREAK: u32 = 32;
+/// how many times running the affinity slot (`WorkerCache::runnext`) can win
+/// over the shared fifo (`PinnedQueue`) before the fifo gets a turn. high
+/// enough that an ordinary handoff never notices it, low enough that a task
+/// queued behind a busy pair waits a bounded number of exchanges rather than
+/// an unbounded one.
+pub(super) const MAX_AFFINITY_STREAK: u8 = 32;
 
-/// a worker's woken tasks: a fifo plus the single `next` slot a same-worker
-/// wake fills (see the `pinned` field on `Worker`).
+/// a worker's shared woken-task fifo: cross-worker/non-worker wakes, displaced
+/// same-worker wakes, and test-thread wakes without a `WorkerCache`. the
+/// single-slot same-worker affinity slot (`runnext`) and its streak counter
+/// live lock-free in the owner's `WorkerCache`.
 #[derive(Default)]
 pub(super) struct PinnedQueue {
-    pub(super) next: Option<TaskId>,
     pub(super) queue: VecDeque<TaskId>,
-    /// consecutive `pop`s that have taken the affinity slot, reset whenever the
-    /// fifo gets one.
-    pub(super) affinity_streak: u32,
 }
 
 impl PinnedQueue {
-    /// take the next task to resume: the affinity slot first, then the fifo.
-    ///
-    /// the preference for the slot is bounded. displacing on `push_next` alone
-    /// does not bound it, because a ping-ponging pair empties the slot on every
-    /// `pop` before refilling it, so the displacement never fires and a third
-    /// task sitting in the fifo waits behind the pair forever. counting the
-    /// streak closes that: after `MAX_AFFINITY_STREAK` exchanges the fifo goes
-    /// first, once, and the pair carries on from there.
+    /// take the oldest woken task from the shared fifo.
     pub(super) fn pop(&mut self) -> Option<TaskId> {
-        if self.affinity_streak < MAX_AFFINITY_STREAK {
-            if let Some(id) = self.next.take() {
-                self.affinity_streak += 1;
-                return Some(id);
-            }
-        }
-        self.affinity_streak = 0;
-        // with nothing queued there is no one to be fair to, so the slot still
-        // runs; the streak only ever costs a turn when someone is waiting.
-        self.queue.pop_front().or_else(|| self.next.take())
+        self.queue.pop_front()
     }
 
-    /// a cross-worker (or non-worker) wake: ordinary fifo.
+    /// push a woken task onto the back of the shared fifo.
     pub(super) fn push(&mut self, id: TaskId) {
         self.queue.push_back(id);
     }
 
-    /// a same-worker wake: run this one next, displacing any previous occupant to
-    /// the back of the fifo so the slot cannot be monopolized.
-    pub(super) fn push_next(&mut self, id: TaskId) {
-        if let Some(previous) = self.next.replace(id) {
-            self.queue.push_back(previous);
-        }
-    }
-
     #[inline(always)]
     pub(super) fn total_len(&self) -> usize {
-        self.queue.len() + usize::from(self.next.is_some())
+        self.queue.len()
     }
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.next.is_none() && self.queue.is_empty()
+        self.queue.is_empty()
     }
 }
 
@@ -91,6 +66,13 @@ impl StealQueue {
 
     pub(super) fn is_empty(&self) -> bool {
         self.len.load(AtomicOrdering::Acquire) == 0
+    }
+
+    /// Relaxed emptiness hint for `spin_for_work`; never used for Dekker
+    /// park/searcher handshakes.
+    #[inline(always)]
+    pub(super) fn is_empty_relaxed(&self) -> bool {
+        self.len.load(AtomicOrdering::Relaxed) == 0
     }
 
     /// Sequentially consistent emptiness check for Dekker park/searcher

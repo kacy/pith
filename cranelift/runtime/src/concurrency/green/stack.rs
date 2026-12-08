@@ -78,53 +78,68 @@ static STACK_POOL_LEN: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 /// shared `STACK_POOL`. a spawn takes a stack and a finish returns one, so
 /// with only the shared pool every spawn and finish on every worker took its
 /// lock. when the shared pool drops below `STACK_POOL_LOW_WATER` (e.g. `main`
-/// driving a fan-out without a `WorkerCache`), workers donate returned stacks
-/// directly to `STACK_POOL` so producers never fall back to `mmap`/`munmap`.
+/// driving a fan-out without a `WorkerCache`), workers accumulate locally up to
+/// `WORKER_STACK_DONATE_AT` and donate a full `WORKER_STACK_SPILL` batch in one
+/// lock acquisition so producers never fall back to `mmap`/`munmap` and workers
+/// do not contend on `STACK_POOL` on every single task exit.
 pub(super) const WORKER_STACK_MAX: usize = 16;
 pub(super) const WORKER_STACK_MIN: usize = 2;
 pub(super) const STACK_POOL_LOW_WATER: usize = 64;
 const WORKER_STACK_REFILL: usize = 4;
-const OS_STACK_REFILL: usize = 8;
-const WORKER_STACK_SPILL: usize = 8;
+const OS_STACK_REFILL: usize = 16;
+pub(super) const WORKER_STACK_SPILL: usize = 8;
+pub(super) const WORKER_STACK_DONATE_BATCH: usize = 2;
+pub(super) const WORKER_STACK_DONATE_AT: usize = WORKER_STACK_MIN + WORKER_STACK_DONATE_BATCH;
 
-/// Decide whether a worker keeps a recycled stack locally, donates it directly
-/// to `STACK_POOL` (leaving `*stack` as `Some`), or spills a batch to the
-/// shared pool. `shared_len` is only queried once the worker's local floor
-/// (`WORKER_STACK_MIN`) is met so worker-local spawn/await loops never touch
-/// the shared pool's cache line.
+const _: () = assert!(
+    WORKER_STACK_MIN >= 1
+        && WORKER_STACK_DONATE_BATCH >= 1
+        && WORKER_STACK_DONATE_BATCH <= WORKER_STACK_SPILL
+        && WORKER_STACK_DONATE_AT == WORKER_STACK_MIN + WORKER_STACK_DONATE_BATCH
+        && WORKER_STACK_DONATE_AT <= WORKER_STACK_MAX
+);
+
+/// Decide whether a worker keeps a recycled stack locally or donates/spills a
+/// batch of stacks back to `STACK_POOL`.
+///
+/// Always consumes `*stack` when `Some`. `shared_len` is only queried once the
+/// worker has accumulated `WORKER_STACK_DONATE_AT` stacks (including `*stack`)
+/// and is below `WORKER_STACK_MAX`, so local accumulation and worker-local
+/// spawn/await loops never touch the shared pool's cache line.
+///
+/// Under low-water (`shared_len < STACK_POOL_LOW_WATER`), donates
+/// `min(excess_over_min, WORKER_STACK_SPILL)` stacks — pairs in steady state —
+/// which halves `STACK_POOL` lock traffic without hoarding stacks across idle
+/// workers in low-spawn workloads.
 pub(super) fn recycle_into_cache(
     cache: &mut WorkerCache,
     stack: &mut Option<corosensei::stack::DefaultStack>,
     shared_len: impl FnOnce() -> usize,
 ) -> Vec<corosensei::stack::DefaultStack> {
-    if cache.stacks.len() < WORKER_STACK_MIN {
-        cache.stacks.extend(stack.take());
+    let Some(cur) = stack.take() else {
         return Vec::new();
+    };
+    if cache.stacks.len() + 1 < WORKER_STACK_DONATE_AT {
+        cache.stacks.push(cur);
+        return Vec::new();
+    }
+    if cache.stacks.len() >= WORKER_STACK_MAX {
+        // Spill the oldest `WORKER_STACK_SPILL` stacks and keep the warmest
+        // just-finished stack `cur` on top of the local cache.
+        let spilled: Vec<_> = cache.stacks.drain(..WORKER_STACK_SPILL).collect();
+        cache.stacks.push(cur);
+        return spilled;
     }
     if shared_len() < STACK_POOL_LOW_WATER {
-        // Donate in pairs once the worker already holds `WORKER_STACK_MIN`,
-        // halving `STACK_POOL` lock traffic when workers feed an off-worker
-        // spawner (`main`).
-        if cache.stacks.len() > WORKER_STACK_MIN {
-            let mut donated = Vec::with_capacity(2);
-            if let Some(extra) = cache.stacks.pop() {
-                donated.push(extra);
-            }
-            if let Some(cur) = stack.take() {
-                donated.push(cur);
-            }
-            return donated;
-        }
-        return Vec::new();
+        // Donate excess stacks above `WORKER_STACK_MIN` (capped at
+        // `WORKER_STACK_SPILL`) and keep the warmest just-finished stack `cur`.
+        let donate = (cache.stacks.len() + 1 - WORKER_STACK_MIN).min(WORKER_STACK_SPILL);
+        let donated: Vec<_> = cache.stacks.drain(..donate).collect();
+        cache.stacks.push(cur);
+        return donated;
     }
-    if cache.stacks.len() < WORKER_STACK_MAX {
-        cache.stacks.extend(stack.take());
-        return Vec::new();
-    }
-    let split_at = cache.stacks.len().saturating_sub(WORKER_STACK_SPILL);
-    let spilled = cache.stacks.split_off(split_at);
-    cache.stacks.extend(stack.take());
-    spilled
+    cache.stacks.push(cur);
+    Vec::new()
 }
 
 /// a pooled stack if one is free (this worker's own first, then a non-worker
@@ -235,5 +250,113 @@ pub(super) fn recycle_stack(coro: SendCoroutine) {
     };
     // Drop excess outside the lock so `munmap` never holds `STACK_POOL`.
     drop(excess);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_stack() -> corosensei::stack::DefaultStack {
+        corosensei::stack::DefaultStack::new(64 * 1024).expect("stack")
+    }
+
+    #[test]
+    fn batch_donation_triggers_at_donate_threshold_under_low_water() {
+        let mut cache = WorkerCache::default();
+        let mut shared_checked = 0usize;
+
+        // First WORKER_STACK_DONATE_AT - 1 stacks stay local without querying shared_len.
+        for expected in 1..WORKER_STACK_DONATE_AT {
+            let mut s = Some(test_stack());
+            let donated = recycle_into_cache(&mut cache, &mut s, || {
+                shared_checked += 1;
+                0
+            });
+            assert!(s.is_none(), "incoming stack must be consumed");
+            assert!(donated.is_empty(), "should accumulate locally before batch threshold");
+            assert_eq!(cache.stacks.len(), expected);
+            assert_eq!(shared_checked, 0, "must not read shared len before donate threshold");
+        }
+
+        // Next recycle hits WORKER_STACK_DONATE_AT under low-water: donate WORKER_STACK_DONATE_BATCH.
+        let mut s = Some(test_stack());
+        let donated = recycle_into_cache(&mut cache, &mut s, || {
+            shared_checked += 1;
+            STACK_POOL_LOW_WATER - 1
+        });
+        assert!(s.is_none());
+        assert_eq!(shared_checked, 1);
+        assert_eq!(donated.len(), WORKER_STACK_DONATE_BATCH);
+        assert_eq!(cache.stacks.len(), WORKER_STACK_MIN);
+
+        // Repeat: next WORKER_STACK_DONATE_BATCH - 1 stacks stay local, then another batch donates.
+        for step in 1..WORKER_STACK_DONATE_BATCH {
+            let mut s = Some(test_stack());
+            let donated = recycle_into_cache(&mut cache, &mut s, || {
+                shared_checked += 1;
+                0
+            });
+            assert!(s.is_none());
+            assert!(donated.is_empty());
+            assert_eq!(cache.stacks.len(), WORKER_STACK_MIN + step);
+            assert_eq!(shared_checked, 1);
+        }
+        let mut s = Some(test_stack());
+        let donated = recycle_into_cache(&mut cache, &mut s, || {
+            shared_checked += 1;
+            0
+        });
+        assert!(s.is_none());
+        assert_eq!(shared_checked, 2);
+        assert_eq!(donated.len(), WORKER_STACK_DONATE_BATCH);
+        assert_eq!(cache.stacks.len(), WORKER_STACK_MIN);
+    }
+
+    #[test]
+    fn healthy_shared_pool_respects_worker_stack_max_and_spills_batch() {
+        let mut cache = WorkerCache::default();
+        let mut shared_checked = 0usize;
+
+        for expected in 1..=WORKER_STACK_MAX {
+            let mut s = Some(test_stack());
+            let spilled = recycle_into_cache(&mut cache, &mut s, || {
+                shared_checked += 1;
+                STACK_POOL_LOW_WATER
+            });
+            assert!(s.is_none());
+            assert!(spilled.is_empty());
+            assert_eq!(cache.stacks.len(), expected);
+        }
+
+        // Once at WORKER_STACK_MAX, spill WORKER_STACK_SPILL without querying shared_len.
+        let checks_before = shared_checked;
+        let mut s = Some(test_stack());
+        let spilled = recycle_into_cache(&mut cache, &mut s, || {
+            shared_checked += 1;
+            STACK_POOL_LOW_WATER
+        });
+        assert!(s.is_none());
+        assert_eq!(shared_checked, checks_before);
+        assert_eq!(spilled.len(), WORKER_STACK_SPILL);
+        assert_eq!(cache.stacks.len(), WORKER_STACK_MAX - WORKER_STACK_SPILL + 1);
+    }
+
+    #[test]
+    fn healthy_to_low_water_transition_donates_immediately_above_threshold() {
+        let mut cache = WorkerCache::default();
+        let accumulated = WORKER_STACK_MIN + WORKER_STACK_SPILL + 2;
+        for _ in 0..accumulated {
+            let mut s = Some(test_stack());
+            let spilled = recycle_into_cache(&mut cache, &mut s, || STACK_POOL_LOW_WATER);
+            assert!(spilled.is_empty());
+        }
+        assert_eq!(cache.stacks.len(), accumulated);
+
+        let mut s = Some(test_stack());
+        let donated = recycle_into_cache(&mut cache, &mut s, || STACK_POOL_LOW_WATER - 1);
+        assert!(s.is_none());
+        assert_eq!(donated.len(), WORKER_STACK_SPILL);
+        assert_eq!(cache.stacks.len(), accumulated - WORKER_STACK_SPILL + 1);
+    }
 }
 

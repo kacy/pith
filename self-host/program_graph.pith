@@ -44,10 +44,12 @@ pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
     record_imports(roots, fns)
     return fns
 
-## whether any module in `roots` contains a `spawn` expression.
+## whether any module in `roots` contains a `spawn` expression (ignoring
+## colocated `test` blocks of imported modules, which are never compiled or run
+## when building the entry module).
 pub fn program_has_spawn(roots: List[Int]) -> Bool:
-    for r in roots:
-        if first_spawn(r) >= 0:
+    for r, i in roots:
+        if first_spawn(r, i != 0) >= 0:
             return true
     return false
 
@@ -104,9 +106,11 @@ fn spawn_reached_from(idx: Int, fns: ProgramFns, files: List[String], visited: M
             return reached
     return ""
 
-# every function and method declared under a module root, and every test
+# every function and method declared under a module root, and entry tests
 fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
     node := get_node(idx)
+    if node.kind == "test_decl" and module != 0:
+        return
     if node.kind == "fn_decl" or node.kind == "test_decl":
         fns.nodes.push(idx)
         fns.modules.push(module)
@@ -236,12 +240,14 @@ fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int])
         out.extend(fns.methods_by_name[name])
 
 # the first spawn under a node, or -1
-fn first_spawn(idx: Int) -> Int:
+fn first_spawn(idx: Int, skip_tests: Bool) -> Int:
     node := get_node(idx)
+    if skip_tests and node.kind == "test_decl":
+        return -1
     if node.kind == "spawn":
         return idx
     for child in node.children:
-        found := first_spawn(child)
+        found := first_spawn(child, skip_tests)
         if found >= 0:
             return found
     return -1

@@ -87,6 +87,15 @@ pub fn lint_lock_order(entry_root: Int, entry_path: String, import_roots: List[I
         roots.push(r)
         files.push(get_resolved_module_file(r))
         labels.push(get_resolved_module_path(r))
+    # Without any `locked` block in the entry module or imported runtime code,
+    # no mutex can be acquired, so neither E311 nor E312 can fire.
+    mut any_locked := false
+    for r, i in roots:
+        if has_locked_stmt(r, i != 0):
+            any_locked = true
+            break
+    if not any_locked:
+        return []
     g := LockGraph(fn_index: {}, fn_nodes: [], fn_modules: [], globals: {}, module_labels: labels, takes: [], callees: [], held_call_held: [], held_call_callee: [], held_call_module: [], held_call_line: [], held_call_col: [], edge_from: [], edge_to: [], edge_module: [], edge_line: [], edge_col: [], global_names: {}, sharded_names: {}, self_takes: [], method_call_callee: [], method_call_receiver: [], method_call_held: [], method_call_line: [], method_call_col: [], reentry_messages: [], reentry_lines: [], reentry_cols: [])
     for r, i in roots:
         collect_lock_functions(r, i, g)
@@ -109,8 +118,21 @@ fn module_label(path: String) -> String:
         name = name.substring(slash + 1, name.len())
     return name.strip_suffix(".pith").unwrap_or(name)
 
+fn has_locked_stmt(idx: Int, skip_tests: Bool) -> Bool:
+    node := get_node(idx)
+    if skip_tests and node.kind == "test_decl":
+        return false
+    if node.kind == "locked_stmt":
+        return true
+    for child in node.children:
+        if has_locked_stmt(child, skip_tests):
+            return true
+    return false
+
 fn collect_lock_functions(idx: Int, module: Int, g: LockGraph):
     node := get_node(idx)
+    if node.kind == "test_decl" and module != 0:
+        return
     if node.kind == "fn_decl" or node.kind == "test_decl":
         g.fn_index.insert(idx, g.fn_nodes.len())
         g.fn_nodes.push(idx)

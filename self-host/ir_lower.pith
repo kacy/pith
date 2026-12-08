@@ -14,7 +14,7 @@ from ir_symbols import ir_import_declares_global, ir_plain_method_name, ir_resol
 from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_uses_result_abi
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
-from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal
+from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name
 from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_int_op, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
@@ -22,6 +22,7 @@ from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_sha
 from ir_synth_helpers import ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_test_assert_fail_return, ir_try_emit_none_to_none_compare
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with
 from ir_lower_calls import ir_emit_method_call, ir_emit_static_call
+from ir_metadata_collect import ir_lookup_const_global
 
 # --- lowering hook builders & local wrappers over ir_lower_data ---
 
@@ -1236,6 +1237,12 @@ pub fn ir_expr(idx: Int) -> Int:
         return ir_emit_optional_none_value()
 
     if node.kind == "ident":
+        if ir_loop_var_slot(node.value).len() == 0 and not ir_name_is_func_local(node.value) and not ir_name_is_threadlocal(node.value):
+            cval := ir_lookup_const_global(ir_resolve_storage_name(node.value))
+            if cval.len() > 0:
+                r := ir_reg()
+                ir_emit("iconst {r} {cval}")
+                return r
         return ir_emit_ident_load(idx, node.value)
 
     if node.kind == "self":
@@ -1285,8 +1292,13 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
             # same-module global reference does.
             module_path := ir_module_aliases[recv_node.value]
             if ir_import_declares_global(module_path, fname):
+                gsym := ir_import_target_name(module_path, ir_global_storage_symbol(fname))
                 r := ir_reg()
-                ir_emit("load " + r.to_string() + " " + ir_import_target_name(module_path, ir_global_storage_symbol(fname)))
+                cval := ir_lookup_const_global(gsym)
+                if cval.len() > 0:
+                    ir_emit("iconst {r} {cval}")
+                else:
+                    ir_emit("load " + r.to_string() + " " + gsym)
                 return r
         # a payload-free variant (`Holder.Empty`, `sh.Phase.Alpha`,
         # `Opt[Int].Nothing`, `sh.Opt[Int].Nothing`): the receiver names a
@@ -1408,8 +1420,19 @@ fn ir_emit_catch_block_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     if node.value.len() > 0:
-        # `catch err:` hands the owned error to the block's binding
-        ir_caught_error_reg = val_r
+        # `catch err:` hands the owned error to the block's binding.
+        # For a `Float!E` pair where `E` is a non-float scalar (Int, Bool,
+        # unboxed Enum), `rcall` tagged `val_r` as `"float"` for the ok arm;
+        # clear that float kind with a zero-cost `bor val_r 0` so `scan_float_vars`
+        # and Cranelift lowering never treat `err` as an f64.
+        err_field_kind := ir_result_field_kind(result_tid, "err")
+        if ir_result_field_kind(result_tid, "ok") == "float" and err_field_kind != "float" and ir_rc_kind(err_field_kind).len() == 0:
+            zero_r := ir_zero_reg()
+            clean_r := ir_reg()
+            ir_emit("bor {clean_r} {val_r} {zero_r}")
+            ir_caught_error_reg = clean_r
+        else:
+            ir_caught_error_reg = val_r
     else:
         err_kind := ir_rc_kind(ir_result_field_kind(result_tid, "err"))
         if err_kind.len() > 0:
@@ -3023,8 +3046,9 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     fi := "__for_idx_{fid}"
     fl := "__for_len_{fid}"
     ft := "__for_iter_{fid}"
+    len_call := ir_for_len_call_name(item_kind, iter_type, conversion_call.len() > 0)
     len_r := ir_reg()
-    ir_emit_call1(len_r, ir_for_len_call_name(item_kind), "int", iter_r)
+    ir_emit_call1(len_r, len_call, "int", iter_r)
     idx_r := ir_reg()
     ir_emit("iconst {idx_r} 0")
     ir_emit("store {fi} {idx_r}")
@@ -3084,7 +3108,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         live_iter_r := ir_reg()
         ir_emit("load {live_iter_r} {ft}")
         live_len_r := ir_reg()
-        ir_emit_call1(live_len_r, ir_for_len_call_name(item_kind), "int", live_iter_r)
+        ir_emit_call1(live_len_r, len_call, "int", live_iter_r)
         ir_emit("lt {cmp_r} {ci} {live_len_r}")
     ir_emit("brif {cmp_r} {body_l} {end_l}")
     ir_emit_label(body_l)

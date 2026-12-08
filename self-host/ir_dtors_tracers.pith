@@ -485,6 +485,24 @@ pub fn ir_emit_attach_tuple_dtor(tuple_r: Int, elem_nodes: List[Int]):
         ir_tuple_dtor_sigs.push(sig)
     ir_emit_set_dtor_sym(tuple_r, ir_tuple_dtor_name(sig))
 
+# true when a specific constructed enum variant carries any RC payload (or an
+# unresolved type parameter that could instantiate to one) or when the enum
+# defines a user Drop impl. scalar/unit variants of an enum without Drop need
+# no destructor and skip `pith_struct_set_dtor` + cycle-GC root tracking.
+fn ir_variant_needs_dtor(enum_name: String, variant_key: String, tid: Int) -> Bool:
+    if ir_struct_drop_symbol(enum_name).len() > 0:
+        return true
+    if not ir_enum_payload_kinds.contains_key(variant_key):
+        return false
+    declared := ir_enum_payload_kinds[variant_key].split(",")
+    kinds := if tid >= 0: ir_resolved_variant_kinds_for_tid(tid, variant_key, declared) else: declared
+    for k in kinds:
+        if ir_rc_field_kind(k).len() > 0:
+            return true
+        if ir_payload_kind_is_unresolved(enum_name, k) or k == "unknown" or k.contains("?"):
+            return true
+    return false
+
 # allocate a boxed enum value: slot 0 is the variant tag, slots 1..n hold
 # the payload. every box of the enum gets room for its largest variant, and
 # payload_count (this variant's own arity) only matters if it is larger.
@@ -499,11 +517,12 @@ pub fn ir_emit_variant_alloc(enum_name: String, variant_key: String, payload_cou
     tag_r := ir_reg()
     ir_emit("iconst {tag_r} {ir_struct_field_index_lookup[variant_key]}")
     ir_emit("sstore {r} 0 {tag_r}")
-    inst := ir_generic_enum_instance_dtor(enum_name, tid)
-    if inst.len() > 0:
-        ir_emit_set_dtor_sym(r, ir_local_sym("__dtor_" + inst))
-    else:
-        ir_emit_attach_dtor(r, enum_name)
+    if ir_variant_needs_dtor(enum_name, variant_key, tid):
+        inst := ir_generic_enum_instance_dtor(enum_name, tid)
+        if inst.len() > 0:
+            ir_emit_set_dtor_sym(r, ir_local_sym("__dtor_" + inst))
+        else:
+            ir_emit_attach_dtor(r, enum_name)
     return r
 
 fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:

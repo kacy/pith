@@ -53,7 +53,8 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
         }
         return Err(format!("IR driver failed on {}: {}", path, combined));
     }
-    let ir = String::from_utf8_lossy(&output.stdout).to_string();
+    let ir = String::from_utf8(output.stdout)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     // a clean exit with no emitted functions means the driver died
     // silently (an emitter bug); linking would fail later with a
     // baffling "undefined reference to main"

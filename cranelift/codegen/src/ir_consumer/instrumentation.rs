@@ -27,15 +27,24 @@ pub(super) fn cached_data_gv(
 /// The reference the function being built calls `fid` through, declared in
 /// it on first use. A `FuncRef` belongs to one function, so the cache lives
 /// as long as one body does.
+///
+/// Marks the `ExtFuncData` colocated so calls emit direct PC-relative
+/// instructions (`R_X86_64_PLT32` / `R_AARCH64_CALL26` / Mach-O branch) rather
+/// than indirect GOT loads (`call *sym@GOTPCREL(%rip)`). All Pith runtime
+/// symbols are linked statically from `libpith_runtime.a`, and PLT32/branch
+/// relocations also work transparently for dynamically linked libc/sanitizer
+/// hooks (imported functions are only ever called, never passed to `func_addr`).
 pub(super) fn cached_func_ref(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     fid: FuncId,
 ) -> FuncRef {
-    *func_ref_cache
-        .entry(fid)
-        .or_insert_with(|| codegen.module.declare_func_in_func(fid, builder.func))
+    *func_ref_cache.entry(fid).or_insert_with(|| {
+        let fref = codegen.module.declare_func_in_func(fid, builder.func);
+        builder.func.dfg.ext_funcs[fref].colocated = true;
+        fref
+    })
 }
 
 /// `cached_func_ref` for a runtime function named by its import key, which

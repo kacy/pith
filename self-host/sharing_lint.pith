@@ -35,13 +35,13 @@ pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: 
     if not program_has_spawn(roots):
         return diags
     fns := build_program_fns(roots)
-    diags.extend(closure_sharing_errors_with_graph(roots, files, fns))
-    # like E309, the buffer-alias and shared-global rules apply only when the
-    # program actually reaches a spawn; a library that spawns in an unreachable
-    # helper does not make the program share anything.
+    # like E309, the closure-capture, buffer-alias, and shared-global rules
+    # apply only when the program actually reaches a spawn; a library that
+    # spawns in an unreachable helper does not make the program share anything.
     spawn_at := reached_spawn_with_graph(roots, files, fns)
     if spawn_at == "":
         return diags
+    diags.extend(closure_sharing_errors_with_graph(roots, files, fns))
     scan := scan_shared_globals(roots)
     diags.extend(alias_sharing_errors_with_graph(roots, files, scan.skip, fns))
     diags.extend(lint_shared_globals_with_spawn(roots, files, spawn_at, scan.written, scan.reaching))

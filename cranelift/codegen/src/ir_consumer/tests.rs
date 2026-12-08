@@ -435,11 +435,14 @@ fn shared_mark_branches(clif: &str) -> Vec<(String, String)> {
 /// The `call` of the runtime function `name` as `clif` writes it, up to
 /// its arguments: `call fn2(`.
 fn clif_call(clif: &str, funcs: &HashMap<String, FuncId>, name: &str) -> String {
-    let declared = format!(" = u0:{} ", funcs[name].as_u32());
+    let declared = format!(" u0:{} ", funcs[name].as_u32());
     let fn_ref = clif
         .lines()
         .map(str::trim)
-        .find_map(|line| line.contains(&declared).then(|| line.split(' ').next().unwrap_or_default()))
+        .find_map(|line| {
+            (line.starts_with("fn") && line.contains(&declared))
+                .then(|| line.split(' ').next().unwrap_or_default())
+        })
         .unwrap_or_else(|| panic!("{name} is never declared in\n{clif}"));
     format!("call {fn_ref}(")
 }
@@ -1309,9 +1312,12 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         sanitized.contains(&clif_call(&sanitized, &runtime_funcs, "pith_closure_get_fn")),
         "expected runtime pith_closure_get_fn when fast_paths=false:\n{sanitized}"
     );
-    let read_decl = format!(" = u0:{} ", tsan_read.as_u32());
+    let read_decl = format!(" u0:{} ", tsan_read.as_u32());
     assert!(
-        sanitized.contains(&read_decl),
+        sanitized
+            .lines()
+            .map(str::trim)
+            .any(|l| l.starts_with("fn") && l.contains(&read_decl)),
         "expected __tsan_read8 hook on global closure load:\n{sanitized}"
     );
 }
@@ -2777,5 +2783,146 @@ endfunc
     assert!(
         global_clif.contains("global_value") && global_clif.contains("store"),
         "unshadowed global must still load/store global_value:\n{global_clif}"
+    );
+}
+
+fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Function {
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::declare_runtime_functions(&mut codegen.module).expect("runtime");
+    let empty_funcs = HashMap::new();
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let invalid_sentinel = Some(
+        codegen
+            .module
+            .declare_data(
+                "PITH_INVALID_HANDLE_SENTINEL",
+                Linkage::Import,
+                false,
+                false,
+            )
+            .expect("declare PITH_INVALID_HANDLE_SENTINEL"),
+    );
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &empty_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+    let param_names: Vec<String> = params.iter().map(|s| s.to_string()).collect();
+    let param_kinds: Vec<String> = vec!["word".to_string(); params.len()];
+    compile_ir_function(
+        &mut codegen,
+        &mctx,
+        "test_fn",
+        "int",
+        &param_names,
+        &param_kinds,
+        body,
+    )
+    .expect("compile_test_fn")
+}
+
+#[test]
+fn interval_bounds_elide_overflow_checks_and_nonneg_div_lowers_to_udiv_urem() {
+    let body = [
+        "load 1 x",
+        "iconst 2 511",
+        "band 3 1 2",
+        "load 4 y",
+        "iconst 5 40",
+        "shr 6 4 5",
+        "addc 7 3 6",
+        "subc 8 3 6",
+        "iconst 9 255",
+        "band 10 1 9",
+        "band 11 4 9",
+        "mulc 12 10 11",
+        "addc 13 7 8",
+        "addc 14 13 12",
+        "iconst 15 8",
+        "div 16 10 15",
+        "iconst 17 7",
+        "mod 18 10 17",
+        "addc 19 16 18",
+        "addc 20 14 19",
+        "ret 20",
+    ];
+    let clif = compile_test_fn(&["x", "y"], &body).display().to_string();
+    assert!(
+        !clif.contains("trapnz")
+            && !clif.contains("sadd_overflow")
+            && !clif.contains("smul_overflow"),
+        "masked/shifted bounded arithmetic must elide all overflow checks:\n{clif}"
+    );
+    assert!(
+        clif.contains("udiv")
+            && clif.contains("urem")
+            && !clif.contains("sdiv")
+            && !clif.contains("srem"),
+        "non-negative dividend with positive constant divisor must lower to udiv/urem:\n{clif}"
+    );
+
+    // Unbounded signed parameters must keep overflow checks and signed division
+    // with cold error blocks.
+    let unchecked_body = [
+        "load 1 a",
+        "load 2 b",
+        "addc 3 1 2",
+        "div 4 3 2",
+        "ret 4",
+    ];
+    let unchecked_clif = compile_test_fn(&["a", "b"], &unchecked_body)
+        .display()
+        .to_string();
+    assert!(
+        unchecked_clif.contains("sadd_overflow") && unchecked_clif.contains("trapnz"),
+        "unbounded addc must retain overflow trap:\n{unchecked_clif}"
+    );
+    assert!(
+        unchecked_clif.contains("sdiv") && !unchecked_clif.contains("udiv"),
+        "signed division of unbounded params must stay sdiv:\n{unchecked_clif}"
+    );
+    let cold_blocks = unchecked_clif
+        .lines()
+        .filter(|l| l.trim_end().ends_with(" cold:"))
+        .count();
+    assert!(
+        cold_blocks >= 2,
+        "div zero_error and overflow_error blocks must both be marked cold:\n{unchecked_clif}"
+    );
+}
+
+#[test]
+fn runtime_calls_are_marked_colocated() {
+    let body = ["load 1 s", "call 2 pith_cstring_len int 1 1", "ret 2"];
+    let clif = compile_test_fn(&["s"], &body).display().to_string();
+    let runtime_decls: Vec<&str> = clif
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("fn") && l.contains(" u0:"))
+        .collect();
+    assert!(
+        !runtime_decls.is_empty(),
+        "expected runtime declarations:\n{clif}"
+    );
+    assert!(
+        runtime_decls.iter().all(|l| l.contains("colocated")),
+        "runtime FuncRefs from cached_func_ref must be colocated:\n{clif}"
     );
 }

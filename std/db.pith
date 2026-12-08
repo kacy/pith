@@ -71,20 +71,30 @@ pub fn parse_url(url: String) -> Dsn!:
     driver := normalize_driver(scheme_parts.value().0)!
     mut rest := scheme_parts.value().1
 
-    # peel the query string (`pool` is honored; TLS/SSL options fail closed so a
-    # caller asking for `?sslmode=require` or `?tls=true` never silently gets a
-    # plaintext TCP connection).
+    # split authority from path/query before peeling '?' so a '?' inside a
+    # password (userinfo) cannot swallow the host or bypass TLS query checks.
     mut pool_size := DEFAULT_POOL_SIZE
-    if let qparts = rest.split_once("?"):
-        pool_size = pool_from_query(qparts.1, pool_size)!
-        rest = qparts.0
-
-    # split the authority (credentials + host) from the database path.
     mut authority := rest
     mut dbname := ""
-    if let pparts = rest.split_once("/"):
-        authority = pparts.0
-        dbname = pparts.1
+    mut query := ""
+    slash := rest.index_of("/")
+    if slash >= 0:
+        authority = rest.substring(0, slash)
+        tail := rest.substring(slash + 1, rest.len())
+        if let qparts = tail.split_once("?"):
+            dbname = qparts.0
+            query = qparts.1
+        else:
+            dbname = tail
+    else:
+        last_at := rest.last_index_of("@")
+        search_from := if last_at >= 0: last_at + 1 else: 0
+        after_at := rest.substring(search_from, rest.len())
+        if let qparts = after_at.split_once("?"):
+            authority = rest.substring(0, search_from) + qparts.0
+            query = qparts.1
+    if query.len() > 0:
+        pool_size = pool_from_query(query, pool_size)!
 
     # split optional user:password off the host:port, honoring the last '@' so a
     # password may itself contain one.
@@ -103,9 +113,20 @@ pub fn parse_url(url: String) -> Dsn!:
 
     mut host := hostport
     mut port := default_port(driver)
-    if let hparts = hostport.split_once(":"):
-        host = hparts.0
-        port = parse_int(hparts.1)!
+    if hostport.starts_with("["):
+        close_idx := hostport.index_of("]")
+        if close_idx < 0:
+            fail "db: unclosed ipv6 host bracket: {url}"
+        host = hostport.substring(1, close_idx)
+        after_bracket := hostport.substring(close_idx + 1, hostport.len())
+        if after_bracket.len() > 0:
+            if not after_bracket.starts_with(":"):
+                fail "db: invalid port after ipv6 host: {url}"
+            port = parse_int(after_bracket.substring(1, after_bracket.len()))!
+    else:
+        if let hparts = hostport.split_once(":"):
+            host = hparts.0
+            port = parse_int(hparts.1)!
     if host.len() == 0:
         fail "db: url has no host: {url}"
 
@@ -233,3 +254,22 @@ test "exec_result carries affected and last insert id":
     r := exec_result(3, 42)
     assert_eq(r.rows_affected, 3)
     assert_eq(r.last_insert_id, 42)
+
+test "parse_url preserves question marks in passwords and parses bracketed IPv6 hosts":
+    dsn := parse_url("postgres://alice:p?ss@db.internal:5433/app?pool=6")!
+    assert_eq(dsn.user, "alice")
+    assert_eq(dsn.password, "p?ss")
+    assert_eq(dsn.host, "db.internal")
+    assert_eq(dsn.port, 5433)
+    assert_eq(dsn.dbname, "app")
+    assert_eq(dsn.pool_size, 6)
+    # '?' in password cannot hide a trailing ?sslmode=require option
+    assert(parse_url("postgres://alice:p?ss@db.internal/app?sslmode=require").is_err)
+    # bracketed IPv6 with and without explicit port
+    v6 := parse_url("postgres://[::1]:5433/app")!
+    assert_eq(v6.host, "::1")
+    assert_eq(v6.port, 5433)
+    v6_def := parse_url("mysql://[::1]/shop")!
+    assert_eq(v6_def.host, "::1")
+    assert_eq(v6_def.port, 3306)
+    assert(parse_url("postgres://[::1/app").is_err)

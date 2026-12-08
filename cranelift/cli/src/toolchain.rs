@@ -99,11 +99,16 @@ pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
 /// capture its stdout.
 pub(crate) fn run_frontend_capture(subcommand: &str, path: &str) -> Result<String, String> {
     let compiler = find_self_hosted_compiler()?;
+    let safe_path = if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    };
 
     let mut cmd = Command::new(&compiler);
     apply_pith_home(&mut cmd);
     let output = cmd
-        .args([subcommand, path])
+        .args([subcommand, safe_path.as_str()])
         .output()
         .map_err(|e| format!("Failed to run compiler: {}", e))?;
 

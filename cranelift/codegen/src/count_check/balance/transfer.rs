@@ -668,7 +668,15 @@ impl FuncCheck<'_, '_> {
                 ResultValue::Plain if is_counted(typ) => Val::Obj(self.new_obj(st, 0)),
                 ResultValue::Plain => Val::Plain,
                 ResultValue::Own => Val::Obj(self.new_obj(st, 1)),
-                ResultValue::Borrow(_) => Val::Obj(self.new_obj(st, 0)),
+                ResultValue::Borrow(_) => {
+                    // A value borrowed from a container is already owned by that
+                    // container (and any Result box stored in a container already
+                    // has its cascade dtor attached), so retaining + reading `.ok`/`.err`
+                    // + releasing our count does not unpack a sole-owned dtor-less shell.
+                    let o = self.new_obj(st, 0);
+                    st.shared_shells.insert(o.clone());
+                    Val::Obj(o)
+                }
             }
         } else if closure_call || callee == CALLI_CALLEE || self.user_funcs.contains(callee) {
             if typ == "unknown" && !self.counted_regs.contains(dst) {

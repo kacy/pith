@@ -1,0 +1,28 @@
+# SH-C14: generic Drop self-resurrection in an earlier specialization must not be masked by a later safe specialization.
+struct Bad:
+    x: Int
+
+struct Good:
+    x: Int
+
+struct Box[T]:
+    v: T
+
+mut keep: List[Box[Bad]] := []
+
+impl Bad:
+    fn take(b: Box[Bad]):
+        keep.push(b)
+
+impl Good:
+    fn take(b: Box[Good]):
+        _n := b.v.x
+
+impl Drop for Box:
+    fn drop():
+        self.v.take(self)
+
+fn main():
+    b1 := Box(Bad(1))
+    b2 := Box(Good(2))
+    print("{b1.v.x} {b2.v.x}")

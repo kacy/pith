@@ -392,12 +392,23 @@ fn header_param_value(header_value: String, key: String) -> String:
         return trim_quotes(entry.substring(eq + 1, entry.len()).trim())
     return ""
 
+# RFC 2046 §5.1.1 bchar: DIGIT / ALPHA / ' ( ) + _ , - . / : = ? SP
+fn is_multipart_bchar(b: Int) -> Bool:
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
+        return true
+    return b == 32 or b == 39 or b == 40 or b == 41 or b == 43 or b == 44 or b == 45 or b == 46 or b == 47 or b == 58 or b == 61 or b == 63 or b == 95
+
 fn multipart_boundary_from_content_type(content_type: String) -> String!:
     if not content_type.to_lower().starts_with(MIME_MULTIPART_FORM):
         fail "request is not multipart/form-data"
     boundary := header_param_value(content_type, "boundary")
     if boundary == "":
         fail "multipart boundary is missing"
+    if boundary.len() > 70 or boundary[boundary.len() - 1] == " ":
+        fail "multipart boundary is invalid"
+    for i in 0..boundary.len():
+        if not is_multipart_bchar(ord(boundary[i])):
+            fail "multipart boundary is invalid"
     return boundary
 
 fn bytes_starts_with_at(data: Bytes, start: Int, needle: Bytes) -> Bool:
@@ -458,19 +469,18 @@ fn parse_header_text_map(text: String) -> Map[String, String]:
 # the next boundary delimiter from `start`, with the line ending before it,
 # which belongs to the delimiter rather than the part body (rfc 2046 5.1.1).
 # answers [where that line ending starts, its length], or [] when there is
-# none. searches for `--boundary` once and checks the preceding line ending so
-# CRLF and bare-LF bodies both run in O(N) total time.
+# none. anchors on LF first and verifies `--boundary` immediately after it so
+# hostile bodies without matching line-start markers stay strictly O(N).
 fn multipart_find_next_boundary(data: Bytes, start: Int, marker: Bytes) -> List[Int]:
-    mut search := start + 1
-    while search < data.len():
-        at := find_bytes(data, search, marker)
-        if at < 0:
-            return []
-        if at >= start + 2 and data[at - 2] == 13 and data[at - 1] == 10:
-            return [at - 2, 2]
-        if at >= start + 1 and data[at - 1] == 10:
-            return [at - 1, 1]
-        search = at + 1
+    n := data.len()
+    mlen := marker.len()
+    mut i := start
+    while i + 1 + mlen <= n:
+        if data[i] == 10 and bytes_starts_with_at(data, i + 1, marker):
+            if i > start and data[i - 1] == 13:
+                return [i - 1, 2]
+            return [i, 1]
+        i += 1
     return []
 
 fn multipart_consume_newline(data: Bytes, start: Int) -> Int:
@@ -484,7 +494,13 @@ fn multipart_consume_newline(data: Bytes, start: Int) -> Int:
 fn parse_multipart_parts(body: Bytes, boundary: String) -> List[MultipartPart]!:
     marker := bytes.from_string_utf8("--" + boundary)
     closing := bytes.from_string_utf8("--")
-    first := find_bytes(body, 0, marker)
+    mut first := -1
+    if bytes_starts_with_at(body, 0, marker):
+        first = 0
+    else:
+        found := multipart_find_next_boundary(body, 0, marker)
+        if found.len() == 2:
+            first = found[0] + found[1]
     if first < 0:
         fail "multipart boundary not found"
     mut pos := first + marker.len()
@@ -8945,3 +8961,18 @@ test "parse_cookie_map preserves first occurrence for duplicate cookie names":
     cookies := parse_cookie_map("sid=first-specific; theme=dark; sid=second-broad")
     assert_eq(cookies["sid"], "first-specific")
     assert_eq(cookies["theme"], "dark")
+
+test "multipart boundary enforces RFC 2046 cap and bchar alphabet and scans linearly":
+    too_long := "a".repeat(71)
+    assert(multipart_boundary_from_content_type("multipart/form-data; boundary=" + too_long).is_err)
+    assert(multipart_boundary_from_content_type("multipart/form-data; boundary=\"abc \"").is_err)
+    assert(multipart_boundary_from_content_type("multipart/form-data; boundary=bad@char").is_err)
+    assert(multipart_boundary_from_content_type("multipart/form-data; boundary=bad!char").is_err)
+    assert_eq(multipart_boundary_from_content_type("multipart/form-data; boundary=" + "a".repeat(70))!, "a".repeat(70))
+    # Adversarial body of repeated '-' with a boundary of '-'s must finish quickly and cleanly
+    b := "-".repeat(60)
+    crlf := "\r" + "\n"
+    payload := "--" + b + crlf + "Content-Disposition: form-data; name=\"f\"" + crlf + crlf + "-".repeat(4000) + crlf + "--" + b + "--" + crlf
+    parts := parse_multipart_parts(bytes.from_string_utf8(payload), b)!
+    assert_eq(parts.len(), 1)
+    assert_eq(parts[0].body.len(), 4000)

@@ -26,7 +26,7 @@ from checker_modules import module_generic_target_name, module_default_alias, mo
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_generic_decl_module, register_impl_method_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list
 import checker_guards as cg
-from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, require_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, require_held, require_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -99,7 +99,7 @@ mut generic_body_checked: Map[String, Bool] := {}
 # is checked only per instance, so the calls it makes resolve only after an
 # instance has been walked (check_generic_drops).
 mut generic_drop_decls: Map[Int, Int] := {}
-mut generic_drop_walked: Map[Int, Bool] := {}
+mut generic_drop_walked: Map[String, Bool] := {}
 # how many distinct type sets each declaration has been queued at. past
 # generic_body_spec_limit the declaration is reported once (E267) and queued
 # no further: `f[T]` calling `f[List[T]]` would otherwise never stop.
@@ -1235,7 +1235,12 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                     register_struct_field_weak(tid, fname)
                 if cn.children.len() > 1:
                     note_literal_target(cn.children[1], ftid)
+                    # Field defaults run inline at construction sites (including
+                    # on spawned tasks), not at module init, so guard/holding
+                    # checks must treat them as non-init code.
+                    enter_guard_lambda()
                     default_tid := c_check_expr(cn.children[1], current_scope)
+                    leave_guard_lambda()
                     # `= {}` takes the field's type, as a constructor argument does
                     if is_error_type(default_tid):
                         propagate_empty_collection_literal(cn.children[1], ftid)
@@ -2511,19 +2516,30 @@ fn check_drop_escapes(root: Node):
 fn check_generic_drops():
     if generic_drop_decls.len() == 0 or generic_body_check_mode == "off":
         return
-    for m in generic_drop_decls.keys():
-        for tid in generic_drop_instances(m):
-            queue_method_specialization(m, tid)
-    drain_generic_body_worklist()
-    for m in generic_drop_decls.keys():
-        if generic_drop_walked.contains_key(m) or generic_drop_instances(m).len() == 0:
-            continue
-        generic_drop_walked.insert(m, true)
-        drop_escape_memo = {}
-        drop_escape_memo_reason = {}
-        prev := enter_module_context(declaration_module(m))
-        drop_escape_walk(drop_escape_body(get_node(m)), ["self"], false, true)
-        enter_module_context(prev)
+    mut ran := true
+    while ran:
+        ran = false
+        for m in generic_drop_decls.keys():
+            for tid in generic_drop_instances(m):
+                key := "{m}:{tid}"
+                if generic_drop_walked.contains_key(key):
+                    continue
+                generic_drop_walked.insert(key, true)
+                ran = true
+                entry := "M\t{m}\t{tid}"
+                already_checked := generic_body_checked.contains_key(entry)
+                if not already_checked:
+                    generic_body_checked.insert(entry, true)
+                c_check_method_specialization(m, tid, not already_checked)
+                drain_generic_body_worklist()
+                # Re-bind call targets to this exact specialization before the
+                # escape walk in case worklist draining walked another instance.
+                c_check_method_specialization(m, tid, false)
+                drop_escape_memo = {}
+                drop_escape_memo_reason = {}
+                prev := enter_module_context(declaration_module(m))
+                drop_escape_walk(drop_escape_body(get_node(m)), ["self"], false, true)
+                enter_module_context(prev)
 
 # the instances built so far of the struct whose drop is `m`
 fn generic_drop_instances(m: Int) -> List[Int]:
@@ -3184,6 +3200,19 @@ fn check_locked_statement(node: Node, scope_id: Int):
     if get_type_name(mutex_type) != "Mutex":
         report_error_at(mutex_idx, "E272", "locked needs a Mutex, got " + get_type_name(mutex_type))
         return
+    if locked_path_has_indexed_prefix(mutex_idx):
+        report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' indexes through a mutable container, so a call inside the block could swap the target element", "bind the element to a local first, then lock its mutex")
+        return
+    if get_node(mutex_idx).kind == "field_access":
+        mut root_idx := mutex_idx
+        while get_node(root_idx).kind == "field_access" and get_node(root_idx).children.len() >= 1:
+            root_idx = get_node(root_idx).children[0]
+        if get_node(root_idx).kind == "ident":
+            rname := get_node(root_idx).value
+            if binding_is_module_level(scope_id, rname) and is_binding_mutable(scope_id, rname):
+                report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' starts at mutable global '" + rname + "', which a call inside the block could reassign", "bind it to a local first (e.g. `b := " + rname + "`), then lock `b.mu`")
+                return
+    note_locked_path_fields(mutex_idx, path)
     key := locked_path_key(mutex_idx)
     if locked_paths_contains(key):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
@@ -3376,6 +3405,10 @@ fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: 
 
 fn struct_field_has_default(struct_name: String, field_name: String) -> Bool:
     return struct_field_default_nodes.contains_key(struct_name + "." + field_name)
+
+## return the AST node index for a struct field's default expression, or -1.
+pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
+    return struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
 
 fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
@@ -10349,7 +10382,7 @@ pub struct CheckerSnapshot:
     pub generic_body_spec_counts: Map[Int, Int]
     pub generic_type_inst_depth: Int
     pub generic_drop_decls: Map[Int, Int]
-    pub generic_drop_walked: Map[Int, Bool]
+    pub generic_drop_walked: Map[String, Bool]
     pub signature_alias_tables: Map[String, Map[String, String]]
     pub checker_module_roots: Map[String, Int]
     pub checker_module_files: Map[String, String]

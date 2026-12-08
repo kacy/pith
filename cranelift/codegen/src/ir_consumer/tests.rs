@@ -1613,8 +1613,12 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         "bytes_read_word wrapper must remain under INLINE_MAX_INSTS:\n{clif}"
     );
     assert!(
-        clif.contains("notrap can_move table"),
+        clif.contains(" table"),
         "bytes_read_word header loads must carry HEADER_FLAGS (table, not readonly):\n{clif}"
+    );
+    assert!(
+        !clif.contains("can_move") && !clif.contains("notrap"),
+        "bytes_read_word header loads must not carry speculative notrap/can_move flags:\n{clif}"
     );
     assert!(
         !clif.contains("readonly"),
@@ -1866,6 +1870,7 @@ endfunc
         &bench.body,
         bench.name,
         &bench.params,
+        &bench.param_kinds,
         &cctx,
         &declared_funcs,
         &empty_globals,
@@ -1947,5 +1952,167 @@ endfunc
     assert!(
         !clif.contains("store"),
         "expected all closure header/env stores eliminated:\n{clif}"
+    );
+}
+
+#[test]
+fn store_of_unknown_reg_in_branch_preserves_float_and_string_var_kinds() {
+    // CG-C4: storing an `unknown`-kind register (e.g., prologue `0` or untyped
+    // call) into a float or string variable in one branch must not cause later
+    // text-order loads/compares to lower as integer operations.
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("declare runtime functions");
+    let mut ext_sig = codegen.module.make_signature();
+    ext_sig.returns.push(AbiParam::new(types::I64));
+    let ext_id = codegen
+        .module
+        .declare_function("ext_unknown", Linkage::Local, &ext_sig)
+        .expect("declare ext_unknown");
+    let mut declared_funcs = HashMap::new();
+    declared_funcs.insert("ext_unknown".to_string(), ext_id);
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+    let float_lines = vec![
+        "load 1 x",
+        "store v 1",
+        "load 2 flag",
+        "brif 2 Lbranch Lafter",
+        "label Lbranch",
+        "call 3 ext_unknown unknown 0",
+        "store v 3",
+        "jmp Lafter",
+        "label Lafter",
+        "load 4 v",
+        "fconst 5 1.5",
+        "lt 6 4 5",
+        "ret 6",
+    ];
+    let float_params = vec!["flag".to_string(), "x".to_string()];
+    let float_kinds = vec!["word".to_string(), "float".to_string()];
+    let float_func = compile_ir_function(
+        &mut codegen,
+        &mctx,
+        "test_float_branch",
+        "int",
+        &float_params,
+        &float_kinds,
+        &float_lines,
+    )
+    .expect("float branch IR must compile");
+    let float_clif = float_func.display().to_string();
+    assert!(
+        float_clif.contains("fcmp lt"),
+        "expected float comparison `fcmp lt` to survive unknown-kind branch store:\n{float_clif}"
+    );
+
+    let str_lines = vec![
+        "load 1 s",
+        "store t 1",
+        "load 2 flag",
+        "brif 2 Lbranch2 Lafter2",
+        "label Lbranch2",
+        "call 3 ext_unknown unknown 0",
+        "store t 3",
+        "jmp Lafter2",
+        "label Lafter2",
+        "load 4 t",
+        "load 5 t",
+        "lt 6 4 5",
+        "ret 6",
+    ];
+    let str_params = vec!["flag".to_string(), "s".to_string()];
+    let str_kinds = vec!["word".to_string(), "string".to_string()];
+    let str_func = compile_ir_function(
+        &mut codegen,
+        &mctx,
+        "test_string_branch",
+        "int",
+        &str_params,
+        &str_kinds,
+        &str_lines,
+    )
+    .expect("string branch IR must compile");
+    let str_clif = str_func.display().to_string();
+    let lt_id = runtime_funcs["pith_cstring_lt"].as_u32();
+    assert!(
+        str_clif.contains(&format!("u0:{lt_id}")),
+        "expected string comparison call `pith_cstring_lt` to survive unknown-kind branch store:\n{str_clif}"
+    );
+}
+
+#[test]
+fn fuse_int_parts_refuses_fold_when_number_reg_redefined() {
+    // CG-H4: if the integer input register to `int_to_string` is overwritten
+    // before the `concat`, folding must NOT read the overwritten value.
+    let lines = vec![
+        "strref 1 s0",
+        "iconst 2 1",
+        "call 3 int_to_string string 1 2",
+        "iconst 2 99",
+        "concat 4 1 3",
+        "call 5 pith_cstring_release void 1 3",
+        "ret 4",
+    ];
+    let res = super::passes::string_fusion::fuse_int_parts(
+        &lines,
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert!(
+        res.is_none(),
+        "must not fold int_to_string when input register 2 is redefined before concat"
+    );
+}
+
+#[test]
+fn scan_known_closures_ignores_branch_only_local_closure_store() {
+    // CG-H3: a closure stored only inside a branch (after `brif`/`label`) must
+    // not be marked unconditionally known by `scan_known_closures`.
+    let lines = vec![
+        "load 1 cond",
+        "brif 1 Lset Lafter",
+        "label Lset",
+        "closure_ref 2 __lambda_0",
+        "store f 2",
+        "jmp Lafter",
+        "label Lafter",
+        "load 3 f",
+        "callc 4 3 int 0",
+        "ret 4",
+    ];
+    let tokenized: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect()).collect();
+    let params = vec!["cond".to_string()];
+    let (known_regs, known_vars) =
+        super::passes::scans::scan_known_closures(&tokenized, &params, &HashMap::new());
+    assert!(
+        !known_vars.contains_key("f"),
+        "branch-only local store must not mark `f` unconditionally known"
+    );
+    assert!(
+        !known_regs.contains_key(&3),
+        "load of branch-only local `f` must not mark reg 3 known"
     );
 }

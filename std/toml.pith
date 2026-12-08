@@ -499,13 +499,20 @@ fn parse_value_node() -> Int:
         return -1
     c := get_char_at(parser_position)
 
-    # string
+    # string (single-line basic string: unescaped CR/LF are forbidden by TOML)
     if c == "\"":
         parser_position += 1
         start := parser_position
         while parser_position < parser_input.len() and get_char_at(parser_position) != "\"":
-            if get_char_at(parser_position) == "\\":
+            ch := get_char_at(parser_position)
+            if ch == "\n" or ch == "\r":
+                parser_error = true
+                return -1
+            if ch == "\\":
                 parser_position += 1
+                if parser_position >= parser_input.len():
+                    parser_error = true
+                    return -1
             parser_position += 1
         if parser_position >= parser_input.len():
             # unterminated string — reject rather than accept the truncation
@@ -1441,3 +1448,7 @@ test "toml integers cover the full Int range and reject overflow":
     assert_eq(get_int(root, "min"), 0 - 9223372036854775807 - 1)
     assert_eq(parse("over = 9223372036854775808\n"), -1)
     assert(not scan_scalars("over = 9223372036854775808\n").ok)
+
+test "toml single-line basic strings reject unescaped newlines":
+    assert_eq(parse("note = \"line1\n[injected]\nrole = \\\"admin\\\"\"\n"), -1)
+    assert_eq(parse("note = \"line1\rline2\"\n"), -1)

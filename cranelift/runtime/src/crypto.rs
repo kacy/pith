@@ -4,12 +4,18 @@
 //!
 //! Higher-level TLS 1.3/1.2 and X.509 certificate validation live in Pith `std/`.
 
+use crate::blocking;
 use crate::bytes::{pith_bytes_from_vec, with_bytes, with_bytes2, with_bytes3, with_bytes4};
 use crate::int_hash::IntMap;
 use ring::{aead, agreement, rand, signature};
 use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+
+/// Offload pool for CPU/IO-heavy crypto operations (Argon2id password hashing
+/// and OS CA bundle loading) so green workers stay responsive and cycle-GC STW
+/// never times out waiting for them.
+static CRYPTO_POOL: blocking::Pool = blocking::Pool::new("pith-crypto", 4);
 
 struct EcdhKeyEntry {
     public_key: Vec<u8>,
@@ -94,15 +100,19 @@ fn verify_impl(
 }
 
 fn sign_rsa_impl(encoding: &'static dyn signature::RsaEncoding, pkcs8: &[u8], message: &[u8]) -> i64 {
-    let Ok(key_pair) = signature::RsaKeyPair::from_pkcs8(pkcs8) else {
-        return 0;
+    let sig_out = {
+        let _native = crate::cycle::native_bracket();
+        let Ok(key_pair) = signature::RsaKeyPair::from_pkcs8(pkcs8) else {
+            return 0;
+        };
+        let rng = rand::SystemRandom::new();
+        let mut sig = vec![0_u8; key_pair.public().modulus_len()];
+        if key_pair.sign(encoding, &rng, message, &mut sig).is_err() {
+            return 0;
+        }
+        sig
     };
-    let rng = rand::SystemRandom::new();
-    let mut sig = vec![0_u8; key_pair.public().modulus_len()];
-    if key_pair.sign(encoding, &rng, message, &mut sig).is_err() {
-        return 0;
-    }
-    pith_bytes_from_vec(sig)
+    pith_bytes_from_vec(sig_out)
 }
 
 fn sign_ecdsa_impl(
@@ -110,21 +120,29 @@ fn sign_ecdsa_impl(
     pkcs8: &[u8],
     message: &[u8],
 ) -> i64 {
-    let rng = rand::SystemRandom::new();
-    let Ok(key_pair) = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8, &rng) else {
-        return 0;
+    let sig_out = {
+        let _native = crate::cycle::native_bracket();
+        let rng = rand::SystemRandom::new();
+        let Ok(key_pair) = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8, &rng) else {
+            return 0;
+        };
+        let Ok(sig) = key_pair.sign(&rng, message) else {
+            return 0;
+        };
+        sig.as_ref().to_vec()
     };
-    let Ok(sig) = key_pair.sign(&rng, message) else {
-        return 0;
-    };
-    pith_bytes_from_vec(sig.as_ref().to_vec())
+    pith_bytes_from_vec(sig_out)
 }
 
 fn sign_ed25519_impl(pkcs8: &[u8], message: &[u8]) -> i64 {
-    let Ok(key_pair) = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8) else {
-        return 0;
+    let sig_out = {
+        let _native = crate::cycle::native_bracket();
+        let Ok(key_pair) = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8) else {
+            return 0;
+        };
+        key_pair.sign(message).as_ref().to_vec()
     };
-    pith_bytes_from_vec(key_pair.sign(message).as_ref().to_vec())
+    pith_bytes_from_vec(sig_out)
 }
 
 fn x25519_public_key_impl(entry: &EcdhKeyEntry) -> i64 {
@@ -172,18 +190,31 @@ fn argon2id_impl(
     if passes > u32::MAX as i64 || memory_kib > u32::MAX as i64 || lanes > u32::MAX as i64 {
         return 0;
     }
-    match crate::argon2::argon2id(
-        password,
-        salt,
-        b"",
-        b"",
-        passes as u32,
-        memory_kib as u32,
-        lanes as u32,
-        out_len as usize,
-    ) {
-        Ok(tag) => pith_bytes_from_vec(tag),
-        Err(_) => 0,
+    let passes = passes as u32;
+    let memory_kib = memory_kib as u32;
+    let lanes = lanes as u32;
+    let out_len = out_len as usize;
+    // Offload onto `CRYPTO_POOL` when on a green worker (and wrap in a
+    // `native_bracket()` when running inline) so password hashing never
+    // starves green tasks or stalls cycle-GC stop-the-world.
+    let tag_opt = blocking::run_or_inline(
+        &CRYPTO_POOL,
+        || crate::argon2::argon2id(password, salt, b"", b"", passes, memory_kib, lanes, out_len).ok(),
+        || {
+            let mut pw = password.to_vec();
+            let s = salt.to_vec();
+            move || {
+                let res =
+                    crate::argon2::argon2id(&pw, &s, b"", b"", passes, memory_kib, lanes, out_len)
+                        .ok();
+                crate::argon2::zeroize_bytes(&mut pw);
+                res
+            }
+        },
+    );
+    match tag_opt {
+        Some(tag) => pith_bytes_from_vec(tag),
+        None => 0,
     }
 }
 
@@ -594,21 +625,23 @@ pub extern "C" fn pith_os_cert_roots_pem() -> *mut i8 {
         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem".to_string(),
     ]);
 
-    for path in candidates {
-        let read_res = {
-            let _native = crate::cycle::native_bracket();
-            fs::read(&path)
-        };
-        if let Ok(data) = read_res {
-            if data
-                .windows(27)
-                .any(|window| window == b"-----BEGIN CERTIFICATE-----")
-            {
-                return crate::pith_copy_bytes_to_cstring(&data);
+    let found = blocking::run(&CRYPTO_POOL, move || {
+        for path in candidates {
+            if let Ok(data) = fs::read(&path) {
+                if data
+                    .windows(27)
+                    .any(|window| window == b"-----BEGIN CERTIFICATE-----")
+                {
+                    return Some(data);
+                }
             }
         }
+        None
+    });
+    match found {
+        Some(data) => crate::pith_copy_bytes_to_cstring(&data),
+        None => crate::pith_cstring_empty(),
     }
-    crate::pith_cstring_empty()
 }
 
 #[cfg(test)]

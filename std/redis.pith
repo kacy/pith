@@ -157,16 +157,23 @@ impl Client:
         return line
 
     # read exactly `count` payload bytes plus the trailing CRLF.
+    # advances `self.pos` before UTF-8 validation and validates the trailing
+    # CRLF so a non-UTF-8 bulk string or framing error never desyncs the stream.
     fn read_payload(count: Int) -> String!:
         need := count + 2
         if self.buffered() >= need:
-            data := self.text(self.pos, self.pos + count)!
-            self.pos = self.pos + need
+            start := self.pos
+            self.pos = start + need
+            data := self.text(start, start + count)!
+            if bytes.get(self.buf, start + count) != CR or bytes.get(self.buf, start + count + 1) != LF:
+                fail "redis: malformed bulk string terminator"
             return data
         gathered := self.read_payload_bytes(count)!
         payload := bytes.substring_utf8(gathered, 0, count)
         if payload.is_err:
             fail "redis: reply is not valid utf-8"
+        if bytes.get(gathered, count) != CR or bytes.get(gathered, count + 1) != LF:
+            fail "redis: malformed bulk string terminator"
         return payload.ok
 
     # read a `count`-byte payload and its line ending that did not fit the read
@@ -205,13 +212,16 @@ impl Client:
         # and the gathered bytes are released as soon as the text is out.
         return out.take_bytes()
 
-    # parse one reply off the wire, recursing for arrays.
+    # parse one reply off the wire, recursing for arrays while sharing one
+    # total-element budget across nested arrays so `*1000\r\n*1000\r\n...`
+    # cannot multiply past MAX_ARRAY_ITEMS.
     fn read_reply() -> Reply!:
-        return self.read_reply_at(0)!
+        budget := [MAX_ARRAY_ITEMS]
+        return self.read_reply_at(0, budget)!
 
     # `depth` bounds nested-array recursion so a server streaming `*1\r\n*1\r\n…`
     # can't overflow the native stack.
-    fn read_reply_at(depth: Int) -> Reply!:
+    fn read_reply_at(depth: Int, budget: List[Int]) -> Reply!:
         if depth > MAX_REPLY_DEPTH:
             fail "redis: reply nesting too deep"
         line := self.read_line()!
@@ -249,11 +259,12 @@ impl Client:
             n := parse_int(body)!
             if n < 0:
                 return Reply.Nil
-            if n > MAX_ARRAY_ITEMS:
+            if n > MAX_ARRAY_ITEMS or n > budget[0]:
                 fail "redis: array exceeds maximum length"
+            budget[0] = budget[0] - n
             mut items: List[String] := []
             for i in 0..n:
-                items.push(reply_text(self.read_reply_at(depth + 1)!))
+                items.push(reply_text(self.read_reply_at(depth + 1, budget)!))
             return Reply.Array(items)
         fail "redis: unexpected reply: {line}"
 
@@ -261,6 +272,8 @@ impl Client:
     # server error reply (RESP `-ERR ...`) surfaces as a failed result rather
     # than a value, so callers do not silently read a default past an error.
     pub fn command(args: List[String]) -> Reply!:
+        if args.len() == 0:
+            fail "redis: empty command"
         # build the RESP array through a piece list joined once: concatenating
         # each argument onto a growing string is quadratic in the total command
         # size, which bites on a pipeline or a bulk value.
@@ -392,3 +405,24 @@ test "close records that it ran, so a second close and the drop do nothing":
     assert(client.closed)
     client.close()
     assert(client.closed)
+
+test "redis validates empty command, bulk CRLF, utf-8 desync safety, and nested array budget":
+    c0 := Client(fd: -1, buf: bytes.empty(), pos: 0, closed: true)
+    assert(c0.command([]).is_err)
+
+    # Malformed bulk terminator (missing CRLF) fails cleanly
+    bad_term := Client(fd: -1, buf: bytes.from_string_utf8("$2\r\nhiXX"), pos: 0, closed: true)
+    assert(bad_term.read_reply().is_err)
+
+    # Non-UTF-8 bulk reply fails cleanly AND advances pos past the payload+CRLF
+    # so the next reply on the stream parses cleanly without desyncing.
+    raw := bytes.buffer()
+    defer raw.free()
+    raw.write_string_utf8("$2\r\n")!
+    raw.write_byte(255)!
+    raw.write_byte(254)!
+    raw.write_string_utf8("\r\n+OK\r\n")!
+    c_utf8 := Client(fd: -1, buf: raw.bytes(), pos: 0, closed: true)
+    assert(c_utf8.read_reply().is_err)
+    next := c_utf8.read_reply()!
+    assert_eq(reply_text(next), "OK")

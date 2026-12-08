@@ -135,9 +135,9 @@ fn argon2(
     }
     memory.resize(block_count, ZERO_BLOCK);
 
-    let h0 = initial_hash(
+    let h0 = ZeroizeBytes(initial_hash(
         variant, password, salt, secret, ad, passes, memory_kib, lanes, tag_len,
-    )?;
+    )?);
 
     let mut instance = Instance {
         memory,
@@ -147,7 +147,7 @@ fn argon2(
         passes,
         variant,
     };
-    instance.fill_first_blocks(&h0)?;
+    instance.fill_first_blocks(&h0.0)?;
     for pass in 0..passes as usize {
         for slice in 0..SYNC_POINTS {
             for lane in 0..lanes {
@@ -155,14 +155,11 @@ fn argon2(
             }
         }
     }
-    let tag = instance.extract_tag(tag_len);
-    // Volatile scrub so the compiler cannot dead-store-eliminate password state.
-    zeroize_blocks(&mut instance.memory);
-    tag
+    instance.extract_tag(tag_len)
 }
 
 #[inline(never)]
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
@@ -171,14 +168,37 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 #[inline(never)]
-fn zeroize_blocks(blocks: &mut [Block]) {
-    for blk in blocks.iter_mut() {
-        for word in blk.iter_mut() {
-            // SAFETY: `word` is a valid mutable reference to an initialized `u64`.
-            unsafe { std::ptr::write_volatile(word, 0) };
-        }
+pub(crate) fn zeroize_u64s(words: &mut [u64]) {
+    for word in words.iter_mut() {
+        // SAFETY: `word` is a valid mutable reference to an initialized `u64`.
+        unsafe { std::ptr::write_volatile(word, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_blocks(blocks: &mut [Block]) {
+    for blk in blocks.iter_mut() {
+        zeroize_u64s(blk);
+    }
+}
+
+/// RAII guard that volatile-zeroizes secret byte buffers on every exit path.
+struct ZeroizeBytes<T: AsMut<[u8]>>(T);
+
+impl<T: AsMut<[u8]>> Drop for ZeroizeBytes<T> {
+    fn drop(&mut self) {
+        zeroize_bytes(self.0.as_mut());
+    }
+}
+
+/// RAII guard that volatile-zeroizes a 1 KiB Argon2 block on every exit path.
+struct ZeroizeBlock(Block);
+
+impl Drop for ZeroizeBlock {
+    fn drop(&mut self) {
+        zeroize_u64s(&mut self.0);
+    }
 }
 
 /// The initial 64-byte digest H_0 (RFC 9106 section 3.2).
@@ -200,7 +220,8 @@ fn initial_hash(
     {
         return Err("argon2 input too long");
     }
-    let mut input = Vec::with_capacity(40 + password.len() + salt.len() + secret.len() + ad.len());
+    let mut input =
+        ZeroizeBytes(Vec::with_capacity(40 + password.len() + salt.len() + secret.len() + ad.len()));
     for fixed in [
         lanes as u32,
         tag_len as u32,
@@ -209,19 +230,18 @@ fn initial_hash(
         VERSION as u32,
         variant as u32,
     ] {
-        input.extend_from_slice(&fixed.to_le_bytes());
+        input.0.extend_from_slice(&fixed.to_le_bytes());
     }
     for var in [password, salt, secret, ad] {
-        input.extend_from_slice(&(var.len() as u32).to_le_bytes());
-        input.extend_from_slice(var);
+        input.0.extend_from_slice(&(var.len() as u32).to_le_bytes());
+        input.0.extend_from_slice(var);
     }
-    let Some(digest) = blake2b::hash(64, b"", &input) else {
-        zeroize_bytes(&mut input);
+    let Some(digest) = blake2b::hash(64, b"", &input.0) else {
         return Err("argon2 initial hash failed");
     };
-    zeroize_bytes(&mut input);
+    let digest = ZeroizeBytes(digest);
     let mut h0 = [0u8; 64];
-    h0.copy_from_slice(&digest);
+    h0.copy_from_slice(&digest.0);
     Ok(h0)
 }
 
@@ -229,32 +249,34 @@ fn initial_hash(
 /// 64 bytes, and a 32-byte chain of BLAKE2b digests beyond that.
 fn h_prime(out: &mut [u8], input: &[u8]) -> Result<(), &'static str> {
     let total = out.len();
-    let mut prefixed = Vec::with_capacity(4 + input.len());
-    prefixed.extend_from_slice(&(total as u32).to_le_bytes());
-    prefixed.extend_from_slice(input);
+    let mut prefixed = ZeroizeBytes(Vec::with_capacity(4 + input.len()));
+    prefixed.0.extend_from_slice(&(total as u32).to_le_bytes());
+    prefixed.0.extend_from_slice(input);
     if total <= 64 {
-        let Some(digest) = blake2b::hash(total, b"", &prefixed) else {
+        let Some(digest) = blake2b::hash(total, b"", &prefixed.0) else {
             return Err("argon2 h' failed");
         };
-        out.copy_from_slice(&digest);
+        let digest = ZeroizeBytes(digest);
+        out.copy_from_slice(&digest.0);
         return Ok(());
     }
-    let Some(mut v) = blake2b::hash(64, b"", &prefixed) else {
+    let Some(first) = blake2b::hash(64, b"", &prefixed.0) else {
         return Err("argon2 h' failed");
     };
+    let mut v = ZeroizeBytes(first);
     let mut pos = 0;
     let mut remaining = total;
     while remaining > 64 {
-        out[pos..pos + 32].copy_from_slice(&v[..32]);
+        out[pos..pos + 32].copy_from_slice(&v.0[..32]);
         pos += 32;
         remaining -= 32;
         let next_len = remaining.min(64);
-        let Some(next) = blake2b::hash(next_len, b"", &v) else {
+        let Some(next) = blake2b::hash(next_len, b"", &v.0) else {
             return Err("argon2 h' failed");
         };
-        v = next;
+        v = ZeroizeBytes(next);
     }
-    out[pos..].copy_from_slice(&v);
+    out[pos..].copy_from_slice(&v.0);
     Ok(())
 }
 
@@ -267,18 +289,25 @@ struct Instance {
     variant: Variant,
 }
 
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // Volatile scrub on every exit path (normal return, early Err, or panic).
+        zeroize_blocks(&mut self.memory);
+    }
+}
+
 impl Instance {
     /// B[lane][0] and B[lane][1] seed each lane from H_0 (RFC section 3.2).
     fn fill_first_blocks(&mut self, h0: &[u8; 64]) -> Result<(), &'static str> {
+        let mut seed = ZeroizeBytes([0u8; 72]);
+        let mut block_bytes = ZeroizeBytes([0u8; 1024]);
         for lane in 0..self.lanes {
             for col in 0..2usize {
-                let mut seed = [0u8; 72];
-                seed[..64].copy_from_slice(h0);
-                seed[64..68].copy_from_slice(&(col as u32).to_le_bytes());
-                seed[68..72].copy_from_slice(&(lane as u32).to_le_bytes());
-                let mut block_bytes = [0u8; 1024];
-                h_prime(&mut block_bytes, &seed)?;
-                self.memory[lane * self.lane_len + col] = block_from_le_bytes(&block_bytes);
+                seed.0[..64].copy_from_slice(h0);
+                seed.0[64..68].copy_from_slice(&(col as u32).to_le_bytes());
+                seed.0[68..72].copy_from_slice(&(lane as u32).to_le_bytes());
+                h_prime(&mut block_bytes.0, &seed.0)?;
+                self.memory[lane * self.lane_len + col] = block_from_le_bytes(&block_bytes.0);
             }
         }
         Ok(())
@@ -392,19 +421,19 @@ impl Instance {
 
     /// XOR the last column together and hash it into the tag (RFC 3.2 step 7).
     fn extract_tag(&self, tag_len: usize) -> Result<Vec<u8>, &'static str> {
-        let mut last = self.memory[self.lane_len - 1];
+        let mut last = ZeroizeBlock(self.memory[self.lane_len - 1]);
         for lane in 1..self.lanes {
             let block = &self.memory[lane * self.lane_len + self.lane_len - 1];
-            for (acc, word) in last.iter_mut().zip(block.iter()) {
+            for (acc, word) in last.0.iter_mut().zip(block.iter()) {
                 *acc ^= word;
             }
         }
-        let mut block_bytes = [0u8; 1024];
-        for (i, word) in last.iter().enumerate() {
-            block_bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        let mut block_bytes = ZeroizeBytes([0u8; 1024]);
+        for (i, word) in last.0.iter().enumerate() {
+            block_bytes.0[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
         }
         let mut tag = vec![0u8; tag_len];
-        h_prime(&mut tag, &block_bytes)?;
+        h_prime(&mut tag, &block_bytes.0)?;
         Ok(tag)
     }
 }

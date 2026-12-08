@@ -1,14 +1,17 @@
 //! C-string-keyed map CRUD operations.
 
 use super::ops::{
-    get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
-    map_trace_enabled, null_map_key_exit, prepare_kind_store_in, remove_keyed,
+    get_keyed, get_keyed_strict, get_or_insert_keyed_handle, insert_keyed_raw,
+    invalid_map_handle_exit, map_trace_enabled, null_map_key_exit, prepare_kind_barrier_in,
+    remove_keyed,
 };
 use super::{
-    require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
-    MapImpl,
+    map_magic_ok, require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle,
+    KeyRef, KeyType, MapImpl,
 };
-use crate::collections::list::{element_tag_from_code, release_element};
+use crate::collections::list::{
+    element_tag_from_code, release_element, run_store_barrier, ListTypeTag,
+};
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
 
@@ -88,23 +91,29 @@ unsafe fn insert_cstr_kind_inner(
     if key.is_null() {
         return;
     }
-    let run = |impl_ref: &mut MapImpl| {
-        require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
-        // SAFETY: Caller passes a value matching `val_tag`.
-        unsafe { prepare_kind_store_in(impl_ref, value, val_tag, !takes_caller_count) };
-        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
-        let do_insert = |map_key: &KeyRef<'_>| {
-            // SAFETY: Caller passes a value matching the map's value kind.
-            unsafe { insert_keyed(impl_ref, map_key, value, takes_caller_count) }
-        };
-        // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe { with_cstr_key(key, do_insert) }.flatten()
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    let (tag, extra, is_shared) = {
+        // SAFETY: Magic validated above; borrow ends before `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        require_key_flavor(impl_mut.key_type, KeyType::String, "map_insert");
+        prepare_kind_barrier_in(impl_mut, val_tag)
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `map_handle` under `tag`.
-        unsafe { release_element(tag, raw) };
+    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+    unsafe { run_store_barrier(tag, extra, is_shared, takes_caller_count, value) };
+    let displaced = {
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+        // SAFETY: `key` is non-null and a valid C string per caller contract.
+        unsafe { with_cstr_key(key, |map_key| insert_keyed_raw(impl_mut, map_key, value)) }
+            .flatten()
+    };
+    if let Some((dtag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `dtag`.
+        unsafe { release_element(dtag, raw) };
     }
 }
 
@@ -118,19 +127,34 @@ unsafe fn insert_cstr_inner(
     if key.is_null() {
         return;
     }
-
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    let (val_tag, is_shared) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
-        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
-        let do_insert = |map_key: &KeyRef<'_>| {
-            // SAFETY: Caller passes a value matching the map's value kind.
-            unsafe { insert_keyed(impl_ref, map_key, value, takes_caller_count) }
-        };
-        // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe { with_cstr_key(key, do_insert) }.flatten()
+        (impl_ref.val_tag, impl_ref.is_shared())
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+    unsafe {
+        run_store_barrier(
+            val_tag,
+            ListTypeTag::Primitive,
+            is_shared,
+            takes_caller_count,
+            value,
+        );
+    }
+    let displaced = {
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+        // SAFETY: `key` is non-null and a valid C string per caller contract.
+        unsafe { with_cstr_key(key, |map_key| insert_keyed_raw(impl_mut, map_key, value)) }
+            .flatten()
+    };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_handle` under `tag`.
         unsafe { release_element(tag, raw) };
@@ -284,20 +308,24 @@ unsafe fn get_or_insert_cstr_inner(
     if key.is_null() {
         return default;
     }
-    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return default;
+    }
+    {
+        // SAFETY: Magic validated above; check key flavor before borrowing `key`.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_get_or_insert");
-        crate::perf_stats!(PERF_MAP_STRING_GETS += 1);
-        // SAFETY: `key` is non-null and a valid C string per caller contract.
-        unsafe {
-            with_cstr_key(key, |map_key| {
-                get_or_insert_keyed(impl_ref, map_key, default, kind_tag)
-            })
-        }
-        .unwrap_or(default)
-    };
-    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
-    unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(default)
+    }
+    crate::perf_stats!(PERF_MAP_STRING_GETS += 1);
+    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
+    // SAFETY: `key` is non-null and a valid C string; `map_handle` validated above.
+    unsafe {
+        with_cstr_key(key, |map_key| {
+            get_or_insert_keyed_handle(map_handle, map_key, default, kind_tag)
+        })
+    }
+    .unwrap_or(default)
 }
 
 /// Return the existing value under C-string `key`, or insert `default` and

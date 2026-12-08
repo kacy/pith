@@ -108,7 +108,7 @@ pub fn clean(path: String) -> String:
         if absolute:
             return "/"
         return "."
-    if cleaned.starts_with("/.."):
+    if cleaned == "/.." or cleaned.starts_with("/../"):
         return "/"
     return cleaned
 
@@ -293,3 +293,9 @@ test "relative paths compare cleaned segments":
     assert_eq(rel("src/pkg", "src/pkg/main.pith"), "main.pith")
     assert_eq(rel("src/pkg", "src/lib/main.pith"), "../lib/main.pith")
     assert_eq(rel("/src/pkg", "src/pkg"), "src/pkg")
+
+test "clean preserves leading double-dot filenames under root":
+    assert_eq(clean("/..config"), "/..config")
+    assert_eq(clean("/..foo/bar"), "/..foo/bar")
+    assert_eq(clean("/.."), "/")
+    assert_eq(clean("/../foo"), "/foo")

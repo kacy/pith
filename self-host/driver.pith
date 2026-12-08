@@ -708,7 +708,10 @@ fn dr_dependency_module_file(mod_path: String, source_path: String) -> String:
     if mod_path == dep_name:
         return pm_normalize_path(dr_root_file_for_package(dep_root))
     rest := mod_path.substring(dep_name.len() + 1, mod_path.len())
-    return pm_normalize_path(dr_join_path(dep_root, dots_to_slashes(rest) + ".pith"))
+    rel := dots_to_slashes(rest) + ".pith"
+    if not pm_safe_rel_path(rel):
+        return ""
+    return pm_normalize_path(dr_join_path(dep_root, rel))
 
 fn dr_local_module_file(mod_path: String, source_path: String) -> String:
     rel_path := dots_to_slashes(mod_path)
@@ -730,15 +733,20 @@ fn dr_resolve_module_file(mod_path: String, source_path: String) -> String:
     if mod_path.starts_with("std.") or mod_path == "std":
         return dr_std_module_file(mod_path, source_path)
 
-    local_file := dr_local_module_file(mod_path, source_path)
-    if dr_source_exists(local_file):
-        return local_file
+    owner_id := dr_find_owner_package_id(source_path)
+    rel_local := dots_to_slashes(mod_path) + ".pith"
+    if owner_id.len() == 0 or pm_safe_rel_path(rel_local):
+        local_file := dr_local_module_file(mod_path, source_path)
+        if dr_source_exists(local_file):
+            return local_file
 
     dep_file := dr_dependency_module_file(mod_path, source_path)
     if dep_file.len() > 0:
         return dep_file
 
-    return local_file
+    if owner_id.len() > 0 and not pm_safe_rel_path(rel_local):
+        return ""
+    return dr_local_module_file(mod_path, source_path)
 
 # the entry source file of the package rooted at this directory: the
 # `root = "..."` key in its pith.toml, joined onto package_root. a

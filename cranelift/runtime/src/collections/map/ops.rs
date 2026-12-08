@@ -3,12 +3,14 @@
 //! `ops_int.rs`.
 
 use super::{
-    require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
-    MapImpl, MapVal,
+    map_magic_ok, require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef,
+    KeyType, MapImpl, MapVal,
 };
 #[cfg(test)]
-use super::{with_map_mut, PithMap};
-use crate::collections::list::{element_tag_from_code, release_element, retain_element, ListTypeTag};
+use super::PithMap;
+use crate::collections::list::{
+    element_tag_from_code, release_element, run_store_barrier, ListTypeTag,
+};
 use crate::runtime_core::optional_from;
 use hashbrown::hash_map::EntryRef;
 
@@ -28,75 +30,35 @@ pub(crate) unsafe fn insert_bytes_key(
     value: i64,
     takes_caller_count: bool,
 ) {
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    let (val_tag, is_shared) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
-        // SAFETY: Caller guarantees `value` matches the map's value kind.
-        unsafe { insert_keyed(impl_ref, &KeyRef::Str(key), value, takes_caller_count) }
+        (impl_ref.val_tag, impl_ref.is_shared())
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+    unsafe {
+        run_store_barrier(
+            val_tag,
+            ListTypeTag::Primitive,
+            is_shared,
+            takes_caller_count,
+            value,
+        );
+    }
+    let displaced = {
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        insert_keyed_raw(impl_mut, &KeyRef::Str(key), value)
+    };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_handle` under `tag`.
         unsafe { release_element(tag, raw) };
     }
-}
-
-#[must_use]
-#[cfg(test)]
-#[inline(always)]
-unsafe fn map_insert_int_impl(
-    impl_ref: &mut MapImpl,
-    key: i64,
-    value: *const u8,
-    val_size: i64,
-) -> Option<(ListTypeTag, i64)> {
-    crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
-
-    // Verify value size matches
-    if impl_ref.val_size != val_size as usize {
-        eprintln!("pith: map value size mismatch");
-        return None;
-    }
-
-    // Verify key type
-    if !matches!(impl_ref.key_type, KeyType::Int) {
-        eprintln!("pith: map key type mismatch (expected int)");
-        return None;
-    }
-
-    // Copy value data
-    // SAFETY: Caller guarantees `value` points to `val_size` readable bytes.
-    let val_slice = unsafe { std::slice::from_raw_parts(value, val_size as usize) };
-    if impl_ref.uses_int_values8() {
-        crate::perf_count(&crate::PERF_MAP_INT_FAST_INSERTS, 1);
-        let int_value = i64::from_le_bytes(val_slice[..8].try_into().unwrap_or([0u8; 8]));
-        // SAFETY: Caller passes a handle matching `impl_ref.val_tag` when heap-valued.
-        unsafe { impl_ref.retain_value(int_value) };
-        return impl_ref
-            .insert_int_value(key, int_value)
-            .and_then(|old| impl_ref.displaced_word_handle(old));
-    }
-    crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_INSERTS, 1);
-    // the only caller that can supply a value that is not one word, so the
-    // only place a boxed value is built. A value size of 8 stores inline
-    // like every other entry point.
-    let stored = MapVal::from_bytes(val_slice);
-
-    // The map owns one count per stored heap value, read out of the same
-    // word release_value drops it from.
-    // (the retain must stay gated on the value tag: magic-checking an
-    // arbitrary integer dereferences value-16, which faults on values
-    // that resemble unmapped addresses.)
-    if let Some(raw) = stored.word() {
-        // SAFETY: Caller passes a handle matching `impl_ref.val_tag` when heap-valued.
-        unsafe { impl_ref.retain_value(raw) };
-    }
-
-    // Retain before insert, release the displaced value after `&mut MapImpl`
-    // ends: `m[k] = m[k]` must not drop the last count before the new one is taken.
-    impl_ref
-        .insert(&KeyRef::Int(key), stored)
-        .and_then(|old| impl_ref.displaced_value_handle(old))
 }
 
 /// Insert key-value pair with integer key (test-only wide-value helper).
@@ -113,13 +75,49 @@ pub(super) unsafe fn pith_map_insert_int(
 
     // SAFETY: `map` is non-null per caller contract.
     let map_val = unsafe { *map };
-    // SAFETY: `with_map_mut` validates `map_val`; `value` is readable for `val_size` bytes.
-    let displaced = unsafe {
-        with_map_mut(map_val, |impl_ref| {
-            map_insert_int_impl(impl_ref, key, value, val_size)
-        })
+    // SAFETY: Magic check validates `map_val.ptr` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_val.ptr as *const ()) } {
+        return;
     }
-    .flatten();
+    let (val_tag, is_shared, uses_int_values8) = {
+        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
+        let impl_ref = unsafe { &*(map_val.ptr as *const MapImpl) };
+        crate::perf_stats!(PERF_MAP_INT_INSERTS += 1);
+        if impl_ref.val_size != val_size as usize {
+            eprintln!("pith: map value size mismatch");
+            return;
+        }
+        if !matches!(impl_ref.key_type, KeyType::Int) {
+            eprintln!("pith: map key type mismatch (expected int)");
+            return;
+        }
+        (impl_ref.val_tag, impl_ref.is_shared(), impl_ref.uses_int_values8())
+    };
+    // SAFETY: Caller guarantees `value` points to `val_size` readable bytes.
+    let val_slice = unsafe { std::slice::from_raw_parts(value, val_size as usize) };
+    let displaced = if uses_int_values8 {
+        crate::perf_count(&crate::PERF_MAP_INT_FAST_INSERTS, 1);
+        let int_value = i64::from_le_bytes(val_slice[..8].try_into().unwrap_or([0u8; 8]));
+        // SAFETY: No `&mut MapImpl` is live; `int_value` matches `val_tag`.
+        unsafe { run_store_barrier(val_tag, ListTypeTag::Primitive, is_shared, false, int_value) };
+        // SAFETY: `map_val.ptr` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_val.ptr as *mut MapImpl) };
+        impl_mut
+            .insert_int_value(key, int_value)
+            .and_then(|old| impl_mut.displaced_word_handle(old))
+    } else {
+        crate::perf_count(&crate::PERF_MAP_INT_FALLBACK_INSERTS, 1);
+        let stored = MapVal::from_bytes(val_slice);
+        if let Some(raw) = stored.word() {
+            // SAFETY: No `&mut MapImpl` is live; `raw` matches `val_tag`.
+            unsafe { run_store_barrier(val_tag, ListTypeTag::Primitive, is_shared, false, raw) };
+        }
+        // SAFETY: `map_val.ptr` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_val.ptr as *mut MapImpl) };
+        impl_mut
+            .insert(&KeyRef::Int(key), stored)
+            .and_then(|old| impl_mut.displaced_value_handle(old))
+    };
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_val` under `tag`; `&mut MapImpl` borrow has ended.
         unsafe { release_element(tag, raw) };
@@ -249,58 +247,63 @@ pub unsafe extern "C" fn pith_map_pop_bkey_opt(map_handle: i64, key: i64) -> i64
     optional_from(found)
 }
 
-/// Single-probe lookup-or-insert for `m.get_or_insert(k, default)`.
+/// Lookup-or-insert on an already-validated map handle for `m.get_or_insert(k, default)`.
 ///
 /// On a hit, returns the existing value word without touching `default`. On a
-/// miss, adopts `kind_tag` (when supplied), retains `default` for the map's
-/// own ownership count, inserts `default`, and returns `default`. The caller
-/// retains the returned value (`ir_method_result_retains_over_args`) and drops
-/// any temporary count on `default`.
+/// miss, adopts `kind_tag` (when supplied), retains and shares `default`
+/// strictly outside any `&mut MapImpl` borrow so cyclic values never alias,
+/// inserts `default`, and returns `default`.
+///
+/// # Safety
+/// `map_handle` must have already passed `map_magic_ok` and key-flavor checks;
+/// `default` must match `kind_tag` / the map's value kind.
 #[inline(always)]
-pub(super) unsafe fn get_or_insert_keyed(
-    impl_ref: &mut MapImpl,
+pub(super) unsafe fn get_or_insert_keyed_handle(
+    map_handle: i64,
     map_key: &KeyRef<'_>,
     default: i64,
     kind_tag: Option<ListTypeTag>,
 ) -> i64 {
-    let owns = match kind_tag {
-        Some(tag) => impl_ref.adopt_value_tag(tag),
-        None => true,
-    };
-    let val_tag = impl_ref.val_tag;
-    let is_shared = impl_ref
-        .cycle_flags
-        .load(std::sync::atomic::Ordering::Relaxed)
-        & crate::share::CONTAINER_SHARED_FLAG
-        != 0;
-    match impl_ref.data.entry_ref(map_key) {
-        EntryRef::Occupied(entry) => entry.get().word().unwrap_or(0),
-        EntryRef::Vacant(entry) => {
-            if val_tag != ListTypeTag::Primitive {
-                // SAFETY: Caller passes a handle matching `val_tag`.
-                unsafe { retain_element(val_tag, default) };
-                if is_shared {
-                    // SAFETY: Non-primitive map values match `val_tag`.
-                    unsafe { crate::share::share_value(default, val_tag) };
+    let barrier = {
+        // SAFETY: Caller validated `map_handle`; borrow ends before any retain/share.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        let owns = match kind_tag {
+            Some(tag) => impl_mut.adopt_value_tag(tag),
+            None => true,
+        };
+        let val_tag = impl_mut.val_tag;
+        let extra = match kind_tag {
+            Some(tag) if !owns && tag != ListTypeTag::Primitive => tag,
+            _ => ListTypeTag::Primitive,
+        };
+        if val_tag == ListTypeTag::Primitive && extra == ListTypeTag::Primitive {
+            return match impl_mut.data.entry_ref(map_key) {
+                EntryRef::Occupied(entry) => entry.get().word().unwrap_or(0),
+                EntryRef::Vacant(entry) => {
+                    entry.insert(MapVal::Word(default));
+                    default
                 }
-            }
-            if let Some(tag) = kind_tag {
-                if !owns && tag != ListTypeTag::Primitive {
-                    // Fallback when a non-empty untagged map cannot adopt: retain and
-                    // share under `tag` so the stored value never dangles or races
-                    // (leak rather than UAF).
-                    // SAFETY: Caller passes a handle matching `tag`.
-                    unsafe { retain_element(tag, default) };
-                    if is_shared {
-                        // SAFETY: Caller passes a handle matching `tag`.
-                        unsafe { crate::share::share_value(default, tag) };
-                    }
-                }
-            }
-            entry.insert(MapVal::Word(default));
-            default
+            };
         }
+        if let Some(existing) = get_keyed(impl_mut, map_key) {
+            return existing;
+        }
+        (val_tag, extra, impl_mut.is_shared())
+    };
+    // SAFETY: No `&mut MapImpl` is live; `default` matches `barrier.0`/`barrier.1`.
+    unsafe { run_store_barrier(barrier.0, barrier.1, barrier.2, false, default) };
+    let displaced = {
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        impl_mut
+            .insert(map_key, MapVal::Word(default))
+            .and_then(|old| impl_mut.displaced_value_handle(old))
+    };
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
     }
+    default
 }
 
 /// Whether `PITH_MAP_TRACE` is set, read once.
@@ -309,59 +312,37 @@ pub(super) fn map_trace_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var("PITH_MAP_TRACE").is_ok())
 }
 
-/// In-place kind-tag adoption for an already-validated `&mut MapImpl`.
-/// Avoids validating `map_handle` twice on `*_kind` inserts.
+/// Adopt `val_tag` when the map is empty and untagged, returning
+/// `(map_val_tag, extra_unadopted_tag, is_shared)` so the caller can drop
+/// `&mut MapImpl` before running `run_store_barrier`.
 #[inline(always)]
-pub(super) unsafe fn prepare_kind_store_in(
+pub(super) fn prepare_kind_barrier_in(
     impl_ref: &mut MapImpl,
-    value: i64,
     val_tag: i64,
-    retain_if_unadopted: bool,
-) {
+) -> (ListTypeTag, ListTypeTag, bool) {
     let tag = element_tag_from_code(val_tag as i32);
-    if impl_ref.val_tag == tag || tag == ListTypeTag::Primitive {
-        return;
-    }
-    let owns = impl_ref.adopt_value_tag(tag);
-    if !owns {
-        if retain_if_unadopted {
-            // SAFETY: Caller passes a value matching `tag`.
-            unsafe { retain_element(tag, value) };
-        }
-        if impl_ref
-            .cycle_flags
-            .load(std::sync::atomic::Ordering::Relaxed)
-            & crate::share::CONTAINER_SHARED_FLAG
-            != 0
-        {
-            // SAFETY: Caller passes a value matching `tag`.
-            unsafe { crate::share::share_value(value, tag) };
-        }
-    }
+    let extra = if impl_ref.val_tag == tag || tag == ListTypeTag::Primitive {
+        ListTypeTag::Primitive
+    } else if impl_ref.adopt_value_tag(tag) {
+        ListTypeTag::Primitive
+    } else {
+        tag
+    };
+    (impl_ref.val_tag, extra, impl_ref.is_shared())
 }
 
-/// Ensure a string or bytes key is rejected when null or wrong flavor.
-
-/// Store `value` under `map_key`. The map retains the incoming value when it
-/// owns heap values, and returns whatever that displaces for release after the
-/// `&mut MapImpl` borrow ends. An owned value arrives with the caller's count,
-/// which the map keeps as its own.
+/// Store `value` under `map_key` after `run_store_barrier` has already run
+/// outside `&mut MapImpl`, returning any displaced heap handle for release
+/// after the borrow ends.
 #[must_use]
 #[inline(always)]
-pub(super) unsafe fn insert_keyed(
+pub(super) fn insert_keyed_raw(
     impl_ref: &mut MapImpl,
     map_key: &KeyRef<'_>,
     value: i64,
-    takes_caller_count: bool,
 ) -> Option<(ListTypeTag, i64)> {
-    if impl_ref.val_is_heap() {
-        if !takes_caller_count {
-            // SAFETY: Caller passes a handle matching `impl_ref.val_tag`.
-            unsafe { impl_ref.retain_value(value) };
-        }
-        if map_trace_enabled() {
-            eprintln!("map_ins {} -> {:p}", map_key.display(), value as *const i8);
-        }
+    if impl_ref.val_is_heap() && map_trace_enabled() {
+        eprintln!("map_ins {} -> {:p}", map_key.display(), value as *const i8);
     }
     impl_ref
         .insert(map_key, MapVal::Word(value))

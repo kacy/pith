@@ -10,7 +10,11 @@ use std::io::Read;
 
 fn zstd_compress_impl(input: &[u8], level: i64) -> i64 {
     let level = if (1..=22).contains(&level) { level as i32 } else { 3 };
-    match zstd::bulk::compress(input, level) {
+    let compressed = {
+        let _native = crate::cycle::native_bracket();
+        zstd::bulk::compress(input, level)
+    };
+    match compressed {
         Ok(out) => pith_bytes_from_vec(out),
         Err(_) => 0,
     }
@@ -21,38 +25,39 @@ fn zstd_decompress_impl(input: &[u8], max_out: i64) -> i64 {
         return 0;
     }
     let limit = max_out as usize;
-    // Reject frames whose header already declares a decompressed size past `limit`.
-    if let Ok(Some(declared)) = zstd::zstd_safe::get_frame_content_size(input) {
-        if declared > limit as u64 {
+    let decoded = {
+        let _native = crate::cycle::native_bracket();
+        // Reject frames whose header already declares a decompressed size past `limit`.
+        if let Ok(Some(declared)) = zstd::zstd_safe::get_frame_content_size(input) {
+            if declared > limit as u64 {
+                return 0;
+            }
+        }
+        // `input` (`&[u8]`) already implements `BufRead`; `with_buffer` avoids
+        // wrapping it in a redundant 128 KiB `BufReader`. Cap `window_log_max` to
+        // RFC 8878's recommended 8 MiB (windowLog=23, covering all standard levels
+        // 1..=19) when `limit <= 8 MiB`, scaling up to 128 MiB (windowLog=27) only
+        // when `limit` itself exceeds 8 MiB. That stops a 20-byte crafted frame
+        // from forcing a 128 MiB window allocation on small bounded reads while
+        // keeping full streaming interoperability with standard zstd encoders.
+        let Ok(mut decoder) = zstd::stream::read::Decoder::with_buffer(input) else {
+            return 0;
+        };
+        let window_cap = limit.clamp(1usize << 23, 1usize << 27);
+        let max_wlog = window_cap.next_power_of_two().trailing_zeros().clamp(23, 27);
+        if decoder.window_log_max(max_wlog).is_err() {
             return 0;
         }
-    }
-    // `input` (`&[u8]`) already implements `BufRead`; `with_buffer` avoids
-    // wrapping it in a redundant 128 KiB `BufReader`. Cap `window_log_max` to
-    // RFC 8878's recommended 8 MiB (windowLog=23, covering all standard levels
-    // 1..=19) when `limit <= 8 MiB`, scaling up to 128 MiB (windowLog=27) only
-    // when `limit` itself exceeds 8 MiB. That stops a 20-byte crafted frame
-    // from forcing a 128 MiB window allocation on small bounded reads while
-    // keeping full streaming interoperability with standard zstd encoders.
-    let Ok(mut decoder) = zstd::stream::read::Decoder::with_buffer(input) else {
-        return 0;
+        // read up to limit+1: seeing the extra byte is how "exactly at the cap"
+        // is told apart from "past it".
+        let mut out = Vec::new();
+        let mut bounded = decoder.take(limit as u64 + 1);
+        if bounded.read_to_end(&mut out).is_err() || out.len() > limit {
+            return 0;
+        }
+        out
     };
-    let window_cap = limit.clamp(1usize << 23, 1usize << 27);
-    let max_wlog = window_cap.next_power_of_two().trailing_zeros().clamp(23, 27);
-    if decoder.window_log_max(max_wlog).is_err() {
-        return 0;
-    }
-    // read up to limit+1: seeing the extra byte is how "exactly at the cap"
-    // is told apart from "past it".
-    let mut out = Vec::new();
-    let mut bounded = decoder.take(limit as u64 + 1);
-    if bounded.read_to_end(&mut out).is_err() {
-        return 0;
-    }
-    if out.len() > limit {
-        return 0;
-    }
-    pith_bytes_from_vec(out)
+    pith_bytes_from_vec(decoded)
 }
 
 /// Compress `data` at `level` (1..=22; out-of-range clamps to the default 3).

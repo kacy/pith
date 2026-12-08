@@ -1,9 +1,9 @@
 # sharing_closures.pith — E248 closure task-flow soundness pass
 
-from ast import get_node, unwrap_pub, binding_name
+from ast import get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
-from checker import c_generic_node_tids
+from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
 from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, arg_value, calls_function_value, is_struct_literal, param_for_arg, collect_subtree, slot_field_name
@@ -83,12 +83,25 @@ fn flow_module(flow: TaskFlow, root: Int, module: Int):
         if node.kind == "binding":
             flow.globals.insert(idx, binding_name(node.value))
             flow_walk(flow, idx, module, "")
+        elif node.kind == "struct_decl":
+            for fchild in node.children:
+                fn_node := get_node(fchild)
+                if fn_node.kind == "field" and fn_node.children.len() > 1:
+                    flow_walk(flow, fn_node.children[1], module, "")
         elif node.kind == "fn_decl" or node.kind == "test_decl":
             flow_fn(flow, idx, module)
         elif node.kind == "impl_decl":
             for m in node.children:
                 if get_node(m).kind == "fn_decl":
                     flow_fn(flow, m, module)
+
+fn flow_tail_return(flow: TaskFlow, body_idx: Int, ret_slot: String):
+    tm := unwrap_tail_match(body_idx)
+    if tm >= 0:
+        mut exprs: List[Int] := []
+        collect_tail_match_exprs(tm, exprs)
+        for e in exprs:
+            add_flow(flow, ret_slot, e)
 
 fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
     node := get_node(idx)
@@ -99,6 +112,7 @@ fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
             flow.param_fn.insert(child, idx)
         elif cn.kind == "body" or cn.kind == "block":
             flow_walk(flow, child, module, "r{idx}")
+            flow_tail_return(flow, child, "r{idx}")
 
 # add `expr` to the values flowing into `slot`
 fn add_flow(flow: TaskFlow, slot: String, expr: Int):
@@ -148,6 +162,8 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
                 flow.param_owner.insert(child, "a closure")
             elif cn.kind == "body" and cn.children.len() > 0:
                 add_flow(flow, "ru", cn.children[0])
+            elif cn.kind == "block":
+                flow_tail_return(flow, child, "ru")
             flow_walk(flow, child, module, "ru")
         return
     if kind == "binding" and node.children.len() > 0:
@@ -212,12 +228,20 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
         return
     receiver_tid := c_get_expr_type(node.children[0])
     if node.kind == "method_call":
-        rkind := get_type_info(receiver_tid).kind
-        if rkind == "channel" and (node.value == "send" or node.value == "try_send") and node.children.len() >= 2:
+        mut is_channel := not is_error_type(receiver_tid) and get_type_info(receiver_tid).kind == "channel"
+        mut is_container := not is_error_type(receiver_tid) and (get_type_info(receiver_tid).kind == "list" or get_type_info(receiver_tid).kind == "map" or get_type_info(receiver_tid).kind == "set")
+        if is_error_type(receiver_tid):
+            for t in c_generic_node_tids(node.children[0]):
+                tk := get_type_info(t).kind
+                if tk == "channel":
+                    is_channel = true
+                elif tk == "list" or tk == "map" or tk == "set":
+                    is_container = true
+        if is_channel and (node.value == "send" or node.value == "try_send") and node.children.len() >= 2:
             flow.roots.push(arg_value(node.children[1]))
             flow.root_why.push("a channel send at {flow.files[module]}:{node.line}")
             return
-        if (rkind == "list" or rkind == "map" or rkind == "set") and STORING_METHODS.contains("," + node.value + ","):
+        if is_container and STORING_METHODS.contains("," + node.value + ","):
             slot := path_slot(flow, node.children[0])
             for child, i in node.children:
                 if i >= 1:
@@ -259,12 +283,13 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
 fn is_function_value_call(flow: TaskFlow, idx: Int) -> Bool:
     return calls_function_value(flow.defs, idx)
 
-# a struct built in a call: each argument flows into its field
+# a struct built in a call: each argument (and any omitted field default) flows into its field
 fn flow_struct_literal(flow: TaskFlow, idx: Int):
     tid := c_get_expr_type(idx)
     if is_error_type(tid) or get_type_info(tid).kind != "struct":
         return
     info := get_type_info(tid)
+    mut provided: Map[String, Bool] := {}
     for child, i in get_node(idx).children:
         if i == 0:
             continue
@@ -275,7 +300,13 @@ fn flow_struct_literal(flow: TaskFlow, idx: Int):
         elif i - 1 < info.fields.len():
             fname = info.fields[i - 1]
         if fname != "":
+            provided.insert(fname, true)
             add_flow(flow, "f" + field_write_key(tid, fname), arg_value(child))
+    for fname in info.fields:
+        if not provided.contains_key(fname):
+            def_idx := c_struct_field_default_node(info.name, fname)
+            if def_idx >= 0:
+                add_flow(flow, "f" + field_write_key(tid, fname), def_idx)
 
 # how a reason reads once a value flows through `slot` on its way to a task
 fn slot_reason(flow: TaskFlow, slot: String, why: String) -> String:
@@ -356,11 +387,15 @@ fn mark_expr(flow: TaskFlow, idx: Int, why: String):
         if is_function_value_call(flow, idx):
             mark_slot(flow, "ru", why)
             return
-        # a builtin method such as `unwrap` or `get` hands back part of its
-        # receiver or an argument
+        # a builtin method such as `unwrap` or `get`, or an enum variant
+        # constructor (`Job.Run(cb)`), hands back part of its receiver or arguments
         if kind == "method_call":
             for child in node.children:
                 mark_expr(flow, arg_value(child), why)
+        else:
+            for child, i in node.children:
+                if i >= 1:
+                    mark_expr(flow, arg_value(child), why)
         return
     if kind == "spawn" or kind == "binding" or kind == "assignment" or kind == "for_stmt" or kind == "while_stmt":
         return
@@ -410,21 +445,35 @@ fn mark_type(flow: TaskFlow, tid: Int, why: String):
 
 # whether a value of this type is or directly holds a function value
 fn holds_function_type(tid: Int) -> Bool:
+    mut seen: Map[Int, Bool] := {}
+    return holds_function_type_seen(tid, seen)
+
+fn holds_function_type_seen(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if tid < 0 or is_error_type(tid):
         return false
     info := get_type_info(tid)
     if info.kind == "function":
         return true
     if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
-        return holds_function_type(info.inner)
+        return holds_function_type_seen(info.inner, seen)
     if info.kind == "result":
-        return (info.inner >= 0 and holds_function_type(info.inner)) or (info.value_type >= 0 and holds_function_type(info.value_type))
+        return (info.inner >= 0 and holds_function_type_seen(info.inner, seen)) or (info.value_type >= 0 and holds_function_type_seen(info.value_type, seen))
     if info.kind == "map":
-        return holds_function_type(info.value_type)
+        return holds_function_type_seen(info.value_type, seen)
     if info.kind == "tuple":
         for elem in info.elements:
-            if holds_function_type(elem):
+            if holds_function_type_seen(elem, seen):
                 return true
+        return false
+    if info.kind == "enum":
+        if seen.contains_key(tid):
+            return false
+        seen.insert(tid, true)
+        for payload in info.variant_types:
+            for ptid in payload:
+                if holds_function_type_seen(ptid, seen):
+                    return true
+        return false
     return false
 
 # refuse a closure that reaches another task when it captures a value the

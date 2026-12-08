@@ -709,3 +709,39 @@ fn list_extend_into_non_empty_untagged_list_retains_src_heap_elements() {
         crate::pith_cstring_release(s);
     }
 }
+
+#[test]
+fn cyclic_shared_list_writes_and_extend_maintain_counts() {
+    unsafe {
+        let xs = pith_list_new(8, ListTypeTag::List as i32);
+        crate::share::share_value(xs.ptr as i64, ListTypeTag::List);
+
+        // Self-push, self-insert, self-set, and self-extend on a shared list
+        // must all run retain/share barriers strictly outside `&mut ListImpl`.
+        pith_list_push_value(xs, xs.ptr as i64);
+        pith_list_insert_value(xs, 0, xs.ptr as i64);
+        pith_list_set_value(xs, 0, xs.ptr as i64);
+        pith_list_extend(xs, xs);
+        assert_eq!(pith_list_len(xs), 4);
+        assert_eq!(
+            with_list_ref(xs, |r| r.rc.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(5) // 1 caller + 4 self-entries
+        );
+
+        // Indirect cycle: `other` holds `xs`, then `xs.extend(other)`.
+        let other = pith_list_new(8, ListTypeTag::List as i32);
+        pith_list_push_value(other, xs.ptr as i64);
+        pith_list_extend(xs, other);
+        assert_eq!(pith_list_len(xs), 5);
+        assert_eq!(
+            with_list_ref(xs, |r| r.rc.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(7) // 1 caller + 5 in xs + 1 in other
+        );
+
+        // Break cycles cleanly before final release.
+        pith_list_clear_value(other);
+        pith_list_clear_value(xs);
+        pith_list_release(other);
+        pith_list_release(xs);
+    }
+}

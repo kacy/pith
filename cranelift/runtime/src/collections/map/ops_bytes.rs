@@ -6,14 +6,16 @@
 //! key-wise when it frees.
 
 use super::ops::{
-    get_keyed, get_keyed_strict, get_or_insert_keyed, insert_keyed, invalid_map_handle_exit,
-    prepare_kind_store_in, remove_keyed, strict_miss,
+    get_keyed, get_keyed_strict, get_or_insert_keyed_handle, insert_keyed_raw,
+    invalid_map_handle_exit, prepare_kind_barrier_in, remove_keyed, strict_miss,
 };
 use super::{
-    require_key_flavor, with_bytes_key, with_map_mut_handle, with_map_ref_handle, KeyRef, KeyType,
-    MapImpl,
+    map_magic_ok, require_key_flavor, with_bytes_key, with_map_mut_handle, with_map_ref_handle,
+    KeyRef, KeyType, MapImpl,
 };
-use crate::collections::list::{element_tag_from_code, release_element};
+use crate::collections::list::{
+    element_tag_from_code, release_element, run_store_barrier, ListTypeTag,
+};
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
 
@@ -82,20 +84,29 @@ unsafe fn insert_bkey_kind_inner(
     val_tag: i64,
     takes_caller_count: bool,
 ) {
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    {
+        // SAFETY: Magic validated above; check key flavor before borrowing `key`.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_insert_bkey");
-        let do_insert = |map_key: &KeyRef<'_>| {
-            // SAFETY: Caller passes a value matching `val_tag` / map value kind.
-            unsafe {
-                prepare_kind_store_in(impl_ref, value, val_tag, !takes_caller_count);
-                insert_keyed(impl_ref, map_key, value, takes_caller_count)
-            }
+    }
+    let do_insert = |map_key: &KeyRef<'_>| {
+        let (tag, extra, is_shared) = {
+            // SAFETY: `map_handle` validated above; borrow ends before `run_store_barrier`.
+            let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+            prepare_kind_barrier_in(impl_mut, val_tag)
         };
-        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
-        unsafe { with_bytes_key(key, do_insert) }.flatten()
+        // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+        unsafe { run_store_barrier(tag, extra, is_shared, takes_caller_count, value) };
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        insert_keyed_raw(impl_mut, map_key, value)
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+    let displaced = unsafe { with_bytes_key(key, do_insert) }.flatten();
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_handle` under `tag`.
         unsafe { release_element(tag, raw) };
@@ -104,17 +115,33 @@ unsafe fn insert_bkey_kind_inner(
 
 #[inline(always)]
 unsafe fn insert_bkey_inner(map_handle: i64, key: i64, value: i64, takes_caller_count: bool) {
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return;
+    }
+    let (val_tag, is_shared) = {
+        // SAFETY: Magic validated above; check key flavor and read tag before borrowing `key`.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_insert_bkey");
-        let do_insert = |map_key: &KeyRef<'_>| {
-            // SAFETY: Caller passes a value matching the map's value kind.
-            unsafe { insert_keyed(impl_ref, map_key, value, takes_caller_count) }
-        };
-        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
-        unsafe { with_bytes_key(key, do_insert) }.flatten()
+        (impl_ref.val_tag, impl_ref.is_shared())
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    let do_insert = |map_key: &KeyRef<'_>| {
+        // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+        unsafe {
+            run_store_barrier(
+                val_tag,
+                ListTypeTag::Primitive,
+                is_shared,
+                takes_caller_count,
+                value,
+            );
+        }
+        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
+        insert_keyed_raw(impl_mut, map_key, value)
+    };
+    // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+    let displaced = unsafe { with_bytes_key(key, do_insert) }.flatten();
     if let Some((tag, raw)) = displaced {
         // SAFETY: `raw` was owned by `map_handle` under `tag`.
         unsafe { release_element(tag, raw) };
@@ -226,19 +253,23 @@ unsafe fn get_or_insert_bkey_inner(
     default: i64,
     val_tag: Option<i64>,
 ) -> i64 {
-    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
-    let run = |impl_ref: &mut MapImpl| {
+    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
+    if !unsafe { map_magic_ok(map_handle as *const ()) } {
+        return default;
+    }
+    {
+        // SAFETY: Magic validated above; check key flavor before borrowing `key`.
+        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
         require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_or_insert_bkey");
-        // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
-        unsafe {
-            with_bytes_key(key, |map_key| {
-                get_or_insert_keyed(impl_ref, map_key, default, kind_tag)
-            })
-        }
-        .unwrap_or(default)
-    };
-    // SAFETY: `with_map_mut_handle` validates `map_handle` before mutating it.
-    unsafe { with_map_mut_handle(map_handle, run) }.unwrap_or(default)
+    }
+    let kind_tag = val_tag.map(|code| element_tag_from_code(code as i32));
+    // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
+    unsafe {
+        with_bytes_key(key, |map_key| {
+            get_or_insert_keyed_handle(map_handle, map_key, default, kind_tag)
+        })
+    }
+    .unwrap_or(default)
 }
 
 /// Return the existing value under bytes `key`, or insert `default` and return

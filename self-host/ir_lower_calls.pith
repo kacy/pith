@@ -20,7 +20,7 @@ from ir_decode_emit import ir_emit_handle_decode_call, ir_emit_handle_decode_fil
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
 from ir_type_infer import ir_alias_generic_base_identity, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_explicit_generic_concrete_types, ir_generic_kinds_from_subst, ir_infer_type, ir_is_channel_send_name, ir_is_local_generic_callee, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_qualified_enum_name, ir_queue_generic_call, ir_queue_generic_method_call, ir_specialize_static_callee, ir_store_learns_kind, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_subtree_keeps_storage
-from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_extraction_retains, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_ident_names_module, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_fn_specialization, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_extraction_retains, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_ident_names_module, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
 from ir_dtors_tracers import ir_emit_share_expr
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_test_assert, ir_emit_test_assert_eq, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
@@ -40,7 +40,12 @@ fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, 
             ir_emit_tls_load(closure_r, closure_slot_name)
         else:
             ir_emit("load {closure_r} {closure_slot_name}")
+        pin_closure := closure_slot_kind == "global" or closure_slot_kind == "tls" or closure_slot_kind == "loop"
+        if pin_closure:
+            ir_rc_retain_reg(closure_r, "closure")
         ir_emit_callc_text(r, closure_r, ret_type, arg_regs.len(), ir_join_arg_regs(arg_regs))
+        if pin_closure:
+            ir_rc_release_reg(closure_r, "closure")
     elif ir_call_returns_pair(callee.name):
         ir_rcall_current_idx = idx
         r = ir_emit_result_reg_call(r, callee.name, arg_regs.len(), ir_join_arg_regs(arg_regs))
@@ -422,7 +427,10 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         return ir_emit_unwrap_or_pair(idx, node, ir_rcall_flag_reg, ir_rcall_val_reg, hooks)
     recv_tid := c_get_expr_type(node.children[0])
     operand_class := ir_extraction_operand_class(node.children[0])
-    cond_r := ir_emit_result_flag_field(recv_r, "is_ok")
+    mut box_r := recv_r
+    if operand_class != "borrowed":
+        box_r = ir_emit_result_box_unshare(recv_r, recv_tid)
+    cond_r := ir_emit_result_flag_field(box_r, "is_ok")
     temp_name := ir_new_temp_name("unwrap_or")
     arg_idx := ir_method_call_arg_expr(node, 0)
     ok_l := ir_label()
@@ -430,7 +438,7 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     merge_l := ir_label()
     ir_emit("brif {cond_r} {ok_l} {fallback_l}")
     ir_emit_label(ok_l)
-    ok_value_r := ir_emit_result_value_field(recv_r, recv_tid, "ok")
+    ok_value_r := ir_emit_result_value_field(box_r, recv_tid, "ok")
     if operand_class == "borrowed":
         # the operand's owner keeps the shell and its payload count.
         # consumers treat a heap-kind unwrap_or value as owned (see the
@@ -441,9 +449,10 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         if not ir_expr_is_borrowed(idx):
             ir_rc_retain_reg(ok_value_r, ir_rc_kind(ir_result_field_kind(recv_tid, "ok")))
     else:
-        # a fresh shell: the extracted payload carries the count out, and
-        # the destructor-less tuple frees as just its three slots.
-        ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
+        # a sole-owned destructor-less shell (guaranteed by unshare above):
+        # the extracted payload carries the count out, and releasing frees
+        # only the three-slot shell.
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", box_r)
     ir_emit("store {temp_name} {ok_value_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
@@ -451,6 +460,8 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # needed, and evaluating it eagerly before the branch leaked a heap default
     # (`r.unwrap_or(bytes.empty())`) every ok iteration. this mirrors the
     # optional unwrap_or, which already defers its default into the none arm.
+    if operand_class != "borrowed":
+        ir_inflight_push(box_r, "result:" + recv_tid.to_string())
     fallback_r := hooks.emit_expr(arg_idx)
     # consumers treat a heap-kind unwrap_or value as owned and release it, so
     # a fallback that arrives borrowed (a named local, a field) needs a count
@@ -461,8 +472,9 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     if not ir_expr_is_borrowed(idx) and ir_expr_is_borrowed(arg_idx):
         ir_rc_retain_reg(fallback_r, ir_rc_kind(ir_result_field_kind(recv_tid, "ok")))
     if operand_class != "borrowed":
-        ir_emit_release_result_error(recv_r, recv_tid)
-        ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
+        ir_inflight_pop()
+        ir_emit_release_result_error(box_r, recv_tid)
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", box_r)
     ir_emit("store {temp_name} {fallback_r}")
     ir_emit_label(merge_l)
     r := ir_reg()
@@ -519,7 +531,10 @@ fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     recv_r := hooks.emit_expr(node.children[0])
     recv_tid := c_get_expr_type(node.children[0])
     operand_class := ir_extraction_operand_class(node.children[0])
-    cond_r := ir_emit_result_flag_field(recv_r, "is_ok")
+    mut box_r := recv_r
+    if operand_class != "borrowed":
+        box_r = ir_emit_result_box_unshare(recv_r, recv_tid)
+    cond_r := ir_emit_result_flag_field(box_r, "is_ok")
     temp_name := ir_new_temp_name("or_else")
     ir_var_types.insert(temp_name, "tuple")
     handler_idx := ir_method_call_arg_expr(node, 0)
@@ -531,33 +546,33 @@ fn ir_emit_result_or_else(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     if operand_class == "borrowed":
         # Consumers own the returned Result shell. Clone a fresh ok shell with
         # its own count on the ok payload so the borrowed receiver stays intact.
-        ok_val_r := ir_emit_result_value_field(recv_r, recv_tid, "ok")
+        ok_val_r := ir_emit_result_value_field(box_r, recv_tid, "ok")
         ok_kind := ir_rc_kind(ir_result_field_kind(recv_tid, "ok"))
         if ok_kind.len() > 0:
             ir_rc_retain_reg(ok_val_r, ok_kind)
         ok_copy := ir_emit_ok_result_tuple(ok_val_r)
         ir_emit("store {temp_name} {ok_copy}")
     else:
-        ir_emit("store {temp_name} {recv_r}")
+        ir_emit("store {temp_name} {box_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
-    err_r := ir_emit_result_value_field(recv_r, recv_tid, "err")
+    err_r := ir_emit_result_value_field(box_r, recv_tid, "err")
     err_pin_kind := if operand_class == "borrowed": ir_rc_kind(ir_result_field_kind(recv_tid, "err")) else: ""
     if err_pin_kind.len() > 0:
         ir_rc_retain_reg(err_r, err_pin_kind)
         ir_inflight_push(err_r, err_pin_kind)
     elif operand_class != "borrowed":
-        ir_inflight_push(recv_r, "result:" + recv_tid.to_string())
+        ir_inflight_push(box_r, "result:" + recv_tid.to_string())
     handled_r := ir_emit_named_handler_call(handler_idx, err_r, ir_checked_type(idx), hooks)
     if err_pin_kind.len() > 0:
         ir_inflight_pop()
         ir_rc_release_reg(err_r, err_pin_kind)
     elif operand_class != "borrowed":
         ir_inflight_pop()
-        # the handler borrowed the error; the fresh receiver is spent now,
-        # so drop the error value and the tuple shell before continuing
-        ir_emit_release_result_error(recv_r, recv_tid)
-        ir_emit_call1(ir_reg(), "pith_struct_release", "void", recv_r)
+        # the handler borrowed the error; the sole-owned dtor-less box is spent
+        # now, so drop the error value and the tuple shell before continuing
+        ir_emit_release_result_error(box_r, recv_tid)
+        ir_emit_call1(ir_reg(), "pith_struct_release", "void", box_r)
     ir_emit("store {temp_name} {handled_r}")
     ir_emit_label(merge_l)
     r := ir_reg()

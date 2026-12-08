@@ -46,15 +46,15 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         let name = parts[1].to_string();
         let val = get_reg(&self.regs, parts[2])?;
         if let Ok(src_reg) = parts[2].parse::<usize>() {
+            // Local variables are statically typed (alpha-renamed on shadow),
+            // so storing an `unknown`-kind value (such as a prologue `0` or
+            // generic call result) in one branch must never erase `string_vars`
+            // or `float_vars` for unrelated branches in text order.
             if self.kinds.strings.contains(&src_reg) {
                 self.string_vars.insert(name.clone());
-            } else {
-                self.string_vars.remove(&name);
             }
             if self.kinds.floats.contains(&src_reg) {
                 self.float_vars.insert(name.clone());
-            } else {
-                self.float_vars.remove(&name);
             }
         }
         if let Some(&data_id) = self.mctx.global_data.get(&name) {

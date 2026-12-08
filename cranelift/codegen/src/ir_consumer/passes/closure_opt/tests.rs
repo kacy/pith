@@ -21,6 +21,7 @@ fn build_ctx_and_opt(
         &target.body,
         target.name,
         &target.params,
+        &target.param_kinds,
         &ctx,
         &declared,
         &globals,
@@ -404,5 +405,96 @@ endfunc";
     assert!(
         !joined.contains("closure_stack"),
         "must NOT promote closure or delete post-def `store f 0`:\n{joined}"
+    );
+}
+
+#[test]
+fn inline_rejects_mutated_implicit_param_return_and_typed_arg_leakage() {
+    // CG-C2: callee mutates `p` and returns implicit param reg `0` directly.
+    let ir = "\
+func bad_ret 1 int
+param p word
+iconst 1 10
+store p 1
+ret 0
+endfunc
+func __lambda_0 2 int
+param __closure word
+param x word
+iconst 1 1
+call 2 bad_ret int 1 1
+ret 2
+endfunc
+func caller 1 int
+param a word
+closure_ref 1 __lambda_0
+store f 1
+load 2 f
+load 3 a
+callc 4 2 int 1 3
+load 5 f
+call 6 pith_closure_release void 1 5
+ret 4
+endfunc";
+    let (ctx, _) = build_ctx_and_opt(ir, "caller", &[]);
+    assert!(
+        !ctx.inline_callees.contains_key("bad_ret"),
+        "must not inline callee that returns implicit reg of mutated param"
+    );
+}
+
+#[test]
+fn devirt_counts_implicit_param_register_as_existing_def() {
+    // CG-C3: reg 0 is an implicit parameter; a `closure_ref 0 __lambda_0` in
+    // one branch does not make reg 0 single-def across the CFG.
+    let ir = "\
+func __lambda_0 2 int
+param __closure word
+param x word
+load 1 x
+ret 1
+endfunc
+func caller 2 int
+param f word
+param cond word
+load 2 cond
+brif 2 Lset Luse
+label Lset
+closure_ref 0 __lambda_0
+jmp Luse
+label Luse
+iconst 3 7
+callc 4 0 int 1 3
+ret 4
+endfunc";
+    let (_, opt) = build_ctx_and_opt(ir, "caller", &[]);
+    if let Some(lines) = opt {
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("callc 4 0 int 1 3"),
+            "must NOT devirtualize multi-def implicit param reg 0:\n{joined}"
+        );
+    }
+}
+
+#[test]
+fn scalar_replace_skips_float_and_string_get_env() {
+    let ir = "\
+func caller 1 int
+param x word
+closure_stack 1 __lambda_0
+iconst 2 0
+call 3 pith_closure_set_env void 3 1 2 0
+call 4 pith_closure_get_env string 2 1 2
+ret 4
+endfunc";
+    let lines: Vec<&str> = ir.lines().collect();
+    let funcs = ir_functions(&lines);
+    let target = &funcs[0];
+    let globals = HashMap::new();
+    let res = forward_and_elim_stack_closures(&target.body, &target.params, &globals);
+    assert!(
+        res.is_none(),
+        "scalar replacement must skip string/float-typed pith_closure_get_env"
     );
 }

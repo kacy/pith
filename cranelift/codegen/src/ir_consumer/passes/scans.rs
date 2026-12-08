@@ -178,15 +178,23 @@ pub(in crate::ir_consumer) fn scan_unpackable_opt_regs(tokenized: &[Vec<&str>]) 
     candidates.into_keys().collect()
 }
 
-/// Registers and local variables whose sole closure target is statically known
-/// from `closure_stack` or `closure_ref` instructions, allowing `callc` to
-/// devirtualize into a direct call (which `SmallFnInliner` can then inline).
+/// Registers and entry-block-initialized local variables whose sole closure
+/// target is statically known from `closure_stack` or `closure_ref`, allowing
+/// `callc` to devirtualize into a direct call. Only variables unconditionally
+/// stored in the entry block (before any `label`/`brif`/`jmp`) with no
+/// intervening load and no conflicting store anywhere in the function are
+/// tracked; multi-block CFG must-analysis is handled by `devirt.rs`.
 pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
     tokenized: &[Vec<&'ir str>],
     param_names: &[String],
     global_data: &HashMap<String, cranelift_module::DataId>,
 ) -> (HashMap<usize, &'ir str>, HashMap<&'ir str, &'ir str>) {
     let mut reg_defs: HashMap<usize, u32> = HashMap::new();
+    // Implicit parameter registers `0..nparams` are defined at entry, so a body
+    // def reusing one is never single-def.
+    for i in 0..param_names.len() {
+        reg_defs.insert(i, 1);
+    }
     let mut direct_reg: HashMap<usize, &'ir str> = HashMap::new();
 
     for parts in tokenized {
@@ -223,17 +231,22 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
     }
 
     let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
-    // Local variable -> Some(fname) if every store to it comes from `direct_reg`
-    // with the same `fname` and no load precedes its first store; None once poisoned.
+    // A local variable qualifies only if its first store happens unconditionally
+    // in the entry block (before any `label`/`brif`/`jmp`), no load precedes that
+    // store, and every store to it across the whole function writes the same target.
     let mut var_state: HashMap<&'ir str, Option<&'ir str>> = HashMap::new();
+    let mut past_entry = false;
     for parts in tokenized {
         if parts.is_empty() || parts[0].starts_with(';') {
+            continue;
+        }
+        if matches!(parts[0], "label" | "jmp" | "brif" | "ret" | "ret2") {
+            past_entry = true;
             continue;
         }
         if parts[0] == "load" && parts.len() >= 3 {
             let var = parts[2];
             if !var_state.contains_key(var) {
-                // Loaded before any store in stream order — poison.
                 var_state.insert(var, None);
             }
         } else if parts[0] == "store" && parts.len() >= 3 {
@@ -247,7 +260,7 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
                 .ok()
                 .and_then(|r| direct_reg.get(&r).copied());
             match (var_state.get(var).copied(), src_fn) {
-                (None, Some(f)) => {
+                (None, Some(f)) if !past_entry => {
                     var_state.insert(var, Some(f));
                 }
                 (Some(Some(prev)), Some(f)) if prev == f => {}
@@ -343,6 +356,11 @@ pub(in crate::ir_consumer) fn scan_float_vars(
                 }
             }
             "field" if p.len() >= 6 && p[4] == "float" => {
+                if let Ok(r) = p[1].parse::<usize>() {
+                    float_source_regs.insert(r);
+                }
+            }
+            "optval" if p.len() >= 4 && p[3] == "float" => {
                 if let Ok(r) = p[1].parse::<usize>() {
                     float_source_regs.insert(r);
                 }
@@ -459,6 +477,79 @@ pub(in crate::ir_consumer) fn scan_float_vars(
     }
 
     float_vars
+}
+
+/// The named variables of a function body that hold a string. Mirrors
+/// `scan_float_vars` so a string variable initialized after a text-order branch
+/// or overwritten with an `unknown`-kind value (such as a prologue zero-init)
+/// retains its string kind across the whole function.
+pub(in crate::ir_consumer) fn scan_string_vars(
+    param_names: &[String],
+    param_kinds: &[String],
+    tokenized: &[Vec<&str>],
+    string_global_names: &HashSet<String>,
+) -> HashSet<String> {
+    let mut string_vars: HashSet<String> = HashSet::new();
+    let mut string_source_regs: HashSet<usize> = HashSet::new();
+    for (i, name) in param_names.iter().enumerate() {
+        if param_kinds.get(i).map(String::as_str) == Some("string") {
+            string_vars.insert(name.clone());
+            string_source_regs.insert(i);
+        }
+    }
+
+    for p in tokenized {
+        if p.is_empty() {
+            continue;
+        }
+        let dst_reg = match p[0] {
+            "strref" | "concat" | "concatn" | "appendn" if p.len() >= 2 => {
+                p[1].parse::<usize>().ok()
+            }
+            "call" | "callc" | "calli" if p.len() >= 5 && p[3] == "string" => {
+                p[1].parse::<usize>().ok()
+            }
+            "rcall" if p.len() >= 6 && p[4] == "string" => p[2].parse::<usize>().ok(),
+            "field" if p.len() >= 6 && p[4] == "string" => p[1].parse::<usize>().ok(),
+            "optval" if p.len() >= 4 && p[3] == "string" => p[1].parse::<usize>().ok(),
+            "load" if p.len() >= 3 && string_global_names.contains(p[2]) => {
+                p[1].parse::<usize>().ok()
+            }
+            _ => None,
+        };
+        if let Some(r) = dst_reg {
+            string_source_regs.insert(r);
+        } else if p[0] == "store" && p.len() >= 3 {
+            if let Ok(r) = p[2].parse::<usize>() {
+                if string_source_regs.contains(&r) {
+                    string_vars.insert(p[1].to_string());
+                }
+            }
+        }
+    }
+
+    for _ in 0..3 {
+        for p in tokenized {
+            if p.len() >= 3 && p[0] == "load" {
+                if string_vars.contains(p[2]) || string_global_names.contains(p[2]) {
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        string_source_regs.insert(r);
+                    }
+                }
+            }
+        }
+        for p in tokenized {
+            if p.len() >= 3 && p[0] == "store" {
+                if let Ok(r) = p[2].parse::<usize>() {
+                    if string_source_regs.contains(&r) {
+                        string_vars.insert(p[1].to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    string_vars
 }
 
 

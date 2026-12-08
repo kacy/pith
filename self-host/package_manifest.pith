@@ -179,7 +179,7 @@ pub fn pm_canonical_module_prefix(pkg_id: String) -> String:
         elif ch == "@":
             parts.push("_a")
         else:
-            parts.push("_x" + pm_hex_byte(ord(ch)))
+            parts.push("_x" + pm_hex_byte(bit_and(ord(ch), 255)))
     return parts.join("")
 
 ## Return the global package cache root directory.
@@ -622,6 +622,8 @@ pub fn pm_parse_lockfile(text: String) -> Lockfile!:
     mut lock_version := 1
     mut root_deps: Map[String, String] := {}
     mut packages: List[LockedPackage] := []
+    mut seen_ids: Map[String, Bool] := {}
+    mut seen_vendor_dirs: Map[String, String] := {}
     mut section := ""
     mut cur := pm_empty_locked_pkg()
     mut has_pkg := false
@@ -634,6 +636,15 @@ pub fn pm_parse_lockfile(text: String) -> Lockfile!:
             continue
         if line == "[[package]]":
             if has_pkg:
+                if cur.id.len() == 0:
+                    fail "locked package is missing an id in pith.lock"
+                if seen_ids.contains_key(cur.id):
+                    fail "duplicate locked package id '" + cur.id + "' in pith.lock"
+                vseg := pm_sanitize_id_segment(cur.id)
+                if seen_vendor_dirs.contains_key(vseg):
+                    fail "locked package id '" + cur.id + "' collides with '" + seen_vendor_dirs[vseg] + "' in vendor directory name '" + vseg + "'"
+                seen_ids.insert(cur.id, true)
+                seen_vendor_dirs.insert(vseg, cur.id)
                 packages.push(cur)
             has_pkg = true
             cur = pm_empty_locked_pkg()
@@ -671,6 +682,15 @@ pub fn pm_parse_lockfile(text: String) -> Lockfile!:
             cur.deps.insert(key, pm_parse_toml_string(raw_val)!)
 
     if has_pkg:
+        if cur.id.len() == 0:
+            fail "locked package is missing an id in pith.lock"
+        if seen_ids.contains_key(cur.id):
+            fail "duplicate locked package id '" + cur.id + "' in pith.lock"
+        vseg := pm_sanitize_id_segment(cur.id)
+        if seen_vendor_dirs.contains_key(vseg):
+            fail "locked package id '" + cur.id + "' collides with '" + seen_vendor_dirs[vseg] + "' in vendor directory name '" + vseg + "'"
+        seen_ids.insert(cur.id, true)
+        seen_vendor_dirs.insert(vseg, cur.id)
         packages.push(cur)
 
     return Lockfile(lock_version, root_deps, packages)
@@ -707,3 +727,14 @@ test "canonical module prefix is injective and path normalization handles pop":
     assert_eq(pm_normalize_path("/a/b/../c"), "/a/c")
     assert(pm_parse_lockfile("lock_version = 2\n").is_err)
     assert(not pm_parse_lockfile("[dependencies]\nempty =\n").is_err)
+
+test "lockfile rejects empty ids, duplicate ids, and sanitized vendor dir collisions":
+    nl := "\n"
+    dup_id := "lock_version = 1" + nl + "[[package]]" + nl + "id = \"a@1.0.0\"" + nl + "name = \"a\"" + nl + "[[package]]" + nl + "id = \"a@1.0.0\"" + nl + "name = \"a\"" + nl
+    assert(pm_parse_lockfile(dup_id).is_err)
+    empty_id := "lock_version = 1" + nl + "[[package]]" + nl + "name = \"a\"" + nl
+    assert(pm_parse_lockfile(empty_id).is_err)
+    vcol := "lock_version = 1" + nl + "[[package]]" + nl + "id = \"a/b@1.0.0\"" + nl + "name = \"a\"" + nl + "[[package]]" + nl + "id = \"a_b@1.0.0\"" + nl + "name = \"b\"" + nl
+    assert(pm_parse_lockfile(vcol).is_err)
+    # non-ASCII prefix characters stay injective and never trap or alias
+    assert(pm_canonical_module_prefix("café@1.0.0") != pm_canonical_module_prefix("cafe@1.0.0"))

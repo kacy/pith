@@ -204,16 +204,13 @@ pub(crate) fn bootstrap_ir_driver_from_seed() -> Result<String, String> {
         let linked = write_object_and_link(&bytes, &obj_path, &tmp);
         let _ = fs::remove_file(&obj_path);
         linked.map_err(|e| format!("seed build link failed: {}", e))?;
-        // Unlink any stale binary and stamp `.abi` before renaming the newly
-        // linked driver into place so a parallel `pith` process never observes
-        // either an old binary paired with the new ABI or the new binary before
-        // its matching `.abi` record exists.
-        let _ = fs::remove_file(&exe_path);
-        stamp_if_ir_driver(&exe_path);
+        // Atomically replace any stale binary via `rename(2)` (no unlink gap
+        // where parallel builds see ENOENT) and then atomically stamp `.abi`.
         if let Err(e) = fs::rename(&tmp, &exe_path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("seed install failed: {}", e));
         }
+        stamp_if_ir_driver(&exe_path);
         return Ok(exe_path);
     }
     Err(format!(

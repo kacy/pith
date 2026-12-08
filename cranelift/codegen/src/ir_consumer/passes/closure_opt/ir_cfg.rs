@@ -344,8 +344,13 @@ pub(super) struct BodyIndex<'a> {
 }
 
 impl<'a> BodyIndex<'a> {
-    pub(super) fn build(parsed: &[Vec<&'a str>]) -> Option<Self> {
+    pub(super) fn build(parsed: &[Vec<&'a str>], num_params: usize) -> Option<Self> {
         let mut reg_defs: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Implicit parameter registers `0..num_params` are defined at function
+        // entry, so any instruction redefining one makes it multi-def.
+        for i in 0..num_params {
+            reg_defs.insert(i, vec![usize::MAX]);
+        }
         let mut reg_uses: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut iconst_vals: HashMap<usize, i64> = HashMap::new();
         let mut var_stores: HashMap<&'a str, Vec<(usize, Option<usize>)>> = HashMap::new();

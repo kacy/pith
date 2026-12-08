@@ -243,9 +243,9 @@ fn a_cloned_handle_shares_the_files_offset() {
     let handle = unsafe { pith_file_open_read(path.as_ptr()) };
     assert_ne!(handle, 0);
 
-    let mut clone = clone_file(handle).expect("open handle should clone");
+    let clone = clone_file(handle).expect("open handle should clone");
     let mut first = [0u8; 3];
-    clone.read_exact(&mut first).unwrap();
+    (&*clone).read_exact(&mut first).unwrap();
     assert_eq!(&first, b"abc");
 
     // reading through the original handle picks up after the clone's read.

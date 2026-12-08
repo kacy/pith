@@ -1,0 +1,68 @@
+# Round-2 audit Wave 3 leak check: shared Result unshare (SH-C1), weak field
+# unwrap (SH-C3), struct borrowed default field (SH-C4), and owned-receiver
+# list.filter snapshot release (SH-C8).
+import leakprobe as probe
+
+struct Node:
+    name: String
+    weak parent: Node?
+
+struct DefaultBox:
+    mut label: String
+
+mut g_default_box: DefaultBox := DefaultBox(label: "default-text")
+
+fn get_default_box() -> DefaultBox:
+    return g_default_box
+
+struct WithDefault:
+    label: String = get_default_box().label
+
+mut g_items: List[String] := ["one", "two", "three"]
+
+fn mk_res(i: Int) -> String!:
+    if i % 2 == 0:
+        return "ok-{i}"
+    fail "err-{i}"
+
+fn recover_err(e: String) -> String!:
+    return e
+
+fn unwrap_parent(child: Node) -> Node!:
+    return child.parent?
+
+fn get_items() -> List[String]:
+    return g_items
+
+fn churn_round(i: Int) -> Int:
+    # SH-C1: shared Result boxes extracted via unwrap_or / or_else / catch
+    boxes: List[String!] := [mk_res(i), mk_res(i + 1)]
+    a := boxes[0]
+    v0 := boxes[0].unwrap_or("fb")
+    v1 := boxes[1].or_else(recover_err).unwrap_or("fb1")
+    v2 := boxes[0] catch "fb2"
+
+    # SH-C3: weak field unwrap
+    root := Node(name: "r-{i}", parent: none)
+    child := Node(name: "c-{i}", parent: root)
+    p := unwrap_parent(child) catch root
+
+    # SH-C4: struct borrowed default field
+    w := WithDefault()
+
+    # SH-C8: owned list receiver copy + release
+    filtered := get_items().filter(fn(s: String) -> Bool => s.len() > 2)
+
+    return v0.len() + v1.len() + v2.len() + a.is_ok.to_string().len() + p.name.len() + w.label.len() + filtered.len()
+
+fn main():
+    n := probe.rounds()
+    mut total := 0
+    mut i := 0
+    while i < n:
+        total += churn_round(i)
+        i += 1
+    if total < 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

@@ -20,8 +20,9 @@
 
 import std.bytes as bytes
 
-# the largest body a frame may declare; a corrupt length past this poisons
-# the reader instead of ballooning the buffer.
+# the largest header block and body a frame may carry; anything past these
+# poisons the reader and releases buffered memory instead of growing unboundedly.
+MAX_HEADER_BYTES := 16 * 1024
 MAX_BODY_BYTES := 64 * 1024 * 1024
 
 # a carriage return + line feed pair; pith string literals have no \r escape.
@@ -32,16 +33,21 @@ fn is_blank_byte(b: Int) -> Bool:
     return b == 32 or b == 9
 
 # an incremental reader that turns a stream of byte chunks into message
-# bodies. consumed bytes are dropped on every feed, so the buffer only ever
-# holds the frame in progress.
+# bodies. incoming chunks queue in O(1) and are flattened into `buf` only when
+# header parsing needs them or a full declared body has arrived, avoiding O(N^2)
+# concatenation across small reads.
 pub struct FrameReader:
     mut buf: Bytes
     mut pos: Int
+    mut pending: List[Bytes]
+    mut pending_bytes: Int
+    mut body_len: Int
     mut err: String
 
 # a fresh reader with an empty buffer.
 pub fn reader() -> FrameReader:
-    return FrameReader(bytes.empty(), 0, "")
+    empty_pending: List[Bytes] := []
+    return FrameReader(bytes.empty(), 0, empty_pending, 0, -1, "")
 
 # true when the header name in buf[start, end) is content-length, matched
 # case-insensitively with surrounding blanks trimmed.
@@ -107,16 +113,46 @@ fn parse_header_line(buf: Bytes, start: Int, end: Int) -> Int:
     return value
 
 impl FrameReader:
-    # append a chunk of incoming bytes. already-consumed bytes are dropped
-    # here, so the buffer never grows past the unread tail plus the chunk.
+    fn poison(reason: String):
+        self.err = reason
+        self.buf = bytes.empty()
+        self.pos = 0
+        self.pending = []
+        self.pending_bytes = 0
+        self.body_len = -1
+
+    fn available_bytes() -> Int:
+        return (bytes.len(self.buf) - self.pos) + self.pending_bytes
+
+    fn flatten_pending():
+        if self.pending.len() == 0:
+            return
+        unread := bytes.len(self.buf) - self.pos
+        out := bytes.buffer_with_capacity(unread + self.pending_bytes)
+        if unread > 0:
+            if self.pos == 0:
+                out.write(self.buf) catch 0
+            else:
+                out.write_range(self.buf, self.pos, unread)
+        for chunk in self.pending:
+            out.write(chunk) catch 0
+        self.buf = out.take_bytes()
+        self.pos = 0
+        self.pending = []
+        self.pending_bytes = 0
+
+    # append a chunk of incoming bytes in O(1). once poisoned, further feeds
+    # are ignored so a hostile peer cannot continue growing memory after error.
     fn feed(chunk: Bytes):
-        if bytes.len(chunk) == 0:
+        if self.err != "" or bytes.len(chunk) == 0:
             return
-        if self.pos > 0:
-            self.buf = bytes.concat(bytes.slice(self.buf, self.pos, bytes.len(self.buf)), chunk)
-            self.pos = 0
+        n := bytes.len(chunk)
+        max_total := MAX_HEADER_BYTES + MAX_BODY_BYTES
+        if n > max_total - self.available_bytes():
+            self.poison("buffered frame data exceeds the {max_total} byte limit")
             return
-        self.buf = bytes.concat(self.buf, chunk)
+        self.pending.push(chunk)
+        self.pending_bytes = self.pending_bytes + n
 
     # "" until a malformed header block is seen; after that, the reason the
     # reader stopped. a poisoned reader never yields another frame.
@@ -124,54 +160,74 @@ impl FrameReader:
         return self.err
 
     # the next complete message body, consuming it, or none when the buffer
-    # does not yet hold a full frame. a header block that completes without
-    # a parsable content-length, or that declares a body over 64 MiB,
-    # poisons the reader — see error().
+    # does not yet hold a full frame. a header block that exceeds 16 KiB,
+    # duplicates content-length, completes without a parsable content-length,
+    # or declares a body over 64 MiB poisons the reader — see error().
     fn next() -> Bytes?:
         if self.err != "":
             return none
-        total := bytes.len(self.buf)
-        # stray \r\n or blanks between frames are filler, not a header block
-        mut skipping := true
-        while skipping and self.pos < total:
-            b := bytes.get(self.buf, self.pos)
-            if b == 13 or b == 10 or b == 32 or b == 9:
-                self.pos += 1
-            else:
-                skipping = false
-        # walk complete lines until the blank line that ends the header block
-        mut i := self.pos
-        mut line_start := self.pos
-        mut length := -1
-        mut body_start := -1
-        while i < total and body_start < 0:
-            if bytes.get(self.buf, i) == 10:
-                mut line_end := i
-                if line_end > line_start and bytes.get(self.buf, line_end - 1) == 13:
-                    line_end -= 1
-                if line_end == line_start:
-                    body_start = i + 1
+        if self.body_len < 0:
+            self.flatten_pending()
+            total := bytes.len(self.buf)
+            # stray \r\n or blanks between frames are filler, not a header block
+            mut skipping := true
+            while skipping and self.pos < total:
+                b := bytes.get(self.buf, self.pos)
+                if b == 13 or b == 10 or b == 32 or b == 9:
+                    self.pos += 1
                 else:
-                    parsed := parse_header_line(self.buf, line_start, line_end)
-                    if parsed == -2:
-                        self.err = "malformed header line in frame header block"
-                        return none
-                    if parsed >= 0:
-                        length = parsed
-                line_start = i + 1
-            i += 1
-        if body_start < 0:
+                    skipping = false
+            # walk complete lines until the blank line that ends the header block
+            mut i := self.pos
+            mut line_start := self.pos
+            mut length := -1
+            mut seen_length := false
+            mut body_start := -1
+            while i < total and body_start < 0:
+                if i - self.pos >= MAX_HEADER_BYTES:
+                    self.poison("frame header block exceeds the {MAX_HEADER_BYTES} byte limit")
+                    return none
+                if bytes.get(self.buf, i) == 10:
+                    mut line_end := i
+                    if line_end > line_start and bytes.get(self.buf, line_end - 1) == 13:
+                        line_end -= 1
+                    if line_end == line_start:
+                        body_start = i + 1
+                    else:
+                        parsed := parse_header_line(self.buf, line_start, line_end)
+                        if parsed == -2:
+                            self.poison("malformed header line in frame header block")
+                            return none
+                        if parsed >= 0:
+                            if seen_length:
+                                self.poison("duplicate content-length header")
+                                return none
+                            seen_length = true
+                            length = parsed
+                    line_start = i + 1
+                i += 1
+            if body_start < 0:
+                if total - self.pos > MAX_HEADER_BYTES:
+                    self.poison("frame header block exceeds the {MAX_HEADER_BYTES} byte limit")
+                return none
+            if not seen_length or length < 0:
+                self.poison("frame header block has no content-length header")
+                return none
+            if length > MAX_BODY_BYTES:
+                self.poison("declared content-length exceeds the {MAX_BODY_BYTES} byte body limit")
+                return none
+            self.pos = body_start
+            self.body_len = length
+        if self.available_bytes() < self.body_len:
             return none
-        if length < 0:
-            self.err = "frame header block has no content-length header"
-            return none
-        if length > MAX_BODY_BYTES:
-            self.err = "declared content-length exceeds the {MAX_BODY_BYTES} byte body limit"
-            return none
-        if total - body_start < length:
-            return none
-        body := bytes.slice(self.buf, body_start, body_start + length)
-        self.pos = body_start + length
+        self.flatten_pending()
+        need := self.body_len
+        body := bytes.slice(self.buf, self.pos, self.pos + need)
+        self.pos = self.pos + need
+        self.body_len = -1
+        if self.pos >= bytes.len(self.buf):
+            self.buf = bytes.empty()
+            self.pos = 0
         return body
 
 # wrap a message body for the wire: "Content-Length: N", a blank line, and
@@ -299,3 +355,20 @@ test "the declared length counts bytes of a multi-byte body":
     r := reader()
     r.feed(framed)
     assert_eq(body_text(r.next()), s)
+
+test "reader caps header block size, rejects duplicate content-length, and ignores feed after poison":
+    # Oversized header without blank line poisons the reader
+    r1 := reader()
+    r1.feed(bytes.from_string_utf8("X-Pad: " + "a".repeat(MAX_HEADER_BYTES + 32) + crlf()))
+    assert(r1.next() == none)
+    assert(r1.error().contains("limit"))
+    # Feeding more bytes after poison is ignored and does not grow buffers
+    r1.feed(bytes.from_string_utf8("Content-Length: 2" + crlf() + crlf() + "ok"))
+    assert_eq(r1.available_bytes(), 0)
+    assert(r1.next() == none)
+
+    # Duplicate Content-Length header poisons the reader
+    r2 := reader()
+    r2.feed(bytes.from_string_utf8("Content-Length: 2" + crlf() + "Content-Length: 5" + crlf() + crlf() + "hello"))
+    assert(r2.next() == none)
+    assert(r2.error().contains("duplicate"))

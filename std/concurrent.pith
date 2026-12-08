@@ -50,6 +50,7 @@ pub struct Group:
     token: CancelToken
     tasks: List[Task[Int!]]
     slots: Semaphore
+    watch_stop: AtomicInt
 
 # the cap a group runs under when the caller asks for no limit. it is a number
 # no fan-out reaches rather than a special case, which keeps one code path for
@@ -86,6 +87,29 @@ fn make_child_context(parent: Context, deadline_ms: Int) -> (Context, CancelToke
 fn mark_context(done_ch: Channel[Bool], err: AtomicInt, code: Int):
     if err.compare_set(0, code):
         done_ch.close()
+
+fn make_group_context(parent: Context, stop: AtomicInt) -> (Context, CancelToken):
+    err := AtomicInt(0)
+    done_ch := Channel[Bool]()
+    ctx := Context(done_ch, err, -1)
+    token := CancelToken(done_ch, err)
+    pcode := parent.error_code()
+    if pcode != 0:
+        mark_context(done_ch, err, pcode)
+        return (ctx, token)
+    spawn watch_parent_stoppable(parent, done_ch, err, stop)
+    return (ctx, token)
+
+fn watch_parent_stoppable(parent: Context, done_ch: Channel[Bool], err: AtomicInt, stop: AtomicInt):
+    while err.load() == 0 and stop.load() == 0:
+        code := parent.error_code()
+        if code != 0:
+            mark_context(done_ch, err, code)
+            return
+        if parent.done().is_closed():
+            mark_context(done_ch, err, 1)
+            return
+        time.delay(1)
 
 fn watch_parent(parent: Context, done_ch: Channel[Bool], err: AtomicInt):
     while err.load() == 0:
@@ -178,12 +202,13 @@ pub fn group(parent: Context) -> Group:
 ## rooms sharing ten connections. submitting never blocks; work waits for a
 ## permit inside its own task.
 pub fn group_limited(parent: Context, limit: Int) -> Group:
-    pair := with_cancel(parent)
+    stop := AtomicInt(0)
+    pair := make_group_context(parent, stop)
     pending: List[Task[Int!]] := []
     mut permits := limit
     if permits < 1:
         permits = 1
-    return Group(pair.0, pair.1, pending, Semaphore(permits))
+    return Group(pair.0, pair.1, pending, Semaphore(permits), stop)
 
 # wait for a task unless the context is cancelled first.
 pub fn await_ctx[T](task: Task[T], ctx: Context) -> T!WaitError:
@@ -312,6 +337,9 @@ impl Group:
             outcome := await task
             if outcome.is_err and first == "":
                 first = outcome.err
+        # stop the parent-context watcher now that every task in the group has
+        # finished, without cancelling self.ctx when all tasks succeeded.
+        self.watch_stop.store(1)
         if first != "":
             fail first
         return 0
@@ -320,6 +348,10 @@ impl Group:
     ## `wait()` to be sure the work has stopped.
     fn cancel():
         self.token.cancel()
+
+impl Drop for Group:
+    fn drop():
+        self.watch_stop.store(1)
 
 impl CancelToken:
     fn cancel():
@@ -520,3 +552,9 @@ test "child context derived from cancelled parent cancels immediately and child 
     c2.1.cancel()
     assert(c2.0.is_cancelled())
     assert(c2.0.done().is_closed())
+
+test "group wait stops its parent watcher without cancelling a successful group context":
+    g := group(background())
+    g.wait()!
+    assert_eq(g.watch_stop.load(), 1)
+    assert(not g.ctx.is_cancelled())

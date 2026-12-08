@@ -1,0 +1,19 @@
+# SH-C10: non-generic struct field default calling a `holding mu` helper without holding `mu` must fail with E271.
+guard mu:
+    mut secret: Int := 42
+
+fn read_secret() -> Int holding mu:
+    return secret
+
+struct BadDefault:
+    value: Int = read_secret()
+
+fn worker() -> Int:
+    locked mu:
+        secret += 1
+        return secret
+
+fn main():
+    t := spawn worker()
+    b := BadDefault()
+    print("{b.value} {await t}")

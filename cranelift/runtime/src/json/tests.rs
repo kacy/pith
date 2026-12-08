@@ -232,3 +232,35 @@ fn nested_fill_map_handles_many_mismatched_and_overridden_keys_in_order() {
         crate::pith_struct_release(struct_ptr);
     }
 }
+
+#[test]
+fn nested_fill_two_level_map_large_outer_key_does_not_amplify_memory() {
+    // Regression for R-C2: a 32 KiB outer map key paired with 4,000 mismatched
+    // inner keys used to format and retain 4,000 x 32 KiB (~128 MiB) error
+    // messages simultaneously in `deferred`. With compact relative `MemberErr`
+    // entries, only the single winning error is formatted with the outer key.
+    let big_key = "A".repeat(32 * 1024);
+    let mut doc = Vec::with_capacity(64 * 1024);
+    doc.extend_from_slice(b"{\"m\":{\"");
+    doc.extend_from_slice(big_key.as_bytes());
+    doc.extend_from_slice(b"\":{\"k0\":\"bad\"");
+    for i in 1..4000usize {
+        doc.extend_from_slice(format!(",\"k{i}\":\"x\"").as_bytes());
+    }
+    doc.extend_from_slice(b"}}}");
+    let spec = b"mm(m(i))";
+    let dtors = DtorTable(&[]);
+    let expected = format!("expected int element: m.{big_key}.k0");
+    unsafe {
+        let struct_ptr = crate::runtime_core::pith_struct_alloc(1);
+        assert_ne!(struct_ptr, 0);
+        let target = ObjectTarget::from_raw(spec, struct_ptr);
+        let err = nested_fill_from_input(&doc, target, false, &dtors).unwrap_err();
+        assert_eq!(err, expected.as_bytes());
+        let map_handle = *(struct_ptr as *const i64);
+        if map_handle != 0 {
+            crate::collections::map::pith_map_release_handle(map_handle);
+        }
+        crate::pith_struct_release(struct_ptr);
+    }
+}

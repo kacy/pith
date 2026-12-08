@@ -7,6 +7,7 @@ use super::ir_cfg::{
 use super::ClosureOptCtx;
 use crate::ir_consumer::ir::IrFunction;
 use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
+use crate::runtime_imports::runtime_returns_float;
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +41,9 @@ pub(super) struct InlineClosureCallee {
     /// skipped if any caller local/param shadows one of these targets, because
     /// `lower_call` resolves `named_vars` ahead of `declared_funcs`/`runtime_funcs`.
     called_targets: Vec<String>,
+    /// Struct placeholder names read via `load` without being alpha-renamed.
+    /// Inlining is skipped if any caller local/param has the same name.
+    unrenamed_struct_loads: Vec<String>,
 }
 
 pub(super) fn is_single_i64_retkind(retkind: &str) -> bool {
@@ -149,7 +153,7 @@ pub(super) fn analyze_inline_candidate(
         || !is_single_i64_retkind(f.retkind)
         || f.retkind == "float"
         || f.retkind == "string"
-        || f.param_kinds.iter().any(|k| k == "float")
+        || f.param_kinds.iter().any(|k| k == "float" || k == "string")
     {
         return None;
     }
@@ -195,7 +199,8 @@ pub(super) fn analyze_inline_candidate(
             return None;
         }
         match parts[0] {
-            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv" => {
+            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv"
+            | "strref" | "concat" | "concatn" | "appendn" => {
                 return None;
             }
             "ret" => {
@@ -208,6 +213,36 @@ pub(super) fn analyze_inline_candidate(
             _ => {}
         }
         inst_reg_use_indices(&parts)?;
+        // Reject callees that produce float/string-kinded values so inlining
+        // cannot leak or drop `RegKinds` across call boundaries.
+        match parts[0] {
+            "call" if parts.len() >= 5 => {
+                if matches!(parts[3], "float" | "string") || runtime_returns_float(parts[2]) {
+                    return None;
+                }
+            }
+            "callc" | "calli" if parts.len() >= 5 => {
+                if matches!(parts[3], "float" | "string") {
+                    return None;
+                }
+            }
+            "rcall" if parts.len() >= 6 => {
+                if matches!(parts[4], "float" | "string") {
+                    return None;
+                }
+            }
+            "field" if parts.len() >= 6 => {
+                if matches!(parts[4], "float" | "string") {
+                    return None;
+                }
+            }
+            "optval" if parts.len() >= 4 => {
+                if matches!(parts[3], "float" | "string") {
+                    return None;
+                }
+            }
+            _ => {}
+        }
         if matches!(parts[0], "closure_ref" | "closure_stack" | "callc") {
             has_closure_op = true;
         }
@@ -279,20 +314,50 @@ pub(super) fn analyze_inline_candidate(
         .map(|p| !written_vars.contains(p.as_str()))
         .collect();
 
-    // Ensure no mutated parameter is also read via its implicit parameter
-    // register `0..nparams` without being defined inside the body.
-    for (pi, &ro) in param_readonly.iter().enumerate() {
-        if !ro && !reg_defs.contains_key(&pi) {
-            for parts in &insts {
-                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-                if let Some(uses) = inst_reg_use_indices(&refs) {
-                    if uses
-                        .iter()
-                        .any(|ui| refs[ui].parse::<usize>().ok() == Some(pi))
+    // Walk the straight-line body in order to verify every register use (and
+    // `ret_reg`) is either already defined earlier in `insts` or is an
+    // unmodified, un-redefined read-only implicit parameter register `0..nparams`.
+    let mut defined_in_body: HashSet<usize> = HashSet::new();
+    for parts in &insts {
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        if let Some(uses) = inst_reg_use_indices(&refs) {
+            for ui in uses.iter() {
+                if let Ok(r) = refs[ui].parse::<usize>() {
+                    if !defined_in_body.contains(&r)
+                        && !(r < f.params.len()
+                            && param_readonly[r]
+                            && !reg_defs.contains_key(&r))
                     {
                         return None;
                     }
                 }
+            }
+        }
+        for &di in inst_reg_def_indices(&refs) {
+            if let Some(Ok(r)) = refs.get(di).map(|t| t.parse::<usize>()) {
+                defined_in_body.insert(r);
+            }
+        }
+    }
+    if !defined_in_body.contains(&ret_reg)
+        && !(ret_reg < f.params.len()
+            && param_readonly[ret_reg]
+            && !reg_defs.contains_key(&ret_reg))
+    {
+        return None;
+    }
+
+    let mut unrenamed_struct_loads: Vec<String> = Vec::new();
+    for parts in &insts {
+        if parts[0] == "load" && parts.len() >= 3 {
+            let name = parts[2].as_str();
+            if struct_names.contains(name)
+                && !written_vars.contains(name)
+                && !param_set.contains(name)
+                && !is_global_var(name, global_data)
+                && !unrenamed_struct_loads.iter().any(|s| s == name)
+            {
+                unrenamed_struct_loads.push(name.to_string());
             }
         }
     }
@@ -308,6 +373,7 @@ pub(super) fn analyze_inline_candidate(
             reg_defs,
             written_vars: written_vars_owned,
             called_targets,
+            unrenamed_struct_loads,
         },
         has_closure_op,
         called_user_fns,
@@ -332,7 +398,8 @@ fn prescan_inline_candidate(f: &IrFunction<'_>, declared_funcs: &HashMap<String,
             return false;
         }
         match op {
-            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv" => {
+            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv"
+            | "strref" | "concat" | "concatn" | "appendn" => {
                 return false;
             }
             "ret" => {
@@ -396,12 +463,14 @@ struct InlineSite<'a> {
 }
 
 /// Flat matcher for an inlineable `call` instruction.
+#[allow(clippy::too_many_arguments)]
 fn match_inline_site<'a>(
     parts: &[&str],
     func_name: &str,
     caller_locals: &HashSet<String>,
+    caller_typed_regs: &HashSet<usize>,
     callees: &'a HashMap<String, InlineClosureCallee>,
-    global_data: &HashMap<String, DataId>,
+    env: &InlineEnv<'_>,
     required_first_arg: Option<&HashSet<usize>>,
 ) -> Option<InlineSite<'a>> {
     if parts.len() < 5
@@ -413,7 +482,8 @@ fn match_inline_site<'a>(
     let callee_name = parts[2];
     if callee_name == func_name
         || caller_locals.contains(callee_name)
-        || global_data.contains_key(callee_name)
+        || env.global_data.contains_key(callee_name)
+        || env.struct_names.contains(callee_name)
     {
         return None;
     }
@@ -422,6 +492,10 @@ fn match_inline_site<'a>(
         .called_targets
         .iter()
         .any(|t| caller_locals.contains(t.as_str()))
+        || callee
+            .unrenamed_struct_loads
+            .iter()
+            .any(|s| caller_locals.contains(s.as_str()))
     {
         return None;
     }
@@ -440,11 +514,87 @@ fn match_inline_site<'a>(
         .iter()
         .map(|t| t.parse::<usize>().ok())
         .collect::<Option<Vec<_>>>()?;
+    // Passing a float- or string-kinded caller register into an inlined callee
+    // would leak `RegKinds` across the call boundary (changing how untyped ops
+    // inside the callee lower).
+    if call_args.iter().any(|r| caller_typed_regs.contains(r)) {
+        return None;
+    }
     Some(InlineSite {
         callee,
         caller_dst,
         call_args,
     })
+}
+
+/// Conservatively collect caller registers that may carry `float` or `string`
+/// `RegKinds` so call sites passing them are not inlined into untyped callees.
+fn collect_caller_typed_regs(
+    lines: &[String],
+    param_names: &[String],
+    param_kinds: &[String],
+) -> HashSet<usize> {
+    let mut typed_vars: HashSet<String> = HashSet::new();
+    let mut typed_regs: HashSet<usize> = HashSet::new();
+    for (i, name) in param_names.iter().enumerate() {
+        if matches!(param_kinds.get(i).map(String::as_str), Some("float" | "string")) {
+            typed_vars.insert(name.clone());
+            typed_regs.insert(i);
+        }
+    }
+    let parsed: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect()).collect();
+    for p in &parsed {
+        if p.is_empty() || is_comment_or_meta(p[0]) {
+            continue;
+        }
+        let is_typed_def = match p[0] {
+            "fconst" | "fadd" | "fsub" | "fmul" | "fdiv" | "strref" | "concat" | "concatn"
+            | "appendn" => true,
+            "call" if p.len() >= 5 => {
+                matches!(p[3], "float" | "string") || runtime_returns_float(p[2])
+            }
+            "callc" | "calli" if p.len() >= 5 => matches!(p[3], "float" | "string"),
+            "field" if p.len() >= 6 => matches!(p[4], "float" | "string"),
+            "optval" if p.len() >= 4 => matches!(p[3], "float" | "string"),
+            _ => false,
+        };
+        if is_typed_def {
+            if let Some(Ok(r)) = p.get(1).map(|t| t.parse::<usize>()) {
+                typed_regs.insert(r);
+            }
+        } else if p[0] == "rcall" && p.len() >= 6 && matches!(p[4], "float" | "string") {
+            if let Ok(r) = p[2].parse::<usize>() {
+                typed_regs.insert(r);
+            }
+        }
+    }
+    for _ in 0..3 {
+        let mut changed = false;
+        for p in &parsed {
+            if p.len() >= 3 && p[0] == "store" {
+                if p[2]
+                    .parse::<usize>()
+                    .ok()
+                    .is_some_and(|r| typed_regs.contains(&r))
+                    && typed_vars.insert(p[1].to_string())
+                {
+                    changed = true;
+                }
+            } else if p.len() >= 3 && p[0] == "load" {
+                if typed_vars.contains(p[2]) {
+                    if let Ok(r) = p[1].parse::<usize>() {
+                        if typed_regs.insert(r) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    typed_regs
 }
 
 fn has_candidate_call(
@@ -464,10 +614,12 @@ fn has_candidate_call(
 }
 
 /// Step 1: Inline calls to `ctx.inline_callees` inside one caller function.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_closure_calls(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
+    param_kinds: &[String],
     ctx: &ClosureOptCtx,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
@@ -483,7 +635,8 @@ pub(super) fn inline_closure_calls(
     inline_matching_calls(
         body,
         func_name,
-        param_names.len(),
+        param_names,
+        param_kinds,
         &caller_locals,
         &ctx.inline_callees,
         &env,
@@ -496,10 +649,12 @@ pub(super) fn inline_closure_calls(
 /// Step 4: Inline direct calls `call dst __lambda_K retkind nargs cls_reg args...`
 /// when `cls_reg` comes from a `closure_stack` in this function and `__lambda_K`
 /// is a tiny straight-line env-only lambda.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_stack_lambda_calls(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
+    param_kinds: &[String],
     ctx: &ClosureOptCtx,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
@@ -518,7 +673,8 @@ pub(super) fn inline_stack_lambda_calls(
     inline_matching_calls(
         body,
         func_name,
-        param_names.len(),
+        param_names,
+        param_kinds,
         &caller_locals,
         &ctx.inline_lambdas,
         &env,
@@ -532,7 +688,8 @@ pub(super) fn inline_stack_lambda_calls(
 fn inline_matching_calls(
     body: &[&str],
     func_name: &str,
-    num_params: usize,
+    param_names: &[String],
+    param_kinds: &[String],
     caller_locals: &HashSet<String>,
     callees: &HashMap<String, InlineClosureCallee>,
     env: &InlineEnv<'_>,
@@ -543,7 +700,7 @@ fn inline_matching_calls(
     let mut lines: Vec<String> = body.iter().map(|s| (*s).to_string()).collect();
     let mut next_reg = max_reg_in_lines(&lines)
         .saturating_add(1)
-        .max(num_params + 1);
+        .max(param_names.len() + 1);
     let mut site_counter: usize = 0;
     let mut changed_any = false;
 
@@ -551,6 +708,7 @@ fn inline_matching_calls(
         if site_counter >= MAX_INLINE_SITES_PER_CALLER {
             break;
         }
+        let caller_typed_regs = collect_caller_typed_regs(&lines, param_names, param_kinds);
         let mut round_changed = false;
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
 
@@ -561,8 +719,9 @@ fn inline_matching_calls(
                     &parts,
                     func_name,
                     caller_locals,
+                    &caller_typed_regs,
                     callees,
-                    env.global_data,
+                    env,
                     required_first_arg,
                 ) {
                     expand_inline_callee(
@@ -767,10 +926,11 @@ fn expand_inline_callee(
     }
 
     if !can_map_ret_direct {
-        let final_r = reg_map.get(&callee.ret_reg).copied().unwrap_or(callee.ret_reg);
-        if final_r != caller_dst {
-            out.push(format!("store __inl_{site_id}_ret {final_r}"));
-            out.push(format!("load {caller_dst} __inl_{site_id}_ret"));
+        if let Some(&final_r) = reg_map.get(&callee.ret_reg) {
+            if final_r != caller_dst {
+                out.push(format!("store __inl_{site_id}_ret {final_r}"));
+                out.push(format!("load {caller_dst} __inl_{site_id}_ret"));
+            }
         }
     }
 }

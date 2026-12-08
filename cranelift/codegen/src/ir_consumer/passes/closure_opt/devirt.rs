@@ -20,11 +20,17 @@ pub(super) fn devirtualize_known_callc<'a>(
     ctx: &ClosureOptCtx,
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
+    struct_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     let parsed: Vec<Vec<&'a str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
     let cfg = IrCfg::build(&parsed)?;
 
     let mut reg_def_counts: HashMap<usize, usize> = HashMap::new();
+    // Implicit parameter registers `0..nparams` are defined at entry, so a
+    // body def of register `i < nparams` is never single-def across the CFG.
+    for i in 0..param_names.len() {
+        reg_def_counts.insert(i, 1);
+    }
     let mut single_def_closures: HashMap<usize, &str> = HashMap::new();
     let mut local_vars: HashSet<&str> = param_names.iter().map(String::as_str).collect();
 
@@ -106,6 +112,7 @@ pub(super) fn devirtualize_known_callc<'a>(
                             declared_funcs,
                             &local_vars,
                             global_data,
+                            struct_names,
                         ) {
                             rw.insert(line_idx, direct);
                         }
@@ -187,6 +194,7 @@ fn try_devirt_callc(
     declared_funcs: &HashMap<String, FuncId>,
     local_vars: &HashSet<&str>,
     global_data: &HashMap<String, DataId>,
+    struct_names: &HashSet<String>,
 ) -> Option<String> {
     let cls_r = p[2].parse::<usize>().ok()?;
     let nargs = p[4].parse::<usize>().ok()?;
@@ -201,6 +209,7 @@ fn try_devirt_callc(
         || !declared_funcs.contains_key(target)
         || local_vars.contains(target)
         || global_data.contains_key(target)
+        || struct_names.contains(target)
     {
         return None;
     }

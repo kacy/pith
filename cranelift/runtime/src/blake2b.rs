@@ -55,6 +55,19 @@ pub struct Blake2b {
     out_len: usize,
 }
 
+impl Drop for Blake2b {
+    fn drop(&mut self) {
+        crate::argon2::zeroize_u64s(&mut self.h);
+        crate::argon2::zeroize_bytes(&mut self.buf);
+        // SAFETY: Valid mutable references to initialized fields.
+        unsafe {
+            std::ptr::write_volatile(&mut self.t, 0);
+            std::ptr::write_volatile(&mut self.buf_len, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Blake2b {
     /// Start a hash producing `out_len` bytes, keyed when `key` is non-empty.
     /// Returns `None` when `out_len` is 0 or over 64, or the key is over 64
@@ -88,8 +101,7 @@ impl Blake2b {
             // block must stay buffered so finalize can flag it as last
             if self.buf_len == BLOCK_LEN {
                 self.t += BLOCK_LEN as u128;
-                let block = self.buf;
-                self.compress(&block, false);
+                compress_block(&mut self.h, self.t, &self.buf, false);
                 self.buf_len = 0;
             }
             let take = (BLOCK_LEN - self.buf_len).min(input.len());
@@ -103,50 +115,51 @@ impl Blake2b {
     pub fn finalize(mut self) -> Vec<u8> {
         self.t += self.buf_len as u128;
         self.buf[self.buf_len..].fill(0);
-        let block = self.buf;
-        self.compress(&block, true);
+        compress_block(&mut self.h, self.t, &self.buf, true);
         let mut out = vec![0u8; self.out_len];
         for (i, chunk) in out.chunks_mut(8).enumerate() {
             chunk.copy_from_slice(&self.h[i].to_le_bytes()[..chunk.len()]);
         }
         out
     }
+}
 
-    /// The compression function F from RFC 7693 section 3.2.
-    fn compress(&mut self, block: &[u8; BLOCK_LEN], last: bool) {
-        let mut m = [0u64; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&block[i * 8..i * 8 + 8]);
-            *word = u64::from_le_bytes(bytes);
-        }
-
-        let mut v = [0u64; 16];
-        v[..8].copy_from_slice(&self.h);
-        v[8..].copy_from_slice(&IV);
-        v[12] ^= self.t as u64;
-        v[13] ^= (self.t >> 64) as u64;
-        if last {
-            v[14] = !v[14];
-        }
-
-        for sigma in &SIGMA {
-            // columns
-            mix(&mut v, 0, 4, 8, 12, m[sigma[0]], m[sigma[1]]);
-            mix(&mut v, 1, 5, 9, 13, m[sigma[2]], m[sigma[3]]);
-            mix(&mut v, 2, 6, 10, 14, m[sigma[4]], m[sigma[5]]);
-            mix(&mut v, 3, 7, 11, 15, m[sigma[6]], m[sigma[7]]);
-            // diagonals
-            mix(&mut v, 0, 5, 10, 15, m[sigma[8]], m[sigma[9]]);
-            mix(&mut v, 1, 6, 11, 12, m[sigma[10]], m[sigma[11]]);
-            mix(&mut v, 2, 7, 8, 13, m[sigma[12]], m[sigma[13]]);
-            mix(&mut v, 3, 4, 9, 14, m[sigma[14]], m[sigma[15]]);
-        }
-
-        for i in 0..8 {
-            self.h[i] ^= v[i] ^ v[i + 8];
-        }
+/// The compression function F from RFC 7693 section 3.2.
+fn compress_block(h: &mut [u64; 8], t: u128, block: &[u8; BLOCK_LEN], last: bool) {
+    let mut m = [0u64; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&block[i * 8..i * 8 + 8]);
+        *word = u64::from_le_bytes(bytes);
     }
+
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&IV);
+    v[12] ^= t as u64;
+    v[13] ^= (t >> 64) as u64;
+    if last {
+        v[14] = !v[14];
+    }
+
+    for sigma in &SIGMA {
+        // columns
+        mix(&mut v, 0, 4, 8, 12, m[sigma[0]], m[sigma[1]]);
+        mix(&mut v, 1, 5, 9, 13, m[sigma[2]], m[sigma[3]]);
+        mix(&mut v, 2, 6, 10, 14, m[sigma[4]], m[sigma[5]]);
+        mix(&mut v, 3, 7, 11, 15, m[sigma[6]], m[sigma[7]]);
+        // diagonals
+        mix(&mut v, 0, 5, 10, 15, m[sigma[8]], m[sigma[9]]);
+        mix(&mut v, 1, 6, 11, 12, m[sigma[10]], m[sigma[11]]);
+        mix(&mut v, 2, 7, 8, 13, m[sigma[12]], m[sigma[13]]);
+        mix(&mut v, 3, 4, 9, 14, m[sigma[14]], m[sigma[15]]);
+    }
+
+    for i in 0..8 {
+        h[i] ^= v[i] ^ v[i + 8];
+    }
+    crate::argon2::zeroize_u64s(&mut m);
+    crate::argon2::zeroize_u64s(&mut v);
 }
 
 /// The mixing function G from RFC 7693 section 3.1.

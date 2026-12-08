@@ -61,9 +61,19 @@ fn write_table() -> std::sync::RwLockWriteGuard<'static, BTreeMap<String, Entry>
     crate::sync::write_lock(table())
 }
 
+/// Reject empty names and names containing `=` or NUL so a caller cannot
+/// smuggle additional `KEY=VAL` pairs into child environments or cause
+/// `Command::env` / `setenv` semantics mismatches.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && !name.contains('\0')
+}
+
 /// the value of `name` as the program sees it: the overlay when the program has
 /// written that name, and the process environment otherwise.
 pub fn get(name: &str) -> Option<String> {
+    if !is_valid_name(name) {
+        return None;
+    }
     if WRITTEN.load(Ordering::Acquire) {
         if let Some(entry) = read_table().get(name) {
             return entry.clone();
@@ -73,15 +83,25 @@ pub fn get(name: &str) -> Option<String> {
 }
 
 /// record `name = value`. deliberately does not call `setenv`.
-pub fn set(name: &str, value: &str) {
+/// returns false without mutating the overlay when `name` is invalid.
+pub fn set(name: &str, value: &str) -> bool {
+    if !is_valid_name(name) || value.contains('\0') {
+        return false;
+    }
     write_table().insert(name.to_string(), Some(value.to_string()));
     WRITTEN.store(true, Ordering::Release);
+    true
 }
 
 /// record that `name` is unset. deliberately does not call `unsetenv`.
-pub fn unset(name: &str) {
+/// returns false without mutating the overlay when `name` is invalid.
+pub fn unset(name: &str) -> bool {
+    if !is_valid_name(name) {
+        return false;
+    }
     write_table().insert(name.to_string(), None);
     WRITTEN.store(true, Ordering::Release);
+    true
 }
 
 /// merge the overlay into a child's environment.
@@ -94,6 +114,9 @@ pub fn apply(command: &mut Command) {
         return;
     }
     for (name, entry) in read_table().iter() {
+        if !is_valid_name(name) {
+            continue;
+        }
         match entry {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
@@ -166,8 +189,12 @@ mod tests {
 
         // put the table back the way the rest of the suite expects it.
         match restore {
-            Some(value) => set(name, &value),
-            None => unset(name),
+            Some(value) => {
+                assert!(set(name, &value));
+            }
+            None => {
+                assert!(unset(name));
+            }
         }
         assert_eq!(get(name), std::env::var("PATH").ok());
     }
@@ -261,5 +288,15 @@ mod tests {
                 assert_eq!(get(&name).as_deref(), Some(format!("v{}", round).as_str()));
             }
         }
+    }
+
+    #[test]
+    fn rejects_empty_and_equals_env_names() {
+        assert!(!set("", "val"));
+        assert!(!set("FOO=BAR", "baz"));
+        assert!(!unset(""));
+        assert!(!unset("FOO=BAR"));
+        assert_eq!(get(""), None);
+        assert_eq!(get("FOO=BAR"), None);
     }
 }

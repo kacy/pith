@@ -1486,7 +1486,26 @@ fn grpc_serve_handler(dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> fn(http
 fn grpc_failed_response(req: http.HttpRequestBytes, failure: String) -> http.HttpResponse:
     return error_response(GRPC_INTERNAL, "internal error")
 
+# validate gRPC-over-HTTP/2 transport framing before running any RPC handler:
+# gRPC requires HTTP POST (else 405) and a Content-Type starting with
+# "application/grpc" (exact, "+", or ";", else 415).
+fn grpc_validate_http_request(req: http.HttpRequestBytes) -> Int:
+    if req.method_text != "POST":
+        return 405
+    ct := (req.header("content-type") catch "").trim().to_lower()
+    if ct == "application/grpc" or ct.starts_with("application/grpc+") or ct.starts_with("application/grpc;"):
+        return 0
+    return 415
+
+fn grpc_http_reject_response(status: Int) -> http.HttpResponse:
+    if status == 405:
+        return http.response(405).header("allow", "POST").content_type("text/plain").with_body_text("method not allowed")
+    return http.response(415).content_type("text/plain").with_body_text("unsupported media type")
+
 fn grpc_unary_response(req: http.HttpRequestBytes, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> http.HttpResponse:
+    bad_status := grpc_validate_http_request(req)
+    if bad_status != 0:
+        return grpc_http_reject_response(bad_status)
     path := req.path() catch ""
     if begin_request_context(req):
         return expired_response()
@@ -1686,6 +1705,9 @@ fn grpc_serve_body_handler(dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> fn
     return fn(req: http.HttpRequestBytes) -> http.HttpResponse => http.call_isolated(respond, req, grpc_failed_response)
 
 fn grpc_body_response(req: http.HttpRequestBytes, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> http.HttpResponse:
+    bad_status := grpc_validate_http_request(req)
+    if bad_status != 0:
+        return grpc_http_reject_response(bad_status)
     path := req.path() catch ""
     if begin_request_context(req):
         return expired_response()
@@ -2013,6 +2035,13 @@ fn grpc_serve_stream_handler(dispatch: fn(String, GrpcStream) -> Int!GrpcError) 
     return fn(stream: h2server.ServerStream) -> Int => grpc_serve_stream(stream, dispatch)
 
 fn grpc_serve_stream(stream: h2server.ServerStream, dispatch: fn(String, GrpcStream) -> Int!GrpcError) -> Int:
+    bad_status := grpc_validate_http_request(stream.request)
+    if bad_status != 0:
+        mut reject_headers: List[hpack.HeaderField] := [hpack.header_field(":status", bad_status.to_string())]
+        if bad_status == 405:
+            reject_headers.push(hpack.header_field("allow", "POST"))
+        stream.send_headers(reject_headers, true)
+        return 0
     expired := begin_request_context(stream.request)
     sent_headers := AtomicInt(0)
     finished := AtomicInt(0)
@@ -2241,3 +2270,25 @@ test "parse_status bounds oversized grpc-status headers without overflowing":
     assert_eq(parse_status("0"), 0)
     assert_eq(parse_status("14"), 14)
     assert_eq(parse_status("999999999999999999999999999"), GRPC_UNKNOWN)
+
+fn grpc_echo_ok(path: String, req: Bytes) -> Bytes!GrpcError:
+    return req
+
+test "grpc server enforces HTTP POST and application/grpc content-type":
+    crlf := "\r" + "\n"
+    get_head := bytes.from_string_utf8("GET /pkg.Svc/Call HTTP/1.1" + crlf + "host: localhost" + crlf + "content-type: application/grpc" + crlf + crlf)
+    get_req := http.build_http_request(get_head, frame_message(bytes.empty()))!
+    r405 := grpc_unary_response(get_req, grpc_echo_ok)
+    assert_eq(r405.status, 405)
+
+    json_head := bytes.from_string_utf8("POST /pkg.Svc/Call HTTP/1.1" + crlf + "host: localhost" + crlf + "content-type: application/json" + crlf + crlf)
+    json_req := http.build_http_request(json_head, frame_message(bytes.empty()))!
+    r415 := grpc_unary_response(json_req, grpc_echo_ok)
+    assert_eq(r415.status, 415)
+    r415_body := grpc_body_response(json_req, grpc_echo_ok)
+    assert_eq(r415_body.status, 415)
+
+    ok_head := bytes.from_string_utf8("POST /pkg.Svc/Call HTTP/1.1" + crlf + "host: localhost" + crlf + "content-type: application/grpc+proto" + crlf + crlf)
+    ok_req := http.build_http_request(ok_head, frame_message(bytes.from_string_utf8("hi")))!
+    r200 := grpc_unary_response(ok_req, grpc_echo_ok)
+    assert_eq(r200.status, 200)

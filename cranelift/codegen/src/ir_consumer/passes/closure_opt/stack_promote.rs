@@ -12,11 +12,12 @@ pub(super) fn promote_nonescaping_closures(
     param_names: &[String],
     ctx: &ClosureOptCtx,
     global_data: &HashMap<String, DataId>,
+    struct_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
     let cfg = IrCfg::build(&parsed)?;
     let (reachable, dom) = cfg.compute_dominators();
-    let idx = BodyIndex::build(&parsed)?;
+    let idx = BodyIndex::build(&parsed, param_names.len())?;
     let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
 
     let mut promote_lines: HashMap<usize, String> = HashMap::new();
@@ -101,6 +102,9 @@ pub(super) fn promote_nonescaping_closures(
                     r,
                     sole_var,
                     target_fn,
+                    &param_set,
+                    global_data,
+                    struct_names,
                     &idx,
                     &mut release_lines,
                 ) {
@@ -137,12 +141,16 @@ pub(super) fn promote_nonescaping_closures(
     Some(apply_line_edits(body, &delete_lines, &mut promote_lines))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_safe_stack_closure_use(
     p: &[&str],
     ul: usize,
     r: usize,
     sole_var: Option<&str>,
     target_fn: &str,
+    param_set: &HashSet<&str>,
+    global_data: &HashMap<String, DataId>,
+    struct_names: &HashSet<String>,
     idx: &BodyIndex<'_>,
     release_lines: &mut Vec<usize>,
 ) -> bool {
@@ -177,6 +185,15 @@ fn is_safe_stack_closure_use(
             }
         }
         "call" if p.len() >= 6 && p[2] == target_fn => {
+            // `call dst target_fn` only invokes the env-only lambda directly if
+            // `target_fn` is not shadowed by a local/param/global/struct name.
+            if param_set.contains(target_fn)
+                || idx.var_stores.contains_key(target_fn)
+                || is_global_var(target_fn, global_data)
+                || struct_names.contains(target_fn)
+            {
+                return false;
+            }
             let nargs_ok = p[4]
                 .parse::<usize>()
                 .is_ok_and(|n| n >= 1 && p.len() == 5 + n);

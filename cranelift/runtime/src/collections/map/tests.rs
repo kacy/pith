@@ -1449,3 +1449,37 @@ fn map_rejects_mismatched_key_flavor_without_pointer_dereference() {
         pith_map_release_handle(m);
     }
 }
+
+#[test]
+fn cyclic_shared_map_inserts_and_get_or_insert_maintain_counts() {
+    unsafe {
+        // String-keyed shared map storing itself via `*_kind`, plain insert, and `get_or_insert`.
+        let smap = pith_map_new_default().ptr as i64;
+        crate::share::share_value(smap, ListTypeTag::Map);
+        let k1 = b"self1\0".as_ptr() as *const i8;
+        let k2 = b"self2\0".as_ptr() as *const i8;
+        pith_map_insert_cstr_kind(smap, k1, smap, ListTypeTag::Map as i64);
+        pith_map_insert_cstr(smap, k1, smap);
+        assert_eq!(pith_map_get_or_insert_cstr(smap, k2, smap), smap);
+        assert_eq!(pith_map_get_or_insert_cstr(smap, k2, smap), smap);
+        assert_eq!(pith_map_len_handle(smap), 2);
+        assert_eq!(
+            with_map_ref_handle(smap, |r| r.rc.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(3) // 1 caller + 2 self-entries
+        );
+        pith_map_clear_handle(smap);
+        pith_map_release_handle(smap);
+
+        // Int-keyed shared map storing itself.
+        let imap = pith_map_new_int().ptr as i64;
+        crate::share::share_value(imap, ListTypeTag::Map);
+        pith_map_insert_ikey_kind(imap, 1, imap, ListTypeTag::Map as i64);
+        assert_eq!(pith_map_get_or_insert_ikey(imap, 2, imap), imap);
+        assert_eq!(
+            with_map_ref_handle(imap, |r| r.rc.load(std::sync::atomic::Ordering::Relaxed)),
+            Some(3)
+        );
+        pith_map_clear_handle(imap);
+        pith_map_release_handle(imap);
+    }
+}

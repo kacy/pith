@@ -120,6 +120,16 @@ impl Pin:
                 return
         self.pool.discard(conn)
 
+    # atomically mark the pin broken and return the connection under one lock so
+    # no concurrent task can take the out-of-sync connection between put and mark_broken.
+    fn put_broken(conn: mysql.Conn):
+        locked self.mu:
+            self.broken = true
+            if not self.finished:
+                self.conn = conn
+                return
+        self.pool.discard(conn)
+
     # whether the pin has ended (committed, closed, or discarded).
     fn is_finished() -> Bool:
         locked self.mu:
@@ -153,6 +163,22 @@ impl Pin:
         conn := self.finish()
         if conn != none:
             self.pool.release(conn.value())
+
+    # end the pin while holding the checked-out connection and return it to the
+    # pool directly, without re-exposing it through `self.conn`.
+    fn finish_release(conn: mysql.Conn):
+        locked self.mu:
+            self.finished = true
+            self.conn = none
+        self.pool.release(conn)
+
+    # end the pin while holding the checked-out connection and discard it
+    # directly, without re-exposing it through `self.conn`.
+    fn finish_discard(conn: mysql.Conn):
+        locked self.mu:
+            self.finished = true
+            self.conn = none
+        self.pool.discard(conn)
 
     # end the pin and close its connection instead of reusing it, for when it
     # is out of protocol sync. its cap slot still returns to the pool.
@@ -210,19 +236,19 @@ impl Tx:
     fn run_query(text: String, params: List[String]) -> List[sql.Row]!:
         conn := self.pin.take(TX_ENDED)!
         attempt := gather(conn, text, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         return attempt.ok
 
     fn run_exec(text: String, params: List[String]) -> db.ExecResult!:
         conn := self.pin.take(TX_ENDED)!
         attempt := apply(conn, text, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         return attempt.ok
 
     # commit the transaction and return the connection to the pool. a
@@ -236,11 +262,10 @@ impl Tx:
             fail "db.mysql: transaction has a failed statement; rolled back"
         conn := self.pin.take(TX_ENDED)!
         committed := mysql.query(conn, "commit")
-        self.pin.put(conn)
         if committed.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             fail committed.err
-        self.pin.release()
+        self.pin.finish_release(conn)
         return true
 
     # roll back the transaction, discarding its changes, and return the
@@ -258,11 +283,10 @@ impl Tx:
             return
         conn := taken.ok
         rolled := mysql.query(conn, "rollback")
-        self.pin.put(conn)
         if rolled.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             return
-        self.pin.release()
+        self.pin.finish_release(conn)
 
 # a prepared statement: a connection pinned out of the pool with the statement
 # parsed on it, and the server's handle for that statement. free it with close(); one dropped without close() has its
@@ -297,10 +321,10 @@ impl Stmt:
     fn run_query(params: List[String]) -> List[sql.Row]!:
         conn := self.pin.take(STMT_ENDED)!
         attempt := mysql.query_prepared(conn, self.stmt, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         mut rows: List[sql.Row] := []
         for r in attempt.ok:
             rows.push(r)
@@ -309,10 +333,10 @@ impl Stmt:
     fn run_exec(params: List[String]) -> db.ExecResult!:
         conn := self.pin.take(STMT_ENDED)!
         attempt := mysql.exec_prepared_info(conn, self.stmt, params)
-        self.pin.put(conn)
         if attempt.is_err:
-            self.pin.mark_broken()
+            self.pin.put_broken(conn)
             fail attempt.err
+        self.pin.put(conn)
         info := attempt.ok
         return db.exec_result(info.affected, info.last_insert_id)
 
@@ -330,11 +354,10 @@ impl Stmt:
             return
         conn := taken.ok
         freed := mysql.close_stmt(conn, self.stmt)
-        self.pin.put(conn)
         if freed.is_err:
-            self.pin.discard()
+            self.pin.finish_discard(conn)
             return
-        self.pin.release()
+        self.pin.finish_release(conn)
 
 impl Db:
     # run a parameterized query and buffer its rows. `?` placeholders bind to

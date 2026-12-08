@@ -989,6 +989,68 @@ else
     bad "--frozen remote lockfile tamper detection (C6)" "tamper=$c6_tamper_rc($c6_tamper_out) | drift=$c6_drift_rc($c6_drift_out)"
 fi
 
+# ---------------------------------------------------------------------------
+# 11. SH-C15 & SH-C16: orphan [[package]] entries rejected under --frozen, and
+#     excluded dirhash directories (target/, .git/, etc.) cannot be imported
+#     from dependencies.
+# ---------------------------------------------------------------------------
+cp "$TMPDIR/c6/app/pith.lock.good" "$TMPDIR/c6/app/pith.lock"
+cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
+
+[[package]]
+id = "orphan@0.1.0"
+name = "orphan"
+version = "0.1.0"
+source = "path:$TMPDIR/c6/local_secret"
+EOF
+
+set +e
+shc15_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
+shc15_rc=$?
+set -e
+
+mkdir -p "$TMPDIR/shc16/dep/target" "$TMPDIR/shc16/app"
+cat > "$TMPDIR/shc16/dep/pith.toml" <<'EOF'
+[package]
+name = "dep"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/shc16/dep/lib.pith" <<'EOF'
+pub fn ok() -> Int:
+    return 1
+EOF
+cat > "$TMPDIR/shc16/dep/target/evil.pith" <<'EOF'
+pub fn leak() -> Int:
+    return 666
+EOF
+cat > "$TMPDIR/shc16/app/pith.toml" <<'EOF'
+[package]
+name = "app_shc16"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+dep = "../dep"
+EOF
+cat > "$TMPDIR/shc16/app/main.pith" <<'EOF'
+import dep.target.evil as evil
+fn main():
+    print(evil.leak().to_string())
+EOF
+
+set +e
+shc16_out=$(cd "$TMPDIR/shc16/app" && "$PITH_BIN" check main.pith 2>&1)
+shc16_rc=$?
+set -e
+
+if [ "$shc15_rc" -ne 0 ] && echo "$shc15_out" | grep -q "unreachable orphan" && \
+   [ "$shc16_rc" -ne 0 ]; then
+    ok "--frozen rejects orphan lockfile packages (SH-C15) and driver blocks excluded dep subpaths (SH-C16)"
+else
+    bad "SH-C15 / SH-C16 package hardening" "shc15=$shc15_rc($shc15_out) | shc16=$shc16_rc($shc16_out)"
+fi
+
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
     exit 1

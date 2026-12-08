@@ -7,12 +7,13 @@ use crate::ffi_util::{with_cstr_str, write_bytes_result, write_cstr_result, Resu
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// open files by handle. a handle is a counter value that is never reused, so
 /// a closed handle can never name a later file (see `fd_handle` for why
-/// sockets need more than this).
-static FILE_HANDLES: LazyLock<Mutex<HashMap<i64, File>>> =
+/// sockets need more than this). Storing `Arc<File>` lets reads and writes
+/// borrow `&File` across blocking pool handoffs without per-op `dup(2)`/`close(2)`.
+static FILE_HANDLES: LazyLock<Mutex<HashMap<i64, Arc<File>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_FILE_HANDLE: AtomicI64 = AtomicI64::new(1);
 
@@ -34,27 +35,23 @@ pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) 
 /// task's thread, never on a pool thread.
 fn register_file(file: File) -> i64 {
     let handle = NEXT_FILE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    crate::sync::lock(&FILE_HANDLES).insert(handle, file);
+    crate::sync::lock(&FILE_HANDLES).insert(handle, Arc::new(file));
     handle
 }
 
-/// a dup of the open file behind `handle`, or `None` if the handle is unknown.
+/// a ref-counted handle to the open file behind `handle`, or `None` if the
+/// handle is unknown.
 ///
-/// the offloaded read and write paths work on this clone so the handle table's
-/// lock is never held across a park. holding it there would deadlock at one
-/// worker: the parked task cannot resume to release the lock while its worker
-/// sits blocked on that same lock for another task. `try_clone` is `dup(2)`, so
-/// the clone shares the file description and therefore the offset: a
-/// sequential read still picks up where the last one left off.
-pub(super) fn clone_file(handle: i64) -> Option<File> {
-    crate::sync::lock(&FILE_HANDLES)
-        .get(&handle)?
-        .try_clone()
-        .ok()
+/// the offloaded read and write paths work on this `Arc<File>` so the handle
+/// table's lock is never held across a park or syscall, and `(&*file).read`/
+/// `write` share the underlying file description and offset with zero
+/// `dup(2)` / `close(2)` overhead per call.
+pub(super) fn clone_file(handle: i64) -> Option<Arc<File>> {
+    crate::sync::lock(&FILE_HANDLES).get(&handle).map(Arc::clone)
 }
 
 /// read up to `size` bytes, `None` on error. `Some` of an empty vec is eof.
-fn read_chunk(file: &mut File, size: usize) -> Option<Vec<u8>> {
+fn read_chunk(mut file: &File, size: usize) -> Option<Vec<u8>> {
     use std::io::Read;
 
     let mut buf = vec![0u8; size];
@@ -70,7 +67,7 @@ fn read_chunk(file: &mut File, size: usize) -> Option<Vec<u8>> {
 /// write once, returning the bytes accepted. a short write is reported as it
 /// happened; the caller loops. a failure is the os's description of it
 /// (`Bad file descriptor (os error 9)` for a handle opened for reading).
-fn write_chunk(file: &mut File, data: &[u8]) -> FileWrite {
+fn write_chunk(mut file: &File, data: &[u8]) -> FileWrite {
     use std::io::Write;
 
     FileWrite(file.write(data).map_err(|err| err.to_string()))
@@ -132,8 +129,8 @@ pub unsafe extern "C" fn pith_file_open_append(path: *const i8) -> i64 {
 /// what the callers already collapse them to.
 pub(super) fn read_handle_chunk(handle: i64, max_bytes: i64) -> Option<Vec<u8>> {
     let size = crate::fdio::chunk_size(max_bytes);
-    let mut file = clone_file(handle)?;
-    blocking::run(&POOL, move || read_chunk(&mut file, size))
+    let file = clone_file(handle)?;
+    blocking::run(&POOL, move || read_chunk(&file, size))
 }
 
 /// write one chunk to an open handle, on a pool thread when there is a worker
@@ -143,18 +140,18 @@ pub(super) fn read_handle_chunk(handle: i64, max_bytes: i64) -> Option<Vec<u8>> 
 /// handle, one opened for reading included, as an empty pipe or socket write
 /// does.
 fn write_handle_chunk(handle: i64, data: &[u8]) -> Result<usize, String> {
-    let cloned = match crate::sync::lock(&FILE_HANDLES).get(&handle) {
-        Some(_) if data.is_empty() => return Ok(0),
-        Some(file) => file.try_clone(),
-        None => return Err(UNKNOWN_FILE_HANDLE.to_string()),
+    let Some(file) = clone_file(handle) else {
+        return Err(UNKNOWN_FILE_HANDLE.to_string());
     };
-    let mut file = cloned.map_err(|err| err.to_string())?;
+    if data.is_empty() {
+        return Ok(0);
+    }
     if !blocking::offloads() {
         let _native = crate::cycle::native_bracket();
-        return write_chunk(&mut file, data).0;
+        return write_chunk(&file, data).0;
     }
     let data = data.to_vec();
-    blocking::run(&POOL, move || write_chunk(&mut file, &data)).0
+    blocking::run(&POOL, move || write_chunk(&file, &data)).0
 }
 
 #[no_mangle]
@@ -194,5 +191,12 @@ pub unsafe extern "C" fn pith_file_write_bytes(handle: i64, data: i64) -> Result
 
 #[no_mangle]
 pub extern "C" fn pith_file_close(handle: i64) {
-    crate::sync::lock(&FILE_HANDLES).remove(&handle);
+    let removed = crate::sync::lock(&FILE_HANDLES).remove(&handle);
+    if removed.is_some() {
+        // Release the `Arc<File>` (and its eventual `close(2)`) AFTER unlocking
+        // `FILE_HANDLES`, inside a native bracket so slow `close(2)` never
+        // blocks other file-table operations or cycle-GC stop-the-world.
+        let _native = crate::cycle::native_bracket();
+        drop(removed);
+    }
 }

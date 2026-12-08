@@ -1585,7 +1585,7 @@ pub fn ir_arg_pin_kind(expr_idx: Int) -> String:
     if read_kind == "ident":
         if not ir_reads_mutable_global(get_node(read_idx).value):
             return ""
-    elif read_kind != "field_access" and read_kind != "index" and read_kind != "method_call":
+    elif read_kind != "field_access" and read_kind != "index" and read_kind != "method_call" and read_kind != "unwrap" and read_kind != "try" and read_kind != "try_expr":
         return ""
     kind := ir_rc_kind(ir_infer_type(read_idx))
     if kind == "weak":
@@ -1746,10 +1746,8 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
 # zeroes the slot as well, so the payload is released once either way. a
 # value widened to an optional is a fresh shell, not the box, and is left
 # alone.
-pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
-    if val_idx < 0 or c_argument_widens_to_optional(val_idx):
-        return
-    tid := c_get_expr_type(val_idx)
+## attach the cascade destructor to a Result box register for a known Result `tid`.
+pub fn ir_attach_result_box_dtor_for_tid(box_r: Int, tid: Int):
     if tid < 0 or get_type_info(tid).kind != "result":
         return
     sig := ir_tuple_cascade_signature(tid)
@@ -1760,6 +1758,13 @@ pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
     fr := ir_reg()
     ir_emit("funcref {fr} {ir_tuple_stack_cascade_helper_name(sig)}")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, fr)
+
+## attach the cascade destructor to a Result box register for `val_idx` when
+## it holds a non-widened Result value.
+pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
+    if val_idx < 0 or c_argument_widens_to_optional(val_idx):
+        return
+    ir_attach_result_box_dtor_for_tid(box_r, c_get_expr_type(val_idx))
 
 # a read of a `weak` field or a `weak` local synthesizes a FRESH borrowing
 # optional shell each time (ir_emit_weak_read), unlike a normal optional,
@@ -1805,10 +1810,10 @@ pub fn ir_release_owned_optional_operand(operand_idx: Int, shell_r: Int):
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", shell_r)
 
 # whether `?` on the optional at idx releases its shell once the payload is
-# out: a fresh one nothing else names (ir_optional_subject_is_owned). a weak
-# read has its own release above.
+# out: a fresh one nothing else names (ir_optional_subject_is_owned), or a
+# weak read whose owning shell holds the upgraded strong count.
 pub fn ir_unwrap_frees_shell(idx: Int) -> Bool:
-    return ir_optional_subject_is_owned(idx) and not ir_node_is_weak_field_read(idx)
+    return ir_optional_subject_is_owned(idx) or ir_node_is_weak_field_read(idx)
 
 # true only for s[i] with a string receiver: that lowers to char_at,
 # which always mints a fresh one-char string. everything else keeps the
@@ -2208,10 +2213,14 @@ pub fn ir_higher_order_walk_list(list_idx: Int, list_r: Int, may_drop: Bool) -> 
     ir_emit_call1(len_r, "pith_list_len", "int", list_r)
     copy_r := ir_reg()
     ir_emit_call3(copy_r, "list_slice_copy", "list", list_r, ir_zero_reg(), len_r)
+    # Release the original owned receiver (e.g. `get_list().filter(...)` where
+    # `get_list()` returned a retained handle to a shared global list) now that
+    # `copy_r` holds our independent snapshot.
+    ir_release_owned_operand(list_idx, list_r, ir_infer_type(list_idx))
     return copy_r
 
 fn ir_higher_order_walks_copy(list_idx: Int, may_drop: Bool) -> Bool:
-    return may_drop and ir_expr_is_borrowed(list_idx)
+    return may_drop and node_kind(list_idx) != "list"
 
 # release the walked copy or the owned list, the function argument's pin and
 # the function argument itself once the loop is done. the owned list was

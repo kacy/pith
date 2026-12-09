@@ -1,6 +1,7 @@
 //! Linux `epoll` / `eventfd` OS reactor primitive.
 
-use super::registry::{dispatch_ready, Inner, Interest, READY_READ, READY_WRITE};
+use super::registry::{dispatch_ready, Inner, Interest, WakeBuf, READY_READ, READY_WRITE};
+use std::mem::MaybeUninit;
 use std::os::unix::io::RawFd;
 use std::time::Duration;
 
@@ -14,16 +15,17 @@ const FD_EVENTS: u32 =
     (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLRDHUP | libc::EPOLLET) as u32;
 
 /// a modest batch; more events than this in one wait just roll to the next.
-const MAX_EVENTS: usize = 64;
+const MAX_EVENTS: usize = 128;
 
 pub(super) struct EventBuf {
-    events: [libc::epoll_event; MAX_EVENTS],
+    events: [MaybeUninit<libc::epoll_event>; MAX_EVENTS],
 }
 
 impl EventBuf {
+    #[inline]
     pub(super) fn new() -> Self {
         Self {
-            events: [libc::epoll_event { events: 0, u64: 0 }; MAX_EVENTS],
+            events: [const { MaybeUninit::uninit() }; MAX_EVENTS],
         }
     }
 }
@@ -115,28 +117,32 @@ impl SysPoller {
             (wait.as_millis() + 1).min(libc::c_int::MAX as u128) as libc::c_int
         };
         // SAFETY: `epfd` is valid for the life of the process; `buf.events`
-        // lives on the caller's stack across the call.
+        // lives on the caller's stack across the call and `epoll_wait` only
+        // writes into the returned prefix `[..n]`.
         let n = unsafe {
             libc::epoll_wait(
                 self.epfd,
-                buf.events.as_mut_ptr(),
+                buf.events.as_mut_ptr().cast::<libc::epoll_event>(),
                 MAX_EVENTS as libc::c_int,
                 timeout_ms,
             )
         };
         // EINTR (or any transient error) reads as an empty wait.
-        n.max(0) as usize
+        (n.max(0) as usize).min(MAX_EVENTS)
     }
 
     pub(super) fn drain_events(
         &self,
+        worker_index: usize,
         buf: &EventBuf,
         count: usize,
         inner: &mut Inner,
-        to_wake: &mut Vec<usize>,
+        to_wake: &mut WakeBuf,
     ) -> bool {
         let mut notified = false;
-        for ev in buf.events.iter().take(count) {
+        for slot in buf.events.iter().take(count.min(MAX_EVENTS)) {
+            // SAFETY: `epoll_wait` initialized the first `count` entries.
+            let ev = unsafe { slot.assume_init_ref() };
             let token = ev.u64;
             if token == EVENTFD_TOKEN {
                 drain_eventfd(self.eventfd);
@@ -152,7 +158,7 @@ impl SysPoller {
             if bits & (libc::EPOLLOUT as u32) != 0 {
                 ready_bits |= READY_WRITE;
             }
-            dispatch_ready(inner, token as RawFd, ready_bits, to_wake);
+            dispatch_ready(self, worker_index, inner, token as RawFd, ready_bits, to_wake);
         }
         notified
     }

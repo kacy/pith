@@ -146,7 +146,7 @@ pub fn parse(text: String) -> Config!:
         tls_cert: toml.get_string_or(server, "tls_cert", ""),
         tls_key: toml.get_string_or(server, "tls_key", ""),
         max_body_bytes: toml.get_int_or(server, "max_body_bytes", 10485760),
-        max_idle_upstream_conns: toml.get_int_or(server, "max_idle_upstream_conns", 256),
+        max_idle_upstream_conns: toml.get_int_or(server, "max_idle_upstream_conns", 1024),
         max_connections: toml.get_int_or(server, "max_connections", 4096),
         trust_forwarded_for: toml.get_bool_or(server, "trust_forwarded_for", false),
         upstream_ca: toml.get_string_or(server, "upstream_ca", ""),
@@ -167,3 +167,11 @@ pub fn parse(text: String) -> Config!:
         if route.auth and identity.jwks_url == "":
             fail "route '" + route.name + "' requires auth but [auth] has no jwks_url"
     return Config(server: settings, auth: identity, routes: routes)
+
+test "gateway config defaults max_idle_upstream_conns to 1024 and honors overrides":
+    minimal := "[server]\nport = 8080\n[[route]]\nname = \"api\"\nprefix = \"/\"\nupstreams = [\"127.0.0.1:9001\"]\n"
+    cfg := parse(minimal)!
+    assert_eq(cfg.server.max_idle_upstream_conns, 1024)
+    custom := "[server]\nport = 8080\nmax_idle_upstream_conns = 512\n[[route]]\nname = \"api\"\nprefix = \"/\"\nupstreams = [\"127.0.0.1:9001\"]\n"
+    cfg_custom := parse(custom)!
+    assert_eq(cfg_custom.server.max_idle_upstream_conns, 512)

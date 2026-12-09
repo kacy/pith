@@ -171,6 +171,12 @@ pub(super) struct SyncBlock {
     /// the task, which the claim protocol already orders.
     pub(super) stack_bottom: AtomicUsize,
     pub(super) stack_top: AtomicUsize,
+    /// embedded wait outcome cell for `netpoll::wait_io` and `netpoll::sleep_task`,
+    /// packing `(wait_seq << 2) | state` (62-bit monotonic wait sequence + 2-bit
+    /// `PENDING`/`READY`/`TIMED_OUT`/`CLOSED`) so I/O and timer parks never
+    /// heap-allocate an `Arc`. never reset in `arm()` so a stale waiter from a
+    /// prior task can never collide with a new task reusing this block.
+    pub(super) io_outcome: AtomicU64,
 }
 
 // SAFETY: `word` is an atomic; the cells are guarded by the claim protocol
@@ -197,6 +203,7 @@ impl SyncBlock {
             fiber: Fiber::new(),
             stack_bottom: AtomicUsize::new(0),
             stack_top: AtomicUsize::new(0),
+            io_outcome: AtomicU64::new(0),
         }
     }
 
@@ -467,6 +474,12 @@ impl SyncArena {
 /// the sync block for `id`, or `None` for an index that has never held a task.
 pub(super) fn sync_block(id: TaskId) -> Option<&'static SyncBlock> {
     scheduler().sync.get(id)
+}
+
+/// the immortal `io_outcome` cell inside task `id`'s `SyncBlock`, or `None`
+/// for an index that has never held a task.
+pub(crate) fn io_outcome_slot(id: TaskId) -> Option<&'static AtomicU64> {
+    sync_block(id).map(|block| &block.io_outcome)
 }
 
 

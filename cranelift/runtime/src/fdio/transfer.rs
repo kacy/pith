@@ -3,6 +3,12 @@
 use super::wait::{socket_timeout_ms, WaitBudget};
 use super::{errno, is_would_block, MAX_CHUNK};
 use crate::fd_handle::Guard;
+use std::mem::MaybeUninit;
+
+/// Reads up to this many bytes land in an uninitialized stack scratch buffer so
+/// idle/blocked reads and EOFs do zero heap allocations and small reads allocate
+/// an exact-sized `Vec` without zero-filling.
+const STACK_READ_BUF: usize = 4096;
 
 /// what kind of thing an fd refers to, which is to say which syscall pair moves
 /// its bytes.
@@ -51,7 +57,26 @@ impl Channel {
     ///
     /// # Safety
     /// `fd` must be owned by pith for the length of the call.
+    #[cfg(test)]
     pub(super) unsafe fn read(self, fd: i32, buf: &mut [u8]) -> isize {
+        let ptr = buf.as_mut_ptr() as *mut libc::c_void;
+        let size = buf.len();
+        match self {
+            // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
+            Channel::Pipe => unsafe { libc::read(fd, ptr, size) },
+            // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
+            Channel::Socket => unsafe { libc::recv(fd, ptr, size, Self::NO_FLAGS) },
+            // SAFETY: `buf` is writable for `size` bytes; caller guarantees `fd` is owned.
+            Channel::PolledSocket => unsafe { libc::recv(fd, ptr, size, libc::MSG_DONTWAIT) },
+        }
+    }
+
+    /// one read into an uninitialized byte slice `buf`, returning the raw
+    /// syscall result. the kernel only writes into `buf[..n]` on success.
+    ///
+    /// # Safety
+    /// `fd` must be owned by pith for the length of the call.
+    pub(super) unsafe fn read_uninit(self, fd: i32, buf: &mut [MaybeUninit<u8>]) -> isize {
         let ptr = buf.as_mut_ptr() as *mut libc::c_void;
         let size = buf.len();
         match self {
@@ -157,6 +182,25 @@ pub(crate) fn socket_read_yielding(guard: &Guard, size: usize) -> Option<Vec<u8>
     read_channel(guard, size, Channel::Socket)
 }
 
+/// Copy `len` initialized bytes from `src[..len]` into an exact-sized `Vec<u8>`.
+/// Returns `Vec::new()` (zero heap allocation) when `len == 0`.
+///
+/// # Safety
+/// `len <= src.len()`, and the first `len` bytes of `src` must be initialized.
+#[inline]
+unsafe fn copy_initialized(src: &[MaybeUninit<u8>], len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len);
+    // SAFETY: `src[..len]` is initialized and disjoint from `out`; `out` has capacity >= `len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), out.as_mut_ptr(), len);
+        out.set_len(len);
+    }
+    out
+}
+
 /// read up to `size` bytes, yielding on would-block until data arrives, the
 /// socket's read deadline expires, the writer closes (returns an empty vec,
 /// real EOF), or a hard error (returns `None`). mirrors the blocking path's
@@ -169,29 +213,79 @@ pub(crate) fn socket_read_yielding(guard: &Guard, size: usize) -> Option<Vec<u8>
 /// closed while the call was inside: that is the closer shutting the socket
 /// down to return this call, not the peer finishing.
 fn read_channel(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
-    let fd = guard.fd() as i64;
     let size = size.min(MAX_CHUNK);
-    let mut buf = vec![0u8; size];
+    if size <= STACK_READ_BUF {
+        read_channel_stack(guard, size, channel)
+    } else {
+        read_channel_heap(guard, size, channel)
+    }
+}
+
+fn read_channel_stack(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
+    let fd = guard.fd() as i64;
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK_READ_BUF];
     let mut budget = WaitBudget::Unasked;
     loop {
-        // SAFETY: reading into a buffer we own; `fd` is held
+        // SAFETY: reading into our uninitialized stack slice; `fd` is held
         // open by `guard` for the duration of this call.
-        let n = unsafe { channel.read(fd as i32, &mut buf) };
+        let n = unsafe { channel.read_uninit(fd as i32, &mut stack_buf[..size]) };
         if n >= 0 {
             if n == 0 && !guard.is_live() {
                 return None;
             }
+            let n = (n as usize).min(size);
             if channel.is_socket() {
-                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n as usize);
+                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
             }
-            buf.truncate(n as usize);
-            return Some(buf);
+            // SAFETY: the kernel wrote `n` initialized bytes into `stack_buf[..n]`.
+            return Some(unsafe { copy_initialized(&stack_buf, n) });
         }
         let err = errno();
         channel.check(fd, err, "read");
         if is_would_block(err) {
             // nothing ready: yield to the reactor and retry when readable, or
             // give up once the socket's read deadline runs out.
+            if budget.wait(guard, true, channel) != 1 {
+                return None;
+            }
+            continue;
+        }
+        if err == libc::EINTR {
+            continue;
+        }
+        return None;
+    }
+}
+
+fn read_channel_heap(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
+    let fd = guard.fd() as i64;
+    let mut buf = Vec::<u8>::with_capacity(size);
+    let mut budget = WaitBudget::Unasked;
+    loop {
+        // SAFETY: reading into `buf`'s uninitialized spare capacity `[..size]`;
+        // `fd` is held open by `guard` for the duration of this call.
+        let n = unsafe { channel.read_uninit(fd as i32, &mut buf.spare_capacity_mut()[..size]) };
+        if n >= 0 {
+            if n == 0 {
+                if !guard.is_live() {
+                    return None;
+                }
+                if channel.is_socket() {
+                    crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += 0);
+                }
+                return Some(Vec::new());
+            }
+            let n = (n as usize).min(size);
+            if channel.is_socket() {
+                crate::perf_stats!(PERF_SOCK_READS += 1, PERF_SOCK_READ_BYTES += n);
+            }
+            // SAFETY: the kernel wrote `n <= size <= buf.capacity()` bytes into `buf`.
+            unsafe { buf.set_len(n) };
+            return Some(buf);
+        }
+        let err = errno();
+        channel.check(fd, err, "read");
+        if is_would_block(err) {
             if budget.wait(guard, true, channel) != 1 {
                 return None;
             }
@@ -318,24 +412,64 @@ pub(crate) fn socket_read_blocking(guard: &Guard, size: usize) -> Option<Vec<u8>
 }
 
 fn read_blocking_channel(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
-    let fd = guard.fd() as i64;
     let size = size.min(MAX_CHUNK);
-    let mut buf = vec![0u8; size];
+    if size <= STACK_READ_BUF {
+        read_blocking_channel_stack(guard, size, channel)
+    } else {
+        read_blocking_channel_heap(guard, size, channel)
+    }
+}
+
+fn read_blocking_channel_stack(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
+    let fd = guard.fd() as i64;
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK_READ_BUF];
     loop {
         // the syscall can sit in the kernel indefinitely touching only this
-        // owned buffer, so it is a native window for the cycle collector. the
+        // stack buffer, so it is a native window for the cycle collector. the
         // bracket is kept to the syscall itself.
         let n = {
             let _native = crate::cycle::native_bracket();
-            // SAFETY: reading into a buffer we own; `fd` is
+            // SAFETY: reading into our uninitialized stack slice; `fd` is
             // held open by `guard` for the duration of this call.
-            unsafe { channel.read(fd as i32, &mut buf) }
+            unsafe { channel.read_uninit(fd as i32, &mut stack_buf[..size]) }
         };
         if n >= 0 {
             if n == 0 && !guard.is_live() {
                 return None;
             }
-            buf.truncate(n as usize);
+            let n = (n as usize).min(size);
+            // SAFETY: the kernel wrote `n` initialized bytes into `stack_buf[..n]`.
+            return Some(unsafe { copy_initialized(&stack_buf, n) });
+        }
+        let err = errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        channel.check(fd, err, "read");
+        return None;
+    }
+}
+
+fn read_blocking_channel_heap(guard: &Guard, size: usize, channel: Channel) -> Option<Vec<u8>> {
+    let fd = guard.fd() as i64;
+    let mut buf = Vec::<u8>::with_capacity(size);
+    loop {
+        let n = {
+            let _native = crate::cycle::native_bracket();
+            // SAFETY: reading into `buf`'s uninitialized spare capacity `[..size]`;
+            // `fd` is held open by `guard` for the duration of this call.
+            unsafe { channel.read_uninit(fd as i32, &mut buf.spare_capacity_mut()[..size]) }
+        };
+        if n >= 0 {
+            if n == 0 {
+                if !guard.is_live() {
+                    return None;
+                }
+                return Some(Vec::new());
+            }
+            let n = (n as usize).min(size);
+            // SAFETY: the kernel wrote `n <= size <= buf.capacity()` bytes into `buf`.
+            unsafe { buf.set_len(n) };
             return Some(buf);
         }
         let err = errno();
@@ -384,6 +518,65 @@ fn write_blocking_channel(
         }
         channel.check(fd, err, "write");
         return Err(write_error(guard, err));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd_handle::{self, FdKind};
+
+    fn socket_pair_handles() -> (i64, i64) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: socketpair writes two valid socket descriptors.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        (
+            fd_handle::open(fds[0], FdKind::Socket),
+            fd_handle::open(fds[1], FdKind::Socket),
+        )
+    }
+
+    #[test]
+    fn stack_and_heap_read_paths_return_exact_bytes_and_zero_cap_eof() {
+        let (a, b) = socket_pair_handles();
+        let ga = fd_handle::acquire(a, FdKind::Socket).expect("live");
+        let gb = fd_handle::acquire(b, FdKind::Socket).expect("live");
+
+        // Small stack path (size <= 4096)
+        assert_eq!(socket_write_blocking(&ga, b"hello").unwrap(), 5);
+        let small = socket_read_blocking(&gb, 4096).expect("data");
+        assert_eq!(small, b"hello");
+        assert_eq!(small.capacity(), 5);
+
+        // Large heap path (size > 4096) without zero-fill
+        let payload: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+        let mut sent = 0;
+        while sent < payload.len() {
+            sent += socket_write_blocking(&ga, &payload[sent..]).unwrap();
+        }
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            let chunk = socket_read_yielding(&gb, 8192).expect("chunk");
+            assert!(!chunk.is_empty());
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, payload);
+
+        // EOF on both stack and heap paths allocates zero heap capacity.
+        drop(ga);
+        assert!(fd_handle::close(a));
+        let eof_stack = socket_read_blocking(&gb, 4096).expect("eof");
+        assert!(eof_stack.is_empty());
+        assert_eq!(eof_stack.capacity(), 0);
+        let eof_heap = socket_read_yielding(&gb, 16384).expect("eof");
+        assert!(eof_heap.is_empty());
+        assert_eq!(eof_heap.capacity(), 0);
+
+        drop(gb);
+        assert!(fd_handle::close(b));
     }
 }
 

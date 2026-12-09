@@ -97,8 +97,8 @@
 
 use crate::concurrency::green;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -119,8 +119,9 @@ mod tests;
 
 use backend::{EventBuf, SysPoller};
 use registry::{
-    collect_expired, next_wait_duration, register_timer, Deadline, DeadlineTarget, FdReg, Inner,
-    Interest, RegisterOutcome, Waiter, CLOSED, PENDING, READY, TIMED_OUT,
+    arm_outcome, collect_expired, next_wait_duration, now_ns, pack_outcome, register_timer,
+    Deadline, DeadlineTarget, FdReg, Inner, Interest, RegisterOutcome, WakeBuf, Waiter, CLOSED,
+    PENDING, READY, SEQ_SHIFT, STATE_MASK, TIMED_OUT,
 };
 
 /// one worker's poller: its OS reactor state (`epoll`+`eventfd` on Linux,
@@ -146,6 +147,11 @@ struct Poller {
     /// checks it before polling, so a worker with no sockets and no sleepers
     /// pays no syscall and no lock on its way to park.
     busy: AtomicBool,
+    /// soonest deadline in `inner.deadlines`, encoded as `nanos_since_epoch + 1`
+    /// (0 = no deadlines). Updated under `inner` in `Inner::publish` so
+    /// `poll_ready` skips locking `inner` when `epoll_wait` returns 0 and no
+    /// deadline is due yet, and `next_wait_duration` reads it lock-free.
+    nearest_deadline_ns: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -158,6 +164,7 @@ impl Poller {
             park: Mutex::new(()),
             park_cv: Condvar::new(),
             busy: AtomicBool::new(false),
+            nearest_deadline_ns: AtomicU64::new(0),
             inner: Mutex::new(Inner::new()),
         }
     }
@@ -224,6 +231,22 @@ pub(crate) fn notify(index: usize) {
 /// either `on_close` finds the waiter, or the waiter finds the handle dead and
 /// resolves itself here. a raw fd, which nothing closes underneath, answers
 /// true.
+#[inline]
+fn map_outcome(state: u64) -> i64 {
+    match state {
+        READY => 1,
+        TIMED_OUT => 0,
+        // the fd was closed under us while we were parked: report an error so the
+        // caller's read/write returns an error and the task unwinds, rather than
+        // retrying a syscall on a dead (or worse, recycled) fd.
+        CLOSED => -1,
+        // a wake with no terminal outcome should not happen; treat it as ready so
+        // the caller re-runs its syscall (the source of truth) rather than
+        // mistaking it for a timeout.
+        _ => 1,
+    }
+}
+
 pub(crate) fn wait_io(
     fd: RawFd,
     read: bool,
@@ -235,6 +258,9 @@ pub(crate) fn wait_io(
     // a green task is always on a worker, so this is the poller of the worker
     // the task is running on: the one that will poll for it.
     let Some(index) = green::current_worker() else {
+        return -1;
+    };
+    let Some(outcome) = green::io_outcome_slot(task) else {
         return -1;
     };
     let poller = poller(index);
@@ -252,11 +278,11 @@ pub(crate) fn wait_io(
     // deadline when it next parks.
     let reg = {
         let mut inner = lock_inner(poller);
-        let reg = register_io(poller, &mut inner, fd, interest, deadline, task);
-        inner.publish(&poller.busy);
+        let reg = register_io(poller, index, &mut inner, fd, interest, deadline, task, outcome);
+        inner.publish(&poller.busy, &poller.nearest_deadline_ns);
         reg
     };
-    let (seq, outcome) = match reg {
+    let (seq, outcome_seq) = match reg {
         RegisterOutcome::Ready => {
             // an edge came while nobody waited; the caller's retry will see it.
             return if live() { 1 } else { -1 };
@@ -265,7 +291,7 @@ pub(crate) fn wait_io(
             // epoll_ctl refused this fd; parking would wait forever.
             return -1;
         }
-        RegisterOutcome::Parked(seq, outcome) => (seq, outcome),
+        RegisterOutcome::Parked { seq, outcome_seq } => (seq, outcome_seq),
     };
     if !live() {
         // every waiter on this fd waits on the same dead handle (the number
@@ -281,26 +307,41 @@ pub(crate) fn wait_io(
     // never lost. thus when `park_current` returns, `outcome` has been set.
     green::park_current(task);
 
-    let res = outcome.load(AtomicOrdering::Acquire);
-    if res == PENDING {
-        // spurious wake before a terminal outcome: remove our waiter so a stale
-        // entry cannot later wake this task out of an unrelated park.
-        let mut inner = lock_inner(poller);
-        inner.remove_waiter(fd, interest, seq);
-        inner.publish(&poller.busy);
+    let pending = pack_outcome(outcome_seq, PENDING);
+    let word = outcome.load(AtomicOrdering::Acquire);
+    if word == pending {
+        // spurious wake before a terminal outcome: claim our slot with a CAS
+        // so any racing readiness/timeout/close either wins (and we honor its
+        // terminal state, e.g. CLOSED) or sees our claim and skips waking us;
+        // if we win, remove our waiter from the registry.
+        let final_state = match outcome.compare_exchange(
+            pending,
+            pack_outcome(outcome_seq, READY),
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => {
+                let mut inner = lock_inner(poller);
+                inner.remove_waiter(fd, interest, seq);
+                inner.publish(&poller.busy, &poller.nearest_deadline_ns);
+                READY
+            }
+            Err(observed) => {
+                if (observed >> SEQ_SHIFT) == outcome_seq {
+                    observed & STATE_MASK
+                } else {
+                    READY
+                }
+            }
+        };
+        return map_outcome(final_state);
     }
-    match res {
-        READY => 1,
-        TIMED_OUT => 0,
-        // the fd was closed under us while we were parked: report an error so the
-        // caller's read/write returns an error and the task unwinds, rather than
-        // retrying a syscall on a dead (or worse, recycled) fd.
-        CLOSED => -1,
-        // a wake with no terminal outcome should not happen; treat it as ready so
-        // the caller re-runs its syscall (the source of truth) rather than
-        // mistaking it for a timeout.
-        _ => 1,
-    }
+    let state = if (word >> SEQ_SHIFT) == outcome_seq {
+        word & STATE_MASK
+    } else {
+        READY
+    };
+    map_outcome(state)
 }
 
 /// park the current green task for `ms` milliseconds without holding its worker.
@@ -315,23 +356,24 @@ pub(crate) fn sleep_task(ms: i64, task: usize) {
     if ms <= 0 {
         return;
     }
-    let Some(index) = green::current_worker() else {
+    let (Some(index), Some(outcome)) = (green::current_worker(), green::io_outcome_slot(task)) else {
         let clamped = ms.min(crate::fdio::MAX_WAIT_MS) as u64;
         std::thread::sleep(Duration::from_millis(clamped));
         return;
     };
-    let outcome = Arc::new(AtomicI32::new(PENDING));
     let Some(at) = crate::fdio::deadline_after_ms(ms) else {
         return;
     };
-    register_timer(poller(index), at, task, &outcome);
+    let outcome_seq = arm_outcome(outcome);
+    register_timer(poller(index), at, task, outcome_seq, outcome);
 
     // park until the sweep marks us done. unlike `wait_io`, where a spurious
     // wake is safe because the task re-runs its syscall, a sleep has no
     // syscall to act as the source of truth, so an early resume must go back
     // to sleep: our timer entry is still registered and the sweep will wake us
     // again. once the outcome is terminal the entry is gone and we return.
-    while outcome.load(AtomicOrdering::Acquire) == PENDING {
+    let pending = pack_outcome(outcome_seq, PENDING);
+    while outcome.load(AtomicOrdering::Acquire) == pending {
         green::park_current(task);
     }
 }
@@ -340,10 +382,10 @@ pub(crate) fn sleep_task(ms: i64, task: usize) {
 /// it always has other work. returns whether any task was woken. free when the
 /// worker has nothing registered.
 pub(crate) fn poll_ready(index: usize) -> bool {
-    if !poller(index).busy.load(AtomicOrdering::SeqCst) {
+    if !poller(index).busy.load(AtomicOrdering::Acquire) {
         return false;
     }
-    poll(index, Duration::ZERO)
+    poll(index, Duration::ZERO, false)
 }
 
 /// park worker `index` until one of its sockets is ready, a deadline expires,
@@ -358,7 +400,7 @@ pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
     let poller = poller(index);
     let woke = if poller.busy.load(AtomicOrdering::SeqCst) {
         poller.mode.store(WAIT_REACTOR, AtomicOrdering::SeqCst);
-        !poller.notified.load(AtomicOrdering::SeqCst) && poll(index, timeout)
+        !poller.notified.load(AtomicOrdering::SeqCst) && poll(index, timeout, true)
     } else {
         let guard = crate::sync::lock(&poller.park);
         poller.mode.store(WAIT_FUTEX, AtomicOrdering::SeqCst);
@@ -386,40 +428,60 @@ pub(crate) fn idle_wait(index: usize, timeout: Duration) -> bool {
 /// (see `Waiter::resolve`): we only close out a truly-pending wait.
 pub(crate) fn on_close(fd: RawFd) {
     // only touch the pollers if they were ever built; a process that never ran
-    // a green worker has no registry to clean. any worker's poller may hold a
-    // registration for this fd, so each is checked.
+    // a green worker has no registry to clean.
     let Some(pollers) = POLLERS.get() else {
         return;
     };
 
+    // Dekker pairing with `register_io` (`mark_poller(SeqCst)` before `live()`):
+    // lock and disarm ONLY pollers whose bit is set in `POLLER_MASK[fd]` (or
+    // scan all pollers if `POLLER_OVERFLOW_BIT` is set for `>= 63` workers).
+    let mask = crate::fd_handle::poller_mask(fd);
+    if mask == 0 {
+        return;
+    }
+
     // collect the tasks to wake, then wake them AFTER dropping the registry lock:
     // `green::wake` takes a green run-queue lock, and this lock must never nest
     // with it (the module's lock discipline).
-    let mut to_wake: Vec<usize> = Vec::new();
-    for poller in pollers {
-        close_in(poller, fd, &mut to_wake);
+    let mut to_wake = WakeBuf::new();
+    if (mask & crate::fd_handle::POLLER_OVERFLOW_BIT) != 0 {
+        for (idx, p) in pollers.iter().enumerate() {
+            close_in(p, idx, fd, &mut to_wake);
+        }
+    } else {
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some(p) = pollers.get(idx) {
+                close_in(p, idx, fd, &mut to_wake);
+            }
+        }
     }
 
-    for task in to_wake {
-        green::wake(task);
-    }
+    to_wake.for_each(green::wake);
 }
 
 /// Register a task's wait on `(fd, interest)` under `inner`, or consume a
 /// buffered edge bit if readiness already arrived while nobody waited.
+#[allow(clippy::too_many_arguments)]
 fn register_io(
     poller: &Poller,
+    worker_index: usize,
     inner: &mut Inner,
     fd: RawFd,
     interest: Interest,
     deadline: Option<Instant>,
     task: usize,
+    outcome: &'static AtomicU64,
 ) -> RegisterOutcome {
     let bit = interest.ready_bit();
     match inner.fds.get_mut(&fd) {
         Some(reg) => {
             if reg.ready & bit != 0 {
                 reg.ready &= !bit;
+                crate::fd_handle::set_last_poller(fd, worker_index);
                 return RegisterOutcome::Ready;
             }
             if reg.armed & bit == 0 {
@@ -434,9 +496,13 @@ fn register_io(
                 return RegisterOutcome::Failed;
             };
             inner.fds.insert(fd, FdReg { ready: 0, armed });
+            // Publish this poller's membership (`SeqCst`) BEFORE releasing
+            // `inner` and checking `live()` in `wait_io`.
+            crate::fd_handle::mark_poller(fd, worker_index);
         }
     }
-    let outcome = Arc::new(AtomicI32::new(PENDING));
+    crate::fd_handle::set_last_poller(fd, worker_index);
+    let outcome_seq = arm_outcome(outcome);
     let seq = inner.take_seq();
     inner.push_waiter(
         fd,
@@ -444,7 +510,8 @@ fn register_io(
         Waiter {
             task,
             seq,
-            outcome: outcome.clone(),
+            outcome_seq,
+            outcome,
         },
     );
     if let Some(at) = deadline {
@@ -454,44 +521,61 @@ fn register_io(
             target: DeadlineTarget::Io { fd, interest },
         });
     }
-    RegisterOutcome::Parked(seq, outcome)
+    RegisterOutcome::Parked { seq, outcome_seq }
 }
 
 /// Run worker `index`'s OS reactor once: wait up to `timeout` (capped at the
 /// nearest deadline), harvest ready fds and expired deadlines under the
 /// registry lock, then wake tasks after dropping the lock.
-fn poll(index: usize, timeout: Duration) -> bool {
+fn poll(index: usize, timeout: Duration, clear_mode: bool) -> bool {
     let poller = poller(index);
     let mut events = EventBuf::new();
-    let wait = next_wait_duration(poller, timeout);
+    let wait = if timeout.is_zero() {
+        Duration::ZERO
+    } else {
+        next_wait_duration(poller, timeout)
+    };
     let n = poller.sys.wait(wait, &mut events);
-    // the worker is awake from here on and looks at its queues once this
-    // returns, so a `notify` now only needs to set the flag.
-    poller.mode.store(WAIT_NONE, AtomicOrdering::SeqCst);
+    if clear_mode {
+        // the worker is awake from here on and looks at its queues once this
+        // returns, so a `notify` now only needs to set the flag. skipped on
+        // `poll_ready` where `mode` is already `WAIT_NONE`.
+        poller.mode.store(WAIT_NONE, AtomicOrdering::SeqCst);
+    }
 
-    // collect every task to wake into a local list, then wake them AFTER
-    // dropping the registry lock so netpoll never nests inside green's locks.
-    let mut to_wake: Vec<usize> = Vec::new();
+    // Fast path: nothing arrived from the kernel and no deadline is due yet,
+    // so skip locking `poller.inner` completely.
+    if n == 0 {
+        let nearest = poller.nearest_deadline_ns.load(AtomicOrdering::Acquire);
+        if nearest == 0 || now_ns() < nearest {
+            return false;
+        }
+    }
+
+    // collect every task to wake into a stack-backed buffer, then wake them
+    // AFTER dropping the registry lock so netpoll never nests inside green's locks.
+    let mut to_wake = WakeBuf::new();
     let notified;
     {
         let mut inner = lock_inner(poller);
-        notified = poller.sys.drain_events(&events, n, &mut inner, &mut to_wake);
+        notified = poller
+            .sys
+            .drain_events(index, &events, n, &mut inner, &mut to_wake);
         if !inner.deadlines.is_empty() {
             collect_expired(&mut inner, Instant::now(), &mut to_wake);
         }
-        inner.publish(&poller.busy);
+        inner.publish(&poller.busy, &poller.nearest_deadline_ns);
     }
 
     let woke = !to_wake.is_empty();
-    for task in to_wake {
-        green::wake(task);
-    }
+    to_wake.for_each(green::wake);
     woke || notified
 }
 
 /// `on_close` for one poller: resolve its waiters on `fd` as `CLOSED`, queue
-/// them to wake, and remove `fd` from the OS reactor.
-fn close_in(poller: &Poller, fd: RawFd, to_wake: &mut Vec<usize>) {
+/// them to wake, remove `fd` from the OS reactor, and clear this worker's bit
+/// in `POLLER_MASK[fd]` under `poller.inner`.
+fn close_in(poller: &Poller, worker_index: usize, fd: RawFd, to_wake: &mut WakeBuf) {
     let mut inner = lock_inner(poller);
     for interest in [Interest::Read, Interest::Write] {
         if let Some(waiters) = inner.waiters.remove(&(fd, interest)) {
@@ -504,17 +588,20 @@ fn close_in(poller: &Poller, fd: RawFd, to_wake: &mut Vec<usize>) {
     if let Some(reg) = inner.fds.remove(&fd) {
         poller.sys.disarm_fd(fd, reg.armed);
     }
-    inner.publish(&poller.busy);
+    crate::fd_handle::clear_poller(fd, worker_index);
+    inner.publish(&poller.busy, &poller.nearest_deadline_ns);
 }
 
 /// Non-blocking harvest helper for `netpoll::tests`.
 #[cfg(test)]
-fn harvest_for_test(poller: &Poller, inner: &mut Inner) -> Vec<usize> {
+fn harvest_for_test(poller: &Poller, worker_index: usize, inner: &mut Inner) -> Vec<usize> {
     let mut events = EventBuf::new();
     let n = poller.sys.wait(Duration::ZERO, &mut events);
-    let mut to_wake = Vec::new();
-    let _ = poller.sys.drain_events(&events, n, inner, &mut to_wake);
-    to_wake
+    let mut to_wake = WakeBuf::new();
+    let _ = poller
+        .sys
+        .drain_events(worker_index, &events, n, inner, &mut to_wake);
+    to_wake.into_vec()
 }
 
 // Keep the non-Linux netpoll fallback compiling and tested on Linux CI so

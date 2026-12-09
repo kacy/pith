@@ -24,9 +24,14 @@
 //! another worker inside the call is still caught correctly. the chain head
 //! is read through the task's map each time, never cached across pith code.
 
+use crate::concurrency::sync_handle::{BlockCount, SyncHeader};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::mem::MaybeUninit;
+
+/// Number of simultaneously held mutexes stored inline inside a catch `Frame`
+/// without heap allocation.
+const INLINE_LOCKS: usize = 4;
 
 /// one catch frame. `sp` is the stack pointer `isolate_enter` saved after
 /// pushing the callee-saved registers, and `isolate_resume` restores it.
@@ -37,15 +42,158 @@ struct Frame {
     /// `Cow<'static, str>` allows static trap messages (e.g. from SIGILL)
     /// to unwind without allocating on the heap inside a signal handler.
     message: Option<Cow<'static, str>>,
-    /// the mutexes the call locked and has not unlocked, oldest first.
-    /// each handle carries a retained sync count taken in `note_lock_slow`
-    /// so unwinding can safely unlock it even if the failing code dropped
-    /// its last language-level reference to the mutex.
-    locks: Vec<usize>,
+    /// the mutexes the call locked and has not unlocked, oldest first:
+    /// `inline_locks[0..inline_len]` followed by `overflow_locks[..]`.
+    /// Each entry pairs the mutex handle with a retained `BlockCount` taken
+    /// directly from its validated `SyncHeader` (avoiding magic re-validation)
+    /// so unwinding can safely unlock it even if the failing code dropped its
+    /// last language-level reference to the mutex.
+    inline_locks: [usize; INLINE_LOCKS],
+    inline_counts: [MaybeUninit<BlockCount>; INLINE_LOCKS],
+    inline_len: u8,
+    overflow_locks: Vec<(usize, BlockCount)>,
     /// raw captured stack trace written on unwind with zero heap allocations
     /// (safe inside `SIGILL`), symbolized after `isolate_resume` returns.
     trace: MaybeUninit<crate::backtrace::CapturedTrace>,
     has_trace: bool,
+}
+
+impl Frame {
+    #[inline]
+    fn new(prev: *mut Frame) -> Self {
+        Self {
+            sp: 0,
+            prev,
+            message: None,
+            inline_locks: [0; INLINE_LOCKS],
+            inline_counts: [const { MaybeUninit::uninit() }; INLINE_LOCKS],
+            inline_len: 0,
+            overflow_locks: Vec::new(),
+            trace: MaybeUninit::uninit(),
+            has_trace: false,
+        }
+    }
+
+    #[inline]
+    fn has_locks(&self) -> bool {
+        self.inline_len != 0 || !self.overflow_locks.is_empty()
+    }
+
+    #[inline]
+    fn push_lock(&mut self, handle: usize, count: BlockCount) {
+        let len = self.inline_len as usize;
+        // Keep chronological oldest-first order: only append inline while
+        // `overflow_locks` is empty and inline capacity remains.
+        if self.overflow_locks.is_empty() && len < INLINE_LOCKS {
+            self.inline_locks[len] = handle;
+            self.inline_counts[len].write(count);
+            self.inline_len = (len + 1) as u8;
+        } else {
+            self.overflow_locks.push((handle, count));
+        }
+    }
+
+    #[inline]
+    fn pop_lock(&mut self, handle: usize) -> Option<BlockCount> {
+        if !self.overflow_locks.is_empty() {
+            if let Some(&(last_h, _)) = self.overflow_locks.last() {
+                if last_h == handle {
+                    return self.overflow_locks.pop().map(|(_, c)| c);
+                }
+            }
+            if let Some(i) = self.overflow_locks.iter().rposition(|&(h, _)| h == handle) {
+                return Some(self.overflow_locks.remove(i).1);
+            }
+        }
+        let len = self.inline_len as usize;
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        // Fast LIFO pop (the common case for scoped `locked mu:` blocks).
+        if self.inline_locks[last] == handle {
+            self.inline_len = last as u8;
+            // SAFETY: `inline_counts[last]` was initialized by `push_lock`.
+            return Some(unsafe { self.inline_counts[last].assume_init_read() });
+        }
+        for i in (0..last).rev() {
+            if self.inline_locks[i] == handle {
+                // SAFETY: `inline_counts[i..len]` are all initialized.
+                let count = unsafe { self.inline_counts[i].assume_init_read() };
+                for j in i..last {
+                    self.inline_locks[j] = self.inline_locks[j + 1];
+                    // SAFETY: shifting initialized `BlockCount` left into vacated slot.
+                    let moved = unsafe { self.inline_counts[j + 1].assume_init_read() };
+                    self.inline_counts[j].write(moved);
+                }
+                self.inline_len = last as u8;
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    /// Move all remaining locks (and their retained `BlockCount`s) oldest-first
+    /// into `target`.
+    fn transfer_locks_to(&mut self, target: &mut Frame) {
+        let len = self.inline_len as usize;
+        self.inline_len = 0;
+        for i in 0..len {
+            let handle = self.inline_locks[i];
+            // SAFETY: `inline_counts[0..len]` were initialized by `push_lock`.
+            let count = unsafe { self.inline_counts[i].assume_init_read() };
+            target.push_lock(handle, count);
+        }
+        for (handle, count) in self.overflow_locks.drain(..) {
+            target.push_lock(handle, count);
+        }
+    }
+
+    /// Release all retained `BlockCount`s without unlocking the mutexes (normal
+    /// return from the outermost catch frame while still holding locks).
+    fn release_locks(&mut self) {
+        let len = self.inline_len as usize;
+        self.inline_len = 0;
+        for i in 0..len {
+            // SAFETY: `inline_counts[0..len]` were initialized by `push_lock`.
+            unsafe { self.inline_counts[i].assume_init_drop() };
+        }
+        self.overflow_locks.clear();
+    }
+
+    /// Unlock every recorded mutex in reverse acquisition order and then drop
+    /// its retained `BlockCount`.
+    fn unlock_all_reverse(&mut self) {
+        while let Some((handle, count)) = self.overflow_locks.pop() {
+            // SAFETY: `count` holds a retained refcount keeping `PithMutex` alive.
+            unsafe {
+                crate::concurrency::mutex::unlock_raw(
+                    handle as *const crate::concurrency::mutex::PithMutex,
+                );
+            }
+            drop(count);
+        }
+        while self.inline_len > 0 {
+            let idx = (self.inline_len - 1) as usize;
+            self.inline_len = idx as u8;
+            let handle = self.inline_locks[idx];
+            // SAFETY: `inline_counts[idx]` was initialized by `push_lock`.
+            let count = unsafe { self.inline_counts[idx].assume_init_read() };
+            // SAFETY: `count` holds a retained refcount keeping `PithMutex` alive.
+            unsafe {
+                crate::concurrency::mutex::unlock_raw(
+                    handle as *const crate::concurrency::mutex::PithMutex,
+                );
+            }
+            drop(count);
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.release_locks();
+    }
 }
 
 thread_local! {
@@ -171,14 +319,7 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
     if func == 0 {
         return crate::runtime_core::pith_cstring_empty();
     }
-    let mut frame = Frame {
-        sp: 0,
-        prev: head(),
-        message: None,
-        locks: Vec::new(),
-        trace: MaybeUninit::uninit(),
-        has_trace: false,
-    };
+    let mut frame = Frame::new(head());
     // Restore the previous isolation frame head even if `run` unwinds via a
     // Rust panic, so neither `THREAD_FRAME` nor a recycled green task's
     // `TlsMap::isolation` can ever retain a dangling stack pointer.
@@ -203,17 +344,13 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
     let prev = unsafe { (*fp).prev };
     drop(head_guard);
     // SAFETY: `fp` is unlinked from the catch chain and uniquely owned by this stack frame.
-    let (locks, message, captured_trace) = unsafe {
+    let (message, captured_trace) = unsafe {
         let trace = if (*fp).has_trace {
             Some((*fp).trace.assume_init_read())
         } else {
             None
         };
-        (
-            std::mem::take(&mut (*fp).locks),
-            (*fp).message.take(),
-            trace,
-        )
+        ((*fp).message.take(), trace)
     };
     match message {
         None => {
@@ -221,24 +358,23 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
             // a call that returned holding a lock leaves it held, as any
             // function may. an enclosing frame takes the entries (and their
             // retained counts) over, so a failure further out still finds them.
-            if !prev.is_null() && !locks.is_empty() {
-                // SAFETY: `prev` is an enclosing catch frame still live on this same stack.
-                unsafe { (*prev).locks.extend(locks) };
-            } else {
-                for handle in locks {
-                    // SAFETY: Releases the count taken in `note_lock_slow`; the caller still owns the lock.
-                    unsafe { crate::concurrency::sync_handle::pith_sync_release(handle as i64) };
+            // SAFETY: `fp` is uniquely owned; `prev` (if non-null) is live on this stack.
+            unsafe {
+                if (*fp).has_locks() {
+                    if !prev.is_null() {
+                        (*fp).transfer_locks_to(&mut *prev);
+                    } else {
+                        (*fp).release_locks();
+                    }
                 }
             }
             crate::runtime_core::pith_cstring_empty()
         }
         Some(message) => {
-            for handle in locks.into_iter().rev() {
-                // SAFETY: Each recorded handle came from `note_lock` (and is kept alive by our retained count).
-                unsafe {
-                    crate::concurrency::mutex::pith_mutex_unlock(handle as *mut _);
-                    crate::concurrency::sync_handle::pith_sync_release(handle as i64);
-                }
+            // SAFETY: `fp` is uniquely owned by this stack frame; every recorded
+            // lock carries a retained `BlockCount` keeping it alive across unlock.
+            unsafe {
+                (*fp).unlock_all_reverse();
             }
             if let Some(trace) = captured_trace {
                 let formatted = crate::backtrace::format_trace(&trace);
@@ -394,53 +530,55 @@ extern "C" {
     fn __asan_handle_no_return();
 }
 
-#[cold]
 #[inline(never)]
-unsafe fn note_lock_slow(frame: *mut Frame, handle: usize) {
-    // SAFETY: Caller guarantees `frame` is the running task's live catch frame
-    // and `handle` is a live mutex handle.
+unsafe fn note_lock_slow(frame: *mut Frame, header: *const SyncHeader, handle: usize) {
+    let count = BlockCount::new(header);
+    count.take();
+    // SAFETY: Caller guarantees `frame` is the running task's live catch frame.
     unsafe {
-        crate::concurrency::sync_handle::pith_sync_retain(handle as i64);
-        (*frame).locks.push(handle);
+        (*frame).push_lock(handle, count);
     }
 }
 
-#[cold]
 #[inline(never)]
-unsafe fn note_unlock_slow(mut frame: *mut Frame, handle: usize) {
+unsafe fn note_unlock_slow(mut frame: *mut Frame, handle: usize) -> Option<BlockCount> {
     while !frame.is_null() {
         // SAFETY: frames on the chain are live, as in `fail`.
-        let locks = unsafe { &mut (*frame).locks };
-        if let Some(i) = locks.iter().rposition(|&h| h == handle) {
-            locks.remove(i);
-            // SAFETY: Releases the matching count taken in `note_lock_slow`.
-            unsafe { crate::concurrency::sync_handle::pith_sync_release(handle as i64) };
-            return;
+        if let Some(count) = unsafe { (*frame).pop_lock(handle) } {
+            return Some(count);
         }
         // SAFETY: frames on the chain are live, as in `fail`.
         frame = unsafe { (*frame).prev };
     }
+    None
 }
 
 /// A mutex the running task just locked. Inside an isolated call it is
 /// recorded, so a failure can unlock it.
+///
+/// # Safety
+/// `header` must point to the live `SyncHeader` of the already-validated mutex
+/// at `handle`, kept alive for this call.
 #[inline(always)]
-pub(crate) fn note_lock(handle: usize) {
+pub(crate) unsafe fn note_lock(header: *const SyncHeader, handle: usize) {
     let frame = head();
     if !frame.is_null() {
-        // SAFETY: the running task's own frame.
-        unsafe { note_lock_slow(frame, handle) };
+        // SAFETY: the running task's own frame; caller guarantees `header` is live.
+        unsafe { note_lock_slow(frame, header, handle) };
     }
 }
 
 /// A mutex the running task just unlocked: forget the newest record of it on
-/// the chain, if any.
+/// the chain, if any, returning its retained `BlockCount` so the caller can
+/// keep the mutex alive across the unlock store before releasing the count.
 #[inline(always)]
-pub(crate) fn note_unlock(handle: usize) {
+pub(crate) fn note_unlock(handle: usize) -> Option<BlockCount> {
     let frame = head();
     if !frame.is_null() {
         // SAFETY: frames on the chain are live, as in `fail`.
-        unsafe { note_unlock_slow(frame, handle) };
+        unsafe { note_unlock_slow(frame, handle) }
+    } else {
+        None
     }
 }
 
@@ -575,14 +713,7 @@ mod tests {
     extern "C" fn nested(_closure: i64) -> i64 {
         let fp = head();
         assert!(!fp.is_null());
-        let mut inner = Frame {
-            sp: 0,
-            prev: fp,
-            message: None,
-            locks: Vec::new(),
-            trace: MaybeUninit::uninit(),
-            has_trace: false,
-        };
+        let mut inner = Frame::new(fp);
         let ip: *mut Frame = &mut inner;
         set_head(ip);
         unsafe { run(ip, fails as *const () as usize as i64, 0) };
@@ -592,20 +723,19 @@ mod tests {
     }
 
     fn call(func: extern "C" fn(i64) -> i64) -> Option<String> {
-        let mut frame = Frame {
-            sp: 0,
-            prev: head(),
-            message: None,
-            locks: Vec::new(),
-            trace: MaybeUninit::uninit(),
-            has_trace: false,
-        };
+        let mut frame = Frame::new(head());
         let fp: *mut Frame = &mut frame;
         set_head(fp);
         unsafe { run(fp, func as usize as i64, 0) };
         let prev = unsafe { (*fp).prev };
         set_head(prev);
-        unsafe { (*fp).message.take() }.map(Cow::into_owned)
+        let msg = unsafe { (*fp).message.take() }.map(Cow::into_owned);
+        if msg.is_some() {
+            unsafe { (*fp).unlock_all_reverse() };
+        } else if !prev.is_null() && unsafe { (*fp).has_locks() } {
+            unsafe { (*fp).transfer_locks_to(&mut *prev) };
+        }
+        msg
     }
 
     #[test]
@@ -634,5 +764,96 @@ mod tests {
         }
         let expected: u64 = (0..1000u64).map(|i| i.wrapping_mul(31) + (i ^ 0x55)).sum();
         assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn inline_and_overflow_locks_track_refs_and_unlock_on_unwind() {
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::concurrency::sync_handle::pith_sync_release;
+
+        let mutexes: Vec<_> = (0..6).map(|_| pith_mutex_new()).collect();
+        let mut frame = Frame::new(head());
+        let fp: *mut Frame = &mut frame;
+        set_head(fp);
+
+        // Lock 4 inline mutexes — overflow Vec must stay unallocated.
+        for &m in &mutexes[..4] {
+            unsafe { pith_mutex_lock(m) };
+            assert_eq!(unsafe { (*(m as *const SyncHeader)).refs_for_tests() }, 2);
+        }
+        assert_eq!(unsafe { (*fp).inline_len }, 4);
+        assert_eq!(unsafe { (*fp).overflow_locks.capacity() }, 0);
+
+        // Fast LIFO unlock on #3 and out-of-order unlock on #1.
+        unsafe {
+            pith_mutex_unlock(mutexes[3]);
+            pith_mutex_unlock(mutexes[1]);
+        }
+        assert_eq!(unsafe { (*fp).inline_len }, 2);
+        assert_eq!(unsafe { (*(mutexes[3] as *const SyncHeader)).refs_for_tests() }, 1);
+        assert_eq!(unsafe { (*(mutexes[1] as *const SyncHeader)).refs_for_tests() }, 1);
+
+        // Re-lock #1, #3, #4, #5 to spill into overflow_locks (6 held total).
+        for &idx in &[1, 3, 4, 5] {
+            unsafe { pith_mutex_lock(mutexes[idx]) };
+        }
+        assert_eq!(unsafe { (*fp).inline_len }, 4);
+        assert_eq!(unsafe { (*fp).overflow_locks.len() }, 2);
+
+        // Drop the last language-level owner of mutexes[5] before unwind so
+        // Frame's retained BlockCount is the sole count keeping it alive across unlock.
+        unsafe { pith_sync_release(mutexes[5] as i64) };
+
+        // Simulate unwind: unlock_all_reverse unlocks all 6 and releases counts.
+        set_head(std::ptr::null_mut());
+        unsafe { (*fp).unlock_all_reverse() };
+        assert!(!unsafe { (*fp).has_locks() });
+
+        // Every remaining mutex is unlocked (can be locked again) and has refcount 1.
+        for &m in &mutexes[..5] {
+            assert_eq!(unsafe { (*(m as *const SyncHeader)).refs_for_tests() }, 1);
+            unsafe {
+                pith_mutex_lock(m);
+                pith_mutex_unlock(m);
+                pith_sync_release(m as i64);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_frame_transfers_inline_and_overflow_locks_to_outer() {
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::concurrency::sync_handle::pith_sync_release;
+
+        let mutexes: Vec<_> = (0..5).map(|_| pith_mutex_new()).collect();
+        let mut outer = Frame::new(head());
+        let op: *mut Frame = &mut outer;
+        set_head(op);
+        unsafe { pith_mutex_lock(mutexes[0]) };
+
+        let mut inner = Frame::new(op);
+        let ip: *mut Frame = &mut inner;
+        set_head(ip);
+        for &m in &mutexes[1..5] {
+            unsafe { pith_mutex_lock(m) };
+        }
+        // Normal return from inner: transfer its 4 locks to outer (which already holds 1).
+        set_head(op);
+        unsafe { (*ip).transfer_locks_to(&mut *op) };
+        assert!(!unsafe { (*ip).has_locks() });
+        assert_eq!(unsafe { (*op).inline_len }, 4);
+        assert_eq!(unsafe { (*op).overflow_locks.len() }, 1);
+
+        // Outer unwinds and unlocks all 5.
+        set_head(std::ptr::null_mut());
+        unsafe { (*op).unlock_all_reverse() };
+        for &m in &mutexes {
+            assert_eq!(unsafe { (*(m as *const SyncHeader)).refs_for_tests() }, 1);
+            unsafe {
+                pith_mutex_lock(m);
+                pith_mutex_unlock(m);
+                pith_sync_release(m as i64);
+            }
+        }
     }
 }

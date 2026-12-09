@@ -209,6 +209,44 @@ pub extern "C" fn pith_byte_buffer_with_capacity(capacity: i64) -> i64 {
     ptr as i64
 }
 
+/// Append `bytes` to `buffer`, copying directly into spare capacity on the fast
+/// path and outlining growth to `append_bytes_to_buf_grow`.
+#[inline(always)]
+fn append_slice_to_buf(buffer: &mut PithByteBuffer, bytes: &[u8]) {
+    let n = bytes.len();
+    if let Some(new_len) = buffer.data_len.checked_add(n) {
+        if new_len <= buffer.data_cap {
+            if n > 0 {
+                // SAFETY: `n > 0` and `new_len <= data_cap` imply `data_ptr` points to a
+                // live backing allocation with at least `n` writable spare bytes starting at
+                // `data_len`; `buffer` is exclusively borrowed, so `bytes` cannot overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        buffer.data_ptr.add(buffer.data_len),
+                        n,
+                    );
+                }
+                buffer.data_len = new_len;
+            }
+            return;
+        }
+    }
+    append_bytes_to_buf_grow(buffer, bytes);
+}
+
+#[cold]
+#[inline(never)]
+fn append_bytes_to_buf_grow(buffer: &mut PithByteBuffer, bytes: &[u8]) {
+    buffer.with_vec(|v| v.extend_from_slice(bytes));
+}
+
+#[cold]
+#[inline(never)]
+fn byte_buffer_write_byte_grow(buffer: &mut PithByteBuffer, byte: u8) {
+    buffer.with_vec(|v| v.push(byte));
+}
+
 /// append `bytes` to `buffer`, returning the count appended (`0` for an empty
 /// slice, which is a success).
 #[inline(always)]
@@ -217,7 +255,7 @@ fn append_bytes_to_buf(buffer: &mut PithByteBuffer, bytes: &[u8]) -> ResultPair 
         PERF_BYTE_BUFFER_WRITES += 1,
         PERF_BYTE_BUFFER_WRITE_BYTES += bytes.len(),
     );
-    buffer.with_vec(|v| v.extend_from_slice(bytes));
+    append_slice_to_buf(buffer, bytes);
     crate::ffi_util::result_ok(bytes.len() as i64)
 }
 
@@ -275,7 +313,13 @@ fn byte_buffer_write_byte_impl(buffer: &mut PithByteBuffer, value: i64) -> i64 {
         return 0;
     }
     crate::perf_stats!(PERF_BYTE_BUFFER_WRITES += 1, PERF_BYTE_BUFFER_WRITE_BYTES += 1);
-    buffer.with_vec(|v| v.push(value as u8));
+    if buffer.data_len < buffer.data_cap {
+        // SAFETY: `data_len < data_cap`, so `data_ptr + data_len` is writable spare capacity.
+        unsafe { *buffer.data_ptr.add(buffer.data_len) = value as u8 };
+        buffer.data_len += 1;
+        return 1;
+    }
+    byte_buffer_write_byte_grow(buffer, value as u8);
     1
 }
 
@@ -340,7 +384,7 @@ fn byte_buffer_write_range_impl(
         return 0;
     }
     crate::perf_stats!(PERF_BYTE_BUFFER_WRITES += 1, PERF_BYTE_BUFFER_WRITE_BYTES += len);
-    buffer.with_vec(|v| v.extend_from_slice(&data[start..end]));
+    append_slice_to_buf(buffer, &data[start..end]);
     1
 }
 

@@ -290,3 +290,57 @@ fn byte_buffer_copy_within_rejects_overflow_without_panicking() {
         pith_byte_buffer_free(buf);
     }
 }
+
+#[test]
+fn byte_buffer_fast_path_fills_exact_capacity_and_grows_cleanly() {
+    unsafe {
+        let buf = pith_byte_buffer_with_capacity(8);
+        let src = pith_bytes_from_vec(b"0123456789".to_vec());
+        // Empty write on empty buffer & exact-capacity fill without reallocating.
+        let allocs_within_cap = crate::collections::alloc_probe::allocations_during(|| {
+            assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"".as_ptr())), Ok(0));
+            assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"abcd".as_ptr())), Ok(4));
+            assert_eq!(pith_byte_buffer_write_byte(buf, b'e' as i64), 1);
+            assert_eq!(pith_byte_buffer_write_range(buf, src, 5, 3), 1);
+        });
+        assert_eq!(allocs_within_cap, 0);
+        assert_eq!(pith_byte_buffer_len(buf), 8);
+        // Crossing capacity triggers the cold growth path cleanly.
+        assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"XYZ".as_ptr())), Ok(3));
+        assert_eq!(pith_byte_buffer_write_byte(buf, b'!' as i64), 1);
+        let out = pith_byte_buffer_take_bytes(buf);
+        assert_eq!(with_bytes(out, <[u8]>::to_vec), Some(b"abcde567XYZ!".to_vec()));
+        pith_bytes_release(out);
+        pith_bytes_release(src);
+        pith_byte_buffer_free(buf);
+    }
+}
+
+#[test]
+fn bytes_retain_release_and_cached_slice_view_work_on_empty_and_nonempty() {
+    unsafe {
+        let empty = pith_bytes_from_slice(&[]);
+        assert_eq!(with_bytes(empty, |s| s.len()), Some(0));
+        pith_bytes_retain(empty);
+        assert_eq!(rc_of(empty), 2);
+        pith_bytes_release(empty);
+        assert_eq!(rc_of(empty), 1);
+        pith_bytes_release(empty);
+
+        let data = pith_bytes_from_slice(b"hello world");
+        assert_eq!(with_bytes(data, <[u8]>::to_vec), Some(b"hello world".to_vec()));
+        pith_bytes_retain(data);
+        pith_bytes_retain(data);
+        assert_eq!(rc_of(data), 3);
+        pith_bytes_release(data);
+        pith_bytes_release(data);
+        assert_eq!(rc_of(data), 1);
+        assert_eq!(with_bytes(data, <[u8]>::to_vec), Some(b"hello world".to_vec()));
+        pith_bytes_release(data);
+        // Invalid/garbage handles remain safe no-ops on the unhooked RC path.
+        pith_bytes_retain(0);
+        pith_bytes_retain(12345);
+        pith_bytes_release(0);
+        pith_bytes_release(12345);
+    }
+}

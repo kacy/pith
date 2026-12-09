@@ -1,27 +1,40 @@
 //! Map reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
-use super::{map_magic_ok_for, with_map_mut_handle, with_map_ref_handle, MapImpl, PithMap};
+use super::{map_magic_ok_for, with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
 use crate::collections::list::{release_element, ListTypeTag};
+use hashbrown::HashMap;
+
+/// Detached backing storage taken out of a `MapImpl` in O(1) so callers can
+/// drop `&mut MapImpl` (and free the shell on final release) before cascading
+/// child-value releases, without allocating a temporary `Vec<i64>`.
+pub(super) enum DetachedValues {
+    Empty,
+    Int8(HashMap<i64, i64>),
+    General(HashMap<MapKey, MapVal>),
+}
 
 impl MapImpl {
-    /// Detach and clear every stored entry, returning `(val_tag, raw_handles)`
+    /// Detach and clear every stored entry, returning `(val_tag, detached)`
     /// so callers drop `&mut MapImpl` (and, on final release, scrub magic and
     /// free the shell) BEFORE releasing any child values. Primitive maps clear
-    /// with zero allocation.
+    /// with zero allocation, and heap-valued maps detach their table in O(1).
     #[must_use]
-    pub(super) fn take_values_for_release(&mut self) -> (ListTypeTag, Vec<i64>) {
+    pub(super) fn take_values_for_release(&mut self) -> (ListTypeTag, DetachedValues) {
         if !self.val_is_heap() {
             self.clear();
-            return (ListTypeTag::Primitive, Vec::new());
+            return (ListTypeTag::Primitive, DetachedValues::Empty);
         }
         let tag = self.val_tag;
         if let Some(fast) = &mut self.int_values8 {
-            let vals: Vec<i64> = fast.drain().map(|(_, v)| v).collect();
-            return (tag, vals);
+            if fast.is_empty() {
+                return (ListTypeTag::Primitive, DetachedValues::Empty);
+            }
+            return (tag, DetachedValues::Int8(std::mem::take(fast)));
         }
-        let data = std::mem::take(&mut self.data);
-        let vals: Vec<i64> = data.into_values().filter_map(|v| v.word()).collect();
-        (tag, vals)
+        if self.data.is_empty() {
+            return (ListTypeTag::Primitive, DetachedValues::Empty);
+        }
+        (tag, DetachedValues::General(std::mem::take(&mut self.data)))
     }
 }
 
@@ -29,13 +42,26 @@ impl MapImpl {
 ///
 /// # Safety
 /// Every handle in `vals` must hold one count of kind `tag`.
-pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: Vec<i64>) {
+pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: DetachedValues) {
     if tag == ListTypeTag::Primitive {
         return;
     }
-    for raw in vals {
-        // SAFETY: Map owned one count per detached heap value.
-        unsafe { release_element(tag, raw) };
+    match vals {
+        DetachedValues::Empty => {}
+        DetachedValues::Int8(map) => {
+            for raw in map.into_values() {
+                // SAFETY: Map owned one count per detached heap value.
+                unsafe { release_element(tag, raw) };
+            }
+        }
+        DetachedValues::General(map) => {
+            for val in map.into_values() {
+                if let Some(raw) = val.word() {
+                    // SAFETY: Map owned one count per detached heap value.
+                    unsafe { release_element(tag, raw) };
+                }
+            }
+        }
     }
 }
 /// Release map and free memory

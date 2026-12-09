@@ -33,6 +33,24 @@ pub(crate) fn after_yield(word: u64) -> (u64, Requeue) {
     }
 }
 
+/// Take all initialized TLS entries from `tls` if any exist, skipping the
+/// `take_values()` vector/iterator work when the task never touched any
+/// `threadlocal` global while still resetting `isolation` and `last_backtrace`
+/// so block reuse always starts clean.
+#[inline(always)]
+fn take_tls_if_nonempty(tls: &mut TlsMap) -> Vec<(i64, u8)> {
+    if !tls.is_empty() {
+        return tls.take_values();
+    }
+    if tls.isolation != 0 {
+        tls.isolation = 0;
+    }
+    if !tls.last_backtrace.is_empty() {
+        tls.last_backtrace.clear();
+    }
+    Vec::new()
+}
+
 /// release the task's owned closure and drain its per-task `TlsMap` while still
 /// running on the task's own coroutine stack (`current_task() == Some(id)`,
 /// `ACTIVE_TLS` pointing at `block.tls`, `worker.running_task != 0`).
@@ -67,17 +85,17 @@ pub(super) fn teardown_task_in_coroutine(id: TaskId) {
     // across a destructor (which may touch TLS re-entrantly or migrate workers).
     for _ in 0..crate::runtime_core::MAX_TLS_TEARDOWN_PASSES {
         // SAFETY: Exclusive access to `block.tls` while this task runs; borrow
-        // ends immediately after `take_values()`.
-        let values = unsafe { (*block.tls.get()).take_values() };
+        // ends immediately after `take_tls_if_nonempty()`.
+        let values = unsafe { take_tls_if_nonempty(&mut *block.tls.get()) };
         if values.is_empty() {
-            break;
+            return;
         }
         crate::runtime_core::release_finished_tls(values);
     }
     // Clear any residual slots after the bounded cap so block reuse always sees
     // an empty `TlsMap` even if a pathological `Drop` kept re-populating it.
     // SAFETY: Exclusive access to `block.tls`.
-    let _ = unsafe { (*block.tls.get()).take_values() };
+    let _ = unsafe { take_tls_if_nonempty(&mut *block.tls.get()) };
 }
 
 /// record a task's completion and unblock everyone awaiting it.
@@ -104,8 +122,12 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
     // SAFETY: this worker still holds the claim it took to resume the task.
     // nothing else touches these cells until the task is retired below or by
     // its awaiter, which waits for `done`.
-    let (closure, tls_values) =
-        unsafe { (std::mem::take(&mut *block.closure.get()), (*block.tls.get()).take_values()) };
+    let (closure, tls_values) = unsafe {
+        (
+            std::mem::take(&mut *block.closure.get()),
+            take_tls_if_nonempty(&mut *block.tls.get()),
+        )
+    };
     if closure != 0 {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: Task owned one reference to `closure` transferred by `spawn`.

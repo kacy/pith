@@ -14,13 +14,57 @@ use super::*;
 pub(super) const PARK_TIMEOUT_MIN: Duration = Duration::from_millis(1);
 pub(super) const PARK_TIMEOUT_MAX: Duration = Duration::from_millis(32);
 
-/// what a worker keeps for itself: free coroutine stacks and free task ids.
-/// only the worker's own thread touches it (see `with_own_cache`), so it
-/// needs no lock.
+/// what a worker keeps for itself: free coroutine stacks, free task ids, and
+/// its lock-free single-slot wake-affinity task (`runnext`). only the worker's
+/// own thread touches it (see `with_own_cache` / `with_worker_cache`), so it
+/// needs no lock and no atomics.
 #[derive(Default)]
 pub(super) struct WorkerCache {
     pub(super) stacks: Vec<corosensei::stack::DefaultStack>,
     pub(super) ids: Vec<TaskId>,
+    /// single-slot same-worker wake-affinity task, run before the shared
+    /// `pinned` fifo while `affinity_streak < MAX_AFFINITY_STREAK`.
+    pub(super) runnext: Option<TaskId>,
+    /// consecutive `pop_pinned` calls served from `runnext`, reset whenever
+    /// the shared fifo gets a turn or `runnext` is empty.
+    pub(super) affinity_streak: u8,
+}
+
+impl WorkerCache {
+    /// place `id` in this worker's lock-free `runnext` slot, returning any
+    /// previous occupant to displace to the back of the shared `pinned` fifo.
+    #[inline(always)]
+    pub(super) fn push_runnext(&mut self, id: TaskId) -> Option<TaskId> {
+        self.runnext.replace(id)
+    }
+
+    /// attempt to pop from `runnext` respecting `MAX_AFFINITY_STREAK`.
+    ///
+    /// - `Ok(Some(id))`: run `id` immediately with zero locks (and zero
+    ///   atomics while `affinity_streak < MAX_AFFINITY_STREAK`).
+    /// - `Ok(None)`: `runnext` is empty; caller should check the shared fifo.
+    /// - `Err(())`: hit `MAX_AFFINITY_STREAK` while `fifo_has_work()` reported
+    ///   a waiting task; caller should pop from the shared fifo first, falling
+    ///   back to `cache.runnext.take()` if a thief emptied the fifo in the meantime.
+    #[inline(always)]
+    pub(super) fn try_pop_runnext(
+        &mut self,
+        fifo_has_work: impl FnOnce() -> bool,
+    ) -> Result<Option<TaskId>, ()> {
+        if self.runnext.is_some() {
+            if self.affinity_streak < MAX_AFFINITY_STREAK {
+                self.affinity_streak += 1;
+                return Ok(self.runnext.take());
+            }
+            self.affinity_streak = 0;
+            if !fifo_has_work() {
+                return Ok(self.runnext.take());
+            }
+            return Err(());
+        }
+        self.affinity_streak = 0;
+        Ok(None)
+    }
 }
 
 /// a value that only one thread ever touches. `Sync` so it can sit in the
@@ -28,7 +72,7 @@ pub(super) struct WorkerCache {
 #[derive(Default)]
 pub(super) struct OwnerOnly<T>(pub(super) UnsafeCell<T>);
 
-// SAFETY: see `with_own_cache`, the only place the cell is reached.
+// SAFETY: see `with_own_cache` / `with_worker_cache`, the only places the cell is reached.
 unsafe impl<T: Send> Sync for OwnerOnly<T> {}
 
 /// run `f` on the calling worker thread's own cache, or return `None` on any
@@ -44,6 +88,22 @@ pub(super) fn with_own_cache<R>(f: impl FnOnce(&mut WorkerCache) -> R) -> Option
     Some(f(cache))
 }
 
+/// run `f` on worker `owner`'s cache if and only if the calling thread IS
+/// worker `owner` (`cache_owner() == Some(owner)`), else return `None`.
+#[inline]
+pub(super) fn with_worker_cache<R>(
+    owner: usize,
+    f: impl FnOnce(&mut WorkerCache) -> R,
+) -> Option<R> {
+    if cache_owner() != Some(owner) {
+        return None;
+    }
+    // SAFETY: `cache_owner() == Some(owner)` guarantees this thread is worker
+    // `owner`'s own OS thread, and `f` does not re-enter.
+    let cache = unsafe { &mut *scheduler().workers[owner].cache.0.get() };
+    Some(f(cache))
+}
+
 /// one worker's run queues, its park spot, and what the monitor reads about
 /// it. workers are created once and live for the process.
 ///
@@ -55,20 +115,15 @@ pub(super) struct Worker {
     /// fresh, never-resumed tasks. stealable by peers because a fresh coroutine
     /// carries no live stack (see the placement note in the module doc).
     pub(super) local: StealQueue,
-    /// woken started tasks owned by this worker. this worker drains it; a peer
-    /// takes from the fifo only once this worker has been stuck in one task for
-    /// a while (`steal_pinned`), and then becomes the task's owner.
-    /// `next` is the single task a same-worker wake asks to run first: the other
-    /// half of a handoff, still cache-hot. two things keep that preference from
-    /// starving the fifo behind it: the slot holds exactly ONE task, so a second
-    /// same-worker wake displaces the first to the BACK of the fifo instead of
-    /// stacking, and `pop` gives the fifo a turn after a bounded run of slot
-    /// hits, which is what actually bounds a ping-ponging pair (it empties the
-    /// slot before refilling it, so displacement alone never fires for it). one
-    /// mutex covers both so the displace-and-push is a single atomic step.
+    /// woken started tasks owned by this worker that were queued via cross-worker
+    /// wakes, displaced same-worker wakes, or non-worker threads. this worker
+    /// drains it (giving it a turn after `MAX_AFFINITY_STREAK` hits on the
+    /// lock-free `WorkerCache::runnext` slot); a peer takes from the fifo only
+    /// once this worker has been stuck in one task for a while (`steal_pinned`),
+    /// and then becomes the task's owner.
     pub(super) pinned: Mutex<PinnedQueue>,
-    /// total tasks in `pinned` (`next` + `queue.len()`), mirrored so `find_work`
-    /// and `has_any_work` skip locking `pinned` when it is empty.
+    /// length of `pinned`'s shared fifo, mirrored with `SeqCst` on enqueue so
+    /// `find_work` and `has_any_work` skip locking `pinned` when it is empty.
     pub(super) pinned_total: AtomicUsize,
     /// the length of `pinned`'s fifo, mirrored so an idle peer can pass over a
     /// worker with nothing to steal without taking its lock.
@@ -194,19 +249,10 @@ pub(super) fn find_work(
     }
 
     // pinned first: these are woken tasks this worker must resume itself.
-    let worker = &sched.workers[index];
-    if worker.pinned_total.load(AtomicOrdering::Acquire) != 0 {
-        let mut pinned = crate::sync::lock(&worker.pinned);
-        let popped = pinned.pop();
-        worker
-            .pinned_total
-            .store(pinned.total_len(), AtomicOrdering::Release);
-        worker
-            .pinned_fifo
-            .store(pinned.queue.len(), AtomicOrdering::Relaxed);
-        if let Some(id) = popped {
-            return Some(id);
-        }
+    // check the owner-private lock-free `runnext` slot first, then the shared
+    // `pinned` fifo (respecting `MAX_AFFINITY_STREAK`).
+    if let Some(id) = pop_pinned(index) {
+        return Some(id);
     }
 
     if let Some(id) = pop_fresh(index) {
@@ -247,6 +293,46 @@ pub(super) fn find_work(
     // this is what lets the other tasks on this worker make progress before the
     // hog runs again.
     pop_deferred(index)
+}
+
+/// take a woken task owned by worker `index`: its lock-free owner-private
+/// `runnext` slot first (bounded by `MAX_AFFINITY_STREAK` when the shared
+/// `pinned` fifo has waiters), then its shared `pinned` fifo.
+pub(super) fn pop_pinned(index: usize) -> Option<TaskId> {
+    let worker = &scheduler().workers[index];
+    let mut deferred_runnext = false;
+
+    if let Some(res) = with_worker_cache(index, |cache| {
+        cache.try_pop_runnext(|| worker.pinned_total.load(AtomicOrdering::Acquire) != 0)
+    }) {
+        match res {
+            Ok(Some(id)) => return Some(id),
+            Ok(None) => {}
+            Err(()) => deferred_runnext = true,
+        }
+    }
+
+    if let Some(id) = pop_pinned_fifo(worker) {
+        return Some(id);
+    }
+
+    if deferred_runnext {
+        return with_worker_cache(index, |cache| cache.runnext.take()).flatten();
+    }
+    None
+}
+
+/// pop the oldest woken task off `worker`'s shared `pinned` fifo.
+fn pop_pinned_fifo(worker: &Worker) -> Option<TaskId> {
+    if worker.pinned_total.load(AtomicOrdering::Acquire) == 0 {
+        return None;
+    }
+    let mut pinned = crate::sync::lock(&worker.pinned);
+    let popped = pinned.pop();
+    let len = pinned.total_len();
+    worker.pinned_total.store(len, AtomicOrdering::Release);
+    worker.pinned_fifo.store(len, AtomicOrdering::Relaxed);
+    popped
 }
 
 /// take a task that has never run: from this worker's local queue, then the
@@ -459,29 +545,51 @@ pub(super) const PARK_SPIN: Duration = Duration::from_micros(10);
 pub(super) const POLL_EVERY: u32 = 61;
 
 /// look for work for up to `PARK_SPIN` before parking. probes are spaced by a
-/// short pause burst rather than run back-to-back: `has_any_work` takes the
-/// queue locks, and hammering them would slow down the very peer this worker is
-/// waiting on.
+/// short pause burst and use relaxed atomic loads (`has_any_work_hint`) so
+/// spinning neither pays `SeqCst` barriers nor hammers queue locks on the peer
+/// this worker is waiting on; `Instant::now()` is sampled every 256 pauses (4
+/// probe rounds) instead of every 64.
 pub(super) fn spin_for_work(index: usize) -> bool {
     let deadline = Instant::now() + PARK_SPIN;
+    let mut rounds: u32 = 0;
     loop {
         for _ in 0..64 {
             std::hint::spin_loop();
         }
-        if has_any_work(index) {
+        if has_any_work_hint(index) {
             return true;
         }
-        if Instant::now() >= deadline {
+        rounds = rounds.wrapping_add(1);
+        if rounds & 3 == 0 && Instant::now() >= deadline {
             return false;
         }
     }
 }
 
-/// is there any work *this* worker could actually take? used only to avoid
-/// parking on a false-empty; the authoritative pop is still `find_work`, and it
-/// must consider the same sources: this worker's own pinned and deferred
-/// queues, its own local queue, the injector, and any peer's *local*
-/// (stealable) queue.
+/// relaxed work-availability hint for `spin_for_work`. correctness of parking
+/// does not depend on this; `park()` runs the authoritative `SeqCst` Dekker
+/// check via `has_any_work`.
+pub(super) fn has_any_work_hint(index: usize) -> bool {
+    if with_worker_cache(index, |cache| cache.runnext.is_some()).unwrap_or(false) {
+        return true;
+    }
+    let sched = scheduler();
+    let worker = &sched.workers[index];
+    if worker.pinned_total.load(AtomicOrdering::Relaxed) != 0 {
+        return true;
+    }
+    if any_stealable_relaxed() {
+        return true;
+    }
+    worker.deferred_len.load(AtomicOrdering::Relaxed) != 0
+}
+
+/// is there any work *this* worker could actually take? used in `park()`'s
+/// `SeqCst` Dekker handshake to avoid parking on a false-empty; the
+/// authoritative pop is still `find_work`, and it must consider the same
+/// sources: this worker's own lock-free `runnext` slot, its shared `pinned`
+/// and `deferred` queues, its own local queue, the injector, and any peer's
+/// *local* (stealable) queue.
 ///
 /// it must NOT count a *peer's pinned* queue. `find_work` can steal from one,
 /// but only from a peer stuck in one long task; counting the queue here kept
@@ -490,6 +598,9 @@ pub(super) fn spin_for_work(index: usize) -> bool {
 /// wall time. an idle worker still looks at peers' pinned queues on each
 /// pass through `find_work` before it parks.
 pub(super) fn has_any_work(index: usize) -> bool {
+    if with_worker_cache(index, |cache| cache.runnext.is_some()).unwrap_or(false) {
+        return true;
+    }
     let sched = scheduler();
     let worker = &sched.workers[index];
     // own pinned first: the woken work this worker must resume itself.
@@ -534,7 +645,9 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
     let mut last_turn = WaitingTurn::Fresh;
     let mut watch = PinWatch::new();
     loop {
-        if worker.search_token.swap(false, AtomicOrdering::SeqCst) {
+        if worker.search_token.load(AtomicOrdering::Acquire)
+            && worker.search_token.swap(false, AtomicOrdering::SeqCst)
+        {
             if searching {
                 // already counted: the slot the waker took is one too many.
                 scheduler().searching.fetch_sub(1, AtomicOrdering::SeqCst);
@@ -621,6 +734,232 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
                     idle_timeout = PARK_TIMEOUT_MIN;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod loom_tests {
+    #[cfg(loom)]
+    mod model {
+        use super::super::MAX_AFFINITY_STREAK;
+        use loom::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+        use loom::sync::{Arc, Condvar, Mutex};
+        use loom::thread;
+        use std::collections::VecDeque;
+
+        struct ModelWorker {
+            pinned: Mutex<VecDeque<usize>>,
+            pinned_total: AtomicUsize,
+            parked: AtomicBool,
+            parked_workers: AtomicUsize,
+            searching: AtomicUsize,
+            search_token: AtomicBool,
+            /// Models netpoll's sticky notify flag (eventfd/fallback): a notify
+            /// arriving before `idle_wait` consumes it immediately.
+            notify_lock: Mutex<bool>,
+            notify_cv: Condvar,
+        }
+
+        impl ModelWorker {
+            fn new() -> Self {
+                Self {
+                    pinned: Mutex::new(VecDeque::new()),
+                    pinned_total: AtomicUsize::new(0),
+                    parked: AtomicBool::new(false),
+                    parked_workers: AtomicUsize::new(0),
+                    searching: AtomicUsize::new(0),
+                    search_token: AtomicBool::new(false),
+                    notify_lock: Mutex::new(false),
+                    notify_cv: Condvar::new(),
+                }
+            }
+
+            fn notify(&self) {
+                let mut flag = self.notify_lock.lock().unwrap();
+                *flag = true;
+                self.notify_cv.notify_one();
+            }
+
+            fn idle_wait(&self) {
+                let mut flag = self.notify_lock.lock().unwrap();
+                while !*flag {
+                    flag = self.notify_cv.wait(flag).unwrap();
+                }
+                *flag = false;
+            }
+
+            fn wake_worker(&self) {
+                // Note: loom 0.7 only enforces the C11 SeqCst total order across
+                // distinct atomics via `fence(SeqCst)` (tokio-rs/loom#181); the
+                // production code uses paired `SeqCst` stores/loads on `parked`
+                // and `pinned_total`.
+                fence(Ordering::SeqCst);
+                if !self.parked.load(Ordering::SeqCst) {
+                    return;
+                }
+                self.notify();
+            }
+
+            /// Cross-worker `enqueue_woken`: pushes to shared `pinned` FIFO with
+            /// `SeqCst` length publication, then `wake_worker`.
+            fn cross_enqueue(&self, id: usize) {
+                {
+                    let mut q = self.pinned.lock().unwrap();
+                    q.push_back(id);
+                    self.pinned_total.store(q.len(), Ordering::SeqCst);
+                }
+                self.wake_worker();
+            }
+
+            fn pop_fifo(&self) -> Option<usize> {
+                if self.pinned_total.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+                let mut q = self.pinned.lock().unwrap();
+                let id = q.pop_front();
+                self.pinned_total.store(q.len(), Ordering::Release);
+                id
+            }
+
+            /// Models `park()`'s Dekker check with owner-private `runnext` + shared
+            /// `pinned_total` (`SeqCst`).
+            fn park_if_empty(&self, runnext: &Option<usize>) {
+                self.parked.store(true, Ordering::SeqCst);
+                self.parked_workers.fetch_add(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                if runnext.is_some() || self.pinned_total.load(Ordering::SeqCst) != 0 {
+                    self.parked_workers.fetch_sub(1, Ordering::SeqCst);
+                    self.parked.store(false, Ordering::SeqCst);
+                    return;
+                }
+                self.idle_wait();
+                self.parked_workers.fetch_sub(1, Ordering::SeqCst);
+                self.parked.store(false, Ordering::SeqCst);
+            }
+
+            /// Models `wake_searcher()` targeting this single worker.
+            fn wake_searcher(&self) {
+                fence(Ordering::SeqCst);
+                if self.parked_workers.load(Ordering::SeqCst) == 0
+                    || self.searching.load(Ordering::SeqCst) != 0
+                {
+                    return;
+                }
+                if self
+                    .searching
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                if !self.parked.load(Ordering::SeqCst) {
+                    self.searching.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                if self.search_token.swap(true, Ordering::SeqCst) {
+                    self.searching.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                self.wake_worker();
+            }
+        }
+
+        #[test]
+        fn loom_worker_runnext_and_cross_pinned_dekker_no_lost_wake() {
+            loom::model(|| {
+                let w = Arc::new(ModelWorker::new());
+                let w_peer = Arc::clone(&w);
+                let peer = thread::spawn(move || {
+                    w_peer.cross_enqueue(2);
+                });
+
+                // Owner worker has a self-woken task in private `runnext` (no lock,
+                // no `wake_worker`), drains both task 1 (self) and task 2 (peer).
+                let mut runnext: Option<usize> = Some(1);
+                let mut streak: u8 = 0;
+                let mut seen = 0u8;
+                while seen != 0b11 {
+                    let mut deferred_runnext = false;
+                    let popped = if runnext.is_some() {
+                        if streak < MAX_AFFINITY_STREAK {
+                            streak += 1;
+                            runnext.take()
+                        } else {
+                            streak = 0;
+                            if w.pinned_total.load(Ordering::Acquire) == 0 {
+                                runnext.take()
+                            } else {
+                                deferred_runnext = true;
+                                None
+                            }
+                        }
+                    } else {
+                        streak = 0;
+                        None
+                    };
+                    let task = popped
+                        .or_else(|| w.pop_fifo())
+                        .or_else(|| if deferred_runnext { runnext.take() } else { None });
+                    if let Some(id) = task {
+                        seen |= 1 << (id - 1);
+                    } else {
+                        w.park_if_empty(&runnext);
+                    }
+                }
+                peer.join().unwrap();
+                assert_eq!(seen, 0b11);
+            });
+        }
+
+        #[test]
+        fn loom_worker_search_token_acquire_guard_releases_slot() {
+            loom::model(|| {
+                let w = Arc::new(ModelWorker::new());
+                let w_spawner = Arc::clone(&w);
+                let spawner = thread::spawn(move || {
+                    w_spawner.cross_enqueue(1);
+                    w_spawner.wake_searcher();
+                });
+
+                let mut searching = false;
+                let mut got_task = false;
+                while !got_task {
+                    if w.search_token.load(Ordering::Acquire)
+                        && w.search_token.swap(false, Ordering::SeqCst)
+                    {
+                        if searching {
+                            w.searching.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        searching = true;
+                    }
+                    if let Some(id) = w.pop_fifo() {
+                        assert_eq!(id, 1);
+                        if searching {
+                            searching = false;
+                            w.searching.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        got_task = true;
+                    } else {
+                        if !searching {
+                            w.searching.fetch_add(1, Ordering::SeqCst);
+                        }
+                        searching = false;
+                        w.searching.fetch_sub(1, Ordering::SeqCst);
+                        w.park_if_empty(&None);
+                    }
+                }
+                spawner.join().unwrap();
+                // After spawner completes, consume any token that raced past the
+                // last loop iteration before task pickup (in real `worker_loop`
+                // the next iteration consumes it).
+                if w.search_token.load(Ordering::Acquire)
+                    && w.search_token.swap(false, Ordering::SeqCst)
+                {
+                    w.searching.fetch_sub(1, Ordering::SeqCst);
+                }
+                assert_eq!(w.searching.load(Ordering::SeqCst), 0);
+            });
         }
     }
 }

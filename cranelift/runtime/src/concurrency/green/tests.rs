@@ -1,36 +1,54 @@
 use super::*;
 
+fn push_next_local(cache: &mut WorkerCache, fifo: &mut PinnedQueue, id: TaskId) {
+    if let Some(prev) = cache.push_runnext(id) {
+        fifo.push(prev);
+    }
+}
+
+fn pop_pinned_local(cache: &mut WorkerCache, fifo: &mut PinnedQueue) -> Option<TaskId> {
+    match cache.try_pop_runnext(|| !fifo.is_empty()) {
+        Ok(Some(id)) => Some(id),
+        Ok(None) => fifo.pop(),
+        Err(()) => fifo.pop().or_else(|| cache.runnext.take()),
+    }
+}
+
 // a pair of tasks handing off to each other on one worker refills the
 // affinity slot on every exchange, which is exactly the shape that used to
-// leapfrog the fifo forever: `pop` empties the slot before `push_next` puts
+// leapfrog the fifo forever: `pop` empties the slot before `push_runnext` puts
 // the partner back, so the displace-on-occupied rule never fires. the fifo
 // has to get a turn anyway.
 #[test]
 fn a_ping_ponging_pair_cannot_starve_the_fifo() {
+    let mut cache = WorkerCache::default();
     let mut q = PinnedQueue::default();
     q.push(99); // a third task, waiting behind the pair
     let mut partner = 1;
     for exchange in 0..(MAX_AFFINITY_STREAK as usize * 2) {
-        q.push_next(partner);
-        if q.pop() == Some(99) {
+        push_next_local(&mut cache, &mut q, partner);
+        if pop_pinned_local(&mut cache, &mut q) == Some(99) {
             // the fifo got its turn; the pair is still queued and running.
             assert!(exchange > 0, "the slot should win at least once first");
+            assert_eq!(cache.runnext, Some(partner), "runnext partner must not be dropped");
             return;
         }
         partner = if partner == 1 { 2 } else { 1 };
     }
-    panic!("the fifo never ran in {} exchanges", MAX_AFFINITY_STREAK * 2);
+    panic!("the fifo never ran in {} exchanges", MAX_AFFINITY_STREAK as usize * 2);
 }
 
 // the streak only costs a turn when someone is actually waiting: with an
 // empty fifo the slot keeps running, however long the pair goes on.
 #[test]
 fn the_streak_costs_nothing_with_an_empty_fifo() {
+    let mut cache = WorkerCache::default();
     let mut q = PinnedQueue::default();
-    for _ in 0..(MAX_AFFINITY_STREAK * 4) {
-        q.push_next(7);
-        assert_eq!(q.pop(), Some(7));
+    for _ in 0..(MAX_AFFINITY_STREAK as usize * 4) {
+        push_next_local(&mut cache, &mut q, 7);
+        assert_eq!(pop_pinned_local(&mut cache, &mut q), Some(7));
     }
+    assert!(cache.runnext.is_none());
     assert!(q.is_empty());
 }
 
@@ -38,13 +56,15 @@ fn the_streak_costs_nothing_with_an_empty_fifo() {
 // to the back rather than dropping it.
 #[test]
 fn a_displaced_slot_task_goes_to_the_back_of_the_fifo() {
+    let mut cache = WorkerCache::default();
     let mut q = PinnedQueue::default();
     q.push(50);
-    q.push_next(10);
-    q.push_next(20);
-    assert_eq!(q.pop(), Some(20));
-    assert_eq!(q.pop(), Some(50));
-    assert_eq!(q.pop(), Some(10));
+    push_next_local(&mut cache, &mut q, 10);
+    push_next_local(&mut cache, &mut q, 20);
+    assert_eq!(pop_pinned_local(&mut cache, &mut q), Some(20));
+    assert_eq!(pop_pinned_local(&mut cache, &mut q), Some(50));
+    assert_eq!(pop_pinned_local(&mut cache, &mut q), Some(10));
+    assert!(cache.runnext.is_none());
     assert!(q.is_empty());
 }
 
@@ -825,36 +845,39 @@ fn worker_stack_cache_keeps_local_floor_before_donating_to_shared_pool() {
     let mut shared_checked = 0usize;
     let new_stack = || corosensei::stack::DefaultStack::new(64 * 1024).expect("stack");
 
-    // Below WORKER_STACK_MIN, stacks stay local without even reading STACK_POOL_LEN.
-    for expected in 1..=WORKER_STACK_MIN {
+    // Below WORKER_STACK_DONATE_AT - 1, stacks stay local without reading STACK_POOL_LEN.
+    for expected in 1..WORKER_STACK_DONATE_AT {
         let mut s = Some(new_stack());
         let spilled = recycle_into_cache(&mut cache, &mut s, || {
             shared_checked += 1;
             0
         });
-        assert!(s.is_none(), "stack should stay in local cache below floor");
+        assert!(s.is_none(), "stack should stay in local cache below donate threshold");
         assert!(spilled.is_empty());
         assert_eq!(cache.stacks.len(), expected);
         assert_eq!(shared_checked, 0);
     }
 
-    // Once at the local floor and the shared pool is low, donate directly.
+    // Reaching WORKER_STACK_DONATE_AT when the shared pool is low donates a batch
+    // of WORKER_STACK_DONATE_BATCH stacks, leaving WORKER_STACK_MIN locally.
     let mut s = Some(new_stack());
     let spilled = recycle_into_cache(&mut cache, &mut s, || {
         shared_checked += 1;
         STACK_POOL_LOW_WATER - 1
     });
-    assert!(s.is_some(), "stack should be returned for shared pool donation");
-    assert!(spilled.is_empty());
+    assert!(s.is_none(), "incoming stack should be kept locally while batch is donated");
+    assert_eq!(spilled.len(), WORKER_STACK_DONATE_BATCH);
     assert_eq!(cache.stacks.len(), WORKER_STACK_MIN);
     assert_eq!(shared_checked, 1);
 
     // When the shared pool is healthy, keep locally up to WORKER_STACK_MAX.
-    let mut s = Some(new_stack());
-    let spilled = recycle_into_cache(&mut cache, &mut s, || STACK_POOL_LOW_WATER);
-    assert!(s.is_none());
-    assert!(spilled.is_empty());
-    assert_eq!(cache.stacks.len(), WORKER_STACK_MIN + 1);
+    for expected in (WORKER_STACK_MIN + 1)..=WORKER_STACK_MAX {
+        let mut s = Some(new_stack());
+        let spilled = recycle_into_cache(&mut cache, &mut s, || STACK_POOL_LOW_WATER);
+        assert!(s.is_none());
+        assert!(spilled.is_empty());
+        assert_eq!(cache.stacks.len(), expected);
+    }
 }
 
 // --- RT-C2: in-coroutine task teardown tests -------------------------------
@@ -1286,4 +1309,102 @@ fn panic_during_teardown_still_completes_join_and_keeps_worker_alive() {
     assert_eq!(green_await(handle4), 99);
 
     set_current_worker(None);
+}
+
+const SINGLE_WORKER_RUNNEXT_CHILD: &str = "PITH_GREEN_SINGLE_WORKER_RUNNEXT";
+
+#[test]
+fn single_worker_pool_runnext_pingpong_stays_fair_and_loses_no_wakes() {
+    if std::env::var(SINGLE_WORKER_RUNNEXT_CHILD).is_ok() {
+        use crate::concurrency::channel::{
+            pith_channel_new, pith_channel_recv, pith_channel_release, pith_channel_send,
+        };
+        assert_eq!(pool_size(), 1, "child must run with PITH_GREEN_WORKERS=1");
+
+        let req = pith_channel_new(1, 0);
+        let rsp = pith_channel_new(1, 0);
+        let bystander_ch = pith_channel_new(1, 0);
+        let bystander_ran = Arc::new(AtomicBool::new(false));
+        let bystander_flag = Arc::clone(&bystander_ran);
+        let rounds: i64 = (MAX_AFFINITY_STREAK as i64) * 16;
+
+        let recv_val = |ch: i64| -> i64 {
+            let opt = unsafe { pith_channel_recv(ch) };
+            assert_ne!(opt, 0, "channel unexpectedly closed");
+            let v = unsafe { *((opt as *const i64).add(1)) };
+            unsafe { crate::runtime_core::pith_struct_release(opt) };
+            v
+        };
+
+        // Bystander task parks on `bystander_ch`; main wakes it mid-pingpong
+        // (off-worker wake -> shared `pinned` FIFO) while ping & pong keep
+        // filling `WorkerCache::runnext` on every exchange.
+        let bystander = green_spawn_with(0, move || {
+            let v = recv_val(bystander_ch);
+            bystander_flag.store(true, AtomicOrdering::SeqCst);
+            v
+        });
+        let pong = green_spawn_with(0, move || {
+            let mut seen = 0i64;
+            loop {
+                let v = recv_val(req);
+                if v < 0 {
+                    break;
+                }
+                assert_eq!(unsafe { pith_channel_send(rsp, v + 1) }, 1);
+                seen += 1;
+            }
+            seen
+        });
+        let ping = green_spawn_with(0, move || {
+            let mut sum = 0i64;
+            for i in 0..rounds {
+                assert_eq!(unsafe { pith_channel_send(req, i) }, 1);
+                sum += recv_val(rsp);
+            }
+            assert_eq!(unsafe { pith_channel_send(req, -1) }, 1);
+            sum
+        });
+
+        // Wake the bystander via cross-thread send onto worker 0's shared FIFO.
+        assert_eq!(unsafe { pith_channel_send(bystander_ch, 42) }, 1);
+        assert_eq!(green_await(bystander), 42);
+        assert!(bystander_ran.load(AtomicOrdering::SeqCst));
+        let expected = rounds * (rounds + 1) / 2;
+        assert_eq!(green_await(ping), expected);
+        assert_eq!(green_await(pong), rounds);
+
+        unsafe {
+            pith_channel_release(req);
+            pith_channel_release(rsp);
+            pith_channel_release(bystander_ch);
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "concurrency::green::tests::single_worker_pool_runnext_pingpong_stays_fair_and_loses_no_wakes",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(SINGLE_WORKER_RUNNEXT_CHILD, "1")
+        .env("PITH_GREEN_WORKERS", "1")
+        .spawn()
+        .expect("spawn child");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("1-worker runnext pingpong/fairness test hung");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "child failed with status {status:?}");
 }

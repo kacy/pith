@@ -187,11 +187,12 @@ pub(super) fn block_on_buffered_recv<'a>(
     }
 }
 
-/// after a successful ring op, wake one parked waiter of the opposite `role` if
-/// the gate says any exist. the seq-cst fence orders our ring release-store
-/// before the gate load, pairing with the fence a parking waiter issues between
-/// its gate increment and its ring re-try, so either we see its increment here,
-/// or its re-try sees our value (never both misses; see `buffered_send`).
+/// after a successful lock-free ring op, wake one parked waiter of the opposite
+/// `role` if the gate says any exist. the seq-cst fence orders our ring
+/// release-store before the gate load, pairing with the `SeqCst` increment a
+/// parking waiter issues between acquiring `inner.state` and its ring re-try,
+/// so either we see its increment here, or its re-try sees our value (never
+/// both misses; see `buffered_send`).
 ///
 /// a parked green *receiver* gets a direct handoff: one is popped and the ring
 /// dequeued on its behalf under the claim (see `green::wake_with`), so it
@@ -207,17 +208,55 @@ pub(super) fn wake_parked(inner: &ChannelInner, ring: &Ring, role: Role) {
     if gate.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let mut state = lock_state(&inner.state);
+    let state = lock_state(&inner.state);
+    wake_parked_locked(inner, ring, state, role);
+}
+
+/// wake one parked waiter of `role` when the caller ALREADY holds `inner.state`
+/// across the ring operation that made progress (locked retries in
+/// `buffered_send`/`buffered_recv`, or the inner half of `wake_parked`).
+///
+/// sound without an extra `SeqCst` fence: our ring op happened-before this
+/// function releases `inner.state`, so any waiter that parked earlier is already
+/// registered in `state` (seen and woken here), and any waiter that acquires
+/// `inner.state` later synchronizes-with our unlock and observes our ring update
+/// on its locked retry.
+pub(super) fn wake_parked_locked(
+    inner: &ChannelInner,
+    ring: &Ring,
+    mut state: MutexGuard<'_, ChannelState>,
+    role: Role,
+) {
     if role == Role::Receiver {
         if let Some(id) = state.green_receivers.pop() {
-            green::wake_with(id, || ring.try_dequeue());
-            drop(state);
-            // the handoff dequeue freed a slot, so a parked sender may now have
-            // room. gated like every wake, and the sender path never hands off,
-            // so this cannot recurse.
-            wake_parked(inner, ring, Role::Sender);
+            let mut dequeued = false;
+            green::wake_with(id, || {
+                let value = ring.try_dequeue();
+                dequeued = value.is_some();
+                value
+            });
+            // the handoff dequeue ran while we held `inner.state`, freeing a
+            // slot. any sender parked earlier is already visible in `state`,
+            // and any sender acquiring `inner.state` later will observe the
+            // freed slot on its retry — so wake parked senders directly under
+            // `state` without a second `SeqCst` fence or re-locking.
+            if dequeued {
+                wake_waiters_locked(inner, &mut state, Role::Sender);
+            }
             return;
         }
+    }
+    wake_waiters_locked(inner, &mut state, role);
+}
+
+fn wake_waiters_locked(inner: &ChannelInner, state: &mut ChannelState, role: Role) {
+    let (cvar, os_waiting) = match role {
+        Role::Receiver => (&inner.receivers, state.os_receivers_waiting),
+        Role::Sender => (&inner.senders, state.os_senders_waiting),
+    };
+    let has_green = !state.green_waiters(role).is_empty();
+    if os_waiting == 0 && !has_green {
+        return;
     }
     crate::concurrency::green::note_channel_wake();
     // signal the role's condvar only when an os-thread waiter is actually
@@ -227,12 +266,10 @@ pub(super) fn wake_parked(inner: &ChannelInner, ring: &Ring, role: Role) {
     // increments it under the same lock before it waits (block_on_channel),
     // so it either sees our ring value on its pre-wait re-try or is counted
     // here. green waiters go through their scheduler below, no syscall.
-    let (cvar, os_waiting) = match role {
-        Role::Receiver => (&inner.receivers, state.os_receivers_waiting),
-        Role::Sender => (&inner.senders, state.os_senders_waiting),
-    };
     if os_waiting > 0 {
         cvar.notify_one();
     }
-    wake_green(&mut state, role);
+    if has_green {
+        wake_green(state, role);
+    }
 }

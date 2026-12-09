@@ -568,7 +568,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 }
             });
             if let Some(op) = alias_op {
-                let v = emit_bits_op(&mut self.builder, op, args[0], args[1]);
+                let shift_range = self.range_of_value(args[1]);
+                let v = emit_bits_op(&mut self.builder, op, args[0], args[1], shift_range);
                 self.regs.insert(reg, v);
                 self.kinds.clear(reg);
                 return Ok(());

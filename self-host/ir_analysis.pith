@@ -2,6 +2,7 @@
 # analyses, loop counter & index-offset overflow proofs, and upsert matchers.
 
 from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
+from lexer import int_literal_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, is_runtime_buffer_type
@@ -1765,10 +1766,55 @@ fn ir_is_length_bound(idx: Int) -> Bool:
         return false
     return ir_is_length_bound(decl.children[decl.children.len() - 1])
 
+# whether `idx` is provably strictly below Int::MAX (either a built-in length,
+# a literal constant < 9223372036854775807, or an immutable binding to one), so
+# `i <= idx` proves `i + 1` cannot overflow.
+fn ir_is_upper_safe_bound(idx: Int, depth: Int) -> Bool:
+    if depth > 4:
+        return false
+    if ir_is_length_bound(idx):
+        return true
+    if get_type_name(c_get_expr_type(idx)) != "Int":
+        return false
+    n := get_node(idx)
+    if n.kind == "int_lit":
+        return int_literal_value(n.value) < 9223372036854775807
+    if n.kind == "unary" and n.value == "negate" and n.children.len() == 1 and node_kind(n.children[0]) == "int_lit":
+        return true
+    if n.kind == "ident":
+        defs := get_definition_of()
+        if defs.contains_key(idx):
+            decl := get_node(defs[idx])
+            if decl.kind == "binding" and not decl.value.contains(" mut") and decl.children.len() > 0:
+                return ir_is_upper_safe_bound(decl.children[decl.children.len() - 1], depth + 1)
+    return false
+
+# whether `idx` is provably strictly above Int::MIN (a non-negative literal, a
+# negated literal > -9223372036854775808, or an immutable binding to one), so
+# `i >= idx` proves `i - 1` cannot overflow.
+fn ir_is_lower_safe_bound(idx: Int, depth: Int) -> Bool:
+    if depth > 4:
+        return false
+    if get_type_name(c_get_expr_type(idx)) != "Int":
+        return false
+    n := get_node(idx)
+    if n.kind == "int_lit":
+        return true
+    if n.kind == "unary" and n.value == "negate" and n.children.len() == 1 and node_kind(n.children[0]) == "int_lit":
+        return int_literal_value("-" + node_value(n.children[0])) > -9223372036854775808
+    if n.kind == "ident":
+        defs := get_definition_of()
+        if defs.contains_key(idx):
+            decl := get_node(defs[idx])
+            if decl.kind == "binding" and not decl.value.contains(" mut") and decl.children.len() > 0:
+                return ir_is_lower_safe_bound(decl.children[decl.children.len() - 1], depth + 1)
+    return false
+
 # the Int locals a while condition bounds: "i+" for one bounded above
-# (`i < e`, `e > i`, or `i <= n` for a length n) and "i-" for one bounded
-# below (`i > e`, `e < i`), looking through `and`. `a < b` bounds both
-# sides when both are locals: a is below b, and b above a.
+# (`i < e`, `e > i`, or `i <= c` for a length or constant < Int::MAX) and "i-"
+# for one bounded below (`i > e`, `e < i`, or `i >= c` for a constant > Int::MIN),
+# looking through `and`. `a < b` bounds both sides when both are locals: a is
+# below b, and b above a.
 fn ir_counter_candidates(cond_idx: Int, out: List[String]):
     n := get_node(cond_idx)
     if n.kind != "binary" or n.children.len() != 2:
@@ -1789,10 +1835,16 @@ fn ir_counter_candidates(cond_idx: Int, out: List[String]):
             out.push(node_value(below) + "+")
         if node_kind(above) == "ident" and get_type_name(c_get_expr_type(above)) == "Int":
             out.push(node_value(above) + "-")
-    elif n.value == "lte" and node_kind(left) == "ident" and get_type_name(c_get_expr_type(left)) == "Int" and ir_is_length_bound(right):
-        out.push(node_value(left) + "+")
-    elif n.value == "gte" and node_kind(right) == "ident" and get_type_name(c_get_expr_type(right)) == "Int" and ir_is_length_bound(left):
-        out.push(node_value(right) + "+")
+    elif n.value == "lte":
+        if node_kind(left) == "ident" and get_type_name(c_get_expr_type(left)) == "Int" and ir_is_upper_safe_bound(right, 0):
+            out.push(node_value(left) + "+")
+        if node_kind(right) == "ident" and get_type_name(c_get_expr_type(right)) == "Int" and ir_is_lower_safe_bound(left, 0):
+            out.push(node_value(right) + "-")
+    elif n.value == "gte":
+        if node_kind(right) == "ident" and get_type_name(c_get_expr_type(right)) == "Int" and ir_is_upper_safe_bound(left, 0):
+            out.push(node_value(right) + "+")
+        if node_kind(left) == "ident" and get_type_name(c_get_expr_type(left)) == "Int" and ir_is_lower_safe_bound(right, 0):
+            out.push(node_value(left) + "-")
 
 # whether `n` is `name + 1` (dir "+") or `name - 1` (dir "-")
 fn ir_is_counter_step_sum(n: Node, name: String, dir: String) -> Bool:

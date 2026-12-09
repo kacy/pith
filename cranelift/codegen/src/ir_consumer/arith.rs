@@ -3,6 +3,7 @@
 
 use super::fast_paths::jump_with_i64_arg;
 use super::instrumentation::emit_runtime_error_value;
+use super::passes::nonneg::IntRange;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::FuncRef;
 use cranelift::prelude::*;
@@ -10,13 +11,19 @@ use cranelift_module::FuncId;
 use pith_runtime::abi::{ERR_DIV_OVERFLOW, ERR_DIV_ZERO, ERR_INT_OVERFLOW};
 use std::collections::HashMap;
 
-pub(super) fn emit_bits_op(builder: &mut FunctionBuilder<'_>, op: &str, a: Value, b: Value) -> Value {
+pub(super) fn emit_bits_op(
+    builder: &mut FunctionBuilder<'_>,
+    op: &str,
+    a: Value,
+    b: Value,
+    shift_range: IntRange,
+) -> Value {
     match op {
         "band" => builder.ins().band(a, b),
         "bor" => builder.ins().bor(a, b),
         "bxor" => builder.ins().bxor(a, b),
         "shl" => {
-            emit_int_fit(builder, b, 0, 63);
+            emit_int_fit_ranged(builder, b, 0, 63, shift_range);
             builder.ins().ishl(a, b)
         }
         // a 32-bit rotate turns the low half of the value and zero-extends
@@ -33,7 +40,7 @@ pub(super) fn emit_bits_op(builder: &mut FunctionBuilder<'_>, op: &str, a: Value
         "rotl64" => builder.ins().rotl(a, b),
         "rotr64" => builder.ins().rotr(a, b),
         _ => {
-            emit_int_fit(builder, b, 0, 63);
+            emit_int_fit_ranged(builder, b, 0, 63, shift_range);
             builder.ins().ushr(a, b)
         }
     }
@@ -41,9 +48,22 @@ pub(super) fn emit_bits_op(builder: &mut FunctionBuilder<'_>, op: &str, a: Value
 
 /// `x` when `lo <= x <= hi`, and the integer-overflow trap otherwise: one
 /// unsigned compare of the distance from `lo`, or no check at all for a
-/// constant in range. the conversions to the narrow and unsigned types and
-/// the shift counts go through it.
+/// constant or statically bounded value in range. the conversions to the narrow
+/// and unsigned types and the shift counts go through it.
 pub(super) fn emit_int_fit(builder: &mut FunctionBuilder<'_>, x: Value, lo: i64, hi: i64) -> Value {
+    emit_int_fit_ranged(builder, x, lo, hi, IntRange::ANY)
+}
+
+pub(super) fn emit_int_fit_ranged(
+    builder: &mut FunctionBuilder<'_>,
+    x: Value,
+    lo: i64,
+    hi: i64,
+    range: IntRange,
+) -> Value {
+    if range.lo >= lo && range.hi <= hi {
+        return x;
+    }
     if let Some(c) = iconst_of(builder.func, x) {
         if (lo..=hi).contains(&c) {
             return x;
@@ -158,22 +178,56 @@ pub(super) fn emit_checked_int_arith(
     op: &str,
     a: Value,
     b: Value,
-    a_nonneg: bool,
-    b_nonneg: bool,
+    a_range: IntRange,
+    b_range: IntRange,
 ) -> Result<Value, CompileError> {
     let unsigned = op.starts_with('u');
-    let (a_nonneg, b_nonneg) = (a_nonneg && !unsigned, b_nonneg && !unsigned);
-    let commutes = !matches!(op, "subc" | "usubc");
-    let constant = match (iconst_of(builder.func, a), iconst_of(builder.func, b)) {
-        (_, Some(c)) => Some((c, a, a_nonneg, false)),
-        (Some(c), None) if commutes => Some((c, b, b_nonneg, false)),
-        (Some(c), None) => Some((c, b, b_nonneg, true)),
-        _ => None,
-    };
     let plain = |builder: &mut FunctionBuilder<'_>| match plain_arith_op(op) {
         "add" => builder.ins().iadd(a, b),
         "sub" => builder.ins().isub(a, b),
         _ => builder.ins().imul(a, b),
+    };
+    // Interval-based overflow elision for signed checked arithmetic: when the
+    // exact i128 result interval stays inside [i64::MIN, i64::MAX], the op
+    // cannot overflow and lowers directly to a plain instruction.
+    if !unsigned {
+        let (min, max) = (i64::MIN as i128, i64::MAX as i128);
+        let fits = match op {
+            "addc" => {
+                let lo = a_range.lo as i128 + b_range.lo as i128;
+                let hi = a_range.hi as i128 + b_range.hi as i128;
+                lo >= min && hi <= max
+            }
+            "subc" => {
+                let lo = a_range.lo as i128 - b_range.hi as i128;
+                let hi = a_range.hi as i128 - b_range.lo as i128;
+                lo >= min && hi <= max
+            }
+            "mulc" => {
+                let p1 = a_range.lo as i128 * b_range.lo as i128;
+                let p2 = a_range.lo as i128 * b_range.hi as i128;
+                let p3 = a_range.hi as i128 * b_range.lo as i128;
+                let p4 = a_range.hi as i128 * b_range.hi as i128;
+                let lo = p1.min(p2).min(p3).min(p4);
+                let hi = p1.max(p2).max(p3).max(p4);
+                lo >= min && hi <= max
+            }
+            _ => false,
+        };
+        if fits {
+            return Ok(plain(builder));
+        }
+    }
+    let (a_nonneg, b_nonneg) = (
+        a_range.is_nonneg() && !unsigned,
+        b_range.is_nonneg() && !unsigned,
+    );
+    let commutes = !matches!(op, "subc" | "usubc");
+    let constant = match (iconst_of(builder.func, a), iconst_of(builder.func, b)) {
+        (_, Some(c)) => Some((c, a, a_range, false)),
+        (Some(c), None) if commutes => Some((c, b, b_range, false)),
+        (Some(c), None) => Some((c, b, b_range, true)),
+        _ => None,
     };
     // a trap, not a call to the runtime error: a call on the cold path makes
     // every value live across the check survive a call, which costs spills
@@ -181,18 +235,26 @@ pub(super) fn emit_checked_int_arith(
     // the runtime turns the trap into the integer-overflow error
     // (overflow_trap.rs).
     let code = cranelift::codegen::ir::TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
-    if let Some((c, x, x_nonneg, const_on_left)) = constant {
+    if let Some((c, x, x_range, const_on_left)) = constant {
         let Some((lo, hi)) = checked_operand_range(op, c, const_on_left) else {
             return Ok(plain(builder));
         };
-        let (min, max) = if unsigned { (0i128, u64::MAX as i128) } else { (i64::MIN as i128, i64::MAX as i128) };
-        let least = if x_nonneg { 0 } else { min };
+        let (min, max) = if unsigned {
+            (0i128, u64::MAX as i128)
+        } else {
+            (i64::MIN as i128, i64::MAX as i128)
+        };
+        let (least, most) = if unsigned {
+            (min, max)
+        } else {
+            (x_range.lo as i128, x_range.hi as i128)
+        };
         let (below, above) = if unsigned {
             (IntCC::UnsignedLessThan, IntCC::UnsignedGreaterThan)
         } else {
             (IntCC::SignedLessThan, IntCC::SignedGreaterThan)
         };
-        let overflowed = match (lo > least, hi < max) {
+        let overflowed = match (lo > least, hi < most) {
             (false, false) => return Ok(plain(builder)),
             (false, true) => builder.ins().icmp_imm(above, x, hi as i64),
             (true, false) => builder.ins().icmp_imm(below, x, lo as i64),
@@ -238,6 +300,7 @@ pub(super) fn emit_checked_int_arith(
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_checked_int_div_or_mod(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -246,12 +309,25 @@ pub(super) fn emit_checked_int_div_or_mod(
     op: &str,
     a: Value,
     b: Value,
+    a_nonneg: bool,
+    b_nonneg: bool,
 ) -> Result<Value, CompileError> {
     // a constant divisor other than 0 and -1 can neither divide by zero nor
     // overflow. without this the checks folded to constants but their
     // branches stayed, two dead tests on every `i % 7`.
     if let Some(d) = iconst_of(builder.func, b) {
         if d != 0 && d != -1 {
+            // When the dividend is known non-negative and the divisor is a
+            // positive constant, signed div/mod agrees identically with
+            // unsigned udiv/urem (so power-of-2 divisors fold to shr/and and
+            // other constants skip signed-rounding fixups).
+            if a_nonneg && d > 0 && (op == "div" || op == "mod") {
+                return Ok(if op == "div" {
+                    builder.ins().udiv(a, b)
+                } else {
+                    builder.ins().urem(a, b)
+                });
+            }
             return Ok(match op {
                 "div" => builder.ins().sdiv(a, b),
                 "mod" => builder.ins().srem(a, b),
@@ -270,6 +346,7 @@ pub(super) fn emit_checked_int_div_or_mod(
 
     let zero_divisor = builder.ins().icmp_imm(IntCC::Equal, b, 0);
     let zero_error = builder.create_block();
+    builder.set_cold_block(zero_error);
     let after_zero_check = builder.create_block();
     builder
         .ins()
@@ -281,9 +358,25 @@ pub(super) fn emit_checked_int_div_or_mod(
     jump_with_i64_arg(builder, done, zero_result);
 
     builder.switch_to_block(after_zero_check);
-    // an unsigned division has no overflowing case
-    if op == "udiv" || op == "urem" {
-        let value = if op == "udiv" { builder.ins().udiv(a, b) } else { builder.ins().urem(a, b) };
+    // an unsigned division has no overflowing case; likewise non-negative
+    // signed dividend & divisor (after b != 0) agree with unsigned udiv/urem.
+    if op == "udiv" || op == "urem" || (a_nonneg && b_nonneg && (op == "div" || op == "mod")) {
+        let value = if op == "udiv" || op == "div" {
+            builder.ins().udiv(a, b)
+        } else {
+            builder.ins().urem(a, b)
+        };
+        jump_with_i64_arg(builder, done, value);
+        builder.switch_to_block(done);
+        return Ok(builder.block_params(done)[0]);
+    }
+    // A non-negative dividend cannot equal i64::MIN, so MIN / -1 is impossible.
+    if a_nonneg && (op == "div" || op == "mod") {
+        let value = if op == "div" {
+            builder.ins().sdiv(a, b)
+        } else {
+            builder.ins().srem(a, b)
+        };
         jump_with_i64_arg(builder, done, value);
         builder.switch_to_block(done);
         return Ok(builder.block_params(done)[0]);
@@ -293,6 +386,7 @@ pub(super) fn emit_checked_int_div_or_mod(
     let is_minus_one = builder.ins().icmp_imm(IntCC::Equal, b, -1);
     let overflows = builder.ins().band(is_min_int, is_minus_one);
     let overflow_error = builder.create_block();
+    builder.set_cold_block(overflow_error);
     let calculate = builder.create_block();
     builder
         .ins()

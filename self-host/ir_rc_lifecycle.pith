@@ -1271,12 +1271,13 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
         return false
     parts := ir_collect_bind_parts(bind)
     name := parts.name
-    if parts.val_idx < 0 or ir_rc_local_kind(name) != "string":
+    local_kind := ir_rc_local_kind(name)
+    if parts.val_idx < 0 or (local_kind != "string" and local_kind != "bytes"):
         return false
     val := get_node(parts.val_idx)
     mut src := ""
     mut loops_ok := false
-    if val.kind == "ident" and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == "string":
+    if val.kind == "ident" and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
         # a threadlocal string: no other thread or task can reach this task's
         # slot, so only code in the range below could replace the value, and
         # a loop's back edge is safe as well
@@ -1365,6 +1366,8 @@ fn ir_borrow_method_is_safe(idx: Int) -> Bool:
         return ["contains_key", "contains", "insert", "get", "remove", "len", "is_empty"].contains(node.value)
     if recv_type.starts_with("set") or recv_type == "string":
         return ["contains", "len", "add", "starts_with", "ends_with", "index_of", "is_empty"].contains(node.value)
+    if recv_type == "bytes":
+        return ["len", "is_empty"].contains(node.value)
     if recv_type.starts_with("list"):
         return ["len", "contains", "is_empty"].contains(node.value)
     return false
@@ -1506,16 +1509,16 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
         ir_untracked_rc_binds = poisoned
     # with the final tracked set known, decide which tuple locals may cascade
     # their payload at cleanup (all uses provably safe); the rest stay shell-only
-    mut has_string_local := false
+    mut has_borrowable_local := false
     mut has_closure_local := false
     for lk in ir_rc_local_kinds:
-        if lk == "string":
-            has_string_local = true
+        if lk == "string" or lk == "bytes":
+            has_borrowable_local = true
         elif lk == "closure":
             has_closure_local = true
-    if has_string_local or has_closure_local:
+    if has_borrowable_local or has_closure_local:
         body_name_stats := ir_collect_body_name_stats(body_idx)
-        if has_string_local:
+        if has_borrowable_local:
             ir_untrack_rc_locals(ir_borrowed_element_binds(body_idx, body_name_stats))
         if has_closure_local:
             ir_stack_closure_names = ir_stack_closure_binds(body_idx, body_name_stats)

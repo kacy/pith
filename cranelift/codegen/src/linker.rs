@@ -26,6 +26,88 @@ const PLATFORM_LINK_ARGS: &[&str] = &[
 #[cfg(not(target_os = "macos"))]
 const PLATFORM_LINK_ARGS: &[&str] = &["-ldl", "-Wl,--gc-sections", "-s"];
 
+#[cfg(target_os = "linux")]
+static DEFAULT_CC_SUPPORTS_LLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether `ld.lld` exists as an executable in an absolute directory on
+/// `path_var`, without any earlier relative/CWD PATH entry shadowing `ld.lld`.
+#[cfg(target_os = "linux")]
+fn trusted_lld_in_path(path_var: &std::ffi::OsStr) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join("ld.lld");
+        let is_exec = std::fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+        if !dir.is_absolute() {
+            // Refuse auto-enabling `-fuse-ld=lld` if a relative/CWD PATH entry
+            // shadows `ld.lld` ahead of trusted system directories.
+            if is_exec {
+                return false;
+            }
+            continue;
+        }
+        if is_exec {
+            return true;
+        }
+    }
+    false
+}
+
+/// Probe whether `cc_driver` accepts `-fuse-ld=lld` with a trusted `ld.lld`.
+#[cfg(target_os = "linux")]
+fn probe_cc_supports_lld(cc_driver: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    if !trusted_lld_in_path(&path_var) {
+        return false;
+    }
+    Command::new(cc_driver)
+        .arg("-fuse-ld=lld")
+        .arg("-Wl,--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Resolve the optional `-fuse-ld=<name>` flag on Linux.
+///
+/// - `PITH_LD` unset or empty: auto-probe `ld.lld` on trusted absolute `PATH`
+///   (cached once in `OnceLock` for default `cc`).
+/// - `PITH_LD=default|system|off|0`: disable `-fuse-ld` and use `cc`'s default.
+/// - `PITH_LD=<name>`: validate `<name>` as a plain linker selector token and
+///   pass `-fuse-ld=<name>`.
+#[cfg(target_os = "linux")]
+fn linux_fuse_ld_arg(
+    cc_driver: &str,
+    pith_ld: Option<&str>,
+) -> Result<Option<String>, CompileError> {
+    if let Some(raw) = pith_ld.map(str::trim).filter(|v| !v.is_empty()) {
+        if matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "default" | "system" | "off" | "0"
+        ) {
+            return Ok(None);
+        }
+        let valid_name = !raw.starts_with('-')
+            && !raw.starts_with('.')
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_name {
+            return Err(CompileError::ModuleError(format!(
+                "Invalid PITH_LD value `{raw}`: expected a linker name such as lld, bfd, gold, mold, or default"
+            )));
+        }
+        return Ok(Some(format!("-fuse-ld={raw}")));
+    }
+    let use_lld = if cc_driver == "cc" {
+        *DEFAULT_CC_SUPPORTS_LLD.get_or_init(|| probe_cc_supports_lld(cc_driver))
+    } else {
+        probe_cc_supports_lld(cc_driver)
+    };
+    Ok(use_lld.then(|| "-fuse-ld=lld".to_string()))
+}
+
 /// Prefix relative paths starting with `-` or `@` with `./` so the system
 /// linker driver never interprets a filename as a CLI flag or GCC/Clang
 /// `@file` response file.
@@ -50,6 +132,14 @@ pub fn link_executable(
         .filter(|cc| !cc.is_empty())
         .unwrap_or_else(|| "cc".to_string());
     let mut cmd = Command::new(&linker);
+
+    #[cfg(target_os = "linux")]
+    {
+        let pith_ld = std::env::var("PITH_LD").ok();
+        if let Some(fuse_ld) = linux_fuse_ld_arg(&linker, pith_ld.as_deref())? {
+            cmd.arg(fuse_ld);
+        }
+    }
 
     let safe_output = safe_linker_path(output);
     let safe_obj = safe_linker_path(obj_file);
@@ -284,5 +374,52 @@ mod tests {
         assert_eq!(safe_linker_path("out.o").as_ref(), "out.o");
         assert_eq!(safe_linker_path("/tmp/-out.o").as_ref(), "/tmp/-out.o");
         assert_eq!(safe_linker_path("/tmp/@flags.rsp").as_ref(), "/tmp/@flags.rsp");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pith_ld_env_override_validates_and_respects_opt_outs() {
+        use super::linux_fuse_ld_arg;
+
+        assert_eq!(linux_fuse_ld_arg("cc", Some("lld")).unwrap().as_deref(), Some("-fuse-ld=lld"));
+        assert_eq!(linux_fuse_ld_arg("cc", Some("bfd")).unwrap().as_deref(), Some("-fuse-ld=bfd"));
+        assert_eq!(linux_fuse_ld_arg("cc", Some("default")).unwrap(), None);
+        assert_eq!(linux_fuse_ld_arg("cc", Some("system")).unwrap(), None);
+        assert_eq!(linux_fuse_ld_arg("cc", Some("off")).unwrap(), None);
+        assert_eq!(linux_fuse_ld_arg("cc", Some("0")).unwrap(), None);
+        assert!(linux_fuse_ld_arg("cc", Some("-Wl,--evil")).is_err());
+        assert!(linux_fuse_ld_arg("cc", Some("../ld.lld")).is_err());
+        assert!(linux_fuse_ld_arg("cc", Some("lld;id")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_lld_probe_rejects_relative_path_entries() {
+        use super::trusted_lld_in_path;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(!trusted_lld_in_path(OsStr::new("")));
+        assert!(!trusted_lld_in_path(OsStr::new(".")));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pith-trusted-lld-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let fake_lld = tmp.join("ld.lld");
+        std::fs::write(&fake_lld, b"#!/bin/sh\nexit 0\n").expect("write");
+        let mut perms = std::fs::metadata(&fake_lld).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_lld, perms).expect("chmod");
+
+        assert!(trusted_lld_in_path(tmp.as_os_str()));
+        let non_exec = tmp.join("nonexec");
+        std::fs::create_dir_all(&non_exec).expect("mkdir nonexec");
+        std::fs::write(non_exec.join("ld.lld"), b"data").expect("write nonexec");
+        assert!(!trusted_lld_in_path(non_exec.as_os_str()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

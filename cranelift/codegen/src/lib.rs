@@ -98,6 +98,11 @@ pub fn create_codegen() -> Result<CodeGen, CompileError> {
     flag_builder
         .set("is_pic", "true")
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    // Emit PC-relative direct calls (PLT32 on ELF, BRANCH26 on Mach-O/AArch64)
+    // for Cranelift libcalls instead of indirect GOT calls.
+    flag_builder
+        .set("use_colocated_libcalls", "true")
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
@@ -173,5 +178,13 @@ mod tests {
         assert!(flags.enable_probestack());
         assert_eq!(flags.probestack_strategy(), ProbestackStrategy::Inline);
         assert_eq!(flags.probestack_size_log2(), 12);
+    }
+
+    #[test]
+    fn pic_enables_colocated_libcalls() {
+        let codegen = create_codegen().expect("codegen");
+        let flags = codegen.module.isa().flags();
+        assert!(flags.is_pic());
+        assert!(flags.use_colocated_libcalls());
     }
 }

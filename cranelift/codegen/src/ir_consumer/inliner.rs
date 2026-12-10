@@ -7,12 +7,12 @@ use super::symtab::{collect_compiled_sym, CompiledSym};
 use crate::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{
-    ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst, RelSourceLoc, TrapCode,
-    UserExternalName,
+    AliasRegion, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
+    InstructionData, RelSourceLoc, TrapCode, UserExternalName,
 };
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Callees with more instructions than this keep their call.
 /// Sized to keep one-line std wrappers around magic-checked fast paths
@@ -36,6 +36,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_eq",
     "pith_bytes_data_ptr",
     "pith_bytes_retain",
+    "byte_buffer_len",
     "byte_buffer_write_word",
     "byte_buffer_write_byte",
     "byte_buffer_write_range",
@@ -56,9 +57,22 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_last_index_of",
     "pith_cstring_index_of_any",
     "pith_cstring_retain",
+    "pith_map_retain_handle",
+    "pith_set_retain_handle",
     "pith_struct_retain",
     "pith_closure_retain",
     "pith_sync_retain",
+    "pith_int_to_float",
+    "pith_float_to_int",
+    "pith_map_get_cstr_opt_pair",
+    "pith_map_get_cstr_substr_opt_pair",
+    "pith_map_get_cstr_buf_opt_pair",
+    "pith_map_get_ikey_opt_pair",
+    "pith_map_get_bkey_opt_pair",
+    "pith_map_contains_cstr_substr",
+    "pith_map_contains_cstr_buf",
+    "contains_key",
+    "map_contains_key",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
@@ -129,6 +143,8 @@ pub(crate) const LOOP_RELEASE_CSTRING_CALLS: &[&str] = &["pith_cstring_release"]
 
 /// Other runtime release calls that are guaranteed no-ops when passed `0`.
 pub(crate) const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
+    "pith_map_release_handle",
+    "pith_set_release_handle",
     "pith_struct_release",
     "pith_closure_release",
     "pith_sync_release",
@@ -168,6 +184,11 @@ pub(super) fn define_with_inlining(
     hoist_calls: &loop_hoist::HoistCallSets<'_>,
     enabled: bool,
 ) -> Result<CompiledMetadata, CompileError> {
+    let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
+    let effective_hoist_calls = loop_hoist::HoistCallSets {
+        extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
+        ..*hoist_calls
+    };
     let bodies = if enabled {
         collect_inline_bodies(codegen, &built)
     } else {
@@ -198,7 +219,7 @@ pub(super) fn define_with_inlining(
             stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
         }
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
-        loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, hoist_calls);
+        loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
 
         if let Some(code) = ctx.compiled_code() {
@@ -218,6 +239,162 @@ pub(super) fn define_with_inlining(
         overflow_traps,
         syms,
     })
+}
+
+/// Two-phase fixpoint analysis finding module-local user functions that cannot
+/// allocate, resize, reallocate, or free any `List`, `Bytes`, or `CString`
+/// header (even transitively).
+///
+/// Phase 1 (greatest fixpoint, release-free):
+/// - no indirect calls (`call_indirect`),
+/// - no `AliasRegion::Table` or unknown/atomic stores, and
+/// - every direct call targets either `hoist_calls.keep_calls` or another
+///   qualifying user function in the same module.
+///
+/// Phase 2 (monotone least fixpoint, proven-safe releases):
+/// - extends the Phase 1 set with user functions whose only additional calls
+///   are release calls statically proven non-freeing by
+///   `loop_hoist::compute_safe_releases` (passing `0` or consuming an unmatched
+///   retain credit acquired inside the function) once all of their user callees
+///   are already in the proven set.
+pub(super) fn collect_header_preserving_user_funcs(
+    built: &[BuiltFunc],
+    hoist_calls: &loop_hoist::HoistCallSets<'_>,
+) -> HashSet<u32> {
+    let base_keep: HashSet<u32> = hoist_calls.keep_calls.iter().copied().collect();
+    let release_calls: HashSet<u32> = hoist_calls
+        .release_list
+        .iter()
+        .chain(hoist_calls.release_bytes)
+        .chain(hoist_calls.release_cstring)
+        .chain(hoist_calls.release_other)
+        .copied()
+        .collect();
+    let user_ids: HashSet<u32> = built.iter().map(|b| b.func_id.as_u32()).collect();
+    let mut deps: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut candidates: HashSet<u32> = HashSet::new();
+    let mut release_candidates: Vec<(usize, Vec<u32>, Vec<Inst>)> = Vec::new();
+
+    'func: for (built_idx, item) in built.iter().enumerate() {
+        let uid = item.func_id.as_u32();
+        let mut user_callees: Vec<u32> = Vec::new();
+        let mut release_insts: Vec<Inst> = Vec::new();
+        let Some(entry) = item.func.layout.entry_block() else {
+            candidates.insert(uid);
+            continue;
+        };
+        let mut seen: HashSet<Block> = HashSet::new();
+        let mut work: Vec<Block> = vec![entry];
+        seen.insert(entry);
+        while let Some(block) = work.pop() {
+            for inst in item.func.layout.block_insts(block) {
+                let data = &item.func.dfg.insts[inst];
+                let op = data.opcode();
+                if op.is_branch() {
+                    for dest in data.branch_destination(
+                        &item.func.dfg.jump_tables,
+                        &item.func.dfg.exception_tables,
+                    ) {
+                        let succ = dest.block(&item.func.dfg.value_lists);
+                        if seen.insert(succ) {
+                            work.push(succ);
+                        }
+                    }
+                }
+                if op.is_call() {
+                    let InstructionData::Call { func_ref, .. } = *data else {
+                        continue 'func;
+                    };
+                    let ExternalName::User(name) = item.func.dfg.ext_funcs[func_ref].name else {
+                        continue 'func;
+                    };
+                    let callee = &item.func.params.user_named_funcs()[name];
+                    if callee.namespace != 0 {
+                        continue 'func;
+                    }
+                    if base_keep.contains(&callee.index) {
+                        continue;
+                    }
+                    if release_calls.contains(&callee.index) {
+                        release_insts.push(inst);
+                        continue;
+                    }
+                    if user_ids.contains(&callee.index) {
+                        user_callees.push(callee.index);
+                    } else {
+                        continue 'func;
+                    }
+                } else if op.can_store() {
+                    match *data {
+                        InstructionData::StackStore { .. } => {}
+                        InstructionData::Store { flags, .. }
+                        | InstructionData::StoreNoOffset { flags, .. } => {
+                            if flags.alias_region() == Some(AliasRegion::Table) {
+                                continue 'func;
+                            }
+                        }
+                        _ => continue 'func,
+                    }
+                }
+            }
+        }
+        if release_insts.is_empty() {
+            candidates.insert(uid);
+            if !user_callees.is_empty() {
+                deps.insert(uid, user_callees);
+            }
+        } else {
+            release_candidates.push((built_idx, user_callees, release_insts));
+        }
+    }
+
+    loop {
+        let drop_ids: Vec<u32> = candidates
+            .iter()
+            .copied()
+            .filter(|uid| {
+                deps.get(uid)
+                    .is_some_and(|callees| callees.iter().any(|c| !candidates.contains(c)))
+            })
+            .collect();
+        if drop_ids.is_empty() {
+            break;
+        }
+        for uid in drop_ids {
+            candidates.remove(&uid);
+        }
+    }
+
+    // Phase 2: inductively admit functions whose user callees are already in
+    // `candidates` and whose every release instruction is statically proven
+    // non-freeing.
+    if !release_candidates.is_empty() {
+        for _ in 0..8 {
+            let probe_calls = loop_hoist::HoistCallSets {
+                extra_keep_calls: (!candidates.is_empty()).then_some(&candidates),
+                ..*hoist_calls
+            };
+            let mut promoted: Vec<u32> = Vec::new();
+            let mut remaining: Vec<(usize, Vec<u32>, Vec<Inst>)> = Vec::new();
+            for (built_idx, user_callees, release_insts) in release_candidates {
+                if !user_callees.iter().all(|c| candidates.contains(c)) {
+                    remaining.push((built_idx, user_callees, release_insts));
+                    continue;
+                }
+                let item = &built[built_idx];
+                let safe = loop_hoist::compute_safe_releases(&item.func, &probe_calls);
+                if release_insts.iter().all(|inst| safe.contains(inst)) {
+                    promoted.push(item.func_id.as_u32());
+                }
+            }
+            release_candidates = remaining;
+            if promoted.is_empty() {
+                break;
+            }
+            candidates.extend(promoted);
+        }
+    }
+    candidates
 }
 
 fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBodies {

@@ -235,6 +235,152 @@ pub unsafe extern "C" fn pith_map_get_cstr_opt_pair(map_handle: i64, key: *const
     optional_pair(unsafe { map_get_cstr(map_handle, key) })
 }
 
+#[inline(always)]
+unsafe fn map_get_str_slice(map_handle: i64, bytes: &[u8]) -> Option<i64> {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_get_opt");
+        crate::perf_stats!(PERF_MAP_STRING_GETS += 1);
+        get_keyed(impl_ref, &KeyRef::Str(bytes))
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    unsafe { with_map_ref_handle(map_handle, run) }.flatten()
+}
+
+#[inline(always)]
+unsafe fn map_contains_str_slice(map_handle: i64, bytes: &[u8]) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_contains_key");
+        crate::perf_stats!(PERF_MAP_STRING_CONTAINS += 1);
+        i64::from(impl_ref.contains_key(&KeyRef::Str(bytes)))
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before probing it.
+    unsafe { with_map_ref_handle(map_handle, run) }.unwrap_or(0)
+}
+
+/// Zero-copy `map.get(s.substring(start, end))`: validates `s[start..end]` with
+/// identical clamping and UTF-8 split traps as `pith_cstring_substring`, then
+/// probes `map_handle` directly on the borrowed slice without allocating.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `s` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_cstr_substr_opt(
+    map_handle: i64,
+    s: *const i8,
+    start: i64,
+    end: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    let found = unsafe {
+        crate::strings::with_cstr_substring_bytes(s, start, end, |slice| {
+            map_get_str_slice(map_handle, slice)
+        })
+    }
+    .flatten();
+    optional_from(found)
+}
+
+/// `pith_map_get_cstr_substr_opt` as a register pair; see `optional_pair`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `s` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_cstr_substr_opt_pair(
+    map_handle: i64,
+    s: *const i8,
+    start: i64,
+    end: i64,
+) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    let found = unsafe {
+        crate::strings::with_cstr_substring_bytes(s, start, end, |slice| {
+            map_get_str_slice(map_handle, slice)
+        })
+    }
+    .flatten();
+    optional_pair(found)
+}
+
+/// Zero-copy `map.contains_key(s.substring(start, end))` with identical UTF-8
+/// split validation to `pith_cstring_substring`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `s` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_contains_cstr_substr(
+    map_handle: i64,
+    s: *const i8,
+    start: i64,
+    end: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        crate::strings::with_cstr_substring_bytes(s, start, end, |slice| {
+            map_contains_str_slice(map_handle, slice)
+        })
+    }
+    .unwrap_or(0)
+}
+
+/// Zero-copy `map.get(buf.string())`: borrows the `ByteBuffer` bytes directly
+/// without allocating a temporary `CString`. Invalid `buf_handle` probes `""`,
+/// matching `pith_byte_buffer_string`'s empty-string fallback.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `buf_handle` must be a valid `PithByteBuffer` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_cstr_buf_opt(map_handle: i64, buf_handle: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    let found = unsafe {
+        crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
+            map_get_str_slice(map_handle, slice)
+        })
+        .unwrap_or_else(|| map_get_str_slice(map_handle, b""))
+    };
+    optional_from(found)
+}
+
+/// `pith_map_get_cstr_buf_opt` as a register pair; see `optional_pair`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `buf_handle` must be a valid `PithByteBuffer` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_cstr_buf_opt_pair(
+    map_handle: i64,
+    buf_handle: i64,
+) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    let found = unsafe {
+        crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
+            map_get_str_slice(map_handle, slice)
+        })
+        .unwrap_or_else(|| map_get_str_slice(map_handle, b""))
+    };
+    optional_pair(found)
+}
+
+/// Zero-copy `map.contains_key(buf.string())`. Invalid `buf_handle` probes
+/// `""`, matching `pith_byte_buffer_string`'s empty-string fallback.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `buf_handle` must be a valid `PithByteBuffer` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_contains_cstr_buf(map_handle: i64, buf_handle: i64) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
+            map_contains_str_slice(map_handle, slice)
+        })
+        .unwrap_or_else(|| map_contains_str_slice(map_handle, b""))
+    }
+}
+
 /// Get an i64 value by C-string key. If the key is not present, prints a
 /// structured diagnostic to stderr and exits non-zero: the strict path
 /// for `map[k]`, replacing the old silent-zero behavior. Callers that

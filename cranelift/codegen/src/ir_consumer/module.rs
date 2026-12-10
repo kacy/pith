@@ -19,8 +19,10 @@ use super::ir::{
 };
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
-use super::passes::scans::detect_bits_wrapper;
-use super::passes::string_fusion::{fuse_concat_chains, fuse_int_parts, fuse_self_appends};
+use super::passes::scans::{detect_bits_wrapper, detect_byte_buffer_string_wrapper};
+use super::passes::string_fusion::{
+    fuse_concat_chains, fuse_int_parts, fuse_map_key_lookups, fuse_self_appends,
+};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
@@ -352,6 +354,7 @@ pub fn compile_from_ir_with_options(
     // every function before any body compiles, since callers usually precede
     // the wrappers in the stream.
     let mut bits_aliases: HashMap<String, &'static str> = HashMap::new();
+    let mut buf_string_aliases: HashMap<String, i32> = HashMap::new();
     let mut seen_bits_names: HashSet<&str> = HashSet::new();
     for function in &functions {
         // Match Pass 2's first-definition-wins rule if duplicate function names appear.
@@ -365,6 +368,13 @@ pub fn compile_from_ir_with_options(
             &global_data,
         ) {
             bits_aliases.insert(function.name.to_string(), op);
+        } else if let Some(offset) = detect_byte_buffer_string_wrapper(
+            &function.params,
+            &function.body,
+            &declared_funcs,
+            &global_data,
+        ) {
+            buf_string_aliases.insert(function.name.to_string(), offset);
         }
     }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
@@ -453,6 +463,15 @@ pub fn compile_from_ir_with_options(
         apply_text_pass(&mut owned_body, initial_body, |lines| {
             fuse_int_parts(lines, param_names, &declared_funcs, &global_data)
         });
+        apply_text_pass(&mut owned_body, initial_body, |lines| {
+            fuse_map_key_lookups(
+                lines,
+                param_names,
+                &declared_funcs,
+                &global_data,
+                &buf_string_aliases,
+            )
+        });
 
         let owned_refs: Vec<&str>;
         let final_body: &[&str] = match &owned_body {
@@ -516,6 +535,7 @@ pub fn compile_from_ir_with_options(
     let preserve_live = resolve_ids(LOOP_PRESERVE_LIVE_CALLS);
     let hoist_calls = HoistCallSets {
         keep_calls: &keep_calls,
+        extra_keep_calls: None,
         alloc_list: &alloc_list,
         alloc_bytes: &alloc_bytes,
         alloc_cstring: &alloc_cstring,

@@ -414,6 +414,20 @@ pub(super) fn inline_runtime_call(
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, fname)?;
             inline_list_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
+        ("pith_int_to_float" | "to_float", 1) => {
+            let f = builder.ins().fcvt_from_sint(types::F64, args[0]);
+            builder.ins().bitcast(types::I64, MemFlags::new(), f)
+        }
+        ("pith_float_to_int" | "to_int", 1) => {
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "pith_float_to_int",
+            )?;
+            inline_float_to_int(builder, args[0], fallback)
+        }
         ("Int8", 1) => emit_int_fit(builder, args[0], i8::MIN as i64, i8::MAX as i64),
         ("Int16", 1) => emit_int_fit(builder, args[0], i16::MIN as i64, i16::MAX as i64),
         ("Int32", 1) => emit_int_fit(builder, args[0], i32::MIN as i64, i32::MAX as i64),
@@ -471,4 +485,33 @@ pub(super) fn inline_runtime_call(
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// Inline `Float.to_int()` (`pith_float_to_int`): truncates finite floats in
+/// `[-2^63, 2^63)` directly with `fcvt_to_sint`, falling back to the runtime on
+/// `NaN`, `±inf`, or out-of-range values so error messages and traps stay exact.
+fn inline_float_to_int(builder: &mut FunctionBuilder<'_>, raw: Value, fallback: FuncRef) -> Value {
+    let f = if builder.func.dfg.value_type(raw) == types::F64 {
+        raw
+    } else {
+        builder.ins().bitcast(types::F64, MemFlags::new(), raw)
+    };
+    let lo = builder.ins().f64const(-9_223_372_036_854_775_808.0_f64);
+    let hi = builder.ins().f64const(9_223_372_036_854_775_808.0_f64);
+    let ge_lo = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, lo);
+    let lt_hi = builder.ins().fcmp(FloatCC::LessThan, f, hi);
+    let in_range = builder.ins().band(ge_lo, lt_hi);
+
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let fast = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(in_range, fast, &[], slow, &[]);
+
+    builder.switch_to_block(fast);
+    let converted = builder.ins().fcvt_to_sint(types::I64, f);
+    cfg::jump_with_i64_arg(builder, done, converted);
+
+    cfg::join_with_fallback_call(builder, slow, done, fallback, &[f])
 }

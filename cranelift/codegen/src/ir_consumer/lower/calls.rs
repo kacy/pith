@@ -352,7 +352,14 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             && self.inline_opt_regs.contains(&reg)
         {
             let args = self.collect_call_args("call", line, parts, arg_start, 2)?;
-            let pair = inline_list_get_opt(&mut self.builder, args[0], args[1]);
+            let pair = inline_list_get_opt(
+                self.codegen,
+                &mut self.builder,
+                &mut self.data_gv_cache,
+                self.mctx.invalid_sentinel,
+                args[0],
+                args[1],
+            );
             self.virtual_opts.insert(reg, pair);
             self.regs.remove(&reg);
             self.kinds.clear(reg);
@@ -634,6 +641,9 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         )? {
             self.regs.insert(reg, value);
             self.kinds.set(reg, retkind);
+            if crate::runtime_imports::runtime_returns_float(fname) {
+                self.kinds.floats.insert(reg);
+            }
             return Ok(());
         }
 

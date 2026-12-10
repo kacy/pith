@@ -90,6 +90,71 @@ pub(in crate::ir_consumer) fn detect_bits_wrapper(
     Some(op)
 }
 
+/// Detect `std.bytes.ByteBuffer.string()` (or any structurally identical
+/// 1-parameter wrapper that loads a `handle` field at `offset` and returns
+/// `byte_buffer_string(handle)`). Returns `Some(offset)` so map-key lookup
+/// fusion can read the raw buffer handle directly without allocating a string.
+pub(in crate::ir_consumer) fn detect_byte_buffer_string_wrapper(
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> Option<i32> {
+    if param_names.len() != 1 {
+        return None;
+    }
+    let insns: Vec<Vec<&str>> = body_lines
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+        .filter(|p| !p.is_empty() && !p[0].starts_with(';') && p[0] != "loc")
+        .collect();
+    if insns.len() < 4 {
+        return None;
+    }
+    let (a, f, c, r) = (&insns[0], &insns[1], &insns[2], &insns[3]);
+    // load R1 <param0>
+    if a.len() != 3 || a[0] != "load" || a[2] != param_names[0] {
+        return None;
+    }
+    // field R2 R1 <offset> int [name]
+    if (f.len() != 5 && f.len() != 6)
+        || f[0] != "field"
+        || f[2] != a[1]
+        || f[4] != "int"
+    {
+        return None;
+    }
+    let offset: i32 = f[3].parse().ok()?;
+    // call R3 (byte_buffer_string | pith_byte_buffer_string) string 1 R2
+    if c.len() != 6
+        || c[0] != "call"
+        || !matches!(c[2], "byte_buffer_string" | "pith_byte_buffer_string")
+        || c[3] != "string"
+        || c[4] != "1"
+        || c[5] != f[1]
+    {
+        return None;
+    }
+    if declared_funcs.contains_key(c[2])
+        || global_data.contains_key(c[2])
+        || param_names.iter().any(|n| n == c[2])
+    {
+        return None;
+    }
+    // ret R3
+    if r.len() != 2 || r[0] != "ret" || r[1] != c[1] {
+        return None;
+    }
+    for extra in insns.iter().skip(4) {
+        let dead_const = extra[0] == "iconst" && extra.len() == 3 && extra[2] == "0";
+        let dead_ret = extra[0] == "ret" && extra.len() == 2;
+        if !dead_const && !dead_ret {
+            return None;
+        }
+    }
+    Some(offset)
+}
+
 
 // the runtime getters that also come as a register pair returning
 // (is_some, value), for an optional the caller unpacks on the spot.
@@ -98,6 +163,8 @@ pub(in crate::ir_consumer) fn opt_getter_pair(name: &str) -> Option<&'static str
         "pith_list_first_opt" => "pith_list_first_opt_pair",
         "pith_list_last_opt" => "pith_list_last_opt_pair",
         "map_get_opt" => "pith_map_get_cstr_opt_pair",
+        "pith_map_get_cstr_substr_opt" => "pith_map_get_cstr_substr_opt_pair",
+        "pith_map_get_cstr_buf_opt" => "pith_map_get_cstr_buf_opt_pair",
         "map_get_ikey_opt" => "pith_map_get_ikey_opt_pair",
         "map_get_bkey_opt" => "pith_map_get_bkey_opt_pair",
         "pith_channel_recv" => "pith_channel_recv_pair",

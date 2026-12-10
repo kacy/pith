@@ -550,3 +550,275 @@ pub(in crate::ir_consumer) fn join_int_bits(count_word: &str, parts: usize, max:
     word >> pith_runtime::JOIN_INT_SHIFT << pith_runtime::JOIN_INT_SHIFT
 }
 
+/// Fuse temporary `s.substring(a, b)` or `buf.string()` allocations passed
+/// immediately into a string-keyed map lookup (`map_get_opt`, `contains_key`,
+/// `map_contains_key`) and released on the very next instruction.
+///
+/// Rewrites:
+/// - `pith_cstring_substring(s, a, b)` + `map_get_opt(m, k)` + `pith_cstring_release(k)`
+///   -> `pith_map_get_cstr_substr_opt(m, s, a, b)`
+/// - `byte_buffer_string(h)` (or `ByteBuffer.string(buf)`) + `map_get_opt(m, k)` + `pith_cstring_release(k)`
+///   -> `[field k buf off int handle;]` `pith_map_get_cstr_buf_opt(m, h)`
+/// - Same for `contains_key` / `map_contains_key`.
+///
+/// Preserves exact UTF-8 split validation, clamping, key-flavor checks, and
+/// optional-tuple virtualization (`opt_getter_pair`).
+pub(in crate::ir_consumer) fn fuse_map_key_lookups(
+    body: &[&str],
+    param_names: &[String],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+    buf_string_aliases: &HashMap<String, i32>,
+) -> Option<Vec<String>> {
+    if !body
+        .iter()
+        .any(|l| l.contains("map_get_opt") || l.contains("contains_key"))
+    {
+        return None;
+    }
+    let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
+    let mut local_vars: HashSet<&str> = param_names.iter().map(String::as_str).collect();
+    let mut mentions: HashMap<&str, usize> = HashMap::new();
+    fn count_reg<'a>(mentions: &mut HashMap<&'a str, usize>, tok: &'a str) {
+        if tok.bytes().all(|b| b.is_ascii_digit()) {
+            *mentions.entry(tok).or_insert(0) += 1;
+        }
+    }
+    for p in &parsed {
+        if p.is_empty() || p[0].starts_with(';') || p[0].starts_with('#') || p[0] == "loc" {
+            continue;
+        }
+        if p.len() >= 3 && p[0] == "store" {
+            local_vars.insert(p[1]);
+        }
+        match p[0] {
+            "iconst" | "fconst" | "sconst" | "load" | "salloc" | "brif" => {
+                if let Some(&t) = p.get(1) {
+                    count_reg(&mut mentions, t);
+                }
+            }
+            "store" => {
+                if let Some(&t) = p.get(2) {
+                    count_reg(&mut mentions, t);
+                }
+            }
+            "field" => {
+                if let Some(&t) = p.get(1) {
+                    count_reg(&mut mentions, t);
+                }
+                if let Some(&t) = p.get(2) {
+                    count_reg(&mut mentions, t);
+                }
+            }
+            "sstore" => {
+                if let Some(&t) = p.get(1) {
+                    count_reg(&mut mentions, t);
+                }
+                if let Some(&t) = p.get(3) {
+                    count_reg(&mut mentions, t);
+                }
+            }
+            "call" | "rcall" => {
+                if let Some(&t) = p.get(1) {
+                    count_reg(&mut mentions, t);
+                }
+                if p.len() > 5 {
+                    for &t in &p[5..] {
+                        count_reg(&mut mentions, t);
+                    }
+                }
+            }
+            "callc" => {
+                if let Some(&t) = p.get(1) {
+                    count_reg(&mut mentions, t);
+                }
+                if let Some(&t) = p.get(2) {
+                    count_reg(&mut mentions, t);
+                }
+                if p.len() > 5 {
+                    for &t in &p[5..] {
+                        count_reg(&mut mentions, t);
+                    }
+                }
+            }
+            "label" | "jmp" => {}
+            _ => {
+                for &t in p.iter().skip(1) {
+                    count_reg(&mut mentions, t);
+                }
+            }
+        }
+    }
+    let unshadowed = |name: &str| {
+        !declared_funcs.contains_key(name)
+            && !global_data.contains_key(name)
+            && !local_vars.contains(name)
+    };
+    if !unshadowed("pith_cstring_release") {
+        return None;
+    }
+
+    let next_real = |mut idx: usize| -> Option<usize> {
+        while idx < parsed.len() {
+            let p = &parsed[idx];
+            if !p.is_empty() && !p[0].starts_with(';') && !p[0].starts_with('#') && p[0] != "loc" {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    };
+
+    enum KeyProducer<'a> {
+        Substr { s: &'a str, a: &'a str, b: &'a str },
+        BufDirect { h: &'a str },
+        BufWrapper { buf: &'a str, offset: i32 },
+    }
+
+    let mut dropped = vec![false; body.len()];
+    let mut replaced: HashMap<usize, String> = HashMap::new();
+
+    for i in 0..parsed.len() {
+        if dropped[i] || replaced.contains_key(&i) {
+            continue;
+        }
+        let p = &parsed[i];
+        if p.len() < 6 || p[0] != "call" || !p[1].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let key_reg = p[1];
+        let producer = if p.len() == 8
+            && p[2] == "pith_cstring_substring"
+            && p[4] == "3"
+            && unshadowed("pith_cstring_substring")
+        {
+            if p[5] == key_reg || p[6] == key_reg || p[7] == key_reg {
+                continue;
+            }
+            KeyProducer::Substr {
+                s: p[5],
+                a: p[6],
+                b: p[7],
+            }
+        } else if p.len() == 6
+            && matches!(p[2], "byte_buffer_string" | "pith_byte_buffer_string")
+            && p[4] == "1"
+            && unshadowed(p[2])
+        {
+            if p[5] == key_reg {
+                continue;
+            }
+            KeyProducer::BufDirect { h: p[5] }
+        } else if p.len() == 6 && p[4] == "1" {
+            let Some(&offset) = buf_string_aliases.get(p[2]) else {
+                continue;
+            };
+            if local_vars.contains(p[2]) || global_data.contains_key(p[2]) || p[5] == key_reg {
+                continue;
+            }
+            KeyProducer::BufWrapper {
+                buf: p[5],
+                offset,
+            }
+        } else {
+            continue;
+        };
+
+        let Some(j) = next_real(i + 1) else {
+            continue;
+        };
+        let q = &parsed[j];
+        if q.len() != 7 || q[0] != "call" || q[4] != "2" || q[6] != key_reg {
+            continue;
+        }
+        let lookup_fn = q[2];
+        if !matches!(lookup_fn, "map_get_opt" | "contains_key" | "map_contains_key")
+            || !unshadowed(lookup_fn)
+        {
+            continue;
+        }
+        let res_reg = q[1];
+        let retkind = q[3];
+        let map_reg = q[5];
+        if map_reg == key_reg || res_reg == key_reg {
+            continue;
+        }
+
+        let Some(k) = next_real(j + 1) else {
+            continue;
+        };
+        let r = &parsed[k];
+        if r.len() != 6
+            || r[0] != "call"
+            || r[2] != "pith_cstring_release"
+            || r[4] != "1"
+            || r[5] != key_reg
+        {
+            continue;
+        }
+        let rel_reg = r[1];
+        if rel_reg == key_reg || rel_reg == res_reg {
+            continue;
+        }
+        if mentions.get(key_reg).copied() != Some(3) || mentions.get(rel_reg).copied() != Some(1) {
+            continue;
+        }
+
+        let is_get_opt = lookup_fn == "map_get_opt";
+        match producer {
+            KeyProducer::Substr { s, a, b } => {
+                let fused = if is_get_opt {
+                    "pith_map_get_cstr_substr_opt"
+                } else {
+                    "pith_map_contains_cstr_substr"
+                };
+                dropped[i] = true;
+                dropped[k] = true;
+                replaced.insert(
+                    j,
+                    format!("call {res_reg} {fused} {retkind} 4 {map_reg} {s} {a} {b}"),
+                );
+            }
+            KeyProducer::BufDirect { h } => {
+                let fused = if is_get_opt {
+                    "pith_map_get_cstr_buf_opt"
+                } else {
+                    "pith_map_contains_cstr_buf"
+                };
+                dropped[i] = true;
+                dropped[k] = true;
+                replaced.insert(
+                    j,
+                    format!("call {res_reg} {fused} {retkind} 2 {map_reg} {h}"),
+                );
+            }
+            KeyProducer::BufWrapper { buf, offset } => {
+                let fused = if is_get_opt {
+                    "pith_map_get_cstr_buf_opt"
+                } else {
+                    "pith_map_contains_cstr_buf"
+                };
+                replaced.insert(i, format!("field {key_reg} {buf} {offset} int handle"));
+                dropped[k] = true;
+                replaced.insert(
+                    j,
+                    format!("call {res_reg} {fused} {retkind} 2 {map_reg} {key_reg}"),
+                );
+            }
+        }
+    }
+
+    if replaced.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len());
+    for (i, line) in body.iter().enumerate() {
+        if let Some(rewritten) = replaced.get(&i) {
+            out.push(rewritten.clone());
+        } else if !dropped[i] {
+            out.push(line.to_string());
+        }
+    }
+    Some(out)
+}
+

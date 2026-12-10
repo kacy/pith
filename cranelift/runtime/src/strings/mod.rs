@@ -123,7 +123,7 @@ fn report_split(bytes: &[u8], index: usize, start: i64, end: i64) -> ! {
 }
 
 #[inline(always)]
-fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
+fn substring_bounds(bytes: &[u8], start: i64, end: i64) -> (usize, usize) {
     let len = bytes.len() as i64;
     let lo = start.max(0).min(len) as usize;
     let hi = end.max(lo as i64).min(len) as usize;
@@ -135,6 +135,13 @@ fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
         report_split(bytes, hi, start, end);
     }
 
+    (lo, hi)
+}
+
+#[inline(always)]
+fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
+    let (lo, hi) = substring_bounds(bytes, start, end);
+
     if hi - lo == 0 {
         return crate::pith_cstring_empty();
     }
@@ -144,6 +151,28 @@ fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
     }
 
     crate::pith_copy_bytes_to_cstring(&bytes[lo..hi])
+}
+
+/// Borrow the validated byte slice `s[start..end]` without allocating a new
+/// `CString`. Enforces the exact same clamping and UTF-8 boundary split traps
+/// as `pith_cstring_substring`, returning `None` only when `s` is null.
+///
+/// # Safety
+/// `s` must be null or a valid null-terminated C string for the duration of `f`.
+#[inline(always)]
+pub(crate) unsafe fn with_cstr_substring_bytes<R>(
+    s: *const i8,
+    start: i64,
+    end: i64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    // SAFETY: Preconditions forwarded from caller; borrow is scoped to `f`.
+    unsafe {
+        with_cstr_bytes(s, |bytes| {
+            let (lo, hi) = substring_bounds(bytes, start, end);
+            f(&bytes[lo..hi])
+        })
+    }
 }
 
 /// Extract substring from C string (start inclusive, end exclusive)

@@ -21,8 +21,10 @@ use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
     condcodes::IntCC, instructions::BlockArg, AliasRegion, Block, ExternalName, Function, Inst,
-    InstBuilder, InstructionData, MemFlags, Opcode, Type, UserExternalName, Value, ValueDef,
+    InstBuilder, InstructionData, MemFlags, Opcode, Type, Value, ValueDef,
 };
+#[cfg(test)]
+use cranelift::codegen::ir::UserExternalName;
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +48,9 @@ pub(crate) const HEADER_FLAGS: MemFlags =
 pub(crate) struct HoistCallSets<'a> {
     /// Calls that leave all list/bytes/cstring headers unchanged and never free handles.
     pub(crate) keep_calls: &'a [u32],
+    /// Module-local user functions proven transitively header-preserving (no indirect
+    /// calls, no `Table`-region stores, and every direct call stays in `keep_calls`).
+    pub(crate) extra_keep_calls: Option<&'a HashSet<u32>>,
     /// Non-mutating constructors returning a live `List` handle (magic at offset 0).
     pub(crate) alloc_list: &'a [u32],
     /// Non-mutating constructors returning a live `Bytes` handle (magic at `BYTES_MAGIC_OFFSET`).
@@ -69,6 +74,16 @@ pub(crate) struct HoistCallSets<'a> {
     /// Calls that may mutate a list's length/data pointer (invalidating cached CSE
     /// field loads) without freeing any existing handle or consuming caller refs.
     pub(crate) preserve_live: &'a [u32],
+}
+
+impl HoistCallSets<'_> {
+    #[inline]
+    pub(crate) fn is_keep_call(&self, idx: u32) -> bool {
+        self.keep_calls.contains(&idx)
+            || self
+                .extra_keep_calls
+                .is_some_and(|extra| extra.contains(&idx))
+    }
 }
 
 /// Hoist the list header reads in `func`'s loops that call nothing outside
@@ -118,14 +133,14 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         };
         if blocks
             .iter()
-            .any(|&b| calls_out(func, b, calls.keep_calls, &safe_releases))
+            .any(|&b| calls_out(func, b, calls, &safe_releases))
         {
             continue;
         }
         let Some(at) = func.layout.last_inst(entry) else {
             continue;
         };
-        let mut copies = loop_copies(func, &cfg, &blocks);
+        let mut copies = loop_copies(func, &cfg, &domtree, &blocks);
         for (&k, &v) in &trivial_copies {
             copies.entry(k).or_insert(v);
         }
@@ -229,7 +244,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
                 .collect();
             if blocks
                 .iter()
-                .any(|&b| calls_out(func, b, calls.keep_calls, &safe_releases))
+                .any(|&b| calls_out(func, b, calls, &safe_releases))
             {
                 continue;
             }
@@ -591,6 +606,11 @@ enum HandleKind {
     CString,
 }
 
+// Kind-scoped invalidation relies on distinct magic offsets for each handle kind.
+const _: () = assert!(0 != BYTES_MAGIC_OFFSET);
+const _: () = assert!(0 != CSTRING_MAGIC_OFFSET);
+const _: () = assert!(BYTES_MAGIC_OFFSET != CSTRING_MAGIC_OFFSET);
+
 impl HandleKind {
     fn magic_offset(self) -> i32 {
         match self {
@@ -598,6 +618,13 @@ impl HandleKind {
             HandleKind::Bytes => BYTES_MAGIC_OFFSET,
             HandleKind::CString => CSTRING_MAGIC_OFFSET,
         }
+    }
+
+    /// Leaf handle types (`Bytes` and `CString`) hold only raw byte buffers with
+    /// no child handles or destructors, so freeing one cannot free or alter any
+    /// handle of a different kind.
+    fn is_leaf(self) -> bool {
+        matches!(self, HandleKind::Bytes | HandleKind::CString)
     }
 }
 
@@ -758,6 +785,9 @@ fn function_trivial_copies(
         }
         let mut edges = Vec::new();
         for pred in cfg.pred_iter(b) {
+            if !domtree.is_reachable(pred.block) {
+                continue;
+            }
             let dests = func.dfg.insts[pred.inst]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
             for dest in dests {
@@ -865,11 +895,15 @@ fn compute_proven_live(
         }
     }
 
-    // Precollect incoming (pred_block, args) for each block.
+    // Precollect incoming (pred_block, args) from reachable predecessors.
+    let reachable: HashSet<Block> = rpo.iter().copied().collect();
     let mut pred_edges: HashMap<Block, Vec<(Block, Vec<Option<Value>>)>> = HashMap::new();
     for &b in rpo {
         let mut edges = Vec::new();
         for pred in cfg.pred_iter(b) {
+            if !reachable.contains(&pred.block) {
+                continue;
+            }
             let dests = func.dfg.insts[pred.inst]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
             for dest in dests {
@@ -1138,7 +1172,9 @@ fn compute_proven_live(
             }
             if is_header_read(func, inst) {
                 if let Some(access) = classify_header_load(func, inst, trivial_copies) {
-                    live.insert(access.proof_key());
+                    if !matches!(access, HeaderAccess::Direct { .. }) {
+                        live.insert(access.proof_key());
+                    }
                 }
                 continue;
             }
@@ -1184,7 +1220,7 @@ fn compute_proven_live(
                 }
                 continue;
             }
-            if calls.keep_calls.contains(&idx) || calls.preserve_live.contains(&idx) {
+            if calls.is_keep_call(idx) || calls.preserve_live.contains(&idx) {
                 continue;
             }
             if let Some(kind) = alloc_kind(calls, idx) {
@@ -1237,8 +1273,21 @@ fn compute_proven_live(
                         continue;
                     }
                 }
-                live.clear();
-                owned.retain(|_, st| *st == OwnedState::Zero);
+                if kind.is_leaf() {
+                    // Leaf releases (`Bytes`, `CString`) validate their own magic
+                    // and hold no child handles or destructors, so freeing one
+                    // cannot free or mutate handles of other kinds.
+                    let drop_off = kind.magic_offset();
+                    live.retain(|&(_, off)| off != drop_off);
+                    owned.retain(|_, st| match *st {
+                        OwnedState::Zero => true,
+                        OwnedState::Owned { kind: k, .. }
+                        | OwnedState::ZeroOrOwned { kind: k, .. } => k != kind,
+                    });
+                } else {
+                    live.clear();
+                    owned.retain(|_, st| *st == OwnedState::Zero);
+                }
                 continue;
             }
             if calls.release_other.contains(&idx) {
@@ -1288,6 +1337,20 @@ fn compute_proven_live(
     (out_live, safe_releases)
 }
 
+/// Compute the set of release call instructions in `func` that are statically
+/// guaranteed never to drop any object's reference count to zero (either passing
+/// `0` or consuming an unmatched retain credit acquired in `func`).
+pub(crate) fn compute_safe_releases(func: &Function, calls: &HoistCallSets<'_>) -> HashSet<Inst> {
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let rpo: Vec<Block> = domtree.cfg_rpo().copied().collect();
+    if rpo.is_empty() {
+        return HashSet::new();
+    }
+    let trivial_copies = function_trivial_copies(func, &cfg, &domtree, &rpo);
+    compute_proven_live(func, &cfg, &rpo, calls, &trivial_copies).1
+}
+
 /// Path-sound cross-block CSE for identical `HEADER_FLAGS` loads across
 /// header-preserving regions (only `keep_calls`, pure constructors, retains,
 /// and proven-safe releases along every path from the dominating load).
@@ -1310,13 +1373,32 @@ fn cse_header_loads(
         let Some(idx) = call_user_index(func, inst) else {
             return false;
         };
-        calls.keep_calls.contains(&idx)
+        calls.is_keep_call(idx)
             || calls.alloc_list.contains(&idx)
             || calls.alloc_bytes.contains(&idx)
             || calls.alloc_cstring.contains(&idx)
             || calls.retain_list.contains(&idx)
             || calls.retain_bytes.contains(&idx)
             || calls.retain_cstring.contains(&idx)
+    };
+
+    let invalidate_avail = |func: &Function, inst: Inst, avail: &mut HashMap<HeaderAccess, Value>| {
+        if preserves_headers(func, inst) {
+            return;
+        }
+        if let Some(kind) = call_user_index(func, inst)
+            .and_then(|idx| release_kind(calls, idx))
+            .filter(|k| k.is_leaf())
+        {
+            let drop_off = kind.magic_offset();
+            avail.retain(|access, _| match *access {
+                HeaderAccess::Magic { offset, .. } => offset != drop_off,
+                HeaderAccess::Field { magic_off, .. } => magic_off != drop_off,
+                HeaderAccess::Direct { .. } => false,
+            });
+        } else {
+            avail.clear();
+        }
     };
 
     let mut avail_out: HashMap<Block, HashMap<HeaderAccess, Value>> = HashMap::new();
@@ -1365,8 +1447,8 @@ fn cse_header_loads(
                     }
                     continue;
                 }
-                if func.dfg.insts[inst].opcode().is_call() && !preserves_headers(func, inst) {
-                    avail.clear();
+                if func.dfg.insts[inst].opcode().is_call() {
+                    invalidate_avail(func, inst, &mut avail);
                 }
             }
             if avail_out.get(&b) != Some(&avail) {
@@ -1400,8 +1482,8 @@ fn cse_header_loads(
                 }
                 continue;
             }
-            if func.dfg.insts[inst].opcode().is_call() && !preserves_headers(func, inst) {
-                avail.clear();
+            if func.dfg.insts[inst].opcode().is_call() {
+                invalidate_avail(func, inst, &mut avail);
             }
         }
     }
@@ -1587,7 +1669,7 @@ fn try_guarded_preheader(
         return false;
     };
 
-    let mut copies = loop_copies(func, cfg, blocks);
+    let mut copies = loop_copies(func, cfg, domtree, blocks);
     for (&k, &v) in trivial_copies {
         copies.entry(k).or_insert(v);
     }
@@ -1821,6 +1903,7 @@ fn try_guarded_preheader(
 fn loop_copies(
     func: &Function,
     cfg: &ControlFlowGraph,
+    domtree: &DominatorTree,
     blocks: &[Block],
 ) -> HashMap<Value, Value> {
     #[derive(Clone, Copy, PartialEq)]
@@ -1841,6 +1924,9 @@ fn loop_copies(
     let mut visited_preds: HashSet<Inst> = HashSet::new();
     for &loop_block in blocks {
         for pred in cfg.pred_iter(loop_block) {
+            if !domtree.is_reachable(pred.block) {
+                continue;
+            }
             if !visited_preds.insert(pred.inst) {
                 continue;
             }
@@ -1919,7 +2005,7 @@ fn single_entry(
 fn calls_out(
     func: &Function,
     block: Block,
-    keep_calls: &[u32],
+    calls: &HoistCallSets<'_>,
     safe_releases: &HashSet<Inst>,
 ) -> bool {
     func.layout.block_insts(block).any(|inst| {
@@ -1937,9 +2023,7 @@ fn calls_out(
             return true;
         };
         let callee = &func.params.user_named_funcs()[name];
-        !keep_calls
-            .iter()
-            .any(|&index| *callee == UserExternalName::new(0, index))
+        !(callee.namespace == 0 && calls.is_keep_call(callee.index))
     })
 }
 
@@ -2575,6 +2659,7 @@ endfunc
         let preserve_live = collect(LOOP_PRESERVE_LIVE_CALLS);
         let calls = HoistCallSets {
             keep_calls: &keep,
+            extra_keep_calls: None,
             alloc_list: &alloc_list,
             alloc_bytes: &alloc_bytes,
             alloc_cstring: &alloc_cstring,
@@ -3016,6 +3101,177 @@ endfunc
             count_header_loads(&func, entry),
             1,
             "legalized SymbolValue sentinel header loads must CSE to a single load:\n{}",
+            func.display()
+        );
+    }
+
+    #[test]
+    fn leaf_releases_preserve_list_proven_live_while_list_release_clears_all() {
+        // An unsafe `pith_cstring_release` (leaf type) before a loop must
+        // preserve `List` proven-live facts so conditional `List` header reads
+        // inside the loop still hoist, while an unsafe `pith_list_release_handle`
+        // must clear `List` proven-live facts and block speculative hoisting.
+        let cstr_rel_ir = "\
+func hoist_list_after_cstring_release 4 int
+param xs word
+param s word
+param n word
+param cond word
+load 100 xs
+call 1 pith_list_retain_handle void 1 100
+load 101 s
+call 2 pith_cstring_release void 1 101
+iconst 3 0
+store i 3
+store acc 3
+label L0
+load 4 i
+load 5 n
+lt 6 4 5
+brif 6 L1 L2
+label L1
+load 7 cond
+brif 7 L3 L4
+label L3
+load 8 xs
+load 9 i
+call 10 pith_list_get_value_strict int 2 8 9
+load 11 acc
+add 12 11 10
+store acc 12
+label L4
+load 13 i
+iconst 14 1
+add 15 13 14
+store i 15
+jmp L0
+label L2
+load 16 acc
+ret 16
+endfunc
+";
+        let func_ok = lower_and_hoist_with_full_sets(cstr_rel_ir);
+        assert_eq!(
+            count_in_loop_header_loads(&func_ok),
+            0,
+            "leaf pith_cstring_release must preserve List proven_live facts:\n{}",
+            func_ok.display()
+        );
+
+        let list_rel_ir = cstr_rel_ir
+            .replace("hoist_list_after_cstring_release", "blocked_after_list_release")
+            .replace("call 2 pith_cstring_release void 1 101", "call 2 pith_list_release_handle void 1 101");
+        let func_blocked = lower_and_hoist_with_full_sets(&list_rel_ir);
+        assert!(
+            count_in_loop_header_loads(&func_blocked) > 0,
+            "unsafe pith_list_release_handle must clear List proven_live facts:\n{}",
+            func_blocked.display()
+        );
+    }
+
+    #[test]
+    fn unreachable_predecessor_does_not_poison_loop_invariant_handle_copies() {
+        use cranelift_module::Module;
+        // Mirrors fallible (`-> T!`) IR where a `fail` branch returns early and
+        // leaves an unreachable post-return block jumping into the merge block
+        // with a different/zero value for the loop-invariant list handle.
+        let codegen = crate::create_codegen().expect("codegen");
+        let mut func = Function::new();
+        func.signature.params.push(AbiParam::new(types::I64)); // xs
+        func.signature.params.push(AbiParam::new(types::I64)); // n
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let sentinel_uref = func.declare_imported_user_function(UserExternalName::new(1, 0));
+        let sentinel_gv = func.create_global_value(cranelift::codegen::ir::GlobalValueData::Symbol {
+            name: ExternalName::User(sentinel_uref),
+            offset: 0.into(),
+            colocated: false,
+            tls: false,
+        });
+        let retain_sig = {
+            let mut s = Signature::new(cranelift::codegen::isa::CallConv::SystemV);
+            s.params.push(AbiParam::new(types::I64));
+            func.import_signature(s)
+        };
+        let retain_uref = func.declare_imported_user_function(UserExternalName::new(0, 77));
+        let retain_ref = func.import_function(cranelift::codegen::ir::ExtFuncData {
+            name: ExternalName::User(retain_uref),
+            signature: retain_sig,
+            colocated: true,
+            patchable: false,
+        });
+
+        let mut bctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+        let entry = b.create_block();
+        let header = b.create_block();
+        let body = b.create_block();
+        let dead_after_ret = b.create_block();
+        let merge = b.create_block();
+        let exit = b.create_block();
+
+        b.append_block_params_for_function_params(entry);
+        let h_xs = b.append_block_param(header, types::I64);
+        let h_i = b.append_block_param(header, types::I64);
+        let h_acc = b.append_block_param(header, types::I64);
+        let m_xs = b.append_block_param(merge, types::I64);
+        let m_acc = b.append_block_param(merge, types::I64);
+
+        b.switch_to_block(entry);
+        let xs = b.block_params(entry)[0];
+        let n = b.block_params(entry)[1];
+        b.ins().call(retain_ref, &[xs]);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(xs), BlockArg::Value(zero), BlockArg::Value(zero)],
+        );
+
+        b.switch_to_block(header);
+        let keep = b.ins().icmp(IntCC::SignedLessThan, h_i, n);
+        b.ins().brif(keep, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        let addr_ok = b.ins().icmp_imm(IntCC::NotEqual, h_xs, 0);
+        let sent = b.ins().global_value(types::I64, sentinel_gv);
+        let mb = b.ins().select(addr_ok, h_xs, sent);
+        let magic = b.ins().load(types::I32, HEADER_FLAGS, mb, 0);
+        let magic_ok = b.ins().icmp_imm(IntCC::Equal, magic, 0x464f5247);
+        let live = b.ins().band(addr_ok, magic_ok);
+        let safe_base = b.ins().select(live, h_xs, sent);
+        let len = b.ins().load(types::I64, HEADER_FLAGS, safe_base, 88);
+        let acc2 = b.ins().iadd(h_acc, len);
+        b.ins().jump(merge, &[BlockArg::Value(h_xs), BlockArg::Value(acc2)]);
+
+        // Unreachable dead block passing `0` for `m_xs` (simulating dead label after `ret2`).
+        b.switch_to_block(dead_after_ret);
+        let dead_zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(merge, &[BlockArg::Value(dead_zero), BlockArg::Value(dead_zero)]);
+
+        b.switch_to_block(merge);
+        let next_i = b.ins().iadd_imm(h_i, 1);
+        b.ins().jump(
+            header,
+            &[BlockArg::Value(m_xs), BlockArg::Value(next_i), BlockArg::Value(m_acc)],
+        );
+
+        b.switch_to_block(exit);
+        b.ins().return_(&[h_acc]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let calls = HoistCallSets {
+            keep_calls: &[77],
+            retain_list: &[77],
+            ..HoistCallSets::default()
+        };
+        hoist_list_headers_with_calls(&mut func, &calls);
+        cranelift::codegen::verify_function(&func, codegen.module.isa())
+            .expect("hoisted CLIF with unreachable pred must verify");
+        assert_eq!(
+            count_in_loop_header_loads(&func),
+            0,
+            "unreachable predecessor must not poison loop-invariant handle hoisting:\n{}",
             func.display()
         );
     }

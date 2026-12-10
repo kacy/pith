@@ -1,0 +1,617 @@
+# search_index: in-memory inverted index and BM25 top-10 ranked query engine.
+#
+# a fair, stdlib-only cross-language benchmark (pith, go, rust, c++):
+#   1. generates a deterministic corpus of synthetic technical documents with a
+#      3-tier zipfian vocabulary, mixed capitalization, punctuation, and noise
+#      tokens from a shared 31-bit lcg.
+#   2. tokenizes every document into lowercase ascii words (len >= 2), builds
+#      inverted posting lists, and seals an immutable columnar segment with
+#      precomputed bm25 idf and document length norms.
+#   3. executes a deterministic mix of conjunctive (2/3-term AND) and
+#      disjunctive (2-term OR) bm25 queries with a reusable top-10 binary
+#      min-heap and folds every ranked result into an order-independent
+#      checksum.
+#
+# modes:
+#   single   <num_docs> <num_queries>             single-threaded build + query
+#   parallel <num_docs> <num_queries> [workers]   build once, share frozen index
+#                                                 zero-copy across worker tasks
+
+import std.bytes as bytes
+from std.math import log
+
+struct SearchIndex:
+    pub num_docs: Int
+    pub total_postings: Int
+    frozen vocab: List[String]
+    frozen vocab_id: Map[String, Int]
+    frozen term_idf: List[Float]
+    frozen doc_norm: List[Float]
+    frozen posting_off: List[Int]
+    frozen posting_docs: List[Int]
+    frozen posting_tfs: List[Int]
+
+struct WorkerResult:
+    pub checksum: Int
+    pub hits: Int
+
+fn arg_text(i: Int, fallback: String) -> String:
+    argv := args()
+    if argv.len() > i:
+        return argv[i]
+    return fallback
+
+fn arg_int(i: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > i:
+        parsed := parse_int(argv[i])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn lcg_next(state: Int) -> Int:
+    return (state * 1103515245 + 12345) % 2147483648
+
+fn build_vocab() -> List[String]:
+    prefixes := [
+        "net", "auth", "tls", "cache", "rpc", "sql", "http", "json",
+        "raft", "shard", "queue", "trace", "metric", "worker", "pool", "proxy",
+        "disk", "page", "heap", "lock", "ring", "pipe", "sync", "blob",
+        "cert", "hash", "sort", "tree", "grid", "wire", "mesh", "node",
+    ]
+    suffixes := [
+        "read", "write", "scan", "seek", "send", "recv", "bind", "dial",
+        "open", "drop", "free", "grow", "trim", "pack", "push", "pull",
+        "load", "save", "ping", "poll", "wake", "park", "wait", "join",
+        "fork", "step", "loop", "skip", "find", "keep", "copy", "move",
+        "swap", "sort", "rank", "score", "hash", "sign", "seal", "mask",
+        "wrap", "call", "emit", "pass", "fail", "warn", "info", "stat",
+        "flag", "mode", "path", "port", "host", "zone", "tier", "slot",
+        "head", "tail", "root", "leaf", "edge", "link", "span", "view",
+    ]
+    mut vocab: List[String] := []
+    for p in prefixes:
+        for s in suffixes:
+            vocab.push(p + s)
+    return vocab
+
+fn build_vocab_cap(vocab: List[String]) -> List[String]!:
+    mut out: List[String] := []
+    buf := bytes.buffer()
+    defer buf.free()
+    for w in vocab:
+        buf.clear()
+        b0 := ord(w[0])
+        buf.write_byte(b0 - 32)!
+        buf.write_string_utf8(w.substring(1, w.len()))!
+        out.push(buf.string())
+    return out
+
+fn generate_docs(num_docs: Int, vocab: List[String], vocab_cap: List[String]) -> List[String]!:
+    mut docs: List[String] := []
+    buf := bytes.buffer()
+    defer buf.free()
+    mut state := 20261210
+    mut doc_id := 0
+    while doc_id < num_docs:
+        buf.clear()
+        state = lcg_next(state)
+        word_count := 36 + ((state / 256) % 28)
+        mut w := 0
+        while w < word_count:
+            if w > 0:
+                sep := (w + doc_id) % 5
+                if sep == 0:
+                    buf.write_byte(32)!
+                elif sep == 1:
+                    buf.write_string_utf8(", ")!
+                elif sep == 2:
+                    buf.write_string_utf8(": ")!
+                elif sep == 3:
+                    buf.write_byte(47)!
+                else:
+                    buf.write_byte(45)!
+            state = lcg_next(state)
+            r := (state / 256) % 100
+            state = lcg_next(state)
+            v := state / 256
+            mut tidx := 0
+            if r < 35:
+                tidx = v % 32
+            elif r < 75:
+                tidx = 32 + (v % 256)
+            else:
+                tidx = 288 + (v % 1760)
+            if (w + doc_id) % 5 == 0:
+                buf.write_string_utf8(vocab_cap[tidx])!
+            else:
+                buf.write_string_utf8(vocab[tidx])!
+            if w % 11 == 5:
+                buf.write_string_utf8(" x")!
+            w = w + 1
+        docs.push(buf.string())
+        doc_id = doc_id + 1
+    return docs
+
+fn add_token(token: String, doc_id: Int, vocab_id: Map[String, Int], term_docs: List[List[Int]], term_tfs: List[List[Int]]):
+    if let tid = vocab_id.get(token):
+        dlist := term_docs[tid]
+        tlist := term_tfs[tid]
+        last := dlist.len() - 1
+        if last >= 0 and dlist[last] == doc_id:
+            tlist[last] = tlist[last] + 1
+        else:
+            dlist.push(doc_id)
+            tlist.push(1)
+    else:
+        tid := term_docs.len()
+        vocab_id.insert(token, tid)
+        term_docs.push([doc_id])
+        term_tfs.push([1])
+
+fn build_index(docs: List[String], vocab: List[String]) -> SearchIndex!:
+    mut vocab_id: Map[String, Int] := {}
+    mut term_docs: List[List[Int]] := []
+    mut term_tfs: List[List[Int]] := []
+    mut doc_len: List[Int] := []
+    mut total_tokens := 0
+    tok_buf := bytes.buffer()
+    defer tok_buf.free()
+
+    num_docs := docs.len()
+    mut doc_id := 0
+    while doc_id < num_docs:
+        doc := docs[doc_id]
+        n := doc.len()
+        mut i := 0
+        mut dlen := 0
+        mut tok_start := 0
+        mut in_tok := false
+        mut has_upper := false
+        while i < n:
+            b := ord(doc[i])
+            is_lower := b >= 97 and b <= 122
+            is_upper := b >= 65 and b <= 90
+            is_digit := b >= 48 and b <= 57
+            if is_lower or is_upper or is_digit:
+                if not in_tok:
+                    tok_start = i
+                    in_tok = true
+                    has_upper = is_upper
+                elif is_upper:
+                    has_upper = true
+            else:
+                if in_tok:
+                    tlen := i - tok_start
+                    if tlen >= 2:
+                        dlen = dlen + 1
+                        if not has_upper:
+                            add_token(doc.substring(tok_start, i), doc_id, vocab_id, term_docs, term_tfs)
+                        else:
+                            tok_buf.clear()
+                            mut k := tok_start
+                            while k < i:
+                                c := ord(doc[k])
+                                if c >= 65 and c <= 90:
+                                    tok_buf.write_byte(c + 32)!
+                                else:
+                                    tok_buf.write_byte(c)!
+                                k = k + 1
+                            add_token(tok_buf.string(), doc_id, vocab_id, term_docs, term_tfs)
+                    in_tok = false
+                    has_upper = false
+            i = i + 1
+        if in_tok:
+            tlen := n - tok_start
+            if tlen >= 2:
+                dlen = dlen + 1
+                if not has_upper:
+                    add_token(doc.substring(tok_start, n), doc_id, vocab_id, term_docs, term_tfs)
+                else:
+                    tok_buf.clear()
+                    mut k := tok_start
+                    while k < n:
+                        c := ord(doc[k])
+                        if c >= 65 and c <= 90:
+                            tok_buf.write_byte(c + 32)!
+                        else:
+                            tok_buf.write_byte(c)!
+                        k = k + 1
+                    add_token(tok_buf.string(), doc_id, vocab_id, term_docs, term_tfs)
+        doc_len.push(dlen)
+        total_tokens = total_tokens + dlen
+        doc_id = doc_id + 1
+
+    # seal columnar segment + precompute BM25 norms and IDF
+    k1 := 1.2
+    b_param := 0.75
+    avg_dl := total_tokens.to_float() / num_docs.to_float()
+    mut doc_norm: List[Float] := []
+    mut d := 0
+    while d < num_docs:
+        norm := k1 * (1.0 - b_param + b_param * (doc_len[d].to_float() / avg_dl))
+        doc_norm.push(norm)
+        d = d + 1
+
+    num_terms := term_docs.len()
+    mut term_idf: List[Float] := []
+    mut posting_off: List[Int] := [0]
+    mut posting_docs: List[Int] := []
+    mut posting_tfs: List[Int] := []
+    mut tid := 0
+    while tid < num_terms:
+        dlist := term_docs[tid]
+        tlist := term_tfs[tid]
+        df := dlist.len()
+        raw_idf := log(((num_docs - df).to_float() + 0.5) / (df.to_float() + 0.5) + 1.0)
+        idf := ((raw_idf * 1000000.0 + 0.5).to_int()).to_float() / 1000000.0
+        term_idf.push(idf)
+        mut j := 0
+        while j < df:
+            posting_docs.push(dlist[j])
+            posting_tfs.push(tlist[j])
+            j = j + 1
+        posting_off.push(posting_docs.len())
+        tid = tid + 1
+
+    total_postings := posting_docs.len()
+    return SearchIndex(
+        num_docs,
+        total_postings,
+        vocab,
+        vocab_id,
+        term_idf,
+        doc_norm,
+        posting_off,
+        posting_docs,
+        posting_tfs,
+    )
+
+# min-heap comparator: returns true when a is worse (smaller score, or tied score with larger doc_id).
+fn hit_worse(score_a: Float, doc_a: Int, score_b: Float, doc_b: Int) -> Bool:
+    if score_a < score_b:
+        return true
+    if score_a > score_b:
+        return false
+    return doc_a > doc_b
+
+fn heap_push_top10(heap_docs: List[Int], heap_scores: List[Float], hlen: Int, doc_id: Int, score: Float) -> Int:
+    if hlen < 10:
+        heap_docs[hlen] = doc_id
+        heap_scores[hlen] = score
+        mut idx := hlen
+        while idx > 0:
+            parent := (idx - 1) / 2
+            if hit_worse(heap_scores[idx], heap_docs[idx], heap_scores[parent], heap_docs[parent]):
+                tmp_d := heap_docs[parent]
+                tmp_s := heap_scores[parent]
+                heap_docs[parent] = heap_docs[idx]
+                heap_scores[parent] = heap_scores[idx]
+                heap_docs[idx] = tmp_d
+                heap_scores[idx] = tmp_s
+                idx = parent
+            else:
+                break
+        return hlen + 1
+    if not hit_worse(heap_scores[0], heap_docs[0], score, doc_id):
+        return hlen
+    heap_docs[0] = doc_id
+    heap_scores[0] = score
+    mut idx := 0
+    while true:
+        left := idx * 2 + 1
+        if left >= 10:
+            break
+        mut smallest := left
+        right := left + 1
+        if right < 10 and hit_worse(heap_scores[right], heap_docs[right], heap_scores[left], heap_docs[left]):
+            smallest = right
+        if hit_worse(heap_scores[smallest], heap_docs[smallest], heap_scores[idx], heap_docs[idx]):
+            tmp_d := heap_docs[idx]
+            tmp_s := heap_scores[idx]
+            heap_docs[idx] = heap_docs[smallest]
+            heap_scores[idx] = heap_scores[smallest]
+            heap_docs[smallest] = tmp_d
+            heap_scores[smallest] = tmp_s
+            idx = smallest
+        else:
+            break
+    return hlen
+
+fn fold_top_hits(qid: Int, heap_docs: List[Int], heap_scores: List[Float], hlen: Int) -> Int:
+    # insertion-sort the <= 10 hits in descending rank order (best first)
+    mut i := 1
+    while i < hlen:
+        kd := heap_docs[i]
+        ks := heap_scores[i]
+        mut j := i - 1
+        while j >= 0 and hit_worse(heap_scores[j], heap_docs[j], ks, kd):
+            heap_docs[j + 1] = heap_docs[j]
+            heap_scores[j + 1] = heap_scores[j]
+            j = j - 1
+        heap_docs[j + 1] = kd
+        heap_scores[j + 1] = ks
+        i = i + 1
+
+    mut qh := (qid + 1) % 1000000007
+    mut r := 0
+    while r < hlen:
+        qscore := (heap_scores[r] * 10000.0 + 0.5).to_int()
+        qh = (qh * 31 + heap_docs[r] * 17 + qscore) % 1000000007
+        r = r + 1
+    return qh
+
+fn run_query_range(idx: SearchIndex, q_start: Int, q_end: Int) -> WorkerResult:
+    p_off := idx.posting_off
+    p_docs := idx.posting_docs
+    p_tfs := idx.posting_tfs
+    t_idf := idx.term_idf
+    d_norm := idx.doc_norm
+    vocab := idx.vocab
+    vocab_id := idx.vocab_id
+    k1_plus_1 := 2.2
+
+    mut heap_docs: List[Int] := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut heap_scores: List[Float] := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    mut checksum := 0
+    mut total_hits := 0
+    mut qid := q_start
+    while qid < q_end:
+        mut qs := lcg_next((qid * 265443 + 13579) % 2147483648)
+        qs = lcg_next(qs)
+        mut hlen := 0
+
+        if qid % 2 == 0:
+            # conjunctive AND query (2 or 3 terms)
+            w0 := (qs / 256) % 288
+            qs = lcg_next(qs)
+            mut w1 := 32 + ((qs / 256) % 256)
+            if w1 == w0:
+                w1 = 32 + ((w1 - 31) % 256)
+            three := (qid / 2) % 2 == 0
+            mut w2 := 0
+            if three:
+                qs = lcg_next(qs)
+                w2 = (qs / 256) % 288
+                if w2 == w0 or w2 == w1:
+                    w2 = (w2 + 7) % 288
+                    if w2 == w0 or w2 == w1:
+                        w2 = (w2 + 13) % 288
+
+            mut term0 := vocab[w0]
+            if qid % 20 == 18:
+                term0 = "zxqmissing"
+            if let t0 = vocab_id.get(term0):
+                if let t1 = vocab_id.get(vocab[w1]):
+                    mut s0 := p_off[t0]
+                    mut e0 := p_off[t0 + 1]
+                    mut idf0 := t_idf[t0]
+                    mut s1 := p_off[t1]
+                    mut e1 := p_off[t1 + 1]
+                    mut idf1 := t_idf[t1]
+
+                    if not three:
+                        # order shortest first
+                        if (e1 - s1) < (e0 - s0):
+                            ts := s0
+                            te := e0
+                            ti := idf0
+                            s0 = s1
+                            e0 = e1
+                            idf0 = idf1
+                            s1 = ts
+                            e1 = te
+                            idf1 = ti
+                        mut i0 := s0
+                        mut i1 := s1
+                        while i0 < e0 and i1 < e1:
+                            d0 := p_docs[i0]
+                            d1 := p_docs[i1]
+                            if d0 == d1:
+                                dn := d_norm[d0]
+                                tf0 := p_tfs[i0].to_float()
+                                tf1 := p_tfs[i1].to_float()
+                                sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                                hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                                i0 = i0 + 1
+                                i1 = i1 + 1
+                            elif d0 < d1:
+                                i0 = i0 + 1
+                            else:
+                                i1 = i1 + 1
+                    else:
+                        if let t2 = vocab_id.get(vocab[w2]):
+                            mut s2 := p_off[t2]
+                            mut e2 := p_off[t2 + 1]
+                            mut idf2 := t_idf[t2]
+                            # sort 3 posting slices by length ascending
+                            if (e1 - s1) < (e0 - s0):
+                                ts := s0
+                                te := e0
+                                ti := idf0
+                                s0 = s1
+                                e0 = e1
+                                idf0 = idf1
+                                s1 = ts
+                                e1 = te
+                                idf1 = ti
+                            if (e2 - s2) < (e1 - s1):
+                                ts := s1
+                                te := e1
+                                ti := idf1
+                                s1 = s2
+                                e1 = e2
+                                idf1 = idf2
+                                s2 = ts
+                                e2 = te
+                                idf2 = ti
+                            if (e1 - s1) < (e0 - s0):
+                                ts := s0
+                                te := e0
+                                ti := idf0
+                                s0 = s1
+                                e0 = e1
+                                idf0 = idf1
+                                s1 = ts
+                                e1 = te
+                                idf1 = ti
+                            mut i0 := s0
+                            mut i1 := s1
+                            mut i2 := s2
+                            while i0 < e0 and i1 < e1 and i2 < e2:
+                                d0 := p_docs[i0]
+                                d1 := p_docs[i1]
+                                d2 := p_docs[i2]
+                                if d0 == d1 and d1 == d2:
+                                    dn := d_norm[d0]
+                                    tf0 := p_tfs[i0].to_float()
+                                    tf1 := p_tfs[i1].to_float()
+                                    tf2 := p_tfs[i2].to_float()
+                                    sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn) + idf2 * (tf2 * k1_plus_1) / (tf2 + dn)
+                                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                                    i0 = i0 + 1
+                                    i1 = i1 + 1
+                                    i2 = i2 + 1
+                                else:
+                                    mut mx := d0
+                                    if d1 > mx:
+                                        mx = d1
+                                    if d2 > mx:
+                                        mx = d2
+                                    while i0 < e0 and p_docs[i0] < mx:
+                                        i0 = i0 + 1
+                                    while i1 < e1 and p_docs[i1] < mx:
+                                        i1 = i1 + 1
+                                    while i2 < e2 and p_docs[i2] < mx:
+                                        i2 = i2 + 1
+        else:
+            # disjunctive OR query (2 terms: 1 medium + 1 tail)
+            w0 := 32 + ((qs / 256) % 256)
+            qs = lcg_next(qs)
+            w1 := 288 + ((qs / 256) % 1760)
+            mut term0 := vocab[w0]
+            if qid % 20 == 19:
+                term0 = "zxqmissing"
+            has0 := vocab_id.contains_key(term0)
+            has1 := vocab_id.contains_key(vocab[w1])
+            if has0 and has1:
+                t0 := vocab_id.get(term0).unwrap_or(0)
+                t1 := vocab_id.get(vocab[w1]).unwrap_or(0)
+                mut i0 := p_off[t0]
+                e0 := p_off[t0 + 1]
+                idf0 := t_idf[t0]
+                mut i1 := p_off[t1]
+                e1 := p_off[t1 + 1]
+                idf1 := t_idf[t1]
+                while i0 < e0 and i1 < e1:
+                    d0 := p_docs[i0]
+                    d1 := p_docs[i1]
+                    if d0 == d1:
+                        dn := d_norm[d0]
+                        tf0 := p_tfs[i0].to_float()
+                        tf1 := p_tfs[i1].to_float()
+                        sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                        i0 = i0 + 1
+                        i1 = i1 + 1
+                    elif d0 < d1:
+                        dn := d_norm[d0]
+                        tf0 := p_tfs[i0].to_float()
+                        sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
+                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                        i0 = i0 + 1
+                    else:
+                        dn := d_norm[d1]
+                        tf1 := p_tfs[i1].to_float()
+                        sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                        i1 = i1 + 1
+                while i0 < e0:
+                    d0 := p_docs[i0]
+                    dn := d_norm[d0]
+                    tf0 := p_tfs[i0].to_float()
+                    sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
+                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                    i0 = i0 + 1
+                while i1 < e1:
+                    d1 := p_docs[i1]
+                    dn := d_norm[d1]
+                    tf1 := p_tfs[i1].to_float()
+                    sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                    i1 = i1 + 1
+            elif has0:
+                t0 := vocab_id.get(term0).unwrap_or(0)
+                mut i0 := p_off[t0]
+                e0 := p_off[t0 + 1]
+                idf0 := t_idf[t0]
+                while i0 < e0:
+                    d0 := p_docs[i0]
+                    dn := d_norm[d0]
+                    tf0 := p_tfs[i0].to_float()
+                    sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
+                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                    i0 = i0 + 1
+            elif has1:
+                t1 := vocab_id.get(vocab[w1]).unwrap_or(0)
+                mut i1 := p_off[t1]
+                e1 := p_off[t1 + 1]
+                idf1 := t_idf[t1]
+                while i1 < e1:
+                    d1 := p_docs[i1]
+                    dn := d_norm[d1]
+                    tf1 := p_tfs[i1].to_float()
+                    sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                    i1 = i1 + 1
+
+        qh := fold_top_hits(qid, heap_docs, heap_scores, hlen)
+        checksum = (checksum + qh) % 1000000007
+        total_hits = total_hits + hlen
+        qid = qid + 1
+
+    return WorkerResult(checksum, total_hits)
+
+fn main() -> Int!:
+    mode := arg_text(1, "single")
+    num_docs := arg_int(2, 40000)
+    num_queries := arg_int(3, 12000)
+    workers := arg_int(4, 16)
+
+    t0 := time()
+    vocab := build_vocab()
+    vocab_cap := build_vocab_cap(vocab)!
+    docs := generate_docs(num_docs, vocab, vocab_cap)!
+    t1 := time()
+    idx := build_index(docs, vocab)!
+    t2 := time()
+
+    mut checksum := 0
+    mut total_hits := 0
+    mut eff_workers := 1
+    if mode == "parallel" and workers > 1:
+        eff_workers = workers
+        mut tasks: List[Task[WorkerResult]] := []
+        mut w := 0
+        while w < workers:
+            q_start := (w * num_queries) / workers
+            q_end := ((w + 1) * num_queries) / workers
+            tasks.push(spawn run_query_range(idx, q_start, q_end))
+            w = w + 1
+        for t in tasks:
+            res := await t
+            checksum = (checksum + res.checksum) % 1000000007
+            total_hits = total_hits + res.hits
+    else:
+        res := run_query_range(idx, 0, num_queries)
+        checksum = res.checksum
+        total_hits = res.hits
+
+    t3 := time()
+    gen_ms := t1 - t0
+    index_ms := t2 - t1
+    query_ms := t3 - t2
+    total_ms := t3 - t0
+    print("search_index mode={mode} docs={num_docs} queries={num_queries} workers={eff_workers} vocab={idx.term_idf.len()} postings={idx.total_postings} hits={total_hits} gen_ms={gen_ms} index_ms={index_ms} query_ms={query_ms} total_ms={total_ms} checksum={checksum}")
+    return 0

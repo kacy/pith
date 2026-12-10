@@ -10,30 +10,113 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-12-04 full suite run in
-[bench/README.md](../bench/README.md): every benchmark against Go 1.27.4 and
-Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD, after #1545-#1548,
-the security/performance hardening pass (#1550), and the readability refactoring
-pass. A few rows from it, as median wall time:
+The current numbers are the 2026-12-09 full suite run (`eb2635ef`, after
+`#1557`-`#1567`) in [bench/README.md](../bench/README.md): every benchmark
+against Go 1.27.4 and Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one
+CCD (5 interleaved trials, 0 output mismatches across all 59 rows). Across
+the 59-row suite, Pith beats or ties Go on 38 rows (geometric mean `0.65x`,
+1.53x faster than Go) and beats or ties Rust on 23 rows (geometric mean
+`0.96x`, 1.04x faster than Rust). A few rows from it, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 591 ms | 3405 ms | 1111 ms |
-| JSON walk (`list_walk`), 32 × 5k | 53 ms | 49 ms | 31 ms |
-| JSON encode, writer / DOM | 129 / 124 ms | 143 / 178 ms | 58 / 59 ms |
-| Regex matching, logs / search | 103 / 48 ms | 201 / 216 ms | 26.5 / 14.6 ms |
-| Gzip codec, encode / decode | 35.2 / 34.4 ms | 26.9 / 32.0 ms | 41.5 / 13.0 ms |
-| HTTP head parsing, 1M requests | 308 ms | 503 ms | 122 ms |
-| Sort 100k ints, 30 rounds | 114 ms | 503 ms | 60 ms |
-| Sort 100k strings, 30 rounds | 210 ms | 650 ms | 318 ms |
-| Event ledger, 200k events | 66 ms | 99 ms | 53 ms |
-| Channel fan-out, 1M messages | 39 ms | 49 ms | 471 ms |
-| Map updates, 100M int / 50M string keys | 316 / 363 ms | 702 / 518 ms | 707 / 469 ms |
-| Closure error handling, 2M calls | 210 ms | 183 ms | 161 ms |
-| Green fan-out, 2M tasks from main | 413 ms | 243 ms | 395 ms |
-| sha512, 256 MB (hash only) | 249 ms | 191 ms | 217 ms |
-| HTTP server at 256 connections | 2.09M req/s, p99 174 µs | 1.05M (net/http), 2.16M (minimal) | 1.82M (hyper), p99 259 µs |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 611k / 657k / 607k req/s (p99 195 µs at 64) | 291k / 410k / 359k (net/http) | 577k / 799k / 950k (hyper, p99 285 µs at 64) |
+| JSON decode, 20M small objects | 590 ms | 3535 ms | 1131 ms |
+| JSON walk (`list_walk`), 32 × 5k | 50.5 ms | 49.0 ms | 30.6 ms |
+| JSON encode, writer / DOM | 121 / 117 ms | 143 / 178 ms | 57.3 / 59.6 ms |
+| Regex matching, logs / search | 112 / 58.9 ms | 200 / 218 ms | 26.5 / 14.6 ms |
+| Gzip codec, encode / decode | 33.8 / 33.9 ms | 27.5 / 34.3 ms | 41.5 / 13.0 ms |
+| TLS 1.3 loopback, 200 handshakes / 256 MiB | 51.5 / 55.8 ms | 79.3 / 64.2 ms | 36.8 / 50.5 ms |
+| HTTP head parsing, 1M requests | 289 ms | 488 ms | 121 ms |
+| Sort 100k ints, 30 rounds | 102 ms | 500 ms | 60.5 ms |
+| Sort 100k strings, 30 rounds | 202 ms | 645 ms | 318 ms |
+| Event ledger, 200k events | 64.1 ms | 98.4 ms | 52.1 ms |
+| Channel fan-out, 1M messages | 39.5 ms | 49.0 ms | 480 ms |
+| Map updates, 100M int / 50M string / 50M bytes | 291 / 351 / 382 ms | 663 / 497 / 1262 ms | 707 / 472 / 482 ms |
+| Task ping-pong, 2M rounds | 273 ms | 313 ms | 517 ms |
+| Closure error handling, 2M calls | 207 ms | 184 ms | 161 ms |
+| Green fan-out, 2M tasks from main | 388 ms | 243 ms | 393 ms |
+| sha512, 256 MB (hash only) | 245 ms | 189 ms | 219 ms |
+| HTTP server at 256 connections (2026-12-04 sweep) | 2.09M req/s, p99 174 µs | 1.05M (net/http), 2.16M (minimal) | 1.82M (hyper), p99 259 µs |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 648k / 692k / 647k req/s (p99 177 µs at 64) | 291k / 413k / 359k (net/http) | 572k / 802k / 950k (hyper, p99 481 µs at 64) |
+
+### 2026-12-09 Wave 1 performance pass (`#1561`-`#1567`, `eb2635ef`)
+
+After the Round 1-3 hardening audits (`#1557`-`#1560`), seven targeted PRs
+(`#1561`-`#1567`) recovered post-hardening overhead and landed net-new wins
+across codegen, runtime, concurrency, netpoll, and stdlib (1.053x geometric
+mean speedup across all 59 rows stacked on top of `#1561`'s `1e07aa5b`
+baseline):
+
+- **Codegen and self-host IR (`#1561`, `#1567`)**: `struct_release<HOOKED,
+  UNWINDABLE>` split, `loop_hoist` guarded preheaders + credit-conserving
+  ownership analysis + cross-block `HEADER_FLAGS` CSE, PIC `colocated = true`
+  direct runtime calls (`use_colocated_libcalls`), bitwise interval bounds in
+  `nonneg`, direct `for`-loop length lowering, skipping imported `test`
+  declarations and fixing O(M^2) `ir_metadata_collect`, and automatic
+  `ld.lld` detection. `generic_sort/int` dropped from `120.2` to `101.9 ms`
+  (1.18x), `generic_sort/string` from `221.9` to `202.0 ms` (1.10x),
+  `pith build examples/hello.pith` dropped from `36` to `24.5 ms`, and
+  `pith check self-host/ir_driver.pith` dropped from `~450` to `353.8 ms`
+  (1.27x faster). Two trade-offs to fix in Wave 2: `colocated = true` shifted
+  register live ranges in `dfa_anch_run`, adding one `regalloc2` spill
+  (`regex_match/logs` `100.9` to `111.5 ms`, `search` `51.3` to `58.9 ms`),
+  `lock_sweep/log` moved from `18.2` to `22.7 ms`, and `#1561`'s deeper
+  per-function `loop_hoist` analysis increased single-threaded
+  `pith build self-host/ir_driver.pith` to `3.24 s` (`pith_main.pith`
+  `6.23 s`), motivating parallel Cranelift compilation next.
+- **Green scheduler (`#1563`)**: fixed the `STACK_POOL` batch-donation
+  dead branch (`cache.stacks.len() > WORKER_STACK_MIN`), moved `runnext` into
+  lock-free `WorkerCache`, and trimmed scheduler/channel atomic overhead.
+  `task_pingpong` dropped from `373.5` to `272.8 ms` (1.37x, now beating Go's
+  `313.3 ms`), `lock_sweep/spawn` from `37.4` to `31.1 ms` (1.20x), and
+  `green_fanout` from `426.1` to `387.5 ms` (1.10x, now beating Rust's
+  `393.0 ms`).
+- **Netpoll, `fdio`, and HTTP pool (`#1564`)**: lock-free `POLLER_MASK` /
+  `LAST_POLLER` orphan self-disarm and targeted `on_close`, zero-alloc
+  `SyncBlock::io_outcome` waits, stack-buffered `fdio` reads, inline lock
+  slots in `failure::Frame`, and skipping redundant `poll(0)` checks on fresh
+  replayable `ConnPool` checkouts. API gateway throughput climbed to
+  `648k / 692k / 647k` req/s plain (+5.4-6.6%), `204k / 206k / 196k` req/s
+  ES256 auth (+4.4-5.5%), and `547k / 556k / 528k` req/s failover (+14.2-15.2%,
+  overtaking Rust at 64 connections) with lower peak RSS at every point.
+- **Collections, `StringBuffer`, and `Bytes` (`#1565`)**: enabled `"bytes"`
+  loop element borrowing, inlined `ByteBuffer` directly inside `StringBuffer`
+  (removing 40M TLS + `Map` lookups), pre-allocated `pith_map_entries`,
+  O(1)-detached maps on clear/drop, and split `Bytes` RC hooks.
+  `map_update/bytes` jumped **1.77x** (`676.4` to `381.7 ms`, overtaking Rust,
+  C, and C++), `string_buffer/build` jumped **1.36x** (`545.6` to `400.2 ms`,
+  overtaking C++), `string_buffer/snapshot` dropped from `304.1` to `287.7 ms`
+  (overtaking Rust), and `map_update/int` dropped from `316.8` to `291.3 ms`.
+- **TLS 1.3, raw SHA/HMAC, pure-Pith zstd, and `os.path` (`#1566`)**:
+  raw-byte `sha256_bytes`/`sha384_bytes`/`sha512_bytes` without hex
+  round-trips, cached server cert DER/messages and `LessSafeKey`/keypair
+  handles, coalesced TLS 1.3 handshake flights, fixed per-sequence list
+  allocations and packed tables in `zstd_pure`, and byte-level `path.clean`.
+  `tls_bench/handshake` jumped **1.49x** (`76.9` to `51.5 ms`, `0.65x` Go),
+  `path_clean_count` jumped **1.45x** (`565.0` to `389.9 ms`, `0.53x` Go), and
+  pure-Pith zstd climbed **1.40x-1.50x** on decode (`prose` 336, `source` 459,
+  `json` **1277 MB/s**, overtaking pure-Rust `ruzstd`'s `1227 MB/s`) and
+  **1.56x-2.64x** on real-corpus encode (`prose` 67, `source` 91, `json` 279
+  MB/s; `runs` 7.0x).
+
+### Hardening optimizations (`#1558`-`#1560`)
+
+Earlier, between the 2026-12-04 sweep and `#1561`, the Round 1-3 hardening
+passes (`#1558`-`#1560`) landed the following runtime, codegen, and standard
+library optimizations (now included in the 2026-12-09 numbers above):
+
+- **Codegen and runtime**: cached `GlobalValue` handles per function during IR
+  lowering, zero-copy AEAD sealing, `zstd` decompression via
+  `Decoder::with_buffer` (removing the redundant 128 KiB `BufReader`), and
+  `Arc<File>` in `host_fs` to avoid per-chunk `try_clone()` syscalls.
+- **Networking and protocols**: zero-copy TLS record reading and TLS 1.3
+  application payload decryption, a 256-state 4-bit nibble HPACK Huffman DFA
+  and O(1) circular-ring HPACK dynamic table, and 8-byte word WebSocket
+  masking.
+- **Text, I/O, and codecs**: O(N) `strings.split_lines` and `strings.words`,
+  O(N) `io.BufferedWriter` and `io.BufferedBytesWriter`, O(N)
+  `text.normalize` combining-mark sorting, and O(N) `csv` quoted-field
+  decoding.
 
 On 2026-12-04, after the security/performance hardening pass (#1550) and the
 readability refactoring pass, relative to `936f2750`: hoisting
@@ -55,25 +138,6 @@ adding 5-10% on a few constant-heavy loops (`json_decode_shapes/wide` `528.6` to
 several call- and register-pressured workloads (such as `ast_eval` `198` to
 `210 ms`, `http_head_read` `295` to `308 ms`, `cyclic_graph` `221` to `237 ms`,
 and `substring_search` `41` to `47.6 ms`).
-
-### Subsequent hardening optimizations (#1558-#1560)
-
-After the 2026-12-04 full-suite run above, the Round 1-3 hardening passes
-(#1558-#1560) landed the following runtime, codegen, and standard library
-optimizations on `main` (not yet reflected in a fresh full-suite sweep):
-
-- **Codegen and runtime**: cached `GlobalValue` handles per function during IR
-  lowering, zero-copy AEAD sealing, `zstd` decompression via
-  `Decoder::with_buffer` (removing the redundant 128 KiB `BufReader`), and
-  `Arc<File>` in `host_fs` to avoid per-chunk `try_clone()` syscalls.
-- **Networking and protocols**: zero-copy TLS record reading and TLS 1.3
-  application payload decryption, a 256-state 4-bit nibble HPACK Huffman DFA
-  and O(1) circular-ring HPACK dynamic table, and 8-byte word WebSocket
-  masking.
-- **Text, I/O, and codecs**: O(N) `strings.split_lines` and `strings.words`,
-  O(N) `io.BufferedWriter` and `io.BufferedBytesWriter`, O(N)
-  `text.normalize` combining-mark sorting, and O(N) `csv` quoted-field
-  decoding.
 
 On 2026-12-01, the suite expanded by 13 cross-language rows plus a Rust
 (`hyper` + `ring`) API gateway arm and `std::hint::black_box` loop-fairness

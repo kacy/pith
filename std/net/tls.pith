@@ -419,6 +419,9 @@ struct ConfigRecord:
     mut client_key_der: Bytes
     mut server_cert_pem: String
     mut server_key_der: Bytes
+    mut server_cert_ders: List[Bytes]
+    mut server_cert_msg_tls13: Bytes
+    mut server_is_ecdsa: Bool
     mut client_ca_pem: String
     mut client_ca_optional: Bool
     # the whole handshake's time budget in milliseconds, 0 for the default
@@ -426,10 +429,11 @@ struct ConfigRecord:
 
 fn empty_config_record() -> ConfigRecord:
     none_offered: List[String] := []
-    return ConfigRecord(roots_pem: "", alpn: none_offered, resumption_enabled: false, require_tls13: false, require_tls12: false, skip_verification: false, has_verify_connection: false, verify_connection: no_config_hook, has_server_selector: false, server_selector: no_config_hook, client_cert_pem: "", client_key_der: bytes.empty(), server_cert_pem: "", server_key_der: bytes.empty(), client_ca_pem: "", client_ca_optional: false, handshake_timeout_ms: 0)
+    no_ders: List[Bytes] := []
+    return ConfigRecord(roots_pem: "", alpn: none_offered, resumption_enabled: false, require_tls13: false, require_tls12: false, skip_verification: false, has_verify_connection: false, verify_connection: no_config_hook, has_server_selector: false, server_selector: no_config_hook, client_cert_pem: "", client_key_der: bytes.empty(), server_cert_pem: "", server_key_der: bytes.empty(), server_cert_ders: no_ders, server_cert_msg_tls13: bytes.empty(), server_is_ecdsa: false, client_ca_pem: "", client_ca_optional: false, handshake_timeout_ms: 0)
 
 fn copy_config_record(r: ConfigRecord) -> ConfigRecord:
-    return ConfigRecord(roots_pem: r.roots_pem, alpn: r.alpn.slice(0, r.alpn.len()), resumption_enabled: r.resumption_enabled, require_tls13: r.require_tls13, require_tls12: r.require_tls12, skip_verification: r.skip_verification, has_verify_connection: r.has_verify_connection, verify_connection: r.verify_connection, has_server_selector: r.has_server_selector, server_selector: r.server_selector, client_cert_pem: r.client_cert_pem, client_key_der: r.client_key_der, server_cert_pem: r.server_cert_pem, server_key_der: r.server_key_der, client_ca_pem: r.client_ca_pem, client_ca_optional: r.client_ca_optional, handshake_timeout_ms: r.handshake_timeout_ms)
+    return ConfigRecord(roots_pem: r.roots_pem, alpn: r.alpn.slice(0, r.alpn.len()), resumption_enabled: r.resumption_enabled, require_tls13: r.require_tls13, require_tls12: r.require_tls12, skip_verification: r.skip_verification, has_verify_connection: r.has_verify_connection, verify_connection: r.verify_connection, has_server_selector: r.has_server_selector, server_selector: r.server_selector, client_cert_pem: r.client_cert_pem, client_key_der: r.client_key_der, server_cert_pem: r.server_cert_pem, server_key_der: r.server_key_der, server_cert_ders: r.server_cert_ders.slice(0, r.server_cert_ders.len()), server_cert_msg_tls13: r.server_cert_msg_tls13, server_is_ecdsa: r.server_is_ecdsa, client_ca_pem: r.client_ca_pem, client_ca_optional: r.client_ca_optional, handshake_timeout_ms: r.handshake_timeout_ms)
 
 # add a config to the registry under the next handle.
 fn config_create(record: ConfigRecord) -> Config:
@@ -464,8 +468,25 @@ fn config_open(handle: Int) -> Bool:
 fn config_edit(handle: Int, edit: fn(ConfigRecord)):
     locked native_config_mu:
         if native_configs.contains_key(handle):
-            next := copy_config_record(native_configs[handle])
+            prev := native_configs[handle]
+            next := copy_config_record(prev)
             edit(next)
+            if next.server_cert_pem != prev.server_cert_pem:
+                if next.server_cert_pem == "":
+                    empty_ders: List[Bytes] := []
+                    next.server_cert_ders = empty_ders
+                    next.server_cert_msg_tls13 = bytes.empty()
+                    next.server_is_ecdsa = false
+                else:
+                    ders := certificate_ders_from_pem(next.server_cert_pem, "tls certificate chain is empty") catch []
+                    next.server_cert_ders = ders
+                    if ders.len() > 0:
+                        next.server_cert_msg_tls13 = tls13.encode_certificate_message(ders) catch bytes.empty()
+                        leaf := x509.parse_der(ders[0])
+                        next.server_is_ecdsa = leaf.is_ok and leaf.ok.public_key_algorithm == OID_EC_PUBLIC_KEY
+                    else:
+                        next.server_cert_msg_tls13 = bytes.empty()
+                        next.server_is_ecdsa = false
             native_configs.insert(handle, copy_config_record(next))
 
 fn config_close(handle: Int):
@@ -735,9 +756,15 @@ fn native_server_config_handle(cert_pem: String, key_pem: String) -> Config!:
     if certs.len() == 0:
         fail "tls certificate chain is empty"
     key_der := decode_private_key_pkcs8(key_pem)!
+    ders := certificate_ders_from_pem(cert_pem, "tls certificate chain is empty")!
+    cert_msg_tls13 := tls13.encode_certificate_message(ders)!
+    is_ecdsa := certs[0].public_key_algorithm == OID_EC_PUBLIC_KEY
     record := empty_config_record()
     record.server_cert_pem = cert_pem
     record.server_key_der = key_der
+    record.server_cert_ders = ders
+    record.server_cert_msg_tls13 = cert_msg_tls13
+    record.server_is_ecdsa = is_ecdsa
     return config_create(record)
 
 fn config_alpn_protocols(config: Config) -> List[String]:
@@ -818,10 +845,21 @@ fn is_native_conn(handle: Int) -> Bool:
     return native_conn_has(handle)
 
 fn native_server_certificate_chain(config: Config) -> List[Bytes]!:
-    cert_pem := config_record(config.handle).server_cert_pem
-    if cert_pem == "":
+    rec := config_record(config.handle)
+    if rec.server_cert_pem == "":
         fail "native tls server config not found"
-    return certificate_ders_from_pem(cert_pem, "tls certificate chain is empty")!
+    if rec.server_cert_ders.len() > 0:
+        return rec.server_cert_ders
+    return certificate_ders_from_pem(rec.server_cert_pem, "tls certificate chain is empty")!
+
+fn native_server_certificate_message_tls13(config: Config) -> Bytes!:
+    rec := config_record(config.handle)
+    if rec.server_cert_pem == "":
+        fail "native tls server config not found"
+    if rec.server_cert_msg_tls13.len() > 0:
+        return rec.server_cert_msg_tls13
+    chain := certificate_ders_from_pem(rec.server_cert_pem, "tls certificate chain is empty")!
+    return tls13.encode_certificate_message(chain)!
 
 fn native_server_private_key(config: Config) -> Bytes!:
     key := config_record(config.handle).server_key_der
@@ -1395,6 +1433,30 @@ fn refuse_sealed_with(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, ale
     send_fatal_alert_sealed(stream, TLS_VERSION_13, cipher, key, iv, 0, alert) catch 0
     return message
 
+# Client-side refusal while reading the server's encrypted TLS 1.3 flight: if
+# the middlebox-compatibility CCS has not gone out yet (no HRR occurred), prepend
+# it ahead of the sealed alert in a single write so compat-mode peers still see
+# the dummy record before any encrypted client record (rfc 8446 appendix d.4).
+fn refuse_client_hs_sealed_with(stream: TcpStream, hrr_suite: Int, cipher: Int, key: Bytes, iv: Bytes, alert: Int, message: String) -> String:
+    if hrr_suite == 0:
+        send_ccs_and_fatal_alert_sealed(stream, cipher, key, iv, alert) catch 0
+    else:
+        send_fatal_alert_sealed(stream, TLS_VERSION_13, cipher, key, iv, 0, alert) catch 0
+    return message
+
+fn send_ccs_and_fatal_alert_sealed(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, description: Int) -> Int!:
+    payload := bytes.buffer_with_capacity(2)
+    errdefer payload.free()
+    payload.write_byte(ALERT_LEVEL_FATAL)!
+    payload.write_byte(description)!
+    sealed := seal_record_for_cipher(cipher, key, iv, 0, TLS_CONTENT_ALERT, payload.take_bytes())!
+    wire := bytes.buffer_with_capacity(6 + sealed.len())
+    errdefer wire.free()
+    wire.write(tls13.encode_change_cipher_spec()!)!
+    wire.write(sealed)!
+    native_write_all(stream, wire.take_bytes())!
+    return 0
+
 # The established-connection counterpart, sealed with the connection's write
 # keys.
 fn conn_refuse_with(cs: NativeConnState, alert: Int, message: String) -> String:
@@ -1414,20 +1476,30 @@ fn send_fatal_alert_sealed(stream: TcpStream, version: Int, cipher: Int, key: By
     native_write_all(stream, seal_conn_record(version, cipher, key, iv, sequence, TLS_CONTENT_ALERT, payload.bytes())!)!
     return 0
 
-# write a handshake flight as however many sealed records it needs: a
-# certificate chain larger than one record's plaintext ceiling (rfc 8446 §5.1)
-# fragments across records, each consuming a sequence number. returns the next
-# free sequence number.
-fn write_sealed_flight(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, start_seq: Int, payload: Bytes) -> Int!:
+# append a handshake flight's sealed records into `out`, fragmenting at
+# MAX_PLAINTEXT_RECORD (rfc 8446 §5.1). returns the next free sequence number.
+fn append_sealed_flight(out: ByteBuffer, cipher: Int, key: Bytes, iv: Bytes, start_seq: Int, payload: Bytes) -> Int!:
     mut offset := 0
     mut seq := start_seq
     while offset < payload.len():
         mut chunk_end := offset + tls13.MAX_PLAINTEXT_RECORD
         if chunk_end > payload.len():
             chunk_end = payload.len()
-        native_write_all(stream, seal_record_for_cipher(cipher, key, iv, seq, TLS_CONTENT_HANDSHAKE, payload.slice(offset, chunk_end))!)!
+        chunk := if offset == 0 and chunk_end == payload.len(): payload else: payload.slice(offset, chunk_end)
+        out.write(seal_record_for_cipher(cipher, key, iv, seq, TLS_CONTENT_HANDSHAKE, chunk)!)!
         seq += 1
         offset = chunk_end
+    return seq
+
+# write a handshake flight as however many sealed records it needs: a
+# certificate chain larger than one record's plaintext ceiling (rfc 8446 §5.1)
+# fragments across records, each consuming a sequence number. returns the next
+# free sequence number.
+fn write_sealed_flight(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, start_seq: Int, payload: Bytes) -> Int!:
+    out := bytes.buffer_with_capacity(payload.len() + 32)
+    errdefer out.free()
+    seq := append_sealed_flight(out, cipher, key, iv, start_seq, payload)!
+    native_write_all(stream, out.take_bytes())!
     return seq
 
 # the plaintext counterpart, for the 1.2 server flight.
@@ -1481,30 +1553,39 @@ fn native_fail_alert(record: tls13.Record) -> Bool!:
 # handshake. fatal/close_notify alerts fail cleanly with their name; warning
 # or malformed plaintext alerts are never skipped in a loop (which would let a
 # MITM stall the handshake indefinitely).
-fn fail_plaintext_tls13_alert(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, record: tls13.Record) -> Bool!:
+fn fail_plaintext_tls13_alert_ex(stream: TcpStream, prepend_ccs: Bool, cipher: Int, key: Bytes, iv: Bytes, record: tls13.Record) -> Bool!:
     alert := tls13.parse_alert(record.payload)
     if alert.is_ok and (alert.ok.level == 2 or alert.ok.description == tls13.ALERT_CLOSE_NOTIFY):
         fail "tls alert " + tls13.alert_description_name(alert.ok.description)
+    if prepend_ccs:
+        fail refuse_client_hs_sealed_with(stream, 0, cipher, key, iv, ALERT_UNEXPECTED_MESSAGE, "unexpected plaintext tls alert during encrypted handshake")
     fail refuse_sealed_with(stream, cipher, key, iv, ALERT_UNEXPECTED_MESSAGE, "unexpected plaintext tls alert during encrypted handshake")
+
+fn fail_plaintext_tls13_alert(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, record: tls13.Record) -> Bool!:
+    return fail_plaintext_tls13_alert_ex(stream, false, cipher, key, iv, record)
 
 # handle an encrypted alert arriving during a TLS 1.3 handshake flight.
 # RFC 8446 §6.1 permits only user_canceled as a non-fatal warning alert;
 # close_notify and all fatal alerts fail with the alert description.
-fn handle_encrypted_tls13_handshake_alert(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, payload: Bytes, warning_alerts: Int) -> Int!:
+fn handle_encrypted_tls13_handshake_alert_ex(stream: TcpStream, prepend_ccs: Bool, cipher: Int, key: Bytes, iv: Bytes, payload: Bytes, warning_alerts: Int) -> Int!:
+    hrr_flag := if prepend_ccs: 0 else: 1
     alert := tls13.parse_alert(payload) catch:
-        fail refuse_sealed_with(stream, cipher, key, iv, ALERT_DECODE_ERROR, "malformed tls alert")
+        fail refuse_client_hs_sealed_with(stream, hrr_flag, cipher, key, iv, ALERT_DECODE_ERROR, "malformed tls alert")
     if alert.level != 1 and alert.level != 2:
-        fail refuse_sealed_with(stream, cipher, key, iv, ALERT_ILLEGAL_PARAMETER, "unknown tls alert level")
+        fail refuse_client_hs_sealed_with(stream, hrr_flag, cipher, key, iv, ALERT_ILLEGAL_PARAMETER, "unknown tls alert level")
     if alert.description == tls13.ALERT_CLOSE_NOTIFY:
         fail "tls alert close_notify"
     if alert.level == 1:
         if alert.description != tls13.ALERT_USER_CANCELED:
-            fail refuse_sealed_with(stream, cipher, key, iv, ALERT_DECODE_ERROR, "unexpected tls warning alert")
+            fail refuse_client_hs_sealed_with(stream, hrr_flag, cipher, key, iv, ALERT_DECODE_ERROR, "unexpected tls warning alert")
         next_warnings := warning_alerts + 1
         if next_warnings > MAX_HANDSHAKE_WARNING_ALERTS:
-            fail refuse_sealed_with(stream, cipher, key, iv, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
+            fail refuse_client_hs_sealed_with(stream, hrr_flag, cipher, key, iv, ALERT_UNEXPECTED_MESSAGE, "too many tls warning alerts")
         return next_warnings
     fail "tls alert " + tls13.alert_description_name(alert.description)
+
+fn handle_encrypted_tls13_handshake_alert(stream: TcpStream, cipher: Int, key: Bytes, iv: Bytes, payload: Bytes, warning_alerts: Int) -> Int!:
+    return handle_encrypted_tls13_handshake_alert_ex(stream, false, cipher, key, iv, payload, warning_alerts)
 
 # whether the client offered a given extension type, so a server response that
 # carries anything else can be refused as unsolicited (rfc 8446 §4.1.3/§4.2,
@@ -1531,18 +1612,18 @@ fn client_offered_tls12_extension(extension_type: Int, offered_server_name: Bool
     return extension_type == tls12.EXT_EXTENDED_MASTER_SECRET or extension_type == tls12.EXT_RENEGOTIATION_INFO or extension_type == tls12.EXT_EC_POINT_FORMATS or extension_type == tls13.EXT_SUPPORTED_GROUPS
 
 fn native_client_handshake(stream: TcpStream, server_name: String, config: Config) -> Conn!:
-    # on any handshake failure, close the socket and the ephemeral keys rather
-    # than leaking an fd and two registry slots per failed dial. close() is
+    # on any handshake failure, close the socket and the ephemeral key rather
+    # than leaking an fd and registry slots per failed dial. close() is
     # idempotent, so the success-path close in the continuations is harmless.
     errdefer tcp_close(stream.fd)
     keypair := ecdh.x25519_keypair()!
     errdefer keypair.close()
-    p256pair := ecdh.p256_keypair()!
-    errdefer p256pair.close()
+    # p-256 and p-384 are advertised in supported_groups without upfront key
+    # generation: servers picking x25519 skip P-256 keygen completely, while
+    # servers insisting on P-256 or P-384 trigger HRR (or TLS 1.2 SKE) and the
+    # pair is generated lazily then.
+    mut p256pair := ecdh.X25519KeyPair(-1, bytes.empty())
     client_random := random.bytes(32)!
-    # a p-384 pair exists only if a HelloRetryRequest asks for that group;
-    # until then this placeholder holds an invalid handle and close() on it is
-    # a no-op.
     mut p384pair := ecdh.X25519KeyPair(-1, bytes.empty())
     # the 32-byte legacy_session_id is 1.3 middlebox-compatibility theater
     # (rfc 8446 D.4); a hello capped at 1.2 sends none, like a real 1.2 client.
@@ -1557,9 +1638,9 @@ fn native_client_handshake(stream: TcpStream, server_name: String, config: Confi
         cache_key = resume_cache_key(config, server_name)
         cached_session = lookup_resumable_client_session(cache_key)
         if cached_session.ticket.len() > 0:
-            binder_input := tls13.client_hello_psk_binder_input_for_cipher(cached_session.cipher, server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, cached_session.ticket, 0)!
+            binder_input := tls13.client_hello_psk_binder_input_for_cipher(cached_session.cipher, server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, cached_session.ticket, 0)!
             binder := tls13.resumption_binder_verify_data_for_cipher(cached_session.cipher, cached_session.psk, binder_input)!
-            client_hello := tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, cached_session.ticket, 0, binder)!
+            client_hello := tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, cached_session.ticket, 0, binder)!
             native_write_all(stream, tls13.encode_record_with_version(TLS_CONTENT_HANDSHAKE, tls13.INITIAL_RECORD_VERSION, client_hello)!)!
             transcript := bytes.buffer()
             # the handshake below reads and rewrites this buffer and keeps
@@ -1576,11 +1657,11 @@ fn native_client_handshake(stream: TcpStream, server_name: String, config: Confi
     if config_max_is_tls12(config):
         # offer only 1.2 (no 1.3): a max-version cap. a 1.2 server response is
         # then expected rather than a downgrade.
-        client_hello = tls13.encode_client_hello_offering_tls12(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, tls12.offered_suites(), false)!
+        client_hello = tls13.encode_client_hello_offering_tls12(server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, tls12.offered_suites(), false)!
     elif config_offers_tls12(config):
-        client_hello = tls13.encode_client_hello_offering_tls12(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, tls12.offered_suites(), true)!
+        client_hello = tls13.encode_client_hello_offering_tls12(server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, tls12.offered_suites(), true)!
     else:
-        client_hello = tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, bytes.empty(), 0, bytes.empty())!
+        client_hello = tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, bytes.empty(), 0, bytes.empty())!
     native_write_all(stream, tls13.encode_record_with_version(TLS_CONTENT_HANDSHAKE, tls13.INITIAL_RECORD_VERSION, client_hello)!)!
     transcript := bytes.buffer()
     defer transcript.free()
@@ -1590,10 +1671,7 @@ fn native_client_handshake(stream: TcpStream, server_name: String, config: Confi
 # send a plaintext ChangeCipherSpec record (the single 0x01 byte) — the marker
 # that the sender's next record is under the newly negotiated 1.2 keys.
 fn send_change_cipher_spec(stream: TcpStream) -> Bool!:
-    ccs := bytes.buffer_with_capacity(1)
-    defer ccs.free()
-    ccs.write_byte(1)!
-    native_write_all(stream, tls13.encode_record(TLS_CONTENT_CHANGE_CIPHER_SPEC, ccs.bytes())!)!
+    native_write_all(stream, tls13.encode_change_cipher_spec()!)!
     return true
 
 # the TLS 1.2 Finished verify_data for `label` over the handshake transcript so
@@ -1897,10 +1975,17 @@ fn native_client_handshake_tls12(stream: TcpStream, server_name: String, config:
         pre_master = keypair.shared_secret(ske_point)!
         client_point = keypair.public_key
     elif ske_curve == tls12.NAMED_CURVE_SECP256R1:
-        pre_master = p256pair.shared_secret(ske_point)!
-        client_point = p256pair.public_key
+        if p256pair.handle >= 0:
+            pre_master = p256pair.shared_secret(ske_point)!
+            client_point = p256pair.public_key
+        else:
+            p256 := ecdh.p256_keypair()!
+            defer p256.close()
+            pre_master = p256.shared_secret(ske_point)!
+            client_point = p256.public_key
     elif ske_curve == tls12.NAMED_CURVE_SECP384R1:
         p384 := ecdh.p384_keypair()!
+        defer p384.close()
         pre_master = p384.shared_secret(ske_point)!
         client_point = p384.public_key
     else:
@@ -1979,7 +2064,9 @@ fn native_client_handshake_tls12(stream: TcpStream, server_name: String, config:
     # application record in each direction is sequence 1.
     return allocate_native_conn(stream, TLS_VERSION_12, cipher, server_keys, client_keys, server_finished.records_read, 1, "", bytes.empty(), state, bytes.empty(), bytes.empty(), false)
 
-fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: String, config: Config, client_random: Bytes, session_id: Bytes, keypair: ecdh.X25519KeyPair, p256pair: ecdh.X25519KeyPair, mut p384pair: ecdh.X25519KeyPair, cached_session: CachedSession, mut offering_psk: Bool, cache_key: String, transcript: ByteBuffer) -> Conn!:
+fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: String, config: Config, client_random: Bytes, session_id: Bytes, keypair: ecdh.X25519KeyPair, mut p256pair: ecdh.X25519KeyPair, mut p384pair: ecdh.X25519KeyPair, cached_session: CachedSession, mut offering_psk: Bool, cache_key: String, transcript: ByteBuffer) -> Conn!:
+    errdefer p256pair.close()
+    errdefer p384pair.close()
     mut transcript_buf := transcript
     alpn_protocols := config_alpn_protocols(config)
     mut peer := empty_peer_identity()
@@ -2044,24 +2131,27 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             hrr := parsed_hrr.ok
             if hrr.cipher_suite != TLS_CIPHER_AES_128_GCM_SHA256 and hrr.cipher_suite != TLS_CIPHER_AES_256_GCM_SHA384 and hrr.cipher_suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256:
                 fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls hello retry request selected an unoffered cipher suite")
-            if hrr.selected_group != 0 and hrr.selected_group != TLS_GROUP_SECP384R1:
-                # shares for x25519 and p-256 were already in the first hello,
-                # so naming either — or a group never offered — is an abort
-                # (rfc 8446 §4.1.4). secp384r1 is the one group advertised
-                # without a share, the retry this client honors.
+            if hrr.selected_group != 0 and hrr.selected_group != TLS_GROUP_SECP256R1 and hrr.selected_group != TLS_GROUP_SECP384R1:
+                # x25519 was already in the first hello, so naming it — or a
+                # group never offered — is an abort (rfc 8446 §4.1.4). p-256
+                # and p-384 are advertised without an initial share and
+                # generated lazily on retry.
                 fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls hello retry request named a group already offered")
             if hrr.selected_group == 0 and not hrr.has_cookie:
                 fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls hello retry request changes nothing")
             # the second hello: the first one again with the requested changes
-            # applied — the p-384 share the server asked for, the cookie
-            # echoed. a psk offer is not repeated — its binder covered the
-            # first hello alone — so that hello is rebuilt bare first.
+            # applied — the p-256 or p-384 share the server asked for, the
+            # cookie echoed. a psk offer is not repeated — its binder covered
+            # the first hello alone — so that hello is rebuilt bare first.
             mut hello1 := transcript_buf.bytes()
             if offering_psk:
-                hello1 = tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, p256pair.public_key, alpn_protocols, bytes.empty(), 0, bytes.empty())!
+                hello1 = tls13.encode_client_hello_with_options(server_name, client_random, session_id, keypair.public_key, bytes.empty(), alpn_protocols, bytes.empty(), 0, bytes.empty())!
                 offering_psk = false
             mut client_hello2 := hello1
-            if hrr.selected_group == TLS_GROUP_SECP384R1:
+            if hrr.selected_group == TLS_GROUP_SECP256R1:
+                p256pair = ecdh.p256_keypair()!
+                client_hello2 = tls13.client_hello_with_key_share(client_hello2, TLS_GROUP_SECP256R1, p256pair.public_key)!
+            elif hrr.selected_group == TLS_GROUP_SECP384R1:
                 p384pair = ecdh.p384_keypair()!
                 client_hello2 = tls13.client_hello_with_key_share(client_hello2, TLS_GROUP_SECP384R1, p384pair.public_key)!
             if hrr.has_cookie:
@@ -2074,14 +2164,19 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
             transcript_buf.write(retry_prefix)!
             transcript_buf.write(hrr_encoded)!
             transcript_buf.write(client_hello2)!
-            send_change_cipher_spec(stream)!
-            native_write_all(stream, tls13.encode_record(TLS_CONTENT_HANDSHAKE, client_hello2)!)!
+            hrr_reply := bytes.buffer_with_capacity(client_hello2.len() + 16)
+            errdefer hrr_reply.free()
+            hrr_reply.write(tls13.encode_change_cipher_spec()!)!
+            hrr_reply.write(tls13.encode_record(TLS_CONTENT_HANDSHAKE, client_hello2)!)!
+            native_write_all(stream, hrr_reply.take_bytes())!
             hrr_suite = hrr.cipher_suite
             hello_buf.clear()
             server_messages = []
-    # branch on the version the server negotiated. a 1.2 ServerHello would fail
-    # the 1.3 parser (no supported_versions, no key share), so decide here.
-    negotiated := tls13.negotiated_server_version(server_messages[0].body)!
+    # single-pass ServerHello parse: determines negotiated version, collects
+    # extension types for duplicate/unsolicited checks, and extracts TLS 1.3
+    # fields without re-walking the message three times.
+    sh_probe := tls13.probe_server_hello(server_messages[0].body)!
+    negotiated := sh_probe.negotiated_version
     if hrr_suite != 0 and negotiated != TLS_VERSION_13:
         # the retry request already committed the server to 1.3.
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls server changed versions after a hello retry request")
@@ -2102,72 +2197,61 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
         # a 1.3 server's flight after the ServerHello is encrypted; plaintext
         # handshake bytes past the hello have no legitimate reading.
         fail refuse_with(stream, ALERT_DECODE_ERROR, "trailing plaintext bytes after tls server hello")
-    sh_extension_types := tls13.server_hello_extension_types(server_messages[0].body) catch []
-    mut seen_sh_extensions: List[Int] := []
-    for sh_ext_type in sh_extension_types:
-        if seen_sh_extensions.contains(sh_ext_type):
-            fail refuse_with(stream, ALERT_DECODE_ERROR, "server duplicated a tls server hello extension")
-        seen_sh_extensions.push(sh_ext_type)
-    for sh_ext_type in sh_extension_types:
+    if sh_probe.has_duplicate_extension:
+        fail refuse_with(stream, ALERT_DECODE_ERROR, "server duplicated a tls server hello extension")
+    for sh_ext_type in sh_probe.extension_types:
         if not client_offered_server_hello_extension(sh_ext_type):
             fail refuse_with(stream, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered tls server hello extension")
-    server_hello := tls13.parse_server_hello(server_messages[0].body) catch:
+    if sh_probe.parse_err != "" or sh_probe.compression != 0 or sh_probe.key_share_group == 0 or sh_probe.key_share.len() == 0:
         fail refuse_with(stream, ALERT_DECODE_ERROR, "malformed tls server hello")
-    if server_hello.cipher_suite != TLS_CIPHER_AES_128_GCM_SHA256 and server_hello.cipher_suite != TLS_CIPHER_AES_256_GCM_SHA384 and server_hello.cipher_suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256:
+    if sh_probe.cipher_suite != TLS_CIPHER_AES_128_GCM_SHA256 and sh_probe.cipher_suite != TLS_CIPHER_AES_256_GCM_SHA384 and sh_probe.cipher_suite != TLS_CIPHER_CHACHA20_POLY1305_SHA256:
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "server selected an unoffered tls 1.3 cipher suite")
-    if hrr_suite != 0 and server_hello.cipher_suite != hrr_suite:
+    if hrr_suite != 0 and sh_probe.cipher_suite != hrr_suite:
         # rfc 8446 §4.1.4: the suite must not change between the retry request
         # and the hello that follows it.
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls server changed cipher suites after a hello retry request")
     # rfc 8446 §4.1.3: a 1.3 ServerHello's legacy_version is frozen at 0x0303;
     # any other value marks a confused or tampered hello.
-    if server_hello.legacy_version != TLS_VERSION_12:
+    if sh_probe.legacy_version != TLS_VERSION_12:
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls server hello carried a bogus legacy version")
     # rfc 8446 §4.1.3: legacy_session_id_echo must equal what we offered; a
     # mismatch means the hello answers someone else's offer.
-    if not bytes.eq(server_hello.session_id, session_id):
+    if not bytes.eq(sh_probe.session_id, session_id):
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls server hello echoed a different session id")
-    transcript_append(transcript_buf, server_messages[0])!
+    transcript.write(hello_buf.take_bytes())!
 
     # the server picked one of our offered groups; derive with that keypair.
     mut shared_secret := bytes.empty()
-    if server_hello.key_share_group == TLS_GROUP_SECP256R1:
-        shared_secret = p256pair.shared_secret(server_hello.key_share)!
-    elif server_hello.key_share_group == TLS_GROUP_X25519:
-        shared_secret = keypair.shared_secret(server_hello.key_share)!
-    elif server_hello.key_share_group == TLS_GROUP_SECP384R1 and p384pair.handle >= 0:
+    if sh_probe.key_share_group == TLS_GROUP_X25519:
+        shared_secret = keypair.shared_secret(sh_probe.key_share)!
+    elif sh_probe.key_share_group == TLS_GROUP_SECP256R1 and p256pair.handle >= 0:
+        shared_secret = p256pair.shared_secret(sh_probe.key_share)!
+    elif sh_probe.key_share_group == TLS_GROUP_SECP384R1 and p384pair.handle >= 0:
         # only legitimate after a retry asked for this group — that is the
         # sole way a p-384 pair exists.
-        shared_secret = p384pair.shared_secret(server_hello.key_share)!
+        shared_secret = p384pair.shared_secret(sh_probe.key_share)!
     else:
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "server selected an unsupported tls key share group")
     keypair.close()
     p256pair.close()
+    p384pair.close()
     mut did_resume := false
-    if server_hello.selected_psk_identity >= 0:
-        if not offering_psk or server_hello.selected_psk_identity != 0:
+    if sh_probe.selected_psk_identity >= 0:
+        if not offering_psk or sh_probe.selected_psk_identity != 0:
             fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "server selected an unexpected tls psk identity")
         # rfc 8446 §4.2.11: the resumed cipher suite must use the same hash as
         # the PSK's associated cipher suite.
-        server_is_sha384 := server_hello.cipher_suite == tls13.CIPHER_TLS_AES_256_GCM_SHA384
+        server_is_sha384 := sh_probe.cipher_suite == tls13.CIPHER_TLS_AES_256_GCM_SHA384
         cached_is_sha384 := cached_session.cipher == tls13.CIPHER_TLS_AES_256_GCM_SHA384
         if server_is_sha384 != cached_is_sha384:
             fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "server resumed tls psk with incompatible cipher suite hash")
         did_resume = true
-    handshake_secret := handshake_secret_for_resumption(server_hello.cipher_suite, did_resume, cached_session.psk, shared_secret)!
-    server_hs_secret := tls13.server_handshake_traffic_secret_for_cipher(server_hello.cipher_suite, handshake_secret, transcript_buf.bytes())!
-    client_hs_secret := tls13.client_handshake_traffic_secret_for_cipher(server_hello.cipher_suite, handshake_secret, transcript_buf.bytes())!
-    server_hs_keys := traffic_keys_for_cipher(server_hello.cipher_suite, server_hs_secret)!
-    client_hs_keys := traffic_keys_for_cipher(server_hello.cipher_suite, client_hs_secret)!
-    # the middlebox-compatibility change_cipher_spec goes out here, before any
-    # record of the client's handshake epoch (rfc 8446 appendix d.4) — that
-    # covers both the normal sealed Finished and a sealed alert sent while
-    # rejecting the server's flight; a compat-mode peer refuses an encrypted
-    # record from the client until it has seen the dummy record. after a
-    # HelloRetryRequest the dummy already went out before the second hello,
-    # and the client sends it at most once.
-    if hrr_suite == 0:
-        native_write_all(stream, tls13.encode_change_cipher_spec()!)!
+    handshake_secret := handshake_secret_for_resumption(sh_probe.cipher_suite, did_resume, cached_session.psk, shared_secret)!
+    hs_transcript_hash := tls13.transcript_hash_for_cipher(sh_probe.cipher_suite, transcript_buf.bytes())
+    server_hs_secret := tls13.derive_secret_from_hash_for_cipher(sh_probe.cipher_suite, handshake_secret, "s hs traffic", hs_transcript_hash)!
+    client_hs_secret := tls13.derive_secret_from_hash_for_cipher(sh_probe.cipher_suite, handshake_secret, "c hs traffic", hs_transcript_hash)!
+    server_hs_keys := traffic_keys_for_cipher(sh_probe.cipher_suite, server_hs_secret)!
+    client_hs_keys := traffic_keys_for_cipher(sh_probe.cipher_suite, client_hs_secret)!
 
     mut server_hs_seq := 0
     mut certs: List[x509.Certificate] := []
@@ -2178,13 +2262,11 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
     mut client_cert_usable := true
     mut client_cert_request_schemes: List[Int] := []
     mut negotiated_alpn := ""
-    # the client has sent nothing in the handshake epoch yet, so a rejection
-    # while reading the server's encrypted flight seals its alert with the
-    # client handshake keys at sequence 0 — the sequence its Finished would
-    # otherwise use. the server holds those keys and can read the reason.
-    # the server may fragment its flight across records (rfc 8446 §5.1):
-    # accumulate handshake bytes and process each message as it completes.
-    # after the Finished, nothing may remain in the flight buffer.
+    # the client defers its middlebox-compatibility CCS so it coalesces with
+    # the sealed client Finished into a single write (rfc 8446 appendix d.4).
+    # any rejection below uses refuse_client_hs_sealed_with, which prepends
+    # CCS before the sealed alert when hrr_suite == 0 so compat-mode peers
+    # still see the dummy record before any encrypted client record.
     mut server_flight_pending := bytes.empty()
     mut server_finished := false
     mut client_ccs_count := 0
@@ -2193,60 +2275,58 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
         record := native_read_record(stream)!
         if record.content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC:
             if not is_valid_change_cipher_spec(record):
-                fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls change cipher spec")
+                fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls change cipher spec")
             client_ccs_count += 1
             if client_ccs_count > MAX_HANDSHAKE_CHANGE_CIPHER_SPEC:
-                fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too many tls change cipher spec records")
+                fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "too many tls change cipher spec records")
             continue
         if record.content_type == TLS_CONTENT_ALERT:
-            fail_plaintext_tls13_alert(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, record)!
+            fail_plaintext_tls13_alert_ex(stream, hrr_suite == 0, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, record)!
         if record.content_type != TLS_CONTENT_APPLICATION_DATA:
             # a plaintext handshake record where ciphertext is due is, to the
             # record layer, data that fails to authenticate — bad_record_mac,
             # the same verdict a garbled ciphertext earns.
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "expected encrypted tls handshake record")
-        inner := open_record_for_cipher(server_hello.cipher_suite, server_hs_keys.key, server_hs_keys.iv, server_hs_seq, record_bytes(record)!) catch:
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "tls server record failed to open")
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "expected encrypted tls handshake record")
+        inner := tls13.open_application_payload(sh_probe.cipher_suite, server_hs_keys.key, server_hs_keys.iv, server_hs_seq, record.content_type, record.payload) catch:
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_RECORD_MAC, "tls server record failed to open")
         server_hs_seq += 1
         if inner.content_type == TLS_CONTENT_ALERT:
-            client_hs_warnings = handle_encrypted_tls13_handshake_alert(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, inner.payload, client_hs_warnings)!
+            client_hs_warnings = handle_encrypted_tls13_handshake_alert_ex(stream, hrr_suite == 0, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, inner.payload, client_hs_warnings)!
             continue
         if inner.content_type != TLS_CONTENT_HANDSHAKE:
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "expected tls handshake payload")
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "expected tls handshake payload")
         if inner.payload.len() == 0:
             # rfc 8446 §5.1: zero-length handshake fragments must not be sent.
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "empty tls handshake record")
-        combined := bytes.concat(server_flight_pending, inner.payload)
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "empty tls handshake record")
+        combined := if server_flight_pending.len() == 0: inner.payload else: bytes.concat(server_flight_pending, inner.payload)
         if combined.len() > TLS_MAX_HANDSHAKE_FLIGHT:
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_HANDSHAKE_FAILURE, "tls server flight is too large")
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_HANDSHAKE_FAILURE, "tls server flight is too large")
         messages := tls13.decode_handshakes_prefix(combined)
-        server_flight_pending = combined.slice(tls13.handshakes_encoded_len(messages), combined.len())
+        consumed_len := tls13.handshakes_encoded_len(messages)
+        server_flight_pending = if consumed_len == combined.len(): bytes.empty() else: combined.slice(consumed_len, combined.len())
         for message in messages:
             if server_finished:
-                fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "excess data after tls server finished")
+                fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "excess data after tls server finished")
             if message.message_type == TLS_HANDSHAKE_ENCRYPTED_EXTENSIONS:
                 if ee_seen or client_cert_requested or cert_verified or cert_verify_seen:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls encrypted extensions")
-                mut ee_unsupported := false
-                mut ee_duplicated := false
-                mut seen_ee_extensions: List[Int] := []
-                for ext_type in tls13.encrypted_extensions_types(message.body) catch []:
-                    if seen_ee_extensions.contains(ext_type):
-                        ee_duplicated = true
-                    seen_ee_extensions.push(ext_type)
-                    if not client_offered_encrypted_extension(ext_type, server_name != "", alpn_protocols.len() > 0):
-                        ee_unsupported = true
-                if ee_duplicated:
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls encrypted extensions")
+                ee_probe := tls13.probe_encrypted_extensions(message.body) catch:
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls encrypted extensions")
+                if ee_probe.has_duplicate:
                     # rfc 8446 §4.2: at most one extension of a type per block.
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "server duplicated an encrypted extension")
-                if ee_unsupported:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered encrypted extension")
-                encrypted_extensions := tls13.parse_encrypted_extensions(message.body) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls encrypted extensions")
-                if encrypted_extensions.alpn_protocol != "":
-                    if not alpn_protocols.contains(encrypted_extensions.alpn_protocol):
-                        fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "server negotiated an unexpected alpn protocol")
-                negotiated_alpn = encrypted_extensions.alpn_protocol
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "server duplicated an encrypted extension")
+                for ext_type in ee_probe.extension_types:
+                    if not client_offered_encrypted_extension(ext_type, server_name != "", alpn_protocols.len() > 0):
+                        fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered encrypted extension")
+                if ee_probe.trailing_bytes:
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls encrypted extensions")
+                mut alpn_selected := ""
+                if ee_probe.has_alpn:
+                    alpn_selected = tls13.parse_alpn_selected_protocol(ee_probe.alpn_data) catch:
+                        fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls encrypted extensions")
+                    if alpn_selected != "" and not alpn_protocols.contains(alpn_selected):
+                        fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "server negotiated an unexpected alpn protocol")
+                negotiated_alpn = alpn_selected
                 ee_seen = true
                 transcript_append(transcript_buf, message)!
             elif message.message_type == TLS_HANDSHAKE_CERTIFICATE_REQUEST:
@@ -2254,42 +2334,42 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
                     # rfc 8446 §4.3.2: certificate requests belong to full
                     # handshakes, arrive once after EncryptedExtensions and
                     # before Certificate.
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls certificate request")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls certificate request")
                 client_cert_requested = true
                 request := tls13.parse_certificate_request(message.body) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls certificate request")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls certificate request")
                 if request.signature_schemes.len() == 0:
                     # rfc 8446 §4.3.2: signature_algorithms is mandatory in a
                     # CertificateRequest.
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "tls certificate request is missing signature algorithms")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "tls certificate request is missing signature algorithms")
                 if request.request_context.len() != 0:
                     # rfc 8446 §4.3.2: the context is only non-empty for
                     # post-handshake authentication, which this stack refuses.
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "tls certificate request carried a context during the handshake")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "tls certificate request carried a context during the handshake")
                 client_cert_request_schemes = request.signature_schemes
                 if request.signature_schemes.len() > 0 and config_has_client_certificate(config):
                     client_cert_usable = select_server_signature_scheme(client_key_is_ecdsa(config) catch false, true, request.signature_schemes) != 0
                 transcript_append(transcript_buf, message)!
             elif message.message_type == TLS_HANDSHAKE_CERTIFICATE:
                 if did_resume or not ee_seen or cert_verified or cert_verify_seen:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls server certificate")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls server certificate")
                 server_cert_msg := tls13.parse_certificate_message(message.body) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server certificate message")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server certificate message")
                 certs = certificates_from_message(server_cert_msg) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server certificate")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server certificate")
                 # this client requests no certificate-entry extensions
                 # (status_request, sct), so any that appear are unsolicited
                 # (rfc 8446 §4.4.2).
                 for entry in server_cert_msg.certificates:
                     if entry.extensions.len() != 0:
-                        fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered certificate extension")
+                        fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNSUPPORTED_EXTENSION, "server sent an unoffered certificate extension")
                 # the same keyUsage rule as the 1.2 path: CertificateVerify is
                 # signed with this leaf key, so digitalSignature is required
                 # even when chain verification is skipped.
                 if certs.len() > 0 and certs[0].has_key_usage and not certs[0].digital_signature:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "server certificate key usage does not permit signing")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "server certificate key usage does not permit signing")
                 chain_ok := verify_certificate_chain(certs, config, server_name, -1) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "tls server certificate verification failed")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_BAD_CERTIFICATE, "tls server certificate verification failed")
                 if not chain_ok:
                     fail "tls server certificate verification failed"
                 peer = peer_identity_from_certificates(certs)
@@ -2297,54 +2377,59 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
                 transcript_append(transcript_buf, message)!
             elif message.message_type == TLS_HANDSHAKE_CERTIFICATE_VERIFY:
                 if did_resume or not cert_verified or cert_verify_seen or certs.len() == 0:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls server certificate verify")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls server certificate verify")
                 cv := tls13.parse_certificate_verify(message.body) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls certificate verify")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls certificate verify")
                 if not scheme_matches_certificate_key(cv.signature_scheme, certs[0].public_key_algorithm):
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "tls signature scheme does not match the certificate key type")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "tls signature scheme does not match the certificate key type")
                 if not tls13.certificate_verify_scheme_allowed(cv.signature_scheme):
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "tls 1.3 certificate verify signed with pkcs#1 v1.5")
-                if not (tls13.verify_server_certificate_for_cipher(server_hello.cipher_suite, certs[0].subject_public_key, cv.signature_scheme, transcript_buf.bytes(), cv.signature) catch false):
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECRYPT_ERROR, "certificate verify failed")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_ILLEGAL_PARAMETER, "tls 1.3 certificate verify signed with pkcs#1 v1.5")
+                if not (tls13.verify_server_certificate_for_cipher(sh_probe.cipher_suite, certs[0].subject_public_key, cv.signature_scheme, transcript_buf.bytes(), cv.signature) catch false):
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECRYPT_ERROR, "certificate verify failed")
                 cert_verify_seen = true
                 transcript_append(transcript_buf, message)!
             elif message.message_type == TLS_HANDSHAKE_FINISHED:
                 if not ee_seen:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "server finished before encrypted extensions")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "server finished before encrypted extensions")
                 if not did_resume and (not cert_verified or not cert_verify_seen):
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "server finished before certificate verification")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "server finished before certificate verification")
                 verify_data := tls13.parse_finished(message.body) catch:
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server finished")
-                if not (tls13.verify_finished_for_cipher(server_hello.cipher_suite, server_hs_secret, transcript_buf.bytes(), verify_data) catch false):
-                    fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECRYPT_ERROR, "server finished verification failed")
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECODE_ERROR, "malformed tls server finished")
+                if not (tls13.verify_finished_for_cipher(sh_probe.cipher_suite, server_hs_secret, transcript_buf.bytes(), verify_data) catch false):
+                    fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_DECRYPT_ERROR, "server finished verification failed")
                 transcript_append(transcript_buf, message)!
                 server_finished = true
             else:
-                fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls handshake message")
+                fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "unexpected tls handshake message")
         if server_finished and server_flight_pending.len() != 0:
-            fail refuse_sealed_with(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "excess data after tls server finished")
+            fail refuse_client_hs_sealed_with(stream, hrr_suite, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, ALERT_UNEXPECTED_MESSAGE, "excess data after tls server finished")
 
-    application_transcript := transcript_buf.bytes()
-    master_secret := tls13.master_secret_for_cipher(server_hello.cipher_suite, handshake_secret)!
-    server_app_secret := tls13.server_application_traffic_secret_for_cipher(server_hello.cipher_suite, master_secret, application_transcript)!
-    client_app_secret := tls13.client_application_traffic_secret_for_cipher(server_hello.cipher_suite, master_secret, application_transcript)!
-    server_app_keys := traffic_keys_for_cipher(server_hello.cipher_suite, server_app_secret)!
-    client_app_keys := traffic_keys_for_cipher(server_hello.cipher_suite, client_app_secret)!
+    app_transcript_hash := tls13.transcript_hash_for_cipher(sh_probe.cipher_suite, transcript_buf.bytes())
+    master_secret := tls13.master_secret_for_cipher(sh_probe.cipher_suite, handshake_secret)!
+    server_app_secret := tls13.derive_secret_from_hash_for_cipher(sh_probe.cipher_suite, master_secret, "s ap traffic", app_transcript_hash)!
+    client_app_secret := tls13.derive_secret_from_hash_for_cipher(sh_probe.cipher_suite, master_secret, "c ap traffic", app_transcript_hash)!
+    server_app_keys := traffic_keys_for_cipher(sh_probe.cipher_suite, server_app_secret)!
+    client_app_keys := traffic_keys_for_cipher(sh_probe.cipher_suite, client_app_secret)!
 
     client_flight := bytes.buffer()
     defer client_flight.free()
     if client_cert_requested:
-        append_client_certificate_flight(config, server_hello.cipher_suite, transcript_buf, client_flight, client_cert_usable, client_cert_request_schemes)!
-    client_verify := tls13.finished_verify_data_for_cipher(server_hello.cipher_suite, client_hs_secret, transcript_buf.bytes())!
+        append_client_certificate_flight(config, sh_probe.cipher_suite, transcript_buf, client_flight, client_cert_usable, client_cert_request_schemes)!
+    client_verify := tls13.finished_verify_data_for_cipher(sh_probe.cipher_suite, client_hs_secret, transcript_buf.bytes())!
     client_finished := tls13.encode_finished(client_verify)!
     transcript_buf.write(client_finished)!
     client_flight.write(client_finished)!
-    write_sealed_flight(stream, server_hello.cipher_suite, client_hs_keys.key, client_hs_keys.iv, 0, client_flight.bytes())!
+    client_wire := bytes.buffer_with_capacity(client_flight.len() + 32)
+    errdefer client_wire.free()
+    if hrr_suite == 0:
+        client_wire.write(tls13.encode_change_cipher_spec()!)!
+    append_sealed_flight(client_wire, sh_probe.cipher_suite, client_hs_keys.key, client_hs_keys.iv, 0, client_flight.take_bytes())!
+    native_write_all(stream, client_wire.take_bytes())!
     mut resumption_master_secret := bytes.empty()
     # a client-certificate config resumes too: the ticket revives a session
     # whose authentication already happened (rfc 8446 §2.2).
     if config_resumption_enabled(config):
-        resumption_master_secret = tls13.resumption_master_secret_for_cipher(server_hello.cipher_suite, master_secret, transcript_buf.bytes())!
+        resumption_master_secret = tls13.resumption_master_secret_for_cipher(sh_probe.cipher_suite, master_secret, transcript_buf.bytes())!
     if did_resume and negotiated_alpn != cached_session.alpn_protocol:
         fail "server resumed the session with a different alpn protocol"
     if did_resume:
@@ -2352,14 +2437,19 @@ fn native_client_handshake_after_client_hello(stream: TcpStream, server_name: St
     # client_auth_requested/verified describe this endpoint's server role in
     # verifying a peer's client certificate; on a client connection both are
     # false even when the server asked this client for a certificate.
-    state := connection_state_from_peer(TLS_VERSION_13, server_hello.cipher_suite, negotiated_alpn, did_resume, peer, false, false)
+    state := connection_state_from_peer(TLS_VERSION_13, sh_probe.cipher_suite, negotiated_alpn, did_resume, peer, false, false)
     run_verify_connection_hook(config, state)!
-    return allocate_native_conn(stream, TLS_VERSION_13, server_hello.cipher_suite, server_app_keys, client_app_keys, 0, 0, cache_key, resumption_master_secret, state, server_app_secret, client_app_secret, false)
+    return allocate_native_conn(stream, TLS_VERSION_13, sh_probe.cipher_suite, server_app_keys, client_app_keys, 0, 0, cache_key, resumption_master_secret, state, server_app_secret, client_app_secret, false)
 
 # true when the configured server certificate carries an EC (P-256) public key
 # rather than RSA, so the handshake signs with ECDSA.
 fn server_key_is_ecdsa(config: Config) -> Bool!:
-    chain := native_server_certificate_chain(config)!
+    rec := config_record(config.handle)
+    if rec.server_cert_pem == "":
+        fail "native tls server config not found"
+    if rec.server_cert_ders.len() > 0:
+        return rec.server_is_ecdsa
+    chain := certificate_ders_from_pem(rec.server_cert_pem, "tls certificate chain is empty")!
     leaf := x509.parse_der(chain[0])!
     return leaf.public_key_algorithm == OID_EC_PUBLIC_KEY
 
@@ -2771,18 +2861,18 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "unexpected tls handshake data after client hello")
     if client_messages[0].message_type != TLS_HANDSHAKE_CLIENT_HELLO:
         fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "expected tls client hello")
-    # a client that did not offer 1.3 takes the 1.2 fallback if this config
-    # allows it and it offered a suite we can serve. a 1.3-capable client (our
-    # own included) always has 772 in supported_versions and stays on the 1.3
-    # path, whose parser is stricter.
-    parsed_lenient := tls13.parse_client_hello_lenient(client_messages[0].body)
-    if parsed_lenient.is_err:
+    # single-pass ClientHello scan: extracts lenient fields for version
+    # dispatch and TLS 1.2 fallback plus raw key_share/PSK slices so TLS 1.3
+    # finishes without re-parsing the hello body.
+    scanned_ch := tls13.scan_client_hello(client_messages[0].body)
+    if scanned_ch.is_err:
         # a compression list without null is a parameter error with its own
         # alert; anything else that fails the lenient pass is malformed.
-        if parsed_lenient.err == "tls client hello compression must include null":
+        if scanned_ch.err == "tls client hello compression must include null":
             fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls client hello compression must include null")
         fail refuse_with(stream, ALERT_DECODE_ERROR, "malformed tls client hello")
-    mut lenient_hello := parsed_lenient.ok
+    mut ch_scan := scanned_ch.ok
+    mut lenient_hello := ch_scan.lenient
     # rfc 7507: a client that fell back from a higher version marks the retry
     # with TLS_FALLBACK_SCSV in its cipher list. when the fallback landed
     # below the best version this server speaks, the original attempt was cut
@@ -2835,8 +2925,8 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
     mut hrr_cipher := 0
     mut hrr_group := 0
     mut hrr_session_id := bytes.empty()
-    share_probe := tls13.parse_client_hello(client_messages[0].body)
-    if share_probe.is_err and share_probe.err == tls13.ERR_CLIENT_HELLO_KEY_SHARE:
+    mut parsed_client_hello := tls13.finish_client_hello_tls13(client_messages[0].body, ch_scan)
+    if parsed_client_hello.is_err and parsed_client_hello.err == tls13.ERR_CLIENT_HELLO_KEY_SHARE:
         mut retry_group := 0
         if lenient_hello.supported_groups.contains(TLS_GROUP_X25519):
             retry_group = TLS_GROUP_X25519
@@ -2860,8 +2950,11 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
                 # message_hash transcript plus this zero-padded retry.
                 hrr_ech := tls13.ech_accept_confirmation_for_cipher(retry_cipher, lenient_hello.random, "hrr ech accept confirmation", message_hash_prefix.concat(hrr_message))!
                 hrr_message = tls13.patch_bytes(hrr_message, hrr_message.len() - 8, hrr_ech)!
-            native_write_all(stream, tls13.encode_record(TLS_CONTENT_HANDSHAKE, hrr_message)!)!
-            send_change_cipher_spec(stream)!
+            hrr_wire := bytes.buffer_with_capacity(hrr_message.len() + 16)
+            errdefer hrr_wire.free()
+            hrr_wire.write(tls13.encode_record(TLS_CONTENT_HANDSHAKE, hrr_message)!)!
+            hrr_wire.write(tls13.encode_change_cipher_spec()!)!
+            native_write_all(stream, hrr_wire.take_bytes())!
             hrr_prefix = message_hash_prefix.concat(hrr_message)
             hello_buf.clear()
             client_messages = []
@@ -2892,9 +2985,10 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
                 fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "unexpected tls handshake data after client hello")
             if client_messages[0].message_type != TLS_HANDSHAKE_CLIENT_HELLO:
                 fail refuse_with(stream, ALERT_UNEXPECTED_MESSAGE, "expected a second tls client hello")
-            lenient_hello = tls13.parse_client_hello_lenient(client_messages[0].body) catch:
+            ch_scan = tls13.scan_client_hello(client_messages[0].body) catch:
                 fail refuse_with(stream, ALERT_DECODE_ERROR, "malformed tls client hello")
-    parsed_client_hello := tls13.parse_client_hello(client_messages[0].body)
+            lenient_hello = ch_scan.lenient
+            parsed_client_hello = tls13.finish_client_hello_tls13(client_messages[0].body, ch_scan)
     if parsed_client_hello.is_err:
         # the lenient parse and version checks above already passed. a psk
         # offer lacking its companion modes extension has its own alert
@@ -2933,6 +3027,11 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
     if hrr_prefix.len() > 0 and cipher != hrr_cipher:
         fail refuse_with(stream, ALERT_ILLEGAL_PARAMETER, "tls second client hello changed hello retry cipher suite")
     did_resume := resumption.did_resume
+    mut cert_verify_scheme := 0
+    if not did_resume:
+        cert_verify_scheme = select_server_signature_scheme(server_key_is_ecdsa(handshake_config)!, true, client_hello.signature_schemes)
+        if cert_verify_scheme == 0:
+            fail refuse_with(stream, ALERT_HANDSHAKE_FAILURE, "client does not accept this server's signature algorithm")
 
     # key with the group the client offered a share for. x25519 is preferred by
     # the client parser; a client that only offered secp256r1 (common in FIPS
@@ -2958,32 +3057,24 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
             zt += 1
         server_random = server_random.slice(0, 24).concat(zero_tail.bytes())
     mut server_hello := tls13.encode_server_hello_with_options(server_random, client_hello.session_id, cipher, keypair.public_key, client_hello.key_share_group, selected_psk_identity(did_resume))!
+    client_hello_encoded := hello_buf.take_bytes()
     if lenient_hello.ech_inner_present:
-        hello_now := tls13.encode_handshake(TLS_HANDSHAKE_CLIENT_HELLO, client_messages[0].body)!
-        ech_context := hrr_prefix.concat(hello_now).concat(server_hello)
+        ech_context := hrr_prefix.concat(client_hello_encoded).concat(server_hello)
         ech_confirmation := tls13.ech_accept_confirmation_for_cipher(cipher, lenient_hello.random, "ech accept confirmation", ech_context)!
         server_hello = tls13.patch_bytes(server_hello, 4 + 2 + 24, ech_confirmation)!
-    native_write_all(stream, tls13.encode_record(TLS_CONTENT_HANDSHAKE, server_hello)!)!
-    # a middlebox-compatibility change_cipher_spec follows the ServerHello
-    # (rfc 8446 appendix d.4): a bare plaintext record, outside the transcript,
-    # so networks that expect a 1.2-shaped exchange let the 1.3 flight through.
-    # after a HelloRetryRequest it already followed the retry, and it goes out
-    # at most once.
-    if hrr_prefix.len() == 0:
-        send_change_cipher_spec(stream)!
 
     transcript := bytes.buffer()
     defer transcript.free()
     transcript.write(hrr_prefix)!
-    transcript_append(transcript, client_messages[0])!
-    server_messages := tls13.decode_handshakes(server_hello)!
-    transcript_append(transcript, server_messages[0])!
+    transcript.write(client_hello_encoded)!
+    transcript.write(server_hello)!
 
     shared_secret := keypair.shared_secret(client_hello.key_share)!
     keypair.close()
     handshake_secret := handshake_secret_for_resumption(cipher, did_resume, resumption.psk, shared_secret)!
-    server_hs_secret := tls13.server_handshake_traffic_secret_for_cipher(cipher, handshake_secret, transcript.bytes())!
-    client_hs_secret := tls13.client_handshake_traffic_secret_for_cipher(cipher, handshake_secret, transcript.bytes())!
+    hs_transcript_hash := tls13.transcript_hash_for_cipher(cipher, transcript.bytes())
+    server_hs_secret := tls13.derive_secret_from_hash_for_cipher(cipher, handshake_secret, "s hs traffic", hs_transcript_hash)!
+    client_hs_secret := tls13.derive_secret_from_hash_for_cipher(cipher, handshake_secret, "c hs traffic", hs_transcript_hash)!
     server_hs_keys := traffic_keys_for_cipher(cipher, server_hs_secret)!
     client_hs_keys := traffic_keys_for_cipher(cipher, client_hs_secret)!
 
@@ -2999,12 +3090,9 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
         transcript.write(certificate_request)!
         server_flight.write(certificate_request)!
     if not did_resume:
-        certificate := tls13.encode_certificate_message(native_server_certificate_chain(handshake_config)!)!
+        certificate := native_server_certificate_message_tls13(handshake_config)!
         transcript.write(certificate)!
         cert_verify_input := tls13.server_certificate_verify_input_for_cipher(cipher, transcript.bytes())!
-        cert_verify_scheme := select_server_signature_scheme(server_key_is_ecdsa(handshake_config)!, true, client_hello.signature_schemes)
-        if cert_verify_scheme == 0:
-            fail refuse_sealed_with(stream, cipher, server_hs_keys.key, server_hs_keys.iv, ALERT_HANDSHAKE_FAILURE, "client does not accept this server's signature algorithm")
         cert_verify_sig := sign_with_scheme(handshake_config, cert_verify_scheme, cert_verify_input)!
         certificate_verify := tls13.encode_certificate_verify(cert_verify_sig.scheme, cert_verify_sig.signature)!
         transcript.write(certificate_verify)!
@@ -3013,18 +3101,25 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
     server_verify := tls13.finished_verify_data_for_cipher(cipher, server_hs_secret, transcript.bytes())!
     server_finished := tls13.encode_finished(server_verify)!
     server_flight.write(server_finished)!
-    write_sealed_flight(stream, cipher, server_hs_keys.key, server_hs_keys.iv, 0, server_flight.bytes())!
+    # coalesce ServerHello, middlebox-compatibility CCS (when no HRR occurred),
+    # and the encrypted handshake flight into a single TCP write (rfc 8446 §5.1).
+    server_wire := bytes.buffer_with_capacity(server_hello.len() + server_flight.len() + 64)
+    errdefer server_wire.free()
+    server_wire.write(tls13.encode_record(TLS_CONTENT_HANDSHAKE, server_hello)!)!
+    if hrr_prefix.len() == 0:
+        server_wire.write(tls13.encode_change_cipher_spec()!)!
+    append_sealed_flight(server_wire, cipher, server_hs_keys.key, server_hs_keys.iv, 0, server_flight.take_bytes())!
+    native_write_all(stream, server_wire.take_bytes())!
     transcript.write(server_finished)!
 
-    application_transcript := transcript.bytes()
+    app_transcript_hash := tls13.transcript_hash_for_cipher(cipher, transcript.bytes())
     # the server's Finished is already delivered, so the peer reads any further
     # server record under the application epoch — rejections below seal their
     # alert with the server application keys at sequence 0. the secrets are
-    # keyed on the transcript snapshot at the server Finished, which is exactly
-    # application_transcript.
+    # keyed on the transcript snapshot at the server Finished.
     master_secret := tls13.master_secret_for_cipher(cipher, handshake_secret)!
-    server_app_secret := tls13.server_application_traffic_secret_for_cipher(cipher, master_secret, application_transcript)!
-    client_app_secret := tls13.client_application_traffic_secret_for_cipher(cipher, master_secret, application_transcript)!
+    server_app_secret := tls13.derive_secret_from_hash_for_cipher(cipher, master_secret, "s ap traffic", app_transcript_hash)!
+    client_app_secret := tls13.derive_secret_from_hash_for_cipher(cipher, master_secret, "c ap traffic", app_transcript_hash)!
     server_app_keys := traffic_keys_for_cipher(cipher, server_app_secret)!
     client_app_keys := traffic_keys_for_cipher(cipher, client_app_secret)!
     mut client_hs_seq := 0
@@ -3060,7 +3155,7 @@ fn native_server_handshake(stream: TcpStream, config: Config) -> Conn!:
             fail_plaintext_tls13_alert(stream, cipher, server_app_keys.key, server_app_keys.iv, record)!
         if record.content_type != TLS_CONTENT_APPLICATION_DATA:
             fail refuse_sealed_with(stream, cipher, server_app_keys.key, server_app_keys.iv, ALERT_UNEXPECTED_MESSAGE, "expected encrypted tls client finished")
-        opened_client_record := open_record_for_cipher(cipher, client_hs_keys.key, client_hs_keys.iv, client_hs_seq, record_bytes(record)!)
+        opened_client_record := tls13.open_application_payload(cipher, client_hs_keys.key, client_hs_keys.iv, client_hs_seq, record.content_type, record.payload)
         if opened_client_record.is_err:
             # a client that offered early_data sends 0-rtt records this server
             # never accepted; rfc 8446 §4.2.10 has the rejecting server skip

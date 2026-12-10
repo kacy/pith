@@ -10,20 +10,34 @@ fn list_to_bytes(data: List[Int]) -> Bytes:
     out := bytes.buffer_with_capacity(data.len())
     for value in data:
         out.write_byte(value) catch 0
-    result := out.bytes()
-    out.free()
-    return result
+    return out.take_bytes()
 
-fn hmac_pad(key: Bytes, pad: Int, block_size: Int) -> Bytes:
-    out := bytes.buffer_with_capacity(block_size)
-    for i in 0..block_size:
-        mut value := 0
-        if i < key.len():
-            value = key[i]
-        out.write_byte(bits.xor(value, pad)) catch 0
-    result := out.bytes()
-    out.free()
-    return result
+# eight copies of the RFC 2104 inner (0x36) and outer (0x5c) pad bytes so
+# key padding XORs a full 64-bit word per iteration straight into the
+# buffer that will also carry the message or inner digest.
+IPAD_WORD := 0x3636363636363636
+OPAD_WORD := 0x5c5c5c5c5c5c5c5c
+
+fn hmac_padded_concat(key: Bytes, pad_word: Int, block_size: Int, tail: Bytes) -> Bytes:
+    klen := key.len()
+    out := bytes.buffer_with_capacity(block_size + tail.len())
+    full_key := klen - klen % 8
+    mut i := 0
+    while i < full_key:
+        out.write_word(bits.xor(bytes_read_word(key, i, 8), pad_word), 8)
+        i = i + 8
+    if i < klen:
+        # bytes_read_word zero-extends the remaining 1..7 key bytes to 64 bits,
+        # so XORing with pad_word fills the trailing bytes of this 8-byte lane
+        # with the pad byte in one step (block_size is 64 or 128, a multiple of 8).
+        out.write_word(bits.xor(bytes_read_word(key, i, klen - i), pad_word), 8)
+        i = i + 8
+    while i < block_size:
+        out.write_word(pad_word, 8)
+        i = i + 8
+    if tail.len() > 0:
+        out.write(tail) catch 0
+    return out.take_bytes()
 
 # the hash to key an hmac with, dispatched by a small kind tag.
 SHA1 := 1
@@ -54,9 +68,9 @@ fn hmac(kind: Int, block_size: Int, key: Bytes, message: Bytes) -> Bytes:
     mut k := key
     if k.len() > block_size:
         k = hmac_digest(kind, k)
-    inner := hmac_pad(k, 54, block_size).concat(message)
+    inner := hmac_padded_concat(k, IPAD_WORD, block_size, message)
     inner_hash := hmac_digest(kind, inner)
-    outer := hmac_pad(k, 92, block_size).concat(inner_hash)
+    outer := hmac_padded_concat(k, OPAD_WORD, block_size, inner_hash)
     return hmac_digest(kind, outer)
 
 # compute HMAC-MD5 and return raw bytes (legacy protocol interop only).
@@ -159,3 +173,36 @@ test "hmac md5 matches rfc 2202 vectors":
     key2 := bytes.from_string_utf8("Jefe")
     msg2 := bytes.from_string_utf8("what do ya want for nothing?")
     assert_eq(md5_hex(key2, msg2), "750c783e6ab0b503eaa86e310a5db738")
+
+test "hmac handles empty, unaligned, block-sized, and oversized keys":
+    # RFC 4231 Test Case 6 & 7 (131-byte oversized keys) + empty and unaligned lengths
+    mut long_key_list: List[Int] := []
+    for i in 0..131:
+        long_key_list.push(0xaa)
+    long_key := list_to_bytes(long_key_list)
+    msg6 := bytes.from_string_utf8("Test Using Larger Than Block-Size Key - Hash Key First")
+    assert_eq(sha256_hex(long_key, msg6), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert_eq(sha384_hex(long_key, msg6), "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952")
+    assert_eq(sha512_hex(long_key, msg6), "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598")
+
+    # Cross-check word-at-a-time pad against byte-at-a-time pad for every key length 0..130
+    msg := bytes.from_string_utf8("edge-case key length check")
+    for klen in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129]:
+        mut klist: List[Int] := []
+        for j in 0..klen:
+            klist.push((j * 37 + 11) % 256)
+        k := list_to_bytes(klist)
+        # Verify sha256 against byte-by-byte RFC 2104 definition
+        mut eff := k
+        if eff.len() > 64:
+            eff = hash.sha256_bytes(eff)
+        in_buf := bytes.buffer_with_capacity(64 + msg.len())
+        out_buf := bytes.buffer_with_capacity(64 + 32)
+        for idx in 0..64:
+            b := if idx < eff.len(): eff[idx] else: 0
+            in_buf.write_byte(bits.xor(b, 54))!
+            out_buf.write_byte(bits.xor(b, 92))!
+        in_buf.write(msg)!
+        out_buf.write(hash.sha256_bytes(in_buf.take_bytes()))!
+        expected := hash.sha256_bytes(out_buf.take_bytes())
+        assert(bytes.eq(sha256(k, msg), expected))

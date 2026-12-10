@@ -32,12 +32,7 @@ pub struct FrameHeader:
     pub header_len: Int
 
 fn read_le(data: Bytes, off: Int, count: Int) -> Int:
-    mut value := 0
-    mut i := count - 1
-    while i >= 0:
-        value = bits.bor(bits.shl(value, 8), data[off + i])
-        i -= 1
-    return value
+    return bytes_read_word(data, off, count)
 
 ## true when `data` starts with the zstd frame magic.
 pub fn has_magic(data: Bytes) -> Bool:
@@ -143,6 +138,17 @@ pub fn parse_block_header(data: Bytes, off: Int) -> BlockHeader!:
         fail "zstd: reserved block type"
     return BlockHeader(kind, size, off + 3, last)
 
+fn build_rle_literals(byte_val: Int, size: Int) -> Bytes!:
+    mut buf := bytes.buffer_with_capacity(size)
+    errdefer buf.free()
+    if size > 0:
+        # seed one byte, then let the overlapping copy repeat it: the
+        # run costs a few chunk copies instead of a write per byte
+        buf.write_byte(byte_val)
+        if not buf.copy_within(0, size - 1):
+            fail "zstd: rle literal fill out of range"
+    return buf.take_bytes()
+
 # decode one compressed block: a literals section, then a sequence section
 # that weaves those literals together with matches into earlier output.
 fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, max_output: Int, trees: List[huffman.HuffTable], seq_tables: List[sequences.SequenceTables], reps: List[Int]) -> Int!:
@@ -163,15 +169,7 @@ fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, m
     elif lit.kind == huffman.LITERALS_RLE:
         if pos >= end:
             fail "zstd: truncated rle literals"
-        mut buf := bytes.buffer()
-        defer buf.free()
-        if lit.regenerated_size > 0:
-            # seed one byte, then let the overlapping copy repeat it: the
-            # run costs a few chunk copies instead of a write per byte
-            buf.write_byte(data[pos])
-            if not buf.copy_within(0, lit.regenerated_size - 1):
-                fail "zstd: rle literal fill out of range"
-        literals = buf.bytes()
+        literals = build_rle_literals(data[pos], lit.regenerated_size)!
         pos += 1
     else:
         # compressed literals carry their own tree; treeless literals reuse
@@ -251,7 +249,14 @@ struct DecodedBlocks:
 # checks that follow in decompress_bounded can fail too, and an errdefer
 # there would free a buffer this function had already freed.
 fn decode_blocks(data: Bytes, header: FrameHeader, max_output: Int) -> DecodedBlocks!:
-    mut out := bytes.buffer()
+    mut init_cap := 4096
+    if header.content_size >= 0:
+        init_cap = header.content_size
+        if init_cap > 1048576:
+            init_cap = 1048576
+    if init_cap > max_output:
+        init_cap = max_output
+    mut out := bytes.buffer_with_capacity(init_cap)
     errdefer out.free()
     mut pos := header.header_len
     # state a later block inherits from an earlier one: the huffman table a

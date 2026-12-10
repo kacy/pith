@@ -24,17 +24,20 @@ pub MODE_FSE := 2
 pub MODE_REPEAT := 3
 
 # literal-length and match-length codes, each packed as baseline * 256 +
-# extra bits. one packed list costs the decode loop a single index per code
-# where a baseline list and a bits list cost two, and a list index is the
-# most expensive thing that loop does.
+# extra bits. hoisted to module-level constants so encoder and decoder lookups
+# never reallocate these tables.
 #
 # codes 0-15 are their own literal length; past that the baselines climb
 # geometrically. the shortest match is 3 bytes, so match code 0 is 3.
+LL_CODES := [0, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4097, 4609, 5121, 5633, 6146, 7170, 8195, 10243, 12292, 16390, 32775, 65544, 131081, 262154, 524299, 1048588, 2097165, 4194318, 8388623, 16777232]
+
+ML_CODES := [768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 7936, 8192, 8448, 8704, 8961, 9473, 9985, 10497, 11010, 12034, 13059, 15107, 17156, 21252, 25349, 33543, 66312, 131849, 262922, 525067, 1049356, 2097933, 4195086, 8389391, 16778000]
+
 fn ll_codes() -> List[Int]:
-    return [0, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4097, 4609, 5121, 5633, 6146, 7170, 8195, 10243, 12292, 16390, 32775, 65544, 131081, 262154, 524299, 1048588, 2097165, 4194318, 8388623, 16777232]
+    return LL_CODES
 
 fn ml_codes() -> List[Int]:
-    return [768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4352, 4608, 4864, 5120, 5376, 5632, 5888, 6144, 6400, 6656, 6912, 7168, 7424, 7680, 7936, 8192, 8448, 8704, 8961, 9473, 9985, 10497, 11010, 12034, 13059, 15107, 17156, 21252, 25349, 33543, 66312, 131849, 262922, 525067, 1049356, 2097933, 4195086, 8389391, 16778000]
+    return ML_CODES
 
 ## the baseline a packed length code carries.
 fn code_base(packed: Int) -> Int:
@@ -44,27 +47,114 @@ fn code_base(packed: Int) -> Int:
 fn code_bits(packed: Int) -> Int:
     return bits.band(packed, 255)
 
+# floor(log2(v)) + 1 for v >= 1; 0 for v == 0.
+fn bit_length(v: Int) -> Int:
+    if v <= 0:
+        return 0
+    mut x := v
+    mut n := 1
+    if x >= 4294967296:
+        x = bits.shr(x, 32)
+        n = n + 32
+    if x >= 65536:
+        x = bits.shr(x, 16)
+        n = n + 16
+    if x >= 256:
+        x = bits.shr(x, 8)
+        n = n + 8
+    if x >= 16:
+        x = bits.shr(x, 4)
+        n = n + 4
+    if x >= 4:
+        x = bits.shr(x, 2)
+        n = n + 2
+    if x >= 2:
+        n += 1
+    return n
+
 # the predefined distributions, used when a mode says so and as the reset
 # point for repeat mode. each sums to its accuracy log by construction.
 # they are pub because the encoder must build its encode states from the
 # very distributions the decoder will assume.
+LL_DEFAULT := [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+ML_DEFAULT := [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+OF_DEFAULT := [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
 
 ## the predefined literal-length distribution (rfc 8878 table 6).
 pub fn ll_default() -> List[Int]:
-    return [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+    return LL_DEFAULT
 
 ## the predefined match-length distribution (rfc 8878 table 8).
 pub fn ml_default() -> List[Int]:
-    return [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+    return ML_DEFAULT
 
 ## the predefined offset-code distribution (rfc 8878 table 10).
 pub fn of_default() -> List[Int]:
-    return [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+    return OF_DEFAULT
 
 ## the accuracy logs the predefined tables use.
 pub LL_DEFAULT_LOG := 6
 pub ML_DEFAULT_LOG := 6
 pub OF_DEFAULT_LOG := 5
+
+# precomputed O(1) lookup tables for small literal lengths (0..63) and small
+# match lengths (3..130, indexed by value - 3). above those thresholds every
+# code spans an exact power of two, so bit_length computes the code directly.
+fn build_ll_small_code() -> List[Int]:
+    mut out: List[Int] := []
+    mut v := 0
+    while v < 64:
+        mut code := 0
+        mut i := 24
+        while i >= 0:
+            if code_base(LL_CODES[i]) <= v:
+                code = i
+                break
+            i -= 1
+        out.push(code)
+        v += 1
+    return out
+
+fn build_ll_small_packed(small_code: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    mut v := 0
+    while v < 64:
+        code := small_code[v]
+        p := LL_CODES[code]
+        out.push(code + bits.shl(bits.band(p, 255), 8) + bits.shl(v - bits.shr(p, 8), 16))
+        v += 1
+    return out
+
+fn build_ml_small_code() -> List[Int]:
+    mut out: List[Int] := []
+    mut v := 0
+    while v < 128:
+        val := v + 3
+        mut code := 0
+        mut i := 42
+        while i >= 0:
+            if code_base(ML_CODES[i]) <= val:
+                code = i
+                break
+            i -= 1
+        out.push(code)
+        v += 1
+    return out
+
+fn build_ml_small_packed(small_code: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    mut v := 0
+    while v < 128:
+        code := small_code[v]
+        p := ML_CODES[code]
+        out.push(code + bits.shl(bits.band(p, 255), 8) + bits.shl((v + 3) - bits.shr(p, 8), 16))
+        v += 1
+    return out
+
+LL_SMALL_CODE := build_ll_small_code()
+LL_SMALL_PACKED := build_ll_small_packed(LL_SMALL_CODE)
+ML_SMALL_CODE := build_ml_small_code()
+ML_SMALL_PACKED := build_ml_small_packed(ML_SMALL_CODE)
 
 ## the literal-length code for a length, with its baseline and extra-bit
 ## width, as (code, base, bits) — the encoder's inverse of ll_codes, kept
@@ -72,13 +162,25 @@ pub OF_DEFAULT_LOG := 5
 pub fn ll_code_for(value: Int) -> (Int, Int, Int):
     if value < 16:
         return (value, value, 0)
-    table := ll_codes()
-    mut i := table.len() - 1
-    while i > 16:
-        if code_base(table[i]) <= value:
-            return (i, code_base(table[i]), code_bits(table[i]))
-        i -= 1
-    return (16, code_base(table[16]), code_bits(table[16]))
+    mut code := 0
+    if value < 64:
+        code = LL_SMALL_CODE[value]
+    else:
+        code = 18 + bit_length(value)
+        if code > 35:
+            code = 35
+    p := LL_CODES[code]
+    return (code, bits.shr(p, 8), bits.band(p, 255))
+
+## packed literal-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
+pub fn ll_code_packed_for(value: Int) -> Int:
+    if value < 64:
+        return LL_SMALL_PACKED[value]
+    mut code := 18 + bit_length(value)
+    if code > 35:
+        code = 35
+    p := LL_CODES[code]
+    return code + bits.shl(bits.band(p, 255), 8) + bits.shl(value - bits.shr(p, 8), 16)
 
 ## the match-length code for a length (minimum 3), with its baseline and
 ## extra-bit width, as (code, base, bits) — the encoder's inverse of
@@ -86,13 +188,27 @@ pub fn ll_code_for(value: Int) -> (Int, Int, Int):
 pub fn ml_code_for(value: Int) -> (Int, Int, Int):
     if value < 35:
         return (value - 3, value, 0)
-    table := ml_codes()
-    mut i := table.len() - 1
-    while i > 32:
-        if code_base(table[i]) <= value:
-            return (i, code_base(table[i]), code_bits(table[i]))
-        i -= 1
-    return (32, code_base(table[32]), code_bits(table[32]))
+    v := value - 3
+    mut code := 0
+    if v < 128:
+        code = ML_SMALL_CODE[v]
+    else:
+        code = 35 + bit_length(v)
+        if code > 52:
+            code = 52
+    p := ML_CODES[code]
+    return (code, bits.shr(p, 8), bits.band(p, 255))
+
+## packed match-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
+pub fn ml_code_packed_for(value: Int) -> Int:
+    v := value - 3
+    if v < 128:
+        return ML_SMALL_PACKED[v]
+    mut code := 35 + bit_length(v)
+    if code > 52:
+        code = 52
+    p := ML_CODES[code]
+    return code + bits.shl(bits.band(p, 255), 8) + bits.shl(value - bits.shr(p, 8), 16)
 
 ## one decoded sequence.
 pub struct Sequence:
@@ -128,6 +244,10 @@ pub fn read_sequence_count(data: Bytes, off: Int) -> SequenceCount!:
     return read_sequence_count_bounded(data, off, data.len())
 
 ## the three tables a sequence section decodes against.
+## each *_packed list folds the FSE transition and the length/offset baseline
+## and extra-bit width into one 64-bit Int per state (and a 1-entry list for
+## RLE mode), so the decode loop does three table loads per sequence instead
+## of eight and needs zero RLE branches.
 pub struct SequenceTables:
     pub ll: fse.FseTable
     pub ml: fse.FseTable
@@ -135,52 +255,114 @@ pub struct SequenceTables:
     pub ll_rle: Int
     pub ml_rle: Int
     pub of_rle: Int
+    ll_packed: List[Int]
+    ml_packed: List[Int]
+    of_packed: List[Int]
+
+# LL/ML packed entry: extra_bits (0..7) | fse_nb (8..15) | fse_base (16..31) | base (32..62)
+fn pack_len_entry(code_packed: Int, fse_nb: Int, fse_base: Int) -> Int:
+    return bits.band(code_packed, 255) + bits.shl(fse_nb, 8) + bits.shl(fse_base, 16) + bits.shl(bits.shr(code_packed, 8), 32)
+
+# OF packed entry: of_code (0..7) | fse_nb (8..15) | fse_base (16..23) | (1 << of_code) (24..55)
+fn pack_of_entry(of_code: Int, fse_nb: Int, fse_base: Int) -> Int:
+    return of_code + bits.shl(fse_nb, 8) + bits.shl(fse_base, 16) + bits.shl(bits.shl(1, of_code), 24)
+
+fn pack_len_table_unchecked(table: fse.FseTable, codes: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    for e in table.entries:
+        sym := fse.entry_symbol(e)
+        out.push(pack_len_entry(codes[sym], fse.entry_nbits(e), fse.entry_base(e)))
+    return out
+
+fn pack_of_table_unchecked(table: fse.FseTable) -> List[Int]:
+    mut out: List[Int] := []
+    for e in table.entries:
+        out.push(pack_of_entry(fse.entry_symbol(e), fse.entry_nbits(e), fse.entry_base(e)))
+    return out
+
+fn pack_len_table(table: fse.FseTable, codes: List[Int]) -> List[Int]!:
+    limit := codes.len()
+    mut out: List[Int] := []
+    for e in table.entries:
+        sym := fse.entry_symbol(e)
+        if sym >= limit:
+            fail "zstd: sequence code out of range"
+        out.push(pack_len_entry(codes[sym], fse.entry_nbits(e), fse.entry_base(e)))
+    return out
+
+fn pack_of_table(table: fse.FseTable) -> List[Int]!:
+    mut out: List[Int] := []
+    for e in table.entries:
+        sym := fse.entry_symbol(e)
+        if sym > 31:
+            fail "zstd: sequence code out of range"
+        out.push(pack_of_entry(sym, fse.entry_nbits(e), fse.entry_base(e)))
+    return out
 
 struct PredefTables:
     ll: fse.FseTable
     of: fse.FseTable
     ml: fse.FseTable
+    ll_packed: List[Int]
+    of_packed: List[Int]
+    ml_packed: List[Int]
 
 # the predefined tables are fixed by the format, but they were rebuilt from
 # their distributions for every block that named them, a measurable slice of
-# small-frame decode. they are built once, at module init, and shared: an fse
-# table's entries are frozen after construction, so sharing is safe.
-PREDEF_TABLES := build_predefined_tables()
+# small-frame decode. kept threadlocal so each task builds them once lazily
+# without sharing list buffers across tasks (E309).
+threadlocal PREDEF_TABLES := build_predefined_tables()
 
 fn build_predefined_tables() -> PredefTables:
+    ll := fse.build_decode_table(LL_DEFAULT, LL_DEFAULT_LOG)
+    of := fse.build_decode_table(OF_DEFAULT, OF_DEFAULT_LOG)
+    ml := fse.build_decode_table(ML_DEFAULT, ML_DEFAULT_LOG)
     return PredefTables(
-        fse.build_decode_table(ll_default(), LL_DEFAULT_LOG),
-        fse.build_decode_table(of_default(), OF_DEFAULT_LOG),
-        fse.build_decode_table(ml_default(), ML_DEFAULT_LOG)
+        ll,
+        of,
+        ml,
+        pack_len_table_unchecked(ll, LL_CODES),
+        pack_of_table_unchecked(of),
+        pack_len_table_unchecked(ml, ML_CODES)
     )
 
 fn predefined_tables() -> PredefTables:
     return PREDEF_TABLES
 
-# build a table for one code stream given its mode, returning the table and
-# how many bytes of description it consumed. an rle mode carries a single
-# byte naming the only symbol, and needs no table — it borrows the shared
-# predefined table as a placeholder, the same way repeat mode borrows the
-# previous block's.
-fn build_for_mode(mode: Int, data: Bytes, pos: Int, end: Int, default_table: fse.FseTable, max_symbol: Int, max_log: Int, prev: List[fse.FseTable], prev_rle: List[Int]) -> (fse.FseTable, Int, Int)!:
+struct BuiltStream:
+    table: fse.FseTable
+    bytes_used: Int
+    rle: Int
+    packed: List[Int]
+
+# build a table for one code stream given its mode, returning the table, how
+# many bytes of description it consumed, its RLE code (-1 if not RLE), and its
+# pre-packed decode entries. `codes` is empty for the offset stream.
+fn build_for_mode(mode: Int, data: Bytes, pos: Int, end: Int, default_table: fse.FseTable, default_packed: List[Int], codes: List[Int], max_symbol: Int, max_log: Int, prev: List[fse.FseTable], prev_rle: List[Int], prev_packed: List[List[Int]]) -> BuiltStream!:
     if mode == MODE_PREDEFINED:
-        return (default_table, 0, -1)
+        return BuiltStream(default_table, 0, -1, default_packed)
     if mode == MODE_RLE:
         if pos >= end or pos >= data.len():
             fail "zstd: truncated rle symbol"
         # an offset code is a shift count, so one past the table must not
         # reach the decode loop
-        if data[pos] > max_symbol:
+        sym := data[pos]
+        if sym > max_symbol:
             fail "zstd: sequence code out of range"
-        return (default_table, 1, data[pos])
+        if codes.len() > 0:
+            return BuiltStream(default_table, 1, sym, [pack_len_entry(codes[sym], 0, 0)])
+        return BuiltStream(default_table, 1, sym, [pack_of_entry(sym, 0, 0)])
     if mode == MODE_FSE:
         desc := fse.read_ncount(data, pos, end, max_symbol, max_log)!
-        return (fse.build_decode_table(desc.counts, desc.log), desc.bytes_used, -1)
+        tbl := fse.build_decode_table(desc.counts, desc.log)
+        if codes.len() > 0:
+            return BuiltStream(tbl, desc.bytes_used, -1, pack_len_table(tbl, codes)!)
+        return BuiltStream(tbl, desc.bytes_used, -1, pack_of_table(tbl)!)
     # repeat mode: whatever this stream used in the previous block of the
     # frame, carried forward rather than re-described.
     if prev.len() == 0:
         fail "zstd: repeat mode with no previous table in this frame"
-    return (prev[0], 0, prev_rle[0])
+    return BuiltStream(prev[0], 0, prev_rle[0], prev_packed[0])
 
 ## parse the modes byte and the table descriptions that follow it.
 pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTables]) -> (SequenceTables, Int)!:
@@ -200,6 +382,9 @@ pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTable
     mut prev_ll_rle: List[Int] := []
     mut prev_ml_rle: List[Int] := []
     mut prev_of_rle: List[Int] := []
+    mut prev_ll_packed: List[List[Int]] := []
+    mut prev_ml_packed: List[List[Int]] := []
+    mut prev_of_packed: List[List[Int]] := []
     if previous.len() > 0:
         prev_ll.push(previous[0].ll)
         prev_ml.push(previous[0].ml)
@@ -207,18 +392,22 @@ pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTable
         prev_ll_rle.push(previous[0].ll_rle)
         prev_ml_rle.push(previous[0].ml_rle)
         prev_of_rle.push(previous[0].of_rle)
+        prev_ll_packed.push(previous[0].ll_packed)
+        prev_ml_packed.push(previous[0].ml_packed)
+        prev_of_packed.push(previous[0].of_packed)
 
     mut pos := off + 1
     predef := predefined_tables()
+    empty_codes: List[Int] := []
     # the descriptions appear in this order regardless of the modes.
-    ll_built := build_for_mode(ll_mode, data, pos, end, predef.ll, 35, 9, prev_ll, prev_ll_rle)!
-    pos = pos + ll_built.1
-    of_built := build_for_mode(of_mode, data, pos, end, predef.of, 31, 8, prev_of, prev_of_rle)!
-    pos = pos + of_built.1
-    ml_built := build_for_mode(ml_mode, data, pos, end, predef.ml, 52, 9, prev_ml, prev_ml_rle)!
-    pos = pos + ml_built.1
+    ll_built := build_for_mode(ll_mode, data, pos, end, predef.ll, predef.ll_packed, LL_CODES, 35, 9, prev_ll, prev_ll_rle, prev_ll_packed)!
+    pos = pos + ll_built.bytes_used
+    of_built := build_for_mode(of_mode, data, pos, end, predef.of, predef.of_packed, empty_codes, 31, 8, prev_of, prev_of_rle, prev_of_packed)!
+    pos = pos + of_built.bytes_used
+    ml_built := build_for_mode(ml_mode, data, pos, end, predef.ml, predef.ml_packed, ML_CODES, 52, 9, prev_ml, prev_ml_rle, prev_ml_packed)!
+    pos = pos + ml_built.bytes_used
 
-    tables := SequenceTables(ll_built.0, ml_built.0, of_built.0, ll_built.2, ml_built.2, of_built.2)
+    tables := SequenceTables(ll_built.table, ml_built.table, of_built.table, ll_built.rle, ml_built.rle, of_built.rle, ll_built.packed, ml_built.packed, of_built.packed)
     return (tables, pos - off)
 
 ## resolve an offset value against the repeat history: return the real
@@ -270,11 +459,6 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
     if not reader.ok:
         fail "zstd: malformed sequence bitstream"
 
-    ll_c := ll_codes()
-    ml_c := ml_codes()
-    ll_max := ll_c.len()
-    ml_max := ml_c.len()
-
     mut ll_state := 0
     mut of_state := 0
     mut ml_state := 0
@@ -287,21 +471,11 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
     if reader.pos < reader.start_bit:
         fail "zstd: truncated sequence bitstream"
 
-    # this loop is the decoder's hottest path — six to nine reader reads and
-    # as many table indexes per sequence — so the table entry lists, the rle
-    # modes, the reader's bit window, and the repeat history all live in
-    # locals here. each `read(n)` below is BackReader.read spelled out: pos
-    # moves down, the cached window serves the field, and only a window miss
-    # (about once per fifty bits) or the stream tail goes back through the
-    # reader. the offset resolution mirrors resolve_offset over the local
-    # history — keep the two in sync — because three list reads and writes
-    # per sequence cost more than the arithmetic they carry.
-    ll_rle := tables.ll_rle
-    ml_rle := tables.ml_rle
-    of_rle := tables.of_rle
-    ll_entries := tables.ll.entries
-    ml_entries := tables.ml.entries
-    of_entries := tables.of.entries
+    ll_p := tables.ll_packed
+    ml_p := tables.ml_packed
+    of_p := tables.of_packed
+    r_data := reader.data
+    end_byte := reader.end_byte
     start_bit := reader.start_bit
     mut pos := reader.pos
     mut window := reader.window
@@ -312,61 +486,70 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
 
     mut out: List[Sequence] := []
     for i in 0..count:
-        mut ll_code := ll_rle
-        if ll_code < 0:
-            ll_code = bits.band(ll_entries[ll_state], 255)
-        mut ml_code := ml_rle
-        if ml_code < 0:
-            ml_code = bits.band(ml_entries[ml_state], 255)
-        mut of_code := of_rle
-        if of_code < 0:
-            of_code = bits.band(of_entries[of_state], 255)
+        ll_e := ll_p[ll_state]
+        ml_e := ml_p[ml_state]
+        of_e := of_p[of_state]
 
-        if ll_code >= ll_max or ml_code >= ml_max:
-            fail "zstd: sequence code out of range"
+        of_bits := bits.band(of_e, 255)
+        of_base := bits.shr(of_e, 24)
+        ml_bits := bits.band(ml_e, 255)
+        ll_bits := bits.band(ll_e, 255)
+        extra_total := of_bits + ml_bits + ll_bits
 
-        # extra bits are read offset first, then match length, then literal
-        # length — the reverse of how the codes were named.
-        ml_packed := ml_c[ml_code]
-        ll_packed := ll_c[ll_code]
-
-        pos = pos - of_code
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut of_extra := 0
-        if of_code > 0:
-            if pos < window_base or pos + of_code > window_base + 64:
-                reader.refill(pos, of_code)
-                window = reader.window
-                window_base = reader.window_base
-            of_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, of_code) - 1)
-        offset_value := bits.shl(1, of_code) + of_extra
-
-        ml_bits := bits.band(ml_packed, 255)
-        pos = pos - ml_bits
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut ml_extra := 0
-        if ml_bits > 0:
-            if pos < window_base or pos + ml_bits > window_base + 64:
-                reader.refill(pos, ml_bits)
-                window = reader.window
-                window_base = reader.window_base
-            ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
-        match_length := bits.shr(ml_packed, 8) + ml_extra
-
-        ll_bits := bits.band(ll_packed, 255)
-        pos = pos - ll_bits
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut ll_extra := 0
-        if ll_bits > 0:
-            if pos < window_base or pos + ll_bits > window_base + 64:
-                reader.refill(pos, ll_bits)
-                window = reader.window
-                window_base = reader.window_base
-            ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
-        literal_length := bits.shr(ll_packed, 8) + ll_extra
+        if extra_total > 0:
+            if extra_total <= 56:
+                next_pos := pos - extra_total
+                if next_pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if next_pos < window_base or pos > window_base + 64:
+                    byte_index := bits.shr(pos, 3) - 7
+                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                        window = bytes_read_word(r_data, byte_index, 8)
+                        window_base = bits.shl(byte_index, 3)
+                    else:
+                        reader.refill(next_pos, extra_total)
+                        window = reader.window
+                        window_base = reader.window_base
+                chunk := bits.shr(window, next_pos - window_base)
+                ll_extra = bits.band(chunk, bits.shl(1, ll_bits) - 1)
+                ml_extra = bits.band(bits.shr(chunk, ll_bits), bits.shl(1, ml_bits) - 1)
+                of_extra = bits.band(bits.shr(chunk, ll_bits + ml_bits), of_base - 1)
+                pos = next_pos
+            else:
+                pos = pos - of_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if of_bits > 0:
+                    if pos < window_base or pos + of_bits > window_base + 64:
+                        reader.refill(pos, of_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    of_extra = bits.band(bits.shr(window, pos - window_base), of_base - 1)
+                pos = pos - ml_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if ml_bits > 0:
+                    if pos < window_base or pos + ml_bits > window_base + 64:
+                        reader.refill(pos, ml_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
+                pos = pos - ll_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if ll_bits > 0:
+                    if pos < window_base or pos + ll_bits > window_base + 64:
+                        reader.refill(pos, ll_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
+
+        offset_value := of_base + of_extra
+        match_length := bits.shr(ml_e, 32) + ml_extra
+        literal_length := bits.shr(ll_e, 32) + ll_extra
 
         # the repeat history lives for the whole frame, not the block; it is
         # kept in locals and written back to the caller's list after the
@@ -404,51 +587,36 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
         out.push(Sequence(literal_length, match_length, offset))
 
         # the states advance only between sequences, not after the last one.
+        # total FSE bits across LL (<=9), ML (<=9), OF (<=8) is at most 26,
+        # so all three transitions always fit inside one 64-bit window refill.
         if i + 1 < count:
-            if ll_rle < 0:
-                entry := ll_entries[ll_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
+            ll_nb := bits.band(bits.shr(ll_e, 8), 255)
+            ml_nb := bits.band(bits.shr(ml_e, 8), 255)
+            of_nb := bits.band(bits.shr(of_e, 8), 255)
+            fse_total := ll_nb + ml_nb + of_nb
+            mut fchunk := 0
+            if fse_total > 0:
+                next_pos := pos - fse_total
+                if next_pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
+                if next_pos < window_base or pos > window_base + 64:
+                    byte_index := bits.shr(pos, 3) - 7
+                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                        window = bytes_read_word(r_data, byte_index, 8)
+                        window_base = bits.shl(byte_index, 3)
+                    else:
+                        reader.refill(next_pos, fse_total)
                         window = reader.window
                         window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                ll_state = bits.shr(entry, 16) + extra
-            if ml_rle < 0:
-                entry := ml_entries[ml_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
-                    fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
-                        window = reader.window
-                        window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                ml_state = bits.shr(entry, 16) + extra
-            if of_rle < 0:
-                entry := of_entries[of_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
-                    fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
-                        window = reader.window
-                        window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                of_state = bits.shr(entry, 16) + extra
+                fchunk = bits.shr(window, next_pos - window_base)
+                pos = next_pos
+            of_state = bits.band(bits.shr(of_e, 16), 255) + bits.band(fchunk, bits.shl(1, of_nb) - 1)
+            ml_state = bits.band(bits.shr(ml_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb), bits.shl(1, ml_nb) - 1)
+            ll_state = bits.band(bits.shr(ll_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb + ml_nb), bits.shl(1, ll_nb) - 1)
 
     reader.pos = pos
+    reader.window = window
+    reader.window_base = window_base
     reps[0] = rep0
     reps[1] = rep1
     reps[2] = rep2
@@ -466,11 +634,6 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
     if not reader.ok:
         fail "zstd: malformed sequence bitstream"
 
-    ll_c := ll_codes()
-    ml_c := ml_codes()
-    ll_max := ll_c.len()
-    ml_max := ml_c.len()
-
     mut ll_state := 0
     mut of_state := 0
     mut ml_state := 0
@@ -483,12 +646,11 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
     if reader.pos < reader.start_bit:
         fail "zstd: truncated sequence bitstream"
 
-    ll_rle := tables.ll_rle
-    ml_rle := tables.ml_rle
-    of_rle := tables.of_rle
-    ll_entries := tables.ll.entries
-    ml_entries := tables.ml.entries
-    of_entries := tables.of.entries
+    ll_p := tables.ll_packed
+    ml_p := tables.ml_packed
+    of_p := tables.of_packed
+    r_data := reader.data
+    end_byte := reader.end_byte
     start_bit := reader.start_bit
     mut pos := reader.pos
     mut window := reader.window
@@ -504,61 +666,70 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
     mut out_len := out.len()
 
     for i in 0..count:
-        mut ll_code := ll_rle
-        if ll_code < 0:
-            ll_code = bits.band(ll_entries[ll_state], 255)
-        mut ml_code := ml_rle
-        if ml_code < 0:
-            ml_code = bits.band(ml_entries[ml_state], 255)
-        mut of_code := of_rle
-        if of_code < 0:
-            of_code = bits.band(of_entries[of_state], 255)
+        ll_e := ll_p[ll_state]
+        ml_e := ml_p[ml_state]
+        of_e := of_p[of_state]
 
-        if ll_code >= ll_max or ml_code >= ml_max:
-            fail "zstd: sequence code out of range"
+        of_bits := bits.band(of_e, 255)
+        of_base := bits.shr(of_e, 24)
+        ml_bits := bits.band(ml_e, 255)
+        ll_bits := bits.band(ll_e, 255)
+        extra_total := of_bits + ml_bits + ll_bits
 
-        # extra bits are read offset first, then match length, then literal
-        # length — the reverse of how the codes were named.
-        ml_packed := ml_c[ml_code]
-        ll_packed := ll_c[ll_code]
-
-        pos = pos - of_code
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut of_extra := 0
-        if of_code > 0:
-            if pos < window_base or pos + of_code > window_base + 64:
-                reader.refill(pos, of_code)
-                window = reader.window
-                window_base = reader.window_base
-            of_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, of_code) - 1)
-        offset_value := bits.shl(1, of_code) + of_extra
-
-        ml_bits := bits.band(ml_packed, 255)
-        pos = pos - ml_bits
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut ml_extra := 0
-        if ml_bits > 0:
-            if pos < window_base or pos + ml_bits > window_base + 64:
-                reader.refill(pos, ml_bits)
-                window = reader.window
-                window_base = reader.window_base
-            ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
-        match_length := bits.shr(ml_packed, 8) + ml_extra
-
-        ll_bits := bits.band(ll_packed, 255)
-        pos = pos - ll_bits
-        if pos < start_bit:
-            fail "zstd: truncated sequence bitstream"
         mut ll_extra := 0
-        if ll_bits > 0:
-            if pos < window_base or pos + ll_bits > window_base + 64:
-                reader.refill(pos, ll_bits)
-                window = reader.window
-                window_base = reader.window_base
-            ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
-        literal_length := bits.shr(ll_packed, 8) + ll_extra
+        if extra_total > 0:
+            if extra_total <= 56:
+                next_pos := pos - extra_total
+                if next_pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if next_pos < window_base or pos > window_base + 64:
+                    byte_index := bits.shr(pos, 3) - 7
+                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                        window = bytes_read_word(r_data, byte_index, 8)
+                        window_base = bits.shl(byte_index, 3)
+                    else:
+                        reader.refill(next_pos, extra_total)
+                        window = reader.window
+                        window_base = reader.window_base
+                chunk := bits.shr(window, next_pos - window_base)
+                ll_extra = bits.band(chunk, bits.shl(1, ll_bits) - 1)
+                ml_extra = bits.band(bits.shr(chunk, ll_bits), bits.shl(1, ml_bits) - 1)
+                of_extra = bits.band(bits.shr(chunk, ll_bits + ml_bits), of_base - 1)
+                pos = next_pos
+            else:
+                pos = pos - of_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if of_bits > 0:
+                    if pos < window_base or pos + of_bits > window_base + 64:
+                        reader.refill(pos, of_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    of_extra = bits.band(bits.shr(window, pos - window_base), of_base - 1)
+                pos = pos - ml_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if ml_bits > 0:
+                    if pos < window_base or pos + ml_bits > window_base + 64:
+                        reader.refill(pos, ml_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
+                pos = pos - ll_bits
+                if pos < start_bit:
+                    fail "zstd: truncated sequence bitstream"
+                if ll_bits > 0:
+                    if pos < window_base or pos + ll_bits > window_base + 64:
+                        reader.refill(pos, ll_bits)
+                        window = reader.window
+                        window_base = reader.window_base
+                    ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
+
+        offset_value := of_base + of_extra
+        match_length := bits.shr(ml_e, 32) + ml_extra
+        literal_length := bits.shr(ll_e, 32) + ll_extra
 
         mut offset := 0
         if offset_value > 3:
@@ -609,50 +780,33 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
 
         # the states advance only between sequences, not after the last one.
         if i + 1 < count:
-            if ll_rle < 0:
-                entry := ll_entries[ll_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
+            ll_nb := bits.band(bits.shr(ll_e, 8), 255)
+            ml_nb := bits.band(bits.shr(ml_e, 8), 255)
+            of_nb := bits.band(bits.shr(of_e, 8), 255)
+            fse_total := ll_nb + ml_nb + of_nb
+            mut fchunk := 0
+            if fse_total > 0:
+                next_pos := pos - fse_total
+                if next_pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
+                if next_pos < window_base or pos > window_base + 64:
+                    byte_index := bits.shr(pos, 3) - 7
+                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                        window = bytes_read_word(r_data, byte_index, 8)
+                        window_base = bits.shl(byte_index, 3)
+                    else:
+                        reader.refill(next_pos, fse_total)
                         window = reader.window
                         window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                ll_state = bits.shr(entry, 16) + extra
-            if ml_rle < 0:
-                entry := ml_entries[ml_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
-                    fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
-                        window = reader.window
-                        window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                ml_state = bits.shr(entry, 16) + extra
-            if of_rle < 0:
-                entry := of_entries[of_state]
-                nb := bits.band(bits.shr(entry, 8), 255)
-                pos = pos - nb
-                if pos < start_bit:
-                    fail "zstd: truncated sequence bitstream"
-                mut extra := 0
-                if nb > 0:
-                    if pos < window_base or pos + nb > window_base + 64:
-                        reader.refill(pos, nb)
-                        window = reader.window
-                        window_base = reader.window_base
-                    extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, nb) - 1)
-                of_state = bits.shr(entry, 16) + extra
+                fchunk = bits.shr(window, next_pos - window_base)
+                pos = next_pos
+            of_state = bits.band(bits.shr(of_e, 16), 255) + bits.band(fchunk, bits.shl(1, of_nb) - 1)
+            ml_state = bits.band(bits.shr(ml_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb), bits.shl(1, ml_nb) - 1)
+            ll_state = bits.band(bits.shr(ll_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb + ml_nb), bits.shl(1, ll_nb) - 1)
 
     reader.pos = pos
+    reader.window = window
+    reader.window_base = window_base
     reps[0] = rep0
     reps[1] = rep1
     reps[2] = rep2
@@ -702,8 +856,7 @@ pub fn execute(sequences: List[Sequence], literals: Bytes, history: Bytes, max_o
     errdefer out.free()
     out.write(history)!
     execute_into(sequences, literals, out, max_output + history.len())!
-    whole := out.bytes()
-    out.free()
+    whole := out.take_bytes()
     return whole.slice(history.len(), whole.len())
 
 # ---------------------------------------------------------------
@@ -903,3 +1056,37 @@ test "execution reaches into earlier blocks and refuses to reach past the frame"
     assert(execute(bad, bytes.empty(), history, 1000).is_err)
     # and the output bound is enforced
     assert(execute([Sequence(0, 500, 7)], bytes.empty(), history, 100).is_err)
+
+test "O(1) length-code and packed lookups match every representable length":
+    ll := ll_codes()
+    ml := ml_codes()
+    mut v := 0
+    while v <= 131071:
+        got := ll_code_for(v)
+        assert(got.1 <= v)
+        assert(v < got.1 + bits.shl(1, got.2))
+        assert_eq(got.1, code_base(ll[got.0]))
+        assert_eq(got.2, code_bits(ll[got.0]))
+        pk := ll_code_packed_for(v)
+        assert_eq(bits.band(pk, 255), got.0)
+        assert_eq(bits.band(bits.shr(pk, 8), 255), got.2)
+        assert_eq(bits.shr(pk, 16), v - got.1)
+        if v < 260:
+            v += 1
+        else:
+            v = v + 137
+    v = 3
+    while v <= 131074:
+        got := ml_code_for(v)
+        assert(got.1 <= v)
+        assert(v < got.1 + bits.shl(1, got.2))
+        assert_eq(got.1, code_base(ml[got.0]))
+        assert_eq(got.2, code_bits(ml[got.0]))
+        pk := ml_code_packed_for(v)
+        assert_eq(bits.band(pk, 255), got.0)
+        assert_eq(bits.band(bits.shr(pk, 8), 255), got.2)
+        assert_eq(bits.shr(pk, 16), v - got.1)
+        if v < 260:
+            v += 1
+        else:
+            v = v + 137

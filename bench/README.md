@@ -26,7 +26,7 @@ Two habits follow from this:
 Absolute times are only comparable within a run. Memory columns are far more
 stable than time columns and carry most of the signal here.
 
-## The full suite against Go and Rust (2026-12-04)
+## The full suite against Go and Rust (2026-12-09)
 
 ### At a glance
 
@@ -36,51 +36,62 @@ have every benchmark, with arguments and caveats.
 
 | area | benchmarks | against go | against rust |
 |---|---|---|---|
-| substring search | `substring_search` | 2.3-4.6x faster | 1.42-3.15x faster |
-| JSON decoding | `json_decode_shapes` (6 shapes) | 2.35-5.8x faster | 2.6x faster (`wide`) to 1.02x slower (`nested`) |
-| walking decoded JSON | `json_decode_shapes/list_walk` | 1.08x slower | 1.72x slower |
-| JSON encoding | `json_encode` (`writer`, `dom`) | 1.11-1.44x faster | 2.08-2.23x slower |
-| protobuf wire codec | `protobuf_codec` (`encode`, `decode`) | 1.39-3.69x slower | 2.12-2.78x slower |
-| regex matching | `regex_match` (`logs`, `search`) | 1.96-4.49x faster | 3.29-3.87x slower |
-| gzip compression | `gzip_codec` (`encode`, `decode`) | 1.07x (`decode`) to 1.31x slower (`encode`) | 1.18x faster (`encode`) to 2.65x slower (`decode`) |
-| TLS 1.3 loopback | `tls_bench` (`handshake`, `bulk`) | 1.03x faster (`handshake` and `bulk`) | 1.21-2.11x slower |
-| service logic | `event_ledger`, `catalog_workload`, `std_pipeline` | 1.04-1.50x faster | 1.23-1.31x slower |
-| sorting | `generic_sort` (int, string) | 3.1-4.4x faster | 1.52x faster (string) to 1.91x slower (int) |
-| maps (hot small set) | `map_update` (int, bytes, string keys) | 1.43-2.22x faster | 2.24x faster to 1.38x slower |
-| maps (large heap churn) | `map_churn` (`int_struct`, `string_struct`) | 1.24-1.40x slower | 1.06x (`string_struct`) to 1.30x slower |
-| recursive AST / enums | `ast_eval` | 2.39x slower | 1.63x slower |
-| strings and text | `string_build`, `string_buffer`, `csv_encode`, `path_clean_count` | 3.1x faster to 1.53x slower | 1.06-3.50x slower |
-| HTTP head parsing | `http_head_read` | 1.63x faster | 2.52x slower |
-| closures | `closure_calls`, `closure_error` | 1.14-1.95x slower | 1.30-2.75x slower |
-| reference cycles | `cyclic_graph`, `cyclic_graph_strong` | 1.90-6.13x slower | 1.65-2.56x slower |
-| hashing | sha256, sha512, fnv1a, crc32 | 1.17-1.97x slower | 1.15-3.18x slower |
-| channels, spawning, parallel work | `chan_fanout`, `lock_sweep/spawn`, `cpu_parallel_sync` | 1.16-2.34x faster | 1.12-12.0x faster |
-| task scheduling | `task_churn`, `task_pingpong`, `green_fanout` | 1.13-1.70x slower | 3.05x faster to 1.04x slower |
-| locks and metrics | `lock_sweep`, `metrics_contention` | 1.16-54x faster (d) | 2.2-35x faster (d) |
-| HTTP server throughput | `http_sweep.sh`, 32-1024 connections | 1.64-2.45x faster than net/http, 3-15% behind a minimal server | 1.15-1.31x ahead of hyper up to 256 connections, 10% behind at 1024 |
-| HTTP server p99 latency | same | lowest against Go at every connection count | lowest of all six servers at every connection count (`48`, `98`, `174`, `740 us`) |
-| gRPC unary calls | `bench/grpc/run.sh`, pinned | 1.00-1.03x faster at concurrency 1, 1.08-1.14x slower at 8 | 1.13-1.31x faster |
-| catalog service p50 | `catalog_server_rust` | 1.12-1.23x slower | tied on `batch-score` (`93` vs `93 us`) to 11 us slower (`92` vs `81 us`) |
-| zstd, MB/s | `zstd` | decode 5.6-7.3x slower, encode 4.5-7.4x slower | decode 1.39-1.54x slower, encode 2.29-2.75x slower |
-| API gateway | `gateway_bench.sh`, 64-1024 connections, forwarding with no token | 1.60-2.10x faster, with 5.1-6.9x lower p99 and 59-64% less memory | 1.06x faster at 64 conns (1.46x lower p99) to 1.57x slower at 1024, with 16-38% less memory at every connection count |
+| substring search | `substring_search` | 2.15-4.85x faster | 1.55-3.31x faster |
+| JSON decoding | `json_decode_shapes` (6 shapes) | 2.37-6.21x faster | 2.86x faster (`wide`) to 1.14x slower (`nested`) |
+| walking decoded JSON | `json_decode_shapes/list_walk` | 1.03x slower | 1.65x slower |
+| JSON encoding | `json_encode` (`writer`, `dom`) | 1.18-1.52x faster | 1.97-2.11x slower |
+| protobuf wire codec | `protobuf_codec` (`encode`, `decode`) | 1.34-3.53x slower | 2.07-2.67x slower |
+| regex matching | `regex_match` (`logs`, `search`) | 1.79-3.70x faster | 4.03-4.21x slower |
+| gzip compression | `gzip_codec` (`encode`, `decode`) | 1.01x faster (`decode`) to 1.23x slower (`encode`) | 1.23x faster (`encode`) to 2.61x slower (`decode`) |
+| TLS 1.3 loopback | `tls_bench` (`handshake`, `bulk`) | 1.15-1.54x faster | 1.10-1.40x slower |
+| service logic | `event_ledger`, `catalog_workload`, `std_pipeline` | 1.09-1.54x faster | 1.21-1.46x slower |
+| sorting | `generic_sort` (int, string) | 3.19-4.90x faster | 1.57x faster (string) to 1.68x slower (int) |
+| maps (hot small set) | `map_update` (int, bytes, string keys) | 1.42-3.31x faster | 1.26-2.43x faster |
+| maps (large heap churn) | `map_churn` (`int_struct`, `string_struct`) | 1.25-1.41x slower | 1.06x (`string_struct`) to 1.31x slower |
+| recursive AST / enums | `ast_eval` | 2.32x slower | 1.61x slower |
+| strings and text | `string_build`, `string_buffer`, `csv_encode`, `path_clean_count` | 4.18x faster to 1.46x slower | 1.01x faster (`snapshot`) to 2.15x slower |
+| HTTP head parsing | `http_head_read` | 1.69x faster | 2.40x slower |
+| closures | `closure_calls`, `closure_error` | 1.13-1.87x slower | 1.29-2.62x slower |
+| reference cycles | `cyclic_graph`, `cyclic_graph_strong` | 1.88-6.19x slower | 1.63-2.48x slower |
+| hashing | sha256, sha512, fnv1a, crc32 | 1.16-2.21x slower | 1.12-1.86x slower |
+| channels, spawning, parallel work | `chan_fanout`, `lock_sweep/spawn`, `cpu_parallel_sync` | 1.15-2.47x faster | 1.11-12.15x faster |
+| task scheduling | `task_churn`, `task_pingpong`, `green_fanout` | 1.15x faster (`task_pingpong`) to 1.60x slower | 1.01-3.25x faster |
+| locks and metrics | `lock_sweep`, `metrics_contention` | 1.70-55x faster (d) | 2.25-36x faster (d) |
+| HTTP server throughput (2026-12-04) | `http_sweep.sh`, 32-1024 connections | 1.64-2.45x faster than net/http, 3-15% behind a minimal server | 1.15-1.31x ahead of hyper up to 256 connections, 10% behind at 1024 |
+| HTTP server p99 latency (2026-12-04) | same | lowest against Go at every connection count | lowest of all six servers at every connection count (`48`, `98`, `174`, `740 us`) |
+| gRPC unary calls (2026-12-04) | `bench/grpc/run.sh`, pinned | 1.00-1.03x faster at concurrency 1, 1.08-1.14x slower at 8 | 1.13-1.31x faster |
+| catalog service p50 (2026-12-04) | `catalog_server_rust` | 1.12-1.23x slower | tied on `batch-score` (`93` vs `93 us`) to 11 us slower (`92` vs `81 us`) |
+| zstd, MB/s | `zstd` (prose, source, json) | decode 3.86-5.18x slower, encode 3.00-3.12x slower | decode 1.04x faster (`json`) to 1.12x slower (`prose`), encode 1.14-1.61x slower |
+| API gateway | `gateway_bench.sh`, 64-1024 connections, forwarding with no token | 1.68-2.23x faster, with 5.1-8.2x lower p99 and 62-63% less memory | 1.13x faster at 64 conns (2.7x lower p99) to 1.47x slower at 1024, with 7.1x lower p99 at 1024 and 19-43% less memory |
 
-Every row below (compute, codecs, maps, concurrency, HTTP server, catalog
-service, zstd, gRPC, and API gateway) comes from a fresh full-suite run on
-2026-12-04 after #1545-#1548 (native stack traces with frame pointers, kqueue
-reactor, closure factory/combinator inlining and per-worker preemption clearing,
-and generic enums/interface values), the security and performance hardening pass
-(#1550: unconditional PIC with zero `DT_TEXTREL`, lock-free startup `SymIndex`
-backtraces, `WakePipe` shutdown wakeups, linear UTF-8/checkpointed regex, and
-compiler/stdlib fixes), and the subsequent readability refactoring pass across
-codegen, runtime, self-host compiler, and stdlib. Relative to `936f2750`
-(pre-#1550), unconditional PIC added 5-10% on a few constant-heavy loops
-(`json_decode_shapes/wide` `528.6` to `581.2 ms`, `path_clean_count` `600.3` to
-`632.7 ms`), while `tls_bench/bulk` dropped from `67.5` to `61.7 ms` (now ahead
-of Go on both TLS rows), HTTP server p99 at 1024 connections fell from `920` to
-`740 us` (lowest of all six servers at every connection count), API gateway peak
-RSS fell across the board (now lower than both Go and Rust at every plain and
-failover connection count), and compiler check time on `std/net/http.pith` fell
-by 29% (`586` to `418 ms`).
+Every compute, codec, map, concurrency, pure-zstd, and API gateway row below
+comes from a fresh quiet-host run on 2026-12-09 at `eb2635ef`, covering the
+Round 1-3 hardening passes (`#1557`-`#1560`) and the Wave 1 performance pass
+(`#1561`-`#1567`: `struct_release` split and `loop_hoist` ownership recovery,
+`STACK_POOL` batch donation and lock-free `WorkerCache.runnext`, targeted
+`netpoll` `POLLER_MASK` / zero-alloc waits / stack `fdio` reads, inlined
+`StringBuffer` `ByteBuffer` and `"bytes"` loop element borrowing, raw-byte
+SHA/HMAC + cached TLS certs/keys + `zstd_pure` codec fixes + byte-level
+`path.clean`, and PIC `colocated = true` runtime calls + interval bounds +
+`ld.lld`). Across all 59 rows of `bench/compare.sh` (0 output mismatches),
+Pith gained a 1.053x geometric-mean speedup on top of `#1561` (`1e07aa5b`),
+beats or ties Go on 38/59 rows (geomean `0.65x`, 1.53x faster), and beats or
+ties Rust on 23/59 rows (geomean `0.96x`, 1.04x faster). Standout moves
+relative to the 2026-12-04 sweep: `map_update/bytes` dropped from `668.0` to
+`381.7 ms` (1.75x, now beating Rust, C, and C++), `tls_bench/handshake` from
+`77.7` to `51.5 ms` (1.51x), `path_clean_count` from `632.7` to `389.9 ms`
+(1.62x), `task_pingpong` from `372.9` to `272.8 ms` (1.37x, now ahead of Go),
+`string_buffer/build` from `543.7` to `400.2 ms` (1.36x, now ahead of C++),
+`string_buffer/snapshot` from `304.4` to `287.7 ms` (now ahead of Rust),
+`green_fanout` from `412.7` to `387.5 ms` (now ahead of Rust),
+`generic_sort/int` from `114.0` to `101.9 ms`, pure-Pith zstd `json` decode
+from `879` to `1277 MB/s` (now ahead of `ruzstd`'s `1227 MB/s`), and API
+gateway failover from `475k/487k/461k` to `547k/556k/528k` req/s (+14-15%,
+now ahead of Rust at 64 connections). Regressions to note: `colocated = true`
+added one register spill in `dfa_anch_run` (`regex_match/logs` `102.6` to
+`111.5 ms`, `search` `48.1` to `58.9 ms`), and `json_decode_shapes/nested`
+moved from `823.4` to `919.6 ms` (`0.42x` Go); the untouched `HTTP server`,
+`Catalog service`, and `gRPC` tables retain their 2026-12-04 figures.
 
 Nearly every benchmark in this directory now has a Go and a Rust counterpart.
 Five lack both: in `tls_head_read` the TLS stack costs more than the head
@@ -118,69 +129,69 @@ TRIALS=3 bench/compare.sh map_update json_decode_shapes
 
 Setup: Ryzen 9 9950X, every run pinned to one CCD (CPUs 0-7,16-23), 16 workers
 (`PITH_GREEN_WORKERS`, `GOMAXPROCS`, tokio worker threads), Go 1.27.4,
-Rust 1.100.1, GCC 16.2.1, Pith after #1550 and the readability refactor
-(Cranelift 0.130). Times are the median wall time of 3 interleaved rounds,
+Rust 1.100.1, GCC 16.2.1, Pith at `eb2635ef` (after `#1561`-`#1567`,
+Cranelift 0.130). Times are the median wall time of 5 interleaved rounds,
 process start included.
 
 ### Compute and std
 
 | benchmark | args | pith ms | go ms | rust ms | pith/go | pith/rust |
 |---|---|---:|---:|---:|---:|---:|
-| event_ledger | `200000` | 66.0 | 98.8 | 52.5 | 0.67x | 1.26x |
-| std_pipeline | `50000` | 75.4 | 78.4 | 57.4 | 0.96x | 1.31x |
-| catalog_workload | `4000` | 2.7 | 3.8 | 2.2 | 0.71x | 1.23x |
-| string_build | `2000000` | 31.7 | 33.8 | 21.2 | 0.94x | 1.50x |
-| closure_error | `2000000` | 209.8 | 183.3 | 160.9 | 1.14x | 1.30x |
-| tight_loop | `2000000000` | 731.7 | 352.9 | 355.4 | 2.07x | 2.06x |
-| closure_calls | `50000000` | 116.9 | 60.0 | 42.5 | 1.95x | 2.75x |
-| substring_search | `20000` | 47.6 | 221.2 | 149.9 | 0.22x | 0.32x |
-| substring_search/absent | `500 long-absent` | 1.9 | 4.3 | 2.7 | 0.44x | 0.70x |
-| string_buffer/build | `current build 100000 200 200` | 543.7 | 1666.2 | 262.7 | 0.33x | 2.07x |
-| string_buffer/snapshot | `current snapshot 10000 200 200` | 304.4 | 199.2 | 286.5 | 1.53x | 1.06x |
-| cyclic_graph | `10000000` | 236.7 | 124.9 | 143.3 | 1.90x | 1.65x |
-| cyclic_graph_strong | `10000000` | 761.8 | 124.3 | 297.0 | 6.13x | 2.56x |
-| csv_encode | `5000 400` | 243.4 | 297.8 | 129.4 | 0.82x | 1.88x |
-| json_decode_shapes/small | `small 4 20000000` | 591.4 | 3404.6 | 1110.8 | 0.17x | 0.53x |
-| json_decode_shapes/wide | `wide 32 3000000` | 581.2 | 3350.7 | 1508.6 | 0.17x | 0.39x |
-| json_decode_shapes/nested | `nested 4 8000000` | 823.4 | 2173.4 | 804.8 | 0.38x | 1.02x |
-| json_decode_shapes/list | `list 32 400000` | 854.3 | 2095.7 | 855.5 | 0.41x | 1.00x |
-| json_decode_shapes/list_walk | `list_walk 32 5000` | 52.7 | 48.9 | 30.7 | 1.08x | 1.72x |
-| json_decode_shapes/map | `map 32 300000` | 446.8 | 1051.0 | 579.5 | 0.43x | 0.77x |
-| json_decode_shapes/float | `float 4 12000000` | 775.3 | 3501.5 | 961.7 | 0.22x | 0.81x |
-| json_encode/writer | `writer 20000` | 129.2 | 142.9 | 57.9 | 0.90x | 2.23x |
-| json_encode/dom | `dom 5000` | 123.5 | 177.5 | 59.4 | 0.70x | 2.08x |
-| protobuf_codec/encode | `encode 500000` | 82.0 | 59.2 | 38.7 | 1.39x | 2.12x |
-| protobuf_codec/decode | `decode 500000` | 239.0 | 64.8 | 85.9 | 3.69x | 2.78x |
-| regex_match/logs | `logs 400` | 102.6 | 201.2 | 26.5 | 0.51x | 3.87x |
-| regex_match/search | `search 800` | 48.1 | 216.2 | 14.6 | 0.22x | 3.29x |
-| gzip_codec/encode | `encode 160` | 35.2 | 26.9 | 41.5 | 1.31x | 0.85x |
-| gzip_codec/decode | `decode 600` | 34.4 | 32.0 | 13.0 | 1.07x | 2.65x |
-| tls_bench/handshake | `handshake 200` | 77.7 | 80.3 | 36.9 | 0.97x | 2.11x |
-| tls_bench/bulk | `bulk 256` | 61.7 | 63.7 | 50.9 | 0.97x | 1.21x |
-| path_clean_count | `2000000` | 632.7 | 744.1 | 180.6 | 0.85x | 3.50x |
-| map_update/string | `string 50000000 64` | 363.1 | 518.4 | 469.1 | 0.70x | 0.77x |
-| map_update/bytes | `bytes 50000000 64` | 668.0 | 1240.6 | 484.4 | 0.54x | 1.38x |
-| map_update/int | `int 100000000 64` | 315.6 | 701.8 | 707.2 | 0.45x | 0.45x |
-| map_churn/int_struct | `int_struct 100000 20` | 250.3 | 201.8 | 192.3 | 1.24x | 1.30x |
-| map_churn/string_struct | `string_struct 60000 16` | 181.9 | 129.5 | 171.0 | 1.40x | 1.06x |
-| ast_eval | `12 800` | 209.7 | 87.9 | 128.8 | 2.39x | 1.63x |
-| generic_sort/int | `current random int 100000 30` | 114.0 | 502.6 | 59.7 | 0.23x | 1.91x |
-| generic_sort/string | `current random string 100000 30` | 209.5 | 649.8 | 318.0 | 0.32x | 0.66x |
-| http_head_read | `1000000` | 308.3 | 502.5 | 122.3 | 0.61x | 2.52x |
+| event_ledger | `200000` | 64.1 | 98.4 | 52.1 | 0.65x | 1.23x |
+| std_pipeline | `50000` | 69.9 | 77.8 | 57.7 | 0.90x | 1.21x |
+| catalog_workload | `4000` | 3.5 | 3.8 | 2.4 | 0.92x | 1.46x |
+| string_build | `2000000` | 29.8 | 32.9 | 21.2 | 0.91x | 1.41x |
+| closure_error | `2000000` | 207.3 | 184.2 | 160.7 | 1.13x | 1.29x |
+| tight_loop | `2000000000` | 729.1 | 352.7 | 354.9 | 2.07x | 2.05x |
+| closure_calls | `50000000` | 111.9 | 59.8 | 42.7 | 1.87x | 2.62x |
+| substring_search | `20000` | 45.5 | 220.7 | 150.6 | 0.21x | 0.30x |
+| substring_search/absent | `500 long-absent` | 2.0 | 4.3 | 3.1 | 0.47x | 0.65x |
+| string_buffer/build | `current build 100000 200 200` | 400.2 | 1672.7 | 263.3 | 0.24x | 1.52x |
+| string_buffer/snapshot | `current snapshot 10000 200 200` | 287.7 | 197.4 | 289.5 | 1.46x | 0.99x |
+| cyclic_graph | `10000000` | 234.4 | 124.4 | 143.4 | 1.88x | 1.63x |
+| cyclic_graph_strong | `10000000` | 768.6 | 124.2 | 310.5 | 6.19x | 2.48x |
+| csv_encode | `5000 400` | 225.3 | 297.4 | 129.2 | 0.76x | 1.74x |
+| json_decode_shapes/small | `small 4 20000000` | 589.9 | 3534.6 | 1131.0 | 0.17x | 0.52x |
+| json_decode_shapes/wide | `wide 32 3000000` | 537.0 | 3336.2 | 1536.8 | 0.16x | 0.35x |
+| json_decode_shapes/nested | `nested 4 8000000` | 919.6 | 2180.6 | 805.2 | 0.42x | 1.14x |
+| json_decode_shapes/list | `list 32 400000` | 871.9 | 2088.0 | 851.6 | 0.42x | 1.02x |
+| json_decode_shapes/list_walk | `list_walk 32 5000` | 50.5 | 49.0 | 30.6 | 1.03x | 1.65x |
+| json_decode_shapes/map | `map 32 300000` | 435.2 | 1078.0 | 590.3 | 0.40x | 0.74x |
+| json_decode_shapes/float | `float 4 12000000` | 770.0 | 3519.1 | 988.1 | 0.22x | 0.78x |
+| json_encode/writer | `writer 20000` | 120.9 | 142.5 | 57.3 | 0.85x | 2.11x |
+| json_encode/dom | `dom 5000` | 117.2 | 177.8 | 59.6 | 0.66x | 1.97x |
+| protobuf_codec/encode | `encode 500000` | 79.1 | 59.2 | 38.3 | 1.34x | 2.07x |
+| protobuf_codec/decode | `decode 500000` | 230.4 | 65.2 | 86.3 | 3.53x | 2.67x |
+| regex_match/logs | `logs 400` | 111.5 | 200.1 | 26.5 | 0.56x | 4.21x |
+| regex_match/search | `search 800` | 58.9 | 217.9 | 14.6 | 0.27x | 4.03x |
+| gzip_codec/encode | `encode 160` | 33.8 | 27.5 | 41.5 | 1.23x | 0.81x |
+| gzip_codec/decode | `decode 600` | 33.9 | 34.3 | 13.0 | 0.99x | 2.61x |
+| tls_bench/handshake | `handshake 200` | 51.5 | 79.3 | 36.8 | 0.65x | 1.40x |
+| tls_bench/bulk | `bulk 256` | 55.8 | 64.2 | 50.5 | 0.87x | 1.10x |
+| path_clean_count | `2000000` | 389.9 | 741.1 | 181.2 | 0.53x | 2.15x |
+| map_update/string | `string 50000000 64` | 350.9 | 497.0 | 471.7 | 0.71x | 0.74x |
+| map_update/bytes | `bytes 50000000 64` | 381.7 | 1262.4 | 481.8 | 0.30x | 0.79x |
+| map_update/int | `int 100000000 64` | 291.3 | 663.0 | 706.5 | 0.44x | 0.41x |
+| map_churn/int_struct | `int_struct 100000 20` | 251.7 | 201.8 | 191.9 | 1.25x | 1.31x |
+| map_churn/string_struct | `string_struct 60000 16` | 181.4 | 128.9 | 171.0 | 1.41x | 1.06x |
+| ast_eval | `12 800` | 206.3 | 89.0 | 128.4 | 2.32x | 1.61x |
+| generic_sort/int | `current random int 100000 30` | 101.9 | 499.6 | 60.5 | 0.20x | 1.68x |
+| generic_sort/string | `current random string 100000 30` | 202.0 | 644.9 | 317.6 | 0.31x | 0.64x |
+| http_head_read | `1000000` | 288.6 | 487.5 | 120.5 | 0.59x | 2.40x |
 
-The hash kernels hash 256 MB. The rows below subtract the `none` arm (53.4 ms
-for Pith, 47.9 for Go, 48.5 for Rust), which only builds the input. The sha256,
+The hash kernels hash 256 MB. The rows below subtract the `none` arm (51.0 ms
+for Pith, 49.1 for Go, 47.2 for Rust), which only builds the input. The sha256,
 sha512 and crc32 kernels hand whole blocks to a runtime kernel: sha256 and
 crc32 use the CPU's SHA and carry-less multiply instructions (#1242), and
 sha512 uses a native Rust block kernel (#1511), which took sha512 from 435 ms
-(2.30x Go) to 249 ms (1.31x Go).
+(2.30x Go) to 245 ms (1.29x Go).
 
 | kernel | pith ms | go ms | rust ms | pith/go | pith/rust |
 |---|---:|---:|---:|---:|---:|
-| sha256 | 111.2 | 95.2 | 94.0 | 1.17x | 1.18x |
-| sha512 | 249.0 | 190.6 | 217.3 | 1.31x | 1.15x |
-| fnv1a | 235.3 | 187.2 | 187.0 | 1.26x | 1.26x |
-| crc32 | 14.0 | 7.1 | 4.4 | 1.97x | 3.18x |
+| sha256 | 108.9 | 94.0 | 95.4 | 1.16x | 1.14x |
+| sha512 | 244.5 | 189.1 | 219.1 | 1.29x | 1.12x |
+| fnv1a | 233.7 | 187.6 | 188.7 | 1.25x | 1.24x |
+| crc32 | 12.8 | 5.8 | 6.9 | 2.21x | 1.86x |
 
 The crc32 row takes about 10 ms once the 50 ms input build is subtracted, so
 noise in the subtraction moves it: earlier runs measured 1.65x to 2.58x Go on
@@ -194,23 +205,23 @@ include building the input.
 
 | benchmark | pith ms | c ms | c++ ms | pith/c | pith/c++ |
 |---|---:|---:|---:|---:|---:|
-| string_build | 31.7 | 47.0 | 17.6 | 0.67x | 1.80x |
-| tight_loop | 731.7 | 352.3 | - | 2.08x | - |
-| closure_calls | 116.9 | 39.3 | 39.5 | 2.97x | 2.96x |
-| substring_search | 47.6 | 522.8 | 858.5 | 0.09x | 0.06x |
-| substring_search/absent | 1.9 | 6.6 | 10.4 | 0.29x | 0.18x |
-| hash_kernels/fnv1a | 288.7 | 234.6 | - | 1.23x | - |
-| hash_kernels/crc32 | 67.4 | 124.5 | - | 0.54x | - |
-| string_buffer/build | 543.7 | - | 500.0 | - | 1.09x |
-| string_buffer/snapshot | 304.4 | - | 366.0 | - | 0.83x |
-| cyclic_graph | 236.7 | 3.4 | 134.0 | (b) | 1.77x |
-| csv_encode | 243.4 | 117.5 | 195.7 | 2.07x | 1.24x |
-| path_clean_count | 632.7 | 209.7 | - | 3.02x | - |
-| map_update/string | 363.1 | 483.1 | 375.7 | 0.75x | 0.97x |
-| map_update/bytes | 668.0 | 487.4 | 413.2 | 1.37x | 1.62x |
-| map_update/int | 315.6 | 233.1 | 247.5 | 1.35x | 1.28x |
-| generic_sort/int | 114.0 | 263.2 | 162.7 | 0.43x | 0.70x |
-| generic_sort/string | 209.5 | 453.6 | 312.0 | 0.46x | 0.67x |
+| string_build | 29.8 | 49.3 | 17.4 | 0.60x | 1.71x |
+| tight_loop | 729.1 | 351.8 | - | 2.07x | - |
+| closure_calls | 111.9 | 39.1 | 39.7 | 2.86x | 2.82x |
+| substring_search | 45.5 | 523.4 | 858.0 | 0.09x | 0.05x |
+| substring_search/absent | 2.0 | 6.6 | 10.4 | 0.30x | 0.19x |
+| hash_kernels/fnv1a | 284.7 | 236.3 | - | 1.20x | - |
+| hash_kernels/crc32 | 63.8 | 123.7 | - | 0.52x | - |
+| string_buffer/build | 400.2 | - | 496.1 | - | 0.81x |
+| string_buffer/snapshot | 287.7 | - | 383.7 | - | 0.75x |
+| cyclic_graph | 234.4 | 3.4 | 134.1 | (b) | 1.75x |
+| csv_encode | 225.3 | 113.7 | 193.7 | 1.98x | 1.16x |
+| path_clean_count | 389.9 | 209.7 | - | 1.86x | - |
+| map_update/string | 350.9 | 484.8 | 376.0 | 0.72x | 0.93x |
+| map_update/bytes | 381.7 | 485.1 | 412.3 | 0.79x | 0.93x |
+| map_update/int | 291.3 | 233.9 | 247.8 | 1.25x | 1.18x |
+| generic_sort/int | 101.9 | 263.2 | 161.9 | 0.39x | 0.63x |
+| generic_sort/string | 202.0 | 453.7 | 308.0 | 0.45x | 0.66x |
 
 (b) GCC and Clang remove the allocation in `cyclic_graph.c`, so the C time is
 not an allocation cost. The C++ port with `shared_ptr` is the comparable row.
@@ -219,28 +230,30 @@ not an allocation cost. The C++ port with `shared_ptr` is the comparable row.
 
 | benchmark | args | pith ms | go ms | rust ms | pith/go | pith/rust |
 |---|---|---:|---:|---:|---:|---:|
-| chan_fanout | `1000000` | 39.2 | 48.8 | 471.2 | 0.80x | 0.08x |
-| task_churn | `200000` | 774.8 | 683.2 | 2361.0 | 1.13x | 0.33x |
-| task_pingpong | `2000000` | 372.9 | 314.8 | 526.6 | 1.18x | 0.71x |
-| green_fanout | `2000000` | 412.7 | 243.0 | 395.3 | 1.70x | 1.04x |
-| cpu_parallel_sync | `200 1000000` | 650.6 | 752.6 | 728.5 | 0.86x | 0.89x |
-| lock_sweep/log | `log 16 100000000` | 22.3 | 38.7 | 3.8 | 0.58x | (a) |
-| lock_sweep/spawn | `spawn 16 1600000` | 34.3 | 80.4 | 99.5 | 0.43x | 0.34x |
-| lock_sweep/labels | `labels 16 1600000` | 30.6 | 80.8 | 84.0 | 0.38x | 0.36x |
-| lock_sweep/breaker | `breaker 16 50000000` | 17.8 | 61.4 | 76.3 | 0.29x | 0.23x |
+| chan_fanout | `1000000` | 39.5 | 49.0 | 480.0 | 0.81x | 0.08x |
+| task_churn | `200000` | 725.6 | 674.8 | 2356.8 | 1.08x | 0.31x |
+| task_pingpong | `2000000` | 272.8 | 313.3 | 517.0 | 0.87x | 0.53x |
+| green_fanout | `2000000` | 387.5 | 242.8 | 393.0 | 1.60x | 0.99x |
+| cpu_parallel_sync | `200 1000000` | 650.7 | 751.3 | 723.1 | 0.87x | 0.90x |
+| lock_sweep/log | `log 16 100000000` | 22.7 | 38.7 | 4.4 | 0.59x | (a) |
+| lock_sweep/spawn | `spawn 16 1600000` | 31.1 | 76.8 | 100.0 | 0.40x | 0.31x |
+| lock_sweep/labels | `labels 16 1600000` | 30.7 | 80.7 | 83.3 | 0.38x | 0.37x |
+| lock_sweep/breaker | `breaker 16 50000000` | 18.0 | 61.0 | 54.6 | 0.30x | 0.33x |
 | lock_sweep/readfile (c) | `readfile 16 200000` | 84.7 | 98.6 | 228.3 | 0.86x | 0.37x |
-| metrics_contention/counter (d) | `3 4000000 16 counter` | 9.7 | 523.1 | 341.4 | 0.02x | 0.03x |
-| metrics_contention/histogram (d) | `3 4000000 16 histogram` | 25.1 | 450.3 | 510.8 | 0.06x | 0.05x |
-| metrics_contention/labels | `3 1000000 16 labels` | 63.9 | 107.2 | 140.6 | 0.60x | 0.45x |
+| metrics_contention/counter (d) | `3 4000000 16 counter` | 9.6 | 524.0 | 345.0 | 0.02x | 0.03x |
+| metrics_contention/histogram (d) | `3 4000000 16 histogram` | 26.0 | 684.2 | 514.5 | 0.04x | 0.05x |
+| metrics_contention/labels | `3 1000000 16 labels` | 62.1 | 107.2 | 139.8 | 0.58x | 0.44x |
 
-`lock_sweep/breaker` runs in 17.8 ms (0.29x Go, 0.23x Rust) via the lock-free
+`task_pingpong` dropped from 373 to 272.8 ms (0.87x Go, 0.53x Rust) after
+moving `runnext` into lock-free `WorkerCache` (`#1563`), `green_fanout`
+dropped from 413 to 387.5 ms (0.99x Rust) after fixing `STACK_POOL` batch
+donation, and `lock_sweep/spawn` fell to 31.1 ms (0.40x Go, 0.31x Rust).
+`lock_sweep/breaker` runs in 18.0 ms (0.30x Go, 0.33x Rust) via the lock-free
 `fast_closed: AtomicInt` check on `Breaker.{allow,success}`.
-`metrics_contention/counter` runs in 9.7 ms, `histogram` in 25.1 ms,
-`labels` in 63.9 ms, and `lock_sweep/labels` in 30.6 ms with 16-striped
+`metrics_contention/counter` runs in 9.6 ms, `histogram` in 26.0 ms,
+`labels` in 62.1 ms, and `lock_sweep/labels` in 30.7 ms with 16-striped
 cache-line-aligned `AtomicInt` cells and hardware `fetch_add` (see note (d)).
-`task_churn` sits at 775 ms (0.33x Rust), `lock_sweep/spawn` sits at
-34.3 ms (0.43x Go, 0.34x Rust), `green_fanout` sits at 413 ms (1.04x Rust),
-and `lock_sweep/log` reads 22.3 ms.
+`task_churn` sits at 725.6 ms (0.31x Rust) and `lock_sweep/log` reads 22.7 ms.
 
 (a) Rust's `tracing::debug!` is a macro that checks `MAX_LEVEL_HINT` with an
 inline atomic load on every iteration (no function call or argument setup),
@@ -249,9 +262,9 @@ iteration. `tight_loop.rs` and `closure_calls.rs` use `std::hint::black_box`
 on the loop accumulator so LLVM executes the loop instead of collapsing it to
 a closed-form sum.
 
-(c) `lock_sweep/readfile` was measured directly on the native filesystem (the
-same build); inside a sandboxed filesystem all three arms spend ~2.9 s in
-intercepted `open`/`read` syscalls (`2985 / 2858 / 2892 ms`).
+(c) `lock_sweep/readfile` native-filesystem figures are from the 2026-12-04
+run; inside the sandboxed 2026-12-09 run all three arms spend ~2.9 s in
+intercepted `open`/`read` syscalls (`2976.4 / 2885.5 / 2903.7 ms`).
 
 (d) `std.metrics` now stripes `Counter`, `Gauge` and `Histogram` cells across
 16 cache-line-aligned `AtomicInt` stripes per series (indexed by a per-task
@@ -326,7 +339,7 @@ single atomic cell per series and contend on one cache line across 16 workers.
   RWMutex with compare-and-swap cells. The `labels` modes do one lookup per
   write and keep no per-task cache.
 
-### HTTP server
+### HTTP server (2026-12-04 sweep)
 
 `bench/http_sweep.sh` now has two Rust arms: `hyper` (hyper 1.x on tokio, the
 counterpart to net/http) and `rustmin` (tokio with a hand-written keep-alive
@@ -356,7 +369,7 @@ servers at every connection count (`48`, `98`, `174`, and `740 us`, below
 `rustmin` at `49`, `135`, `245`, and `880 us` and `hyper` at `58`, `145`, `259`,
 and `920 us`).
 
-### Catalog service
+### Catalog service (2026-12-04 sweep)
 
 `bench/catalog_server_rust` is an axum counterpart to the Go catalog server,
 checked endpoint by endpoint against it. The client makes one request per
@@ -376,25 +389,30 @@ The client measures its two servers in a fixed order. A Go-against-Go run read
 
 ### zstd
 
-This runs on a single pinned core. Pith's pure encoder sits between zstd
-levels 1 and 3, klauspost runs at `SpeedDefault` (about level 3), and ruzstd
-only implements its fastest level, so compare encode speed together with the
-output size. The `libzstd` column is libzstd at level 3, which Pith and Rust
-both bind. In MB/s:
+This runs on a single pinned core (2026-12-09 on `eb2635ef`). Pith's pure
+encoder sits between zstd levels 1 and 3, klauspost runs at `SpeedDefault`
+(about level 3), and ruzstd only implements its fastest level, so compare
+encode speed together with the output size. The `libzstd` column is libzstd
+at level 3, which Pith and Rust both bind. In MB/s:
 
 | corpus | pith decode | klauspost decode | ruzstd decode | pith encode | klauspost encode | ruzstd encode | libzstd decode / encode |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| prose 292 KB | 232 | 1691 | 358 | 42 | 189 | 107 | 1724 / 318 |
-| source 585 KB | 328 | 2156 | 488 | 59 | 278 | 135 | 2247 / 445 |
-| json 500 KB | 879 | 4903 | 1220 | 114 | 846 | 313 | 5699 / 1614 |
+| prose 292 KB | 336 | 1742 | 376 | 67 | 201 | 108 | 1788 / 331 |
+| source 585 KB | 459 | 2161 | 486 | 91 | 284 | 138 | 2291 / 448 |
+| json 500 KB | 1277 | 4934 | 1227 | 279 | 853 | 317 | 5663 / 1629 |
 
-These are medians of three rounds, each running the three arms in turn,
-pinned to one core. Output size as a share of libzstd level 3: Pith 106-119%,
-ruzstd 131-146%. On `main`, the runtime's `libzstd` decompression wrapper now
-uses `Decoder::with_buffer`, checks `get_frame_content_size` upfront, and
-bounds `window_log_max` based on `max_out`.
+These are medians of three interleaved rounds, pinned to core 0. After
+`#1566` fixed per-sequence list allocations and packed FSE/Huffman tables in
+`std/compress/zstd_pure*`, pure-Pith decode rose 40-45% across all three
+corpora and now beats pure-Rust `ruzstd` on `json` (`1277` vs `1227 MB/s`),
+while sitting within 6-12% on `source` and `prose`. Pure-Pith encode rose
+54-145% while keeping tighter output sizes than `ruzstd` (Pith 107-119% of
+libzstd level 3 vs `ruzstd`'s 133-148%). On `main`, the runtime's `libzstd`
+decompression wrapper uses `Decoder::with_buffer`, checks
+`get_frame_content_size` upfront, and bounds `window_log_max` based on
+`max_out`.
 
-### gRPC
+### gRPC (2026-12-04 sweep)
 
 `bench/grpc/run.sh` makes unary calls against one grpc-go server, and the
 table gives the median calls per second of five runs. The runner pins nothing
@@ -417,56 +435,66 @@ row (1.13-1.31x).
 
 ### Where Pith stands
 
-Pith beats Go on every direct JSON decoding shape (and is within 8% on walking
-parsed JSON `list_walk`), both JSON encoding modes, substring search, regex
-matching (2.0-4.5x faster than Go's RE2), HTTP head parsing, both TLS 1.3
-handshakes and bulk transfer, the event ledger, the catalog workload,
-`std_pipeline`, generic sorting (both int and string keys), path cleaning, CSV
-encoding, string building, hot-set map updates with every key type, file reads,
-channel fan-out, parallel compute with a coordinator, spawn-and-await inside
-tasks, filtered logging, circuit breaker checks, counter, labeled and histogram
-metrics, gRPC at concurrency 1 (16 B; tied at 1 KiB), HTTP latency and the API
-gateway (both plain and with ES256 auth). It beats Rust on four of six direct
-JSON decoding shapes (up to 2.6x faster on `wide`, tied on `list`, within 2% on
-`nested`), generic string sorting, substring search, pure-Pith gzip compression
-(`0.85x` pure-Rust `miniz_oxide`), string and int map updates (fastest of all
-five languages on string keys, ahead of C and C++), channels, task churn,
-spawning, circuit breaker checks, file reads, all three metrics contention
-modes, gRPC, HTTP server throughput up to 256 connections (plus p99 latency at
-all connection counts), and API gateway throughput at 64 connections plain plus
-peak memory across all plain and failover connection counts and failover p99 at
-all connection counts. The largest remaining gaps come from these:
+Across the 59-row `bench/compare.sh` suite, Pith beats or ties Go on 38 rows
+(geometric mean `0.65x`, 1.53x faster than Go) and beats or ties Rust on 23
+rows (geometric mean `0.96x`, 1.04x faster than Rust). Pith beats Go on every
+direct JSON decoding shape (and is within 3% on walking parsed JSON
+`list_walk`), both JSON encoding modes, substring search, regex matching
+(1.8-3.7x faster than Go's RE2), gzip decoding, HTTP head parsing, both
+TLS 1.3 handshakes (1.54x faster) and bulk transfer, the event ledger, the
+catalog workload, `std_pipeline`, generic sorting (both int and string keys),
+path cleaning (1.90x faster), CSV encoding, string building, hot-set map
+updates with every key type, channel fan-out, ping-pong task switching
+(`task_pingpong`, 1.15x faster), parallel compute with a coordinator,
+spawn-and-await inside tasks, filtered logging, circuit breaker checks,
+counter, labeled and histogram metrics, gRPC at concurrency 1 (16 B; tied at
+1 KiB), HTTP latency and the API gateway (plain, ES256 auth, and failover at
+all connection counts). It beats Rust on four of six direct JSON decoding
+shapes (up to 2.86x faster on `wide`, within 2% on `list`), generic string
+sorting, substring search, `string_buffer/snapshot`, pure-Pith gzip
+compression (`0.81x` pure-Rust `miniz_oxide`), pure-Pith zstd `json` decoding
+(`1277` vs `1227 MB/s` in `ruzstd`), all three hot-set map update key types
+(fastest of all five languages on both `string` and `bytes` keys, ahead of C
+and C++), channels, all three task scheduling benchmarks (`task_churn`,
+`task_pingpong`, `green_fanout`), spawning, circuit breaker checks, all three
+metrics contention modes, gRPC, HTTP server throughput up to 256 connections
+(plus p99 latency at all connection counts), and API gateway throughput at 64
+connections (both plain and failover), peak memory across all plain and
+failover connection counts, and p99 latency at 1024 connections across all
+three scenarios. The largest remaining gaps come from these:
 
-- Protobuf wire decoding (`protobuf_codec/decode` 3.69x Go / 2.78x Rust;
-  `encode` is 1.39x Go / 2.12x Rust) and JSON encoding against Rust
-  (`2.08-2.23x` `serde_json`, 1.11-1.44x faster than Go).
-- Regex matching against Rust's SIMD-prefiltered `regex` crate (`3.29-3.87x`
-  Rust, 1.96-4.49x faster than Go's RE2) and pure-Pith gzip decode against Rust
-  (`2.65x` Rust, 1.07x Go, while gzip encode beats Rust at `0.85x`).
-- Recursive enum trees and refcount drop cascades (`ast_eval`, 2.39x Go /
-  1.63x Rust) and large heap-valued map churn (`map_churn`, 1.24-1.40x Go;
+- Protobuf wire decoding (`protobuf_codec/decode` 3.53x Go / 2.67x Rust;
+  `encode` is 1.34x Go / 2.07x Rust) and JSON encoding against Rust
+  (`1.97-2.11x` `serde_json`, 1.18-1.52x faster than Go).
+- Regex matching against Rust's SIMD-prefiltered `regex` crate (`4.03-4.21x`
+  Rust, 1.79-3.70x faster than Go's RE2) and pure-Pith gzip decode against
+  Rust (`2.61x` Rust, 0.99x Go, while gzip encode beats Rust at `0.81x`).
+- Recursive enum trees and refcount drop cascades (`ast_eval`, 2.32x Go /
+  1.61x Rust) and large heap-valued map churn (`map_churn`, 1.25-1.41x Go;
   `string_struct` is `1.06x` Rust).
-- API gateway scaling at 256-1024 connections against Rust `hyper` (`657k/607k`
-  vs `799k/950k` req/s), while Pith beats Rust at 64 connections (`611k` vs
-  `577k` req/s, 1.46x lower p99), uses 16-38% less peak memory on plain
-  forwarding across all three connection counts (and 22-51% less on failover),
-  and keeps failover p99 below Rust at every connection count (`3.29 ms` vs
-  `24.6 ms` at 1024 connections).
+- API gateway scaling at 256-1024 connections against Rust `hyper`
+  (`692k/647k` vs `802k/950k` req/s), while Pith beats Rust at 64 connections
+  (`648k` vs `572k` req/s, 2.7x lower p99), uses 19-43% less peak memory on
+  plain forwarding across all three connection counts (and 16-53% less on
+  failover), and holds 1024-connection p99 far below Rust across every
+  scenario (`2.52` vs `17.8 ms` plain, `8.71` vs `27.4 ms` auth, `4.51` vs
+  `22.5 ms` failover).
 - Polymorphic indirect closure dispatch and truly escaping closures
-  (`closure_calls` 1.95x Go / 2.75x Rust, `closure_error` 1.14x Go / 1.30x
+  (`closure_calls` 1.87x Go / 2.62x Rust, `closure_error` 1.13x Go / 1.29x
   Rust). Small straight-line closure factories and combinators inline,
-  devirtualize, and scalar-replace (`closure_error` dropped from 253 ms to
-  209.8 ms), while closures that genuinely escape, capture counted values, or
-  dispatch polymorphically still allocate on the heap and call indirectly.
+  devirtualize, and scalar-replace, while closures that genuinely escape,
+  capture counted values, or dispatch polymorphically still allocate on the
+  heap and call indirectly.
 - Checked integer arithmetic. An Int add, subtract or multiply that can
-  overflow stops the program (#1401). #1484 dropped the checks the compiler
-  can prove never fire. `tight_loop`, three operations per iteration, still
-  pays for the two that can, and runs at 2.07x Go / 2.06x Rust against 1.36x
-  before the checks existed.
-- Per-object allocation and refcount cost (`cyclic_graph` 1.90x Go / 1.65x
-  Rust, `task_churn` 1.13x Go / 0.33x Rust). A `some` optional built outside a
+  overflow stops the program (#1401). #1484 and #1567 dropped the checks the
+  compiler can prove never fire via non-negativity and bitwise interval
+  bounds. `tight_loop`, three operations per iteration, still pays for the
+  two that can, and runs at 2.07x Go / 2.05x Rust against 1.36x before the
+  checks existed.
+- Per-object allocation and refcount cost (`cyclic_graph` 1.88x Go / 1.63x
+  Rust, `task_churn` 1.08x Go / 0.31x Rust). A `some` optional built outside a
   getter still gets a heap shell.
-- Spawning from the main thread (`green_fanout`, 1.70x Go / 1.04x Rust). Main
+- Spawning from the main thread (`green_fanout`, 1.60x Go / 0.99x Rust). Main
   is an OS thread, so its spawns still go through the shared injector instead
   of a worker's own queue.
 - Concurrent gRPC calls, 1.08-1.14x behind grpc-go at concurrency 8.
@@ -750,23 +778,24 @@ plain forwarding, an ES256 bearer token checked at the edge, and a backend
 killed partway through a run. The full 3-arm tables, the changes behind them
 and what they cost are in [examples/gateway/README.md](../examples/gateway/README.md).
 
-The 2026-12-04 sweep (the setup above, after #1550 and the readability
-refactor, three rotated 8-second trials per row) measured these for plain
-forwarding:
+The 2026-12-09 sweep (the setup above, on `eb2635ef` after `#1561`-`#1567`,
+three rotated 5-second trials per row) measured these for plain forwarding:
 
 | conns | pith req/s | go req/s | rust req/s | pith p99 | go p99 | rust p99 | pith / go / rust peak rss |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 64 | 611k | 291k | 577k | 0.20 ms | 1.00 ms | 0.29 ms | 10.7 / 30.0 / 12.8 MB |
-| 256 | 657k | 410k | 799k | 0.65 ms | 4.35 ms | 0.53 ms | 17.5 / 45.0 / 24.4 MB |
-| 1024 | 607k | 359k | 950k | 2.98 ms | 20.5 ms | 2.08 ms | 41.6 / 102 / 67.2 MB |
+| 64 | 648k | 291k | 572k | 0.18 ms | 0.91 ms | 0.48 ms | 10.2 / 27.2 / 12.7 MB |
+| 256 | 692k | 413k | 802k | 0.60 ms | 4.48 ms | 0.54 ms | 16.2 / 42.7 / 22.9 MB |
+| 1024 | 647k | 359k | 950k | 2.52 ms | 20.7 ms | 17.8 ms | 37.4 / 101 / 65.1 MB |
 
-With an ES256 token checked at the edge, Pith handles 2.05x Go's rate at 64
-connections (195k vs 95k, Rust 235k) and 1.22-1.25x Go at 256 and 1024
-(195k vs 160k and 188k vs 151k; Rust 246k and 251k), with lower p99 than both
-Go and Rust at 64 and 1024 connections (0.61 and 8.71 ms vs Go 3.21 and 19.6 ms,
-Rust 0.71 and 10.8 ms). With a backend killed a third of the way through, none
-of the three failed a request, and Pith kept 1024-connection failover p99 at
-3.29 ms vs 20.4 ms (Go) and 24.6 ms (Rust) at 44.7 MB vs 104 MB / 91.3 MB RSS.
+With an ES256 token checked at the edge, Pith handles 2.08x Go's rate at 64
+connections (204k vs 98k, Rust 235k) and 1.28-1.29x Go at 256 and 1024
+(206k vs 161k and 196k vs 152k; Rust 249k and 252k), with lower p99 than both
+Go and Rust at 64 and 1024 connections (0.59 and 8.71 ms vs Go 3.29 and
+19.2 ms, Rust 0.69 and 27.4 ms). With a backend killed a third of the way
+through, none of the three failed a request, Pith beat Rust at 64 connections
+(547k vs 543k req/s; 556k/528k at 256/1024 vs Go 402k/353k and Rust
+597k/594k), and kept 1024-connection failover p99 at 4.51 ms vs 21.5 ms (Go)
+and 22.5 ms (Rust) at 40.5 MB vs 104 MB / 86.0 MB RSS.
 
 ## Catalog service benchmark
 

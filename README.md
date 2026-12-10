@@ -154,12 +154,12 @@ style, and `pith lsp` speaks the Language Server Protocol to Neovim or
 VS Code ([docs/editors.md](docs/editors.md)).
 
 **Builds are fast.** On the benchmark machine below, hello world
-compiles in about 36 ms, the HTTP benchmark server in about 1.1
-seconds, and the self-hosted compiler in about 2.2 to 2.5 seconds.
+compiles in about 25 ms (with `ld.lld`), the HTTP benchmark server in
+about 1.15 seconds, and the self-hosted IR driver in about 3.2 seconds.
 
 ## The numbers
 
-These numbers were measured on 2026-12-04 on a Ryzen 9 9950X, with every
+These numbers were measured on 2026-12-09 on a Ryzen 9 9950X, with every
 language pinned to the same eight cores. The Go 1.27 and Rust 1.100 ports do
 the same work and print the same checksums. The full tables, one row per
 benchmark, are in [bench/README.md](bench/README.md). The history and the
@@ -167,61 +167,72 @@ profiling behind them are in [docs/performance.md](docs/performance.md).
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | **591 ms** | 3405 ms | 1111 ms |
-| JSON encode, writer / DOM | 129 / 124 ms | 143 / 178 ms | **58 / 59 ms** |
-| Substring search | **48 ms** | 221 ms | 150 ms |
-| Regex matching, logs / search | 103 / 48 ms | 201 / 216 ms | **27 / 15 ms** |
-| Gzip codec, encode / decode | 35 / 34 ms | **27** / 32 ms | 42 / **13 ms** |
-| Channel fan-out, 1M messages | **39 ms** | 49 ms | 471 ms |
-| Map updates, 100M int / 50M string keys | **316 / 363 ms** | 702 / 518 ms | 707 / 469 ms |
-| Event ledger, 200k events (JSON, collections, crypto) | 66 ms | 99 ms | **53 ms** |
-| Sort 100k ints, 30 rounds | 114 ms | 503 ms | **60 ms** |
-| Sort 100k strings, 30 rounds | **210 ms** | 650 ms | 318 ms |
-| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 78 / 62 ms | 80 / 64 ms | **37 / 51 ms** |
-| HTTP head parsing, 1M requests | 308 ms | 503 ms | **122 ms** |
-| CSV encode | 243 ms | 298 ms | **129 ms** |
-| Error handling through closures | 210 ms | 183 ms | **161 ms** |
-| SHA-256, 256 MB (hash only) | 111 ms | 95 ms | **94 ms** |
-| HTTP server at 256 connections, req/s | 2.09M | 2.16M (minimal), 1.05M (net/http) | 1.82M (hyper) |
-| API gateway, plain forwarding at 64 / 1024 connections, req/s | **611k** / 607k | 291k / 359k (net/http) | 577k / **950k** (hyper) |
+| JSON decode, 20M small objects | **590 ms** | 3535 ms | 1131 ms |
+| JSON encode, writer / DOM | 121 / 117 ms | 143 / 178 ms | **57 / 60 ms** |
+| Substring search | **46 ms** | 221 ms | 151 ms |
+| Regex matching, logs / search | 112 / 59 ms | 200 / 218 ms | **27 / 15 ms** |
+| Gzip codec, encode / decode | 34 / 34 ms | **28** / 34 ms | 42 / **13 ms** |
+| Channel fan-out, 1M messages | **40 ms** | 49 ms | 480 ms |
+| Map updates, 100M int / 50M string / 50M bytes | **291 / 351 / 382 ms** | 663 / 497 / 1262 ms | 707 / 472 / 482 ms |
+| Event ledger, 200k events (JSON, collections, crypto) | 64 ms | 98 ms | **52 ms** |
+| Sort 100k ints, 30 rounds | 102 ms | 500 ms | **61 ms** |
+| Sort 100k strings, 30 rounds | **202 ms** | 645 ms | 318 ms |
+| TLS 1.3 loopback, 200 full handshakes / 256 MiB | 52 / 56 ms | 79 / 64 ms | **37 / 51 ms** |
+| HTTP head parsing, 1M requests | 289 ms | 488 ms | **121 ms** |
+| CSV encode | 225 ms | 297 ms | **129 ms** |
+| Error handling through closures | 207 ms | 184 ms | **161 ms** |
+| SHA-256, 256 MB (hash only) | 109 ms | **94 ms** | 95 ms |
+| HTTP server at 256 connections, req/s (2026-12-04 sweep) | 2.09M | 2.16M (minimal), 1.05M (net/http) | 1.82M (hyper) |
+| API gateway, plain forwarding at 64 / 1024 connections, req/s | **648k** / 647k | 291k / 359k (net/http) | 572k / **950k** (hyper) |
 
-- Pith is faster than Go on every direct JSON decoding shape (and within 8% on
-  node-pool walking `list_walk`), both JSON encoding modes, text search, regex
-  matching (2.0-4.5x faster than Go's RE2), HTTP head parsing, both TLS 1.3
-  handshakes and bulk transfer, the event ledger and catalog workloads,
-  `std_pipeline`, CSV encoding, path cleaning, string building, hot-set map
-  updates, generic int and string sorting, channels, spawning inside tasks,
-  filtered logging, circuit breaker checks, counter, labeled and histogram
-  metrics, file reads, gRPC at concurrency 1 (16 B; tied at 1 KiB), and
-  parallel compute. It beats Rust on four of six direct JSON decoding shapes
-  (up to 2.6x faster on `wide`, tied on `list`, and within 2% on `nested`),
-  generic string sorting, text search, pure-Pith gzip compression (`0.85x`
-  pure-Rust `miniz_oxide`), string and int map updates (fastest of all five
-  languages on string keys, ahead of C and C++), channels, task churn,
-  spawning, circuit breaker checks, file reads, all three metrics contention
-  modes, and gRPC calls. Its HTTP server handles more requests per second than
-  `hyper` up to 256 connections, with the lowest p99 latency of all six servers
-  at every connection count (`48`, `98`, `174`, and `740 us` at 32-1024
-  connections).
+- Across the 59-row `bench/compare.sh` suite, Pith beats or ties Go on 38
+  rows (geometric mean `0.65x`, 1.53x faster than Go) and beats or ties Rust
+  on 23 rows (geometric mean `0.96x`, 1.04x faster than Rust). It is faster
+  than Go on every direct JSON decoding shape (and within 3% on node-pool
+  walking `list_walk`), both JSON encoding modes, text search, regex matching
+  (1.8-3.7x faster than Go's RE2), gzip decoding, HTTP head parsing, both
+  TLS 1.3 handshakes (1.54x faster) and bulk transfer, the event ledger and
+  catalog workloads, `std_pipeline`, CSV encoding, path cleaning (1.90x
+  faster), string building, hot-set map updates with every key type, generic
+  int and string sorting, channels, ping-pong task switching (`task_pingpong`,
+  1.15x faster than Go), spawning inside tasks, filtered logging, circuit
+  breaker checks, counter, labeled and histogram metrics, gRPC at concurrency
+  1 (16 B; tied at 1 KiB), and parallel compute. It beats Rust on four of six
+  direct JSON decoding shapes (up to 2.86x faster on `wide`, within 2% on
+  `list`), generic string sorting, text search, `string_buffer/snapshot`,
+  pure-Pith gzip compression (`0.81x` pure-Rust `miniz_oxide`), pure-Pith
+  zstd JSON decoding (`1277` vs `1227 MB/s` in `ruzstd`), all three hot-set
+  map update key types (fastest of all five languages on both `string` and
+  `bytes` keys, ahead of C and C++), channels, all three task scheduling
+  benchmarks (`task_churn`, `task_pingpong`, `green_fanout`), spawning,
+  circuit breaker checks, all three metrics contention modes, and gRPC calls.
+  Its HTTP server (2026-12-04 sweep) handles more requests per second than
+  `hyper` up to 256 connections, with the lowest p99 latency of all six
+  servers at every connection count (`48`, `98`, `174`, and `740 us` at
+  32-1024 connections).
 - `examples/gateway`, a reverse proxy with auth, retries and a circuit
-  breaker, forwards 1.60 to 2.10x as many plain requests per second as the same
-  gateway in Go's `net/http` (and 1.22 to 2.05x with ES256 auth), with a p99
-  5.1 to 6.9x lower on plain forwarding and 59 to 64% less memory. Against
-  Rust's `hyper`, Pith forwards 1.06x faster at 64 connections (611k vs 577k
-  req/s) with 1.46x lower p99, reaches 657k/607k req/s at 256/1024 connections
-  (vs 799k/950k), uses 16 to 38% less memory on plain forwarding at every
-  connection count (and 22 to 51% less on failover), has lower p99 on ES256
-  auth at 64 and 1024 connections, and keeps failover p99 below Rust at every
-  connection count (`3.29 ms` vs `24.6 ms` at 1024 connections).
-- Go is ahead on protobuf wire codecs (1.39x encode, 3.69x decode), recursive
-  enum ASTs (2.39x), large heap-valued map churn (1.24-1.40x), gzip (1.31x
-  encode, 1.07x decode), closures (`1.14x` on `closure_error` after closure
-  factory/combinator inlining, `1.95x` on `closure_calls`), reference cycles,
-  main-thread task scheduling, concurrent gRPC calls (by 8-14% at concurrency
-  8) and raw HTTP throughput against a minimal server.
-- Rust is ahead on most single-threaded compute (1.06x to 3.87x across general,
-  codec, and regex workloads, with `map_churn/string_struct` at 1.06x) and on
-  high-concurrency API gateway throughput at 256-1024 connections.
+  breaker, forwards 1.68 to 2.23x as many plain requests per second as the
+  same gateway in Go's `net/http` (and 1.28 to 2.08x with ES256 auth), with
+  p99 latency 5.1 to 8.2x lower on plain forwarding and 62 to 63% less
+  memory. Against Rust's `hyper`, Pith forwards 1.13x faster at 64 connections
+  (648k vs 572k req/s) with 2.7x lower p99, reaches 692k/647k req/s at
+  256/1024 connections (vs 802k/950k), uses 19 to 43% less memory on plain
+  forwarding at every connection count (and 16 to 53% less on failover),
+  keeps 1024-connection plain p99 7.1x lower (`2.52 ms` vs `17.8 ms`) and
+  ES256 auth p99 3.1x lower (`8.71 ms` vs `27.4 ms`), beats Rust on failover
+  at 64 connections (`547k` vs `543k req/s`), and keeps failover p99 below
+  Rust at every connection count (`4.51 ms` vs `22.5 ms` at 1024
+  connections).
+- Go is ahead on protobuf wire codecs (1.34x encode, 3.53x decode), recursive
+  enum ASTs (2.32x), large heap-valued map churn (1.25-1.41x), gzip encode
+  (1.23x), closures (`1.13x` on `closure_error`, `1.87x` on `closure_calls`),
+  reference cycles, main-thread task fan-out (`green_fanout` 1.60x,
+  `task_churn` 1.08x), concurrent gRPC calls (by 8-14% at concurrency 8),
+  and raw HTTP throughput against a minimal server.
+- Rust is ahead on most single-threaded compute (1.06x to 4.21x across
+  general, codec, and regex workloads, with `map_churn/string_struct` at
+  1.06x) and on high-concurrency API gateway throughput at 256-1024
+  connections.
 
 These numbers come from one machine, with clients and servers on the same
 box over loopback. One change behind the gateway's numbers makes a mutex wait

@@ -2926,3 +2926,360 @@ fn runtime_calls_are_marked_colocated() {
         "runtime FuncRefs from cached_func_ref must be colocated:\n{clif}"
     );
 }
+
+#[test]
+fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
+    let body = [
+        "load 1 x",
+        "call 2 pith_int_to_float float 1 1",
+        "fconst 3 1.5",
+        "add 4 2 3",
+        "call 5 pith_float_to_int int 1 4",
+        "ret 5",
+    ];
+    let clif = compile_test_fn(&["x"], &body).display().to_string();
+    assert!(
+        clif.contains("fcvt_from_sint"),
+        "pith_int_to_float must inline to fcvt_from_sint:\n{clif}"
+    );
+    assert!(
+        clif.contains("fadd"),
+        "result of inlined pith_int_to_float must be tracked as float:\n{clif}"
+    );
+    assert!(
+        clif.contains("fcvt_to_sint") && clif.contains("fcmp ge") && clif.contains("fcmp lt"),
+        "pith_float_to_int must emit IEEE-754 range-checked fcvt_to_sint:\n{clif}"
+    );
+    let cold_blocks = clif
+        .lines()
+        .filter(|l| l.trim_end().ends_with(" cold:"))
+        .count();
+    assert!(
+        cold_blocks >= 1,
+        "pith_float_to_int slow fallback must be marked cold:\n{clif}"
+    );
+    // Only the slow fallback for pith_float_to_int should remain as a call;
+    // pith_int_to_float should have zero calls.
+    let call_lines: Vec<&str> = clif
+        .lines()
+        .filter(|l| l.trim_start().starts_with("v") && l.contains(" = call "))
+        .collect();
+    assert_eq!(
+        call_lines.len(),
+        1,
+        "expected only the single cold fallback call for pith_float_to_int:\n{clif}"
+    );
+}
+
+#[test]
+fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
+    let body = [
+        "load 1 xs",
+        "load 2 idx",
+        "call 3 pith_list_get_opt tuple 2 1 2",
+        "field 4 3 0 int is_some",
+        "brif 4 L1 L2",
+        "label L1",
+        "field 5 3 8 int val",
+        "call 6 pith_struct_release void 1 3",
+        "ret 5",
+        "label L2",
+        "call 7 pith_struct_release void 1 3",
+        "iconst 8 0",
+        "ret 8",
+    ];
+    let clif = compile_test_fn(&["xs", "idx"], &body).display().to_string();
+    assert!(
+        !clif.contains("pith_list_get_opt"),
+        "non-escaping pith_list_get_opt must lower inline:\n{clif}"
+    );
+    assert!(
+        clif.contains("table"),
+        "inline_list_get_opt header probes must carry HEADER_FLAGS (table):\n{clif}"
+    );
+    assert!(
+        clif.contains("heap"),
+        "inline_list_get_opt element read must carry ELEM_FLAGS (heap):\n{clif}"
+    );
+    let elem_size_off = format!("+{}", pith_runtime::abi::LIST_IMPL_ELEM_SIZE_OFFSET);
+    assert!(
+        !clif.contains(&elem_size_off),
+        "inline_list_get_opt must not emit redundant elem_size load ({elem_size_off}):\n{clif}"
+    );
+    assert!(
+        clif.lines().any(|l| l.trim_end().ends_with(" cold:")),
+        "inline_list_get_opt miss path must be marked cold:\n{clif}"
+    );
+}
+
+#[test]
+fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_only() {
+    use super::inliner::{collect_header_preserving_user_funcs, BuiltFunc};
+    use super::post_passes::loop_hoist::HoistCallSets;
+    use cranelift::codegen::ir::UserExternalName;
+
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("declare runtime functions");
+    let invalid_sentinel = Some(
+        codegen
+            .module
+            .declare_data(
+                "PITH_INVALID_HANDLE_SENTINEL",
+                Linkage::Import,
+                false,
+                false,
+            )
+            .expect("sentinel"),
+    );
+
+    // Declare 4 user functions:
+    // 1. pure_leaf: arithmetic only
+    // 2. safe_release_helper: retains param, calls pure_leaf, releases param,
+    //    plus an unreachable dead release after `ret` (mirroring Pith IR).
+    // 3. mutating_helper: calls pith_list_push_value (must be rejected)
+    // 4. indirect_helper: performs callc (must be rejected)
+    let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
+    for (name, arity) in [
+        ("pure_leaf", 1),
+        ("safe_release_helper", 1),
+        ("mutating_helper", 2),
+        ("indirect_helper", 1),
+    ] {
+        let mut sig = codegen.module.make_signature();
+        for _ in 0..arity {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = codegen
+            .module
+            .declare_function(name, Linkage::Local, &sig)
+            .expect("declare user fn");
+        declared_funcs.insert(name.to_string(), fid);
+    }
+
+    let empty_lits = HashMap::new();
+    let empty_structs: HashSet<String> = HashSet::new();
+    let empty_globals = HashMap::new();
+    let empty_str_globals = HashSet::new();
+    let empty_bits = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &declared_funcs,
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        string_global_names: &empty_str_globals,
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+        bits_aliases: &empty_bits,
+    };
+
+    let build_one = |codegen: &mut crate::CodeGen, name: &str, params: &[&str], body: &[&str]| {
+        let pnames: Vec<String> = params.iter().map(|s| s.to_string()).collect();
+        let pkinds = vec!["word".to_string(); params.len()];
+        let func = compile_ir_function(codegen, &mctx, name, "int", &pnames, &pkinds, body)
+            .expect("compile helper");
+        BuiltFunc {
+            func_id: declared_funcs[name],
+            func_name: name.to_string(),
+            display_name: name.to_string(),
+            def_loc: 0,
+            func,
+        }
+    };
+
+    let pure_fn = build_one(
+        &mut codegen,
+        "pure_leaf",
+        &["x"],
+        &["load 1 x", "iconst 2 1", "add 3 1 2", "ret 3"],
+    );
+    let safe_rel_fn = build_one(
+        &mut codegen,
+        "safe_release_helper",
+        &["xs"],
+        &[
+            "load 1 xs",
+            "call 2 pith_list_retain_handle void 1 1",
+            "call 3 pure_leaf int 1 1",
+            "call 4 pith_list_release_handle void 1 1",
+            "ret 3",
+            // Unreachable tail release (as emitted after explicit `return`).
+            "load 5 xs",
+            "call 6 pith_list_release_handle void 1 5",
+            "iconst 7 0",
+            "ret 7",
+        ],
+    );
+    let mutating_fn = build_one(
+        &mut codegen,
+        "mutating_helper",
+        &["xs", "v"],
+        &[
+            "load 1 xs",
+            "load 2 v",
+            "call 3 pith_list_push_value void 2 1 2",
+            "iconst 4 0",
+            "ret 4",
+        ],
+    );
+    let indirect_fn = build_one(
+        &mut codegen,
+        "indirect_helper",
+        &["f"],
+        &["load 1 f", "callc 2 1 int 0", "ret 2"],
+    );
+    let _ = UserExternalName::new(0, 0);
+
+    let resolve = |names: &[&str]| -> Vec<u32> {
+        names
+            .iter()
+            .filter_map(|n| runtime_funcs.get(*n).map(|id| id.as_u32()))
+            .collect()
+    };
+    let keep_calls = resolve(super::module::LOOP_KEEP_CALLS);
+    let retain_list = resolve(super::module::LOOP_RETAIN_LIST_CALLS);
+    let release_list = resolve(super::module::LOOP_RELEASE_LIST_CALLS);
+    let hoist_calls = HoistCallSets {
+        keep_calls: &keep_calls,
+        retain_list: &retain_list,
+        release_list: &release_list,
+        ..HoistCallSets::default()
+    };
+
+    let built = vec![pure_fn, safe_rel_fn, mutating_fn, indirect_fn];
+    let keep = collect_header_preserving_user_funcs(&built, &hoist_calls);
+    assert!(
+        keep.contains(&declared_funcs["pure_leaf"].as_u32()),
+        "pure leaf user function must qualify"
+    );
+    assert!(
+        keep.contains(&declared_funcs["safe_release_helper"].as_u32()),
+        "helper with matched retain+release and unreachable tail cleanup must qualify"
+    );
+    assert!(
+        !keep.contains(&declared_funcs["mutating_helper"].as_u32()),
+        "mutating helper calling pith_list_push_value must not qualify"
+    );
+    assert!(
+        !keep.contains(&declared_funcs["indirect_helper"].as_u32()),
+        "helper with indirect call must not qualify"
+    );
+}
+
+#[test]
+fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
+    use super::passes::string_fusion::fuse_map_key_lookups;
+
+    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
+    let empty_globals: HashMap<String, DataId> = HashMap::new();
+    let mut buf_aliases: HashMap<String, i32> = HashMap::new();
+    buf_aliases.insert("std_bytes_ByteBuffer_string".to_string(), 0);
+
+    // 1. All four valid patterns fuse cleanly.
+    let valid_body = [
+        "load 1 m",
+        "load 2 s",
+        "iconst 3 1",
+        "iconst 4 5",
+        "call 5 pith_cstring_substring string 3 2 3 4",
+        "call 6 map_get_opt tuple 2 1 5",
+        "call 7 pith_cstring_release void 1 5",
+        "call 8 pith_cstring_substring string 3 2 3 4",
+        "call 9 contains_key bool 2 1 8",
+        "call 10 pith_cstring_release void 1 8",
+        "load 11 buf",
+        "call 12 std_bytes_ByteBuffer_string string 1 11",
+        "call 13 map_get_opt tuple 2 1 12",
+        "call 14 pith_cstring_release void 1 12",
+        "load 15 raw_buf",
+        "call 16 byte_buffer_string string 1 15",
+        "call 17 map_contains_key bool 2 1 16",
+        "call 18 pith_cstring_release void 1 16",
+        "ret 9",
+    ];
+    let fused = fuse_map_key_lookups(
+        &valid_body,
+        &["m".into(), "s".into(), "buf".into(), "raw_buf".into()],
+        &empty_funcs,
+        &empty_globals,
+        &buf_aliases,
+    )
+    .expect("all 4 valid sites should fuse");
+    let joined = fused.join("\n");
+    assert!(joined.contains("call 6 pith_map_get_cstr_substr_opt tuple 4 1 2 3 4"));
+    assert!(joined.contains("call 9 pith_map_contains_cstr_substr bool 4 1 2 3 4"));
+    assert!(joined.contains("field 12 11 0 int handle"));
+    assert!(joined.contains("call 13 pith_map_get_cstr_buf_opt tuple 2 1 12"));
+    assert!(joined.contains("call 17 pith_map_contains_cstr_buf bool 2 1 15"));
+    assert!(!joined.contains("pith_cstring_substring"));
+    assert!(!joined.contains("pith_cstring_release"));
+    assert!(!joined.contains("std_bytes_ByteBuffer_string"));
+    assert!(!joined.contains("byte_buffer_string"));
+
+    // 2. Extra use of key_reg prevents fusion.
+    let extra_use = [
+        "load 1 m",
+        "load 2 s",
+        "iconst 3 0",
+        "iconst 4 2",
+        "call 5 pith_cstring_substring string 3 2 3 4",
+        "call 6 contains_key bool 2 1 5",
+        "call 7 pith_cstring_release void 1 5",
+        "store leak 5",
+        "ret 6",
+    ];
+    assert!(
+        fuse_map_key_lookups(&extra_use, &[], &empty_funcs, &empty_globals, &buf_aliases).is_none(),
+        "extra use of key_reg must block fusion"
+    );
+
+    // 3. Missing release prevents fusion.
+    let missing_rel = [
+        "load 1 m",
+        "load 2 s",
+        "iconst 3 0",
+        "iconst 4 2",
+        "call 5 pith_cstring_substring string 3 2 3 4",
+        "call 6 contains_key bool 2 1 5",
+        "ret 6",
+    ];
+    assert!(
+        fuse_map_key_lookups(&missing_rel, &[], &empty_funcs, &empty_globals, &buf_aliases)
+            .is_none(),
+        "missing release must block fusion"
+    );
+
+    // 4. Shadowed runtime function name prevents fusion.
+    let shadowed_body = [
+        "load 1 m",
+        "load 2 s",
+        "iconst 3 0",
+        "iconst 4 2",
+        "call 5 pith_cstring_substring string 3 2 3 4",
+        "call 6 contains_key bool 2 1 5",
+        "call 7 pith_cstring_release void 1 5",
+        "ret 6",
+    ];
+    let mut shadowed_funcs = HashMap::new();
+    shadowed_funcs.insert("contains_key".to_string(), FuncId::from_u32(1));
+    assert!(
+        fuse_map_key_lookups(
+            &shadowed_body,
+            &[],
+            &shadowed_funcs,
+            &empty_globals,
+            &buf_aliases,
+        )
+        .is_none(),
+        "shadowed contains_key must block fusion"
+    );
+}

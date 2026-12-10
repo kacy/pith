@@ -1587,3 +1587,157 @@ fn map_entries_preserves_ownership_and_refcounts_across_key_flavors() {
         crate::pith_cstring_release(v2);
     }
 }
+
+#[test]
+fn zero_copy_substring_and_byte_buffer_map_lookups() {
+    unsafe {
+        let map = pith_map_new(1, 8, 0).ptr as i64;
+        pith_map_insert_cstr(map, c"bar".as_ptr(), 42);
+        pith_map_insert_cstr(map, c"".as_ptr(), 7);
+        let nul_key = crate::pith_copy_bytes_to_cstring(b"a\0b");
+        pith_map_insert_cstr(map, nul_key, 99);
+
+        let hay = crate::pith_copy_bytes_to_cstring(b"foo bar baz");
+        // Substring hit and miss via tuple, pair, and contains_key.
+        let opt_hit = pith_map_get_cstr_substr_opt(map, hay, 4, 7);
+        assert_eq!(*(opt_hit as *const i64), 1);
+        assert_eq!(*((opt_hit as *const i64).add(1)), 42);
+        crate::runtime_core::pith_struct_release(opt_hit);
+
+        let pair_hit = pith_map_get_cstr_substr_opt_pair(map, hay, 4, 7);
+        assert_eq!((pair_hit.is_ok, pair_hit.payload), (1, 42));
+        assert_eq!(pith_map_contains_cstr_substr(map, hay, 4, 7), 1);
+
+        let pair_miss = pith_map_get_cstr_substr_opt_pair(map, hay, 0, 2);
+        assert_eq!((pair_miss.is_ok, pair_miss.payload), (0, 0));
+        assert_eq!(pith_map_contains_cstr_substr(map, hay, 0, 2), 0);
+
+        // Clamping: negative start, oversized end, and inverted bounds -> "".
+        let clamped_empty = pith_map_get_cstr_substr_opt_pair(map, hay, 6, 4);
+        assert_eq!((clamped_empty.is_ok, clamped_empty.payload), (1, 7));
+        assert_eq!(pith_map_contains_cstr_substr(map, hay, 6, 4), 1);
+
+        let exact = crate::pith_copy_bytes_to_cstring(b"bar");
+        let clamped_full = pith_map_get_cstr_substr_opt_pair(map, exact, -5, 99);
+        assert_eq!((clamped_full.is_ok, clamped_full.payload), (1, 42));
+
+        // Interior NUL bytes must be preserved by substring slicing.
+        let nul_hay = crate::pith_copy_bytes_to_cstring(b"a\0b\0c");
+        let nul_hit = pith_map_get_cstr_substr_opt_pair(map, nul_hay, 0, 3);
+        assert_eq!((nul_hit.is_ok, nul_hit.payload), (1, 99));
+        assert_eq!(pith_map_contains_cstr_substr(map, nul_hay, 0, 3), 1);
+        let nul_miss = pith_map_get_cstr_substr_opt_pair(map, nul_hay, 0, 1);
+        assert_eq!((nul_miss.is_ok, nul_miss.payload), (0, 0));
+
+        // Null string returns None / 0 (matches pith_cstring_substring(null) -> null).
+        let null_pair = pith_map_get_cstr_substr_opt_pair(map, std::ptr::null(), 0, 0);
+        assert_eq!((null_pair.is_ok, null_pair.payload), (0, 0));
+        assert_eq!(pith_map_contains_cstr_substr(map, std::ptr::null(), 0, 0), 0);
+
+        // ByteBuffer lookups: empty, hit, miss, interior NUL, invalid & freed fallback to "".
+        let buf = crate::bytes::pith_byte_buffer_new();
+        let buf_empty = pith_map_get_cstr_buf_opt_pair(map, buf);
+        assert_eq!((buf_empty.is_ok, buf_empty.payload), (1, 7));
+        assert_eq!(pith_map_contains_cstr_buf(map, buf), 1);
+
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'b' as i64);
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'a' as i64);
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'r' as i64);
+        let buf_opt = pith_map_get_cstr_buf_opt(map, buf);
+        assert_eq!(*(buf_opt as *const i64), 1);
+        assert_eq!(*((buf_opt as *const i64).add(1)), 42);
+        crate::runtime_core::pith_struct_release(buf_opt);
+        assert_eq!(pith_map_contains_cstr_buf(map, buf), 1);
+
+        crate::bytes::pith_byte_buffer_clear(buf);
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'a' as i64);
+        crate::bytes::pith_byte_buffer_write_byte(buf, 0);
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'b' as i64);
+        let buf_nul = pith_map_get_cstr_buf_opt_pair(map, buf);
+        assert_eq!((buf_nul.is_ok, buf_nul.payload), (1, 99));
+        assert_eq!(pith_map_contains_cstr_buf(map, buf), 1);
+
+        crate::bytes::pith_byte_buffer_write_byte(buf, b'x' as i64);
+        let buf_miss = pith_map_get_cstr_buf_opt_pair(map, buf);
+        assert_eq!((buf_miss.is_ok, buf_miss.payload), (0, 0));
+        assert_eq!(pith_map_contains_cstr_buf(map, buf), 0);
+
+        // Invalid and freed ByteBuffer handles fall back to probing "".
+        let bogus_pair = pith_map_get_cstr_buf_opt_pair(map, 0);
+        assert_eq!((bogus_pair.is_ok, bogus_pair.payload), (1, 7));
+        assert_eq!(pith_map_contains_cstr_buf(map, 12345), 1);
+
+        crate::bytes::pith_byte_buffer_free(buf);
+        let freed_pair = pith_map_get_cstr_buf_opt_pair(map, buf);
+        assert_eq!((freed_pair.is_ok, freed_pair.payload), (1, 7));
+
+        crate::pith_cstring_release(nul_key);
+        crate::pith_cstring_release(hay);
+        crate::pith_cstring_release(exact);
+        crate::pith_cstring_release(nul_hay);
+        pith_map_release_handle(map);
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn zero_copy_substr_map_lookup_traps_on_utf8_split() {
+    extern "C" fn bad_utf8_get_opt(closure: i64) -> i64 {
+        unsafe {
+            let map = crate::pith_closure_get_env(closure, 0);
+            let s = crate::pith_closure_get_env(closure, 1) as *const i8;
+            // "h\xc3\xa9llo": byte 2 cuts U+00E9 in half.
+            pith_map_get_cstr_substr_opt(map, s, 0, 2)
+        }
+    }
+    extern "C" fn bad_utf8_get_pair(closure: i64) -> i64 {
+        unsafe {
+            let map = crate::pith_closure_get_env(closure, 0);
+            let s = crate::pith_closure_get_env(closure, 1) as *const i8;
+            pith_map_get_cstr_substr_opt_pair(map, s, 0, 2).is_ok
+        }
+    }
+    extern "C" fn bad_utf8_contains(closure: i64) -> i64 {
+        unsafe {
+            let map = crate::pith_closure_get_env(closure, 0);
+            let s = crate::pith_closure_get_env(closure, 1) as *const i8;
+            pith_map_contains_cstr_substr(map, s, 0, 2)
+        }
+    }
+    extern "C" fn bad_utf8_invalid_map(closure: i64) -> i64 {
+        unsafe {
+            let s = crate::pith_closure_get_env(closure, 1) as *const i8;
+            // Must still validate UTF-8 bounds before checking map handle,
+            // matching unfused `s.substring(0, 2)` evaluated before `map.get`.
+            pith_map_get_cstr_substr_opt_pair(0, s, 0, 2).is_ok
+        }
+    }
+
+    unsafe {
+        let smap = pith_map_new(1, 8, 0).ptr as i64;
+        let utf8 = crate::pith_copy_bytes_to_cstring("héllo".as_bytes());
+        for f in [
+            bad_utf8_get_opt,
+            bad_utf8_get_pair,
+            bad_utf8_contains,
+            bad_utf8_invalid_map,
+        ] {
+            let closure = crate::pith_closure_new(f as *const () as usize as i64);
+            crate::pith_closure_set_env(closure, 0, smap);
+            crate::pith_closure_set_env(closure, 1, utf8 as i64);
+            let msg_ptr = crate::failure::pith_isolate_call(closure);
+            let msg = std::ffi::CStr::from_ptr(msg_ptr)
+                .to_string_lossy()
+                .into_owned();
+            crate::pith_cstring_release(msg_ptr);
+            crate::pith_closure_release(closure);
+            assert!(
+                msg.contains("utf-8") || msg.contains("UTF-8") || msg.contains("character"),
+                "expected UTF-8 split diagnostic, got: {msg}"
+            );
+        }
+
+        crate::pith_cstring_release(utf8);
+        pith_map_release_handle(smap);
+    }
+}

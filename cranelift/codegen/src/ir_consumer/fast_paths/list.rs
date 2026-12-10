@@ -35,20 +35,23 @@ pub(super) fn inline_list_get_value(
     builder.append_block_param(done, types::I64);
 
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel_data, list);
-    let elem_size = builder.ins().load(
-        types::I64,
-        loop_hoist::HEADER_FLAGS,
-        base,
-        LIST_IMPL_ELEM_SIZE_OFFSET,
-    );
-    let is_eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
-    let usable = builder.ins().band(live, is_eight);
 
     let data_ptr = if checked {
-        let (in_bounds, data_ptr) = list_index_in_bounds(builder, usable, base, index);
+        // `ListImpl::sync_value_view` keeps `values8_len == 0` whenever
+        // `elem_size != 8`, so `list_index_in_bounds` alone enforces both
+        // `elem_size == 8` and `0 <= index < len`.
+        let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
         exit_unless(builder, in_bounds, done, [zero]);
         data_ptr
     } else {
+        let elem_size = builder.ins().load(
+            types::I64,
+            loop_hoist::HEADER_FLAGS,
+            base,
+            LIST_IMPL_ELEM_SIZE_OFFSET,
+        );
+        let is_eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
+        let usable = builder.ins().band(live, is_eight);
         let index_nonneg = builder
             .ins()
             .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
@@ -76,8 +79,16 @@ pub(super) fn inline_list_get_value(
 
 /// Inline a non-escaping `pith_list_get_opt` directly to `(is_some, value)`.
 /// Mirrors `list_ref` and bounds checks in the runtime so failure behavior is identical.
+///
+/// When `sentinel_data` is available (normal compilation), probes the list
+/// header through `list_header` (`HEADER_FLAGS`) and loads elements with
+/// `ELEM_FLAGS`, allowing `loop_hoist` to hoist invariant list headers out of
+/// loops inside fallible (`-> T!`) functions.
 pub(in crate::ir_consumer) fn inline_list_get_opt(
+    codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    sentinel_data: Option<DataId>,
     list: Value,
     index: Value,
 ) -> (Value, Value) {
@@ -85,6 +96,34 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64); // is_some
     builder.append_block_param(done, types::I64); // value
+
+    if let Some(sentinel) = sentinel_data {
+        // `ListImpl::sync_value_view` keeps `values8_len == 0` for non-8-byte
+        // lists and the invalid-handle sentinel is zeroed, so `list_header` +
+        // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`,
+        // `0 <= index < len`, and non-null `values8_ptr` without an extra load.
+        let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel, list);
+        let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
+
+        let hit = builder.create_block();
+        let miss = builder.create_block();
+        builder.set_cold_block(miss);
+        builder.ins().brif(in_bounds, hit, &[], miss, &[]);
+
+        builder.switch_to_block(miss);
+        jump_with_two_i64_args(builder, done, zero, zero);
+
+        builder.switch_to_block(hit);
+        let byte_offset = builder.ins().ishl_imm(index, 3);
+        let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
+        let value = builder.ins().load(types::I64, ELEM_FLAGS, elem_addr, 0);
+        let one = builder.ins().iconst(types::I64, 1);
+        jump_with_two_i64_args(builder, done, one, value);
+
+        builder.switch_to_block(done);
+        let params = builder.block_params(done);
+        return (params[0], params[1]);
+    }
 
     let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
     exit_unless(builder, addressable, done, [zero, zero]);

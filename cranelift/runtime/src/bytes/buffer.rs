@@ -121,6 +121,37 @@ unsafe fn with_byte_buffer_mut<R>(
     Some(f(buf))
 }
 
+/// Validate `handle` as a `PithByteBuffer` and borrow its accumulated bytes
+/// read-only for the duration of `f`. Returns `None` on invalid/stale handles.
+///
+/// # Safety
+/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
+/// concurrently mutated during `f`.
+#[inline(always)]
+pub(crate) unsafe fn with_byte_buffer_slice<R>(
+    handle: i64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let ptr = handle as *const PithByteBuffer;
+    if !crate::handle_registry::plausibly_aligned::<PithByteBuffer>(ptr as *const ()) {
+        return None;
+    }
+    // SAFETY: Alignment validated; check magic word before dereferencing.
+    let valid = unsafe {
+        crate::quarantine::magic_is(
+            std::ptr::addr_of!((*ptr).magic),
+            BYTE_BUFFER_MAGIC,
+            crate::quarantine::Op::Use,
+        )
+    };
+    if !valid {
+        return None;
+    }
+    // SAFETY: Magic matched `BYTE_BUFFER_MAGIC`; shared borrow ends before returning.
+    let buf = unsafe { &*ptr };
+    Some(f(buf.as_slice()))
+}
+
 /// Free a byte buffer: single-owner lifecycle, no refcount. After this
 /// call the handle is dead and fails the magic check.
 ///

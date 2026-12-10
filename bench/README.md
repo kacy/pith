@@ -1791,3 +1791,76 @@ the profiles above, but none of these benchmarks exercises them.
 CCD, it renders 63 MB/s with the GitHub extensions on (515 ms median of 5) and
 71 MB/s with them off (454 ms). It has no Go or Rust port yet. docs/markdown.md
 compares GFM on and off, from the change that added the extensions.
+
+## Search index benchmark (2026-12-10)
+
+`bench/search_index.{pith,go,rs,cpp}` is a stdlib-only, four-language benchmark
+(Pith, Go, Rust, C++20; zero external crates or C-kernel shortcuts) designed to
+test plain user-written application code end to end:
+
+1. **Corpus synthesis (`gen`)**: generates `N` synthetic technical documents
+   (36 to 63 words each) from a shared 31-bit LCG over a 2,048-word 3-tier
+   Zipfian vocabulary with mixed capitalization, five delimiter styles, and
+   single-character noise tokens.
+2. **Inverted index build and seal (`index`)**: tokenizes each document into
+   lowercase ASCII words (`len >= 2`), builds per-term posting lists, seals an
+   immutable columnar segment (`posting_off`, `posting_docs`, `posting_tfs`),
+   and precomputes BM25 length norms and IDF weights (quantized to `1e-6` so
+   all four math libraries start from identical IEEE-754 inputs).
+3. **Ranked BM25 queries (`query`)**: runs an even split of 2/3-term
+   conjunctive AND queries (shortest-first posting intersection) and 2-term
+   disjunctive OR queries (sorted posting merge), scoring every candidate with
+   BM25 (`k1 = 1.2`, `b = 0.75`), maintaining a reusable top-10 binary
+   min-heap, and folding all ranked hits into an order-independent checksum.
+   Every 20th query injects a missing term to exercise map misses.
+4. **Parallel read sharing (`parallel`)**: builds the segment once and shares
+   it read-only with zero copies across 16 workers (`frozen` struct fields and
+   `spawn`/`await` in Pith, `*SearchIndex` and goroutines in Go, `&SearchIndex`
+   via `std::thread::scope` in Rust, `const SearchIndex&` via `std::thread` in
+   C++).
+
+Run both rows through `bench/compare.sh`:
+
+```
+bench/compare.sh search_index
+```
+
+On 2026-12-10 at `eb2635ef` (Ryzen 9 9950X, pinned to CPUs 0-7,16-23, 16
+workers, Go 1.27.4, Rust 1.100.1, GCC 16.2.1; median of 5 interleaved rounds
+from `bench/compare.sh`, 0 output mismatches):
+
+| benchmark | args | pith ms | go ms | rust ms | c++ ms | pith/go | pith/rust | pith/c++ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `search_index/single` | `single 40000 12000` | 592.6 | 335.6 | 302.4 | 300.2 | 1.77x | 1.96x | 1.97x |
+| `search_index/parallel` | `parallel 25000 160000 16` | 455.8 | 233.0 | 230.6 | 197.3 | 1.96x | 1.98x | 2.31x |
+
+Phase breakdown and peak RSS (median of 3 pinned runs):
+
+| mode | arm | gen ms | index ms | query ms | total ms | peak rss |
+|---|---|---:|---:|---:|---:|---:|
+| `single` (40k docs, 12k queries, 1.79M postings) | pith | 38 | 166 | 373 | 580 | 95.4 MB |
+| | go | 37 | 94 | 198 | 328 | 125.8 MB |
+| | rust | 23 | 71 | 197 | 292 | 89.3 MB |
+| | c++ | 24 | 76 | 187 | 288 | 90.2 MB |
+| `parallel` (25k docs, 160k queries, 16 workers) | pith | 25 | 105 | 297 | 428 | 56.5 MB |
+| | go | 24 | 58 | 148 | 231 | 79.1 MB |
+| | rust | 15 | 44 | 137 | 197 | 54.7 MB |
+| | c++ | 15 | 48 | 130 | 194 | 56.2 MB |
+
+What this benchmark isolates:
+
+- **Memory footprint**: Pith's deterministic reference counting stays within
+  1-7% of Rust and C++ (`95.4` vs `89.3 / 90.2 MB` single, `56.5` vs
+  `54.7 / 56.2 MB` parallel) and uses 24-29% less peak memory than Go's GC
+  (`125.8` and `79.1 MB`).
+- **Corpus generation**: Pith matches Go (`38` vs `37 ms`) and sits 1.6x behind
+  Rust and C++.
+- **Index build**: Pith is 1.77x behind Go and 2.2-2.3x behind Rust and C++,
+  mainly because `doc.substring(start, end)` allocates a fresh `String` per
+  token (~1.92M tokens) whereas Go, Rust, and C++ borrow a zero-alloc slice
+  during the `vocab_id` map lookup.
+- **Query loops and parallel scaling**: Pith is 1.88-1.99x behind Go, Rust,
+  and C++ single-threaded (reflecting per-iteration preemption polls, checked
+  integer arithmetic, bounds checks inside posting merges, and uninlined heap
+  helpers) and holds a similar 2.0-2.3x ratio across 16 workers sharing the
+  `frozen` index zero-copy.

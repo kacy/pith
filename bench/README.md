@@ -1864,3 +1864,91 @@ What this benchmark isolates:
   integer arithmetic, bounds checks inside posting merges, and uninlined heap
   helpers) and holds a similar 2.0-2.3x ratio across 16 workers sharing the
   `frozen` index zero-copy.
+
+## Pipelined RESP2 KV cache benchmark (2026-12-10)
+
+`bench/kv_server.{pith,go}` and `bench/kv_server_rust` implement the same
+stateful, concurrent, pipelined RESP2 in-memory KV cache across Pith, Go, and
+Rust (`tokio`):
+
+- **Sharded concurrency**: 64 independent shards routed by 32-bit FNV-1a over
+  raw key bytes (`hash & 63`). Pith uses compile-time race-free sharded guards
+  (`guard shard_mu[64]: mut shards: List[Shard]`), Go uses `[64]shard` with
+  per-shard `sync.Mutex`, and Rust uses `Arc<KvStore>` with `Vec<Mutex<Shard>>`.
+- **Exact O(1) per-shard LRU eviction**: every arm stores entries in a flat
+  index-slab doubly linked list (free list plus `head`/`tail` slot indices, no
+  cyclic pointers) with an exact per-shard capacity of `max_keys / 64`.
+- **Pipelined RESP2 networking**: `PING`, `GET`, `SET`, `DEL`, `INCR` (strict
+  signed 64-bit decimal parse with overflow check), `DBSIZE`, and `FLUSHALL`
+  over TCP with `TCP_NODELAY`, one concurrent task per connection (green task,
+  goroutine, or `tokio::spawn`), streaming partial-read framing, and batched
+  reply flushing.
+- **Shared conformance verifier and Zipfian load generator**: `bench/kv_bench.go`
+  first runs `--verify` against every server (checking every command, `INCR`
+  error and overflow handling, split-packet framing across TCP writes, and exact
+  per-shard LRU promotion and eviction order), then pre-populates `max_keys`
+  entries and drives a deterministic pre-encoded Zipfian (`s = 1.05, v = 1.0`)
+  mix (`80% GET`, `10% SET`, `5% INCR`, `5% DEL`) across `100,000` keys with
+  `64`-byte values, validating every reply type and sampling server `VmRSS` /
+  `VmHWM` from `/proc/<pid>/status`.
+
+Run the interleaved, CPU-pinned sweep:
+
+```
+bench/kv_sweep.sh
+```
+
+On 2026-12-10 at `78c1dbf3` (Ryzen 9 9950X, server pinned to CCD 0
+`CPUs 0-7,16-23`, client pinned to CCD 1 `CPUs 8-15,24-31`, 16 workers via
+`PITH_GREEN_WORKERS`, `GOMAXPROCS`, and `TOKIO_WORKERS`; Go 1.27.4, Rust
+1.100.1 + `tokio` 1.54.1; `max_keys = 65536`, `100,000` keys, `64`-byte values;
+median of 3 interleaved trials of `4s` measured + `1s` warmup with rotating arm
+order, 0 errors across all 45 runs):
+
+| profile (`pipe:conns`) | arm | ops/s | p50 us | p99 us | rss MB | hwm MB | pith/arm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `1:32` | pith | 1,155,831 | 24.3 | 99.7 | 20.2 | 20.2 | 1.00x |
+| `1:32` | go | 1,054,325 | 26.9 | 90.1 | 40.3 | 40.3 | 1.10x |
+| `1:32` | rust | 995,202 | 29.5 | 106.6 | 20.9 | 20.9 | 1.16x |
+| `1:128` | pith | 2,172,785 | 54.5 | 155.8 | 22.8 | 22.8 | 1.00x |
+| `1:128` | go | 1,992,548 | 56.4 | 162.6 | 44.5 | 44.5 | 1.09x |
+| `1:128` | rust | 1,580,582 | 76.6 | 171.6 | 22.2 | 22.2 | 1.37x |
+| `1:256` | pith | 2,325,876 | 106.9 | 223.5 | 25.8 | 26.1 | 1.00x |
+| `1:256` | go | 2,207,930 | 107.9 | 228.9 | 56.8 | 56.8 | 1.05x |
+| `1:256` | rust | 1,866,275 | 130.3 | 274.9 | 23.9 | 23.9 | 1.25x |
+| `16:32` | pith | 14,894,839 | 33.0 | 76.3 | 22.3 | 22.3 | 1.00x |
+| `16:32` | go | 16,070,804 | 27.8 | 99.7 | 40.6 | 40.6 | 0.93x |
+| `16:32` | rust | 15,042,831 | 30.1 | 143.4 | 21.1 | 21.1 | 0.99x |
+| `16:128` | pith | 21,289,488 | 82.9 | 417.0 | 29.7 | 29.7 | 1.00x |
+| `16:128` | go | 29,394,898 | 60.2 | 252.1 | 46.6 | 47.7 | 0.72x |
+| `16:128` | rust | 21,319,941 | 90.0 | 263.3 | 22.4 | 22.4 | 1.00x |
+
+What this benchmark isolates (and honest caveats):
+
+- **Non-pipelined request/response (`pipeline = 1`)**: Pith beats both Go
+  (`1.05-1.10x`) and Rust `tokio` (`1.16-1.37x`) at 32, 128, and 256
+  connections, holds the lowest p50 across all three tiers and the lowest p99 at
+  128 and 256 connections, and uses `49-55%` less RSS than Go (`20.2-25.8 MB`
+  vs `40.3-56.8 MB`, matching Rust's `20.9-23.9 MB`).
+- **Pipelined throughput (`pipeline = 16`)**: Pith reaches `14.9M` and
+  `21.3M ops/s`, tying Rust `tokio` (`0.99x` at 32 conns with `1.88x` lower p99;
+  `1.00x` at 128 conns) while using `36-45%` less RSS than Go. Go pulls ahead at
+  `16:128` (`29.4M` vs `21.3M ops/s`, `252.1` vs `417.0 us` p99).
+- **Why Go leads on `16:128`**: under Zipf `s = 1.05`, the hottest key receives
+  ~9.4% of all traffic, creating heavy single-shard mutex contention when
+  `16 * 128 = 2048` operations are in flight. Go's compiler turns
+  `s.index[string(byteSlice)]` into a zero-allocation lookup and Go's
+  `sync.Mutex` spins briefly in user space before parking, whereas Pith copies
+  each RESP key slice into a temporary `String` via `bytes.substring_utf8` on
+  `GET`/`DEL`/`INCR` (a zero-copy `Bytes`-slice probe on `Map[String, T]` is a
+  clear future optimization) and incurs longer tail waits under heavy shard lock
+  contention.
+- **Default map hashers**: every arm uses its language's standard hash map with
+  no third-party hashers: Pith's `Map` uses `hashbrown` (`foldhash`), Go's `map`
+  uses built-in AES/wyhash, and Rust's `std::collections::HashMap` uses
+  SipHash-1-3.
+- **Memory safety and leak checks**: `PITH_COUNT_CHECK=1` passes on
+  `bench/kv_server.pith` with zero errors, `PITH_QUARANTINE=1` passes `--verify`
+  plus `4.77M` live operations with 0 errors, and a 9-second steady-state RSS
+  check (`16:64`, `68.86M` mutating ops under continuous LRU eviction) stays
+  flat at `22.9 MB`.

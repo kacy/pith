@@ -230,7 +230,7 @@ impl<T: Default> Slot<T> {
     /// it.
     #[must_use]
     pub(crate) fn complete(&self, value: T) -> bool {
-        *crate::sync::lock(&self.value) = Some(value);
+        *crate::sync::lock_sync(&self.value) = Some(value);
         self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKING
     }
 
@@ -256,7 +256,7 @@ impl<T: Default> Slot<T> {
     /// has seen `SLOT_DONE`, so it is always there; the default is a guard,
     /// and every caller already reads it as failure.
     pub(crate) fn take(&self) -> T {
-        crate::sync::lock(&self.value).take().unwrap_or_default()
+        crate::sync::lock_sync(&self.value).take().unwrap_or_default()
     }
 }
 

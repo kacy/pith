@@ -15,7 +15,7 @@ from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, 
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_int_op, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_alloc
@@ -192,6 +192,12 @@ fn ir_emit_unary_expr(node: Node) -> Int:
         r := ir_reg()
         sub_op := if ir_is_unsigned_word(operand_tid): "usubc" else: "subc"
         ir_emit_simple_binary(r, sub_op, zero, operand_r)
+        return r
+    if node.value == "negate" and ir_infer_type(node.children[0]) == "float":
+        zero := ir_reg()
+        ir_emit("fconst {zero} 0.0")
+        r := ir_reg()
+        ir_emit("fsub {r} {zero} {operand_r}")
         return r
     return ir_emit_unary_op(node.value, operand_r)
 
@@ -1116,7 +1122,7 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
         if idx_owned_inflight:
             ir_inflight_drop(idx_r)
         sum_r := ir_reg()
-        ir_emit_simple_binary(sum_r, ir_int_op(c_get_expr_type(target_idx), compound_op), cur_r, rhs_r)
+        ir_emit_simple_binary(sum_r, ir_compound_op(target_idx, compound_op), cur_r, rhs_r)
         value_r = ir_narrow_to_tid(c_get_expr_type(target_idx), sum_r)
     else:
         idx_owned_inflight := idx_pin.len() == 0 and ir_inflight_operand(target.children[1], idx_r, "")
@@ -2273,7 +2279,7 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     ir_emit_named_field_access(cur, obj_r, lookup_key, fname, field_type)
     rhs := ir_expr(value_idx)
     sum_r := ir_reg()
-    ir_emit_simple_binary(sum_r, ir_int_op(c_get_expr_type(target_idx), compound_op), cur, rhs)
+    ir_emit_simple_binary(sum_r, ir_compound_op(target_idx, compound_op), cur, rhs)
     res := ir_narrow_to_tid(c_get_expr_type(target_idx), sum_r)
     fkind := ir_rc_kind(field_type)
     if fkind.len() > 0:
@@ -2317,7 +2323,7 @@ fn ir_emit_compound_assignment(node: Node):
         ir_emit_name_load(cur, name)
         rhs := ir_expr(node.children[1])
         sum_r := ir_reg()
-        ir_emit_simple_binary(sum_r, ir_int_op(c_get_expr_type(node.children[0]), compound_op), cur, rhs)
+        ir_emit_simple_binary(sum_r, ir_compound_op(node.children[0], compound_op), cur, rhs)
         ir_emit_name_store(name, ir_narrow_to_tid(c_get_expr_type(node.children[0]), sum_r))
 
 # emit a label and clear the return-tracking flag: a label starts a

@@ -321,8 +321,6 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let fast_paths = hooks.is_none();
     let runtime_switches = fast_paths.then(|| {
         codegen
@@ -348,7 +346,6 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches,
         invalid_sentinel,
@@ -357,9 +354,8 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         sanitize: hooks,
         quarantine: false,
         fast_paths,
-        bits_aliases: &empty_bits,
     };
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("compile");
     (func.display().to_string(), runtime_funcs)
 }
@@ -479,55 +475,42 @@ fn weak_field_calls_take_the_lock_on_a_shared_holder() {
 }
 
 #[test]
-fn bits_wrapper_detection_matches_only_the_exact_shape() {
-    let params = vec!["left".to_string(), "right".to_string()];
-    let wrapper = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 2 3",
-        "ret 4",
-        "iconst 5 0",
-        "ret 5",
-    ];
-    let no_funcs = HashMap::new();
-    let no_globals = HashMap::new();
-    assert_eq!(detect_bits_wrapper(&params, &wrapper, &no_funcs, &no_globals), Some("band"));
-
-    // swapped operands are a different function; it must keep its call
-    let swapped = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 3 2",
-        "ret 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &swapped, &no_funcs, &no_globals), None);
-
-    // extra work after the return means the body is not just the builtin
-    let with_extra = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 2 3",
-        "ret 4",
-        "call 6 print void 1 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &with_extra, &no_funcs, &no_globals), None);
-
-    // a non-bit builtin never aliases
-    let other_call = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 map_get int 2 2 3",
-        "ret 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &other_call, &no_funcs, &no_globals), None);
-
-    // a shadowed bit_and user function must never alias to the native instruction
-    let mut shadowed_funcs = HashMap::new();
-    shadowed_funcs.insert("bit_and".to_string(), FuncId::from_u32(1));
-    assert_eq!(
-        detect_bits_wrapper(&params, &wrapper, &shadowed_funcs, &no_globals),
-        None
-    );
+fn explicit_float_cmp_and_rotate_opcodes_lower_natively() {
+    let ir = "\
+func main 0 int
+fconst 1 1.5
+fconst 2 2.5
+feq 3 1 2
+fneq 4 1 2
+flt 5 1 2
+fgt 6 1 2
+flte 7 1 2
+fgte 8 1 2
+iconst 9 42
+iconst 10 5
+rotl32 11 9 10
+rotr32 12 11 10
+rotl64 13 12 10
+rotr64 14 13 10
+add 15 3 4
+add 16 5 6
+add 17 7 8
+add 18 15 16
+add 19 17 18
+add 20 19 14
+ret 20
+endfunc
+";
+    let (clif, _) = compile_main(ir, false);
+    assert!(clif.contains("fcmp eq"), "{clif}");
+    assert!(clif.contains("fcmp ne"), "{clif}");
+    assert!(clif.contains("fcmp lt"), "{clif}");
+    assert!(clif.contains("fcmp gt"), "{clif}");
+    assert!(clif.contains("fcmp le"), "{clif}");
+    assert!(clif.contains("fcmp ge"), "{clif}");
+    assert!(clif.contains("ireduce.i32"), "{clif}");
+    assert_eq!(clif.matches(" = rotl ").count(), 2, "{clif}");
+    assert_eq!(clif.matches(" = rotr ").count(), 2, "{clif}");
 }
 
 #[test]
@@ -837,8 +820,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
     let struct_names = HashSet::new();
     let global_data = HashMap::new();
     let str_globals = Vec::new();
-    let string_global_names = HashSet::new();
-    let bits_aliases = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -846,7 +827,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         struct_names: &struct_names,
         global_data: &global_data,
         str_globals: &str_globals,
-        string_global_names: &string_global_names,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -855,7 +835,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &bits_aliases,
     };
     let body = ["iconst 1 0", "call 2 pith_closure_get_env int 2 0 1", "ret 2"];
     let closure_fn = compile_ir_function(
@@ -864,7 +843,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         "lam",
         "int",
         &["__closure".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("compile closure body");
@@ -874,7 +852,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         "not_a_closure",
         "int",
         &["user_val".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("compile regular body");
@@ -1135,62 +1112,6 @@ fn self_append_skips_module_prefixed_globals() {
 }
 
 #[test]
-fn scan_float_vars_does_not_poison_int_lambda_params() {
-    // C-16: `fn(n: Int) -> Float: k := n * 2; return k.to_float() + 0.5`
-    let params = vec!["__closure".to_string(), "n".to_string()];
-    let kinds = vec![String::new(), String::new()];
-    let body = vec![
-        "load 1 n",
-        "iconst 2 2",
-        "mulc 3 1 2",
-        "store k 3",
-        "load 4 k",
-        "call 5 int_to_float float 1 4",
-        "fconst 6 0.5",
-        "addc 7 5 6",
-        "ret 7",
-    ];
-    let floats = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(!floats.contains("__closure"));
-    assert!(!floats.contains("n"));
-    assert!(!floats.contains("k"));
-
-    // A genuinely Float unannotated param paired with a float op IS inferred.
-    let float_params = vec!["__closure".to_string(), "x".to_string(), "n".to_string()];
-    let float_kinds = vec![String::new(), String::new(), String::new()];
-    let mixed_body = vec![
-        "load 1 x",
-        "fconst 2 1.0",
-        "addc 3 1 2",
-        "store y 3",
-        "load 4 n",
-        "iconst 5 2",
-        "mulc 6 4 5",
-        "store k 6",
-        "ret 3",
-    ];
-    let mixed_floats = scan_float_vars(
-        &float_params,
-        &float_kinds,
-        &tokenize(&mixed_body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(mixed_floats.contains("x"));
-    assert!(mixed_floats.contains("y"));
-    assert!(!mixed_floats.contains("n"));
-    assert!(!mixed_floats.contains("k"));
-}
-
-#[test]
 fn fuse_int_parts_respects_shadowed_int_to_string() {
     let lines: Vec<&str> = INT_CONCAT
         .lines()
@@ -1285,8 +1206,6 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
@@ -1294,7 +1213,6 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         struct_names: &empty_structs,
         global_data: &globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1303,9 +1221,8 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         sanitize: hooks,
         quarantine: false,
         fast_paths: hooks.is_none(),
-        bits_aliases: &empty_bits,
     };
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("compile");
     let sanitized = func.display().to_string();
     assert!(
@@ -1461,8 +1378,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1470,7 +1385,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1479,7 +1393,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "closure_ref 1 f_body",
@@ -1493,7 +1406,7 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         "add 7 5 6",
         "ret 7",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("closure reassignment IR must compile");
     let clif = func.display().to_string();
     assert_eq!(clif.matches("call_indirect").count(), 2, "{clif}");
@@ -1524,8 +1437,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1533,7 +1444,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1542,7 +1452,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "closure_stack 1 f_body",
@@ -1552,7 +1461,7 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         "callc 4 3 int 1 2",
         "ret 4",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("single-def closure IR must compile");
     let clif = func.display().to_string();
     assert!(
@@ -1579,8 +1488,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let sentinel_id = codegen
         .module
         .declare_data(
@@ -1597,7 +1504,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: Some(sentinel_id),
@@ -1606,7 +1512,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "load 1 data",
@@ -1616,14 +1521,12 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         "ret 4",
     ];
     let params = vec!["data".to_string(), "off".to_string(), "count".to_string()];
-    let param_kinds = vec!["word".to_string(), "word".to_string(), "word".to_string()];
     let func = compile_ir_function(
         &mut codegen,
         &mctx,
         "std_bytes_read_word",
         "int",
         &params,
-        &param_kinds,
         &lines,
     )
     .expect("bytes_read_word wrapper must compile");
@@ -1665,22 +1568,9 @@ endfunc
     assert!(funcs.contains_key("main"));
 
     // `loc` lines whose line number matches a register ID must not inhibit
-    // bits-wrapper detection, string fusion, or optional shell unpacking.
+    // string fusion or optional shell unpacking.
     let no_funcs = HashMap::new();
     let no_globals = HashMap::new();
-    let params = vec!["a".to_string(), "b".to_string()];
-    let bits_body = vec![
-        "loc 1",
-        "load 1 a",
-        "loc 2",
-        "load 2 b",
-        "call 3 bit_and int 2 1 2",
-        "ret 3",
-    ];
-    assert_eq!(
-        super::passes::scans::detect_bits_wrapper(&params, &bits_body, &no_funcs, &no_globals),
-        Some("band")
-    );
 
     let concat_body = vec![
         "loc 3",
@@ -1859,8 +1749,6 @@ endfunc
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1868,7 +1756,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1877,26 +1764,22 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let cctx = super::passes::closure_opt::build_closure_opt_ctx(
         &funcs,
         &declared_funcs,
         &empty_globals,
         &empty_structs,
-        &empty_str_globals,
     );
     let bench = funcs.iter().find(|f| f.name == "bench_closures").unwrap();
     let opt = super::passes::closure_opt::optimize_closures(
         &bench.body,
         bench.name,
         &bench.params,
-        &bench.param_kinds,
         &cctx,
         &declared_funcs,
         &empty_globals,
         &empty_structs,
-        &empty_str_globals,
     )
     .expect("opt");
     let opt_refs: Vec<&str> = opt.iter().map(String::as_str).collect();
@@ -1906,7 +1789,6 @@ endfunc
         bench.name,
         bench.retkind,
         &bench.params,
-        &bench.param_kinds,
         &opt_refs,
     )
     .expect("compile bench");
@@ -1947,7 +1829,6 @@ endfunc
             lf.name,
             lf.retkind,
             &lf.params,
-            &lf.param_kinds,
             &lf.body,
         )
         .expect("compile lambda");
@@ -1974,113 +1855,6 @@ endfunc
     assert!(
         !clif.contains("store"),
         "expected all closure header/env stores eliminated:\n{clif}"
-    );
-}
-
-#[test]
-fn store_of_unknown_reg_in_branch_preserves_float_and_string_var_kinds() {
-    // CG-C4: storing an `unknown`-kind register (e.g., prologue `0` or untyped
-    // call) into a float or string variable in one branch must not cause later
-    // text-order loads/compares to lower as integer operations.
-    let mut codegen = crate::create_codegen().expect("codegen");
-    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
-        .expect("declare runtime functions");
-    let mut ext_sig = codegen.module.make_signature();
-    ext_sig.returns.push(AbiParam::new(types::I64));
-    let ext_id = codegen
-        .module
-        .declare_function("ext_unknown", Linkage::Local, &ext_sig)
-        .expect("declare ext_unknown");
-    let mut declared_funcs = HashMap::new();
-    declared_funcs.insert("ext_unknown".to_string(), ext_id);
-    let empty_lits = HashMap::new();
-    let empty_structs = HashSet::new();
-    let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
-    let mctx = ModuleCtx {
-        runtime_funcs: &runtime_funcs,
-        declared_funcs: &declared_funcs,
-        string_lits: &empty_lits,
-        struct_names: &empty_structs,
-        global_data: &empty_globals,
-        str_globals: &[],
-        string_global_names: &empty_str_globals,
-        preempt_flag: None,
-        runtime_switches: None,
-        invalid_sentinel: None,
-        overflow_traps_data: None,
-        symtab_desc_data: None,
-        sanitize: None,
-        quarantine: false,
-        fast_paths: true,
-        bits_aliases: &empty_bits,
-    };
-    let float_lines = vec![
-        "load 1 x",
-        "store v 1",
-        "load 2 flag",
-        "brif 2 Lbranch Lafter",
-        "label Lbranch",
-        "call 3 ext_unknown unknown 0",
-        "store v 3",
-        "jmp Lafter",
-        "label Lafter",
-        "load 4 v",
-        "fconst 5 1.5",
-        "lt 6 4 5",
-        "ret 6",
-    ];
-    let float_params = vec!["flag".to_string(), "x".to_string()];
-    let float_kinds = vec!["word".to_string(), "float".to_string()];
-    let float_func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "test_float_branch",
-        "int",
-        &float_params,
-        &float_kinds,
-        &float_lines,
-    )
-    .expect("float branch IR must compile");
-    let float_clif = float_func.display().to_string();
-    assert!(
-        float_clif.contains("fcmp lt"),
-        "expected float comparison `fcmp lt` to survive unknown-kind branch store:\n{float_clif}"
-    );
-
-    let str_lines = vec![
-        "load 1 s",
-        "store t 1",
-        "load 2 flag",
-        "brif 2 Lbranch2 Lafter2",
-        "label Lbranch2",
-        "call 3 ext_unknown unknown 0",
-        "store t 3",
-        "jmp Lafter2",
-        "label Lafter2",
-        "load 4 t",
-        "load 5 t",
-        "lt 6 4 5",
-        "ret 6",
-    ];
-    let str_params = vec!["flag".to_string(), "s".to_string()];
-    let str_kinds = vec!["word".to_string(), "string".to_string()];
-    let str_func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "test_string_branch",
-        "int",
-        &str_params,
-        &str_kinds,
-        &str_lines,
-    )
-    .expect("string branch IR must compile");
-    let str_clif = str_func.display().to_string();
-    let lt_id = runtime_funcs["pith_cstring_lt"].as_u32();
-    assert!(
-        str_clif.contains(&format!("u0:{lt_id}")),
-        "expected string comparison call `pith_cstring_lt` to survive unknown-kind branch store:\n{str_clif}"
     );
 }
 
@@ -2140,63 +1914,8 @@ fn scan_known_closures_ignores_branch_only_local_closure_store() {
 }
 
 #[test]
-fn scan_float_vars_respects_shadowing_of_short_runtime_names() {
-    // CG-C1: short runtime float names (`pow`, `to_int`, `round`, `sqrt`) shadowed
-    // by declared functions, globals, structs, locals, or params must NOT trigger
-    // `runtime_returns_float` or `runtime_param_is_float`.
-    let params = vec!["__closure".to_string(), "a".to_string(), "b".to_string()];
-    let kinds = vec![String::new(), String::new(), String::new()];
-    let body = vec![
-        "load 1 a",
-        "load 2 b",
-        "call 3 pow int 2 1 2",
-        "store r_pow 3",
-        "call 4 to_int int 1 1",
-        "store r_ti 4",
-        "call 5 sqrt int 1 2",
-        "store r_sq 5",
-        "call 6 round int 1 1",
-        "store r_rd 6",
-        "ret 3",
-    ];
-    let mut declared = HashMap::new();
-    declared.insert("pow".to_string(), FuncId::from_u32(1));
-    let mut globals = HashMap::new();
-    globals.insert("to_int".to_string(), DataId::from_u32(1));
-    let mut structs = HashSet::new();
-    structs.insert("sqrt".to_string());
-    let mut local_body = body.clone();
-    local_body.insert(0, "iconst 9 0");
-    local_body.insert(1, "store round 9");
-    let floats = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&local_body),
-        &declared,
-        &globals,
-        &structs,
-    );
-    assert!(
-        floats.is_empty(),
-        "shadowed runtime float names must not infer float vars: {floats:?}"
-    );
-
-    // Unshadowed `pow` and `to_int` still infer both return and unannotated params.
-    let unshadowed = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(unshadowed.contains("a"));
-    assert!(unshadowed.contains("b"));
-    assert!(unshadowed.contains("r_pow"));
-    assert!(unshadowed.contains("r_sq"));
-    assert!(unshadowed.contains("r_rd"));
-
-    // End-to-end: calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd.
+fn shadowed_short_runtime_name_compiles_with_integer_add() {
+    // Calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd.
     let ir = "\
 func pow 2 int
 param x word
@@ -2232,8 +1951,6 @@ endfunc
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &declared_funcs,
@@ -2241,7 +1958,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -2250,7 +1966,6 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: false,
-        bits_aliases: &empty_bits,
     };
     let main_lines = vec![
         "iconst 1 3",
@@ -2262,7 +1977,7 @@ endfunc
         "add 6 4 5",
         "ret 6",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &main_lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &main_lines)
         .expect("shadowed pow must compile");
     let clif = func.display().to_string();
     assert!(!clif.contains("fadd"), "shadowed pow must not promote to fadd:\n{clif}");
@@ -2271,10 +1986,7 @@ endfunc
 }
 
 #[test]
-fn ir_functions_parses_param_kind_from_third_token_only() {
-    // CG-C2: `param float` (no 3rd token) must NOT be parsed as kind `"float"`,
-    // `param s string` MUST be parsed as `"string"`, and trailing 4th tokens
-    // must not hijack the kind.
+fn ir_functions_parses_param_names_and_ignores_optional_kind() {
     let ir = "\
 func f 6 int
 param float
@@ -2292,22 +2004,6 @@ endfunc
     assert_eq!(
         funcs[0].params,
         vec!["float", "word", "string", "s", "x", "y"]
-    );
-    assert_eq!(funcs[0].param_kinds, vec!["", "", "", "string", "float", ""]);
-
-    // A `string`-annotated param must not be treated as an unannotated param in `scan_float_vars`.
-    let body = vec!["load 1 s", "fconst 2 1.0", "fadd 3 1 2", "ret 3"];
-    let floats = scan_float_vars(
-        &["s".to_string()],
-        &["string".to_string()],
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        !floats.contains("s"),
-        "string-annotated param must not be inferred as float"
     );
 }
 
@@ -2367,115 +2063,6 @@ fn fuse_concat_chains_refuses_fusion_when_part_register_redefined() {
 }
 
 #[test]
-fn scan_float_and_string_vars_iterate_to_fixed_point_kill_redefs_and_seed_float_param() {
-    // CG-C6:
-    // 1. Reverse-order 5-hop chain requires >3 fixed-point rounds for both float and string scans.
-    let float_chain = vec![
-        "label L0",
-        "load 5 v4",
-        "store v5 5",
-        "load 4 v3",
-        "store v4 4",
-        "load 3 v2",
-        "store v3 3",
-        "load 2 v1",
-        "store v2 2",
-        "fconst 1 1.5",
-        "store v1 1",
-        "jmp L0",
-    ];
-    let fvars = scan_float_vars(
-        &[],
-        &[],
-        &tokenize(&float_chain),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    for v in ["v1", "v2", "v3", "v4", "v5"] {
-        assert!(fvars.contains(v), "expected {v} in float_vars: {fvars:?}");
-    }
-
-    let str_chain = vec![
-        "label L0",
-        "load 5 s4",
-        "store s5 5",
-        "load 4 s3",
-        "store s4 4",
-        "load 3 s2",
-        "store s3 3",
-        "load 2 s1",
-        "store s2 2",
-        "strref 1 m0s0",
-        "store s1 1",
-        "jmp L0",
-    ];
-    let svars = scan_string_vars(&[], &[], &tokenize(&str_chain), &HashSet::new());
-    for v in ["s1", "s2", "s3", "s4", "s5"] {
-        assert!(svars.contains(v), "expected {v} in string_vars: {svars:?}");
-    }
-
-    // 2. Redefined register must be cleared on non-float / non-string defs.
-    let float_redef = vec![
-        "fconst 1 1.5",
-        "store keep_f 1",
-        "iconst 1 42",
-        "store int_v 1",
-        "load 2 unann",
-        "iconst 2 7",
-        "fconst 3 2.0",
-        "fadd 4 2 3",
-        "ret 4",
-    ];
-    let fvars_redef = scan_float_vars(
-        &["unann".to_string()],
-        &[String::new()],
-        &tokenize(&float_redef),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(fvars_redef.contains("keep_f"));
-    assert!(
-        !fvars_redef.contains("int_v"),
-        "redefined reg 1 must not poison int_v: {fvars_redef:?}"
-    );
-    assert!(
-        !fvars_redef.contains("unann"),
-        "redefined reg 2 must not poison unannotated param unann: {fvars_redef:?}"
-    );
-
-    let str_redef = vec![
-        "strref 1 m0s0",
-        "store keep_s 1",
-        "iconst 1 99",
-        "store int_v 1",
-        "ret 1",
-    ];
-    let svars_redef = scan_string_vars(&[], &[], &tokenize(&str_redef), &HashSet::new());
-    assert!(svars_redef.contains("keep_s"));
-    assert!(
-        !svars_redef.contains("int_v"),
-        "redefined reg 1 must not poison int_v in scan_string_vars: {svars_redef:?}"
-    );
-
-    // 3. `float` param implicit register 0 used directly without `load` must propagate.
-    let implicit_float = vec!["iconst 1 0", "add 2 0 1", "store out_f 2", "ret 2"];
-    let fvars_imp = scan_float_vars(
-        &["x".to_string()],
-        &["float".to_string()],
-        &tokenize(&implicit_float),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        fvars_imp.contains("out_f"),
-        "implicit float param reg 0 must propagate to out_f: {fvars_imp:?}"
-    );
-}
-
-#[test]
 fn virtual_opt_validates_arity_defines_elided_release_dst_and_checks_nargs_overflow() {
     // CG-H1:
     // 1. Wrong arity on virtualized pair getter returns CompileError instead of panicking.
@@ -2496,7 +2083,7 @@ endfunc
     );
 
     // 2. Elided pith_struct_release on virtualized optional must define its dst reg (0)
-    //    and clear stale float kind so subsequent reads lower cleanly as integer.
+    //    so subsequent reads compile cleanly.
     let elided_rel_dst = "\
 func main 1 int
 param xs word
@@ -2517,8 +2104,6 @@ endfunc
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
@@ -2526,7 +2111,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -2535,7 +2119,6 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines: Vec<&str> = elided_rel_dst
         .lines()
@@ -2548,14 +2131,13 @@ endfunc
         "main",
         "int",
         &["xs".to_string()],
-        &["word".to_string()],
         &lines,
     )
-    .expect("elided pith_struct_release dst must be defined and cleared");
+    .expect("elided pith_struct_release dst must be defined");
     let clif = func.display().to_string();
     assert!(
         !clif.contains("fadd"),
-        "elided pith_struct_release must clear stale float kind on dst reg:\n{clif}"
+        "explicit integer add must lower as iadd:\n{clif}"
     );
 
     // 3. Shadowed pith_struct_release must NOT be elided on a virtualized optional.
@@ -2574,25 +2156,9 @@ endfunc
     compile_with_runtime_for_ir(shadowed_rel)
         .expect("shadowed pith_struct_release must compile without elision");
 
-    // 4. `nargs = usize::MAX` must not overflow in `is_unpackable_opt_def` or `scan_float_vars`.
+    // 4. `nargs = usize::MAX` must not overflow in `is_unpackable_opt_def`.
     let huge_parts = vec!["call", "1", "pith_list_first_opt", "tuple", "18446744073709551615"];
     assert!(!is_unpackable_opt_def(&huge_parts));
-    let huge_float_call = vec![vec![
-        "call",
-        "1",
-        "pow",
-        "int",
-        "18446744073709551615",
-        "0",
-    ]];
-    let _ = scan_float_vars(
-        &["x".to_string()],
-        &[String::new()],
-        &huge_float_call,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
 }
 
 #[test]
@@ -2608,8 +2174,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
@@ -2617,7 +2181,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: Some(switches),
         invalid_sentinel: None,
@@ -2626,7 +2189,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let body = vec![
         "load 1 p",
@@ -2640,7 +2202,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         "retain_test",
         "int",
         &["p".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("struct retain fast path must compile");
@@ -2714,12 +2275,9 @@ endfunc
     let mut globals = HashMap::new();
     globals.insert("x".to_string(), gx);
     globals.insert("s".to_string(), gs);
-    let mut str_global_names = HashSet::new();
-    str_global_names.insert("s".to_string());
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
@@ -2727,7 +2285,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &globals,
         str_globals: &[],
-        string_global_names: &str_global_names,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -2736,7 +2293,6 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: false,
-        bits_aliases: &empty_bits,
     };
     let shadowed_body = vec![
         "load 1 x",
@@ -2754,7 +2310,6 @@ endfunc
         "uses_params",
         "int",
         &["x".to_string(), "s".to_string()],
-        &["word".to_string(), "word".to_string()],
         &shadowed_body,
     )
     .expect("param-shadowed global must compile");
@@ -2775,7 +2330,6 @@ endfunc
         "uses_global",
         "int",
         &[],
-        &[],
         &unshadowed_body,
     )
     .expect("unshadowed global load/store must compile");
@@ -2793,8 +2347,6 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let invalid_sentinel = Some(
         codegen
             .module
@@ -2813,7 +2365,6 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel,
@@ -2822,17 +2373,14 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let param_names: Vec<String> = params.iter().map(|s| s.to_string()).collect();
-    let param_kinds: Vec<String> = vec!["word".to_string(); params.len()];
     compile_ir_function(
         &mut codegen,
         &mctx,
         "test_fn",
         "int",
         &param_names,
-        &param_kinds,
         body,
     )
     .expect("compile_test_fn")
@@ -2933,7 +2481,7 @@ fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
         "load 1 x",
         "call 2 pith_int_to_float float 1 1",
         "fconst 3 1.5",
-        "add 4 2 3",
+        "fadd 4 2 3",
         "call 5 pith_float_to_int int 1 4",
         "ret 5",
     ];
@@ -2944,7 +2492,7 @@ fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
     );
     assert!(
         clif.contains("fadd"),
-        "result of inlined pith_int_to_float must be tracked as float:\n{clif}"
+        "explicit fadd must lower to CLIF fadd:\n{clif}"
     );
     assert!(
         clif.contains("fcvt_to_sint") && clif.contains("fcmp ge") && clif.contains("fcmp lt"),
@@ -3061,8 +2609,6 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     let empty_lits = HashMap::new();
     let empty_structs: HashSet<String> = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -3070,7 +2616,6 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel,
@@ -3079,13 +2624,11 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
 
     let build_one = |codegen: &mut crate::CodeGen, name: &str, params: &[&str], body: &[&str]| {
         let pnames: Vec<String> = params.iter().map(|s| s.to_string()).collect();
-        let pkinds = vec!["word".to_string(); params.len()];
-        let func = compile_ir_function(codegen, &mctx, name, "int", &pnames, &pkinds, body)
+        let func = compile_ir_function(codegen, &mctx, name, "int", &pnames, body)
             .expect("compile helper");
         BuiltFunc {
             func_id: declared_funcs[name],

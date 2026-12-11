@@ -20,7 +20,7 @@ use super::ir::{
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
 use super::passes::scans::{
-    detect_bits_wrapper, detect_byte_buffer_bytes_wrapper, detect_byte_buffer_string_wrapper,
+    detect_byte_buffer_bytes_wrapper, detect_byte_buffer_string_wrapper,
     detect_byte_buffer_write_string_wrapper, detect_bytes_slice_wrapper,
     detect_tcp_write_all_bytes_wrapper,
 };
@@ -123,7 +123,6 @@ pub fn compile_from_ir_with_options(
     let mut struct_names: HashSet<String> = HashSet::new();
     let mut global_data: HashMap<String, DataId> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
-    let mut string_global_names: HashSet<String> = HashSet::new();
 
     // green preemption safe-points are emitted by default. `PITH_GREEN_PREEMPT=0`
     // is the opt-out for a build that will never run green.
@@ -273,8 +272,7 @@ pub fn compile_from_ir_with_options(
                         if let Some(ref mut s_used) = live_strings {
                             s_used.insert(str_id.to_string());
                         }
-                        str_globals.push((gname.clone(), str_id.to_string()));
-                        string_global_names.insert(gname);
+                        str_globals.push((gname, str_id.to_string()));
                     }
                 }
             }
@@ -353,30 +351,19 @@ pub fn compile_from_ir_with_options(
         }
     }
 
-    // Pass 1.5: find bit-wrapper functions (std.bits and anything shaped like
-    // it) whose calls can lower to a single native instruction. This must see
-    // every function before any body compiles, since callers usually precede
-    // the wrappers in the stream.
-    let mut bits_aliases: HashMap<String, &'static str> = HashMap::new();
+    // Pass 1.5: detect stdlib wrappers for pre-lowering fusion.
     let mut buf_string_aliases: HashMap<String, i32> = HashMap::new();
     let mut buf_bytes_aliases: HashMap<String, i32> = HashMap::new();
     let mut buf_write_str_aliases: HashMap<String, i32> = HashMap::new();
     let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
     let mut tcp_write_all_aliases: HashSet<String> = HashSet::new();
-    let mut seen_bits_names: HashSet<&str> = HashSet::new();
+    let mut seen_wrapper_names: HashSet<&str> = HashSet::new();
     for function in &functions {
         // Match Pass 2's first-definition-wins rule if duplicate function names appear.
-        if !seen_bits_names.insert(function.name) {
+        if !seen_wrapper_names.insert(function.name) {
             continue;
         }
-        if let Some(op) = detect_bits_wrapper(
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            bits_aliases.insert(function.name.to_string(), op);
-        } else if let Some(offset) = detect_byte_buffer_string_wrapper(
+        if let Some(offset) = detect_byte_buffer_string_wrapper(
             &function.params,
             &function.body,
             &declared_funcs,
@@ -415,13 +402,7 @@ pub fn compile_from_ir_with_options(
         }
     }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
-        build_closure_opt_ctx(
-            &functions,
-            &declared_funcs,
-            &global_data,
-            &struct_names,
-            &string_global_names,
-        )
+        build_closure_opt_ctx(&functions, &declared_funcs, &global_data, &struct_names)
     } else {
         ClosureOptCtx::empty()
     };
@@ -433,7 +414,6 @@ pub fn compile_from_ir_with_options(
         struct_names: &struct_names,
         global_data: &global_data,
         str_globals: &str_globals,
-        string_global_names: &string_global_names,
         preempt_flag,
         runtime_switches,
         invalid_sentinel,
@@ -442,7 +422,6 @@ pub fn compile_from_ir_with_options(
         sanitize,
         quarantine,
         fast_paths,
-        bits_aliases: &bits_aliases,
     };
 
     let (live_files, ir_to_dense_file) =
@@ -469,7 +448,6 @@ pub fn compile_from_ir_with_options(
             }
         }
         let param_names = &function.params;
-        let param_kinds = &function.param_kinds;
         let filtered_body: Option<Vec<&str>> = match &live {
             Some(live_set) if function.name.contains(CC_REGISTER_TRACERS) => {
                 Some(filter_tracer_reg_body(&function.body, live_set))
@@ -484,12 +462,10 @@ pub fn compile_from_ir_with_options(
             initial_body,
             function.name,
             param_names,
-            &function.param_kinds,
             &closure_opt_ctx,
             &declared_funcs,
             &global_data,
             &struct_names,
-            &string_global_names,
         );
         apply_text_pass(&mut owned_body, initial_body, |lines| {
             fuse_concat_chains(lines, param_names, &declared_funcs, &global_data)
@@ -548,7 +524,6 @@ pub fn compile_from_ir_with_options(
             function.name,
             function.retkind,
             param_names,
-            param_kinds,
             final_body,
             dense_file_id,
             def_line,

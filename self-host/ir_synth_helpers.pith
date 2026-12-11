@@ -16,7 +16,7 @@ from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_n
 from ir_state import ir_active_generic_concrete_types, ir_active_generic_params, ir_closure_return_kinds, ir_count_marks, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rc_locals, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types
 from ir_types import ir_alias_target_node, ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_resolve_type_hint, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node, ir_specialize_type_name
-from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
+from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
@@ -253,7 +253,7 @@ pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> In
     is_str_op := left_type == "string" or right_type == "string"
     is_bytes_op := left_type == "bytes" and right_type == "bytes"
     is_float_op := left_type == "float" or right_type == "float"
-    if is_float_op and ir_is_float_arithmetic(op):
+    if is_float_op and (ir_is_float_arithmetic(op) or ir_is_float_comparison(op)):
         ir_emit_float_binary(r, op, left_r, right_r)
         return r
     if op == "add" and is_str_op:
@@ -475,6 +475,8 @@ pub fn ir_emit_test_assert_eq(node: Node, arg_regs: List[Int], want_equal: Bool)
             ir_emit_call2(cmp_r, "pith_list_eq_string", "bool", arg_regs[0], arg_regs[1])
         elif kind == "list":
             ir_emit_call2(cmp_r, "pith_list_eq_scalar", "bool", arg_regs[0], arg_regs[1])
+        elif kind == "float":
+            ir_emit_simple_binary(cmp_r, "feq", arg_regs[0], arg_regs[1])
         else:
             ir_emit_simple_binary(cmp_r, "eq", arg_regs[0], arg_regs[1])
     ok_l := ir_label()

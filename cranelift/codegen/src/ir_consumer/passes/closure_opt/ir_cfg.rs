@@ -99,7 +99,9 @@ pub(super) fn inst_reg_def_indices(parts: &[&str]) -> &'static [usize] {
         "rcall" => &[1, 2],
         "iconst" | "fconst" | "strref" | "funcref" | "closure_ref" | "closure_stack"
         | "tuple_stack" | "load" | "bnot" | "optflag" | "optval" | "field" | "band" | "bor"
-        | "bxor" | "shl" | "shr" | "and" | "or" | "fadd" | "fsub" | "fmul" | "fdiv" | "add"
+        | "bxor" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64" | "and" | "or"
+        | "fadd" | "fsub" | "fmul" | "fdiv" | "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte"
+        | "add"
         | "sub" | "mul" | "div" | "mod" | "addc" | "subc" | "mulc" | "uaddc" | "usubc"
         | "umulc" | "addnsw" | "udiv" | "urem" | "ult" | "ugt" | "ulte" | "ugte" | "eq" | "neq"
         | "lt" | "gt" | "lte" | "gte" | "concat" | "concatn" | "appendn" | "salloc" | "call"
@@ -128,10 +130,11 @@ pub(super) fn inst_reg_use_indices(parts: &[&str]) -> Option<RegUses> {
         "bnot" | "optflag" if parts.len() >= 3 => Some(RegUses::One(2)),
         "optval" if parts.len() == 5 => Some(RegUses::One(2)),
         "field" if parts.len() >= 4 => Some(RegUses::One(2)),
-        "band" | "bor" | "bxor" | "shl" | "shr" | "and" | "or" | "fadd" | "fsub" | "fmul"
-        | "fdiv" | "add" | "sub" | "mul" | "div" | "mod" | "addc" | "subc" | "mulc" | "uaddc"
-        | "usubc" | "umulc" | "addnsw" | "udiv" | "urem" | "ult" | "ugt" | "ulte" | "ugte"
-        | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "concat"
+        "band" | "bor" | "bxor" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64"
+        | "and" | "or" | "fadd" | "fsub" | "fmul" | "fdiv" | "feq" | "fneq" | "flt" | "fgt"
+        | "flte" | "fgte" | "add" | "sub" | "mul" | "div" | "mod" | "addc" | "subc" | "mulc"
+        | "uaddc" | "usubc" | "umulc" | "addnsw" | "udiv" | "urem" | "ult" | "ugt" | "ulte"
+        | "ugte" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "concat"
             if parts.len() >= 4 =>
         {
             Some(RegUses::Two(2, 3))

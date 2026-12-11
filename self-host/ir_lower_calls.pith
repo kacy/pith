@@ -11,7 +11,7 @@ from types import get_type_info, lookup_type_id
 from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_zero_reg
-from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_module_path, ir_boxed_enums, ir_current_global_symbol, ir_decode_last_args, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types
+from ir_state import IrDecodeHooks, IrEmitHooks, ir_active_generic_module_path, ir_boxed_enums, ir_current_global_symbol, ir_current_module_path, ir_decode_last_args, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_lookup_specialized_method, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_queue_generic_specialization, ir_resolve_generic_module_call_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call_text, ir_emit_callc_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_ok_field_typed, ir_emit_result_store_error_branch, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
@@ -26,11 +26,103 @@ from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_reg
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_test_assert, ir_emit_test_assert_eq, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_struct_positional_init, ir_emit_variant_construction, ir_static_struct_init_call
 
+fn ir_emit_bits_mask(val_r: Int, mask: String) -> Int:
+    m_r := ir_reg()
+    ir_emit("iconst {m_r} {mask}")
+    out_r := ir_reg()
+    ir_emit("band {out_r} {val_r} {m_r}")
+    return out_r
+
+fn ir_bits_binary_op_name(name: String, is_std_bits: Bool, is_raw_builtin: Bool) -> String:
+    if is_std_bits:
+        if name == "std_bits_band":
+            return "band"
+        if name == "std_bits_bor":
+            return "bor"
+        if name == "std_bits_xor":
+            return "bxor"
+        if name == "std_bits_shl":
+            return "shl"
+        if name == "std_bits_shr":
+            return "shr"
+        if name == "std_bits_rotl32":
+            return "rotl32"
+        if name == "std_bits_rotr32":
+            return "rotr32"
+        if name == "std_bits_rotl64":
+            return "rotl64"
+        if name == "std_bits_rotr64":
+            return "rotr64"
+    if is_raw_builtin:
+        if name == "bit_and":
+            return "band"
+        if name == "bit_or":
+            return "bor"
+        if name == "bit_xor":
+            return "bxor"
+        if name == "bit_shl":
+            return "shl"
+        if name == "bit_shr":
+            return "shr"
+        if name == "bit_rotl32":
+            return "rotl32"
+        if name == "bit_rotr32":
+            return "rotr32"
+        if name == "bit_rotl64":
+            return "rotl64"
+        if name == "bit_rotr64":
+            return "rotr64"
+    return ""
+
+# lower direct calls to `std.bits.*` helpers and raw `bit_*` builtins straight
+# to native IR bitwise/shift/rotate ops so callers pay zero wrapper overhead and
+# range analysis sees mask constants (`& 255`, `& 65535`, `& 0xffffffff`).
+fn ir_try_emit_bits_intrinsic(callee: ResolvedCallee, arg_regs: List[Int]) -> Int:
+    name := callee.name
+    is_std_bits := callee.imported or ir_current_module_path == "std.bits"
+    is_raw_builtin := not callee.imported and not ir_is_declared_callable(name)
+    if arg_regs.len() == 2:
+        op := ir_bits_binary_op_name(name, is_std_bits, is_raw_builtin)
+        if op.len() > 0:
+            out_r := ir_reg()
+            ir_emit("{op} {out_r} {arg_regs[0]} {arg_regs[1]}")
+            return out_r
+        if is_std_bits:
+            if name == "std_bits_add32":
+                sum_r := ir_reg()
+                ir_emit("add {sum_r} {arg_regs[0]} {arg_regs[1]}")
+                return ir_emit_bits_mask(sum_r, "4294967295")
+            if name == "std_bits_add64":
+                out_r := ir_reg()
+                ir_emit("add {out_r} {arg_regs[0]} {arg_regs[1]}")
+                return out_r
+    elif arg_regs.len() == 1:
+        if (is_std_bits and name == "std_bits_invert") or (is_raw_builtin and name == "bit_not"):
+            out_r := ir_reg()
+            ir_emit("bnot {out_r} {arg_regs[0]}")
+            return out_r
+        if is_std_bits:
+            if name == "std_bits_mask8":
+                return ir_emit_bits_mask(arg_regs[0], "255")
+            if name == "std_bits_mask16":
+                return ir_emit_bits_mask(arg_regs[0], "65535")
+            if name == "std_bits_mask32":
+                return ir_emit_bits_mask(arg_regs[0], "4294967295")
+            if name == "std_bits_mask64":
+                return arg_regs[0]
+    return -1
+
 # emit the call instruction (explicit closure callc, pair-ABI rcall,
 # devirtualized closure call, or plain call), attach any transferring
 # runtime-getter destructor, release owned arguments, unpin arguments,
 # and wrap a legacy single-register result.
 fn ir_finish_static_or_alias_call(idx: Int, node: Node, callee: ResolvedCallee, devirt_name: String, closure_slot_kind: String, closure_slot_name: String, arg_regs: List[Int], arg_pins: List[String], check_free_opt_dtor: Bool) -> Int:
+    if closure_slot_kind.len() == 0 and devirt_name.len() == 0:
+        bits_r := ir_try_emit_bits_intrinsic(callee, arg_regs)
+        if bits_r >= 0:
+            ir_release_owned_args(node, 1, arg_regs)
+            ir_unpin_args(arg_regs, arg_pins)
+            return bits_r
     mut r := ir_reg()
     uses_result_abi := closure_slot_kind.len() == 0 and ir_callee_uses_result_abi(callee, idx)
     ret_type := ir_call_retkind_for_name(idx, uses_result_abi, callee.name)

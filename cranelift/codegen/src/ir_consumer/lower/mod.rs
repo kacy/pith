@@ -1,26 +1,21 @@
 //! Function-level IR lowering into Cranelift IR via `ModuleCtx` and `FuncLowerer`.
 //!
 //! Each function body is tokenized once in [`compile_ir_function`], scanned by
-//! `scan_float_vars`, `create_label_blocks`, `scan_unpackable_opt_regs`, and
+//! `create_label_blocks`, `scan_unpackable_opt_regs`, `scan_known_closures`, and
 //! `nonneg_vars`, and then lowered linearly into Cranelift SSA blocks.
 
 mod calls;
 mod memory;
 
-use super::arith::{
-    emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of, plain_arith_op,
-};
+use super::arith::{emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of};
 use super::fast_paths::string_lit_addr;
-use super::instrumentation::{cached_func_ref, emit_preempt_safepoint, SanitizeHooks};
+use super::instrumentation::{emit_preempt_safepoint, SanitizeHooks};
 use super::ir::{
     get_label, get_reg, parse_i64_operand, parse_reg, push_return_types, result_abi_payload_type,
 };
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{nonneg_vars, var_ranges, IntRange};
-use super::passes::scans::{
-    bits_builtin_op, scan_float_vars, scan_known_closures, scan_string_vars,
-    scan_unpackable_opt_regs, RegKinds,
-};
+use super::passes::scans::{scan_known_closures, scan_unpackable_opt_regs};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
@@ -36,7 +31,6 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) struct_names: &'a HashSet<String>,
     pub(super) global_data: &'a HashMap<String, DataId>,
     pub(super) str_globals: &'a [(String, String)],
-    pub(super) string_global_names: &'a HashSet<String>,
     pub(super) preempt_flag: Option<DataId>,
     pub(super) runtime_switches: Option<DataId>,
     pub(super) invalid_sentinel: Option<DataId>,
@@ -45,7 +39,6 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) sanitize: Option<SanitizeHooks>,
     pub(super) quarantine: bool,
     pub(super) fast_paths: bool,
-    pub(super) bits_aliases: &'a HashMap<String, &'static str>,
 }
 
 /// Per-function lowering state.
@@ -63,9 +56,6 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) data_gv_cache: HashMap<DataId, GlobalValue>,
     pub(super) preempt_flag_gv: Option<GlobalValue>,
     pub(super) regs: HashMap<usize, Value>,
-    pub(super) kinds: RegKinds,
-    pub(super) string_vars: HashSet<String>,
-    pub(super) float_vars: HashSet<String>,
     pub(super) literal_values: HashSet<Value>,
     pub(super) named_vars: HashMap<String, Variable>,
     pub(super) defined_labels: HashSet<String>,
@@ -128,7 +118,6 @@ pub(super) fn compile_ir_function(
     func_name: &str,
     func_retkind: &str,
     param_names: &[String],
-    param_kinds: &[String],
     body_lines: &[&str],
 ) -> Result<Function, CompileError> {
     compile_ir_function_with_loc(
@@ -137,7 +126,6 @@ pub(super) fn compile_ir_function(
         func_name,
         func_retkind,
         param_names,
-        param_kinds,
         body_lines,
         0,
         0,
@@ -151,7 +139,6 @@ pub(super) fn compile_ir_function_with_loc(
     func_name: &str,
     func_retkind: &str,
     param_names: &[String],
-    param_kinds: &[String],
     body_lines: &[&str],
     func_file_id: u32,
     func_def_line: u32,
@@ -198,16 +185,12 @@ pub(super) fn compile_ir_function_with_loc(
         builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));
     }
 
-    let mut entry_kinds = RegKinds::default();
     for (i, name) in param_names.iter().enumerate() {
         if i < block_params.len() {
             let var = builder.declare_var(types::I64);
             builder.def_var(var, block_params[i]);
             named_vars.insert(name.clone(), var);
             regs.insert(i, block_params[i]);
-            if let Some(kind) = param_kinds.get(i).map(String::as_str) {
-                entry_kinds.set(i, kind);
-            }
         }
     }
 
@@ -227,15 +210,6 @@ pub(super) fn compile_ir_function_with_loc(
         }
     }
 
-    let float_vars = scan_float_vars(
-        param_names,
-        param_kinds,
-        &tokenized,
-        mctx.declared_funcs,
-        mctx.global_data,
-        mctx.struct_names,
-    );
-    let string_vars = scan_string_vars(param_names, param_kinds, &tokenized, mctx.string_global_names);
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
     let inline_opt_regs = if mctx.fast_paths {
         scan_unpackable_opt_regs(&tokenized)
@@ -258,7 +232,6 @@ pub(super) fn compile_ir_function_with_loc(
         &tokenized,
         param_names,
         &nonneg_names,
-        mctx.bits_aliases,
         |name| mctx.global_data.contains_key(name),
         |name| mctx.declared_funcs.contains_key(name),
     );
@@ -278,9 +251,6 @@ pub(super) fn compile_ir_function_with_loc(
         data_gv_cache,
         preempt_flag_gv: None,
         regs,
-        kinds: entry_kinds,
-        string_vars,
-        float_vars,
         literal_values: HashSet::new(),
         named_vars,
         defined_labels: HashSet::new(),
@@ -351,19 +321,20 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     .get(2)
                     .and_then(|v| v.parse::<i64>().ok())
                     .map_or(IntRange::ANY, IntRange::exact),
-                "load" => parts.get(2).map_or(IntRange::ANY, |name| {
-                    if !self.float_vars.contains(*name) && !self.string_vars.contains(*name) {
-                        local_ranges.get(*name).copied().unwrap_or(IntRange::ANY)
-                    } else {
-                        IntRange::ANY
-                    }
-                }),
+                "load" => parts
+                    .get(2)
+                    .and_then(|name| local_ranges.get(*name).copied())
+                    .unwrap_or(IntRange::ANY),
                 "band" if parts.len() >= 4 => operands_range.0.band(operands_range.1),
                 "bor" | "bxor" if parts.len() >= 4 => {
                     operands_range.0.bor_or_bxor(operands_range.1)
                 }
                 "shr" if parts.len() >= 4 => operands_range.0.ushr(operands_range.1),
                 "shl" if parts.len() >= 4 => operands_range.0.shl(operands_range.1),
+                "rotl32" | "rotr32" if parts.len() >= 4 => IntRange {
+                    lo: 0,
+                    hi: u32::MAX as i64,
+                },
                 "addc" | "addnsw" if parts.len() >= 4 => {
                     operands_range.0.add(operands_range.1, true)
                 }
@@ -380,33 +351,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     let shadowed = self.mctx.declared_funcs.contains_key(fname)
                         || self.named_vars.contains_key(fname)
                         || self.mctx.global_data.contains_key(fname);
-                    let alias_op = if parts.len() >= 7
-                        && parts[4] == "2"
-                        && !self.named_vars.contains_key(fname)
-                    {
-                        self.mctx
-                            .bits_aliases
-                            .get(fname)
-                            .copied()
-                            .or_else(|| if shadowed { None } else { bits_builtin_op(fname) })
-                    } else {
-                        None
-                    };
-                    if let Some(op) = alias_op {
-                        let a = self.range_of_token(parts[5]);
-                        let b = self.range_of_token(parts[6]);
-                        match op {
-                            "band" => a.band(b),
-                            "bor" | "bxor" => a.bor_or_bxor(b),
-                            "shr" => a.ushr(b),
-                            "shl" => a.shl(b),
-                            "rotl32" | "rotr32" => IntRange {
-                                lo: 0,
-                                hi: u32::MAX as i64,
-                            },
-                            _ => IntRange::ANY,
-                        }
-                    } else if !shadowed {
+                    if !shadowed {
                         IntRange::call_result(fname).unwrap_or(IntRange::ANY)
                     } else {
                         IntRange::ANY
@@ -448,10 +393,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
 
             if let Some((reg, before)) = dst_before {
                 if let Some(&v) = self.regs.get(&reg) {
-                    if Some(v) != before
-                        && !self.kinds.floats.contains(&reg)
-                        && !self.kinds.strings.contains(&reg)
-                    {
+                    if Some(v) != before {
                         self.value_ranges.insert(v, result_range);
                     }
                 }
@@ -473,7 +415,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let val = parse_i64_operand(parts[2], "integer constant", line, self.func_name)?;
                 let v = self.builder.ins().iconst(types::I64, val);
                 self.regs.insert(reg, v);
-                self.kinds.clear(reg);
             }
 
             "fconst" if parts.len() >= 3 => {
@@ -487,7 +428,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let fv = self.builder.ins().f64const(fval);
                 let v = self.builder.ins().bitcast(types::I64, MemFlags::new(), fv);
                 self.regs.insert(reg, v);
-                self.kinds.set(reg, "float");
             }
 
             "strref" if parts.len() >= 3 => {
@@ -505,29 +445,16 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 } else {
                     self.regs.insert(reg, self.builder.ins().iconst(types::I64, 0));
                 }
-                self.kinds.set(reg, "string");
             }
 
-            "band" | "bor" | "bxor" | "shl" | "shr" if parts.len() >= 4 => {
+            "band" | "bor" | "bxor" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64"
+                if parts.len() >= 4 =>
+            {
                 let reg = parse_reg(parts[1], line, self.func_name)?;
                 let a = get_reg(&self.regs, parts[2])?;
                 let b = get_reg(&self.regs, parts[3])?;
-                let v = match parts[0] {
-                    "band" => self.builder.ins().band(a, b),
-                    "bor" => self.builder.ins().bor(a, b),
-                    "bxor" => self.builder.ins().bxor(a, b),
-                    "shl" | "shr" => {
-                        emit_bits_op(&mut self.builder, parts[0], a, b, operands_range.1)
-                    }
-                    _ => {
-                        return Err(CompileError::ModuleError(format!(
-                            "IR consumer: unsupported bitwise instruction in {}: {}",
-                            self.func_name, line
-                        )))
-                    }
-                };
+                let v = emit_bits_op(&mut self.builder, parts[0], a, b, operands_range.1);
                 self.regs.insert(reg, v);
-                self.kinds.clear(reg);
             }
 
             "bnot" if parts.len() >= 3 => {
@@ -535,7 +462,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let a = get_reg(&self.regs, parts[2])?;
                 let v = self.builder.ins().bnot(a);
                 self.regs.insert(reg, v);
-                self.kinds.clear(reg);
             }
 
             "and" | "or" if parts.len() >= 4 => {
@@ -553,7 +479,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     }
                 };
                 self.regs.insert(reg, v);
-                self.kinds.clear(reg);
             }
 
             "fadd" | "fsub" | "fmul" | "fdiv" if parts.len() >= 4 => {
@@ -576,7 +501,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 };
                 let v = self.builder.ins().bitcast(types::I64, MemFlags::new(), fv);
                 self.regs.insert(reg, v);
-                self.kinds.set(reg, "float");
             }
 
             "add" | "sub" | "mul" | "div" | "mod" | "addc" | "subc" | "mulc" | "uaddc"
@@ -602,7 +526,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     false,
                 )?;
                 self.regs.insert(reg, v);
-                self.kinds.clear(reg);
             }
 
             "ult" | "ugt" | "ulte" | "ugte" if parts.len() >= 4 => {
@@ -618,7 +541,10 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let cmp = self.builder.ins().icmp(cc, a, b);
                 let ext = self.builder.ins().uextend(types::I64, cmp);
                 self.regs.insert(reg, ext);
-                self.kinds.clear(reg);
+            }
+
+            "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" if parts.len() >= 4 => {
+                self.lower_fcmp(line, parts)?;
             }
 
             "eq" | "neq" | "lt" | "gt" | "lte" | "gte" if parts.len() >= 4 => {
@@ -771,71 +697,59 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let a = get_reg(&self.regs, parts[2])?;
         let b = get_reg(&self.regs, parts[3])?;
-        let checked = parts[0];
-        let op = plain_arith_op(checked);
-        // Legacy untyped IR fallback: `add` on strings -> concat, `add..div` on floats -> float op.
-        if op == "add" && self.kinds.is_string(parts[2]) && self.kinds.is_string(parts[3]) {
-            let joined = if self.mctx.runtime_funcs.contains_key("pith_concat_cstr") {
-                self.emit_concat_cstr(a, b)
-            } else {
-                self.builder.ins().iadd(a, b)
-            };
-            self.regs.insert(reg, joined);
-            self.kinds.set(reg, "string");
-        } else if matches!(op, "add" | "sub" | "mul" | "div")
-            && (self.kinds.is_float(parts[2]) || self.kinds.is_float(parts[3]))
-        {
-            let fa = self.builder.ins().bitcast(types::F64, MemFlags::new(), a);
-            let fb = self.builder.ins().bitcast(types::F64, MemFlags::new(), b);
-            let fv = match op {
-                "add" => self.builder.ins().fadd(fa, fb),
-                "sub" => self.builder.ins().fsub(fa, fb),
-                "mul" => self.builder.ins().fmul(fa, fb),
-                "div" => self.builder.ins().fdiv(fa, fb),
-                _ => {
-                    return Err(CompileError::ModuleError(format!(
-                        "IR consumer: unsupported float-promoted instruction in {}: {}",
-                        self.func_name, line
-                    )))
-                }
-            };
-            let v = self.builder.ins().bitcast(types::I64, MemFlags::new(), fv);
-            self.regs.insert(reg, v);
-            self.kinds.set(reg, "float");
-        } else {
-            let v = match parts[0] {
-                "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => emit_checked_int_arith(
-                    &mut self.builder,
-                    checked,
-                    a,
-                    b,
-                    operands_range.0,
-                    operands_range.1,
-                )?,
-                "add" | "addnsw" => self.builder.ins().iadd(a, b),
-                "sub" => self.builder.ins().isub(a, b),
-                "mul" => self.builder.ins().imul(a, b),
-                "div" | "mod" => emit_checked_int_div_or_mod(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    self.mctx.runtime_funcs,
-                    parts[0],
-                    a,
-                    b,
-                    operands_range.0.is_nonneg(),
-                    operands_range.1.is_nonneg(),
-                )?,
-                _ => {
-                    return Err(CompileError::ModuleError(format!(
-                        "IR consumer: unsupported arithmetic instruction in {}: {}",
-                        self.func_name, line
-                    )))
-                }
-            };
-            self.regs.insert(reg, v);
-            self.kinds.clear(reg);
-        }
+        let v = match parts[0] {
+            "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => emit_checked_int_arith(
+                &mut self.builder,
+                parts[0],
+                a,
+                b,
+                operands_range.0,
+                operands_range.1,
+            )?,
+            "add" | "addnsw" => self.builder.ins().iadd(a, b),
+            "sub" => self.builder.ins().isub(a, b),
+            "mul" => self.builder.ins().imul(a, b),
+            "div" | "mod" => emit_checked_int_div_or_mod(
+                self.codegen,
+                &mut self.builder,
+                &mut self.func_ref_cache,
+                self.mctx.runtime_funcs,
+                parts[0],
+                a,
+                b,
+                operands_range.0.is_nonneg(),
+                operands_range.1.is_nonneg(),
+            )?,
+            _ => {
+                return Err(CompileError::ModuleError(format!(
+                    "IR consumer: unsupported arithmetic instruction in {}: {}",
+                    self.func_name, line
+                )))
+            }
+        };
+        self.regs.insert(reg, v);
+        Ok(())
+    }
+
+    fn lower_fcmp(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
+        let reg = parse_reg(parts[1], line, self.func_name)?;
+        let a = get_reg(&self.regs, parts[2])?;
+        let b = get_reg(&self.regs, parts[3])?;
+        let fa = self.builder.ins().bitcast(types::F64, MemFlags::new(), a);
+        let fb = self.builder.ins().bitcast(types::F64, MemFlags::new(), b);
+        use cranelift::codegen::ir::condcodes::FloatCC;
+        let fcc = match parts[0] {
+            "feq" => FloatCC::Equal,
+            "fneq" => FloatCC::NotEqual,
+            "flt" => FloatCC::LessThan,
+            "fgt" => FloatCC::GreaterThan,
+            "flte" => FloatCC::LessThanOrEqual,
+            "fgte" => FloatCC::GreaterThanOrEqual,
+            _ => FloatCC::Equal,
+        };
+        let cmp = self.builder.ins().fcmp(fcc, fa, fb);
+        let v = self.builder.ins().uextend(types::I64, cmp);
+        self.regs.insert(reg, v);
         Ok(())
     }
 
@@ -843,62 +757,18 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let a = get_reg(&self.regs, parts[2])?;
         let b = get_reg(&self.regs, parts[3])?;
-        let is_str_cmp = matches!(parts[0], "lt" | "gt" | "lte" | "gte")
-            && (self.kinds.is_string(parts[2]) || self.kinds.is_string(parts[3]));
-        if is_str_cmp {
-            let cmp_name = match parts[0] {
-                "lt" => "pith_cstring_lt",
-                "gt" => "pith_cstring_gt",
-                "lte" => "pith_cstring_lte",
-                "gte" => "pith_cstring_gte",
-                _ => "pith_cstring_lt",
-            };
-            if let Some(&fid) = self.mctx.runtime_funcs.get(cmp_name) {
-                let fref = cached_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    fid,
-                );
-                let call = self.builder.ins().call(fref, &[a, b]);
-                self.regs
-                    .insert(reg, self.builder.func.dfg.first_result(call));
-            } else {
-                let cmp = self.builder.ins().icmp(IntCC::SignedLessThan, a, b);
-                let ext = self.builder.ins().uextend(types::I64, cmp);
-                self.regs.insert(reg, ext);
-            }
-        } else if self.kinds.is_float(parts[2]) || self.kinds.is_float(parts[3]) {
-            let fa = self.builder.ins().bitcast(types::F64, MemFlags::new(), a);
-            let fb = self.builder.ins().bitcast(types::F64, MemFlags::new(), b);
-            use cranelift::codegen::ir::condcodes::FloatCC;
-            let fcc = match parts[0] {
-                "eq" => FloatCC::Equal,
-                "neq" => FloatCC::NotEqual,
-                "lt" => FloatCC::LessThan,
-                "gt" => FloatCC::GreaterThan,
-                "lte" => FloatCC::LessThanOrEqual,
-                "gte" => FloatCC::GreaterThanOrEqual,
-                _ => FloatCC::Equal,
-            };
-            let cmp = self.builder.ins().fcmp(fcc, fa, fb);
-            let v = self.builder.ins().uextend(types::I64, cmp);
-            self.regs.insert(reg, v);
-        } else {
-            let cc = match parts[0] {
-                "eq" => IntCC::Equal,
-                "neq" => IntCC::NotEqual,
-                "lt" => IntCC::SignedLessThan,
-                "gt" => IntCC::SignedGreaterThan,
-                "lte" => IntCC::SignedLessThanOrEqual,
-                "gte" => IntCC::SignedGreaterThanOrEqual,
-                _ => IntCC::Equal,
-            };
-            let cmp = self.builder.ins().icmp(cc, a, b);
-            let v = self.builder.ins().uextend(types::I64, cmp);
-            self.regs.insert(reg, v);
-        }
-        self.kinds.clear(reg);
+        let cc = match parts[0] {
+            "eq" => IntCC::Equal,
+            "neq" => IntCC::NotEqual,
+            "lt" => IntCC::SignedLessThan,
+            "gt" => IntCC::SignedGreaterThan,
+            "lte" => IntCC::SignedLessThanOrEqual,
+            "gte" => IntCC::SignedGreaterThanOrEqual,
+            _ => IntCC::Equal,
+        };
+        let cmp = self.builder.ins().icmp(cc, a, b);
+        let v = self.builder.ins().uextend(types::I64, cmp);
+        self.regs.insert(reg, v);
         Ok(())
     }
 

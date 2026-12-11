@@ -24,9 +24,7 @@ use super::passes::scans::{
     detect_byte_buffer_write_string_wrapper, detect_bytes_slice_wrapper,
     detect_tcp_write_all_bytes_wrapper,
 };
-use super::passes::string_fusion::{
-    fuse_buffer_io, fuse_concat_chains, fuse_int_parts, fuse_map_key_lookups, fuse_self_appends,
-};
+use super::passes::string_fusion::{fuse_buffer_io, fuse_map_key_lookups};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
@@ -456,8 +454,6 @@ pub fn compile_from_ir_with_options(
         };
         let initial_body: &[&str] = filtered_body.as_deref().unwrap_or(&function.body);
 
-        // Pre-lowering fusion order MUST stay:
-        // optimize_closures -> fuse_concat_chains -> fuse_self_appends -> fuse_int_parts.
         let mut owned_body: Option<Vec<String>> = optimize_closures(
             initial_body,
             function.name,
@@ -467,15 +463,6 @@ pub fn compile_from_ir_with_options(
             &global_data,
             &struct_names,
         );
-        apply_text_pass(&mut owned_body, initial_body, |lines| {
-            fuse_concat_chains(lines, param_names, &declared_funcs, &global_data)
-        });
-        apply_text_pass(&mut owned_body, initial_body, |lines| {
-            fuse_self_appends(lines, &global_data)
-        });
-        apply_text_pass(&mut owned_body, initial_body, |lines| {
-            fuse_int_parts(lines, param_names, &declared_funcs, &global_data)
-        });
         apply_text_pass(&mut owned_body, initial_body, |lines| {
             fuse_map_key_lookups(
                 lines,

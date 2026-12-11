@@ -20,7 +20,7 @@ from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, 
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_alloc
 from ir_synth_helpers import ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_test_assert_fail_return, ir_try_emit_none_to_none_compare
-from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with
+from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_add_expr, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with, ir_try_emit_string_self_append
 from ir_lower_calls import ir_emit_method_call, ir_emit_static_call
 from ir_metadata_collect import ir_lookup_const_global
 
@@ -262,6 +262,11 @@ fn ir_emit_binary_expr(node: Node) -> Int:
             return fast_r
     if node.value == "and" or node.value == "or":
         return ir_emit_short_circuit_logic(node)
+    if node.value == "add" and node.children.len() >= 2:
+        lt := ir_infer_type(node.children[0])
+        rt := ir_infer_type(node.children[1])
+        if lt == "string" or rt == "string":
+            return ir_emit_string_add_expr(node, ir_lower_hooks())
     # Scope unchecked/exact arithmetic strictly to THIS outer binary instruction;
     # child subexpressions must always evaluate with normal checked arithmetic.
     saved_plain := ir_plain_int_arith
@@ -2003,6 +2008,11 @@ fn ir_emit_slot_assign(name: String, val_idx: Int, target_type: String, target_i
     if assign_kind.len() == 0:
         assign_kind = ir_rc_kind(ir_lookup_name_type(name))
     tracked := ir_rc_local_kind(name).len() > 0
+    if assign_kind == "string" and ir_rc_local_kind(name) == "string" and ir_rc_release_enabled("string"):
+        if not ir_assign_targets_global_slot(name) and not ir_name_is_threadlocal(name) and not ir_name_is_kinded(name) and ir_loop_var_slot(name).len() == 0:
+            if not c_argument_widens_to_optional(val_idx) and not c_argument_widens_to_result(val_idx):
+                if ir_try_emit_string_self_append(name, val_idx, update_var_regs, ir_lower_hooks()):
+                    return
     assign_target := ir_map_init_target(name, target_type)
     r := ir_emit_value_for_target_inner(val_idx, assign_target, target_inner)
     if assign_kind.len() > 0 and assign_target != "tuple" and ir_expr_is_borrowed(val_idx):

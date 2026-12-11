@@ -2,157 +2,19 @@ use super::dce::*;
 use super::fast_paths::*;
 use super::instrumentation::*;
 use super::ir::*;
-use super::lower::{compile_ir_function, create_label_blocks, ModuleCtx};
+use super::lower::{compile_ir_function, create_label_blocks, join_int_bits, ModuleCtx};
 use super::module::*;
 use super::passes::scans::*;
-use super::passes::string_fusion::*;
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_runtime::runtime_core::STRUCT_SHARED_MASK;
 use std::collections::{HashMap, HashSet};
-
 
 fn tokenize<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
     lines
         .iter()
         .map(|l| l.split_whitespace().collect())
         .collect()
-}
-
-fn fuse(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_concat_chains(&lines, &[], &HashMap::new(), &HashMap::new())
-}
-
-/// `chr(123) + q + "id" + q`, as the emitter lowers it.
-const CHAIN: &str = "
-    iconst 25 123
-    call 26 chr string 1 25
-    load 27 q
-    concat 28 26 27
-    call 29 pith_cstring_release void 1 26
-    strref 30 m0s1
-    concat 31 28 30
-    call 32 pith_cstring_release void 1 28
-    call 33 pith_cstring_release void 1 30
-    load 34 q
-    concat 35 31 34
-    call 36 pith_cstring_release void 1 31
-    store body 35
-";
-
-fn appends(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_self_appends(&lines, &HashMap::new())
-}
-
-/// `s = s + "ab"`, as the emitter lowers it.
-const SELF_APPEND: &str = "
-    load 14 s
-    load 15 s
-    strref 16 m0s0
-    concat 17 15 16
-    call 18 pith_cstring_release void 1 16
-    call 24 pith_cstring_release void 1 14
-    store s 17
-";
-
-#[test]
-fn a_self_append_takes_the_locals_count() {
-    let rewritten = appends(SELF_APPEND).expect("the append is rewritten");
-    assert!(rewritten.contains(&"appendn 17 1 15 16".to_string()));
-    assert!(!rewritten.iter().any(|l| l == "call 24 pith_cstring_release void 1 14"));
-    let fused = appends(&SELF_APPEND.replace("concat 17 15 16", "concatn 17 3 15 16 20"))
-        .expect("a fused chain is rewritten too");
-    assert!(fused.contains(&"appendn 17 2 15 16 20".to_string()));
-    // Assignment form loads the old value AFTER `concat`, right before releasing it.
-    let assign_form = "
-        load 58 current
-        load 59 c
-        concat 60 58 59
-        load 61 current
-        call 62 pith_cstring_release void 1 61
-        store current 60
-    ";
-    let assign_fused = appends(assign_form).expect("assignment self-append fuses");
-    assert!(assign_fused.contains(&"appendn 60 1 58 59".to_string()));
-    assert!(!assign_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
-    // Store-before-release assignment form (emitted by self-host ir_emit_slot_assign):
-    let store_first_form = "
-        load 58 current
-        load 59 c
-        concat 60 58 59
-        load 61 current
-        store current 60
-        call 62 pith_cstring_release void 1 61
-    ";
-    let store_first_fused = appends(store_first_form).expect("store-before-release self-append fuses");
-    assert!(store_first_fused.contains(&"appendn 60 1 58 59".to_string()));
-    assert!(!store_first_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
-}
-
-#[test]
-fn a_self_append_that_is_not_plain_keeps_its_concat() {
-    // a global may be read by another task at the same time
-    assert!(appends(&SELF_APPEND.replace(" s", " __g_s")).is_none());
-    // another read of the local, a branch, or another use of the result
-    assert!(appends(&SELF_APPEND.replace("strref 16 m0s0", "load 16 s")).is_none());
-    assert!(appends(&SELF_APPEND.replace("strref 16 m0s0", "strref 16 m0s0\nlabel L1")).is_none());
-    assert!(appends(&SELF_APPEND.replace("store s 17", "store s 17\nstore t 17")).is_none());
-    // no release of the old value: the local does not own it
-    assert!(appends(&SELF_APPEND.replace("call 24 pith_cstring_release void 1 14\n", "")).is_none());
-}
-
-fn int_parts(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_int_parts(&lines, &[], &HashMap::new(), &HashMap::new())
-}
-
-/// `"value-" + n.to_string()`, as the emitter lowers it.
-const INT_CONCAT: &str = "
-    strref 4 m0s9
-    load 5 n
-    call 6 int_to_string string 1 5
-    concat 7 4 6
-    call 8 pith_cstring_release void 1 4
-    call 9 pith_cstring_release void 1 6
-    store label 7
-";
-
-#[test]
-fn a_converted_int_joins_as_a_number() {
-    let fused = int_parts(INT_CONCAT).expect("the conversion is folded in");
-    // two parts, the second an Int: 2 | 0b10 << 8
-    assert_eq!(
-        fused,
-        vec![
-            "strref 4 m0s9",
-            "load 5 n",
-            "concatn 7 514 4 5",
-            "call 8 pith_cstring_release void 1 4",
-            "store label 7",
-        ]
-    );
-}
-
-#[test]
-fn int_parts_fold_into_a_fused_chain_and_an_append() {
-    let chain = "
-        call 4 int_to_string string 1 3
-        call 22 int_to_string string 1 21
-        concatn 23 5 2 4 8 12 22
-        call 7 pith_cstring_release void 1 4
-        call 25 pith_cstring_release void 1 22
-    ";
-    // parts 1 and 4 are Ints: 5 | 0b10010 << 8
-    assert_eq!(int_parts(chain).unwrap(), vec!["concatn 23 4613 2 3 8 12 21"]);
-    let append = "
-        call 16 int_to_string string 1 12
-        appendn 17 2 15 16 19
-        call 18 pith_cstring_release void 1 16
-    ";
-    // bit 0 is the first part after the base: 2 | 0b01 << 8
-    assert_eq!(int_parts(append).unwrap(), vec!["appendn 17 258 15 12 19"]);
 }
 
 #[test]
@@ -165,70 +27,6 @@ fn a_long_join_count_carries_no_int_bits() {
     assert_eq!(join_int_bits("256", 256, max), 0);
     assert_eq!(join_int_bits("300", 300, max), 0);
     assert_eq!(join_int_bits("256", 256, pith_runtime::APPEND_MANY_MAX), 0);
-}
-
-#[test]
-fn a_converted_int_with_another_reader_stays_a_string() {
-    // stored as well as joined, so the string has to exist
-    let stored = INT_CONCAT.replace("store label 7", "store label 7\nstore digits 6");
-    assert!(int_parts(&stored).is_none());
-    // released on the far side of a branch
-    let branched = INT_CONCAT.replace(
-        "call 9 pith_cstring_release void 1 6",
-        "brif 7 L1 L2\nlabel L1\ncall 9 pith_cstring_release void 1 6",
-    );
-    assert!(int_parts(&branched).is_none());
-    // more parts than one call takes
-    let long = "
-        call 4 int_to_string string 1 3
-        concatn 23 9 2 4 8 12 13 14 15 16 17
-        call 7 pith_cstring_release void 1 4
-    ";
-    assert!(int_parts(long).is_none());
-}
-
-#[test]
-fn a_concat_chain_becomes_one_concatn() {
-    let fused = fuse(CHAIN).expect("the chain is fused");
-    assert_eq!(
-        fused,
-        vec![
-            "iconst 25 123",
-            "call 26 chr string 1 25",
-            "load 27 q",
-            "strref 30 m0s1",
-            "load 34 q",
-            "concatn 35 4 26 27 30 34",
-            "call 29 pith_cstring_release void 1 26",
-            "call 33 pith_cstring_release void 1 30",
-            "store body 35",
-        ]
-    );
-}
-
-#[test]
-fn an_intermediate_read_twice_ends_the_chain() {
-    // 28 is stored as well as extended, so it has to exist; the chain
-    // starts at it instead.
-    let body = CHAIN.replace("store body 35", "store body 35\nstore head 28");
-    let fused = fuse(&body).expect("the rest of the chain is fused");
-    assert!(fused.contains(&"concat 28 26 27".to_string()));
-    assert!(fused.contains(&"concatn 35 3 28 30 34".to_string()));
-    assert!(fused.contains(&"call 32 pith_cstring_release void 1 28".to_string()));
-}
-
-#[test]
-fn a_branch_inside_a_chain_ends_it() {
-    let body = CHAIN.replace("load 34 q", "label L1\nload 34 q");
-    let fused = fuse(&body).expect("the part before the label is fused");
-    assert!(fused.contains(&"concatn 31 3 26 27 30".to_string()));
-    assert!(fused.contains(&"concat 35 31 34".to_string()));
-}
-
-#[test]
-fn a_body_without_a_chain_is_left_alone() {
-    assert!(fuse("load 1 a\nload 2 b\nconcat 3 1 2\nret 3").is_none());
-    assert!(fuse("iconst 1 2\nret 1").is_none());
 }
 
 #[test]
@@ -245,25 +43,6 @@ fn string_literals_decode_their_escapes() {
     assert_eq!(decode_string_literal(r#"string 1 "\{x\}""#), "{x}");
     assert_eq!(decode_string_literal(r#"string 1 "\q { }""#), "\\q { }");
     assert_eq!(decode_string_literal("string 1 \"café\""), "café");
-}
-
-#[test]
-fn a_part_shared_by_two_chains_keeps_both_unfused() {
-    // 2 is a part of both chains, and its release sits inside the second.
-    let body = "
-        load 1 a
-        load 2 b
-        load 3 c
-        concat 4 1 2
-        concat 5 4 3
-        call 6 pith_cstring_release void 1 4
-        concat 7 2 3
-        call 8 pith_cstring_release void 1 2
-        concat 9 7 1
-        call 10 pith_cstring_release void 1 7
-        ret 9
-    ";
-    assert!(fuse(body).is_none());
 }
 
 #[test]
@@ -1043,90 +822,6 @@ fn invalid_parameter_count_returns_compile_error() {
 }
 
 #[test]
-fn concat_chain_does_not_fuse_across_mutating_call_or_non_string_release() {
-    // C-06: `h.name + " " + mutate(h)` must not defer reading `h.name` past `mutate(h)`.
-    let mutated = "
-        field 1 10 0 string name
-        strref 2 m0s0
-        concat 3 1 2
-        call 4 mutate string 1 10
-        concat 5 3 4
-        call 6 pith_cstring_release void 1 3
-        call 7 pith_cstring_release void 1 4
-        ret 5
-    ";
-    assert!(fuse(mutated).is_none());
-
-    // Releasing a temporary struct between concats can free a borrowed field string.
-    let temp_struct = "
-        field 1 10 0 string name
-        strref 2 m0s0
-        concat 3 1 2
-        call 4 pith_struct_release void 1 10
-        load 5 b
-        concat 6 3 5
-        call 7 pith_cstring_release void 1 3
-        ret 6
-    ";
-    assert!(fuse(temp_struct).is_none());
-
-    // A user-defined function shadowing `chr` acts as a barrier too.
-    let lines: Vec<&str> = CHAIN.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let mut declared = HashMap::new();
-    declared.insert("chr".to_string(), FuncId::from_u32(1));
-    // `chr` runs before the first concat in CHAIN, so add one between concats:
-    let shadowed_chain = "
-        load 1 a
-        strref 2 m0s0
-        concat 3 1 2
-        iconst 4 65
-        call 5 chr string 1 4
-        concat 6 3 5
-        call 7 pith_cstring_release void 1 3
-        call 8 pith_cstring_release void 1 5
-        ret 6
-    ";
-    let slines: Vec<&str> = shadowed_chain
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert!(fuse_concat_chains(&slines, &[], &declared, &HashMap::new()).is_none());
-    assert!(fuse_concat_chains(&lines, &[], &HashMap::new(), &HashMap::new()).is_some());
-}
-
-#[test]
-fn self_append_skips_module_prefixed_globals() {
-    // C-07: imported module globals are named `<mod>___g_<name>`, not `__g_<name>`.
-    let lines: Vec<String> = SELF_APPEND
-        .replace(" s", " other___g_s")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let mut globals = HashMap::new();
-    globals.insert("other___g_s".to_string(), DataId::from_u32(1));
-    assert!(fuse_self_appends(&refs, &globals).is_none());
-}
-
-#[test]
-fn fuse_int_parts_respects_shadowed_int_to_string() {
-    let lines: Vec<&str> = INT_CONCAT
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let mut declared = HashMap::new();
-    declared.insert("int_to_string".to_string(), FuncId::from_u32(1));
-    assert!(fuse_int_parts(&lines, &[], &declared, &HashMap::new()).is_none());
-
-    let param_shadow = vec!["int_to_string".to_string()];
-    assert!(fuse_int_parts(&lines, &param_shadow, &HashMap::new(), &HashMap::new()).is_none());
-}
-
-#[test]
 fn rcall_float_abi_with_non_float_payload_kind_compiles() {
     // M-12: rcall on a result_reg_f callee when the IR's payload kind is non-float
     // must bitcast F64 -> I64 instead of passing an F64 to integer consumers.
@@ -1295,20 +990,6 @@ fn unknown_top_level_directive_and_truncated_call_are_rejected() {
     let bad_call = "func f 2 int\nparam a\nparam b\nload 1 a\nret 1\nendfunc\nfunc main 0 int\niconst 1 7\ncall 2 f int 2 1\nret 2\nendfunc\n";
     let err = compile_err_for_ir(bad_call);
     assert!(err.contains("missing arguments"), "{err}");
-}
-
-#[test]
-fn self_append_refuses_fusion_across_intervening_call_between_concat_and_release() {
-    let unsafe_append = "
-        load 14 s
-        load 15 s
-        strref 16 m0s0
-        concat 17 15 16
-        call 19 inspect_old void 1 14
-        call 24 pith_cstring_release void 1 14
-        store s 17
-    ";
-    assert!(appends(unsafe_append).is_none());
 }
 
 #[test]
@@ -1568,26 +1249,7 @@ endfunc
     assert!(funcs.contains_key("main"));
 
     // `loc` lines whose line number matches a register ID must not inhibit
-    // string fusion or optional shell unpacking.
-    let no_funcs = HashMap::new();
-    let no_globals = HashMap::new();
-
-    let concat_body = vec![
-        "loc 3",
-        "concat 3 1 2",
-        "loc 4",
-        "concat 4 3 5",
-        "call 6 pith_cstring_release void 1 3",
-    ];
-    let fused = super::passes::string_fusion::fuse_concat_chains(
-        &concat_body,
-        &[],
-        &no_funcs,
-        &no_globals,
-    )
-    .expect("loc 3 must not block concat chain fusion on reg 3");
-    assert!(fused.iter().any(|l| l.starts_with("concatn 4 3 ")));
-
+    // optional shell unpacking.
     let opt_toks: Vec<Vec<&str>> = vec![
         vec!["loc", "10"],
         vec!["call", "10", "pith_list_get_opt", "tuple", "2", "1", "2"],
@@ -1859,31 +1521,6 @@ endfunc
 }
 
 #[test]
-fn fuse_int_parts_refuses_fold_when_number_reg_redefined() {
-    // CG-H4: if the integer input register to `int_to_string` is overwritten
-    // before the `concat`, folding must NOT read the overwritten value.
-    let lines = vec![
-        "strref 1 s0",
-        "iconst 2 1",
-        "call 3 int_to_string string 1 2",
-        "iconst 2 99",
-        "concat 4 1 3",
-        "call 5 pith_cstring_release void 1 3",
-        "ret 4",
-    ];
-    let res = super::passes::string_fusion::fuse_int_parts(
-        &lines,
-        &[],
-        &HashMap::new(),
-        &HashMap::new(),
-    );
-    assert!(
-        res.is_none(),
-        "must not fold int_to_string when input register 2 is redefined before concat"
-    );
-}
-
-#[test]
 fn scan_known_closures_ignores_branch_only_local_closure_store() {
     // CG-H3: a closure stored only inside a branch (after `brif`/`label`) must
     // not be marked unconditionally known by `scan_known_closures`.
@@ -2004,61 +1641,6 @@ endfunc
     assert_eq!(
         funcs[0].params,
         vec!["float", "word", "string", "s", "x", "y"]
-    );
-}
-
-#[test]
-fn fuse_concat_chains_refuses_fusion_when_part_register_redefined() {
-    // CG-C3: part register 27 collected at m0 (`concat 28 26 27`) is redefined
-    // before `last` (`concat 35 31 34`), so fusing would read the overwritten reg 27.
-    let redefined_first_part = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        strref 27 m0s2
-        strref 30 m0s3
-        concat 31 28 30
-        call 32 pith_cstring_release void 1 28
-        store out 31
-    ";
-    assert!(
-        fuse(redefined_first_part).is_none(),
-        "must not fuse concat chain when part reg 27 from m0 is redefined before last"
-    );
-
-    // Part register 30 collected at intermediate member m1 is redefined before m2 (`last`).
-    let redefined_mid_part = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        strref 30 m0s2
-        concat 31 28 30
-        call 32 pith_cstring_release void 1 28
-        load 30 other
-        strref 34 m0s3
-        concat 35 31 34
-        call 36 pith_cstring_release void 1 31
-        store out 35
-    ";
-    assert!(
-        fuse(redefined_mid_part).is_none(),
-        "must not fuse concat chain when part reg 30 from m1 is redefined before m2"
-    );
-
-    // Part register redefined by a PURE_CONCAT_CALLS dst (`chr`) before `last`.
-    let redefined_by_call = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        iconst 29 65
-        call 27 chr string 1 29
-        concat 31 28 27
-        call 32 pith_cstring_release void 1 28
-        store out 31
-    ";
-    assert!(
-        fuse(redefined_by_call).is_none(),
-        "must not fuse concat chain when part reg 27 is redefined by a call before last"
     );
 }
 

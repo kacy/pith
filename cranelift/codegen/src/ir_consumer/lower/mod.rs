@@ -7,6 +7,9 @@
 mod calls;
 mod memory;
 
+#[cfg(test)]
+pub(super) use calls::join_int_bits;
+
 use super::arith::{emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, iconst_of};
 use super::fast_paths::string_lit_addr;
 use super::instrumentation::{emit_preempt_safepoint, SanitizeHooks};

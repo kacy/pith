@@ -1,8 +1,7 @@
 //! Pre-lowering IR text rewrite passes and static analyses.
 //!
-//! Closure optimization (`closure_opt`) runs first, followed by string fusion
-//! in strict order (`fuse_concat_chains` -> `fuse_self_appends` ->
-//! `fuse_int_parts`), followed by per-function static scans (`scans`, `nonneg`)
+//! Closure optimization (`closure_opt`) runs first, followed by map/buffer
+//! fusions (`string_fusion`) and per-function static scans (`scans`, `nonneg`)
 //! over the tokenized function body.
 
 pub(super) mod closure_opt;

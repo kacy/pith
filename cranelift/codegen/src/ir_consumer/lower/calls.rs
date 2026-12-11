@@ -12,11 +12,21 @@ use crate::ir_consumer::ir::{
     retkind_expects_a_value,
 };
 use crate::ir_consumer::passes::scans::opt_getter_pair;
-use crate::ir_consumer::passes::string_fusion::join_int_bits;
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
 use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
+
+/// The Int bits of a `concatn` or `appendn` count word, already shifted into
+/// place for the runtime call. The self-host emitter chunks joins to at most
+/// `max` parts, so a longer join's word is a plain part count.
+pub(in crate::ir_consumer) fn join_int_bits(count_word: &str, parts: usize, max: usize) -> i64 {
+    if parts > max {
+        return 0;
+    }
+    let word = count_word.parse::<i64>().unwrap_or(0);
+    word >> pith_runtime::JOIN_INT_SHIFT << pith_runtime::JOIN_INT_SHIFT
+}
 
 impl FuncLowerer<'_, '_, '_, '_, '_> {
     /// Emit a direct call to a statically known closure target when `fast_paths`

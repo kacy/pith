@@ -129,10 +129,6 @@ mod tests {
     fn hardcoded_codegen_key_lists_exist_in_abi_table() {
         let groups: &[(&str, &[&str])] = &[
             ("nonneg::LENGTH_CALLS", crate::ir_consumer::passes::nonneg::LENGTH_CALLS),
-            (
-                "string_fusion::PURE_CONCAT_CALLS",
-                crate::ir_consumer::passes::string_fusion::PURE_CONCAT_CALLS,
-            ),
             ("module::LOOP_KEEP_CALLS", crate::ir_consumer::module::LOOP_KEEP_CALLS),
             (
                 "module::LOOP_ALLOC_LIST_CALLS",

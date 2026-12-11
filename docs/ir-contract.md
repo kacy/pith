@@ -45,11 +45,10 @@ runtime_abi HASH            optional top-level ABI hash stamped by PITH_DUMP_IR
 string N "content"          a string literal. N is its index; strref refers back to it.
 func NAME NPARAM RETTYPE     opens a function. NPARAM is the parameter count.
 param NAME [KIND]            names one parameter, in order (inside the func body).
-                             KIND (strictly parsed from the third whitespace token)
-                             is `float` for a Float parameter, `string` for a
-                             String parameter, or `word` for one that is never a
-                             Float; without it the consumer infers the kind from
-                             the body.
+                             KIND (optional third token: `float`, `string`, or
+                             `word`) is documentary metadata; all float and
+                             string operations use explicit typed opcodes or
+                             runtime calls rather than backend kind inference.
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
@@ -104,36 +103,37 @@ sum with an operand instead of testing the overflow flag. `wrapping_add` lowers
 to a plain `add`, so an `add` says nothing about the sign of its result, and a
 sum the front end proved is written `addnsw`.
 
-**Float arithmetic**
+**Float arithmetic and comparisons**
 
 ```
-fadd|fsub|fmul|fdiv REG A B   float op on two float registers.
+fadd|fsub|fmul|fdiv REG A B           IEEE 754 f64 arithmetic on bitcast i64 registers.
+feq|fneq|flt|fgt|flte|fgte REG A B    IEEE 754 f64 comparison; result is 0 or 1.
 ```
 
-`add|sub|mul|div` (and the checked forms) also lower as float ops when either
-operand is a float register. The consumer tracks which registers hold floats
-and picks the instruction class accordingly. `add` on two string registers
-lowers to `pith_concat_cstr`.
+Float operations are always written explicitly with the `f*` opcodes. The
+consumer does not infer register types from function bodies: `add|sub|mul|div`
+and `eq|neq|lt|gt|lte|gte` are strictly integer operations, and string
+concatenation and comparisons are written explicitly (`concat`/`concatn`/
+`appendn`, `__str_eq`, `pith_cstring_lt`, `pith_cstring_lte`).
 
 **Bitwise and logical**
 
 ```
-band|bor|bxor|shl|shr REG A B    bitwise ops. a shl or shr count outside 0
-                                 to 63 stops the program with the
-                                 integer-overflow runtime error.
-bnot REG A                       bitwise complement.
-and|or REG A B                   lowered as bitwise band/bor (operands are 0/1).
+band|bor|bxor|shl|shr REG A B         bitwise ops. a shl or shr count outside 0
+                                      to 63 stops the program with the
+                                      integer-overflow runtime error.
+rotl32|rotr32|rotl64|rotr64 REG A B   bitwise rotation (32-bit zero-extended to
+                                      i64, or full 64-bit). emitted directly by
+                                      the front end for `std.bits.rotl*` /
+                                      `rotr*` and `bit_rotl*` / `bit_rotr*`.
+bnot REG A                            bitwise complement.
+and|or REG A B                        lowered as bitwise band/bor (operands are 0/1).
 ```
 
 **Comparison**
 
 ```
-eq|neq|lt|gt|lte|gte REG A B     result is 0 or 1. dispatches on operand kind:
-                                 integers compare directly, floats via FloatCC;
-                                 ordered comparisons (`lt|gt|lte|gte`) dispatch
-                                 strings via the pith_cstring_* runtime helpers
-                                 (`eq`/`neq` compare raw words; string equality
-                                 is emitted as an explicit `__str_eq` call).
+eq|neq|lt|gt|lte|gte REG A B     signed integer comparison; result is 0 or 1.
 ```
 
 ```
@@ -149,16 +149,19 @@ negative under the signed forms.
 **Strings**
 
 ```
-concat REG A B              REG = A followed by B, as a fresh heap string.
-concatn REG COUNT PART...   REG = the COUNT parts joined, as one fresh string.
-appendn REG COUNT BASE PART...   REG = BASE with the COUNT parts appended; the
-                                 result takes over BASE's count.
+concat REG A B                   REG = A followed by B, as a fresh heap string.
+concatn REG COUNT PART...        REG = the parts joined, as one fresh string.
+appendn REG COUNT BASE PART...   REG = BASE with the parts appended; the result
+                                 takes over BASE's count.
 ```
 
-The emitter writes only `concat`. `concatn` and `appendn` are made inside the
-consumer, by `fuse_concat_chains`, `fuse_self_appends`, and `fuse_int_parts`,
-from a chain of `concat`s (and adjacent `int_to_string` calls) whose
-intermediate results nothing else reads.
+The self-hosted emitter emits `concat`, `concatn` (chunked to at most 8 parts),
+and `appendn` (chunked to at most 7 parts for local self-appends such as
+`s = s + ...` and `s = "{s}..."`) directly from flattened string `+` and
+interpolation trees. Inline signed `Int` parts (from interpolations,
+`n.to_string()`, or unshadowed `int_to_string(n)`) are passed directly as integer
+registers and flagged in the high byte of `COUNT` (`count + (int_mask << 8)`).
+No backend string-fusion rewrite passes run over the IR text.
 
 **Optionals**
 
@@ -195,17 +198,19 @@ compiler use `callc` directly. (The consumer and count checker still recognize
 the legacy `call REG LOCAL_SLOT ...` shape for backward compatibility with older
 hand-written IR tests.)
 
-`rcall` is the register-result form. It calls a function that returns an
-`(is_ok, payload)` pair and lands the two values in two registers: `FLAG_REG`
-takes the ok flag, `VAL_REG` the payload, interpreted as `PAYLOAD_KIND`. The
-callee is either a declared function whose retkind is `result_reg` or
+`rcall` is the register-pair form. It calls a function that returns an
+`(is_ok_or_some, payload)` pair and lands the two values in two registers:
+`FLAG_REG` takes the flag, `VAL_REG` the payload, interpreted as `PAYLOAD_KIND`.
+The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
-returns `I64,I64` (see the result encoding below). A `float` payload from a
-runtime builtin arrives as the f64's bits in the second integer word, where a
-`result_reg_f` function returns an actual f64; the consumer handles both. A
-plain `call` to a pair-returning callee is a consumer error, as is an `rcall`
-to anything else, and `ir_driver --validate` rejects both before the consumer
-sees them.
+returns `I64,I64` (including both fallible Result builtins and consumed
+zero-allocation optional getters such as `pith_list_get_opt_pair`,
+`pith_map_get_*_opt_pair`, and `pith_channel_*_recv_pair`). A `float` payload
+from a runtime builtin arrives as the f64's bits in the second integer word,
+where a `result_reg_f` function returns an actual f64; the consumer handles
+both. A plain `call` to a pair-returning callee is a consumer error, as is an
+`rcall` to anything else, and `ir_driver --validate` rejects both before the
+consumer sees them.
 
 `salloc` is an explicit struct-construction opcode that allocates `NFIELDS`
 slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
@@ -528,9 +533,15 @@ The sentinel only works for a builtin whose success can never be a raw 0. One
 whose success can be 0 returns the `(is_ok, payload)` pair in two registers
 instead, reached by `rcall`, so the error carries the runtime's own message:
 `parse_int`, `parse_float` (#1140), and the byte-count writes `file_write`,
-`file_write_bytes`, `tcp_write`, `tcp_write_bytes`, `process_write`,
-`process_write_bytes`, `byte_buffer_write` and `byte_buffer_write_string_utf8`,
-where an empty write is a success of 0 (#1153). The payload is the ok value
+`file_write_bytes`, `tcp_write`, `tcp_write_bytes`, `pith_tcp_write_all_buf`,
+`process_write`, `process_write_bytes`, `byte_buffer_write`,
+`byte_buffer_write_string_utf8`, and `pith_byte_buffer_write_int`,
+where an empty write is a success of 0 (#1153). The self-hosted emitter fuses
+`ByteBuffer.write_string_utf8(n.to_string())` directly into
+`pith_byte_buffer_write_int`, `tcp.write_all_bytes(fd, buf.bytes())` directly
+into `pith_tcp_write_all_buf`, and temporary substring/buffer/slice map keys
+directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
+wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
 in `ir_metadata.pith` is the list, and names them `tuple` because that is the
@@ -591,26 +602,23 @@ exports by `cranelift/runtime/src/abi.rs` tests). `cranelift/runtime-abi/runtime
 documents RC ownership for every runtime function and is checked 1:1 by
 `build.rs` and `abi.rs`.
 
-## Consumer-side rewrites (emitter knowledge that currently leaks downstream)
+## Consumer-side legacy compatibility & fast paths
 
-The consumer makes a handful of decisions today that depend on information the
-emitter already has. They are documented here because they are part of the
-real contract, and because they are the natural candidates for moving into the
-emitter later.
+The consumer keeps only minimal backward-compatibility handling for legacy IR
+shapes alongside backend-native inline fast paths:
 
-- **`__list_get` / `__index` on a string register becomes `char_at`.** The
-  consumer inspects whether the indexed register holds a string and rewrites the
-  call. The emitter knows the receiver's type at emission time.
 - **Legacy `call REG StructName` / `call REG LOCAL_SLOT` compatibility.** The
   self-hosted emitter emits `__struct_alloc`+`sstore` and explicit `callc`,
   while the consumer retains fallback dispatch for older IR tests.
 
 These are distinct from code-generation choices that belong in the back end
 regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `byte_at`,
-`string_len`, `pith_list_get_value(_unchecked)` and `pith_list_get_value_strict`
-as fast paths (a header read instead of a call), falling back to the runtime
-helper. Inlining is the back end's job; the *name rewrites and type dispatch*
-above are not.
+`string_len`, `pith_list_get_value(_unchecked)`, `pith_list_get_value_strict`,
+and `rcall ... pith_list_get_opt_pair` as fast paths (a header read instead of
+a call), falling back to the runtime helper. Inlining and low-level closure
+specialization (`closure_opt`) are the back end's job; language-level type
+dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
+front end.
 
 The two strict getters, what `bytes[i]` and `xs[i]` lower to, keep their abort
 semantics through the fallback. The inline path performs the runtime's own

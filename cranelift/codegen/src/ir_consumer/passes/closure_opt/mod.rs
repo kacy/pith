@@ -33,7 +33,7 @@ use crate::ir_consumer::ir::IrFunction;
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
-/// Module-wide analysis results built once in Pass 1.5 and reused for every
+/// Module-wide analysis results built once before Pass 2 and reused for every
 /// function in Pass 2.
 pub(in crate::ir_consumer) struct ClosureOptCtx {
     inline_callees: HashMap<String, InlineClosureCallee>,

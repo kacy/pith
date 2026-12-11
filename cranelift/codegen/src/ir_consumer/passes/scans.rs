@@ -90,15 +90,16 @@ pub(in crate::ir_consumer) fn detect_bits_wrapper(
     Some(op)
 }
 
-/// Detect `std.bytes.ByteBuffer.string()` (or any structurally identical
-/// 1-parameter wrapper that loads a `handle` field at `offset` and returns
-/// `byte_buffer_string(handle)`). Returns `Some(offset)` so map-key lookup
-/// fusion can read the raw buffer handle directly without allocating a string.
-pub(in crate::ir_consumer) fn detect_byte_buffer_string_wrapper(
+/// Detect a 1-parameter `ByteBuffer` wrapper that loads a `handle` field at
+/// `offset` and returns `<builtin>(handle)` (used for `ByteBuffer.string()` and
+/// `ByteBuffer.bytes()`).
+fn detect_byte_buffer_unary_wrapper(
     param_names: &[String],
     body_lines: &[&str],
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
+    builtins: &[&str],
+    retkind: &str,
 ) -> Option<i32> {
     if param_names.len() != 1 {
         return None;
@@ -117,19 +118,15 @@ pub(in crate::ir_consumer) fn detect_byte_buffer_string_wrapper(
         return None;
     }
     // field R2 R1 <offset> int [name]
-    if (f.len() != 5 && f.len() != 6)
-        || f[0] != "field"
-        || f[2] != a[1]
-        || f[4] != "int"
-    {
+    if (f.len() != 5 && f.len() != 6) || f[0] != "field" || f[2] != a[1] || f[4] != "int" {
         return None;
     }
     let offset: i32 = f[3].parse().ok()?;
-    // call R3 (byte_buffer_string | pith_byte_buffer_string) string 1 R2
+    // call R3 <builtin> <retkind> 1 R2
     if c.len() != 6
         || c[0] != "call"
-        || !matches!(c[2], "byte_buffer_string" | "pith_byte_buffer_string")
-        || c[3] != "string"
+        || !builtins.contains(&c[2])
+        || c[3] != retkind
         || c[4] != "1"
         || c[5] != f[1]
     {
@@ -155,6 +152,245 @@ pub(in crate::ir_consumer) fn detect_byte_buffer_string_wrapper(
     Some(offset)
 }
 
+/// Detect `std.bytes.ByteBuffer.string()` (or any structurally identical
+/// 1-parameter wrapper that loads a `handle` field at `offset` and returns
+/// `byte_buffer_string(handle)`). Returns `Some(offset)` so map-key lookup
+/// fusion can read the raw buffer handle directly without allocating a string.
+pub(in crate::ir_consumer) fn detect_byte_buffer_string_wrapper(
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> Option<i32> {
+    detect_byte_buffer_unary_wrapper(
+        param_names,
+        body_lines,
+        declared_funcs,
+        global_data,
+        &["byte_buffer_string", "pith_byte_buffer_string"],
+        "string",
+    )
+}
+
+/// Detect `std.bytes.ByteBuffer.bytes()` (or any structurally identical
+/// 1-parameter wrapper that loads a `handle` field at `offset` and returns
+/// `byte_buffer_bytes(handle)`).
+pub(in crate::ir_consumer) fn detect_byte_buffer_bytes_wrapper(
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> Option<i32> {
+    detect_byte_buffer_unary_wrapper(
+        param_names,
+        body_lines,
+        declared_funcs,
+        global_data,
+        &["byte_buffer_bytes", "pith_byte_buffer_bytes"],
+        "bytes",
+    )
+}
+
+/// Detect `std.bytes.ByteBuffer.write_string_utf8(text)` (2-parameter wrapper
+/// loading `self.handle` at `offset` and tail-calling `byte_buffer_write_string_utf8`).
+pub(in crate::ir_consumer) fn detect_byte_buffer_write_string_wrapper(
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> Option<i32> {
+    if param_names.len() != 2 {
+        return None;
+    }
+    let insns: Vec<Vec<&str>> = body_lines
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+        .filter(|p| !p.is_empty() && !p[0].starts_with(';') && p[0] != "loc")
+        .collect();
+    if insns.len() < 5 {
+        return None;
+    }
+    let (a, f, b, c, r) = (&insns[0], &insns[1], &insns[2], &insns[3], &insns[4]);
+    // load R1 <param0>
+    if a.len() != 3 || a[0] != "load" || a[2] != param_names[0] {
+        return None;
+    }
+    // field R2 R1 <offset> int [name]
+    if (f.len() != 5 && f.len() != 6) || f[0] != "field" || f[2] != a[1] || f[4] != "int" {
+        return None;
+    }
+    let offset: i32 = f[3].parse().ok()?;
+    // load R3 <param1>
+    if b.len() != 3 || b[0] != "load" || b[2] != param_names[1] {
+        return None;
+    }
+    // rcall R4 R5 byte_buffer_write_string_utf8 int 2 R2 R3
+    if c.len() != 8
+        || c[0] != "rcall"
+        || !matches!(
+            c[3],
+            "byte_buffer_write_string_utf8" | "pith_byte_buffer_write_string_utf8"
+        )
+        || c[4] != "int"
+        || c[5] != "2"
+        || c[6] != f[1]
+        || c[7] != b[1]
+    {
+        return None;
+    }
+    if declared_funcs.contains_key(c[3])
+        || global_data.contains_key(c[3])
+        || param_names.iter().any(|n| n == c[3])
+    {
+        return None;
+    }
+    // ret2 R4 R5
+    if r.len() != 3 || r[0] != "ret2" || r[1] != c[1] || r[2] != c[2] {
+        return None;
+    }
+    for extra in insns.iter().skip(5) {
+        let dead_const = extra[0] == "iconst" && extra.len() == 3 && extra[2] == "0";
+        let dead_ret = extra[0] == "ret2" && extra.len() == 3;
+        if !dead_const && !dead_ret {
+            return None;
+        }
+    }
+    Some(offset)
+}
+
+/// Detect `std.bytes.slice(data, start, end)` (or any structurally identical
+/// 3-parameter wrapper that returns `bytes_slice(p0, p1, p2)`).
+pub(in crate::ir_consumer) fn detect_bytes_slice_wrapper(
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> bool {
+    if param_names.len() != 3 {
+        return false;
+    }
+    let insns: Vec<Vec<&str>> = body_lines
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+        .filter(|p| !p.is_empty() && !p[0].starts_with(';') && p[0] != "loc")
+        .collect();
+    if insns.len() < 5 {
+        return false;
+    }
+    let (a, b, c, call, r) = (&insns[0], &insns[1], &insns[2], &insns[3], &insns[4]);
+    if a.len() != 3 || a[0] != "load" || a[2] != param_names[0] {
+        return false;
+    }
+    if b.len() != 3 || b[0] != "load" || b[2] != param_names[1] {
+        return false;
+    }
+    if c.len() != 3 || c[0] != "load" || c[2] != param_names[2] {
+        return false;
+    }
+    if call.len() != 8
+        || call[0] != "call"
+        || !matches!(call[2], "bytes_slice" | "pith_bytes_slice")
+        || call[3] != "bytes"
+        || call[4] != "3"
+        || call[5] != a[1]
+        || call[6] != b[1]
+        || call[7] != c[1]
+    {
+        return false;
+    }
+    if declared_funcs.contains_key(call[2])
+        || global_data.contains_key(call[2])
+        || param_names.iter().any(|n| n == call[2])
+    {
+        return false;
+    }
+    if r.len() != 2 || r[0] != "ret" || r[1] != call[1] {
+        return false;
+    }
+    for extra in insns.iter().skip(5) {
+        let dead_const = extra[0] == "iconst" && extra.len() == 3 && extra[2] == "0";
+        let dead_ret = extra[0] == "ret" && extra.len() == 2;
+        if !dead_const && !dead_ret {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detect `std.net.tcp.write_all_bytes(fd, data)` structurally so a temporary
+/// `buf.bytes()` passed directly into it can fuse to `pith_tcp_write_all_buf`.
+/// Any modification to `std_net_tcp_write_all_bytes` that introduces extra
+/// calls or touches globals causes this check to refuse, preserving semantics.
+pub(in crate::ir_consumer) fn detect_tcp_write_all_bytes_wrapper(
+    func_name: &str,
+    param_names: &[String],
+    body_lines: &[&str],
+    declared_funcs: &HashMap<String, FuncId>,
+    global_data: &HashMap<String, DataId>,
+) -> bool {
+    if func_name != "std_net_tcp_write_all_bytes" || param_names.len() != 2 {
+        return false;
+    }
+    const ALLOWED_CALLS: &[&str] = &[
+        "bytes_len",
+        "bytes_slice",
+        "pith_bytes_retain",
+        "pith_bytes_release",
+        "tcp_write_bytes",
+        "int_to_string",
+        "pith_cstring_release",
+    ];
+    let mut saw_tcp_write = false;
+    let mut saw_bytes_len = false;
+    let mut saw_bytes_slice = false;
+    for line in body_lines {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.is_empty() || p[0].starts_with(';') || p[0] == "loc" {
+            continue;
+        }
+        match p[0] {
+            "calli" | "callc" => return false,
+            "call" => {
+                let Some(&callee) = p.get(2) else {
+                    return false;
+                };
+                if !ALLOWED_CALLS.contains(&callee)
+                    || declared_funcs.contains_key(callee)
+                    || global_data.contains_key(callee)
+                {
+                    return false;
+                }
+                if callee == "bytes_len" {
+                    saw_bytes_len = true;
+                } else if callee == "bytes_slice" {
+                    saw_bytes_slice = true;
+                }
+            }
+            "rcall" => {
+                let Some(&callee) = p.get(3) else {
+                    return false;
+                };
+                if callee != "tcp_write_bytes"
+                    || declared_funcs.contains_key(callee)
+                    || global_data.contains_key(callee)
+                {
+                    return false;
+                }
+                saw_tcp_write = true;
+            }
+            "load" | "store" => {
+                let var = if p[0] == "load" { p.get(2) } else { p.get(1) };
+                if let Some(&v) = var {
+                    if global_data.contains_key(v) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_tcp_write && saw_bytes_len && saw_bytes_slice
+}
 
 // the runtime getters that also come as a register pair returning
 // (is_some, value), for an optional the caller unpacks on the spot.
@@ -167,6 +403,7 @@ pub(in crate::ir_consumer) fn opt_getter_pair(name: &str) -> Option<&'static str
         "pith_map_get_cstr_buf_opt" => "pith_map_get_cstr_buf_opt_pair",
         "map_get_ikey_opt" => "pith_map_get_ikey_opt_pair",
         "map_get_bkey_opt" => "pith_map_get_bkey_opt_pair",
+        "pith_map_get_bkey_slice_opt" => "pith_map_get_bkey_slice_opt_pair",
         "pith_channel_recv" => "pith_channel_recv_pair",
         "pith_channel_try_recv" => "pith_channel_try_recv_pair",
         _ => return None,

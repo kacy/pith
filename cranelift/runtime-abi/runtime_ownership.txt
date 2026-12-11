@@ -243,6 +243,7 @@ byte_buffer_write|-,b|pair:-|bytes/buffer.rs:123|ByteBuffer uncounted; Bytes bor
 byte_buffer_free|-|-|bytes/buffer.rs:46|frees the single-owner ByteBuffer; no refcount involved
 byte_buffer_take_bytes|-|own|bytes/buffer.rs:306|frees the uncounted ByteBuffer and moves its storage into a fresh Bytes (rc 1)
 byte_buffer_write_string_utf8|-,b|pair:-|bytes/buffer.rs:141|string borrowed (copied in). ok payload is a count; err payload is an owned fresh string
+pith_byte_buffer_write_int|-,-|pair:-|bytes/buffer.rs:342|formats int directly into ByteBuffer. ok payload is byte count; err payload is an owned fresh string
 byte_buffer_write_byte|-,-|-|-|
 byte_buffer_copy_within|-,-,-|-|-|
 bytes_read_word|b,-,-|-|-|
@@ -431,6 +432,7 @@ tcp_read|-|own|-|fresh string or null
 tcp_write|-,b|pair:-|network/io.rs:93|string borrowed across a possible park; ok payload is a count; err payload is an owned fresh string
 tcp_read_bytes|-,-|own|-|fresh Bytes or 0
 tcp_write_bytes|-,b|pair:-|network/io.rs:100|Bytes borrowed across a possible park; ok payload is a count; err payload is an owned fresh string
+pith_tcp_write_all_buf|-,-|pair:-|network/io.rs:116|single-owner ByteBuffer handle borrowed across possible park; ok payload is byte count; err payload is an owned fresh string
 tcp_wait_readable|-,-|-|-|
 tcp_wait_writable|-,-|-|-|
 tcp_peer_address|-|own|-|fresh string (empty on failure, also fresh)
@@ -516,6 +518,8 @@ keys|b|own|-|fresh String-tagged list; each key a fresh cstring the list owns (p
 map_keys|b|own|-|fresh String-tagged list of fresh key strings
 map_keys_ikey|b|own|-|fresh primitive list of int keys
 map_remove|b,b|-|collections/map/ops_str.rs:263|releases the map's count on the removed value
+pith_map_remove_cstr_substr|b,b,-,-|-|collections/map/ops_str.rs:568|removes entry by string slice and releases map count on displaced value
+pith_map_remove_cstr_buf|b,-|-|collections/map/ops_str.rs:588|removes entry by ByteBuffer slice and releases map count on displaced value
 map_remove_ikey|b,-|-|collections/map/ops_int.rs:237|releases the map's count on the removed value
 map_len|b|-|-|
 map_clear|b|-|collections/map/mod.rs:555|releases every owned value then empties
@@ -546,6 +550,10 @@ map_insert_bkey_kind|b,b,b,-|-|collections/map/ops_bytes.rs:50|borrowed; adopt/f
 map_insert_bkey_owned_kind|b,b,c,-|-|collections/map/ops_bytes.rs:75|takes caller's count after adopting; non-owning map takes nothing (leak)
 map_get_bkey_opt|b,b|own|collections/map/ops_bytes.rs:137|fresh optional box or 0; payload not retained (borrowed from arg 0)
 pith_map_get_bkey_opt_pair|b,b|pair:borrow:0|collections/map/ops_bytes.rs:144|(1, stored value) or (0,0), not retained
+pith_map_get_bkey_slice_opt|b,b,-,-|own|collections/map/ops_bytes.rs:235|fresh optional box or 0; payload not retained (borrowed from arg 0)
+pith_map_get_bkey_slice_opt_pair|b,b,-,-|pair:borrow:0|collections/map/ops_bytes.rs:251|(1, stored value) or (0,0), not retained
+pith_map_contains_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:268|borrowed map and bytes slice; 0 or 1
+pith_map_remove_bkey_slice|b,b,-,-|-|collections/map/ops_bytes.rs:437|removes entry by bytes slice and releases map count on displaced value
 map_get_bkey_strict|b,b|borrow:0|collections/map/ops_bytes.rs:155|stored word, not retained; exits on miss
 map_get_default_bkey|b,b,b|borrow:0|collections/map/ops_bytes.rs:193|hit: stored value not retained; miss returns arg 2 unchanged (borrow:2)
 map_contains_bkey|b,b|-|-|

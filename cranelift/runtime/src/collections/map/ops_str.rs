@@ -541,3 +541,60 @@ pub unsafe extern "C" fn pith_map_remove_cstr(map_handle: i64, key: *const i8) {
         unsafe { release_element(tag, raw) };
     }
 }
+
+#[inline(always)]
+unsafe fn map_remove_str_slice(map_handle: i64, bytes: &[u8]) {
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::String, "map_remove");
+        crate::perf_stats!(PERF_MAP_STRING_REMOVES += 1);
+        remove_keyed(impl_ref, &KeyRef::Str(bytes))
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
+    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
+    }
+}
+
+/// Zero-copy `map.remove(s.substring(start, end))`: validates `s[start..end]`
+/// with identical clamping and UTF-8 split traps as `pith_cstring_substring`,
+/// then removes the entry directly without allocating a temporary key string.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `s` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_remove_cstr_substr(
+    map_handle: i64,
+    s: *const i8,
+    start: i64,
+    end: i64,
+) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        crate::strings::with_cstr_substring_bytes(s, start, end, |slice| {
+            map_remove_str_slice(map_handle, slice);
+        });
+    }
+}
+
+/// Zero-copy `map.remove(buf.string())`. Invalid `buf_handle` removes `""`,
+/// matching `pith_byte_buffer_string`'s empty-string fallback.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `buf_handle` must be a valid `PithByteBuffer` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_remove_cstr_buf(map_handle: i64, buf_handle: i64) {
+    // SAFETY: Preconditions forwarded from caller.
+    let done = unsafe {
+        crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
+            map_remove_str_slice(map_handle, slice);
+        })
+    };
+    if done.is_none() {
+        // SAFETY: `map_handle` is validated inside `map_remove_str_slice`.
+        unsafe { map_remove_str_slice(map_handle, b"") };
+    }
+}

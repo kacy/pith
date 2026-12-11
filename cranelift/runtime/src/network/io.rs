@@ -101,3 +101,42 @@ pub unsafe extern "C" fn pith_tcp_write_bytes(conn_fd: i64, data: i64) -> Result
     // SAFETY: `write_bytes_result` validates `data` before borrowing its slice.
     unsafe { write_bytes_result("tcp_write_bytes", data, |bytes| socket_write(conn_fd, bytes)) }
 }
+
+/// Write every byte currently buffered in a single-owner `ByteBuffer` directly
+/// to a TCP socket, resuming short writes without allocating an intermediate
+/// `Bytes` copy. Matches `std.net.tcp.write_all_bytes` error semantics.
+///
+/// # Safety
+/// `buf_handle` must be a valid single-owner `PithByteBuffer` handle (kept
+/// alive and unmutated on the calling task's frame for the duration of the
+/// call, including any green-task park inside `socket_write`) or garbage
+/// rejected by `with_byte_buffer_slice`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_tcp_write_all_buf(conn_fd: i64, buf_handle: i64) -> ResultPair {
+    // SAFETY: `with_byte_buffer_slice` validates alignment and magic before
+    // borrowing; `ByteBuffer` is single-owner and cannot be mutated by another
+    // task while this task is suspended inside `socket_write`.
+    let outcome = unsafe {
+        crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
+            let total = slice.len();
+            let mut sent = 0usize;
+            while sent < total {
+                match socket_write(conn_fd, &slice[sent..]) {
+                    Ok(0) => {
+                        return Err(format!(
+                            "tcp: connection closed after writing {sent} of {total} bytes"
+                        ));
+                    }
+                    Ok(wrote) => sent += wrote,
+                    Err(reason) => return Err(format!("tcp_write_bytes failed: {reason}")),
+                }
+            }
+            Ok(sent)
+        })
+    };
+    match outcome {
+        None => crate::ffi_util::result_err(b"tcp_write_bytes failed: invalid buffer handle"),
+        Some(Ok(sent)) => crate::ffi_util::result_ok(sent as i64),
+        Some(Err(msg)) => crate::ffi_util::result_err(msg.as_bytes()),
+    }
+}

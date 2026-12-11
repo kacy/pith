@@ -190,6 +190,108 @@ pub unsafe extern "C" fn pith_map_get_bkey_opt_pair(map_handle: i64, key: i64) -
     optional_pair(unsafe { map_get_bkey(map_handle, key) })
 }
 
+#[inline(always)]
+unsafe fn with_bytes_slice_range<R>(
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    // SAFETY: `with_bytes` validates `bytes_handle` before borrowing its slice.
+    unsafe {
+        crate::bytes::with_bytes(bytes_handle, |data| {
+            let len = data.len() as i64;
+            // Identical clamping to `pith_bytes_slice` (`bytes_slice_impl`): an inverted
+            // range clamps `end` up to `start` (empty slice).
+            let start_idx = start.max(0).min(len);
+            let end_idx = end.max(start_idx).min(len);
+            f(&data[start_idx as usize..end_idx as usize])
+        })
+    }
+}
+
+#[inline(always)]
+unsafe fn map_get_bkey_slice(
+    map_handle: i64,
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+) -> Option<i64> {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_get_bkey_opt");
+        // SAFETY: `with_bytes_slice_range` validates `bytes_handle` and bounds-clamps `[start..end)`.
+        unsafe {
+            with_bytes_slice_range(bytes_handle, start, end, |slice| {
+                get_keyed(impl_ref, &KeyRef::Bytes(slice))
+            })
+        }
+        .flatten()
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before reading from it.
+    unsafe { with_map_ref_handle(map_handle, run) }.flatten()
+}
+
+/// Zero-copy `map.get(bytes.slice(buf, start, end))`: validates `buf`, clamps
+/// `[start..end)` identically to `pith_bytes_slice`, and probes `map_handle`
+/// directly on the borrowed byte slice without allocating a `PithBytes`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `bytes_handle` must be a valid `PithBytes` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_bkey_slice_opt(
+    map_handle: i64,
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+) -> i64 {
+    // SAFETY: Preconditions forwarded from caller.
+    optional_from(unsafe { map_get_bkey_slice(map_handle, bytes_handle, start, end) })
+}
+
+/// `pith_map_get_bkey_slice_opt` as a register pair; see `optional_pair`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `bytes_handle` must be a valid `PithBytes` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_get_bkey_slice_opt_pair(
+    map_handle: i64,
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    optional_pair(unsafe { map_get_bkey_slice(map_handle, bytes_handle, start, end) })
+}
+
+/// Zero-copy `map.contains_key(bytes.slice(buf, start, end))`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `bytes_handle` must be a valid `PithBytes` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_contains_bkey_slice(
+    map_handle: i64,
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+) -> i64 {
+    let run = |impl_ref: &MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_contains_bkey");
+        // SAFETY: `with_bytes_slice_range` validates `bytes_handle` and bounds-clamps `[start..end)`.
+        let found = unsafe {
+            with_bytes_slice_range(bytes_handle, start, end, |slice| {
+                impl_ref.contains_key(&KeyRef::Bytes(slice))
+            })
+        }
+        .unwrap_or(false);
+        i64::from(found)
+    };
+    // SAFETY: `with_map_ref_handle` validates `map_handle` before probing it.
+    unsafe { with_map_ref_handle(map_handle, run) }.unwrap_or(0)
+}
+
 /// Get a value by bytes key, exiting with a diagnostic on a miss: the
 /// strict path for `m[k]`, see `pith_map_get_cstr_strict`.
 ///
@@ -316,6 +418,38 @@ pub unsafe extern "C" fn pith_map_remove_bkey(map_handle: i64, key: i64) {
         let do_remove = |map_key: &KeyRef<'_>| remove_keyed(impl_ref, map_key);
         // SAFETY: `with_bytes_key` validates `key` and scopes its borrowed slice.
         unsafe { with_bytes_key(key, do_remove) }.flatten()
+    };
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
+    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`.
+        unsafe { release_element(tag, raw) };
+    }
+}
+
+/// Zero-copy `map.remove(bytes.slice(buf, start, end))`: validates `buf`,
+/// clamps `[start..end)` identically to `pith_bytes_slice`, and removes the
+/// entry directly without allocating a `PithBytes`.
+///
+/// # Safety
+/// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
+/// * `bytes_handle` must be a valid `PithBytes` handle or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_map_remove_bkey_slice(
+    map_handle: i64,
+    bytes_handle: i64,
+    start: i64,
+    end: i64,
+) {
+    let run = |impl_ref: &mut MapImpl| {
+        require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_remove_bkey");
+        // SAFETY: `with_bytes_slice_range` validates `bytes_handle` and bounds-clamps `[start..end)`.
+        unsafe {
+            with_bytes_slice_range(bytes_handle, start, end, |slice| {
+                remove_keyed(impl_ref, &KeyRef::Bytes(slice))
+            })
+        }
+        .flatten()
     };
     // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
     let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();

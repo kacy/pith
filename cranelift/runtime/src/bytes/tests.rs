@@ -344,3 +344,30 @@ fn bytes_retain_release_and_cached_slice_view_work_on_empty_and_nonempty() {
         pith_bytes_release(12345);
     }
 }
+
+#[test]
+fn byte_buffer_write_int_handles_extremes_growth_and_invalid_handle() {
+    unsafe {
+        let buf = pith_byte_buffer_with_capacity(4);
+        for (val, expected) in [
+            (0i64, "0"),
+            (1, "1"),
+            (-1, "-1"),
+            (64, "64"),
+            (-1234567890, "-1234567890"),
+            (i64::MAX, "9223372036854775807"),
+            (i64::MIN, "-9223372036854775808"),
+        ] {
+            pith_byte_buffer_clear(buf);
+            let res = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(buf, val));
+            assert_eq!(res, Ok(expected.len() as i64));
+            let b = pith_byte_buffer_bytes(buf);
+            assert_eq!(with_bytes(b, <[u8]>::to_vec), Some(expected.as_bytes().to_vec()));
+            pith_bytes_release(b);
+        }
+        pith_byte_buffer_free(buf);
+
+        let bad = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(0, 42));
+        assert!(bad.is_err(), "invalid buffer handle must fail cleanly");
+    }
+}

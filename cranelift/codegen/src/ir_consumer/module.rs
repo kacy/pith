@@ -1,4 +1,4 @@
-//! Module-level IR compilation driver: Pass 1/1.5/2 orchestration and `main`
+//! Module-level IR compilation driver: Pass 1/2 orchestration and `main`
 //! startup prologue.
 
 use super::dce::{collect_live_globals_and_strings, filter_tracer_reg_body, live_functions};
@@ -19,12 +19,6 @@ use super::ir::{
 };
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
-use super::passes::scans::{
-    detect_byte_buffer_bytes_wrapper, detect_byte_buffer_string_wrapper,
-    detect_byte_buffer_write_string_wrapper, detect_bytes_slice_wrapper,
-    detect_tcp_write_all_bytes_wrapper,
-};
-use super::passes::string_fusion::{fuse_buffer_io, fuse_map_key_lookups};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
     CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
@@ -349,56 +343,6 @@ pub fn compile_from_ir_with_options(
         }
     }
 
-    // Pass 1.5: detect stdlib wrappers for pre-lowering fusion.
-    let mut buf_string_aliases: HashMap<String, i32> = HashMap::new();
-    let mut buf_bytes_aliases: HashMap<String, i32> = HashMap::new();
-    let mut buf_write_str_aliases: HashMap<String, i32> = HashMap::new();
-    let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
-    let mut tcp_write_all_aliases: HashSet<String> = HashSet::new();
-    let mut seen_wrapper_names: HashSet<&str> = HashSet::new();
-    for function in &functions {
-        // Match Pass 2's first-definition-wins rule if duplicate function names appear.
-        if !seen_wrapper_names.insert(function.name) {
-            continue;
-        }
-        if let Some(offset) = detect_byte_buffer_string_wrapper(
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            buf_string_aliases.insert(function.name.to_string(), offset);
-        } else if let Some(offset) = detect_byte_buffer_bytes_wrapper(
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            buf_bytes_aliases.insert(function.name.to_string(), offset);
-        } else if let Some(offset) = detect_byte_buffer_write_string_wrapper(
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            buf_write_str_aliases.insert(function.name.to_string(), offset);
-        } else if detect_bytes_slice_wrapper(
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            bytes_slice_aliases.insert(function.name.to_string());
-        } else if detect_tcp_write_all_bytes_wrapper(
-            function.name,
-            &function.params,
-            &function.body,
-            &declared_funcs,
-            &global_data,
-        ) {
-            tcp_write_all_aliases.insert(function.name.to_string());
-        }
-    }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
         build_closure_opt_ctx(&functions, &declared_funcs, &global_data, &struct_names)
     } else {
@@ -454,7 +398,7 @@ pub fn compile_from_ir_with_options(
         };
         let initial_body: &[&str] = filtered_body.as_deref().unwrap_or(&function.body);
 
-        let mut owned_body: Option<Vec<String>> = optimize_closures(
+        let owned_body: Option<Vec<String>> = optimize_closures(
             initial_body,
             function.name,
             param_names,
@@ -463,27 +407,6 @@ pub fn compile_from_ir_with_options(
             &global_data,
             &struct_names,
         );
-        apply_text_pass(&mut owned_body, initial_body, |lines| {
-            fuse_map_key_lookups(
-                lines,
-                param_names,
-                &declared_funcs,
-                &global_data,
-                &buf_string_aliases,
-                &bytes_slice_aliases,
-            )
-        });
-        apply_text_pass(&mut owned_body, initial_body, |lines| {
-            fuse_buffer_io(
-                lines,
-                param_names,
-                &declared_funcs,
-                &global_data,
-                &buf_write_str_aliases,
-                &buf_bytes_aliases,
-                &tcp_write_all_aliases,
-            )
-        });
 
         let owned_refs: Vec<&str>;
         let final_body: &[&str] = match &owned_body {
@@ -568,23 +491,6 @@ pub fn compile_from_ir_with_options(
         emit_symtab_data(codegen, desc_id, &compiled_meta.syms, &live_files)?;
     }
     Ok(declared_funcs)
-}
-
-fn apply_text_pass(
-    owned: &mut Option<Vec<String>>,
-    initial: &[&str],
-    pass: impl FnOnce(&[&str]) -> Option<Vec<String>>,
-) {
-    let next = match owned.as_ref() {
-        Some(lines) => {
-            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            pass(&refs)
-        }
-        None => pass(initial),
-    };
-    if let Some(lines) = next {
-        *owned = Some(lines);
-    }
 }
 
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow

@@ -11,7 +11,6 @@ use crate::ir_consumer::ir::{
     get_label, get_reg, normalize_runtime_result, parse_call_shape, parse_reg,
     retkind_expects_a_value,
 };
-use crate::ir_consumer::passes::scans::opt_getter_pair;
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
@@ -277,6 +276,25 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             ))
         })?;
         let mut args = self.collect_call_args("rcall", line, parts, 6, nargs)?;
+        if fname == "pith_list_get_opt_pair"
+            && self.mctx.fast_paths
+            && args.len() == 2
+            && !self.mctx.declared_funcs.contains_key(fname)
+            && !self.named_vars.contains_key(fname)
+            && !self.mctx.global_data.contains_key(fname)
+        {
+            let (flag_v, payload_v) = inline_list_get_opt(
+                self.codegen,
+                &mut self.builder,
+                &mut self.data_gv_cache,
+                self.mctx.invalid_sentinel,
+                args[0],
+                args[1],
+            );
+            self.regs.insert(flag_reg, flag_v);
+            self.regs.insert(val_reg, payload_v);
+            return Ok(());
+        }
         let fid = self
             .mctx
             .declared_funcs
@@ -331,94 +349,6 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.regs.insert(val_reg, payload_v);
         }
         Ok(())
-    }
-
-    /// Try lowering a non-escaping optional getter (`pith_list_get_opt` or a
-    /// register-pair getter) or its paired virtual-shell release.
-    #[allow(clippy::too_many_arguments)]
-    fn try_lower_virtual_opt(
-        &mut self,
-        line: &str,
-        reg: usize,
-        fname: &str,
-        nargs: usize,
-        parts: &[&str],
-        arg_start: usize,
-        name_is_shadowed: bool,
-    ) -> Result<bool, CompileError> {
-        if fname == "pith_list_get_opt"
-            && nargs == 2
-            && !name_is_shadowed
-            && self.inline_opt_regs.contains(&reg)
-        {
-            let args = self.collect_call_args("call", line, parts, arg_start, 2)?;
-            let pair = inline_list_get_opt(
-                self.codegen,
-                &mut self.builder,
-                &mut self.data_gv_cache,
-                self.mctx.invalid_sentinel,
-                args[0],
-                args[1],
-            );
-            self.virtual_opts.insert(reg, pair);
-            self.regs.remove(&reg);
-            return Ok(true);
-        }
-
-        if let Some(pair_name) = opt_getter_pair(fname)
-            .filter(|_| !name_is_shadowed && self.inline_opt_regs.contains(&reg))
-        {
-            if let Some(&fid) = self.mctx.runtime_funcs.get(pair_name) {
-                let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
-                let fref = cached_func_ref(
-                    self.codegen,
-                    &mut self.builder,
-                    &mut self.func_ref_cache,
-                    fid,
-                );
-                let expected_params = self.builder.func.dfg.signatures
-                    [self.builder.func.dfg.ext_funcs[fref].signature]
-                    .params
-                    .len();
-                if args.len() != expected_params {
-                    return Err(CompileError::ModuleError(format!(
-                        "ir consumer: call to '{}' in {} passes {} args, expected {}",
-                        fname,
-                        self.func_name,
-                        args.len(),
-                        expected_params
-                    )));
-                }
-                let call = self.builder.ins().call(fref, &args);
-                let &[flag, value] = self.builder.func.dfg.inst_results(call) else {
-                    return Err(CompileError::ModuleError(format!(
-                        "ir consumer: {} does not return a register pair",
-                        pair_name
-                    )));
-                };
-                self.virtual_opts.insert(reg, (flag, value));
-                self.regs.remove(&reg);
-                return Ok(true);
-            }
-        }
-
-        // Release of a virtualized tuple is a no-op.
-        if !name_is_shadowed
-            && fname == "pith_struct_release"
-            && nargs == 1
-            && parts.len() > arg_start
-        {
-            if let Ok(arg_reg) = parts[arg_start].parse::<usize>() {
-                if self.virtual_opts.contains_key(&arg_reg) {
-                    let zero = self.builder.ins().iconst(types::I64, 0);
-                    self.regs.insert(reg, zero);
-                    self.virtual_opts.remove(&reg);
-                    return Ok(true);
-                }
-            }
-        }
-
-        Ok(false)
     }
 
     /// Lower a direct call to a user function (`runtime_call = false`) or
@@ -529,11 +459,6 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         let name_is_shadowed = self.mctx.declared_funcs.contains_key(fname)
             || self.named_vars.contains_key(fname)
             || self.mctx.global_data.contains_key(fname);
-
-        if self.try_lower_virtual_opt(line, reg, fname, nargs, parts, arg_start, name_is_shadowed)?
-        {
-            return Ok(());
-        }
 
         let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
 

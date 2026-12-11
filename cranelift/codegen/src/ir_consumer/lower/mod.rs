@@ -1,8 +1,8 @@
 //! Function-level IR lowering into Cranelift IR via `ModuleCtx` and `FuncLowerer`.
 //!
 //! Each function body is tokenized once in [`compile_ir_function`], scanned by
-//! `create_label_blocks`, `scan_unpackable_opt_regs`, `scan_known_closures`, and
-//! `nonneg_vars`, and then lowered linearly into Cranelift SSA blocks.
+//! `create_label_blocks`, `scan_known_closures`, and `nonneg_vars`, and then
+//! lowered linearly into Cranelift SSA blocks.
 
 mod calls;
 mod memory;
@@ -18,7 +18,7 @@ use super::ir::{
 };
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{nonneg_vars, var_ranges, IntRange};
-use super::passes::scans::{scan_known_closures, scan_unpackable_opt_regs};
+use super::passes::scans::scan_known_closures;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
@@ -64,8 +64,6 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) defined_labels: HashSet<String>,
     pub(super) labels: HashMap<String, Block>,
     pub(super) loop_exits: HashSet<&'ir str>,
-    pub(super) inline_opt_regs: HashSet<usize>,
-    pub(super) virtual_opts: HashMap<usize, (Value, Value)>,
     /// Closures whose handle test has passed since the last IR label, keyed by
     /// immutable Cranelift SSA `Value`.
     pub(super) tested_closures: HashMap<Value, Value>,
@@ -214,11 +212,6 @@ pub(super) fn compile_ir_function_with_loc(
     }
 
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
-    let inline_opt_regs = if mctx.fast_paths {
-        scan_unpackable_opt_regs(&tokenized)
-    } else {
-        HashSet::new()
-    };
     let (known_closure_regs, known_closure_vars) = if mctx.fast_paths {
         scan_known_closures(&tokenized, param_names, mctx.global_data)
     } else {
@@ -259,8 +252,6 @@ pub(super) fn compile_ir_function_with_loc(
         defined_labels: HashSet::new(),
         labels,
         loop_exits,
-        inline_opt_regs,
-        virtual_opts: HashMap::new(),
         tested_closures: HashMap::new(),
         known_closure_regs,
         known_closure_vars,

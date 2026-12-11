@@ -11,7 +11,7 @@ from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_runtime_call_name
-from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor
+from ir_state import ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_kinded_release_symbol, ir_kinded_release_used, ir_result_reg_funcs, ir_func_result_ok_kinds, ir_result_abi_pair_return, ir_decode_partial_regs, ir_decode_partial_kinds, ir_decode_partial_floor, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds
 from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_retkind, ir_resolve_type_hint, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
@@ -373,6 +373,11 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
     elif kind == "bytes":
         ir_emit_call1(ir_reg(), "pith_bytes_release", "void", r)
     elif ir_kind_is_struct_header(kind):
+        if kind == "tuple" and ir_opt_pair_flag_regs.contains_key(r):
+            pay_kind := ir_opt_pair_kinds.get_default(r, "")
+            if pay_kind.len() > 0:
+                ir_rc_release_reg(ir_opt_pair_val_regs[r], pay_kind)
+            return
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", r)
     elif kind == "closure":
         ir_emit_call1(ir_reg(), "pith_closure_release", "void", r)
@@ -443,6 +448,8 @@ pub fn ir_kinded_rebind(name: String, kind: String):
 
 ## emit `optflag` to test whether an optional shell is Some (1) or none (0).
 pub fn ir_optional_flag_field(obj_r: Int) -> Int:
+    if ir_opt_pair_flag_regs.contains_key(obj_r):
+        return ir_opt_pair_flag_regs[obj_r]
     r := ir_reg()
     ir_emit("optflag {r} {obj_r}")
     return r
@@ -456,9 +463,15 @@ pub fn ir_optional_value_field(obj_r: Int, opt_tid: Int) -> Int:
 
 ## load the payload of an optional shell under an explicit IR `kind`.
 pub fn ir_optional_value_as(obj_r: Int, kind: String) -> Int:
+    if ir_opt_pair_val_regs.contains_key(obj_r):
+        return ir_opt_pair_val_regs[obj_r]
     r := ir_reg()
     ir_emit("optval {r} {obj_r} {kind} value")
     return r
+
+## release an optional shell register, or no-op/release payload when virtualized as an opt pair.
+pub fn ir_emit_opt_shell_release(obj_r: Int):
+    ir_rc_release_reg(obj_r, "tuple")
 
 ## emit `optional == none` or `!= none` into `result_reg`.
 pub fn ir_emit_optional_none_compare(result_reg: Int, op: String, optional_r: Int):

@@ -96,74 +96,48 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
 
     pub(super) fn lower_optflag(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let obj_reg = parse_reg(parts[2], line, self.func_name)?;
-        let v = if let Some(&(flag, _)) = self.virtual_opts.get(&obj_reg) {
-            flag
-        } else {
-            let obj = get_reg(&self.regs, parts[2])?;
-            let is_some = self.builder.ins().icmp_imm(IntCC::NotEqual, obj, 0);
-            self.builder.ins().uextend(types::I64, is_some)
-        };
+        let obj = get_reg(&self.regs, parts[2])?;
+        let is_some = self.builder.ins().icmp_imm(IntCC::NotEqual, obj, 0);
+        let v = self.builder.ins().uextend(types::I64, is_some);
         self.regs.insert(reg, v);
         Ok(())
     }
 
     pub(super) fn lower_optval(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let obj_reg = parse_reg(parts[2], line, self.func_name)?;
-        let v = if let Some(&(_, value)) = self.virtual_opts.get(&obj_reg) {
-            value
-        } else {
-            let obj = get_reg(&self.regs, parts[2])?;
-            let zero = self.builder.ins().iconst(types::I64, 0);
-            let load_block = self.builder.create_block();
-            let none_block = self.builder.create_block();
-            let done = self.builder.create_block();
-            self.builder.append_block_param(done, types::I64);
-            self.builder
-                .ins()
-                .brif(obj, load_block, &[], none_block, &[]);
-            self.builder.switch_to_block(none_block);
-            jump_with_i64_arg(&mut self.builder, done, zero);
-            self.builder.switch_to_block(load_block);
-            emit_struct_access_checks(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                self.mctx.quarantine,
-                self.mctx.sanitize,
-                false,
-                obj,
-                8,
-            )?;
-            let payload = self.builder.ins().load(types::I64, MemFlags::new(), obj, 8);
-            jump_with_i64_arg(&mut self.builder, done, payload);
-            self.builder.switch_to_block(done);
-            self.builder.block_params(done)[0]
-        };
+        let obj = get_reg(&self.regs, parts[2])?;
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let load_block = self.builder.create_block();
+        let none_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I64);
+        self.builder
+            .ins()
+            .brif(obj, load_block, &[], none_block, &[]);
+        self.builder.switch_to_block(none_block);
+        jump_with_i64_arg(&mut self.builder, done, zero);
+        self.builder.switch_to_block(load_block);
+        emit_struct_access_checks(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            self.mctx.runtime_funcs,
+            self.mctx.quarantine,
+            self.mctx.sanitize,
+            false,
+            obj,
+            8,
+        )?;
+        let payload = self.builder.ins().load(types::I64, MemFlags::new(), obj, 8);
+        jump_with_i64_arg(&mut self.builder, done, payload);
+        self.builder.switch_to_block(done);
+        let v = self.builder.block_params(done)[0];
         self.regs.insert(reg, v);
         Ok(())
     }
 
     pub(super) fn lower_field(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        if let Ok(obj_reg) = parts[2].parse::<usize>() {
-            if let Some(&(flag, value)) = self.virtual_opts.get(&obj_reg) {
-                let v = match parts[3] {
-                    "0" => flag,
-                    "8" => value,
-                    _ => {
-                        return Err(CompileError::ModuleError(format!(
-                            "ir consumer: unexpected field offset on inlined list get in {}: {}",
-                            self.func_name, line
-                        )))
-                    }
-                };
-                self.regs.insert(reg, v);
-                return Ok(());
-            }
-        }
         let obj = get_reg(&self.regs, parts[2])?;
         let offset = if parts.len() >= 6 {
             let Ok(off) = parts[3].parse::<i32>() else {

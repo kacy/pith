@@ -10,7 +10,7 @@ from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
 from ir_symbols import ir_plain_method_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_optional_tuple_dtor_needed, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
+from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_for_iter_conversion_call, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
@@ -209,8 +209,12 @@ fn ir_emit_interp_spec_part(node: Node, hooks: IrEmitHooks) -> Int:
 fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     # an optional part is read once by the conversion below
     ir_getter_consumed_idx = expr_idx
-    mut part_r := hooks.emit_expr(expr_idx)
     part_tid := c_get_expr_type(expr_idx)
+    saved_opt := ir_opt_pair_consumed_idx
+    if part_tid >= 0 and get_type_info(part_tid).kind == "optional":
+        ir_opt_pair_consumed_idx = expr_idx
+    mut part_r := hooks.emit_expr(expr_idx)
+    ir_opt_pair_consumed_idx = saved_opt
     part_type := ir_infer_type(expr_idx)
     if part_type == "string":
         return part_r
@@ -307,7 +311,8 @@ fn ir_string_part_is_static_lit(idx: Int, is_interp: Bool) -> Bool:
         return cn.kind == "lit"
     return cn.kind == "string_lit" or cn.kind == "string" or cn.kind == "str_lit"
 
-fn ir_string_part_inline_int_expr(idx: Int, is_interp: Bool) -> Int:
+## return the inner signed-Int expression if `idx` formats a signed Int directly, or -1.
+pub fn ir_string_part_inline_int_expr(idx: Int, is_interp: Bool) -> Int:
     mut cur := idx
     mut cn := get_node(cur)
     while cn.kind == "grouped" and cn.children.len() > 0:

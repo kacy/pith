@@ -199,6 +199,15 @@ pub unsafe extern "C" fn pith_list_get_opt(list: PithList, index: i64) -> i64 {
     optional_from(found)
 }
 
+/// `pith_list_get_opt` as a register pair; see `optional_pair`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_get_opt_pair(list: PithList, index: i64) -> ResultPair {
+    // SAFETY: `with_list_ref` validates `list` before reading from it.
+    let found = unsafe { with_list_ref(list, |impl_ref| list_get_opt_impl(impl_ref, index)) }
+        .flatten();
+    optional_pair(found)
+}
+
 #[inline(always)]
 fn list_first_impl(impl_ref: &ListImpl) -> Option<i64> {
     if impl_ref.len() == 0 || impl_ref.elem_size != 8 {

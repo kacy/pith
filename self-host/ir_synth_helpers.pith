@@ -183,6 +183,31 @@ pub fn ir_try_emit_none_to_none_compare(node: Node) -> Int:
         ir_emit("iconst {r} 0")
     return r
 
+## true when `node` is an `==` / `!=` handled by `ir_emit_optional_binary_compare`.
+pub fn ir_binary_is_optional_compare(node: Node) -> Bool:
+    op := node.value
+    if (op != "eq" and op != "neq") or node.children.len() < 2:
+        return false
+    left_tid := c_get_expr_type(node.children[0])
+    right_tid := c_get_expr_type(node.children[1])
+    left_info := get_type_info(left_tid)
+    right_info := get_type_info(right_tid)
+    left_node := get_node(node.children[0])
+    right_node := get_node(node.children[1])
+    left_holds_shell := left_info.kind == "optional" or (left_tid == TID_NONE and left_node.kind != "none_lit")
+    right_holds_shell := right_info.kind == "optional" or (right_tid == TID_NONE and right_node.kind != "none_lit")
+    if left_node.kind == "none_lit" and right_holds_shell:
+        return true
+    if right_node.kind == "none_lit" and left_holds_shell:
+        return true
+    if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
+        return true
+    if left_info.kind == "optional" and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
+        return true
+    if right_info.kind == "optional" and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
+        return true
+    return false
+
 # `==` / `!=` where at least one operand is an Optional. a raw pointer eq would
 # compare heap addresses, so compare by (is_some, value) instead. Covers a none
 # literal against an optional and `T? == T?`. returns -1 when neither operand

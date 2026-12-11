@@ -418,6 +418,14 @@ pub mut ir_func_local_names: Set[String] := {}
 pub mut ir_weak_capture_names: List[String] := []
 ## getter call node whose owned receiver was already released by the getter.
 pub mut ir_getter_consumed_idx := -1
+## optional call node whose consumer unpacks it in place via register-pair rcall.
+pub mut ir_opt_pair_consumed_idx := -1
+## virtual optional register -> flag register from register-pair rcall.
+pub mut ir_opt_pair_flag_regs: Map[Int, Int] := {}
+## virtual optional register -> value register from register-pair rcall.
+pub mut ir_opt_pair_val_regs: Map[Int, Int] := {}
+## virtual optional register -> owned payload RC kind to release (or "" for borrows).
+pub mut ir_opt_pair_kinds: Map[Int, String] := {}
 
 ## in-flight owned registers held across sub-expressions (released on early exit).
 pub mut ir_inflight_regs: List[Int] := []
@@ -534,6 +542,10 @@ pub struct IrFuncFrame:
     pub func_local_names: Set[String]
     pub weak_capture_names: List[String]
     pub getter_consumed_idx: Int
+    pub opt_pair_consumed_idx: Int
+    pub opt_pair_flag_regs: Map[Int, Int]
+    pub opt_pair_val_regs: Map[Int, Int]
+    pub opt_pair_kinds: Map[Int, String]
     pub inflight_regs: List[Int]
     pub inflight_kinds: List[String]
     pub break_stack: List[String]
@@ -606,6 +618,10 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_func_local_names,
         ir_weak_capture_names,
         ir_getter_consumed_idx,
+        ir_opt_pair_consumed_idx,
+        ir_opt_pair_flag_regs,
+        ir_opt_pair_val_regs,
+        ir_opt_pair_kinds,
         ir_inflight_regs,
         ir_inflight_kinds,
         ir_break_stack,
@@ -674,6 +690,10 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_func_local_names = {}
     ir_weak_capture_names = []
     ir_getter_consumed_idx = -1
+    ir_opt_pair_consumed_idx = -1
+    ir_opt_pair_flag_regs = {}
+    ir_opt_pair_val_regs = {}
+    ir_opt_pair_kinds = {}
     ir_inflight_regs = []
     ir_inflight_kinds = []
     ir_break_stack = []
@@ -747,6 +767,10 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_func_local_names = saved.func_local_names
     ir_weak_capture_names = saved.weak_capture_names
     ir_getter_consumed_idx = saved.getter_consumed_idx
+    ir_opt_pair_consumed_idx = saved.opt_pair_consumed_idx
+    ir_opt_pair_flag_regs = saved.opt_pair_flag_regs
+    ir_opt_pair_val_regs = saved.opt_pair_val_regs
+    ir_opt_pair_kinds = saved.opt_pair_kinds
     ir_inflight_regs = saved.inflight_regs
     ir_inflight_kinds = saved.inflight_kinds
     ir_break_stack = saved.break_stack
@@ -951,6 +975,10 @@ pub fn ir_reset_func_frame(ret_type: String):
     ir_func_local_names = {}
     ir_weak_capture_names = []
     ir_getter_consumed_idx = -1
+    ir_opt_pair_consumed_idx = -1
+    ir_opt_pair_flag_regs = {}
+    ir_opt_pair_val_regs = {}
+    ir_opt_pair_kinds = {}
     ir_inflight_regs = []
     ir_inflight_kinds = []
     ir_break_stack = []

@@ -4,18 +4,10 @@ use super::instrumentation::*;
 use super::ir::*;
 use super::lower::{compile_ir_function, create_label_blocks, join_int_bits, ModuleCtx};
 use super::module::*;
-use super::passes::scans::*;
 use cranelift::prelude::*;
-use cranelift_module::{DataId, FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 use pith_runtime::runtime_core::STRUCT_SHARED_MASK;
 use std::collections::{HashMap, HashSet};
-
-fn tokenize<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
-    lines
-        .iter()
-        .map(|l| l.split_whitespace().collect())
-        .collect()
-}
 
 #[test]
 fn a_long_join_count_carries_no_int_bits() {
@@ -290,70 +282,6 @@ endfunc
     assert!(clif.contains("ireduce.i32"), "{clif}");
     assert_eq!(clif.matches(" = rotl ").count(), 2, "{clif}");
     assert_eq!(clif.matches(" = rotr ").count(), 2, "{clif}");
-}
-
-#[test]
-fn list_get_opt_scan_accepts_the_unpack_pattern_and_nothing_else() {
-    // the emitter's indexed-read shape: call, flag read, value read,
-    // release on both arms
-    let body = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "field 11 10 0 bool is_some",
-        "brif 11 L1 L2",
-        "label L1",
-        "field 12 10 8 int value",
-        "call 13 pith_struct_release void 1 10",
-        "jmp L3",
-        "label L2",
-        "call 14 pith_struct_release void 1 10",
-        "ret 0",
-        "label L3",
-    ];
-    let regs = scan_unpackable_opt_regs(&tokenize(&body));
-    assert!(regs.contains(&10));
-
-    // an escaping optional (stored into a variable) must keep the call
-    let escaping = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "store opt 10",
-        "field 11 10 0 bool is_some",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&escaping)).is_empty());
-
-    // passing the tuple to any other call disqualifies it too
-    let passed = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "field 11 10 0 bool is_some",
-        "call 12 some_fn int 1 10",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&passed)).is_empty());
-}
-
-#[test]
-fn a_pair_getter_unpacked_in_place_needs_no_shell() {
-    let body = vec![
-        "call 6 pith_channel_recv tuple 1 5",
-        "optflag 8 6",
-        "brif 8 L1 L2",
-        "label L1",
-        "optval 10 6 int value",
-        "call 11 pith_struct_release void 1 6",
-        "label L2",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&body)).contains(&6));
-
-    // a destructor attached to the shell means it owns the payload
-    let owned = vec![
-        "call 6 map_get_opt tuple 2 4 5",
-        "funcref 7 __opt_dtor_string",
-        "call 8 pith_struct_set_dtor void 2 6 7",
-        "optflag 9 6",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&owned)).is_empty());
-
-    // a getter with no pair form keeps its call
-    let other = vec!["call 6 env_opt tuple 1 5", "optflag 7 6"];
-    assert!(scan_unpackable_opt_regs(&tokenize(&other)).is_empty());
 }
 
 #[test]
@@ -1231,7 +1159,7 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
 }
 
 #[test]
-fn source_location_directives_compile_and_preserve_passes() {
+fn source_location_directives_compile() {
     let ir = "\
 file 1 \"app.pith\"
 func_meta main 1 1 \"main\"
@@ -1247,21 +1175,6 @@ endfunc
     let funcs =
         super::compile_from_ir(&mut codegen, ir, &no_runtime).expect("loc directives must compile");
     assert!(funcs.contains_key("main"));
-
-    // `loc` lines whose line number matches a register ID must not inhibit
-    // optional shell unpacking.
-    let opt_toks: Vec<Vec<&str>> = vec![
-        vec!["loc", "10"],
-        vec!["call", "10", "pith_list_get_opt", "tuple", "2", "1", "2"],
-        vec!["optflag", "11", "10"],
-        vec!["optval", "12", "10", "int", "8"],
-        vec!["call", "13", "pith_struct_release", "void", "1", "10"],
-    ];
-    let unpackable = super::passes::scans::scan_unpackable_opt_regs(&opt_toks);
-    assert!(
-        unpackable.contains(&10),
-        "loc 10 must not disqualify unpackable optional reg 10"
-    );
 }
 
 #[test]
@@ -1645,102 +1558,20 @@ endfunc
 }
 
 #[test]
-fn virtual_opt_validates_arity_defines_elided_release_dst_and_checks_nargs_overflow() {
-    // CG-H1:
-    // 1. Wrong arity on virtualized pair getter returns CompileError instead of panicking.
+fn rcall_opt_pair_validates_arity_and_shadowing() {
     let bad_arity_opt = "\
 func main 0 int
-call 1 pith_list_first_opt tuple 0
-optflag 2 1
-call 3 pith_struct_release void 1 1
-ret 2
+rcall 1 2 pith_list_first_opt_pair int 0
+ret 1
 endfunc
 ";
     let err = compile_with_runtime_for_ir(bad_arity_opt)
-        .expect_err("wrong arity on virtualized pair getter must return CompileError")
+        .expect_err("wrong arity on opt-pair rcall must return CompileError")
         .to_string();
     assert!(
         err.contains("passes 0 args, expected 1"),
-        "expected arity error on virtualized pair getter, got: {err}"
+        "expected arity error on opt-pair rcall, got: {err}"
     );
-
-    // 2. Elided pith_struct_release on virtualized optional must define its dst reg (0)
-    //    so subsequent reads compile cleanly.
-    let elided_rel_dst = "\
-func main 1 int
-param xs word
-load 1 xs
-call 2 pith_list_first_opt tuple 1 1
-optflag 3 2
-fconst 4 1.5
-call 4 pith_struct_release void 1 2
-iconst 5 1
-add 6 4 5
-add 7 3 6
-ret 7
-endfunc
-";
-    let mut codegen = crate::create_codegen().expect("codegen");
-    let runtime = crate::declare_runtime_functions(&mut codegen.module).expect("runtime");
-    let empty_funcs = HashMap::new();
-    let empty_lits = HashMap::new();
-    let empty_structs = HashSet::new();
-    let empty_globals = HashMap::new();
-    let mctx = ModuleCtx {
-        runtime_funcs: &runtime,
-        declared_funcs: &empty_funcs,
-        string_lits: &empty_lits,
-        struct_names: &empty_structs,
-        global_data: &empty_globals,
-        str_globals: &[],
-        preempt_flag: None,
-        runtime_switches: None,
-        invalid_sentinel: None,
-        overflow_traps_data: None,
-        symtab_desc_data: None,
-        sanitize: None,
-        quarantine: false,
-        fast_paths: true,
-    };
-    let lines: Vec<&str> = elided_rel_dst
-        .lines()
-        .skip(2)
-        .take(9)
-        .collect();
-    let func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "main",
-        "int",
-        &["xs".to_string()],
-        &lines,
-    )
-    .expect("elided pith_struct_release dst must be defined");
-    let clif = func.display().to_string();
-    assert!(
-        !clif.contains("fadd"),
-        "explicit integer add must lower as iadd:\n{clif}"
-    );
-
-    // 3. Shadowed pith_struct_release must NOT be elided on a virtualized optional.
-    let shadowed_rel = "\
-func main 2 int
-param xs word
-param pith_struct_release word
-load 1 xs
-call 2 pith_list_first_opt tuple 1 1
-optflag 3 2
-iconst 4 9
-call 5 pith_struct_release void 1 4
-ret 3
-endfunc
-";
-    compile_with_runtime_for_ir(shadowed_rel)
-        .expect("shadowed pith_struct_release must compile without elision");
-
-    // 4. `nargs = usize::MAX` must not overflow in `is_unpackable_opt_def`.
-    let huge_parts = vec!["call", "1", "pith_list_first_opt", "tuple", "18446744073709551615"];
-    assert!(!is_unpackable_opt_def(&huge_parts));
 }
 
 #[test]
@@ -2106,22 +1937,18 @@ fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
     let body = [
         "load 1 xs",
         "load 2 idx",
-        "call 3 pith_list_get_opt tuple 2 1 2",
-        "field 4 3 0 int is_some",
+        "rcall 4 5 pith_list_get_opt_pair int 2 1 2",
         "brif 4 L1 L2",
         "label L1",
-        "field 5 3 8 int val",
-        "call 6 pith_struct_release void 1 3",
         "ret 5",
         "label L2",
-        "call 7 pith_struct_release void 1 3",
         "iconst 8 0",
         "ret 8",
     ];
     let clif = compile_test_fn(&["xs", "idx"], &body).display().to_string();
     assert!(
         !clif.contains("pith_list_get_opt"),
-        "non-escaping pith_list_get_opt must lower inline:\n{clif}"
+        "pith_list_get_opt_pair rcall must lower inline:\n{clif}"
     );
     assert!(
         clif.contains("table"),
@@ -2297,236 +2124,5 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     assert!(
         !keep.contains(&declared_funcs["indirect_helper"].as_u32()),
         "helper with indirect call must not qualify"
-    );
-}
-
-#[test]
-fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
-    use super::passes::string_fusion::fuse_map_key_lookups;
-
-    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
-    let empty_globals: HashMap<String, DataId> = HashMap::new();
-    let mut buf_aliases: HashMap<String, i32> = HashMap::new();
-    buf_aliases.insert("std_bytes_ByteBuffer_string".to_string(), 0);
-    let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
-    bytes_slice_aliases.insert("std_bytes_slice".to_string());
-
-    // 1. All valid string, buffer, and bytes-slice patterns fuse cleanly.
-    let valid_body = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 1",
-        "iconst 4 5",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 map_get_opt tuple 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "call 8 pith_cstring_substring string 3 2 3 4",
-        "call 9 contains_key bool 2 1 8",
-        "call 10 pith_cstring_release void 1 8",
-        "call 25 pith_cstring_substring string 3 2 3 4",
-        "call 26 map_remove void 2 1 25",
-        "call 27 pith_cstring_release void 1 25",
-        "load 11 buf",
-        "call 12 std_bytes_ByteBuffer_string string 1 11",
-        "call 13 map_get_opt tuple 2 1 12",
-        "call 14 pith_cstring_release void 1 12",
-        "call 28 std_bytes_ByteBuffer_string string 1 11",
-        "call 29 map_remove void 2 1 28",
-        "call 30 pith_cstring_release void 1 28",
-        "load 15 raw_buf",
-        "call 16 byte_buffer_string string 1 15",
-        "call 17 map_contains_key bool 2 1 16",
-        "call 18 pith_cstring_release void 1 16",
-        "load 19 bm",
-        "load 20 raw_bytes",
-        "call 21 std_bytes_slice bytes 3 20 3 4",
-        "call 22 map_get_bkey_opt tuple 2 19 21",
-        "call 23 pith_bytes_release void 1 21",
-        "call 31 bytes_slice bytes 3 20 3 4",
-        "call 32 map_contains_bkey bool 2 19 31",
-        "call 33 pith_bytes_release void 1 31",
-        "call 34 std_bytes_slice bytes 3 20 3 4",
-        "call 35 map_remove_bkey void 2 19 34",
-        "call 36 pith_bytes_release void 1 34",
-        "ret 9",
-    ];
-    let fused = fuse_map_key_lookups(
-        &valid_body,
-        &[
-            "m".into(),
-            "s".into(),
-            "buf".into(),
-            "raw_buf".into(),
-            "bm".into(),
-            "raw_bytes".into(),
-        ],
-        &empty_funcs,
-        &empty_globals,
-        &buf_aliases,
-        &bytes_slice_aliases,
-    )
-    .expect("all valid sites should fuse");
-    let joined = fused.join("\n");
-    assert!(joined.contains("call 6 pith_map_get_cstr_substr_opt tuple 4 1 2 3 4"));
-    assert!(joined.contains("call 9 pith_map_contains_cstr_substr bool 4 1 2 3 4"));
-    assert!(joined.contains("call 26 pith_map_remove_cstr_substr void 4 1 2 3 4"));
-    assert!(joined.contains("field 12 11 0 int handle"));
-    assert!(joined.contains("call 13 pith_map_get_cstr_buf_opt tuple 2 1 12"));
-    assert!(joined.contains("field 28 11 0 int handle"));
-    assert!(joined.contains("call 29 pith_map_remove_cstr_buf void 2 1 28"));
-    assert!(joined.contains("call 17 pith_map_contains_cstr_buf bool 2 1 15"));
-    assert!(joined.contains("call 22 pith_map_get_bkey_slice_opt tuple 4 19 20 3 4"));
-    assert!(joined.contains("call 32 pith_map_contains_bkey_slice bool 4 19 20 3 4"));
-    assert!(joined.contains("call 35 pith_map_remove_bkey_slice void 4 19 20 3 4"));
-    assert!(!joined.contains("pith_cstring_substring"));
-    assert!(!joined.contains("pith_cstring_release"));
-    assert!(!joined.contains("std_bytes_ByteBuffer_string"));
-    assert!(!joined.contains("byte_buffer_string"));
-    assert!(!joined.contains("std_bytes_slice"));
-    assert!(!joined.contains("bytes_slice"));
-    assert!(!joined.contains("pith_bytes_release"));
-
-    // 2. Extra use of key_reg prevents fusion.
-    let extra_use = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "store leak 5",
-        "ret 6",
-    ];
-    assert!(
-        fuse_map_key_lookups(
-            &extra_use,
-            &[],
-            &empty_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "extra use of key_reg must block fusion"
-    );
-
-    // 3. Missing release prevents fusion.
-    let missing_rel = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "ret 6",
-    ];
-    assert!(
-        fuse_map_key_lookups(
-            &missing_rel,
-            &[],
-            &empty_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "missing release must block fusion"
-    );
-
-    // 4. Shadowed runtime function name prevents fusion.
-    let shadowed_body = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "ret 6",
-    ];
-    let mut shadowed_funcs = HashMap::new();
-    shadowed_funcs.insert("contains_key".to_string(), FuncId::from_u32(1));
-    assert!(
-        fuse_map_key_lookups(
-            &shadowed_body,
-            &[],
-            &shadowed_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "shadowed contains_key must block fusion"
-    );
-}
-
-#[test]
-fn fuse_buffer_io_rewrites_int_writes_and_tcp_buf_flushes() {
-    use super::passes::string_fusion::fuse_buffer_io;
-
-    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
-    let empty_globals: HashMap<String, DataId> = HashMap::new();
-    let mut buf_write_str: HashMap<String, i32> = HashMap::new();
-    buf_write_str.insert("std_bytes_ByteBuffer_write_string_utf8".to_string(), 0);
-    let mut buf_bytes: HashMap<String, i32> = HashMap::new();
-    buf_bytes.insert("std_bytes_ByteBuffer_bytes".to_string(), 0);
-    let mut tcp_write_all: HashSet<String> = HashSet::new();
-    tcp_write_all.insert("std_net_tcp_write_all_bytes".to_string());
-
-    let body = [
-        "load 1 out",
-        "load 2 n",
-        "call 3 int_to_string string 1 2",
-        "rcall 4 5 std_bytes_ByteBuffer_write_string_utf8 int 2 1 3",
-        "call 6 pith_cstring_release void 1 3",
-        "load 7 fd",
-        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
-        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
-        "call 11 pith_bytes_release void 1 8",
-        "ret2 9 10",
-    ];
-    let fused = fuse_buffer_io(
-        &body,
-        &["out".into(), "n".into(), "fd".into()],
-        &empty_funcs,
-        &empty_globals,
-        &buf_write_str,
-        &buf_bytes,
-        &tcp_write_all,
-    )
-    .expect("both buffer I/O sites should fuse");
-    let joined = fused.join("\n");
-    assert!(joined.contains("field 3 1 0 int handle"));
-    assert!(joined.contains("rcall 4 5 pith_byte_buffer_write_int int 2 3 2"));
-    assert!(joined.contains("field 8 1 0 int handle"));
-    assert!(joined.contains("rcall 9 10 pith_tcp_write_all_buf int 2 7 8"));
-    assert!(!joined.contains("int_to_string"));
-    assert!(!joined.contains("pith_cstring_release"));
-    assert!(!joined.contains("std_bytes_ByteBuffer_bytes"));
-    assert!(!joined.contains("pith_bytes_release"));
-
-    // Intervening mutation (e.g. out.clear()) blocks TCP buffer fusion.
-    let unsafe_body = [
-        "load 1 out",
-        "load 7 fd",
-        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
-        "call 12 std_bytes_ByteBuffer_clear void 1 1",
-        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
-        "call 11 pith_bytes_release void 1 8",
-        "ret2 9 10",
-    ];
-    assert!(
-        fuse_buffer_io(
-            &unsafe_body,
-            &["out".into(), "fd".into()],
-            &empty_funcs,
-            &empty_globals,
-            &buf_write_str,
-            &buf_bytes,
-            &tcp_write_all,
-        )
-        .is_none(),
-        "intervening instruction between buf.bytes() and write_all_bytes must block fusion"
     );
 }

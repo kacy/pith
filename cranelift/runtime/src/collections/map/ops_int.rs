@@ -11,6 +11,7 @@ use super::{
 use crate::collections::list::{
     element_tag_from_code, release_element, run_store_barrier, ListTypeTag,
 };
+use crate::collections::{store_with_barrier, StoreBarrier};
 use crate::ffi_util::ResultPair;
 use crate::runtime_core::{optional_from, optional_pair};
 use hashbrown::hash_map::Entry;
@@ -77,26 +78,17 @@ unsafe fn insert_ikey_kind_inner(
     val_tag: i64,
     takes_caller_count: bool,
 ) {
-    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
-    if !unsafe { map_magic_ok(map_handle as *const ()) } {
-        return;
-    }
-    let (tag, extra, is_shared) = {
-        // SAFETY: Magic validated above; borrow ends before `run_store_barrier`.
-        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-        impl_mut.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
-        prepare_kind_barrier_in(impl_mut, val_tag)
-    };
-    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
-    unsafe { run_store_barrier(tag, extra, is_shared, takes_caller_count, value) };
-    let displaced = {
-        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
-        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-        insert_ikey_raw(impl_mut, key, value)
-    };
-    if let Some((dtag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `map_handle` under `dtag`.
-        unsafe { release_element(dtag, raw) };
+    // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
+    unsafe {
+        store_with_barrier::<MapImpl, ()>(
+            map_handle as *const (),
+            value,
+            |impl_mut| {
+                impl_mut.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
+                Some(prepare_kind_barrier_in(impl_mut, val_tag, takes_caller_count))
+            },
+            |impl_mut| ((), insert_ikey_raw(impl_mut, key, value)),
+        );
     }
 }
 
@@ -119,34 +111,22 @@ fn insert_ikey_raw(impl_ref: &mut MapImpl, key: i64, value: i64) -> Option<(List
 
 #[inline(always)]
 unsafe fn insert_ikey_inner(map_handle: i64, key: i64, value: i64, takes_caller_count: bool) {
-    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
-    if !unsafe { map_magic_ok(map_handle as *const ()) } {
-        return;
-    }
-    let (val_tag, is_shared) = {
-        // SAFETY: Magic validated above; short borrow ends before `run_store_barrier`.
-        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-        impl_mut.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
-        (impl_mut.val_tag, impl_mut.is_shared())
-    };
-    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+    // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
     unsafe {
-        run_store_barrier(
-            val_tag,
-            ListTypeTag::Primitive,
-            is_shared,
-            takes_caller_count,
+        store_with_barrier::<MapImpl, ()>(
+            map_handle as *const (),
             value,
+            |impl_mut| {
+                impl_mut.adopt_or_require_key_flavor(KeyType::Int, "map_insert_ikey");
+                Some(StoreBarrier::new(
+                    impl_mut.val_tag,
+                    ListTypeTag::Primitive,
+                    impl_mut.is_shared(),
+                    takes_caller_count,
+                ))
+            },
+            |impl_mut| ((), insert_ikey_raw(impl_mut, key, value)),
         );
-    }
-    let displaced = {
-        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
-        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-        insert_ikey_raw(impl_mut, key, value)
-    };
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `map_handle` under `tag`.
-        unsafe { release_element(tag, raw) };
     }
 }
 

@@ -38,6 +38,16 @@ pub const BYTES_HANDLE_ALIGN: i64 = std::mem::align_of::<PithBytes>() as i64;
 /// Switches that add diagnostic/quarantine work to bytes retain/release.
 const BYTES_RC_HOOKS: u8 = crate::switches::PERF_STATS | crate::switches::QUARANTINE;
 
+// SAFETY: `magic` is a `u32` field inside `PithBytes` scrubbed to 0 before free.
+unsafe impl crate::handle_registry::MagicHandle for PithBytes {
+    const MAGIC: u32 = BYTES_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
+}
+
 /// Validate `handle` as a `PithBytes` for `op` and borrow it for the duration of `f`.
 /// When `REPORT` is false (caller already verified quarantine is off), skips
 /// the out-of-line quarantine miss probe so unhooked retain/release stay frameless.
@@ -47,22 +57,14 @@ unsafe fn with_bytes_obj_mode<const REPORT: bool, R>(
     op: crate::quarantine::Op,
     f: impl FnOnce(&PithBytes) -> R,
 ) -> Option<R> {
-    let ptr = handle as *const PithBytes;
-    if !crate::handle_registry::plausibly_aligned::<PithBytes>(ptr as *const ()) {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        crate::handle_registry::with_handle_ref_mode::<PithBytes, REPORT, R>(
+            handle as *const (),
+            op,
+            f,
+        )
     }
-    // SAFETY: `ptr` passed alignment validation; check magic word before dereferencing.
-    let valid = if REPORT {
-        unsafe { crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), BYTES_MAGIC, op) }
-    } else {
-        unsafe { std::ptr::addr_of!((*ptr).magic).read() == BYTES_MAGIC }
-    };
-    if !valid {
-        return None;
-    }
-    // SAFETY: Magic word matched `BYTES_MAGIC`; caller holds the handle live for the duration of `f`.
-    let bytes = unsafe { &*ptr };
-    Some(f(bytes))
 }
 
 /// Validate `handle` as a `PithBytes` for `op` and borrow it for the duration of `f`.

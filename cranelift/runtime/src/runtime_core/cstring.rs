@@ -577,6 +577,50 @@ pub(crate) fn pith_copy_bytes_to_cstring(bytes: &[u8]) -> *mut i8 {
     ptr
 }
 
+/// Safe sequential writer into a freshly allocated heap cstring buffer.
+pub(crate) struct CStringWriter<'a> {
+    buf: &'a mut [std::mem::MaybeUninit<u8>],
+    pos: usize,
+}
+
+impl<'a> CStringWriter<'a> {
+    #[inline(always)]
+    pub(crate) fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.buf.get_mut(self.pos) {
+            slot.write(byte);
+            self.pos += 1;
+        }
+    }
+}
+
+/// Allocate a headered heap cstring of `data_len` bytes (refcount 1, trailing
+/// NUL written), populate it via `fill`, and zero-fill any unwritten tail so
+/// the returned buffer is always fully initialized without `unsafe` in callers.
+#[inline]
+pub(crate) fn alloc_cstring_with(data_len: usize, fill: impl FnOnce(&mut CStringWriter<'_>)) -> *mut i8 {
+    let ptr = alloc_cstring_raw(data_len);
+    // SAFETY: `alloc_cstring_raw(data_len)` returns a fresh uniquely owned
+    // writable buffer of `data_len` bytes plus trailing NUL.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<u8>>(), data_len)
+    };
+    let mut writer = CStringWriter { buf: out, pos: 0 };
+    fill(&mut writer);
+    let written = writer.pos;
+    if written < data_len {
+        zero_uninit_tail(&mut out[written..]);
+    }
+    ptr
+}
+
+#[cold]
+#[inline(never)]
+fn zero_uninit_tail(tail: &mut [std::mem::MaybeUninit<u8>]) {
+    for slot in tail {
+        slot.write(0);
+    }
+}
+
 pub(crate) fn pith_cstring_empty() -> *mut i8 {
     CSTRING_EMPTY.bytes.as_ptr() as *mut i8
 }

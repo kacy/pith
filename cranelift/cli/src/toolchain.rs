@@ -95,15 +95,20 @@ pub(crate) fn find_self_hosted_compiler() -> Result<String, String> {
     ))
 }
 
+/// Guard a file path passed to a subprocess against leading `-` option injection.
+pub(crate) fn safe_arg_path(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Run a self-hosted compiler subcommand (`parse` or `lex`) on `path` and
 /// capture its stdout.
 pub(crate) fn run_frontend_capture(subcommand: &str, path: &str) -> Result<String, String> {
     let compiler = find_self_hosted_compiler()?;
-    let safe_path = if path.starts_with('-') {
-        format!("./{path}")
-    } else {
-        path.to_string()
-    };
+    let safe_path = safe_arg_path(path);
 
     let mut cmd = Command::new(&compiler);
     apply_pith_home(&mut cmd);

@@ -2,15 +2,18 @@
 //! Key-flavor CRUD entry points live in `ops_str.rs`, `ops_bytes.rs`, and
 //! `ops_int.rs`.
 
+#[cfg(test)]
+use super::map_magic_ok;
 use super::{
-    map_magic_ok, require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef,
-    KeyType, MapImpl, MapVal,
+    require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
+    MapImpl, MapVal,
 };
 #[cfg(test)]
 use super::PithMap;
 use crate::collections::list::{
     element_tag_from_code, release_element, run_store_barrier, ListTypeTag,
 };
+use crate::collections::{store_with_barrier, StoreBarrier};
 use crate::runtime_core::optional_from;
 use hashbrown::hash_map::EntryRef;
 
@@ -30,34 +33,22 @@ pub(crate) unsafe fn insert_bytes_key(
     value: i64,
     takes_caller_count: bool,
 ) {
-    // SAFETY: Magic check validates `map_handle` before inspecting/mutating it.
-    if !unsafe { map_magic_ok(map_handle as *const ()) } {
-        return;
-    }
-    let (val_tag, is_shared) = {
-        // SAFETY: Magic validated above; short shared borrow ends before retain/share.
-        let impl_ref = unsafe { &*(map_handle as *const MapImpl) };
-        require_key_flavor(impl_ref.key_type, KeyType::String, "map_insert");
-        (impl_ref.val_tag, impl_ref.is_shared())
-    };
-    // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
+    // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.
     unsafe {
-        run_store_barrier(
-            val_tag,
-            ListTypeTag::Primitive,
-            is_shared,
-            takes_caller_count,
+        store_with_barrier::<MapImpl, ()>(
+            map_handle as *const (),
             value,
+            |impl_mut| {
+                require_key_flavor(impl_mut.key_type, KeyType::String, "map_insert");
+                Some(StoreBarrier::new(
+                    impl_mut.val_tag,
+                    ListTypeTag::Primitive,
+                    impl_mut.is_shared(),
+                    takes_caller_count,
+                ))
+            },
+            |impl_mut| ((), insert_keyed_raw(impl_mut, &KeyRef::Str(key), value)),
         );
-    }
-    let displaced = {
-        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
-        let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-        insert_keyed_raw(impl_mut, &KeyRef::Str(key), value)
-    };
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `map_handle` under `tag`.
-        unsafe { release_element(tag, raw) };
     }
 }
 
@@ -328,14 +319,14 @@ fn trace_map_insert(map_key: &KeyRef<'_>, value: i64) {
     }
 }
 
-/// Adopt `val_tag` when the map is empty and untagged, returning
-/// `(map_val_tag, extra_unadopted_tag, is_shared)` so the caller can drop
-/// `&mut MapImpl` before running `run_store_barrier`.
+/// Adopt `val_tag` when the map is empty and untagged, returning a
+/// [`StoreBarrier`] so the caller can drop `&mut MapImpl` before running it.
 #[inline(always)]
 pub(super) fn prepare_kind_barrier_in(
     impl_ref: &mut MapImpl,
     val_tag: i64,
-) -> (ListTypeTag, ListTypeTag, bool) {
+    takes_caller_count: bool,
+) -> StoreBarrier {
     let tag = element_tag_from_code(val_tag as i32);
     let extra = if impl_ref.val_tag == tag || tag == ListTypeTag::Primitive {
         ListTypeTag::Primitive
@@ -344,7 +335,7 @@ pub(super) fn prepare_kind_barrier_in(
     } else {
         tag
     };
-    (impl_ref.val_tag, extra, impl_ref.is_shared())
+    StoreBarrier::new(impl_ref.val_tag, extra, impl_ref.is_shared(), takes_caller_count)
 }
 
 /// Store `value` under `map_key` after `run_store_barrier` has already run

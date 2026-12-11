@@ -191,27 +191,10 @@ pub(super) fn emit_checked_int_arith(
     // exact i128 result interval stays inside [i64::MIN, i64::MAX], the op
     // cannot overflow and lowers directly to a plain instruction.
     if !unsigned {
-        let (min, max) = (i64::MIN as i128, i64::MAX as i128);
         let fits = match op {
-            "addc" => {
-                let lo = a_range.lo as i128 + b_range.lo as i128;
-                let hi = a_range.hi as i128 + b_range.hi as i128;
-                lo >= min && hi <= max
-            }
-            "subc" => {
-                let lo = a_range.lo as i128 - b_range.hi as i128;
-                let hi = a_range.hi as i128 - b_range.lo as i128;
-                lo >= min && hi <= max
-            }
-            "mulc" => {
-                let p1 = a_range.lo as i128 * b_range.lo as i128;
-                let p2 = a_range.lo as i128 * b_range.hi as i128;
-                let p3 = a_range.hi as i128 * b_range.lo as i128;
-                let p4 = a_range.hi as i128 * b_range.hi as i128;
-                let lo = p1.min(p2).min(p3).min(p4);
-                let hi = p1.max(p2).max(p3).max(p4);
-                lo >= min && hi <= max
-            }
+            "addc" => a_range.checked_add_fits(b_range),
+            "subc" => a_range.checked_sub_fits(b_range),
+            "mulc" => a_range.checked_mul_fits(b_range),
             _ => false,
         };
         if fits {

@@ -104,13 +104,15 @@ pub unsafe extern "C" fn pith_list_join(list: PithList, sep: *const i8) -> *mut 
 }
 
 fn list_join_int_impl(impl_ref: &ListImpl, sep_str: &str) -> *mut i8 {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     for i in 0..impl_ref.len() {
         if let Some(raw) = impl_ref.get_value(i) {
             if i > 0 {
                 out.push_str(sep_str);
             }
-            out.push_str(&raw.to_string());
+            let _ = write!(out, "{raw}");
         }
     }
     crate::pith_copy_bytes_to_cstring(out.as_bytes())

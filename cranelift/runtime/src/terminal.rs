@@ -269,7 +269,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn pty_name(master: i32) -> CString {
         static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::sync::lock(&PTSNAME_LOCK);
         let ptr = unsafe { libc::ptsname(master) };
         assert!(!ptr.is_null(), "ptsname failed");
         unsafe { CStr::from_ptr(ptr) }.to_owned()

@@ -52,10 +52,21 @@ const ALT_STACK_SIZE: usize = 64 * 1024;
 #[cfg(not(any(pith_asan, pith_tsan)))]
 static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
 
-/// the dispositions the handler replaced, for SIGSEGV and SIGBUS. written once
-/// by `install_handlers`, then only read.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-static mut PREVIOUS: [Option<libc::sigaction>; 2] = [None, None];
+#[derive(Clone, Copy)]
+struct SavedAction(libc::sigaction);
+
+// SAFETY: `libc::sigaction` is a plain C POD struct written once before handler
+// installation and only read by value thereafter.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+unsafe impl Sync for SavedAction {}
+
+/// the dispositions the handler replaced, for SIGSEGV and SIGBUS. written once
+/// by `install_handlers` before `sigaction` installs `on_fault`, then only read
+/// via wait-free `OnceLock::get()` (a single Acquire load).
+#[cfg(not(any(pith_asan, pith_tsan)))]
+static PREVIOUS: [std::sync::OnceLock<SavedAction>; 2] =
+    [const { std::sync::OnceLock::new() }; 2];
 
 #[cfg(not(any(pith_asan, pith_tsan)))]
 const FAULT_SIGNALS: [libc::c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
@@ -218,11 +229,8 @@ fn install_handlers() {
         let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: Passing NULL `act` queries the current disposition without modifying it.
         if unsafe { libc::sigaction(sig, std::ptr::null(), &mut previous) } == 0 {
-            // SAFETY: Written once inside `Once::call_once` before `on_fault` is
-            // installed for `sig`, and synchronized via the Release/Acquire fence pair.
-            unsafe { (*std::ptr::addr_of_mut!(PREVIOUS))[i] = Some(previous) };
+            let _ = PREVIOUS[i].set(SavedAction(previous));
         }
-        std::sync::atomic::fence(Ordering::Release);
 
         // SAFETY: `libc::sigaction` is a C POD struct valid to zero-initialize.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -443,9 +451,8 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     }
     // not an overflow: put back what was there and let the fault happen again.
     let index = if sig == libc::SIGSEGV { 0 } else { 1 };
-    std::sync::atomic::fence(Ordering::Acquire);
-    // SAFETY: `PREVIOUS` was written before `on_fault` was installed, synchronized by the fence.
-    let previous = unsafe { (*std::ptr::addr_of!(PREVIOUS))[index] };
+    // `OnceLock::get()` is a single wait-free Acquire load + read (async-signal-safe).
+    let previous = PREVIOUS[index].get().map(|saved| saved.0);
     match previous {
         Some(previous) => {
             // SAFETY: `sigaction` is async-signal-safe and `previous` is a saved disposition.

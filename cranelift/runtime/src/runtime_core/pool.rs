@@ -78,63 +78,84 @@ const CENTRAL_LOW_WATER: usize = 4;
 
 static CENTRAL_CLOSURES: CentralBatches = CentralBatches::new();
 
-pub(super) fn closure_pool_take() -> *mut u8 {
+#[inline(always)]
+fn with_pool_slot<R>(f: impl FnOnce(&mut PoolSlot) -> R) -> Option<R> {
     if !struct_pool_enabled() {
-        return std::ptr::null_mut();
+        return None;
     }
     let slot = pool_slot();
     if slot.is_null() {
-        return std::ptr::null_mut();
+        return None;
     }
     // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if let Some(ptr) = slot_ref.closures.pop() {
+    Some(f(unsafe { &mut *slot }))
+}
+
+#[inline(always)]
+fn take_vec_pool(local: &mut Vec<*mut u8>, central: Option<&CentralBatches>) -> *mut u8 {
+    if let Some(ptr) = local.pop() {
         return ptr;
     }
-    if CENTRAL_CLOSURES.approx_len() != 0 {
-        if let Some(mut batch) = CENTRAL_CLOSURES.pop_batch() {
-            if let Some(ptr) = batch.pop() {
-                slot_ref.closures.extend(batch);
-                return ptr;
+    if let Some(central) = central {
+        if central.approx_len() != 0 {
+            if let Some(mut batch) = central.pop_batch() {
+                if let Some(ptr) = batch.pop() {
+                    local.extend(batch);
+                    return ptr;
+                }
             }
         }
     }
     std::ptr::null_mut()
 }
 
-pub(super) fn closure_pool_return(ptr: *mut u8) -> bool {
-    if !struct_pool_enabled() {
-        return false;
+#[inline(always)]
+fn return_vec_pool(
+    local: &mut Vec<*mut u8>,
+    ptr: *mut u8,
+    cap: usize,
+    central: Option<(&CentralBatches, usize, usize, usize)>,
+) -> bool {
+    if let Some((central, batch, max_batches, low_water)) = central {
+        // Donate a batch proactively when central is running dry so a producer
+        // thread (`main` in fan-out workloads) starts recycling immediately.
+        if low_water > 0 && local.len() >= batch && central.approx_len() < low_water {
+            central.spill_from(local, batch, max_batches);
+        }
     }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return false;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    // Donate a batch proactively when central is running dry so a producer
-    // thread (`main` in fan-out workloads) starts recycling immediately.
-    if slot_ref.closures.len() >= CLOSURE_BATCH && CENTRAL_CLOSURES.approx_len() < CENTRAL_LOW_WATER
-    {
-        CENTRAL_CLOSURES.spill_from(
-            &mut slot_ref.closures,
-            CLOSURE_BATCH,
-            CENTRAL_CLOSURE_MAX_BATCHES,
-        );
-    }
-    if slot_ref.closures.len() < CLOSURE_POOL_CAP {
-        slot_ref.closures.push(ptr);
+    if local.len() < cap {
+        local.push(ptr);
         return true;
     }
-    if CENTRAL_CLOSURES.spill_from(
-        &mut slot_ref.closures,
-        CLOSURE_BATCH,
-        CENTRAL_CLOSURE_MAX_BATCHES,
-    ) {
-        slot_ref.closures.push(ptr);
-        return true;
+    if let Some((central, batch, max_batches, _)) = central {
+        if central.spill_from(local, batch, max_batches) {
+            local.push(ptr);
+            return true;
+        }
     }
     false
+}
+
+pub(super) fn closure_pool_take() -> *mut u8 {
+    with_pool_slot(|s| take_vec_pool(&mut s.closures, Some(&CENTRAL_CLOSURES)))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+pub(super) fn closure_pool_return(ptr: *mut u8) -> bool {
+    with_pool_slot(|s| {
+        return_vec_pool(
+            &mut s.closures,
+            ptr,
+            CLOSURE_POOL_CAP,
+            Some((
+                &CENTRAL_CLOSURES,
+                CLOSURE_BATCH,
+                CENTRAL_CLOSURE_MAX_BATCHES,
+                CENTRAL_LOW_WATER,
+            )),
+        )
+    })
+    .unwrap_or(false)
 }
 
 // Recycled `ListImpl` shells (96 bytes each). Short-lived lists (e.g., JSON
@@ -188,77 +209,40 @@ fn cstring_pool_bucket(size: usize) -> Option<usize> {
 
 #[inline(always)]
 pub(super) fn cstring_pool_take(size: usize) -> *mut u8 {
-    if !struct_pool_enabled() {
-        return std::ptr::null_mut();
-    }
     let Some(bucket) = cstring_pool_bucket(size) else {
         return std::ptr::null_mut();
     };
-    let slot = pool_slot();
-    if slot.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if let Some(stack) = slot_ref.cstrings.get_mut(bucket) {
-        if let Some(ptr) = stack.pop() {
-            return ptr;
-        }
-    }
-    if let Some(central) = CENTRAL_CSTRINGS.get(bucket) {
-        if central.approx_len() != 0 {
-            if let Some(mut batch) = central.pop_batch() {
-                if let Some(ptr) = batch.pop() {
-                    if let Some(stack) = slot_ref.cstrings.get_mut(bucket) {
-                        stack.extend(batch);
-                    }
-                    return ptr;
-                }
-            }
-        }
-    }
-    std::ptr::null_mut()
+    with_pool_slot(|s| {
+        let Some(stack) = s.cstrings.get_mut(bucket) else {
+            return std::ptr::null_mut();
+        };
+        take_vec_pool(stack, CENTRAL_CSTRINGS.get(bucket))
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[inline(always)]
 pub(super) fn cstring_pool_return(ptr: *mut u8, size: usize) -> bool {
-    if !struct_pool_enabled() {
-        return false;
-    }
     let Some(bucket) = cstring_pool_bucket(size) else {
         return false;
     };
-    let slot = pool_slot();
-    if slot.is_null() {
-        return false;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    let Some(stack) = slot_ref.cstrings.get_mut(bucket) else {
-        return false;
-    };
-    if stack.len() < CSTRING_POOL_CAP {
-        stack.push(ptr);
-        return true;
-    }
-    if let Some(central) = CENTRAL_CSTRINGS.get(bucket) {
-        if central.spill_from(stack, CSTRING_BATCH, CENTRAL_CSTRING_MAX_BATCHES) {
-            stack.push(ptr);
-            return true;
-        }
-    }
-    false
+    with_pool_slot(|s| {
+        let Some(stack) = s.cstrings.get_mut(bucket) else {
+            return false;
+        };
+        let central = CENTRAL_CSTRINGS
+            .get(bucket)
+            .map(|c| (c, CSTRING_BATCH, CENTRAL_CSTRING_MAX_BATCHES, 0));
+        return_vec_pool(stack, ptr, CSTRING_POOL_CAP, central)
+    })
+    .unwrap_or(false)
 }
 
 #[inline(always)]
 pub(crate) fn list_buf_pool_take(min_cap: usize) -> Vec<i64> {
-    if min_cap <= LIST_BUF_MIN_CAP && struct_pool_enabled() {
-        let slot = pool_slot();
-        if !slot.is_null() {
-            // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-            if let Some(buf) = unsafe { (*slot).list_bufs.pop() } {
-                return buf;
-            }
+    if min_cap <= LIST_BUF_MIN_CAP {
+        if let Some(Some(buf)) = with_pool_slot(|s| s.list_bufs.pop()) {
+            return buf;
         }
     }
     Vec::with_capacity(min_cap.max(LIST_BUF_MIN_CAP))
@@ -267,141 +251,54 @@ pub(crate) fn list_buf_pool_take(min_cap: usize) -> Vec<i64> {
 #[inline(always)]
 pub(crate) fn list_buf_pool_return(mut buf: Vec<i64>) {
     let cap = buf.capacity();
-    if !(LIST_BUF_MIN_CAP..=LIST_BUF_MAX_CAP).contains(&cap) || !struct_pool_enabled() {
+    if !(LIST_BUF_MIN_CAP..=LIST_BUF_MAX_CAP).contains(&cap) {
         return;
     }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if slot_ref.list_bufs.len() < LIST_BUF_POOL_CAP {
-        buf.clear();
-        slot_ref.list_bufs.push(buf);
-    }
+    with_pool_slot(|s| {
+        if s.list_bufs.len() < LIST_BUF_POOL_CAP {
+            buf.clear();
+            s.list_bufs.push(buf);
+        }
+    });
 }
 
 #[inline(always)]
 pub(crate) fn byte_buffer_pool_take() -> *mut u8 {
-    if !struct_pool_enabled() {
-        return std::ptr::null_mut();
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    unsafe { (*slot).byte_buffers.pop() }.unwrap_or(std::ptr::null_mut())
+    with_pool_slot(|s| take_vec_pool(&mut s.byte_buffers, None)).unwrap_or(std::ptr::null_mut())
 }
 
 #[inline(always)]
 pub(crate) fn byte_buffer_pool_return(ptr: *mut u8) -> bool {
-    if !struct_pool_enabled() {
-        return false;
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return false;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if slot_ref.byte_buffers.len() < BYTE_BUFFER_POOL_CAP {
-        slot_ref.byte_buffers.push(ptr);
-        return true;
-    }
-    false
+    with_pool_slot(|s| return_vec_pool(&mut s.byte_buffers, ptr, BYTE_BUFFER_POOL_CAP, None))
+        .unwrap_or(false)
 }
 
 #[inline(always)]
 pub(crate) fn bytes_shell_pool_take() -> *mut u8 {
-    if !struct_pool_enabled() {
-        return std::ptr::null_mut();
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    unsafe { (*slot).bytes_shells.pop() }.unwrap_or(std::ptr::null_mut())
+    with_pool_slot(|s| take_vec_pool(&mut s.bytes_shells, None)).unwrap_or(std::ptr::null_mut())
 }
 
 #[inline(always)]
 pub(crate) fn bytes_shell_pool_return(ptr: *mut u8) -> bool {
-    if !struct_pool_enabled() {
-        return false;
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return false;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if slot_ref.bytes_shells.len() < BYTES_SHELL_POOL_CAP {
-        slot_ref.bytes_shells.push(ptr);
-        return true;
-    }
-    false
+    with_pool_slot(|s| return_vec_pool(&mut s.bytes_shells, ptr, BYTES_SHELL_POOL_CAP, None))
+        .unwrap_or(false)
 }
 
 pub(crate) fn list_pool_take() -> *mut u8 {
-    if !struct_pool_enabled() {
-        return std::ptr::null_mut();
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if let Some(ptr) = slot_ref.lists.pop() {
-        return ptr;
-    }
-    if CENTRAL_LISTS.approx_len() != 0 {
-        if let Some(mut batch) = CENTRAL_LISTS.pop_batch() {
-            if let Some(ptr) = batch.pop() {
-                slot_ref.lists.extend(batch);
-                return ptr;
-            }
-        }
-    }
-    std::ptr::null_mut()
+    with_pool_slot(|s| take_vec_pool(&mut s.lists, Some(&CENTRAL_LISTS)))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 pub(crate) fn list_pool_return(ptr: *mut u8) -> bool {
-    if !struct_pool_enabled() {
-        return false;
-    }
-    let slot = pool_slot();
-    if slot.is_null() {
-        return false;
-    }
-    // SAFETY: `slot` is non-null and exclusively owned by this thread while active.
-    let slot_ref = unsafe { &mut *slot };
-    if slot_ref.lists.len() < LIST_POOL_CAP {
-        slot_ref.lists.push(ptr);
-        return true;
-    }
-    list_pool_spill_full(slot_ref, ptr)
-}
-
-#[cold]
-#[inline(never)]
-fn list_pool_spill_full(slot_ref: &mut PoolSlot, ptr: *mut u8) -> bool {
-    if CENTRAL_LISTS.approx_len() >= CENTRAL_LIST_MAX_BATCHES {
-        return false;
-    }
-    let mut guard = crate::sync::lock(&CENTRAL_LISTS.batches);
-    if guard.len() >= CENTRAL_LIST_MAX_BATCHES {
-        return false;
-    }
-    let split_at = slot_ref.lists.len().saturating_sub(LIST_BATCH);
-    let batch = slot_ref.lists.split_off(split_at);
-    guard.push(RawBatch(batch));
-    CENTRAL_LISTS.len.store(guard.len(), Ordering::Relaxed);
-    drop(guard);
-    slot_ref.lists.push(ptr);
-    true
+    with_pool_slot(|s| {
+        return_vec_pool(
+            &mut s.lists,
+            ptr,
+            LIST_POOL_CAP,
+            Some((&CENTRAL_LISTS, LIST_BATCH, CENTRAL_LIST_MAX_BATCHES, 0)),
+        )
+    })
+    .unwrap_or(false)
 }
 
 // Small structs are allocated and freed constantly (the result box built for

@@ -245,6 +245,15 @@ pub(super) fn parse_reg(s: &str, instruction: &str, func_name: &str) -> Result<u
     })
 }
 
+fn split_radix_prefix(raw: &str) -> Option<(u32, &str)> {
+    match raw.as_bytes() {
+        [b'0', b'x' | b'X', ..] => Some((16, &raw[2..])),
+        [b'0', b'b' | b'B', ..] => Some((2, &raw[2..])),
+        [b'0', b'o' | b'O', ..] => Some((8, &raw[2..])),
+        _ => None,
+    }
+}
+
 // An integer literal operand, with the 0x / 0b / 0o prefixes the emitter uses.
 // A token that does not parse is malformed IR, so this reports it rather than
 // coercing to 0 and miscompiling silently.
@@ -254,26 +263,9 @@ pub(super) fn parse_i64_operand(
     instruction: &str,
     func_name: &str,
 ) -> Result<i64, CompileError> {
-    let parse_unsigned = |raw: &str| -> Result<u64, std::num::ParseIntError> {
-        if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16)
-        } else if let Some(bin) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
-            u64::from_str_radix(bin, 2)
-        } else if let Some(oct) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
-            u64::from_str_radix(oct, 8)
-        } else {
-            raw.parse::<u64>()
-        }
-    };
     let parsed: Result<i64, ()> = if let Some(rest) = s.strip_prefix('-') {
-        if rest.starts_with("0x")
-            || rest.starts_with("0X")
-            || rest.starts_with("0b")
-            || rest.starts_with("0B")
-            || rest.starts_with("0o")
-            || rest.starts_with("0O")
-        {
-            parse_unsigned(rest)
+        if let Some((radix, digits)) = split_radix_prefix(rest) {
+            u64::from_str_radix(digits, radix)
                 .ok()
                 .filter(|&v| v <= (i64::MAX as u64) + 1)
                 .map(|v| v.wrapping_neg() as i64)
@@ -281,9 +273,13 @@ pub(super) fn parse_i64_operand(
         } else {
             s.parse::<i64>().map_err(|_| ())
         }
-    } else {
+    } else if let Some((radix, digits)) = split_radix_prefix(s) {
         // accept full 64-bit unsigned bit patterns (UInt64 globals/constants >= 2^63)
-        parse_unsigned(s).map(|v| v as i64).map_err(|_| ())
+        u64::from_str_radix(digits, radix)
+            .map(|v| v as i64)
+            .map_err(|_| ())
+    } else {
+        s.parse::<u64>().map(|v| v as i64).map_err(|_| ())
     };
     parsed.map_err(|_| {
         CompileError::ModuleError(format!(

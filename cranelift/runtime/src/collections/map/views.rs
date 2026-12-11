@@ -1,6 +1,8 @@
 //! Materialized key/value list views and deterministic map display formatting.
 
 use super::{require_key_flavor, with_map_ref_handle, KeyType, MapImpl, MapKey};
+use crate::collections::empty_list_handle;
+use std::fmt::Write as _;
 
 fn map_keys_bkey_impl(impl_ref: &MapImpl) -> i64 {
     use crate::collections::list::{list_from_words, ListTypeTag};
@@ -25,35 +27,37 @@ fn map_keys_bkey_impl(impl_ref: &MapImpl) -> i64 {
 pub unsafe extern "C" fn pith_map_keys_bkey(map_handle: i64) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its keys.
     unsafe { with_map_ref_handle(map_handle, map_keys_bkey_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, out: &mut String) {
-    let mut entries: Vec<(String, i64)> = Vec::new();
     if let Some(fast) = &impl_ref.int_values8 {
-        for (k, v) in fast {
-            entries.push((k.to_string(), *v));
+        let mut entries: Vec<(i64, i64)> = fast.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        for (i, &(k, raw)) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{k}: ");
+            // SAFETY: Caller guarantees `val_kind` matches the map's stored values.
+            unsafe { crate::display_value_for_map(out, raw, val_kind) };
         }
-        entries.sort_by(|a, b| {
-            a.0.parse::<i64>()
-                .unwrap_or(0)
-                .cmp(&b.0.parse::<i64>().unwrap_or(0))
-        });
+        return;
+    }
+    let mut entries: Vec<(String, i64)> = Vec::with_capacity(impl_ref.data.len());
+    for (k, val) in &impl_ref.data {
+        let key_text = match k {
+            MapKey::Int(n) => n.to_string(),
+            _ if k.as_string_bytes().is_some() => {
+                String::from_utf8_lossy(k.as_string_bytes().unwrap_or(&[])).into_owned()
+            }
+            _ => k.display(),
+        };
+        entries.push((key_text, val.word().unwrap_or(0)));
+    }
+    if key_kind == 0 {
+        entries.sort_by_key(|e| e.0.parse::<i64>().unwrap_or(0));
     } else {
-        for (k, val) in &impl_ref.data {
-            let key_text = match k {
-                MapKey::Int(n) => n.to_string(),
-                _ if k.as_string_bytes().is_some() => {
-                    String::from_utf8_lossy(k.as_string_bytes().unwrap_or(&[])).into_owned()
-                }
-                _ => k.display(),
-            };
-            entries.push((key_text, val.word().unwrap_or(0)));
-        }
-        if key_kind == 0 {
-            entries.sort_by_key(|e| e.0.parse::<i64>().unwrap_or(0));
-        } else {
-            entries.sort();
-        }
+        entries.sort();
     }
     for (i, (k, raw)) in entries.iter().enumerate() {
         if i > 0 {
@@ -105,7 +109,7 @@ fn map_keys_cstr_impl(impl_ref: &MapImpl) -> i64 {
 pub unsafe extern "C" fn pith_map_keys_cstr(map_handle: i64) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its keys.
     unsafe { with_map_ref_handle(map_handle, map_keys_cstr_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 
 fn map_keys_ikey_impl(impl_ref: &MapImpl) -> i64 {
@@ -136,7 +140,7 @@ fn map_keys_ikey_impl(impl_ref: &MapImpl) -> i64 {
 pub unsafe extern "C" fn pith_map_keys_ikey(map_handle: i64) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its keys.
     unsafe { with_map_ref_handle(map_handle, map_keys_ikey_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 fn map_values_impl(impl_ref: &MapImpl) -> i64 {
     use crate::collections::list::list_from_words;
@@ -157,7 +161,7 @@ fn map_values_impl(impl_ref: &MapImpl) -> i64 {
 pub unsafe extern "C" fn pith_map_values_handle(map_handle: i64) -> i64 {
     // SAFETY: `with_map_ref_handle` validates `map_handle` before iterating its values.
     unsafe { with_map_ref_handle(map_handle, map_values_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 
 unsafe extern "C" fn pith_map_entries_pair_dtor(ptr: i64) {

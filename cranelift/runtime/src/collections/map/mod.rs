@@ -323,51 +323,48 @@ impl MapImpl {
 /// handle passed where a map is expected still fails validation.
 pub(super) const MAP_MAGIC: u32 = 0x504d4150;
 
-/// Fast validity check: one memory read instead of a global registry lock
-/// per access. Freed maps get their magic scrubbed in pith_map_free.
-#[inline]
-pub(super) unsafe fn map_magic_ok(ptr: *const ()) -> bool {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { map_magic_ok_for(ptr, crate::quarantine::Op::Use) }
+// SAFETY: `magic` is a `u32` field inside `MapImpl` scrubbed to 0 before free.
+unsafe impl handle_registry::MagicHandle for MapImpl {
+    const MAGIC: u32 = MAP_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
 }
 
-/// `map_magic_ok`, naming what the caller does with the map in a quarantine
-/// report.
+impl super::RefCountedHandle for MapImpl {
+    const QUARANTINE_KIND: crate::quarantine::Kind = crate::quarantine::Kind::Map;
+    #[inline(always)]
+    fn rc(&self) -> &std::sync::atomic::AtomicU32 {
+        &self.rc
+    }
+}
+
+impl super::CycleTrackedHandle for MapImpl {
+    const CYCLE_KIND: u8 = crate::cycle::CYCLE_KIND_MAP;
+    #[inline(always)]
+    fn cycle_flags(&self) -> &std::sync::atomic::AtomicU8 {
+        &self.cycle_flags
+    }
+}
+
+/// Fast validity check: one memory read instead of a global registry lock
+/// per access. Freed maps get their magic scrubbed in pith_map_free.
 #[inline(always)]
-pub(super) unsafe fn map_magic_ok_for(ptr: *const (), op: crate::quarantine::Op) -> bool {
-    handle_registry::plausibly_aligned::<MapImpl>(ptr)
-        && unsafe {
-            // SAFETY: Alignment verified above; `magic_is` reads the magic field to validate.
-            crate::quarantine::magic_is(
-                std::ptr::addr_of!((*(ptr as *const MapImpl)).magic),
-                MAP_MAGIC,
-                op,
-            )
-        }
+pub(super) unsafe fn map_magic_ok(ptr: *const ()) -> bool {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::magic_ok::<MapImpl>(ptr) }
 }
 
 /// Validate `map` and borrow its `MapImpl` immutably for the duration of `f`.
 #[inline(always)]
 pub(super) unsafe fn with_map_ref<R>(map: PithMap, f: impl FnOnce(&MapImpl) -> R) -> Option<R> {
-    if !unsafe { map_magic_ok(map.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: Magic check validated pointer; borrow is scoped to `f`.
-    let impl_ref = unsafe { &*(map.ptr as *const MapImpl) };
-    Some(f(impl_ref))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_ref::<MapImpl, R>(map.ptr as *const (), f) }
 }
 
 /// Validate `map` and borrow its `MapImpl` mutably for the duration of `f`.
-#[inline(always)]
-pub(super) unsafe fn with_map_mut<R>(map: PithMap, f: impl FnOnce(&mut MapImpl) -> R) -> Option<R> {
-    if !unsafe { map_magic_ok(map.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: Magic check validated pointer; caller ensures exclusive access for `f`.
-    let impl_mut = unsafe { &mut *(map.ptr as *mut MapImpl) };
-    Some(f(impl_mut))
-}
-
 /// Validate `handle` and borrow its `MapImpl` immutably for the duration of `f`.
 #[inline(always)]
 pub(crate) unsafe fn with_map_ref_handle<R>(
@@ -375,7 +372,7 @@ pub(crate) unsafe fn with_map_ref_handle<R>(
     f: impl FnOnce(&MapImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_map_ref(PithMap { ptr: handle as *mut () }, f) }
+    unsafe { handle_registry::with_handle_ref::<MapImpl, R>(handle as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `MapImpl` mutably for the duration of `f`.
@@ -385,53 +382,39 @@ pub(crate) unsafe fn with_map_mut_handle<R>(
     f: impl FnOnce(&mut MapImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_map_mut(PithMap { ptr: handle as *mut () }, f) }
+    unsafe { handle_registry::with_handle_mut::<MapImpl, R>(handle as *const (), f) }
 }
 
-/// Validate two maps and borrow both immutably for the duration of `f`.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_map_ref2<R>(
     a: PithMap,
     b: PithMap,
     f: impl FnOnce(&MapImpl, &MapImpl) -> R,
 ) -> Option<R> {
-    if !unsafe { map_magic_ok(a.ptr as *const ()) }
-        || !unsafe { map_magic_ok(b.ptr as *const ()) }
-    {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        handle_registry::with_handle_ref2::<MapImpl, R>(a.ptr as *const (), b.ptr as *const (), f)
     }
-    // SAFETY: Both pointers passed magic validation and both borrows are shared (`&MapImpl`),
-    // so aliasing `a.ptr == b.ptr` is sound.
-    let a_ref = unsafe { &*(a.ptr as *const MapImpl) };
-    let b_ref = unsafe { &*(b.ptr as *const MapImpl) };
-    Some(f(a_ref, b_ref))
 }
 
-/// Validate `dst` (mutable) and `src` (shared) without aliasing UB.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_map_mut_and_ref<R>(
     dst: PithMap,
     src: PithMap,
-    on_distinct: impl FnOnce(&mut MapImpl, &MapImpl) -> R,
-    on_same: impl FnOnce(&mut MapImpl) -> R,
+    distinct: impl FnOnce(&mut MapImpl, &MapImpl) -> R,
+    same: impl FnOnce(&mut MapImpl) -> R,
 ) -> Option<R> {
-    if !unsafe { map_magic_ok(dst.ptr as *const ()) } {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        handle_registry::with_handle_mut_and_ref::<MapImpl, R>(
+            dst.ptr as *const (),
+            src.ptr as *const (),
+            distinct,
+            same,
+        )
     }
-    if dst.ptr == src.ptr {
-        // SAFETY: `dst` validated; only one `&mut` reference is minted.
-        let same = unsafe { &mut *(dst.ptr as *mut MapImpl) };
-        return Some(on_same(same));
-    }
-    if !unsafe { map_magic_ok(src.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: `dst` and `src` are both valid and distinct pointers.
-    let dst_mut = unsafe { &mut *(dst.ptr as *mut MapImpl) };
-    let src_ref = unsafe { &*(src.ptr as *const MapImpl) };
-    Some(on_distinct(dst_mut, src_ref))
 }
 
 /// Borrow a non-null C-string key as `KeyRef::Str` for the duration of `f`.
@@ -453,27 +436,19 @@ pub(super) unsafe fn with_bytes_key<R>(key: i64, f: impl FnOnce(&KeyRef<'_>) -> 
     unsafe { crate::bytes::with_bytes(key, |bytes| f(&KeyRef::Bytes(bytes))) }
 }
 
-/// Create a new empty map
-///
-/// # Arguments
-/// * `key_type` - 0 for int keys, 1 for string keys
-/// * `val_size` - Size of each value in bytes
-/// * `val_is_heap` - Whether values are heap types (need retain/release)
-///   Create a new string-key map with default settings
+/// Create a new string-key map with default settings
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_new_default() -> PithMap {
-    pith_map_new_tagged(1, 8, ListTypeTag::Primitive as i32) // string keys, 8-byte values, not heap
+    pith_map_new_tagged(1, 8, ListTypeTag::Primitive as i32)
 }
 
 /// Create a new int-key map with default settings
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_new_int() -> PithMap {
-    pith_map_new_tagged(0, 8, ListTypeTag::Primitive as i32) // int keys, 8-byte values, not heap
+    pith_map_new_tagged(0, 8, ListTypeTag::Primitive as i32)
 }
 
-/// String-key map that owns cstring values: insert retains; overwrite,
-/// remove, clear, and free release. The emitter uses this for
-/// Map[String, String].
+/// String-key map that owns cstring values (Map[String, String]).
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_new_cstr_val() -> PithMap {
     pith_map_new_tagged(1, 8, ListTypeTag::String as i32)
@@ -485,8 +460,7 @@ pub unsafe extern "C" fn pith_map_new_int_cstr_val() -> PithMap {
     pith_map_new_tagged(0, 8, ListTypeTag::String as i32)
 }
 
-/// Bytes-key map with 8-byte values it owns no counts on (Map[Bytes, Int]);
-/// a heap value kind is learned at the first kind-carrying store.
+/// Bytes-key map with 8-byte values it owns no counts on (Map[Bytes, Int]).
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_new_bytes() -> PithMap {
     pith_map_new_tagged(2, 8, ListTypeTag::Primitive as i32)

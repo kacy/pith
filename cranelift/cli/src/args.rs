@@ -147,37 +147,26 @@ fn parse_test_args(args: &[String], default_file: Option<&str>) -> Result<TestOp
     let mut selected_tags: Vec<String> = Vec::new();
     let mut excluded_tags: Vec<String> = Vec::new();
     let mut json = false;
-    let mut i = 0;
+    let mut iter = args.iter();
 
-    while i < args.len() {
-        if args[i] == "--filter" && i + 1 < args.len() {
-            filter = Some(args[i + 1].clone());
-            i += 2;
-        } else if let Some(f) = args[i].strip_prefix("--filter=") {
-            filter = Some(f.to_string());
-            i += 1;
-        } else if args[i] == "--tag" && i + 1 < args.len() {
-            selected_tags.push(args[i + 1].clone());
-            i += 2;
-        } else if let Some(t) = args[i].strip_prefix("--tag=") {
-            selected_tags.push(t.to_string());
-            i += 1;
-        } else if args[i] == "--exclude-tag" && i + 1 < args.len() {
-            excluded_tags.push(args[i + 1].clone());
-            i += 2;
-        } else if let Some(t) = args[i].strip_prefix("--exclude-tag=") {
-            excluded_tags.push(t.to_string());
-            i += 1;
-        } else if args[i] == "--json" {
-            json = true;
-            i += 1;
-        } else if ["--filter", "--tag", "--exclude-tag"].contains(&args[i].as_str()) {
-            return Err(ArgError::Usage(format!("{} needs a value", args[i])));
-        } else if file.is_none() && !args[i].starts_with('-') {
-            file = Some(args[i].clone());
-            i += 1;
-        } else {
-            return Err(ArgError::Usage(unexpected_arg("test", &args[i])));
+    while let Some(arg) = iter.next() {
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        let mut take_val = || -> Result<String, ArgError> {
+            inline_val
+                .map(str::to_string)
+                .or_else(|| iter.next().cloned())
+                .ok_or_else(|| ArgError::Usage(format!("{flag} needs a value")))
+        };
+        match flag {
+            "--filter" => filter = Some(take_val()?),
+            "--tag" => selected_tags.push(take_val()?),
+            "--exclude-tag" => excluded_tags.push(take_val()?),
+            "--json" if inline_val.is_none() => json = true,
+            _ if file.is_none() && !arg.starts_with('-') => file = Some(arg.clone()),
+            _ => return Err(ArgError::Usage(unexpected_arg("test", arg))),
         }
     }
 

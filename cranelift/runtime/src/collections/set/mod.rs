@@ -100,49 +100,46 @@ impl SetImpl {
 /// handle passed where a set is expected still fails validation.
 pub(super) const SET_MAGIC: u32 = 0x50534554;
 
-/// Fast validity check: one memory read instead of a global registry lock
-/// per access. Freed sets get their magic scrubbed in pith_set_free.
-#[inline]
-pub(super) unsafe fn set_magic_ok(ptr: *const ()) -> bool {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { set_magic_ok_for(ptr, crate::quarantine::Op::Use) }
+// SAFETY: `magic` is a `u32` field inside `SetImpl` scrubbed to 0 before free.
+unsafe impl handle_registry::MagicHandle for SetImpl {
+    const MAGIC: u32 = SET_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
 }
 
-/// `set_magic_ok`, naming what the caller does with the set in a quarantine
-/// report.
+impl super::RefCountedHandle for SetImpl {
+    const QUARANTINE_KIND: crate::quarantine::Kind = crate::quarantine::Kind::Set;
+    #[inline(always)]
+    fn rc(&self) -> &std::sync::atomic::AtomicU32 {
+        &self.rc
+    }
+}
+
+/// Fast validity check: one memory read instead of a global registry lock
+/// per access. Freed sets get their magic scrubbed in pith_set_free.
 #[inline(always)]
-pub(super) unsafe fn set_magic_ok_for(ptr: *const (), op: crate::quarantine::Op) -> bool {
-    handle_registry::plausibly_aligned::<SetImpl>(ptr)
-        && unsafe {
-            // SAFETY: Alignment verified above; `magic_is` reads the magic field to validate.
-            crate::quarantine::magic_is(
-                std::ptr::addr_of!((*(ptr as *const SetImpl)).magic),
-                SET_MAGIC,
-                op,
-            )
-        }
+pub(super) unsafe fn set_magic_ok(ptr: *const ()) -> bool {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::magic_ok::<SetImpl>(ptr) }
 }
 
 /// Validate `set` and borrow its `SetImpl` immutably for the duration of `f`.
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_set_ref<R>(set: PithSet, f: impl FnOnce(&SetImpl) -> R) -> Option<R> {
-    if !unsafe { set_magic_ok(set.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: Magic check validated pointer; borrow is scoped to `f`.
-    let impl_ref = unsafe { &*(set.ptr as *const SetImpl) };
-    Some(f(impl_ref))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_ref::<SetImpl, R>(set.ptr as *const (), f) }
 }
 
 /// Validate `set` and borrow its `SetImpl` mutably for the duration of `f`.
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_set_mut<R>(set: PithSet, f: impl FnOnce(&mut SetImpl) -> R) -> Option<R> {
-    if !unsafe { set_magic_ok(set.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: Magic check validated pointer; caller ensures exclusive access for `f`.
-    let impl_mut = unsafe { &mut *(set.ptr as *mut SetImpl) };
-    Some(f(impl_mut))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_mut::<SetImpl, R>(set.ptr as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `SetImpl` immutably for the duration of `f`.
@@ -152,7 +149,7 @@ pub(crate) unsafe fn with_set_ref_handle<R>(
     f: impl FnOnce(&SetImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_set_ref(PithSet { ptr: handle as *mut () }, f) }
+    unsafe { handle_registry::with_handle_ref::<SetImpl, R>(handle as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `SetImpl` mutably for the duration of `f`.
@@ -162,31 +159,10 @@ pub(crate) unsafe fn with_set_mut_handle<R>(
     f: impl FnOnce(&mut SetImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_set_mut(PithSet { ptr: handle as *mut () }, f) }
+    unsafe { handle_registry::with_handle_mut::<SetImpl, R>(handle as *const (), f) }
 }
 
-/// Validate two sets and borrow both immutably for the duration of `f`.
-#[allow(dead_code)]
-#[inline(always)]
-pub(super) unsafe fn with_set_ref2<R>(
-    a: PithSet,
-    b: PithSet,
-    f: impl FnOnce(&SetImpl, &SetImpl) -> R,
-) -> Option<R> {
-    if !unsafe { set_magic_ok(a.ptr as *const ()) }
-        || !unsafe { set_magic_ok(b.ptr as *const ()) }
-    {
-        return None;
-    }
-    // SAFETY: Both pointers passed magic validation and both borrows are shared (`&SetImpl`),
-    // so aliasing `a.ptr == b.ptr` is sound.
-    let a_ref = unsafe { &*(a.ptr as *const SetImpl) };
-    let b_ref = unsafe { &*(b.ptr as *const SetImpl) };
-    Some(f(a_ref, b_ref))
-}
-
-/// Validate two set handles and borrow both immutably for the duration of `f`.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_set_ref2_handle<R>(
     a: i64,
@@ -194,39 +170,26 @@ pub(super) unsafe fn with_set_ref2_handle<R>(
     f: impl FnOnce(&SetImpl, &SetImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        with_set_ref2(
-            PithSet { ptr: a as *mut () },
-            PithSet { ptr: b as *mut () },
-            f,
-        )
-    }
+    unsafe { handle_registry::with_handle_ref2::<SetImpl, R>(a as *const (), b as *const (), f) }
 }
 
-/// Validate `dst` (mutable) and `src` (shared) without aliasing UB.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_set_mut_and_ref<R>(
     dst: PithSet,
     src: PithSet,
-    on_distinct: impl FnOnce(&mut SetImpl, &SetImpl) -> R,
-    on_same: impl FnOnce(&mut SetImpl) -> R,
+    distinct: impl FnOnce(&mut SetImpl, &SetImpl) -> R,
+    same: impl FnOnce(&mut SetImpl) -> R,
 ) -> Option<R> {
-    if !unsafe { set_magic_ok(dst.ptr as *const ()) } {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        handle_registry::with_handle_mut_and_ref::<SetImpl, R>(
+            dst.ptr as *const (),
+            src.ptr as *const (),
+            distinct,
+            same,
+        )
     }
-    if dst.ptr == src.ptr {
-        // SAFETY: `dst` validated; only one `&mut` reference is minted.
-        let same = unsafe { &mut *(dst.ptr as *mut SetImpl) };
-        return Some(on_same(same));
-    }
-    if !unsafe { set_magic_ok(src.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: `dst` and `src` are both valid and distinct pointers.
-    let dst_mut = unsafe { &mut *(dst.ptr as *mut SetImpl) };
-    let src_ref = unsafe { &*(src.ptr as *const SetImpl) };
-    Some(on_distinct(dst_mut, src_ref))
 }
 
 /// Borrow a non-null C-string element as `ElemRef::Str` for the duration of `f`.

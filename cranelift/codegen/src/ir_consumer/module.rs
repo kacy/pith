@@ -19,9 +19,13 @@ use super::ir::{
 };
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
-use super::passes::scans::{detect_bits_wrapper, detect_byte_buffer_string_wrapper};
+use super::passes::scans::{
+    detect_bits_wrapper, detect_byte_buffer_bytes_wrapper, detect_byte_buffer_string_wrapper,
+    detect_byte_buffer_write_string_wrapper, detect_bytes_slice_wrapper,
+    detect_tcp_write_all_bytes_wrapper,
+};
 use super::passes::string_fusion::{
-    fuse_concat_chains, fuse_int_parts, fuse_map_key_lookups, fuse_self_appends,
+    fuse_buffer_io, fuse_concat_chains, fuse_int_parts, fuse_map_key_lookups, fuse_self_appends,
 };
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
@@ -355,6 +359,10 @@ pub fn compile_from_ir_with_options(
     // the wrappers in the stream.
     let mut bits_aliases: HashMap<String, &'static str> = HashMap::new();
     let mut buf_string_aliases: HashMap<String, i32> = HashMap::new();
+    let mut buf_bytes_aliases: HashMap<String, i32> = HashMap::new();
+    let mut buf_write_str_aliases: HashMap<String, i32> = HashMap::new();
+    let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
+    let mut tcp_write_all_aliases: HashSet<String> = HashSet::new();
     let mut seen_bits_names: HashSet<&str> = HashSet::new();
     for function in &functions {
         // Match Pass 2's first-definition-wins rule if duplicate function names appear.
@@ -375,6 +383,35 @@ pub fn compile_from_ir_with_options(
             &global_data,
         ) {
             buf_string_aliases.insert(function.name.to_string(), offset);
+        } else if let Some(offset) = detect_byte_buffer_bytes_wrapper(
+            &function.params,
+            &function.body,
+            &declared_funcs,
+            &global_data,
+        ) {
+            buf_bytes_aliases.insert(function.name.to_string(), offset);
+        } else if let Some(offset) = detect_byte_buffer_write_string_wrapper(
+            &function.params,
+            &function.body,
+            &declared_funcs,
+            &global_data,
+        ) {
+            buf_write_str_aliases.insert(function.name.to_string(), offset);
+        } else if detect_bytes_slice_wrapper(
+            &function.params,
+            &function.body,
+            &declared_funcs,
+            &global_data,
+        ) {
+            bytes_slice_aliases.insert(function.name.to_string());
+        } else if detect_tcp_write_all_bytes_wrapper(
+            function.name,
+            &function.params,
+            &function.body,
+            &declared_funcs,
+            &global_data,
+        ) {
+            tcp_write_all_aliases.insert(function.name.to_string());
         }
     }
     let closure_opt_ctx = if options.inline_small_fns && fast_paths {
@@ -470,6 +507,18 @@ pub fn compile_from_ir_with_options(
                 &declared_funcs,
                 &global_data,
                 &buf_string_aliases,
+                &bytes_slice_aliases,
+            )
+        });
+        apply_text_pass(&mut owned_body, initial_body, |lines| {
+            fuse_buffer_io(
+                lines,
+                param_names,
+                &declared_funcs,
+                &global_data,
+                &buf_write_str_aliases,
+                &buf_bytes_aliases,
+                &tcp_write_all_aliases,
             )
         });
 

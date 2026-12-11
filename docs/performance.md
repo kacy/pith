@@ -10,34 +10,76 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-12-09 full suite run (`eb2635ef`, after
-`#1557`-`#1567`) in [bench/README.md](../bench/README.md): every benchmark
-against Go 1.27.4 and Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one
-CCD (5 interleaved trials, 0 output mismatches across all 59 rows). Across
-the 59-row suite, Pith beats or ties Go on 38 rows (geometric mean `0.65x`,
-1.53x faster than Go) and beats or ties Rust on 23 rows (geometric mean
-`0.96x`, 1.04x faster than Rust). A few rows from it, as median wall time:
+The current numbers are the 2026-12-11 full suite run (after `#1569`-`#1571`)
+in [bench/README.md](../bench/README.md): every benchmark against Go 1.27.4 and
+Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD (5 interleaved trials,
+0 output mismatches across all 61 rows). Across the 61-row suite (using
+native-filesystem figures for sandboxed `lock_sweep/readfile`), Pith beats or
+ties Go on 39 rows (geometric mean `0.664x`, 1.51x faster than Go; 39/59 and
+`0.644x` on the original 59-row suite) and beats or ties Rust on 24 rows
+(geometric mean `0.957x`, 1.04x faster than Rust; 24/59 and `0.936x` on the
+original 59-row suite). A few rows from it, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 590 ms | 3535 ms | 1131 ms |
-| JSON walk (`list_walk`), 32 × 5k | 50.5 ms | 49.0 ms | 30.6 ms |
-| JSON encode, writer / DOM | 121 / 117 ms | 143 / 178 ms | 57.3 / 59.6 ms |
-| Regex matching, logs / search | 112 / 58.9 ms | 200 / 218 ms | 26.5 / 14.6 ms |
-| Gzip codec, encode / decode | 33.8 / 33.9 ms | 27.5 / 34.3 ms | 41.5 / 13.0 ms |
-| TLS 1.3 loopback, 200 handshakes / 256 MiB | 51.5 / 55.8 ms | 79.3 / 64.2 ms | 36.8 / 50.5 ms |
-| HTTP head parsing, 1M requests | 289 ms | 488 ms | 121 ms |
-| Sort 100k ints, 30 rounds | 102 ms | 500 ms | 60.5 ms |
-| Sort 100k strings, 30 rounds | 202 ms | 645 ms | 318 ms |
-| Event ledger, 200k events | 64.1 ms | 98.4 ms | 52.1 ms |
-| Channel fan-out, 1M messages | 39.5 ms | 49.0 ms | 480 ms |
-| Map updates, 100M int / 50M string / 50M bytes | 291 / 351 / 382 ms | 663 / 497 / 1262 ms | 707 / 472 / 482 ms |
-| Task ping-pong, 2M rounds | 273 ms | 313 ms | 517 ms |
-| Closure error handling, 2M calls | 207 ms | 184 ms | 161 ms |
-| Green fan-out, 2M tasks from main | 388 ms | 243 ms | 393 ms |
-| sha512, 256 MB (hash only) | 245 ms | 189 ms | 219 ms |
-| HTTP server at 256 connections (2026-12-04 sweep) | 2.09M req/s, p99 174 µs | 1.05M (net/http), 2.16M (minimal) | 1.82M (hyper), p99 259 µs |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 648k / 692k / 647k req/s (p99 177 µs at 64) | 291k / 413k / 359k (net/http) | 572k / 802k / 950k (hyper, p99 481 µs at 64) |
+| JSON decode, 20M small objects | 591 ms | 3430 ms | 1113 ms |
+| JSON walk (`list_walk`), 32 × 5k | 50.4 ms | 49.8 ms | 30.7 ms |
+| JSON encode, writer / DOM | 126 / 123 ms | 142 / 178 ms | 57.5 / 59.6 ms |
+| Regex matching, logs / search | 104 / 59.8 ms | 201 / 217 ms | 26.9 / 14.7 ms |
+| Gzip codec, encode / decode | 28.4 / 25.0 ms | 26.6 / 31.8 ms | 41.5 / 12.8 ms |
+| TLS 1.3 loopback, 200 handshakes / 256 MiB | 50.9 / 55.4 ms | 79.7 / 63.5 ms | 36.8 / 50.2 ms |
+| HTTP head parsing, 1M requests | 280 ms | 490 ms | 122 ms |
+| Sort 100k ints, 30 rounds | 99.9 ms | 508 ms | 60.7 ms |
+| Sort 100k strings, 30 rounds | 203 ms | 648 ms | 318 ms |
+| Event ledger, 200k events | 61.4 ms | 97.9 ms | 52.2 ms |
+| Search index (BM25), single / 16-worker parallel | 529 / 387 ms | 333 / 233 ms | 301 / 203 ms |
+| Channel fan-out, 1M messages | 39.4 ms | 49.0 ms | 487 ms |
+| Map updates, 100M int / 50M string / 50M bytes | 290 / 350 / 387 ms | 677 / 512 / 1242 ms | 706 / 464 / 487 ms |
+| Task ping-pong, 2M rounds | 272 ms | 314 ms | 514 ms |
+| Closure error handling, 2M calls | 209 ms | 182 ms | 163 ms |
+| Green fan-out, 2M tasks from main | 396 ms | 243 ms | 395 ms |
+| sha512, 256 MB (hash only) | 246 ms | 190 ms | 217 ms |
+| HTTP server at 32 / 256 connections (2026-12-11 sweep) | 1.41M / 2.16M req/s (p99 45 / 183 us) | 769k / 1.04M (net/http), 1.40M / 2.16M (minimal) | 1.06M / 1.80M (hyper, p99 60 / 262 us) |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 654k / 701k / 655k req/s (p99 180 us at 64) | 293k / 408k / 357k (net/http) | 576k / 796k / 964k (hyper, p99 338 us at 64) |
+| RESP2 sharded LRU KV cache (`1:128` / `16:32` / `16:128`) | 2.22M / 16.01M / 24.22M ops/s | 2.00M / 16.04M / 29.48M ops/s | 1.59M / 15.16M / 21.46M ops/s (`tokio`) |
+
+### 2026-12-11 Wave 2 runtime, codegen, and KV cache pass (`#1570`-`#1571`)
+
+Building on the Wave 1 pass, `#1570` and `#1571` added the `kv_server` RESP2
+sharded LRU benchmark and closed the runtime and codegen bottlenecks surfaced
+by `search_index` and `kv_server` without relaxing memory safety or race
+freedom:
+
+- **Codegen and zero-copy fusions (`#1570`, `#1571`)**: inlined int/float
+  casts, extended `loop_hoist` to fallible loops, fused zero-copy map lookups
+  and removes across `String.substring`, `ByteBuffer.string()`, and
+  `Bytes.slice()` (`pith_map_{get,contains,remove}_{cstr_substr,cstr_buf,bkey_slice}*`),
+  fused `ByteBuffer.write_string_utf8(n.to_string())` to stack-formatted
+  `pith_byte_buffer_write_int`, and fused `tcp.write_all_bytes(fd, buf.bytes())`
+  to zero-copy `pith_tcp_write_all_buf`. `gzip_codec/decode` dropped from
+  `33.9` to `25.0 ms` (1.27x faster than Go), `gzip_codec/encode` from `33.8`
+  to `28.4 ms` (1.46x faster than Rust `miniz_oxide`), `search_index/single`
+  from `592.6` to `528.5 ms` and `parallel` from `455.8` to `387.1 ms`,
+  `json_decode_shapes/nested` from `919.6` to `855.5 ms`, `path_clean_count`
+  from `389.9` to `359.0 ms`, `regex_match/logs` from `111.5` to `103.8 ms`,
+  and pure-Pith zstd decode reached `362 / 486 / 1379 MB/s` (`source` tied with
+  `ruzstd`, `json` 1.12x `ruzstd`).
+- **Green `PithMutex` contention and cache-line isolation (`#1571`)**: replaced
+  wake-all `green_waiters.drain(..)` with a 2-bit `LOCKED | HAS_WAITERS` FIFO
+  `VecDeque` wake-one protocol (dropping `green_waiters` before
+  `green::wake_in_place` so waiter and scheduler locks never nest), added a
+  bounded 32-iteration TTAS spin gated on `green::num_workers() > 1`, and
+  isolated `PithMutex`'s `SyncHeader` and hot `MutexCore` onto separate 64-byte
+  cache lines (exhaustively verified with `make loom-check` across 2-thread,
+  3-thread wake-one, and green/OS barging models). On `kv_sweep.sh`, `16:32`
+  climbed from `14.89M` to `16.01M ops/s` (tied with Go, lowest p50 and p99)
+  and `16:128` climbed from `21.29M` to `24.22M ops/s` (+13.8%, 1.13x faster
+  than Rust `tokio`, p99 down 18.4% from `417.0` to `340.3 us`). On
+  `http_sweep.sh`, `std.net.http` reached `1.41M req/s` at 32 connections (#1
+  of all six servers) and cut 1024-conn p99 from `740` to `612 us`; on
+  `gateway_bench.sh`, plain forwarding crossed `701k req/s` at 256 conns and
+  failover climbed to `569k / 583k / 557k req/s` (10.2x lower 1024-conn p99
+  than Rust).
 
 ### 2026-12-09 Wave 1 performance pass (`#1561`-`#1567`, `eb2635ef`)
 

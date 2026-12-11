@@ -3183,8 +3183,10 @@ fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
     let empty_globals: HashMap<String, DataId> = HashMap::new();
     let mut buf_aliases: HashMap<String, i32> = HashMap::new();
     buf_aliases.insert("std_bytes_ByteBuffer_string".to_string(), 0);
+    let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
+    bytes_slice_aliases.insert("std_bytes_slice".to_string());
 
-    // 1. All four valid patterns fuse cleanly.
+    // 1. All valid string, buffer, and bytes-slice patterns fuse cleanly.
     let valid_body = [
         "load 1 m",
         "load 2 s",
@@ -3196,34 +3198,68 @@ fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
         "call 8 pith_cstring_substring string 3 2 3 4",
         "call 9 contains_key bool 2 1 8",
         "call 10 pith_cstring_release void 1 8",
+        "call 25 pith_cstring_substring string 3 2 3 4",
+        "call 26 map_remove void 2 1 25",
+        "call 27 pith_cstring_release void 1 25",
         "load 11 buf",
         "call 12 std_bytes_ByteBuffer_string string 1 11",
         "call 13 map_get_opt tuple 2 1 12",
         "call 14 pith_cstring_release void 1 12",
+        "call 28 std_bytes_ByteBuffer_string string 1 11",
+        "call 29 map_remove void 2 1 28",
+        "call 30 pith_cstring_release void 1 28",
         "load 15 raw_buf",
         "call 16 byte_buffer_string string 1 15",
         "call 17 map_contains_key bool 2 1 16",
         "call 18 pith_cstring_release void 1 16",
+        "load 19 bm",
+        "load 20 raw_bytes",
+        "call 21 std_bytes_slice bytes 3 20 3 4",
+        "call 22 map_get_bkey_opt tuple 2 19 21",
+        "call 23 pith_bytes_release void 1 21",
+        "call 31 bytes_slice bytes 3 20 3 4",
+        "call 32 map_contains_bkey bool 2 19 31",
+        "call 33 pith_bytes_release void 1 31",
+        "call 34 std_bytes_slice bytes 3 20 3 4",
+        "call 35 map_remove_bkey void 2 19 34",
+        "call 36 pith_bytes_release void 1 34",
         "ret 9",
     ];
     let fused = fuse_map_key_lookups(
         &valid_body,
-        &["m".into(), "s".into(), "buf".into(), "raw_buf".into()],
+        &[
+            "m".into(),
+            "s".into(),
+            "buf".into(),
+            "raw_buf".into(),
+            "bm".into(),
+            "raw_bytes".into(),
+        ],
         &empty_funcs,
         &empty_globals,
         &buf_aliases,
+        &bytes_slice_aliases,
     )
-    .expect("all 4 valid sites should fuse");
+    .expect("all valid sites should fuse");
     let joined = fused.join("\n");
     assert!(joined.contains("call 6 pith_map_get_cstr_substr_opt tuple 4 1 2 3 4"));
     assert!(joined.contains("call 9 pith_map_contains_cstr_substr bool 4 1 2 3 4"));
+    assert!(joined.contains("call 26 pith_map_remove_cstr_substr void 4 1 2 3 4"));
     assert!(joined.contains("field 12 11 0 int handle"));
     assert!(joined.contains("call 13 pith_map_get_cstr_buf_opt tuple 2 1 12"));
+    assert!(joined.contains("field 28 11 0 int handle"));
+    assert!(joined.contains("call 29 pith_map_remove_cstr_buf void 2 1 28"));
     assert!(joined.contains("call 17 pith_map_contains_cstr_buf bool 2 1 15"));
+    assert!(joined.contains("call 22 pith_map_get_bkey_slice_opt tuple 4 19 20 3 4"));
+    assert!(joined.contains("call 32 pith_map_contains_bkey_slice bool 4 19 20 3 4"));
+    assert!(joined.contains("call 35 pith_map_remove_bkey_slice void 4 19 20 3 4"));
     assert!(!joined.contains("pith_cstring_substring"));
     assert!(!joined.contains("pith_cstring_release"));
     assert!(!joined.contains("std_bytes_ByteBuffer_string"));
     assert!(!joined.contains("byte_buffer_string"));
+    assert!(!joined.contains("std_bytes_slice"));
+    assert!(!joined.contains("bytes_slice"));
+    assert!(!joined.contains("pith_bytes_release"));
 
     // 2. Extra use of key_reg prevents fusion.
     let extra_use = [
@@ -3238,7 +3274,15 @@ fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
         "ret 6",
     ];
     assert!(
-        fuse_map_key_lookups(&extra_use, &[], &empty_funcs, &empty_globals, &buf_aliases).is_none(),
+        fuse_map_key_lookups(
+            &extra_use,
+            &[],
+            &empty_funcs,
+            &empty_globals,
+            &buf_aliases,
+            &bytes_slice_aliases,
+        )
+        .is_none(),
         "extra use of key_reg must block fusion"
     );
 
@@ -3253,8 +3297,15 @@ fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
         "ret 6",
     ];
     assert!(
-        fuse_map_key_lookups(&missing_rel, &[], &empty_funcs, &empty_globals, &buf_aliases)
-            .is_none(),
+        fuse_map_key_lookups(
+            &missing_rel,
+            &[],
+            &empty_funcs,
+            &empty_globals,
+            &buf_aliases,
+            &bytes_slice_aliases,
+        )
+        .is_none(),
         "missing release must block fusion"
     );
 
@@ -3278,8 +3329,79 @@ fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
             &shadowed_funcs,
             &empty_globals,
             &buf_aliases,
+            &bytes_slice_aliases,
         )
         .is_none(),
         "shadowed contains_key must block fusion"
+    );
+}
+
+#[test]
+fn fuse_buffer_io_rewrites_int_writes_and_tcp_buf_flushes() {
+    use super::passes::string_fusion::fuse_buffer_io;
+
+    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
+    let empty_globals: HashMap<String, DataId> = HashMap::new();
+    let mut buf_write_str: HashMap<String, i32> = HashMap::new();
+    buf_write_str.insert("std_bytes_ByteBuffer_write_string_utf8".to_string(), 0);
+    let mut buf_bytes: HashMap<String, i32> = HashMap::new();
+    buf_bytes.insert("std_bytes_ByteBuffer_bytes".to_string(), 0);
+    let mut tcp_write_all: HashSet<String> = HashSet::new();
+    tcp_write_all.insert("std_net_tcp_write_all_bytes".to_string());
+
+    let body = [
+        "load 1 out",
+        "load 2 n",
+        "call 3 int_to_string string 1 2",
+        "rcall 4 5 std_bytes_ByteBuffer_write_string_utf8 int 2 1 3",
+        "call 6 pith_cstring_release void 1 3",
+        "load 7 fd",
+        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
+        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
+        "call 11 pith_bytes_release void 1 8",
+        "ret2 9 10",
+    ];
+    let fused = fuse_buffer_io(
+        &body,
+        &["out".into(), "n".into(), "fd".into()],
+        &empty_funcs,
+        &empty_globals,
+        &buf_write_str,
+        &buf_bytes,
+        &tcp_write_all,
+    )
+    .expect("both buffer I/O sites should fuse");
+    let joined = fused.join("\n");
+    assert!(joined.contains("field 3 1 0 int handle"));
+    assert!(joined.contains("rcall 4 5 pith_byte_buffer_write_int int 2 3 2"));
+    assert!(joined.contains("field 8 1 0 int handle"));
+    assert!(joined.contains("rcall 9 10 pith_tcp_write_all_buf int 2 7 8"));
+    assert!(!joined.contains("int_to_string"));
+    assert!(!joined.contains("pith_cstring_release"));
+    assert!(!joined.contains("std_bytes_ByteBuffer_bytes"));
+    assert!(!joined.contains("pith_bytes_release"));
+
+    // Intervening mutation (e.g. out.clear()) blocks TCP buffer fusion.
+    let unsafe_body = [
+        "load 1 out",
+        "load 7 fd",
+        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
+        "call 12 std_bytes_ByteBuffer_clear void 1 1",
+        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
+        "call 11 pith_bytes_release void 1 8",
+        "ret2 9 10",
+    ];
+    assert!(
+        fuse_buffer_io(
+            &unsafe_body,
+            &["out".into(), "fd".into()],
+            &empty_funcs,
+            &empty_globals,
+            &buf_write_str,
+            &buf_bytes,
+            &tcp_write_all,
+        )
+        .is_none(),
+        "intervening instruction between buf.bytes() and write_all_bytes must block fusion"
     );
 }

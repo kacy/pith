@@ -138,3 +138,49 @@ fn tcp_shutdown_wakes_non_green_accept_immediately() {
     handle.join().unwrap();
     pith_tcp_close(listener);
 }
+
+#[test]
+fn tcp_write_all_buf_roundtrips_and_rejects_invalid_handles() {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port() as i64;
+    let host = std::ffi::CString::new("127.0.0.1").unwrap();
+
+    let reader = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        got
+    });
+
+    let client = unsafe { pith_tcp_connect(host.as_ptr(), port) };
+    assert!(client > 0);
+
+    unsafe {
+        // Empty buffer succeeds with 0 bytes written.
+        let empty = crate::bytes::pith_byte_buffer_new();
+        let res = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, empty));
+        assert_eq!(res, Ok(0));
+        crate::bytes::pith_byte_buffer_free(empty);
+
+        // Invalid buffer handle returns an error cleanly.
+        let bad = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, 0));
+        assert!(bad.is_err());
+
+        // Multi-chunk 128 KiB payload round-trips intact.
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let bytes = crate::bytes::pith_bytes_from_slice(&payload);
+        let buf = crate::bytes::pith_byte_buffer_with_capacity(payload.len() as i64);
+        let _ = crate::ffi_util::unbox_result(crate::bytes::pith_byte_buffer_write(buf, bytes));
+        let sent = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, buf));
+        assert_eq!(sent, Ok(payload.len() as i64));
+
+        crate::bytes::pith_bytes_release(bytes);
+        crate::bytes::pith_byte_buffer_free(buf);
+        pith_tcp_close(client);
+
+        let received = reader.join().unwrap();
+        assert_eq!(received, payload);
+    }
+}

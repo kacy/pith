@@ -29,13 +29,13 @@ fn shard_index_bytes(data: Bytes, start: Int, end: Int) -> Int:
 
 # Strict base-10 signed 64-bit integer parser for INCR (optional leading '-',
 # ASCII digits only, no whitespace or leading '+').
-fn parse_i64_strict(s: String) -> Int!:
+fn parse_i64_strict_bytes(s: Bytes) -> Int!:
     n := s.len()
     if n == 0:
         fail "not an integer"
     mut i := 0
     mut neg := false
-    if ord(s[0]) == 45:
+    if bytes.get(s, 0) == 45:
         neg = true
         i = 1
         if n == 1:
@@ -43,7 +43,7 @@ fn parse_i64_strict(s: String) -> Int!:
     # Accumulate as negative to cover i64::MIN (-9223372036854775808) cleanly.
     mut acc := 0
     while i < n:
-        c := ord(s[i])
+        c := bytes.get(s, i)
         if c < 48 or c > 57:
             fail "not an integer"
         d := c - 48
@@ -63,13 +63,35 @@ fn parse_i64_strict(s: String) -> Int!:
         return acc
     return 0 - acc
 
+fn write_bulk_bytes(out: ByteBuffer, val: Bytes):
+    out.write_word(36, 1)
+    out.write_string_utf8(val.len().to_string()) catch 0
+    out.write_word(2573, 2)
+    out.write(val) catch 0
+    out.write_word(2573, 2)
+
+fn write_bulk_range(out: ByteBuffer, buf: Bytes, start: Int, end: Int):
+    blen := end - start
+    out.write_word(36, 1)
+    out.write_string_utf8(blen.to_string()) catch 0
+    out.write_word(2573, 2)
+    if blen > 0:
+        out.write_range(buf, start, blen)
+    out.write_word(2573, 2)
+
+fn write_int_reply(out: ByteBuffer, val: Int):
+    out.write_word(58, 1)
+    out.write_string_utf8(val.to_string()) catch 0
+    out.write_word(2573, 2)
+
 # One shard of the KV store: an index-slab doubly-linked LRU backed by flat
-# Lists and a String->slot Map, protected at compile time by `guard shard_mu[64]:`.
+# Lists and a binary-safe Bytes->slot Map, protected at compile time by
+# `guard shard_mu[64]:`.
 struct Shard:
     cap: Int
-    index: Map[String, Int]
-    keys: List[String]
-    vals: List[String]
+    index: Map[Bytes, Int]
+    keys: List[Bytes]
+    vals: List[Bytes]
     prev: List[Int]
     next: List[Int]
     free: List[Int]
@@ -118,7 +140,7 @@ impl Shard:
         self.unlink(slot)
         self.link_front(slot)
 
-    fn insert_new(key: String, val: String):
+    fn insert_new(key: Bytes, val: Bytes):
         if self.cap <= 0:
             return
         if self.size >= self.cap and self.tail >= 0:
@@ -148,40 +170,42 @@ impl Shard:
         self.link_front(slot)
         self.size = self.size + 1
 
-    fn get_locked(key: String) -> String?:
-        if let slot = self.index.get(key):
+    fn get_into_locked(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Bool:
+        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
             self.move_to_front(slot)
-            return self.vals[slot]
-        return none
+            write_bulk_bytes(out, self.vals[slot])
+            return true
+        return false
 
-    fn set_locked(key: String, val: String):
-        if let slot = self.index.get(key):
+    fn set_locked(buf: Bytes, ks: Int, ke: Int, val: Bytes):
+        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
             self.vals[slot] = val
             self.move_to_front(slot)
             return
-        self.insert_new(key, val)
+        self.insert_new(bytes.slice(buf, ks, ke), val)
 
-    fn del_locked(key: String) -> Int:
-        if let slot = self.index.get(key):
-            self.index.remove(key)
+    fn del_locked(buf: Bytes, ks: Int, ke: Int) -> Int:
+        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
+            self.index.remove(bytes.slice(buf, ks, ke))
             self.unlink(slot)
-            self.keys[slot] = ""
-            self.vals[slot] = ""
+            empty := bytes.empty()
+            self.keys[slot] = empty
+            self.vals[slot] = empty
             self.free.push(slot)
             self.size = self.size - 1
             return 1
         return 0
 
-    fn incr_locked(key: String) -> Int!:
-        if let slot = self.index.get(key):
-            cur := parse_i64_strict(self.vals[slot])!
+    fn incr_locked(buf: Bytes, ks: Int, ke: Int) -> Int!:
+        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
+            cur := parse_i64_strict_bytes(self.vals[slot])!
             if cur == INT64_MAX:
                 fail "out of range"
             nxt := cur + 1
-            self.vals[slot] = nxt.to_string()
+            self.vals[slot] = bytes.from_string_utf8(nxt.to_string())
             self.move_to_front(slot)
             return nxt
-        self.insert_new(key, "1")
+        self.insert_new(bytes.slice(buf, ks, ke), bytes.from_string_utf8("1"))
         return 1
 
     fn flush_locked():
@@ -205,21 +229,21 @@ fn configure_store(max_keys: Int):
             shards[i].cap = per_shard
         i += 1
 
-fn store_get(sh: Int, key: String) -> String?:
+fn store_get_into(sh: Int, buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Bool:
     locked shard_mu[sh]:
-        return shards[sh].get_locked(key)
+        return shards[sh].get_into_locked(buf, ks, ke, out)
 
-fn store_set(sh: Int, key: String, val: String):
+fn store_set(sh: Int, buf: Bytes, ks: Int, ke: Int, val: Bytes):
     locked shard_mu[sh]:
-        shards[sh].set_locked(key, val)
+        shards[sh].set_locked(buf, ks, ke, val)
 
-fn store_del(sh: Int, key: String) -> Int:
+fn store_del(sh: Int, buf: Bytes, ks: Int, ke: Int) -> Int:
     locked shard_mu[sh]:
-        return shards[sh].del_locked(key)
+        return shards[sh].del_locked(buf, ks, ke)
 
-fn store_incr(sh: Int, key: String) -> Int!:
+fn store_incr(sh: Int, buf: Bytes, ks: Int, ke: Int) -> Int!:
     locked shard_mu[sh]:
-        return shards[sh].incr_locked(key)
+        return shards[sh].incr_locked(buf, ks, ke)
 
 fn store_dbsize() -> Int:
     mut total := 0
@@ -303,24 +327,10 @@ fn classify_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         return 0
     return 0
 
-fn write_bulk(out: ByteBuffer, val: String) -> Int!:
-    out.write_byte(36)!
-    out.write_string_utf8(val.len().to_string())!
-    out.write_string_utf8("\r\n")!
-    out.write_string_utf8(val)!
-    out.write_string_utf8("\r\n")!
-    return 0
-
-fn write_int_reply(out: ByteBuffer, val: Int) -> Int!:
-    out.write_byte(58)!
-    out.write_string_utf8(val.to_string())!
-    out.write_string_utf8("\r\n")!
-    return 0
-
 # Parse and execute every complete RESP2 command in `buf[0..n]`, appending
 # replies to `out`. Returns the new byte offset consumed (>= 0), or -1 on a
 # fatal protocol framing error.
-fn process_buffer(buf: Bytes, n: Int, out: ByteBuffer) -> Int!:
+fn process_buffer(buf: Bytes, n: Int, out: ByteBuffer) -> Int:
     mut pos := 0
     while pos < n:
         if bytes.get(buf, pos) != 42:
@@ -380,78 +390,67 @@ fn process_buffer(buf: Bytes, n: Int, out: ByteBuffer) -> Int!:
         cmd := classify_cmd(buf, a0s, a0e)
         if cmd == 1:
             if argc != 2:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
                 sh := shard_index_bytes(buf, a1s, a1e)
-                key := bytes.substring_utf8(buf, a1s, a1e)!
-                if let val = store_get(sh, key):
-                    write_bulk(out, val)!
-                else:
-                    out.write_string_utf8("$-1\r\n")!
+                if not store_get_into(sh, buf, a1s, a1e, out):
+                    out.write_string_utf8("$-1\r\n") catch 0
         elif cmd == 2:
             if argc != 3:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
                 sh := shard_index_bytes(buf, a1s, a1e)
-                key := bytes.substring_utf8(buf, a1s, a1e)!
-                val := bytes.substring_utf8(buf, a2s, a2e)!
-                store_set(sh, key, val)
-                out.write_string_utf8("+OK\r\n")!
+                val := bytes.slice(buf, a2s, a2e)
+                store_set(sh, buf, a1s, a1e, val)
+                out.write_string_utf8("+OK\r\n") catch 0
         elif cmd == 3:
             if argc != 2:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
                 sh := shard_index_bytes(buf, a1s, a1e)
-                key := bytes.substring_utf8(buf, a1s, a1e)!
-                removed := store_del(sh, key)
-                write_int_reply(out, removed)!
+                removed := store_del(sh, buf, a1s, a1e)
+                write_int_reply(out, removed)
         elif cmd == 4:
             if argc != 2:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
                 sh := shard_index_bytes(buf, a1s, a1e)
-                key := bytes.substring_utf8(buf, a1s, a1e)!
-                res := store_incr(sh, key)
+                res := store_incr(sh, buf, a1s, a1e)
                 if res.is_err:
-                    out.write_string_utf8("-ERR value is not an integer or out of range\r\n")!
+                    out.write_string_utf8("-ERR value is not an integer or out of range\r\n") catch 0
                 else:
-                    write_int_reply(out, res.ok)!
+                    write_int_reply(out, res.ok)
         elif cmd == 5:
             if argc == 1:
-                out.write_string_utf8("+PONG\r\n")!
+                out.write_string_utf8("+PONG\r\n") catch 0
             elif argc == 2:
-                msg := bytes.substring_utf8(buf, a1s, a1e)!
-                write_bulk(out, msg)!
+                write_bulk_range(out, buf, a1s, a1e)
             else:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
         elif cmd == 6:
             if argc != 1:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
-                write_int_reply(out, store_dbsize())!
+                write_int_reply(out, store_dbsize())
         elif cmd == 7:
             if argc != 1:
-                out.write_string_utf8("-ERR wrong number of arguments\r\n")!
+                out.write_string_utf8("-ERR wrong number of arguments\r\n") catch 0
             else:
                 store_flush()
-                out.write_string_utf8("+OK\r\n")!
+                out.write_string_utf8("+OK\r\n") catch 0
         else:
-            out.write_string_utf8("-ERR unknown command\r\n")!
+            out.write_string_utf8("-ERR unknown command\r\n") catch 0
 
         pos = cur
     return pos
 
-fn serve_client(fd: Int) -> Int:
-    defer tcp_close(fd)
+fn serve_client_loop(fd: Int) -> Int!:
     in_buf := bytes.buffer_with_capacity(READ_CHUNK)
     out_buf := bytes.buffer_with_capacity(READ_CHUNK)
     defer in_buf.free()
     defer out_buf.free()
     while true:
-        read_res := tcp_read_bytes(fd, READ_CHUNK)
-        if read_res.is_err:
-            return 0
-        chunk := read_res.ok
+        chunk := tcp_read_bytes(fd, READ_CHUNK)!
         clen := chunk.len()
         if clen == 0:
             return 0
@@ -464,21 +463,20 @@ fn serve_client(fd: Int) -> Int:
             wlen = work.len()
             in_buf.clear()
 
-        consumed_res := process_buffer(work, wlen, out_buf)
-        if consumed_res.is_err:
-            return 0
-        consumed := consumed_res.ok
+        consumed := process_buffer(work, wlen, out_buf)
         if consumed < 0:
             return 0
         if consumed < wlen:
             if not in_buf.write_range(work, consumed, wlen - consumed):
                 return 0
         if out_buf.len() > 0:
-            payload := out_buf.bytes()
+            tcp.write_all_bytes(fd, out_buf.bytes())!
             out_buf.clear()
-            sent := tcp.write_all_bytes(fd, payload)
-            if sent.is_err:
-                return 0
+    return 0
+
+fn serve_client(fd: Int) -> Int:
+    defer tcp_close(fd)
+    _r := serve_client_loop(fd) catch 0
     return 0
 
 fn main() -> Int!:

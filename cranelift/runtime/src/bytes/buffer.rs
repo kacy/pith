@@ -338,6 +338,33 @@ pub unsafe extern "C" fn pith_byte_buffer_write_string_utf8(handle: i64, s: *con
     }
 }
 
+/// Format a signed 64-bit integer as base-10 ASCII straight into `buffer`
+/// without allocating an intermediate string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_byte_buffer_write_int(handle: i64, value: i64) -> ResultPair {
+    let mut digits = [0u8; 24];
+    let mut pos = digits.len();
+    let mut mag = value.unsigned_abs();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        digits[pos] = b'-';
+    }
+    let formatted = &digits[pos..];
+    // SAFETY: `handle` is validated by `with_byte_buffer_mut` before mutating.
+    match unsafe { with_byte_buffer_mut(handle, |buffer| append_bytes_to_buf(buffer, formatted)) } {
+        Some(pair) => pair,
+        None => invalid_buffer_result("byte_buffer_write_int"),
+    }
+}
+
 #[inline(always)]
 fn byte_buffer_write_byte_impl(buffer: &mut PithByteBuffer, value: i64) -> i64 {
     if !(0..=255).contains(&value) {

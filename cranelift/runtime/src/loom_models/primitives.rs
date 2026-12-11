@@ -16,41 +16,112 @@ use loom::sync::{Arc, Mutex};
 use loom::thread;
 use std::collections::VecDeque;
 
-struct PithMutex {
+const LOCKED: u32 = 1;
+const HAS_WAITERS: u32 = 2;
+
+struct PithMutex<const N: usize> {
     state: AtomicU32,
-    green_waiters: Mutex<Vec<usize>>,
-    tasks: [Task; 2],
+    green_waiters: Mutex<VecDeque<usize>>,
+    tasks: [Task; N],
     /// what the lock protects.
     guarded: UnsafeCell<u32>,
 }
 
-impl PithMutex {
-    fn lock(&self, id: usize) {
+impl<const N: usize> PithMutex<N> {
+    fn lock_green(&self, id: usize) {
+        let mut woken = false;
         loop {
-            if self
-                .state
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
+            let s = self.state.load(Ordering::Relaxed);
+            if s & LOCKED == 0
+                && self
+                    .state
+                    .compare_exchange(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
             {
                 return;
             }
             let mut waiters = self.green_waiters.lock().unwrap();
-            match self.state.compare_exchange(1, 2, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) | Err(2) => {}
-                Err(_) => continue,
+            loop {
+                let s = self.state.load(Ordering::Acquire);
+                if s & LOCKED == 0 {
+                    if let Some(pos) = waiters.iter().position(|&w| w == id) {
+                        waiters.remove(pos);
+                    }
+                    let next_state = if waiters.is_empty() {
+                        LOCKED
+                    } else {
+                        LOCKED | HAS_WAITERS
+                    };
+                    if self
+                        .state
+                        .compare_exchange_weak(s, next_state, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                if s == LOCKED
+                    && self
+                        .state
+                        .compare_exchange(
+                            LOCKED,
+                            LOCKED | HAS_WAITERS,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                {
+                    continue;
+                }
+                break;
             }
-            waiters.push(id);
+            if !waiters.contains(&id) {
+                if woken {
+                    waiters.push_front(id);
+                } else {
+                    waiters.push_back(id);
+                }
+            }
             drop(waiters);
             self.tasks[id].park();
+            woken = true;
+        }
+    }
+
+    fn lock_os(&self) {
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s & LOCKED == 0
+                && self
+                    .state
+                    .compare_exchange_weak(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+            thread::yield_now();
         }
     }
 
     fn unlock(&self) {
-        if self.state.swap(0, Ordering::Release) == 2 {
-            let mut waiters = self.green_waiters.lock().unwrap();
-            for id in waiters.drain(..) {
-                self.tasks[id].wake();
-            }
+        if self
+            .state
+            .compare_exchange(LOCKED, 0, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        let mut waiters = self.green_waiters.lock().unwrap();
+        if self.state.load(Ordering::Relaxed) & LOCKED == 0 {
+            return;
+        }
+        let next = waiters.pop_front();
+        let next_state = if waiters.is_empty() { 0 } else { HAS_WAITERS };
+        self.state.store(next_state, Ordering::Release);
+        drop(waiters);
+        if let Some(id) = next {
+            self.tasks[id].wake();
         }
     }
 }
@@ -60,24 +131,92 @@ fn loom_mutex_two_green_tasks() {
     loom::model(|| {
         let m = Arc::new(PithMutex {
             state: AtomicU32::new(0),
-            green_waiters: Mutex::new(Vec::new()),
+            green_waiters: Mutex::new(VecDeque::new()),
             tasks: [Task::running(), Task::running()],
             guarded: UnsafeCell::new(0),
         });
         let other = Arc::clone(&m);
         let t = thread::spawn(move || {
-            other.lock(1);
-            // SAFETY: Protected by `PithMutex::lock`.
+            other.lock_green(1);
+            // SAFETY: Protected by `PithMutex::lock_green`.
             other.guarded.with_mut(|n| unsafe { *n += 1 });
             other.unlock();
         });
-        m.lock(0);
-        // SAFETY: Protected by `PithMutex::lock`.
+        m.lock_green(0);
+        // SAFETY: Protected by `PithMutex::lock_green`.
         m.guarded.with_mut(|n| unsafe { *n += 1 });
         m.unlock();
         t.join().unwrap();
         // SAFETY: Both threads finished; read of `guarded` is exclusive.
         assert_eq!(m.guarded.with(|n| unsafe { *n }), 2);
+    });
+}
+
+#[test]
+fn loom_mutex_three_green_tasks_wake_one() {
+    super::model_bounded(|| {
+        let m = Arc::new(PithMutex {
+            state: AtomicU32::new(0),
+            green_waiters: Mutex::new(VecDeque::new()),
+            tasks: [Task::running(), Task::running(), Task::running()],
+            guarded: UnsafeCell::new(0),
+        });
+        let m1 = Arc::clone(&m);
+        let m2 = Arc::clone(&m);
+        let t1 = thread::spawn(move || {
+            m1.lock_green(1);
+            // SAFETY: Protected by `PithMutex::lock_green`.
+            m1.guarded.with_mut(|n| unsafe { *n += 1 });
+            m1.unlock();
+        });
+        let t2 = thread::spawn(move || {
+            m2.lock_green(2);
+            // SAFETY: Protected by `PithMutex::lock_green`.
+            m2.guarded.with_mut(|n| unsafe { *n += 1 });
+            m2.unlock();
+        });
+        m.lock_green(0);
+        // SAFETY: Protected by `PithMutex::lock_green`.
+        m.guarded.with_mut(|n| unsafe { *n += 1 });
+        m.unlock();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        // SAFETY: All threads finished; read of `guarded` is exclusive.
+        assert_eq!(m.guarded.with(|n| unsafe { *n }), 3);
+    });
+}
+
+#[test]
+fn loom_mutex_green_and_os_barging() {
+    super::model_bounded(|| {
+        let m = Arc::new(PithMutex {
+            state: AtomicU32::new(0),
+            green_waiters: Mutex::new(VecDeque::new()),
+            tasks: [Task::running(), Task::running()],
+            guarded: UnsafeCell::new(0),
+        });
+        let m1 = Arc::clone(&m);
+        let m2 = Arc::clone(&m);
+        let t1 = thread::spawn(move || {
+            m1.lock_green(1);
+            // SAFETY: Protected by `PithMutex::lock_green`.
+            m1.guarded.with_mut(|n| unsafe { *n += 1 });
+            m1.unlock();
+        });
+        let t2 = thread::spawn(move || {
+            m2.lock_os();
+            // SAFETY: Protected by `PithMutex::lock_os`.
+            m2.guarded.with_mut(|n| unsafe { *n += 1 });
+            m2.unlock();
+        });
+        m.lock_green(0);
+        // SAFETY: Protected by `PithMutex::lock_green`.
+        m.guarded.with_mut(|n| unsafe { *n += 1 });
+        m.unlock();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        // SAFETY: All threads finished; read of `guarded` is exclusive.
+        assert_eq!(m.guarded.with(|n| unsafe { *n }), 3);
     });
 }
 

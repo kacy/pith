@@ -382,6 +382,14 @@ fn migration_on() -> bool {
         .unwrap_or(true)
 }
 
+/// Number of configured green workers once the scheduler is initialized, or 1
+/// if called before the scheduler starts. Used by contention fast paths to
+/// avoid spinning when only a single worker exists.
+#[inline(always)]
+pub(crate) fn num_workers() -> usize {
+    SCHEDULER.get().map_or(1, |s| s.workers.len())
+}
+
 /// how many worker threads to run: `available_parallelism`, at least 1.
 /// `PITH_GREEN_WORKERS` overrides it with a positive count. the tests and
 /// benchmarks use it to put many tasks on one worker.

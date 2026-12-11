@@ -41,6 +41,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "byte_buffer_write_byte",
     "byte_buffer_write_range",
     "byte_buffer_copy_within",
+    "pith_byte_buffer_write_int",
     "byte_at",
     "string_len",
     "pith_cstring_eq",
@@ -69,8 +70,10 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_map_get_cstr_buf_opt_pair",
     "pith_map_get_ikey_opt_pair",
     "pith_map_get_bkey_opt_pair",
+    "pith_map_get_bkey_slice_opt_pair",
     "pith_map_contains_cstr_substr",
     "pith_map_contains_cstr_buf",
+    "pith_map_contains_bkey_slice",
     "contains_key",
     "map_contains_key",
 ];

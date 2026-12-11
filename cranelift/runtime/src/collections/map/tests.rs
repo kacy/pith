@@ -1741,3 +1741,90 @@ fn zero_copy_substr_map_lookup_traps_on_utf8_split() {
         pith_map_release_handle(smap);
     }
 }
+
+#[test]
+fn zero_copy_map_remove_and_bkey_slice_ops_work_and_release_displaced() {
+    unsafe {
+        // String-keyed map holding owned CString values: verify zero-copy substr & buf removes.
+        let smap = pith_map_new_cstr_val().ptr as i64;
+        let k1 = crate::pith_copy_bytes_to_cstring(b"alpha");
+        let k2 = crate::pith_copy_bytes_to_cstring(b"beta");
+        let k3 = crate::pith_copy_bytes_to_cstring(b"");
+        let v1 = crate::pith_copy_bytes_to_cstring(b"val1");
+        let v2 = crate::pith_copy_bytes_to_cstring(b"val2");
+        let v3 = crate::pith_copy_bytes_to_cstring(b"val3");
+        pith_map_insert_cstr(smap, k1, v1 as i64);
+        pith_map_insert_cstr(smap, k2, v2 as i64);
+        pith_map_insert_cstr(smap, k3, v3 as i64);
+        assert_eq!(pith_map_len_handle(smap), 3);
+
+        let hay = crate::pith_copy_bytes_to_cstring(b"xx_alpha_yy");
+        pith_map_remove_cstr_substr(smap, hay, 3, 8);
+        assert_eq!(pith_map_len_handle(smap), 2);
+        assert_eq!(pith_map_contains_cstr(smap, k1), 0);
+        // Miss and inverted range are safe no-ops.
+        pith_map_remove_cstr_substr(smap, hay, 5, 2);
+        assert_eq!(pith_map_len_handle(smap), 1); // inverted -> "", removes k3
+        assert_eq!(pith_map_contains_cstr(smap, k3), 0);
+
+        let buf = crate::bytes::pith_byte_buffer_new();
+        let _ = crate::bytes::pith_byte_buffer_write_string_utf8(buf, k2);
+        pith_map_remove_cstr_buf(smap, buf);
+        assert_eq!(pith_map_len_handle(smap), 0);
+        assert_eq!(pith_map_contains_cstr(smap, k2), 0);
+
+        // Invalid buffer handle falls back to "" without crashing.
+        pith_map_insert_cstr(smap, k3, v3 as i64);
+        pith_map_remove_cstr_buf(smap, 0);
+        assert_eq!(pith_map_len_handle(smap), 0);
+
+        crate::bytes::pith_byte_buffer_free(buf);
+        for s in [k1, k2, k3, v1, v2, v3, hay] {
+            crate::pith_cstring_release(s);
+        }
+        pith_map_release_handle(smap);
+
+        // Bytes-keyed map with zero-copy slice get/contains/remove.
+        let bmap = pith_map_new_bytes().ptr as i64;
+        let bk1 = crate::bytes::pith_bytes_from_slice(b"key\x00one");
+        let bk2 = crate::bytes::pith_bytes_from_slice(b"");
+        pith_map_insert_bkey(bmap, bk1, 101);
+        pith_map_insert_bkey(bmap, bk2, 202);
+
+        let frame = crate::bytes::pith_bytes_from_slice(b"hdr:key\x00one:tail");
+        let opt_hit = pith_map_get_bkey_slice_opt(bmap, frame, 4, 11);
+        assert_ne!(opt_hit, 0);
+        assert_eq!(*(opt_hit as *const i64), 1);
+        assert_eq!(*((opt_hit as *const i64).add(1)), 101);
+        crate::runtime_core::pith_struct_release(opt_hit);
+
+        let pair_hit = pith_map_get_bkey_slice_opt_pair(bmap, frame, 4, 11);
+        assert_eq!(pair_hit.is_ok, 1);
+        assert_eq!(pair_hit.payload, 101);
+
+        let pair_miss = pith_map_get_bkey_slice_opt_pair(bmap, frame, 0, 3);
+        assert_eq!(pair_miss.is_ok, 0);
+
+        // Clamped inverted range matches empty Bytes key "".
+        let pair_empty = pith_map_get_bkey_slice_opt_pair(bmap, frame, 8, 2);
+        assert_eq!(pair_empty.is_ok, 1);
+        assert_eq!(pair_empty.payload, 202);
+        assert_eq!(pith_map_contains_bkey_slice(bmap, frame, 4, 11), 1);
+        assert_eq!(pith_map_contains_bkey_slice(bmap, frame, 0, 3), 0);
+
+        // Invalid bytes handle misses safely without crashing.
+        assert_eq!(pith_map_get_bkey_slice_opt_pair(bmap, 0, 0, 4).is_ok, 0);
+        assert_eq!(pith_map_contains_bkey_slice(bmap, 12345, 0, 4), 0);
+        pith_map_remove_bkey_slice(bmap, 0, 0, 4);
+        assert_eq!(pith_map_len_handle(bmap), 2);
+
+        pith_map_remove_bkey_slice(bmap, frame, 4, 11);
+        assert_eq!(pith_map_contains_bkey_slice(bmap, frame, 4, 11), 0);
+        assert_eq!(pith_map_len_handle(bmap), 1);
+
+        crate::bytes::pith_bytes_release(bk1);
+        crate::bytes::pith_bytes_release(bk2);
+        crate::bytes::pith_bytes_release(frame);
+        pith_map_release_handle(bmap);
+    }
+}

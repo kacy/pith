@@ -2,158 +2,12 @@ use super::dce::*;
 use super::fast_paths::*;
 use super::instrumentation::*;
 use super::ir::*;
-use super::lower::{compile_ir_function, create_label_blocks, ModuleCtx};
+use super::lower::{compile_ir_function, create_label_blocks, join_int_bits, ModuleCtx};
 use super::module::*;
-use super::passes::scans::*;
-use super::passes::string_fusion::*;
 use cranelift::prelude::*;
-use cranelift_module::{DataId, FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 use pith_runtime::runtime_core::STRUCT_SHARED_MASK;
 use std::collections::{HashMap, HashSet};
-
-
-fn tokenize<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
-    lines
-        .iter()
-        .map(|l| l.split_whitespace().collect())
-        .collect()
-}
-
-fn fuse(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_concat_chains(&lines, &[], &HashMap::new(), &HashMap::new())
-}
-
-/// `chr(123) + q + "id" + q`, as the emitter lowers it.
-const CHAIN: &str = "
-    iconst 25 123
-    call 26 chr string 1 25
-    load 27 q
-    concat 28 26 27
-    call 29 pith_cstring_release void 1 26
-    strref 30 m0s1
-    concat 31 28 30
-    call 32 pith_cstring_release void 1 28
-    call 33 pith_cstring_release void 1 30
-    load 34 q
-    concat 35 31 34
-    call 36 pith_cstring_release void 1 31
-    store body 35
-";
-
-fn appends(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_self_appends(&lines, &HashMap::new())
-}
-
-/// `s = s + "ab"`, as the emitter lowers it.
-const SELF_APPEND: &str = "
-    load 14 s
-    load 15 s
-    strref 16 m0s0
-    concat 17 15 16
-    call 18 pith_cstring_release void 1 16
-    call 24 pith_cstring_release void 1 14
-    store s 17
-";
-
-#[test]
-fn a_self_append_takes_the_locals_count() {
-    let rewritten = appends(SELF_APPEND).expect("the append is rewritten");
-    assert!(rewritten.contains(&"appendn 17 1 15 16".to_string()));
-    assert!(!rewritten.iter().any(|l| l == "call 24 pith_cstring_release void 1 14"));
-    let fused = appends(&SELF_APPEND.replace("concat 17 15 16", "concatn 17 3 15 16 20"))
-        .expect("a fused chain is rewritten too");
-    assert!(fused.contains(&"appendn 17 2 15 16 20".to_string()));
-    // Assignment form loads the old value AFTER `concat`, right before releasing it.
-    let assign_form = "
-        load 58 current
-        load 59 c
-        concat 60 58 59
-        load 61 current
-        call 62 pith_cstring_release void 1 61
-        store current 60
-    ";
-    let assign_fused = appends(assign_form).expect("assignment self-append fuses");
-    assert!(assign_fused.contains(&"appendn 60 1 58 59".to_string()));
-    assert!(!assign_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
-    // Store-before-release assignment form (emitted by self-host ir_emit_slot_assign):
-    let store_first_form = "
-        load 58 current
-        load 59 c
-        concat 60 58 59
-        load 61 current
-        store current 60
-        call 62 pith_cstring_release void 1 61
-    ";
-    let store_first_fused = appends(store_first_form).expect("store-before-release self-append fuses");
-    assert!(store_first_fused.contains(&"appendn 60 1 58 59".to_string()));
-    assert!(!store_first_fused.iter().any(|l| l == "call 62 pith_cstring_release void 1 61"));
-}
-
-#[test]
-fn a_self_append_that_is_not_plain_keeps_its_concat() {
-    // a global may be read by another task at the same time
-    assert!(appends(&SELF_APPEND.replace(" s", " __g_s")).is_none());
-    // another read of the local, a branch, or another use of the result
-    assert!(appends(&SELF_APPEND.replace("strref 16 m0s0", "load 16 s")).is_none());
-    assert!(appends(&SELF_APPEND.replace("strref 16 m0s0", "strref 16 m0s0\nlabel L1")).is_none());
-    assert!(appends(&SELF_APPEND.replace("store s 17", "store s 17\nstore t 17")).is_none());
-    // no release of the old value: the local does not own it
-    assert!(appends(&SELF_APPEND.replace("call 24 pith_cstring_release void 1 14\n", "")).is_none());
-}
-
-fn int_parts(body: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    fuse_int_parts(&lines, &[], &HashMap::new(), &HashMap::new())
-}
-
-/// `"value-" + n.to_string()`, as the emitter lowers it.
-const INT_CONCAT: &str = "
-    strref 4 m0s9
-    load 5 n
-    call 6 int_to_string string 1 5
-    concat 7 4 6
-    call 8 pith_cstring_release void 1 4
-    call 9 pith_cstring_release void 1 6
-    store label 7
-";
-
-#[test]
-fn a_converted_int_joins_as_a_number() {
-    let fused = int_parts(INT_CONCAT).expect("the conversion is folded in");
-    // two parts, the second an Int: 2 | 0b10 << 8
-    assert_eq!(
-        fused,
-        vec![
-            "strref 4 m0s9",
-            "load 5 n",
-            "concatn 7 514 4 5",
-            "call 8 pith_cstring_release void 1 4",
-            "store label 7",
-        ]
-    );
-}
-
-#[test]
-fn int_parts_fold_into_a_fused_chain_and_an_append() {
-    let chain = "
-        call 4 int_to_string string 1 3
-        call 22 int_to_string string 1 21
-        concatn 23 5 2 4 8 12 22
-        call 7 pith_cstring_release void 1 4
-        call 25 pith_cstring_release void 1 22
-    ";
-    // parts 1 and 4 are Ints: 5 | 0b10010 << 8
-    assert_eq!(int_parts(chain).unwrap(), vec!["concatn 23 4613 2 3 8 12 21"]);
-    let append = "
-        call 16 int_to_string string 1 12
-        appendn 17 2 15 16 19
-        call 18 pith_cstring_release void 1 16
-    ";
-    // bit 0 is the first part after the base: 2 | 0b01 << 8
-    assert_eq!(int_parts(append).unwrap(), vec!["appendn 17 258 15 12 19"]);
-}
 
 #[test]
 fn a_long_join_count_carries_no_int_bits() {
@@ -165,70 +19,6 @@ fn a_long_join_count_carries_no_int_bits() {
     assert_eq!(join_int_bits("256", 256, max), 0);
     assert_eq!(join_int_bits("300", 300, max), 0);
     assert_eq!(join_int_bits("256", 256, pith_runtime::APPEND_MANY_MAX), 0);
-}
-
-#[test]
-fn a_converted_int_with_another_reader_stays_a_string() {
-    // stored as well as joined, so the string has to exist
-    let stored = INT_CONCAT.replace("store label 7", "store label 7\nstore digits 6");
-    assert!(int_parts(&stored).is_none());
-    // released on the far side of a branch
-    let branched = INT_CONCAT.replace(
-        "call 9 pith_cstring_release void 1 6",
-        "brif 7 L1 L2\nlabel L1\ncall 9 pith_cstring_release void 1 6",
-    );
-    assert!(int_parts(&branched).is_none());
-    // more parts than one call takes
-    let long = "
-        call 4 int_to_string string 1 3
-        concatn 23 9 2 4 8 12 13 14 15 16 17
-        call 7 pith_cstring_release void 1 4
-    ";
-    assert!(int_parts(long).is_none());
-}
-
-#[test]
-fn a_concat_chain_becomes_one_concatn() {
-    let fused = fuse(CHAIN).expect("the chain is fused");
-    assert_eq!(
-        fused,
-        vec![
-            "iconst 25 123",
-            "call 26 chr string 1 25",
-            "load 27 q",
-            "strref 30 m0s1",
-            "load 34 q",
-            "concatn 35 4 26 27 30 34",
-            "call 29 pith_cstring_release void 1 26",
-            "call 33 pith_cstring_release void 1 30",
-            "store body 35",
-        ]
-    );
-}
-
-#[test]
-fn an_intermediate_read_twice_ends_the_chain() {
-    // 28 is stored as well as extended, so it has to exist; the chain
-    // starts at it instead.
-    let body = CHAIN.replace("store body 35", "store body 35\nstore head 28");
-    let fused = fuse(&body).expect("the rest of the chain is fused");
-    assert!(fused.contains(&"concat 28 26 27".to_string()));
-    assert!(fused.contains(&"concatn 35 3 28 30 34".to_string()));
-    assert!(fused.contains(&"call 32 pith_cstring_release void 1 28".to_string()));
-}
-
-#[test]
-fn a_branch_inside_a_chain_ends_it() {
-    let body = CHAIN.replace("load 34 q", "label L1\nload 34 q");
-    let fused = fuse(&body).expect("the part before the label is fused");
-    assert!(fused.contains(&"concatn 31 3 26 27 30".to_string()));
-    assert!(fused.contains(&"concat 35 31 34".to_string()));
-}
-
-#[test]
-fn a_body_without_a_chain_is_left_alone() {
-    assert!(fuse("load 1 a\nload 2 b\nconcat 3 1 2\nret 3").is_none());
-    assert!(fuse("iconst 1 2\nret 1").is_none());
 }
 
 #[test]
@@ -245,25 +35,6 @@ fn string_literals_decode_their_escapes() {
     assert_eq!(decode_string_literal(r#"string 1 "\{x\}""#), "{x}");
     assert_eq!(decode_string_literal(r#"string 1 "\q { }""#), "\\q { }");
     assert_eq!(decode_string_literal("string 1 \"café\""), "café");
-}
-
-#[test]
-fn a_part_shared_by_two_chains_keeps_both_unfused() {
-    // 2 is a part of both chains, and its release sits inside the second.
-    let body = "
-        load 1 a
-        load 2 b
-        load 3 c
-        concat 4 1 2
-        concat 5 4 3
-        call 6 pith_cstring_release void 1 4
-        concat 7 2 3
-        call 8 pith_cstring_release void 1 2
-        concat 9 7 1
-        call 10 pith_cstring_release void 1 7
-        ret 9
-    ";
-    assert!(fuse(body).is_none());
 }
 
 #[test]
@@ -321,8 +92,6 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let fast_paths = hooks.is_none();
     let runtime_switches = fast_paths.then(|| {
         codegen
@@ -348,7 +117,6 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches,
         invalid_sentinel,
@@ -357,9 +125,8 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         sanitize: hooks,
         quarantine: false,
         fast_paths,
-        bits_aliases: &empty_bits,
     };
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("compile");
     (func.display().to_string(), runtime_funcs)
 }
@@ -479,119 +246,42 @@ fn weak_field_calls_take_the_lock_on_a_shared_holder() {
 }
 
 #[test]
-fn bits_wrapper_detection_matches_only_the_exact_shape() {
-    let params = vec!["left".to_string(), "right".to_string()];
-    let wrapper = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 2 3",
-        "ret 4",
-        "iconst 5 0",
-        "ret 5",
-    ];
-    let no_funcs = HashMap::new();
-    let no_globals = HashMap::new();
-    assert_eq!(detect_bits_wrapper(&params, &wrapper, &no_funcs, &no_globals), Some("band"));
-
-    // swapped operands are a different function; it must keep its call
-    let swapped = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 3 2",
-        "ret 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &swapped, &no_funcs, &no_globals), None);
-
-    // extra work after the return means the body is not just the builtin
-    let with_extra = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 bit_and int 2 2 3",
-        "ret 4",
-        "call 6 print void 1 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &with_extra, &no_funcs, &no_globals), None);
-
-    // a non-bit builtin never aliases
-    let other_call = vec![
-        "load 2 left",
-        "load 3 right",
-        "call 4 map_get int 2 2 3",
-        "ret 4",
-    ];
-    assert_eq!(detect_bits_wrapper(&params, &other_call, &no_funcs, &no_globals), None);
-
-    // a shadowed bit_and user function must never alias to the native instruction
-    let mut shadowed_funcs = HashMap::new();
-    shadowed_funcs.insert("bit_and".to_string(), FuncId::from_u32(1));
-    assert_eq!(
-        detect_bits_wrapper(&params, &wrapper, &shadowed_funcs, &no_globals),
-        None
-    );
-}
-
-#[test]
-fn list_get_opt_scan_accepts_the_unpack_pattern_and_nothing_else() {
-    // the emitter's indexed-read shape: call, flag read, value read,
-    // release on both arms
-    let body = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "field 11 10 0 bool is_some",
-        "brif 11 L1 L2",
-        "label L1",
-        "field 12 10 8 int value",
-        "call 13 pith_struct_release void 1 10",
-        "jmp L3",
-        "label L2",
-        "call 14 pith_struct_release void 1 10",
-        "ret 0",
-        "label L3",
-    ];
-    let regs = scan_unpackable_opt_regs(&tokenize(&body));
-    assert!(regs.contains(&10));
-
-    // an escaping optional (stored into a variable) must keep the call
-    let escaping = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "store opt 10",
-        "field 11 10 0 bool is_some",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&escaping)).is_empty());
-
-    // passing the tuple to any other call disqualifies it too
-    let passed = vec![
-        "call 10 pith_list_get_opt tuple 2 4 5",
-        "field 11 10 0 bool is_some",
-        "call 12 some_fn int 1 10",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&passed)).is_empty());
-}
-
-#[test]
-fn a_pair_getter_unpacked_in_place_needs_no_shell() {
-    let body = vec![
-        "call 6 pith_channel_recv tuple 1 5",
-        "optflag 8 6",
-        "brif 8 L1 L2",
-        "label L1",
-        "optval 10 6 int value",
-        "call 11 pith_struct_release void 1 6",
-        "label L2",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&body)).contains(&6));
-
-    // a destructor attached to the shell means it owns the payload
-    let owned = vec![
-        "call 6 map_get_opt tuple 2 4 5",
-        "funcref 7 __opt_dtor_string",
-        "call 8 pith_struct_set_dtor void 2 6 7",
-        "optflag 9 6",
-    ];
-    assert!(scan_unpackable_opt_regs(&tokenize(&owned)).is_empty());
-
-    // a getter with no pair form keeps its call
-    let other = vec!["call 6 env_opt tuple 1 5", "optflag 7 6"];
-    assert!(scan_unpackable_opt_regs(&tokenize(&other)).is_empty());
+fn explicit_float_cmp_and_rotate_opcodes_lower_natively() {
+    let ir = "\
+func main 0 int
+fconst 1 1.5
+fconst 2 2.5
+feq 3 1 2
+fneq 4 1 2
+flt 5 1 2
+fgt 6 1 2
+flte 7 1 2
+fgte 8 1 2
+iconst 9 42
+iconst 10 5
+rotl32 11 9 10
+rotr32 12 11 10
+rotl64 13 12 10
+rotr64 14 13 10
+add 15 3 4
+add 16 5 6
+add 17 7 8
+add 18 15 16
+add 19 17 18
+add 20 19 14
+ret 20
+endfunc
+";
+    let (clif, _) = compile_main(ir, false);
+    assert!(clif.contains("fcmp eq"), "{clif}");
+    assert!(clif.contains("fcmp ne"), "{clif}");
+    assert!(clif.contains("fcmp lt"), "{clif}");
+    assert!(clif.contains("fcmp gt"), "{clif}");
+    assert!(clif.contains("fcmp le"), "{clif}");
+    assert!(clif.contains("fcmp ge"), "{clif}");
+    assert!(clif.contains("ireduce.i32"), "{clif}");
+    assert_eq!(clif.matches(" = rotl ").count(), 2, "{clif}");
+    assert_eq!(clif.matches(" = rotr ").count(), 2, "{clif}");
 }
 
 #[test]
@@ -837,8 +527,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
     let struct_names = HashSet::new();
     let global_data = HashMap::new();
     let str_globals = Vec::new();
-    let string_global_names = HashSet::new();
-    let bits_aliases = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -846,7 +534,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         struct_names: &struct_names,
         global_data: &global_data,
         str_globals: &str_globals,
-        string_global_names: &string_global_names,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -855,7 +542,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &bits_aliases,
     };
     let body = ["iconst 1 0", "call 2 pith_closure_get_env int 2 0 1", "ret 2"];
     let closure_fn = compile_ir_function(
@@ -864,7 +550,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         "lam",
         "int",
         &["__closure".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("compile closure body");
@@ -874,7 +559,6 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         "not_a_closure",
         "int",
         &["user_val".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("compile regular body");
@@ -1066,146 +750,6 @@ fn invalid_parameter_count_returns_compile_error() {
 }
 
 #[test]
-fn concat_chain_does_not_fuse_across_mutating_call_or_non_string_release() {
-    // C-06: `h.name + " " + mutate(h)` must not defer reading `h.name` past `mutate(h)`.
-    let mutated = "
-        field 1 10 0 string name
-        strref 2 m0s0
-        concat 3 1 2
-        call 4 mutate string 1 10
-        concat 5 3 4
-        call 6 pith_cstring_release void 1 3
-        call 7 pith_cstring_release void 1 4
-        ret 5
-    ";
-    assert!(fuse(mutated).is_none());
-
-    // Releasing a temporary struct between concats can free a borrowed field string.
-    let temp_struct = "
-        field 1 10 0 string name
-        strref 2 m0s0
-        concat 3 1 2
-        call 4 pith_struct_release void 1 10
-        load 5 b
-        concat 6 3 5
-        call 7 pith_cstring_release void 1 3
-        ret 6
-    ";
-    assert!(fuse(temp_struct).is_none());
-
-    // A user-defined function shadowing `chr` acts as a barrier too.
-    let lines: Vec<&str> = CHAIN.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let mut declared = HashMap::new();
-    declared.insert("chr".to_string(), FuncId::from_u32(1));
-    // `chr` runs before the first concat in CHAIN, so add one between concats:
-    let shadowed_chain = "
-        load 1 a
-        strref 2 m0s0
-        concat 3 1 2
-        iconst 4 65
-        call 5 chr string 1 4
-        concat 6 3 5
-        call 7 pith_cstring_release void 1 3
-        call 8 pith_cstring_release void 1 5
-        ret 6
-    ";
-    let slines: Vec<&str> = shadowed_chain
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert!(fuse_concat_chains(&slines, &[], &declared, &HashMap::new()).is_none());
-    assert!(fuse_concat_chains(&lines, &[], &HashMap::new(), &HashMap::new()).is_some());
-}
-
-#[test]
-fn self_append_skips_module_prefixed_globals() {
-    // C-07: imported module globals are named `<mod>___g_<name>`, not `__g_<name>`.
-    let lines: Vec<String> = SELF_APPEND
-        .replace(" s", " other___g_s")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let mut globals = HashMap::new();
-    globals.insert("other___g_s".to_string(), DataId::from_u32(1));
-    assert!(fuse_self_appends(&refs, &globals).is_none());
-}
-
-#[test]
-fn scan_float_vars_does_not_poison_int_lambda_params() {
-    // C-16: `fn(n: Int) -> Float: k := n * 2; return k.to_float() + 0.5`
-    let params = vec!["__closure".to_string(), "n".to_string()];
-    let kinds = vec![String::new(), String::new()];
-    let body = vec![
-        "load 1 n",
-        "iconst 2 2",
-        "mulc 3 1 2",
-        "store k 3",
-        "load 4 k",
-        "call 5 int_to_float float 1 4",
-        "fconst 6 0.5",
-        "addc 7 5 6",
-        "ret 7",
-    ];
-    let floats = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(!floats.contains("__closure"));
-    assert!(!floats.contains("n"));
-    assert!(!floats.contains("k"));
-
-    // A genuinely Float unannotated param paired with a float op IS inferred.
-    let float_params = vec!["__closure".to_string(), "x".to_string(), "n".to_string()];
-    let float_kinds = vec![String::new(), String::new(), String::new()];
-    let mixed_body = vec![
-        "load 1 x",
-        "fconst 2 1.0",
-        "addc 3 1 2",
-        "store y 3",
-        "load 4 n",
-        "iconst 5 2",
-        "mulc 6 4 5",
-        "store k 6",
-        "ret 3",
-    ];
-    let mixed_floats = scan_float_vars(
-        &float_params,
-        &float_kinds,
-        &tokenize(&mixed_body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(mixed_floats.contains("x"));
-    assert!(mixed_floats.contains("y"));
-    assert!(!mixed_floats.contains("n"));
-    assert!(!mixed_floats.contains("k"));
-}
-
-#[test]
-fn fuse_int_parts_respects_shadowed_int_to_string() {
-    let lines: Vec<&str> = INT_CONCAT
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let mut declared = HashMap::new();
-    declared.insert("int_to_string".to_string(), FuncId::from_u32(1));
-    assert!(fuse_int_parts(&lines, &[], &declared, &HashMap::new()).is_none());
-
-    let param_shadow = vec!["int_to_string".to_string()];
-    assert!(fuse_int_parts(&lines, &param_shadow, &HashMap::new(), &HashMap::new()).is_none());
-}
-
-#[test]
 fn rcall_float_abi_with_non_float_payload_kind_compiles() {
     // M-12: rcall on a result_reg_f callee when the IR's payload kind is non-float
     // must bitcast F64 -> I64 instead of passing an F64 to integer consumers.
@@ -1285,8 +829,6 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &empty_funcs,
@@ -1294,7 +836,6 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         struct_names: &empty_structs,
         global_data: &globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1303,9 +844,8 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         sanitize: hooks,
         quarantine: false,
         fast_paths: hooks.is_none(),
-        bits_aliases: &empty_bits,
     };
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("compile");
     let sanitized = func.display().to_string();
     assert!(
@@ -1381,20 +921,6 @@ fn unknown_top_level_directive_and_truncated_call_are_rejected() {
 }
 
 #[test]
-fn self_append_refuses_fusion_across_intervening_call_between_concat_and_release() {
-    let unsafe_append = "
-        load 14 s
-        load 15 s
-        strref 16 m0s0
-        concat 17 15 16
-        call 19 inspect_old void 1 14
-        call 24 pith_cstring_release void 1 14
-        store s 17
-    ";
-    assert!(appends(unsafe_append).is_none());
-}
-
-#[test]
 fn malformed_ir_bounds_duplicate_labels_and_arity_return_compile_error() {
     let dup_label = "func main 0 int\nlabel L1\nlabel L1\niconst 1 0\nret 1\nendfunc\n";
     assert!(compile_err_for_ir(dup_label).contains("duplicate label"));
@@ -1461,8 +987,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1470,7 +994,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1479,7 +1002,6 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "closure_ref 1 f_body",
@@ -1493,7 +1015,7 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         "add 7 5 6",
         "ret 7",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("closure reassignment IR must compile");
     let clif = func.display().to_string();
     assert_eq!(clif.matches("call_indirect").count(), 2, "{clif}");
@@ -1524,8 +1046,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1533,7 +1053,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1542,7 +1061,6 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "closure_stack 1 f_body",
@@ -1552,7 +1070,7 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         "callc 4 3 int 1 2",
         "ret 4",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &lines)
         .expect("single-def closure IR must compile");
     let clif = func.display().to_string();
     assert!(
@@ -1579,8 +1097,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let sentinel_id = codegen
         .module
         .declare_data(
@@ -1597,7 +1113,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: Some(sentinel_id),
@@ -1606,7 +1121,6 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let lines = vec![
         "load 1 data",
@@ -1616,14 +1130,12 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         "ret 4",
     ];
     let params = vec!["data".to_string(), "off".to_string(), "count".to_string()];
-    let param_kinds = vec!["word".to_string(), "word".to_string(), "word".to_string()];
     let func = compile_ir_function(
         &mut codegen,
         &mctx,
         "std_bytes_read_word",
         "int",
         &params,
-        &param_kinds,
         &lines,
     )
     .expect("bytes_read_word wrapper must compile");
@@ -1647,7 +1159,7 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
 }
 
 #[test]
-fn source_location_directives_compile_and_preserve_passes() {
+fn source_location_directives_compile() {
     let ir = "\
 file 1 \"app.pith\"
 func_meta main 1 1 \"main\"
@@ -1663,53 +1175,6 @@ endfunc
     let funcs =
         super::compile_from_ir(&mut codegen, ir, &no_runtime).expect("loc directives must compile");
     assert!(funcs.contains_key("main"));
-
-    // `loc` lines whose line number matches a register ID must not inhibit
-    // bits-wrapper detection, string fusion, or optional shell unpacking.
-    let no_funcs = HashMap::new();
-    let no_globals = HashMap::new();
-    let params = vec!["a".to_string(), "b".to_string()];
-    let bits_body = vec![
-        "loc 1",
-        "load 1 a",
-        "loc 2",
-        "load 2 b",
-        "call 3 bit_and int 2 1 2",
-        "ret 3",
-    ];
-    assert_eq!(
-        super::passes::scans::detect_bits_wrapper(&params, &bits_body, &no_funcs, &no_globals),
-        Some("band")
-    );
-
-    let concat_body = vec![
-        "loc 3",
-        "concat 3 1 2",
-        "loc 4",
-        "concat 4 3 5",
-        "call 6 pith_cstring_release void 1 3",
-    ];
-    let fused = super::passes::string_fusion::fuse_concat_chains(
-        &concat_body,
-        &[],
-        &no_funcs,
-        &no_globals,
-    )
-    .expect("loc 3 must not block concat chain fusion on reg 3");
-    assert!(fused.iter().any(|l| l.starts_with("concatn 4 3 ")));
-
-    let opt_toks: Vec<Vec<&str>> = vec![
-        vec!["loc", "10"],
-        vec!["call", "10", "pith_list_get_opt", "tuple", "2", "1", "2"],
-        vec!["optflag", "11", "10"],
-        vec!["optval", "12", "10", "int", "8"],
-        vec!["call", "13", "pith_struct_release", "void", "1", "10"],
-    ];
-    let unpackable = super::passes::scans::scan_unpackable_opt_regs(&opt_toks);
-    assert!(
-        unpackable.contains(&10),
-        "loc 10 must not disqualify unpackable optional reg 10"
-    );
 }
 
 #[test]
@@ -1859,8 +1324,6 @@ endfunc
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -1868,7 +1331,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -1877,26 +1339,22 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let cctx = super::passes::closure_opt::build_closure_opt_ctx(
         &funcs,
         &declared_funcs,
         &empty_globals,
         &empty_structs,
-        &empty_str_globals,
     );
     let bench = funcs.iter().find(|f| f.name == "bench_closures").unwrap();
     let opt = super::passes::closure_opt::optimize_closures(
         &bench.body,
         bench.name,
         &bench.params,
-        &bench.param_kinds,
         &cctx,
         &declared_funcs,
         &empty_globals,
         &empty_structs,
-        &empty_str_globals,
     )
     .expect("opt");
     let opt_refs: Vec<&str> = opt.iter().map(String::as_str).collect();
@@ -1906,7 +1364,6 @@ endfunc
         bench.name,
         bench.retkind,
         &bench.params,
-        &bench.param_kinds,
         &opt_refs,
     )
     .expect("compile bench");
@@ -1947,7 +1404,6 @@ endfunc
             lf.name,
             lf.retkind,
             &lf.params,
-            &lf.param_kinds,
             &lf.body,
         )
         .expect("compile lambda");
@@ -1974,138 +1430,6 @@ endfunc
     assert!(
         !clif.contains("store"),
         "expected all closure header/env stores eliminated:\n{clif}"
-    );
-}
-
-#[test]
-fn store_of_unknown_reg_in_branch_preserves_float_and_string_var_kinds() {
-    // CG-C4: storing an `unknown`-kind register (e.g., prologue `0` or untyped
-    // call) into a float or string variable in one branch must not cause later
-    // text-order loads/compares to lower as integer operations.
-    let mut codegen = crate::create_codegen().expect("codegen");
-    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
-        .expect("declare runtime functions");
-    let mut ext_sig = codegen.module.make_signature();
-    ext_sig.returns.push(AbiParam::new(types::I64));
-    let ext_id = codegen
-        .module
-        .declare_function("ext_unknown", Linkage::Local, &ext_sig)
-        .expect("declare ext_unknown");
-    let mut declared_funcs = HashMap::new();
-    declared_funcs.insert("ext_unknown".to_string(), ext_id);
-    let empty_lits = HashMap::new();
-    let empty_structs = HashSet::new();
-    let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
-    let mctx = ModuleCtx {
-        runtime_funcs: &runtime_funcs,
-        declared_funcs: &declared_funcs,
-        string_lits: &empty_lits,
-        struct_names: &empty_structs,
-        global_data: &empty_globals,
-        str_globals: &[],
-        string_global_names: &empty_str_globals,
-        preempt_flag: None,
-        runtime_switches: None,
-        invalid_sentinel: None,
-        overflow_traps_data: None,
-        symtab_desc_data: None,
-        sanitize: None,
-        quarantine: false,
-        fast_paths: true,
-        bits_aliases: &empty_bits,
-    };
-    let float_lines = vec![
-        "load 1 x",
-        "store v 1",
-        "load 2 flag",
-        "brif 2 Lbranch Lafter",
-        "label Lbranch",
-        "call 3 ext_unknown unknown 0",
-        "store v 3",
-        "jmp Lafter",
-        "label Lafter",
-        "load 4 v",
-        "fconst 5 1.5",
-        "lt 6 4 5",
-        "ret 6",
-    ];
-    let float_params = vec!["flag".to_string(), "x".to_string()];
-    let float_kinds = vec!["word".to_string(), "float".to_string()];
-    let float_func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "test_float_branch",
-        "int",
-        &float_params,
-        &float_kinds,
-        &float_lines,
-    )
-    .expect("float branch IR must compile");
-    let float_clif = float_func.display().to_string();
-    assert!(
-        float_clif.contains("fcmp lt"),
-        "expected float comparison `fcmp lt` to survive unknown-kind branch store:\n{float_clif}"
-    );
-
-    let str_lines = vec![
-        "load 1 s",
-        "store t 1",
-        "load 2 flag",
-        "brif 2 Lbranch2 Lafter2",
-        "label Lbranch2",
-        "call 3 ext_unknown unknown 0",
-        "store t 3",
-        "jmp Lafter2",
-        "label Lafter2",
-        "load 4 t",
-        "load 5 t",
-        "lt 6 4 5",
-        "ret 6",
-    ];
-    let str_params = vec!["flag".to_string(), "s".to_string()];
-    let str_kinds = vec!["word".to_string(), "string".to_string()];
-    let str_func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "test_string_branch",
-        "int",
-        &str_params,
-        &str_kinds,
-        &str_lines,
-    )
-    .expect("string branch IR must compile");
-    let str_clif = str_func.display().to_string();
-    let lt_id = runtime_funcs["pith_cstring_lt"].as_u32();
-    assert!(
-        str_clif.contains(&format!("u0:{lt_id}")),
-        "expected string comparison call `pith_cstring_lt` to survive unknown-kind branch store:\n{str_clif}"
-    );
-}
-
-#[test]
-fn fuse_int_parts_refuses_fold_when_number_reg_redefined() {
-    // CG-H4: if the integer input register to `int_to_string` is overwritten
-    // before the `concat`, folding must NOT read the overwritten value.
-    let lines = vec![
-        "strref 1 s0",
-        "iconst 2 1",
-        "call 3 int_to_string string 1 2",
-        "iconst 2 99",
-        "concat 4 1 3",
-        "call 5 pith_cstring_release void 1 3",
-        "ret 4",
-    ];
-    let res = super::passes::string_fusion::fuse_int_parts(
-        &lines,
-        &[],
-        &HashMap::new(),
-        &HashMap::new(),
-    );
-    assert!(
-        res.is_none(),
-        "must not fold int_to_string when input register 2 is redefined before concat"
     );
 }
 
@@ -2140,63 +1464,8 @@ fn scan_known_closures_ignores_branch_only_local_closure_store() {
 }
 
 #[test]
-fn scan_float_vars_respects_shadowing_of_short_runtime_names() {
-    // CG-C1: short runtime float names (`pow`, `to_int`, `round`, `sqrt`) shadowed
-    // by declared functions, globals, structs, locals, or params must NOT trigger
-    // `runtime_returns_float` or `runtime_param_is_float`.
-    let params = vec!["__closure".to_string(), "a".to_string(), "b".to_string()];
-    let kinds = vec![String::new(), String::new(), String::new()];
-    let body = vec![
-        "load 1 a",
-        "load 2 b",
-        "call 3 pow int 2 1 2",
-        "store r_pow 3",
-        "call 4 to_int int 1 1",
-        "store r_ti 4",
-        "call 5 sqrt int 1 2",
-        "store r_sq 5",
-        "call 6 round int 1 1",
-        "store r_rd 6",
-        "ret 3",
-    ];
-    let mut declared = HashMap::new();
-    declared.insert("pow".to_string(), FuncId::from_u32(1));
-    let mut globals = HashMap::new();
-    globals.insert("to_int".to_string(), DataId::from_u32(1));
-    let mut structs = HashSet::new();
-    structs.insert("sqrt".to_string());
-    let mut local_body = body.clone();
-    local_body.insert(0, "iconst 9 0");
-    local_body.insert(1, "store round 9");
-    let floats = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&local_body),
-        &declared,
-        &globals,
-        &structs,
-    );
-    assert!(
-        floats.is_empty(),
-        "shadowed runtime float names must not infer float vars: {floats:?}"
-    );
-
-    // Unshadowed `pow` and `to_int` still infer both return and unannotated params.
-    let unshadowed = scan_float_vars(
-        &params,
-        &kinds,
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(unshadowed.contains("a"));
-    assert!(unshadowed.contains("b"));
-    assert!(unshadowed.contains("r_pow"));
-    assert!(unshadowed.contains("r_sq"));
-    assert!(unshadowed.contains("r_rd"));
-
-    // End-to-end: calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd.
+fn shadowed_short_runtime_name_compiles_with_integer_add() {
+    // Calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd.
     let ir = "\
 func pow 2 int
 param x word
@@ -2232,8 +1501,6 @@ endfunc
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &declared_funcs,
@@ -2241,7 +1508,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -2250,7 +1516,6 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: false,
-        bits_aliases: &empty_bits,
     };
     let main_lines = vec![
         "iconst 1 3",
@@ -2262,7 +1527,7 @@ endfunc
         "add 6 4 5",
         "ret 6",
     ];
-    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &[], &main_lines)
+    let func = compile_ir_function(&mut codegen, &mctx, "main", "int", &[], &main_lines)
         .expect("shadowed pow must compile");
     let clif = func.display().to_string();
     assert!(!clif.contains("fadd"), "shadowed pow must not promote to fadd:\n{clif}");
@@ -2271,10 +1536,7 @@ endfunc
 }
 
 #[test]
-fn ir_functions_parses_param_kind_from_third_token_only() {
-    // CG-C2: `param float` (no 3rd token) must NOT be parsed as kind `"float"`,
-    // `param s string` MUST be parsed as `"string"`, and trailing 4th tokens
-    // must not hijack the kind.
+fn ir_functions_parses_param_names_and_ignores_optional_kind() {
     let ir = "\
 func f 6 int
 param float
@@ -2293,305 +1555,22 @@ endfunc
         funcs[0].params,
         vec!["float", "word", "string", "s", "x", "y"]
     );
-    assert_eq!(funcs[0].param_kinds, vec!["", "", "", "string", "float", ""]);
-
-    // A `string`-annotated param must not be treated as an unannotated param in `scan_float_vars`.
-    let body = vec!["load 1 s", "fconst 2 1.0", "fadd 3 1 2", "ret 3"];
-    let floats = scan_float_vars(
-        &["s".to_string()],
-        &["string".to_string()],
-        &tokenize(&body),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        !floats.contains("s"),
-        "string-annotated param must not be inferred as float"
-    );
 }
 
 #[test]
-fn fuse_concat_chains_refuses_fusion_when_part_register_redefined() {
-    // CG-C3: part register 27 collected at m0 (`concat 28 26 27`) is redefined
-    // before `last` (`concat 35 31 34`), so fusing would read the overwritten reg 27.
-    let redefined_first_part = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        strref 27 m0s2
-        strref 30 m0s3
-        concat 31 28 30
-        call 32 pith_cstring_release void 1 28
-        store out 31
-    ";
-    assert!(
-        fuse(redefined_first_part).is_none(),
-        "must not fuse concat chain when part reg 27 from m0 is redefined before last"
-    );
-
-    // Part register 30 collected at intermediate member m1 is redefined before m2 (`last`).
-    let redefined_mid_part = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        strref 30 m0s2
-        concat 31 28 30
-        call 32 pith_cstring_release void 1 28
-        load 30 other
-        strref 34 m0s3
-        concat 35 31 34
-        call 36 pith_cstring_release void 1 31
-        store out 35
-    ";
-    assert!(
-        fuse(redefined_mid_part).is_none(),
-        "must not fuse concat chain when part reg 30 from m1 is redefined before m2"
-    );
-
-    // Part register redefined by a PURE_CONCAT_CALLS dst (`chr`) before `last`.
-    let redefined_by_call = "
-        strref 26 m0s0
-        strref 27 m0s1
-        concat 28 26 27
-        iconst 29 65
-        call 27 chr string 1 29
-        concat 31 28 27
-        call 32 pith_cstring_release void 1 28
-        store out 31
-    ";
-    assert!(
-        fuse(redefined_by_call).is_none(),
-        "must not fuse concat chain when part reg 27 is redefined by a call before last"
-    );
-}
-
-#[test]
-fn scan_float_and_string_vars_iterate_to_fixed_point_kill_redefs_and_seed_float_param() {
-    // CG-C6:
-    // 1. Reverse-order 5-hop chain requires >3 fixed-point rounds for both float and string scans.
-    let float_chain = vec![
-        "label L0",
-        "load 5 v4",
-        "store v5 5",
-        "load 4 v3",
-        "store v4 4",
-        "load 3 v2",
-        "store v3 3",
-        "load 2 v1",
-        "store v2 2",
-        "fconst 1 1.5",
-        "store v1 1",
-        "jmp L0",
-    ];
-    let fvars = scan_float_vars(
-        &[],
-        &[],
-        &tokenize(&float_chain),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    for v in ["v1", "v2", "v3", "v4", "v5"] {
-        assert!(fvars.contains(v), "expected {v} in float_vars: {fvars:?}");
-    }
-
-    let str_chain = vec![
-        "label L0",
-        "load 5 s4",
-        "store s5 5",
-        "load 4 s3",
-        "store s4 4",
-        "load 3 s2",
-        "store s3 3",
-        "load 2 s1",
-        "store s2 2",
-        "strref 1 m0s0",
-        "store s1 1",
-        "jmp L0",
-    ];
-    let svars = scan_string_vars(&[], &[], &tokenize(&str_chain), &HashSet::new());
-    for v in ["s1", "s2", "s3", "s4", "s5"] {
-        assert!(svars.contains(v), "expected {v} in string_vars: {svars:?}");
-    }
-
-    // 2. Redefined register must be cleared on non-float / non-string defs.
-    let float_redef = vec![
-        "fconst 1 1.5",
-        "store keep_f 1",
-        "iconst 1 42",
-        "store int_v 1",
-        "load 2 unann",
-        "iconst 2 7",
-        "fconst 3 2.0",
-        "fadd 4 2 3",
-        "ret 4",
-    ];
-    let fvars_redef = scan_float_vars(
-        &["unann".to_string()],
-        &[String::new()],
-        &tokenize(&float_redef),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(fvars_redef.contains("keep_f"));
-    assert!(
-        !fvars_redef.contains("int_v"),
-        "redefined reg 1 must not poison int_v: {fvars_redef:?}"
-    );
-    assert!(
-        !fvars_redef.contains("unann"),
-        "redefined reg 2 must not poison unannotated param unann: {fvars_redef:?}"
-    );
-
-    let str_redef = vec![
-        "strref 1 m0s0",
-        "store keep_s 1",
-        "iconst 1 99",
-        "store int_v 1",
-        "ret 1",
-    ];
-    let svars_redef = scan_string_vars(&[], &[], &tokenize(&str_redef), &HashSet::new());
-    assert!(svars_redef.contains("keep_s"));
-    assert!(
-        !svars_redef.contains("int_v"),
-        "redefined reg 1 must not poison int_v in scan_string_vars: {svars_redef:?}"
-    );
-
-    // 3. `float` param implicit register 0 used directly without `load` must propagate.
-    let implicit_float = vec!["iconst 1 0", "add 2 0 1", "store out_f 2", "ret 2"];
-    let fvars_imp = scan_float_vars(
-        &["x".to_string()],
-        &["float".to_string()],
-        &tokenize(&implicit_float),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        fvars_imp.contains("out_f"),
-        "implicit float param reg 0 must propagate to out_f: {fvars_imp:?}"
-    );
-}
-
-#[test]
-fn virtual_opt_validates_arity_defines_elided_release_dst_and_checks_nargs_overflow() {
-    // CG-H1:
-    // 1. Wrong arity on virtualized pair getter returns CompileError instead of panicking.
+fn rcall_opt_pair_validates_arity_and_shadowing() {
     let bad_arity_opt = "\
 func main 0 int
-call 1 pith_list_first_opt tuple 0
-optflag 2 1
-call 3 pith_struct_release void 1 1
-ret 2
+rcall 1 2 pith_list_first_opt_pair int 0
+ret 1
 endfunc
 ";
     let err = compile_with_runtime_for_ir(bad_arity_opt)
-        .expect_err("wrong arity on virtualized pair getter must return CompileError")
+        .expect_err("wrong arity on opt-pair rcall must return CompileError")
         .to_string();
     assert!(
         err.contains("passes 0 args, expected 1"),
-        "expected arity error on virtualized pair getter, got: {err}"
-    );
-
-    // 2. Elided pith_struct_release on virtualized optional must define its dst reg (0)
-    //    and clear stale float kind so subsequent reads lower cleanly as integer.
-    let elided_rel_dst = "\
-func main 1 int
-param xs word
-load 1 xs
-call 2 pith_list_first_opt tuple 1 1
-optflag 3 2
-fconst 4 1.5
-call 4 pith_struct_release void 1 2
-iconst 5 1
-add 6 4 5
-add 7 3 6
-ret 7
-endfunc
-";
-    let mut codegen = crate::create_codegen().expect("codegen");
-    let runtime = crate::declare_runtime_functions(&mut codegen.module).expect("runtime");
-    let empty_funcs = HashMap::new();
-    let empty_lits = HashMap::new();
-    let empty_structs = HashSet::new();
-    let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
-    let mctx = ModuleCtx {
-        runtime_funcs: &runtime,
-        declared_funcs: &empty_funcs,
-        string_lits: &empty_lits,
-        struct_names: &empty_structs,
-        global_data: &empty_globals,
-        str_globals: &[],
-        string_global_names: &empty_str_globals,
-        preempt_flag: None,
-        runtime_switches: None,
-        invalid_sentinel: None,
-        overflow_traps_data: None,
-        symtab_desc_data: None,
-        sanitize: None,
-        quarantine: false,
-        fast_paths: true,
-        bits_aliases: &empty_bits,
-    };
-    let lines: Vec<&str> = elided_rel_dst
-        .lines()
-        .skip(2)
-        .take(9)
-        .collect();
-    let func = compile_ir_function(
-        &mut codegen,
-        &mctx,
-        "main",
-        "int",
-        &["xs".to_string()],
-        &["word".to_string()],
-        &lines,
-    )
-    .expect("elided pith_struct_release dst must be defined and cleared");
-    let clif = func.display().to_string();
-    assert!(
-        !clif.contains("fadd"),
-        "elided pith_struct_release must clear stale float kind on dst reg:\n{clif}"
-    );
-
-    // 3. Shadowed pith_struct_release must NOT be elided on a virtualized optional.
-    let shadowed_rel = "\
-func main 2 int
-param xs word
-param pith_struct_release word
-load 1 xs
-call 2 pith_list_first_opt tuple 1 1
-optflag 3 2
-iconst 4 9
-call 5 pith_struct_release void 1 4
-ret 3
-endfunc
-";
-    compile_with_runtime_for_ir(shadowed_rel)
-        .expect("shadowed pith_struct_release must compile without elision");
-
-    // 4. `nargs = usize::MAX` must not overflow in `is_unpackable_opt_def` or `scan_float_vars`.
-    let huge_parts = vec!["call", "1", "pith_list_first_opt", "tuple", "18446744073709551615"];
-    assert!(!is_unpackable_opt_def(&huge_parts));
-    let huge_float_call = vec![vec![
-        "call",
-        "1",
-        "pow",
-        "int",
-        "18446744073709551615",
-        "0",
-    ]];
-    let _ = scan_float_vars(
-        &["x".to_string()],
-        &[String::new()],
-        &huge_float_call,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
+        "expected arity error on opt-pair rcall, got: {err}"
     );
 }
 
@@ -2608,8 +1587,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
@@ -2617,7 +1594,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: Some(switches),
         invalid_sentinel: None,
@@ -2626,7 +1602,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let body = vec![
         "load 1 p",
@@ -2640,7 +1615,6 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         "retain_test",
         "int",
         &["p".to_string()],
-        &["word".to_string()],
         &body,
     )
     .expect("struct retain fast path must compile");
@@ -2714,12 +1688,9 @@ endfunc
     let mut globals = HashMap::new();
     globals.insert("x".to_string(), gx);
     globals.insert("s".to_string(), gs);
-    let mut str_global_names = HashSet::new();
-    str_global_names.insert("s".to_string());
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &empty_funcs,
@@ -2727,7 +1698,6 @@ endfunc
         struct_names: &empty_structs,
         global_data: &globals,
         str_globals: &[],
-        string_global_names: &str_global_names,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel: None,
@@ -2736,7 +1706,6 @@ endfunc
         sanitize: None,
         quarantine: false,
         fast_paths: false,
-        bits_aliases: &empty_bits,
     };
     let shadowed_body = vec![
         "load 1 x",
@@ -2754,7 +1723,6 @@ endfunc
         "uses_params",
         "int",
         &["x".to_string(), "s".to_string()],
-        &["word".to_string(), "word".to_string()],
         &shadowed_body,
     )
     .expect("param-shadowed global must compile");
@@ -2775,7 +1743,6 @@ endfunc
         "uses_global",
         "int",
         &[],
-        &[],
         &unshadowed_body,
     )
     .expect("unshadowed global load/store must compile");
@@ -2793,8 +1760,6 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let invalid_sentinel = Some(
         codegen
             .module
@@ -2813,7 +1778,6 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel,
@@ -2822,17 +1786,14 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
     let param_names: Vec<String> = params.iter().map(|s| s.to_string()).collect();
-    let param_kinds: Vec<String> = vec!["word".to_string(); params.len()];
     compile_ir_function(
         &mut codegen,
         &mctx,
         "test_fn",
         "int",
         &param_names,
-        &param_kinds,
         body,
     )
     .expect("compile_test_fn")
@@ -2933,7 +1894,7 @@ fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
         "load 1 x",
         "call 2 pith_int_to_float float 1 1",
         "fconst 3 1.5",
-        "add 4 2 3",
+        "fadd 4 2 3",
         "call 5 pith_float_to_int int 1 4",
         "ret 5",
     ];
@@ -2944,7 +1905,7 @@ fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
     );
     assert!(
         clif.contains("fadd"),
-        "result of inlined pith_int_to_float must be tracked as float:\n{clif}"
+        "explicit fadd must lower to CLIF fadd:\n{clif}"
     );
     assert!(
         clif.contains("fcvt_to_sint") && clif.contains("fcmp ge") && clif.contains("fcmp lt"),
@@ -2976,22 +1937,18 @@ fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
     let body = [
         "load 1 xs",
         "load 2 idx",
-        "call 3 pith_list_get_opt tuple 2 1 2",
-        "field 4 3 0 int is_some",
+        "rcall 4 5 pith_list_get_opt_pair int 2 1 2",
         "brif 4 L1 L2",
         "label L1",
-        "field 5 3 8 int val",
-        "call 6 pith_struct_release void 1 3",
         "ret 5",
         "label L2",
-        "call 7 pith_struct_release void 1 3",
         "iconst 8 0",
         "ret 8",
     ];
     let clif = compile_test_fn(&["xs", "idx"], &body).display().to_string();
     assert!(
         !clif.contains("pith_list_get_opt"),
-        "non-escaping pith_list_get_opt must lower inline:\n{clif}"
+        "pith_list_get_opt_pair rcall must lower inline:\n{clif}"
     );
     assert!(
         clif.contains("table"),
@@ -3061,8 +2018,6 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     let empty_lits = HashMap::new();
     let empty_structs: HashSet<String> = HashSet::new();
     let empty_globals = HashMap::new();
-    let empty_str_globals = HashSet::new();
-    let empty_bits = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime_funcs,
         declared_funcs: &declared_funcs,
@@ -3070,7 +2025,6 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
         struct_names: &empty_structs,
         global_data: &empty_globals,
         str_globals: &[],
-        string_global_names: &empty_str_globals,
         preempt_flag: None,
         runtime_switches: None,
         invalid_sentinel,
@@ -3079,13 +2033,11 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
         sanitize: None,
         quarantine: false,
         fast_paths: true,
-        bits_aliases: &empty_bits,
     };
 
     let build_one = |codegen: &mut crate::CodeGen, name: &str, params: &[&str], body: &[&str]| {
         let pnames: Vec<String> = params.iter().map(|s| s.to_string()).collect();
-        let pkinds = vec!["word".to_string(); params.len()];
-        let func = compile_ir_function(codegen, &mctx, name, "int", &pnames, &pkinds, body)
+        let func = compile_ir_function(codegen, &mctx, name, "int", &pnames, body)
             .expect("compile helper");
         BuiltFunc {
             func_id: declared_funcs[name],
@@ -3172,236 +2124,5 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     assert!(
         !keep.contains(&declared_funcs["indirect_helper"].as_u32()),
         "helper with indirect call must not qualify"
-    );
-}
-
-#[test]
-fn fuse_map_key_lookups_rewrites_valid_and_skips_unsafe_sites() {
-    use super::passes::string_fusion::fuse_map_key_lookups;
-
-    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
-    let empty_globals: HashMap<String, DataId> = HashMap::new();
-    let mut buf_aliases: HashMap<String, i32> = HashMap::new();
-    buf_aliases.insert("std_bytes_ByteBuffer_string".to_string(), 0);
-    let mut bytes_slice_aliases: HashSet<String> = HashSet::new();
-    bytes_slice_aliases.insert("std_bytes_slice".to_string());
-
-    // 1. All valid string, buffer, and bytes-slice patterns fuse cleanly.
-    let valid_body = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 1",
-        "iconst 4 5",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 map_get_opt tuple 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "call 8 pith_cstring_substring string 3 2 3 4",
-        "call 9 contains_key bool 2 1 8",
-        "call 10 pith_cstring_release void 1 8",
-        "call 25 pith_cstring_substring string 3 2 3 4",
-        "call 26 map_remove void 2 1 25",
-        "call 27 pith_cstring_release void 1 25",
-        "load 11 buf",
-        "call 12 std_bytes_ByteBuffer_string string 1 11",
-        "call 13 map_get_opt tuple 2 1 12",
-        "call 14 pith_cstring_release void 1 12",
-        "call 28 std_bytes_ByteBuffer_string string 1 11",
-        "call 29 map_remove void 2 1 28",
-        "call 30 pith_cstring_release void 1 28",
-        "load 15 raw_buf",
-        "call 16 byte_buffer_string string 1 15",
-        "call 17 map_contains_key bool 2 1 16",
-        "call 18 pith_cstring_release void 1 16",
-        "load 19 bm",
-        "load 20 raw_bytes",
-        "call 21 std_bytes_slice bytes 3 20 3 4",
-        "call 22 map_get_bkey_opt tuple 2 19 21",
-        "call 23 pith_bytes_release void 1 21",
-        "call 31 bytes_slice bytes 3 20 3 4",
-        "call 32 map_contains_bkey bool 2 19 31",
-        "call 33 pith_bytes_release void 1 31",
-        "call 34 std_bytes_slice bytes 3 20 3 4",
-        "call 35 map_remove_bkey void 2 19 34",
-        "call 36 pith_bytes_release void 1 34",
-        "ret 9",
-    ];
-    let fused = fuse_map_key_lookups(
-        &valid_body,
-        &[
-            "m".into(),
-            "s".into(),
-            "buf".into(),
-            "raw_buf".into(),
-            "bm".into(),
-            "raw_bytes".into(),
-        ],
-        &empty_funcs,
-        &empty_globals,
-        &buf_aliases,
-        &bytes_slice_aliases,
-    )
-    .expect("all valid sites should fuse");
-    let joined = fused.join("\n");
-    assert!(joined.contains("call 6 pith_map_get_cstr_substr_opt tuple 4 1 2 3 4"));
-    assert!(joined.contains("call 9 pith_map_contains_cstr_substr bool 4 1 2 3 4"));
-    assert!(joined.contains("call 26 pith_map_remove_cstr_substr void 4 1 2 3 4"));
-    assert!(joined.contains("field 12 11 0 int handle"));
-    assert!(joined.contains("call 13 pith_map_get_cstr_buf_opt tuple 2 1 12"));
-    assert!(joined.contains("field 28 11 0 int handle"));
-    assert!(joined.contains("call 29 pith_map_remove_cstr_buf void 2 1 28"));
-    assert!(joined.contains("call 17 pith_map_contains_cstr_buf bool 2 1 15"));
-    assert!(joined.contains("call 22 pith_map_get_bkey_slice_opt tuple 4 19 20 3 4"));
-    assert!(joined.contains("call 32 pith_map_contains_bkey_slice bool 4 19 20 3 4"));
-    assert!(joined.contains("call 35 pith_map_remove_bkey_slice void 4 19 20 3 4"));
-    assert!(!joined.contains("pith_cstring_substring"));
-    assert!(!joined.contains("pith_cstring_release"));
-    assert!(!joined.contains("std_bytes_ByteBuffer_string"));
-    assert!(!joined.contains("byte_buffer_string"));
-    assert!(!joined.contains("std_bytes_slice"));
-    assert!(!joined.contains("bytes_slice"));
-    assert!(!joined.contains("pith_bytes_release"));
-
-    // 2. Extra use of key_reg prevents fusion.
-    let extra_use = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "store leak 5",
-        "ret 6",
-    ];
-    assert!(
-        fuse_map_key_lookups(
-            &extra_use,
-            &[],
-            &empty_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "extra use of key_reg must block fusion"
-    );
-
-    // 3. Missing release prevents fusion.
-    let missing_rel = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "ret 6",
-    ];
-    assert!(
-        fuse_map_key_lookups(
-            &missing_rel,
-            &[],
-            &empty_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "missing release must block fusion"
-    );
-
-    // 4. Shadowed runtime function name prevents fusion.
-    let shadowed_body = [
-        "load 1 m",
-        "load 2 s",
-        "iconst 3 0",
-        "iconst 4 2",
-        "call 5 pith_cstring_substring string 3 2 3 4",
-        "call 6 contains_key bool 2 1 5",
-        "call 7 pith_cstring_release void 1 5",
-        "ret 6",
-    ];
-    let mut shadowed_funcs = HashMap::new();
-    shadowed_funcs.insert("contains_key".to_string(), FuncId::from_u32(1));
-    assert!(
-        fuse_map_key_lookups(
-            &shadowed_body,
-            &[],
-            &shadowed_funcs,
-            &empty_globals,
-            &buf_aliases,
-            &bytes_slice_aliases,
-        )
-        .is_none(),
-        "shadowed contains_key must block fusion"
-    );
-}
-
-#[test]
-fn fuse_buffer_io_rewrites_int_writes_and_tcp_buf_flushes() {
-    use super::passes::string_fusion::fuse_buffer_io;
-
-    let empty_funcs: HashMap<String, FuncId> = HashMap::new();
-    let empty_globals: HashMap<String, DataId> = HashMap::new();
-    let mut buf_write_str: HashMap<String, i32> = HashMap::new();
-    buf_write_str.insert("std_bytes_ByteBuffer_write_string_utf8".to_string(), 0);
-    let mut buf_bytes: HashMap<String, i32> = HashMap::new();
-    buf_bytes.insert("std_bytes_ByteBuffer_bytes".to_string(), 0);
-    let mut tcp_write_all: HashSet<String> = HashSet::new();
-    tcp_write_all.insert("std_net_tcp_write_all_bytes".to_string());
-
-    let body = [
-        "load 1 out",
-        "load 2 n",
-        "call 3 int_to_string string 1 2",
-        "rcall 4 5 std_bytes_ByteBuffer_write_string_utf8 int 2 1 3",
-        "call 6 pith_cstring_release void 1 3",
-        "load 7 fd",
-        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
-        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
-        "call 11 pith_bytes_release void 1 8",
-        "ret2 9 10",
-    ];
-    let fused = fuse_buffer_io(
-        &body,
-        &["out".into(), "n".into(), "fd".into()],
-        &empty_funcs,
-        &empty_globals,
-        &buf_write_str,
-        &buf_bytes,
-        &tcp_write_all,
-    )
-    .expect("both buffer I/O sites should fuse");
-    let joined = fused.join("\n");
-    assert!(joined.contains("field 3 1 0 int handle"));
-    assert!(joined.contains("rcall 4 5 pith_byte_buffer_write_int int 2 3 2"));
-    assert!(joined.contains("field 8 1 0 int handle"));
-    assert!(joined.contains("rcall 9 10 pith_tcp_write_all_buf int 2 7 8"));
-    assert!(!joined.contains("int_to_string"));
-    assert!(!joined.contains("pith_cstring_release"));
-    assert!(!joined.contains("std_bytes_ByteBuffer_bytes"));
-    assert!(!joined.contains("pith_bytes_release"));
-
-    // Intervening mutation (e.g. out.clear()) blocks TCP buffer fusion.
-    let unsafe_body = [
-        "load 1 out",
-        "load 7 fd",
-        "call 8 std_bytes_ByteBuffer_bytes bytes 1 1",
-        "call 12 std_bytes_ByteBuffer_clear void 1 1",
-        "rcall 9 10 std_net_tcp_write_all_bytes int 2 7 8",
-        "call 11 pith_bytes_release void 1 8",
-        "ret2 9 10",
-    ];
-    assert!(
-        fuse_buffer_io(
-            &unsafe_body,
-            &["out".into(), "fd".into()],
-            &empty_funcs,
-            &empty_globals,
-            &buf_write_str,
-            &buf_bytes,
-            &tcp_write_all,
-        )
-        .is_none(),
-        "intervening instruction between buf.bytes() and write_all_bytes must block fusion"
     );
 }

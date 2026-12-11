@@ -17,7 +17,6 @@
 //! each one with a store not shown to be non-negative, and repeat until
 //! nothing drops.
 
-use super::scans::bits_builtin_op;
 use std::collections::{HashMap, HashSet};
 
 /// Closed signed 64-bit integer interval `[lo, hi]` (`lo <= hi`).
@@ -459,12 +458,20 @@ fn is_single_dest_ir_op(op: &str) -> bool {
         "fconst"
             | "strref"
             | "bnot"
+            | "rotl64"
+            | "rotr64"
             | "and"
             | "or"
             | "fadd"
             | "fsub"
             | "fmul"
             | "fdiv"
+            | "feq"
+            | "fneq"
+            | "flt"
+            | "fgt"
+            | "flte"
+            | "fgte"
             | "uaddc"
             | "usubc"
             | "umulc"
@@ -513,7 +520,6 @@ pub(crate) fn var_ranges(
     tokenized: &[Vec<&str>],
     param_names: &[String],
     nonneg_names: &HashSet<String>,
-    bits_aliases: &HashMap<String, &'static str>,
     is_global: impl Fn(&str) -> bool,
     is_user_function: impl Fn(&str) -> bool,
 ) -> HashMap<String, IntRange> {
@@ -570,6 +576,10 @@ pub(crate) fn var_ranges(
                 (Some(a), Some(b)) => RangeDef::Shl(a, b),
                 _ => RangeDef::Unknown,
             },
+            "rotl32" | "rotr32" if parts.len() >= 4 => RangeDef::Bounded(IntRange {
+                lo: 0,
+                hi: u32::MAX as i64,
+            }),
             "addc" | "addnsw" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
                 (Some(a), Some(b)) => RangeDef::Add(a, b, true),
                 _ => RangeDef::Unknown,
@@ -610,31 +620,10 @@ pub(crate) fn var_ranges(
                 let fname = parts[2];
                 let shadowed =
                     is_user_function(fname) || is_global(fname) || local_names.contains(fname);
-                let nargs_and_args = if parts.len() >= 7 && parts[4] == "2" {
-                    Some((reg_of(parts[5]), reg_of(parts[6])))
+                if !shadowed {
+                    IntRange::call_result(fname).map_or(RangeDef::Unknown, RangeDef::Bounded)
                 } else {
-                    None
-                };
-                let alias_op = if !local_names.contains(fname) {
-                    bits_aliases
-                        .get(fname)
-                        .copied()
-                        .or_else(|| if shadowed { None } else { bits_builtin_op(fname) })
-                } else {
-                    None
-                };
-                match (alias_op, nargs_and_args) {
-                    (Some("band"), Some((Some(a), Some(b)))) => RangeDef::Band(a, b),
-                    (Some("bor" | "bxor"), Some((Some(a), Some(b)))) => RangeDef::BorOrBxor(a, b),
-                    (Some("shr"), Some((Some(a), Some(b)))) => RangeDef::Shr(a, b),
-                    (Some("shl"), Some((Some(a), Some(b)))) => RangeDef::Shl(a, b),
-                    (Some("rotl32" | "rotr32"), Some(_)) => RangeDef::Bounded(IntRange {
-                        lo: 0,
-                        hi: u32::MAX as i64,
-                    }),
-                    _ if !shadowed => IntRange::call_result(fname)
-                        .map_or(RangeDef::Unknown, RangeDef::Bounded),
-                    _ => RangeDef::Unknown,
+                    RangeDef::Unknown
                 }
             }
             op if is_single_dest_ir_op(op) => RangeDef::Unknown,
@@ -994,14 +983,10 @@ mod tests {
             |name| name.starts_with("__g_"),
             |name| name == "pith_auto_len",
         );
-        let mut aliases = HashMap::new();
-        aliases.insert("std_bits_band".to_string(), "band");
-        aliases.insert("std_bits_shr".to_string(), "shr");
         var_ranges(
             &tokenized,
             &params,
             &nn,
-            &aliases,
             |name| name.starts_with("__g_"),
             |name| name == "pith_auto_len",
         )
@@ -1028,8 +1013,8 @@ mod tests {
             store sum 12
             subc 13 10 11
             store diff 13
-            call 14 std_bits_band int 2 1 2
-            store alias_masked 14
+            rotl32 14 1 5
+            store rotated32 14
             iconst 15 0
             store ctr 15
             load 16 ctr
@@ -1049,7 +1034,13 @@ mod tests {
         assert_eq!(r.get("shift0"), None);
         assert_eq!(r.get("sum"), Some(&IntRange { lo: 0, hi: 510 }));
         assert_eq!(r.get("diff"), Some(&IntRange { lo: -255, hi: 255 }));
-        assert_eq!(r.get("alias_masked"), Some(&IntRange { lo: 0, hi: 255 }));
+        assert_eq!(
+            r.get("rotated32"),
+            Some(&IntRange {
+                lo: 0,
+                hi: u32::MAX as i64,
+            })
+        );
         assert_eq!(r.get("ctr"), Some(&IntRange::NONNEG));
         assert_eq!(r.get("wrap"), None);
     }

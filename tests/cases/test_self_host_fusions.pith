@@ -1,0 +1,207 @@
+# Regression test covering self-hosted IR fusions and explicit typed lowering:
+# - explicit float comparisons (including NaN) and float/string closure inlining
+# - std.bits.* direct lowering and custom-to_string unboxed enum safety
+# - flattened string + / interpolation / inline Int / self-append chains
+# - zero-copy map key lookups/contains/removes/indexing (substring, ByteBuffer, Bytes slice)
+# - ByteBuffer.write_string_utf8(n.to_string()) and tcp.write_all_bytes(fd, buf.bytes())
+# - consumed *_opt_pair paths (if let, while let, match, ?, .value(), .unwrap_or(), ==)
+#   alongside escaping boxed optionals.
+
+import std.bits as bits
+import std.bytes as bytes
+import std.net.tcp as tcp
+from std.bytes import ByteBuffer
+
+PORT := 20981
+
+enum Tag:
+    Alpha
+    Beta
+
+impl Tag:
+    fn to_string() -> String:
+        return match self:
+            Tag.Alpha => "ALPHA"
+            Tag.Beta => "BETA"
+
+fn apply_f(x: Float, f: fn(Float) -> Float) -> Float:
+    return f(f(x))
+
+fn apply_s(s: String, f: fn(String) -> String) -> String:
+    return f(f(s))
+
+fn tag_part(n: Int) -> String:
+    return "p" + n.to_string()
+
+fn map_index_substr(m: Map[String, String], src: String, a: Int, b: Int) -> String!:
+    return m[src.substring(a, b)]
+
+fn map_index_buf(m: Map[String, Int], buf: ByteBuffer) -> Int!:
+    return m[buf.string()]
+
+fn map_index_bslice(bm: Map[Bytes, String], raw: Bytes, a: Int, b: Int) -> String!:
+    return bm[bytes.slice(raw, a, b)]
+
+fn list_index_fallible(xs: List[Int], i: Int) -> Int!:
+    return xs[i]
+
+fn unwrap_get(m: Map[String, String], key: String) -> String!:
+    v := m.get(key)?
+    return v
+
+fn escaping_get(m: Map[String, String], key: String) -> String?:
+    kept := m.get(key)
+    return kept
+
+fn tcp_echo_drain(listener: Int) -> Int!:
+    conn := tcp_accept(listener)!
+    mut out := ""
+    while true:
+        chunk := tcp_read(conn, 1024)!
+        if chunk.len() == 0:
+            break
+        out = "{out}{chunk}"
+    tcp_close(conn)
+    print("tcp:{out}")
+    return 0
+
+fn run_tcp_buf_flush() -> Int!:
+    listener := tcp_listen("127.0.0.1", PORT)!
+    worker := spawn tcp_echo_drain(listener)
+    fd := tcp_connect("127.0.0.1", PORT)!
+
+    mut b1 := bytes.buffer()
+    b1.write_string_utf8("id=")!
+    b1.write_string_utf8((42).to_string())!
+    b1.write_string_utf8(",")!
+    w1 := tcp.write_all_bytes(fd, b1.bytes())!
+
+    mut b2 := bytes.buffer()
+    b2.write_string_utf8("neg=")!
+    n := -7
+    b2.write_string_utf8(n.to_string())!
+    res := tcp.write_all_bytes(fd, b2.bytes())
+    w2 := res.unwrap_or(-1)
+
+    bad := tcp.write_all_bytes(-1, b2.bytes()) catch -99
+    tcp_close(fd)
+    await worker
+    tcp_close(listener)
+    print("tcp_wrote:{w1}:{w2}:{bad}")
+    return 0
+
+fn main() -> Int:
+    # 1. Explicit float comparisons + NaN + float/string closure inlining.
+    nan := 0.0 / 0.0
+    print("nan:{nan == nan}:{nan != nan}:{nan < 1.0}:{nan <= 1.0}:{nan > 1.0}:{nan >= 1.0}")
+    print("flt:{1.5 < 2.5}:{2.5 <= 2.5}:{3.5 > 2.5}:{2.5 >= 2.5}:{2.5 == 2.5}:{2.5 != 3.5}")
+    scale := 2.0
+    bias := 1.5
+    fr := apply_f(3.0, fn(x: Float) -> Float => x * scale + bias)
+    pref := "hi"
+    sr := apply_s("pith", fn(s: String) -> String => pref + ":" + s)
+    print("closures:{fr}:{sr}")
+
+    # 2. std.bits direct lowering.
+    r32 := bits.rotl32(305419896, 8)
+    r32_back := bits.rotr32(r32, 8)
+    r64 := bits.rotl64(81985529216486895, 16)
+    r64_back := bits.rotr64(r64, 16)
+    m8 := bits.mask8(300)
+    m16 := bits.mask16(70000)
+    m32 := bits.mask32(4294967298)
+    a32 := bits.add32(4294967295, 5)
+    print("bits:{r32_back}:{r64_back}:{m8}:{m16}:{m32}:{a32}")
+
+    # 3. Unified string + / interpolation / inline Int / self-append + enum to_string.
+    long_join := "a" + "{1}" + tag_part(2) + ":{3}:{4}:" + (5).to_string() + ":{6}:{7}:{8}:{9}:{10}"
+    print("join:{long_join}")
+    mut acc := "s"
+    snap := acc
+    for i in 0..4:
+        acc = "{acc},{i}"
+    acc = acc + ";{99}"
+    print("append:{snap}|{acc}")
+    t := Tag.Beta
+    t_ex := t.to_string() + "!"
+    print("enum:{t.to_string()}|{t_ex}")
+
+    # 4. Zero-copy map key lookups/contains/removes/fallible indexing.
+    mut sm: Map[String, String] := {"alpha": "A", "beta": "B", "gamma": "G"}
+    hay := "__alpha__beta__gamma__"
+    v_sub := sm.get(hay.substring(2, 7)).unwrap_or("miss")
+    has_sub := sm.contains_key(hay.substring(9, 13))
+    idx_sub := map_index_substr(sm, hay, 15, 20) catch "err"
+    idx_sub_miss := map_index_substr(sm, hay, 0, 3) catch "err"
+    sm.remove(hay.substring(9, 13))
+    has_sub_after := sm.contains_key("beta")
+    print("smap:{v_sub}:{has_sub}:{idx_sub}:{idx_sub_miss}:{has_sub_after}")
+
+    mut im: Map[String, Int] := {"k12": 120, "k34": 340}
+    mut kbuf := bytes.buffer()
+    kbuf.write_string_utf8("k") catch 0
+    kbuf.write_string_utf8((12).to_string()) catch 0
+    ib_get := im.get(kbuf.string()).unwrap_or(-1)
+    ib_has := im.contains_key(kbuf.string())
+    ib_idx := map_index_buf(im, kbuf) catch -1
+    im.remove(kbuf.string())
+    ib_after := im.contains_key("k12")
+    print("bmap_str:{ib_get}:{ib_has}:{ib_idx}:{ib_after}")
+
+    mut bm: Map[Bytes, String] := {}
+    raw := bytes.from_string_utf8("xxone_two_three")
+    bm.insert(bytes.from_string_utf8("one"), "1")
+    bm.insert(bytes.from_string_utf8("two"), "2")
+    bm_get := bm.get(bytes.slice(raw, 2, 5)).unwrap_or("miss")
+    bm_get2 := bm.get(raw.slice(6, 9)).unwrap_or("miss")
+    bm_has := bm.contains_key(bytes.slice(raw, 6, 9))
+    bm_idx := map_index_bslice(bm, raw, 2, 5) catch "err"
+    bm_miss := map_index_bslice(bm, raw, 0, 2) catch "err"
+    bm.remove(bytes.slice(raw, 6, 9))
+    bm_after := bm.contains_key(bytes.from_string_utf8("two"))
+    print("bmap_bytes:{bm_get}:{bm_get2}:{bm_has}:{bm_idx}:{bm_miss}:{bm_after}")
+
+    # 5. Consumed *_opt_pair consumers vs escaping boxed optionals.
+    mut opt_trace := ""
+    if let av = sm.get("alpha"):
+        opt_trace = "{opt_trace}{av}"
+    gm := match sm.get("gamma"):
+        none => "none"
+        gv => gv
+    opt_trace = "{opt_trace}-{gm}"
+    eq_none := sm.get("missing") == none
+    neq_none := sm.get("alpha") != none
+    eq_val := sm.get("alpha") == "A"
+    u_ok := unwrap_get(sm, "alpha") catch "err"
+    u_err := unwrap_get(sm, "missing") catch "err"
+    val_direct := sm.get("alpha").value()
+    ka := "alpha"
+    km := "missing"
+    interp_opt := "{sm.get(ka)}|{sm.get(km)}"
+    kept := escaping_get(sm, "alpha")
+    kept_v := kept.unwrap_or("none")
+    print("opt:{opt_trace}:{eq_none}:{neq_none}:{eq_val}:{u_ok}:{u_err}:{val_direct}:{interp_opt}:{kept_v}")
+
+    xs := [10, 20, 30]
+    mut xs_sum := 0
+    if let f0 = xs.first():
+        xs_sum += f0
+    if let l0 = xs.last():
+        xs_sum += l0
+    li_ok := list_index_fallible(xs, 1) catch -1
+    li_miss := list_index_fallible(xs, 9) catch -1
+    print("list_opt:{xs_sum}:{li_ok}:{li_miss}")
+
+    ch := Channel[Int](4)
+    ch.send(7)
+    ch.send(8)
+    mut ch_sum := 0
+    while let item = ch.try_recv():
+        ch_sum += item
+    print("chan_opt:{ch_sum}")
+
+    # 6. ByteBuffer write_int + tcp.write_all_bytes(fd, buf.bytes()).
+    tcp_rc := run_tcp_buf_flush() catch -1
+    if tcp_rc != 0:
+        return 1
+    return 0

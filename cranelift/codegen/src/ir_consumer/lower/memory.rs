@@ -45,18 +45,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     pub(super) fn lower_store(&mut self, parts: &[&str]) -> Result<(), CompileError> {
         let name = parts[1].to_string();
         let val = get_reg(&self.regs, parts[2])?;
-        if let Ok(src_reg) = parts[2].parse::<usize>() {
-            // Local variables are statically typed (alpha-renamed on shadow),
-            // so storing an `unknown`-kind value (such as a prologue `0` or
-            // generic call result) in one branch must never erase `string_vars`
-            // or `float_vars` for unrelated branches in text order.
-            if self.kinds.strings.contains(&src_reg) {
-                self.string_vars.insert(name.clone());
-            }
-            if self.kinds.floats.contains(&src_reg) {
-                self.float_vars.insert(name.clone());
-            }
-        }
         if let Some(&var) = self.named_vars.get(&name) {
             self.builder.def_var(var, val);
         } else if let Some(&data_id) = self.mctx.global_data.get(&name) {
@@ -88,14 +76,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     pub(super) fn lower_load(&mut self, line: &str, parts: &[&'ir str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let name = parts[2];
-        let mut loaded_global = false;
         if let Some(&var) = self.named_vars.get(name) {
             let val = self.builder.use_var(var);
             self.regs.insert(reg, val);
         } else if let Some(&data_id) = self.mctx.global_data.get(name) {
             let val = self.load_global_value(data_id);
             self.regs.insert(reg, val);
-            loaded_global = true;
         } else if self.mctx.struct_names.contains(name) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);
@@ -105,94 +91,55 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 name, self.func_name
             )));
         }
-        self.kinds.clear(reg);
-        if self.string_vars.contains(name)
-            || (loaded_global && self.mctx.string_global_names.contains(name))
-        {
-            self.kinds.strings.insert(reg);
-        }
-        if self.float_vars.contains(name) {
-            self.kinds.floats.insert(reg);
-        }
         Ok(())
     }
 
     pub(super) fn lower_optflag(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let obj_reg = parse_reg(parts[2], line, self.func_name)?;
-        let v = if let Some(&(flag, _)) = self.virtual_opts.get(&obj_reg) {
-            flag
-        } else {
-            let obj = get_reg(&self.regs, parts[2])?;
-            let is_some = self.builder.ins().icmp_imm(IntCC::NotEqual, obj, 0);
-            self.builder.ins().uextend(types::I64, is_some)
-        };
+        let obj = get_reg(&self.regs, parts[2])?;
+        let is_some = self.builder.ins().icmp_imm(IntCC::NotEqual, obj, 0);
+        let v = self.builder.ins().uextend(types::I64, is_some);
         self.regs.insert(reg, v);
-        self.kinds.clear(reg);
         Ok(())
     }
 
     pub(super) fn lower_optval(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        let obj_reg = parse_reg(parts[2], line, self.func_name)?;
-        let v = if let Some(&(_, value)) = self.virtual_opts.get(&obj_reg) {
-            value
-        } else {
-            let obj = get_reg(&self.regs, parts[2])?;
-            let zero = self.builder.ins().iconst(types::I64, 0);
-            let load_block = self.builder.create_block();
-            let none_block = self.builder.create_block();
-            let done = self.builder.create_block();
-            self.builder.append_block_param(done, types::I64);
-            self.builder
-                .ins()
-                .brif(obj, load_block, &[], none_block, &[]);
-            self.builder.switch_to_block(none_block);
-            jump_with_i64_arg(&mut self.builder, done, zero);
-            self.builder.switch_to_block(load_block);
-            emit_struct_access_checks(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                self.mctx.quarantine,
-                self.mctx.sanitize,
-                false,
-                obj,
-                8,
-            )?;
-            let payload = self.builder.ins().load(types::I64, MemFlags::new(), obj, 8);
-            jump_with_i64_arg(&mut self.builder, done, payload);
-            self.builder.switch_to_block(done);
-            self.builder.block_params(done)[0]
-        };
+        let obj = get_reg(&self.regs, parts[2])?;
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let load_block = self.builder.create_block();
+        let none_block = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, types::I64);
+        self.builder
+            .ins()
+            .brif(obj, load_block, &[], none_block, &[]);
+        self.builder.switch_to_block(none_block);
+        jump_with_i64_arg(&mut self.builder, done, zero);
+        self.builder.switch_to_block(load_block);
+        emit_struct_access_checks(
+            self.codegen,
+            &mut self.builder,
+            &mut self.func_ref_cache,
+            self.mctx.runtime_funcs,
+            self.mctx.quarantine,
+            self.mctx.sanitize,
+            false,
+            obj,
+            8,
+        )?;
+        let payload = self.builder.ins().load(types::I64, MemFlags::new(), obj, 8);
+        jump_with_i64_arg(&mut self.builder, done, payload);
+        self.builder.switch_to_block(done);
+        let v = self.builder.block_params(done)[0];
         self.regs.insert(reg, v);
-        self.kinds.set(reg, parts[3]);
         Ok(())
     }
 
     pub(super) fn lower_field(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
-        if let Ok(obj_reg) = parts[2].parse::<usize>() {
-            if let Some(&(flag, value)) = self.virtual_opts.get(&obj_reg) {
-                let v = match parts[3] {
-                    "0" => flag,
-                    "8" => value,
-                    _ => {
-                        return Err(CompileError::ModuleError(format!(
-                            "ir consumer: unexpected field offset on inlined list get in {}: {}",
-                            self.func_name, line
-                        )))
-                    }
-                };
-                self.regs.insert(reg, v);
-                let kind = if parts.len() >= 6 { parts[4] } else { "" };
-                self.kinds.set(reg, kind);
-                return Ok(());
-            }
-        }
         let obj = get_reg(&self.regs, parts[2])?;
-        let (offset, field_kind) = if parts.len() >= 6 {
+        let offset = if parts.len() >= 6 {
             let Ok(off) = parts[3].parse::<i32>() else {
                 return Err(CompileError::ModuleError(format!(
                     "ir consumer: malformed field instruction in {}: {}",
@@ -205,20 +152,16 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                     self.func_name, line
                 )));
             }
-            (off, parts[4])
+            off
         } else if parts.len() == 4 {
             let field_name = parts[3];
             if let Ok(idx) = field_name.parse::<i32>() {
-                let off = idx
-                    .checked_mul(8)
-                    .filter(|&o| o >= 0)
-                    .ok_or_else(|| {
-                        CompileError::ModuleError(format!(
-                            "ir consumer: field index overflow in {}: {}",
-                            self.func_name, line
-                        ))
-                    })?;
-                (off, "")
+                idx.checked_mul(8).filter(|&o| o >= 0).ok_or_else(|| {
+                    CompileError::ModuleError(format!(
+                        "ir consumer: field index overflow in {}: {}",
+                        self.func_name, line
+                    ))
+                })?
             } else {
                 return Err(CompileError::ModuleError(format!(
                     "ir consumer: field instruction requires an explicit offset in {}: {}",
@@ -247,7 +190,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             .ins()
             .load(types::I64, MemFlags::new(), obj, offset);
         self.regs.insert(reg, raw);
-        self.kinds.set(reg, field_kind);
         Ok(())
     }
 
@@ -269,7 +211,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 fname, self.func_name
             )));
         }
-        self.kinds.clear(reg);
         Ok(())
     }
 
@@ -307,7 +248,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 fname, self.func_name
             )));
         }
-        self.kinds.clear(reg);
         Ok(())
     }
 
@@ -364,7 +304,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             .ins()
             .store(flags, zero, at, CLOSURE_OVERFLOW_OFFSET);
         self.regs.insert(reg, at);
-        self.kinds.clear(reg);
         Ok(())
     }
 
@@ -430,7 +369,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             .store(flags, zero, base, STRUCT_DTOR_OFFSET);
         let at = self.builder.ins().iadd_imm(base, header as i64);
         self.regs.insert(reg, at);
-        self.kinds.clear(reg);
         Ok(())
     }
 

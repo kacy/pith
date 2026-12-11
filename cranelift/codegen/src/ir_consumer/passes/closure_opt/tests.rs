@@ -15,19 +15,16 @@ fn build_ctx_and_opt(
         .collect();
     let globals: HashMap<String, DataId> = HashMap::new();
     let structs: HashSet<String> = struct_list.iter().map(|s| (*s).to_string()).collect();
-    let str_globals: HashSet<String> = HashSet::new();
-    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs, &str_globals);
+    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs);
     let target = funcs.iter().find(|f| f.name == target_fn).unwrap();
     let opt = optimize_closures(
         &target.body,
         target.name,
         &target.params,
-        &target.param_kinds,
         &ctx,
         &declared,
         &globals,
         &structs,
-        &str_globals,
     );
     (ctx, opt)
 }
@@ -323,13 +320,15 @@ endfunc";
 }
 
 #[test]
-fn refuses_inlining_float_and_string_returning_closures() {
+fn inlines_float_and_string_returning_closures_with_explicit_ops() {
     let ir = "\
 func __lambda_f 2 float
 param __closure word
 param x float
 load 1 x
-ret 1
+fconst 2 1.5
+fadd 3 1 2
+ret 3
 endfunc
 func __lambda_s 2 string
 param __closure word
@@ -340,32 +339,37 @@ endfunc
 func caller 2 int
 param x float
 param s word
-closure_ref 1 __lambda_f
-store ff 1
-load 2 ff
-load 3 x
-callc 4 2 float 1 3
-load 5 ff
-call 6 pith_closure_release void 1 5
-closure_ref 7 __lambda_s
-store fs 7
-load 8 fs
-load 9 s
-callc 10 8 string 1 9
-load 11 fs
-call 12 pith_closure_release void 1 11
-iconst 13 0
-ret 13
+closure_ref 10 __lambda_f
+store ff 10
+load 11 ff
+load 12 x
+callc 13 11 float 1 12
+load 14 ff
+call 15 pith_closure_release void 1 14
+closure_ref 16 __lambda_s
+store fs 16
+load 17 fs
+load 18 s
+callc 19 17 string 1 18
+load 20 fs
+call 21 pith_closure_release void 1 20
+iconst 22 0
+ret 22
 endfunc";
-    let (ctx, _) = build_ctx_and_opt(ir, "caller", &[]);
+    let (ctx, opt) = build_ctx_and_opt(ir, "caller", &[]);
     assert!(
-        !ctx.inline_callees.contains_key("__lambda_f"),
-        "float-returning closure must not be inlined"
+        ctx.inline_callees.contains_key("__lambda_f")
+            || ctx.inline_lambdas.contains_key("__lambda_f"),
+        "float-returning closure with explicit fadd should be eligible for inlining"
     );
     assert!(
-        !ctx.inline_callees.contains_key("__lambda_s"),
-        "string-returning closure must not be inlined"
+        ctx.inline_callees.contains_key("__lambda_s")
+            || ctx.inline_lambdas.contains_key("__lambda_s"),
+        "string-returning closure should be eligible for inlining"
     );
+    let joined = opt.expect("expected optimization").join("\n");
+    assert!(!joined.contains("callc "), "{joined}");
+    assert!(joined.contains("fadd "), "{joined}");
 }
 
 #[test]
@@ -480,7 +484,7 @@ endfunc";
 }
 
 #[test]
-fn scalar_replace_skips_float_and_string_get_env() {
+fn scalar_replace_forwards_float_and_string_get_env() {
     let ir = "\
 func caller 1 int
 param x word
@@ -494,19 +498,11 @@ endfunc";
     let funcs = ir_functions(&lines);
     let target = &funcs[0];
     let globals = HashMap::new();
-    let res = forward_and_elim_stack_closures(
-        &target.body,
-        &target.params,
-        &target.param_kinds,
-        &HashMap::new(),
-        &globals,
-        &HashSet::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        res.is_none(),
-        "scalar replacement must skip string/float-typed pith_closure_get_env"
-    );
+    let res = forward_and_elim_stack_closures(&target.body, &target.params, &globals)
+        .expect("explicitly-typed IR allows scalar replacement for string/float get_env");
+    let joined = res.join("\n");
+    assert!(!joined.contains("closure_stack"), "{joined}");
+    assert!(!joined.contains("pith_closure_get_env"), "{joined}");
 }
 
 #[test]
@@ -589,132 +585,6 @@ endfunc";
 }
 
 #[test]
-fn inline_blocks_regkinds_leaks_across_string_globals_deep_chains_float_arith_and_unannotated_params()
-{
-    // CG-C4(c):
-    // 1. Callee using `runtime_param_is_float` (`to_int`) on unannotated param `x` is rejected.
-    let unann_callee_ir = "\
-func __lambda_ti 2 int
-param __closure word
-param x
-load 1 x
-call 2 to_int int 1 1
-ret 2
-endfunc
-func caller 1 int
-param x word
-closure_ref 1 __lambda_ti
-store c 1
-load 2 c
-load 3 x
-callc 4 2 int 1 3
-load 5 c
-call 6 pith_closure_release void 1 5
-ret 4
-endfunc";
-    let (ctx, _) = build_ctx_and_opt(unann_callee_ir, "caller", &[]);
-    assert!(
-        !ctx.inline_callees.contains_key("__lambda_ti")
-            && !ctx.inline_lambdas.contains_key("__lambda_ti"),
-        "callee calling runtime_param_is_float on unannotated param must not be inlined"
-    );
-
-    // 2. Caller passing a register derived from >3 hops of float-promoted `add`
-    //    or from a `string_global_names` global must NOT inline into untyped callee.
-    let caller_leak_ir = "\
-func __lambda_id 2 int
-param __closure word
-param x word
-load 1 x
-iconst 2 1
-add 3 1 2
-ret 3
-endfunc
-func caller_float 0 int
-fconst 1 1.5
-iconst 2 0
-add 3 1 2
-store v1 3
-load 4 v1
-store v2 4
-load 5 v2
-store v3 5
-load 6 v3
-store v4 6
-load 7 v4
-closure_ref 8 __lambda_id
-store c 8
-load 9 c
-callc 10 9 int 1 7
-load 11 c
-call 12 pith_closure_release void 1 11
-ret 10
-endfunc
-func caller_str_global 0 int
-load 1 g_str
-closure_ref 2 __lambda_id
-store c 2
-load 3 c
-callc 4 3 int 1 1
-load 5 c
-call 6 pith_closure_release void 1 5
-ret 4
-endfunc";
-    let lines: Vec<&str> = caller_leak_ir.lines().collect();
-    let funcs = ir_functions(&lines);
-    let declared: HashMap<String, FuncId> = funcs
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.to_string(), FuncId::from_u32(i as u32)))
-        .collect();
-    let mut globals = HashMap::new();
-    globals.insert("g_str".to_string(), DataId::from_u32(1));
-    let mut str_globals = HashSet::new();
-    str_globals.insert("g_str".to_string());
-    let structs = HashSet::new();
-    let ctx = build_closure_opt_ctx(&funcs, &declared, &globals, &structs, &str_globals);
-    assert!(ctx.inline_lambdas.contains_key("__lambda_id"));
-
-    let cf = funcs.iter().find(|f| f.name == "caller_float").unwrap();
-    let opt_f = optimize_closures(
-        &cf.body,
-        cf.name,
-        &cf.params,
-        &cf.param_kinds,
-        &ctx,
-        &declared,
-        &globals,
-        &structs,
-        &str_globals,
-    )
-    .expect("devirt/stack promote runs")
-    .join("\n");
-    assert!(
-        opt_f.contains("call 10 __lambda_id"),
-        "deep float-promoted arg must block lambda inlining:\n{opt_f}"
-    );
-
-    let cs = funcs.iter().find(|f| f.name == "caller_str_global").unwrap();
-    let opt_s = optimize_closures(
-        &cs.body,
-        cs.name,
-        &cs.params,
-        &cs.param_kinds,
-        &ctx,
-        &declared,
-        &globals,
-        &structs,
-        &str_globals,
-    )
-    .expect("devirt/stack promote runs")
-    .join("\n");
-    assert!(
-        opt_s.contains("call 4 __lambda_id"),
-        "string global arg must block lambda inlining:\n{opt_s}"
-    );
-}
-
-#[test]
 fn closure_opt_handles_nargs_overflow_without_panicking() {
     // CG-H1: huge `nargs = usize::MAX` must not panic in `ir_cfg`, `inline`, `devirt`, `stack_promote`.
     let ir = "\
@@ -735,7 +605,7 @@ endfunc";
 }
 
 #[test]
-fn scalar_replace_checks_set_env_dst_unused_store_dominance_and_reverse_regkinds() {
+fn scalar_replace_checks_set_env_dst_unused_and_store_dominance() {
     // CG-H5(1): `set_env` dst reg 3 is read by `ret 3` -> must skip scalar replacement.
     let used_set_env_dst = "\
 func caller 1 int
@@ -748,15 +618,7 @@ ret 3
 endfunc";
     let lines: Vec<&str> = used_set_env_dst.lines().collect();
     let funcs = ir_functions(&lines);
-    let res = forward_and_elim_stack_closures(
-        &funcs[0].body,
-        &funcs[0].params,
-        &funcs[0].param_kinds,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-    );
+    let res = forward_and_elim_stack_closures(&funcs[0].body, &funcs[0].params, &HashMap::new());
     assert!(
         res.is_none(),
         "must skip scalar replacement when set_env dst register has a use"
@@ -776,69 +638,9 @@ ret 5
 endfunc";
     let lines: Vec<&str> = undominated_load.lines().collect();
     let funcs = ir_functions(&lines);
-    let res = forward_and_elim_stack_closures(
-        &funcs[0].body,
-        &funcs[0].params,
-        &funcs[0].param_kinds,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-    );
+    let res = forward_and_elim_stack_closures(&funcs[0].body, &funcs[0].params, &HashMap::new());
     assert!(
         res.is_none(),
         "must skip scalar replacement when store sole_var does not dominate load feeding get_env"
-    );
-
-    // CG-H5(3): reverse RegKinds leak: `val_r` carries `float` or `string` kind while
-    // `get_env` has untyped (`int`/`unknown`) retkind -> must skip scalar replacement.
-    let reverse_float_leak = "\
-func caller 0 int
-fconst 5 2.5
-closure_stack 1 __lambda_0
-iconst 2 0
-call 3 pith_closure_set_env void 3 1 2 5
-call 4 pith_closure_get_env int 2 1 2
-ret 4
-endfunc";
-    let lines: Vec<&str> = reverse_float_leak.lines().collect();
-    let funcs = ir_functions(&lines);
-    let res = forward_and_elim_stack_closures(
-        &funcs[0].body,
-        &funcs[0].params,
-        &funcs[0].param_kinds,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        res.is_none(),
-        "must skip scalar replacement when float val_r flows into untyped get_env"
-    );
-
-    let reverse_string_leak = "\
-func caller 0 int
-strref 5 m0s0
-closure_stack 1 __lambda_0
-iconst 2 0
-call 3 pith_closure_set_env void 3 1 2 5
-call 4 pith_closure_get_env unknown 2 1 2
-ret 4
-endfunc";
-    let lines: Vec<&str> = reverse_string_leak.lines().collect();
-    let funcs = ir_functions(&lines);
-    let res = forward_and_elim_stack_closures(
-        &funcs[0].body,
-        &funcs[0].params,
-        &funcs[0].param_kinds,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashSet::new(),
-        &HashSet::new(),
-    );
-    assert!(
-        res.is_none(),
-        "must skip scalar replacement when string val_r flows into untyped get_env"
     );
 }

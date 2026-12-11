@@ -8,16 +8,17 @@ from ast import Node, get_node
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
 from types import get_type_info
 from ir_common import ir_copy_var_regs, ir_copy_var_types
+from ir_symbols import ir_plain_method_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_optional_tuple_dtor_needed, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
-from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
-from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
+from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
+from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_for_iter_conversion_call, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
-from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const
-from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
-from ir_analysis import ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_keeps_storage
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
+from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store
+from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_learns_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
+from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand
 from ir_display_emit import ir_displayable_struct_name, ir_emit_display_list, ir_emit_display_map, ir_emit_display_struct, ir_emit_optional_value_to_string, ir_emit_result_value_to_string, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_alloc
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_select_offset, ir_emit_select_wait, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id
@@ -208,8 +209,12 @@ fn ir_emit_interp_spec_part(node: Node, hooks: IrEmitHooks) -> Int:
 fn ir_string_interp_expr_part(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     # an optional part is read once by the conversion below
     ir_getter_consumed_idx = expr_idx
-    mut part_r := hooks.emit_expr(expr_idx)
     part_tid := c_get_expr_type(expr_idx)
+    saved_opt := ir_opt_pair_consumed_idx
+    if part_tid >= 0 and get_type_info(part_tid).kind == "optional":
+        ir_opt_pair_consumed_idx = expr_idx
+    mut part_r := hooks.emit_expr(expr_idx)
+    ir_opt_pair_consumed_idx = saved_opt
     part_type := ir_infer_type(expr_idx)
     if part_type == "string":
         return part_r
@@ -279,65 +284,230 @@ fn ir_string_interp_part_reg(child: Int, hooks: IrEmitHooks) -> Int:
         return ir_emit_interp_spec_part(cn, hooks)
     return ir_string_interp_expr_part(child, hooks)
 
-## lower string interp.
-pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
-    node := get_node(idx)
-    # fold the parts left to right, releasing each intermediate the moment
-    # the next concat has copied it. the fold is straight-line code, so the
-    # releases stay in the same block as the values they drop.
-    mut result_r := -1
-    mut result_owned := false
-    mut _fi4 := 0
-    kids4_children := node.children
-    # a borrowed part is read by the concat that follows the next part, so a
-    # later part that can drop it pins it until the fold is done
-    later_drops := ir_later_operands_drop(kids4_children)
+fn ir_collect_string_parts(idx: Int, part_nodes: List[Int], part_is_interp: List[Bool]):
+    mut cur := idx
+    mut node := get_node(cur)
+    while node.kind == "grouped" and node.children.len() > 0:
+        cur = node.children[0]
+        node = get_node(cur)
+    if node.kind == "binary" and node.value == "add" and node.children.len() >= 2:
+        lt := ir_infer_type(node.children[0])
+        rt := ir_infer_type(node.children[1])
+        if lt == "string" or rt == "string":
+            ir_collect_string_parts(node.children[0], part_nodes, part_is_interp)
+            ir_collect_string_parts(node.children[1], part_nodes, part_is_interp)
+            return
+    if node.kind == "string_interp":
+        for child in node.children:
+            part_nodes.push(child)
+            part_is_interp.push(true)
+        return
+    part_nodes.push(cur)
+    part_is_interp.push(false)
+
+fn ir_string_part_is_static_lit(idx: Int, is_interp: Bool) -> Bool:
+    cn := get_node(idx)
+    if is_interp:
+        return cn.kind == "lit"
+    return cn.kind == "string_lit" or cn.kind == "string" or cn.kind == "str_lit"
+
+## return the inner signed-Int expression if `idx` formats a signed Int directly, or -1.
+pub fn ir_string_part_inline_int_expr(idx: Int, is_interp: Bool) -> Int:
+    mut cur := idx
+    mut cn := get_node(cur)
+    while cn.kind == "grouped" and cn.children.len() > 0:
+        cur = cn.children[0]
+        cn = get_node(cur)
+    if is_interp:
+        if cn.kind == "lit" or cn.kind == "interp_spec":
+            return -1
+        if ir_infer_type(cur) == "int" and not ir_is_unsigned_word(c_get_expr_type(cur)):
+            return cur
+        return -1
+    if cn.kind == "method_call" and cn.children.len() == 1 and ir_plain_method_name(cn.value) == "to_string":
+        recv := cn.children[0]
+        recv_tid := c_get_expr_type(recv)
+        if ir_infer_type(recv) == "int" and not ir_is_unsigned_word(recv_tid):
+            if recv_tid < 0 or get_type_info(recv_tid).kind == "primitive":
+                recv_type := ir_method_receiver_type(cn)
+                if ir_lookup_specialized_method(recv_type, "to_string").len() == 0 and ir_lookup_impl_method_for(recv, recv_type, "to_string").len() == 0:
+                    return recv
+    if cn.kind == "call" and cn.children.len() == 2:
+        callee := get_node(cn.children[0])
+        if callee.kind == "ident" and callee.value == "int_to_string" and not ir_callee_runs_user_code(cn.children[0]):
+            arg := ir_call_arg_expr_index(cn.children[1])
+            if arg >= 0 and ir_infer_type(arg) == "int" and not ir_is_unsigned_word(c_get_expr_type(arg)):
+                return arg
+    return -1
+
+fn ir_emit_string_join_chunks(part_regs: List[Int], part_is_int: List[Bool], base_reg: Int) -> Int:
+    if base_reg < 0 and part_regs.len() == 2 and not part_is_int[0] and not part_is_int[1]:
+        nr := ir_reg()
+        ir_emit("concat {nr} {part_regs[0]} {part_regs[1]}")
+        return nr
+    mut acc := base_reg
+    mut pos := 0
+    while pos < part_regs.len():
+        mut max_chunk := 7
+        if acc < 0:
+            max_chunk = 8
+        mut chunk := part_regs.len() - pos
+        if chunk > max_chunk:
+            chunk = max_chunk
+        mut int_mask := 0
+        mut bit := 1
+        mut args_text := ""
+        mut ci := 0
+        while ci < chunk:
+            if part_is_int[pos + ci]:
+                int_mask += bit
+            args_text = "{args_text} {part_regs[pos + ci]}"
+            bit = bit * 2
+            ci += 1
+        word := chunk + int_mask * 256
+        nr := ir_reg()
+        if acc < 0:
+            ir_emit("concatn {nr} {word}{args_text}")
+        else:
+            ir_emit("appendn {nr} {word} {acc}{args_text}")
+        acc = nr
+        pos += chunk
+    return acc
+
+fn ir_emit_string_parts_join(part_nodes: List[Int], part_is_interp: List[Bool], start_idx: Int, base_name: String, update_var_regs: Bool, hooks: IrEmitHooks) -> Int:
+    mut eval_exprs: List[Int] := []
+    mut inline_ints: List[Int] := []
+    mut i := start_idx
+    while i < part_nodes.len():
+        pidx := part_nodes[i]
+        is_interp := part_is_interp[i]
+        int_expr := ir_string_part_inline_int_expr(pidx, is_interp)
+        inline_ints.push(int_expr)
+        if int_expr >= 0:
+            eval_exprs.push(int_expr)
+        elif ir_string_part_is_static_lit(pidx, is_interp):
+            eval_exprs.push(-1)
+        else:
+            eval_exprs.push(pidx)
+        i += 1
+    later_drops := ir_later_operands_drop(eval_exprs)
+    mut part_regs: List[Int] := []
+    mut part_is_int: List[Bool] := []
+    mut owned_regs: List[Int] := []
     mut pinned_regs: List[Int] := []
     mut pinned_kinds: List[String] := []
     mut inflight := 0
-    while _fi4 < kids4_children.len():
-        child := kids4_children[_fi4]
-        if result_r >= 0 and result_owned:
-            ir_inflight_push(result_r, "string")
-            inflight += 1
-        part_r := ir_string_interp_part_reg(child, hooks)
-        if result_r >= 0 and result_owned:
-            ir_inflight_pop()
-            inflight -= 1
-        part_owned := ir_string_interp_part_owned(child)
-        if not part_owned:
-            pin_kind := ir_pin_operand(child, part_r, later_drops[_fi4])
-            pinned_regs.push(part_r)
-            pinned_kinds.push(pin_kind)
-            if pin_kind.len() > 0:
-                ir_inflight_push(part_r, pin_kind)
-                inflight += 1
-        if result_r < 0:
-            result_r = part_r
-            result_owned = part_owned
+    mut j := 0
+    while start_idx + j < part_nodes.len():
+        pidx := part_nodes[start_idx + j]
+        is_interp := part_is_interp[start_idx + j]
+        int_expr := inline_ints[j]
+        if int_expr >= 0:
+            part_regs.push(hooks.emit_expr(int_expr))
+            part_is_int.push(true)
+        elif ir_string_part_is_static_lit(pidx, is_interp):
+            cn := get_node(pidx)
+            lit_r := ir_reg()
+            ir_emit("strref {lit_r} {ir_str(cn.value)}")
+            part_regs.push(lit_r)
+            part_is_int.push(false)
         else:
-            nr := ir_reg()
-            ir_emit("concat {nr} {result_r} {part_r}")
-            if result_owned:
-                ir_string_release_reg(result_r)
+            mut part_r := -1
+            mut part_owned := false
+            if is_interp:
+                part_r = ir_string_interp_part_reg(pidx, hooks)
+                part_owned = ir_string_interp_part_owned(pidx)
+            else:
+                part_r = hooks.emit_expr(pidx)
+                part_owned = ir_owned_operand_kind(pidx, ir_infer_type(pidx)) == "string"
+            part_regs.push(part_r)
+            part_is_int.push(false)
             if part_owned:
-                ir_string_release_reg(part_r)
-            result_r = nr
-            result_owned = true
-        _fi4 += 1
-    if result_r < 0:
-        result_r = ir_reg()
-        ir_emit("strref " + result_r.to_string() + " " + ir_str(""))
-        result_owned = true
-    if not result_owned:
-        # single borrowed part ("{s}"): callers treat interpolation results
-        # as owned, so give this one its own count
-        ir_string_retain_reg(result_r)
-    while inflight > 0:
-        ir_inflight_pop()
-        inflight -= 1
+                owned_regs.push(part_r)
+                ir_inflight_push(part_r, "string")
+                inflight += 1
+            else:
+                pin_kind := ir_pin_operand(pidx, part_r, later_drops[j])
+                if pin_kind.len() > 0:
+                    pinned_regs.push(part_r)
+                    pinned_kinds.push(pin_kind)
+                    ir_inflight_push(part_r, pin_kind)
+                    inflight += 1
+        j += 1
+    mut base_r := -1
+    if base_name.len() > 0:
+        base_r = ir_reg()
+        ir_emit_name_load(base_r, base_name)
+    out_r := ir_emit_string_join_chunks(part_regs, part_is_int, base_r)
+    ir_inflight_pop_n(inflight)
+    if base_name.len() > 0:
+        if update_var_regs:
+            ir_var_regs.insert(base_name, out_r)
+        ir_emit_name_store(base_name, out_r)
+    for oreg in owned_regs:
+        ir_string_release_reg(oreg)
     ir_unpin_args(pinned_regs, pinned_kinds)
-    return result_r
+    return out_r
+
+fn ir_emit_single_string_part(pidx: Int, is_interp: Bool, hooks: IrEmitHooks) -> Int:
+    if is_interp:
+        part_r := ir_string_interp_part_reg(pidx, hooks)
+        if not ir_string_interp_part_owned(pidx):
+            ir_string_retain_reg(part_r)
+        return part_r
+    part_r := hooks.emit_expr(pidx)
+    if ir_expr_is_borrowed(pidx):
+        ir_string_retain_reg(part_r)
+    return part_r
+
+## lower string interp.
+pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
+    mut part_nodes: List[Int] := []
+    mut part_is_interp: List[Bool] := []
+    ir_collect_string_parts(idx, part_nodes, part_is_interp)
+    if part_nodes.len() == 0:
+        empty_r := ir_reg()
+        empty_si := ir_str("")
+        ir_emit("strref {empty_r} {empty_si}")
+        return empty_r
+    if part_nodes.len() == 1:
+        return ir_emit_single_string_part(part_nodes[0], part_is_interp[0], hooks)
+    return ir_emit_string_parts_join(part_nodes, part_is_interp, 0, "", false, hooks)
+
+## lower a flattened string concatenation expression directly to concat/concatn/appendn.
+pub fn ir_emit_string_add_expr(node: Node, hooks: IrEmitHooks) -> Int:
+    mut part_nodes: List[Int] := []
+    mut part_is_interp: List[Bool] := []
+    ir_collect_string_parts(node.children[0], part_nodes, part_is_interp)
+    ir_collect_string_parts(node.children[1], part_nodes, part_is_interp)
+    if part_nodes.len() == 0:
+        empty_r := ir_reg()
+        empty_si := ir_str("")
+        ir_emit("strref {empty_r} {empty_si}")
+        return empty_r
+    if part_nodes.len() == 1:
+        return ir_emit_single_string_part(part_nodes[0], part_is_interp[0], hooks)
+    return ir_emit_string_parts_join(part_nodes, part_is_interp, 0, "", false, hooks)
+
+## emit an in-place local string self-append (`s = s + ...` or `s = "{s}..."`) via appendn.
+pub fn ir_try_emit_string_self_append(name: String, val_idx: Int, update_var_regs: Bool, hooks: IrEmitHooks) -> Bool:
+    mut part_nodes: List[Int] := []
+    mut part_is_interp: List[Bool] := []
+    ir_collect_string_parts(val_idx, part_nodes, part_is_interp)
+    if part_nodes.len() < 2:
+        return false
+    first_node := get_node(part_nodes[0])
+    if first_node.kind != "ident" or first_node.value != name:
+        return false
+    if part_is_interp[0] and ir_infer_type(part_nodes[0]) != "string":
+        return false
+    mut i := 1
+    while i < part_nodes.len():
+        if ir_subtree_mentions_ident(part_nodes[i], name) or ir_subtree_assigns_name(part_nodes[i], name):
+            return false
+        i += 1
+    ir_emit_string_parts_join(part_nodes, part_is_interp, 1, name, update_var_regs, hooks)
+    return true
 
 # a field's `= {}` or `= []` default. the declaration is shared by every
 # instance of a generic struct, so the literal's own checked type can name a

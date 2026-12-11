@@ -3,8 +3,7 @@
 //! `build.rs` compiles `cranelift/runtime-abi/runtime_functions.txt` into the
 //! sorted `ABI_RUNTIME_FUNCTIONS` slice included here. Both module import
 //! declaration (`declare_runtime_functions`) and static signature queries
-//! (`runtime_decl`, `runtime_returns_float`, `runtime_param_is_float`) read
-//! from this single source of truth.
+//! (`runtime_decl`) read from this single source of truth.
 
 use crate::CompileError;
 use cranelift::prelude::*;
@@ -28,18 +27,6 @@ pub fn runtime_decl(key: &str) -> Option<&'static RuntimeDecl> {
         .binary_search_by_key(&key, |decl| decl.key)
         .ok()
         .map(|idx| &ABI_RUNTIME_FUNCTIONS[idx])
-}
-
-/// Whether the runtime function named by `key` returns `F64` per the ABI table.
-pub fn runtime_returns_float(key: &str) -> bool {
-    runtime_decl(key).is_some_and(|decl| decl.returns == [types::F64])
-}
-
-/// Whether parameter `arg_pos` of runtime function `key` has ABI type `F64`.
-pub fn runtime_param_is_float(key: &str, arg_pos: usize) -> bool {
-    runtime_decl(key)
-        .and_then(|decl| decl.params.get(arg_pos))
-        .is_some_and(|&ty| ty == types::F64)
 }
 
 fn declare_runtime_function(
@@ -128,16 +115,11 @@ mod tests {
 
     #[test]
     fn float_abi_queries_match_runtime_functions_txt() {
-        assert!(runtime_returns_float("to_float"));
-        assert!(runtime_returns_float("pith_int_to_float"));
-        assert!(runtime_returns_float("float_from_bits"));
-        assert!(runtime_returns_float("random_float"));
-        assert!(runtime_param_is_float("to_int", 0));
-        assert!(runtime_param_is_float("fmt_float", 0));
-        assert!(runtime_param_is_float("float_fixed", 0));
-        assert!(runtime_param_is_float("pow", 0));
-        assert!(runtime_param_is_float("pow", 1));
-        assert!(!runtime_param_is_float("fmt_float", 1));
+        assert_eq!(runtime_decl("to_float").map(|d| d.returns), Some(&[types::F64][..]));
+        assert_eq!(runtime_decl("pith_int_to_float").map(|d| d.returns), Some(&[types::F64][..]));
+        assert_eq!(runtime_decl("pow").map(|d| d.params), Some(&[types::F64, types::F64][..]));
+        assert_eq!(runtime_decl("fmt_float").map(|d| d.params.get(0).copied()), Some(Some(types::F64)));
+        assert_ne!(runtime_decl("fmt_float").map(|d| d.params.get(1).copied()), Some(Some(types::F64)));
     }
 
     /// Every hardcoded runtime-key list across `codegen` must reference real
@@ -147,10 +129,6 @@ mod tests {
     fn hardcoded_codegen_key_lists_exist_in_abi_table() {
         let groups: &[(&str, &[&str])] = &[
             ("nonneg::LENGTH_CALLS", crate::ir_consumer::passes::nonneg::LENGTH_CALLS),
-            (
-                "string_fusion::PURE_CONCAT_CALLS",
-                crate::ir_consumer::passes::string_fusion::PURE_CONCAT_CALLS,
-            ),
             ("module::LOOP_KEEP_CALLS", crate::ir_consumer::module::LOOP_KEEP_CALLS),
             (
                 "module::LOOP_ALLOC_LIST_CALLS",

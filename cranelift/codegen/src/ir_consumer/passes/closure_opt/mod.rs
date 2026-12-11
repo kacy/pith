@@ -33,7 +33,7 @@ use crate::ir_consumer::ir::IrFunction;
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
-/// Module-wide analysis results built once in Pass 1.5 and reused for every
+/// Module-wide analysis results built once before Pass 2 and reused for every
 /// function in Pass 2.
 pub(in crate::ir_consumer) struct ClosureOptCtx {
     inline_callees: HashMap<String, InlineClosureCallee>,
@@ -74,7 +74,6 @@ pub(in crate::ir_consumer) fn build_closure_opt_ctx(
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> ClosureOptCtx {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut env_only_lambdas: HashSet<String> = HashSet::new();
@@ -98,13 +97,9 @@ pub(in crate::ir_consumer) fn build_closure_opt_ctx(
         if is_env_only_lambda(f) {
             env_only_lambdas.insert(f.name.to_string());
         }
-        if let Some((callee, has_closure_op, called_user_fns)) = analyze_inline_candidate(
-            f,
-            declared_funcs,
-            global_data,
-            struct_names,
-            string_global_names,
-        ) {
+        if let Some((callee, has_closure_op, called_user_fns)) =
+            analyze_inline_candidate(f, declared_funcs, global_data, struct_names)
+        {
             raw_candidates.push(RawCandidate {
                 name: f.name,
                 callee,
@@ -197,12 +192,10 @@ pub(in crate::ir_consumer) fn optimize_closures(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
-    param_kinds: &[String],
     ctx: &ClosureOptCtx,
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     if ctx.is_empty() {
         return None;
@@ -217,12 +210,9 @@ pub(in crate::ir_consumer) fn optimize_closures(
                 b,
                 func_name,
                 param_names,
-                param_kinds,
                 ctx,
-                declared_funcs,
                 global_data,
                 struct_names,
-                string_global_names,
             )
         });
     }
@@ -245,27 +235,16 @@ pub(in crate::ir_consumer) fn optimize_closures(
                 b,
                 func_name,
                 param_names,
-                param_kinds,
                 ctx,
-                declared_funcs,
                 global_data,
                 struct_names,
-                string_global_names,
             )
         });
     }
 
     // Step 5: Scalar-replace dead `closure_stack` slots whose calls were inlined.
     apply_step_if(body, &mut owned, Some("closure_stack "), |b| {
-        forward_and_elim_stack_closures(
-            b,
-            param_names,
-            param_kinds,
-            declared_funcs,
-            global_data,
-            struct_names,
-            string_global_names,
-        )
+        forward_and_elim_stack_closures(b, param_names, global_data)
     });
 
     owned

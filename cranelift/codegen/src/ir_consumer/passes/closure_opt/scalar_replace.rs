@@ -4,35 +4,20 @@
 //! a private local variable `__cap_{def_line}_{slot}` and deleting the
 //! `closure_stack` and its local binding completely.
 
-use super::inline::collect_typed_regs_parsed;
 use super::ir_cfg::{apply_line_edits, is_global_var, BodyIndex, IrCfg, MAX_STACK_ENV_SLOTS};
-use cranelift_module::{DataId, FuncId};
+use cranelift_module::DataId;
 use std::collections::{HashMap, HashSet};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn forward_and_elim_stack_closures(
     body: &[&str],
     param_names: &[String],
-    param_kinds: &[String],
-    declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
-    struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     let parsed: Vec<Vec<&str>> = body.iter().map(|l| l.split_whitespace().collect()).collect();
     let cfg = IrCfg::build(&parsed)?;
     let (reachable, dom) = cfg.compute_dominators();
     let idx = BodyIndex::build(&parsed, param_names.len())?;
     let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
-    let typed_regs = collect_typed_regs_parsed(
-        &parsed,
-        param_names,
-        param_kinds,
-        declared_funcs,
-        global_data,
-        struct_names,
-        string_global_names,
-    );
 
     let mut rewrites: HashMap<usize, String> = HashMap::new();
     let mut deletes: HashSet<usize> = HashSet::new();
@@ -132,11 +117,6 @@ pub(super) fn forward_and_elim_stack_closures(
                         }
                     }
                     "call" if p.len() == 7 && p[2] == "pith_closure_get_env" && p[4] == "2" => {
-                        // Rewriting a float/string-typed `get_env` to a plain `load`
-                        // can drop `RegKinds` when the captured register was untyped.
-                        if matches!(p[3], "float" | "string") {
-                            continue 'site;
-                        }
                         if p[5].parse::<usize>().ok() != Some(r) {
                             continue 'site;
                         }
@@ -157,17 +137,13 @@ pub(super) fn forward_and_elim_stack_closures(
             }
         }
 
-        // Verify every `get_env` reads a slot written in `def_block`, is
+        // Verify every `get_env` reads a slot written in `def_block` and is
         // strictly dominated by its `set_env` (and any `load` of `sole_var`
-        // feeding it is strictly dominated by `store_lines[0]`), and does not
-        // leak `float`/`string` `RegKinds` from `val_r` into an untyped `get_env`.
+        // feeding it is strictly dominated by `store_lines[0]`).
         for &(gl, _, slot, cls_r) in &get_sites {
-            let Some(&(set_l, val_r)) = slot_set_line.get(&slot) else {
+            let Some(&(set_l, _val_r)) = slot_set_line.get(&slot) else {
                 continue 'site;
             };
-            if typed_regs.contains(&val_r) {
-                continue 'site;
-            }
             let Some(gb) = cfg.line_block[gl] else {
                 continue 'site;
             };

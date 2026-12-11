@@ -1,7 +1,7 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node
-from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_pair_builtin_name
+from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import begin_combined_strings, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_current_module_path, set_current_source_file, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
@@ -128,6 +128,10 @@ fn validate_rcall_contract(line_no: Int, parts: List[String], func_kinds: Map[St
         callee_kind := func_kinds[callee]
         if callee_kind != "result_reg" and callee_kind != "result_reg_f":
             ir_contract_error(line_no, "rcall to " + callee + ", whose retkind '" + callee_kind + "' returns no register pair")
+        return
+    if ir_is_opt_pair_builtin_name(callee):
+        if payload_kind == "unknown" or payload_kind.len() == 0:
+            ir_contract_error(line_no, "rcall to opt-pair builtin " + callee + " requires a concrete payload kind")
         return
     if not ir_is_pair_builtin_name(callee):
         ir_contract_error(line_no, "rcall to " + callee + ", which is neither a declared pair function nor a pair builtin")

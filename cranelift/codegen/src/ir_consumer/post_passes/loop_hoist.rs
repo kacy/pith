@@ -2501,8 +2501,6 @@ endfunc
         let empty_structs = HashSet::new();
         let empty_globals = HashMap::new();
         let empty_str_globals: Vec<(String, String)> = Vec::new();
-        let empty_str_global_names = HashSet::new();
-        let empty_bits = HashMap::new();
         let mctx = crate::ir_consumer::lower::ModuleCtx {
             runtime_funcs: &runtime_funcs,
             declared_funcs: &declared,
@@ -2510,7 +2508,6 @@ endfunc
             struct_names: &empty_structs,
             global_data: &empty_globals,
             str_globals: &empty_str_globals,
-            string_global_names: &empty_str_global_names,
             preempt_flag: None,
             runtime_switches: None,
             invalid_sentinel: Some(sentinel_id),
@@ -2519,7 +2516,6 @@ endfunc
             sanitize: None,
             quarantine: false,
             fast_paths: true,
-            bits_aliases: &empty_bits,
         };
         let f = &funcs[0];
         let mut func = crate::ir_consumer::lower::compile_ir_function_with_loc(
@@ -2528,7 +2524,6 @@ endfunc
             f.name,
             f.retkind,
             &f.params,
-            &f.param_kinds,
             &f.body,
             0,
             0,
@@ -2604,8 +2599,6 @@ endfunc
         let empty_structs = HashSet::new();
         let empty_globals = HashMap::new();
         let empty_str_globals: Vec<(String, String)> = Vec::new();
-        let empty_str_global_names = HashSet::new();
-        let empty_bits = HashMap::new();
         let mctx = crate::ir_consumer::lower::ModuleCtx {
             runtime_funcs: &runtime_funcs,
             declared_funcs: &declared,
@@ -2613,7 +2606,6 @@ endfunc
             struct_names: &empty_structs,
             global_data: &empty_globals,
             str_globals: &empty_str_globals,
-            string_global_names: &empty_str_global_names,
             preempt_flag: None,
             runtime_switches: None,
             invalid_sentinel: Some(sentinel_id),
@@ -2622,7 +2614,6 @@ endfunc
             sanitize: None,
             quarantine: false,
             fast_paths: true,
-            bits_aliases: &empty_bits,
         };
         let f = &funcs[0];
         let mut func = crate::ir_consumer::lower::compile_ir_function_with_loc(
@@ -2631,7 +2622,6 @@ endfunc
             f.name,
             f.retkind,
             &f.params,
-            &f.param_kinds,
             &f.body,
             0,
             0,

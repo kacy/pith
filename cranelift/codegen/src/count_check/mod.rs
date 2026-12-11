@@ -89,7 +89,9 @@ pub(super) const PLAIN_OPS: &[&str] = &[
     "lt", "gt", "lte", "gte", "eq", "neq",
     "ult", "ugt", "ulte", "ugte",
     "and", "or", "band", "bor", "bxor", "bnot", "shl", "shr",
+    "rotl32", "rotr32", "rotl64", "rotr64",
     "fadd", "fsub", "fmul", "fdiv",
+    "feq", "fneq", "flt", "fgt", "flte", "fgte",
 ];
 
 /// The release helpers the emitter writes into each module: a tuple's cascade,

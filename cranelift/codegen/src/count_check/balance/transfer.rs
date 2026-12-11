@@ -802,6 +802,16 @@ impl FuncCheck<'_, '_> {
             st.regs.insert(val.to_string(), v);
             return Ok(());
         }
+        if matches!(callee, "pith_channel_recv_pair" | "pith_channel_try_recv_pair") {
+            if !is_counted(kind) {
+                st.regs.insert(val.to_string(), Val::Plain);
+            } else {
+                let o = self.new_obj(st, 1);
+                st.regs.insert(val.to_string(), Val::Obj(o.clone()));
+                st.null_tests.insert(flag.to_string(), (o, true));
+            }
+            return Ok(());
+        }
         let o = self.new_obj(st, 1);
         st.regs.insert(val.to_string(), Val::Obj(o.clone()));
         if !is_counted(kind) {

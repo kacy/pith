@@ -5,11 +5,8 @@ use super::ir_cfg::{
     inst_reg_def_indices, inst_reg_use_indices, is_comment_or_meta, is_global_var,
 };
 use super::ClosureOptCtx;
-use crate::ir_consumer::arith::plain_arith_op;
 use crate::ir_consumer::ir::IrFunction;
-use crate::ir_consumer::passes::scans::{scan_float_vars, scan_string_vars};
 use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS, INIT_GLOBALS_PREFIX};
-use crate::runtime_imports::{runtime_param_is_float, runtime_returns_float};
 use cranelift_module::{DataId, FuncId};
 use std::collections::{HashMap, HashSet};
 
@@ -147,16 +144,12 @@ pub(super) fn analyze_inline_candidate(
     declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> Option<(InlineClosureCallee, bool, Vec<String>)> {
     if f.name == "main"
         || f.name.starts_with(INIT_GLOBALS)
         || f.name.starts_with(INIT_GLOBALS_PREFIX)
         || f.name.contains(CC_REGISTER_TRACERS)
         || !is_single_i64_retkind(f.retkind)
-        || f.retkind == "float"
-        || f.retkind == "string"
-        || f.param_kinds.iter().any(|k| k == "float" || k == "string")
     {
         return None;
     }
@@ -202,8 +195,7 @@ pub(super) fn analyze_inline_candidate(
             return None;
         }
         match parts[0] {
-            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv"
-            | "strref" | "concat" | "concatn" | "appendn" => {
+            "label" | "jmp" | "brif" | "ret2" => {
                 return None;
             }
             "ret" => {
@@ -216,41 +208,6 @@ pub(super) fn analyze_inline_candidate(
             _ => {}
         }
         inst_reg_use_indices(&parts)?;
-        // Reject callees that produce float/string-kinded values so inlining
-        // cannot leak or drop `RegKinds` across call boundaries.
-        match parts[0] {
-            "call" if parts.len() >= 5 => {
-                if !struct_names.contains(parts[2]) && matches!(parts[3], "float" | "string") {
-                    return None;
-                }
-            }
-            "callc" | "calli" if parts.len() >= 5 => {
-                if matches!(parts[3], "float" | "string") {
-                    return None;
-                }
-            }
-            "rcall" if parts.len() >= 6 => {
-                if matches!(parts[4], "float" | "string") {
-                    return None;
-                }
-            }
-            "field" if parts.len() >= 6 => {
-                if matches!(parts[4], "float" | "string") {
-                    return None;
-                }
-            }
-            "optval" if parts.len() >= 4 => {
-                if matches!(parts[3], "float" | "string") {
-                    return None;
-                }
-            }
-            "load" if parts.len() >= 3 => {
-                if string_global_names.contains(parts[2]) {
-                    return None;
-                }
-            }
-            _ => {}
-        }
         if matches!(parts[0], "closure_ref" | "closure_stack" | "callc") {
             has_closure_op = true;
         }
@@ -304,71 +261,6 @@ pub(super) fn analyze_inline_candidate(
         if let Some(target) = target {
             if local_vars.contains(target) {
                 return None;
-            }
-        }
-    }
-
-    // Reject callees that invoke unshadowed float-returning runtime calls, or
-    // pass an unannotated parameter to an unshadowed `runtime_param_is_float`
-    // call (which would cause `scan_float_vars` to infer the parameter as float
-    // in the standalone callee but not after inlining).
-    let callee_is_shadowed = |fname: &str| {
-        declared_funcs.contains_key(fname)
-            || global_data.contains_key(fname)
-            || struct_names.contains(fname)
-            || param_set.contains(fname)
-            || local_vars.contains(fname)
-    };
-    let unannotated_params: HashSet<&str> = f
-        .params
-        .iter()
-        .enumerate()
-        .filter_map(|(i, name)| {
-            let kind = f.param_kinds.get(i).map(String::as_str).unwrap_or("");
-            (kind.is_empty() && name != "__closure").then_some(name.as_str())
-        })
-        .collect();
-    let mut reg_from_unannotated: HashMap<usize, &str> = HashMap::new();
-    for (i, name) in f.params.iter().enumerate() {
-        if unannotated_params.contains(name.as_str()) {
-            reg_from_unannotated.insert(i, name.as_str());
-        }
-    }
-    for parts in &insts {
-        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        if refs[0] == "call" && refs.len() >= 5 {
-            let fname = refs[2];
-            if !callee_is_shadowed(fname) {
-                if runtime_returns_float(fname) {
-                    return None;
-                }
-                if let Ok(nargs) = refs[4].parse::<usize>() {
-                    for (j, tok) in refs[5..].iter().take(nargs).enumerate() {
-                        if runtime_param_is_float(fname, j)
-                            && tok
-                                .parse::<usize>()
-                                .ok()
-                                .is_some_and(|r| reg_from_unannotated.contains_key(&r))
-                        {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-        if refs[0] == "load" && refs.len() >= 3 {
-            if let Ok(r) = refs[1].parse::<usize>() {
-                if unannotated_params.contains(refs[2]) {
-                    reg_from_unannotated.insert(r, refs[2]);
-                } else {
-                    reg_from_unannotated.remove(&r);
-                }
-            }
-        } else {
-            for &di in inst_reg_def_indices(&refs) {
-                if let Some(Ok(r)) = refs.get(di).map(|t| t.parse::<usize>()) {
-                    reg_from_unannotated.remove(&r);
-                }
             }
         }
     }
@@ -473,8 +365,7 @@ fn prescan_inline_candidate(f: &IrFunction<'_>, declared_funcs: &HashMap<String,
             return false;
         }
         match op {
-            "label" | "jmp" | "brif" | "ret2" | "fconst" | "fadd" | "fsub" | "fmul" | "fdiv"
-            | "strref" | "concat" | "concatn" | "appendn" => {
+            "label" | "jmp" | "brif" | "ret2" => {
                 return false;
             }
             "ret" => {
@@ -527,10 +418,8 @@ fn record_call_target(
 
 /// Shared read-only module context needed when expanding an inlined callee.
 struct InlineEnv<'a> {
-    declared_funcs: &'a HashMap<String, FuncId>,
     global_data: &'a HashMap<String, DataId>,
     struct_names: &'a HashSet<String>,
-    string_global_names: &'a HashSet<String>,
 }
 
 struct InlineSite<'a> {
@@ -540,20 +429,15 @@ struct InlineSite<'a> {
 }
 
 /// Flat matcher for an inlineable `call` instruction.
-#[allow(clippy::too_many_arguments)]
 fn match_inline_site<'a>(
     parts: &[&str],
     func_name: &str,
     caller_locals: &HashSet<String>,
-    caller_typed_regs: &HashSet<usize>,
     callees: &'a HashMap<String, InlineClosureCallee>,
     env: &InlineEnv<'_>,
     required_first_arg: Option<&HashSet<usize>>,
 ) -> Option<InlineSite<'a>> {
-    if parts.len() < 5
-        || parts[0] != "call"
-        || matches!(parts[3], "void" | "float" | "string")
-    {
+    if parts.len() < 5 || parts[0] != "call" || parts[3] == "void" {
         return None;
     }
     let callee_name = parts[2];
@@ -592,226 +476,11 @@ fn match_inline_site<'a>(
         .iter()
         .map(|t| t.parse::<usize>().ok())
         .collect::<Option<Vec<_>>>()?;
-    // Passing a float- or string-kinded caller register into an inlined callee
-    // would leak `RegKinds` across the call boundary (changing how untyped ops
-    // inside the callee lower).
-    if call_args.iter().any(|r| caller_typed_regs.contains(r)) {
-        return None;
-    }
     Some(InlineSite {
         callee,
         caller_dst,
         call_args,
     })
-}
-
-/// Conservatively collect registers in a tokenized function body that may carry
-/// `float` or `string` `RegKinds` so call sites or scalar replacements cannot
-/// leak `RegKinds` across call/closure boundaries.
-pub(super) fn collect_typed_regs_parsed(
-    parsed: &[Vec<&str>],
-    param_names: &[String],
-    param_kinds: &[String],
-    declared_funcs: &HashMap<String, FuncId>,
-    global_data: &HashMap<String, DataId>,
-    struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
-) -> HashSet<usize> {
-    let mut float_vars = scan_float_vars(
-        param_names,
-        param_kinds,
-        parsed,
-        declared_funcs,
-        global_data,
-        struct_names,
-    );
-    let mut string_vars = scan_string_vars(param_names, param_kinds, parsed, string_global_names);
-    let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
-    let mut local_vars: HashSet<&str> = param_set.clone();
-    for p in parsed {
-        if p.len() >= 3 && p[0] == "store" {
-            local_vars.insert(p[1]);
-        }
-    }
-    let is_shadowed = |fname: &str| {
-        declared_funcs.contains_key(fname)
-            || global_data.contains_key(fname)
-            || struct_names.contains(fname)
-            || local_vars.contains(fname)
-    };
-
-    let mut float_regs: HashSet<usize> = HashSet::new();
-    let mut string_regs: HashSet<usize> = HashSet::new();
-    for (i, name) in param_names.iter().enumerate() {
-        if float_vars.contains(name) {
-            float_regs.insert(i);
-        }
-        if string_vars.contains(name) {
-            string_regs.insert(i);
-        }
-    }
-
-    loop {
-        let mut changed = false;
-        for p in parsed {
-            if p.is_empty() || is_comment_or_meta(p[0]) {
-                continue;
-            }
-            match p[0] {
-                "fconst" | "fadd" | "fsub" | "fmul" | "fdiv" if p.len() >= 2 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if float_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "strref" | "concat" | "concatn" | "appendn" if p.len() >= 2 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if string_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "call" if p.len() >= 5 => {
-                    let fname = p[2];
-                    if !struct_names.contains(fname) {
-                        if let Ok(r) = p[1].parse::<usize>() {
-                            if (p[3] == "float"
-                                || (!is_shadowed(fname) && runtime_returns_float(fname)))
-                                && float_regs.insert(r)
-                            {
-                                changed = true;
-                            }
-                            if p[3] == "string" && string_regs.insert(r) {
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                "callc" | "calli" if p.len() >= 5 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if p[3] == "float" && float_regs.insert(r) {
-                            changed = true;
-                        }
-                        if p[3] == "string" && string_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "rcall" if p.len() >= 6 => {
-                    if let Ok(r) = p[2].parse::<usize>() {
-                        if p[4] == "float" && float_regs.insert(r) {
-                            changed = true;
-                        }
-                        if p[4] == "string" && string_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "field" if p.len() >= 6 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if p[4] == "float" && float_regs.insert(r) {
-                            changed = true;
-                        }
-                        if p[4] == "string" && string_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "optval" if p.len() >= 4 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if p[3] == "float" && float_regs.insert(r) {
-                            changed = true;
-                        }
-                        if p[3] == "string" && string_regs.insert(r) {
-                            changed = true;
-                        }
-                    }
-                }
-                "load" if p.len() >= 3 => {
-                    if let Ok(r) = p[1].parse::<usize>() {
-                        if float_vars.contains(p[2]) && float_regs.insert(r) {
-                            changed = true;
-                        }
-                        if (string_vars.contains(p[2])
-                            || (!param_set.contains(p[2]) && string_global_names.contains(p[2])))
-                            && string_regs.insert(r)
-                        {
-                            changed = true;
-                        }
-                    }
-                }
-                "store" if p.len() >= 3 => {
-                    if let Ok(r) = p[2].parse::<usize>() {
-                        if float_regs.contains(&r) && float_vars.insert(p[1].to_string()) {
-                            changed = true;
-                        }
-                        if string_regs.contains(&r) && string_vars.insert(p[1].to_string()) {
-                            changed = true;
-                        }
-                    }
-                }
-                "neg" if p.len() >= 3 => {
-                    if p[2]
-                        .parse::<usize>()
-                        .ok()
-                        .is_some_and(|r| float_regs.contains(&r))
-                    {
-                        if let Ok(dst) = p[1].parse::<usize>() {
-                            if float_regs.insert(dst) {
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                op if p.len() >= 4
-                    && matches!(plain_arith_op(op), "add" | "sub" | "mul" | "div") =>
-                {
-                    let a_reg = p[2].parse::<usize>().ok();
-                    let b_reg = p[3].parse::<usize>().ok();
-                    if let Ok(dst) = p[1].parse::<usize>() {
-                        let a_str = a_reg.is_some_and(|r| string_regs.contains(&r));
-                        let b_str = b_reg.is_some_and(|r| string_regs.contains(&r));
-                        let a_flt = a_reg.is_some_and(|r| float_regs.contains(&r));
-                        let b_flt = b_reg.is_some_and(|r| float_regs.contains(&r));
-                        if plain_arith_op(op) == "add" && a_str && b_str {
-                            if string_regs.insert(dst) {
-                                changed = true;
-                            }
-                        } else if (a_flt || b_flt) && float_regs.insert(dst) {
-                            changed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    float_regs.union(&string_regs).copied().collect()
-}
-
-/// Conservatively collect caller registers that may carry `float` or `string`
-/// `RegKinds` so call sites passing them are not inlined into untyped callees.
-fn collect_caller_typed_regs(
-    lines: &[String],
-    param_names: &[String],
-    param_kinds: &[String],
-    env: &InlineEnv<'_>,
-) -> HashSet<usize> {
-    let parsed: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect()).collect();
-    collect_typed_regs_parsed(
-        &parsed,
-        param_names,
-        param_kinds,
-        env.declared_funcs,
-        env.global_data,
-        env.struct_names,
-        env.string_global_names,
-    )
 }
 
 fn has_candidate_call(
@@ -831,33 +500,26 @@ fn has_candidate_call(
 }
 
 /// Step 1: Inline calls to `ctx.inline_callees` inside one caller function.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_closure_calls(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
-    param_kinds: &[String],
     ctx: &ClosureOptCtx,
-    declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     if !has_candidate_call(body, func_name, &ctx.inline_callees) {
         return None;
     }
     let caller_locals = collect_caller_locals(body, param_names);
     let env = InlineEnv {
-        declared_funcs,
         global_data,
         struct_names,
-        string_global_names,
     };
     inline_matching_calls(
         body,
         func_name,
         param_names,
-        param_kinds,
         &caller_locals,
         &ctx.inline_callees,
         &env,
@@ -870,17 +532,13 @@ pub(super) fn inline_closure_calls(
 /// Step 4: Inline direct calls `call dst __lambda_K retkind nargs cls_reg args...`
 /// when `cls_reg` comes from a `closure_stack` in this function and `__lambda_K`
 /// is a tiny straight-line env-only lambda.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn inline_stack_lambda_calls(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
-    param_kinds: &[String],
     ctx: &ClosureOptCtx,
-    declared_funcs: &HashMap<String, FuncId>,
     global_data: &HashMap<String, DataId>,
     struct_names: &HashSet<String>,
-    string_global_names: &HashSet<String>,
 ) -> Option<Vec<String>> {
     if !has_candidate_call(body, func_name, &ctx.inline_lambdas) {
         return None;
@@ -890,16 +548,13 @@ pub(super) fn inline_stack_lambda_calls(
         return None;
     }
     let env = InlineEnv {
-        declared_funcs,
         global_data,
         struct_names,
-        string_global_names,
     };
     inline_matching_calls(
         body,
         func_name,
         param_names,
-        param_kinds,
         &caller_locals,
         &ctx.inline_lambdas,
         &env,
@@ -914,7 +569,6 @@ fn inline_matching_calls(
     body: &[&str],
     func_name: &str,
     param_names: &[String],
-    param_kinds: &[String],
     caller_locals: &HashSet<String>,
     callees: &HashMap<String, InlineClosureCallee>,
     env: &InlineEnv<'_>,
@@ -933,7 +587,6 @@ fn inline_matching_calls(
         if site_counter >= MAX_INLINE_SITES_PER_CALLER {
             break;
         }
-        let caller_typed_regs = collect_caller_typed_regs(&lines, param_names, param_kinds, env);
         let mut round_changed = false;
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
 
@@ -944,7 +597,6 @@ fn inline_matching_calls(
                     &parts,
                     func_name,
                     caller_locals,
-                    &caller_typed_regs,
                     callees,
                     env,
                     required_first_arg,

@@ -1119,7 +1119,10 @@ reassigned anywhere in the program (`locked h.b.mu:`). Inside a `locked` block
 part of it, or an index variable in it, rebind one of those names, or mutate a
 `List[Mutex]` in place. `E272` is also reported for a `locked` block outside a
 function, a `holding` clause whose path is not a `Mutex` or `List[Mutex]`, and
-a `holding` clause declared on an interface method or interface impl.
+a `holding` clause declared on an interface method or interface impl. A method
+named `next` or `show` cannot declare `holding` either, since a `for` loop calls
+`next()` and an interpolated string calls `show()` without checking the lock;
+take the lock inside the method instead.
 
 ```
 error[E272]: locked needs a Mutex, got Int
@@ -1457,7 +1460,12 @@ module holds a `spawn` or reaches a function that does. Code reaches a function
 by calling it or by naming it without a call:
 `f := lib.launch`, a struct field or a global holding it, an argument passing
 it. A named function may be called wherever the value goes, so it counts as
-reached where it is named. A call is resolved to its module's function, its
+reached where it is named. Calls the compiler inserts count as well: a `for`
+loop over an iterator calls `next()`, and an interpolated string calls `show()`
+on a struct part or on the payload of an optional or result part, as
+`r.to_string()` does on a result. The other sharing checks treat these calls
+like written ones, so a `next()` that hands its receiver to a task is refused
+(E248). A call is resolved to its module's function, its
 import or, for a method, its receiver's type; a method on a receiver whose
 type does not say whose method it is, such as an interface, counts every
 method of that name. A library that spawns in a function the program never

@@ -315,7 +315,9 @@ fn add_member(name: String, member: String) holding rooms_mu:
 
 The block declares `rooms_mu` as a `Mutex` and `rooms` as an ordinary module
 global, private to the module. A function marked `holding rooms_mu` may touch
-`rooms`, and every call to it must hold the mutex. In a struct, `guard pick:`
+`rooms`, and every call to it must hold the mutex. A method named `next` or
+`show` cannot be marked `holding`, since a `for` loop and an interpolated string
+call it without checking the lock (E272). In a struct, `guard pick:`
 adds a `pick` mutex field after the others, defaulting to a new one, so a
 constructor call leaves it out; the fields under it are reached through
 `locked p.pick:`, or `locked self.pick:` in a method.

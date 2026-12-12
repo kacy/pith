@@ -61,6 +61,36 @@ impl IntRange {
         }
     }
 
+    /// Whether the exact signed sum `self + other` fits in `i64`.
+    #[inline]
+    pub(crate) fn checked_add_fits(self, other: Self) -> bool {
+        let lo = self.lo as i128 + other.lo as i128;
+        let hi = self.hi as i128 + other.hi as i128;
+        lo >= i64::MIN as i128 && hi <= i64::MAX as i128
+    }
+
+    /// Whether the exact signed difference `self - other` fits in `i64`.
+    #[inline]
+    pub(crate) fn checked_sub_fits(self, other: Self) -> bool {
+        let lo = self.lo as i128 - other.hi as i128;
+        let hi = self.hi as i128 - other.lo as i128;
+        lo >= i64::MIN as i128 && hi <= i64::MAX as i128
+    }
+
+    /// Whether the exact signed product `self * other` fits in `i64`.
+    #[inline]
+    pub(crate) fn checked_mul_fits(self, other: Self) -> bool {
+        let products = [
+            self.lo as i128 * other.lo as i128,
+            self.lo as i128 * other.hi as i128,
+            self.hi as i128 * other.lo as i128,
+            self.hi as i128 * other.hi as i128,
+        ];
+        products
+            .into_iter()
+            .all(|p| (i64::MIN as i128..=i64::MAX as i128).contains(&p))
+    }
+
     /// Sound signed range of `a & b`. If either operand is known non-negative
     /// (`bit 63 == 0`), the result is non-negative and bounded above by that
     /// operand's upper bound (since every 1-bit of `a & b` is present in both).

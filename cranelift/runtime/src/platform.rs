@@ -206,15 +206,12 @@ pub unsafe extern "C" fn pith_random_string(len: i64) -> *mut i8 {
         return crate::pith_cstring_empty();
     }
 
-    // SAFETY: Allocates a non-null cstring buffer of `n` writable bytes plus trailing NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(n) };
-    // SAFETY: `ptr` is non-null and uniquely owned for `n` uninitialized bytes.
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<std::mem::MaybeUninit<u8>>(), n) };
-    for byte in buf {
-        let idx = (pith_random_float() * CHARSET.len() as f64) as usize % CHARSET.len();
-        byte.write(CHARSET[idx]);
-    }
-    ptr
+    crate::alloc_cstring_with(n, |out| {
+        for _ in 0..n {
+            let idx = (pith_random_float() * CHARSET.len() as f64) as usize % CHARSET.len();
+            out.push(CHARSET[idx]);
+        }
+    })
 }
 
 /// The `format_time` builtin. It formats a timestamp, given in milliseconds

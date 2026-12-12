@@ -116,68 +116,63 @@ pub fn compile_from_ir_with_options(
     let mut global_data: HashMap<String, DataId> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
 
+    let declare_data_if = |codegen: &mut CodeGen,
+                           cond: bool,
+                           name: &str,
+                           linkage: Linkage|
+     -> Result<Option<cranelift_module::DataId>, CompileError> {
+        if !cond {
+            return Ok(None);
+        }
+        codegen
+            .module
+            .declare_data(name, linkage, false, false)
+            .map(Some)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))
+    };
+
     // green preemption safe-points are emitted by default. `PITH_GREEN_PREEMPT=0`
     // is the opt-out for a build that will never run green.
-    let preempt_flag = if options.green_preempt {
-        Some(
-            codegen
-                .module
-                .declare_data("PITH_PREEMPT_REQUESTED", Linkage::Import, false, false)
-                .map_err(|e| CompileError::ModuleError(e.to_string()))?,
-        )
-    } else {
-        None
-    };
+    let preempt_flag = declare_data_if(
+        codegen,
+        options.green_preempt,
+        "PITH_PREEMPT_REQUESTED",
+        Linkage::Import,
+    )?;
     let sanitize = declare_sanitize_hooks(codegen, options.sanitize_hooks)?;
     let quarantine = options.quarantine;
     let fast_paths = options.fast_paths();
-    let runtime_switches = if fast_paths {
-        Some(
-            codegen
-                .module
-                .declare_data("PITH_RUNTIME_SWITCHES", Linkage::Import, false, false)
-                .map_err(|e| CompileError::ModuleError(e.to_string()))?,
-        )
-    } else {
-        None
+    let runtime_switches = declare_data_if(
+        codegen,
+        fast_paths,
+        "PITH_RUNTIME_SWITCHES",
+        Linkage::Import,
+    )?;
+    let invalid_sentinel = declare_data_if(
+        codegen,
+        fast_paths,
+        "PITH_INVALID_HANDLE_SENTINEL",
+        Linkage::Import,
+    )?;
+    let has_overflow_traps = runtime_funcs.contains_key("pith_register_overflow_traps");
+    let overflow_traps_data = match (
+        declare_data_if(codegen, has_overflow_traps, "__pith_overflow_traps", Linkage::Local)?,
+        declare_data_if(
+            codegen,
+            has_overflow_traps,
+            "__pith_overflow_traps_len",
+            Linkage::Local,
+        )?,
+    ) {
+        (Some(table_id), Some(len_id)) => Some((table_id, len_id)),
+        _ => None,
     };
-    let invalid_sentinel = if fast_paths {
-        Some(
-            codegen
-                .module
-                .declare_data(
-                    "PITH_INVALID_HANDLE_SENTINEL",
-                    Linkage::Import,
-                    false,
-                    false,
-                )
-                .map_err(|e| CompileError::ModuleError(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let overflow_traps_data = if runtime_funcs.contains_key("pith_register_overflow_traps") {
-        let table_id = codegen
-            .module
-            .declare_data("__pith_overflow_traps", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-        let len_id = codegen
-            .module
-            .declare_data("__pith_overflow_traps_len", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-        Some((table_id, len_id))
-    } else {
-        None
-    };
-    let symtab_desc_data = if runtime_funcs.contains_key("pith_register_symtab") {
-        let desc_id = codegen
-            .module
-            .declare_data("__pith_symtab_desc", Linkage::Local, false, false)
-            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-        Some(desc_id)
-    } else {
-        None
-    };
+    let symtab_desc_data = declare_data_if(
+        codegen,
+        runtime_funcs.contains_key("pith_register_symtab"),
+        "__pith_symtab_desc",
+        Linkage::Local,
+    )?;
 
     // Pass 1: collect string data and declare globals & functions
     let mut in_func = false;

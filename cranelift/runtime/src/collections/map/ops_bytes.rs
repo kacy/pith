@@ -94,14 +94,14 @@ unsafe fn insert_bkey_kind_inner(
         require_key_flavor(impl_ref.key_type, KeyType::Bytes, "map_insert_bkey");
     }
     let do_insert = |map_key: &KeyRef<'_>| {
-        let (tag, extra, is_shared) = {
-            // SAFETY: `map_handle` validated above; borrow ends before `run_store_barrier`.
+        let barrier = {
+            // SAFETY: `map_handle` validated above; borrow ends before `barrier.run`.
             let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
-            prepare_kind_barrier_in(impl_mut, val_tag)
+            prepare_kind_barrier_in(impl_mut, val_tag, takes_caller_count)
         };
         // SAFETY: No `&mut MapImpl` is live; `value` matches `val_tag`.
-        unsafe { run_store_barrier(tag, extra, is_shared, takes_caller_count, value) };
-        // SAFETY: `map_handle` remains valid across `run_store_barrier`.
+        unsafe { barrier.run(value) };
+        // SAFETY: `map_handle` remains valid across `barrier.run`.
         let impl_mut = unsafe { &mut *(map_handle as *mut MapImpl) };
         insert_keyed_raw(impl_mut, map_key, value)
     };

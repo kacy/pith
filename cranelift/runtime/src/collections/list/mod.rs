@@ -353,26 +353,8 @@ pub(crate) unsafe fn run_store_barrier(
     takes_caller_count: bool,
     value: i64,
 ) {
-    if tag != ListTypeTag::Primitive {
-        if !takes_caller_count {
-            // SAFETY: Caller passes a value matching `tag` with no live `&mut` container borrow.
-            unsafe { retain_element(tag, value) };
-        }
-        if is_shared {
-            // SAFETY: Caller passes a value matching `tag` with no live `&mut` container borrow.
-            unsafe { crate::share::share_value(value, tag) };
-        }
-    }
-    if extra_tag != ListTypeTag::Primitive {
-        if !takes_caller_count {
-            // SAFETY: Caller passes a value matching `extra_tag` with no live `&mut` container borrow.
-            unsafe { retain_element(extra_tag, value) };
-        }
-        if is_shared {
-            // SAFETY: Caller passes a value matching `extra_tag` with no live `&mut` container borrow.
-            unsafe { crate::share::share_value(value, extra_tag) };
-        }
-    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { super::StoreBarrier::new(tag, extra_tag, is_shared, takes_caller_count).run(value) };
 }
 
 /// The list owns one count per heap element. These pick the right retain
@@ -474,52 +456,55 @@ pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
     }
 }
 
+// SAFETY: `magic` is a `u32` field inside `ListImpl` scrubbed to 0 before free.
+unsafe impl handle_registry::MagicHandle for ListImpl {
+    const MAGIC: u32 = LIST_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
+}
+
+impl super::RefCountedHandle for ListImpl {
+    const QUARANTINE_KIND: crate::quarantine::Kind = crate::quarantine::Kind::List;
+    #[inline(always)]
+    fn rc(&self) -> &std::sync::atomic::AtomicU32 {
+        &self.rc
+    }
+}
+
+impl super::CycleTrackedHandle for ListImpl {
+    const CYCLE_KIND: u8 = crate::cycle::CYCLE_KIND_LIST;
+    #[inline(always)]
+    fn cycle_flags(&self) -> &std::sync::atomic::AtomicU8 {
+        &self.cycle_flags
+    }
+}
+
 /// Fast validity check for the hot accessors: one memory read against the
 /// magic word instead of a global registry lock per access. Freed lists get
 /// their magic scrubbed in pith_list_free, so stale handles fail the compare.
 /// is_list_ptr adds a second check where a magic collision would be
 /// unacceptable (pith_auto_len).
-#[inline]
+#[inline(always)]
 pub(super) unsafe fn list_magic_ok(ptr: *const ()) -> bool {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { list_magic_ok_for(ptr, crate::quarantine::Op::Use) }
-}
-
-/// `list_magic_ok`, naming what the caller does with the list in a
-/// quarantine report.
-#[inline(always)]
-pub(super) unsafe fn list_magic_ok_for(ptr: *const (), op: crate::quarantine::Op) -> bool {
-    handle_registry::plausibly_aligned::<ListImpl>(ptr)
-        && unsafe {
-            // SAFETY: Alignment verified above; `magic_is` reads the magic field to validate.
-            crate::quarantine::magic_is(
-                std::ptr::addr_of!((*(ptr as *const ListImpl)).magic),
-                LIST_MAGIC,
-                op,
-            )
-        }
+    unsafe { handle_registry::magic_ok::<ListImpl>(ptr) }
 }
 
 /// Validate `list` and borrow its `ListImpl` immutably for the duration of `f`.
 #[inline(always)]
 pub(super) unsafe fn with_list_ref<R>(list: PithList, f: impl FnOnce(&ListImpl) -> R) -> Option<R> {
-    // SAFETY: Magic check validates pointer before dereference; borrow is scoped to `f`.
-    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
-        return None;
-    }
-    let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
-    Some(f(impl_ref))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_ref::<ListImpl, R>(list.ptr as *const (), f) }
 }
 
 /// Validate `list` and borrow its `ListImpl` mutably for the duration of `f`.
 #[inline(always)]
 pub(super) unsafe fn with_list_mut<R>(list: PithList, f: impl FnOnce(&mut ListImpl) -> R) -> Option<R> {
-    // SAFETY: Magic check validates pointer before dereference; caller ensures exclusive access for `f`.
-    if !unsafe { list_magic_ok(list.ptr as *const ()) } {
-        return None;
-    }
-    let impl_mut = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    Some(f(impl_mut))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_mut::<ListImpl, R>(list.ptr as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `ListImpl` immutably for the duration of `f`.
@@ -529,7 +514,7 @@ pub(crate) unsafe fn with_list_ref_handle<R>(
     f: impl FnOnce(&ListImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_list_ref(PithList { ptr: handle as *mut () }, f) }
+    unsafe { handle_registry::with_handle_ref::<ListImpl, R>(handle as *const (), f) }
 }
 
 /// Validate `handle` and borrow its `ListImpl` mutably for the duration of `f`.
@@ -539,26 +524,7 @@ pub(crate) unsafe fn with_list_mut_handle<R>(
     f: impl FnOnce(&mut ListImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_list_mut(PithList { ptr: handle as *mut () }, f) }
-}
-
-/// Validate two lists and borrow both immutably for the duration of `f`.
-#[inline(always)]
-unsafe fn with_list_ref2<R>(
-    a: PithList,
-    b: PithList,
-    f: impl FnOnce(&ListImpl, &ListImpl) -> R,
-) -> Option<R> {
-    if !unsafe { list_magic_ok(a.ptr as *const ()) }
-        || !unsafe { list_magic_ok(b.ptr as *const ()) }
-    {
-        return None;
-    }
-    // SAFETY: Both pointers passed magic validation and both borrows are shared (`&ListImpl`),
-    // so aliasing `a.ptr == b.ptr` is sound.
-    let a_ref = unsafe { &*(a.ptr as *const ListImpl) };
-    let b_ref = unsafe { &*(b.ptr as *const ListImpl) };
-    Some(f(a_ref, b_ref))
+    unsafe { handle_registry::with_handle_mut::<ListImpl, R>(handle as *const (), f) }
 }
 
 /// Validate two list handles and borrow both immutably for the duration of `f`.
@@ -569,42 +535,26 @@ pub(crate) unsafe fn with_list_ref2_handle<R>(
     f: impl FnOnce(&ListImpl, &ListImpl) -> R,
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe {
-        with_list_ref2(
-            PithList { ptr: a as *mut () },
-            PithList { ptr: b as *mut () },
-            f,
-        )
-    }
+    unsafe { handle_registry::with_handle_ref2::<ListImpl, R>(a as *const (), b as *const (), f) }
 }
 
-/// Validate `dst` (mutable) and `src` (shared) without aliasing UB.
-///
-/// When `dst` and `src` point to the same list, invokes `on_same` with a single `&mut ListImpl`
-/// instead of minting overlapping `&mut` and `&` references.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn with_list_mut_and_ref<R>(
     dst: PithList,
     src: PithList,
-    on_distinct: impl FnOnce(&mut ListImpl, &ListImpl) -> R,
-    on_same: impl FnOnce(&mut ListImpl) -> R,
+    distinct: impl FnOnce(&mut ListImpl, &ListImpl) -> R,
+    same: impl FnOnce(&mut ListImpl) -> R,
 ) -> Option<R> {
-    if !unsafe { list_magic_ok(dst.ptr as *const ()) } {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        handle_registry::with_handle_mut_and_ref::<ListImpl, R>(
+            dst.ptr as *const (),
+            src.ptr as *const (),
+            distinct,
+            same,
+        )
     }
-    if dst.ptr == src.ptr {
-        // SAFETY: `dst` validated; only one `&mut` reference is minted.
-        let same = unsafe { &mut *(dst.ptr as *mut ListImpl) };
-        return Some(on_same(same));
-    }
-    if !unsafe { list_magic_ok(src.ptr as *const ()) } {
-        return None;
-    }
-    // SAFETY: `dst` and `src` are both valid and distinct pointers.
-    let dst_mut = unsafe { &mut *(dst.ptr as *mut ListImpl) };
-    let src_ref = unsafe { &*(src.ptr as *const ListImpl) };
-    Some(on_distinct(dst_mut, src_ref))
 }
 
 /// Borrow the elements of a primitive 8-byte list mutably for the duration of `f`.

@@ -6,6 +6,7 @@ use super::{
     require_set_flavor as require_flavor, with_bytes_elem, with_cstr_elem, with_set_mut_handle,
     with_set_ref_handle, ElemRef, ElemType, SetElement, SetImpl,
 };
+use crate::collections::empty_list_handle;
 
 /// Create a new empty set (test-only helper; compiled code uses `pith_set_new_*`).
 #[cfg(test)]
@@ -114,7 +115,7 @@ fn set_to_list_cstr_impl(impl_ref: &SetImpl) -> i64 {
 pub unsafe extern "C" fn pith_set_to_list_cstr(set_handle: i64) -> i64 {
     // SAFETY: `with_set_ref_handle` validates `set_handle` before converting it.
     unsafe { with_set_ref_handle(set_handle, set_to_list_cstr_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 
 /// Convert an int set handle to a list handle of i64 elements.
@@ -124,7 +125,7 @@ pub unsafe extern "C" fn pith_set_to_list_cstr(set_handle: i64) -> i64 {
 pub unsafe extern "C" fn pith_set_to_list_int_handle(set_handle: i64) -> i64 {
     // SAFETY: `with_set_ref_handle` validates `set_handle` before converting it.
     unsafe { with_set_ref_handle(set_handle, |impl_ref| set_to_list_int_impl(impl_ref).ptr as i64) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +314,7 @@ fn set_to_list_bytes_impl(impl_ref: &SetImpl) -> i64 {
 pub unsafe extern "C" fn pith_set_to_list_bytes(set_handle: i64) -> i64 {
     // SAFETY: `with_set_ref_handle` validates `set_handle` before iterating its elements.
     unsafe { with_set_ref_handle(set_handle, set_to_list_bytes_impl) }
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new(8, 0) }.ptr as i64)
+        .unwrap_or_else(empty_list_handle)
 }
 
 /// Remove an integer element from the set.

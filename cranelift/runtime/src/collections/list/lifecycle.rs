@@ -1,52 +1,31 @@
 //! List reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
 use super::{
-    list_magic_ok_for, release_taken_elements, retire_identity, take_elements_for_release,
-    with_list_mut_handle, with_list_ref_handle, ListImpl, ListTypeTag, PithList,
+    release_taken_elements, retire_identity, take_elements_for_release, with_list_mut_handle,
+    with_list_ref_handle, ListImpl, ListTypeTag, PithList,
 };
 use crate::child_kind;
+use crate::collections::{
+    cycle_clear_buffered, cycle_guard_strong, cycle_mark_shared, cycle_strong_count,
+    dec_cycle_rc_for_release, retain_rc_handle,
+};
 
 /// Release list and free memory
 pub(crate) unsafe fn pith_list_release(list: PithList) {
-    // SAFETY: `list_magic_ok_for` validates alignment and magic word.
-    if !unsafe { list_magic_ok_for(list.ptr as *const (), crate::quarantine::Op::Release) } {
+    // SAFETY: `dec_cycle_rc_for_release` validates magic, runs the suspect hook
+    // while our strong count is still held, and returns `Some(buffered)` only
+    // after observing the final strong count with acquire synchronization.
+    let Some(buffered) = (unsafe { dec_cycle_rc_for_release::<ListImpl>(list.ptr as *const ()) })
+    else {
         return;
-    }
-    // SAFETY: Magic validated; only atomic fields are accessed while shared.
-    let impl_ref = unsafe { &*(list.ptr as *const ListImpl) };
-    // cycle-gc suspect hook, before our count is given up: while we still
-    // hold it the list cannot die under the hook (see `maybe_suspect_struct`
-    // in runtime_core for why the ordering matters).
-    if crate::cycle::cycle_gc_enabled()
-        && impl_ref.rc.load(std::sync::atomic::Ordering::Relaxed) > 1
-    {
-        // SAFETY: Caller still holds a strong count so `list` stays live across the hook.
-        unsafe { maybe_suspect_list(impl_ref, list.ptr as usize) };
-    }
-    let prev = crate::runtime_core::count_release(&impl_ref.rc);
-    if prev > 1 {
-        return;
-    }
-    if prev == 0 {
-        crate::quarantine::over_release(crate::quarantine::Kind::List);
-        // over-release: put the count back and refuse to double-free
-        impl_ref.rc.store(0, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    acquire_last_count!(impl_ref.rc);
+    };
 
     // Detach owned elements, scrub magic, and retire/free the shell BEFORE
     // releasing child handles so a child's `Drop` hitting a GC safepoint can
     // never observe this dying list as a live root (and an `isolate_call`
     // longjmp cannot leak the shell).
-    let buffered = crate::cycle::cycle_gc_enabled()
-        && impl_ref
-            .cycle_flags
-            .load(std::sync::atomic::Ordering::Relaxed)
-            & 1
-            != 0;
-    // SAFETY: Last strong count observed with acquire; `&ListImpl` borrow above
-    // has ended so exclusive `&mut ListImpl` access cannot alias.
+    // SAFETY: Last strong count observed with acquire; no `&ListImpl` borrow is
+    // live so exclusive `&mut ListImpl` access cannot alias.
     let (tag, elems, prim_buf) = unsafe {
         let impl_mut = &mut *(list.ptr as *mut ListImpl);
         let (tag, elems) = take_elements_for_release(impl_mut);
@@ -73,33 +52,11 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
     unsafe { release_taken_elements(tag, elems) };
 }
 
-/// Mark a list as a cycle suspect and hand it to the buffer. Cold and
-/// outlined so the release fast path stays frameless with the flag off.
-#[cold]
-#[inline(never)]
-unsafe fn maybe_suspect_list(impl_ref: &ListImpl, ptr: usize) {
-    if impl_ref
-        .cycle_flags
-        .fetch_or(1, std::sync::atomic::Ordering::Relaxed)
-        & 1
-        != 0
-    {
-        return; // already buffered
-    }
-    // SAFETY: Caller holds a strong count on `ptr` so it stays live across `cycle_suspect`.
-    unsafe { crate::cycle::cycle_suspect(ptr, crate::cycle::CYCLE_KIND_LIST) };
-}
-
 /// Drop a list's buffered mark (overflow, or a collector drain). Magic-
 /// checked, so a list that already died and was freed is a no-op.
 pub(crate) unsafe fn cycle_clear_list_buffered(handle: i64) {
-    let clear = |impl_ref: &ListImpl| {
-        impl_ref
-            .cycle_flags
-            .fetch_and(!1, std::sync::atomic::Ordering::Relaxed);
-    };
-    // SAFETY: `with_list_ref_handle` validates `handle` before clearing its buffered bit.
-    unsafe { with_list_ref_handle(handle, clear) };
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_clear_buffered::<ListImpl>(handle) };
 }
 
 // --- collector-facing accessors ---------------------------------------------
@@ -108,27 +65,17 @@ pub(crate) unsafe fn cycle_clear_list_buffered(handle: i64) {
 // layout private to this file and magic-check every handle so a bad edge
 // degrades to None or a no-op.
 
+/// Mark the list shared (see `share.rs`); true when this call set the mark.
+pub(crate) unsafe fn list_mark_shared(handle: i64) -> bool {
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_mark_shared::<ListImpl>(handle) }
+}
+
 /// The `pith_cc_visit` child code for an element kind, or `None` when the
 /// elements are not graph nodes: primitives carry no counts, and strings and
 /// bytes are leaves the free-time cascade releases (they cannot sit in a
 /// cycle). The codes are the closure env tag codes, the one child-kind
 /// numbering the collector speaks.
-/// Mark the list shared (see `share.rs`); true when this call set the mark.
-pub(crate) unsafe fn list_mark_shared(handle: i64) -> bool {
-    let mark = |impl_ref: &ListImpl| {
-        impl_ref
-            .cycle_flags
-            .fetch_or(
-                crate::share::CONTAINER_SHARED_FLAG,
-                std::sync::atomic::Ordering::Release,
-            )
-            & crate::share::CONTAINER_SHARED_FLAG
-            == 0
-    };
-    // SAFETY: `with_list_ref_handle` validates `handle` before setting its shared flag.
-    unsafe { with_list_ref_handle(handle, mark) }.unwrap_or(false)
-}
-
 pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
     match tag {
         ListTypeTag::List => Some(child_kind::LIST),
@@ -144,20 +91,14 @@ pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
 /// The list's current reference count, or `None` when the handle no longer
 /// validates (the list died into the graveyard).
 pub(crate) unsafe fn cycle_list_strong_count(handle: i64) -> Option<u32> {
-    let read_rc = |impl_ref: &ListImpl| impl_ref.rc.load(std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: `with_list_ref_handle` validates `handle` before reading its refcount.
-    unsafe { with_list_ref_handle(handle, read_rc) }
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_strong_count::<ListImpl>(handle) }
 }
 
 /// Add `delta` to the reference count: the collector's teardown guard.
 pub(crate) unsafe fn cycle_list_guard_strong(handle: i64, delta: u32) {
-    let bump = |impl_ref: &ListImpl| {
-        impl_ref
-            .rc
-            .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
-    };
-    // SAFETY: `with_list_ref_handle` validates `handle` before updating its refcount.
-    unsafe { with_list_ref_handle(handle, bump) };
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_guard_strong::<ListImpl>(handle, delta) };
 }
 
 fn visit_list_children(impl_ref: &ListImpl, f: &mut dyn FnMut(i64, u8)) {
@@ -255,12 +196,8 @@ unsafe fn drop_list_shell(ptr: *mut ListImpl) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_retain_handle(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_LIST_RETAIN);
-    // SAFETY: Magic check validates handle before atomic retain increment.
-    if unsafe { list_magic_ok_for(handle as *const (), crate::quarantine::Op::Retain) } {
-        unsafe { &*(handle as *const ListImpl) }
-            .rc
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    // SAFETY: `retain_rc_handle` validates magic before atomic increment.
+    unsafe { retain_rc_handle::<ListImpl>(handle) };
 }
 
 /// Release a list handle (internal Rust entrypoint without an `extern "C"`

@@ -250,22 +250,15 @@ pub extern "C" fn pith_abs(n: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn pith_min(a: i64, b: i64) -> i64 {
-    if a < b {
-        a
-    } else {
-        b
-    }
+    a.min(b)
 }
 
 #[no_mangle]
 pub extern "C" fn pith_max(a: i64, b: i64) -> i64 {
-    if a > b {
-        a
-    } else {
-        b
-    }
+    a.max(b)
 }
 
+// Keep manual bounds order instead of `i64::clamp`, which panics when `min > max`.
 #[no_mangle]
 pub extern "C" fn pith_clamp(n: i64, min: i64, max: i64) -> i64 {
     if n < min {
@@ -348,12 +341,16 @@ pub(crate) unsafe fn display_value_for_map(out: &mut String, raw: i64, kind: i64
 }
 
 unsafe fn display_value(out: &mut String, raw: i64, kind: i64) {
+    use std::fmt::Write as _;
+
     match kind {
         1 => out.push_str(&format_float(f64::from_bits(raw as u64))),
         2 => out.push_str(if raw != 0 { "true" } else { "false" }),
         // SAFETY: Caller guarantees `raw` is a valid C string handle when `kind == 3`.
         3 => out.push_str(&unsafe { cstr_to_display(raw as *const i8) }),
-        _ => out.push_str(&raw.to_string()),
+        _ => {
+            let _ = write!(out, "{raw}");
+        }
     }
 }
 

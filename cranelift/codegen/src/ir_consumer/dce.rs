@@ -4,33 +4,36 @@ use super::ir::IrFunction;
 use crate::ir_symbols::{CC_REGISTER_TRACERS, INIT_GLOBALS};
 use std::collections::{HashMap, HashSet};
 
+/// Parse an exact fixed number of whitespace-separated tokens without allocating.
+#[inline]
+fn split_exact<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut iter = line.split_whitespace();
+    let mut out = [""; N];
+    for slot in &mut out {
+        *slot = iter.next()?;
+    }
+    iter.next().is_none().then_some(out)
+}
+
 /// Match a 3-line cycle-collector tracer registration inside a
 /// `*__cc_register_tracers*` function:
 ///   funcref <r1> <dtor>
 ///   funcref <r2> <tracer>
 ///   call <r3> pith_cc_register_tracer void 2 <r1> <r2>
 pub(super) fn match_cc_register_tracer<'a>(lines: &[&'a str], i: usize) -> Option<(&'a str, &'a str)> {
-    if i + 2 >= lines.len() {
+    let &[l0, l1, l2] = lines.get(i..i + 3)? else {
         return None;
-    }
-    let p0: Vec<&str> = lines[i].split_whitespace().collect();
-    let p1: Vec<&str> = lines[i + 1].split_whitespace().collect();
-    let p2: Vec<&str> = lines[i + 2].split_whitespace().collect();
-    if p0.len() == 3
-        && p0[0] == "funcref"
-        && p1.len() == 3
-        && p1[0] == "funcref"
-        && p2.len() == 7
-        && p2[0] == "call"
-        && p2[2] == "pith_cc_register_tracer"
-        && p2[4] == "2"
-        && p2[5] == p0[1]
-        && p2[6] == p1[1]
-    {
-        Some((p0[2], p1[2]))
-    } else {
-        None
-    }
+    };
+    let ["funcref", r1, dtor] = split_exact(l0)? else {
+        return None;
+    };
+    let ["funcref", r2, tracer] = split_exact(l1)? else {
+        return None;
+    };
+    let ["call", _, "pith_cc_register_tracer", _, "2", a1, a2] = split_exact(l2)? else {
+        return None;
+    };
+    (a1 == r1 && a2 == r2).then_some((dtor, tracer))
 }
 
 /// Match a 2-line user-drop registration inside a `*__cc_register_tracers*`
@@ -38,23 +41,16 @@ pub(super) fn match_cc_register_tracer<'a>(lines: &[&'a str], i: usize) -> Optio
 ///   funcref <r1> <dtor>
 ///   call <r2> pith_cc_register_user_drop void 1 <r1>
 pub(super) fn match_cc_register_user_drop<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
-    if i + 1 >= lines.len() {
+    let &[l0, l1] = lines.get(i..i + 2)? else {
         return None;
-    }
-    let p0: Vec<&str> = lines[i].split_whitespace().collect();
-    let p1: Vec<&str> = lines[i + 1].split_whitespace().collect();
-    if p0.len() == 3
-        && p0[0] == "funcref"
-        && p1.len() == 6
-        && p1[0] == "call"
-        && p1[2] == "pith_cc_register_user_drop"
-        && p1[4] == "1"
-        && p1[5] == p0[1]
-    {
-        Some(p0[2])
-    } else {
-        None
-    }
+    };
+    let ["funcref", r1, dtor] = split_exact(l0)? else {
+        return None;
+    };
+    let ["call", _, "pith_cc_register_user_drop", _, "1", a1] = split_exact(l1)? else {
+        return None;
+    };
+    (a1 == r1).then_some(dtor)
 }
 
 /// Keep only cycle-collector registrations whose destructor function is live.

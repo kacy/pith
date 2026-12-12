@@ -22,30 +22,28 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
     let mut direct_reg: HashMap<usize, &'ir str> = HashMap::new();
 
     for parts in tokenized {
-        if parts.is_empty() || parts[0].starts_with(';') {
-            continue;
-        }
-        match parts[0] {
-            "label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark" | "param"
-            | "loc" => {}
-            "rcall" => {
-                if let Some(Ok(r)) = parts.get(1).map(|t| t.parse::<usize>()) {
+        match parts.as_slice() {
+            [] => continue,
+            [op, ..] if op.starts_with(';') => continue,
+            ["label" | "jmp" | "brif" | "ret" | "ret2" | "store" | "sstore" | "mark" | "param"
+            | "loc", ..] => {}
+            ["rcall", dst1, dst2, ..] => {
+                if let Ok(r) = dst1.parse::<usize>() {
                     *reg_defs.entry(r).or_insert(0) += 1;
                 }
-                if let Some(Ok(r)) = parts.get(2).map(|t| t.parse::<usize>()) {
+                if let Ok(r) = dst2.parse::<usize>() {
                     *reg_defs.entry(r).or_insert(0) += 1;
                 }
             }
-            _ => {
-                if let Some(Ok(r)) = parts.get(1).map(|t| t.parse::<usize>()) {
+            [op, dst, rest @ ..] => {
+                if let Ok(r) = dst.parse::<usize>() {
                     *reg_defs.entry(r).or_insert(0) += 1;
-                    if (parts[0] == "closure_stack" || parts[0] == "closure_ref")
-                        && parts.len() == 3
-                    {
-                        direct_reg.insert(r, parts[2]);
+                    if let (true, [target]) = (matches!(*op, "closure_stack" | "closure_ref"), rest) {
+                        direct_reg.insert(r, target);
                     }
                 }
             }
+            _ => {}
         }
     }
 

@@ -95,30 +95,24 @@ impl Drop for PithByteBuffer {
     }
 }
 
+// SAFETY: `magic` is a `u32` field inside `PithByteBuffer` scrubbed to 0 before free.
+unsafe impl crate::handle_registry::MagicHandle for PithByteBuffer {
+    const MAGIC: u32 = BYTE_BUFFER_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
+}
+
 /// Validate `handle` as a `PithByteBuffer` and borrow it mutably for the duration of `f`.
 #[inline(always)]
 unsafe fn with_byte_buffer_mut<R>(
     handle: i64,
     f: impl FnOnce(&mut PithByteBuffer) -> R,
 ) -> Option<R> {
-    let ptr = handle as *mut PithByteBuffer;
-    if !crate::handle_registry::plausibly_aligned::<PithByteBuffer>(ptr as *const ()) {
-        return None;
-    }
-    // SAFETY: Alignment validated; check magic word before mutably dereferencing.
-    let valid = unsafe {
-        crate::quarantine::magic_is(
-            std::ptr::addr_of!((*ptr).magic),
-            BYTE_BUFFER_MAGIC,
-            crate::quarantine::Op::Use,
-        )
-    };
-    if !valid {
-        return None;
-    }
-    // SAFETY: Magic word matched `BYTE_BUFFER_MAGIC`; caller guarantees exclusive access for `f`.
-    let buf = unsafe { &mut *ptr };
-    Some(f(buf))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { crate::handle_registry::with_handle_mut::<PithByteBuffer, R>(handle as *const (), f) }
 }
 
 /// Validate `handle` as a `PithByteBuffer` and borrow its accumulated bytes
@@ -132,24 +126,12 @@ pub(crate) unsafe fn with_byte_buffer_slice<R>(
     handle: i64,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
-    let ptr = handle as *const PithByteBuffer;
-    if !crate::handle_registry::plausibly_aligned::<PithByteBuffer>(ptr as *const ()) {
-        return None;
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe {
+        crate::handle_registry::with_handle_ref::<PithByteBuffer, R>(handle as *const (), |buf| {
+            f(buf.as_slice())
+        })
     }
-    // SAFETY: Alignment validated; check magic word before dereferencing.
-    let valid = unsafe {
-        crate::quarantine::magic_is(
-            std::ptr::addr_of!((*ptr).magic),
-            BYTE_BUFFER_MAGIC,
-            crate::quarantine::Op::Use,
-        )
-    };
-    if !valid {
-        return None;
-    }
-    // SAFETY: Magic matched `BYTE_BUFFER_MAGIC`; shared borrow ends before returning.
-    let buf = unsafe { &*ptr };
-    Some(f(buf.as_slice()))
 }
 
 /// Free a byte buffer: single-owner lifecycle, no refcount. After this

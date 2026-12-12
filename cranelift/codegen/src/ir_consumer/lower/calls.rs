@@ -531,29 +531,15 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             return Ok(());
         }
 
-        let mut runtime_call = false;
-        let fid = if self.named_vars.contains_key(fname) {
-            None
-        } else if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
-            Some(fid)
-        } else if self.mctx.global_data.contains_key(fname) {
-            None
-        } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
-            runtime_call = true;
-            Some(fid)
-        } else {
-            None
-        };
-
-        if let Some(fid) = fid {
-            self.lower_direct_call(reg, fname, retkind, fid, runtime_call, args)
-        } else if let Some(&var) = self.named_vars.get(fname) {
+        if let Some(&var) = self.named_vars.get(fname) {
             // Legacy local-slot closure call (superseded by explicit `callc`).
             let closure_handle = self.builder.use_var(var);
             let known_target = self.known_closure_vars.get(fname).copied();
             let result = self.emit_closure_call_or_direct(known_target, closure_handle, &args);
             self.regs.insert(reg, result);
             Ok(())
+        } else if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
+            self.lower_direct_call(reg, fname, retkind, fid, false, args)
         } else if let Some(&data_id) = self.mctx.global_data.get(fname) {
             // Legacy global-slot closure call (superseded by explicit `callc`).
             let closure_handle = self.load_global_value(data_id);
@@ -569,6 +555,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             );
             self.regs.insert(reg, result);
             Ok(())
+        } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
+            self.lower_direct_call(reg, fname, retkind, fid, true, args)
         } else {
             Err(CompileError::ModuleError(format!(
                 "ir consumer: call to unknown function '{}' in {}",

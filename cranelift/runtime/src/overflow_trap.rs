@@ -81,26 +81,28 @@ const TRAP_INSN_LEN: usize = 1;
 /// compiled executable (e.g. from C shared libraries or jumps to heap/stack).
 #[cfg(target_os = "linux")]
 const MAIN_EXEC_RANGES_CAP: usize = 16;
+
 #[cfg(target_os = "linux")]
-static MAIN_EXEC_STARTS: [AtomicUsize; MAIN_EXEC_RANGES_CAP] =
-    [const { AtomicUsize::new(0) }; MAIN_EXEC_RANGES_CAP];
+struct ExecRanges {
+    ranges: [(usize, usize); MAIN_EXEC_RANGES_CAP],
+    len: usize,
+}
+
 #[cfg(target_os = "linux")]
-static MAIN_EXEC_ENDS: [AtomicUsize; MAIN_EXEC_RANGES_CAP] =
-    [const { AtomicUsize::new(0) }; MAIN_EXEC_RANGES_CAP];
-#[cfg(target_os = "linux")]
-static MAIN_EXEC_RANGES_LEN: AtomicUsize = AtomicUsize::new(0);
+static MAIN_EXEC_RANGES: std::sync::OnceLock<ExecRanges> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 extern "C" fn collect_main_exec_cb(
     info: *mut libc::dl_phdr_info,
     _size: libc::size_t,
-    _data: *mut libc::c_void,
+    data: *mut libc::c_void,
 ) -> libc::c_int {
-    if info.is_null() {
+    if info.is_null() || data.is_null() {
         return 0;
     }
-    // SAFETY: `dl_iterate_phdr` passes a valid `dl_phdr_info` pointer.
+    // SAFETY: `dl_iterate_phdr` passes a valid `dl_phdr_info` pointer and our stack-local `ExecRanges`.
     let info = unsafe { &*info };
+    let out = unsafe { &mut *(data as *mut ExecRanges) };
     // On Linux (glibc/musl), the main executable has an empty `dlpi_name`.
     let is_main = info.dlpi_name.is_null() || unsafe { *info.dlpi_name == 0 };
     if !is_main || info.dlpi_phdr.is_null() {
@@ -114,13 +116,9 @@ extern "C" fn collect_main_exec_cb(
         if phdr.p_type == libc::PT_LOAD && (phdr.p_flags & libc::PF_X) != 0 {
             let start = base.wrapping_add(phdr.p_vaddr as usize);
             let end = start.saturating_add(phdr.p_memsz as usize);
-            if start < end {
-                let idx = MAIN_EXEC_RANGES_LEN.load(Ordering::Relaxed);
-                if idx < MAIN_EXEC_RANGES_CAP {
-                    MAIN_EXEC_STARTS[idx].store(start, Ordering::Relaxed);
-                    MAIN_EXEC_ENDS[idx].store(end, Ordering::Relaxed);
-                    MAIN_EXEC_RANGES_LEN.store(idx + 1, Ordering::Release);
-                }
+            if start < end && out.len < MAIN_EXEC_RANGES_CAP {
+                out.ranges[out.len] = (start, end);
+                out.len += 1;
             }
         }
     }
@@ -129,11 +127,19 @@ extern "C" fn collect_main_exec_cb(
 
 #[cfg(target_os = "linux")]
 fn collect_main_exec_ranges() {
-    // SAFETY: `collect_main_exec_cb` only reads the kernel/loader `dl_phdr_info`
-    // and writes atomics; called once inside `INSTALL.call_once`.
+    let mut collected = ExecRanges {
+        ranges: [(0, 0); MAIN_EXEC_RANGES_CAP],
+        len: 0,
+    };
+    // SAFETY: `collect_main_exec_cb` only reads `dl_phdr_info` and populates
+    // our stack-local `ExecRanges`; called once inside `INSTALL.call_once`.
     unsafe {
-        libc::dl_iterate_phdr(Some(collect_main_exec_cb), std::ptr::null_mut());
+        libc::dl_iterate_phdr(
+            Some(collect_main_exec_cb),
+            (&mut collected as *mut ExecRanges).cast(),
+        );
     }
+    let _ = MAIN_EXEC_RANGES.set(collected);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -144,21 +150,19 @@ fn collect_main_exec_ranges() {}
 fn pc_in_main_executable(pc: usize) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let len = MAIN_EXEC_RANGES_LEN.load(Ordering::Acquire);
-        if len == 0 {
+        // `OnceLock::get()` is a single wait-free Acquire load + read (async-signal-safe).
+        let Some(exec) = MAIN_EXEC_RANGES.get() else {
+            return true;
+        };
+        if exec.len == 0 {
             return true;
         }
         let Some(pc_end) = pc.checked_add(TRAP_INSN_LEN) else {
             return false;
         };
-        for i in 0..len.min(MAIN_EXEC_RANGES_CAP) {
-            let start = MAIN_EXEC_STARTS[i].load(Ordering::Relaxed);
-            let end = MAIN_EXEC_ENDS[i].load(Ordering::Relaxed);
-            if pc >= start && pc_end <= end {
-                return true;
-            }
-        }
-        false
+        exec.ranges[..exec.len]
+            .iter()
+            .any(|&(start, end)| pc >= start && pc_end <= end)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -308,7 +312,7 @@ mod tests {
     fn main_executable_ranges_include_own_code_and_reject_stack_or_null() {
         install();
         assert!(
-            MAIN_EXEC_RANGES_LEN.load(Ordering::Acquire) > 0,
+            MAIN_EXEC_RANGES.get().is_some_and(|r| r.len > 0),
             "expected at least one PT_LOAD|PF_X range for main executable"
         );
         let code_addr = install as *const () as usize;

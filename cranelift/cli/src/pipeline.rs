@@ -2,7 +2,7 @@
 
 use crate::driver::{bootstrap_ir_driver_from_seed, find_ir_driver, ir_runtime_abi, IR_ABI_PREFIX};
 use crate::temp_run::describe_exit;
-use crate::toolchain::{apply_pith_home, combined_output};
+use crate::toolchain::{apply_pith_home, combined_output, safe_arg_path};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
 use std::env;
 use std::fs;
@@ -33,11 +33,7 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     if emit_tests {
         command.arg("--tests");
     }
-    let safe_path = if path.starts_with('-') {
-        format!("./{}", path)
-    } else {
-        path.to_string()
-    };
+    let safe_path = safe_arg_path(path);
     let output = command
         .arg(&safe_path)
         .output()

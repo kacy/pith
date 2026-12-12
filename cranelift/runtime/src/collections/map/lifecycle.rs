@@ -1,7 +1,11 @@
 //! Map reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
-use super::{map_magic_ok_for, with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
+use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
 use crate::collections::list::{release_element, ListTypeTag};
+use crate::collections::{
+    cycle_clear_buffered, cycle_guard_strong, cycle_mark_shared, cycle_strong_count,
+    dec_cycle_rc_for_release, retain_rc_handle,
+};
 use hashbrown::HashMap;
 
 /// Detached backing storage taken out of a `MapImpl` in O(1) so callers can
@@ -66,46 +70,20 @@ pub(super) unsafe fn release_taken_values(tag: ListTypeTag, vals: DetachedValues
 }
 /// Release map and free memory
 pub(crate) unsafe fn pith_map_release(map: PithMap) {
-    // SAFETY: `map_magic_ok_for` validates alignment and magic word.
-    if !unsafe { map_magic_ok_for(map.ptr as *const (), crate::quarantine::Op::Release) } {
+    // SAFETY: `dec_cycle_rc_for_release` validates magic, runs the suspect hook
+    // while our strong count is still held, and returns `Some(buffered)` only
+    // after observing the final strong count with acquire synchronization.
+    let Some(buffered) = (unsafe { dec_cycle_rc_for_release::<MapImpl>(map.ptr as *const ()) })
+    else {
         return;
-    }
-    // SAFETY: Magic validated; only atomic fields are accessed while shared.
-    let impl_ref = unsafe { &*(map.ptr as *const MapImpl) };
-    // cycle-gc suspect hook, before our count is given up: while we still
-    // hold it the map cannot die under the hook (see `maybe_suspect_struct`
-    // in runtime_core for why the ordering matters).
-    if crate::cycle::cycle_gc_enabled()
-        && impl_ref.rc.load(std::sync::atomic::Ordering::Relaxed) > 1
-    {
-        // SAFETY: Caller still holds a strong count so `map` stays live across the hook.
-        unsafe { maybe_suspect_map(impl_ref, map.ptr as usize) };
-    }
-    let prev = impl_ref
-        .rc
-        .fetch_sub(1, std::sync::atomic::Ordering::Release);
-    if prev > 1 {
-        return;
-    }
-    if prev == 0 {
-        crate::quarantine::over_release(crate::quarantine::Kind::Map);
-        impl_ref.rc.store(0, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    acquire_last_count!(impl_ref.rc);
+    };
 
     // Detach values, scrub magic, and retire/free the shell BEFORE releasing
     // child values so a child's `Drop` hitting a GC safepoint can never observe
     // this dying map as a live root (and an `isolate_call` longjmp cannot leak
     // the shell).
-    let buffered = crate::cycle::cycle_gc_enabled()
-        && impl_ref
-            .cycle_flags
-            .load(std::sync::atomic::Ordering::Relaxed)
-            & 1
-            != 0;
-    // SAFETY: Last strong count observed with acquire; `&MapImpl` borrow above
-    // has ended so exclusive `&mut MapImpl` access cannot alias.
+    // SAFETY: Last strong count observed with acquire; no `&MapImpl` borrow is
+    // live so exclusive `&mut MapImpl` access cannot alias.
     let (tag, vals) = unsafe {
         let impl_mut = &mut *(map.ptr as *mut MapImpl);
         let taken = impl_mut.take_values_for_release();
@@ -122,33 +100,11 @@ pub(crate) unsafe fn pith_map_release(map: PithMap) {
     unsafe { release_taken_values(tag, vals) };
 }
 
-/// Mark a map as a cycle suspect and hand it to the buffer. Cold and
-/// outlined so the release fast path stays frameless with the flag off.
-#[cold]
-#[inline(never)]
-unsafe fn maybe_suspect_map(impl_ref: &MapImpl, ptr: usize) {
-    if impl_ref
-        .cycle_flags
-        .fetch_or(1, std::sync::atomic::Ordering::Relaxed)
-        & 1
-        != 0
-    {
-        return; // already buffered
-    }
-    // SAFETY: Caller holds a strong count on `ptr` so it stays live across `cycle_suspect`.
-    unsafe { crate::cycle::cycle_suspect(ptr, crate::cycle::CYCLE_KIND_MAP) };
-}
-
 /// Drop a map's buffered mark (overflow, or a collector drain). Magic-
 /// checked, so a map that already died and was freed is a no-op.
 pub(crate) unsafe fn cycle_clear_map_buffered(handle: i64) {
-    let clear = |impl_ref: &MapImpl| {
-        impl_ref
-            .cycle_flags
-            .fetch_and(!1, std::sync::atomic::Ordering::Relaxed);
-    };
-    // SAFETY: `with_map_ref_handle` validates `handle` before clearing its buffered bit.
-    unsafe { with_map_ref_handle(handle, clear) };
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_clear_buffered::<MapImpl>(handle) };
 }
 
 // --- collector-facing accessors ---------------------------------------------
@@ -160,39 +116,20 @@ pub(crate) unsafe fn cycle_clear_map_buffered(handle: i64) {
 /// The map's current reference count, or `None` when the handle no longer
 /// validates (the map died into the graveyard).
 pub(crate) unsafe fn cycle_map_strong_count(handle: i64) -> Option<u32> {
-    let read_rc = |impl_ref: &MapImpl| impl_ref.rc.load(std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: `with_map_ref_handle` validates `handle` before reading its refcount.
-    unsafe { with_map_ref_handle(handle, read_rc) }
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_strong_count::<MapImpl>(handle) }
 }
 
 /// Add `delta` to the reference count: the collector's teardown guard.
 pub(crate) unsafe fn cycle_map_guard_strong(handle: i64, delta: u32) {
-    let bump = |impl_ref: &MapImpl| {
-        impl_ref
-            .rc
-            .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
-    };
-    // SAFETY: `with_map_ref_handle` validates `handle` before updating its refcount.
-    unsafe { with_map_ref_handle(handle, bump) };
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_guard_strong::<MapImpl>(handle, delta) };
 }
 
-/// Report every value the map owns a count on, as (value, child code).
-/// Keys are copies (ints, byte strings), never counted handles, so only the
-/// value side has edges; the scalar fast path stores raw ints and owns none.
 /// Mark the map shared (see `share.rs`); true when this call set the mark.
 pub(crate) unsafe fn map_mark_shared(handle: i64) -> bool {
-    let mark = |impl_ref: &MapImpl| {
-        impl_ref
-            .cycle_flags
-            .fetch_or(
-                crate::share::CONTAINER_SHARED_FLAG,
-                std::sync::atomic::Ordering::Release,
-            )
-            & crate::share::CONTAINER_SHARED_FLAG
-            == 0
-    };
-    // SAFETY: `with_map_ref_handle` validates `handle` before setting its shared flag.
-    unsafe { with_map_ref_handle(handle, mark) }.unwrap_or(false)
+    // SAFETY: Forwarded to magic-checked shared helper.
+    unsafe { cycle_mark_shared::<MapImpl>(handle) }
 }
 
 fn visit_map_children(impl_ref: &MapImpl, f: &mut dyn FnMut(i64, u8)) {
@@ -277,12 +214,8 @@ unsafe fn drop_map_shell(ptr: *mut MapImpl) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_retain_handle(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_MAP_RETAIN);
-    // SAFETY: Magic check validates handle before atomic retain increment.
-    if unsafe { map_magic_ok_for(handle as *const (), crate::quarantine::Op::Retain) } {
-        unsafe { &*(handle as *const MapImpl) }
-            .rc
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    // SAFETY: `retain_rc_handle` validates magic before atomic increment.
+    unsafe { retain_rc_handle::<MapImpl>(handle) };
 }
 
 /// Release a map handle (internal Rust entrypoint without an `extern "C"`

@@ -13,7 +13,6 @@ pub use search::*;
 use crate::collections::list::PithList;
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2, with_cstr_str2};
 use crate::runtime_core::optional_tuple;
-use std::mem::MaybeUninit;
 
 /// The byte length of a cstring: read from the 16-byte header when it has one,
 /// counted to the NUL otherwise.
@@ -556,15 +555,11 @@ pub unsafe extern "C" fn pith_cstring_trim_left(s: *const i8) -> *mut i8 {
 }
 
 fn to_upper_impl(slice: &[u8]) -> *mut i8 {
-    let len = slice.len();
-    // SAFETY: `pith_alloc_cstring(len)` returns a fresh writable buffer of `len` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(len) };
-    // SAFETY: `ptr` points to `len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, len) };
-    for (dst, &b) in out.iter_mut().zip(slice) {
-        dst.write(b.to_ascii_uppercase());
-    }
-    ptr
+    crate::alloc_cstring_with(slice.len(), |out| {
+        for &b in slice {
+            out.push(b.to_ascii_uppercase());
+        }
+    })
 }
 
 /// Convert C string to uppercase
@@ -579,15 +574,11 @@ pub unsafe extern "C" fn pith_cstring_to_upper(s: *const i8) -> *mut i8 {
 }
 
 fn to_lower_impl(slice: &[u8]) -> *mut i8 {
-    let len = slice.len();
-    // SAFETY: `pith_alloc_cstring(len)` returns a fresh writable buffer of `len` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(len) };
-    // SAFETY: `ptr` points to `len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, len) };
-    for (dst, &b) in out.iter_mut().zip(slice) {
-        dst.write(b.to_ascii_lowercase());
-    }
-    ptr
+    crate::alloc_cstring_with(slice.len(), |out| {
+        for &b in slice {
+            out.push(b.to_ascii_lowercase());
+        }
+    })
 }
 
 /// Convert C string to lowercase
@@ -602,15 +593,11 @@ pub unsafe extern "C" fn pith_cstring_to_lower(s: *const i8) -> *mut i8 {
 }
 
 fn reverse_impl(slice: &[u8]) -> *mut i8 {
-    let len = slice.len();
-    // SAFETY: `pith_alloc_cstring(len)` returns a fresh writable buffer of `len` bytes plus NUL.
-    let ptr = unsafe { crate::pith_alloc_cstring(len) };
-    // SAFETY: `ptr` points to `len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, len) };
-    for (dst, &b) in out.iter_mut().zip(slice.iter().rev()) {
-        dst.write(b);
-    }
-    ptr
+    crate::alloc_cstring_with(slice.len(), |out| {
+        for &b in slice.iter().rev() {
+            out.push(b);
+        }
+    })
 }
 
 /// Reverse a C string

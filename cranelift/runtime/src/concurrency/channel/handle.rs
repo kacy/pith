@@ -171,6 +171,16 @@ pub(super) struct TaggedChannel {
     pub(super) inner: ChannelInner,
 }
 
+// SAFETY: `magic` is a `u32` field inside `TaggedChannel` scrubbed to 0 before free.
+unsafe impl handle_registry::MagicHandle for TaggedChannel {
+    const MAGIC: u32 = CHANNEL_MAGIC;
+    #[inline(always)]
+    fn magic_ptr(ptr: *const Self) -> *const u32 {
+        // SAFETY: Field projection only; caller verifies alignment before reading.
+        unsafe { std::ptr::addr_of!((*ptr).magic) }
+    }
+}
+
 /// Validate `handle` as a `TaggedChannel` for `op` and pass `*const TaggedChannel`
 /// to `f` without holding a `&TaggedChannel` borrow across a [`ParkCount`] drop
 /// that may free the channel.
@@ -184,18 +194,8 @@ pub(super) unsafe fn with_channel_ptr_for<R>(
     op: crate::quarantine::Op,
     f: impl FnOnce(*const TaggedChannel) -> R,
 ) -> Option<R> {
-    let ptr = handle as *const TaggedChannel;
-    if !handle_registry::plausibly_aligned::<TaggedChannel>(ptr as *const ()) {
-        return None;
-    }
-    // SAFETY: Alignment verified; `magic_is` validates the magic word before exposing `ptr`.
-    let valid = unsafe {
-        crate::quarantine::magic_is(std::ptr::addr_of!((*ptr).magic), CHANNEL_MAGIC, op)
-    };
-    if !valid {
-        return None;
-    }
-    Some(f(ptr))
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { handle_registry::with_handle_ptr_for::<TaggedChannel, R>(handle as *const (), op, f) }
 }
 
 /// Validate `handle` as a `TaggedChannel` for ordinary blocking use and pass

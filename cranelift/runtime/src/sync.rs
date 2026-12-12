@@ -87,10 +87,16 @@ pub(crate) fn wait_native<'a, T>(
 }
 
 #[cfg(not(all(test, loom)))]
-pub(crate) use std::sync::{atomic::AtomicU8, Mutex};
+pub(crate) use std::sync::{atomic::AtomicU8, Mutex, MutexGuard};
 
 #[cfg(all(test, loom))]
-pub(crate) use loom::sync::{atomic::AtomicU8, Mutex};
+pub(crate) use loom::sync::{atomic::AtomicU8, Mutex, MutexGuard};
+
+/// Lock a loom-abstracted `sync::Mutex` through poisoning.
+#[inline]
+pub(crate) fn lock_sync<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// a 32-bit atomic count, for a protocol that runs on words it does not own.
 /// a struct's counts live in its raw header, so they are always std atomics

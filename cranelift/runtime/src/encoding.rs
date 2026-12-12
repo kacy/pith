@@ -2,7 +2,6 @@
 //! decoding, and UTF-8 byte-level string encoding builtins.
 
 use crate::ffi_util::{result_err, result_ok, with_cstr_bytes, with_cstr_str, ResultPair};
-use std::mem::MaybeUninit;
 
 #[inline(always)]
 fn parse_int_impl(slice: &[u8]) -> ResultPair {
@@ -80,50 +79,40 @@ fn b64_encode_impl(input: &[u8]) -> *mut i8 {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let len = input.len();
     let out_len = len.div_ceil(3) * 4;
-    // SAFETY: `pith_alloc_cstring(out_len)` returns a fresh writable buffer of
-    // `out_len` bytes (plus trailing NUL) that we exclusively own.
-    let ptr = unsafe { crate::pith_alloc_cstring(out_len) };
-    // SAFETY: `ptr` points to `out_len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, out_len) };
-    let mut i = 0;
-    let mut di = 0;
-    while i < len {
-        let b0 = input[i];
-        let b1 = if i + 1 < len { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < len { input[i + 2] } else { 0 };
+    crate::alloc_cstring_with(out_len, |out| {
+        let mut i = 0;
+        while i < len {
+            let b0 = input[i];
+            let b1 = if i + 1 < len { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < len { input[i + 2] } else { 0 };
 
-        out[di].write(CHARS[(b0 >> 2) as usize]);
-        out[di + 1].write(CHARS[((b0 & 3) << 4 | b1 >> 4) as usize]);
-        out[di + 2].write(if i + 1 < len {
-            CHARS[((b1 & 0xf) << 2 | b2 >> 6) as usize]
-        } else {
-            b'='
-        });
-        out[di + 3].write(if i + 2 < len {
-            CHARS[(b2 & 0x3f) as usize]
-        } else {
-            b'='
-        });
+            out.push(CHARS[(b0 >> 2) as usize]);
+            out.push(CHARS[((b0 & 3) << 4 | b1 >> 4) as usize]);
+            out.push(if i + 1 < len {
+                CHARS[((b1 & 0xf) << 2 | b2 >> 6) as usize]
+            } else {
+                b'='
+            });
+            out.push(if i + 2 < len {
+                CHARS[(b2 & 0x3f) as usize]
+            } else {
+                b'='
+            });
 
-        i += 3;
-        di += 4;
-    }
-    ptr
+            i += 3;
+        }
+    })
 }
 
 fn hex_encode_impl(input: &[u8]) -> *mut i8 {
     const HEX: &[u8] = b"0123456789abcdef";
     let out_len = input.len() * 2;
-    // SAFETY: `pith_alloc_cstring(out_len)` returns a fresh writable buffer of
-    // `out_len` bytes (plus trailing NUL) that we exclusively own.
-    let ptr = unsafe { crate::pith_alloc_cstring(out_len) };
-    // SAFETY: `ptr` points to `out_len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, out_len) };
-    for (chunk, &byte) in out.chunks_exact_mut(2).zip(input) {
-        chunk[0].write(HEX[(byte >> 4) as usize]);
-        chunk[1].write(HEX[(byte & 0xf) as usize]);
-    }
-    ptr
+    crate::alloc_cstring_with(out_len, |out| {
+        for &byte in input {
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 0xf) as usize]);
+        }
+    })
 }
 
 fn from_hex_impl(input: &[u8]) -> *mut i8 {
@@ -131,17 +120,13 @@ fn from_hex_impl(input: &[u8]) -> *mut i8 {
         return std::ptr::null_mut();
     }
     let out_len = input.len() / 2;
-    // SAFETY: `pith_alloc_cstring(out_len)` returns a fresh writable buffer of
-    // `out_len` bytes (plus trailing NUL) that we exclusively own.
-    let ptr = unsafe { crate::pith_alloc_cstring(out_len) };
-    // SAFETY: `ptr` points to `out_len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, out_len) };
-    for (slot, pair) in out.iter_mut().zip(input.chunks_exact(2)) {
-        let hi = hex_digit(pair[0]);
-        let lo = hex_digit(pair[1]);
-        slot.write((hi << 4) | lo);
-    }
-    ptr
+    crate::alloc_cstring_with(out_len, |out| {
+        for pair in input.chunks_exact(2) {
+            let hi = hex_digit(pair[0]);
+            let lo = hex_digit(pair[1]);
+            out.push((hi << 4) | lo);
+        }
+    })
 }
 
 /// Parse a string to an int, as the (is_ok, payload) register pair: the value,
@@ -275,52 +260,31 @@ fn b64_decode_impl(input: &[u8]) -> *mut i8 {
         in_len -= 1;
     }
     let out_len = in_len * 3 / 4;
-    // SAFETY: `pith_alloc_cstring(out_len)` returns a fresh writable buffer of
-    // `out_len` bytes (plus trailing NUL) that we exclusively own.
-    let ptr = unsafe { crate::pith_alloc_cstring(out_len) };
-    // SAFETY: `ptr` points to `out_len` writable (uninitialized) bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, out_len) };
-
-    let mut si = 0;
-    let mut di = 0;
-    while si + 3 < in_len {
-        let a = DECODE[input[si] as usize] as u32;
-        let b = DECODE[input[si + 1] as usize] as u32;
-        let c = DECODE[input[si + 2] as usize] as u32;
-        let d = DECODE[input[si + 3] as usize] as u32;
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        if di < out_len {
-            out[di].write((n >> 16) as u8);
-            di += 1;
-        }
-        if di < out_len {
-            out[di].write((n >> 8) as u8);
-            di += 1;
-        }
-        if di < out_len {
-            out[di].write(n as u8);
-            di += 1;
-        }
-        si += 4;
-    }
-    if si + 1 < in_len {
-        let a = DECODE[input[si] as usize] as u32;
-        let b = DECODE[input[si + 1] as usize] as u32;
-        let n = (a << 18) | (b << 12);
-        if di < out_len {
-            out[di].write((n >> 16) as u8);
-            di += 1;
-        }
-        if si + 2 < in_len {
+    crate::alloc_cstring_with(out_len, |out| {
+        let mut si = 0;
+        while si + 3 < in_len {
+            let a = DECODE[input[si] as usize] as u32;
+            let b = DECODE[input[si + 1] as usize] as u32;
             let c = DECODE[input[si + 2] as usize] as u32;
-            let n2 = (a << 18) | (b << 12) | (c << 6);
-            if di < out_len {
-                out[di].write(((n2 >> 8) & 0xff) as u8);
+            let d = DECODE[input[si + 3] as usize] as u32;
+            let n = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+            out.push(n as u8);
+            si += 4;
+        }
+        if si + 1 < in_len {
+            let a = DECODE[input[si] as usize] as u32;
+            let b = DECODE[input[si + 1] as usize] as u32;
+            let n = (a << 18) | (b << 12);
+            out.push((n >> 16) as u8);
+            if si + 2 < in_len {
+                let c = DECODE[input[si + 2] as usize] as u32;
+                let n2 = (a << 18) | (b << 12) | (c << 6);
+                out.push(((n2 >> 8) & 0xff) as u8);
             }
         }
-    }
-
-    ptr
+    })
 }
 
 #[no_mangle]

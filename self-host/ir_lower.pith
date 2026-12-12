@@ -16,7 +16,7 @@ from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, 
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_init_target, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_qualified_enum_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_learns_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_access_is_bare_variant, ir_for_iterable_needs_count, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_kinded_site_kind, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_pin_name, ir_name_is_kinded, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_inflight, ir_pin_operand, ir_prepass_bind_type, ir_rc_local_kind, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_alloc
@@ -342,6 +342,14 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
     mut obj_r := pre_obj_r
     if obj_r < 0:
         obj_r = ir_expr(recv_idx)
+    # the checker's struct type gives the offset when it types the receiver.
+    # the name-keyed map holds one layout per bare struct name, so a struct
+    # that shares its name with one from another module would read the wrong
+    # slot through it.
+    checked_r := ir_try_checked_field_read(obj_r, recv_idx, fname)
+    if checked_r >= 0:
+        ir_release_owned_field_receiver(recv_idx, obj_r, checked_r, ir_rc_kind(ir_checked_struct_field_type(recv_idx, fname)))
+        return checked_r
     r := ir_reg()
     if ir_emit_tuple_field_access(r, obj_r, recv_idx, fname):
         # `make_pair().0` takes the element's own count before the fresh
@@ -349,14 +357,6 @@ fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
         ir_release_owned_field_receiver(recv_idx, obj_r, r, ir_rc_kind(ir_infer_type(idx)))
         return r
     lk := ir_field_lookup_key(recv_idx, fname)
-    # when the name-keyed layout is missing (a struct emitted after this access,
-    # reached only through another module's return type), resolve the offset from
-    # the checker instead of the unsound name-based guess the map path falls to.
-    if not ir_struct_field_index_lookup.contains_key(lk):
-        checked_r := ir_try_checked_field_read(obj_r, recv_idx, fname)
-        if checked_r >= 0:
-            ir_release_owned_field_receiver(recv_idx, obj_r, checked_r, ir_rc_kind(ir_checked_struct_field_type(recv_idx, fname)))
-            return checked_r
     field_type := ir_checked_struct_field_type(recv_idx, fname)
     # a weak field's slot holds the bare target pointer; synthesize the optional
     # the rest of the pipeline expects, resolving liveness so a reclaimed target
@@ -2298,6 +2298,27 @@ fn ir_emit_kinded_assign(name: String, value_idx: Int, target_type: String, targ
     ir_var_regs.insert(name, r)
     ir_emit_name_store(name, r)
 
+# the slot a field write stores to, or -1 when the field is unknown. the
+# checker's struct type is preferred, since the name-keyed map holds one
+# layout per bare struct name and two modules can declare structs with the
+# same name.
+fn ir_field_store_index(recv_idx: Int, fname: String, lookup_key: String) -> Int:
+    checked := ir_checked_struct_field_index(recv_idx, fname)
+    if checked >= 0:
+        return checked
+    if lookup_key.len() == 0:
+        return -1
+    return ir_unpack_field_index(ir_struct_field_index_lookup[lookup_key])
+
+# read the current value of the field slot a write is about to replace.
+fn ir_emit_field_slot_read(result_reg: Int, obj_r: Int, field_index: Int, lookup_key: String, fname: String, field_type: String):
+    mut kind := field_type
+    if kind.len() == 0:
+        kind = "unknown"
+        if ir_struct_field_lookup.contains_key(lookup_key):
+            kind = ir_retkind(ir_struct_field_lookup[lookup_key])
+    ir_emit("field {result_reg} {obj_r} {field_index * 8} {kind} {fname}")
+
 # assign to a struct field target: `obj.field = value`. returns false if the
 # target is not a known struct field (so the caller falls back to other forms).
 fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
@@ -2307,9 +2328,9 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     fname := node_value(target_idx)
     recv_idx := target.children[0]
     lookup_key := ir_resolve_field_lookup_key(recv_idx, fname)
-    if lookup_key.len() == 0:
+    field_index := ir_field_store_index(recv_idx, fname, lookup_key)
+    if field_index < 0:
         return false
-    field_index := ir_unpack_field_index(ir_struct_field_index_lookup[lookup_key])
     obj_r := ir_expr(recv_idx)
     # the receiver read out of storage (`h.o.name = v`) has to outlive a
     # value that can drop it
@@ -2325,7 +2346,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     # the old reference is read after the new value, as below, and the swap
     # and the release are one runtime step that a weak read in another task
     # can't fall between (pith_struct_weak_store_field).
-    weak_struct := lookup_key.substring(0, lookup_key.len() - fname.len() - 1)
+    weak_struct := if lookup_key.len() > 0: lookup_key.substring(0, lookup_key.len() - fname.len() - 1) else: ""
     if ir_struct_field_is_weak(weak_struct, fname):
         new_w := ir_emit_weak_payload(value_idx)
         ir_emit_share_into(obj_r, new_w, "struct")
@@ -2352,7 +2373,7 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
     mut old_r := -1
     if fassign_kind.len() > 0 and ir_rc_release_enabled(fassign_kind):
         old_r = ir_reg()
-        ir_emit_named_field_access(old_r, obj_r, lookup_key, fname, value_type)
+        ir_emit_field_slot_read(old_r, obj_r, field_index, lookup_key, fname, value_type)
     # mark before the store: once the value sits in a shared struct another
     # task can read it, and its counts must already be atomic by then
     ir_emit_share_into(obj_r, value_r, fassign_kind)
@@ -2373,15 +2394,15 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     fname := node_value(target_idx)
     recv_idx := target.children[0]
     lookup_key := ir_resolve_field_lookup_key(recv_idx, fname)
-    if lookup_key.len() == 0:
+    field_index := ir_field_store_index(recv_idx, fname, lookup_key)
+    if field_index < 0:
         return false
-    field_index := ir_unpack_field_index(ir_struct_field_index_lookup[lookup_key])
     obj_r := ir_expr(recv_idx)
     recv_pin := ir_pin_operand(recv_idx, obj_r, not ir_subtree_keeps_storage(value_idx, -1, -1))
     recv_in_flight := ir_inflight_operand(recv_idx, obj_r, recv_pin)
     field_type := ir_checked_struct_field_type(recv_idx, fname)
     cur := ir_reg()
-    ir_emit_named_field_access(cur, obj_r, lookup_key, fname, field_type)
+    ir_emit_field_slot_read(cur, obj_r, field_index, lookup_key, fname, field_type)
     rhs := ir_expr(value_idx)
     sum_r := ir_reg()
     ir_emit_simple_binary(sum_r, ir_compound_op(target_idx, compound_op), cur, rhs)
@@ -2398,6 +2419,23 @@ fn ir_emit_field_compound_assignment(target_idx: Int, value_idx: Int, compound_o
     ir_release_owned_store_receiver(recv_idx, obj_r)
     return true
 
+# stop the build when a write to a field of a struct-typed receiver found no
+# layout. the fallback after a failed field write lowers the target as a
+# local of the field's name, which would drop the write and overwrite an
+# unrelated local, so a missing layout is a compiler bug and has to be loud.
+fn ir_require_field_layout(target_idx: Int):
+    target := get_node(target_idx)
+    if target.kind != "field_access" or target.children.len() == 0:
+        return
+    recv_tid := c_get_expr_type(target.children[0])
+    if recv_tid < 0:
+        return
+    recv_info := get_type_info(recv_tid)
+    if recv_info.kind != "struct":
+        return
+    print_err("internal compiler error: no layout for field `{target.value}` of struct `{recv_info.name}`")
+    exit(1)
+
 fn ir_emit_compound_assignment(node: Node):
     op := node.value
     if op == "=" and node.children.len() >= 2:
@@ -2405,6 +2443,7 @@ fn ir_emit_compound_assignment(node: Node):
             return
         if ir_emit_field_assignment(node.children[0], node.children[1]):
             return
+        ir_require_field_layout(node.children[0])
         tn := get_node(node.children[0])
         name := tn.value
         if tn.kind == "ident" and ir_task_owner_locals.contains(name):
@@ -2420,6 +2459,7 @@ fn ir_emit_compound_assignment(node: Node):
     if compound_op.len() > 0 and node.children.len() >= 2:
         if ir_emit_field_compound_assignment(node.children[0], node.children[1], compound_op):
             return
+        ir_require_field_layout(node.children[0])
         if ir_emit_index_store(node.children[0], node.children[1], compound_op):
             return
         tn := get_node(node.children[0])

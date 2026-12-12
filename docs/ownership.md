@@ -786,6 +786,10 @@ it checks are E268:
 - The impl declares exactly `fn drop()`, with no parameters and no
   return value, and nothing else beside it. The runtime calls it with the
   bare pointer and reads nothing back.
+- Only the runtime calls `drop`. An explicit `x.drop()`, `self.drop()`
+  or `T.drop()` would run it a second time on a value that is still
+  named, so the checker refuses it (E320). A type that needs early
+  release gives it a closer, as `Config.close()` above does.
 
 At the last release, the runtime notices the count reach zero and calls
 the struct's destructor pointer, and the generated body calls `drop`

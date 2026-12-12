@@ -1,0 +1,15 @@
+# E320: calling a destructor directly freed the buffer while `s` still named
+# it, and the next buffer reused the memory. drop() runs only on release.
+import std.bytes as bytes
+
+fn make() -> bytes.ByteBuffer!:
+    s := bytes.buffer()
+    s.write_string_utf8("scratch-data")!
+    s.drop()
+    keep := bytes.buffer()
+    keep.write_string_utf8("AAAA")!
+    return keep
+
+fn main():
+    k := make() catch bytes.buffer()
+    print(k.len().to_string())

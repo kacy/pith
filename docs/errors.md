@@ -1690,3 +1690,25 @@ error[E319]: the integer literal 18446744073709551616 is outside the range of In
                   ^
   fix: a whole number past 64 bits needs std.bigint
 ```
+
+### E320: an explicit call of a destructor
+
+The `drop` method of a struct that implements `Drop` runs once, from the
+destructor, when the last reference to the value is released (see
+docs/ownership.md, "destructors"). Calling it by hand runs it a second time on
+a value that is still named. On `std.bytes.ByteBuffer`, `drop` frees the
+storage, so an early `s.drop()` would leave `s` pointing at freed memory,
+and the next buffer would reuse it while both are live. The checker refuses every
+explicit call: `x.drop()`, `self.drop()` in the type's own methods and in an
+interface default, `T.drop()` through the type, and a call on a value of a type
+parameter whose specialization is a `Drop` type. A method value is not
+available either, since `x.drop` names no field. To give a resource back
+early, call the type's closer, such as `close()` or `free()`, which leaves the
+value safe for the destructor to run later.
+
+```
+error[E320]: Res.drop() runs automatically when the last reference is released; it cannot be called directly
+  19 |     r.drop()
+           ^
+  fix: let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop
+```

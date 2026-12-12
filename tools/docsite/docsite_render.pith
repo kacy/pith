@@ -4,6 +4,7 @@
 # client-side renderer, so the page degrades to a plain long-form document when
 # scripting is off. the script only hides sections and searches them.
 import std.fs as fs
+import std.io as io
 from docsite_lib import Item, Module, load_modules
 
 # --- escaping ----------------------------------------------------------
@@ -70,7 +71,7 @@ fn is_followed_by_annotation(text: String, start: Int) -> Bool:
 # picks up the muted colour `.sig` sets, which keeps the markup small — there
 # are a few thousand signatures on the page.
 pub fn highlight_signature(signature: String) -> String:
-    mut out := ""
+    out := io.string_buffer()
     mut previous_word := ""
     mut i := 0
     while i < signature.len():
@@ -81,35 +82,35 @@ pub fn highlight_signature(signature: String) -> String:
                 i += 1
             word := signature.substring(start, i)
             if is_signature_keyword(word):
-                out = out + span("t-kw", word)
+                out.write(span("t-kw", word))
             elif introduces_a_name(previous_word):
-                out = out + span("t-name", word)
+                out.write(span("t-name", word))
             elif is_followed_by_assignment(signature, i):
-                out = out + span("t-name", word)
+                out.write(span("t-name", word))
             elif is_followed_by_annotation(signature, i):
-                out = out + span("t-param", word)
+                out.write(span("t-param", word))
             elif is_upper(word[0]):
-                out = out + span("t-type", word)
+                out.write(span("t-type", word))
             else:
-                out = out + word
+                out.write(word)
             previous_word = word
         elif character == "-" and i + 1 < signature.len() and signature[i + 1] == ">":
-            out = out + "&#8594;"
+            out.write("&#8594;")
             previous_word = ""
-            i = i + 2
+            i += 2
         elif character == "!":
-            out = out + span("t-bang", "!")
+            out.write(span("t-bang", "!"))
             i += 1
         else:
-            out = out + escape_html(character)
+            out.write(escape_html(character))
             i += 1
-    return out
+    return out.string()
 
 # --- doc comment rendering ---------------------------------------------
 
 # render `code` spans inside a line of prose.
 fn render_inline(text: String) -> String:
-    mut out := ""
+    out := io.string_buffer()
     mut i := 0
     while i < text.len():
         if text[i] == "`":
@@ -117,12 +118,14 @@ fn render_inline(text: String) -> String:
             while close < text.len() and text[close] != "`":
                 close += 1
             if close < text.len():
-                out = out + "<code>" + escape_html(text.substring(i + 1, close)) + "</code>"
+                out.write("<code>")
+                out.write(escape_html(text.substring(i + 1, close)))
+                out.write("</code>")
                 i = close + 1
                 continue
-        out = out + escape_html(text[i])
+        out.write(escape_html(text[i]))
         i += 1
-    return out
+    return out.string()
 
 fn leading_spaces(line: String) -> Int:
     mut width := 0
@@ -139,7 +142,7 @@ fn leading_spaces(line: String) -> Int:
 # indented content follows, so a blank line that genuinely ends an example
 # does not leave a trailing gap.
 pub fn render_comment_block(lines: List[String]) -> String:
-    mut out := ""
+    out := io.string_buffer()
     mut paragraph := ""
     mut code := ""
     mut pending_blanks := 0
@@ -150,7 +153,9 @@ pub fn render_comment_block(lines: List[String]) -> String:
 
         if indented:
             if paragraph != "":
-                out = out + "<p>" + render_inline(paragraph) + "</p>"
+                out.write("<p>")
+                out.write(render_inline(paragraph))
+                out.write("</p>")
                 paragraph = ""
             if code != "":
                 code = code + "\n"
@@ -165,12 +170,16 @@ pub fn render_comment_block(lines: List[String]) -> String:
                 pending_blanks += 1
                 continue
             if paragraph != "":
-                out = out + "<p>" + render_inline(paragraph) + "</p>"
+                out.write("<p>")
+                out.write(render_inline(paragraph))
+                out.write("</p>")
                 paragraph = ""
             continue
 
         if code != "":
-            out = out + "<pre><code>" + code + "</code></pre>"
+            out.write("<pre><code>")
+            out.write(code)
+            out.write("</code></pre>")
             code = ""
             pending_blanks = 0
         if paragraph != "":
@@ -178,10 +187,14 @@ pub fn render_comment_block(lines: List[String]) -> String:
         paragraph = paragraph + line.trim()
 
     if code != "":
-        out = out + "<pre><code>" + code + "</code></pre>"
+        out.write("<pre><code>")
+        out.write(code)
+        out.write("</code></pre>")
     if paragraph != "":
-        out = out + "<p>" + render_inline(paragraph) + "</p>"
-    return out
+        out.write("<p>")
+        out.write(render_inline(paragraph))
+        out.write("</p>")
+    return out.string()
 
 fn render_doc(doc: String) -> String:
     if doc.trim() == "":
@@ -227,38 +240,47 @@ fn render_item(module_name: String, item: Item, css_class: String) -> String:
 fn render_members(label: String, entries: List[String]) -> String:
     if entries.len() == 0:
         return ""
-    mut out := "<h3>" + label + "</h3><ul class=" + quoted("fields") + ">"
+    out := io.string_buffer()
+    out.write("<h3>{label}</h3><ul class=\"fields\">")
     for entry in entries:
-        out = out + "<li>" + escape_html(entry) + "</li>"
-    return out + "</ul>"
+        out.write("<li>")
+        out.write(escape_html(entry))
+        out.write("</li>")
+    out.write("</ul>")
+    return out.string()
 
 # a type renders as a card: its own declaration, then its fields or variants,
 # then its inherent methods, then one group per trait it implements.
 fn render_type_card(module: Module, type_item: Item) -> String:
     module_name := module.name
-    mut out := "<div class=" + quoted("type-card") + " id=" + quoted(item_id(module_name, type_item) + ".type") + ">"
-    out = out + render_item(module_name, type_item, "item")
+    out := io.string_buffer()
+    out.write("<div class=\"type-card\" id=" + quoted(item_id(module_name, type_item) + ".type") + ">")
+    out.write(render_item(module_name, type_item, "item"))
 
-    mut members := ""
+    members := io.string_buffer()
     if type_item.kind == "enum":
-        members = members + render_members("Variants", type_item.detail)
+        members.write(render_members("Variants", type_item.detail))
     else:
-        members = members + render_members("Fields", type_item.detail)
+        members.write(render_members("Fields", type_item.detail))
 
     inherent := methods_for(module, type_item.name, "")
     if inherent.len() > 0:
-        members = members + "<h3>Methods</h3>"
+        members.write("<h3>Methods</h3>")
         for method in inherent:
-            members = members + render_item(module_name, method, "item")
+            members.write(render_item(module_name, method, "item"))
 
     for trait_name in traits_of(module, type_item.name):
-        members = members + "<h3>impl " + escape_html(trait_name) + "</h3>"
+        members.write("<h3>impl " + escape_html(trait_name) + "</h3>")
         for method in methods_for(module, type_item.name, trait_name):
-            members = members + render_item(module_name, method, "item")
+            members.write(render_item(module_name, method, "item"))
 
-    if members != "":
-        out = out + "<div class=" + quoted("members") + ">" + members + "</div>"
-    return out + "</div>"
+    members_html := members.string()
+    if members_html != "":
+        out.write("<div class=\"members\">")
+        out.write(members_html)
+        out.write("</div>")
+    out.write("</div>")
+    return out.string()
 
 fn render_section(title: String, body: String) -> String:
     if body == "":
@@ -322,83 +344,84 @@ fn unexported_method_owners(module: Module) -> List[String]:
 # render one module as a section: header comment, then constants, types, and
 # functions, in that order.
 pub fn render_module(module: Module) -> String:
-    mut out := "<section class=" + quoted("module") + " id=" + quoted(module.name)
-    out = out + " data-module=" + quoted(module.name) + ">"
-
-    out = out + "<header class=" + quoted("module-head") + ">"
-    out = out + "<div class=" + quoted("eyebrow") + ">module</div>"
-    out = out + "<h1>" + escape_html(module.name) + "</h1>"
+    out := io.string_buffer()
+    out.write("<section class=\"module\" id=" + quoted(module.name) + " data-module=" + quoted(module.name) + ">")
+    out.write("<header class=\"module-head\">")
+    out.write("<div class=\"eyebrow\">module</div>")
+    out.write("<h1>" + escape_html(module.name) + "</h1>")
     if module.summary != "":
-        out = out + "<p class=" + quoted("module-summary") + ">" + render_inline(module.summary) + "</p>"
-    out = out + "<div class=" + quoted("module-meta") + ">"
-    out = out + "<span><code>" + escape_html(module.path) + "</code></span>"
+        out.write("<p class=\"module-summary\">" + render_inline(module.summary) + "</p>")
+    out.write("<div class=\"module-meta\">")
+    out.write("<span><code>" + escape_html(module.path) + "</code></span>")
     noun := if module.items.len() == 1: " documented item" else: " documented items"
-    out = "{out}<span>{module.items.len()}{noun}</span>"
-    out = out + "<span><code>import " + escape_html(module.name) + "</code></span>"
-    out = out + "</div>"
+    out.write("<span>{module.items.len()}{noun}</span>")
+    out.write("<span><code>import " + escape_html(module.name) + "</code></span>")
+    out.write("</div>")
     if module.overview.len() > 0:
-        out = out + "<div class=" + quoted("overview") + ">" + render_comment_block(module.overview) + "</div>"
-    out = out + "</header>"
+        out.write("<div class=\"overview\">" + render_comment_block(module.overview) + "</div>")
+    out.write("</header>")
 
-    mut constants := ""
+    constants := io.string_buffer()
     for item in items_of_kind(module, "const"):
-        constants = constants + render_item(module.name, item, "item")
-    out = out + render_section("Constants", constants)
+        constants.write(render_item(module.name, item, "item"))
+    out.write(render_section("Constants", constants.string()))
 
-    mut types := ""
+    types := io.string_buffer()
     for item in module.items:
         if is_type_kind(item.kind):
-            types = types + render_type_card(module, item)
+            types.write(render_type_card(module, item))
     for owner in unexported_method_owners(module):
-        types = types + render_type_card(module, Item("struct", owner, "struct " + owner, "Methods on an internal type reached through this module's api.", "", "", []))
-    out = out + render_section("Types", types)
+        types.write(render_type_card(module, Item("struct", owner, "struct " + owner, "Methods on an internal type reached through this module's api.", "", "", [])))
+    out.write(render_section("Types", types.string()))
 
-    mut functions := ""
+    functions := io.string_buffer()
     for item in items_of_kind(module, "fn"):
-        functions = functions + render_item(module.name, item, "item")
-    out = out + render_section("Functions", functions)
+        functions.write(render_item(module.name, item, "item"))
+    out.write(render_section("Functions", functions.string()))
 
-    return out + "</section>"
+    out.write("</section>")
+    return out.string()
 
 # --- navigation and landing --------------------------------------------
 
 # render the sidebar, one heading per namespace. modules arrive sorted by
 # group, so a change of group is the only signal needed to start a new list.
 pub fn render_nav(modules: List[Module]) -> String:
-    mut out := ""
+    out := io.string_buffer()
     mut current_group := ""
     for module in modules:
         if module.group != current_group:
             if current_group != "":
-                out = out + "</ul></div>"
-            out = out + "<div class=" + quoted("nav-group") + "><h2>" + escape_html(module.group) + "</h2><ul>"
+                out.write("</ul></div>")
+            out.write("<div class=\"nav-group\"><h2>" + escape_html(module.group) + "</h2><ul>")
             current_group = module.group
         label := module.name.substring(module.group.len() + 1, module.name.len())
-        out = out + "<li><a href=" + quoted("#" + module.name) + " data-module=" + quoted(module.name) + ">" + escape_html(label) + "</a></li>"
+        out.write("<li><a href=" + quoted("#" + module.name) + " data-module=" + quoted(module.name) + ">" + escape_html(label) + "</a></li>")
     if current_group != "":
-        out = out + "</ul></div>"
-    return out
+        out.write("</ul></div>")
+    return out.string()
 
 # render the landing view: what the stdlib covers, and a card per module.
 pub fn render_home(modules: List[Module], item_count: Int) -> String:
-    mut out := "<div id=" + quoted("home") + ">"
-    out = out + "<section class=" + quoted("hero") + ">"
-    out = out + "<div class=" + quoted("eyebrow") + ">standard library</div>"
-    out = out + "<h1>Everything pith ships with.</h1>"
-    out = out + "<p>Generated from the source comments, so the page and the code cannot drift. "
-    out = out + "Press <kbd>&#8984;K</kbd> to search every function, type, and constant.</p>"
-    out = out + "<div class=" + quoted("stats") + ">"
-    out = out + "<div class=" + quoted("stat") + "><div class=" + quoted("n") + ">" + modules.len().to_string() + "</div><div class=" + quoted("l") + ">modules</div></div>"
-    out = out + "<div class=" + quoted("stat") + "><div class=" + quoted("n") + ">" + item_count.to_string() + "</div><div class=" + quoted("l") + ">documented items</div></div>"
-    out = out + "</div></section>"
+    out := io.string_buffer()
+    out.write("<div id=\"home\">")
+    out.write("<section class=\"hero\">")
+    out.write("<div class=\"eyebrow\">standard library</div>")
+    out.write("<h1>Everything pith ships with.</h1>")
+    out.write("<p>Generated from the source comments, so the page and the code cannot drift. ")
+    out.write("Press <kbd>&#8984;K</kbd> to search every function, type, and constant.</p>")
+    out.write("<div class=\"stats\">")
+    out.write("<div class=\"stat\"><div class=\"n\">{modules.len()}</div><div class=\"l\">modules</div></div>")
+    out.write("<div class=\"stat\"><div class=\"n\">{item_count}</div><div class=\"l\">documented items</div></div>")
+    out.write("</div></section>")
 
-    out = out + "<div class=" + quoted("card-grid") + ">"
+    out.write("<div class=\"card-grid\">")
     for module in modules:
-        out = out + "<a class=" + quoted("card") + " href=" + quoted("#" + module.name) + ">"
-        out = out + "<div class=" + quoted("n") + ">" + escape_html(module.name) + "</div>"
-        out = out + "<div class=" + quoted("d") + ">" + escape_html(module.summary) + "</div></a>"
-    out = out + "</div></div>"
-    return out
+        out.write("<a class=\"card\" href=" + quoted("#" + module.name) + ">")
+        out.write("<div class=\"n\">" + escape_html(module.name) + "</div>")
+        out.write("<div class=\"d\">" + escape_html(module.summary) + "</div></a>")
+    out.write("</div></div>")
+    return out.string()
 
 # --- build --------------------------------------------------------------
 
@@ -410,18 +433,18 @@ pub fn build_site(root: String, assets_dir: String, out_dir: String) -> Int!:
     modules := load_modules(root)!
     mut item_count := 0
     for module in modules:
-        item_count = item_count + module.items.len()
+        item_count += module.items.len()
 
-    mut body := ""
+    body := io.string_buffer()
     for module in modules:
-        body = body + render_module(module)
+        body.write(render_module(module))
 
     mut page := fs.read(assets_dir + "/shell.html")!
     page = fill(page, "styles", fs.read(assets_dir + "/app.css")!)
     page = fill(page, "script", fs.read(assets_dir + "/app.js")!)
     page = fill(page, "nav", render_nav(modules))
     page = fill(page, "home", render_home(modules, item_count))
-    page = fill(page, "modules", body)
+    page = fill(page, "modules", body.string())
     page = fill(page, "version", "{modules.len()} modules")
 
     fs.make_dirs(out_dir)

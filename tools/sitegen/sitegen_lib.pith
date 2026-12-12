@@ -3,6 +3,7 @@
 import std.algo as algo
 import std.fs as fs
 import std.html as html
+import std.io as io
 import std.markdown as markdown
 import std.toml as toml
 import std.json as json
@@ -86,11 +87,12 @@ fn post_url(site: Site, p: Post) -> String:
     return site.base_url + "/posts/" + p.slug + ".html"
 
 fn render_index(posts: List[Post], site: Site) -> String:
-    mut items := "<ul>" + "\n"
+    items := io.string_buffer()
+    items.write("<ul>\n")
     for p in posts:
-        items = items + "<li>" + html.escape(p.date) + " <a href=" + "\"" + "posts/" + p.slug + ".html" + "\"" + ">" + html.escape(p.title) + "</a></li>" + "\n"
-    items = items + "</ul>" + "\n"
-    return items
+        items.write("<li>" + html.escape(p.date) + " <a href=\"posts/" + p.slug + ".html\">" + html.escape(p.title) + "</a></li>\n")
+    items.write("</ul>\n")
+    return items.string()
 
 fn render_feed(posts: List[Post], site: Site) -> String:
     feed := json.make_object()
@@ -139,9 +141,7 @@ fn collect_tags(posts: List[Post]) -> Map[String, List[String]]:
     mut by_tag: Map[String, List[String]] := {}
     for p in posts:
         for t in p.tags:
-            mut slugs := by_tag.get_default(t, [])
-            slugs.push(p.slug)
-            by_tag.insert(t, slugs)
+            by_tag.get_or_insert(t, []).push(p.slug)
     return by_tag
 
 # # build the whole site: posts, index, tag pages, and json feed.
@@ -167,11 +167,12 @@ pub fn build_site(site_dir: String, out_dir: String) -> Int!:
     fs.write(out_dir + "/feed.json", render_feed(posts, site))!
 
     by_tag := collect_tags(posts)
-    for tag in by_tag.keys():
-        mut body := "<h2>tag: " + html.escape(tag) + "</h2>" + "\n" + "<ul>" + "\n"
-        for slug in by_tag[tag]:
-            body = body + "<li><a href=" + "\"" + "../posts/" + slug + ".html" + "\"" + ">" + slug + "</a></li>" + "\n"
-        body = body + "</ul>" + "\n"
-        fs.write(out_dir + "/tags/" + tag + ".html", apply_layout(layout, site, "tag: " + tag, body))!
+    for tag, slugs in by_tag:
+        body := io.string_buffer()
+        body.write("<h2>tag: " + html.escape(tag) + "</h2>\n<ul>\n")
+        for slug in slugs:
+            body.write("<li><a href=\"../posts/" + slug + ".html\">" + slug + "</a></li>\n")
+        body.write("</ul>\n")
+        fs.write(out_dir + "/tags/" + tag + ".html", apply_layout(layout, site, "tag: " + tag, body.string()))!
 
     return posts.len()

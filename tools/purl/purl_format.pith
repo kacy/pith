@@ -11,26 +11,26 @@ from purl_args import DataPart, FormSpec, read_stdin_bytes
 
 # Metrics captured for one transfer and exposed via -w / --write-out.
 pub struct TransferMetrics:
-    pub http_code: Int
-    pub content_type: String
-    pub size_download: Int
-    pub size_upload: Int
-    pub size_header: Int
-    pub size_request: Int
-    pub time_total_ms: Int
-    pub time_starttransfer_ms: Int
-    pub time_namelookup_ms: Int
-    pub url_effective: String
-    pub redirect_url: String
-    pub num_redirects: Int
-    pub http_version: String
-    pub scheme: String
-    pub remote_ip: String
-    pub remote_port: Int
-    pub filename_effective: String
-    pub response_headers: Map[String, String]
-    pub exitcode: Int
-    pub errormsg: String
+    pub http_code: Int = 0
+    pub content_type: String = ""
+    pub size_download: Int = 0
+    pub size_upload: Int = 0
+    pub size_header: Int = 0
+    pub size_request: Int = 0
+    pub time_total_ms: Int = 0
+    pub time_starttransfer_ms: Int = 0
+    pub time_namelookup_ms: Int = 0
+    pub url_effective: String = ""
+    pub redirect_url: String = ""
+    pub num_redirects: Int = 0
+    pub http_version: String = ""
+    pub scheme: String = ""
+    pub remote_ip: String = ""
+    pub remote_port: Int = 0
+    pub mut filename_effective: String = ""
+    pub response_headers: Map[String, String] = {}
+    pub mut exitcode: Int = 0
+    pub mut errormsg: String = ""
 
 # Strip CR and LF bytes from data (curl's -d @file / --data-ascii behavior).
 fn strip_crlf_bytes(data: Bytes) -> Bytes:
@@ -187,17 +187,10 @@ pub fn build_multipart_parts(forms: List[FormSpec], stdin_cache: Bytes?) -> (Lis
 
 # Format milliseconds as curl-style seconds with 6 decimal places ("0.012000").
 fn format_ms_as_seconds(ms: Int) -> String:
-    mut safe_ms := ms
-    if safe_ms < 0:
-        safe_ms = 0
+    safe_ms := if ms < 0: 0 else: ms
     secs := safe_ms / 1000
     rem := safe_ms % 1000
-    mut pad := ""
-    if rem < 10:
-        pad = "00"
-    elif rem < 100:
-        pad = "0"
-    return "{secs}.{pad}{rem}000"
+    return "{secs}.{rem:03}000"
 
 # Compute average download speed in bytes/second as an integer string.
 fn format_speed(bytes_count: Int, ms: Int) -> String:
@@ -211,11 +204,7 @@ fn format_speed(bytes_count: Int, ms: Int) -> String:
 fn format_status_3(code: Int) -> String:
     if code <= 0:
         return "000"
-    if code < 10:
-        return "00{code}"
-    if code < 100:
-        return "0{code}"
-    return code.to_string()
+    return "{code:03}"
 
 # Render TransferMetrics as JSON for -w '%{json}'.
 fn metrics_to_json(m: TransferMetrics) -> String:
@@ -245,49 +234,29 @@ fn metrics_to_json(m: TransferMetrics) -> String:
 
 # Resolve one write-out variable name.
 fn lookup_write_out_var(name: String, m: TransferMetrics) -> String:
-    if name == "http_code" or name == "response_code":
-        return format_status_3(m.http_code)
-    if name == "content_type":
-        return m.content_type
-    if name == "size_download":
-        return m.size_download.to_string()
-    if name == "size_upload":
-        return m.size_upload.to_string()
-    if name == "size_header":
-        return m.size_header.to_string()
-    if name == "size_request":
-        return m.size_request.to_string()
-    if name == "time_total":
-        return format_ms_as_seconds(m.time_total_ms)
-    if name == "time_starttransfer":
-        return format_ms_as_seconds(m.time_starttransfer_ms)
-    if name == "time_namelookup":
-        return format_ms_as_seconds(m.time_namelookup_ms)
-    if name == "speed_download":
-        return format_speed(m.size_download, m.time_total_ms)
-    if name == "url_effective":
-        return m.url_effective
-    if name == "redirect_url":
-        return m.redirect_url
-    if name == "num_redirects":
-        return m.num_redirects.to_string()
-    if name == "http_version":
-        return m.http_version
-    if name == "scheme":
-        return m.scheme
-    if name == "remote_ip":
-        return m.remote_ip
-    if name == "remote_port":
-        return m.remote_port.to_string()
-    if name == "filename_effective":
-        return m.filename_effective
-    if name == "exitcode":
-        return m.exitcode.to_string()
-    if name == "errormsg":
-        return m.errormsg
-    if name == "json":
-        return metrics_to_json(m)
-    return ""
+    return match name:
+        "http_code" | "response_code" => format_status_3(m.http_code)
+        "content_type" => m.content_type
+        "size_download" => m.size_download.to_string()
+        "size_upload" => m.size_upload.to_string()
+        "size_header" => m.size_header.to_string()
+        "size_request" => m.size_request.to_string()
+        "time_total" => format_ms_as_seconds(m.time_total_ms)
+        "time_starttransfer" => format_ms_as_seconds(m.time_starttransfer_ms)
+        "time_namelookup" => format_ms_as_seconds(m.time_namelookup_ms)
+        "speed_download" => format_speed(m.size_download, m.time_total_ms)
+        "url_effective" => m.url_effective
+        "redirect_url" => m.redirect_url
+        "num_redirects" => m.num_redirects.to_string()
+        "http_version" => m.http_version
+        "scheme" => m.scheme
+        "remote_ip" => m.remote_ip
+        "remote_port" => m.remote_port.to_string()
+        "filename_effective" => m.filename_effective
+        "exitcode" => m.exitcode.to_string()
+        "errormsg" => m.errormsg
+        "json" => metrics_to_json(m)
+        _ => ""
 
 # Expand a curl -w / --write-out format string (supports @file, escapes, and %{var}).
 pub fn format_write_out(raw_template: String, m: TransferMetrics) -> String!:

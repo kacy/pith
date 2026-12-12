@@ -254,17 +254,11 @@ fn verbose_tls_hook(state: tls.ConnectionState) -> String:
 
 # Build a tls.Config matching RequestSpec's TLS options.
 fn build_tls_config(spec: RequestSpec, want_h2_alpn: Bool) -> tls.Config!:
-    mut cfg := tls.Config(-1)
-    if spec.cacert != "":
-        cfg = tls.client_config_with_ca_file(spec.cacert)!
-    else:
-        cfg = tls.client_config()!
+    mut cfg := if spec.cacert != "": tls.client_config_with_ca_file(spec.cacert)! else: tls.client_config()!
     if spec.insecure:
         cfg = cfg.dangerously_skip_verification()
     if spec.cert != "":
-        mut key_path := spec.key
-        if key_path == "":
-            key_path = spec.cert
+        key_path := if spec.key != "": spec.key else: spec.cert
         cfg = cfg.with_client_certificate(spec.cert, key_path)!
     if spec.tls_version == "1.3":
         cfg = cfg.require_tls13()
@@ -628,6 +622,7 @@ fn send_unix_socket_hop(spec: RequestSpec, u: ParsedUrl, method: String, target:
         write_stderr_line("* Trying {spec.unix_socket}...")
 
     stream := unix.connect_stream(spec.unix_socket)!
+    errdefer stream.close()
     if spec.max_time_ms > 0:
         stream.set_timeout(spec.max_time_ms)
     elif spec.connect_timeout_ms > 0:
@@ -641,11 +636,7 @@ fn send_unix_socket_hop(spec: RequestSpec, u: ParsedUrl, method: String, target:
         want_h2 := spec.http_version == "2"
         cfg := build_tls_config(spec, want_h2)!
         defer cfg.close()
-        session_res := tls.client(stream, u.host, cfg)
-        if session_res.is_err:
-            stream.close()
-            fail session_res.err
-        session := session_res.ok
+        session := tls.client(stream, u.host, cfg)!
         if want_h2 and session.negotiated_protocol() == "h2":
             h2 := h2conn.open_tls(session)!
             defer h2.close()
@@ -685,6 +676,7 @@ fn send_socks5_hop(proxy_url: String, spec: RequestSpec, u: ParsedUrl, dial_host
         write_stderr_line("* SOCKS5 connect via {scfg.proxy_host}:{scfg.proxy_port} -> {socks_target}:{dial_port}...")
 
     stream := socks5.dial(scfg, socks_target, dial_port)!
+    errdefer stream.close()
     if spec.max_time_ms > 0:
         stream.set_timeout(spec.max_time_ms)
 
@@ -696,11 +688,7 @@ fn send_socks5_hop(proxy_url: String, spec: RequestSpec, u: ParsedUrl, dial_host
         want_h2 := spec.http_version == "2"
         cfg := build_tls_config(spec, want_h2)!
         defer cfg.close()
-        session_res := tls.client(stream, u.host, cfg)
-        if session_res.is_err:
-            stream.close()
-            fail session_res.err
-        session := session_res.ok
+        session := tls.client(stream, u.host, cfg)!
         if want_h2 and session.negotiated_protocol() == "h2":
             h2 := h2conn.open_tls(session)!
             defer h2.close()
@@ -1096,8 +1084,7 @@ fn lower_header_map(resp: HopResponse) -> Map[String, String]:
     return out
 
 fn empty_metrics(u: ParsedUrl, code: Int, err: String) -> TransferMetrics:
-    empty_hdrs: Map[String, String] := {}
-    return TransferMetrics(0, "", 0, 0, 0, 0, 0, 0, 0, effective_url(u), "", 0, "1.1", u.scheme.to_upper(), "", u.port, "", empty_hdrs, code, err)
+    return TransferMetrics(url_effective: effective_url(u), http_version: "1.1", scheme: u.scheme.to_upper(), remote_port: u.port, exitcode: code, errormsg: err)
 
 # True when `proxy_url` uses the socks5:// or socks5h:// scheme.
 fn is_socks5_proxy(proxy_url: String) -> Bool:
@@ -1409,7 +1396,9 @@ fn execute_url(spec: RequestSpec, client: http.Client, jar: CookieJar, raw_url: 
 
     if final_code != 0:
         report_error(spec, final_code, final_err)
-    metrics = TransferMetrics(metrics.http_code, metrics.content_type, metrics.size_download, metrics.size_upload, metrics.size_header, metrics.size_request, metrics.time_total_ms, metrics.time_starttransfer_ms, metrics.time_namelookup_ms, metrics.url_effective, metrics.redirect_url, metrics.num_redirects, metrics.http_version, metrics.scheme, metrics.remote_ip, metrics.remote_port, effective_file, metrics.response_headers, final_code, final_err)
+    metrics.filename_effective = effective_file
+    metrics.exitcode = final_code
+    metrics.errormsg = final_err
 
     # Emit -w / --write-out after transfer output.
     if spec.write_out != "":

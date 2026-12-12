@@ -50,33 +50,28 @@ PORT := 21840
 # is the chain behind it. an application authorizes on that name rather than on
 # anything the request body claims.
 fn serve(listener: tls.Listener, out: Channel[String]):
-    r := listener.accept()
-    if r.is_err:
+    conn := listener.accept() catch:
         # a failed handshake is the server refusing, and it is not an error the
         # accept loop should die on: the next client is unaffected.
         out.send("    server: refused the handshake")
         return
-    conn := r.ok
+    defer conn.close()
     state := conn.state()
-    mut who := "an unauthenticated client"
-    if state.client_auth_verified:
-        who = "{state.peer_common_name} (issued by {state.peer_issuer_common_name})"
+    who := if state.client_auth_verified: "{state.peer_common_name} (issued by {state.peer_issuer_common_name})" else: "an unauthenticated client"
     request := conn.read(64) catch ""
     conn.write_all("hello, {who}") catch 0
-    conn.close()
     out.send("    server: {request} from {who}")
 
 # one exchange: stand the server up on `server_cfg`, dial it with `client_cfg`,
 # and report both halves.
 fn exchange(title: String, server_cfg: tls.Config, client_cfg: tls.Config):
+    defer server_cfg.close()
+    defer client_cfg.close()
     print(title)
-    listener_r := tls.listen("127.0.0.1", PORT, server_cfg)
-    if listener_r.is_err:
+    listener := tls.listen("127.0.0.1", PORT, server_cfg) catch:
         print("    could not listen")
-        server_cfg.close()
-        client_cfg.close()
         return
-    listener := listener_r.ok
+    defer listener.close()
     out := Channel[String](1)
     spawn serve(listener, out)
 
@@ -85,6 +80,7 @@ fn exchange(title: String, server_cfg: tls.Config, client_cfg: tls.Config):
         print("    client: refused while shaking hands ({r.err})")
     else:
         conn := r.ok
+        defer conn.close()
         # on tls 1.3 the server checks the client's certificate after the
         # client's half of the handshake is done, so a refusal arrives on the
         # first read rather than as a failed dial: as the server's alert when
@@ -92,17 +88,11 @@ fn exchange(title: String, server_cfg: tls.Config, client_cfg: tls.Config):
         # on the 1.2 fallback the dial itself fails. either way the connection
         # carries no application data, which is the part that matters.
         mut answer := "the connection went nowhere"
-        wrote := conn.write_all("ping")
-        if wrote.is_ok:
-            read := conn.read(64)
-            answer = if read.is_ok: read.ok else: "refused after the handshake"
+        if conn.write_all("ping").is_ok:
+            answer = conn.read(64) catch "refused after the handshake"
         print("    client: {answer}")
-        conn.close()
     if let line = out.recv():
         print(line)
-    listener.close()
-    server_cfg.close()
-    client_cfg.close()
 
 # a server that will not talk to a client it cannot name.
 fn requiring_server() -> tls.Config!:

@@ -73,14 +73,13 @@ impl Target:
 # copy the client's messages upstream until it finishes or goes away.
 fn pump_requests(call: grpc.GrpcStream, upstream: grpc.BidiStream) -> Int:
     while true:
-        step := call.recv_message()
-        if step.is_err:
+        step := call.recv_message() catch:
             upstream.close()
             return 0
-        if step.ok.done:
+        if step.done:
             upstream.close_send()
             return 0
-        upstream.send(step.ok.message)
+        upstream.send(step.message)
     return 0
 
 # the caller's metadata as the flat list the client takes, with the subject the
@@ -109,8 +108,7 @@ impl Proxy:
     fn open(full_method: String, headers: List[String]) -> (Target, grpc.BidiStream)!grpc.GrpcError:
         targets := self.targets
         n := targets.len()
-        start := self.next.load()
-        self.next.compare_set(start, start + 1)
+        start := self.next.fetch_add(1)
         for i in 0..n:
             target := targets[(start + i) % n]
             connected := target.connection()

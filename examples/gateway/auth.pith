@@ -36,10 +36,8 @@ fn unauthorized() -> http.HttpResponse:
 # with a valid token. the reason a token failed stays out of the response.
 pub fn require(check: Verifier) -> fn(fn(web.Request) -> http.HttpResponse, web.Request) -> http.HttpResponse:
     return fn(next: fn(web.Request) -> http.HttpResponse, req: web.Request):
-        header := req.header("Authorization")
-        if not header.starts_with("Bearer "):
-            return unauthorized()
-        verified := check.keys.verify(header.substring(7, header.len()), check.options)
-        if verified.is_err:
-            return unauthorized()
-        return next(req.with_value(SUBJECT_KEY, verified.ok.subject()))
+        if let token = req.header("Authorization").strip_prefix("Bearer "):
+            verified := check.keys.verify(token, check.options) catch:
+                return unauthorized()
+            return next(req.with_value(SUBJECT_KEY, verified.subject()))
+        return unauthorized()

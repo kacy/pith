@@ -7,8 +7,7 @@ use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
 use crate::ffi_util::{with_cstr_str, with_cstr_str2};
 
 fn dir_exists_at(path_str: &str) -> bool {
-    let path = std::path::Path::new(path_str);
-    path.exists() && path.is_dir()
+    std::fs::metadata(path_str).is_ok_and(|meta| meta.is_dir())
 }
 
 fn file_size_at(path_str: &str) -> i64 {

@@ -259,33 +259,37 @@ pub(super) fn find_work(
         return Some(id);
     }
 
-    // steal from a peer. start at a pseudo-random offset so workers do not all
-    // hammer worker 0. an empty victim is skipped on its atomic length, so the
-    // scan takes a lock only where there is something to take, and a hit
+    // steal from a started peer. start at a pseudo-random offset so workers do
+    // not all hammer worker 0. an empty victim is skipped on its atomic length,
+    // so the scan takes a lock only where there is something to take, and a hit
     // takes half the victim's backlog along with it.
     let own = &sched.workers[index].local;
-    let n = sched.workers.len();
-    let start = steal_start(n);
-    for k in 0..n {
-        let victim = (start + k) % n;
-        if victim == index {
-            continue;
-        }
-        if let Some(id) = sched.workers[victim].local.steal_half(own) {
-            debug_assert_stealable(id);
-            return Some(id);
-        }
-    }
-
-    // then a started task waiting behind a peer that is busy with another.
-    watch.watching = false;
-    for k in 0..n {
-        let victim = (start + k) % n;
-        if victim != index {
-            if let Some(id) = steal_pinned(victim, index, watch) {
+    let active = sched.started_workers.load(AtomicOrdering::Acquire);
+    if active > 1 {
+        let start = steal_start(active);
+        for k in 0..active {
+            let victim = (start + k) % active;
+            if victim == index {
+                continue;
+            }
+            if let Some(id) = sched.workers[victim].local.steal_half(own) {
+                debug_assert_stealable(id);
                 return Some(id);
             }
         }
+
+        // then a started task waiting behind a peer that is busy with another.
+        watch.watching = false;
+        for k in 0..active {
+            let victim = (start + k) % active;
+            if victim != index {
+                if let Some(id) = steal_pinned(victim, index, watch) {
+                    return Some(id);
+                }
+            }
+        }
+    } else {
+        watch.watching = false;
     }
 
     // deferred last: only resume a preempted compute task once there is
@@ -624,7 +628,7 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
     CACHE_OWNER.with(|c| c.set(Some(index)));
     // a worker moves reference counts, so it is a mutator the cycle collector
     // must be able to stop. the slot was registered by the spawning thread
-    // (see `ensure_workers_started`); adopting it makes it this thread's own.
+    // (see `spawn_worker_thread`); adopting it makes it this thread's own.
     crate::cycle::adopt_mutator_slot(cycle_slot);
     // the park timeout backs off while this worker keeps finding nothing:
     // the tight bound only earns its keep when a wake is imminent, and an

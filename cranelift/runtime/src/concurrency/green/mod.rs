@@ -121,6 +121,13 @@ struct Scheduler {
     /// `idle_wait`). checked with `SeqCst` in `wake_searcher` so spawns skip
     /// the `searching` CAS and worker scan whenever every worker is already awake.
     parked_workers: CacheLine<AtomicUsize>,
+    /// number of OS worker threads started so far (`0..=workers.len()`).
+    /// workers start lazily on demand in `wake_searcher` so short-lived
+    /// programs do not spawn and tear down `nproc` OS threads for 1 task.
+    started_workers: CacheLine<AtomicUsize>,
+    /// total green tasks spawned; used to start `pith-green-sysmon` lazily on
+    /// the second spawn (a single task has no sibling green task to starve).
+    total_spawns: CacheLine<AtomicUsize>,
     /// a worker that wakes a task parked on another worker takes it over (see
     /// `claim_parked`); `PITH_GREEN_MIGRATE=0` turns that off. read once,
     /// here, so the wake path pays one load to consult it.
@@ -329,9 +336,9 @@ pub(crate) fn current_task_tls() -> Option<*mut TlsMap> {
 
 /// build (once) and return the scheduler struct. this only allocates the
 /// queues. it does NOT start worker threads (that would need a reentrant init,
-/// since workers call back into `scheduler()`). worker startup is a separate `Once`,
-/// driven from the first green spawn. `available_parallelism` picks the worker
-/// count, with a floor of 1.
+/// since workers call back into `scheduler()`). workers start lazily on demand
+/// in `wake_searcher`. `available_parallelism` picks the worker cap, with a
+/// floor of 1.
 fn scheduler() -> &'static Scheduler {
     SCHEDULER.get_or_init(|| {
         // register the profiling dump once, at first scheduler build, so the
@@ -367,6 +374,8 @@ fn scheduler() -> &'static Scheduler {
             injector: CacheLine::default(),
             searching: CacheLine(AtomicUsize::new(0)),
             parked_workers: CacheLine(AtomicUsize::new(0)),
+            started_workers: CacheLine(AtomicUsize::new(0)),
+            total_spawns: CacheLine(AtomicUsize::new(0)),
             migrate: migration_on(),
             wake_stats: stats_on() || crate::perf_stats_enabled(),
         }
@@ -406,29 +415,26 @@ fn worker_count() -> usize {
         .unwrap_or(1)
 }
 
-/// start the worker threads exactly once. called from the first green spawn, by
-/// which point `scheduler()` is initialized, so each worker can resolve the
-/// static safely inside its loop. also starts the preemption monitor (sysmon)
-/// thread, so the monitor exists exactly when green workers do.
-fn ensure_workers_started() {
-    static WORKERS_STARTED: Once = Once::new();
-    WORKERS_STARTED.call_once(|| {
-        let n = scheduler().workers.len();
-        for i in 0..n {
-            // the worker's cycle-collector slot is created and registered here,
-            // on the spawning thread, so a stop-the-world rendezvous can never
-            // scan the gap between the thread starting and the thread
-            // registering itself: the slot exists before the thread does.
-            let cycle_slot = crate::cycle::mutator_slot_for_spawn();
-            if let Err(err) = std::thread::Builder::new()
-                .name(format!("pith-green-{i}"))
-                .spawn(move || worker_loop(i, cycle_slot))
-            {
-                runtime_fatal!("could not start green worker {i} of {n}: {err}")
-            }
-        }
-        start_monitor();
-    });
+/// start worker thread `index` on demand. the cycle-collector slot is created
+/// and registered on the spawning thread before `spawn`, so a stop-the-world
+/// rendezvous can never scan the gap between the thread starting and
+/// registering itself.
+pub(super) fn spawn_worker_thread(index: usize) {
+    let n = scheduler().workers.len();
+    let cycle_slot = crate::cycle::mutator_slot_for_spawn();
+    if let Err(err) = std::thread::Builder::new()
+        .name(format!("pith-green-{index}"))
+        .spawn(move || worker_loop(index, cycle_slot))
+    {
+        runtime_fatal!("could not start green worker {index} of {n}: {err}")
+    }
+}
+
+/// start the preemption monitor (`pith-green-sysmon`) once, when concurrency
+/// rises above a single green task.
+fn ensure_monitor_started() {
+    static MONITOR_STARTED: Once = Once::new();
+    MONITOR_STARTED.call_once(start_monitor);
 }
 
 pub(super) fn build_task_coroutine(
@@ -467,19 +473,20 @@ pub(super) fn build_task_coroutine(
 }
 
 fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -> i64 {
-    ensure_workers_started();
-
-    // the coroutine body runs the pith closure exactly as the os-thread backend
-    // does: look up the function pointer, transmute to the pith calling
-    // convention, call it with the closure handle. it runs on the coroutine's
-    // own stack instead of a fresh OS-thread stack; the pith code is identical,
-    // so refcount retain/release stays balanced across the boundary.
+    // Prepare the coroutine stack and arm the task BEFORE waking/starting a
+    // worker so task 0 runs `mmap`/`mprotect` while single-threaded (no TLB
+    // shootdown) and worker 0 pops task 0 immediately on its first `find_work`.
     let stack = take_stack();
     let bounds = StackBounds::of(&stack);
     let coro = build_task_coroutine(stack, body);
 
+    let sched = scheduler();
+    if sched.total_spawns.fetch_add(1, AtomicOrdering::Relaxed) == 1 {
+        ensure_monitor_started();
+    }
+
     let id = alloc_id();
-    let generation = scheduler().sync.ensure(id).arm(SendCoroutine(coro), bounds, closure_handle);
+    let generation = sched.sync.ensure(id).arm(SendCoroutine(coro), bounds, closure_handle);
     enqueue_fresh(id);
     make_handle(id, generation)
 }

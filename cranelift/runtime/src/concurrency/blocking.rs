@@ -42,7 +42,7 @@ use crate::concurrency::scheduler::{backend, Backend};
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use crate::sync::AtomicU8;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -90,7 +90,8 @@ where
         let _native = crate::cycle::native_bracket();
         return work();
     };
-    if !pool.ensure_worker() {
+    let shard = pool.select_shard();
+    if !pool.ensure_worker(shard) {
         // the OS refused us a thread and the pool has none at all. blocking the
         // worker is worse than not blocking it, but far better than parking a
         // task on a result that will never come.
@@ -100,7 +101,7 @@ where
 
     let slot = Arc::new(Slot::<T>::new());
     let publish = Arc::clone(&slot);
-    pool.enqueue(Box::new(move || {
+    pool.enqueue(shard, Box::new(move || {
         // a panic here would strand the parked task forever. contain it and
         // report the default, which every caller already reads as failure: an
         // empty answer, a zero byte count, a `None`.
@@ -275,26 +276,21 @@ struct Queue {
     idle: usize,
 }
 
-/// a set of OS threads that run blocking work on behalf of green tasks.
-///
-/// hold one in a `static`: it costs nothing until the first job, since threads
-/// start on demand and the queue allocates lazily.
-pub(crate) struct Pool {
-    /// thread name, so `top` and a backtrace say which pool is busy.
-    name: &'static str,
-    /// the most threads this pool will ever run. a thread per job would let a
-    /// burst (or a hostile caller) spawn threads without bound, so jobs past
-    /// this many in flight queue up instead.
-    max_threads: usize,
+/// Maximum number of independent queue shards a `Pool` can hold.
+const MAX_SHARDS: usize = 8;
+
+/// One cache-line-aligned queue shard with its own mutex and condvar so
+/// concurrent producers and pool threads on different shards do not contend
+/// on a single lock or bounce the same cache line.
+#[repr(align(64))]
+struct Shard {
     queue: Mutex<Queue>,
     ready: Condvar,
 }
 
-impl Pool {
-    pub(crate) const fn new(name: &'static str, max_threads: usize) -> Self {
-        Pool {
-            name,
-            max_threads,
+impl Shard {
+    const fn new() -> Self {
+        Shard {
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 threads: 0,
@@ -304,29 +300,23 @@ impl Pool {
         }
     }
 
-    /// make sure some thread will pick up the next job, growing the pool if
-    /// nothing is idle to take it.
-    ///
-    /// false means the pool has no thread at all and the OS refused to give us
-    /// one; the caller then does the work itself rather than queueing it
-    /// somewhere nothing will run it. asking before handing the job over keeps
-    /// the fallback trivial: there is no job to take back.
-    ///
-    /// threads are never retired. the cap is small, an idle one costs a parked
-    /// futex wait and its stack, and a program that blocked once is very likely
-    /// to block again.
-    fn ensure_worker(&'static self) -> bool {
+    fn ensure_worker(&'static self, name: &'static str, shard_idx: usize, sharded: bool, max_threads: usize) -> bool {
         let mut queue = lock(&self.queue);
         if queue.idle > 0 {
             return true;
         }
-        if queue.threads >= self.max_threads {
+        if queue.threads >= max_threads {
             // every thread is busy, but they all come back for more work.
             return true;
         }
+        let thread_name = if sharded {
+            format!("{}-{}", name, shard_idx)
+        } else {
+            name.to_string()
+        };
         match std::thread::Builder::new()
-            .name(self.name.to_string())
-            .spawn(|| self.worker())
+            .name(thread_name)
+            .spawn(move || self.worker())
         {
             Ok(_) => {
                 queue.threads += 1;
@@ -338,7 +328,6 @@ impl Pool {
         }
     }
 
-    /// hand a job to whichever pool thread gets to it first.
     fn enqueue(&self, job: Job) {
         lock(&self.queue).jobs.push_back(job);
         self.ready.notify_one();
@@ -392,6 +381,110 @@ impl Pool {
     }
 }
 
+/// a set of OS threads that run blocking work on behalf of green tasks.
+///
+/// hold one in a `static`: it costs nothing until the first job, since threads
+/// start on demand and the queues allocate lazily.
+pub(crate) struct Pool {
+    /// thread name, so `top` and a backtrace say which pool is busy.
+    name: &'static str,
+    /// active shard count in `1..=MAX_SHARDS`.
+    num_shards: usize,
+    /// the most threads each shard will ever run. a thread per job would let a
+    /// burst (or a hostile caller) spawn threads without bound, so jobs past
+    /// this many in flight queue up instead.
+    max_threads_per_shard: usize,
+    /// round-robin cursor when a caller is not pinned to a green worker.
+    next_shard: AtomicUsize,
+    shards: [Shard; MAX_SHARDS],
+}
+
+impl Pool {
+    pub(crate) const fn new(name: &'static str, max_threads: usize) -> Self {
+        Self::sharded(name, 1, max_threads)
+    }
+
+    /// create a pool split into `num_shards` independent queues (clamped to
+    /// `1..=MAX_SHARDS`), each lazily growing up to `max_threads_per_shard`.
+    pub(crate) const fn sharded(
+        name: &'static str,
+        num_shards: usize,
+        max_threads_per_shard: usize,
+    ) -> Self {
+        let active_shards = if num_shards == 0 {
+            1
+        } else if num_shards > MAX_SHARDS {
+            MAX_SHARDS
+        } else {
+            num_shards
+        };
+        let per_shard = if max_threads_per_shard == 0 {
+            1
+        } else {
+            max_threads_per_shard
+        };
+        Pool {
+            name,
+            num_shards: active_shards,
+            max_threads_per_shard: per_shard,
+            next_shard: AtomicUsize::new(0),
+            shards: [
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+            ],
+        }
+    }
+
+    /// pick the shard for this submission. green workers hash stably to a
+    /// shard so back-to-back calls from one worker hit a warm thread.
+    fn select_shard(&self) -> usize {
+        if self.num_shards <= 1 {
+            return 0;
+        }
+        if let Some(worker) = green::current_worker() {
+            worker % self.num_shards
+        } else {
+            self.next_shard.fetch_add(1, Ordering::Relaxed) % self.num_shards
+        }
+    }
+
+    /// make sure some thread will pick up the next job on `shard_idx`, growing
+    /// that shard if nothing is idle to take it.
+    ///
+    /// false means the shard has no thread at all and the OS refused to give us
+    /// one; the caller then does the work itself rather than queueing it
+    /// somewhere nothing will run it. asking before handing the job over keeps
+    /// the fallback trivial: there is no job to take back.
+    ///
+    /// threads are never retired. the cap is small, an idle one costs a parked
+    /// futex wait and its stack, and a program that blocked once is very likely
+    /// to block again.
+    fn ensure_worker(&'static self, shard_idx: usize) -> bool {
+        let Some(shard) = self.shards.get(shard_idx) else {
+            return false;
+        };
+        shard.ensure_worker(
+            self.name,
+            shard_idx,
+            self.num_shards > 1,
+            self.max_threads_per_shard,
+        )
+    }
+
+    /// hand a job to whichever pool thread on `shard_idx` gets to it first.
+    fn enqueue(&self, shard_idx: usize, job: Job) {
+        if let Some(shard) = self.shards.get(shard_idx) {
+            shard.enqueue(job);
+        }
+    }
+}
+
 /// lock through a poisoned mutex: a panicking pool thread must not wedge every
 /// later job, and none of this state has an invariant a panic could break.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -418,8 +511,9 @@ mod tests {
     {
         let slot = Arc::new(Slot::<T>::new());
         let publish = Arc::clone(&slot);
-        assert!(TEST_POOL.ensure_worker());
-        TEST_POOL.enqueue(Box::new(move || {
+        let shard = TEST_POOL.select_shard();
+        assert!(TEST_POOL.ensure_worker(shard));
+        TEST_POOL.enqueue(shard, Box::new(move || {
             let value = std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_default();
             let _ = publish.complete(value);
         }));
@@ -464,12 +558,13 @@ mod tests {
         // the point where it must stop starting threads. each job blocks until
         // every one of them has been picked up, forcing the pool to grow.
         static STARTED: AtomicUsize = AtomicUsize::new(0);
-        let slots: Vec<Arc<Slot<i64>>> = (0..TEST_POOL.max_threads * 4)
+        let slots: Vec<Arc<Slot<i64>>> = (0..TEST_POOL.max_threads_per_shard * 4)
             .map(|_| {
                 let slot = Arc::new(Slot::<i64>::new());
                 let publish = Arc::clone(&slot);
-                assert!(TEST_POOL.ensure_worker());
-                TEST_POOL.enqueue(Box::new(move || {
+                let shard = TEST_POOL.select_shard();
+                assert!(TEST_POOL.ensure_worker(shard));
+                TEST_POOL.enqueue(shard, Box::new(move || {
                     STARTED.fetch_add(1, Ordering::Relaxed);
                     let _ = publish.complete(1);
                 }));
@@ -481,7 +576,40 @@ mod tests {
             assert_eq!(await_slot(slot), 1);
         }
         assert_eq!(STARTED.load(Ordering::Relaxed), slots.len());
-        assert!(lock(&TEST_POOL.queue).threads <= TEST_POOL.max_threads);
+        assert!(lock(&TEST_POOL.shards[0].queue).threads <= TEST_POOL.max_threads_per_shard);
+    }
+
+    #[test]
+    fn sharded_pool_distributes_work_and_respects_per_shard_cap() {
+        static SHARDED_POOL: Pool = Pool::sharded("pith-sharded-test", 4, 2);
+        let slots: Vec<Arc<Slot<i64>>> = (0..32)
+            .map(|i| {
+                let slot = Arc::new(Slot::<i64>::new());
+                let publish = Arc::clone(&slot);
+                let shard = SHARDED_POOL.select_shard();
+                assert!(shard < SHARDED_POOL.num_shards);
+                assert!(SHARDED_POOL.ensure_worker(shard));
+                SHARDED_POOL.enqueue(shard, Box::new(move || {
+                    let _ = publish.complete(i * 2);
+                }));
+                slot
+            })
+            .collect();
+
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(await_slot(slot), (i as i64) * 2);
+        }
+        let mut total_threads = 0usize;
+        for shard_idx in 0..SHARDED_POOL.num_shards {
+            let count = lock(&SHARDED_POOL.shards[shard_idx].queue).threads;
+            assert!(count <= SHARDED_POOL.max_threads_per_shard);
+            total_threads += count;
+        }
+        assert!(total_threads > 0);
+        // Inactive tail shards must never start threads.
+        for shard_idx in SHARDED_POOL.num_shards..MAX_SHARDS {
+            assert_eq!(lock(&SHARDED_POOL.shards[shard_idx].queue).threads, 0);
+        }
     }
 
     #[test]

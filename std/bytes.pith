@@ -77,23 +77,22 @@ pub fn eq(left: Bytes, right: Bytes) -> Bool:
 # absent. an empty needle is reported as absent rather than matching
 # everywhere.
 pub fn index_of(data: Bytes, needle: Bytes) -> Int:
-    if needle.is_empty():
-        return -1
-    if data.len() < needle.len():
-        return -1
-    mut i := 0
-    while i + needle.len() <= data.len():
-        mut matched := true
-        mut j := 0
-        while j < needle.len():
-            if get(data, i + j) != get(needle, j):
-                matched = false
-                break
-            j += 1
-        if matched:
-            return i
-        i += 1
-    return -1
+    return bytes_index_of_from(data, needle, 0)
+
+# the byte offset at or after `start` of the first occurrence of `needle` in
+# `data`, or -1 when absent or when `needle` is empty.
+pub fn index_of_from(data: Bytes, needle: Bytes, start: Int) -> Int:
+    return bytes_index_of_from(data, needle, start)
+
+# the byte offset of the first occurrence of `byte` (0..=255) in `data`, or
+# -1 when absent or out of range.
+pub fn index_of_byte(data: Bytes, byte: Int) -> Int:
+    return bytes_index_of_byte_from(data, byte, 0)
+
+# the byte offset at or after `start` of the first occurrence of `byte`
+# (0..=255) in `data`, or -1 when absent or out of range.
+pub fn index_of_byte_from(data: Bytes, byte: Int, start: Int) -> Int:
+    return bytes_index_of_byte_from(data, byte, start)
 
 # true when `data` begins with `prefix`. an empty prefix is a prefix of
 # everything.
@@ -354,3 +353,19 @@ test "bytes index_of and starts_with":
     assert(not starts_with(data, from_string_utf8("length")))
     assert(starts_with(data, empty()))
     assert(not starts_with(empty(), from_string_utf8("x")))
+
+test "bytes index_of_from and index_of_byte_from":
+    data := from_string_utf8("alpha:beta:gamma:beta")
+    beta := from_string_utf8("beta")
+    assert_eq(index_of_from(data, beta, 0), 6)
+    assert_eq(index_of_from(data, beta, -3), 6)
+    assert_eq(index_of_from(data, beta, 6), 6)
+    assert_eq(index_of_from(data, beta, 7), 17)
+    assert_eq(index_of_from(data, beta, 18), -1)
+    assert_eq(index_of_from(data, empty(), 0), -1)
+    assert_eq(index_of_byte(data, 58), 5)
+    assert_eq(index_of_byte_from(data, 58, 6), 10)
+    assert_eq(index_of_byte_from(data, 58, 11), 16)
+    assert_eq(index_of_byte_from(data, 58, 17), -1)
+    assert_eq(index_of_byte_from(data, -1, 0), -1)
+    assert_eq(index_of_byte_from(data, 256, 0), -1)

@@ -371,3 +371,45 @@ fn byte_buffer_write_int_handles_extremes_growth_and_invalid_handle() {
         assert!(bad.is_err(), "invalid buffer handle must fail cleanly");
     }
 }
+
+#[test]
+fn bytes_index_of_from_and_byte_from_cover_edges_and_simd_paths() {
+    unsafe {
+        // Long haystack exercises the x86_64 packed-pair SIMD prefilter (>= 32 bytes).
+        let hay = pith_bytes_from_vec(
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_needle_bbbbbbbbbbbbbbbbbbbbbbbb_needle_end".to_vec(),
+        );
+        let needle = pith_bytes_from_vec(b"needle".to_vec());
+        let single = pith_bytes_from_vec(b"_".to_vec());
+        let empty = pith_bytes_from_vec(Vec::new());
+        let missing = pith_bytes_from_vec(b"absent".to_vec());
+
+        assert_eq!(pith_bytes_index_of_from(hay, needle, 0), 33);
+        assert_eq!(pith_bytes_index_of_from(hay, needle, -5), 33);
+        assert_eq!(pith_bytes_index_of_from(hay, needle, 33), 33);
+        assert_eq!(pith_bytes_index_of_from(hay, needle, 34), 65);
+        assert_eq!(pith_bytes_index_of_from(hay, needle, 66), -1);
+        assert_eq!(pith_bytes_index_of_from(hay, needle, 9999), -1);
+        assert_eq!(pith_bytes_index_of_from(hay, single, 0), 32);
+        assert_eq!(pith_bytes_index_of_from(hay, single, 33), 39);
+        assert_eq!(pith_bytes_index_of_from(hay, empty, 0), -1);
+        assert_eq!(pith_bytes_index_of_from(hay, missing, 0), -1);
+        assert_eq!(pith_bytes_index_of_from(0, needle, 0), -1);
+        assert_eq!(pith_bytes_index_of_from(hay, 0, 0), -1);
+
+        assert_eq!(pith_bytes_index_of_byte_from(hay, b'_' as i64, 0), 32);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, b'_' as i64, -10), 32);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, b'_' as i64, 33), 39);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, b'z' as i64, 0), -1);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, -1, 0), -1);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, 256, 0), -1);
+        assert_eq!(pith_bytes_index_of_byte_from(hay, b'_' as i64, 9999), -1);
+        assert_eq!(pith_bytes_index_of_byte_from(0, b'_' as i64, 0), -1);
+
+        pith_bytes_release(hay);
+        pith_bytes_release(needle);
+        pith_bytes_release(single);
+        pith_bytes_release(empty);
+        pith_bytes_release(missing);
+    }
+}

@@ -300,3 +300,61 @@ fn removing_a_tree_takes_its_contents_with_it() {
         assert_eq!(pith_remove_tree(path.as_ptr()), 0);
     }
 }
+
+#[test]
+fn list_dir_entries_classifies_types_sizes_symlinks_and_errors() {
+    let scratch = Scratch::new("typed-list");
+    std::fs::create_dir(&scratch.0).unwrap();
+    std::fs::create_dir(scratch.0.join("sub")).unwrap();
+    std::fs::write(scratch.0.join("hello.txt"), b"hello").unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("sub"), scratch.0.join("link_dir")).unwrap();
+    std::os::unix::fs::symlink(scratch.0.join("missing"), scratch.0.join("broken")).unwrap();
+
+    let dir_str = scratch.0.to_str().unwrap();
+
+    // No-size, follow symlinks: dirs are D/, regular files are F/, broken symlink skipped.
+    let mut follow_no_size = list_dir_entries_at(dir_str, LIST_DIR_FOLLOW_SYMLINKS).unwrap();
+    follow_no_size.sort();
+    assert_eq!(follow_no_size, vec!["D/link_dir", "D/sub", "F/hello.txt"]);
+
+    // With-size, follow symlinks: files carry byte length.
+    let mut follow_with_size =
+        list_dir_entries_at(dir_str, LIST_DIR_WITH_SIZE | LIST_DIR_FOLLOW_SYMLINKS).unwrap();
+    follow_with_size.sort();
+    assert_eq!(follow_with_size, vec!["D/link_dir", "D/sub", "F5/hello.txt"]);
+
+    // No-follow: symlink to dir stays L/ instead of D/ (avoids cycles/double-counting).
+    let mut nofollow = list_dir_entries_at(dir_str, 0).unwrap();
+    nofollow.sort();
+    assert_eq!(nofollow, vec!["D/sub", "F/hello.txt", "L/broken", "L/link_dir"]);
+
+    // Skip symlinks: only real directories and regular files are returned.
+    let mut skip_links = list_dir_entries_at(dir_str, LIST_DIR_SKIP_SYMLINKS).unwrap();
+    skip_links.sort();
+    assert_eq!(skip_links, vec!["D/sub", "F/hello.txt"]);
+
+    // Missing path returns None -> C API returns 1-element list with "" sentinel.
+    let missing = CString::new(format!("{}/nope", scratch.0.display())).unwrap();
+    unsafe {
+        let handle = pith_list_dir_entries(missing.as_ptr(), 0);
+        let list = crate::collections::list::PithList { ptr: handle as *mut () };
+        assert_eq!(crate::collections::list::pith_list_len(list), 1);
+        let elem = crate::collections::list::pith_list_get_value(list, 0) as *const i8;
+        assert_eq!(std::ffi::CStr::from_ptr(elem).to_str().unwrap(), "");
+        crate::collections::list::pith_list_release_handle(handle);
+    }
+
+    // Ownership check: each returned string has refcount 1.
+    let path = scratch.cstr();
+    unsafe {
+        let handle = pith_list_dir_entries(path.as_ptr(), LIST_DIR_WITH_SIZE);
+        let list = crate::collections::list::PithList { ptr: handle as *mut () };
+        let n = crate::collections::list::pith_list_len(list);
+        assert_eq!(n, 4);
+        for i in 0..n {
+            let item = crate::collections::list::pith_list_get_value(list, i) as *const i8;
+            assert_eq!(crate::runtime_core::cstring_refcount_for_tests(item), Some(1));
+        }
+        crate::collections::list::pith_list_release_handle(handle);
+    }
+}

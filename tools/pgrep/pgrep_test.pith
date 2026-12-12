@@ -1,0 +1,57 @@
+import std.bytes as bytes
+import std.fs as fs
+import std.os.path as path
+import pgrep as pgrep
+
+test "pgrep counts matching lines without double-counting multiple hits per line":
+    data := bytes.from_string_utf8("foo bar foo\nnope\nfoo\nanother foo here")
+    needle := bytes.from_string_utf8("foo")
+    first := bytes.index_of_from(data, needle, 0)
+    assert_eq(first, 0)
+    assert_eq(pgrep.count_matching_lines(data, needle, first), 3)
+
+test "pgrep walks directories, skips binaries and ignored dirs, and prints line numbers":
+    root := fs.make_temp_dir("pith-pgrep-test-")!
+    defer fs.remove_tree(root)
+
+    fs.make_dirs(path.join(root, "src"))
+    fs.make_dirs(path.join(root, ".git"))
+    fs.write(path.join(root, "a.txt"), "alpha\nbeta needle\ngamma\nneedle again\n")!
+    fs.write(path.join(path.join(root, "src"), "b.txt"), "one needle\n")!
+    fs.write(path.join(path.join(root, ".git"), "ignored.txt"), "needle in git\n")!
+
+    # Binary file containing a NUL byte should be skipped by default.
+    bin_buf := bytes.buffer()
+    bin_buf.write_byte(0)!
+    bin_buf.write_string_utf8("needle in binary\n")!
+    fs.write_bytes(path.join(root, "blob.bin"), bin_buf.take_bytes())!
+
+    cfg_sum := pgrep.parse_args(["pgrep", "-s", "-w", "2", "needle", root])!
+    res_sum := pgrep.run_grep(cfg_sum)!
+    assert_eq(res_sum.matches, 3)
+    assert_eq(res_sum.files_matched, 2)
+    assert_eq(res_sum.output, "3\n")
+
+    cfg_lines := pgrep.parse_args(["pgrep", "-n", "-w", "1", "needle", path.join(root, "a.txt")])!
+    res_lines := pgrep.run_grep(cfg_lines)!
+    assert_eq(res_lines.matches, 2)
+    assert_eq(res_lines.output, "2:beta needle\n4:needle again\n")
+
+    cfg_files := pgrep.parse_args(["pgrep", "-l", "-w", "2", "needle", root])!
+    res_files := pgrep.run_grep(cfg_files)!
+    assert_eq(res_files.files_matched, 2)
+    assert(res_files.output.contains("a.txt"))
+    assert(res_files.output.contains("b.txt"))
+    assert(not res_files.output.contains("blob.bin"))
+    assert(not res_files.output.contains("ignored.txt"))
+
+    # With -a (--text), binary file is searched too.
+    cfg_bin := pgrep.parse_args(["pgrep", "-s", "-a", "-w", "2", "needle", root])!
+    res_bin := pgrep.run_grep(cfg_bin)!
+    assert_eq(res_bin.matches, 4)
+
+test "pgrep argument validation rejects bad options and missing patterns":
+    assert(pgrep.parse_args(["pgrep"]).is_err)
+    assert(pgrep.parse_args(["pgrep", "--bogus", "x"]).is_err)
+    assert(pgrep.parse_args(["pgrep", "-w", "0", "x"]).is_err)
+    assert(pgrep.parse_args(["pgrep", "-w", "999", "x"]).is_err)

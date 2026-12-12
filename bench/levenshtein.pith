@@ -1,0 +1,90 @@
+# levenshtein: pairwise Wagner-Fischer edit distance over a deterministic corpus.
+#
+# exercises tight inner-loop integer DP over Bytes and List[Int]: branchless
+# min/select, counted-loop bounds check elimination, and zero-clobber
+# preemption safe-points. all four arms (pith, go, rust, c) generate the exact
+# same byte sequences from a 31-bit LCG and run the same 1-row Wagner-Fischer
+# kernel with a reused row buffer.
+#
+# build: pith build bench/levenshtein.pith
+# run:   ./bench/levenshtein 80 350 650
+
+import std.bytes as bytes
+
+fn parse_arg(index: Int, fallback: Int) -> Int:
+    argv := args()
+    if argv.len() > index:
+        parsed := parse_int(argv[index])
+        if parsed.is_ok and parsed.ok > 0:
+            return parsed.ok
+    return fallback
+
+fn lcg_next(state: Int) -> Int:
+    return bit_and(state * 1103515245 + 12345, 2147483647)
+
+fn build_corpus(count: Int, min_len: Int, max_len: Int) -> List[Bytes]:
+    mut state := 42
+    mut words: List[Bytes] := []
+    span := max_len - min_len + 1
+    for _ in 0..count:
+        state = lcg_next(state)
+        wlen := min_len + (state % span)
+        buf := bytes.buffer()
+        for _ in 0..wlen:
+            state = lcg_next(state)
+            ch := state % 27
+            b := if ch == 26: 32 else: 97 + ch
+            buf.write_byte(b)
+        words.push(buf.bytes())
+    return words
+
+fn levenshtein(a_in: Bytes, b_in: Bytes, row: List[Int]) -> Int:
+    mut s1 := a_in
+    mut s2 := b_in
+    if s1.len() < s2.len():
+        tmp := s1
+        s1 = s2
+        s2 = tmp
+    m := s1.len()
+    n := s2.len()
+    for j in 0..(n + 1):
+        row[j] = j
+    for i in 1..(m + 1):
+        c1 := s1[i - 1]
+        mut prev_diag := i - 1
+        mut left := i
+        row[0] = i
+        for j in 1..(n + 1):
+            up := row[j]
+            cost := if c1 == s2[j - 1]: 0 else: 1
+            sub := prev_diag.wrapping_add(cost)
+            best := min(min(up.wrapping_add(1), sub), left.wrapping_add(1))
+            prev_diag = up
+            left = best
+            row[j] = best
+    return row[n]
+
+fn main():
+    count := parse_arg(1, 80)
+    min_len := parse_arg(2, 350)
+    max_len := parse_arg(3, 650)
+    words := build_corpus(count, min_len, max_len)
+
+    mut row: List[Int] := []
+    for _ in 0..(max_len + 1):
+        row.push(0)
+
+    mut total := 0
+    mut min_d := 1000000000
+    mut pairs := 0
+    nw := words.len()
+    for i in 0..nw:
+        for j in 0..nw:
+            if i == j:
+                continue
+            d := levenshtein(words[i], words[j], row)
+            if d < min_d:
+                min_d = d
+            total += d
+            pairs += 1
+    print("checksum={total} pairs={pairs} min={min_d}")

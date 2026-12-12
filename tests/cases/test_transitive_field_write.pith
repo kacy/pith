@@ -1,0 +1,32 @@
+# writing a field of a struct whose module this one never imports, here
+# Account reached through transitive_layout_mid's return type. struct layouts
+# used to be collected only for direct imports, so the write found no layout
+# and was lowered as an assignment to a local with the field's name: the
+# field kept its old value and the local (of another type) was overwritten.
+# a closure field call ran a free function of the same name instead. the
+# direct import declares another Account, so the test also checks that each
+# struct keeps its own layout.
+
+import transitive_layout_mid as mid
+import transitive_layout_other as other
+
+fn on_event(x: Int) -> Int:
+    return x + 1000
+
+fn main():
+    name := "alice" + "!"
+    score := "s" + "tring"
+    a := mid.find(3)
+    a.name = name
+    a.score = 99
+    a.score += 1
+    print("{a.flag} {a.score} {a.name}")
+    print("{name} {score}")
+    print("{a.on_event(5)} {on_event(5)}")
+    a.on_event = fn(x: Int) => x - 1
+    print("{a.on_event(5)}")
+    o := other.open()
+    o.name = "changed" + "!"
+    o.score += 10
+    print("{o.name} {o.score}")
+    print("{a.flag} {a.score} {a.name}")

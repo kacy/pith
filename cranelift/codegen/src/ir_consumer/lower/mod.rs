@@ -35,6 +35,7 @@ pub(super) struct ModuleCtx<'a> {
     pub(super) global_data: &'a HashMap<String, DataId>,
     pub(super) str_globals: &'a [(String, String)],
     pub(super) preempt_flag: Option<DataId>,
+    pub(super) preempt_yield_stub: Option<FuncId>,
     pub(super) runtime_switches: Option<DataId>,
     pub(super) invalid_sentinel: Option<DataId>,
     pub(super) overflow_traps_data: Option<(DataId, DataId)>,
@@ -622,6 +623,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                             &mut self.func_ref_cache,
                             self.mctx.runtime_funcs,
                             flag,
+                            self.mctx.preempt_yield_stub,
                             &mut self.preempt_flag_gv,
                         )?;
                     }
@@ -652,6 +654,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                             &mut self.func_ref_cache,
                             self.mctx.runtime_funcs,
                             flag,
+                            self.mctx.preempt_yield_stub,
                             &mut self.preempt_flag_gv,
                         )?;
                     }

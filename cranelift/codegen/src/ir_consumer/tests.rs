@@ -118,6 +118,7 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches,
         invalid_sentinel,
         overflow_traps_data: None,
@@ -535,6 +536,7 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
         global_data: &global_data,
         str_globals: &str_globals,
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -837,6 +839,7 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         global_data: &globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -995,6 +998,7 @@ fn stale_closure_local_reassignment_does_not_reuse_cached_fn_ptr() {
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1054,6 +1058,7 @@ fn single_def_closure_callc_devirtualizes_to_direct_call() {
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1114,6 +1119,7 @@ fn bytes_read_word_wrapper_remains_inline_candidate_with_hoistable_header() {
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: Some(sentinel_id),
         overflow_traps_data: None,
@@ -1332,6 +1338,7 @@ endfunc
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1509,6 +1516,7 @@ endfunc
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1595,6 +1603,7 @@ fn struct_fast_path_guards_against_4096_byte_null_page() {
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: Some(switches),
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1699,6 +1708,7 @@ endfunc
         global_data: &globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel: None,
         overflow_traps_data: None,
@@ -1779,6 +1789,7 @@ fn compile_test_fn(params: &[&str], body: &[&str]) -> cranelift::codegen::ir::Fu
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel,
         overflow_traps_data: None,
@@ -2076,6 +2087,7 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
+        preempt_yield_stub: None,
         runtime_switches: None,
         invalid_sentinel,
         overflow_traps_data: None,
@@ -2174,5 +2186,56 @@ fn interprocedural_header_preserving_user_funcs_admits_pure_and_safe_release_onl
     assert!(
         !keep.contains(&declared_funcs["indirect_helper"].as_u32()),
         "helper with indirect call must not qualify"
+    );
+}
+
+#[test]
+fn green_preempt_safepoint_uses_preserve_all_yield_stub() {
+    let ir = "\
+func spin 1 int
+param n
+iconst 0 0
+store i 0
+label L0
+load 1 i
+load 2 n
+lt 3 1 2
+brif 3 L1 L2
+label L1
+load 4 i
+iconst 5 1
+addnsw 6 4 5
+store i 6
+jmp L0
+label L2
+load 7 i
+ret 7
+endfunc
+func main 0 int
+iconst 0 10
+call 1 spin int 1 0
+ret 1
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let mut opts = crate::options::CompileOptions::from_env().expect("opts");
+    opts.green_preempt = true;
+    let declared =
+        super::compile_from_ir_with_options(&mut codegen, ir, &runtime_funcs, &opts)
+            .expect("compile");
+    assert!(declared.contains_key("spin"));
+    let obj_bytes = codegen.module.finish().emit().expect("emit object");
+    assert!(!obj_bytes.is_empty());
+    // The local PreserveAll trampoline symbol must be emitted in the object file.
+    use cranelift_object::object::{File, Object, ObjectSymbol};
+    let obj_file = File::parse(obj_bytes.as_slice()).expect("parse object");
+    let has_stub = obj_file
+        .symbols()
+        .any(|s| s.name().ok().is_some_and(|n| n.contains("__pith_safepoint_yield")));
+    assert!(
+        has_stub,
+        "expected __pith_safepoint_yield PreserveAll trampoline in compiled object"
     );
 }

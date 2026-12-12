@@ -2,7 +2,7 @@
 //! compilation, and verifier diagnostics.
 
 use super::arith::OVERFLOW_TRAP_CODE;
-use super::post_passes::{loop_hoist, stack_slot_elim};
+use super::post_passes::{loop_bce, loop_hoist, select_fold, stack_slot_elim};
 use super::symtab::{collect_compiled_sym, CompiledSym};
 use crate::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
@@ -229,7 +229,9 @@ pub(super) fn define_with_inlining(
             stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
         }
         stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
+        select_fold::fold_pure_diamonds(&mut ctx.func);
         loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
+        loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, &effective_hoist_calls);
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
 
         if let Some(code) = ctx.compiled_code() {

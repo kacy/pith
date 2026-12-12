@@ -220,14 +220,60 @@ pub(super) fn emit_sanitize_check(
     builder.ins().call(fref, &[at]);
 }
 
+/// Define a module-local `CallConv::PreserveAll` trampoline around
+/// `pith_green_maybe_yield`.
+///
+/// Calling this stub at loop safepoints tells Cranelift's register allocator
+/// that the cold yield call clobbers zero caller-saved registers, so hot inner
+/// loops keep all live loop variables in registers instead of spilling beyond
+/// the 5 System V callee-saved registers. Because the stub itself uses
+/// `CallConv::PreserveAll`, Cranelift generates the exact target-native
+/// save/restore prologue and epilogue around the C-ABI call on both x86-64 and
+/// aarch64.
+///
+/// Note: Cranelift's aarch64 `PreserveAll` prologue saves 64-bit FP registers
+/// (`d0..d31`), which covers all Pith scalar floating-point types (`f32`/`f64`).
+/// Revisit this if Pith codegen ever introduces live 128-bit SIMD values across
+/// loop safepoints.
+pub(super) fn define_preempt_yield_stub(
+    codegen: &mut CodeGen,
+    yield_id: FuncId,
+) -> Result<FuncId, CompileError> {
+    let stub_sig = Signature::new(cranelift::codegen::isa::CallConv::PreserveAll);
+    let stub_id = codegen
+        .module
+        .declare_function("__pith_safepoint_yield", Linkage::Local, &stub_sig)
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+
+    let mut ctx = codegen.module.make_context();
+    ctx.func.signature = stub_sig;
+    let mut bctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut bctx);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let yield_ref = codegen.module.declare_func_in_func(yield_id, builder.func);
+        builder.func.dfg.ext_funcs[yield_ref].colocated = true;
+        builder.ins().call(yield_ref, &[]);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+    }
+    codegen
+        .module
+        .define_function(stub_id, &mut ctx)
+        .map_err(|e| CompileError::ModuleError(format!("__pith_safepoint_yield: {e}")))?;
+    Ok(stub_id)
+}
+
 /// Emit a cooperative-preemption safe-point inline, just before a loop back-edge
 /// branch. Loads the `PITH_PREEMPT_REQUESTED` doorbell word (declared in
 /// the runtime, see `concurrency/green/preempt.rs`); on the hot path, with the word clear, this is a
 /// single i32 load and a predicted-not-taken branch, no call. Only when a worker
 /// has been armed by the green monitor (or a GC stop is active) do we call
-/// `pith_green_maybe_yield`, which decides whether the running task must
-/// actually yield (and is a no-op off the green backend, so this is inert under
-/// os threads even when reached).
+/// `pith_green_maybe_yield` (via `__pith_safepoint_yield` when available), which
+/// decides whether the running task must actually yield (and is a no-op off the
+/// green backend, so this is inert under os threads even when reached).
 ///
 /// Leaves the builder positioned on a fresh continuation block; the caller then
 /// emits the original back-edge branch there.
@@ -237,6 +283,7 @@ pub(super) fn emit_preempt_safepoint(
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
     preempt_flag: DataId,
+    preempt_yield_stub: Option<FuncId>,
     preempt_flag_gv: &mut Option<GlobalValue>,
 ) -> Result<(), CompileError> {
     // Reuse a single GlobalValue per function so Cranelift GVN/regalloc does
@@ -259,15 +306,19 @@ pub(super) fn emit_preempt_safepoint(
         .ins()
         .brif(requested, yield_block, &[], cont_block, &[]);
 
-    // Slow path: call into the runtime, then fall through to the continuation.
+    // Slow path: call into the PreserveAll yield stub (or direct runtime
+    // helper when no stub was created), then fall through to the continuation.
     builder.switch_to_block(yield_block);
-    let yield_ref = runtime_func_ref(
-        codegen,
-        builder,
-        func_ref_cache,
-        runtime_funcs,
-        "pith_green_maybe_yield",
-    )?;
+    let yield_ref = match preempt_yield_stub {
+        Some(stub_id) => cached_func_ref(codegen, builder, func_ref_cache, stub_id),
+        None => runtime_func_ref(
+            codegen,
+            builder,
+            func_ref_cache,
+            runtime_funcs,
+            "pith_green_maybe_yield",
+        )?,
+    };
     builder.ins().call(yield_ref, &[]);
     builder.ins().jump(cont_block, &[]);
 

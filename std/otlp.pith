@@ -159,9 +159,7 @@ fn id_bytes(hex: String, width: Int) -> Bytes:
             buf.write_byte(decoded[i]) catch 0
         else:
             buf.write_byte(0) catch 0
-    out := buf.bytes()
-    buf.free()
-    return out
+    return buf.take_bytes()
 
 # encode one KeyValue { key = 1, value = AnyValue { ... } } for a typed span
 # attribute. the AnyValue field is chosen by the attribute's kind:
@@ -176,15 +174,12 @@ fn encode_attr(attr: trace.Attr) -> Bytes!protobuf.ProtoError:
         any_value.write_double(4, attr.f)!
     else:
         any_value.write_string(1, attr.s)!
-    any_bytes := any_value.bytes()
-    any_value.free()
+    any_bytes := any_value.take_bytes()
 
     kv := protobuf.writer()
     kv.write_string(1, attr.key)!
     kv.write_message(2, any_bytes)!
-    out := kv.bytes()
-    kv.free()
-    return out
+    return kv.take_bytes()
 
 # encode one KeyValue with a plain string value — used for resource attributes,
 # which are always strings. a thin wrapper over encode_attr.
@@ -214,9 +209,7 @@ fn encode_status(code: Int, message: String) -> Bytes!protobuf.ProtoError:
     if message != "":
         w.write_string(2, message)!
     w.write_enum(3, code)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode one Span.Event { time_unix_nano=1 (fixed64), name=2, attributes=3,
 # dropped_attributes_count=4 }.
@@ -225,9 +218,7 @@ fn encode_event(event: trace.SpanEvent) -> Bytes!protobuf.ProtoError:
     w.write_fixed64(1, event.time_unix_ns)!
     w.write_string(2, event.name)!
     write_attributes(w, 3, event.attrs)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode one Span.Link { trace_id=1 (16 bytes), span_id=2 (8 bytes),
 # attributes=3, dropped_attributes_count=4 }. pith links carry only the ids.
@@ -235,9 +226,7 @@ fn encode_link(link: trace.Link) -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
     w.write_bytes(1, id_bytes(link.trace_id, 16))!
     w.write_bytes(2, id_bytes(link.span_id, 8))!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode one Span. field numbers follow opentelemetry.proto.trace.v1.Span:
 # trace_id=1, span_id=2, parent_span_id=4, name=5, kind=6, start=7, end=8,
@@ -267,9 +256,7 @@ fn encode_span(span: trace.Span) -> Bytes!protobuf.ProtoError:
         w.write_uint32(14, span.dropped_links_count)!
     if span.status != trace.STATUS_UNSET or span.status_message != "":
         w.write_message(15, encode_status(span.status, span.status_message)!)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # the environment variable carrying extra resource attributes, as "k1=v1,k2=v2".
 OTEL_RESOURCE_ATTRIBUTES := "OTEL_RESOURCE_ATTRIBUTES"
@@ -310,17 +297,13 @@ fn encode_resource(cfg: Target, extra: List[trace.Attr]) -> Bytes!protobuf.Proto
     w.write_message(1, encode_string_key_value("telemetry.sdk.version", SDK_VERSION)!)!
     for attr in extra:
         w.write_message(1, encode_attr(attr)!)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode an InstrumentationScope { name = 1 } naming this library.
 fn encode_scope() -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
     w.write_string(1, "pith")!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode an ExportTraceServiceRequest for these spans: a single ResourceSpans
 # (resource=1, scope_spans=2) with one ScopeSpans (scope=1, spans=2) holding
@@ -331,20 +314,16 @@ pub fn encode_traces(cfg: Target, spans: List[trace.Span]) -> Bytes!protobuf.Pro
     scope_spans.write_message(1, encode_scope()!)!
     for span in spans:
         scope_spans.write_message(2, encode_span(span)!)!
-    scope_spans_bytes := scope_spans.bytes()
-    scope_spans.free()
+    scope_spans_bytes := scope_spans.take_bytes()
 
     resource_spans := protobuf.writer()
     resource_spans.write_message(1, encode_resource(cfg, resource_env_attrs())!)!
     resource_spans.write_message(2, scope_spans_bytes)!
-    resource_spans_bytes := resource_spans.bytes()
-    resource_spans.free()
+    resource_spans_bytes := resource_spans.take_bytes()
 
     request := protobuf.writer()
     request.write_message(1, resource_spans_bytes)!
-    out := request.bytes()
-    request.free()
-    return out
+    return request.take_bytes()
 
 # --- metric encoding --------------------------------------------------------
 
@@ -353,11 +332,10 @@ pub fn encode_traces(cfg: Target, spans: List[trace.Span]) -> Bytes!protobuf.Pro
 # the right representation (integers ride along exactly).
 fn encode_number_point(value: Float, now_ns: Int, labels: List[String]) -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
-    defer w.free()
     w.write_double(4, value)!
     w.write_fixed64(3, now_ns)!
     write_string_attributes(w, 7, labels)!
-    return w.bytes()
+    return w.take_bytes()
 
 # encode a HistogramDataPoint: time_unix_nano=3 (fixed64), count=4 (fixed64),
 # sum=5 (double), bucket_counts=6 (repeated fixed64), explicit_bounds=7 (repeated
@@ -385,9 +363,7 @@ fn encode_histogram_point(sample: metrics.MetricSample, now_ns: Int) -> Bytes!pr
     if count > 0:
         w.write_double(11, sample.min)!
         w.write_double(12, sample.max)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode a Sum { data_points=1, aggregation_temporality=2, is_monotonic=3 }.
 # pith counters only ever increase, so is_monotonic is true.
@@ -396,26 +372,20 @@ fn encode_sum(point: Bytes) -> Bytes!protobuf.ProtoError:
     w.write_message(1, point)!
     w.write_enum(2, CUMULATIVE)!
     w.write_bool(3, true)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode a Gauge { data_points = 1 }.
 fn encode_gauge(point: Bytes) -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
     w.write_message(1, point)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode a Histogram { data_points=1, aggregation_temporality=2 }.
 fn encode_histogram(point: Bytes) -> Bytes!protobuf.ProtoError:
     w := protobuf.writer()
     w.write_message(1, point)!
     w.write_enum(2, CUMULATIVE)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode one Metric { name=1, description=2, unit=3, gauge=5 | sum=7 |
 # histogram=9 } from a sample, mapping the pith metric kind to the matching OTLP
@@ -436,9 +406,7 @@ fn encode_metric(sample: metrics.MetricSample, now_ns: Int) -> Bytes!protobuf.Pr
     else:
         point := encode_number_point(sample.value, now_ns, sample.labels)!
         w.write_message(7, encode_sum(point)!)!
-    out := w.bytes()
-    w.free()
-    return out
+    return w.take_bytes()
 
 # encode an ExportMetricsServiceRequest for these samples: a single
 # ResourceMetrics (resource=1, scope_metrics=2) with one ScopeMetrics
@@ -449,20 +417,16 @@ pub fn encode_metrics(cfg: Target, samples: List[metrics.MetricSample]) -> Bytes
     scope_metrics.write_message(1, encode_scope()!)!
     for sample in samples:
         scope_metrics.write_message(2, encode_metric(sample, now_ns)!)!
-    scope_metrics_bytes := scope_metrics.bytes()
-    scope_metrics.free()
+    scope_metrics_bytes := scope_metrics.take_bytes()
 
     resource_metrics := protobuf.writer()
     resource_metrics.write_message(1, encode_resource(cfg, resource_env_attrs())!)!
     resource_metrics.write_message(2, scope_metrics_bytes)!
-    resource_metrics_bytes := resource_metrics.bytes()
-    resource_metrics.free()
+    resource_metrics_bytes := resource_metrics.take_bytes()
 
     request := protobuf.writer()
     request.write_message(1, resource_metrics_bytes)!
-    out := request.bytes()
-    request.free()
-    return out
+    return request.take_bytes()
 
 # --- export over OTLP/HTTP --------------------------------------------------
 

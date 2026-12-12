@@ -104,12 +104,12 @@ pub struct Certificate:
 
 # result from native certificate verification preflight.
 pub struct VerificationResult:
-    pub ok: Bool
-    pub hostname_ok: Bool
-    pub issuer_ok: Bool
-    pub root_ca_ok: Bool
-    pub signature_verified: Bool
-    pub reason: String
+    pub ok: Bool = false
+    pub hostname_ok: Bool = false
+    pub issuer_ok: Bool = false
+    pub root_ca_ok: Bool = false
+    pub signature_verified: Bool = false
+    pub reason: String = ""
 
 fn read_len(data: Bytes, pos: Int, available_end: Int) -> Int!:
     if pos >= available_end:
@@ -622,25 +622,19 @@ fn host_is_ip(host: String) -> Bool:
     return parse_ipv4_bytes(host).len() == 4
 
 fn wildcard_matches(pattern: String, host: String) -> Bool:
-    if not pattern.starts_with("*."):
-        return false
-    rest := pattern.substring(2, pattern.len())
-    if rest.len() == 0 or rest.starts_with(".") or rest.ends_with(".") or rest.contains("..") or rest.contains("*"):
-        return false
-    # the wildcard must sit left of at least two non-empty labels: `*.example.com`
-    # is legitimate, `*.com` and `*.` are public-suffix-wide certificates no ca
-    # should issue and no client should honor (rfc 9525 §6.3).
-    if rest.split(".").len() < 2:
-        return false
-    suffix := "." + rest
-    if not host.ends_with(suffix):
-        return false
-    prefix_len := host.len() - suffix.len()
-    if prefix_len <= 0:
-        return false
-    # the wildcard replaces exactly one left-most label, so what it stands in
-    # for must be a single non-empty label with no embedded dot.
-    return not host.substring(0, prefix_len).contains(".")
+    if let rest = pattern.strip_prefix("*."):
+        if rest.len() == 0 or rest.starts_with(".") or rest.ends_with(".") or rest.contains("..") or rest.contains("*"):
+            return false
+        # the wildcard must sit left of at least two non-empty labels: `*.example.com`
+        # is legitimate, `*.com` and `*.` are public-suffix-wide certificates no ca
+        # should issue and no client should honor (rfc 9525 §6.3).
+        if rest.split(".").len() < 2:
+            return false
+        if let label = host.strip_suffix(".{rest}"):
+            # the wildcard replaces exactly one left-most label, so what it stands in
+            # for must be a single non-empty label with no embedded dot.
+            return label.len() > 0 and not label.contains(".")
+    return false
 
 # match a hostname or ip address against the certificate's san list.
 pub fn matches_hostname(cert: Certificate, host: String) -> Bool:
@@ -1059,45 +1053,45 @@ fn eku_reason_for(required_eku: String) -> String:
 # ok VerificationResult when every check passes, or the specific failure.
 fn check_issuer_hop(leaf: Certificate, current: Certificate, issuer: Certificate, now_ms: Int, intermediates_used: Int, hostname_ok: Bool, required_eku: String) -> VerificationResult:
     if not validity_contains(issuer, now_ms):
-        return VerificationResult(false, hostname_ok, true, false, false, EXPIRED_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, reason: EXPIRED_REASON)
     root_ca_ok := issuer.is_ca
     signature_verified := verify_signature(current, issuer)
     if not root_ca_ok or not signature_verified:
-        return VerificationResult(false, hostname_ok, true, root_ca_ok, signature_verified, verification_reason(hostname_ok, true, root_ca_ok, signature_verified))
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: verification_reason(hostname_ok, true, root_ca_ok, signature_verified))
     if issuer.has_key_usage and not issuer.key_cert_sign:
-        return VerificationResult(false, hostname_ok, true, false, signature_verified, KEY_USAGE_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, signature_verified: signature_verified, reason: KEY_USAGE_REASON)
     if issuer.has_path_len and intermediates_used > issuer.path_len:
-        return VerificationResult(false, hostname_ok, true, root_ca_ok, signature_verified, PATH_LEN_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: PATH_LEN_REASON)
     if not cert_permits_eku(issuer, required_eku):
-        return VerificationResult(false, hostname_ok, true, root_ca_ok, signature_verified, eku_reason_for(required_eku))
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: eku_reason_for(required_eku))
     if not name_constraints_permit_leaf(leaf, issuer):
-        return VerificationResult(false, hostname_ok, true, root_ca_ok, signature_verified, NAME_CONSTRAINT_REASON)
-    return VerificationResult(true, hostname_ok, true, true, true, "ok")
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: NAME_CONSTRAINT_REASON)
+    return VerificationResult(ok: true, hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: true, signature_verified: true, reason: "ok")
 
 fn verify_chain_dfs(leaf: Certificate, current: Certificate, chain: List[Certificate], trusted_roots: List[Certificate], used: List[Bool], steps: List[Int], now_ms: Int, intermediates_used: Int, hostname_ok: Bool, required_eku: String) -> VerificationResult:
     if intermediates_used > 10 or intermediates_used > chain.len():
-        return VerificationResult(false, hostname_ok, false, false, false, "certificate chain is too deep")
+        return VerificationResult(hostname_ok: hostname_ok, reason: "certificate chain is too deep")
     steps[0] = steps[0] + 1
     if steps[0] > 64:
-        return VerificationResult(false, hostname_ok, false, false, false, "certificate chain search limit exceeded")
+        return VerificationResult(hostname_ok: hostname_ok, reason: "certificate chain search limit exceeded")
     # try every trusted root whose subject DN matches `current.issuer_dn`
     # first: reaching a trust anchor finishes the walk immediately even if
     # the peer appended an old/untrusted root or out-of-order certs.
     mut matched_any_root := false
-    mut root_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+    mut root_failure := VerificationResult(hostname_ok: hostname_ok, reason: UNTRUSTED_ISSUER_REASON)
     for root in trusted_roots:
         if not issuer_matches(current, root):
             continue
         matched_any_root = true
         res := check_issuer_hop(leaf, current, root, now_ms, intermediates_used, hostname_ok, required_eku)
         if res.ok:
-            return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
+            return VerificationResult(ok: hostname_ok, hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: true, signature_verified: true, reason: verification_reason(hostname_ok, true, true, true))
         root_failure = res
     # otherwise DFS with backtracking across unused intermediates in `chain`,
     # so cross-signed chains (e.g. an expired cross-sign alongside a valid
     # anchor path) try every candidate branch before failing.
     mut matched_any_chain := false
-    mut chain_failure := VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+    mut chain_failure := VerificationResult(hostname_ok: hostname_ok, reason: UNTRUSTED_ISSUER_REASON)
     mut i := 1
     while i < chain.len():
         if not used[i] and issuer_matches(current, chain[i]):
@@ -1117,7 +1111,7 @@ fn verify_chain_dfs(leaf: Certificate, current: Certificate, chain: List[Certifi
         return chain_failure
     if matched_any_root:
         return root_failure
-    return VerificationResult(false, hostname_ok, false, false, false, UNTRUSTED_ISSUER_REASON)
+    return VerificationResult(hostname_ok: hostname_ok, reason: UNTRUSTED_ISSUER_REASON)
 
 fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificate], hostname_ok: Bool, required_eku: String) -> VerificationResult:
     # one clock read for the whole walk so every certificate is judged against
@@ -1127,14 +1121,14 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
     # the leaf must be within its validity window before we trust it, even on
     # the pinned-certificate fast path below.
     if not validity_contains(leaf, now_ms):
-        return VerificationResult(false, hostname_ok, false, false, false, EXPIRED_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: EXPIRED_REASON)
     # a trust anchor byte-identical to the leaf is a pinned certificate:
     # trusting the exact certificate needs no ca bit and no chain walk. this
     # is how self-signed servers (a dev postgres or a database with an
-    # auto-generated cert) verify — pass the server's own pem as the ca file.
+    # auto-generated cert) verify: pass the server's own pem as the ca file.
     for root in trusted_roots:
         if bytes.eq(root.der, leaf.der):
-            return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
+            return VerificationResult(ok: hostname_ok, hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: true, signature_verified: true, reason: verification_reason(hostname_ok, true, true, true))
     # track visited chain entries so out-of-order and cross-signed
     # intermediates are explored with backtracking and no cert is reused.
     mut used: List[Bool] := []
@@ -1146,7 +1140,7 @@ fn verify_chain_issuers(chain: List[Certificate], trusted_roots: List[Certificat
 # check the server name against the certificate san list.
 pub fn verify_hostname(cert: Certificate, host: String) -> VerificationResult:
     hostname_ok := matches_hostname(cert, host)
-    return VerificationResult(hostname_ok, hostname_ok, true, true, true, verification_reason(hostname_ok, true, true, true))
+    return VerificationResult(ok: hostname_ok, hostname_ok: hostname_ok, issuer_ok: true, root_ca_ok: true, signature_verified: true, reason: verification_reason(hostname_ok, true, true, true))
 
 # run the native trust preflight for a server certificate and root.
 #
@@ -1157,25 +1151,25 @@ pub fn preflight_server_certificate(cert: Certificate, trusted_root: Certificate
     # both the leaf and the trust anchor must be inside their validity windows.
     now_ms := time.now()
     if not validity_contains(cert, now_ms) or not validity_contains(trusted_root, now_ms):
-        return VerificationResult(false, hostname_ok, false, false, false, EXPIRED_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: EXPIRED_REASON)
     # a leaf whose eku forbids server authentication is being misused as a
     # server certificate, even if it chains and its name matches.
     if not leaf_permits_server_auth(cert):
-        return VerificationResult(false, hostname_ok, false, false, false, EKU_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: EKU_REASON)
     if not leaf_permits_signing(cert):
-        return VerificationResult(false, hostname_ok, false, false, false, LEAF_KEY_USAGE_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: LEAF_KEY_USAGE_REASON)
     issuer_ok := issuer_matches(cert, trusted_root)
     root_ca_ok := trusted_root.is_ca
     signature_verified := verify_signature(cert, trusted_root)
     if not issuer_ok or not root_ca_ok or not signature_verified:
-        return VerificationResult(false, hostname_ok, issuer_ok, root_ca_ok, signature_verified, verification_reason(hostname_ok, issuer_ok, root_ca_ok, signature_verified))
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: issuer_ok, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: verification_reason(hostname_ok, issuer_ok, root_ca_ok, signature_verified))
     if trusted_root.has_key_usage and not trusted_root.key_cert_sign:
-        return VerificationResult(false, hostname_ok, issuer_ok, false, signature_verified, KEY_USAGE_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: issuer_ok, signature_verified: signature_verified, reason: KEY_USAGE_REASON)
     if not cert_permits_eku(trusted_root, OID_SERVER_AUTH):
-        return VerificationResult(false, hostname_ok, issuer_ok, root_ca_ok, signature_verified, EKU_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: issuer_ok, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: EKU_REASON)
     if not name_constraints_permit_leaf(cert, trusted_root):
-        return VerificationResult(false, hostname_ok, issuer_ok, root_ca_ok, signature_verified, NAME_CONSTRAINT_REASON)
-    return VerificationResult(hostname_ok, hostname_ok, issuer_ok, root_ca_ok, signature_verified, verification_reason(hostname_ok, issuer_ok, root_ca_ok, signature_verified))
+        return VerificationResult(hostname_ok: hostname_ok, issuer_ok: issuer_ok, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: NAME_CONSTRAINT_REASON)
+    return VerificationResult(ok: hostname_ok, hostname_ok: hostname_ok, issuer_ok: issuer_ok, root_ca_ok: root_ca_ok, signature_verified: signature_verified, reason: verification_reason(hostname_ok, issuer_ok, root_ca_ok, signature_verified))
 
 # whether a peer's leaf certificate may sign the handshake. every suite this
 # stack speaks (ecdhe on 1.2, certificateverify on 1.3) authenticates with a
@@ -1190,32 +1184,32 @@ fn leaf_permits_signing(leaf: Certificate) -> Bool:
 # verify a server certificate chain against trusted roots.
 pub fn verify_server_chain(chain: List[Certificate], trusted_roots: List[Certificate], host: String) -> VerificationResult:
     if chain.len() == 0:
-        return VerificationResult(false, false, false, false, false, "certificate chain is empty")
+        return VerificationResult(reason: "certificate chain is empty")
     if trusted_roots.len() == 0:
-        return VerificationResult(false, false, false, false, false, "trusted roots are empty")
+        return VerificationResult(reason: "trusted roots are empty")
     leaf := chain[0]
     hostname_ok := matches_hostname(leaf, host)
     if not hostname_ok:
-        return VerificationResult(false, false, true, true, true, verification_reason(false, true, true, true))
+        return VerificationResult(issuer_ok: true, root_ca_ok: true, signature_verified: true, reason: verification_reason(false, true, true, true))
     # reject a leaf whose extendedKeyUsage does not permit tls server auth
     # before doing the more expensive chain walk.
     if not leaf_permits_server_auth(leaf):
-        return VerificationResult(false, hostname_ok, false, false, false, EKU_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: EKU_REASON)
     if not leaf_permits_signing(leaf):
-        return VerificationResult(false, hostname_ok, false, false, false, LEAF_KEY_USAGE_REASON)
+        return VerificationResult(hostname_ok: hostname_ok, reason: LEAF_KEY_USAGE_REASON)
 
     return verify_chain_issuers(chain, trusted_roots, hostname_ok, OID_SERVER_AUTH)
 
 # verify a client certificate chain against trusted roots.
 pub fn verify_client_chain(chain: List[Certificate], trusted_roots: List[Certificate]) -> VerificationResult:
     if chain.len() == 0:
-        return VerificationResult(false, true, false, false, false, "certificate chain is empty")
+        return VerificationResult(hostname_ok: true, reason: "certificate chain is empty")
     if trusted_roots.len() == 0:
-        return VerificationResult(false, true, false, false, false, "trusted roots are empty")
+        return VerificationResult(hostname_ok: true, reason: "trusted roots are empty")
     if not leaf_permits_client_auth(chain[0]):
-        return VerificationResult(false, true, false, false, false, CLIENT_EKU_REASON)
+        return VerificationResult(hostname_ok: true, reason: CLIENT_EKU_REASON)
     if not leaf_permits_signing(chain[0]):
-        return VerificationResult(false, true, false, false, false, LEAF_KEY_USAGE_REASON)
+        return VerificationResult(hostname_ok: true, reason: LEAF_KEY_USAGE_REASON)
     return verify_chain_issuers(chain, trusted_roots, true, OID_CLIENT_AUTH)
 
 test "x509 does not match a hostname against a certificate's common name":

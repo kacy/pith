@@ -597,16 +597,16 @@ fn registry_view() -> RegistryView:
 
 fn fill_view(view: RegistryView) holding shard_mu:
     for shard in 0..REGISTRY_SHARDS:
-        for key in counter_series[shard]:
-            view.counters.insert(key, counter_series[shard][key])
-        for key in gauge_series[shard]:
-            view.gauges.insert(key, gauge_series[shard][key])
-        for key in histogram_series[shard]:
-            view.histograms.insert(key, histogram_series[shard][key])
-        for bare in metric_descriptions[shard]:
-            view.descriptions.insert(bare, metric_descriptions[shard][bare])
-        for bare in metric_units[shard]:
-            view.units.insert(bare, metric_units[shard][bare])
+        for key, val in counter_series[shard]:
+            view.counters.insert(key, val)
+        for key, val in gauge_series[shard]:
+            view.gauges.insert(key, val)
+        for key, val in histogram_series[shard]:
+            view.histograms.insert(key, val)
+        for bare, desc in metric_descriptions[shard]:
+            view.descriptions.insert(bare, desc)
+        for bare, unit in metric_units[shard]:
+            view.units.insert(bare, unit)
 
 # which value map holds this series key, with the same precedence the
 # single-map version had: a name registered as two kinds renders as the first
@@ -619,21 +619,21 @@ fn view_kind(view: RegistryView, key: String) -> String:
     return "histogram"
 
 fn view_bare(view: RegistryView, key: String) -> String:
-    if view.counters.contains_key(key):
-        return view.counters[key].bare
-    if view.gauges.contains_key(key):
-        return view.gauges[key].bare
-    if view.histograms.contains_key(key):
-        return view.histograms[key].bare
+    if let c = view.counters.get(key):
+        return c.bare
+    if let g = view.gauges.get(key):
+        return g.bare
+    if let h = view.histograms.get(key):
+        return h.bare
     return key
 
 fn view_pairs(view: RegistryView, key: String) -> List[String]:
-    if view.counters.contains_key(key):
-        return view.counters[key].pairs
-    if view.gauges.contains_key(key):
-        return view.gauges[key].pairs
-    if view.histograms.contains_key(key):
-        return view.histograms[key].pairs
+    if let c = view.counters.get(key):
+        return c.pairs
+    if let g = view.gauges.get(key):
+        return g.pairs
+    if let h = view.histograms.get(key):
+        return h.pairs
     return []
 
 fn view_description(view: RegistryView, bare: String) -> String:
@@ -672,8 +672,8 @@ pub fn counter(name: String) -> Counter:
     # a cached instrument needs no label list, so the empty one is only built
     # on a miss
     sync_cache()
-    if counter_cache.contains_key(normalized):
-        return counter_cache[normalized]
+    if let cached = counter_cache.get(normalized):
+        return cached
     return resolve_counter(normalized, normalized, [])
 
 # create or reopen a gauge by name.
@@ -682,8 +682,8 @@ pub fn gauge(name: String) -> Gauge:
     # a cached instrument needs no label list, so the empty one is only built
     # on a miss
     sync_cache()
-    if gauge_cache.contains_key(normalized):
-        return gauge_cache[normalized]
+    if let cached = gauge_cache.get(normalized):
+        return cached
     return resolve_gauge(normalized, normalized, [])
 
 # create or reopen a histogram by name.
@@ -692,8 +692,8 @@ pub fn histogram(name: String) -> Histogram:
     # a cached instrument needs no label list, so the empty one is only built
     # on a miss
     sync_cache()
-    if histogram_cache.contains_key(normalized):
-        return histogram_cache[normalized]
+    if let cached = histogram_cache.get(normalized):
+        return cached
     return resolve_histogram(normalized, normalized, [])
 
 impl Counter:
@@ -713,13 +713,12 @@ impl Counter:
         raw := raw_label_key(pairs)
         if raw.len() > 0:
             sync_cache()
-            if counter_raw_cache.contains_key(self.bare) and counter_raw_cache[self.bare].contains_key(raw):
-                return counter_raw_cache[self.bare][raw]
+            if let by_raw = counter_raw_cache.get(self.bare):
+                if let cached = by_raw.get(raw):
+                    return cached
         found := resolve_counter(make_series_key(self.bare, pairs), self.bare, pairs)
         if raw.len() > 0:
-            if not counter_raw_cache.contains_key(self.bare):
-                counter_raw_cache.insert(self.bare, {})
-            counter_raw_cache[self.bare].insert(raw, found)
+            counter_raw_cache.get_or_insert(self.bare, {}).insert(raw, found)
         return found
 
     # attach help text and a unit to this metric (renders as a prometheus
@@ -745,13 +744,12 @@ impl Gauge:
         raw := raw_label_key(pairs)
         if raw.len() > 0:
             sync_cache()
-            if gauge_raw_cache.contains_key(self.bare) and gauge_raw_cache[self.bare].contains_key(raw):
-                return gauge_raw_cache[self.bare][raw]
+            if let by_raw = gauge_raw_cache.get(self.bare):
+                if let cached = by_raw.get(raw):
+                    return cached
         found := resolve_gauge(make_series_key(self.bare, pairs), self.bare, pairs)
         if raw.len() > 0:
-            if not gauge_raw_cache.contains_key(self.bare):
-                gauge_raw_cache.insert(self.bare, {})
-            gauge_raw_cache[self.bare].insert(raw, found)
+            gauge_raw_cache.get_or_insert(self.bare, {}).insert(raw, found)
         return found
 
     # attach help text and a unit to this metric (see Counter.describe).

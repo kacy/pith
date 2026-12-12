@@ -118,24 +118,26 @@ MAX_OUTPUT_BYTES := 8_388_608
 # cannot drive the renderer's recursion into the stack guard.
 MAX_NESTING := 32
 
-NODE_TEXT := 0
-NODE_ESCAPED := 1
-NODE_RAW := 2
-NODE_IF := 3
-NODE_ELSE := 4
-NODE_FOR := 5
-NODE_END := 6
-NODE_MARKDOWN := 7
-NODE_URL_START := 8
-NODE_URL_END := 9
-NODE_UNQUOTED_START := 10
-NODE_UNQUOTED_END := 11
+enum NodeKind:
+    Text
+    Escaped
+    Raw
+    If
+    Else
+    For
+    End
+    Markdown
+    UrlStart
+    UrlEnd
+    UnquotedStart
+    UnquotedEnd
 
 # how a `<%= %>` value is written out
-MODE_TEXT := 0
-MODE_URL := 1
-MODE_UNQUOTED := 2
-MODE_UNQUOTED_URL := 3
+enum EscapeMode:
+    Text
+    Url
+    Unquoted
+    UnquotedUrl
 
 # ---------------------------------------------------------------
 # types
@@ -152,18 +154,18 @@ pub struct TemplateError:
 # and `close` the index of the matching `end`, both resolved at compile time so
 # rendering never rescans.
 struct Node:
-    kind: Int
-    text: String
-    path: String
-    name: String
-    negate: Bool
-    alt: Int
-    close: Int
-    offset: Int
-    # how a `<%= %>` value is escaped, from where it sits in the html (one of
-    # the MODE_ constants). for a url mode, `text` holds the literal start of
-    # the attribute value the value is appended to.
-    mode: Int
+    kind: NodeKind
+    text: String = ""
+    path: String = ""
+    name: String = ""
+    negate: Bool = false
+    alt: Int = -1
+    close: Int = -1
+    offset: Int = 0
+    # how a `<%= %>` value is escaped, from where it sits in the html.
+    # for a url mode, `text` holds the literal start of the attribute value
+    # the value is appended to.
+    mode: EscapeMode = EscapeMode.Text
 
 # a parsed template. compile once, render many times; a `Template` holds no
 # per-render state and is safe to share, with other tasks too: its nodes are
@@ -288,10 +290,10 @@ fn is_path(path: String) -> Bool:
     return segment_length > 0
 
 fn node_text(text: String, offset: Int) -> Node:
-    return Node(NODE_TEXT, text, "", "", false, -1, -1, offset, MODE_TEXT)
+    return Node(kind: NodeKind.Text, text: text, offset: offset)
 
-fn node_output(kind: Int, path: String, offset: Int) -> Node:
-    return Node(kind, "", path, "", false, -1, -1, offset, MODE_TEXT)
+fn node_output(kind: NodeKind, path: String, offset: Int) -> Node:
+    return Node(kind: kind, path: path, offset: offset)
 
 fn fail_at(message: String, offset: Int) -> Node!TemplateError:
     fail TemplateError(message, offset)
@@ -307,21 +309,21 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
         path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after '=', got '{path}'", offset)!
-        return node_output(NODE_ESCAPED, path, offset)
+        return node_output(NodeKind.Escaped, path, offset)
     if let raw_path = trimmed.strip_prefix("raw "):
         path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after 'raw', got '{path}'", offset)!
-        return node_output(NODE_RAW, path, offset)
+        return node_output(NodeKind.Raw, path, offset)
     if let raw_path = trimmed.strip_prefix("md "):
         path := raw_path.trim()
         if not is_path(path):
             return fail_at("expected a name or dotted path after 'md', got '{path}'", offset)!
-        return node_output(NODE_MARKDOWN, path, offset)
+        return node_output(NodeKind.Markdown, path, offset)
     if trimmed == "end":
-        return Node(NODE_END, "", "", "", false, -1, -1, offset, MODE_TEXT)
+        return Node(kind: NodeKind.End, offset: offset)
     if trimmed == "else":
-        return Node(NODE_ELSE, "", "", "", false, -1, -1, offset, MODE_TEXT)
+        return Node(kind: NodeKind.Else, offset: offset)
     if let raw_cond = trimmed.strip_prefix("if "):
         mut condition := raw_cond.trim()
         mut negate := false
@@ -330,7 +332,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             negate = true
         if not is_path(condition):
             return fail_at("expected a name or dotted path after 'if', got '{condition}'", offset)!
-        return Node(NODE_IF, "", condition, "", negate, -1, -1, offset, MODE_TEXT)
+        return Node(kind: NodeKind.If, path: condition, negate: negate, offset: offset)
     if let rest = trimmed.strip_prefix("for "):
         parts := rest.split(" in ")
         if parts.len() != 2:
@@ -341,7 +343,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             return fail_at("'{name}' is not a usable loop variable name", offset)!
         if not is_path(source):
             return fail_at("expected a name or dotted path to loop over, got '{source}'", offset)!
-        return Node(NODE_FOR, "", source, name, false, -1, -1, offset, MODE_TEXT)
+        return Node(kind: NodeKind.For, path: source, name: name, offset: offset)
     return fail_at("unknown tag '{trimmed}'", offset)!
 
 # ---------------------------------------------------------------
@@ -357,37 +359,35 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
 # change the state.
 
 # where the tokenizer is
-H_TEXT := 0
-H_LT := 1
-H_LT_SLASH := 2
-H_TAG_NAME := 3
-H_IN_TAG := 4
-H_ATTR_NAME := 5
-H_AFTER_ATTR := 6
-H_BEFORE_VALUE := 7
-H_DOUBLE := 8
-H_SINGLE := 9
-H_UNQUOTED := 10
-H_COMMENT := 11
-H_BOGUS := 12
-H_SCRIPT := 13
-H_RCDATA := 14
+enum HtmlKind:
+    Text
+    Lt
+    LtSlash
+    TagName
+    InTag
+    AttrName
+    AfterAttr
+    BeforeValue
+    Double
+    Single
+    Unquoted
+    Comment
+    Bogus
+    Script
+    Rcdata
 
 # the tokenizer's state. `tag` is the element being opened or closed, or the
-# element whose raw text this is in H_SCRIPT and H_RCDATA. `attr` is the
-# attribute being read. `prefix` is the literal text of the attribute value so
-# far. `known` turns false once a value is interpolated into it, since the
-# literal text alone then no longer says how the url starts.
+# element whose raw text this is in HtmlKind.Script and HtmlKind.Rcdata.
+# `attr` is the attribute being read. `prefix` is the literal text of the
+# attribute value so far. `known` turns false once a value is interpolated into
+# it, since the literal text alone then no longer says how the url starts.
 struct HtmlState:
-    kind: Int
-    tag: String
-    attr: String
-    closing: Bool
-    prefix: String
-    known: Bool
-
-fn html_state(kind: Int, tag: String, attr: String, closing: Bool) -> HtmlState:
-    return HtmlState(kind, tag, attr, closing, "", true)
+    kind: HtmlKind
+    tag: String = ""
+    attr: String = ""
+    closing: Bool = false
+    prefix: String = ""
+    known: Bool = true
 
 fn is_space(byte: Int) -> Bool:
     return byte == 32 or byte == 9 or byte == 10 or byte == 12 or byte == 13
@@ -397,11 +397,9 @@ fn is_letter(byte: Int) -> Bool:
 
 # an attribute whose value a browser follows as a url.
 fn is_url_attr(name: String) -> Bool:
-    if name == "href" or name == "src" or name == "action" or name == "formaction":
-        return true
-    if name == "xlink:href" or name == "poster" or name == "cite" or name == "background":
-        return true
-    return name == "data" or name == "codebase" or name == "longdesc" or name == "manifest" or name == "icon"
+    return match name:
+        "href" | "src" | "action" | "formaction" | "xlink:href" | "poster" | "cite" | "background" | "data" | "codebase" | "longdesc" | "manifest" | "icon" => true
+        _ => false
 
 # an attribute whose value is code or markup rather than text: an event
 # handler, inline css, or an iframe's srcdoc. escaping does not make a value
@@ -415,14 +413,11 @@ fn is_code_attr(name: String) -> Bool:
 # the element.
 fn after_tag(tag: String, closing: Bool) -> HtmlState:
     if closing:
-        return html_state(H_TEXT, "", "", false)
-    if tag == "script" or tag == "style":
-        return html_state(H_SCRIPT, tag, "", false)
-    if tag == "textarea" or tag == "title" or tag == "xmp" or tag == "iframe":
-        return html_state(H_RCDATA, tag, "", false)
-    if tag == "noembed" or tag == "noframes" or tag == "noscript":
-        return html_state(H_RCDATA, tag, "", false)
-    return html_state(H_TEXT, "", "", false)
+        return HtmlState(kind: HtmlKind.Text)
+    return match tag:
+        "script" | "style" => HtmlState(kind: HtmlKind.Script, tag: tag)
+        "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => HtmlState(kind: HtmlKind.Rcdata, tag: tag)
+        _ => HtmlState(kind: HtmlKind.Text)
 
 # true when `text` at `start` matches lowercase ascii string `lower` ignoring ascii case,
 # without slicing `text` (safe even when `start + lower.len()` falls inside multi-byte utf-8).
@@ -459,8 +454,8 @@ fn closes_raw(text: String, at: Int, tag: String) -> Bool:
     next := ord(text[end])
     return is_space(next) or next == 47 or next == 62
 
-fn is_url_value_state(kind: Int, attr: String) -> Bool:
-    return (kind == H_DOUBLE or kind == H_SINGLE or kind == H_UNQUOTED) and is_url_attr(attr)
+fn is_url_value_state(kind: HtmlKind, attr: String) -> Bool:
+    return (kind == HtmlKind.Double or kind == HtmlKind.Single or kind == HtmlKind.Unquoted) and is_url_attr(attr)
 
 # emit literal `text` into `nodes`, splitting at url attribute value boundaries so
 # the renderer can validate every assembled url attribute value as a whole, and
@@ -481,126 +476,127 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
     mut i := 0
     while i < text.len():
         byte := ord(text[i])
-        if kind == H_TEXT:
-            if byte == 60:
-                kind = H_LT
-        elif kind == H_LT:
-            if is_letter(byte):
-                kind = H_TAG_NAME
-                tag = ascii_name_char(byte)
-                closing = false
-            elif byte == 47:
-                kind = H_LT_SLASH
-            elif byte == 33:
-                kind = H_BOGUS
-                if i + 2 < text.len() and ord(text[i + 1]) == 45 and ord(text[i + 2]) == 45:
-                    kind = H_COMMENT
-                    i = i + 2
-            elif byte == 63:
-                kind = H_BOGUS
-            elif byte != 60:
-                kind = H_TEXT
-        elif kind == H_LT_SLASH:
-            if is_letter(byte):
-                kind = H_TAG_NAME
-                tag = ascii_name_char(byte)
-                closing = true
-            elif byte == 62:
-                kind = H_TEXT
-            else:
-                kind = H_BOGUS
-        elif kind == H_TAG_NAME:
-            if is_space(byte) or byte == 47:
-                kind = H_IN_TAG
-            elif byte == 62:
-                ended = true
-            else:
-                tag = tag + ascii_name_char(byte)
-        elif kind == H_IN_TAG or kind == H_AFTER_ATTR:
-            if byte == 62:
-                ended = true
-            elif byte == 47:
-                kind = H_IN_TAG
-            elif byte == 61 and kind == H_AFTER_ATTR:
-                kind = H_BEFORE_VALUE
-            elif not is_space(byte):
-                kind = H_ATTR_NAME
-                attr = ascii_name_char(byte)
-        elif kind == H_ATTR_NAME:
-            if is_space(byte):
-                kind = H_AFTER_ATTR
-            elif byte == 47:
-                kind = H_IN_TAG
-            elif byte == 61:
-                kind = H_BEFORE_VALUE
-            elif byte == 62:
-                ended = true
-            else:
-                attr = attr + ascii_name_char(byte)
-        elif kind == H_BEFORE_VALUE:
-            if byte == 34 or byte == 39:
-                kind = H_DOUBLE
-                if byte == 39:
-                    kind = H_SINGLE
-                prefix = ""
-                known = true
-                value_from = i + 1
-                if is_url_attr(attr):
-                    if i + 1 > seg_start:
-                        nodes.push(node_text(text.substring(seg_start, i + 1), offset + seg_start))
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, offset + i + 1, MODE_URL))
-                    seg_start = i + 1
-            elif byte == 62:
-                ended = true
-            elif not is_space(byte):
-                kind = H_UNQUOTED
-                prefix = ""
-                known = true
-                value_from = i
-                if i > seg_start:
-                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, offset + i, MODE_UNQUOTED))
-                if is_url_attr(attr):
-                    nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, offset + i, MODE_UNQUOTED_URL))
-                seg_start = i
-        elif kind == H_DOUBLE or kind == H_SINGLE:
-            if (byte == 34 and kind == H_DOUBLE) or (byte == 39 and kind == H_SINGLE):
-                if is_url_attr(attr):
+        match kind:
+            HtmlKind.Text =>
+                if byte == 60:
+                    kind = HtmlKind.Lt
+            HtmlKind.Lt =>
+                if is_letter(byte):
+                    kind = HtmlKind.TagName
+                    tag = ascii_name_char(byte)
+                    closing = false
+                elif byte == 47:
+                    kind = HtmlKind.LtSlash
+                elif byte == 33:
+                    kind = HtmlKind.Bogus
+                    if i + 2 < text.len() and ord(text[i + 1]) == 45 and ord(text[i + 2]) == 45:
+                        kind = HtmlKind.Comment
+                        i = i + 2
+                elif byte == 63:
+                    kind = HtmlKind.Bogus
+                elif byte != 60:
+                    kind = HtmlKind.Text
+            HtmlKind.LtSlash =>
+                if is_letter(byte):
+                    kind = HtmlKind.TagName
+                    tag = ascii_name_char(byte)
+                    closing = true
+                elif byte == 62:
+                    kind = HtmlKind.Text
+                else:
+                    kind = HtmlKind.Bogus
+            HtmlKind.TagName =>
+                if is_space(byte) or byte == 47:
+                    kind = HtmlKind.InTag
+                elif byte == 62:
+                    ended = true
+                else:
+                    tag = tag + ascii_name_char(byte)
+            HtmlKind.InTag | HtmlKind.AfterAttr =>
+                if byte == 62:
+                    ended = true
+                elif byte == 47:
+                    kind = HtmlKind.InTag
+                elif byte == 61 and kind == HtmlKind.AfterAttr:
+                    kind = HtmlKind.BeforeValue
+                elif not is_space(byte):
+                    kind = HtmlKind.AttrName
+                    attr = ascii_name_char(byte)
+            HtmlKind.AttrName =>
+                if is_space(byte):
+                    kind = HtmlKind.AfterAttr
+                elif byte == 47:
+                    kind = HtmlKind.InTag
+                elif byte == 61:
+                    kind = HtmlKind.BeforeValue
+                elif byte == 62:
+                    ended = true
+                else:
+                    attr = attr + ascii_name_char(byte)
+            HtmlKind.BeforeValue =>
+                if byte == 34 or byte == 39:
+                    kind = HtmlKind.Double
+                    if byte == 39:
+                        kind = HtmlKind.Single
+                    prefix = ""
+                    known = true
+                    value_from = i + 1
+                    if is_url_attr(attr):
+                        if i + 1 > seg_start:
+                            nodes.push(node_text(text.substring(seg_start, i + 1), offset + seg_start))
+                        nodes.push(Node(kind: NodeKind.UrlStart, offset: offset + i + 1, mode: EscapeMode.Url))
+                        seg_start = i + 1
+                elif byte == 62:
+                    ended = true
+                elif not is_space(byte):
+                    kind = HtmlKind.Unquoted
+                    prefix = ""
+                    known = true
+                    value_from = i
                     if i > seg_start:
                         nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
+                    nodes.push(Node(kind: NodeKind.UnquotedStart, offset: offset + i, mode: EscapeMode.Unquoted))
+                    if is_url_attr(attr):
+                        nodes.push(Node(kind: NodeKind.UrlStart, offset: offset + i, mode: EscapeMode.UnquotedUrl))
                     seg_start = i
-                kind = H_IN_TAG
-                prefix = ""
-        elif kind == H_UNQUOTED:
-            if is_space(byte):
-                if i > seg_start:
-                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                if is_url_attr(attr):
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                seg_start = i
-                kind = H_IN_TAG
-                prefix = ""
-            elif byte == 62:
-                if i > seg_start:
-                    nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
-                if is_url_attr(attr):
-                    nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, offset + i, MODE_TEXT))
-                seg_start = i
-                ended = true
-        elif kind == H_COMMENT:
-            if byte == 62 and i >= 2 and ord(text[i - 2]) == 45 and ord(text[i - 1]) == 45:
-                kind = H_TEXT
-        elif kind == H_BOGUS:
-            if byte == 62:
-                kind = H_TEXT
-        elif kind == H_SCRIPT or kind == H_RCDATA:
-            if byte == 60 and closes_raw(text, i, tag):
-                kind = H_TAG_NAME
-                closing = true
-                i = i + 1 + tag.len()
+            HtmlKind.Double | HtmlKind.Single =>
+                if (byte == 34 and kind == HtmlKind.Double) or (byte == 39 and kind == HtmlKind.Single):
+                    if is_url_attr(attr):
+                        if i > seg_start:
+                            nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
+                        nodes.push(Node(kind: NodeKind.UrlEnd, offset: offset + i))
+                        seg_start = i
+                    kind = HtmlKind.InTag
+                    prefix = ""
+            HtmlKind.Unquoted =>
+                if is_space(byte):
+                    if i > seg_start:
+                        nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
+                    if is_url_attr(attr):
+                        nodes.push(Node(kind: NodeKind.UrlEnd, offset: offset + i))
+                    nodes.push(Node(kind: NodeKind.UnquotedEnd, offset: offset + i))
+                    seg_start = i
+                    kind = HtmlKind.InTag
+                    prefix = ""
+                elif byte == 62:
+                    if i > seg_start:
+                        nodes.push(node_text(text.substring(seg_start, i), offset + seg_start))
+                    if is_url_attr(attr):
+                        nodes.push(Node(kind: NodeKind.UrlEnd, offset: offset + i))
+                    nodes.push(Node(kind: NodeKind.UnquotedEnd, offset: offset + i))
+                    seg_start = i
+                    ended = true
+            HtmlKind.Comment =>
+                if byte == 62 and i >= 2 and ord(text[i - 2]) == 45 and ord(text[i - 1]) == 45:
+                    kind = HtmlKind.Text
+            HtmlKind.Bogus =>
+                if byte == 62:
+                    kind = HtmlKind.Text
+            HtmlKind.Script | HtmlKind.Rcdata =>
+                if byte == 60 and closes_raw(text, i, tag):
+                    kind = HtmlKind.TagName
+                    closing = true
+                    i = i + 1 + tag.len()
         if ended:
             next := after_tag(tag, closing)
             kind = next.kind
@@ -613,7 +609,7 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
         i += 1
     if seg_start < text.len():
         nodes.push(node_text(text.substring(seg_start, text.len()), offset + seg_start))
-    if kind == H_DOUBLE or kind == H_SINGLE or kind == H_UNQUOTED:
+    if kind == HtmlKind.Double or kind == HtmlKind.Single or kind == HtmlKind.Unquoted:
         prefix = prefix + text.substring(value_from, text.len())
     return HtmlState(kind, tag, attr, closing, prefix, known)
 
@@ -621,41 +617,40 @@ fn emit_text_and_advance(nodes: List[Node], start: HtmlState, text: String, offs
 # and its literal text no longer says how it starts.
 fn after_value(st: HtmlState) -> HtmlState:
     mut kind := st.kind
-    if kind == H_BEFORE_VALUE:
-        kind = H_UNQUOTED
+    if kind == HtmlKind.BeforeValue:
+        kind = HtmlKind.Unquoted
     return HtmlState(kind, st.tag, st.attr, st.closing, "", false)
 
 # how a `<%= %>` at `st` is escaped, or a failure for a place where escaping
 # cannot make a value safe.
-fn escape_mode(st: HtmlState, offset: Int) -> Int!TemplateError:
-    kind := st.kind
-    if kind == H_TEXT or kind == H_RCDATA or kind == H_COMMENT or kind == H_BOGUS:
-        return MODE_TEXT
-    if kind == H_SCRIPT:
-        fail TemplateError("'<%=' cannot make a value safe inside <{st.tag}>; pass it as json in a data attribute or a <script type=\"application/json\"> block", offset)
-    quoted := kind == H_DOUBLE or kind == H_SINGLE
-    if quoted or kind == H_UNQUOTED or kind == H_BEFORE_VALUE:
-        if is_code_attr(st.attr):
-            fail TemplateError("'<%=' cannot make a value safe in the '{st.attr}' attribute; put it in a data attribute or choose a class instead", offset)
-        if is_url_attr(st.attr):
-            if quoted:
-                return MODE_URL
-            return MODE_UNQUOTED_URL
-        if quoted:
-            return MODE_TEXT
-        return MODE_UNQUOTED
-    fail TemplateError("a value cannot be part of a tag or attribute name; use '<% if %>' to choose between fixed ones", offset)
+fn escape_mode(st: HtmlState, offset: Int) -> EscapeMode!TemplateError:
+    match st.kind:
+        HtmlKind.Text | HtmlKind.Rcdata | HtmlKind.Comment | HtmlKind.Bogus =>
+            return EscapeMode.Text
+        HtmlKind.Script =>
+            fail TemplateError("'<%=' cannot make a value safe inside <{st.tag}>; pass it as json in a data attribute or a <script type=\"application/json\"> block", offset)
+        HtmlKind.Double | HtmlKind.Single =>
+            if is_code_attr(st.attr):
+                fail TemplateError("'<%=' cannot make a value safe in the '{st.attr}' attribute; put it in a data attribute or choose a class instead", offset)
+            if is_url_attr(st.attr):
+                return EscapeMode.Url
+            return EscapeMode.Text
+        HtmlKind.Unquoted | HtmlKind.BeforeValue =>
+            if is_code_attr(st.attr):
+                fail TemplateError("'<%=' cannot make a value safe in the '{st.attr}' attribute; put it in a data attribute or choose a class instead", offset)
+            if is_url_attr(st.attr):
+                return EscapeMode.UnquotedUrl
+            return EscapeMode.Unquoted
+        _ =>
+            fail TemplateError("a value cannot be part of a tag or attribute name; use '<% if %>' to choose between fixed ones", offset)
 
 # where a `<%md %>` at `st` would land, for the error that refuses it.
 fn markdown_place(st: HtmlState) -> String:
-    kind := st.kind
-    if kind == H_SCRIPT or kind == H_RCDATA:
-        return "inside <{st.tag}>"
-    if kind == H_COMMENT or kind == H_BOGUS:
-        return "inside a comment or declaration"
-    if kind == H_DOUBLE or kind == H_SINGLE or kind == H_UNQUOTED or kind == H_BEFORE_VALUE:
-        return "in an attribute value"
-    return "inside a tag"
+    return match st.kind:
+        HtmlKind.Script | HtmlKind.Rcdata => "inside <{st.tag}>"
+        HtmlKind.Comment | HtmlKind.Bogus => "inside a comment or declaration"
+        HtmlKind.Double | HtmlKind.Single | HtmlKind.Unquoted | HtmlKind.BeforeValue => "in an attribute value"
+        _ => "inside a tag"
 
 # one state for the two that the paths through a block leave the html in, or
 # a failure when they differ in a way that leaves a later value unsure of
@@ -666,10 +661,10 @@ fn merge_states(a: HtmlState, b: HtmlState, offset: Int) -> HtmlState!TemplateEr
         if a.known and b.known and a.prefix == b.prefix:
             return a
         return HtmlState(a.kind, a.tag, a.attr, a.closing, "", false)
-    tag_a := a.kind == H_IN_TAG or a.kind == H_ATTR_NAME or a.kind == H_AFTER_ATTR
-    tag_b := b.kind == H_IN_TAG or b.kind == H_ATTR_NAME or b.kind == H_AFTER_ATTR
+    tag_a := a.kind == HtmlKind.InTag or a.kind == HtmlKind.AttrName or a.kind == HtmlKind.AfterAttr
+    tag_b := b.kind == HtmlKind.InTag or b.kind == HtmlKind.AttrName or b.kind == HtmlKind.AfterAttr
     if tag_a and tag_b and a.tag == b.tag and a.closing == b.closing:
-        return html_state(H_IN_TAG, a.tag, "", a.closing)
+        return HtmlState(kind: HtmlKind.InTag, tag: a.tag, closing: a.closing)
     fail TemplateError("the paths through this block leave the html in different places, so a value after it has no single context to be escaped for", offset)
 
 # a value for an unquoted attribute. every ascii byte other than a letter, a
@@ -789,16 +784,16 @@ fn decode_html_entities_for_url(input: String) -> String:
     return parts.join("")
 
 # a `<%= %>` value, escaped for where it sits. url attributes are checked as a
-# whole when their attribute closes (NODE_URL_END), so MODE_URL and
-# MODE_UNQUOTED_URL only escape for their quoting here.
-fn escape_for(mode: Int, value: String) -> String:
-    if mode == MODE_UNQUOTED or mode == MODE_UNQUOTED_URL:
-        return escape_unquoted(value)
-    return html.escape(value)
+# whole when their attribute closes (NodeKind.UrlEnd), so EscapeMode.Url and
+# EscapeMode.UnquotedUrl only escape for their quoting here.
+fn escape_for(mode: EscapeMode, value: String) -> String:
+    return match mode:
+        EscapeMode.Unquoted | EscapeMode.UnquotedUrl => escape_unquoted(value)
+        EscapeMode.Text | EscapeMode.Url => html.escape(value)
 
 # Compiles template source into a `Template`.
 #
-# every tag is checked here — an unknown tag, an unbalanced `end`, an
+# every tag is checked here: an unknown tag, an unbalanced `end`, an
 # expression that is not a plain dotted path, or nesting deeper than 32 all
 # fail at compile time rather than rendering as something surprising. compile
 # your templates at startup and a malformed one takes the process down before
@@ -812,7 +807,7 @@ pub fn compile(source: String) -> Template!TemplateError:
     # ended once an `else` is seen
     mut entry_states: List[HtmlState] := []
     mut then_states: List[HtmlState] := []
-    mut state := html_state(H_TEXT, "", "", false)
+    mut state := HtmlState(kind: HtmlKind.Text)
     mut position := 0
     while position < source.len():
         open := find_pair(source, position, 60, 37)
@@ -828,72 +823,73 @@ pub fn compile(source: String) -> Template!TemplateError:
             if close < 0:
                 fail TemplateError("unclosed '<%' tag", open)
             node := parse_tag(source.substring(open + 2, close), open)!
-            if node.kind == NODE_END:
-                if open_blocks.len() == 0:
-                    fail TemplateError("'end' with no open 'if' or 'for'", open)
-                last := open_blocks.len() - 1
-                opener := open_blocks[last]
-                # a loop body can run again or not at all, so it must end
-                # where it began; an `if` must end where its other path does
-                mut other := entry_states[last]
-                if nodes[opener].alt >= 0:
-                    other = then_states[last]
-                state = merge_states(state, other, open)!
-                open_blocks = open_blocks.slice(0, last)
-                entry_states = entry_states.slice(0, last)
-                then_states = then_states.slice(0, last)
-                nodes.push(node)
-                nodes = close_block(nodes, opener, nodes.len() - 1)
-            elif node.kind == NODE_ELSE:
-                if open_blocks.len() == 0:
-                    fail TemplateError("'else' with no open 'if'", open)
-                last := open_blocks.len() - 1
-                opener := open_blocks[last]
-                if nodes[opener].kind != NODE_IF:
-                    fail TemplateError("'else' is only allowed inside an 'if'", open)
-                if nodes[opener].alt >= 0:
-                    fail TemplateError("an 'if' may have only one 'else'", open)
-                then_states[last] = state
-                state = entry_states[last]
-                nodes.push(node)
-                nodes = set_alt(nodes, opener, nodes.len() - 1)
-            elif node.kind == NODE_IF or node.kind == NODE_FOR:
-                if open_blocks.len() >= MAX_NESTING:
-                    fail TemplateError("blocks nested deeper than {MAX_NESTING}", open)
-                nodes.push(node)
-                open_blocks.push(nodes.len() - 1)
-                entry_states.push(state)
-                then_states.push(state)
-            elif node.kind == NODE_ESCAPED:
-                mode := escape_mode(state, open)!
-                if state.kind == H_BEFORE_VALUE:
-                    nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED))
-                    if is_url_attr(state.attr):
-                        nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
-                nodes.push(Node(NODE_ESCAPED, "", node.path, "", false, -1, -1, open, mode))
-                state = after_value(state)
-            elif node.kind == NODE_RAW:
-                if state.kind == H_BEFORE_VALUE:
-                    nodes.push(Node(NODE_UNQUOTED_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED))
-                    if is_url_attr(state.attr):
-                        nodes.push(Node(NODE_URL_START, "", "", "", false, -1, -1, open, MODE_UNQUOTED_URL))
-                nodes.push(node)
-                state = after_value(state)
-            elif node.kind == NODE_MARKDOWN:
-                # the html it writes is whole elements, so the page is back in
-                # element text afterwards and the state does not move.
-                if state.kind != H_TEXT:
-                    fail TemplateError("'<%md' writes block html, so it can only sit in element text, not {markdown_place(state)}", open)
-                nodes.push(node)
-            else:
-                nodes.push(node)
+            match node.kind:
+                NodeKind.End =>
+                    if open_blocks.len() == 0:
+                        fail TemplateError("'end' with no open 'if' or 'for'", open)
+                    last := open_blocks.len() - 1
+                    opener := open_blocks[last]
+                    # a loop body can run again or not at all, so it must end
+                    # where it began; an `if` must end where its other path does
+                    mut other := entry_states[last]
+                    if nodes[opener].alt >= 0:
+                        other = then_states[last]
+                    state = merge_states(state, other, open)!
+                    open_blocks.pop()
+                    entry_states.pop()
+                    then_states.pop()
+                    nodes.push(node)
+                    nodes = close_block(nodes, opener, nodes.len() - 1)
+                NodeKind.Else =>
+                    if open_blocks.len() == 0:
+                        fail TemplateError("'else' with no open 'if'", open)
+                    last := open_blocks.len() - 1
+                    opener := open_blocks[last]
+                    if nodes[opener].kind != NodeKind.If:
+                        fail TemplateError("'else' is only allowed inside an 'if'", open)
+                    if nodes[opener].alt >= 0:
+                        fail TemplateError("an 'if' may have only one 'else'", open)
+                    then_states[last] = state
+                    state = entry_states[last]
+                    nodes.push(node)
+                    nodes = set_alt(nodes, opener, nodes.len() - 1)
+                NodeKind.If | NodeKind.For =>
+                    if open_blocks.len() >= MAX_NESTING:
+                        fail TemplateError("blocks nested deeper than {MAX_NESTING}", open)
+                    nodes.push(node)
+                    open_blocks.push(nodes.len() - 1)
+                    entry_states.push(state)
+                    then_states.push(state)
+                NodeKind.Escaped =>
+                    mode := escape_mode(state, open)!
+                    if state.kind == HtmlKind.BeforeValue:
+                        nodes.push(Node(kind: NodeKind.UnquotedStart, offset: open, mode: EscapeMode.Unquoted))
+                        if is_url_attr(state.attr):
+                            nodes.push(Node(kind: NodeKind.UrlStart, offset: open, mode: EscapeMode.UnquotedUrl))
+                    nodes.push(Node(kind: NodeKind.Escaped, path: node.path, offset: open, mode: mode))
+                    state = after_value(state)
+                NodeKind.Raw =>
+                    if state.kind == HtmlKind.BeforeValue:
+                        nodes.push(Node(kind: NodeKind.UnquotedStart, offset: open, mode: EscapeMode.Unquoted))
+                        if is_url_attr(state.attr):
+                            nodes.push(Node(kind: NodeKind.UrlStart, offset: open, mode: EscapeMode.UnquotedUrl))
+                    nodes.push(node)
+                    state = after_value(state)
+                NodeKind.Markdown =>
+                    # the html it writes is whole elements, so the page is back in
+                    # element text afterwards and the state does not move.
+                    if state.kind != HtmlKind.Text:
+                        fail TemplateError("'<%md' writes block html, so it can only sit in element text, not {markdown_place(state)}", open)
+                    nodes.push(node)
+                _ =>
+                    nodes.push(node)
             position = close + 2
     if open_blocks.len() > 0:
         fail TemplateError("missing 'end'", nodes[open_blocks[open_blocks.len() - 1]].offset)
     if is_url_value_state(state.kind, state.attr):
-        nodes.push(Node(NODE_URL_END, "", "", "", false, -1, -1, source.len(), MODE_TEXT))
-    if state.kind == H_UNQUOTED:
-        nodes.push(Node(NODE_UNQUOTED_END, "", "", "", false, -1, -1, source.len(), MODE_TEXT))
+        nodes.push(Node(kind: NodeKind.UrlEnd, offset: source.len()))
+    if state.kind == HtmlKind.Unquoted:
+        nodes.push(Node(kind: NodeKind.UnquotedEnd, offset: source.len()))
     return Template(nodes)
 
 impl Template:
@@ -1005,34 +1001,24 @@ fn resolve(root: Int, names: List[String], values: List[Int], path: String) -> I
 # the text a node renders to, before escaping. containers render empty: a page
 # that prints `[object Object]` is a bug that should look like a hole instead.
 fn stringify(handle: Int) -> String:
-    kind := json.type_of(handle)
-    if kind == "string":
-        return json.get_string(handle)
-    if kind == "int":
-        return json.get_int(handle).to_string()
-    if kind == "float":
-        return json.get_float(handle).to_string()
-    if kind == "bool":
-        return json.get_bool(handle).to_string()
-    return ""
+    return match json.type_of(handle):
+        "string" => json.get_string(handle)
+        "int" => json.get_int(handle).to_string()
+        "float" => json.get_float(handle).to_string()
+        "bool" => json.get_bool(handle).to_string()
+        _ => ""
 
 # whether `if` takes its branch. empty is false in every shape it comes in:
 # missing, null, false, 0, "", and the empty list.
 fn truthy(handle: Int) -> Bool:
-    kind := json.type_of(handle)
-    if kind == "bool":
-        return json.get_bool(handle)
-    if kind == "int":
-        return json.get_int(handle) != 0
-    if kind == "float":
-        return json.get_float(handle) != 0.0
-    if kind == "string":
-        return json.get_string(handle) != ""
-    if kind == "array":
-        return json.array_len(handle) > 0
-    if kind == "object":
-        return true
-    return false
+    return match json.type_of(handle):
+        "bool" => json.get_bool(handle)
+        "int" => json.get_int(handle) != 0
+        "float" => json.get_float(handle) != 0.0
+        "string" => json.get_string(handle) != ""
+        "array" => json.array_len(handle) > 0
+        "object" => true
+        _ => false
 
 # a copy of the loop-variable scope with one more binding on top. copying keeps
 # the scope stack immutable across the recursive call, so an early return can
@@ -1052,15 +1038,15 @@ fn extend_values(values: List[Int], value: Int) -> List[Int]:
     return out
 
 struct RenderOut:
-    mut total: Int
-    mut parts: List[String]
-    mut url_active: Bool
-    mut url_unquoted: Bool
-    mut url_has_escaped: Bool
-    mut url_rendered: List[String]
-    mut url_raw: List[String]
-    mut unquoted_active: Bool
-    mut unquoted_nonempty: Bool
+    mut total: Int = 0
+    mut parts: List[String] = []
+    mut url_active: Bool = false
+    mut url_unquoted: Bool = false
+    mut url_has_escaped: Bool = false
+    mut url_rendered: List[String] = []
+    mut url_raw: List[String] = []
+    mut unquoted_active: Bool = false
+    mut unquoted_nonempty: Bool = false
 
 fn add_rendered_bytes(out: RenderOut, piece_len: Int, offset: Int) -> Bool!TemplateError:
     out.total = out.total + piece_len
@@ -1119,93 +1105,94 @@ fn flush_unquoted_attr(out: RenderOut, offset: Int) -> Bool!TemplateError:
 fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[String], values: List[Int], out: RenderOut) -> Bool!TemplateError:
     # collect rendered pieces in `out.parts` and join once at the end so nested
     # `<% if %>` and `<% for %>` blocks stay linear and enforce MAX_OUTPUT_BYTES
-    # on every step. inside a url attribute (NODE_URL_START..NODE_URL_END), pieces
-    # are buffered in `out.url_rendered`/`out.url_raw` and validated as a whole
-    # against `html.safe_url` when the attribute closes.
+    # on every step. inside a url attribute (NodeKind.UrlStart..NodeKind.UrlEnd),
+    # pieces are buffered in `out.url_rendered`/`out.url_raw` and validated as a
+    # whole against `html.safe_url` when the attribute closes.
     mut index := start
     while index < stop:
         node := t.nodes[index]
-        if node.kind == NODE_UNQUOTED_START:
-            out.unquoted_active = true
-            out.unquoted_nonempty = false
-            index += 1
-        elif node.kind == NODE_UNQUOTED_END:
-            flush_unquoted_attr(out, node.offset)!
-            index += 1
-        elif node.kind == NODE_URL_START:
-            out.url_active = true
-            out.url_unquoted = node.mode == MODE_UNQUOTED_URL
-            out.url_has_escaped = false
-            out.url_rendered = []
-            out.url_raw = []
-            index += 1
-        elif node.kind == NODE_URL_END:
-            flush_url_attr(out)
-            index += 1
-        elif node.kind == NODE_TEXT:
-            add_rendered_bytes(out, node.text.len(), node.offset)!
-            if out.url_active:
-                out.url_rendered.push(node.text)
-                out.url_raw.push(decode_html_entities_for_url(node.text))
-            else:
-                if out.unquoted_active and node.text.len() > 0:
-                    out.unquoted_nonempty = true
-                out.parts.push(node.text)
-            index += 1
-        elif node.kind == NODE_ESCAPED:
-            raw_val := stringify(resolve(root, names, values, node.path))
-            piece := escape_for(node.mode, raw_val)
-            add_rendered_bytes(out, piece.len(), node.offset)!
-            if out.url_active:
-                out.url_has_escaped = true
-                out.url_rendered.push(piece)
-                out.url_raw.push(raw_val)
-            else:
-                if out.unquoted_active and piece.len() > 0:
-                    out.unquoted_nonempty = true
+        match node.kind:
+            NodeKind.UnquotedStart =>
+                out.unquoted_active = true
+                out.unquoted_nonempty = false
+                index += 1
+            NodeKind.UnquotedEnd =>
+                flush_unquoted_attr(out, node.offset)!
+                index += 1
+            NodeKind.UrlStart =>
+                out.url_active = true
+                out.url_unquoted = node.mode == EscapeMode.UnquotedUrl
+                out.url_has_escaped = false
+                out.url_rendered = []
+                out.url_raw = []
+                index += 1
+            NodeKind.UrlEnd =>
+                flush_url_attr(out)
+                index += 1
+            NodeKind.Text =>
+                add_rendered_bytes(out, node.text.len(), node.offset)!
+                if out.url_active:
+                    out.url_rendered.push(node.text)
+                    out.url_raw.push(decode_html_entities_for_url(node.text))
+                else:
+                    if out.unquoted_active and node.text.len() > 0:
+                        out.unquoted_nonempty = true
+                    out.parts.push(node.text)
+                index += 1
+            NodeKind.Escaped =>
+                raw_val := stringify(resolve(root, names, values, node.path))
+                piece := escape_for(node.mode, raw_val)
+                add_rendered_bytes(out, piece.len(), node.offset)!
+                if out.url_active:
+                    out.url_has_escaped = true
+                    out.url_rendered.push(piece)
+                    out.url_raw.push(raw_val)
+                else:
+                    if out.unquoted_active and piece.len() > 0:
+                        out.unquoted_nonempty = true
+                    out.parts.push(piece)
+                index += 1
+            NodeKind.Raw =>
+                piece := stringify(resolve(root, names, values, node.path))
+                add_rendered_bytes(out, piece.len(), node.offset)!
+                if out.url_active:
+                    out.url_rendered.push(piece)
+                    out.url_raw.push(decode_html_entities_for_url(piece))
+                else:
+                    if out.unquoted_active and piece.len() > 0:
+                        out.unquoted_nonempty = true
+                    out.parts.push(piece)
+                index += 1
+            NodeKind.Markdown =>
+                source := stringify(resolve(root, names, values, node.path))
+                # a source longer than the whole output cap fails before it is
+                # parsed rather than after.
+                if source.len() > MAX_OUTPUT_BYTES:
+                    fail TemplateError("markdown at '{node.path}' is larger than {MAX_OUTPUT_BYTES} bytes", node.offset)
+                piece := markdown.render(source, t.markdown_opts)
+                add_rendered_bytes(out, piece.len(), node.offset)!
                 out.parts.push(piece)
-            index += 1
-        elif node.kind == NODE_RAW:
-            piece := stringify(resolve(root, names, values, node.path))
-            add_rendered_bytes(out, piece.len(), node.offset)!
-            if out.url_active:
-                out.url_rendered.push(piece)
-                out.url_raw.push(decode_html_entities_for_url(piece))
-            else:
-                if out.unquoted_active and piece.len() > 0:
-                    out.unquoted_nonempty = true
-                out.parts.push(piece)
-            index += 1
-        elif node.kind == NODE_MARKDOWN:
-            source := stringify(resolve(root, names, values, node.path))
-            # a source longer than the whole output cap fails before it is
-            # parsed rather than after.
-            if source.len() > MAX_OUTPUT_BYTES:
-                fail TemplateError("markdown at '{node.path}' is larger than {MAX_OUTPUT_BYTES} bytes", node.offset)
-            piece := markdown.render(source, t.markdown_opts)
-            add_rendered_bytes(out, piece.len(), node.offset)!
-            out.parts.push(piece)
-            index += 1
-        elif node.kind == NODE_IF:
-            mut taken := truthy(resolve(root, names, values, node.path))
-            if node.negate:
-                taken = not taken
-            if taken:
-                body_end := if node.alt >= 0: node.alt else: node.close
-                render_range(t, index + 1, body_end, root, names, values, out)!
-            elif node.alt >= 0:
-                render_range(t, node.alt + 1, node.close, root, names, values, out)!
-            index = node.close + 1
-        elif node.kind == NODE_FOR:
-            items := resolve(root, names, values, node.path)
-            count := json.array_len(items)
-            for item_index in 0..count:
-                inner_names := extend_names(names, node.name)
-                inner_values := extend_values(values, json.array_get(items, item_index))
-                render_range(t, index + 1, node.close, root, inner_names, inner_values, out)!
-            index = node.close + 1
-        else:
-            index += 1
+                index += 1
+            NodeKind.If =>
+                mut taken := truthy(resolve(root, names, values, node.path))
+                if node.negate:
+                    taken = not taken
+                if taken:
+                    body_end := if node.alt >= 0: node.alt else: node.close
+                    render_range(t, index + 1, body_end, root, names, values, out)!
+                elif node.alt >= 0:
+                    render_range(t, node.alt + 1, node.close, root, names, values, out)!
+                index = node.close + 1
+            NodeKind.For =>
+                items := resolve(root, names, values, node.path)
+                count := json.array_len(items)
+                for item_index in 0..count:
+                    inner_names := extend_names(names, node.name)
+                    inner_values := extend_values(values, json.array_get(items, item_index))
+                    render_range(t, index + 1, node.close, root, inner_names, inner_values, out)!
+                index = node.close + 1
+            NodeKind.Else | NodeKind.End =>
+                index += 1
     return true
 
 # Renders `t` with `data`, escaping every `<%= %>` value.
@@ -1217,7 +1204,7 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
 pub fn render(t: Template, data: Ctx) -> String!TemplateError:
     mut names: List[String] := []
     mut values: List[Int] := []
-    out := RenderOut(0, [], false, false, false, [], [], false, false)
+    out := RenderOut()
     render_range(t, 0, t.nodes.len(), data.node, names, values, out)!
     flush_url_attr(out)
     flush_unquoted_attr(out, 0)!

@@ -1373,15 +1373,12 @@ fn handle_goaway(client: Client, ga: frames.GoawayFrame) -> Bool!:
         mut survivors: List[Int] := []
         for sid in client.active:
             if sid > ga.last_stream_id:
-                if client.streams.contains_key(sid):
-                    client.streams[sid].close()
-                    client.streams.remove(sid)
+                if let stream = client.streams.pop(sid):
+                    stream.close()
                 # wake any body sender on a dropped stream so it stops.
-                if client.credit.contains_key(sid):
-                    client.credit[sid].close()
-                    client.credit.remove(sid)
-                if client.send_windows.contains_key(sid):
-                    client.send_windows.remove(sid)
+                if let credit = client.credit.pop(sid):
+                    credit.close()
+                client.send_windows.remove(sid)
             else:
                 survivors.push(sid)
         remaining := survivors.len()
@@ -1412,8 +1409,7 @@ fn send_goaway(client: Client, error_code: Int):
 fn inbox_for(client: Client, stream_id: Int) -> Channel[StreamEvent]?:
     mut target: Channel[StreamEvent]? := none
     locked client.mu:
-        if client.streams.contains_key(stream_id):
-            target = client.streams[stream_id]
+        target = client.streams.get(stream_id)
     return target
 
 # close every waiting stream's inbox and clear the table, so pending request()
@@ -1422,11 +1418,11 @@ fn fail_all(client: Client):
     locked client.mu:
         client.closed.store(1)
         for stream_id in client.active:
-            if client.streams.contains_key(stream_id):
-                client.streams[stream_id].close()
+            if let stream = client.streams.get(stream_id):
+                stream.close()
             # closing the credit channel wakes a blocked body sender to give up.
-            if client.credit.contains_key(stream_id):
-                client.credit[stream_id].close()
+            if let credit = client.credit.get(stream_id):
+                credit.close()
         empty: Map[Int, Channel[StreamEvent]] := {}
         empty_unary: Map[Int, Bool] := {}
         empty_windows: Map[Int, Int] := {}
@@ -1445,18 +1441,16 @@ fn fail_all(client: Client):
 # given the frame just pulled from the outbound channel, drain any frames already
 # queued behind it (with try_recv) and return them concatenated in FIFO order, so
 # a burst can go out in one write. returns `first` untouched when nothing else is
-# queued — the common single-frame case, with no extra allocation.
+# queued: the common single-frame case, with no extra allocation.
 fn drain_coalesced(first: Bytes, outbound: Channel[Bytes]) -> Bytes:
-    next := outbound.try_recv()
-    if next == none:
-        return first
-    buf := bytes.buffer_with_capacity(first.len() + 256)
-    buf.write(first) catch 0
-    mut more := next
-    while more != none:
-        buf.write(more.unwrap_or(bytes.empty())) catch 0
-        more = outbound.try_recv()
-    return buf.take_bytes()
+    if let second = outbound.try_recv():
+        buf := bytes.buffer_with_capacity(first.len() + 256)
+        buf.write(first) catch 0
+        buf.write(second) catch 0
+        while let more = outbound.try_recv():
+            buf.write(more) catch 0
+        return buf.take_bytes()
+    return first
 
 # the writer task: drain the outbound channel and write serialized frames in
 # order. stops when the channel is closed (close()) or a write fails. it owns the

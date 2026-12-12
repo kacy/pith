@@ -234,10 +234,8 @@ pub fn connect(host: String, port: Int, user: String, password: String, database
     conn := Conn(fd: fd, buf: bytes.empty(), pos: 0, session: none, closed: false)
     # the conn now owns the socket. if the handshake fails the caller never
     # sees this conn, so close it here rather than wait for the destructor.
-    started := conn.handshake(user, password, database)
-    if started.is_err:
-        conn.close()
-        fail started.err
+    errdefer conn.close()
+    conn.handshake(user, password, database)!
     return conn
 
 # like connect, but upgrade the socket to tls first: send SSLRequest, expect
@@ -246,32 +244,20 @@ pub fn connect(host: String, port: Int, user: String, password: String, database
 pub fn connect_tls(host: String, port: Int, user: String, password: String, database: String, server_name: String, config: tls.Config) -> Conn!:
     fd := tcp_connect(host, port)!
     # until the socket is wrapped in a Conn (or handed to the tls session), no
-    # owner will close it, so every failure below closes the fd by hand.
+    # owner will close it; a second tcp_close of the same handle is a no-op.
+    errdefer tcp_close(fd)
     request := bytes.concat(be32(8), be32(80877103))
-    sent := tcp.write_all_bytes(fd, request)
-    if sent.is_err:
-        tcp_close(fd)
-        fail sent.err
-    reply_result := tcp_read_bytes(fd, 1)
-    if reply_result.is_err:
-        tcp_close(fd)
-        fail reply_result.err
-    reply := reply_result.ok
+    tcp.write_all_bytes(fd, request)!
+    reply := tcp_read_bytes(fd, 1)!
     if bytes.len(reply) == 0 or bytes.get(reply, 0) != 83:
-        tcp_close(fd)
         fail "postgres: server refused tls"
-    session_result := tls.client(TcpStream(fd), server_name, config)
-    if session_result.is_err:
-        tcp_close(fd)
-        fail session_result.err
-    conn := Conn(fd: fd, buf: bytes.empty(), pos: 0, session: session_result.ok, closed: false)
+    session := tls.client(TcpStream(fd), server_name, config)!
+    conn := Conn(fd: fd, buf: bytes.empty(), pos: 0, session: session, closed: false)
     # from here the conn owns the socket and the session. a second tcp_close
     # of the same handle is a no-op, so close() may end the session and then
     # close the socket the session already closed.
-    started := conn.handshake(user, password, database)
-    if started.is_err:
-        conn.close()
-        fail started.err
+    errdefer conn.close()
+    conn.handshake(user, password, database)!
     return conn
 
 impl Conn:

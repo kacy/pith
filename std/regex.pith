@@ -91,6 +91,7 @@ pub struct Regex:
     prefix_after_state: Int = 0
     start_byte_ok: List[Int] = []
     has_start_filter: Bool = false
+    start_bytes_lit: String = ""
     req_lit: String = ""
     entry_pcs_cache: List[Int] = []
     has_onepass: Bool = false
@@ -1348,6 +1349,7 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     mut prefix_after_state := 0
     mut start_byte_ok: List[Int] := []
     mut has_start_filter := false
+    mut start_bytes_lit := ""
 
     can_dfa := (not mid_anchor) and leaf_pc.len() <= MAX_DFA_LEAVES and match_leaf >= 0 and ((not has_eol) or bol_anchored)
     if can_dfa:
@@ -1377,14 +1379,22 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
             # start_byte_ok prefilter for non-nullable unanchored patterns
             if anch_accept[1] == 0:
                 mut ok_count := 0
+                mut ok_bytes: List[Int] := []
                 for b in 0..256:
                     if bit_and(entry_mask, bc.byte_mask[b]) != 0:
                         start_byte_ok.push(1)
                         ok_count += 1
+                        if ok_bytes.len() <= 4 and b > 0:
+                            ok_bytes.push(b)
                     else:
                         start_byte_ok.push(0)
                 if ok_count < 256:
                     has_start_filter = true
+                    if ok_count >= 1 and ok_count <= 4 and ok_bytes.len() == ok_count:
+                        mut sb := ""
+                        for b in ok_bytes:
+                            sb = sb + chr(b)
+                        start_bytes_lit = sb
 
             fwd := build_forward_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask, anch.init_leaves, anch_accept[1])
             dfa_ok = fwd.ok
@@ -1444,6 +1454,7 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         prefix_after_state,
         start_byte_ok,
         has_start_filter,
+        start_bytes_lit,
         req_lit,
         entry_pcs_cache,
         has_onepass,
@@ -1543,31 +1554,9 @@ fn dfa_anch_run(re: Regex, input: String, pos0: Int, init_state: Int) -> Int:
             last_end = pos
     return last_end
 
-# locate the next occurrence of prefix_bytes at or after `start_at`, or -1.
+# locate the next occurrence of prefix_lit at or after `start_at`, or -1.
 fn find_prefix_from(re: Regex, input: String, start_at: Int) -> Int:
-    if start_at == 0:
-        return input.index_of(re.prefix_lit)
-    pb := re.prefix_bytes
-    plen := pb.len()
-    n := input.len()
-    limit := n - plen
-    if start_at > limit:
-        return -1
-    b0 := re.prefix_first
-    mut pos := start_at
-    while pos <= limit:
-        if ord(input[pos]) == b0:
-            mut j := 1
-            mut ok := true
-            while j < plen:
-                if ord(input[pos + j]) != pb[j]:
-                    ok = false
-                    break
-                j += 1
-            if ok:
-                return pos
-        pos += 1
-    return -1
+    return pith_cstring_index_of_from(input, re.prefix_lit, start_at)
 
 # run the anchored leftmost-first DFA starting at `pos0` in state `init_state`,
 # stopping early if more than `max_steps` bytes are scanned without terminating.
@@ -1664,6 +1653,8 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
     facc := re.fwd_accept
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
+    sb_lit := re.start_bytes_lit
+    use_sb_simd := sb_lit.len() > 0
 
     mut s := 1
     mut last_end := -1
@@ -1672,10 +1663,16 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
     mut pos := dfa_start
     while pos < n:
         if s == 1 and has_sf:
-            while pos < n and sbo[ord(input[pos])] == 0:
-                pos += 1
-            if pos >= n:
-                break
+            if use_sb_simd:
+                next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
+                if next_pos < 0:
+                    break
+                pos = next_pos
+            else:
+                while pos < n and sbo[ord(input[pos])] == 0:
+                    pos += 1
+                if pos >= n:
+                    break
         s = ftrans[s * nc + bc[ord(input[pos])]]
         if s == 0:
             break
@@ -1749,16 +1746,24 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
     facc := re.fwd_accept
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
+    sb_lit := re.start_bytes_lit
+    use_sb_simd := sb_lit.len() > 0
     if facc[1] != 0:
         return true
     mut s := 1
     mut pos := 0
     while pos < n:
         if s == 1 and has_sf:
-            while pos < n and sbo[ord(input[pos])] == 0:
-                pos += 1
-            if pos >= n:
-                return false
+            if use_sb_simd:
+                next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
+                if next_pos < 0:
+                    return false
+                pos = next_pos
+            else:
+                while pos < n and sbo[ord(input[pos])] == 0:
+                    pos += 1
+                if pos >= n:
+                    return false
         s = ftrans[s * nc + bc[ord(input[pos])]]
         if s == 0:
             return false
@@ -2555,22 +2560,56 @@ impl Regex:
 
     ## the leftmost match, or none.
     pub fn find(input: String) -> Match?:
+        return self.find_from(input, 0)
+
+    ## the leftmost match starting at or after byte offset `start_at`, or none.
+    pub fn find_from(input: String, start_at: Int) -> Match?:
         if self.insts.len() == 0:
             return none
+        mut from_pos := start_at
+        if from_pos < 0:
+            from_pos = 0
+        if from_pos > input.len():
+            return none
         if self.has_dfa:
-            if self.req_lit.len() > 0 and not input.contains(self.req_lit):
+            if from_pos == 0 and self.req_lit.len() > 0 and not input.contains(self.req_lit):
                 return none
-            sp := dfa_find_span(self, input, 0)
+            sp := dfa_find_span(self, input, from_pos)
             if sp < 0:
                 return none
             s0 := span_start(sp)
             s1 := span_stop(sp)
             if span_utf8_safe(self, input, s0, s1):
                 return Match(s0, s1, input.substring(s0, s1))
-        slots := search(self, input, 0)
+        slots := search(self, input, from_pos)
         if slots.len() < 2:
             return none
         return Match(slots[0], slots[1], input.substring(slots[0], slots[1]))
+
+    ## byte start offset of the leftmost match at or after `start_at`, or -1.
+    ## avoids allocating a Match or slicing the matched text.
+    pub fn find_pos_from(input: String, start_at: Int) -> Int:
+        if self.insts.len() == 0:
+            return -1
+        mut from_pos := start_at
+        if from_pos < 0:
+            from_pos = 0
+        if from_pos > input.len():
+            return -1
+        if self.has_dfa:
+            if from_pos == 0 and self.req_lit.len() > 0 and not input.contains(self.req_lit):
+                return -1
+            sp := dfa_find_span(self, input, from_pos)
+            if sp < 0:
+                return -1
+            s0 := span_start(sp)
+            s1 := span_stop(sp)
+            if span_utf8_safe(self, input, s0, s1):
+                return s0
+        slots := search(self, input, from_pos)
+        if slots.len() < 2:
+            return -1
+        return slots[0]
 
     ## capture groups of the leftmost match: index 0 is the whole
     ## match, then one entry per group (empty string when unmatched).
@@ -2921,3 +2960,22 @@ test "anchored nullable DFA and one-pass capture alternation stay exact":
     assert_eq(compile("a|(b)")!.captures("b").value(), ["b", "b"])
     assert_eq(compile("(a)(?:x|(b))")!.captures("ab").value(), ["ab", "a", "b"])
     assert_eq(compile("(x|y(a))")!.captures("ya").value(), ["ya", "ya", "a"])
+
+test "simd literal prefix and multi-start-byte prefilters":
+    pad := "0123456789abcdef0123456789abcdef"
+    hay := pad + "ERROR: disk" + pad + "WARN: mem" + pad + "FATAL: oom" + pad
+    re_alt := compile("ERROR|WARN|FATAL")!
+    assert(re_alt.is_match(hay))
+    assert(not re_alt.is_match(pad + pad))
+    hits := re_alt.find_all(hay)
+    assert_eq(hits.len(), 3)
+    assert_eq(hits[0].text, "ERROR")
+    assert_eq(hits[1].text, "WARN")
+    assert_eq(hits[2].text, "FATAL")
+
+    re_pref := compile("ERROR: [a-z]+")!
+    hay2 := pad + "ERROR: alpha" + pad + "ERROR: beta" + pad
+    hits2 := re_pref.find_all(hay2)
+    assert_eq(hits2.len(), 2)
+    assert_eq(hits2[0].text, "ERROR: alpha")
+    assert_eq(hits2[1].text, "ERROR: beta")

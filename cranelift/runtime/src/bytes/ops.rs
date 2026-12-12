@@ -471,3 +471,76 @@ pub unsafe extern "C" fn pith_bytes_index_of_byte_from(handle: i64, byte: i64, s
     unsafe { with_bytes(handle, |data| bytes_index_of_byte_from_impl(data, byte, start)) }
         .unwrap_or(-1)
 }
+
+#[inline(always)]
+fn bytes_index_of_ascii_case_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return -1;
+    }
+    let start_idx = start.max(0) as usize;
+    if start_idx + nlen > data.len() {
+        return -1;
+    }
+    let b0 = needle[0];
+    let lo0 = b0.to_ascii_lowercase();
+    let hi0 = b0.to_ascii_uppercase();
+    let search_limit = data.len() - nlen + 1;
+    let mut pos = start_idx;
+    if lo0 == hi0 {
+        while pos < search_limit {
+            let rest = &data[pos..search_limit];
+            // SAFETY: `memchr` reads only within `rest`'s valid length `rest.len()`.
+            let found = unsafe {
+                libc::memchr(
+                    rest.as_ptr() as *const std::ffi::c_void,
+                    lo0 as i32,
+                    rest.len(),
+                )
+            };
+            if found.is_null() {
+                return -1;
+            }
+            let cand = pos + (found as usize - rest.as_ptr() as usize);
+            if data[cand..cand + nlen].eq_ignore_ascii_case(needle) {
+                return cand as i64;
+            }
+            pos = cand + 1;
+        }
+        return -1;
+    }
+    let pair = [lo0, hi0];
+    while pos < search_limit {
+        let Some(rel) = crate::strings::search::find_any_byte(&data[pos..search_limit], &pair)
+        else {
+            return -1;
+        };
+        let cand = pos + rel;
+        if data[cand..cand + nlen].eq_ignore_ascii_case(needle) {
+            return cand as i64;
+        }
+        pos = cand + 1;
+    }
+    -1
+}
+
+/// First byte offset at or after `start` where `needle` occurs in `handle`
+/// under ASCII case-insensitive comparison, or -1 when absent, when `needle`
+/// is empty, or when either handle is invalid.
+///
+/// # Safety
+/// handles must be valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_index_of_ascii_case_from(
+    handle: i64,
+    needle: i64,
+    start: i64,
+) -> i64 {
+    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
+    unsafe {
+        with_bytes2(handle, needle, |data, pat| {
+            bytes_index_of_ascii_case_from_impl(data, pat, start)
+        })
+    }
+    .unwrap_or(-1)
+}

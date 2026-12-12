@@ -22,6 +22,60 @@ pub unsafe extern "C" fn pith_cstring_index_of(haystack: *const i8, needle: *con
     unsafe { with_cstr_bytes2(haystack, needle, index_of_impl) }.unwrap_or(-1)
 }
 
+/// Byte offset of the first occurrence of `needle` in `haystack` at or after
+/// `start`, or -1 when absent or out of bounds. Uses SIMD substring search.
+///
+/// # Safety
+/// Both string arguments must be null or valid null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_index_of_from(
+    haystack: *const i8,
+    needle: *const i8,
+    start: i64,
+) -> i64 {
+    // SAFETY: Both arguments are null or valid null-terminated C strings.
+    unsafe {
+        with_cstr_bytes2(haystack, needle, |h_bytes, n_bytes| {
+            let start_idx = start.max(0) as usize;
+            if n_bytes.is_empty() {
+                return if start_idx <= h_bytes.len() {
+                    start_idx as i64
+                } else {
+                    -1
+                };
+            }
+            crate::substring::find_from(h_bytes, n_bytes, start_idx)
+                .map_or(-1, |idx| idx as i64)
+        })
+    }
+    .unwrap_or(-1)
+}
+
+/// Byte offset of the first byte in `haystack` at or after `start` that equals
+/// any byte of `needles`, or -1 when absent. Uses SSE2/SWAR `find_any_byte`.
+///
+/// # Safety
+/// Both string arguments must be null or valid null-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_index_of_any_from(
+    haystack: *const i8,
+    needles: *const i8,
+    start: i64,
+) -> i64 {
+    // SAFETY: Both arguments are null or valid null-terminated C strings.
+    unsafe {
+        with_cstr_bytes2(haystack, needles, |h_bytes, n_bytes| {
+            let start_idx = start.max(0) as usize;
+            if start_idx >= h_bytes.len() || n_bytes.is_empty() {
+                return -1;
+            }
+            find_any_byte(&h_bytes[start_idx..], n_bytes)
+                .map_or(-1, |rel| (start_idx + rel) as i64)
+        })
+    }
+    .unwrap_or(-1)
+}
+
 /// Offset of the first byte of `haystack` that equals any byte of `set`, or
 /// `None`. Eight bytes are tested per step: xor with a byte repeated across
 /// the word turns a match into a zero byte, and the usual zero-byte test
@@ -634,6 +688,31 @@ mod tests {
                 msg.contains(expected_substr),
                 "{label}: expected error containing {expected_substr:?}, got {msg:?}"
             );
+        }
+    }
+
+    #[test]
+    fn cstring_index_of_from_and_any_from_cover_simd_and_edges() {
+        let hay = c"0123456789abcdef0123456789abcdef_ERROR_middle_WARN_tail_FATAL".as_ptr();
+        unsafe {
+            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 0), 33);
+            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), -10), 33);
+            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 33), 33);
+            assert_eq!(pith_cstring_index_of_from(hay, c"ERROR".as_ptr(), 34), -1);
+            assert_eq!(pith_cstring_index_of_from(hay, c"WARN".as_ptr(), 34), 46);
+            assert_eq!(pith_cstring_index_of_from(hay, c"".as_ptr(), 5), 5);
+            assert_eq!(pith_cstring_index_of_from(hay, c"".as_ptr(), 9999), -1);
+            assert_eq!(pith_cstring_index_of_from(std::ptr::null(), c"a".as_ptr(), 0), -1);
+
+            let starts = c"EWF".as_ptr();
+            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 0), 33);
+            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 34), 46);
+            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 47), 56);
+            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 57), -1);
+            assert_eq!(pith_cstring_index_of_any_from(hay, c"Z".as_ptr(), 0), -1);
+            assert_eq!(pith_cstring_index_of_any_from(hay, c"".as_ptr(), 0), -1);
+            assert_eq!(pith_cstring_index_of_any_from(hay, starts, 9999), -1);
+            assert_eq!(pith_cstring_index_of_any_from(std::ptr::null(), starts, 0), -1);
         }
     }
 }

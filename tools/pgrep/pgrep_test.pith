@@ -55,3 +55,126 @@ test "pgrep argument validation rejects bad options and missing patterns":
     assert(pgrep.parse_args(["pgrep", "--bogus", "x"]).is_err)
     assert(pgrep.parse_args(["pgrep", "-w", "0", "x"]).is_err)
     assert(pgrep.parse_args(["pgrep", "-w", "999", "x"]).is_err)
+    assert(pgrep.parse_args(["pgrep", "-A", "-1", "x"]).is_err)
+    assert(pgrep.parse_args(["pgrep", "-e"]).is_err)
+
+test "pgrep supports ignore-case, regex, line anchors, and multi-pattern -e":
+    root := fs.make_temp_dir("pith-pgrep-regex-")!
+    defer fs.remove_tree(root)
+    f := path.join(root, "log.txt")
+    fs.write(f, "INFO start\nerror: disk full\nWARN: low mem\nFATAL: crash\nend ERROR\n")!
+
+    # Case-insensitive literal (-F -i)
+    cfg_ci := pgrep.parse_args(["pgrep", "-F", "-i", "-n", "-w", "1", "error", f])!
+    res_ci := pgrep.run_grep(cfg_ci)!
+    assert_eq(res_ci.matches, 2)
+    assert_eq(res_ci.output, "2:error: disk full\n5:end ERROR\n")
+
+    # Auto-detected regex alternation
+    cfg_re := pgrep.parse_args(["pgrep", "-n", "-w", "1", "WARN|FATAL", f])!
+    res_re := pgrep.run_grep(cfg_re)!
+    assert_eq(res_re.matches, 2)
+    assert_eq(res_re.output, "3:WARN: low mem\n4:FATAL: crash\n")
+
+    # Case-insensitive regex with line anchors (^ and $)
+    cfg_anc := pgrep.parse_args(["pgrep", "-i", "-n", "-w", "1", "^error|crash$", f])!
+    res_anc := pgrep.run_grep(cfg_anc)!
+    assert_eq(res_anc.matches, 2)
+    assert_eq(res_anc.output, "2:error: disk full\n4:FATAL: crash\n")
+
+    # Multi-pattern -e (literal) does not double-count lines matching both patterns
+    cfg_multi := pgrep.parse_args(["pgrep", "-F", "-n", "-w", "1", "-e", "WARN", "-e", "low", f])!
+    res_multi := pgrep.run_grep(cfg_multi)!
+    assert_eq(res_multi.matches, 1)
+    assert_eq(res_multi.output, "3:WARN: low mem\n")
+
+    # -F disables regex metacharacters
+    f_lit := path.join(root, "lit.txt")
+    fs.write(f_lit, "a+b\naaab\n")!
+    cfg_fixed := pgrep.parse_args(["pgrep", "-F", "-w", "1", "a+b", f_lit])!
+    res_fixed := pgrep.run_grep(cfg_fixed)!
+    assert_eq(res_fixed.matches, 1)
+    assert_eq(res_fixed.output, "a+b\n")
+
+test "pgrep supports -A, -B, -C context lines with group separators":
+    root := fs.make_temp_dir("pith-pgrep-ctx-")!
+    defer fs.remove_tree(root)
+    f := path.join(root, "ctx.txt")
+    fs.write(f, "L1\nL2 hit\nL3\nL4\nL5\nL6 hit\nL7\n")!
+
+    cfg_c := pgrep.parse_args(["pgrep", "-C", "1", "-n", "-w", "1", "hit", f])!
+    res_c := pgrep.run_grep(cfg_c)!
+    assert_eq(res_c.matches, 2)
+    assert_eq(res_c.output, "1-L1\n2:L2 hit\n3-L3\n--\n5-L5\n6:L6 hit\n7-L7\n")
+
+    # Overlapping context windows must not print duplicate lines or separators.
+    cfg_overlap := pgrep.parse_args(["pgrep", "-A", "2", "-B", "2", "-n", "-w", "1", "hit", f])!
+    res_overlap := pgrep.run_grep(cfg_overlap)!
+    assert_eq(res_overlap.matches, 2)
+    assert_eq(res_overlap.output, "1-L1\n2:L2 hit\n3-L3\n4-L4\n5-L5\n6:L6 hit\n7-L7\n")
+
+test "pgrep respects nested .gitignore and -g globs":
+    root := fs.make_temp_dir("pith-pgrep-ignore-")!
+    defer fs.remove_tree(root)
+    fs.make_dirs(path.join(root, "sub"))
+    fs.make_dirs(path.join(root, "build"))
+    fs.write(path.join(root, ".gitignore"), "*.log\nbuild/\n!keep.log\n")!
+    fs.write(path.join(root, "keep.log"), "needle in keep\n")!
+    fs.write(path.join(root, "drop.log"), "needle in drop\n")!
+    fs.write(path.join(root, "code.pith"), "needle in pith\n")!
+    fs.write(path.join(path.join(root, "build"), "out.txt"), "needle in build\n")!
+    fs.write(path.join(path.join(root, "sub"), ".gitignore"), "*.tmp\n")!
+    fs.write(path.join(path.join(root, "sub"), "skip.tmp"), "needle in tmp\n")!
+    fs.write(path.join(path.join(root, "sub"), "ok.txt"), "needle in sub\n")!
+
+    cfg_gi := pgrep.parse_args(["pgrep", "-l", "-w", "2", "needle", root])!
+    res_gi := pgrep.run_grep(cfg_gi)!
+    assert_eq(res_gi.files_matched, 3)
+    assert(res_gi.output.contains("keep.log"))
+    assert(res_gi.output.contains("code.pith"))
+    assert(res_gi.output.contains("ok.txt"))
+    assert(not res_gi.output.contains("drop.log"))
+    assert(not res_gi.output.contains("out.txt"))
+    assert(not res_gi.output.contains("skip.tmp"))
+
+    # --no-ignore searches all files including .gitignored ones
+    cfg_noig := pgrep.parse_args(["pgrep", "--no-ignore", "-l", "-w", "2", "needle", root])!
+    res_noig := pgrep.run_grep(cfg_noig)!
+    assert_eq(res_noig.files_matched, 6)
+
+    # -g include and exclude globs
+    cfg_glob := pgrep.parse_args(["pgrep", "-g", "*.pith", "-l", "-w", "2", "needle", root])!
+    res_glob := pgrep.run_grep(cfg_glob)!
+    assert_eq(res_glob.files_matched, 1)
+    assert(res_glob.output.contains("code.pith"))
+
+    cfg_glob_ex := pgrep.parse_args(["pgrep", "-g", "!*.log", "-l", "-w", "2", "needle", root])!
+    res_glob_ex := pgrep.run_grep(cfg_glob_ex)!
+    assert_eq(res_glob_ex.files_matched, 2)
+    assert(not res_glob_ex.output.contains("keep.log"))
+
+test "pgrep parallel single-file chunking matches single-worker result":
+    root := fs.make_temp_dir("pith-pgrep-chunk-")!
+    defer fs.remove_tree(root)
+    big := path.join(root, "big.txt")
+    # Build a ~5 MiB file (> LARGE_FILE_CHUNK_THRESHOLD = 4 MiB) with periodic matches.
+    pad_line := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    block := pad_line.repeat(1024) + "MATCH_TOKEN_HERE boundary check line\n"
+    buf := bytes.buffer_with_capacity(5500000)
+    defer buf.free()
+    for i in 0..80:
+        _w := buf.write_string_utf8(block) catch 0
+    fs.write_bytes(big, buf.bytes())!
+
+    cfg_1 := pgrep.parse_args(["pgrep", "-c", "-w", "1", "MATCH_TOKEN_HERE", big])!
+    res_1 := pgrep.run_grep(cfg_1)!
+    assert_eq(res_1.matches, 80)
+
+    cfg_4 := pgrep.parse_args(["pgrep", "-c", "-w", "4", "MATCH_TOKEN_HERE", big])!
+    res_4 := pgrep.run_grep(cfg_4)!
+    assert_eq(res_4.matches, 80)
+    assert_eq(res_4.output, "80\n")
+
+    cfg_re4 := pgrep.parse_args(["pgrep", "-s", "-w", "4", "MATCH_TOKEN_[A-Z]+", big])!
+    res_re4 := pgrep.run_grep(cfg_re4)!
+    assert_eq(res_re4.matches, 80)

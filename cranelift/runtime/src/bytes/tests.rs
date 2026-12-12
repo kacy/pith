@@ -413,3 +413,43 @@ fn bytes_index_of_from_and_byte_from_cover_edges_and_simd_paths() {
         pith_bytes_release(missing);
     }
 }
+
+#[test]
+fn bytes_index_of_ascii_case_from_covers_simd_edges_and_non_ascii() {
+    unsafe {
+        let hay = pith_bytes_from_vec(
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_NeEdLe_bbbbbbbbbbbbbbbbbbbbbbbb_NEEDLE_end_123_!".to_vec(),
+        );
+        let needle = pith_bytes_from_vec(b"needle".to_vec());
+        let upper = pith_bytes_from_vec(b"NEEDLE".to_vec());
+        let single = pith_bytes_from_vec(b"n".to_vec());
+        let digit = pith_bytes_from_vec(b"123".to_vec());
+        let empty = pith_bytes_from_vec(Vec::new());
+        let missing = pith_bytes_from_vec(b"absent".to_vec());
+
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, needle, 0), 33);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, needle, -5), 33);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, needle, 33), 33);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, needle, 34), 65);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, upper, 0), 33);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, upper, 34), 65);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, upper, 66), -1);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, single, 0), 33);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, single, 34), 65);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, single, 66), 73);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, digit, 0), 76);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, empty, 0), -1);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, missing, 0), -1);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, needle, 9999), -1);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(0, needle, 0), -1);
+        assert_eq!(pith_bytes_index_of_ascii_case_from(hay, 0, 0), -1);
+
+        pith_bytes_release(hay);
+        pith_bytes_release(needle);
+        pith_bytes_release(upper);
+        pith_bytes_release(single);
+        pith_bytes_release(digit);
+        pith_bytes_release(empty);
+        pith_bytes_release(missing);
+    }
+}

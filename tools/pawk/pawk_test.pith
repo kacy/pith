@@ -1,0 +1,63 @@
+import std.bytes as bytes
+import pawk as pawk
+
+test "pawk filters TSV rows, sums numeric columns, and computes gsub stats":
+    rows := [
+        "1\tuser_1\tus-east\t200\t80\t100",
+        "2\tuser_2\teu-west\t500\t120\t200",
+        "3\tuser_3\tus-west\t200\t30\t300",
+        "4\tuser_40\tus-east\t200\t95\t450",
+    ]
+    tsv := rows.join("\n") + "\n"
+    data := bytes.from_string_utf8(tsv)
+
+    cfg := pawk.parse_args([
+        "pawk",
+        "-F", "\\t",
+        "--where", "$4 == \"200\" && $5 > 50",
+        "--sum", "$6",
+        "--gsub", "2:user_:u:",
+        "--stats",
+    ])!
+    res := pawk.run_awk_bytes(data, cfg)
+    assert_eq(res.matched, 2)
+    assert_eq(res.sum_value, 550)
+    # "user_1" -> "u:1" (len 3), "user_40" -> "u:40" (len 4) => 7
+    assert_eq(res.replaced_len, 7)
+    assert_eq(res.output, "2 550 7\n")
+
+test "pawk prints selected columns with inline gsub and whitespace splitting":
+    lines := "  alpha   user_one  42 \n  beta  user_two  10\n"
+    data := bytes.from_string_utf8(lines)
+
+    cfg := pawk.parse_args([
+        "pawk",
+        "--where", "$3 > 20",
+        "--print", "$1,$2",
+        "--gsub", "2:user_:u:",
+        "-O", ",",
+    ])!
+    res := pawk.run_awk_bytes(data, cfg)
+    assert_eq(res.matched, 1)
+    assert_eq(res.output, "alpha,u:one\n")
+
+    # Whole-line output with --gsub on a specific column preserves original spacing.
+    cfg_whole := pawk.parse_args([
+        "pawk",
+        "-F", "\\t",
+        "--gsub", "2:user_:u:",
+    ])!
+    res_whole := pawk.run_awk_bytes(bytes.from_string_utf8("1\tuser_9\t9223372036854775808\n"), cfg_whole)
+    assert_eq(res_whole.output, "1\tu:9\t9223372036854775808\n")
+
+    # Overflowing integer in --where must fail the parse cleanly rather than trapping.
+    cfg_ovf := pawk.parse_args(["pawk", "-F", "\\t", "--where", "$3 > 10", "--count"])!
+    res_ovf := pawk.run_awk_bytes(bytes.from_string_utf8("1\ta\t9223372036854775808\n"), cfg_ovf)
+    assert_eq(res_ovf.matched, 0)
+
+test "pawk rejects invalid flags and column bounds":
+    assert(pawk.parse_args(["pawk", "--bogus"]).is_err)
+    assert(pawk.parse_args(["pawk", "-F", "abc"]).is_err)
+    assert(pawk.parse_args(["pawk", "--sum", "0"]).is_err)
+    assert(pawk.parse_args(["pawk", "--where", "$99 == 1"]).is_err)
+    assert(pawk.parse_args(["pawk", "-w", "0"]).is_err)

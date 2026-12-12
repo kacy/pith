@@ -1,0 +1,257 @@
+import std.fs as fs
+import std.io as io
+
+MAX_WALK_DEPTH := 128
+MAX_WORKERS := 64
+DEFAULT_WORKERS := 16
+
+pub struct DuConfig:
+    pub paths: List[String]
+    pub summarize: Bool
+    pub human_readable: Bool
+    pub bytes_mode: Bool
+    pub max_depth: Int
+    pub workers: Int
+
+pub struct DuEntry:
+    pub bytes: Int
+    pub path: String
+
+pub struct DuResult:
+    pub total_bytes: Int
+    pub entries: List[DuEntry]
+    pub output: String
+
+fn default_config() -> DuConfig:
+    return DuConfig([], false, false, true, -1, DEFAULT_WORKERS)
+
+pub fn format_human(size: Int) -> String:
+    if size < 1024:
+        return "{size}B"
+    mut value := size
+    units := ["K", "M", "G", "T"]
+    mut unit_idx := 0
+    while unit_idx + 1 < units.len() and value >= 1024 * 1024:
+        value = value / 1024
+        unit_idx += 1
+    whole := value / 1024
+    tenths := ((value % 1024) * 10) / 1024
+    if whole >= 10:
+        return "{whole}{units[unit_idx]}"
+    return "{whole}.{tenths}{units[unit_idx]}"
+
+pub fn format_size(size: Int, cfg: DuConfig) -> String:
+    if cfg.human_readable:
+        return format_human(size)
+    if cfg.bytes_mode:
+        return "{size}"
+    kb := (size + 1023) / 1024
+    return "{kb}"
+
+fn walk_size_only(dir_path: String, depth: Int) -> Int:
+    if depth > MAX_WALK_DEPTH:
+        return 0
+    entries := fs.read_dir_nofollow(dir_path) catch:
+        return 0
+    mut total := 0
+    for e in entries:
+        if e.is_dir:
+            total += walk_size_only(e.path, depth + 1)
+        else:
+            total += e.size
+    return total
+
+struct DuTask:
+    pub path: String
+    pub depth: Int
+
+fn size_worker(jobs: Channel[DuTask], pending: AtomicInt) -> Int:
+    mut total := 0
+    while let task = jobs.recv():
+        if task.depth <= MAX_WALK_DEPTH:
+            entries := fs.read_dir_nofollow(task.path) catch []
+            for e in entries:
+                if e.is_dir:
+                    if task.depth < MAX_WALK_DEPTH:
+                        pending.fetch_add(1)
+                        if not jobs.try_send(DuTask(e.path, task.depth + 1)):
+                            pending.fetch_sub(1)
+                            total += walk_size_only(e.path, task.depth + 1)
+                else:
+                    total += e.size
+        if pending.fetch_sub(1) == 1:
+            jobs.close()
+    return total
+
+fn sum_dir_parallel(root: String, workers: Int) -> Int:
+    if workers <= 1:
+        return walk_size_only(root, 0)
+    jobs := Channel[DuTask](16384)
+    pending := AtomicInt(1)
+    if not jobs.try_send(DuTask(root, 0)):
+        return walk_size_only(root, 0)
+    mut handles: List[Task[Int]] := []
+    for i in 0..workers:
+        handles.push(spawn size_worker(jobs, pending))
+    mut total := 0
+    for h in handles:
+        total += await h
+    return total
+
+fn walk_collect(dir_path: String, depth: Int, max_depth: Int, workers: Int, out: List[DuEntry]) -> Int:
+    if depth > MAX_WALK_DEPTH:
+        return 0
+    if max_depth >= 0 and depth >= max_depth:
+        sz := sum_dir_parallel(dir_path, workers)
+        out.push(DuEntry(sz, dir_path))
+        return sz
+
+    entries := fs.read_dir_nofollow(dir_path) catch []
+    mut total := 0
+    for e in entries:
+        if e.is_dir:
+            total += walk_collect(e.path, depth + 1, max_depth, workers, out)
+        else:
+            total += e.size
+    out.push(DuEntry(total, dir_path))
+    return total
+
+pub fn run_du(cfg: DuConfig) -> DuResult!:
+    mut roots := cfg.paths
+    if roots.len() == 0:
+        roots = ["."]
+
+    mut collected: List[DuEntry] := []
+    mut grand_total := 0
+    for root in roots:
+        if fs.is_dir(root):
+            if cfg.summarize or cfg.max_depth == 0:
+                sz := sum_dir_parallel(root, cfg.workers)
+                collected.push(DuEntry(sz, root))
+                grand_total += sz
+            else:
+                sz := walk_collect(root, 0, cfg.max_depth, cfg.workers, collected)
+                grand_total += sz
+        elif fs.exists(root):
+            sz := fs.size(root) catch 0
+            collected.push(DuEntry(sz, root))
+            grand_total += sz
+        else:
+            fail "path does not exist: " + root
+
+    buf := io.string_buffer()
+    for item in collected:
+        buf.write(format_size(item.bytes, cfg))
+        buf.write("\t")
+        buf.write(item.path)
+        buf.write("\n")
+    return DuResult(grand_total, collected, buf.string())
+
+fn usage_text() -> String:
+    lines := [
+        "usage: pdu [options] [path...]",
+        "",
+        "Fast parallel disk usage estimator.",
+        "",
+        "Options:",
+        "  -s, --summarize       Display only a total for each argument",
+        "  -b, --bytes           Print apparent size in bytes (default)",
+        "  -k, --kilobytes       Print size in 1 KiB blocks",
+        "  -h, --human-readable  Print sizes in human-readable units",
+        "  -d, --max-depth <n>   Report directories up to depth <n>",
+        "  -w, --workers <n>     Worker count (1..64, default 16)",
+        "      --help            Show this help",
+        "  -V, --version         Show version",
+    ]
+    return lines.join("\n") + "\n"
+
+pub fn parse_args(argv: List[String]) -> DuConfig!:
+    mut cfg := default_config()
+    mut after_dd := false
+    mut i := 1
+    while i < argv.len():
+        arg := argv[i]
+        if after_dd:
+            cfg.paths.push(arg)
+            i += 1
+            continue
+        if arg == "--":
+            after_dd = true
+            i += 1
+            continue
+        if arg == "-s" or arg == "--summarize":
+            cfg.summarize = true
+            i += 1
+            continue
+        if arg == "-b" or arg == "--bytes":
+            cfg.bytes_mode = true
+            cfg.human_readable = false
+            i += 1
+            continue
+        if arg == "-k" or arg == "--kilobytes":
+            cfg.bytes_mode = false
+            cfg.human_readable = false
+            i += 1
+            continue
+        if arg == "-h" or arg == "--human-readable":
+            cfg.human_readable = true
+            i += 1
+            continue
+        if arg == "-sb" or arg == "-bs":
+            cfg.summarize = true
+            cfg.bytes_mode = true
+            cfg.human_readable = false
+            i += 1
+            continue
+        if arg == "-sh" or arg == "-hs":
+            cfg.summarize = true
+            cfg.human_readable = true
+            i += 1
+            continue
+        if arg == "-d" or arg == "--max-depth":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            d := parse_int(argv[i + 1]) catch:
+                fail "invalid max depth: " + argv[i + 1]
+            if d < 0:
+                fail "max depth must be non-negative"
+            cfg.max_depth = d
+            i += 2
+            continue
+        if arg == "-w" or arg == "--workers":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            w := parse_int(argv[i + 1]) catch:
+                fail "invalid worker count: " + argv[i + 1]
+            if w < 1 or w > MAX_WORKERS:
+                fail "worker count must be between 1 and {MAX_WORKERS}"
+            cfg.workers = w
+            i += 2
+            continue
+        if arg.starts_with("-") and arg.len() > 1:
+            fail "unknown option: " + arg
+        cfg.paths.push(arg)
+        i += 1
+    return cfg
+
+fn main() -> Int:
+    argv := args()
+    for a in argv:
+        if a == "--":
+            break
+        if a == "--help":
+            io.write_stdout(usage_text()) catch 0
+            return 0
+        if a == "-V" or a == "--version":
+            print("pdu 0.1.0")
+            return 0
+
+    cfg := parse_args(argv) catch e:
+        io.write_stderr("pdu: {e}\n") catch 0
+        return 2
+    res := run_du(cfg) catch e:
+        io.write_stderr("pdu: {e}\n") catch 0
+        return 2
+    if res.output.len() > 0:
+        io.write_stdout(res.output) catch 0
+    return 0

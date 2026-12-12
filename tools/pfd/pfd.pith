@@ -1,0 +1,326 @@
+import std.fs as fs
+import std.io as io
+
+MAX_WALK_DEPTH := 128
+MAX_WORKERS := 64
+DEFAULT_WORKERS := 16
+
+pub enum TypeFilter:
+    Any
+    FileOnly
+    DirOnly
+
+pub struct FindConfig:
+    pub pattern: String
+    pub paths: List[String]
+    pub extensions: List[String]
+    pub type_filter: TypeFilter
+    pub max_depth: Int
+    pub include_hidden: Bool
+    pub use_default_ignores: Bool
+    pub excludes: List[String]
+    pub count_only: Bool
+    pub workers: Int
+
+pub struct FindResult:
+    pub count: Int
+    pub output: String
+
+struct DirTask:
+    pub path: String
+    pub depth: Int
+
+fn default_config() -> FindConfig:
+    return FindConfig(
+        "",
+        [],
+        [],
+        TypeFilter.Any,
+        0,
+        false,
+        true,
+        [],
+        false,
+        DEFAULT_WORKERS,
+    )
+
+fn is_default_ignored(name: String) -> Bool:
+    return name == ".git" or name == "target" or name == "node_modules"
+
+fn should_skip_name(name: String, cfg: FindConfig) -> Bool:
+    if not cfg.include_hidden and name.starts_with("."):
+        return true
+    if cfg.use_default_ignores and is_default_ignored(name):
+        return true
+    for ex in cfg.excludes:
+        if name == ex:
+            return true
+    return false
+
+fn matches_entry(name: String, is_dir: Bool, cfg: FindConfig) -> Bool:
+    match cfg.type_filter:
+        TypeFilter.FileOnly =>
+            if is_dir:
+                return false
+        TypeFilter.DirOnly =>
+            if not is_dir:
+                return false
+        TypeFilter.Any =>
+            mut _ok := true
+    if cfg.extensions.len() > 0:
+        if is_dir:
+            return false
+        mut ext_ok := false
+        for ext in cfg.extensions:
+            if name.ends_with(ext):
+                ext_ok = true
+                break
+        if not ext_ok:
+            return false
+    if cfg.pattern.len() > 0:
+        return name.contains(cfg.pattern)
+    return true
+
+fn walk_into(dir_path: String, depth: Int, cfg: FindConfig, buf: io.StringBuffer) -> Int:
+    if depth > MAX_WALK_DEPTH:
+        return 0
+    if cfg.max_depth > 0 and depth > cfg.max_depth:
+        return 0
+    entries := fs.list_typed_nofollow(dir_path) catch:
+        return 0
+    mut count := 0
+    for e in entries:
+        if should_skip_name(e.name, cfg):
+            continue
+        if matches_entry(e.name, e.is_dir, cfg):
+            count += 1
+            if not cfg.count_only:
+                buf.write(e.path)
+                buf.write("\n")
+        if e.is_dir:
+            if cfg.max_depth == 0 or depth < cfg.max_depth:
+                count += walk_into(e.path, depth + 1, cfg, buf)
+    return count
+
+fn clone_list_str(src: List[String]) -> List[String]:
+    mut out: List[String] := []
+    for item in src:
+        out.push(item)
+    return out
+
+fn clone_config(cfg: FindConfig) -> FindConfig:
+    return FindConfig(
+        cfg.pattern,
+        [],
+        clone_list_str(cfg.extensions),
+        cfg.type_filter,
+        cfg.max_depth,
+        cfg.include_hidden,
+        cfg.use_default_ignores,
+        clone_list_str(cfg.excludes),
+        cfg.count_only,
+        cfg.workers,
+    )
+
+fn worker(jobs: Channel[DirTask], pending: AtomicInt, cfg: FindConfig) -> FindResult:
+    buf := io.string_buffer()
+    mut total := 0
+    while let task = jobs.recv():
+        if task.depth <= MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth <= cfg.max_depth):
+            entries := fs.list_typed_nofollow(task.path) catch []
+            for e in entries:
+                if should_skip_name(e.name, cfg):
+                    continue
+                if matches_entry(e.name, e.is_dir, cfg):
+                    total += 1
+                    if not cfg.count_only:
+                        buf.write(e.path)
+                        buf.write("\n")
+                if e.is_dir:
+                    if task.depth < MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth < cfg.max_depth):
+                        pending.fetch_add(1)
+                        if not jobs.try_send(DirTask(e.path, task.depth + 1)):
+                            pending.fetch_sub(1)
+                            total += walk_into(e.path, task.depth + 1, cfg, buf)
+        if pending.fetch_sub(1) == 1:
+            jobs.close()
+    return FindResult(total, buf.string())
+
+pub fn run_find(cfg: FindConfig) -> FindResult!:
+    mut roots := cfg.paths
+    if roots.len() == 0:
+        roots = ["."]
+
+    out := io.string_buffer()
+    mut total := 0
+    mut work_dirs: List[DirTask] := []
+
+    for root in roots:
+        if not fs.is_dir(root):
+            fail "not a directory: " + root
+        work_dirs.push(DirTask(root, 1))
+
+    if work_dirs.len() > 0:
+        if cfg.workers <= 1:
+            for t in work_dirs:
+                total += walk_into(t.path, t.depth, cfg, out)
+        else:
+            jobs := Channel[DirTask](16384)
+            pending := AtomicInt(0)
+            for t in work_dirs:
+                pending.fetch_add(1)
+                if not jobs.try_send(t):
+                    pending.fetch_sub(1)
+                    total += walk_into(t.path, t.depth, cfg, out)
+            if pending.load() > 0:
+                mut handles: List[Task[FindResult]] := []
+                for i in 0..cfg.workers:
+                    wcfg := clone_config(cfg)
+                    handles.push(spawn worker(jobs, pending, wcfg))
+                for h in handles:
+                    r := await h
+                    total += r.count
+                    if not cfg.count_only and r.output.len() > 0:
+                        out.write(r.output)
+
+    if cfg.count_only:
+        return FindResult(total, "{total}\n")
+    return FindResult(total, out.string())
+
+fn normalize_ext(ext: String) -> String:
+    if ext.starts_with("."):
+        return ext
+    return "." + ext
+
+fn usage_text() -> String:
+    lines := [
+        "usage: pfd [options] [pattern] [path...]",
+        "",
+        "Fast parallel file finder using zero-stat d_type directory walks.",
+        "",
+        "Options:",
+        "  -e, --extension <ext>   Filter by file extension (repeatable)",
+        "  -t, --type <f|d>        Filter by entry type (f/file, d/directory)",
+        "  -d, --max-depth <n>     Maximum search depth",
+        "  -H, --hidden            Include hidden files and directories",
+        "  -I, --no-ignore         Do not skip .git, target, node_modules",
+        "  -E, --exclude <name>    Exclude directory or file name (repeatable)",
+        "  -c, --count             Print total match count only",
+        "  -w, --workers <n>       Worker count (1..64, default 16)",
+        "  -h, --help              Show this help",
+        "  -V, --version           Show version",
+    ]
+    return lines.join("\n") + "\n"
+
+pub fn parse_args(argv: List[String]) -> FindConfig!:
+    mut cfg := default_config()
+    mut positional: List[String] := []
+    mut after_dd := false
+    mut i := 1
+    while i < argv.len():
+        arg := argv[i]
+        if after_dd:
+            positional.push(arg)
+            i += 1
+            continue
+        if arg == "--":
+            after_dd = true
+            i += 1
+            continue
+        if arg == "-e" or arg == "--extension":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            cfg.extensions.push(normalize_ext(argv[i + 1]))
+            i += 2
+            continue
+        if arg == "-t" or arg == "--type":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            val := argv[i + 1]
+            if val == "f" or val == "file":
+                cfg.type_filter = TypeFilter.FileOnly
+            elif val == "d" or val == "dir" or val == "directory":
+                cfg.type_filter = TypeFilter.DirOnly
+            else:
+                fail "invalid type filter: " + val
+            i += 2
+            continue
+        if arg == "-d" or arg == "--max-depth":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            d := parse_int(argv[i + 1]) catch:
+                fail "invalid max depth: " + argv[i + 1]
+            if d < 1:
+                fail "max depth must be at least 1"
+            cfg.max_depth = d
+            i += 2
+            continue
+        if arg == "-H" or arg == "--hidden":
+            cfg.include_hidden = true
+            i += 1
+            continue
+        if arg == "-I" or arg == "--no-ignore":
+            cfg.use_default_ignores = false
+            i += 1
+            continue
+        if arg == "-E" or arg == "--exclude":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            cfg.excludes.push(argv[i + 1])
+            i += 2
+            continue
+        if arg == "-c" or arg == "--count":
+            cfg.count_only = true
+            i += 1
+            continue
+        if arg == "-w" or arg == "--workers":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            w := parse_int(argv[i + 1]) catch:
+                fail "invalid worker count: " + argv[i + 1]
+            if w < 1 or w > MAX_WORKERS:
+                fail "worker count must be between 1 and {MAX_WORKERS}"
+            cfg.workers = w
+            i += 2
+            continue
+        if arg.starts_with("-") and arg.len() > 1:
+            fail "unknown option: " + arg
+        positional.push(arg)
+        i += 1
+
+    if positional.len() == 1:
+        # When -e or -t is given and a single positional is a directory or path-like
+        # argument (contains `/`, `.`, or `..`), treat it as the search path.
+        p0 := positional[0]
+        is_path_arg := fs.is_dir(p0) or p0.contains("/") or p0 == "." or p0 == ".."
+        if (cfg.extensions.len() > 0 or cfg.type_filter != TypeFilter.Any) and is_path_arg:
+            cfg.paths.push(p0)
+        else:
+            cfg.pattern = p0
+    elif positional.len() >= 2:
+        cfg.pattern = positional[0]
+        for j in 1..positional.len():
+            cfg.paths.push(positional[j])
+    return cfg
+
+fn main() -> Int:
+    argv := args()
+    for a in argv:
+        if a == "--":
+            break
+        if a == "-h" or a == "--help":
+            io.write_stdout(usage_text()) catch 0
+            return 0
+        if a == "-V" or a == "--version":
+            print("pfd 0.1.0")
+            return 0
+
+    cfg := parse_args(argv) catch e:
+        io.write_stderr("pfd: {e}\n") catch 0
+        return 2
+    res := run_find(cfg) catch e:
+        io.write_stderr("pfd: {e}\n") catch 0
+        return 2
+    if res.output.len() > 0:
+        io.write_stdout(res.output) catch 0
+    return 0

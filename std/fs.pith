@@ -89,15 +89,45 @@ fn entry_for_path(entry_path: String) -> Entry!:
     meta := info(entry_path)!
     return Entry(entry_path, path.base(entry_path), meta.is_dir, meta.size)
 
-fn walk_into(entries: List[Entry], root_path: String, depth: Int) -> List[Entry]!:
+fn dir_entry_prefix(dir_path: String) -> String:
+    if dir_path.len() == 0:
+        return ""
+    mut end := dir_path.len()
+    while end > 1 and dir_path[end - 1] == "/":
+        end -= 1
+    trimmed := dir_path.substring(0, end)
+    if trimmed == "/":
+        return "/"
+    return trimmed + "/"
+
+fn parse_dir_entries(dir_path: String, raw: List[String]) -> List[Entry]!:
+    if raw.len() == 1 and raw[0] == "":
+        fail "not a directory: " + dir_path
+    prefix := dir_entry_prefix(dir_path)
+    mut entries: List[Entry] := []
+    for item in raw:
+        slash := item.index_of("/")
+        if slash < 1:
+            continue
+        name := item.substring(slash + 1, item.len())
+        entry_path := prefix + name
+        tag := item[0]
+        if tag == "D":
+            entries.push(Entry(entry_path, name, true, 0))
+        else:
+            mut entry_size := 0
+            if slash > 1:
+                entry_size = parse_int(item.substring(1, slash)) catch 0
+            entries.push(Entry(entry_path, name, false, entry_size))
+    return entries
+
+fn walk_dir_into(entries: List[Entry], dir_path: String, depth: Int) -> List[Entry]!:
     if depth > MAX_WALK_DEPTH:
-        fail "maximum directory walk depth exceeded (possible symlink cycle): " + root_path
-    current := entry_for_path(root_path)!
-    entries.push(current)
-    if current.is_dir:
-        for name in list(root_path):
-            child_path := path.join(root_path, name)
-            walk_into(entries, child_path, depth + 1)!
+        fail "maximum directory walk depth exceeded (possible symlink cycle): " + dir_path
+    for entry in read_dir(dir_path)!:
+        entries.push(entry)
+        if entry.is_dir:
+            walk_dir_into(entries, entry.path, depth + 1)!
     return entries
 
 # write data to a new temp file next to target_path and rename it over the
@@ -243,14 +273,30 @@ pub fn make_dirs(dir_path: String) -> Bool:
 pub fn list(path: String) -> List[String]:
     return list_dir(path)
 
-# list direct entries with path metadata.
+# list direct entries with path metadata (follows symlinks; 0 stats for dirs,
+# 1 stat per file).
 pub fn read_dir(dir_path: String) -> List[Entry]!:
-    if not is_dir(dir_path):
-        fail "not a directory: " + dir_path
-    mut entries: List[Entry] := []
-    for name in list(dir_path):
-        entries.push(entry_for_path(path.join(dir_path, name))!)
-    return entries
+    return parse_dir_entries(dir_path, list_dir_entries(dir_path, 3))
+
+# list direct entries with path metadata without following symlinks (symlinks
+# are reported as non-directory entries with their lstat size).
+pub fn read_dir_nofollow(dir_path: String) -> List[Entry]!:
+    return parse_dir_entries(dir_path, list_dir_entries(dir_path, 1))
+
+# list direct entries with type classification only (`size` is 0; uses d_type
+# with 0 stat syscalls for regular files and directories, following symlinks).
+pub fn list_typed(dir_path: String) -> List[Entry]!:
+    return parse_dir_entries(dir_path, list_dir_entries(dir_path, 2))
+
+# list direct entries with type classification only, without following symlinks
+# (0 stat syscalls for regular files, directories, and symlinks).
+pub fn list_typed_nofollow(dir_path: String) -> List[Entry]!:
+    return parse_dir_entries(dir_path, list_dir_entries(dir_path, 0))
+
+# list only regular files and real directories, skipping symlinks and special
+# files (FIFOs, sockets, devices) with 0 stat syscalls.
+pub fn list_regular_entries(dir_path: String) -> List[Entry]!:
+    return parse_dir_entries(dir_path, list_dir_entries(dir_path, 4))
 
 # copy one file from one path to another.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
@@ -342,10 +388,11 @@ pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> St
 
 # walk a file tree in preorder starting at root_path.
 pub fn walk(root_path: String) -> List[Entry]!:
-    if not exists(root_path):
-        fail "path does not exist: " + root_path
-    mut entries: List[Entry] := []
-    return walk_into(entries, root_path, 0)
+    current := entry_for_path(root_path)!
+    mut entries: List[Entry] := [current]
+    if current.is_dir:
+        walk_dir_into(entries, root_path, 1)!
+    return entries
 
 test "fs writes reads appends and removes files":
     dir := make_temp_dir("pith-std-fs-")!
@@ -374,3 +421,41 @@ test "fs reports when a file was last modified":
     assert(modified(dir + "/missing").is_err)
     assert(remove(file_path))
     assert(remove_empty_dir(dir))
+
+test "fs read_dir and list_typed return typed entries and reject non-dirs":
+    dir := make_temp_dir("pith-std-fs-typed-")!
+    defer remove_tree(dir)
+    sub := path.join(dir, "sub")
+    assert(make_dir(sub))
+    file_path := path.join(dir, "alpha.txt")
+    assert(write(file_path, "hello")!)
+
+    entries := read_dir(dir)!
+    assert_eq(entries.len(), 2)
+    mut saw_sub := false
+    mut saw_file := false
+    for e in entries:
+        if e.name == "sub":
+            assert(e.is_dir)
+            assert_eq(e.size, 0)
+            assert_eq(e.path, sub)
+            saw_sub = true
+        elif e.name == "alpha.txt":
+            assert(not e.is_dir)
+            assert_eq(e.size, 5)
+            assert_eq(e.path, file_path)
+            saw_file = true
+    assert(saw_sub)
+    assert(saw_file)
+
+    typed := list_typed(dir)!
+    assert_eq(typed.len(), 2)
+    for e in typed:
+        assert_eq(e.size, 0)
+
+    empty_dir := path.join(dir, "empty")
+    assert(make_dir(empty_dir))
+    assert_eq(read_dir(empty_dir)!.len(), 0)
+    assert_eq(list_typed_nofollow(empty_dir)!.len(), 0)
+    assert(read_dir(file_path).is_err)
+    assert(list_typed(path.join(dir, "missing")).is_err)

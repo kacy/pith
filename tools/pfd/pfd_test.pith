@@ -1,0 +1,61 @@
+import std.fs as fs
+import std.os.path as path
+import pfd as pfd
+
+test "pfd filters by extension, pattern, type, depth, and excludes":
+    root := fs.make_temp_dir("pith-pfd-test-")!
+    defer fs.remove_tree(root)
+
+    fs.make_dirs(path.join(root, "a/deep"))
+    fs.make_dirs(path.join(root, ".hidden_dir"))
+    fs.make_dirs(path.join(root, "target"))
+    fs.write(path.join(root, "top.h"), "x")!
+    fs.write(path.join(root, "top.c"), "x")!
+    fs.write(path.join(root, "a/mid.h"), "x")!
+    fs.write(path.join(root, "a/deep/leaf.h"), "x")!
+    fs.write(path.join(root, ".hidden_dir/secret.h"), "x")!
+    fs.write(path.join(root, "target/gen.h"), "x")!
+
+    # Extension filter skips hidden and target by default.
+    cfg_ext := pfd.parse_args(["pfd", "-e", "h", "-w", "2", root])!
+    res_ext := pfd.run_find(cfg_ext)!
+    assert_eq(res_ext.count, 3)
+    assert(res_ext.output.contains("top.h"))
+    assert(res_ext.output.contains("mid.h"))
+    assert(res_ext.output.contains("leaf.h"))
+    assert(not res_ext.output.contains("secret.h"))
+    assert(not res_ext.output.contains("gen.h"))
+
+    # Count mode returns only the total.
+    cfg_cnt := pfd.parse_args(["pfd", "-e", ".h", "-c", "-w", "2", root])!
+    res_cnt := pfd.run_find(cfg_cnt)!
+    assert_eq(res_cnt.count, 3)
+    assert_eq(res_cnt.output, "3\n")
+
+    # Max depth 2 excludes a/deep/leaf.h (depth 3).
+    cfg_depth := pfd.parse_args(["pfd", "-e", "h", "-d", "2", "-w", "1", root])!
+    res_depth := pfd.run_find(cfg_depth)!
+    assert_eq(res_depth.count, 2)
+
+    # Hidden + no-ignore includes .hidden_dir and target.
+    cfg_all := pfd.parse_args(["pfd", "-H", "-I", "-e", "h", "-c", root])!
+    res_all := pfd.run_find(cfg_all)!
+    assert_eq(res_all.count, 5)
+
+    # Type filter for directories only.
+    cfg_dirs := pfd.parse_args(["pfd", "-t", "d", "-w", "2", root])!
+    res_dirs := pfd.run_find(cfg_dirs)!
+    assert_eq(res_dirs.count, 2)
+
+    # Substring pattern + path.
+    cfg_pat := pfd.parse_args(["pfd", "leaf", root])!
+    res_pat := pfd.run_find(cfg_pat)!
+    assert_eq(res_pat.count, 1)
+    assert(res_pat.output.contains("leaf.h"))
+
+test "pfd rejects invalid options and missing roots":
+    assert(pfd.parse_args(["pfd", "--unknown"]).is_err)
+    assert(pfd.parse_args(["pfd", "-t", "x"]).is_err)
+    assert(pfd.parse_args(["pfd", "-w", "0"]).is_err)
+    cfg := pfd.parse_args(["pfd", "-e", "h", "/nonexistent/pith-pfd-dir"])!
+    assert(pfd.run_find(cfg).is_err)

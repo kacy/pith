@@ -411,3 +411,63 @@ pub unsafe extern "C" fn pith_bytes_read_word(handle: i64, off: i64, count: i64)
     // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
     unsafe { with_bytes(handle, |data| bytes_read_word_impl(data, off, count)) }.unwrap_or(0)
 }
+
+#[inline(always)]
+fn bytes_index_of_from_impl(data: &[u8], needle: &[u8], start: i64) -> i64 {
+    if needle.is_empty() {
+        return -1;
+    }
+    let start_idx = start.max(0) as usize;
+    crate::strings::substring::find_from(data, needle, start_idx)
+        .map_or(-1, |idx| idx as i64)
+}
+
+/// First byte offset at or after `start` where `needle` occurs in `handle`,
+/// or -1 when absent, when `needle` is empty, or when either handle is invalid.
+/// Uses the SIMD-prefiltered substring finder (`packed_pair` / `memmem` / `memchr`).
+///
+/// # Safety
+/// handles must be valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_index_of_from(handle: i64, needle: i64, start: i64) -> i64 {
+    // SAFETY: Both handles are validated by `with_bytes2` before borrowing their slices.
+    unsafe { with_bytes2(handle, needle, |data, pat| bytes_index_of_from_impl(data, pat, start)) }
+        .unwrap_or(-1)
+}
+
+#[inline(always)]
+fn bytes_index_of_byte_from_impl(data: &[u8], byte: i64, start: i64) -> i64 {
+    if !(0..=255).contains(&byte) {
+        return -1;
+    }
+    let start_idx = start.max(0) as usize;
+    if start_idx >= data.len() {
+        return -1;
+    }
+    let rest = &data[start_idx..];
+    // SAFETY: `memchr` reads only within `rest`'s valid length `rest.len()`.
+    let found = unsafe {
+        libc::memchr(
+            rest.as_ptr() as *const std::ffi::c_void,
+            byte as i32,
+            rest.len(),
+        )
+    };
+    if found.is_null() {
+        -1
+    } else {
+        (start_idx + (found as usize - rest.as_ptr() as usize)) as i64
+    }
+}
+
+/// First byte offset at or after `start` where `byte` (0..=255) occurs in
+/// `handle`, or -1 when absent, out of range, or when `handle` is invalid.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_index_of_byte_from(handle: i64, byte: i64, start: i64) -> i64 {
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe { with_bytes(handle, |data| bytes_index_of_byte_from_impl(data, byte, start)) }
+        .unwrap_or(-1)
+}

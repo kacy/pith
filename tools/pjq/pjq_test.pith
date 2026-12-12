@@ -1,0 +1,58 @@
+import std.bytes as bytes
+import pjq as pjq
+
+test "pjq filters flat NDJSON records via zero-alloc scanner and sums fields":
+    lines := [
+        "{{\"id\":1,\"user\":\"alice\",\"status\":200,\"latency_ms\":80,\"bytes\":100}}",
+        "{{\"id\":2,\"user\":\"bob\",\"status\":500,\"latency_ms\":120,\"bytes\":200}}",
+        "{{\"id\":3,\"user\":\"carol\",\"status\":200,\"latency_ms\":30,\"bytes\":300}}",
+        "{{\"id\":4,\"user\":\"dave\",\"status\":200,\"latency_ms\":95,\"bytes\":450}}",
+    ]
+    sample := lines.join("\n") + "\n"
+    data := bytes.from_string_utf8(sample)
+
+    cfg_stats := pjq.parse_args(["pjq", "--stats", "bytes", "select(.status == 200 and .latency_ms > 50)"])!
+    res_stats := pjq.run_jq_bytes(data, cfg_stats)
+    assert_eq(res_stats.matched, 2)
+    assert_eq(res_stats.sum_value, 550)
+    assert_eq(res_stats.output, "2 550\n")
+
+    cfg_field := pjq.parse_args(["pjq", "-r", "select(.status == 200 and .latency_ms > 50) | .user"])!
+    res_field := pjq.run_jq_bytes(data, cfg_field)
+    assert_eq(res_field.matched, 2)
+    assert_eq(res_field.output, "alice\ndave\n")
+
+    cfg_proj := pjq.parse_args(["pjq", "select(.id == 1) | {{id, user}}"])!
+    res_proj := pjq.run_jq_bytes(data, cfg_proj)
+    assert_eq(res_proj.matched, 1)
+    assert(res_proj.output.contains("\"id\":1"))
+    assert(res_proj.output.contains("\"user\":\"alice\""))
+
+test "pjq falls back cleanly on nested objects, escapes, and multi-line JSON":
+    nested := "{{\"meta\":{{\"code\":200}},\"msg\":\"hi\\nthere\"}}\n"
+    cfg_nested := pjq.parse_args(["pjq", "-r", "select(.meta.code == 200) | .msg"])!
+    res_nested := pjq.run_jq_bytes(bytes.from_string_utf8(nested), cfg_nested)
+    assert_eq(res_nested.matched, 1)
+    assert_eq(res_nested.output, "hi\nthere\n")
+
+    pretty := "{{\n  \"status\": 200,\n  \"user\": \"eve\"\n}}\n"
+    cfg_pretty := pjq.parse_args(["pjq", "-r", ".user"])!
+    res_pretty := pjq.run_jq_bytes(bytes.from_string_utf8(pretty), cfg_pretty)
+    assert_eq(res_pretty.matched, 1)
+    assert_eq(res_pretty.output, "eve\n")
+
+    spaced_lines := [
+        "{{\"note\": \"status\", \"status\" : 200, \"bytes\" : 42}}",
+        "{{\"status\"\t: 200, \"bytes\"\t: 100}}",
+        "{{\"status\": 9223372036854775808, \"bytes\": 1}}",
+    ]
+    spaced := spaced_lines.join("\n") + "\n"
+    cfg_spaced := pjq.parse_args(["pjq", "--stats", "bytes", "select(.status == 200)"])!
+    res_spaced := pjq.run_jq_bytes(bytes.from_string_utf8(spaced), cfg_spaced)
+    assert_eq(res_spaced.matched, 2)
+    assert_eq(res_spaced.sum_value, 142)
+
+test "pjq rejects malformed predicates and invalid worker counts":
+    assert(pjq.parse_args(["pjq", "select(broken)"]).is_err)
+    assert(pjq.parse_args(["pjq", "-w", "0", "."]).is_err)
+    assert(pjq.parse_args(["pjq", "--unknown", "."]).is_err)

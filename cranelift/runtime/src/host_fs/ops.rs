@@ -354,6 +354,131 @@ pub unsafe extern "C" fn pith_list_dir(path: *const i8) -> i64 {
     list.ptr as i64
 }
 
+/// Bitmask flags for `pith_list_dir_entries`.
+pub(super) const LIST_DIR_WITH_SIZE: i64 = 1;
+pub(super) const LIST_DIR_FOLLOW_SYMLINKS: i64 = 2;
+pub(super) const LIST_DIR_SKIP_SYMLINKS: i64 = 4;
+
+/// List direct entries of `path` using `DirEntry::file_type()` (`d_type`) so
+/// directories and regular files require zero `stat` syscalls when `with_size`
+/// is false, and only one `stat` per file when `with_size` is true.
+///
+/// Each returned string is encoded as:
+/// - `"D/<name>"` for directories
+/// - `"F/<name>"` or `"F<size>/<name>"` for regular files
+/// - `"L/<name>"` or `"L<size>/<name>"` for non-followed symlinks (when not skipped)
+///
+/// Special files (FIFOs, sockets, device nodes) are skipped so callers walking
+/// files do not accidentally open blocking pipes or unbounded devices.
+/// Returns `None` when `path` cannot be read as a directory.
+pub(super) fn list_dir_entries_at(path: &str, flags: i64) -> Option<Vec<String>> {
+    let with_size = (flags & LIST_DIR_WITH_SIZE) != 0;
+    let follow_symlinks = (flags & LIST_DIR_FOLLOW_SYMLINKS) != 0;
+    let skip_symlinks = (flags & LIST_DIR_SKIP_SYMLINKS) != 0;
+    let entries = std::fs::read_dir(path).ok()?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let mut encoded = String::with_capacity(2 + name.len());
+            encoded.push_str("D/");
+            encoded.push_str(&name);
+            out.push(encoded);
+        } else if ft.is_file() {
+            if with_size {
+                let size = entry.metadata().map_or(0, |m| m.len());
+                out.push(format!("F{}/{}", size, name));
+            } else {
+                let mut encoded = String::with_capacity(2 + name.len());
+                encoded.push_str("F/");
+                encoded.push_str(&name);
+                out.push(encoded);
+            }
+        } else if ft.is_symlink() {
+            if skip_symlinks {
+                continue;
+            }
+            if !follow_symlinks {
+                if with_size {
+                    let size = std::fs::symlink_metadata(entry.path()).map_or(0, |m| m.len());
+                    out.push(format!("L{}/{}", size, name));
+                } else {
+                    let mut encoded = String::with_capacity(2 + name.len());
+                    encoded.push_str("L/");
+                    encoded.push_str(&name);
+                    out.push(encoded);
+                }
+            } else {
+                // Followed symlink: resolve target via stat(2). Broken symlinks and
+                // symlinks pointing to special files (FIFOs/sockets/devices) are skipped.
+                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    let mut encoded = String::with_capacity(2 + name.len());
+                    encoded.push_str("D/");
+                    encoded.push_str(&name);
+                    out.push(encoded);
+                } else if meta.is_file() {
+                    if with_size {
+                        out.push(format!("F{}/{}", meta.len(), name));
+                    } else {
+                        let mut encoded = String::with_capacity(2 + name.len());
+                        encoded.push_str("F/");
+                        encoded.push_str(&name);
+                        out.push(encoded);
+                    }
+                }
+            }
+        }
+        // Other file types (FIFOs, Unix sockets, char/block devices) are skipped.
+    }
+    Some(out)
+}
+
+/// Offloaded typed directory listing using `d_type`.
+///
+/// Returns a fresh String-tagged list of encoded entries (`"D/<name>"`,
+/// `"F/<name>"`, `"F<size>/<name>"`, `"L/<name>"`, `"L<size>/<name>"`).
+/// When `path` is not a readable directory, returns a 1-element list
+/// containing `""` so callers can distinguish errors from empty directories
+/// without an extra `stat` syscall.
+///
+/// # Safety
+/// path must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_dir_entries(path: *const i8, flags: i64) -> i64 {
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    let entries = unsafe { with_cstr_str(path, str::to_owned) }
+        .and_then(|path| blocking::run(&POOL, move || list_dir_entries_at(&path, flags)));
+
+    match entries {
+        None => {
+            // SAFETY: Allocates a fresh String-tagged list with one empty sentinel.
+            let list = unsafe { pith_list_new(8, 1) };
+            let empty = crate::pith_strdup_string("") as i64;
+            // SAFETY: `list` is a live String-tagged list and `empty` transfers one owned count.
+            unsafe { pith_list_push_value_owned(list, empty) };
+            list.ptr as i64
+        }
+        Some(items) => {
+            // SAFETY: Allocates a fresh String-tagged list.
+            let list = unsafe { pith_list_new(8, 1) };
+            for item in items {
+                let cstr = crate::pith_strdup_string(&item) as i64;
+                // SAFETY: `list` is a live String-tagged list and `cstr` transfers one owned count.
+                unsafe { pith_list_push_value_owned(list, cstr) };
+            }
+            list.ptr as i64
+        }
+    }
+}
+
 /// Legacy alias for `pith_write_file` (returns 1 on success, 0 on failure).
 #[no_mangle]
 pub unsafe extern "C" fn pith_fs_write(path: *const i8, content: *const i8) -> i64 {

@@ -1,0 +1,639 @@
+import std.bytes as bytes
+import std.fs as fs
+import std.io as io
+
+MAX_WORKERS := 64
+DEFAULT_WORKERS := 1
+MAX_TRACKED_COLS := 32
+
+pub enum AwkOp:
+    Eq
+    Ne
+    Gt
+    Ge
+    Lt
+    Le
+    Contains
+
+pub struct AwkPredicate:
+    pub col: Int
+    pub op: AwkOp
+    pub is_int: Bool
+    pub int_val: Int
+    pub str_val: String
+    pub str_bytes: Bytes
+
+pub struct GsubSpec:
+    pub active: Bool
+    pub col: Int
+    pub old_str: String
+    pub old_bytes: Bytes
+    pub new_str: String
+    pub new_bytes: Bytes
+
+pub struct AwkConfig:
+    pub sep_byte: Int
+    pub whitespace_mode: Bool
+    pub ofs: String
+    pub predicates: List[AwkPredicate]
+    pub print_cols: List[Int]
+    pub sum_col: Int
+    pub count_only: Bool
+    pub stats_mode: Bool
+    pub gsub_spec: GsubSpec
+    pub files: List[String]
+    pub workers: Int
+    pub max_col: Int
+
+pub struct AwkResult:
+    pub matched: Int
+    pub sum_value: Int
+    pub replaced_len: Int
+    pub output: String
+
+fn default_config() -> AwkConfig:
+    return AwkConfig(
+        9,
+        true,
+        " ",
+        [],
+        [],
+        0,
+        false,
+        false,
+        GsubSpec(false, 0, "", bytes.empty(), "", bytes.empty()),
+        [],
+        DEFAULT_WORKERS,
+        0,
+    )
+
+fn is_space_or_tab(b: Int) -> Bool:
+    return b == 32 or b == 9
+
+fn bytes_eq_span(data: Bytes, start: Int, end: Int, target: Bytes) -> Bool:
+    n := target.len()
+    if end - start != n:
+        return false
+    for i in 0..n:
+        if data[start + i] != target[i]:
+            return false
+    return true
+
+fn parse_int_span(data: Bytes, start: Int, end: Int) -> (Bool, Int):
+    if start >= end:
+        return (false, 0)
+    mut i := start
+    mut neg := false
+    if data[i] == 45:
+        neg = true
+        i += 1
+        if i >= end:
+            return (false, 0)
+    mut val := 0
+    while i < end:
+        b := data[i]
+        if b < 48 or b > 57:
+            return (false, 0)
+        digit := b - 48
+        if val > 922337203685477580 or (val == 922337203685477580 and digit > 7):
+            return (false, 0)
+        val = val * 10 + digit
+        i += 1
+    if neg:
+        return (true, 0 - val)
+    return (true, val)
+
+fn compare_int(lhs: Int, op: AwkOp, rhs: Int) -> Bool:
+    return match op:
+        AwkOp.Eq => lhs == rhs
+        AwkOp.Ne => lhs != rhs
+        AwkOp.Gt => lhs > rhs
+        AwkOp.Ge => lhs >= rhs
+        AwkOp.Lt => lhs < rhs
+        AwkOp.Le => lhs <= rhs
+        _ => false
+
+# Split one line `[line_start, line_end)` into up to `limit` 1-based column
+# byte spans stored in `starts[col]` and `ends[col]`. Returns number of columns found.
+fn scan_columns(data: Bytes, line_start: Int, line_end: Int, cfg: AwkConfig, limit: Int, starts: List[Int], ends: List[Int]) -> Int:
+    starts[0] = line_start
+    ends[0] = line_end
+    if limit <= 0:
+        return 0
+    if cfg.whitespace_mode:
+        mut col := 0
+        mut i := line_start
+        while i < line_end and col < limit:
+            while i < line_end and is_space_or_tab(data[i]):
+                i += 1
+            if i >= line_end:
+                break
+            col += 1
+            starts[col] = i
+            while i < line_end and not is_space_or_tab(data[i]):
+                i += 1
+            ends[col] = i
+        return col
+
+    sep := cfg.sep_byte
+    mut col := 1
+    mut cur := line_start
+    starts[1] = cur
+    mut i := line_start
+    while i < line_end:
+        if data[i] == sep:
+            ends[col] = i
+            if col >= limit:
+                return col
+            col += 1
+            cur = i + 1
+            starts[col] = cur
+        i += 1
+    ends[col] = line_end
+    return col
+
+# Count non-overlapping occurrences of `needle` strictly inside `[start, end)`.
+fn count_occurrences_in_span(data: Bytes, start: Int, end: Int, needle: Bytes) -> Int:
+    nlen := needle.len()
+    if nlen == 0 or end - start < nlen:
+        return 0
+    mut count := 0
+    mut i := start
+    limit := end - nlen
+    first := needle[0]
+    while i <= limit:
+        if data[i] == first:
+            mut ok := true
+            for j in 1..nlen:
+                if data[i + j] != needle[j]:
+                    ok = false
+                    break
+            if ok:
+                count += 1
+                i += nlen
+                continue
+        i += 1
+    return count
+
+fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_str: String, out: io.StringBuffer):
+    nlen := old_bytes.len()
+    if nlen == 0 or end - start < nlen:
+        out.write(bytes.substring_utf8(data, start, end) catch "")
+        return
+    mut last := start
+    mut i := start
+    limit := end - nlen
+    first := old_bytes[0]
+    while i <= limit:
+        if data[i] == first:
+            mut ok := true
+            for j in 1..nlen:
+                if data[i + j] != old_bytes[j]:
+                    ok = false
+                    break
+            if ok:
+                if i > last:
+                    out.write(bytes.substring_utf8(data, last, i) catch "")
+                out.write(new_str)
+                i += nlen
+                last = i
+                continue
+        i += 1
+    if last < end:
+        out.write(bytes.substring_utf8(data, last, end) catch "")
+
+fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], preds: List[AwkPredicate]) -> Bool:
+    for pred in preds:
+        if pred.col > num_cols:
+            return false
+        s := starts[pred.col]
+        e := ends[pred.col]
+        if pred.is_int:
+            parsed := parse_int_span(data, s, e)
+            if not parsed.0:
+                return false
+            if not compare_int(parsed.1, pred.op, pred.int_val):
+                return false
+        else:
+            match pred.op:
+                AwkOp.Eq =>
+                    if not bytes_eq_span(data, s, e, pred.str_bytes):
+                        return false
+                AwkOp.Ne =>
+                    if bytes_eq_span(data, s, e, pred.str_bytes):
+                        return false
+                AwkOp.Contains =>
+                    if count_occurrences_in_span(data, s, e, pred.str_bytes) == 0:
+                        return false
+                _ =>
+                    txt := bytes.substring_utf8(data, s, e) catch ""
+                    ok := match pred.op:
+                        AwkOp.Gt => txt > pred.str_val
+                        AwkOp.Ge => txt >= pred.str_val
+                        AwkOp.Lt => txt < pred.str_val
+                        AwkOp.Le => txt <= pred.str_val
+                        _ => false
+                    if not ok:
+                        return false
+    return true
+
+fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> AwkResult:
+    out := io.string_buffer()
+    mut matched := 0
+    mut sum_val := 0
+    mut replaced_len := 0
+
+    mut limit := cfg.max_col
+    if limit > MAX_TRACKED_COLS:
+        limit = MAX_TRACKED_COLS
+    mut starts: List[Int] := []
+    mut ends: List[Int] := []
+    for k in 0..(limit + 1):
+        starts.push(0)
+        ends.push(0)
+
+    emit_rows := not cfg.count_only and not cfg.stats_mode and cfg.sum_col == 0
+    delta_len := cfg.gsub_spec.new_bytes.len() - cfg.gsub_spec.old_bytes.len()
+
+    mut pos := start_pos
+    while pos < end_pos:
+        mut nl := bytes.index_of_byte_from(data, 10, pos)
+        if nl < 0 or nl > end_pos:
+            nl = end_pos
+        mut line_end := nl
+        if line_end > pos and data[line_end - 1] == 13:
+            line_end -= 1
+        if line_end > pos:
+            num_cols := scan_columns(data, pos, line_end, cfg, limit, starts, ends)
+            if eval_predicates(data, num_cols, starts, ends, cfg.predicates):
+                matched += 1
+                if cfg.sum_col > 0 and cfg.sum_col <= num_cols:
+                    parsed := parse_int_span(data, starts[cfg.sum_col], ends[cfg.sum_col])
+                    if parsed.0:
+                        sum_val += parsed.1
+                if cfg.gsub_spec.active and cfg.gsub_spec.col <= num_cols:
+                    gs := starts[cfg.gsub_spec.col]
+                    ge := ends[cfg.gsub_spec.col]
+                    hits := count_occurrences_in_span(data, gs, ge, cfg.gsub_spec.old_bytes)
+                    replaced_len += (ge - gs) + hits * delta_len
+                if emit_rows:
+                    if cfg.print_cols.len() == 0:
+                        if cfg.gsub_spec.active and cfg.gsub_spec.col == 0:
+                            write_gsub_span(data, pos, line_end, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
+                            out.write("\n")
+                        elif cfg.gsub_spec.active and cfg.gsub_spec.col > 0 and cfg.gsub_spec.col <= num_cols:
+                            gs := starts[cfg.gsub_spec.col]
+                            ge := ends[cfg.gsub_spec.col]
+                            if gs > pos:
+                                out.write(bytes.substring_utf8(data, pos, gs) catch "")
+                            write_gsub_span(data, gs, ge, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
+                            if ge < line_end:
+                                out.write(bytes.substring_utf8(data, ge, line_end) catch "")
+                            out.write("\n")
+                        else:
+                            out.write(bytes.substring_utf8(data, pos, line_end) catch "")
+                            out.write("\n")
+                    else:
+                        for ci in 0..cfg.print_cols.len():
+                            if ci > 0:
+                                out.write(cfg.ofs)
+                            col := cfg.print_cols[ci]
+                            if col <= num_cols:
+                                cs := starts[col]
+                                ce := ends[col]
+                                if cfg.gsub_spec.active and cfg.gsub_spec.col == col:
+                                    write_gsub_span(data, cs, ce, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
+                                else:
+                                    out.write(bytes.substring_utf8(data, cs, ce) catch "")
+                        out.write("\n")
+        pos = nl + 1
+
+    return AwkResult(matched, sum_val, replaced_len, out.string())
+
+fn clone_awk_config(cfg: AwkConfig) -> AwkConfig:
+    # Mint fresh per-worker Bytes handles so parallel workers never bounce a
+    # shared PithBytes refcount cache line during tight scanning loops.
+    mut preds: List[AwkPredicate] := []
+    for p in cfg.predicates:
+        preds.push(AwkPredicate(p.col, p.op, p.is_int, p.int_val, p.str_val, bytes.from_string_utf8(p.str_val)))
+    mut cols: List[Int] := []
+    for c in cfg.print_cols:
+        cols.push(c)
+    g := cfg.gsub_spec
+    return AwkConfig(
+        cfg.sep_byte,
+        cfg.whitespace_mode,
+        cfg.ofs,
+        preds,
+        cols,
+        cfg.sum_col,
+        cfg.count_only,
+        cfg.stats_mode,
+        GsubSpec(g.active, g.col, g.old_str, bytes.from_string_utf8(g.old_str), g.new_str, bytes.from_string_utf8(g.new_str)),
+        [],
+        cfg.workers,
+        cfg.max_col,
+    )
+
+pub fn run_awk_bytes(data: Bytes, cfg: AwkConfig) -> AwkResult:
+    n := data.len()
+    if n == 0:
+        if cfg.stats_mode:
+            return AwkResult(0, 0, 0, "0 0 0\n")
+        if cfg.count_only:
+            return AwkResult(0, 0, 0, "0\n")
+        if cfg.sum_col > 0:
+            return AwkResult(0, 0, 0, "0\n")
+        return AwkResult(0, 0, 0, "")
+
+    out := io.string_buffer()
+    mut total_matched := 0
+    mut total_sum := 0
+    mut total_replaced := 0
+
+    if cfg.workers <= 1 or n < 65536:
+        r := process_chunk(data, 0, n, cfg)
+        total_matched = r.matched
+        total_sum = r.sum_value
+        total_replaced = r.replaced_len
+        if r.output.len() > 0:
+            out.write(r.output)
+    else:
+        nw := cfg.workers
+        chunk_size := n / nw
+        mut starts: List[Int] := []
+        mut ends: List[Int] := []
+        mut cur := 0
+        for wi in 0..nw:
+            if cur >= n:
+                break
+            starts.push(cur)
+            if wi + 1 == nw:
+                ends.push(n)
+                cur = n
+            else:
+                target := cur + chunk_size
+                if target >= n:
+                    ends.push(n)
+                    cur = n
+                else:
+                    nl := bytes.index_of_byte_from(data, 10, target)
+                    if nl < 0:
+                        ends.push(n)
+                        cur = n
+                    else:
+                        ends.push(nl + 1)
+                        cur = nl + 1
+
+        mut handles: List[Task[AwkResult]] := []
+        for ci in 0..starts.len():
+            s := starts[ci]
+            e := ends[ci]
+            wcfg := clone_awk_config(cfg)
+            handles.push(spawn process_chunk(data, s, e, wcfg))
+        for h in handles:
+            r := await h
+            total_matched += r.matched
+            total_sum += r.sum_value
+            total_replaced += r.replaced_len
+            if r.output.len() > 0:
+                out.write(r.output)
+
+    if cfg.stats_mode:
+        return AwkResult(total_matched, total_sum, total_replaced, "{total_matched} {total_sum} {total_replaced}\n")
+    if cfg.count_only:
+        return AwkResult(total_matched, total_sum, total_replaced, "{total_matched}\n")
+    if cfg.sum_col > 0:
+        return AwkResult(total_matched, total_sum, total_replaced, "{total_sum}\n")
+    return AwkResult(total_matched, total_sum, total_replaced, out.string())
+
+fn parse_col_ref(raw: String) -> Int!:
+    s := raw.trim()
+    mut digits := s
+    if digits.starts_with("$"):
+        digits = digits.substring(1, digits.len())
+    col := parse_int(digits) catch:
+        fail "invalid column reference: " + raw
+    if col < 0 or col > MAX_TRACKED_COLS:
+        fail "column index must be between 0 and {MAX_TRACKED_COLS}: " + raw
+    return col
+
+fn parse_single_where(raw: String) -> AwkPredicate!:
+    s := raw.trim()
+    ops := ["==", "!=", ">=", "<=", ">", "<", "~"]
+    mut found_op := ""
+    mut op_idx := -1
+    for candidate in ops:
+        idx := s.index_of(candidate)
+        if idx > 0:
+            found_op = candidate
+            op_idx = idx
+            break
+    if op_idx < 0:
+        fail "invalid --where clause: " + s
+
+    lhs := s.substring(0, op_idx).trim()
+    rhs := s.substring(op_idx + found_op.len(), s.len()).trim()
+    col := parse_col_ref(lhs)!
+
+    mut op := AwkOp.Eq
+    if found_op == "!=":
+        op = AwkOp.Ne
+    elif found_op == ">=":
+        op = AwkOp.Ge
+    elif found_op == "<=":
+        op = AwkOp.Le
+    elif found_op == ">":
+        op = AwkOp.Gt
+    elif found_op == "<":
+        op = AwkOp.Lt
+    elif found_op == "~":
+        op = AwkOp.Contains
+
+    if rhs.len() >= 2 and rhs.starts_with("\"") and rhs.ends_with("\""):
+        val := rhs.substring(1, rhs.len() - 1)
+        return AwkPredicate(col, op, false, 0, val, bytes.from_string_utf8(val))
+    if found_op == "~":
+        return AwkPredicate(col, op, false, 0, rhs, bytes.from_string_utf8(rhs))
+    num := parse_int(rhs) catch:
+        return AwkPredicate(col, op, false, 0, rhs, bytes.from_string_utf8(rhs))
+    return AwkPredicate(col, op, true, num, "", bytes.empty())
+
+fn parse_sep_byte(raw: String) -> Int!:
+    if raw == "\\t" or raw == "\t":
+        return 9
+    if raw == "\\n":
+        return 10
+    b := bytes.from_string_utf8(raw)
+    if b.len() != 1:
+        fail "field separator must be a single byte (or \\t): " + raw
+    return b[0]
+
+fn usage_text() -> String:
+    lines := [
+        "usage: pawk [options] [file...]",
+        "",
+        "Fast zero-allocation delimited text processor.",
+        "",
+        "Options:",
+        "  -F, --field-separator <c>   Single-byte separator (e.g. '\\t', ','; default whitespace)",
+        "  -O, --ofs <str>             Output field separator (default space)",
+        "      --where <expr>          Filter predicate (e.g. '$4 == \"200\" && $5 > 50')",
+        "      --print <cols>          Print selected columns (e.g. '$1,$2,$6')",
+        "      --sum <col>             Sum numeric column across matching rows",
+        "      --count                 Count matching rows",
+        "      --gsub <col:old:new>    Replace all occurrences of old with new in column",
+        "      --stats                 Print '<matched> <sum> <replaced_len>' summary",
+        "  -w, --workers <n>           Parallel workers (1..64, default 1)",
+        "  -h, --help                  Show this help",
+        "  -V, --version               Show version",
+    ]
+    return lines.join("\n") + "\n"
+
+pub fn parse_args(argv: List[String]) -> AwkConfig!:
+    mut cfg := default_config()
+    mut after_dd := false
+    mut i := 1
+    while i < argv.len():
+        arg := argv[i]
+        if after_dd:
+            cfg.files.push(arg)
+            i += 1
+            continue
+        if arg == "--":
+            after_dd = true
+            i += 1
+            continue
+        if arg == "-F" or arg == "--field-separator":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            cfg.sep_byte = parse_sep_byte(argv[i + 1])!
+            cfg.whitespace_mode = false
+            i += 2
+            continue
+        if arg == "-O" or arg == "--ofs":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            cfg.ofs = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--where":
+            if i + 1 >= argv.len():
+                fail "missing expression for --where"
+            for clause in argv[i + 1].split("&&"):
+                pred := parse_single_where(clause)!
+                if pred.col > cfg.max_col:
+                    cfg.max_col = pred.col
+                cfg.predicates.push(pred)
+            i += 2
+            continue
+        if arg == "--print":
+            if i + 1 >= argv.len():
+                fail "missing column list for --print"
+            for item in argv[i + 1].split(","):
+                col := parse_col_ref(item)!
+                if col > cfg.max_col:
+                    cfg.max_col = col
+                cfg.print_cols.push(col)
+            i += 2
+            continue
+        if arg == "--sum":
+            if i + 1 >= argv.len():
+                fail "missing column for --sum"
+            col := parse_col_ref(argv[i + 1])!
+            if col == 0:
+                fail "--sum requires a 1-based column"
+            cfg.sum_col = col
+            if col > cfg.max_col:
+                cfg.max_col = col
+            i += 2
+            continue
+        if arg == "--count":
+            cfg.count_only = true
+            i += 1
+            continue
+        if arg == "--stats":
+            cfg.stats_mode = true
+            i += 1
+            continue
+        if arg == "--gsub":
+            if i + 1 >= argv.len():
+                fail "missing spec for --gsub (expected col:old:new)"
+            spec := argv[i + 1]
+            c1 := spec.index_of(":")
+            if c1 <= 0:
+                fail "invalid --gsub spec (expected col:old:new): " + spec
+            rest := spec.substring(c1 + 1, spec.len())
+            c2 := rest.index_of(":")
+            if c2 <= 0:
+                fail "invalid --gsub spec (expected col:old:new): " + spec
+            col := parse_col_ref(spec.substring(0, c1))!
+            old_s := rest.substring(0, c2)
+            new_s := rest.substring(c2 + 1, rest.len())
+            cfg.gsub_spec = GsubSpec(
+                true,
+                col,
+                old_s,
+                bytes.from_string_utf8(old_s),
+                new_s,
+                bytes.from_string_utf8(new_s),
+            )
+            if col > cfg.max_col:
+                cfg.max_col = col
+            i += 2
+            continue
+        if arg == "-w" or arg == "--workers":
+            if i + 1 >= argv.len():
+                fail "missing value for " + arg
+            w := parse_int(argv[i + 1]) catch:
+                fail "invalid worker count: " + argv[i + 1]
+            if w < 1 or w > MAX_WORKERS:
+                fail "worker count must be between 1 and {MAX_WORKERS}"
+            cfg.workers = w
+            i += 2
+            continue
+        if arg.starts_with("-") and arg.len() > 1:
+            fail "unknown option: " + arg
+        cfg.files.push(arg)
+        i += 1
+    return cfg
+
+fn main() -> Int:
+    argv := args()
+    for a in argv:
+        if a == "--":
+            break
+        if a == "-h" or a == "--help":
+            io.write_stdout(usage_text()) catch 0
+            return 0
+        if a == "-V" or a == "--version":
+            print("pawk 0.1.0")
+            return 0
+
+    cfg := parse_args(argv) catch e:
+        io.write_stderr("pawk: {e}\n") catch 0
+        return 2
+
+    if cfg.files.len() == 0:
+        stdin_data := io.read_stdin_bytes() catch e:
+            io.write_stderr("pawk: {e}\n") catch 0
+            return 2
+        res := run_awk_bytes(stdin_data, cfg)
+        if res.output.len() > 0:
+            io.write_stdout(res.output) catch 0
+        return 0
+
+    for file_path in cfg.files:
+        mut data := bytes.empty()
+        if file_path == "-":
+            data = io.read_stdin_bytes() catch e:
+                io.write_stderr("pawk: {e}\n") catch 0
+                return 2
+        else:
+            data = fs.read_bytes(file_path) catch e:
+                io.write_stderr("pawk: cannot read {file_path}: {e}\n") catch 0
+                return 2
+        res := run_awk_bytes(data, cfg)
+        if res.output.len() > 0:
+            io.write_stdout(res.output) catch 0
+    return 0

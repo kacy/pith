@@ -10,38 +10,66 @@ different hardware.
 
 ## Where Pith stands
 
-The current numbers are the 2026-12-11 full suite run (after `#1569`-`#1571`)
-in [bench/README.md](../bench/README.md): every benchmark against Go 1.27.4 and
-Rust 1.100.1 ports on a Ryzen 9 9950X, pinned to one CCD (5 interleaved trials,
-0 output mismatches across all 61 rows). Across the 61-row suite (using
-native-filesystem figures for sandboxed `lock_sweep/readfile`), Pith beats or
-ties Go on 39 rows (geometric mean `0.664x`, 1.51x faster than Go; 39/59 and
-`0.644x` on the original 59-row suite) and beats or ties Rust on 24 rows
-(geometric mean `0.957x`, 1.04x faster than Rust; 24/59 and `0.936x` on the
-original 59-row suite). A few rows from it, as median wall time:
+The current numbers are the 2026-12-12 full suite run on `main` (`0eee0073`,
+after `#1572`-`#1583`) in [bench/README.md](../bench/README.md): every
+benchmark against Go 1.27.4 and Rust 1.100.1 ports on a Ryzen 9 9950X, pinned
+to one CCD (5 interleaved trials, native filesystem, 0 output mismatches across
+all 62 rows). Across the 61 scored rows (excluding `hash_kernels/none`), Pith
+beats or ties Go on 41 rows (geometric mean `0.642x`, 1.56x faster than Go;
+41/58 and `0.616x` excluding `search_index` and `levenshtein`) and beats or
+ties Rust on 26 rows (geometric mean `0.936x`, 1.07x faster than Rust; 26/58
+and `0.910x` excluding `search_index` and `levenshtein`). A few rows from it,
+as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 591 ms | 3430 ms | 1113 ms |
-| JSON walk (`list_walk`), 32 × 5k | 50.4 ms | 49.8 ms | 30.7 ms |
-| JSON encode, writer / DOM | 126 / 123 ms | 142 / 178 ms | 57.5 / 59.6 ms |
-| Regex matching, logs / search | 104 / 59.8 ms | 201 / 217 ms | 26.9 / 14.7 ms |
-| Gzip codec, encode / decode | 28.4 / 25.0 ms | 26.6 / 31.8 ms | 41.5 / 12.8 ms |
-| TLS 1.3 loopback, 200 handshakes / 256 MiB | 50.9 / 55.4 ms | 79.7 / 63.5 ms | 36.8 / 50.2 ms |
-| HTTP head parsing, 1M requests | 280 ms | 490 ms | 122 ms |
-| Sort 100k ints, 30 rounds | 99.9 ms | 508 ms | 60.7 ms |
-| Sort 100k strings, 30 rounds | 203 ms | 648 ms | 318 ms |
-| Event ledger, 200k events | 61.4 ms | 97.9 ms | 52.2 ms |
-| Search index (BM25), single / 16-worker parallel | 529 / 387 ms | 333 / 233 ms | 301 / 203 ms |
-| Channel fan-out, 1M messages | 39.4 ms | 49.0 ms | 487 ms |
-| Map updates, 100M int / 50M string / 50M bytes | 290 / 350 / 387 ms | 677 / 512 / 1242 ms | 706 / 464 / 487 ms |
-| Task ping-pong, 2M rounds | 272 ms | 314 ms | 514 ms |
-| Closure error handling, 2M calls | 209 ms | 182 ms | 163 ms |
-| Green fan-out, 2M tasks from main | 396 ms | 243 ms | 395 ms |
-| sha512, 256 MB (hash only) | 246 ms | 190 ms | 217 ms |
-| HTTP server at 32 / 256 connections (2026-12-11 sweep) | 1.41M / 2.16M req/s (p99 45 / 183 us) | 769k / 1.04M (net/http), 1.40M / 2.16M (minimal) | 1.06M / 1.80M (hyper, p99 60 / 262 us) |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 654k / 701k / 655k req/s (p99 180 us at 64) | 293k / 408k / 357k (net/http) | 576k / 796k / 964k (hyper, p99 338 us at 64) |
-| RESP2 sharded LRU KV cache (`1:128` / `16:32` / `16:128`) | 2.22M / 16.01M / 24.22M ops/s | 2.00M / 16.04M / 29.48M ops/s | 1.59M / 15.16M / 21.46M ops/s (`tokio`) |
+| JSON decode, 20M small objects | 558 ms | 3605 ms | 1119 ms |
+| JSON walk (`list_walk`), 32 x 5k | 49.9 ms | 50.6 ms | 30.8 ms |
+| JSON encode, writer / DOM | 118 / 121 ms | 141 / 178 ms | 58.2 / 59.6 ms |
+| Regex matching, logs / search | 96.8 / 53.1 ms | 201 / 217 ms | 27.0 / 14.6 ms |
+| Gzip codec, encode / decode | 28.1 / 24.4 ms | 27.0 / 34.8 ms | 41.0 / 13.0 ms |
+| TLS 1.3 loopback, 200 handshakes / 256 MiB | 50.9 / 61.4 ms | 81.5 / 71.3 ms | 37.6 / 57.2 ms |
+| HTTP head parsing, 1M requests | 260 ms | 494 ms | 121 ms |
+| Sort 100k ints, 30 rounds | 101 ms | 505 ms | 61.0 ms |
+| Sort 100k strings, 30 rounds | 197 ms | 649 ms | 319 ms |
+| Event ledger, 200k events | 59.7 ms | 98.3 ms | 51.1 ms |
+| Levenshtein DP, 80 words (6,320 pairs) | 1350 ms | 1284 ms | 1126 ms |
+| Search index (BM25), single / 16-worker parallel | 548 / 398 ms | 333 / 233 ms | 302 / 204 ms |
+| Channel fan-out, 1M messages | 38.6 ms | 49.2 ms | 482 ms |
+| Map updates, 100M int / 50M string / 50M bytes | 291 / 355 / 388 ms | 677 / 518 / 1253 ms | 708 / 466 / 483 ms |
+| Task ping-pong, 2M rounds | 269 ms | 316 ms | 517 ms |
+| Closure error handling, 2M calls | 189 ms | 184 ms | 166 ms |
+| Green fan-out, 2M tasks from main | 377 ms | 242 ms | 397 ms |
+| sha512, 256 MB (hash only) | 245 ms | 190 ms | 218 ms |
+| HTTP server at 32 / 256 connections (2026-12-12 sweep) | 1.24M / 2.05M req/s (p99 53 / 194 us) | 741k / 998k (net/http), 1.35M / 2.27M (minimal) | 1.06M / 1.74M (hyper, p99 81 / 274 us) |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 664k / 670k / 625k req/s (p99 173 us at 64) | 286k / 397k / 347k (net/http) | 565k / 755k / 902k (hyper, p99 345 us at 64) |
+| RESP2 sharded LRU KV cache (`1:128` / `16:32` / `16:128`) | 2.13M / 15.40M / 23.16M ops/s | 1.98M / 15.70M / 28.46M ops/s | 1.52M / 14.88M / 20.62M ops/s (`tokio`) |
+
+### 2026-12-12 Wave 3 codegen, runtime, and stdlib pass (`#1572`-`#1583`, `0eee0073`)
+
+- **Codegen loop optimizations (`#1580`, `#1581`, `#1583`)**: inlined
+  `min`/`max`/`clamp`/`abs` integer fast paths, added pure non-cold diamond
+  `select` folding (`select_fold.rs`), added counted-loop bounds check
+  elimination via overflow-checked preheader guards and fast/slow loop
+  versioning (`loop_bce.rs`), and added a lazy end-of-module
+  `CallConv::PreserveAll` safepoint trampoline (`__pith_safepoint_yield`)
+  scoped to call-free inner loops plus their hot-call-free enclosing loops.
+  `levenshtein` (`#1582`) dropped from ~1,648 ms to `1350.4 ms` (`1.05x` Go,
+  `1.20x` Rust, `0.69x` C `-O2`), `regex_match/logs` and `search` dropped from
+  `103.8 / 59.8` to `96.8 / 53.1 ms`, `tight_loop` dropped from `734.1` to
+  `710.3 ms`, and `closure_error` dropped from `208.8` to `188.5 ms` (`1.02x`
+  Go).
+- **Runtime startup, I/O, and SIMD search (`#1578`, `#1579`, `#1583`)**:
+  added lazy green worker and netpoll reactor startup for short-lived 0-3 spawn
+  CLI tools while bringing the full worker pool online automatically on
+  `netpoll::ensure_all_reactors()` and the 4th concurrent spawn, sharded the
+  file handle pool, used `d_type` directory listing, and vectorized bytes
+  search. `substring_search` dropped from `45.4` to `38.7 ms` (`0.18x` Go,
+  `0.26x` Rust), `lock_sweep/readfile` dropped from `84.7` to `74.7 ms`
+  (`0.75x` Go, `0.32x` Rust), `lock_sweep/labels` dropped from `43.0` to
+  `23.9 ms`, `task_churn` dropped from `740.1` to `665.1 ms` (now ahead of Go
+  at `0.99x`), and `green_fanout` dropped from `395.7` to `376.8 ms` (now ahead
+  of Rust at `0.95x`).
 
 ### 2026-12-11 Wave 2 runtime, codegen, and KV cache pass (`#1570`-`#1571`)
 

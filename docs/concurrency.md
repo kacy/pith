@@ -626,7 +626,7 @@ short jobs over channels, or a network client whose reader, writer, and
 worker tasks trade a request back and forth per call. On that last shape the
 green backend cut internal context switches from about five per gRPC call to
 well under one and raised throughput on a two-core box (see the gRPC section
-of `docs/performance.md`). On the channel fan-out benchmark, eight tasks
+of `docs/history/performance-log.md`). On the channel fan-out benchmark, eight tasks
 trading a million messages through one bounded channel, it runs well ahead of
 the OS-thread backend, and at 39 ms median it is ahead of Go (49 ms) on the
 2026-12-04 suite run. See the headline table in `docs/performance.md`. It does
@@ -726,7 +726,7 @@ The rest of the rough edges:
   time slice, and the worker clears its own preemption bit immediately on yield
   or task exit so sibling workers do not stay on the slow path (#1547). The
   check costs between +0.07% and +1.85% instructions on the benchmarks in
-  `docs/performance.md` and about +2.5% wall on the compiler compiling itself;
+  `docs/history/performance-log.md` and about +2.5% wall on the compiler compiling itself;
   a flat arithmetic loop is the outlier because the check lands on a tight
   body. `PITH_GREEN_PREEMPT=0` at build time emits no check at all, which is
   the right setting for a build that will never run green or for a numeric

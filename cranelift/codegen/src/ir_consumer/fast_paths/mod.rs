@@ -428,6 +428,22 @@ pub(super) fn inline_runtime_call(
             )?;
             inline_float_to_int(builder, args[0], fallback)
         }
+        ("min" | "pith_min", 2) => builder.ins().smin(args[0], args[1]),
+        ("max" | "pith_max", 2) => builder.ins().smax(args[0], args[1]),
+        ("clamp" | "pith_clamp", 3) => {
+            // Preserve `pith_clamp`'s exact check order (`if n < lo { lo } else if n > hi { hi } else { n }`)
+            // so degenerate `lo > hi` ranges stay bit-identical to the runtime.
+            let (n, lo, hi) = (args[0], args[1], args[2]);
+            let lt_min = builder.ins().icmp(IntCC::SignedLessThan, n, lo);
+            let gt_max = builder.ins().icmp(IntCC::SignedGreaterThan, n, hi);
+            let upper = builder.ins().select(gt_max, hi, n);
+            builder.ins().select(lt_min, lo, upper)
+        }
+        ("abs" | "pith_abs", 1) => {
+            let fallback =
+                runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "abs")?;
+            inline_int_abs(builder, args[0], fallback)
+        }
         ("Int8", 1) => emit_int_fit(builder, args[0], i8::MIN as i64, i8::MAX as i64),
         ("Int16", 1) => emit_int_fit(builder, args[0], i16::MIN as i64, i16::MAX as i64),
         ("Int32", 1) => emit_int_fit(builder, args[0], i32::MIN as i64, i32::MAX as i64),
@@ -514,4 +530,23 @@ fn inline_float_to_int(builder: &mut FunctionBuilder<'_>, raw: Value, fallback: 
     cfg::jump_with_i64_arg(builder, done, converted);
 
     cfg::join_with_fallback_call(builder, slow, done, fallback, &[f])
+}
+
+/// Inline `abs(n)` (`pith_abs`): computes `iabs` directly for every `i64`
+/// except `i64::MIN`, which takes the cold runtime fallback so the structured
+/// integer-overflow diagnostic stays identical.
+fn inline_int_abs(builder: &mut FunctionBuilder<'_>, n: Value, fallback: FuncRef) -> Value {
+    let is_min = builder.ins().icmp_imm(IntCC::Equal, n, i64::MIN);
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let fast = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(is_min, slow, &[], fast, &[]);
+
+    builder.switch_to_block(fast);
+    let val = builder.ins().iabs(n);
+    cfg::jump_with_i64_arg(builder, done, val);
+
+    cfg::join_with_fallback_call(builder, slow, done, fallback, &[n])
 }

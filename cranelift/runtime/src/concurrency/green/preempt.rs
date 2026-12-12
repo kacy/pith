@@ -237,7 +237,8 @@ pub(super) fn monitor_loop() {
         // as they resume, so a task that spans a tick boundary shows an overrun.
         let now = PREEMPT_EPOCH.fetch_add(1, AtomicOrdering::Relaxed) + 1;
 
-        for worker in &sched.workers {
+        let active = sched.started_workers.load(AtomicOrdering::Acquire);
+        for worker in &sched.workers[..active] {
             // a running task shows a nonzero id here; 0 means the worker is idle
             // or between tasks, nothing to preempt.
             if worker.running_task.load(AtomicOrdering::Acquire) == 0 {

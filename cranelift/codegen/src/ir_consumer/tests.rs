@@ -1933,6 +1933,56 @@ fn int_to_float_and_float_to_int_emit_inline_fast_paths() {
 }
 
 #[test]
+fn min_max_clamp_and_abs_emit_inline_fast_paths() {
+    let body = [
+        "load 1 a",
+        "load 2 b",
+        "load 3 c",
+        "call 4 min int 2 1 2",
+        "call 5 max int 2 4 3",
+        "call 6 clamp int 3 5 1 2",
+        "call 7 abs int 1 6",
+        "ret 7",
+    ];
+    let clif = compile_test_fn(&["a", "b", "c"], &body).display().to_string();
+    assert!(
+        clif.contains("smin "),
+        "min must lower to inline CLIF smin:\n{clif}"
+    );
+    assert!(
+        clif.contains("smax "),
+        "max must lower to inline CLIF smax:\n{clif}"
+    );
+    assert!(
+        clif.contains("select "),
+        "clamp must lower to branchless CLIF select:\n{clif}"
+    );
+    assert!(
+        clif.contains("iabs"),
+        "abs must lower to inline CLIF iabs:\n{clif}"
+    );
+    let cold_blocks = clif
+        .lines()
+        .filter(|l| l.trim_end().ends_with(" cold:"))
+        .count();
+    assert!(
+        cold_blocks >= 1,
+        "abs i64::MIN overflow fallback must be marked cold:\n{clif}"
+    );
+    // Only the cold fallback for abs(i64::MIN) should remain as a call;
+    // min, max, and clamp must emit zero runtime calls.
+    let call_lines: Vec<&str> = clif
+        .lines()
+        .filter(|l| l.trim_start().starts_with("v") && l.contains(" = call "))
+        .collect();
+    assert_eq!(
+        call_lines.len(),
+        1,
+        "expected only the single cold fallback call for abs:\n{clif}"
+    );
+}
+
+#[test]
 fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
     let body = [
         "load 1 xs",

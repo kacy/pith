@@ -516,33 +516,26 @@ fn ir_field_receiver_type(recv_idx: Int) -> String:
 
 # emit a struct field read using the checker's authoritative layout: the field's
 # position in the struct type gives the offset, its declared type gives the kind.
-# this is independent of module emission order, unlike the name-keyed lookup map
-# (which is filled as each module is emitted). a struct reached only through
-# another module's return type (one the current module never imports) is
-# emitted after its user, so it is absent from the map when the user's field
-# access is lowered, and the offset falls back to an unsound name-based guess: a
-# String field read lands on the wrong slot, silently corrupting the value.
+# the name-keyed lookup map holds one layout per bare struct name, so a struct
+# that shares its name with another module's struct can find the wrong layout
+# there; the checker's type belongs to the one declaration.
 # returns the result register, or -1 when the checker does not type the receiver
 # as a plain (non-weak) struct, so the caller falls back to the map path.
 pub fn ir_try_checked_field_read(obj_r: Int, recv_idx: Int, field_name: String) -> Int:
-    recv_tid := c_get_expr_type(recv_idx)
-    if recv_tid < 0:
+    field_index := ir_checked_struct_field_index(recv_idx, field_name)
+    if field_index < 0:
         return -1
-    recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "struct":
-        return -1
-    mut field_index := -1
-    for name, i in recv_info.fields:
-        if name == field_name:
-            field_index = i
-    if field_index < 0 or field_index >= recv_info.field_types.len():
-        return -1
+    recv_info := get_type_info(c_get_expr_type(recv_idx))
     # a weak field needs the optional-synthesizing read path; leave those to the
     # map path, which already handles them.
     if ir_struct_field_is_weak(recv_info.name, field_name):
         return -1
-    field_offset := field_index * 8
     field_kind := ir_type_from_tid(recv_info.field_types[field_index])
+    # a field typed by a generic parameter has no kind here; the map path
+    # knows it from the active specialization.
+    if field_kind.len() == 0:
+        return -1
+    field_offset := field_index * 8
     r := ir_reg()
     ir_emit("field {r} {obj_r} {field_offset} {field_kind} {field_name}")
     return r
@@ -633,6 +626,22 @@ fn ir_method_expr_type(idx: Int, node: Node) -> String:
     return ir_known_method_return_type(obj_type, mname)
 
 ## checked struct field type.
+# the position of a field in the struct the checker typed the receiver as, or
+# -1 when the receiver is not a checked struct with that field. the checker's
+# type is per declaration, so two modules that declare a struct under the same
+# name each get their own layout here, unlike the name-keyed lookup maps.
+pub fn ir_checked_struct_field_index(recv_idx: Int, field_name: String) -> Int:
+    recv_tid := c_get_expr_type(recv_idx)
+    if recv_tid < 0:
+        return -1
+    recv_info := get_type_info(recv_tid)
+    if recv_info.kind != "struct":
+        return -1
+    for name, i in recv_info.fields:
+        if name == field_name and i < recv_info.field_types.len():
+            return i
+    return -1
+
 pub fn ir_checked_struct_field_type(recv_idx: Int, field_name: String) -> String:
     recv_tid := c_get_expr_type(recv_idx)
     if recv_tid < 0:
@@ -1504,7 +1513,7 @@ pub fn ir_method_call_is_closure_field(node: Node, mname: String, obj_type: Stri
     cf_struct := ir_strip_type_args(obj_type)
     if cf_struct.len() == 0:
         return false
-    if not ir_struct_field_index_lookup.contains_key(cf_struct + "." + mname):
+    if ir_checked_struct_field_index(node.children[0], mname) < 0 and not ir_struct_field_index_lookup.contains_key(cf_struct + "." + mname):
         return false
     return ir_lookup_impl_method_for(node.children[0], obj_type, mname).len() == 0
 

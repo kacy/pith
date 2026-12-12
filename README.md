@@ -203,12 +203,10 @@ side project to find out whether a fast, complete language can be built from
 first principles, and it's been the most fun I've had programming in a long
 time.
 
-Pith started on 2026-03-01. The first compiler emitted C. It compiled
-itself a week later, tagged as `v0.1.0-self-hosted` on 2026-03-08. On
-2026-03-26 a native backend built on Cranelift replaced the C pipeline,
-and the next day it built the compiler to a fixed point. Since then most
-of the work has gone into the standard library, memory safety checks and
-performance. The dated performance notes are in
+I started Pith in March 2026. Along the way I tried a few backends,
+including C and Zig, before settling on Cranelift. Most of the work since
+then has gone into the standard library and the memory safety checks. The
+dated performance notes are in
 [docs/history/performance-log.md](docs/history/performance-log.md).
 
 ## Contributing

@@ -1,6 +1,7 @@
 # apic_lib — a json api client: issue a request, parse the response,
 # and pretty-print it or extract a dotted path. the third dogfood
 # program, aimed at the http-client and json-navigation surfaces.
+import std.io as io
 import std.json as json
 
 ## everything one invocation needs, parsed from argv.
@@ -58,37 +59,41 @@ pub fn pretty(handle: Int, depth: Int) -> String:
     kind := json.type_of(handle)
     pad := indent(depth)
     inner_pad := indent(depth + 1)
-    nl := "\n"
-    q := "\""
     if kind == "object":
         keys := json.object_keys(handle)
         if keys.len() == 0:
             return "{{}}"
-        mut out := "{{" + nl
+        out := io.string_buffer()
+        out.write("{{\n")
         for k, i in keys:
-            out = out + inner_pad + q + k + q + ": " + pretty(json.object_get(handle, k), depth + 1)
+            out.write("{inner_pad}\"{k}\": ")
+            out.write(pretty(json.object_get(handle, k), depth + 1))
             if i < keys.len() - 1:
-                out = out + ","
-            out = out + nl
-        return out + pad + "}}"
+                out.write(",")
+            out.write("\n")
+        out.write("{pad}}}")
+        return out.string()
     if kind == "array":
         n := json.array_len(handle)
         if n == 0:
             return "[]"
-        mut out := "[" + nl
+        out := io.string_buffer()
+        out.write("[\n")
         for i in 0..n:
-            out = out + inner_pad + pretty(json.array_get(handle, i), depth + 1)
+            out.write(inner_pad)
+            out.write(pretty(json.array_get(handle, i), depth + 1))
             if i < n - 1:
-                out = out + ","
-            out = out + nl
-        return out + pad + "]"
+                out.write(",")
+            out.write("\n")
+        out.write("{pad}]")
+        return out.string()
     return json.encode(handle)
 
 fn indent(depth: Int) -> String:
-    mut out := ""
+    out := io.string_buffer()
     for i in 0..depth:
-        out = out + "  "
-    return out
+        out.write("  ")
+    return out.string()
 
 ## parse argv into an invocation. understands:
 ##   apic [--post body] [--extract path] [--pretty] host:port/path

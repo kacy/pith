@@ -306,21 +306,6 @@ fn sigv4_uri_encode(text: String, encode_slash: Bool) -> String:
             out.write_byte(ord(hex[b % 16])) catch 0
     return out.bytes().to_string_utf8() catch ""
 
-# Insertion-sort a List[String] lexicographically (ASCII byte order).
-fn sort_strings_asc(items: List[String]) -> List[String]:
-    mut arr: List[String] := []
-    arr.extend(items)
-    mut i := 1
-    while i < arr.len():
-        key := arr[i]
-        mut j := i - 1
-        while j >= 0 and arr[j] > key:
-            arr[j + 1] = arr[j]
-            j -= 1
-        arr[j + 1] = key
-        i += 1
-    return arr
-
 # Canonicalize query string for AWS SigV4: decode, re-encode with uppercase hex, sort.
 fn canonical_query_string(raw_query: String) -> String:
     if raw_query == "":
@@ -337,7 +322,7 @@ fn canonical_query_string(raw_query: String) -> String:
             k := sigv4_uri_encode(url.decode(part.substring(0, eq)), true)
             v := sigv4_uri_encode(url.decode(part.substring(eq + 1, part.len())), true)
             encoded_pairs.push(k + "=" + v)
-    return sort_strings_asc(encoded_pairs).join("&")
+    return encoded_pairs.sort().join("&")
 
 # Parse `--aws-sigv4 "provider1[:provider2[:region[:service]]]"` into (p1, p2, region, service).
 fn parse_sigv4_param(param: String, host: String) -> (String, String, String, String):
@@ -407,7 +392,7 @@ pub fn sign_aws_sigv4_at(sigv4_param: String, access_key: String, secret_key: St
     mut key_list: List[String] := []
     for k in lower_map:
         key_list.push(k)
-    sorted_keys := sort_strings_asc(key_list)
+    sorted_keys := key_list.sort()
 
     mut canon_hdrs := ""
     for k in sorted_keys:

@@ -59,14 +59,8 @@ pub fn run_job(job: Job) -> Int:
     return -1
 
 fn worker(id: Int, jobs: Channel[Job], results: Channel[Done]):
-    while true:
-        got := jobs.recv()
-        if got == none:
-            return
-        if let job = got:
-            if job.op == "stop":
-                return
-            results.send(Done(job.name, run_job(job), id))
+    while let job = jobs.recv():
+        results.send(Done(job.name, run_job(job), id))
 
 # # parse the jobs file: one job per line, `name op payload`.
 pub fn load_jobs(path: String) -> List[Job]!:
@@ -89,19 +83,17 @@ pub fn load_jobs(path: String) -> List[Job]!:
 # # results, sorted by job name so output is deterministic no matter
 # # which worker won which job.
 pub fn run_pool(all_jobs: List[Job], workers: Int) -> List[Done]:
-    jobs := Channel[Job](all_jobs.len() + workers)
+    jobs := Channel[Job](all_jobs.len() + 1)
     results := Channel[Done](all_jobs.len())
     mut handles: List[Task[Int]] := []
     for w in 0..workers:
         handles.push(spawn worker_entry(w, jobs, results))
     for j in all_jobs:
         jobs.send(j)
-    for s in 0..workers:
-        jobs.send(Job("", "stop", ""))
+    jobs.close()
     mut done: List[Done] := []
     for got in 0..all_jobs.len():
-        r := results.recv()
-        if let d = r:
+        if let d = results.recv():
             done.push(d)
     for h in handles:
         await h

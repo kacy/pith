@@ -199,9 +199,9 @@ Pith. After that, everything rebuilds from source.
 
 For more than twelve years of writing Go, I kept a running list of what I'd
 want in a language of my own. Eventually I started building it. Pith is a
-side project to find out whether a fast, complete language can be built from
-first principles, and it's been the most fun I've had programming in a long
-time.
+side project to find out whether a complete language can be built from
+first principles. It's *mostly* complete, and it's been the most fun I've had
+programming in a long time.
 
 I started Pith in March 2026. Along the way I tried a few backends,
 including C and Zig, before settling on Cranelift. Most of the work since

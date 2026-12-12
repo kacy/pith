@@ -207,6 +207,36 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
             if not is_error_type(tid) and get_type_info(tid).kind == "function":
                 push_method(node.children[0], node.value, fns, out)
 
+## the named functions a subtree in `module` takes as values rather than calls
+## by name: a plain name, an imported module's member, or a method of a typed
+## receiver. each one maps to the types the check gave it where it was taken.
+pub fn collect_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
+    node := get_node(idx)
+    mut decls: List[Int] := []
+    if node.kind == "ident":
+        if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]) and get_node(fns.defs[idx]).kind == "fn_decl":
+            decls.push(fns.defs[idx])
+    elif node.kind == "field_access" and node.children.len() > 0:
+        if not push_module_call(module, node.children[0], node.value, fns, decls):
+            rtid := c_get_expr_type(node.children[0])
+            if not is_error_type(rtid) and has_method_declaration(method_tid_key(rtid, node.value)):
+                decls.push(get_method_declaration_index(method_tid_key(rtid, node.value)))
+    for d in decls:
+        tid := c_get_expr_type(idx)
+        if is_error_type(tid):
+            out.get_or_insert(d, [])
+        else:
+            out.get_or_insert(d, []).push(tid)
+    for child, i in node.children:
+        ck := get_node(child).kind
+        if i == 0 and node.kind == "call" and (ck == "ident" or ck == "field_access"):
+            # the callee of a direct call is not taken as a value, but the
+            # receiver of `x.f(...)` may hold one
+            for inner in get_node(child).children:
+                collect_function_values(inner, module, fns, out)
+            continue
+        collect_function_values(child, module, fns, out)
+
 fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
     key := "{module}\t{name}"
     if fns.free_fns.contains_key(key):

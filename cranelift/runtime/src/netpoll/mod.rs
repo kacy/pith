@@ -197,6 +197,7 @@ fn ensure_all_reactors() {
             let _ = p.sys();
         }
     });
+    green::ensure_all_workers(false);
 }
 
 fn lock_inner(poller: &Poller) -> std::sync::MutexGuard<'_, Inner> {

@@ -224,6 +224,15 @@ copies `xs` there, while this task may still be pushing to it, and it is
 refused unless the scope does not use `xs` again. Make the copy first and
 hand it over: `own := xs.copy()` then `spawn total(own)`.
 
+A function that hands its parameter to another task, or stores it in a
+guarded collection, passes the rule on to its callers: each caller must pass a
+value that could cross by itself (E248, or E276 for the lock). The same
+applies when the function is called through a function value held in a local,
+a struct field, a module member taken as a value, or the callback parameter of
+a higher-order function. The checker cannot tell which function such a value
+holds, so it judges the call against every named function that the program
+takes as a value and whose type fits the call.
+
 A struct field that holds a string, a struct, an optional or another counted
 value is one pointer, and a task that reassigns it frees the old value while
 another task may be reading it. So a struct handed to a task is also refused

@@ -1,0 +1,22 @@
+# a struct field that holds a function that hands its parameter to a spawned
+# task: calling it through the field shares `data` with the task (E248).
+
+struct Holder:
+    run: fn(List[String]) -> Task[Int]
+
+fn churn(xs: List[String]) -> Int:
+    for i in 0..1000:
+        xs.push("t{i}")
+        if xs.len() > 64:
+            xs.clear()
+    return 0
+
+fn launch(xs: List[String]) -> Task[Int]:
+    return spawn churn(xs)
+
+fn main():
+    h := Holder(run: launch)
+    data: List[String] := []
+    t := h.run(data)
+    data.push("main")
+    print("{await t} {data.len()}")

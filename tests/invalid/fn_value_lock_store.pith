@@ -1,0 +1,24 @@
+# `put` stores its parameter in a guarded list. called through a local that
+# holds it, it still does, so `xs` cannot be passed and then changed outside
+# the lock (E276).
+
+guard mu:
+    mut rooms: List[List[String]] := []
+
+fn put(xs: List[String]):
+    locked mu:
+        rooms.push(xs)
+
+fn hammer() -> Int:
+    locked mu:
+        if rooms.len() > 0:
+            rooms[0].push("h")
+    return 0
+
+fn main():
+    keep := put
+    xs: List[String] := []
+    keep(xs)
+    t := spawn hammer()
+    xs.push("main")
+    print("{await t}")

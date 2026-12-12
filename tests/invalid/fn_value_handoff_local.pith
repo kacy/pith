@@ -1,0 +1,20 @@
+# `launch` hands its parameter to a spawned task. called through a local that
+# holds it, it still does, so `data` cannot be passed while this scope keeps
+# using it (E248).
+
+fn churn(xs: List[String]) -> Int:
+    for i in 0..1000:
+        xs.push("t{i}")
+        if xs.len() > 64:
+            xs.clear()
+    return 0
+
+fn launch(xs: List[String]) -> Task[Int]:
+    return spawn churn(xs)
+
+fn main():
+    g := launch
+    data: List[String] := []
+    t := g(data)
+    data.push("main")
+    print("{await t} {data.len()}")

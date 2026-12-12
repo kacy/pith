@@ -1,0 +1,41 @@
+# regression: a call through a function value that may hand its argument to
+# a spawned task is judged like a direct call. these uses stay valid: a value
+# built for the call or moved into it, callbacks that keep nothing, and
+# closures, called through locals, struct fields and higher-order functions.
+
+struct Holder:
+    run: fn(List[String]) -> Task[Int]
+    count: fn(List[String]) -> Int
+
+fn churn(xs: List[String]) -> Int:
+    for i in 0..100:
+        xs.push("t{i}")
+        if xs.len() > 8:
+            xs.clear()
+    return 1
+
+fn launch(xs: List[String]) -> Task[Int]:
+    return spawn churn(xs)
+
+fn size(xs: List[String]) -> Int:
+    return xs.len()
+
+fn fresh() -> List[String]:
+    return ["a", "b"]
+
+fn apply(f: fn(List[String]) -> Int, v: List[String]) -> Int:
+    return f(v)
+
+fn main():
+    g := launch
+    t1 := g(fresh())
+    moved: List[String] := ["m"]
+    t2 := g(moved)
+    h := Holder(run: launch, count: size)
+    t3 := h.run(["x"])
+    data: List[String] := ["d1", "d2", "d3"]
+    n := h.count(data)
+    k := apply(size, data)
+    c := apply(fn(xs: List[String]) => xs.len() * 10, data)
+    data.push("d4")
+    print("{await t1} {await t2} {await t3} {n} {k} {c} {data.len()}")

@@ -924,23 +924,17 @@ pub fn pr_vendor_locked(root_dir: String, offline: Bool) -> Int!:
     if not fs.make_dirs(pith_dir):
         fail "could not create .pith directory: " + pith_dir
     stage_vendor := fs.make_temp_dir_in(pith_dir, ".vendor-stage-")!
+    errdefer fs.remove_tree(stage_vendor)
 
     mut count := 0
     for pkg in lock.packages:
         src_dir := pm_resolve_locked_package_dir(norm_root, pkg)
         if src_dir.len() == 0 or not fs.is_dir(src_dir):
-            _rm := fs.remove_tree(stage_vendor)
-            fail "could not locate package '" + pkg.id + "' for vendoring"
+            fail "could not locate package '{pkg.id}' for vendoring"
         dst_dir := pm_join_path(stage_vendor, pm_sanitize_id_segment(pkg.id))
-        copied := pf_copy_package_tree(src_dir, dst_dir)
-        if copied.is_err:
-            _rm := fs.remove_tree(stage_vendor)
-            fail copied.err
+        pf_copy_package_tree(src_dir, dst_dir)!
         if pkg.source_kind != "path":
-            ver := pf_verify_dirhash(dst_dir, pkg.hash, pkg.id)
-            if ver.is_err:
-                _rm := fs.remove_tree(stage_vendor)
-                fail ver.err
+            pf_verify_dirhash(dst_dir, pkg.hash, pkg.id)!
         count += 1
 
     vendor_root := pm_join_path(pith_dir, "vendor")
@@ -948,13 +942,11 @@ pub fn pr_vendor_locked(root_dir: String, offline: Bool) -> Int!:
     if fs.exists(vendor_root):
         backup = fs.temp_path_in(pith_dir, ".vendor-old-", "")
         if not fs.rename(vendor_root, backup):
-            _rm := fs.remove_tree(stage_vendor)
-            fail "could not back up existing " + vendor_root
+            fail "could not back up existing {vendor_root}"
     if not fs.rename(stage_vendor, vendor_root):
-        _rm := fs.remove_tree(stage_vendor)
         if backup.len() > 0:
             _restore := fs.rename(backup, vendor_root)
-        fail "could not move staged vendor tree into " + vendor_root
+        fail "could not move staged vendor tree into {vendor_root}"
     if backup.len() > 0:
         _rm_old := fs.remove_tree(backup)
     return count

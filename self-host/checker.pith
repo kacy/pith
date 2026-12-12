@@ -6587,40 +6587,37 @@ fn infer_generic_subst_from_type_text(type_name: String, actual_tid: Int, generi
 
     actual_info := get_type_info(actual_tid)
 
-    if trimmed.starts_with("List[") and trimmed.ends_with("]"):
-        if actual_info.kind != "list":
-            return true
-        inner_text := trimmed.substring(5, trimmed.len() - 1)
-        return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+    if let body = trimmed.strip_suffix("]"):
+        if let inner_text = body.strip_prefix("List["):
+            if actual_info.kind != "list":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
-    if trimmed.starts_with("Set[") and trimmed.ends_with("]"):
-        if actual_info.kind != "set":
-            return true
-        inner_text := trimmed.substring(4, trimmed.len() - 1)
-        return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+        if let inner_text = body.strip_prefix("Set["):
+            if actual_info.kind != "set":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
-    if trimmed.starts_with("Task[") and trimmed.ends_with("]"):
-        if actual_info.kind != "task":
-            return true
-        inner_text := trimmed.substring(5, trimmed.len() - 1)
-        return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+        if let inner_text = body.strip_prefix("Task["):
+            if actual_info.kind != "task":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
-    if trimmed.starts_with("Channel[") and trimmed.ends_with("]"):
-        if actual_info.kind != "channel":
-            return true
-        inner_text := trimmed.substring(8, trimmed.len() - 1)
-        return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+        if let inner_text = body.strip_prefix("Channel["):
+            if actual_info.kind != "channel":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
-    if trimmed.starts_with("Map[") and trimmed.ends_with("]"):
-        if actual_info.kind != "map":
+        if let map_args_text = body.strip_prefix("Map["):
+            if actual_info.kind != "map":
+                return true
+            args := split_top_level_type_args(map_args_text)
+            if args.len() > 0:
+                if not infer_generic_subst_from_type_text(args[0], actual_info.key_type, generic_params):
+                    return false
+            if args.len() > 1:
+                return infer_generic_subst_from_type_text(args[1], actual_info.value_type, generic_params)
             return true
-        args := split_top_level_type_args(trimmed.substring(4, trimmed.len() - 1))
-        if args.len() > 0:
-            if infer_generic_subst_from_type_text(args[0], actual_info.key_type, generic_params) == false:
-                return false
-        if args.len() > 1:
-            return infer_generic_subst_from_type_text(args[1], actual_info.value_type, generic_params)
-        return true
 
     bracket := trimmed.index_of("[")
     if bracket > 0 and trimmed.ends_with("]"):

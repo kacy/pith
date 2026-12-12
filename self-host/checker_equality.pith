@@ -40,63 +40,36 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
         return false
     ai := get_type_info(a)
     bi := get_type_info(b)
-    # function type structural equality
-    if ai.kind == "function":
-        if bi.kind == "function":
+    if ai.kind != bi.kind:
+        return false
+    match ai.kind:
+        "function" =>
             if ai.param_types.len() != bi.param_types.len():
                 return false
             for ap, i in ai.param_types:
                 if i < bi.param_types.len():
-                    if types_structurally_equal(ap, bi.param_types[i]) == false:
+                    if not types_structurally_equal(ap, bi.param_types[i]):
                         return false
-            if types_structurally_equal(ai.return_type, bi.return_type) == false:
-                return false
-            return true
-    # tuple structural equality
-    if ai.kind == "tuple":
-        if bi.kind == "tuple":
+            return types_structurally_equal(ai.return_type, bi.return_type)
+        "tuple" =>
             if ai.elements.len() != bi.elements.len():
                 return false
             for ae, i in ai.elements:
                 if i < bi.elements.len():
-                    if types_structurally_equal(ae, bi.elements[i]) == false:
+                    if not types_structurally_equal(ae, bi.elements[i]):
                         return false
             return true
-    # result structural equality
-    if ai.kind == "result":
-        if bi.kind == "result":
-            if types_structurally_equal(ai.inner, bi.inner) == false:
+        "result" =>
+            if not types_structurally_equal(ai.inner, bi.inner):
                 return false
             return types_structurally_equal(ai.value_type, bi.value_type)
-    # optional structural equality
-    if ai.kind == "optional":
-        if bi.kind == "optional":
+        "optional" | "list" | "set" | "task" | "channel" =>
             return types_structurally_equal(ai.inner, bi.inner)
-    # list structural equality
-    if ai.kind == "list":
-        if bi.kind == "list":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # map structural equality
-    if ai.kind == "map":
-        if bi.kind == "map":
-            if types_structurally_equal(ai.key_type, bi.key_type) == false:
+        "map" =>
+            if not types_structurally_equal(ai.key_type, bi.key_type):
                 return false
             return types_structurally_equal(ai.value_type, bi.value_type)
-    # set structural equality
-    if ai.kind == "set":
-        if bi.kind == "set":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # task structural equality
-    if ai.kind == "task":
-        if bi.kind == "task":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # channel structural equality
-    if ai.kind == "channel":
-        if bi.kind == "channel":
-            return types_structurally_equal(ai.inner, bi.inner)
-    # struct nominal + structural equality
-    if ai.kind == "struct":
-        if bi.kind == "struct":
+        "struct" =>
             da := struct_instance_decl_of(a)
             db := struct_instance_decl_of(b)
             if da >= 0 and db >= 0:
@@ -114,28 +87,20 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
             if structural_eq_visiting.len() > 64:
                 return false
             structural_eq_visiting.insert(pair_key, true)
-            mut same := true
+            defer structural_eq_visiting.remove(pair_key)
             for field_name, i in ai.fields:
                 if field_name != bi.fields[i]:
-                    same = false
-                    break
+                    return false
                 if is_frozen_field(a, field_name) != is_frozen_field(b, field_name):
-                    same = false
-                    break
+                    return false
                 if is_guarded_field(a, field_name) != is_guarded_field(b, field_name):
-                    same = false
-                    break
+                    return false
                 if is_weak_field(a, field_name) != is_weak_field(b, field_name):
-                    same = false
-                    break
-                if types_structurally_equal(ai.field_types[i], bi.field_types[i]) == false:
-                    same = false
-                    break
-            structural_eq_visiting.remove(pair_key)
-            return same
-    # enum nominal + structural equality
-    if ai.kind == "enum":
-        if bi.kind == "enum":
+                    return false
+                if not types_structurally_equal(ai.field_types[i], bi.field_types[i]):
+                    return false
+            return true
+        "enum" =>
             da := enum_instance_decl_of(a)
             db := enum_instance_decl_of(b)
             if da >= 0 and db >= 0:
@@ -151,23 +116,18 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
             if structural_eq_visiting.len() > 64:
                 return false
             structural_eq_visiting.insert(pair_key, true)
-            mut same := true
+            defer structural_eq_visiting.remove(pair_key)
             for variant_name, i in ai.variants:
                 if variant_name != bi.variants[i]:
-                    same = false
-                    break
+                    return false
                 if ai.variant_types[i].len() != bi.variant_types[i].len():
-                    same = false
-                    break
+                    return false
                 for field_type, j in ai.variant_types[i]:
-                    if types_structurally_equal(field_type, bi.variant_types[i][j]) == false:
-                        same = false
-                        break
-                if not same:
-                    break
-            structural_eq_visiting.remove(pair_key)
-            return same
-    return false
+                    if not types_structurally_equal(field_type, bi.variant_types[i][j]):
+                        return false
+            return true
+        _ =>
+            return false
 
 ## return true when `actual` satisfies `expected` (identically or structurally).
 pub fn types_compatible(actual: Int, expected: Int) -> Bool:

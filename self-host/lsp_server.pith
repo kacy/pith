@@ -298,50 +298,24 @@ fn handle_request(m: Message):
     if not server_initialized:
         write_body(error_body(m.id, m.id_text, m.id_is_text, SERVER_NOT_INITIALIZED, "server not initialized"))
         return
-    if m.method == "shutdown":
-        shutdown_seen = true
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    if m.method == "textDocument/hover":
-        handle_hover(m)
-        return
-    if m.method == "textDocument/documentSymbol":
-        handle_document_symbol(m)
-        return
-    if m.method == "textDocument/formatting":
-        handle_formatting(m)
-        return
-    if m.method == "textDocument/definition":
-        handle_definition(m)
-        return
-    if m.method == "textDocument/references":
-        handle_references(m)
-        return
-    if m.method == "textDocument/completion":
-        handle_completion(m)
-        return
-    if m.method == "textDocument/semanticTokens/full":
-        handle_semantic_tokens(m)
-        return
-    if m.method == "textDocument/signatureHelp":
-        handle_signature_help(m)
-        return
-    if m.method == "textDocument/inlayHint":
-        handle_inlay_hint(m)
-        return
-    if m.method == "textDocument/prepareRename":
-        handle_prepare_rename(m)
-        return
-    if m.method == "textDocument/rename":
-        handle_rename(m)
-        return
-    if m.method == "textDocument/codeAction":
-        handle_code_action(m)
-        return
-    if m.method == "workspace/symbol":
-        handle_workspace_symbol(m)
-        return
-    write_body(error_body(m.id, m.id_text, m.id_is_text, METHOD_NOT_FOUND, "unknown method: " + m.method))
+    match m.method:
+        "shutdown" =>
+            shutdown_seen = true
+            write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
+        "textDocument/hover" => handle_hover(m)
+        "textDocument/documentSymbol" => handle_document_symbol(m)
+        "textDocument/formatting" => handle_formatting(m)
+        "textDocument/definition" => handle_definition(m)
+        "textDocument/references" => handle_references(m)
+        "textDocument/completion" => handle_completion(m)
+        "textDocument/semanticTokens/full" => handle_semantic_tokens(m)
+        "textDocument/signatureHelp" => handle_signature_help(m)
+        "textDocument/inlayHint" => handle_inlay_hint(m)
+        "textDocument/prepareRename" => handle_prepare_rename(m)
+        "textDocument/rename" => handle_rename(m)
+        "textDocument/codeAction" => handle_code_action(m)
+        "workspace/symbol" => handle_workspace_symbol(m)
+        _ => write_body(error_body(m.id, m.id_text, m.id_is_text, METHOD_NOT_FOUND, "unknown method: {m.method}"))
 
 # ---------------------------------------------------------------
 # notifications
@@ -529,14 +503,12 @@ pub fn run_lsp_server(version: String) -> Int:
                 debounced_analysis()
             continue
         reader.feed(chunk)
-        mut more := true
-        while more and not exit_requested:
-            body := reader.next()
-            if body == none:
-                more = false
-            else:
-                text := bytes.to_string_utf8(body.unwrap_or(bytes.empty())) catch ""
+        while not exit_requested:
+            if let body = reader.next():
+                text := bytes.to_string_utf8(body) catch ""
                 handle_body(text)
+            else:
+                break
         if reader.error() != "":
             # framing is unrecoverable once the header stream is corrupt
             return 1

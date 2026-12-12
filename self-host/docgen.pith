@@ -7,6 +7,7 @@
 #   pith doc --json <file.pith>   JSON output for agents
 #   pith doc --check <file.pith>  verify all pub items are documented
 
+import std.io as io
 import std.text.scanner as scanner
 from driver import dr_find_stdlib_root_from_dir
 
@@ -312,14 +313,15 @@ pub fn doc_extract(source: String):
 
 # format extracted docs as human-readable text.
 pub fn doc_format() -> String:
-    mut output := ""
+    sep := " " + chr(226) + chr(128) + chr(148) + " "
+    buf := io.string_buffer()
 
     # module header
     if d_mod_name != "":
         if d_mod_desc != "":
-            output = output + d_mod_name + " — " + d_mod_desc + "\n"
+            buf.write("{d_mod_name}{sep}{d_mod_desc}\n")
         else:
-            output = output + d_mod_name + "\n"
+            buf.write("{d_mod_name}\n")
 
     # extra header lines (description, examples)
     # skip leading and trailing empty entries from "#" only lines
@@ -331,47 +333,35 @@ pub fn doc_format() -> String:
         while end > start and d_header_lines[end - 1] == "":
             end -= 1
         if start < end:
-            output = output + "\n"
-            for line, i in d_header_lines:
-                if i < start or i >= end:
-                    continue
+            buf.write("\n")
+            for i in start..end:
+                line := d_header_lines[i]
                 if line == "":
-                    output = output + "\n"
+                    buf.write("\n")
                 else:
-                    output = output + "  " + line + "\n"
+                    buf.write("  {line}\n")
 
     # items
     if d_count > 0:
-        output = output + "\n"
+        buf.write("\n")
         for sig, i in d_sigs:
-            output = output + sig + "\n"
+            buf.write("{sig}\n")
             if d_docs[i] != "":
-                output = output + "  " + d_docs[i] + "\n"
-            output = output + "\n"
+                buf.write("  {d_docs[i]}\n")
+            buf.write("\n")
 
-    return output
+    return buf.string()
 
 # format extracted docs as JSON.
 pub fn doc_format_json() -> String:
-    LB := chr(123)
-    RB := chr(125)
-    Q := "\""
-    mut output := LB
-    output = output + Q + "module" + Q + ":" + Q + d_escape_json_string(d_mod_name) + Q
-    output = output + "," + Q + "description" + Q + ":" + Q + d_escape_json_string(d_mod_desc) + Q
-    output = output + "," + Q + "items" + Q + ":["
+    buf := io.string_buffer()
+    buf.write("{{\"module\":\"{d_escape_json_string(d_mod_name)}\",\"description\":\"{d_escape_json_string(d_mod_desc)}\",\"items\":[")
     for name, i in d_names:
         if i > 0:
-            output = output + ","
-        output = output + LB
-        output = output + Q + "name" + Q + ":" + Q + d_escape_json_string(name) + Q
-        output = output + "," + Q + "kind" + Q + ":" + Q + d_escape_json_string(d_kinds[i]) + Q
-        output = output + "," + Q + "signature" + Q + ":" + Q + d_escape_json_string(d_sigs[i]) + Q
-        output = output + "," + Q + "doc" + Q + ":" + Q + d_escape_json_string(d_docs[i]) + Q
-        output = output + RB
-    output = output + "]"
-    output = output + RB
-    return output
+            buf.write(",")
+        buf.write("{{\"name\":\"{d_escape_json_string(name)}\",\"kind\":\"{d_escape_json_string(d_kinds[i])}\",\"signature\":\"{d_escape_json_string(d_sigs[i])}\",\"doc\":\"{d_escape_json_string(d_docs[i])}\"}}")
+    buf.write("]}}")
+    return buf.string()
 
 # check that all pub items have doc comments.
 # prints warnings for undocumented items. returns count of missing docs.
@@ -379,7 +369,7 @@ pub fn doc_check() -> Int:
     mut missing := 0
     for doc, i in d_docs:
         if doc == "":
-            print("  missing doc: " + d_sigs[i])
+            print("  missing doc: {d_sigs[i]}")
             missing += 1
     return missing
 
@@ -396,16 +386,9 @@ fn convert_path_to_module(path: String, root: String) -> String:
     mut rel := path
     if path.len() > root.len() + 1:
         rel = path.substring(root.len() + 1, path.len())
-    # strip .pith extension
+    # strip .pith extension and replace path separators with dots
     rel = rel.strip_suffix(".pith").unwrap_or(rel)
-    # replace / with .
-    mut result := ""
-    for i in 0..rel.len():
-        if rel[i] == "/":
-            result = result + "."
-        else:
-            result = result + rel[i]
-    return result
+    return rel.replace("/", ".")
 
 # recursively collect all .pith files under `dir_path` in sorted order.
 fn scan_stdlib_dir(dir_path: String, depth: Int):
@@ -413,7 +396,7 @@ fn scan_stdlib_dir(dir_path: String, depth: Int):
         return
     entries := list_dir(dir_path).sort()
     for entry in entries:
-        full := dir_path + "/" + entry
+        full := "{dir_path}/{entry}"
         if entry.ends_with(".pith"):
             d_file_list.push(full)
         elif dir_exists(full):
@@ -422,7 +405,7 @@ fn scan_stdlib_dir(dir_path: String, depth: Int):
 # scan the stdlib directory for .pith files.
 fn scan_stdlib_documentation(stdlib_root: String):
     d_file_list = []
-    scan_stdlib_dir(stdlib_root + "/std", 0)
+    scan_stdlib_dir("{stdlib_root}/std", 0)
 
 # search stdlib documentation for a query string.
 # returns formatted results or a "no results" message.
@@ -433,7 +416,9 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
 
     scan_stdlib_documentation(stdlib_root)
 
-    mut output := "search: " + "\"" + query + "\"" + "\n"
+    sep := " " + chr(226) + chr(128) + chr(148) + " "
+    buf := io.string_buffer()
+    buf.write("search: \"{query}\"\n")
     mut found := false
 
     for path in d_file_list:
@@ -443,12 +428,10 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
         mod_name := convert_path_to_module(path, stdlib_root)
 
         doc_extract(content)
-        mut display_mod := d_mod_name
-        if display_mod == "":
-            display_mod = mod_name
+        display_mod := if d_mod_name != "": d_mod_name else: mod_name
 
         # check module-level match
-        mut mod_match := contains_case_insensitive(display_mod, query) or contains_case_insensitive(d_mod_desc, query)
+        mod_match := contains_case_insensitive(display_mod, query) or contains_case_insensitive(d_mod_desc, query)
 
         # check item-level matches
         mut matching_items: List[Int] := []
@@ -458,25 +441,24 @@ pub fn doc_search(query: String, start_dir: String) -> String!:
 
         if mod_match or matching_items.len() > 0:
             found = true
-            output = output + "\n"
             if d_mod_desc != "":
-                output = output + "  " + display_mod + " — " + d_mod_desc + "\n"
+                buf.write("\n  {display_mod}{sep}{d_mod_desc}\n")
             else:
-                output = output + "  " + display_mod + "\n"
+                buf.write("\n  {display_mod}\n")
 
             if mod_match:
-                # module name/description matched — show all items
+                # module name/description matched: show all items
                 for sig in d_sigs:
-                    output = output + "    " + sig + "\n"
+                    buf.write("    {sig}\n")
             else:
-                # only specific items matched — show those
+                # only specific items matched: show those
                 for idx in matching_items:
-                    output = output + "    " + d_sigs[idx] + "\n"
+                    buf.write("    {d_sigs[idx]}\n")
 
     if not found:
-        output = output + "\n" + "  no results" + "\n"
+        buf.write("\n  no results\n")
 
-    return output
+    return buf.string()
 
 test "find_doc_separator requires trailing space after em-dash so multibyte UTF-8 is never split":
     emdash := chr(226) + chr(128) + chr(148)

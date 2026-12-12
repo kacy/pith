@@ -586,19 +586,17 @@ pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: Str
     if not fs.make_dirs(cache_root):
         fail "could not create package cache directory: " + cache_root
     stage := fs.make_temp_dir_in(cache_root, ".stage-url-")!
-    extracted := pf_extract_tar_safe(tar_data, stage, true)
-    if extracted.is_err:
-        _rm := fs.remove_tree(stage)
-        fail "failed extracting archive from " + url_text + ": " + extracted.err
+    errdefer fs.remove_tree(stage)
+    pf_extract_tar_safe(tar_data, stage, true) catch err:
+        fail "failed extracting archive from {url_text}: {err}"
 
     mut tree_dir := stage
     if subdir.len() > 0:
         tree_dir = pm_join_path(stage, subdir)
         if not fs.is_dir(tree_dir):
-            _rm := fs.remove_tree(stage)
-            fail "subdir '" + subdir + "' not found in archive from " + url_text
+            fail "subdir '{subdir}' not found in archive from {url_text}"
 
-    return pf_commit_staged_tree(stage, tree_dir, expected_hash, url_text, "")
+    return pf_commit_staged_tree(stage, tree_dir, expected_hash, url_text, "")!
 
 # ---------------------------------------------------------------
 # Hardened Bare-Repo Git Fetcher (ls-remote + git archive)

@@ -5,5 +5,7 @@
 //! (hoisting loop-invariant list header reads out of loops that do not call
 //! list-mutating functions).
 
+pub(crate) mod loop_bce;
 pub(crate) mod loop_hoist;
+pub(crate) mod select_fold;
 pub(crate) mod stack_slot_elim;

@@ -13,7 +13,7 @@ pub(crate) use super::inliner::{
 };
 use super::inliner::{define_with_inlining, BuiltFunc};
 use super::post_passes::loop_hoist::HoistCallSets;
-use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
+use super::instrumentation::{cached_data_gv, declare_sanitize_hooks, define_preempt_yield_stub};
 use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
 };
@@ -139,6 +139,10 @@ pub fn compile_from_ir_with_options(
         "PITH_PREEMPT_REQUESTED",
         Linkage::Import,
     )?;
+    let preempt_yield_stub = match (preempt_flag, runtime_funcs.get("pith_green_maybe_yield")) {
+        (Some(_), Some(&yield_id)) => Some(define_preempt_yield_stub(codegen, yield_id)?),
+        _ => None,
+    };
     let sanitize = declare_sanitize_hooks(codegen, options.sanitize_hooks)?;
     let quarantine = options.quarantine;
     let fast_paths = options.fast_paths();
@@ -352,6 +356,7 @@ pub fn compile_from_ir_with_options(
         global_data: &global_data,
         str_globals: &str_globals,
         preempt_flag,
+        preempt_yield_stub,
         runtime_switches,
         invalid_sentinel,
         overflow_traps_data,
@@ -450,7 +455,10 @@ pub fn compile_from_ir_with_options(
             .map(|id| id.as_u32())
             .collect()
     };
-    let keep_calls = resolve_ids(LOOP_KEEP_CALLS);
+    let mut keep_calls = resolve_ids(LOOP_KEEP_CALLS);
+    if let Some(stub_id) = preempt_yield_stub {
+        keep_calls.push(stub_id.as_u32());
+    }
     let alloc_list = resolve_ids(LOOP_ALLOC_LIST_CALLS);
     let alloc_bytes = resolve_ids(LOOP_ALLOC_BYTES_CALLS);
     let alloc_cstring = resolve_ids(LOOP_ALLOC_CSTRING_CALLS);

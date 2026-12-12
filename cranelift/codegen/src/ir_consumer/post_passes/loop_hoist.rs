@@ -325,7 +325,7 @@ impl HeaderAccess {
     }
 }
 
-fn resolve_copy(func: &Function, copies: &HashMap<Value, Value>, mut v: Value) -> Value {
+pub(super) fn resolve_copy(func: &Function, copies: &HashMap<Value, Value>, mut v: Value) -> Value {
     for _ in 0..64 {
         let r = func.dfg.resolve_aliases(v);
         match copies.get(&r).copied() {
@@ -768,7 +768,7 @@ fn release_kind(calls: &HoistCallSets<'_>, idx: u32) -> Option<HandleKind> {
 /// merge block before Cranelift's own e-graph removes them; canonicalizing
 /// through this map lets `compute_proven_live` and `cse_header_loads` see that
 /// two uses across a merge block refer to the exact same handle.
-fn function_trivial_copies(
+pub(super) fn function_trivial_copies(
     func: &Function,
     cfg: &ControlFlowGraph,
     domtree: &DominatorTree,
@@ -1900,7 +1900,7 @@ fn try_guarded_preheader(
 /// list an outer loop reassigns. Only the instructions the pass moves are
 /// rewritten: rewriting every use stretches live ranges in loops it cannot
 /// help, and costs registers there.
-fn loop_copies(
+pub(super) fn loop_copies(
     func: &Function,
     cfg: &ControlFlowGraph,
     domtree: &DominatorTree,
@@ -1984,7 +1984,7 @@ fn loop_copies(
 /// The block outside `lp` that is the only way into it, when that block ends
 /// in a plain jump to the header, so code put before the jump runs exactly
 /// when the loop is entered.
-fn single_entry(
+pub(super) fn single_entry(
     func: &Function,
     cfg: &ControlFlowGraph,
     loops: &LoopAnalysis,
@@ -2002,7 +2002,7 @@ fn single_entry(
 }
 
 /// Whether `block` calls anything outside `keep_calls` and `safe_releases`.
-fn calls_out(
+pub(super) fn calls_out(
     func: &Function,
     block: Block,
     calls: &HoistCallSets<'_>,
@@ -2037,7 +2037,7 @@ fn is_header_read(func: &Function, inst: Inst) -> bool {
 
 /// Whether `inst` computes its result from its arguments alone, so it can
 /// run earlier than written.
-fn is_pure(func: &Function, inst: Inst) -> bool {
+pub(super) fn is_pure(func: &Function, inst: Inst) -> bool {
     let op = func.dfg.insts[inst].opcode();
     !(op.can_load()
         || op.can_store()
@@ -2509,6 +2509,7 @@ endfunc
             global_data: &empty_globals,
             str_globals: &empty_str_globals,
             preempt_flag: None,
+            preempt_yield_stub: None,
             runtime_switches: None,
             invalid_sentinel: Some(sentinel_id),
             overflow_traps_data: None,
@@ -2607,6 +2608,7 @@ endfunc
             global_data: &empty_globals,
             str_globals: &empty_str_globals,
             preempt_flag: None,
+            preempt_yield_stub: None,
             runtime_switches: None,
             invalid_sentinel: Some(sentinel_id),
             overflow_traps_data: None,

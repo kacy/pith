@@ -7611,6 +7611,15 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         report_error_with_fix("E209", get_type_name(receiver_type) + " has no method '" + method_name + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
 
+    # E320: the destructor of a Drop type runs once, when the last reference
+    # goes away. an explicit call would run it a second time on a value that
+    # is still named, so `x.drop()`, `self.drop()` and `T.drop()` are refused.
+    # a generic body is checked per specialization, so this covers a type
+    # parameter bound to a Drop type too.
+    if method_name == "drop" and type_implements_drop(dispatch_type):
+        report_error_with_fix("E320", get_type_name(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
+        return TID_ERR
+
     # type arguments written at the call (`x.describe[Int](v)`) belong to a
     # user-declared method with type parameters of its own, and the method
     # tables below know nothing of them. refuse every other target here, so a

@@ -185,6 +185,20 @@ const WAIT_REACTOR: u8 = 2;
 /// one poller per green worker, built with the worker pool, indexed like it.
 static POLLERS: OnceLock<Vec<Poller>> = OnceLock::new();
 
+/// Set once every worker's OS reactor (`epoll`+`eventfd` or `kqueue`) has been
+/// initialized. Compute-only and file-I/O programs never trip this, while
+/// programs that use timers or sockets open all runtime-owned reactor FDs
+/// together on first use so FD counts do not grow later as more workers wake.
+static REACTORS_READY: OnceLock<()> = OnceLock::new();
+
+fn ensure_all_reactors() {
+    REACTORS_READY.get_or_init(|| {
+        for p in pollers() {
+            let _ = p.sys();
+        }
+    });
+}
+
 fn lock_inner(poller: &Poller) -> std::sync::MutexGuard<'_, Inner> {
     crate::sync::lock(&poller.inner)
 }
@@ -272,6 +286,7 @@ pub(crate) fn wait_io(
     let Some(outcome) = green::io_outcome_slot(task) else {
         return -1;
     };
+    ensure_all_reactors();
     let poller = poller(index);
 
     let deadline = if timeout_ms < 0 {
@@ -373,6 +388,7 @@ pub(crate) fn sleep_task(ms: i64, task: usize) {
     let Some(at) = crate::fdio::deadline_after_ms(ms) else {
         return;
     };
+    ensure_all_reactors();
     let outcome_seq = arm_outcome(outcome);
     register_timer(poller(index), at, task, outcome_seq, outcome);
 

@@ -273,43 +273,94 @@ pub(super) fn enqueue_fresh(id: TaskId) {
 /// (`worker_loop`), so one side always sees the other.
 pub(super) fn wake_searcher() {
     let sched = scheduler();
-    // Fast-path read-only checks before taking a locked CAS on `searching`:
-    // if every worker is already awake (parked_workers == 0) or a searcher is
-    // already looking for work, no wake is needed. Both loads are `SeqCst`,
-    // pairing with `park()`'s `parked_workers.fetch_add(1, SeqCst)` before
-    // `has_any_work()` and `worker_loop()`'s `searching.fetch_sub(1, SeqCst)`
-    // before `any_stealable()`.
-    if sched.parked_workers.load(AtomicOrdering::SeqCst) == 0
-        || sched.searching.load(AtomicOrdering::SeqCst) != 0
-    {
-        return;
-    }
-    if sched
-        .searching
-        .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
     let n = sched.workers.len();
-    let start = steal_start(n);
-    for k in 0..n {
-        let i = (start + k) % n;
-        let worker = &sched.workers[i];
-        if !worker.parked.load(AtomicOrdering::SeqCst) {
-            continue;
-        }
-        // a token left on a worker by an earlier wake that it has not consumed
-        // yet means that worker already holds a search slot; try another.
-        if worker.search_token.swap(true, AtomicOrdering::SeqCst) {
-            continue;
-        }
-        wake_worker(i);
+    // Fast-path read-only checks before taking a locked CAS on `searching`:
+    // - If all configured workers are already started, we only need to wake a
+    //   parked worker when `parked_workers > 0` and no searcher is active.
+    // - If fewer than `n` workers have started AND none are parked, allow the
+    //   pool to scale up by starting another worker on demand even while an
+    //   earlier newly-spawned worker is still booting (otherwise a burst of K
+    //   spawns from `main` can all be drained and parked on worker 0 before
+    //   worker 1 finishes thread creation).
+    let parked = sched.parked_workers.load(AtomicOrdering::SeqCst);
+    let started = sched.started_workers.load(AtomicOrdering::SeqCst);
+    if parked == 0 && started >= n {
         return;
     }
-    // nobody is parked: every worker is running a task or about to park, and
-    // each looks at the stealable queues before it parks. give the slot back.
-    sched.searching.fetch_sub(1, AtomicOrdering::SeqCst);
+    if parked > 0 {
+        if sched.searching.load(AtomicOrdering::SeqCst) != 0 {
+            return;
+        }
+        if sched
+            .searching
+            .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let started_now = sched.started_workers.load(AtomicOrdering::SeqCst);
+        if started_now > 0 {
+            let start = steal_start(started_now);
+            for k in 0..started_now {
+                let i = (start + k) % started_now;
+                let worker = &sched.workers[i];
+                if !worker.parked.load(AtomicOrdering::SeqCst) {
+                    continue;
+                }
+                // a token left on a worker by an earlier wake that it has not consumed
+                // yet means that worker already holds a search slot; try another.
+                if worker.search_token.swap(true, AtomicOrdering::SeqCst) {
+                    continue;
+                }
+                wake_worker(i);
+                return;
+            }
+        }
+        // All parked workers woke up concurrently; fall through to scale up if
+        // spare capacity remains, otherwise release our search slot.
+        let mut cur = sched.started_workers.load(AtomicOrdering::SeqCst);
+        while cur < n {
+            match sched.started_workers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::SeqCst,
+            ) {
+                Ok(index) => {
+                    sched.workers[index]
+                        .search_token
+                        .store(true, AtomicOrdering::SeqCst);
+                    super::spawn_worker_thread(index);
+                    return;
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+        sched.searching.fetch_sub(1, AtomicOrdering::SeqCst);
+        return;
+    }
+
+    // No worker is parked and `started < n`: claim the next worker index, pair
+    // it with a search slot, and start its OS thread.
+    let mut cur = started;
+    while cur < n {
+        match sched.started_workers.compare_exchange_weak(
+            cur,
+            cur + 1,
+            AtomicOrdering::SeqCst,
+            AtomicOrdering::SeqCst,
+        ) {
+            Ok(index) => {
+                sched.searching.fetch_add(1, AtomicOrdering::SeqCst);
+                sched.workers[index]
+                    .search_token
+                    .store(true, AtomicOrdering::SeqCst);
+                super::spawn_worker_thread(index);
+                return;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 /// a searcher found a task. drop its search slot, and if it was the last
@@ -322,18 +373,30 @@ pub(super) fn stop_searching() {
     }
 }
 
-/// is there fresh work in the injector or in any worker's local queue? reads
-/// only the queues' atomic lengths.
+/// is there fresh work in the injector or in any started worker's local queue?
+/// reads only the queues' atomic lengths.
 pub(super) fn any_stealable() -> bool {
     let sched = scheduler();
-    !sched.injector.is_empty_seqcst() || sched.workers.iter().any(|w| !w.local.is_empty_seqcst())
+    if !sched.injector.is_empty_seqcst() {
+        return true;
+    }
+    let active = sched.started_workers.load(AtomicOrdering::SeqCst);
+    sched.workers[..active]
+        .iter()
+        .any(|w| !w.local.is_empty_seqcst())
 }
 
 /// relaxed hint counterpart to `any_stealable`, used only by `spin_for_work`
 /// before parking. never used for Dekker park/searcher handshakes.
 pub(super) fn any_stealable_relaxed() -> bool {
     let sched = scheduler();
-    !sched.injector.is_empty_relaxed() || sched.workers.iter().any(|w| !w.local.is_empty_relaxed())
+    if !sched.injector.is_empty_relaxed() {
+        return true;
+    }
+    let active = sched.started_workers.load(AtomicOrdering::Relaxed);
+    sched.workers[..active]
+        .iter()
+        .any(|w| !w.local.is_empty_relaxed())
 }
 
 /// push a woken task onto worker `owner`'s shared `pinned` FIFO and publish
@@ -427,8 +490,9 @@ pub(super) fn wake_worker(index: usize) {
 /// that needs every parked worker to reach its gate. fresh work wakes a single
 /// searcher instead (`wake_searcher`).
 pub(crate) fn wake_pool() {
-    let n = scheduler().workers.len();
-    for i in 0..n {
+    let sched = scheduler();
+    let active = sched.started_workers.load(AtomicOrdering::Acquire);
+    for i in 0..active {
         wake_worker(i);
     }
 }

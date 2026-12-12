@@ -197,7 +197,11 @@ Pith. After that, everything rebuilds from source.
 
 ## History
 
-<!-- TODO(kacy): a paragraph in your own words on why you started Pith. -->
+For more than twelve years of writing Go, I kept a running list of what I'd
+want in a language of my own. Eventually I started building it. Pith is a
+side project to find out whether a fast, complete language can be built from
+first principles, and it's been the most fun I've had programming in a long
+time.
 
 Pith started on 2026-03-01. The first compiler emitted C. It compiled
 itself a week later, tagged as `v0.1.0-self-hosted` on 2026-03-08. On

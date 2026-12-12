@@ -1065,7 +1065,7 @@ the 2026-07-26 table it replaces read 438 / 171 / 75 / 135 / 135):
 | zig | 272 | 3.7 m | 4.5 mb |
 
 The green row has been bimodal on every rerun since July (fast rounds near
-60-70 ms, slow rounds near 95-100, see docs/performance.md). All nine
+60-70 ms, slow rounds near 95-100, see docs/history/performance-log.md). All nine
 rounds of the 2026-09-10 run landed in the fast mode, so read 65 as the
 fast mode's figure, not as the end of the bimodality.
 
@@ -1171,7 +1171,7 @@ the two-worker speedup is now the fastest of the three. The 2026-09-06 run
 predates preemption safe points becoming the default (#1088), which changes
 when a task yields and so how placement settles. That is a hypothesis,
 not an attribution. #1131 tracked it until #1233 turned migration on by
-default. The 2026-10-28 section of `docs/performance.md` has the numbers that
+default. The 2026-10-28 section of `docs/history/performance-log.md` has the numbers that
 decided it.
 
 ## Task churn benchmark (per-thread pools)
@@ -1236,7 +1236,7 @@ against 2.600G instructions under callgrind. The clock moves further than the
 instruction count because the check contains a call, so the loop's values move
 into callee-saved registers and the function grows a frame. Every other
 program measured here pays between +0.07% and +1.85% instructions, and the
-table is in `docs/performance.md`.
+table is in `docs/history/performance-log.md`.
 
 Re-measured 2026-09-13 (9 rounds interleaved, 2 warmups, canary checked
 either side): 132 ms with safe points off (130-140), 265 with them on
@@ -1266,7 +1266,7 @@ pith build bench/substring_search.pith
 
 The per-cell instruction counts of the old search, the libc `memmem` search that
 replaced it (since joined by an SSE2 prefilter), and the `memchr` alternative it
-was measured against are in `docs/performance.md`.
+was measured against are in `docs/history/performance-log.md`.
 
 ## Measuring: instruction counts over wall time
 
@@ -1510,7 +1510,7 @@ allocates 523 times whether it performs 20,000 updates or 80,000.
 ## std hotspot micro-benchmarks (2026-09-10)
 
 Three small programs isolate the std functions that a callgrind profile of
-the workloads above put at the top (docs/performance.md, "std profiling
+the workloads above put at the top (docs/history/performance-log.md, "std profiling
 pass"), so a change to one of them can be measured on its own before it is
 read off the whole workload:
 
@@ -1574,7 +1574,7 @@ checksums:
 The list shape did not move that night because a list of structs still
 went through the node pool by hand (#1110). The list fill that took it
 off the pool is measured under "Typed JSON decoding: list fields" in
-docs/performance.md.
+docs/history/performance-log.md.
 
 ### The same head read over TLS (2026-09-14)
 
@@ -1668,8 +1668,8 @@ Run it:
 make zstd-pure-bench
 ```
 
-Current standing and the optimization history live in
-`docs/performance.md`. The decoder has been through three optimization
+Current standing lives in `docs/performance.md`, and the history in
+`docs/history/performance-log.md`. The decoder has been through three optimization
 passes and the encoder one, so the encode column still has the more
 obvious headroom. The match finder is now its largest cost.
 

@@ -220,7 +220,7 @@ pub(super) fn emit_sanitize_check(
     builder.ins().call(fref, &[at]);
 }
 
-/// Define a module-local `CallConv::PreserveAll` trampoline around
+/// Declare the module-local `CallConv::PreserveAll` trampoline around
 /// `pith_green_maybe_yield`.
 ///
 /// Calling this stub at loop safepoints tells Cranelift's register allocator
@@ -231,20 +231,29 @@ pub(super) fn emit_sanitize_check(
 /// save/restore prologue and epilogue around the C-ABI call on both x86-64 and
 /// aarch64.
 ///
+/// The stub is declared lazily on first promotion and defined at the end of
+/// `define_with_inlining` so it is emitted after user functions rather than
+/// shifting `.text` layout at offset 0.
+///
 /// Note: Cranelift's aarch64 `PreserveAll` prologue saves 64-bit FP registers
 /// (`d0..d31`), which covers all Pith scalar floating-point types (`f32`/`f64`).
 /// Revisit this if Pith codegen ever introduces live 128-bit SIMD values across
 /// loop safepoints.
-pub(super) fn define_preempt_yield_stub(
-    codegen: &mut CodeGen,
-    yield_id: FuncId,
-) -> Result<FuncId, CompileError> {
+pub(super) fn declare_preempt_yield_stub(codegen: &mut CodeGen) -> Result<FuncId, CompileError> {
     let stub_sig = Signature::new(cranelift::codegen::isa::CallConv::PreserveAll);
-    let stub_id = codegen
+    codegen
         .module
         .declare_function("__pith_safepoint_yield", Linkage::Local, &stub_sig)
-        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        .map_err(|e| CompileError::ModuleError(e.to_string()))
+}
 
+/// Define the body of a previously declared `__pith_safepoint_yield` stub.
+pub(super) fn define_preempt_yield_stub(
+    codegen: &mut CodeGen,
+    stub_id: FuncId,
+    yield_id: FuncId,
+) -> Result<(), CompileError> {
+    let stub_sig = Signature::new(cranelift::codegen::isa::CallConv::PreserveAll);
     let mut ctx = codegen.module.make_context();
     ctx.func.signature = stub_sig;
     let mut bctx = FunctionBuilderContext::new();
@@ -263,7 +272,7 @@ pub(super) fn define_preempt_yield_stub(
         .module
         .define_function(stub_id, &mut ctx)
         .map_err(|e| CompileError::ModuleError(format!("__pith_safepoint_yield: {e}")))?;
-    Ok(stub_id)
+    Ok(())
 }
 
 /// Emit a cooperative-preemption safe-point inline, just before a loop back-edge
@@ -283,7 +292,6 @@ pub(super) fn emit_preempt_safepoint(
     func_ref_cache: &mut HashMap<FuncId, FuncRef>,
     runtime_funcs: &HashMap<String, FuncId>,
     preempt_flag: DataId,
-    preempt_yield_stub: Option<FuncId>,
     preempt_flag_gv: &mut Option<GlobalValue>,
 ) -> Result<(), CompileError> {
     // Reuse a single GlobalValue per function so Cranelift GVN/regalloc does
@@ -306,19 +314,17 @@ pub(super) fn emit_preempt_safepoint(
         .ins()
         .brif(requested, yield_block, &[], cont_block, &[]);
 
-    // Slow path: call into the PreserveAll yield stub (or direct runtime
-    // helper when no stub was created), then fall through to the continuation.
+    // Slow path: call into the runtime, then fall through to the continuation.
+    // Call-free loops later promote this call to the PreserveAll trampoline
+    // `__pith_safepoint_yield` in `inliner::promote_call_free_loop_safepoints`.
     builder.switch_to_block(yield_block);
-    let yield_ref = match preempt_yield_stub {
-        Some(stub_id) => cached_func_ref(codegen, builder, func_ref_cache, stub_id),
-        None => runtime_func_ref(
-            codegen,
-            builder,
-            func_ref_cache,
-            runtime_funcs,
-            "pith_green_maybe_yield",
-        )?,
-    };
+    let yield_ref = runtime_func_ref(
+        codegen,
+        builder,
+        func_ref_cache,
+        runtime_funcs,
+        "pith_green_maybe_yield",
+    )?;
     builder.ins().call(yield_ref, &[]);
     builder.ins().jump(cont_block, &[]);
 

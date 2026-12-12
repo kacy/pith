@@ -2,14 +2,18 @@
 //! compilation, and verifier diagnostics.
 
 use super::arith::OVERFLOW_TRAP_CODE;
+use super::instrumentation::{declare_preempt_yield_stub, define_preempt_yield_stub};
 use super::post_passes::{loop_bce, loop_hoist, select_fold, stack_slot_elim};
 use super::symtab::{collect_compiled_sym, CompiledSym};
 use crate::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
+use cranelift::codegen::dominator_tree::DominatorTree;
+use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
     AliasRegion, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
     InstructionData, RelSourceLoc, TrapCode, UserExternalName,
 };
+use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
 use std::collections::{HashMap, HashSet};
@@ -192,6 +196,7 @@ pub(super) fn define_with_inlining(
     codegen: &mut CodeGen,
     built: Vec<BuiltFunc>,
     hoist_calls: &loop_hoist::HoistCallSets<'_>,
+    preempt_yield_id: Option<FuncId>,
     enabled: bool,
 ) -> Result<CompiledMetadata, CompileError> {
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
@@ -207,6 +212,7 @@ pub(super) fn define_with_inlining(
     let overflow_code = TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
     let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
     let mut syms: Vec<CompiledSym> = Vec::with_capacity(built.len());
+    let mut preempt_yield_stub: Option<FuncId> = None;
 
     for BuiltFunc {
         func_id,
@@ -232,6 +238,14 @@ pub(super) fn define_with_inlining(
         select_fold::fold_pure_diamonds(&mut ctx.func);
         loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, &effective_hoist_calls);
         loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, &effective_hoist_calls);
+        if let Some(yield_id) = preempt_yield_id {
+            promote_call_free_loop_safepoints(
+                codegen,
+                &mut ctx.func,
+                yield_id,
+                &mut preempt_yield_stub,
+            )?;
+        }
         define_built_function(codegen, func_id, &func_name, &mut ctx)?;
 
         if let Some(code) = ctx.compiled_code() {
@@ -247,10 +261,155 @@ pub(super) fn define_with_inlining(
             }
         }
     }
+    if let (Some(stub_id), Some(yield_id)) = (preempt_yield_stub, preempt_yield_id) {
+        define_preempt_yield_stub(codegen, stub_id, yield_id)?;
+    }
     Ok(CompiledMetadata {
         overflow_traps,
         syms,
     })
+}
+
+/// Upgrade `pith_green_maybe_yield` calls to the `CallConv::PreserveAll`
+/// trampoline `__pith_safepoint_yield` strictly inside loops where it frees
+/// caller-saved registers:
+///
+/// 1. Loops that contain zero other calls (hot or cold), such as pure scalar
+///    loops, DFA scan loops, and BCE-versioned fast loops whose cold fallback
+///    calls were dropped.
+/// 2. Enclosing outer loops of a loop from (1) that contain no non-cold other
+///    calls, so loop-invariant values live across both the inner call-free loop
+///    and the outer loop back-edge stay in caller-saved registers instead of
+///    spilling inside the inner loop.
+///
+/// Flat loops that still contain other System V calls (even cold fallback
+/// calls) keep direct `pith_green_maybe_yield` calls because those other calls
+/// already clobber all caller-saved registers, so promoting the safepoint alone
+/// cannot free registers and can only perturb register allocator spill choices.
+fn promote_call_free_loop_safepoints(
+    codegen: &mut CodeGen,
+    func: &mut Function,
+    yield_id: FuncId,
+    preempt_yield_stub: &mut Option<FuncId>,
+) -> Result<(), CompileError> {
+    let yield_idx = yield_id.as_u32();
+    let is_yield_fref = |func: &Function, fref: FuncRef| -> bool {
+        let ExternalName::User(name) = func.dfg.ext_funcs[fref].name else {
+            return false;
+        };
+        let u = &func.params.user_named_funcs()[name];
+        u.namespace == 0 && u.index == yield_idx
+    };
+
+    if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
+        return Ok(());
+    }
+
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let mut loops = LoopAnalysis::new();
+    loops.compute(func, &cfg, &domtree);
+    if loops.loops().next().is_none() {
+        return Ok(());
+    }
+
+    struct LoopInfo {
+        has_any_other_call: bool,
+        has_hot_other_call: bool,
+        yields: Vec<Inst>,
+    }
+
+    let mut info_by_loop: HashMap<Loop, LoopInfo> = HashMap::new();
+    for lp in loops.loops() {
+        let mut info = LoopInfo {
+            has_any_other_call: false,
+            has_hot_other_call: false,
+            yields: Vec::new(),
+        };
+        for block in func.layout.blocks() {
+            if !loops.is_in_loop(block, lp) {
+                continue;
+            }
+            let is_cold = func.layout.is_cold(block);
+            for inst in func.layout.block_insts(block) {
+                let data = &func.dfg.insts[inst];
+                if !data.opcode().is_call() {
+                    continue;
+                }
+                match *data {
+                    InstructionData::Call { func_ref, .. } if is_yield_fref(func, func_ref) => {
+                        info.yields.push(inst);
+                    }
+                    _ => {
+                        info.has_any_other_call = true;
+                        if !is_cold {
+                            info.has_hot_other_call = true;
+                        }
+                    }
+                }
+            }
+        }
+        info_by_loop.insert(lp, info);
+    }
+
+    let mut promoted_loops: HashSet<Loop> = info_by_loop
+        .iter()
+        .filter(|(_, info)| !info.has_any_other_call)
+        .map(|(&lp, _)| lp)
+        .collect();
+    let seeds: Vec<Loop> = promoted_loops.iter().copied().collect();
+    for seed in seeds {
+        let mut cur = loops.loop_parent(seed);
+        while let Some(parent) = cur {
+            let allow_parent = info_by_loop
+                .get(&parent)
+                .is_some_and(|info| !info.has_hot_other_call);
+            if !allow_parent {
+                break;
+            }
+            promoted_loops.insert(parent);
+            cur = loops.loop_parent(parent);
+        }
+    }
+
+    let mut to_promote: Vec<Inst> = Vec::new();
+    let mut seen: HashSet<Inst> = HashSet::new();
+    for lp in loops.loops() {
+        if promoted_loops.contains(&lp) {
+            if let Some(info) = info_by_loop.get(&lp) {
+                for &inst in &info.yields {
+                    if seen.insert(inst) {
+                        to_promote.push(inst);
+                    }
+                }
+            }
+        }
+    }
+
+    if to_promote.is_empty() {
+        return Ok(());
+    }
+
+    let stub_id = match *preempt_yield_stub {
+        Some(id) => id,
+        None => {
+            let id = declare_preempt_yield_stub(codegen)?;
+            *preempt_yield_stub = Some(id);
+            id
+        }
+    };
+    let stub_ref = codegen.module.declare_func_in_func(stub_id, func);
+    func.dfg.ext_funcs[stub_ref].colocated = true;
+
+    for inst in to_promote {
+        if let InstructionData::Call {
+            ref mut func_ref, ..
+        } = func.dfg.insts[inst]
+        {
+            *func_ref = stub_ref;
+        }
+    }
+    Ok(())
 }
 
 /// Two-phase fixpoint analysis finding module-local user functions that cannot

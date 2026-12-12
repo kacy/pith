@@ -430,6 +430,43 @@ pub(super) fn spawn_worker_thread(index: usize) {
     }
 }
 
+/// start all configured worker threads up to `workers.len()`, provided at least
+/// one real worker has already been started (or `force` is true).
+///
+/// short-lived programs with 0-3 spawns stay lazy (starting workers on demand
+/// in `wake_searcher`), while concurrent fan-outs and async I/O servers call
+/// this once to bring the full pool online so long-lived tasks spread across
+/// every core instead of piling onto the first few workers that parked.
+///
+/// callers outside `green_spawn` (such as `netpoll::ensure_all_reactors`) pass
+/// `force = false` so unit tests that drive `run_task` directly without ever
+/// spawning a real worker thread (`started_workers == 0`) do not get background
+/// workers started behind their back.
+pub(crate) fn ensure_all_workers(force: bool) {
+    let Some(sched) = SCHEDULER.get() else {
+        return;
+    };
+    let n = sched.workers.len();
+    let mut cur = sched.started_workers.load(AtomicOrdering::Acquire);
+    if !force && cur == 0 {
+        return;
+    }
+    while cur < n {
+        match sched.started_workers.compare_exchange_weak(
+            cur,
+            cur + 1,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(index) => {
+                spawn_worker_thread(index);
+                cur = index + 1;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// start the preemption monitor (`pith-green-sysmon`) once, when concurrency
 /// rises above a single green task.
 fn ensure_monitor_started() {
@@ -481,8 +518,13 @@ fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -
     let coro = build_task_coroutine(stack, body);
 
     let sched = scheduler();
-    if sched.total_spawns.fetch_add(1, AtomicOrdering::Relaxed) == 1 {
-        ensure_monitor_started();
+    if sched.total_spawns.load(AtomicOrdering::Relaxed) < 4 {
+        let prev = sched.total_spawns.fetch_add(1, AtomicOrdering::Relaxed);
+        if prev == 1 {
+            ensure_monitor_started();
+        } else if prev == 3 {
+            ensure_all_workers(true);
+        }
     }
 
     let id = alloc_id();

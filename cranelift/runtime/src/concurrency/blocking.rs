@@ -91,17 +91,9 @@ where
         return work();
     };
     let shard = pool.select_shard();
-    if !pool.ensure_worker(shard) {
-        // the OS refused us a thread and the pool has none at all. blocking the
-        // worker is worse than not blocking it, but far better than parking a
-        // task on a result that will never come.
-        let _native = crate::cycle::native_bracket();
-        return work();
-    }
-
     let slot = Arc::new(Slot::<T>::new());
     let publish = Arc::clone(&slot);
-    pool.enqueue(shard, Box::new(move || {
+    let job: Job = Box::new(move || {
         // a panic here would strand the parked task forever. contain it and
         // report the default, which every caller already reads as failure: an
         // empty answer, a zero byte count, a `None`.
@@ -113,7 +105,15 @@ where
         if publish.complete(value) {
             green::wake(task);
         }
-    }));
+    });
+    if let Err(job) = pool.submit(shard, job) {
+        // the OS refused us a thread and the pool has none at all. blocking the
+        // worker is worse than not blocking it, but far better than parking a
+        // task on a result that will never come.
+        let _native = crate::cycle::native_bracket();
+        job();
+        return slot.take();
+    }
 
     if spin_briefly(&slot) || !slot.claim_park() {
         return slot.take();
@@ -139,12 +139,12 @@ where
 /// anything slower than it (a real disk, a network mount, a large transfer)
 /// falls through to the park and frees the worker, which is the whole point of
 /// the pool.
-const SPIN_BEFORE_PARK: Duration = Duration::from_micros(25);
+const SPIN_BEFORE_PARK: Duration = Duration::from_micros(5);
 
 /// how long a pool thread keeps polling the queue before it goes back to
 /// sleep. short enough that an idle pool is not a spinning pool, long enough to
 /// cover the gap between two calls in a loop.
-const STAY_HOT: Duration = Duration::from_micros(50);
+const STAY_HOT: Duration = Duration::from_micros(10);
 
 /// how many pauses to burn between clock reads while spinning. reading the
 /// clock is the expensive part of the loop, and there is no point doing it
@@ -174,6 +174,7 @@ fn spin_briefly<T: Default>(slot: &Slot<T>) -> bool {
         return false;
     }
     let deadline = Instant::now() + SPIN_BEFORE_PARK;
+    let mut rounds: usize = 0;
     loop {
         if slot.is_ready() {
             return true;
@@ -181,8 +182,15 @@ fn spin_briefly<T: Default>(slot: &Slot<T>) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        for _ in 0..SPINS_PER_CLOCK_READ {
-            std::hint::spin_loop();
+        rounds += 1;
+        if rounds <= 2 {
+            for _ in 0..SPINS_PER_CLOCK_READ {
+                std::hint::spin_loop();
+            }
+        } else {
+            // Yield the core so a runnable blocking-pool thread on an
+            // oversubscribed CPU set can run instead of waiting out the spin.
+            std::thread::yield_now();
         }
     }
 }
@@ -277,7 +285,7 @@ struct Queue {
 }
 
 /// Maximum number of independent queue shards a `Pool` can hold.
-const MAX_SHARDS: usize = 8;
+const MAX_SHARDS: usize = 16;
 
 /// One cache-line-aligned queue shard with its own mutex and condvar so
 /// concurrent producers and pool threads on different shards do not contend
@@ -285,6 +293,9 @@ const MAX_SHARDS: usize = 8;
 #[repr(align(64))]
 struct Shard {
     queue: Mutex<Queue>,
+    /// Mirror of `queue.jobs.len()` updated under `queue` so spinning workers
+    /// in `next_job` can poll read-only without contending on `queue`.
+    queued: AtomicUsize,
     ready: Condvar,
 }
 
@@ -296,41 +307,53 @@ impl Shard {
                 threads: 0,
                 idle: 0,
             }),
+            queued: AtomicUsize::new(0),
             ready: Condvar::new(),
         }
     }
 
-    fn ensure_worker(&'static self, name: &'static str, shard_idx: usize, sharded: bool, max_threads: usize) -> bool {
+    /// Ensure at least one worker thread exists for this shard and enqueue
+    /// `job` under a single mutex acquisition, notifying `ready` only when a
+    /// worker is actually parked on the condvar.
+    ///
+    /// Returns `Err(job)` if the shard has no threads and the OS refused to
+    /// spawn one, so the caller can run `job` inline.
+    fn submit(
+        &'static self,
+        name: &'static str,
+        shard_idx: usize,
+        sharded: bool,
+        max_threads: usize,
+        job: Job,
+    ) -> Result<(), Job> {
         let mut queue = lock(&self.queue);
-        if queue.idle > 0 {
-            return true;
-        }
-        if queue.threads >= max_threads {
-            // every thread is busy, but they all come back for more work.
-            return true;
-        }
-        let thread_name = if sharded {
-            format!("{}-{}", name, shard_idx)
-        } else {
-            name.to_string()
-        };
-        match std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || self.worker())
-        {
-            Ok(_) => {
-                queue.threads += 1;
-                true
+        if queue.idle == 0 && queue.threads < max_threads {
+            let thread_name = if sharded {
+                format!("{}-{}", name, shard_idx)
+            } else {
+                name.to_string()
+            };
+            match std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || self.worker())
+            {
+                Ok(_) => {
+                    queue.threads += 1;
+                }
+                Err(_) if queue.threads == 0 => {
+                    return Err(job);
+                }
+                Err(_) => {}
             }
-            // some other thread is already running; it will get to this job
-            // when it finishes the one it has.
-            Err(_) => queue.threads > 0,
         }
-    }
-
-    fn enqueue(&self, job: Job) {
-        lock(&self.queue).jobs.push_back(job);
-        self.ready.notify_one();
+        queue.jobs.push_back(job);
+        self.queued.store(queue.jobs.len(), Ordering::Release);
+        let notify = queue.idle > 0;
+        drop(queue);
+        if notify {
+            self.ready.notify_one();
+        }
+        Ok(())
     }
 
     /// a pool thread: run queued jobs forever.
@@ -352,15 +375,25 @@ impl Shard {
             return self.wait_for_job();
         }
         let deadline = Instant::now() + STAY_HOT;
+        let mut rounds: usize = 0;
         loop {
-            if let Some(job) = lock(&self.queue).jobs.pop_front() {
-                return job;
+            if self.queued.load(Ordering::Acquire) != 0 {
+                let mut queue = lock(&self.queue);
+                if let Some(job) = queue.jobs.pop_front() {
+                    self.queued.store(queue.jobs.len(), Ordering::Relaxed);
+                    return job;
+                }
             }
             if Instant::now() >= deadline {
                 break;
             }
-            for _ in 0..SPINS_PER_CLOCK_READ {
-                std::hint::spin_loop();
+            rounds += 1;
+            if rounds <= 2 {
+                for _ in 0..SPINS_PER_CLOCK_READ {
+                    std::hint::spin_loop();
+                }
+            } else {
+                std::thread::yield_now();
             }
         }
         self.wait_for_job()
@@ -372,6 +405,7 @@ impl Shard {
         let mut queue = lock(&self.queue);
         loop {
             if let Some(job) = queue.jobs.pop_front() {
+                self.queued.store(queue.jobs.len(), Ordering::Relaxed);
                 return job;
             }
             queue.idle += 1;
@@ -437,6 +471,14 @@ impl Pool {
                 Shard::new(),
                 Shard::new(),
                 Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
+                Shard::new(),
             ],
         }
     }
@@ -454,34 +496,18 @@ impl Pool {
         }
     }
 
-    /// make sure some thread will pick up the next job on `shard_idx`, growing
-    /// that shard if nothing is idle to take it.
-    ///
-    /// false means the shard has no thread at all and the OS refused to give us
-    /// one; the caller then does the work itself rather than queueing it
-    /// somewhere nothing will run it. asking before handing the job over keeps
-    /// the fallback trivial: there is no job to take back.
-    ///
-    /// threads are never retired. the cap is small, an idle one costs a parked
-    /// futex wait and its stack, and a program that blocked once is very likely
-    /// to block again.
-    fn ensure_worker(&'static self, shard_idx: usize) -> bool {
+    /// ensure a worker exists on `shard_idx` and enqueue `job` under one lock.
+    fn submit(&'static self, shard_idx: usize, job: Job) -> Result<(), Job> {
         let Some(shard) = self.shards.get(shard_idx) else {
-            return false;
+            return Err(job);
         };
-        shard.ensure_worker(
+        shard.submit(
             self.name,
             shard_idx,
             self.num_shards > 1,
             self.max_threads_per_shard,
+            job,
         )
-    }
-
-    /// hand a job to whichever pool thread on `shard_idx` gets to it first.
-    fn enqueue(&self, shard_idx: usize, job: Job) {
-        if let Some(shard) = self.shards.get(shard_idx) {
-            shard.enqueue(job);
-        }
     }
 }
 
@@ -512,11 +538,16 @@ mod tests {
         let slot = Arc::new(Slot::<T>::new());
         let publish = Arc::clone(&slot);
         let shard = TEST_POOL.select_shard();
-        assert!(TEST_POOL.ensure_worker(shard));
-        TEST_POOL.enqueue(shard, Box::new(move || {
-            let value = std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_default();
-            let _ = publish.complete(value);
-        }));
+        assert!(TEST_POOL
+            .submit(
+                shard,
+                Box::new(move || {
+                    let value =
+                        std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_default();
+                    let _ = publish.complete(value);
+                }),
+            )
+            .is_ok());
         await_slot(&slot)
     }
 
@@ -563,11 +594,15 @@ mod tests {
                 let slot = Arc::new(Slot::<i64>::new());
                 let publish = Arc::clone(&slot);
                 let shard = TEST_POOL.select_shard();
-                assert!(TEST_POOL.ensure_worker(shard));
-                TEST_POOL.enqueue(shard, Box::new(move || {
-                    STARTED.fetch_add(1, Ordering::Relaxed);
-                    let _ = publish.complete(1);
-                }));
+                assert!(TEST_POOL
+                    .submit(
+                        shard,
+                        Box::new(move || {
+                            STARTED.fetch_add(1, Ordering::Relaxed);
+                            let _ = publish.complete(1);
+                        }),
+                    )
+                    .is_ok());
                 slot
             })
             .collect();
@@ -588,10 +623,14 @@ mod tests {
                 let publish = Arc::clone(&slot);
                 let shard = SHARDED_POOL.select_shard();
                 assert!(shard < SHARDED_POOL.num_shards);
-                assert!(SHARDED_POOL.ensure_worker(shard));
-                SHARDED_POOL.enqueue(shard, Box::new(move || {
-                    let _ = publish.complete(i * 2);
-                }));
+                assert!(SHARDED_POOL
+                    .submit(
+                        shard,
+                        Box::new(move || {
+                            let _ = publish.complete(i * 2);
+                        }),
+                    )
+                    .is_ok());
                 slot
             })
             .collect();

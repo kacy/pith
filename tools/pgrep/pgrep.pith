@@ -6,6 +6,7 @@ MAX_WALK_DEPTH := 128
 MAX_WORKERS := 64
 DEFAULT_WORKERS := 16
 BINARY_PROBE_LIMIT := 8192
+FILE_BATCH_SIZE := 32
 
 pub enum OutputMode:
     Lines
@@ -29,9 +30,9 @@ pub struct GrepResult:
     pub files_matched: Int
     pub output: String
 
-struct DirTask:
-    pub path: String
-    pub depth: Int
+enum WorkItem:
+    Dir(String, Int)
+    FileBatch(List[String])
 
 fn default_config() -> GrepConfig:
     return GrepConfig(
@@ -101,8 +102,9 @@ fn count_newlines_between(data: Bytes, from_pos: Int, to_pos: Int) -> Int:
         cur = nl + 1
     return count
 
-# Search `data` for `needle` according to `cfg`, writing matches into `buf`.
-pub fn search_bytes_into(path: String, data: Bytes, needle: Bytes, cfg: GrepConfig, show_filename: Bool, buf: io.StringBuffer) -> Int:
+# Search `data` for `needle` according to `cfg`, writing matches directly into
+# `buf` with zero per-line string allocations.
+fn search_bytes_into_buf(path: String, data: Bytes, needle: Bytes, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
     if data.len() == 0 or needle.len() == 0:
         return 0
     first_pos := bytes.index_of_from(data, needle, 0)
@@ -113,17 +115,18 @@ pub fn search_bytes_into(path: String, data: Bytes, needle: Bytes, cfg: GrepConf
 
     match cfg.mode:
         OutputMode.FilesWithMatches =>
-            buf.write(path)
-            buf.write("\n")
+            _w1 := buf.write_string_utf8(path) catch 0
+            _w2 := buf.write_byte(10) catch 0
             return 1
         OutputMode.SummaryTotal =>
             return count_matching_lines(data, needle, first_pos)
         OutputMode.CountPerFile =>
             count := count_matching_lines(data, needle, first_pos)
             if show_filename:
-                buf.write(path)
-                buf.write(":")
-            buf.write("{count}\n")
+                _w1 := buf.write_string_utf8(path) catch 0
+                _w2 := buf.write_byte(58) catch 0
+            _w3 := buf.write_string_utf8(count.to_string()) catch 0
+            _w4 := buf.write_byte(10) catch 0
             return count
         OutputMode.Lines =>
             n := data.len()
@@ -144,13 +147,14 @@ pub fn search_bytes_into(path: String, data: Bytes, needle: Bytes, cfg: GrepConf
                 if trim_end > line_start and data[trim_end - 1] == 13:
                     trim_end -= 1
                 if show_filename:
-                    buf.write(path)
-                    buf.write(":")
+                    _w1 := buf.write_string_utf8(path) catch 0
+                    _w2 := buf.write_byte(58) catch 0
                 if cfg.line_numbers:
-                    buf.write("{line_no}:")
-                line_text := bytes.substring_utf8(data, line_start, trim_end) catch ""
-                buf.write(line_text)
-                buf.write("\n")
+                    _w3 := buf.write_string_utf8(line_no.to_string()) catch 0
+                    _w4 := buf.write_byte(58) catch 0
+                if trim_end > line_start:
+                    _w5 := buf.write_range(data, line_start, trim_end - line_start)
+                _w6 := buf.write_byte(10) catch 0
                 if line_end + 1 >= n:
                     break
                 if cfg.line_numbers:
@@ -159,12 +163,21 @@ pub fn search_bytes_into(path: String, data: Bytes, needle: Bytes, cfg: GrepConf
                 pos = bytes.index_of_from(data, needle, counted_up_to)
             return count
 
-fn search_file_into(file_path: String, needle: Bytes, cfg: GrepConfig, show_filename: Bool, buf: io.StringBuffer) -> Int:
+# Search `data` for `needle` according to `cfg`, writing matches into `buf`.
+pub fn search_bytes_into(path: String, data: Bytes, needle: Bytes, cfg: GrepConfig, show_filename: Bool, buf: io.StringBuffer) -> Int:
+    tmp := bytes.buffer()
+    defer tmp.free()
+    m := search_bytes_into_buf(path, data, needle, cfg, show_filename, tmp)
+    if tmp.len() > 0:
+        buf.write(tmp.string())
+    return m
+
+fn search_file_into(file_path: String, needle: Bytes, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
     data := fs.read_bytes(file_path) catch:
         return 0
-    return search_bytes_into(file_path, data, needle, cfg, show_filename, buf)
+    return search_bytes_into_buf(file_path, data, needle, cfg, show_filename, buf)
 
-fn walk_and_search(dir_path: String, depth: Int, needle: Bytes, cfg: GrepConfig, buf: io.StringBuffer, files_matched: List[Int]) -> Int:
+fn walk_and_search(dir_path: String, depth: Int, needle: Bytes, cfg: GrepConfig, buf: ByteBuffer, files_matched: List[Int]) -> Int:
     if depth > MAX_WALK_DEPTH:
         return 0
     entries := fs.list_regular_entries(dir_path) catch:
@@ -201,24 +214,63 @@ fn clone_config(cfg: GrepConfig) -> GrepConfig:
         cfg.workers,
     )
 
-fn dir_worker(jobs: Channel[DirTask], pending: AtomicInt, needle: Bytes, cfg: GrepConfig) -> GrepResult:
-    buf := io.string_buffer()
+fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, needle: Bytes, cfg: GrepConfig) -> GrepResult:
+    buf := bytes.buffer_with_capacity(4096)
+    defer buf.free()
     mut files_matched: List[Int] := [0]
     mut total := 0
     while let task = jobs.recv():
-        if task.depth <= MAX_WALK_DEPTH:
-            entries := fs.list_regular_entries(task.path) catch []
-            for e in entries:
-                if should_skip_name(e.name, cfg):
-                    continue
-                if e.is_dir:
-                    if task.depth < MAX_WALK_DEPTH:
-                        pending.fetch_add(1)
-                        if not jobs.try_send(DirTask(e.path, task.depth + 1)):
-                            pending.fetch_sub(1)
-                            total += walk_and_search(e.path, task.depth + 1, needle, cfg, buf, files_matched)
-                else:
-                    m := search_file_into(e.path, needle, cfg, true, buf)
+        match task:
+            WorkItem.Dir(dir_path, depth) =>
+                if depth <= MAX_WALK_DEPTH:
+                    entries := fs.list_regular_entries(dir_path) catch []
+                    mut local_files: List[String] := []
+                    for e in entries:
+                        if should_skip_name(e.name, cfg):
+                            continue
+                        if e.is_dir:
+                            if depth < MAX_WALK_DEPTH:
+                                pending.fetch_add(1)
+                                if not jobs.try_send(WorkItem.Dir(e.path, depth + 1)):
+                                    pending.fetch_sub(1)
+                                    total += walk_and_search(e.path, depth + 1, needle, cfg, buf, files_matched)
+                        else:
+                            local_files.push(e.path)
+                    # Fan out file batches from large flat directories so one worker
+                    # does not scan hundreds of top-level files while peers sit idle.
+                    nfiles := local_files.len()
+                    if nfiles <= FILE_BATCH_SIZE:
+                        for fp in local_files:
+                            m := search_file_into(fp, needle, cfg, true, buf)
+                            if m > 0:
+                                total += m
+                                files_matched[0] = files_matched[0] + 1
+                    else:
+                        mut off := FILE_BATCH_SIZE
+                        while off < nfiles:
+                            mut end := off + FILE_BATCH_SIZE
+                            if end > nfiles:
+                                end = nfiles
+                            mut batch: List[String] := []
+                            for k in off..end:
+                                batch.push(local_files[k])
+                            pending.fetch_add(1)
+                            if not jobs.try_send(WorkItem.FileBatch(batch)):
+                                pending.fetch_sub(1)
+                                for k in off..end:
+                                    m := search_file_into(local_files[k], needle, cfg, true, buf)
+                                    if m > 0:
+                                        total += m
+                                        files_matched[0] = files_matched[0] + 1
+                            off = end
+                        for k in 0..FILE_BATCH_SIZE:
+                            m := search_file_into(local_files[k], needle, cfg, true, buf)
+                            if m > 0:
+                                total += m
+                                files_matched[0] = files_matched[0] + 1
+            WorkItem.FileBatch(batch_files) =>
+                for fp in batch_files:
+                    m := search_file_into(fp, needle, cfg, true, buf)
                     if m > 0:
                         total += m
                         files_matched[0] = files_matched[0] + 1
@@ -227,7 +279,8 @@ fn dir_worker(jobs: Channel[DirTask], pending: AtomicInt, needle: Bytes, cfg: Gr
     return GrepResult(total, files_matched[0], buf.string())
 
 fn file_worker(jobs: Channel[String], needle: Bytes, cfg: GrepConfig, show_filename: Bool) -> GrepResult:
-    buf := io.string_buffer()
+    buf := bytes.buffer_with_capacity(4096)
+    defer buf.free()
     mut files_matched := 0
     mut total := 0
     while let file_path = jobs.recv():
@@ -246,21 +299,22 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
     if roots.len() == 0:
         roots = ["."]
 
-    mut work_dirs: List[DirTask] := []
+    mut work_dirs: List[String] := []
     mut direct_files: List[String] := []
     mut searched_any_dir := false
 
     for root in roots:
         if fs.is_dir(root):
             searched_any_dir = true
-            work_dirs.push(DirTask(root, 0))
+            work_dirs.push(root)
         elif fs.exists(root):
             direct_files.push(root)
         else:
             fail "path does not exist: " + root
 
     show_filename := searched_any_dir or direct_files.len() > 1
-    out := io.string_buffer()
+    out := bytes.buffer_with_capacity(4096)
+    defer out.free()
     mut total_matches := 0
     mut total_files := 0
 
@@ -284,7 +338,7 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
                 total_matches += r.matches
                 total_files += r.files_matched
                 if r.output.len() > 0:
-                    out.write(r.output)
+                    _w := out.write_string_utf8(r.output) catch 0
         else:
             for f in direct_files:
                 m := search_file_into(f, needle, cfg, show_filename, out)
@@ -296,18 +350,18 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
     if work_dirs.len() > 0:
         if cfg.workers <= 1:
             mut fm: List[Int] := [0]
-            for d in work_dirs:
-                total_matches += walk_and_search(d.path, d.depth, needle, cfg, out, fm)
+            for dp in work_dirs:
+                total_matches += walk_and_search(dp, 0, needle, cfg, out, fm)
             total_files += fm[0]
         else:
-            djobs := Channel[DirTask](16384)
+            djobs := Channel[WorkItem](16384)
             pending := AtomicInt(0)
             mut fm_inline: List[Int] := [0]
-            for d in work_dirs:
+            for dp in work_dirs:
                 pending.fetch_add(1)
-                if not djobs.try_send(d):
+                if not djobs.try_send(WorkItem.Dir(dp, 0)):
                     pending.fetch_sub(1)
-                    total_matches += walk_and_search(d.path, d.depth, needle, cfg, out, fm_inline)
+                    total_matches += walk_and_search(dp, 0, needle, cfg, out, fm_inline)
             total_files += fm_inline[0]
             if pending.load() > 0:
                 mut dhandles: List[Task[GrepResult]] := []
@@ -320,7 +374,7 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
                     total_matches += r.matches
                     total_files += r.files_matched
                     if r.output.len() > 0:
-                        out.write(r.output)
+                        _w := out.write_string_utf8(r.output) catch 0
 
     match cfg.mode:
         OutputMode.SummaryTotal =>

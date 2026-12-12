@@ -39,32 +39,30 @@ fn hmac_padded_concat(key: Bytes, pad_word: Int, block_size: Int, tail: Bytes) -
         out.write(tail) catch 0
     return out.take_bytes()
 
-# the hash to key an hmac with, dispatched by a small kind tag.
-SHA1 := 1
-SHA256 := 2
-SHA384 := 3
-SHA512 := 4
-MD5 := 5
+# the hash to key an hmac with.
+enum HashKind:
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+    Md5
 
 # run the concrete hash for `kind`. we dispatch and call directly rather than
 # taking the hash as a function value: a function-value call leaks the value it
 # produces, and hmac runs the hash three times, so pbkdf2's thousands of
 # iterations would leak heavily.
-fn hmac_digest(kind: Int, data: Bytes) -> Bytes:
-    if kind == SHA1:
-        return hash.sha1_bytes(data)
-    if kind == SHA256:
-        return hash.sha256_bytes(data)
-    if kind == SHA384:
-        return hash.sha384_bytes(data)
-    if kind == MD5:
-        return hash.md5_bytes(data)
-    return hash.sha512_bytes(data)
+fn hmac_digest(kind: HashKind, data: Bytes) -> Bytes:
+    return match kind:
+        HashKind.Sha1 => hash.sha1_bytes(data)
+        HashKind.Sha256 => hash.sha256_bytes(data)
+        HashKind.Sha384 => hash.sha384_bytes(data)
+        HashKind.Md5 => hash.md5_bytes(data)
+        HashKind.Sha512 => hash.sha512_bytes(data)
 
 # HMAC over any hash function (RFC 2104): hash an oversized key down to size,
 # then digest the inner- and outer-padded blocks. `block_size` is the hash's
 # block size (64 for sha1/sha256, 128 for sha384/sha512).
-fn hmac(kind: Int, block_size: Int, key: Bytes, message: Bytes) -> Bytes:
+fn hmac(kind: HashKind, block_size: Int, key: Bytes, message: Bytes) -> Bytes:
     mut k := key
     if k.len() > block_size:
         k = hmac_digest(kind, k)
@@ -75,7 +73,7 @@ fn hmac(kind: Int, block_size: Int, key: Bytes, message: Bytes) -> Bytes:
 
 # compute HMAC-MD5 and return raw bytes (legacy protocol interop only).
 pub fn md5(key: Bytes, message: Bytes) -> Bytes:
-    return hmac(MD5, 64, key, message)
+    return hmac(HashKind.Md5, 64, key, message)
 
 # compute HMAC-MD5 and return lowercase hex (legacy protocol interop only).
 pub fn md5_hex(key: Bytes, message: Bytes) -> String:
@@ -87,7 +85,7 @@ pub fn verify_md5(key: Bytes, message: Bytes, expected: Bytes) -> Bool:
 
 # compute HMAC-SHA1 and return raw bytes.
 pub fn sha1(key: Bytes, message: Bytes) -> Bytes:
-    return hmac(SHA1, 64, key, message)
+    return hmac(HashKind.Sha1, 64, key, message)
 
 # compute HMAC-SHA1 and return lowercase hex.
 pub fn sha1_hex(key: Bytes, message: Bytes) -> String:
@@ -95,7 +93,7 @@ pub fn sha1_hex(key: Bytes, message: Bytes) -> String:
 
 # compute HMAC-SHA256 and return raw bytes.
 pub fn sha256(key: Bytes, message: Bytes) -> Bytes:
-    return hmac(SHA256, 64, key, message)
+    return hmac(HashKind.Sha256, 64, key, message)
 
 # compute HMAC-SHA256 and return lowercase hex.
 pub fn sha256_hex(key: Bytes, message: Bytes) -> String:
@@ -103,7 +101,7 @@ pub fn sha256_hex(key: Bytes, message: Bytes) -> String:
 
 # compute HMAC-SHA384 and return raw bytes.
 pub fn sha384(key: Bytes, message: Bytes) -> Bytes:
-    return hmac(SHA384, 128, key, message)
+    return hmac(HashKind.Sha384, 128, key, message)
 
 # compute HMAC-SHA384 and return lowercase hex.
 pub fn sha384_hex(key: Bytes, message: Bytes) -> String:
@@ -111,7 +109,7 @@ pub fn sha384_hex(key: Bytes, message: Bytes) -> String:
 
 # compute HMAC-SHA512 and return raw bytes.
 pub fn sha512(key: Bytes, message: Bytes) -> Bytes:
-    return hmac(SHA512, 128, key, message)
+    return hmac(HashKind.Sha512, 128, key, message)
 
 # compute HMAC-SHA512 and return lowercase hex.
 pub fn sha512_hex(key: Bytes, message: Bytes) -> String:

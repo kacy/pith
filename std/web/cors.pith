@@ -124,22 +124,13 @@ impl Policy:
             return "*"
         return origin
 
-# join a header list the way http spells one.
-fn joined(values: List[String]) -> String:
-    mut out := ""
-    for value in values:
-        if out.len() > 0:
-            out = out + ", "
-        out = out + value
-    return out
-
 # add `name` to the response's Vary header without dropping what is already
 # there. a cached response that varies by origin and does not say so is
 # handed to the next origin that asks, which is a cache poisoning bug rather
 # than a cors one, so the merge matters.
 fn vary_with(resp: http.HttpResponse, name: String) -> http.HttpResponse:
     existing_values := resp.header_values(VARY)
-    existing := joined(existing_values)
+    existing := existing_values.join(", ")
     if existing.len() == 0:
         return resp.header(VARY, name)
     for part in existing.split(","):
@@ -157,13 +148,13 @@ fn with_origin_headers(policy: Policy, origin: String, resp: http.HttpResponse) 
     return out
 
 # the answer to a preflight: 204, the origin headers, and what the browser
-# may then send. the handler is never reached — a preflight asks about a
+# may then send. the handler is never reached: a preflight asks about a
 # request that has not happened yet.
 fn preflight_response(policy: Policy, origin: String) -> http.HttpResponse:
     mut out := with_origin_headers(policy, origin, http.no_content())
-    out = out.header(ALLOW_METHODS, joined(policy.methods_v))
+    out = out.header(ALLOW_METHODS, policy.methods_v.join(", "))
     if policy.headers_v.len() > 0:
-        out = out.header(ALLOW_HEADERS, joined(policy.headers_v))
+        out = out.header(ALLOW_HEADERS, policy.headers_v.join(", "))
     if policy.max_age_v > 0:
         out = out.header(MAX_AGE, policy.max_age_v.to_string())
     out = vary_with(out, REQUEST_METHOD)
@@ -173,7 +164,7 @@ fn preflight_response(policy: Policy, origin: String) -> http.HttpResponse:
 fn actual_response(policy: Policy, origin: String, resp: http.HttpResponse) -> http.HttpResponse:
     out := with_origin_headers(policy, origin, resp)
     if policy.expose_v.len() > 0:
-        return out.header(EXPOSE_HEADERS, joined(policy.expose_v))
+        return out.header(EXPOSE_HEADERS, policy.expose_v.join(", "))
     return out
 
 # true when this request is the OPTIONS a browser sends ahead of a

@@ -173,32 +173,24 @@ pub fn run_ctx(cmd: Command, ctx: Context) -> Int!BlockingError:
 # runs a command and captures its stdout and stderr.
 pub fn output(cmd: Command) -> Output!:
     handle := process_output_argv(cmd.program, cmd.argv, cmd.cwd_path, cmd.env_keys, cmd.env_values)!
-    out := Output(process_output_status(handle), process_output_stdout(handle), process_output_stderr(handle))
-    process_output_close(handle)
-    return out
+    defer process_output_close(handle)
+    return Output(process_output_status(handle), process_output_stdout(handle), process_output_stderr(handle))
 
 # runs a command and fails when the exit status is nonzero.
 pub fn output_checked(cmd: Command) -> Output!ExitError:
-    out := output(cmd)
-    if out.is_err:
-        fail ExitError{-1, "", out.err}
-    if out.ok.status != 0:
-        fail ExitError{out.ok.status, out.ok.stdout, out.ok.stderr}
-    return out.ok
+    out := output(cmd) catch err:
+        fail ExitError{-1, "", err}
+    if out.status != 0:
+        fail ExitError{out.status, out.stdout, out.stderr}
+    return out
 
 # runs a command and returns stdout when it succeeds.
 pub fn text(cmd: Command) -> String!ExitError:
-    out := output_checked(cmd)
-    if out.is_err:
-        fail out.err
-    return out.ok.stdout
+    return output_checked(cmd)!.stdout
 
 # runs a command and returns trimmed stdout when it succeeds.
 pub fn text_trimmed(cmd: Command) -> String!ExitError:
-    out := output_checked(cmd)
-    if out.is_err:
-        fail out.err
-    return out.ok.stdout.trim()
+    return output_checked(cmd)!.stdout.trim()
 
 fn recv_pipe_ctx(ch: Channel[String!], ctx: Context) -> String?!BlockingError:
     while true:

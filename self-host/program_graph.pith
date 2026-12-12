@@ -5,7 +5,7 @@
 # sharing_closures, and sharing_alias share a single ProgramFns graph instead
 # of re-walking every module AST four times.
 
-from ast import Node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
+from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
 from checker import c_generic_node_tids
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
@@ -26,6 +26,9 @@ pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
 # the roots list. a free function is found by module and name, a method by its
 # declaration node, which the checker hands back for a typed receiver, or by
 # name alone when the receiver's type does not say whose method it is.
+# `implicit` holds the calls the lowering makes at a node without the source
+# spelling them (see implicit_calls), and `implicit_nodes` marks the nodes
+# built for them.
 pub struct ProgramFns:
     pub nodes: List[Int]
     pub modules: List[Int]
@@ -35,10 +38,12 @@ pub struct ProgramFns:
     pub from_names: Map[String, Int]
     pub module_of: Map[Int, Int]
     pub defs: Map[Int, Int]
+    pub implicit: Map[Int, List[Int]]
+    pub implicit_nodes: Map[Int, Bool]
 
 ## build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of())
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {})
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -163,6 +168,8 @@ pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[In
         return idx
     resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)
+    for call in implicit_calls(idx, fns):
+        resolve_call(call, module, fns, out)
     for child in node.children:
         found := collect_call_targets(child, module, fns, out)
         if found >= 0:
@@ -172,6 +179,9 @@ pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[In
 ## the functions a call or a method call in `module` may run, appended to `out`.
 pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     node := get_node(idx)
+    if fns.implicit_nodes.contains_key(idx):
+        resolve_implicit_call(node, fns, out)
+        return
     decl := called_declaration(idx)
     if decl >= 0 and fns.module_of.contains_key(decl):
         out.push(decl)
@@ -186,6 +196,96 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     elif node.kind == "method_call" and node.children.len() > 0:
         if not push_module_call(module, node.children[0], node.value, fns, out):
             push_method(node.children[0], node.value, fns, out)
+            if node.value == "to_string":
+                # `r.to_string()` on a result renders its payload through show()
+                for t in node_typings(node.children[0]):
+                    if get_type_info(t).kind == "result":
+                        push_show_for_type(t, fns, out)
+
+## the calls the lowering makes at `idx` that the source does not spell: the
+## `next()` a `for` loop over an iterator runs on each pass, and the `show()`
+## an interpolated string runs for a struct part, or for the payload of an
+## optional or a result part. each is built once, as a `method_call` node over
+## the real receiver, so the passes resolve and judge it like a written call.
+## the nodes sit after every module's node range, and nothing walks into them
+## from a module root. a call that resolves to no function gets no node.
+pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
+    if fns.implicit.contains_key(idx):
+        return fns.implicit[idx]
+    node := get_node(idx)
+    mut calls: List[Int] := []
+    if node.kind == "for_stmt" and node.children.len() >= 2 and get_node(node.children[0]).kind != "range":
+        push_implicit_call(node.children[0], "next", fns, calls)
+    elif node.kind == "string_interp":
+        for child in node.children:
+            mut part := child
+            if get_node(part).kind == "interp_spec" and get_node(part).children.len() > 0:
+                part = get_node(part).children[0]
+            if get_node(part).kind != "lit":
+                push_implicit_call(part, "show", fns, calls)
+    fns.implicit.insert(idx, calls)
+    return calls
+
+fn push_implicit_call(receiver_idx: Int, name: String, fns: ProgramFns, calls: List[Int]):
+    receiver := get_node(receiver_idx)
+    call := add_node("method_call", name, [receiver_idx], receiver.line, receiver.col)
+    fns.implicit_nodes.insert(call, true)
+    mut targets: List[Int] := []
+    resolve_implicit_call(get_node(call), fns, targets)
+    if targets.len() > 0:
+        calls.push(call)
+    else:
+        fns.implicit_nodes.remove(call)
+
+fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
+    receiver_idx := node.children[0]
+    if node.value != "show":
+        mut iterates := false
+        for t in node_typings(receiver_idx):
+            if not BUILTIN_RECEIVER_KINDS.contains("," + get_type_info(t).kind + ","):
+                iterates = true
+        if iterates or node_typings(receiver_idx).len() == 0:
+            push_method(receiver_idx, node.value, fns, out)
+        return
+    typings := node_typings(receiver_idx)
+    if typings.len() == 0 and fns.methods_by_name.contains_key("show"):
+        out.extend(fns.methods_by_name["show"])
+    for t in typings:
+        push_show_for_type(t, fns, out)
+
+# the show() a value of type `tid` renders through, if any: a struct's own,
+# or the payload's for an optional or a result. an untyped value may be any.
+fn push_show_for_type(tid: Int, fns: ProgramFns, out: List[Int]):
+    if tid < 0:
+        return
+    if is_error_type(tid):
+        if fns.methods_by_name.contains_key("show"):
+            out.extend(fns.methods_by_name["show"])
+        return
+    info := get_type_info(tid)
+    if info.kind == "optional" or info.kind == "result":
+        push_show_for_type(info.inner, fns, out)
+        if info.kind == "result":
+            push_show_for_type(info.value_type, fns, out)
+        return
+    if info.kind != "struct":
+        return
+    mut key := method_tid_key(tid, "show")
+    if not has_method_declaration(key):
+        key = strip_generic_params(get_type_name(tid)) + ".show"
+    if has_method_declaration(key):
+        out.push(get_method_declaration_index(key))
+    elif get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
+        # a generic instance whose show() the name does not find
+        out.extend(fns.methods_by_name["show"])
+
+# every type the checker gave a node: its own, or one per generic
+# specialization of the body it sits in
+fn node_typings(idx: Int) -> List[Int]:
+    tid := c_get_expr_type(idx)
+    if not is_error_type(tid):
+        return [tid]
+    return c_generic_node_tids(idx)
 
 # a function named by a plain name or `alias.f`, called or not. a name the
 # checker resolved goes to its declaration; any other name that matches a

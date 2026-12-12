@@ -6,7 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -273,6 +273,12 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
     elif kind == "ident" and flow.defs.contains_key(idx) and get_node(flow.defs[idx]).kind == "fn_decl":
         # a named function used as a value; a callee is skipped below
         flow.value_fns.insert(flow.defs[idx], true)
+    # the next() a loop runs and the show() an interpolated part runs carry
+    # values like the calls they lower to
+    for call in implicit_calls(idx, flow.fns):
+        flow_call(flow, call, module)
+        if kind == "for_stmt" and node.children.len() >= 3:
+            add_flow(flow, "n{node.children[2]}", call)
     for child, i in node.children:
         if i == 0 and kind == "call" and get_node(child).kind == "ident":
             continue

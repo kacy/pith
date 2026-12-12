@@ -6,7 +6,7 @@ from types import get_type_info, is_error_type, is_none_type
 from checker import c_generic_node_tids, c_struct_field_default_node
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
+from program_graph import ProgramFns, BUILTIN_RECEIVER_KINDS, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name
 
 BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_set,byte_buffer_free,"
 LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,"
@@ -678,6 +678,16 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
                 alias_pattern(body, an.children[0], node.children[0], block)
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         alias_call_events(af, body, idx, block, loop_node)
+    # the next() a loop runs on each pass, and the show() an interpolated part
+    # runs, are judged like the calls they lower to. the loop's binding also
+    # takes what next() returns.
+    for call in implicit_calls(idx, af.fns):
+        if kind == "for_stmt":
+            alias_call_events(af, body, call, block, idx)
+            if node.children.len() >= 3:
+                alias_pattern(body, node.children[2], call, block)
+        else:
+            alias_call_events(af, body, call, block, loop_node)
     is_loop := kind == "for_stmt" or kind == "while_stmt" or kind == "while_let"
     for child, i in node.children:
         if i == 0 and kind == "call" and get_node(child).kind == "ident":

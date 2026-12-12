@@ -273,6 +273,77 @@ pub unsafe extern "C" fn pith_read_file(path: *const i8) -> *mut i8 {
     }
 }
 
+/// Maximum bytes returned by a single `pith_read_file_bytes_range` call.
+const MAX_RANGE_READ_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum files accepted in a single `pith_read_file_bytes_batch` call.
+const MAX_BATCH_READ_FILES: usize = 4096;
+
+/// Read a regular file into a `Vec<u8>`, avoiding the extra EOF `read` syscall
+/// that `std::fs::read` performs when `metadata.len()` already gave the exact
+/// size of a steady regular file. Non-regular files (FIFOs, sockets, devices)
+/// are skipped so a batch read cannot hang on a blocking pipe.
+fn read_regular_file_fast(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = usize::try_from(meta.len()).ok()?;
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    if size <= 64 * 1024 * 1024 {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).ok()?;
+        buf.resize(size, 0);
+        let mut filled = 0usize;
+        while filled < size {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        buf.truncate(filled);
+        return Some(buf);
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if offset >= file_len || max_len == 0 {
+        return Some(Vec::new());
+    }
+    let remaining = usize::try_from(file_len - offset).unwrap_or(max_len);
+    let to_read = max_len.min(remaining).min(MAX_RANGE_READ_BYTES);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(to_read).ok()?;
+    buf.resize(to_read, 0);
+    let mut filled = 0usize;
+    while filled < to_read {
+        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some(buf)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pith_read_file_bytes(path: *const i8) -> i64 {
     // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
@@ -280,6 +351,70 @@ pub unsafe extern "C" fn pith_read_file_bytes(path: *const i8) -> i64 {
         return 0;
     };
     match blocking::run(&POOL, move || std::fs::read(&path).ok()) {
+        Some(contents) => pith_bytes_from_vec(contents),
+        None => 0,
+    }
+}
+
+/// Read a batch of regular files in a single blocking-pool round-trip.
+///
+/// Returns a fresh `Bytes`-tagged `List[Bytes]` of the same length as `paths`
+/// (capped at `MAX_BATCH_READ_FILES`), with an empty `Bytes` for any entry
+/// that could not be opened or is not a regular file.
+///
+/// # Safety
+/// `paths` must be a valid `List[String]` handle or 0.
+#[no_mangle]
+pub unsafe extern "C" fn pith_read_file_bytes_batch(paths: i64) -> i64 {
+    let list_in = crate::collections::list::PithList { ptr: paths as *mut () };
+    let raw_len = crate::collections::list::pith_list_len(list_in);
+    let count = raw_len.max(0).min(MAX_BATCH_READ_FILES as i64) as usize;
+    let mut owned_paths: Vec<Option<String>> = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: `i < count <= raw_len` on a validated list handle.
+        let elem = unsafe { crate::collections::list::pith_list_get_value(list_in, i as i64) }
+            as *const i8;
+        // SAFETY: `elem` is null or a valid C string owned by `list_in`.
+        owned_paths.push(unsafe { with_cstr_str(elem, str::to_owned) });
+    }
+    let results = blocking::run(&POOL, move || {
+        owned_paths
+            .into_iter()
+            .map(|opt_p| opt_p.and_then(|p| read_regular_file_fast(&p)).unwrap_or_default())
+            .collect::<Vec<Vec<u8>>>()
+    });
+    // SAFETY: Allocates a fresh Bytes-tagged list (elem_size = 8, tag = 5).
+    let out = unsafe { pith_list_new(8, 5) };
+    for data in results {
+        let handle = pith_bytes_from_vec(data);
+        // SAFETY: `out` is a live Bytes-tagged list and `handle` transfers one owned count.
+        unsafe { pith_list_push_value_owned(out, handle) };
+    }
+    out.ptr as i64
+}
+
+/// Read up to `max_len` bytes from regular file `path` starting at `offset`
+/// using `pread(2)` (`FileExt::read_at`). Returns a fresh `Bytes` handle, or 0
+/// on invalid arguments, non-regular file, or I/O error.
+///
+/// # Safety
+/// `path` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_read_file_bytes_range(
+    path: *const i8,
+    offset: i64,
+    max_len: i64,
+) -> i64 {
+    if offset < 0 || max_len < 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    let Some(path) = (unsafe { with_cstr_str(path, str::to_owned) }) else {
+        return 0;
+    };
+    let off_u64 = offset as u64;
+    let max_usize = (max_len as usize).min(MAX_RANGE_READ_BYTES);
+    match blocking::run(&POOL, move || read_file_range_at(&path, off_u64, max_usize)) {
         Some(contents) => pith_bytes_from_vec(contents),
         None => 0,
     }

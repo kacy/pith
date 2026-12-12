@@ -173,6 +173,15 @@ pub fn read(path: String) -> String!:
 pub fn read_bytes(path: String) -> Bytes!:
     return read_file_bytes(path)
 
+# read a batch of regular files as raw bytes in a single blocking-pool trip.
+# entries that cannot be read or are not regular files return empty `Bytes`.
+pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
+    return read_file_bytes_batch(paths)
+
+# read up to `max_len` bytes from a regular file starting at `offset` (`pread`).
+pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+    return read_file_bytes_range(path, offset, max_len)
+
 # write text to a file, replacing existing contents.
 pub fn write(path: String, data: String) -> Bool!:
     return write_file(path, data)
@@ -457,3 +466,28 @@ test "fs read_dir and list_typed return typed entries and reject non-dirs":
     assert_eq(list_typed_nofollow(empty_dir)!.len(), 0)
     assert(read_dir(file_path).is_err)
     assert(list_typed(path.join(dir, "missing")).is_err)
+
+test "fs read_bytes_batch and read_bytes_range":
+    dir := make_temp_dir("pith-std-fs-batch-")!
+    defer remove_tree(dir)
+    f1 := path.join(dir, "a.txt")
+    f2 := path.join(dir, "b.txt")
+    missing := path.join(dir, "missing.txt")
+    assert(write(f1, "hello\nworld\n")!)
+    assert(write(f2, "second")!)
+
+    batch := read_bytes_batch([f1, missing, f2])
+    assert_eq(batch.len(), 3)
+    assert_eq(batch[0].to_string_utf8()!, "hello\nworld\n")
+    assert_eq(batch[1].len(), 0)
+    assert_eq(batch[2].to_string_utf8()!, "second")
+
+    mid := read_bytes_range(f1, 6, 5)!
+    assert_eq(mid.to_string_utf8()!, "world")
+    tail := read_bytes_range(f1, 6, 100)!
+    assert_eq(tail.to_string_utf8()!, "world\n")
+    eof := read_bytes_range(f1, 99, 10)!
+    assert_eq(eof.len(), 0)
+    assert(read_bytes_range(f1, -1, 4).is_err)
+    assert(read_bytes_range(f1, 0, -1).is_err)
+    assert(read_bytes_range(missing, 0, 4).is_err)

@@ -358,3 +358,73 @@ fn list_dir_entries_classifies_types_sizes_symlinks_and_errors() {
         crate::collections::list::pith_list_release_handle(handle);
     }
 }
+
+#[test]
+fn read_file_bytes_batch_and_range_cover_edges_and_ownership() {
+    let scratch = Scratch::new("batch-range");
+    std::fs::create_dir(&scratch.0).unwrap();
+    let f1 = scratch.0.join("one.txt");
+    let f2 = scratch.0.join("two.txt");
+    let missing = scratch.0.join("missing.txt");
+    let subdir = scratch.0.join("sub");
+    std::fs::create_dir(&subdir).unwrap();
+    std::fs::write(&f1, b"alpha\nbeta\ngamma\n").unwrap();
+    std::fs::write(&f2, b"second-file").unwrap();
+
+    // Batch read: regular files return Bytes, missing/dirs return empty Bytes,
+    // all in positional correspondence with the input path list.
+    unsafe {
+        let paths = crate::collections::list::pith_list_new(8, 1);
+        for p in [&f1, &missing, &subdir, &f2] {
+            let cs = crate::pith_copy_bytes_to_cstring(p.to_str().unwrap().as_bytes());
+            crate::collections::list::pith_list_push_value_owned(paths, cs as i64);
+        }
+        let res_handle = pith_read_file_bytes_batch(paths.ptr as i64);
+        assert_ne!(res_handle, 0);
+        let res_list = crate::collections::list::PithList { ptr: res_handle as *mut () };
+        assert_eq!(crate::collections::list::pith_list_len(res_list), 4);
+
+        let b0 = crate::collections::list::pith_list_get_value(res_list, 0);
+        let b1 = crate::collections::list::pith_list_get_value(res_list, 1);
+        let b2 = crate::collections::list::pith_list_get_value(res_list, 2);
+        let b3 = crate::collections::list::pith_list_get_value(res_list, 3);
+        assert_eq!(crate::bytes::with_bytes(b0, <[u8]>::to_vec), Some(b"alpha\nbeta\ngamma\n".to_vec()));
+        assert_eq!(crate::bytes::with_bytes(b1, <[u8]>::to_vec), Some(Vec::new()));
+        assert_eq!(crate::bytes::with_bytes(b2, <[u8]>::to_vec), Some(Vec::new()));
+        assert_eq!(crate::bytes::with_bytes(b3, <[u8]>::to_vec), Some(b"second-file".to_vec()));
+
+        crate::collections::list::pith_list_release_handle(res_handle);
+        crate::collections::list::pith_list_release_handle(paths.ptr as i64);
+        // Invalid list handle returns an empty list rather than crashing.
+        let empty_handle = pith_read_file_bytes_batch(0);
+        let empty_list = crate::collections::list::PithList { ptr: empty_handle as *mut () };
+        assert_eq!(crate::collections::list::pith_list_len(empty_list), 0);
+        crate::collections::list::pith_list_release_handle(empty_handle);
+    }
+
+    // Range read (pread): slices exact byte window, clamps at EOF, rejects invalid args.
+    let f1_c = CString::new(f1.to_str().unwrap()).unwrap();
+    let missing_c = CString::new(missing.to_str().unwrap()).unwrap();
+    unsafe {
+        let mid = pith_read_file_bytes_range(f1_c.as_ptr(), 6, 4);
+        assert_eq!(crate::bytes::with_bytes(mid, <[u8]>::to_vec), Some(b"beta".to_vec()));
+        crate::bytes::pith_bytes_release(mid);
+
+        let tail = pith_read_file_bytes_range(f1_c.as_ptr(), 11, 100);
+        assert_eq!(crate::bytes::with_bytes(tail, <[u8]>::to_vec), Some(b"gamma\n".to_vec()));
+        crate::bytes::pith_bytes_release(tail);
+
+        let past_eof = pith_read_file_bytes_range(f1_c.as_ptr(), 999, 10);
+        assert_eq!(crate::bytes::with_bytes(past_eof, <[u8]>::to_vec), Some(Vec::new()));
+        crate::bytes::pith_bytes_release(past_eof);
+
+        let zero_len = pith_read_file_bytes_range(f1_c.as_ptr(), 0, 0);
+        assert_eq!(crate::bytes::with_bytes(zero_len, <[u8]>::to_vec), Some(Vec::new()));
+        crate::bytes::pith_bytes_release(zero_len);
+
+        assert_eq!(pith_read_file_bytes_range(f1_c.as_ptr(), -1, 4), 0);
+        assert_eq!(pith_read_file_bytes_range(f1_c.as_ptr(), 0, -1), 0);
+        assert_eq!(pith_read_file_bytes_range(missing_c.as_ptr(), 0, 4), 0);
+        assert_eq!(pith_read_file_bytes_range(std::ptr::null(), 0, 4), 0);
+    }
+}

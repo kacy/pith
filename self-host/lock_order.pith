@@ -36,45 +36,45 @@ from driver import get_resolved_module_file, get_resolved_module_path
 # the program's functions and what the walk below found in them
 struct LockGraph:
     # a function's declaration node -> its index in the lists below
-    fn_index: Map[Int, Int]
-    fn_nodes: List[Int]
-    fn_modules: List[Int]
+    fn_index: Map[Int, Int] = {}
+    fn_nodes: List[Int] = []
+    fn_modules: List[Int] = []
     # each module's globals, keyed "module\tname"
-    globals: Map[String, Bool]
+    globals: Map[String, Bool] = {}
     # each module's name for the mutexes it declares
     module_labels: List[String]
     # the mutexes a function takes itself, then through its callees
-    takes: List[Map[String, Bool]]
-    callees: List[List[Int]]
+    takes: List[Map[String, Bool]] = []
+    callees: List[List[Int]] = []
     # calls made while a mutex is held: the caller's held set, the callee
-    held_call_held: List[List[String]]
-    held_call_callee: List[Int]
-    held_call_module: List[Int]
-    held_call_line: List[Int]
-    held_call_col: List[Int]
+    held_call_held: List[List[String]] = []
+    held_call_callee: List[Int] = []
+    held_call_module: List[Int] = []
+    held_call_line: List[Int] = []
+    held_call_col: List[Int] = []
     # A -> B: B taken while A is held, and where
-    edge_from: List[String]
-    edge_to: List[String]
-    edge_module: List[Int]
-    edge_line: List[Int]
-    edge_col: List[Int]
+    edge_from: List[String] = []
+    edge_to: List[String] = []
+    edge_module: List[Int] = []
+    edge_line: List[Int] = []
+    edge_col: List[Int] = []
     # names that are module globals, which E312 can match exactly, and the
     # sharded ones among them, which it cannot, since the index is not known
-    global_names: Map[String, Bool]
-    sharded_names: Map[String, Bool]
+    global_names: Map[String, Bool] = {}
+    sharded_names: Map[String, Bool] = {}
     # per function, the fields it locks on `self`
-    self_takes: List[Map[String, Bool]]
+    self_takes: List[Map[String, Bool]] = []
     # method calls made while a mutex is held, for E312: the callee, the
     # receiver's path, the held paths, and where
-    method_call_callee: List[Int]
-    method_call_receiver: List[String]
-    method_call_held: List[List[String]]
-    method_call_line: List[Int]
-    method_call_col: List[Int]
+    method_call_callee: List[Int] = []
+    method_call_receiver: List[String] = []
+    method_call_held: List[List[String]] = []
+    method_call_line: List[Int] = []
+    method_call_col: List[Int] = []
     # E312 sites in the entry file
-    reentry_messages: List[String]
-    reentry_lines: List[Int]
-    reentry_cols: List[Int]
+    reentry_messages: List[String] = []
+    reentry_lines: List[Int] = []
+    reentry_cols: List[Int] = []
 
 ## the E311 and E312 warnings for the program rooted at `entry_root`, read from
 ## `entry_path`, with `import_roots` the modules it loaded. a pair is
@@ -96,7 +96,7 @@ pub fn lint_lock_order(entry_root: Int, entry_path: String, import_roots: List[I
             break
     if not any_locked:
         return []
-    g := LockGraph(fn_index: {}, fn_nodes: [], fn_modules: [], globals: {}, module_labels: labels, takes: [], callees: [], held_call_held: [], held_call_callee: [], held_call_module: [], held_call_line: [], held_call_col: [], edge_from: [], edge_to: [], edge_module: [], edge_line: [], edge_col: [], global_names: {}, sharded_names: {}, self_takes: [], method_call_callee: [], method_call_receiver: [], method_call_held: [], method_call_line: [], method_call_col: [], reentry_messages: [], reentry_lines: [], reentry_cols: [])
+    g := LockGraph(module_labels: labels)
     for r, i in roots:
         collect_lock_functions(r, i, g)
     for idx, k in g.fn_nodes:

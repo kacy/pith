@@ -488,18 +488,18 @@ fn package_build_add_spec(root: String, opts: AddOptions, tag_cache: Map[String,
             fail "path dependency not found: " + opts.source
         if dep_name.len() == 0:
             dep_name = package_read_alias_from_dir(target_dir, package_infer_name_from_source(opts.source))
-        return DependencySpec(dep_name, opts.source, "", "", "", "", "", "", "", "")
+        return DependencySpec(name: dep_name, path: opts.source)
 
     if package_looks_like_tarball_url(opts.source) and not has_git_selector:
         fetched := pf_fetch_url_package(opts.source, opts.expected_hash, opts.subdir, opts.offline, true)!
         fetched_cache.insert("url:" + opts.source + "|" + opts.subdir, fetched)
         if dep_name.len() == 0:
             dep_name = package_read_alias_from_dir(fetched.dir, package_infer_name_from_source(opts.source))
-        return DependencySpec(dep_name, "", "", "", "", "", "", opts.subdir, opts.source, fetched.hash)
+        return DependencySpec(name: dep_name, subdir: opts.subdir, url: opts.source, hash: fetched.hash)
 
     # Git dependency: if --as was provided we skip pre-fetching and let pr_resolve_graph clone once.
     if dep_name.len() > 0:
-        return DependencySpec(dep_name, "", opts.source, opts.tag, opts.rev, opts.branch, opts.ver_range, opts.subdir, "", opts.expected_hash)
+        return DependencySpec(name: dep_name, git: opts.source, tag: opts.tag, rev: opts.rev, branch: opts.branch, version: opts.ver_range, subdir: opts.subdir, hash: opts.expected_hash)
 
     # Otherwise resolve & fetch once to discover [package].name and seed pr_resolve_graph's caches.
     if opts.offline and opts.rev.len() == 0:
@@ -521,7 +521,10 @@ fn package_build_add_spec(root: String, opts: AddOptions, tag_cache: Map[String,
     fetched_cache.insert("git:" + opts.source + "|" + resolved_rev + "|" + opts.subdir, fetched)
     fetched_cache.insert("git:" + opts.source + "|" + fetched.rev + "|" + opts.subdir, fetched)
     dep_name = package_read_alias_from_dir(fetched.dir, package_infer_name_from_source(opts.source))
-    return DependencySpec(dep_name, "", opts.source, opts.tag, opts.rev, opts.branch, opts.ver_range, opts.subdir, "", opts.expected_hash)
+    return DependencySpec(name: dep_name, git: opts.source, tag: opts.tag, rev: opts.rev, branch: opts.branch, version: opts.ver_range, subdir: opts.subdir, hash: opts.expected_hash)
+
+fn package_rollback_manifest(path: String, content: String):
+    _rb := fs.write_atomic(path, content)
 
 ## `pith package add <source> [--as <name>] [--version <range> | --tag <tag> |
 ## --rev <sha> | --branch <branch>] [--subdir <dir>] [--hash <hash>] [--offline]`
@@ -537,23 +540,19 @@ pub fn cmd_package_add(add_args: List[String], pith_version: String) -> String!:
     original_manifest := read_file(manifest_path)!
     updated_manifest := pm_upsert_manifest_dep(original_manifest, spec)
     fs.write_atomic(manifest_path, updated_manifest)!
+    # Roll back pith.toml if resolution or pith.lock writing fails
+    errdefer package_rollback_manifest(manifest_path, original_manifest)
 
-    resolved := pr_resolve_graph_seeded(root, ResolveOptions(opts.offline, false, [], pith_version), tag_cache, fetched_cache)
-    if resolved.is_err:
-        # Roll back pith.toml so failed resolution never leaves a broken manifest
-        _rb := fs.write_atomic(manifest_path, original_manifest)
-        fail resolved.err
-    lock := resolved.ok
+    lock := pr_resolve_graph_seeded(root, ResolveOptions(opts.offline, false, [], pith_version), tag_cache, fetched_cache)!
     fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
 
     mut summary := spec.name
-    if lock.root_deps.contains_key(spec.name):
-        target_id := lock.root_deps[spec.name]
+    if let target_id = lock.root_deps.get(spec.name):
         for pkg in lock.packages:
             if pkg.id == target_id:
-                summary = spec.name + " (" + package_lock_pkg_summary(pkg) + ")"
+                summary = "{spec.name} ({package_lock_pkg_summary(pkg)})"
                 break
-    print("added " + summary + " to pith.toml and pith.lock")
+    print("added {summary} to pith.toml and pith.lock")
     return ""
 
 ## `pith package remove <name> [--offline]`: remove a dependency from `pith.toml`
@@ -564,14 +563,12 @@ pub fn cmd_package_remove(name: String, offline: Bool, pith_version: String) -> 
     original_manifest := read_file(manifest_path)!
     res := pm_remove_manifest_dep(original_manifest, name)
     if not res.1:
-        fail "dependency '" + name + "' not found in pith.toml"
+        fail "dependency '{name}' not found in pith.toml"
     fs.write_atomic(manifest_path, res.0)!
-    resolved := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))
-    if resolved.is_err:
-        _rb := fs.write_atomic(manifest_path, original_manifest)
-        fail resolved.err
-    fs.write_atomic(package_lock_path(root), pm_format_lockfile(resolved.ok))!
-    print("removed " + name + " from pith.toml and updated pith.lock")
+    errdefer package_rollback_manifest(manifest_path, original_manifest)
+    lock := pr_resolve_graph(root, ResolveOptions(offline, false, [], pith_version))!
+    fs.write_atomic(package_lock_path(root), pm_format_lockfile(lock))!
+    print("removed {name} from pith.toml and updated pith.lock")
     return ""
 
 ## `pith package inspect`: describe the current package or a direct dependency.

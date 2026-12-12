@@ -209,30 +209,29 @@ pub fn first_invalid_utf8(data: Bytes) -> Int:
         mut need := 0
         mut lo := 128
         mut hi := 191
-        if b < 128:
-            need = 0
-        elif b >= 194 and b <= 223:
-            need = 1
-        elif b == 224:
-            need = 2
-            lo = 160
-        elif b >= 225 and b <= 236:
-            need = 2
-        elif b == 237:
-            need = 2
-            hi = 159
-        elif b == 238 or b == 239:
-            need = 2
-        elif b == 240:
-            need = 3
-            lo = 144
-        elif b >= 241 and b <= 243:
-            need = 3
-        elif b == 244:
-            need = 3
-            hi = 143
-        else:
-            return i
+        match b:
+            0..128 =>
+                need = 0
+            194..=223 =>
+                need = 1
+            224 =>
+                need = 2
+                lo = 160
+            225..=236 | 238..=239 =>
+                need = 2
+            237 =>
+                need = 2
+                hi = 159
+            240 =>
+                need = 3
+                lo = 144
+            241..=243 =>
+                need = 3
+            244 =>
+                need = 3
+                hi = 143
+            _ =>
+                return i
         if i + need >= n and need > 0:
             return i
         mut k := 1
@@ -259,29 +258,10 @@ pub fn render_diagnostics_json(diags: List[Diagnostic]) -> String:
 
 # render a single diagnostic as a JSON object.
 fn render_diagnostic_json(d: Diagnostic) -> String:
-    quote := "\""
-    mut output := chr(123)
-    output = output + quote + "file" + quote + ":"
-    if d.file != "":
-        output = output + quote + escape_json_string(d.file) + quote
-    else:
-        output = output + "null"
-    output = output + "," + quote + "severity" + quote + ":" + quote + escape_json_string(d.severity) + quote
-    output = output + "," + quote + "code" + quote + ":"
-    if d.code != "":
-        output = output + quote + escape_json_string(d.code) + quote
-    else:
-        output = output + "null"
-    output = output + "," + quote + "message" + quote + ":" + quote + escape_json_string(d.message) + quote
-    output = "{output},{quote}line{quote}:{d.line}"
-    output = "{output},{quote}col{quote}:{d.col}"
-    output = output + "," + quote + "fix" + quote + ":"
-    if d.fix != "":
-        output = output + quote + escape_json_string(d.fix) + quote
-    else:
-        output = output + "null"
-    output = output + chr(125)
-    return output
+    file_json := if d.file != "": "\"{escape_json_string(d.file)}\"" else: "null"
+    code_json := if d.code != "": "\"{escape_json_string(d.code)}\"" else: "null"
+    fix_json := if d.fix != "": "\"{escape_json_string(d.fix)}\"" else: "null"
+    return "{{\"file\":{file_json},\"severity\":\"{escape_json_string(d.severity)}\",\"code\":{code_json},\"message\":\"{escape_json_string(d.message)}\",\"line\":{d.line},\"col\":{d.col},\"fix\":{fix_json}}}"
 
 # escape a string for JSON output.
 fn escape_json_string(s: String) -> String:

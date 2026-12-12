@@ -34,28 +34,28 @@ RESULT_BYTES_FUNCS := "term_read,read_file_bytes,b64_decode,from_hex,file_read_b
 # splitting a table into a fresh list per question was 8 percent of a
 # self-compile.
 mut ir_metadata_sets_built := false
-mut float_returning_funcs: Map[String, Bool] := {}
-mut bool_returning_funcs: Map[String, Bool] := {}
-mut int_returning_funcs: Map[String, Bool] := {}
-mut string_returning_funcs: Map[String, Bool] := {}
-mut bytes_returning_funcs: Map[String, Bool] := {}
-mut list_returning_funcs: Map[String, Bool] := {}
-mut list_string_returning_funcs: Map[String, Bool] := {}
-mut bool_returning_methods: Map[String, Bool] := {}
-mut void_methods: Map[String, Bool] := {}
-mut string_returning_methods: Map[String, Bool] := {}
-mut result_int_funcs: Map[String, Bool] := {}
-mut result_box_int_funcs: Map[String, Bool] := {}
-mut pair_builtin_funcs: Map[String, Bool] := {}
-mut opt_pair_builtin_funcs: Map[String, Bool] := {}
-mut result_bool_funcs: Map[String, Bool] := {}
-mut result_string_funcs: Map[String, Bool] := {}
-mut result_bytes_funcs: Map[String, Bool] := {}
+mut float_returning_funcs: Set[String] := {}
+mut bool_returning_funcs: Set[String] := {}
+mut int_returning_funcs: Set[String] := {}
+mut string_returning_funcs: Set[String] := {}
+mut bytes_returning_funcs: Set[String] := {}
+mut list_returning_funcs: Set[String] := {}
+mut list_string_returning_funcs: Set[String] := {}
+mut bool_returning_methods: Set[String] := {}
+mut void_methods: Set[String] := {}
+mut string_returning_methods: Set[String] := {}
+mut result_int_funcs: Set[String] := {}
+mut result_box_int_funcs: Set[String] := {}
+mut pair_builtin_funcs: Set[String] := {}
+mut opt_pair_builtin_funcs: Set[String] := {}
+mut result_bool_funcs: Set[String] := {}
+mut result_string_funcs: Set[String] := {}
+mut result_bytes_funcs: Set[String] := {}
 
-fn ir_csv_set(csv: String) -> Map[String, Bool]:
-    mut members: Map[String, Bool] := {}
+fn ir_csv_set(csv: String) -> Set[String]:
+    mut members: Set[String] := {}
     for item in csv.split(","):
-        members.insert(item, true)
+        members.add(item)
     return members
 
 fn ir_build_metadata_sets():
@@ -86,7 +86,7 @@ fn ir_build_metadata_sets():
 # in none of them types as "", i.e. unknown.
 pub fn ir_is_float_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return float_returning_funcs.contains_key(fname)
+    return float_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning a bool. several are
 # did-it-work calls (os_set_env, fs_remove_tree, the crypto verifiers):
@@ -94,14 +94,14 @@ pub fn ir_is_float_returning_func(fname: String) -> Bool:
 # RESULT_BOOL_FUNCS, so nothing here goes through the result abi.
 pub fn ir_is_bool_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return bool_returning_funcs.contains_key(fname)
+    return bool_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning an int. the fixed-width
 # conversions (Int8 through UInt64, float_to_bits) live here too: the ir
 # has no narrower integer type, so they are ordinary int-returning calls.
 pub fn ir_is_int_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return int_returning_funcs.contains_key(fname)
+    return int_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning a string. a few names are
 # also in RESULT_STRING_FUNCS (read_file, exec_output); those two tables do
@@ -109,14 +109,14 @@ pub fn ir_is_int_returning_func(fname: String) -> Bool:
 # one names the type of the value inside it.
 pub fn ir_is_string_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return string_returning_funcs.contains_key(fname)
+    return string_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning bytes. most entries are also
 # in RESULT_BYTES_FUNCS, so the call itself yields a result; what this
 # table describes is the payload type, not the shape of the return.
 pub fn ir_is_bytes_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return bytes_returning_funcs.contains_key(fname)
+    return bytes_returning_funcs.contains(fname)
 
 # the builtins whose result the emitter types as the generic "list".
 # keeping these apart from the list-of-string table is how the element kind
@@ -124,14 +124,14 @@ pub fn ir_is_bytes_returning_func(fname: String) -> Bool:
 # list_sort_strings_copy, a plain "list" with list_sort_copy.
 pub fn ir_is_list_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return list_returning_funcs.contains_key(fname)
+    return list_returning_funcs.contains(fname)
 
 # the builtins whose result the emitter types as "list_string" rather than
 # plain "list", the counterpart to ir_is_list_returning_func, which
 # explains why the two are separate tables.
 pub fn ir_is_list_string_returning_func(fname: String) -> Bool:
     ir_build_metadata_sets()
-    return list_string_returning_funcs.contains_key(fname)
+    return list_string_returning_funcs.contains(fname)
 
 # whether a bare name is one of the builtins the seven tables above type.
 # lambda capture analysis is the caller: an identifier naming a builtin is
@@ -149,15 +149,15 @@ pub fn ir_is_known_returning_func(fname: String) -> Bool:
 # pair into where it keeps the result whole.
 pub fn ir_builtin_result_retkind(name: String) -> String:
     ir_build_metadata_sets()
-    if name == "parse_int" or name == "parse_float" or result_box_int_funcs.contains_key(name):
+    if name == "parse_int" or name == "parse_float" or result_box_int_funcs.contains(name):
         return "tuple"
-    if result_int_funcs.contains_key(name):
+    if result_int_funcs.contains(name):
         return "result_int"
-    if result_bool_funcs.contains_key(name):
+    if result_bool_funcs.contains(name):
         return "result_bool"
-    if result_string_funcs.contains_key(name):
+    if result_string_funcs.contains(name):
         return "string"
-    if result_bytes_funcs.contains_key(name):
+    if result_bytes_funcs.contains(name):
         return "bytes"
     return ""
 
@@ -166,38 +166,28 @@ pub fn ir_builtin_result_retkind(name: String) -> String:
 # emitter asks it at every call site it lowers.
 pub fn ir_is_pair_builtin_name(name: String) -> Bool:
     ir_build_metadata_sets()
-    return pair_builtin_funcs.contains_key(name)
+    return pair_builtin_funcs.contains(name)
 
 ## true when `name` is an optional register-pair runtime getter reached via `rcall`.
 pub fn ir_is_opt_pair_builtin_name(name: String) -> Bool:
     ir_build_metadata_sets()
-    return opt_pair_builtin_funcs.contains_key(name)
+    return opt_pair_builtin_funcs.contains(name)
 
 ## register-pair runtime name for an optional getter `name`, or "" if none.
 pub fn ir_opt_getter_pair_name(name: String) -> String:
-    if name == "pith_list_get_opt":
-        return "pith_list_get_opt_pair"
-    if name == "pith_list_first_opt":
-        return "pith_list_first_opt_pair"
-    if name == "pith_list_last_opt":
-        return "pith_list_last_opt_pair"
-    if name == "map_get_opt":
-        return "pith_map_get_cstr_opt_pair"
-    if name == "pith_map_get_cstr_substr_opt":
-        return "pith_map_get_cstr_substr_opt_pair"
-    if name == "pith_map_get_cstr_buf_opt":
-        return "pith_map_get_cstr_buf_opt_pair"
-    if name == "map_get_ikey_opt":
-        return "pith_map_get_ikey_opt_pair"
-    if name == "map_get_bkey_opt":
-        return "pith_map_get_bkey_opt_pair"
-    if name == "pith_map_get_bkey_slice_opt":
-        return "pith_map_get_bkey_slice_opt_pair"
-    if name == "pith_channel_recv":
-        return "pith_channel_recv_pair"
-    if name == "pith_channel_try_recv":
-        return "pith_channel_try_recv_pair"
-    return ""
+    return match name:
+        "pith_list_get_opt" => "pith_list_get_opt_pair"
+        "pith_list_first_opt" => "pith_list_first_opt_pair"
+        "pith_list_last_opt" => "pith_list_last_opt_pair"
+        "map_get_opt" => "pith_map_get_cstr_opt_pair"
+        "pith_map_get_cstr_substr_opt" => "pith_map_get_cstr_substr_opt_pair"
+        "pith_map_get_cstr_buf_opt" => "pith_map_get_cstr_buf_opt_pair"
+        "map_get_ikey_opt" => "pith_map_get_ikey_opt_pair"
+        "map_get_bkey_opt" => "pith_map_get_bkey_opt_pair"
+        "pith_map_get_bkey_slice_opt" => "pith_map_get_bkey_slice_opt_pair"
+        "pith_channel_recv" => "pith_channel_recv_pair"
+        "pith_channel_try_recv" => "pith_channel_try_recv_pair"
+        _ => ""
 
 # every builtin whose failure is a single-register sentinel, in table order:
 # the emitter wraps such a call's result into a box whose error is the
@@ -218,7 +208,7 @@ pub fn ir_builtin_result_ok_kind(name: String) -> String:
         return "int"
     if legacy_kind == "result_bool":
         return "bool"
-    if name == "parse_int" or result_box_int_funcs.contains_key(name):
+    if name == "parse_int" or result_box_int_funcs.contains(name):
         return "int"
     if name == "parse_float":
         return "float"
@@ -232,7 +222,7 @@ pub fn ir_builtin_result_ok_kind(name: String) -> String:
 # name, and neither query rewrites the other's form.
 pub fn ir_is_bool_returning_method(meth: String) -> Bool:
     ir_build_metadata_sets()
-    return bool_returning_methods.contains_key(meth)
+    return bool_returning_methods.contains(meth)
 
 # whether a method leaves no value of its own. asked with the lowered emit
 # name. the emitter forces the call's retkind to "void" and then hands the
@@ -243,7 +233,7 @@ pub fn ir_is_bool_returning_method(meth: String) -> Bool:
 # classification.
 pub fn ir_is_void_method(meth: String) -> Bool:
     ir_build_metadata_sets()
-    return void_methods.contains_key(meth)
+    return void_methods.contains(meth)
 
 # whether a method returns a string. only type inference asks, and only
 # once the checker has failed to type the call. the table is keyed by
@@ -252,7 +242,7 @@ pub fn ir_is_void_method(meth: String) -> Bool:
 # a void method.
 pub fn ir_is_string_returning_method(meth: String) -> Bool:
     ir_build_metadata_sets()
-    return string_returning_methods.contains_key(meth)
+    return string_returning_methods.contains(meth)
 
 # the runtime symbol a builtin is emitted under, or `name` unchanged when
 # nothing here claims it, which is how a user function passes through. the
@@ -263,140 +253,79 @@ pub fn ir_is_string_returning_method(meth: String) -> Bool:
 # calls (collection construction, retain/release, string equality) and
 # cannot be written in source.
 pub fn ir_runtime_call_name(name: String) -> String:
-    if name == "print":
-        return "pith_print_cstr"
-    if name == "spawn":
-        return "pith_spawn"
-    if name == "await":
-        return "pith_await"
-    if name == "int_to_string":
-        return "int_to_string"
-    if name == "float_to_string":
-        return "float_to_string"
-    if name == "bool_to_string":
-        return "bool_to_string"
-    if name == "len":
-        return "pith_auto_len"
-    if name == "contains" or name == "string_contains":
-        return "pith_cstring_contains"
-    if name == "substring":
-        return "pith_cstring_substring"
-    if name == "starts_with":
-        return "pith_cstring_starts_with"
-    if name == "ends_with":
-        return "pith_cstring_ends_with"
-    if name == "trim":
-        return "pith_cstring_trim"
-    if name == "split":
-        return "pith_string_split_to_list"
-    if name == "split_exact":
-        return "pith_string_split_exact_to_list"
-    if name == "to_upper":
-        return "pith_cstring_to_upper"
-    if name == "to_lower":
-        return "pith_cstring_to_lower"
-    if name == "replace":
-        return "pith_cstring_replace"
-    if name == "repeat":
-        return "pith_cstring_repeat"
-    if name == "index_of" or name == "string_index_of":
-        return "pith_cstring_index_of"
-    if name == "last_index_of" or name == "string_last_index_of":
-        return "pith_cstring_last_index_of"
-    if name == "index_of_any":
-        return "pith_cstring_index_of_any"
-    if name == "char_at":
-        return "pith_cstring_char_at"
-    if name == "char_at_strict":
-        return "pith_cstring_char_at_strict"
-    if name == "chars":
-        return "pith_cstring_chars"
-    if name == "reverse":
-        return "pith_cstring_reverse"
-    if name == "is_empty" or name == "string_is_empty":
-        return "pith_cstring_is_empty"
-    if name == "join":
-        return "list_join"
-    if name == "slice":
-        return "list_slice_copy"
-    if name == "push":
-        return "pith_list_push_value"
-    if name == "pop":
-        return "pith_list_pop"
-    if name == "set":
-        return "pith_list_set_value"
-    if name == "sort_strings":
-        return "pith_list_sort_strings"
-    if name == "__list_get" or name == "__index":
-        return "pith_list_get_value"
-    if name == "__list_get_strict":
-        return "pith_list_get_value_strict"
-    if name == "__list_get_unchecked":
-        return "pith_list_get_value_unchecked"
-    if name == "__list_new":
-        return "pith_list_new_default"
-    if name == "__list_new_str":
-        return "pith_list_new_cstr"
-    if name == "__list_new_list":
-        return "pith_list_new_nested_list"
-    if name == "__list_new_map":
-        return "pith_list_new_nested_map"
-    if name == "__list_new_struct":
-        return "pith_list_new_struct"
-    if name == "__list_new_bytes":
-        return "pith_list_new_bytes"
-    if name == "__list_new_closure":
-        return "pith_list_new_closure"
-    if name == "__list_new_set":
-        return "pith_list_new_set"
-    if name == "__list_new_channel":
-        return "pith_list_new_channel"
-    if name == "__list_new_sync":
-        return "pith_list_new_sync"
-    if name == "__list_push":
-        return "pith_list_push_value"
-    if name == "__map_new":
-        return "pith_map_new_default"
-    if name == "__map_new_int":
-        return "pith_map_new_int"
-    if name == "__map_new_str_val":
-        return "pith_map_new_cstr_val"
-    if name == "__map_new_int_str_val":
-        return "pith_map_new_int_cstr_val"
-    if name == "__map_new_bytes":
-        return "pith_map_new_bytes"
-    if name == "__map_new_bytes_str_val":
-        return "pith_map_new_bytes_cstr_val"
-    if name == "__cstring_retain":
-        return "pith_cstring_retain"
-    if name == "__cstring_release":
-        return "pith_cstring_release"
-    if name == "__set_new":
-        return "pith_set_new_default"
-    if name == "__set_new_int":
-        return "pith_set_new_int"
-    if name == "__set_to_list":
-        return "pith_set_to_list_cstr"
-    if name == "__set_to_list_int":
-        return "pith_set_to_list_int_handle"
-    if name == "__set_new_bytes":
-        return "pith_set_new_bytes"
-    if name == "__set_to_list_bytes":
-        return "pith_set_to_list_bytes"
-    if name == "__struct_alloc":
-        return "pith_struct_alloc"
-    if name == "__closure_set_env":
-        return "pith_closure_set_env"
-    if name == "__closure_get_env":
-        return "pith_closure_get_env"
-    if name == "__str_eq":
-        return "pith_cstring_eq"
-    return name
+    return match name:
+        "print" => "pith_print_cstr"
+        "spawn" => "pith_spawn"
+        "await" => "pith_await"
+        "int_to_string" => "int_to_string"
+        "float_to_string" => "float_to_string"
+        "bool_to_string" => "bool_to_string"
+        "len" => "pith_auto_len"
+        "contains" | "string_contains" => "pith_cstring_contains"
+        "substring" => "pith_cstring_substring"
+        "starts_with" => "pith_cstring_starts_with"
+        "ends_with" => "pith_cstring_ends_with"
+        "trim" => "pith_cstring_trim"
+        "split" => "pith_string_split_to_list"
+        "split_exact" => "pith_string_split_exact_to_list"
+        "to_upper" => "pith_cstring_to_upper"
+        "to_lower" => "pith_cstring_to_lower"
+        "replace" => "pith_cstring_replace"
+        "repeat" => "pith_cstring_repeat"
+        "index_of" | "string_index_of" => "pith_cstring_index_of"
+        "last_index_of" | "string_last_index_of" => "pith_cstring_last_index_of"
+        "index_of_any" => "pith_cstring_index_of_any"
+        "char_at" => "pith_cstring_char_at"
+        "char_at_strict" => "pith_cstring_char_at_strict"
+        "chars" => "pith_cstring_chars"
+        "reverse" => "pith_cstring_reverse"
+        "is_empty" | "string_is_empty" => "pith_cstring_is_empty"
+        "join" => "list_join"
+        "slice" => "list_slice_copy"
+        "push" => "pith_list_push_value"
+        "pop" => "pith_list_pop"
+        "set" => "pith_list_set_value"
+        "sort_strings" => "pith_list_sort_strings"
+        "__list_get" | "__index" => "pith_list_get_value"
+        "__list_get_strict" => "pith_list_get_value_strict"
+        "__list_get_unchecked" => "pith_list_get_value_unchecked"
+        "__list_new" => "pith_list_new_default"
+        "__list_new_str" => "pith_list_new_cstr"
+        "__list_new_list" => "pith_list_new_nested_list"
+        "__list_new_map" => "pith_list_new_nested_map"
+        "__list_new_struct" => "pith_list_new_struct"
+        "__list_new_bytes" => "pith_list_new_bytes"
+        "__list_new_closure" => "pith_list_new_closure"
+        "__list_new_set" => "pith_list_new_set"
+        "__list_new_channel" => "pith_list_new_channel"
+        "__list_new_sync" => "pith_list_new_sync"
+        "__list_push" => "pith_list_push_value"
+        "__map_new" => "pith_map_new_default"
+        "__map_new_int" => "pith_map_new_int"
+        "__map_new_str_val" => "pith_map_new_cstr_val"
+        "__map_new_int_str_val" => "pith_map_new_int_cstr_val"
+        "__map_new_bytes" => "pith_map_new_bytes"
+        "__map_new_bytes_str_val" => "pith_map_new_bytes_cstr_val"
+        "__cstring_retain" => "pith_cstring_retain"
+        "__cstring_release" => "pith_cstring_release"
+        "__set_new" => "pith_set_new_default"
+        "__set_new_int" => "pith_set_new_int"
+        "__set_to_list" => "pith_set_to_list_cstr"
+        "__set_to_list_int" => "pith_set_to_list_int_handle"
+        "__set_new_bytes" => "pith_set_new_bytes"
+        "__set_to_list_bytes" => "pith_set_to_list_bytes"
+        "__struct_alloc" => "pith_struct_alloc"
+        "__closure_set_env" => "pith_closure_set_env"
+        "__closure_get_env" => "pith_closure_get_env"
+        "__str_eq" => "pith_cstring_eq"
+        _ => name
 
 ## whether an emitter receiver type names a primitive, whose methods are all
 ## builtins the runtime provides.
 pub fn ir_obj_type_is_primitive(obj_type: String) -> Bool:
-    return obj_type == "string" or obj_type == "bytes" or obj_type == "int" or obj_type == "float" or obj_type == "bool"
+    return match obj_type:
+        "string" | "bytes" | "int" | "float" | "bool" => true
+        _ => false
 
 ## the runtime call name for a builtin method on a primitive receiver. the
 ## consumer resolves a bare call name through the user function table first,
@@ -409,74 +338,48 @@ pub fn ir_obj_type_is_primitive(obj_type: String) -> Bool:
 ## same mapping an unshadowed call would get at emission), and the four
 ## whose short abi key IS the method name get their full symbol here.
 pub fn ir_primitive_method_call_name(emit_name: String) -> String:
-    if emit_name == "to_int":
-        return "pith_float_to_int"
-    if emit_name == "to_float":
-        return "pith_int_to_float"
-    if emit_name == "pad_left":
-        return "pith_cstring_pad_left"
-    if emit_name == "pad_right":
-        return "pith_cstring_pad_right"
-    return ir_runtime_call_name(emit_name)
+    return match emit_name:
+        "to_int" => "pith_float_to_int"
+        "to_float" => "pith_int_to_float"
+        "pad_left" => "pith_cstring_pad_left"
+        "pad_right" => "pith_cstring_pad_right"
+        _ => ir_runtime_call_name(emit_name)
 
 fn ir_method_string_emit_name(mname: String) -> String:
-    if mname == "len":
-        return "pith_cstring_len"
-    if mname == "is_empty":
-        return "string_is_empty"
-    if mname == "get":
-        return "pith_cstring_char_at_opt"
-    if mname == "strip_prefix":
-        return "pith_cstring_strip_prefix"
-    if mname == "strip_suffix":
-        return "pith_cstring_strip_suffix"
-    if mname == "split_once":
-        return "pith_cstring_split_once"
-    return mname
+    return match mname:
+        "len" => "pith_cstring_len"
+        "is_empty" => "string_is_empty"
+        "get" => "pith_cstring_char_at_opt"
+        "strip_prefix" => "pith_cstring_strip_prefix"
+        "strip_suffix" => "pith_cstring_strip_suffix"
+        "split_once" => "pith_cstring_split_once"
+        _ => mname
 
 fn ir_method_bytes_emit_name(mname: String) -> String:
-    if mname == "len":
-        return "bytes_len"
-    if mname == "is_empty":
-        return "bytes_is_empty"
-    if mname == "slice":
-        return "bytes_slice"
-    if mname == "concat":
-        return "bytes_concat"
-    if mname == "to_string_utf8":
-        return "bytes_to_string_utf8"
-    return mname
+    return match mname:
+        "len" => "bytes_len"
+        "is_empty" => "bytes_is_empty"
+        "slice" => "bytes_slice"
+        "concat" => "bytes_concat"
+        "to_string_utf8" => "bytes_to_string_utf8"
+        _ => mname
 
 fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
-    if mname == "len":
-        return "pith_list_len"
-    if mname == "insert":
-        return "list_insert"
-    if mname == "slice":
-        return "list_slice_copy"
-    if mname == "sort":
-        if obj_type == "list_string":
-            return "list_sort_strings_copy"
-        return "list_sort_copy"
-    if mname == "join":
-        return "list_join"
-    if mname == "reverse":
-        return "list_reverse"
-    if mname == "clear":
-        return "list_clear"
-    if mname == "get":
-        return "pith_list_get_opt"
-    if mname == "first":
-        return "pith_list_first_opt"
-    if mname == "last":
-        return "pith_list_last_opt"
-    if mname == "pop":
-        return "pith_list_pop_opt"
-    if mname == "extend":
-        return "list_extend"
-    if mname == "copy":
-        return "list_copy"
-    return mname
+    return match mname:
+        "len" => "pith_list_len"
+        "insert" => "list_insert"
+        "slice" => "list_slice_copy"
+        "sort" => if obj_type == "list_string": "list_sort_strings_copy" else: "list_sort_copy"
+        "join" => "list_join"
+        "reverse" => "list_reverse"
+        "clear" => "list_clear"
+        "get" => "pith_list_get_opt"
+        "first" => "pith_list_first_opt"
+        "last" => "pith_list_last_opt"
+        "pop" => "pith_list_pop_opt"
+        "extend" => "list_extend"
+        "copy" => "list_copy"
+        _ => mname
 
 # the key-flavor suffix a map method's runtime name carries: the int and
 # bytes flavors have their own entry points ("_ikey", "_bkey"), the string
@@ -484,70 +387,49 @@ fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
 # "map"; the bytes flavor is a call-selection detail the caller reads off
 # the checked type (ir_bytes_keyed_type), never a tracked kind.
 fn ir_map_key_suffix(obj_type: String) -> String:
-    if obj_type == "map_int":
-        return "_ikey"
-    if obj_type == "map_bytes":
-        return "_bkey"
-    return ""
+    return match obj_type:
+        "map_int" => "_ikey"
+        "map_bytes" => "_bkey"
+        _ => ""
 
 fn ir_method_map_emit_name(mname: String, obj_type: String) -> String:
     suffix := ir_map_key_suffix(obj_type)
-    if mname == "len":
-        return "map_len"
-    if mname == "is_empty":
-        return "map_is_empty"
-    if mname == "clear":
-        return "map_clear"
-    if mname == "keys":
-        return "map_keys" + suffix
-    if mname == "values":
-        return "map_values"
-    if mname == "contains_key" and suffix.len() > 0:
-        return "map_contains" + suffix
-    if mname == "insert":
-        return "map_insert" + suffix
-    if mname == "remove":
-        return "map_remove" + suffix
-    if mname == "take":
-        return "map_take" + suffix
-    if mname == "get_default":
-        return "map_get_default" + suffix
-    if mname == "get":
-        return "map_get" + suffix + "_opt"
-    if mname == "pop":
-        return "map_pop" + suffix + "_opt"
-    if mname == "get_or_insert":
-        return "map_get_or_insert" + suffix
-    if mname == "copy":
-        return "map_copy"
-    return mname
+    return match mname:
+        "len" => "map_len"
+        "is_empty" => "map_is_empty"
+        "clear" => "map_clear"
+        "keys" => "map_keys{suffix}"
+        "values" => "map_values"
+        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: mname
+        "insert" => "map_insert{suffix}"
+        "remove" => "map_remove{suffix}"
+        "take" => "map_take{suffix}"
+        "get_default" => "map_get_default{suffix}"
+        "get" => "map_get{suffix}_opt"
+        "pop" => "map_pop{suffix}_opt"
+        "get_or_insert" => "map_get_or_insert{suffix}"
+        "copy" => "map_copy"
+        _ => mname
 
 # the element-flavor suffix of a set method's runtime name, on the same
 # terms as ir_map_key_suffix.
 fn ir_set_elem_suffix(obj_type: String) -> String:
-    if obj_type == "set_int":
-        return "_int"
-    if obj_type == "set_bytes":
-        return "_bytes"
-    return ""
+    return match obj_type:
+        "set_int" => "_int"
+        "set_bytes" => "_bytes"
+        _ => ""
 
 fn ir_method_set_emit_name(mname: String, obj_type: String) -> String:
     suffix := ir_set_elem_suffix(obj_type)
-    if mname == "len":
-        return "set_len"
-    if mname == "add":
-        return "set_add" + suffix
-    if mname == "contains":
-        return "set_contains" + suffix
-    if mname == "is_empty":
-        return "set_is_empty"
-    if mname == "clear":
-        return "set_clear"
-    if mname == "remove":
-        return "set_remove" + suffix
-    if mname == "copy":
-        return "set_copy"
-    return mname
+    return match mname:
+        "len" => "set_len"
+        "add" => "set_add{suffix}"
+        "contains" => "set_contains{suffix}"
+        "is_empty" => "set_is_empty"
+        "clear" => "set_clear"
+        "remove" => "set_remove{suffix}"
+        "copy" => "set_copy"
+        _ => mname
 
 # the name a method call is emitted under, picked from the source method
 # name and the emitter's receiver-type string ("string", "list_string",
@@ -557,96 +439,67 @@ fn ir_method_set_emit_name(mname: String, obj_type: String) -> String:
 # not a symbol at all: `to_string` on a string receiver returns "identity",
 # which tells the caller to emit no call and reuse the receiver register.
 pub fn ir_method_emit_name(mname: String, obj_type: String) -> String:
-    obj_is_string := obj_type == "string"
-    obj_is_bytes := obj_type == "bytes"
-    obj_is_bool := obj_type == "bool"
-    obj_is_float := obj_type == "float"
-    obj_is_int := obj_type == "int"
-    obj_is_map := obj_type == "map" or obj_type == "map_int" or obj_type == "map_bytes"
-    obj_is_set := obj_type == "set" or obj_type == "set_int" or obj_type == "set_bytes"
-    obj_is_list := obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:")
-    obj_is_channel := obj_type == "channel" or obj_type.starts_with("channel:")
-    obj_is_task := obj_type == "task" or obj_type.starts_with("task:")
-
-    mut emit_name := mname
     if mname == "to_string":
-        if obj_is_float:
-            emit_name = "float_to_string"
-        elif obj_is_bool:
-            emit_name = "bool_to_string"
-        elif obj_is_int:
-            emit_name = "int_to_string"
-        elif obj_is_string:
+        return match obj_type:
+            "float" => "float_to_string"
+            "bool" => "bool_to_string"
+            "int" => "int_to_string"
             # identity hands back the receiver register itself (no fresh
             # buffer), so its result must never be given an rc kind (the
             # known-return-kind tables deliberately skip string-receiver
             # to_string): a kinded identity result classifies owned, and the
             # consumer's release would strip a count the receiver's owner
             # still holds.
-            emit_name = "identity"
-    elif obj_is_string:
-        emit_name = ir_method_string_emit_name(mname)
-    elif obj_is_bytes:
-        emit_name = ir_method_bytes_emit_name(mname)
-    elif obj_is_list:
-        emit_name = ir_method_list_emit_name(mname, obj_type)
-    elif obj_is_map:
-        emit_name = ir_method_map_emit_name(mname, obj_type)
-    elif obj_is_set:
-        emit_name = ir_method_set_emit_name(mname, obj_type)
-    elif obj_is_channel:
-        if mname == "len":
-            emit_name = "pith_channel_len"
-        elif mname == "cap":
-            emit_name = "pith_channel_cap"
-        elif mname == "send":
-            emit_name = "pith_channel_send"
-        elif mname == "try_send":
-            emit_name = "pith_channel_try_send"
-        elif mname == "recv":
-            emit_name = "pith_channel_recv"
-        elif mname == "try_recv":
-            emit_name = "pith_channel_try_recv"
-        elif mname == "close":
-            emit_name = "pith_channel_close"
-        elif mname == "is_closed":
-            emit_name = "pith_channel_is_closed"
-    elif obj_is_task:
-        if mname == "is_done":
-            emit_name = "pith_task_is_done"
-        elif mname == "detach":
-            emit_name = "pith_task_detach"
-    elif obj_type == "AtomicInt" or obj_type == "opaque:AtomicInt":
-        if mname == "load":
-            emit_name = "pith_atomic_int_get"
-        elif mname == "store":
-            emit_name = "pith_atomic_int_set"
-        elif mname == "compare_set":
-            emit_name = "pith_atomic_int_compare_set"
-        elif mname == "fetch_add":
-            emit_name = "pith_atomic_int_fetch_add"
-        elif mname == "fetch_sub":
-            emit_name = "pith_atomic_int_fetch_sub"
-    # the remaining sync primitives emit their full runtime symbols for the
-    # same reason atomics and channels do: a bare name like `done` is also a
-    # legal variable name, and the consumer resolves a call through a local
-    # of that name as a closure call. `done := WaitGroup(); done.done()`
-    # jumped through a waitgroup handle and crashed until these were mapped.
-    elif obj_type == "Mutex" or obj_type == "opaque:Mutex":
-        if mname == "lock":
-            emit_name = "pith_mutex_lock"
-        elif mname == "unlock":
-            emit_name = "pith_mutex_unlock"
-    elif obj_type == "WaitGroup" or obj_type == "opaque:WaitGroup":
-        if mname == "add":
-            emit_name = "pith_waitgroup_add"
-        elif mname == "done":
-            emit_name = "pith_waitgroup_done"
-        elif mname == "wait":
-            emit_name = "pith_waitgroup_wait"
-    elif obj_type == "Semaphore" or obj_type == "opaque:Semaphore":
-        if mname == "acquire":
-            emit_name = "pith_semaphore_acquire"
-        elif mname == "release":
-            emit_name = "pith_semaphore_release"
-    return emit_name
+            "string" => "identity"
+            _ => mname
+    if obj_type == "string":
+        return ir_method_string_emit_name(mname)
+    if obj_type == "bytes":
+        return ir_method_bytes_emit_name(mname)
+    if obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:"):
+        return ir_method_list_emit_name(mname, obj_type)
+    if obj_type == "map" or obj_type == "map_int" or obj_type == "map_bytes":
+        return ir_method_map_emit_name(mname, obj_type)
+    if obj_type == "set" or obj_type == "set_int" or obj_type == "set_bytes":
+        return ir_method_set_emit_name(mname, obj_type)
+    if obj_type == "channel" or obj_type.starts_with("channel:"):
+        return match mname:
+            "len" => "pith_channel_len"
+            "cap" => "pith_channel_cap"
+            "send" => "pith_channel_send"
+            "try_send" => "pith_channel_try_send"
+            "recv" => "pith_channel_recv"
+            "try_recv" => "pith_channel_try_recv"
+            "close" => "pith_channel_close"
+            "is_closed" => "pith_channel_is_closed"
+            _ => mname
+    if obj_type == "task" or obj_type.starts_with("task:"):
+        return match mname:
+            "is_done" => "pith_task_is_done"
+            "detach" => "pith_task_detach"
+            _ => mname
+    # sync primitives emit their full runtime symbols so a local variable
+    # sharing a method name (e.g. `done := WaitGroup(); done.done()`) never
+    # shadows the runtime call as a closure invocation.
+    return match obj_type:
+        "AtomicInt" | "opaque:AtomicInt" => match mname:
+            "load" => "pith_atomic_int_get"
+            "store" => "pith_atomic_int_set"
+            "compare_set" => "pith_atomic_int_compare_set"
+            "fetch_add" => "pith_atomic_int_fetch_add"
+            "fetch_sub" => "pith_atomic_int_fetch_sub"
+            _ => mname
+        "Mutex" | "opaque:Mutex" => match mname:
+            "lock" => "pith_mutex_lock"
+            "unlock" => "pith_mutex_unlock"
+            _ => mname
+        "WaitGroup" | "opaque:WaitGroup" => match mname:
+            "add" => "pith_waitgroup_add"
+            "done" => "pith_waitgroup_done"
+            "wait" => "pith_waitgroup_wait"
+            _ => mname
+        "Semaphore" | "opaque:Semaphore" => match mname:
+            "acquire" => "pith_semaphore_acquire"
+            "release" => "pith_semaphore_release"
+            _ => mname
+        _ => mname

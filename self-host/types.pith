@@ -59,40 +59,36 @@ pub TID_FIRST_USER := 17
 # kind and leave the others empty.
 pub struct TypeInfo:
     pub kind: String
-    pub name: String
+    pub name: String = ""
     # struct fields
-    pub fields: List[String]
-    pub field_types: List[Int]
-    pub field_pub: List[Bool]
-    pub field_mut: List[Bool]
+    pub fields: List[String] = []
+    pub field_types: List[Int] = []
+    pub field_pub: List[Bool] = []
+    pub field_mut: List[Bool] = []
     # function signature
-    pub param_types: List[Int]
-    pub return_type: Int
+    pub param_types: List[Int] = []
+    pub return_type: Int = -1
     # optional/list/set/task/channel inner type
-    pub inner: Int
+    pub inner: Int = -1
     # map key/value types
-    pub key_type: Int
-    pub value_type: Int
+    pub key_type: Int = -1
+    pub value_type: Int = -1
     # tuple element types
-    pub elements: List[Int]
+    pub elements: List[Int] = []
     # enum variants
-    pub variants: List[String]
-    pub variant_types: List[List[Int]]
+    pub variants: List[String] = []
+    pub variant_types: List[List[Int]] = []
 
 # ---------------------------------------------------------------
-# constructors — one per kind for clarity
+# constructors - one per kind for clarity
 # ---------------------------------------------------------------
 
 # a leaf type that carries nothing but its name. only
-# initialize_type_table builds these — the 15 builtin primitives plus
-# the "<error>" and "none" sentinels — so a caller outside this file
+# initialize_type_table builds these (the 15 builtin primitives plus
+# the "<error>" and "none" sentinels), so a caller outside this file
 # has no reason to.
 pub fn ti_primitive(name: String) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("primitive", name, empty_s, empty_i, empty_b, empty_b, empty_i, -1, -1, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "primitive", name: name)
 
 # a named record. the four field lists are parallel and positional:
 # fields[i] has type field_types[i] and its `pub`/`mut` flags at the
@@ -102,73 +98,45 @@ pub fn ti_primitive(name: String) -> TypeInfo:
 # field types, so a field can name the struct's own type. interfaces
 # are also registered this way, as a struct with zero fields.
 pub fn ti_struct(name: String, fields: List[String], field_types: List[Int], field_pub: List[Bool], field_mut: List[Bool]) -> TypeInfo:
-    mut empty_i: List[Int] := []
-    mut empty_s: List[String] := []
-    mut empty_li: List[List[Int]] := []
-    copied_fields := fields.copy()
-    copied_field_types := field_types.copy()
-    copied_field_pub := field_pub.copy()
-    copied_field_mut := field_mut.copy()
-    return TypeInfo("struct", name, copied_fields, copied_field_types, copied_field_pub, copied_field_mut, empty_i, -1, -1, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "struct", name: name, fields: fields.copy(), field_types: field_types.copy(), field_pub: field_pub.copy(), field_mut: field_mut.copy())
 
 # a named sum type. variants and variant_types are parallel: variant i
 # carries the payload types listed in variant_types[i], which is empty
 # for a variant declared without a payload. unlike ti_struct, neither
-# list is copied — the TypeInfo holds the caller's lists.
+# list is copied; the TypeInfo holds the caller's lists.
 pub fn ti_enum(name: String, variants: List[String], variant_types: List[List[Int]]) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("enum", name, empty_s, empty_i, empty_b, empty_b, empty_i, -1, -1, -1, -1, empty_i, variants, variant_types)
+    return TypeInfo(kind: "enum", name: name, variants: variants, variant_types: variant_types)
 
-# an anonymous callable signature — an `fn(...)` annotation, a declared
+# an anonymous callable signature: an `fn(...)` annotation, a declared
 # function's own type, or a struct's synthesized constructor.
 # param_types is copied. the name stays empty on purpose: get_type_name
 # prints every function type as "fn". nothing interns these, so two
 # identical signatures resolved separately land on different ids and
 # must be compared structurally, never by id.
 pub fn ti_function(param_types: List[Int], return_type: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    copied_params := param_types.copy()
-    return TypeInfo("function", "", empty_s, empty_i, empty_b, empty_b, copied_params, return_type, -1, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "function", param_types: param_types.copy(), return_type: return_type)
 
-# `T?`, with T in the `inner` field. a bare `none` is not this type —
+# `T?`, with T in the `inner` field. a bare `none` is not this type;
 # it is TID_NONE, a separate sentinel that is accepted only where an
 # optional is expected. like the other unnamed composites, optionals
 # are not interned: two `Int?` annotations resolve to two ids, so
 # compare them structurally.
 pub fn ti_optional(inner: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("optional", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, inner, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "optional", inner: inner)
 
 # `T!E`. mind the field placement, because there is no dedicated pair:
 # the ok type is stored in `inner` and the error type in `value_type`.
 # a `T!` annotation with no error type written gets String, filled in
 # by the checker before it calls this. not interned.
 pub fn ti_result(ok_type: Int, err_type: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("result", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, ok_type, -1, err_type, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "result", inner: ok_type, value_type: err_type)
 
 # `(A, B, ...)`. `elements` holds the member types in declaration order
 # and is stored without copying. tuples are the only kind that uses
-# that field — every single-parameter composite uses `inner` instead.
+# that field; every single-parameter composite uses `inner` instead.
 # not interned.
 pub fn ti_tuple(elements: List[Int]) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("tuple", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, -1, -1, -1, elements, empty_s, empty_li)
+    return TypeInfo(kind: "tuple", elements: elements)
 
 # `List[element]`, with the element type in `inner` (not `elements`,
 # which belongs to tuples). prefer intern_list_type over calling this
@@ -176,50 +144,30 @@ pub fn ti_tuple(elements: List[Int]) -> TypeInfo:
 # type exactly one id, so `List[Int]` written in two modules compares
 # equal by id alone.
 pub fn ti_list(element: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("list", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, element, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "list", inner: element)
 
 # `Map[key_type, val_type]`, the only kind that fills both `key_type`
 # and `value_type`. prefer intern_map_type, which hands back one shared
 # id per distinct key/value pair.
 pub fn ti_map(key_type: Int, val_type: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("map", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, -1, key_type, val_type, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "map", key_type: key_type, value_type: val_type)
 
 # `Set[element]`, with the element type in `inner`. prefer
 # intern_set_type, which reuses one id per distinct element type.
 pub fn ti_set(element: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("set", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, element, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "set", inner: element)
 
-# `Task[inner]` — what `spawn f()` evaluates to, where inner is f's
+# `Task[inner]`: what `spawn f()` evaluates to, where inner is f's
 # return type and awaiting the task unwraps back to it. prefer
 # intern_task_type, which reuses one id per distinct inner type.
 pub fn ti_task(inner: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("task", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, inner, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "task", inner: inner)
 
 # `Channel[inner]`, where inner is the type of the values sent over it.
 # prefer intern_channel_type, which reuses one id per distinct payload
 # type.
 pub fn ti_channel(inner: Int) -> TypeInfo:
-    mut empty_s: List[String] := []
-    mut empty_i: List[Int] := []
-    mut empty_b: List[Bool] := []
-    mut empty_li: List[List[Int]] := []
-    return TypeInfo("channel", "", empty_s, empty_i, empty_b, empty_b, empty_i, -1, inner, -1, -1, empty_i, empty_s, empty_li)
+    return TypeInfo(kind: "channel", inner: inner)
 
 # ---------------------------------------------------------------
 # type table — global flat list + name map

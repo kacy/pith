@@ -50,6 +50,7 @@ have every benchmark, with arguments and caveats.
 | maps (hot small set) | `map_update` (int, bytes, string keys) | 1.46-3.21x faster | 1.26-2.43x faster |
 | maps (large heap churn) | `map_churn` (`int_struct`, `string_struct`) | 1.28-1.39x slower | 1.04x (`string_struct`) to 1.34x slower |
 | recursive AST / enums | `ast_eval` | 2.32x slower | 1.60x slower |
+| edit distance (DP) | `levenshtein` (`80 350 650`, 2026-12-12) | 1.05x slower | 1.19x slower (1.45x faster than `cc -O2`) |
 | strings and text | `string_build`, `string_buffer`, `csv_encode`, `path_clean_count` | 4.13x faster to 1.38x slower | tied (`snapshot`) to 1.96x slower |
 | HTTP head parsing | `http_head_read` | 1.75x faster | 2.30x slower |
 | closures | `closure_calls`, `closure_error` | 1.15-1.88x slower | 1.28-2.65x slower |
@@ -92,7 +93,12 @@ to `612 us`), API gateway reached `654k / 701k / 655k req/s` plain and
 `569k / 583k / 557k req/s` failover (0 errors, 10.2x lower 1024-conn failover
 p99 than Rust), and `kv_server` jumped to `16.01M` (`16:32`, tied with Go) and
 `24.22M ops/s` (`16:128`, 1.13x faster than Rust `tokio`). The untouched
-`Catalog service` and `gRPC` tables retain their 2026-12-04 figures.
+`Catalog service` and `gRPC` tables retain their 2026-12-04 figures. The
+`levenshtein` row (`80 350 650`, 6,320 ordered pairs, 1-row Wagner-Fischer DP)
+was added on 2026-12-12 after `#1580`-`#1581` (inline `min`/`max`/`clamp`/`abs`,
+pure diamond `select` folding, counted-loop bounds check elimination, and
+`PreserveAll` preemption safe-points): `1342.9 ms` Pith vs `1281.7 ms` Go
+(`1.05x`), `1125.5 ms` Rust (`1.19x`), and `1945.4 ms` C `-O2` (`0.69x`).
 
 Nearly every benchmark in this directory now has a Go and a Rust counterpart.
 Five lack both: in `tls_head_read` the TLS stack costs more than the head
@@ -108,7 +114,7 @@ tokio, hyper, RustCrypto, crc32fast, ruzstd), or klauspost/compress for zstd in 
 
 The single-threaded rows also have C and C++ ports (`bench/<name>.c` and
 `.cpp`), built with `-O2` and nothing beyond the standard libraries. They
-show how much room is left. `tight_loop`, `path_clean_count` and the
+show how much room is left. `tight_loop`, `levenshtein`, `path_clean_count` and the
 `none`, `fnv1a` and `crc32` hash rows have only a C port, since the C++ code
 would be the same. `string_buffer` has only a C++ port, and only its `current`
 arm. The sha rows, the task and channel rows and the servers have none: they
@@ -144,6 +150,7 @@ process start included.
 | string_build | `2000000` | 29.5 | 33.9 | 21.1 | 0.87x | 1.40x |
 | closure_error | `2000000` | 208.8 | 181.9 | 162.6 | 1.15x | 1.28x |
 | tight_loop | `2000000000` | 734.1 | 353.2 | 353.9 | 2.08x | 2.07x |
+| levenshtein | `80 350 650` | 1342.9 | 1281.7 | 1125.5 | 1.05x | 1.19x |
 | closure_calls | `50000000` | 112.5 | 60.0 | 42.5 | 1.88x | 2.65x |
 | substring_search | `20000` | 45.4 | 220.4 | 148.1 | 0.21x | 0.31x |
 | substring_search/absent | `500 long-absent` | 2.0 | 4.3 | 2.9 | 0.47x | 0.69x |
@@ -210,6 +217,7 @@ include building the input.
 |---|---:|---:|---:|---:|---:|
 | string_build | 29.5 | 49.0 | 17.5 | 0.60x | 1.69x |
 | tight_loop | 734.1 | 351.8 | - | 2.09x | - |
+| levenshtein | 1342.9 | 1945.4 | - | 0.69x | - |
 | closure_calls | 112.5 | 39.1 | 40.0 | 2.88x | 2.81x |
 | substring_search | 45.4 | 522.6 | 858.4 | 0.09x | 0.05x |
 | substring_search/absent | 2.0 | 6.6 | 10.5 | 0.30x | 0.19x |

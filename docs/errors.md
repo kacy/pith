@@ -54,6 +54,19 @@ error[E200]: return type mismatch: expected Int, got none
   fix: return a value, or declare the return type Int?
 ```
 
+An empty collection literal has no type of its own and takes the type of the
+place it is stored into. That place has to be a collection of the same shape
+(`[]` for a list, `{}` for a map or a set), or an optional or result of one.
+Any other target reports here, and so does a name still bound to an empty
+literal that nothing has been stored into. A function argument, a struct field
+and a field default report the same mismatch as E219.
+
+```
+error[E200]: type mismatch: expected Point, got an empty `[]`
+  6 |     p: Point := []
+                      ^
+```
+
 A function declared `-> T?!` (the same type as `(T?)!`) accepts a plain `T`,
 `none` or a `T?` as its ok value: `return name` with `name: String` widens to
 `Some(name)` inside the ok result, the way it does in a `-> T?` function.
@@ -337,6 +350,16 @@ error[E222]: cannot infer type parameter T of 'Bag' from this constructor
   13 |     b := Bag()
                 ^
   fix: name the type, as Bag[...](), or store the value where its type is declared
+```
+
+A generic function or method whose type parameter would be fixed only by an
+empty collection literal reports here too, since the literal has no element
+type to give it. Annotate the value first, as in `xs: List[Int] := []`.
+
+```
+error[E222]: cannot infer type parameter T from an empty collection literal; annotate the value
+  9 |     p: Point := id([])
+                         ^
 ```
 
 ### E223: collection type inference error
@@ -1689,4 +1712,26 @@ error[E319]: the integer literal 18446744073709551616 is outside the range of In
   10 |     big := 18446744073709551616
                   ^
   fix: a whole number past 64 bits needs std.bigint
+```
+
+### E320: an explicit call of a destructor
+
+The `drop` method of a struct that implements `Drop` runs once, from the
+destructor, when the last reference to the value is released (see
+docs/ownership.md, "destructors"). Calling it by hand runs it a second time on
+a value that is still named. On `std.bytes.ByteBuffer`, `drop` frees the
+storage, so an early `s.drop()` would leave `s` pointing at freed memory,
+and the next buffer would reuse it while both are live. The checker refuses every
+explicit call: `x.drop()`, `self.drop()` in the type's own methods and in an
+interface default, `T.drop()` through the type, and a call on a value of a type
+parameter whose specialization is a `Drop` type. A method value is not
+available either, since `x.drop` names no field. To give a resource back
+early, call the type's closer, such as `close()` or `free()`, which leaves the
+value safe for the destructor to run later.
+
+```
+error[E320]: Res.drop() runs automatically when the last reference is released; it cannot be called directly
+  19 |     r.drop()
+           ^
+  fix: let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop
 ```

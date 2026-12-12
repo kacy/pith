@@ -61,13 +61,14 @@ pub fn wants_websocket(req: web.Request) -> Bool:
 fn upgrade_head(host: String, target: String, headers: Map[String, String]) -> Bytes:
     clean_target := strip_controls(target)
     clean_host := strip_controls(host)
-    mut head := "GET {clean_target} HTTP/1.1\r\nHost: {clean_host}\r\n"
-    for name in headers:
+    head := io.string_buffer()
+    head.write("GET {clean_target} HTTP/1.1\r\nHost: {clean_host}\r\n")
+    for name, val in headers:
         if not valid_header_name(name):
             continue
-        head = head + name + ": " + strip_controls(headers[name]) + "\r\n"
-    head = head + "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-    return bytes.from_string_utf8(head)
+        head.write("{name}: {strip_controls(val)}\r\n")
+    head.write("Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    return bytes.from_string_utf8(head.string())
 
 fn dial_worker(host: String, port: Int, out: Channel[Int]) -> Int:
     fd := tcp_connect(host, port) catch 0
@@ -130,30 +131,24 @@ fn verify_upgrade_head(head_text: String) -> (Int, Bool):
     lines := head_text.split("\r\n")
     if lines.len() == 0:
         return (0, false)
-    status_line := lines[0]
-    if not status_line.starts_with("HTTP/1.1 "):
-        return (0, false)
-    rest := status_line.substring(9, status_line.len())
-    if rest.len() < 3:
-        return (0, false)
-    status := parse_int(rest.substring(0, 3)) catch 0
-    if status != 101:
-        return (status, false)
-    mut upgrade_ok := false
-    mut conn_ok := false
-    mut i := 1
-    while i < lines.len():
-        line := lines[i]
-        colon := line.index_of(":")
-        if colon > 0:
-            name := line.substring(0, colon).trim().to_lower()
-            val := line.substring(colon + 1, line.len()).trim()
-            if name == "upgrade" and val.to_lower() == "websocket":
-                upgrade_ok = true
-            elif name == "connection" and has_token(val, "upgrade"):
-                conn_ok = true
-        i += 1
-    return (status, upgrade_ok and conn_ok)
+    if let rest = lines[0].strip_prefix("HTTP/1.1 "):
+        if rest.len() < 3:
+            return (0, false)
+        status := parse_int(rest.substring(0, 3)) catch 0
+        if status != 101:
+            return (status, false)
+        mut upgrade_ok := false
+        mut conn_ok := false
+        for i in 1..lines.len():
+            if let pair = lines[i].split_once(":"):
+                name := pair.0.trim().to_lower()
+                val := pair.1.trim()
+                if name == "upgrade" and val.to_lower() == "websocket":
+                    upgrade_ok = true
+                elif name == "connection" and has_token(val, "upgrade"):
+                    conn_ok = true
+        return (status, upgrade_ok and conn_ok)
+    return (0, false)
 
 fn write_error_reply(reply: io.BytesWriter, status: Int, body: String):
     code := if status >= 400 and status <= 599: status else: 502

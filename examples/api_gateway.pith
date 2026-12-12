@@ -72,11 +72,9 @@ fn serve_named(name: String, port: Int) -> Int:
         app = app.handle(method, "/*rest", handler)
     return app.listen("127.0.0.1", port) catch 0
 
-# count the hit with compare_set, since handlers run on many tasks at once.
+# count the hit atomically, since handlers run on many tasks at once.
 fn answer_broken(req: web.Request) -> http.HttpResponse:
-    mut seen := broken_hits.load()
-    while not broken_hits.compare_set(seen, seen + 1):
-        seen = broken_hits.load()
+    broken_hits.fetch_add(1)
     return http.text(503, "broken")
 
 fn serve_broken() -> Int:
@@ -103,7 +101,7 @@ fn serve_canary() -> Int:
 
 fn feed_pieces(out: io.BytesWriter) -> Int!:
     for i in 0..FEED_PIECES:
-        out.write_bytes(bytes.from_string_utf8("event " + i.to_string() + "\n"))!
+        out.write_bytes(bytes.from_string_utf8("event {i}\n"))!
         feed_turn.recv()
     return 0
 
@@ -131,75 +129,75 @@ fn gateway_config() -> String:
     return [
         "[server]",
         "host = \"127.0.0.1\"",
-        "port = " + GATEWAY_PORT.to_string(),
-        "upstream_ca = \"" + CA_PATH + "\"",
+        "port = {GATEWAY_PORT}",
+        "upstream_ca = \"{CA_PATH}\"",
         "[auth]",
-        "jwks_url = \"http://127.0.0.1:" + IDENTITY_PORT.to_string() + "/keys\"",
-        "issuer = \"" + identity.ISSUER + "\"",
-        "audience = \"" + identity.AUDIENCE + "\"",
+        "jwks_url = \"http://127.0.0.1:{IDENTITY_PORT}/keys\"",
+        "issuer = \"{identity.ISSUER}\"",
+        "audience = \"{identity.AUDIENCE}\"",
         "[[route]]",
         "name = \"users\"",
         "prefix = \"/api/users\"",
         "strip_prefix = true",
-        "upstreams = [" + blue + ", " + green + "]",
+        "upstreams = [{blue}, {green}]",
         "[[route]]",
         "name = \"account\"",
         "prefix = \"/account\"",
         "auth = true",
         "subject_rate_per_second = 1",
         "subject_rate_burst = 2",
-        "upstreams = [" + blue + "]",
+        "upstreams = [{blue}]",
         "[[route]]",
         "name = \"limited\"",
         "prefix = \"/limited\"",
         "rate_per_second = 1",
         "rate_burst = 2",
-        "upstreams = [" + blue + "]",
+        "upstreams = [{blue}]",
         "[[route]]",
         "name = \"failover\"",
         "prefix = \"/failover\"",
         "retries = 2",
         "breaker_failures = 100",
-        "upstreams = [" + broken + ", " + address(DEAD_PORT) + ", " + green + "]",
+        "upstreams = [{broken}, {address(DEAD_PORT)}, {green}]",
         "[[route]]",
         "name = \"breaker\"",
         "prefix = \"/breaker\"",
         "retries = 0",
         "breaker_failures = 2",
         "breaker_reset_ms = 60000",
-        "upstreams = [" + broken + "]",
+        "upstreams = [{broken}]",
         "[[route]]",
         "name = \"slow\"",
         "prefix = \"/slow\"",
         "retries = 0",
         "timeout_ms = 50",
-        "upstreams = [" + address(SLOW_PORT) + "]",
+        "upstreams = [{address(SLOW_PORT)}]",
         "[[route]]",
         "name = \"per_address\"",
         "prefix = \"/per-address\"",
         "ip_rate_per_second = 1",
         "ip_rate_burst = 1",
-        "upstreams = [" + blue + "]",
+        "upstreams = [{blue}]",
         "[[route]]",
         "name = \"feed\"",
         "prefix = \"/feed\"",
         "strip_prefix = true",
-        "upstreams = [" + address(FEED_PORT) + "]",
+        "upstreams = [{address(FEED_PORT)}]",
         "[[route]]",
         "name = \"secure\"",
         "prefix = \"/secure\"",
-        "upstreams = [\"https://localhost:" + SECURE_PORT.to_string() + "\"]",
+        "upstreams = [\"https://localhost:{SECURE_PORT}\"]",
         "[[route]]",
         "name = \"drain\"",
         "prefix = \"/drain\"",
         "retries = 0",
-        "upstreams = [" + address(SLOW_PORT) + "]",
+        "upstreams = [{address(SLOW_PORT)}]",
         "[[route]]",
         "name = \"canary\"",
         "prefix = \"/canary\"",
         "health_path = \"/health\"",
         "health_interval_ms = 20",
-        "upstreams = [" + address(CANARY_PORT) + "]"
+        "upstreams = [{address(CANARY_PORT)}]"
     ].join("\n")
 
 fn serve_gateway(toml_text: String) -> Int:

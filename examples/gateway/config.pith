@@ -65,15 +65,16 @@ pub struct Address:
 # instead of on the first request.
 pub fn split_address(address: String) -> Address!:
     mut rest := address
-    use_tls := address.starts_with("https://")
-    if use_tls:
-        rest = address.substring(8, address.len())
+    mut use_tls := false
+    if let stripped = address.strip_prefix("https://"):
+        rest = stripped
+        use_tls = true
     colon := rest.last_index_of(":")
     if colon <= 0:
-        fail "upstream '" + address + "' is not host:port"
+        fail "upstream '{address}' is not host:port"
     port := parse_int(rest.substring(colon + 1, rest.len())) catch 0
     if port < 1 or port > 65535:
-        fail "upstream '" + address + "' has a bad port"
+        fail "upstream '{address}' has a bad port"
     return Address(host: rest.substring(0, colon), port: port, use_tls: use_tls)
 
 # a required string, with toml's typed error turned into this module's text.

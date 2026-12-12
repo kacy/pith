@@ -34,18 +34,20 @@ fn expected_claims() -> jwt.Options:
 fn issue_token(subject: String, secret: Bytes) -> String!:
     return jwt.claims().issuer(ISSUER).audience(AUDIENCE).subject(subject).expires_in(3600).sign_hs256(secret)!
 
+struct LoginBody:
+    pub username: String
+    pub password: String
+
 # in a real service the stored hash is a database row. the phc string carries
 # its own salt and parameters, so one column holds everything verify needs.
 fn handle_login(stored_hash: String, req: web.Request) -> http.HttpResponse:
-    body := req.raw.body_json() catch:
+    creds := web.parse[LoginBody](req) catch:
         return http.bad_request_response()
-    user := json.object_get_string(body, "username")
-    attempt := json.object_get_string(body, "password")
     # verify returns a Bool: an unparseable stored hash is a failed login,
     # never an error a handler might mistake for success.
-    if user != "ada" or not password.verify(attempt, stored_hash):
+    if creds.username != "ada" or not password.verify(creds.password, stored_hash):
         return http.unauthorized_response()
-    token := issue_token(user, signing_secret()) catch:
+    token := issue_token(creds.username, signing_secret()) catch:
         return http.server_error_response()
     return http.response(200).json_body(json.of("token", token))
 

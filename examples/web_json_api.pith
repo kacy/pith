@@ -91,11 +91,9 @@ fn show_book(req: web.Request) -> http.HttpResponse:
 fn create_book(req: web.Request) -> http.HttpResponse:
     if not req.is_json():
         return error_json(415, "send application/json")
-    parsed := web.parse[NewBook](req)
-    if parsed.is_err:
+    book := web.parse[NewBook](req) catch err:
         # the decode error says what is wrong: not json, or which field is missing.
-        return error_json(400, parsed.err.message)
-    book := parsed.ok
+        return error_json(400, err.message)
     if let problem = validate(book):
         return error_json(422, problem)
     added := add_book(book)

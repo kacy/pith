@@ -35,19 +35,21 @@ fn session_secret() -> Bytes:
 fn login_page(protection: csrf.Guard) -> fn(web.Request) -> http.HttpResponse:
     return fn(req: web.Request) => http.html(200, "<form method=post><input type=hidden name=csrf_token value=" + protection.token(req) + "></form>")
 
+struct LoginBody:
+    pub username: String
+    pub password: String
+
 # the login itself. the password check belongs to the application, since
 # std.web.auth deliberately has no user table, and sign_in is the one line
 # that turns a checked password into a session. in a real service the stored
 # hash is a database row. the phc string carries its own salt and parameters,
 # so one column holds everything verify needs.
 fn check_login(guard: auth.Guard, stored_hash: String, req: web.Request) -> http.HttpResponse:
-    body := req.raw.body_json() catch:
+    creds := web.parse[LoginBody](req) catch:
         return http.bad_request_response()
-    user := json.get_string(json.object_get(body, "username"))
-    attempt := json.get_string(json.object_get(body, "password"))
     # the same answer for an unknown user and a wrong password: which of the
     # two it was is not the caller's business.
-    if user != USERNAME or not password.verify(attempt, stored_hash):
+    if creds.username != USERNAME or not password.verify(creds.password, stored_hash):
         return http.unauthorized_response()
     # false when the session store is full, which is not a signed-in caller
     if not guard.sign_in(req, USERNAME):
@@ -97,12 +99,11 @@ fn token_in(body: String) -> String:
 
 fn cookie_for(resp: http.HttpResponse, name: String) -> String:
     for line in resp.cookies():
-        if not line.starts_with(name + "="):
+        if not line.starts_with("{name}="):
             continue
-        cut := line.index_of(";")
-        if cut < 0:
-            return line
-        return line.substring(0, cut)
+        if let pair = line.split_once(";"):
+            return pair.0
+        return line
     return ""
 
 fn with_cookie(req: http.ClientRequest, pair: String) -> http.ClientRequest:

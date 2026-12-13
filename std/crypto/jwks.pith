@@ -237,7 +237,11 @@ fn read_key(node: Int) -> Key!:
     algorithm := algorithm_for(kty, crv, json.object_get_string(node, "alg"), kid)!
 
     if algorithm == jwt.RS256 or algorithm == jwt.PS256:
-        modulus := decode_member(node, "n", kid)!
+        raw_modulus := decode_member(node, "n", kid)!
+        mut mod_start := 0
+        while mod_start < raw_modulus.len() and raw_modulus[mod_start] == 0:
+            mod_start += 1
+        modulus := raw_modulus.slice(mod_start, raw_modulus.len())
         if modulus.len() < MIN_MODULUS_BYTES or modulus.len() > MAX_MODULUS_BYTES:
             fail "jwks key '{kid}' has a modulus of {modulus.len()} bytes, outside what this verifier accepts"
         exponent := decode_member(node, "e", kid)!
@@ -962,3 +966,13 @@ test "cache document validates fetched json before storing it":
     # verify parse() rejects garbage; Cache.document calls parse() before caching.
     assert(parse("not json").is_err)
     assert(parse("{{\"keys\":[]}}").is_err)
+
+test "rsa modulus minimum length strips leading zero bytes first":
+    buf := bytes.buffer_with_capacity(140)
+    defer buf.free()
+    for _ in 0..130:
+        buf.write_byte(0)!
+    buf.write_byte(1)!
+    buf.write_byte(2)!
+    padded_short := encoding.b64_url_raw_encode(buf.bytes())
+    assert(parse("{{\"keys\":[{{\"kty\":\"RSA\",\"kid\":\"pad\",\"n\":\"" + padded_short + "\",\"e\":\"AQAB\"}}]}}").is_err)

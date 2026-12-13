@@ -297,7 +297,7 @@ fn read_ip_address(data: Bytes, value: DerValue) -> String!:
         for i in 0..8:
             groups.push(hex.substring(i * 4, i * 4 + 4))
         return groups.join(":")
-    return encoding.to_hex(body)
+    fail "malformed iPAddress SAN length"
 
 fn parse_san(data: Bytes, extn_value: DerValue, dns_names: List[String], ip_addresses: List[String]) -> Bool!:
     inner := value_bytes(data, extn_value)
@@ -366,34 +366,37 @@ fn parse_eku(data: Bytes, extn_value: DerValue, eku_oids: List[String]) -> Bool!
         pos = oid_value.next
     return true
 
-# collect the dnsname bases from one generalsubtrees value. we only look at
-# dnsname (context tag [2]); other name types are left unconstrained here.
-fn collect_dns_subtrees(inner: Bytes, subtrees: DerValue, out: List[String]) -> Bool!:
+# collect dNSName ([2]) and iPAddress ([7]) bases from a GeneralSubtrees value.
+# fails closed on malformed iPAddress lengths (not 8 or 32 bytes), non-zero
+# GeneralSubtree.minimum or present maximum (RFC 5280 §4.2.1.10), and
+# unsupported GeneralName constraint types when the extension is critical.
+fn collect_name_subtrees(inner: Bytes, subtrees: DerValue, dns_out: List[String], ip_out: List[Bytes], is_critical: Bool) -> Bool!:
     mut pos := subtrees.value_start
     while pos < subtrees.value_end:
         subtree := expect_tag_in(inner, pos, subtrees.value_end, TAG_SEQUENCE)!
         base := read_value_in(inner, subtree.value_start, subtree.value_end)!
+        if base.next < subtree.value_end:
+            opt := read_value_in(inner, base.next, subtree.value_end)!
+            # RFC 5280 §4.2.1.10: minimum [0] must be 0 and maximum [1] must be absent.
+            if opt.tag == 128 and opt.next == subtree.value_end:
+                min_body := value_bytes(inner, opt)
+                if min_body.len() == 0 or der_small_int(min_body) != 0:
+                    fail "non-zero GeneralSubtree minimum in name constraints"
+            else:
+                fail "unsupported GeneralSubtree distance field in name constraints"
         if base.tag == TAG_DNS_NAME:
-            out.push(value_bytes(inner, base).to_string_utf8()!)
-        pos = subtree.next
-    return true
-
-# collect the iPAddress subtree bases (network ++ netmask) from a GeneralSubtrees
-# sequence. only 8-byte (ipv4) and 32-byte (ipv6) bases are kept; anything else
-# is a malformed constraint and is skipped rather than trusted.
-fn collect_ip_subtrees(inner: Bytes, subtrees: DerValue, out: List[Bytes]) -> Bool!:
-    mut pos := subtrees.value_start
-    while pos < subtrees.value_end:
-        subtree := expect_tag_in(inner, pos, subtrees.value_end, TAG_SEQUENCE)!
-        base := read_value_in(inner, subtree.value_start, subtree.value_end)!
-        if base.tag == TAG_IP_ADDRESS:
+            dns_out.push(value_bytes(inner, base).to_string_utf8()!)
+        elif base.tag == TAG_IP_ADDRESS:
             body := value_bytes(inner, base)
-            if body.len() == 8 or body.len() == 32:
-                out.push(body)
+            if body.len() != 8 and body.len() != 32:
+                fail "malformed iPAddress subtree in name constraints"
+            ip_out.push(body)
+        elif is_critical:
+            fail "unsupported GeneralName type in critical name constraints"
         pos = subtree.next
     return true
 
-fn parse_name_constraints(data: Bytes, extn_value: DerValue, permitted_dns: List[String], excluded_dns: List[String], permitted_ip: List[Bytes], excluded_ip: List[Bytes]) -> Bool!:
+fn parse_name_constraints(data: Bytes, extn_value: DerValue, permitted_dns: List[String], excluded_dns: List[String], permitted_ip: List[Bytes], excluded_ip: List[Bytes], is_critical: Bool) -> Bool!:
     inner := value_bytes(data, extn_value)
     constraints := expect_tag_in(inner, 0, inner.len(), TAG_SEQUENCE)!
     if constraints.next != inner.len():
@@ -402,11 +405,11 @@ fn parse_name_constraints(data: Bytes, extn_value: DerValue, permitted_dns: List
     while pos < constraints.value_end:
         field := read_value_in(inner, pos, constraints.value_end)!
         if field.tag == TAG_PERMITTED_SUBTREES:
-            collect_dns_subtrees(inner, field, permitted_dns)!
-            collect_ip_subtrees(inner, field, permitted_ip)!
+            collect_name_subtrees(inner, field, permitted_dns, permitted_ip, is_critical)!
         elif field.tag == TAG_EXCLUDED_SUBTREES:
-            collect_dns_subtrees(inner, field, excluded_dns)!
-            collect_ip_subtrees(inner, field, excluded_ip)!
+            collect_name_subtrees(inner, field, excluded_dns, excluded_ip, is_critical)!
+        else:
+            fail "unexpected field in name constraints"
         pos = field.next
     return true
 
@@ -501,7 +504,7 @@ fn parse_extensions(data: Bytes, value: DerValue, dns_names: List[String], ip_ad
             key_cert_sign = parse_key_usage_cert_sign(data, child)!
             digital_signature = parse_key_usage_digital_signature(data, child)!
         elif oid == OID_NAME_CONSTRAINTS:
-            parse_name_constraints(data, child, permitted_dns, excluded_dns, permitted_ip, excluded_ip)!
+            parse_name_constraints(data, child, permitted_dns, excluded_dns, permitted_ip, excluded_ip, is_critical)!
         elif is_critical:
             # RFC 5280 §4.2 / §6.1: a certificate carrying a critical extension
             # this validator does not recognise MUST be rejected. otherwise a
@@ -975,7 +978,15 @@ fn der_time_to_epoch_ms(text: String) -> Int!:
     hour := parse_two_digits(text, idx + 4)!
     minute := parse_two_digits(text, idx + 6)!
     second := parse_two_digits(text, idx + 8)!
-    if month < 1 or month > 12 or day < 1 or day > 31:
+    if month < 1 or month > 12:
+        fail "der time has an invalid date"
+    mut max_day := 31
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        max_day = 30
+    elif month == 2:
+        is_leap := (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+        max_day = if is_leap: 29 else: 28
+    if day < 1 or day > max_day or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
         fail "der time has an invalid date"
     days := days_from_civil(year, month, day)
     epoch_seconds := ((days * 24 + hour) * 60 + minute) * 60 + second
@@ -1677,3 +1688,31 @@ test "x509 rejects extensions in v1/v2 certs and duplicate extensions blocks in 
     dup_body := cert.der.slice(tbs.value_start, tbs.value_end).concat(extra)
     dup_tbs_val := DerValue(TAG_SEQUENCE, 0, 0, dup_body.len(), dup_body.len(), true)
     assert(parse_tbs(dup_body, dup_tbs_val, outer_alg_der, cert.signature).is_err)
+
+test "x509 name constraints fail closed on malformed ip, min/max, critical unknown tag, and bad der time":
+    mut pd: List[String] := []
+    mut ed: List[String] := []
+    mut pi: List[Bytes] := []
+    mut ei: List[Bytes] := []
+    # 1. Malformed 4-byte iPAddress subtree (must be 8 or 32 bytes): SEQUENCE { [0] { SEQUENCE { [7] 4 bytes } } }
+    bad_ip_nc := encoding.from_hex("300aa008300687040a000001")!
+    nc_val := DerValue(TAG_OCTET_STRING, 0, 0, bad_ip_nc.len(), bad_ip_nc.len(), false)
+    assert(parse_name_constraints(bad_ip_nc, nc_val, pd, ed, pi, ei, true).is_err)
+    assert(parse_name_constraints(bad_ip_nc, nc_val, pd, ed, pi, ei, false).is_err)
+    # 2. GeneralSubtree with non-zero minimum [0]=1: SEQUENCE { [0] { SEQUENCE { [2] "a.com", [0] 0x01 } } }
+    bad_min_nc := encoding.from_hex("300ea00c300a8205612e636f6d800101")!
+    nc_min := DerValue(TAG_OCTET_STRING, 0, 0, bad_min_nc.len(), bad_min_nc.len(), false)
+    assert(parse_name_constraints(bad_min_nc, nc_min, pd, ed, pi, ei, true).is_err)
+    # 3. Critical NameConstraints with unsupported GeneralName tag [1] (rfc822Name) must fail closed
+    bad_tag_nc := encoding.from_hex("300da00b300981076140622e636f6d")!
+    nc_tag := DerValue(TAG_OCTET_STRING, 0, 0, bad_tag_nc.len(), bad_tag_nc.len(), false)
+    assert(parse_name_constraints(bad_tag_nc, nc_tag, pd, ed, pi, ei, true).is_err)
+    # 4. Malformed IP SAN length (3 bytes) fails instead of falling back to hex
+    bad_san_ip := encoding.from_hex("010203")!
+    assert(read_ip_address(bad_san_ip, DerValue(TAG_IP_ADDRESS, 0, 0, 3, 3, false)).is_err)
+    # 5. Out-of-range hour/minute/second/calendar day in DER time fails
+    assert(der_time_to_epoch_ms("250101240000Z").is_err)
+    assert(der_time_to_epoch_ms("250101006000Z").is_err)
+    assert(der_time_to_epoch_ms("250101000060Z").is_err)
+    assert(der_time_to_epoch_ms("250229000000Z").is_err)
+    assert(der_time_to_epoch_ms("240229000000Z").is_ok)

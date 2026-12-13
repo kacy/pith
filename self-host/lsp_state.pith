@@ -13,6 +13,7 @@
 # spec's tolerance for stale client positions.
 
 from driver import set_source_overlay, clear_source_overlay
+import std.bytes as bytes
 import std.text.utf16 as utf16
 from std.text import floor_boundary
 
@@ -60,9 +61,13 @@ fn hex_digit_value(c: Int) -> Int:
         return c - 55
     return -1
 
-## decode %XX escapes byte by byte; anything unescaped passes through.
+## decode %XX escapes byte by byte in linear time; %00 (NUL) is never decoded
+## into a filesystem path and invalid UTF-8 falls back to the original URI text.
 pub fn percent_decode(s: String) -> String:
-    mut out := ""
+    if s.index_of("%") < 0:
+        return s
+    buf := bytes.buffer_with_capacity(s.len())
+    defer buf.free()
     mut i := 0
     while i < s.len():
         c := ord(s[i])
@@ -71,13 +76,15 @@ pub fn percent_decode(s: String) -> String:
             hi := hex_digit_value(ord(s[i + 1]))
             lo := hex_digit_value(ord(s[i + 2]))
             if hi >= 0 and lo >= 0:
-                out = out + chr(hi * 16 + lo)
-                i = i + 3
-                consumed = true
+                decoded := hi * 16 + lo
+                if decoded != 0:
+                    buf.write_byte(decoded) catch 0
+                    i = i + 3
+                    consumed = true
         if not consumed:
-            out = out + s[i]
+            buf.write_byte(c) catch 0
             i += 1
-    return out
+    return buf.take_bytes().to_string_utf8() catch s
 
 ## the filesystem path behind a file:// uri: scheme stripped, percent
 ## escapes decoded. a uri with another scheme comes back decoded but
@@ -467,3 +474,8 @@ test "multi-file edits preserve all dirty uris without dropping earlier files":
     assert(not has_dirty())
     lsp_close_document(uri_a)
     lsp_close_document(uri_c)
+
+test "percent_decode decodes utf-8 and refuses NUL byte injection":
+    assert_eq(percent_decode("/tmp/hello%20world/caf%C3%A9.pith"), "/tmp/hello world/café.pith")
+    assert_eq(percent_decode("/tmp/a%00b.pith"), "/tmp/a%00b.pith")
+    assert_eq(percent_decode("/tmp/bad%FF.pith"), "/tmp/bad%FF.pith")

@@ -1,0 +1,28 @@
+# types whose implicit calls start a task: the first next() of a Gen and
+# every show() of a Tag spawn the job they hold. nothing else here spawns.
+
+pub struct Gen:
+    pub job: fn() -> Int
+    mut began: Bool
+
+pub fn gen(job: fn() -> Int) -> Gen:
+    return Gen(job: job, began: false)
+
+pub struct Tag:
+    pub job: fn() -> Int
+
+fn go(job: fn() -> Int) -> Int:
+    return job()
+
+impl Gen:
+    fn next() -> Int?:
+        if self.began:
+            return none
+        self.began = true
+        spawn go(self.job)
+        return 7
+
+impl Tag:
+    fn show() -> String:
+        spawn go(self.job)
+        return "tag"

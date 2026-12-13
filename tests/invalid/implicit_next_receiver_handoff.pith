@@ -1,0 +1,29 @@
+# the next() a `for` loop calls hands its receiver to a task, and the loop
+# body keeps writing the same list (E248).
+struct Feed:
+    items: List[String]
+    mut started: Bool
+
+fn churn(f: Feed) -> Int:
+    for i in 0..1000:
+        f.items.push("t{i}")
+        if f.items.len() > 64:
+            f.items.clear()
+    return 0
+
+impl Feed:
+    fn next() -> Int?:
+        if self.started:
+            return none
+        self.started = true
+        spawn churn(self)
+        return 1
+
+fn main():
+    f := Feed(items: [], started: false)
+    for v in f:
+        for i in 0..1000:
+            f.items.push("m{i}")
+            if f.items.len() > 64:
+                f.items.clear()
+    print("done {f.items.len()}")

@@ -2442,6 +2442,11 @@ fn check_implementation_declaration(node: Node):
         if cn.kind == "fn_decl":
             if method_start == 2 and fn_decl_has_holding(method_idx):
                 report_error_at(method_idx, "E272", "interface impl method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
+            elif (cn.value == "next" or cn.value == "show") and fn_decl_has_holding(method_idx):
+                # a `for` loop calls next() and an interpolated string calls
+                # show() without naming them, so no call site checks the lock
+                caller := if cn.value == "next": "a `for` loop" else: "an interpolated string"
+                report_error_with_fix_at(holding_clause_path(method_idx), "E272", "'" + cn.value + "' cannot declare holding, since " + caller + " calls it without checking the lock", "take the lock inside the method with a `locked` block")
             if not is_generic_target:
                 check_method_body(concrete_name, concrete_tid, method_idx, cn)
 
@@ -2939,6 +2944,14 @@ fn defer_body_has_forbidden_node(idx: Int) -> Bool:
         if defer_body_has_forbidden_node(child):
             return true
     return false
+
+# the first mutex path of a function's `holding` clause, where an error about
+# the clause points, or the declaration when it has none
+fn holding_clause_path(decl_idx: Int) -> Int:
+    for child in get_node(decl_idx).children:
+        if node_kind(child) == "holding" and node_child_count(child) > 0:
+            return node_child(child, 0)
+    return decl_idx
 
 fn fn_decl_has_holding(decl_idx: Int) -> Bool:
     if decl_idx < 0:

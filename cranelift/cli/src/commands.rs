@@ -11,7 +11,89 @@ use crate::temp_run::{child_exit_code, run_temp_paths, TempBuildDir};
 use crate::toolchain::{apply_pith_home, find_self_hosted_compiler, run_frontend_capture};
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Walk up from `target_path` (or fall back to cwd) looking for a `pith.toml`
+/// package root, matching `self-host/driver.pith::dr_find_package_root`.
+pub(crate) fn find_package_root(target_path: &str) -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    let target = Path::new(target_path);
+    let abs = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+    let mut cur = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent()?.to_path_buf()
+    };
+    for _ in 0..32 {
+        if cur.join("pith.toml").is_file() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    if cwd.join("pith.toml").is_file() {
+        return Some(cwd);
+    }
+    None
+}
+
+/// Enforce `PITH_FROZEN=1` and `PITH_OFFLINE=1` before native `pith build`,
+/// `pith run`, or `pith test` compiles a package target, matching the checks
+/// `self-host/pith_main` runs for `check`, `lint`, `doc`, and `package *`.
+fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
+    let frozen = env::var("PITH_FROZEN").ok().as_deref() == Some("1");
+    let offline = env::var("PITH_OFFLINE").ok().as_deref() == Some("1");
+    if !frozen && !offline {
+        return Ok(());
+    }
+    // Avoid re-running when already verified by `pith package ...` delegating here.
+    if env::var("PITH_PKG_ENV_VERIFIED").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    let Some(pkg_root) = find_package_root(target_path) else {
+        return Ok(());
+    };
+    let compiler = find_self_hosted_compiler().map_err(|e| {
+        format!(
+            "Error: PITH_FROZEN/PITH_OFFLINE verification requires self-hosted compiler: {}",
+            e
+        )
+    })?;
+    let mut cmd = Command::new(&compiler);
+    apply_pith_home(&mut cmd);
+    cmd.current_dir(&pkg_root);
+    cmd.env("PITH_PKG_ENV_VERIFIED", "1");
+    if frozen {
+        cmd.args(["package", "lock", "--frozen"]);
+        if offline {
+            cmd.arg("--offline");
+        }
+    } else {
+        cmd.args(["package", "fetch", "--offline"]);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to verify package lockfile: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            "package lockfile verification failed".to_string()
+        };
+        return Err(detail);
+    }
+    Ok(())
+}
 
 pub(crate) fn run(command: CliCommand) -> Result<i32, String> {
     match command {
@@ -58,6 +140,7 @@ fn finish_build(bytes: &[u8], func_count: usize, exe_path: &str) -> Result<(), S
 /// without its `.pith` when no output is given. The object file is written
 /// beside the executable as `<exe>.o`.
 fn cmd_build(path: &str, output: Option<&str>) -> Result<(), String> {
+    enforce_package_env_flags(path)?;
     let exe_path = output.or_else(|| default_exe_path(path)).ok_or_else(|| {
         format!(
             "Error: {} does not end in .pith, so there is no default output name; pass -o <out>",
@@ -82,6 +165,7 @@ fn cmd_build_ir(ir_path: &str, exe_path: &str) -> Result<(), String> {
 /// in a private directory removed automatically on drop unless
 /// `PITH_KEEP_RUN_ARTIFACTS` is set.
 fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, String> {
+    enforce_package_env_flags(path)?;
     let (bytes, _) = compile_to_object(path, test_opts.is_some())?;
     let keep_artifacts = env::var("PITH_KEEP_RUN_ARTIFACTS").is_ok();
     let temp_root = env::temp_dir();

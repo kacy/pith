@@ -37,14 +37,35 @@ pub(crate) fn driver_abi_path(driver: &str) -> String {
 }
 
 /// Record that a freshly built ir_driver matches this cli's runtime table.
-/// Any other executable is left alone.
+/// Any other executable is left alone. Uses an exclusive non-symlink temp file
+/// with a randomized suffix before atomic rename into `<exe>.abi`.
 pub(crate) fn stamp_if_ir_driver(exe_path: &str) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Write;
+
     if Path::new(exe_path).file_name().and_then(|n| n.to_str()) == Some("ir_driver") {
         let abi_path = driver_abi_path(exe_path);
-        let tmp_path = format!("{}.{}.tmp", abi_path, std::process::id());
-        if let Err(e) =
-            fs::write(&tmp_path, RUNTIME_ABI).and_then(|_| fs::rename(&tmp_path, &abi_path))
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let nonce = h.finish();
+        let tmp_path = format!("{}.{}.{nonce:016x}.tmp", abi_path, std::process::id());
+
+        let mut opts = fs::OpenOptions::new();
+        // `create_new(true)` passes `O_CREAT | O_EXCL`, which never follows
+        // symlinks (even dangling ones) on POSIX.
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let res = opts
+            .open(&tmp_path)
+            .and_then(|mut f| f.write_all(RUNTIME_ABI.as_bytes()))
+            .and_then(|_| fs::rename(&tmp_path, &abi_path));
+        if let Err(e) = res {
             let _ = fs::remove_file(&tmp_path);
             eprintln!(
                 "warning: could not record the runtime ABI of {}: {}",

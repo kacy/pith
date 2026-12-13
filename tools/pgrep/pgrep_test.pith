@@ -1,6 +1,7 @@
 import std.bytes as bytes
 import std.fs as fs
 import std.os.path as path
+import std.os.process as process
 import pgrep as pgrep
 
 test "pgrep counts matching lines without double-counting multiple hits per line":
@@ -178,3 +179,21 @@ test "pgrep parallel single-file chunking matches single-worker result":
     cfg_re4 := pgrep.parse_args(["pgrep", "-s", "-w", "4", "MATCH_TOKEN_[A-Z]+", big])!
     res_re4 := pgrep.run_grep(cfg_re4)!
     assert_eq(res_re4.matches, 80)
+
+test "pgrep skips FIFOs without hanging when passed directly or inside a directory":
+    root := fs.make_temp_dir("pith-pgrep-fifo-")!
+    defer fs.remove_tree(root)
+    fifo_path := path.join(root, "pipe.fifo")
+    mk := process.command("mkfifo").args([fifo_path]).output()!
+    assert_eq(mk.status, 0)
+    fs.write(path.join(root, "ok.txt"), "needle_fifo_test\n")!
+
+    # Direct FIFO argument must not hang and must return 0 matches.
+    cfg_direct := pgrep.parse_args(["pgrep", "-s", "-w", "1", "needle_fifo_test", fifo_path])!
+    res_direct := pgrep.run_grep(cfg_direct)!
+    assert_eq(res_direct.matches, 0)
+
+    # Directory containing a FIFO still finds regular files cleanly.
+    cfg_dir := pgrep.parse_args(["pgrep", "-s", "-w", "2", "needle_fifo_test", root])!
+    res_dir := pgrep.run_grep(cfg_dir)!
+    assert_eq(res_dir.matches, 1)

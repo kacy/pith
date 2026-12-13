@@ -68,25 +68,40 @@ extern "C" fn restore_at_exit() {
     }
 }
 
-/// is `fd` a terminal? 1 or 0.
-#[no_mangle]
-pub extern "C" fn pith_term_is_tty(fd: i64) -> i64 {
+/// Only standard process descriptors (stdin=0, stdout=1, stderr=2) are exposed
+/// through the `pith_term_*` FFI surface so safe Pith code cannot bypass
+/// `fd_handle` generational guards or tamper with internal runtime FDs (such as
+/// the signal pipe or epoll/kqueue eventfd), and cannot truncate `i64 -> i32`.
+#[inline]
+fn stdio_fd(fd: i64) -> Option<i32> {
+    if (0..=2).contains(&fd) {
+        Some(fd as i32)
+    } else {
+        None
+    }
+}
+
+fn term_is_tty_fd(fd: i32) -> i64 {
     if fd < 0 {
         return 0;
     }
     // SAFETY: isatty on any fd is a read-only query.
-    i64::from(unsafe { libc::isatty(fd as i32) } == 1)
+    i64::from(unsafe { libc::isatty(fd) } == 1)
 }
 
-/// save `fd`'s termios and enter raw mode (`cfmakeraw`, `VMIN=1`/`VTIME=0`).
-/// arms the atexit restore hook the first time. 1 on success, 0 on failure or
-/// a non-tty. entering twice is idempotent: the first saved state is kept.
+/// is `fd` a terminal? 1 or 0. Restricted to stdio descriptors (0..=2).
 #[no_mangle]
-pub extern "C" fn pith_term_raw_enter(fd: i64) -> i64 {
+pub extern "C" fn pith_term_is_tty(fd: i64) -> i64 {
+    let Some(fd) = stdio_fd(fd) else {
+        return 0;
+    };
+    term_is_tty_fd(fd)
+}
+
+fn term_raw_enter_fd(fd: i32) -> i64 {
     if fd < 0 {
         return 0;
     }
-    let fd = fd as i32;
     // SAFETY: `termios` is POD; filled by `tcgetattr` below before any read.
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: `tcgetattr` initializes `termios` on this stack.
@@ -120,6 +135,18 @@ pub extern "C" fn pith_term_raw_enter(fd: i64) -> i64 {
     1
 }
 
+/// save `fd`'s termios and enter raw mode (`cfmakeraw`, `VMIN=1`/`VTIME=0`).
+/// arms the atexit restore hook the first time. 1 on success, 0 on failure or
+/// a non-tty. entering twice is idempotent: the first saved state is kept.
+/// Restricted to stdio descriptors (0..=2).
+#[no_mangle]
+pub extern "C" fn pith_term_raw_enter(fd: i64) -> i64 {
+    let Some(fd) = stdio_fd(fd) else {
+        return 0;
+    };
+    term_raw_enter_fd(fd)
+}
+
 /// restore the termios saved by `pith_term_raw_enter`. 1 when the terminal is
 /// back in its original state (including when nothing was saved), 0 when the
 /// restore syscall itself failed. idempotent.
@@ -128,18 +155,14 @@ pub extern "C" fn pith_term_restore(_fd: i64) -> i64 {
     i64::from(restore_saved())
 }
 
-/// the terminal size as `(rows << 16) | cols`, or -1 when `fd` is not a tty
-/// or the query fails. packed so the ABI stays one plain integer; the pith
-/// wrapper unpacks with shifts.
-#[no_mangle]
-pub extern "C" fn pith_term_size(fd: i64) -> i64 {
+fn term_size_fd(fd: i32) -> i64 {
     if fd < 0 {
         return -1;
     }
     // SAFETY: `winsize` is POD; filled by `TIOCGWINSZ` ioctl before any read.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: ioctl writing a winsize of exactly the size we declare.
-    if unsafe { libc::ioctl(fd as i32, libc::TIOCGWINSZ, &mut ws) } != 0 {
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } != 0 {
         return -1;
     }
     if ws.ws_col == 0 && ws.ws_row == 0 {
@@ -148,21 +171,22 @@ pub extern "C" fn pith_term_size(fd: i64) -> i64 {
     ((ws.ws_row as i64) << 16) | (ws.ws_col as i64)
 }
 
-/// read up to `max` bytes from `fd`, waiting at most `timeout_ms` (-1 waits
-/// forever) for the first byte. returns a `Bytes` handle: non-empty on data,
-/// **empty on timeout** (normal: the escape-sequence parser uses short
-/// timeouts constantly), and `0` (the failure sentinel) on EOF or a hard
-/// error, both of which mean the terminal session is over.
-///
-/// the wait parks a green task on the reactor exactly like a socket read; the
-/// read itself is a plain blocking `read(2)` that poll has just cleared, so
-/// stdin's fd flags never change.
+/// the terminal size as `(rows << 16) | cols`, or -1 when `fd` is not a tty
+/// or the query fails. packed so the ABI stays one plain integer; the pith
+/// wrapper unpacks with shifts. Restricted to stdio descriptors (0..=2).
 #[no_mangle]
-pub extern "C" fn pith_term_read(fd: i64, max: i64, timeout_ms: i64) -> i64 {
+pub extern "C" fn pith_term_size(fd: i64) -> i64 {
+    let Some(fd) = stdio_fd(fd) else {
+        return -1;
+    };
+    term_size_fd(fd)
+}
+
+fn term_read_fd(fd: i32, max: i64, timeout_ms: i64) -> i64 {
     if fd < 0 || max <= 0 {
         return 0;
     }
-    match fdio::wait_ready_level(fd, true, timeout_ms) {
+    match fdio::wait_ready_level(fd as i64, true, timeout_ms) {
         0 => return pith_bytes_from_vec(Vec::new()),
         1 => {}
         _ => return 0,
@@ -174,7 +198,7 @@ pub extern "C" fn pith_term_read(fd: i64, max: i64, timeout_ms: i64) -> i64 {
             let _native = crate::cycle::native_bracket();
             // SAFETY: reading up to `size` bytes into a buffer we own, on an fd
             // poll just reported readable.
-            unsafe { libc::read(fd as i32, buf.as_mut_ptr() as *mut libc::c_void, size) }
+            unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, size) }
         };
         if n > 0 {
             buf.truncate(n as usize);
@@ -192,14 +216,29 @@ pub extern "C" fn pith_term_read(fd: i64, max: i64, timeout_ms: i64) -> i64 {
     }
 }
 
-fn write_all_fd(fd: i64, buf: &[u8]) -> i64 {
+/// read up to `max` bytes from `fd`, waiting at most `timeout_ms` (-1 waits
+/// forever) for the first byte. returns a `Bytes` handle: non-empty on data,
+/// **empty on timeout** (normal: the escape-sequence parser uses short
+/// timeouts constantly), and `0` (the failure sentinel) on EOF or a hard
+/// error, both of which mean the terminal session is over.
+///
+/// Restricted to stdio descriptors (0..=2).
+#[no_mangle]
+pub extern "C" fn pith_term_read(fd: i64, max: i64, timeout_ms: i64) -> i64 {
+    let Some(fd) = stdio_fd(fd) else {
+        return 0;
+    };
+    term_read_fd(fd, max, timeout_ms)
+}
+
+fn write_all_fd(fd: i32, buf: &[u8]) -> i64 {
     let mut written = 0usize;
     while written < buf.len() {
         let rest = &buf[written..];
         let n = {
             let _native = crate::cycle::native_bracket();
             // SAFETY: writing from a slice we borrow for the duration of the call.
-            unsafe { libc::write(fd as i32, rest.as_ptr() as *const libc::c_void, rest.len()) }
+            unsafe { libc::write(fd, rest.as_ptr() as *const libc::c_void, rest.len()) }
         };
         if n > 0 {
             written += n as usize;
@@ -212,7 +251,7 @@ fn write_all_fd(fd: i64, buf: &[u8]) -> i64 {
         if fdio::is_would_block(err) {
             // stdout stays blocking under this design, but a caller pointing
             // this at a non-blocking fd still deserves progress, not a lie.
-            if fdio::wait_ready_unguarded(fd, false, -1) == 1 {
+            if fdio::wait_ready_unguarded(fd as i64, false, -1) == 1 {
                 continue;
             }
             return -1;
@@ -222,16 +261,23 @@ fn write_all_fd(fd: i64, buf: &[u8]) -> i64 {
     written as i64
 }
 
-/// write all of a `Bytes` value to `fd`, looping over partial writes. returns
-/// the byte count on success, -1 on a bad handle or an error mid-write. no
-/// newline is appended: that is the point.
-#[no_mangle]
-pub extern "C" fn pith_term_write(fd: i64, data: i64) -> i64 {
+fn term_write_fd(fd: i32, data: i64) -> i64 {
     if fd < 0 {
         return -1;
     }
     // SAFETY: `with_bytes` validates `data` before borrowing its slice.
     unsafe { with_bytes(data, |buf| write_all_fd(fd, buf)) }.unwrap_or(-1)
+}
+
+/// write all of a `Bytes` value to `fd`, looping over partial writes. returns
+/// the byte count on success, -1 on a bad handle or an error mid-write. no
+/// newline is appended: that is the point. Restricted to stdio descriptors (0..=2).
+#[no_mangle]
+pub extern "C" fn pith_term_write(fd: i64, data: i64) -> i64 {
+    let Some(fd) = stdio_fd(fd) else {
+        return -1;
+    };
+    term_write_fd(fd, data)
 }
 
 #[cfg(test)]
@@ -289,10 +335,10 @@ mod tests {
     #[test]
     fn is_tty_distinguishes_pty_from_pipe() {
         let (master, slave) = open_pty();
-        assert_eq!(pith_term_is_tty(slave as i64), 1);
+        assert_eq!(term_is_tty_fd(slave), 1);
         let mut fds = [0i32; 2];
         unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
-        assert_eq!(pith_term_is_tty(fds[0] as i64), 0);
+        assert_eq!(term_is_tty_fd(fds[0]), 0);
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
@@ -306,7 +352,7 @@ mod tests {
         let (master, slave) = open_pty();
         let mut before: libc::termios = unsafe { std::mem::zeroed() };
         unsafe { assert_eq!(libc::tcgetattr(slave, &mut before), 0) };
-        assert_eq!(pith_term_raw_enter(slave as i64), 1);
+        assert_eq!(term_raw_enter_fd(slave), 1);
         let mut raw: libc::termios = unsafe { std::mem::zeroed() };
         unsafe { assert_eq!(libc::tcgetattr(slave, &mut raw), 0) };
         // raw mode turned canonical processing and echo off.
@@ -337,7 +383,7 @@ mod tests {
             ws_ypixel: 0,
         };
         unsafe { assert_eq!(libc::ioctl(slave, libc::TIOCSWINSZ, &ws), 0) };
-        let packed = pith_term_size(slave as i64);
+        let packed = term_size_fd(slave);
         assert_eq!(packed >> 16, 40);
         assert_eq!(packed & 0xffff, 120);
         close_pair(master, slave);
@@ -347,7 +393,7 @@ mod tests {
     fn size_fails_on_a_pipe() {
         let mut fds = [0i32; 2];
         unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
-        assert_eq!(pith_term_size(fds[0] as i64), -1);
+        assert_eq!(term_size_fd(fds[0]), -1);
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
@@ -360,7 +406,7 @@ mod tests {
         let (master, slave) = open_pty();
         // raw mode, or the pty's canonical line buffer holds bytes until a
         // newline and the first read below times out instead of seeing data.
-        assert_eq!(pith_term_raw_enter(slave as i64), 1);
+        assert_eq!(term_raw_enter_fd(slave), 1);
         // data waiting: read returns it.
         let sent = b"ab";
         unsafe {
@@ -369,17 +415,17 @@ mod tests {
                 2
             )
         };
-        let handle = pith_term_read(slave as i64, 4096, 1000);
+        let handle = term_read_fd(slave, 4096, 1000);
         assert_ne!(handle, 0);
         assert_eq!(bytes_slice(handle), sent);
         // nothing waiting: a short timeout yields an empty Bytes, not a fail.
-        let handle = pith_term_read(slave as i64, 4096, 30);
+        let handle = term_read_fd(slave, 4096, 30);
         assert_ne!(handle, 0);
         assert!(bytes_slice(handle).is_empty());
         // master closed: EOF is the 0 sentinel.
         assert_eq!(pith_term_restore(slave as i64), 1);
         unsafe { libc::close(master) };
-        let handle = pith_term_read(slave as i64, 4096, 1000);
+        let handle = term_read_fd(slave, 4096, 1000);
         assert_eq!(handle, 0);
         unsafe { libc::close(slave) };
     }
@@ -388,12 +434,12 @@ mod tests {
     fn ctrl_c_is_a_byte_under_raw_mode() {
         let _guard = crate::sync::lock(&RAW_LOCK);
         let (master, slave) = open_pty();
-        assert_eq!(pith_term_raw_enter(slave as i64), 1);
+        assert_eq!(term_raw_enter_fd(slave), 1);
         unsafe {
             let b = [0x03u8];
             assert_eq!(libc::write(master, b.as_ptr() as *const libc::c_void, 1), 1);
         }
-        let handle = pith_term_read(slave as i64, 16, 1000);
+        let handle = term_read_fd(slave, 16, 1000);
         assert_ne!(handle, 0);
         assert_eq!(bytes_slice(handle), vec![0x03]);
         assert_eq!(pith_term_restore(slave as i64), 1);
@@ -405,7 +451,7 @@ mod tests {
         let (master, slave) = open_pty();
         let payload = b"abc".to_vec();
         let handle = pith_bytes_from_vec(payload.clone());
-        assert_eq!(pith_term_write(slave as i64, handle), 3);
+        assert_eq!(term_write_fd(slave, handle), 3);
         let mut buf = [0u8; 16];
         let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, 16) };
         assert_eq!(n, 3);
@@ -414,11 +460,17 @@ mod tests {
     }
 
     #[test]
-    fn write_rejects_a_garbage_handle_and_a_bad_fd() {
+    fn write_rejects_a_garbage_handle_and_non_stdio_fds() {
         assert_eq!(pith_term_write(1, 12345), -1);
         let handle = pith_bytes_from_vec(b"x".to_vec());
-        assert_eq!(pith_term_write(-1, handle), -1);
-        assert_eq!(pith_term_read(-1, 16, 0), 0);
+        for bad_fd in [-1i64, 3, 42, (1i64 << 32) | 1, 1i64 << 31, i64::MAX] {
+            assert_eq!(pith_term_is_tty(bad_fd), 0);
+            assert_eq!(pith_term_raw_enter(bad_fd), 0);
+            assert_eq!(pith_term_size(bad_fd), -1);
+            assert_eq!(pith_term_read(bad_fd, 16, 0), 0);
+            assert_eq!(pith_term_write(bad_fd, handle), -1);
+        }
+        unsafe { crate::bytes::pith_bytes_release(handle) };
     }
 
     #[test]

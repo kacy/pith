@@ -61,18 +61,24 @@ fn pf_collect_rel_files(root_dir: String, rel_dir: String, depth: Int, out: List
     if depth > PF_MAX_WALK_DEPTH:
         fail "directory nesting exceeds maximum depth (" + PF_MAX_WALK_DEPTH.to_string() + ") in " + root_dir
     cur_dir := if rel_dir.len() > 0: pm_join_path(root_dir, rel_dir) else: root_dir
-    if not fs.is_dir(cur_dir):
+    raw := list_dir_entries(cur_dir, 0)
+    if raw.len() == 1 and raw[0] == "":
         fail "directory not found: " + cur_dir
-    for name in fs.list(cur_dir):
+    for encoded in raw:
+        if encoded.len() < 3 or encoded[1] != "/":
+            continue
+        kind := encoded[0]
+        name := encoded.substring(2, encoded.len())
         if pf_skip_dir_entry(name):
             continue
         if pm_has_control_char(name):
             fail "unsafe control character in filename inside " + cur_dir
         rel := if rel_dir.len() > 0: rel_dir + "/" + name else: name
-        full := pm_join_path(root_dir, rel)
-        if fs.is_dir(full):
+        if kind == "L":
+            fail "symlink refused in package tree: " + rel
+        if kind == "D":
             pf_collect_rel_files(root_dir, rel, depth + 1, out)!
-        elif fs.is_file(full):
+        elif kind == "F":
             out.push(rel)
     return true
 
@@ -105,20 +111,27 @@ pub fn pf_verify_dirhash(root_dir: String, expected_hash: String, label: String)
 fn pf_copy_tree_depth(src_dir: String, dest_dir: String, depth: Int) -> Bool!:
     if depth > PF_MAX_WALK_DEPTH:
         fail "directory nesting exceeds maximum depth (" + PF_MAX_WALK_DEPTH.to_string() + ") in " + src_dir
-    if not fs.is_dir(src_dir):
+    raw := list_dir_entries(src_dir, 0)
+    if raw.len() == 1 and raw[0] == "":
         fail "source directory not found: " + src_dir
     if not fs.make_dirs(dest_dir):
         fail "could not create directory: " + dest_dir
-    for name in fs.list(src_dir):
+    for encoded in raw:
+        if encoded.len() < 3 or encoded[1] != "/":
+            continue
+        kind := encoded[0]
+        name := encoded.substring(2, encoded.len())
         if pf_skip_dir_entry(name):
             continue
         if pm_has_control_char(name):
             fail "unsafe control character in filename inside " + src_dir
+        if kind == "L":
+            fail "symlink refused while copying package tree: " + pm_join_path(src_dir, name)
         src_item := pm_join_path(src_dir, name)
         dst_item := pm_join_path(dest_dir, name)
-        if fs.is_dir(src_item):
+        if kind == "D":
             pf_copy_tree_depth(src_item, dst_item, depth + 1)!
-        elif fs.is_file(src_item):
+        elif kind == "F":
             data := fs.read_bytes(src_item)!
             fs.write_bytes(dst_item, data)!
     return true
@@ -573,6 +586,11 @@ fn pf_commit_staged_tree(stage_root: String, tree_dir: String, expected_hash: St
 pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: String, offline: Bool, allow_local_sources: Bool) -> FetchedTree!:
     if not pm_safe_subdir(subdir):
         fail "invalid subdir '" + subdir + "' for " + url_text
+    # Validate URL scheme and trust boundary before consulting the cache so
+    # disallowed schemes (e.g. plain http:// or file:// in remote transitive
+    # manifests) cannot slip through via a pre-populated cache entry.
+    parsed_init := url_mod.parse(url_text)
+    pf_url_allowed(url_mod.scheme(parsed_init), url_mod.host(parsed_init), false, allow_local_sources)!
     if expected_hash.len() > 0:
         cached := pm_cache_dir_for_hash(expected_hash)
         if cached.len() > 0 and fs.is_dir(cached):
@@ -609,7 +627,11 @@ pub fn pf_validate_git_url(url: String, allow_local_sources: Bool) -> Bool!:
         fail "empty git URL"
     if trimmed.starts_with("-") or pm_has_control_char(trimmed):
         fail "unsafe git URL: " + url
-    if trimmed.starts_with("https://") or trimmed.starts_with("ssh://") or trimmed.starts_with("git@"):
+    if trimmed.starts_with("https://"):
+        return true
+    if trimmed.starts_with("ssh://") or trimmed.starts_with("git@"):
+        if not allow_local_sources:
+            fail "remote dependency cannot use ssh:// or git@ URL (https:// required): " + url
         return true
     if trimmed.starts_with("http://"):
         if not allow_local_sources:
@@ -660,7 +682,7 @@ fn pf_build_git_command(cwd_dir: String, argv: List[String], protocols: String) 
         "-c", "protocol.ext.allow=never",
     ]
     hardened.extend(argv)
-    mut cmd := process.command("git").args(hardened).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("GIT_ALLOW_PROTOCOL", protocols)
+    mut cmd := process.command("git").args(hardened).env("GIT_TERMINAL_PROMPT", "0").env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes").env("GIT_LFS_SKIP_SMUDGE", "1").env("GIT_ALLOW_PROTOCOL", protocols)
     if cwd_dir.len() > 0:
         cmd = cmd.cwd(cwd_dir)
     return cmd
@@ -947,3 +969,35 @@ test "bounded git archive streaming rejects oversized archives and accepts small
     out_dir := pm_join_path(root, "out")
     assert(pf_extract_tar_safe(ok_bytes, out_dir, false)!)
     assert(fs.is_file(pm_join_path(out_dir, "data.txt")))
+
+test "package fetch rejects symlinks, remote ssh git urls, and unallowed cached http urls":
+    root := fs.make_temp_dir("pith-pkg-sec-")!
+    defer fs.remove_tree(root)
+
+    # 1. Symlink inside a package directory must fail both dirhash and copy.
+    secret := pm_join_path(root, "secret.txt")
+    assert(fs.write(secret, "top-secret")!)
+    pkg_dir := pm_join_path(root, "pkg")
+    assert(fs.make_dirs(pkg_dir))
+    assert(fs.write(pm_join_path(pkg_dir, "lib.pith"), "pub fn f() -> Int:\n    return 1\n")!)
+    ln_res := process.command("ln").args(["-s", secret, pm_join_path(pkg_dir, "leak.pith")]).output()!
+    assert_eq(ln_res.status, 0)
+
+    hash_res := pf_compute_dirhash(pkg_dir)
+    assert(hash_res.is_err)
+    assert(hash_res.err.contains("symlink"))
+
+    copy_res := pf_copy_package_tree(pkg_dir, pm_join_path(root, "vendor"))
+    assert(copy_res.is_err)
+    assert(copy_res.err.contains("symlink"))
+
+    # 2. Remote transitive git dependencies cannot use ssh:// or git@.
+    assert(pf_validate_git_url("ssh://git@github.com/org/repo.git", false).is_err)
+    assert(pf_validate_git_url("git@github.com:org/repo.git", false).is_err)
+    assert(pf_validate_git_url("ssh://git@github.com/org/repo.git", true).is_ok)
+
+    # 3. Disallowed HTTP URL is rejected before cache lookup or offline check when allow_local_sources is false.
+    http_url := "http://127.0.0.1:9999/pkg.tar.gz"
+    cached_res := pf_fetch_url_package(http_url, "sha256:0000000000000000000000000000000000000000000000000000000000000000", "", true, false)
+    assert(cached_res.is_err)
+    assert(cached_res.err.contains("https://"))

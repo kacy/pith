@@ -427,4 +427,23 @@ fn read_file_bytes_batch_and_range_cover_edges_and_ownership() {
         assert_eq!(pith_read_file_bytes_range(missing_c.as_ptr(), 0, 4), 0);
         assert_eq!(pith_read_file_bytes_range(std::ptr::null(), 0, 4), 0);
     }
+
+    // Named pipe (FIFO) must never block open(2) in batch or range reads.
+    let fifo = scratch.0.join("pipe.fifo");
+    let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+    unsafe {
+        assert_eq!(libc::mkfifo(fifo_c.as_ptr(), 0o600), 0);
+        assert_eq!(pith_read_file_bytes_range(fifo_c.as_ptr(), 0, 64), 0);
+        let paths = crate::collections::list::pith_list_new(8, 1);
+        let cs = crate::pith_copy_bytes_to_cstring(fifo.to_str().unwrap().as_bytes());
+        crate::collections::list::pith_list_push_value_owned(paths, cs as i64);
+        let res_handle = pith_read_file_bytes_batch(paths.ptr as i64);
+        assert_ne!(res_handle, 0);
+        let res_list = crate::collections::list::PithList { ptr: res_handle as *mut () };
+        assert_eq!(crate::collections::list::pith_list_len(res_list), 1);
+        let b0 = crate::collections::list::pith_list_get_value(res_list, 0);
+        assert_eq!(crate::bytes::with_bytes(b0, <[u8]>::to_vec), Some(Vec::new()));
+        crate::collections::list::pith_list_release_handle(res_handle);
+        crate::collections::list::pith_list_release_handle(paths.ptr as i64);
+    }
 }

@@ -251,13 +251,31 @@ fn append_slice_to_buf(buffer: &mut PithByteBuffer, bytes: &[u8]) {
 #[cold]
 #[inline(never)]
 fn append_bytes_to_buf_grow(buffer: &mut PithByteBuffer, bytes: &[u8]) {
-    buffer.with_vec(|v| v.extend_from_slice(bytes));
+    let ok = buffer.with_vec(|v| {
+        if v.try_reserve(bytes.len()).is_err() {
+            return false;
+        }
+        v.extend_from_slice(bytes);
+        true
+    });
+    if !ok {
+        crate::failure::fail_static("byte buffer allocation failed");
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn byte_buffer_write_byte_grow(buffer: &mut PithByteBuffer, byte: u8) {
-    buffer.with_vec(|v| v.push(byte));
+    let ok = buffer.with_vec(|v| {
+        if v.try_reserve(1).is_err() {
+            return false;
+        }
+        v.push(byte);
+        true
+    });
+    if !ok {
+        crate::failure::fail_static("byte buffer allocation failed");
+    }
 }
 
 /// append `bytes` to `buffer`, returning the count appended (`0` for an empty
@@ -454,10 +472,12 @@ fn byte_buffer_write_word_impl(buffer: &mut PithByteBuffer, word: i64, count: i6
         PERF_BYTE_BUFFER_WRITES += 1,
         PERF_BYTE_BUFFER_WRITE_BYTES += count as usize,
     );
-    buffer.with_vec(|data| {
-        data.reserve(8);
+    let ok = buffer.with_vec(|data| {
+        if data.try_reserve(8).is_err() {
+            return false;
+        }
         let len = data.len();
-        // SAFETY: `reserve(8)` ensures 8 bytes of spare capacity at `len`, and
+        // SAFETY: `try_reserve(8)` ensures 8 bytes of spare capacity at `len`, and
         // `1 <= count <= 8`, so `len + count` bytes are initialized.
         unsafe {
             std::ptr::write_unaligned(
@@ -466,8 +486,9 @@ fn byte_buffer_write_word_impl(buffer: &mut PithByteBuffer, word: i64, count: i6
             );
             data.set_len(len + count as usize);
         }
+        true
     });
-    1
+    if ok { 1 } else { 0 }
 }
 
 /// Append the low `count` bytes of `word`, least significant first.

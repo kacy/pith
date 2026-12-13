@@ -130,7 +130,9 @@ pub fn store_set_cookie(jar: CookieJar, header_value: String, req_host: String, 
                     norm := normalize_domain(v)
                     if norm != "":
                         req_lower := req_host.to_lower()
-                        if req_lower == norm or req_lower.ends_with("." + norm):
+                        # Refuse single-label TLD supercookies (e.g. Domain=com)
+                        # unless the request host itself is that exact label.
+                        if req_lower == norm or (norm.contains(".") and req_lower.ends_with("." + norm)):
                             domain = norm
                             include_subdomains = true
                 elif k == "path":

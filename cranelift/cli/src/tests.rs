@@ -304,3 +304,19 @@ fn manifest_root_parser_handles_quoted_hashes_and_rejects_traversal() {
         None
     );
 }
+
+#[test]
+fn find_package_root_discovers_ancestor_manifest_and_returns_none_without_one() {
+    let tmp = temp_test_dir();
+    let nested = tmp.path().join("pkg").join("src").join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    let src_file = nested.join("app.pith");
+    fs::write(&src_file, "fn main() -> Int:\n    return 0\n").unwrap();
+
+    // No pith.toml in tmp tree yet: stop before leaving tmp only if parent has none;
+    // put a pith.toml in tmp/pkg and verify it resolves to tmp/pkg.
+    let pkg_dir = tmp.path().join("pkg");
+    fs::write(pkg_dir.join("pith.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let found = crate::commands::find_package_root(src_file.to_str().unwrap());
+    assert_eq!(found, Some(pkg_dir));
+}

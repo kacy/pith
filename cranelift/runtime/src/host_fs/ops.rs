@@ -279,50 +279,63 @@ const MAX_RANGE_READ_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum files accepted in a single `pith_read_file_bytes_batch` call.
 const MAX_BATCH_READ_FILES: usize = 4096;
 
-/// Read a regular file into a `Vec<u8>`, avoiding the extra EOF `read` syscall
-/// that `std::fs::read` performs when `metadata.len()` already gave the exact
-/// size of a steady regular file. Non-regular files (FIFOs, sockets, devices)
-/// are skipped so a batch read cannot hang on a blocking pipe.
-fn read_regular_file_fast(path: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+/// Maximum total bytes accumulated across a single `pith_read_file_bytes_batch` call.
+const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+/// Open a regular file without blocking on FIFOs/devices (`O_NONBLOCK` on open,
+/// followed by `fstat` checking `meta.is_file()`). Regular files ignore
+/// `O_NONBLOCK` for `read`/`pread` on POSIX, while named pipes return
+/// immediately so we can reject them without wedging a blocking-pool thread.
+fn open_regular_file_nonblocking(path: &str) -> Option<(std::fs::File, u64)> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let size = usize::try_from(meta.len()).ok()?;
+    Some((file, meta.len()))
+}
+
+/// Read a regular file into a `Vec<u8>` up to `max_bytes`, avoiding the extra
+/// EOF `read` syscall that `std::fs::read` performs when `metadata.len()`
+/// already gave the exact size. Non-regular files (FIFOs, sockets, devices) are
+/// opened with `O_NONBLOCK` and rejected via `fstat` so a batch read cannot
+/// hang on a blocking pipe.
+fn read_regular_file_fast(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (mut file, file_len) = open_regular_file_nonblocking(path)?;
+    let size = usize::try_from(file_len).ok()?;
     if size == 0 {
         return Some(Vec::new());
     }
-    if size <= 64 * 1024 * 1024 {
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(size).ok()?;
-        buf.resize(size, 0);
-        let mut filled = 0usize;
-        while filled < size {
-            match file.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        buf.truncate(filled);
-        return Some(buf);
+    if size > max_bytes {
+        return None;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
+    buf.try_reserve_exact(size).ok()?;
+    buf.resize(size, 0);
+    let mut filled = 0usize;
+    while filled < size {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
     Some(buf)
 }
 
 fn read_file_range_at(path: &str, offset: u64, max_len: usize) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let file_len = meta.len();
+    let (file, file_len) = open_regular_file_nonblocking(path)?;
     if offset >= file_len || max_len == 0 {
         return Some(Vec::new());
     }
@@ -378,9 +391,16 @@ pub unsafe extern "C" fn pith_read_file_bytes_batch(paths: i64) -> i64 {
         owned_paths.push(unsafe { with_cstr_str(elem, str::to_owned) });
     }
     let results = blocking::run(&POOL, move || {
+        let mut budget = MAX_BATCH_TOTAL_BYTES;
         owned_paths
             .into_iter()
-            .map(|opt_p| opt_p.and_then(|p| read_regular_file_fast(&p)).unwrap_or_default())
+            .map(|opt_p| {
+                let data = opt_p
+                    .and_then(|p| read_regular_file_fast(&p, budget.min(64 * 1024 * 1024)))
+                    .unwrap_or_default();
+                budget = budget.saturating_sub(data.len());
+                data
+            })
             .collect::<Vec<Vec<u8>>>()
     });
     // SAFETY: Allocates a fresh Bytes-tagged list (elem_size = 8, tag = 5).

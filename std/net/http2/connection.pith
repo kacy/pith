@@ -194,11 +194,47 @@ fn empty_fields() -> List[hpack.HeaderField]:
 
 NO_FIELDS := empty_fields()
 
+fn h2_value_has_ctl(s: String) -> Bool:
+    mut i := 0
+    while i < s.len():
+        b := ord(s[i])
+        if b == 0 or b == 10 or b == 13:
+            return true
+        i += 1
+    return false
+
+fn h2_valid_regular_header_name(name: String) -> Bool:
+    if name.len() == 0 or ord(name[0]) == 58:
+        return false
+    mut i := 0
+    while i < name.len():
+        b := ord(name[i])
+        # Reject uppercase ASCII (RFC 9113 §8.2.1), control bytes, whitespace,
+        # colon, and non-token delimiters.
+        if (b >= 65 and b <= 90) or b <= 32 or b >= 127 or b == 58:
+            return false
+        i += 1
+    return true
+
 # a request's four pseudo-header fields (RFC 9113 §8.3.1), followed by the
-# regular fields in `extra`.
-fn request_fields(method: String, scheme: String, authority: String, path: String, extra: List[hpack.HeaderField]) -> List[hpack.HeaderField]:
+# regular fields in `extra`, rejecting CRLF/NUL injection and forged pseudo-headers.
+fn request_fields(method: String, scheme: String, authority: String, path: String, extra: List[hpack.HeaderField]) -> List[hpack.HeaderField]!:
+    if method.len() == 0 or h2_value_has_ctl(method):
+        fail "http2: invalid :method header"
+    if scheme.len() == 0 or h2_value_has_ctl(scheme):
+        fail "http2: invalid :scheme header"
+    if h2_value_has_ctl(authority):
+        fail "http2: invalid :authority header"
+    if path.len() == 0 or h2_value_has_ctl(path):
+        fail "http2: invalid :path header"
     mut fields := [hpack.header_field(":method", method), hpack.header_field(":path", path), hpack.header_field(":scheme", scheme), hpack.header_field(":authority", authority)]
-    fields.extend(extra)
+    for h in extra:
+        lower_name := h.name.to_lower()
+        if not h2_valid_regular_header_name(lower_name):
+            fail "http2: invalid request header name: " + h.name
+        if h2_value_has_ctl(h.value):
+            fail "http2: invalid control character in header value for " + lower_name
+        fields.push(hpack.header_field(lower_name, h.value))
     return fields
 
 impl Connection:
@@ -502,7 +538,7 @@ impl Connection:
     fn request_get(authority: String, path: String) -> Response!:
         stream_id := self.next_stream_id
         self.next_stream_id = self.next_stream_id + 2
-        block := self.encode_block(request_fields("GET", self.scheme(), authority, path, NO_FIELDS))
+        block := self.encode_block(request_fields("GET", self.scheme(), authority, path, NO_FIELDS)!)
         self.send_frame(frames.headers_frame(stream_id, block, true, true))!
         return self.read_response(stream_id)!
 
@@ -2077,7 +2113,7 @@ impl Client:
     # server-streaming request has no body); false to keep sending DATA with
     # Stream.send. safe to call from many tasks concurrently.
     pub fn open_stream(method: String, authority: String, path: String, extra: List[hpack.HeaderField], end_stream: Bool) -> Stream!:
-        fields := request_fields(method, self.conn.scheme(), authority, path, extra)
+        fields := request_fields(method, self.conn.scheme(), authority, path, extra)!
         # a stream is long-lived and its events flow through the reader, so it can
         # never run on the inline path: promote to the pipeline before opening it.
         self.ensure_threaded()
@@ -2292,7 +2328,7 @@ impl Client:
     # point for non-GET verbs and request bodies — a grpc unary call is a POST
     # whose body is a length-prefixed protobuf message.
     pub fn request(method: String, authority: String, path: String, extra: List[hpack.HeaderField], body: Bytes) -> Response!:
-        fields := request_fields(method, self.conn.scheme(), authority, path, extra)
+        fields := request_fields(method, self.conn.scheme(), authority, path, extra)!
         return self.do_request(fields, body)!
 
     # like request, but fail with REQUEST_DEADLINE_EXCEEDED once `timeout_ms`
@@ -2304,7 +2340,7 @@ impl Client:
     # timeout the stream is reset (CANCEL) and forgotten, so the connection
     # stays usable for later requests.
     pub fn request_with_timeout(method: String, authority: String, path: String, extra: List[hpack.HeaderField], body: Bytes, timeout_ms: Int) -> Response!:
-        fields := request_fields(method, self.conn.scheme(), authority, path, extra)
+        fields := request_fields(method, self.conn.scheme(), authority, path, extra)!
         if timeout_ms <= 0:
             return self.do_request(fields, body)!
         self.ensure_threaded()
@@ -2326,7 +2362,7 @@ impl Client:
 
     # GET a path on the given authority over this client.
     pub fn get(authority: String, path: String) -> Response!:
-        fields := request_fields("GET", self.conn.scheme(), authority, path, NO_FIELDS)
+        fields := request_fields("GET", self.conn.scheme(), authority, path, NO_FIELDS)!
         return self.do_request(fields, bytes.empty())!
 
     # stop the client and close the connection. call it when no request is in
@@ -3709,3 +3745,17 @@ test "writer_loop send failure sets closed and shuts down transport":
     assert_eq(closed.load(), 1)
     assert(writer_done.recv() == none)
     assert(not outbound.send(bytes.from_string_utf8("more")))
+
+test "request_fields rejects CRLF and invalid or pseudo extra header names":
+    ok := request_fields("GET", "https", "example.com", "/ok", [hpack.header_field("X-Custom-1", "value ok")])!
+    assert_eq(ok.len(), 5)
+    assert_eq(ok[4].name, "x-custom-1")
+    assert(request_fields("GET\r\n", "https", "example.com", "/", []).is_err)
+    assert(request_fields("GET", "https", "example.com\nEvil: 1", "/", []).is_err)
+    assert(request_fields("GET", "https", "example.com", "/a\rb", []).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field(":authority", "evil.com")]).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field("", "v")]).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field("bad name", "v")]).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field("x:evil", "v")]).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field("x-ok", "a\r\nb")]).is_err)
+    assert(request_fields("GET", "https", "example.com", "/", [hpack.header_field("x-ok", "a\nb")]).is_err)

@@ -258,7 +258,13 @@ fn bytes_concat_impl(a_data: &[u8], b_data: &[u8]) -> ConcatOutcome {
     if b_data.is_empty() {
         return ConcatOutcome::ShareLeft;
     }
-    let mut out = Vec::with_capacity(a_data.len() + b_data.len());
+    let Some(total) = a_data.len().checked_add(b_data.len()) else {
+        crate::failure::fail_static("bytes concat length overflow");
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(total).is_err() {
+        crate::failure::fail_static("bytes concat allocation failed");
+    }
     out.extend_from_slice(a_data);
     out.extend_from_slice(b_data);
     ConcatOutcome::Owned(pith_bytes_from_vec(out))

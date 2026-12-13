@@ -12,7 +12,12 @@ FILE_BATCH_SIZE := 32
 STREAM_FLUSH_BYTES := 65536
 LARGE_FILE_CHUNK_THRESHOLD := 4194304
 MIN_CHUNK_BYTES := 1048576
+MAX_CHUNK_BYTES := 134217728
 CHUNK_TAIL_OVERLAP := 65536
+MAX_LONG_LINE_TAIL := 16777216
+MAX_SINGLE_READ_BYTES := 268435456
+MAX_GITIGNORE_BYTES := 1048576
+MAX_IGNORE_RULES := 4096
 
 pub enum OutputMode:
     Lines
@@ -273,9 +278,12 @@ fn clone_config(cfg: GrepConfig) -> GrepConfig:
         cfg.stream_stdout,
     )
 
-# Parse a .gitignore file located in `base_dir` and append its rules to `rules`.
+# Parse a .gitignore file located in `base_dir` and append its rules to `rules`
+# (bounded by MAX_IGNORE_RULES so crafted ignore files cannot exhaust memory).
 fn append_gitignore_rules(base_dir: String, text: String, rules: List[IgnoreRule]):
     for raw_line in text.split("\n"):
+        if rules.len() >= MAX_IGNORE_RULES:
+            break
         mut line := raw_line
         if line.ends_with("\r"):
             line = line.substring(0, line.len() - 1)
@@ -772,8 +780,15 @@ fn flush_buf_if_needed(buf: ByteBuffer, stream_stdout: Bool, out_mu: Mutex, forc
     out_mu.unlock()
     buf.clear()
 
+fn read_gitignore_bounded(file_path: String) -> String:
+    raw := fs.read_bytes_range(file_path, 0, MAX_GITIGNORE_BYTES) catch:
+        return ""
+    return raw.to_string_utf8() catch ""
+
 fn search_file_into(file_path: String, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
-    data := fs.read_bytes(file_path) catch:
+    # Use read_bytes_range (O_NONBLOCK + regular-file fstat + bounded size) so
+    # direct FIFO/device arguments cannot hang or OOM.
+    data := fs.read_bytes_range(file_path, 0, MAX_SINGLE_READ_BYTES) catch:
         return 0
     m := search_bytes_plan(file_path, data, plan, cfg, show_filename, false, buf)
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
@@ -810,7 +825,7 @@ fn walk_and_search(dir_path: String, depth: Int, rules: List[IgnoreRule], plan: 
     if cfg.use_default_ignores:
         for e in entries:
             if not e.is_dir and e.name == ".gitignore":
-                gi_text := fs.read(e.path) catch ""
+                gi_text := read_gitignore_bounded(e.path)
                 if gi_text.len() > 0:
                     active_rules = clone_rules(rules)
                     append_gitignore_rules(dir_path, gi_text, active_rules)
@@ -847,7 +862,7 @@ fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_
                     if cfg.use_default_ignores:
                         for e in entries:
                             if not e.is_dir and e.name == ".gitignore":
-                                gi_text := fs.read(e.path) catch ""
+                                gi_text := read_gitignore_bounded(e.path)
                                 if gi_text.len() > 0:
                                     active_rules = clone_rules(rules)
                                     append_gitignore_rules(dir_path, gi_text, active_rules)
@@ -950,16 +965,24 @@ fn chunk_worker(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: 
             if tail_nl >= 0:
                 slice_end = tail_nl + 1
             else:
-                # Rare very long line (> 64 KiB) crossing chunk boundary: extend read.
-                extra := fs.read_bytes_range(file_path, read_start, file_size - read_start) catch chunk_data
+                # Rare very long line (> 64 KiB) crossing chunk boundary: extend
+                # read up to MAX_LONG_LINE_TAIL beyond owned_limit to bound RAM.
+                mut max_ext := owned_limit + MAX_LONG_LINE_TAIL
+                if read_start + max_ext > file_size:
+                    max_ext = file_size - read_start
+                extra := fs.read_bytes_range(file_path, read_start, max_ext) catch chunk_data
                 extra_nl := bytes.index_of_byte_from(extra, 10, owned_limit)
                 mut ext_end := extra.len()
                 if extra_nl >= 0:
                     ext_end = extra_nl + 1
-                owned := extra.slice(scan_start, ext_end)
                 buf := bytes.buffer_with_capacity(4096)
                 defer buf.free()
-                m := search_bytes_plan(file_path, owned, plan, cfg, show_filename, true, buf)
+                mut m := 0
+                if not plan.use_regex:
+                    m = search_bytes_literal_range(file_path, extra, scan_start, ext_end, plan, cfg, show_filename, true, buf)
+                else:
+                    owned := extra.slice(scan_start, ext_end)
+                    m = search_bytes_regex(file_path, owned, plan, cfg, show_filename, true, buf)
                 flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, true)
                 if cfg.stream_stdout:
                     return GrepResult(m, 0, "")
@@ -994,7 +1017,10 @@ fn search_large_file_parallel(file_path: String, file_size: Int, cfg: GrepConfig
             return 0
         return search_file_into(file_path, plan, cfg, show_filename, out, out_mu)
 
-    chunk_size := (file_size + nchunks - 1) / nchunks
+    mut chunk_size := (file_size + nchunks - 1) / nchunks
+    if chunk_size > MAX_CHUNK_BYTES:
+        chunk_size = MAX_CHUNK_BYTES
+    total_chunks := (file_size + chunk_size - 1) / chunk_size
     # For CountPerFile / FilesWithMatches, chunks compute counts only and the
     # caller emits the single combined summary line for the file.
     mut aggregate_only := false
@@ -1008,28 +1034,33 @@ fn search_large_file_parallel(file_path: String, file_size: Int, cfg: GrepConfig
         _ =>
             aggregate_only = false
 
-    mut handles: List[Task[GrepResult]] := []
-    mut k := 0
-    while k < nchunks:
-        cstart := k * chunk_size
-        if cstart >= file_size:
-            break
-        mut cend := cstart + chunk_size
-        if cend > file_size:
-            cend = file_size
-        mut wcfg := clone_config(cfg)
-        if aggregate_only:
-            wcfg.mode = OutputMode.SummaryTotal
-            wcfg.stream_stdout = false
-        handles.push(spawn chunk_worker(file_path, k, cstart, cend, file_size, wcfg, show_filename, out_mu))
-        k += 1
-
+    # Process in waves of at most `cfg.workers` chunks so multi-GiB files never
+    # exceed MAX_RANGE_READ_BYTES per chunk and keep concurrency bounded.
     mut total := 0
-    for h in handles:
-        r := await h
-        total += r.matches
-        if not aggregate_only and not cfg.stream_stdout and r.output.len() > 0:
-            _w := out.write_string_utf8(r.output) catch 0
+    mut k := 0
+    while k < total_chunks:
+        mut handles: List[Task[GrepResult]] := []
+        mut wave := 0
+        while wave < cfg.workers and k < total_chunks:
+            cstart := k * chunk_size
+            if cstart >= file_size:
+                k = total_chunks
+                break
+            mut cend := cstart + chunk_size
+            if cend > file_size:
+                cend = file_size
+            mut wcfg := clone_config(cfg)
+            if aggregate_only:
+                wcfg.mode = OutputMode.SummaryTotal
+                wcfg.stream_stdout = false
+            handles.push(spawn chunk_worker(file_path, k, cstart, cend, file_size, wcfg, show_filename, out_mu))
+            k += 1
+            wave += 1
+        for h in handles:
+            r := await h
+            total += r.matches
+            if not aggregate_only and not cfg.stream_stdout and r.output.len() > 0:
+                _w := out.write_string_utf8(r.output) catch 0
 
     if total > 0:
         match cfg.mode:

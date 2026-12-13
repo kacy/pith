@@ -1,6 +1,7 @@
 # purl_test — unit tests for purl's URL parser, cookie jar, CLI parser,
 # config tokenizer, body/multipart builders, write-out formatter, and exit codes.
 
+import std.net.http as http
 import std.net.http2.frames as h2frames
 import std.net.http2.hpack as h2hpack
 import std.net.http2.connection as h2conn
@@ -12,6 +13,7 @@ from purl_url import parse_target_url, request_target, authority_header, effecti
 from purl_cookies import new_jar, store_set_cookie, cookie_header_for, load_cookie_file, save_cookie_file, parse_http_expires
 from purl_args import DataPart, FormSpec, parse_tokens_standalone, parse_seconds_to_ms, parse_byte_size, tokenize_config
 from purl_auth import lookup_netrc, md5_hex, build_digest_header_with_cnonce, sign_aws_sigv4_at
+from purl_client import HopResponse, get_header_ci, build_http2_extra_headers, resolve_output_path, write_output_target, attach_cookies
 from purl_format import TransferMetrics, build_data_body, build_multipart_parts, format_write_out, extract_content_disposition_filename, classify_error_exit_code
 from purl_glob import expand_url, substitute_output_template
 
@@ -289,3 +291,43 @@ test "purl_auth computes MD5, HTTP Digest, AWS SigV4, and parses netrc + cookie 
     pu := parse_tokens_standalone(["--unix-socket", "/tmp/app.sock", "http://localhost/info"])
     assert_eq(pu.error_msg, "")
     assert_eq(pu.specs[0].unix_socket, "/tmp/app.sock")
+
+test "purl security hardening: TLD supercookie, Proxy-Authorization strip, -J dotfile/clobber, inline cookie isolation":
+    # 1. Single-label TLD Domain attribute must be rejected (no supercookies).
+    jar := new_jar()
+    store_set_cookie(jar, "evil=1; Domain=com; Path=/", "a.com", "/")
+    store_set_cookie(jar, "evil2=1; Domain=.com; Path=/", "a.com", "/")
+    store_set_cookie(jar, "ok=1; Domain=a.com; Path=/", "sub.a.com", "/")
+    assert_eq(cookie_header_for(jar, "b.com", "/", false), "")
+    assert_eq(cookie_header_for(jar, "sub.a.com", "/", false), "ok=1")
+
+    # 2. HTTP/2 extra headers must strip Proxy-Authorization.
+    h2_hdrs := build_http2_extra_headers([http.HeaderField("Proxy-Authorization", "Basic c2VjcmV0"), http.HeaderField("X-Test", "ok")], bytes.empty())
+    assert_eq(h2_hdrs.len(), 1)
+    assert_eq(h2_hdrs[0].name, "x-test")
+
+    # 3. Inline -b cookies are omitted when allow_inline_cookies is false (cross-origin redirect).
+    p_cookie := parse_tokens_standalone(["-b", "session=secret", "http://a.test/"])
+    assert_eq(p_cookie.error_msg, "")
+    u_other := parse_target_url("http://b.test/", "http")!
+    h_no_inline := attach_cookies(p_cookie.specs[0], new_jar(), u_other, [], false)
+    assert_eq(get_header_ci(h_no_inline, "Cookie"), "")
+    h_with_inline := attach_cookies(p_cookie.specs[0], new_jar(), u_other, [], true)
+    assert_eq(get_header_ci(h_with_inline, "Cookie"), "session=secret")
+
+    # 4. -OJ refuses dotfiles from Content-Disposition and refuses to overwrite existing files.
+    p_oj := parse_tokens_standalone(["-O", "-J", "http://a.test/download.bin"])
+    assert_eq(p_oj.error_msg, "")
+    u_dl := parse_target_url("http://a.test/download.bin", "http")!
+    dot_resp := HopResponse("1.1", 200, "application/octet-stream", ["Content-Disposition"], ["attachment; filename=\".purlrc\""], [], bytes.empty(), 0, false)
+    assert(resolve_output_path(p_oj.specs[0], "", u_dl, dot_resp).is_err)
+
+    tmp := fs.make_temp_dir("purl-oj-sec-")!
+    defer fs.remove_tree(tmp)
+    existing := path_mod.join(tmp, "keep.txt")
+    fs.write(existing, "original")!
+    assert(write_output_target(p_oj.specs[0], existing, bytes.from_string_utf8("clobber"), false).is_err)
+    assert_eq(fs.read(existing)!, "original")
+    fresh := path_mod.join(tmp, "fresh.txt")
+    assert_eq(write_output_target(p_oj.specs[0], fresh, bytes.from_string_utf8("created"), false)!, 7)
+    assert_eq(fs.read(fresh)!, "created")

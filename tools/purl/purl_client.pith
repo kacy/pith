@@ -36,16 +36,16 @@ from purl_url import ParsedUrl, parse_target_url, request_target, authority_head
 PURL_USER_AGENT := "purl/0.1.0"
 
 # Normalized response from one HTTP/1.1 or HTTP/2 hop.
-struct HopResponse:
-    http_version: String
-    status: Int
-    content_type: String
-    header_names: List[String]
-    header_values: List[String]
-    set_cookies: List[String]
-    body: Bytes
-    streamed_size: Int
-    was_streamed: Bool
+pub struct HopResponse:
+    pub http_version: String
+    pub status: Int
+    pub content_type: String
+    pub header_names: List[String]
+    pub header_values: List[String]
+    pub set_cookies: List[String]
+    pub body: Bytes
+    pub streamed_size: Int
+    pub was_streamed: Bool
 
 # Write raw bytes to stdout (fd 1) via std.io.
 fn write_stdout_bytes(data: Bytes) -> Int!:
@@ -152,7 +152,7 @@ fn has_header_ci(headers: List[http.HeaderField], name: String) -> Bool:
     return false
 
 # Case-insensitive lookup on an ordered header list (returns last matching value).
-fn get_header_ci(headers: List[http.HeaderField], name: String) -> String:
+pub fn get_header_ci(headers: List[http.HeaderField], name: String) -> String:
     want := name.to_lower()
     mut found := ""
     for h in headers:
@@ -562,11 +562,11 @@ fn send_http1_hop(client: http.Client, spec: RequestSpec, u: ParsedUrl, dial_hos
     return hop
 
 # Build RFC 9113 HTTP/2 request header fields (omitting connection-specific headers).
-fn build_http2_extra_headers(headers: List[http.HeaderField], body: Bytes) -> List[h2hpack.HeaderField]:
+pub fn build_http2_extra_headers(headers: List[http.HeaderField], body: Bytes) -> List[h2hpack.HeaderField]:
     mut extra: List[h2hpack.HeaderField] := []
     for h in headers:
         lower := h.name.to_lower()
-        if lower == "host" or lower == "connection" or lower == "keep-alive" or lower == "transfer-encoding" or lower == "upgrade":
+        if lower == "host" or lower == "connection" or lower == "keep-alive" or lower == "transfer-encoding" or lower == "upgrade" or lower == "proxy-authorization":
             continue
         extra.push(h2hpack.header_field(lower, h.value))
     if not body.is_empty() and not has_header_ci(headers, "content-length"):
@@ -575,6 +575,8 @@ fn build_http2_extra_headers(headers: List[http.HeaderField], body: Bytes) -> Li
 
 # Send one request on an already-open HTTP/2 client.
 fn send_on_http2_client(h2: h2conn.Client, spec: RequestSpec, u: ParsedUrl, method: String, target: String, headers: List[http.HeaderField], body: Bytes) -> HopResponse!:
+    if spec.max_filesize > 0:
+        h2.set_max_response_body_bytes(spec.max_filesize)
     extra := build_http2_extra_headers(headers, body)
     authority := authority_header(u)
     if spec.verbose:
@@ -716,16 +718,39 @@ fn maybe_decompress(spec: RequestSpec, resp: HopResponse) -> Bytes!:
     enc := hop_header(resp, "Content-Encoding").trim().to_lower()
     if enc == "" or enc == "identity":
         return resp.body
+    limit := spec.max_filesize
+    mut out := bytes.empty()
     if enc == "gzip" or enc == "x-gzip":
-        return gzip.decompress(resp.body)!
-    if enc == "deflate":
-        z := zlib.decompress(resp.body)
-        if z.is_ok:
-            return z.ok
-        return inflate.inflate(resp.body, 0)!
-    if enc == "zstd":
-        return zstd.decompress(resp.body)!
-    fail "purl: unrecognized content-encoding '{enc}'"
+        if limit > 0:
+            out = gzip.decompress_bounded(resp.body, limit) catch:
+                fail "purl: maximum file size exceeded during gzip decompression (limit {limit})"
+        else:
+            out = gzip.decompress(resp.body)!
+    elif enc == "deflate":
+        if limit > 0:
+            z := zlib.decompress_bounded(resp.body, limit)
+            if z.is_ok:
+                out = z.ok
+            else:
+                out = inflate.inflate_bounded(resp.body, 0, limit) catch:
+                    fail "purl: maximum file size exceeded during deflate decompression (limit {limit})"
+        else:
+            z := zlib.decompress(resp.body)
+            if z.is_ok:
+                out = z.ok
+            else:
+                out = inflate.inflate(resp.body, 0)!
+    elif enc == "zstd":
+        if limit > 0:
+            out = zstd.decompress_bounded(resp.body, limit) catch:
+                fail "purl: maximum file size exceeded during zstd decompression (limit {limit})"
+        else:
+            out = zstd.decompress(resp.body)!
+    else:
+        fail "purl: unrecognized content-encoding '{enc}'"
+    if limit > 0 and out.len() > limit:
+        fail "purl: maximum file size exceeded ({out.len()} > {limit})"
+    return out
 
 # True when an HTTP status code is a redirect curl follows under -L.
 fn is_redirect_status(status: Int) -> Bool:
@@ -748,7 +773,7 @@ fn is_retryable_error(spec: RequestSpec, code: Int) -> Bool:
     return false
 
 # Resolve output file path for one transfer (honoring glob #1/#2 captures), or "" for stdout.
-fn resolve_output_path(spec: RequestSpec, explicit_output: String, u: ParsedUrl, resp: HopResponse) -> String!:
+pub fn resolve_output_path(spec: RequestSpec, explicit_output: String, u: ParsedUrl, resp: HopResponse) -> String!:
     mut out_path := ""
     if explicit_output != "":
         if explicit_output == "-":
@@ -759,6 +784,8 @@ fn resolve_output_path(spec: RequestSpec, explicit_output: String, u: ParsedUrl,
         if spec.remote_header_name:
             cd := hop_header(resp, "Content-Disposition")
             fname = extract_content_disposition_filename(cd)
+            if fname.starts_with("."):
+                fail "purl: write error: refusing dotfile from Content-Disposition: '{fname}'"
         if fname == "":
             fname = remote_filename(u)
         if fname == "":
@@ -789,7 +816,7 @@ fn streamable_output_path(spec: RequestSpec, explicit_output: String, u: ParsedU
     return out_path
 
 # Write output bytes to `out_path` (creating parent dirs if --create-dirs, appending if `append_mode`).
-fn write_output_target(spec: RequestSpec, out_path: String, data: Bytes, append_mode: Bool) -> Int!:
+pub fn write_output_target(spec: RequestSpec, out_path: String, data: Bytes, append_mode: Bool) -> Int!:
     if out_path == "":
         return write_stdout_bytes(data)!
     prepare_output_parent(spec, out_path)
@@ -797,6 +824,13 @@ fn write_output_target(spec: RequestSpec, out_path: String, data: Bytes, append_
         ok := fs.append_bytes(out_path, data)
         if ok.is_err:
             fail "purl: write error: failed to append '{out_path}': {ok.err}"
+        return data.len()
+    # Under -J (--remote-header-name), match curl by refusing to clobber an
+    # existing file or follow a planted symlink (O_CREAT | O_EXCL | O_NOFOLLOW).
+    if spec.remote_header_name and (spec.remote_name or spec.remote_name_all):
+        rc := fs_create_new(out_path, data, 420)
+        if rc != 0:
+            fail "purl: write error: refusing to overwrite existing file or symlink '{out_path}' under -J"
         return data.len()
     ok := fs.write_bytes(out_path, data)
     if ok.is_err:
@@ -1019,15 +1053,16 @@ fn prepare_request(spec: RequestSpec, raw_url: String, explicit_output: String, 
 fn purl_args_read_stdin() -> Bytes:
     return io.read_stdin_bytes() catch bytes.empty()
 
-# Merge inline -b cookies and jar cookies for the current hop into `headers`.
-fn attach_cookies(spec: RequestSpec, jar: CookieJar, u: ParsedUrl, headers: List[http.HeaderField]) -> List[http.HeaderField]:
+# Merge inline -b cookies (only on trusted origin) and jar cookies for the current hop into `headers`.
+pub fn attach_cookies(spec: RequestSpec, jar: CookieJar, u: ParsedUrl, headers: List[http.HeaderField], allow_inline_cookies: Bool) -> List[http.HeaderField]:
     mut parts: List[String] := []
     existing := get_header_ci(headers, "Cookie")
     if existing != "":
         parts.push(existing)
-    for inline_c in spec.cookies_inline:
-        if inline_c != "":
-            parts.push(inline_c)
+    if allow_inline_cookies:
+        for inline_c in spec.cookies_inline:
+            if inline_c != "":
+                parts.push(inline_c)
     jar_str := cookie_header_for(jar, u.host, u.path, u.scheme == "https")
     if jar_str != "":
         parts.push(jar_str)
@@ -1123,19 +1158,24 @@ fn has_active_proxy(spec: RequestSpec, u: ParsedUrl) -> Bool:
 # Dispatch one hop over Unix socket, SOCKS5, HTTP/2 (h2c or h2 with single-handshake ALPN fallback), or HTTP/1.1.
 fn dispatch_hop(client: http.Client, spec: RequestSpec, cur_url: ParsedUrl, dial_host: String, dial_port: Int, dial_overridden: Bool, remote_ip: String, cur_method: String, target: String, hop_headers: List[http.HeaderField], cur_body: Bytes, stream_file: String) -> HopResponse!:
     if spec.unix_socket != "":
-        return send_unix_socket_hop(spec, cur_url, cur_method, target, hop_headers, cur_body, stream_file)
+        direct_headers := remove_header_ci(clone_headers(hop_headers), "Proxy-Authorization")
+        return send_unix_socket_hop(spec, cur_url, cur_method, target, direct_headers, cur_body, stream_file)
     proxy_url := effective_proxy_url(spec, cur_url)
     if is_socks5_proxy(proxy_url):
         return send_socks5_hop(proxy_url, spec, cur_url, dial_host, dial_port, dial_overridden, cur_method, target, hop_headers, cur_body, stream_file)
+    bypass_proxy := proxy_url == "" or (spec.noproxy != "" and host_in_noproxy(spec.noproxy, cur_url.host))
+    mut send_headers := hop_headers
+    if bypass_proxy:
+        send_headers = remove_header_ci(clone_headers(hop_headers), "Proxy-Authorization")
     if proxy_url == "":
         if spec.http_version == "2-prior" and cur_url.scheme == "http" and stream_file == "":
-            return send_http2_hop(spec, cur_url, dial_host, dial_port, dial_overridden, cur_method, target, hop_headers, cur_body, true, "")
+            return send_http2_hop(spec, cur_url, dial_host, dial_port, dial_overridden, cur_method, target, send_headers, cur_body, true, "")
         if spec.http_version == "2" and cur_url.scheme == "https":
-            return send_http2_hop(spec, cur_url, dial_host, dial_port, dial_overridden, cur_method, target, hop_headers, cur_body, false, stream_file)
+            return send_http2_hop(spec, cur_url, dial_host, dial_port, dial_overridden, cur_method, target, send_headers, cur_body, false, stream_file)
     mut hop_client := client
-    if spec.noproxy != "" and host_in_noproxy(spec.noproxy, cur_url.host):
+    if bypass_proxy:
         hop_client = client.with_proxy("").with_env_proxy(false)
-    return send_http1_hop(hop_client, spec, cur_url, dial_host, dial_port, dial_overridden, remote_ip, cur_method, target, hop_headers, cur_body, stream_file)
+    return send_http1_hop(hop_client, spec, cur_url, dial_host, dial_port, dial_overridden, remote_ip, cur_method, target, send_headers, cur_body, stream_file)
 
 fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, prep: PreparedRequest) -> AttemptOutcome:
     started_ms := time.mono_millis()
@@ -1144,6 +1184,7 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
     mut cur_headers := clone_headers(prep.headers)
     mut cur_body := prep.body
     mut digest_tried := false
+    mut allow_creds := true
     mut last_ip := ""
     mut dns_ms := 0
 
@@ -1181,10 +1222,10 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
         if hops == 0:
             dns_ms = dns_res.1
 
-        mut hop_headers := attach_cookies(spec, jar, cur_url, clone_headers(cur_headers))
+        mut hop_headers := attach_cookies(spec, jar, cur_url, clone_headers(cur_headers), allow_creds)
 
-        # Sign with AWS SigV4 per hop if requested.
-        if spec.aws_sigv4 != "":
+        # Sign with AWS SigV4 per hop if requested (never re-sign across untrusted origins).
+        if spec.aws_sigv4 != "" and allow_creds:
             sig_map := headers_to_sigv4_map(hop_headers)
             sig_res := sign_aws_sigv4(spec.aws_sigv4, prep.auth_user, prep.auth_pass, cur_method, cur_url, sig_map, cur_body)
             if sig_res.is_err:
@@ -1215,8 +1256,8 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
         for sc in resp.set_cookies:
             store_set_cookie(jar, sc, cur_url.host, cur_url.path)
 
-        # HTTP Digest Auth challenge-response on 401 when --digest is active.
-        if spec.use_digest and not digest_tried and resp.status == 401 and prep.has_auth_creds:
+        # HTTP Digest Auth challenge-response on 401 when --digest is active (initial origin or --location-trusted only).
+        if spec.use_digest and allow_creds and not digest_tried and resp.status == 401 and prep.has_auth_creds:
             www_auth := hop_header(resp, "WWW-Authenticate")
             if www_auth.to_lower().contains("digest "):
                 digest_tried = true
@@ -1269,7 +1310,12 @@ fn run_single_attempt(spec: RequestSpec, client: http.Client, jar: CookieJar, pr
                 cur_headers = remove_header_ci(cur_headers, "Transfer-Encoding")
 
             if origin_changed(cur_url, next_url) and not spec.location_trusted:
+                allow_creds = false
                 cur_headers = remove_header_ci(cur_headers, "Authorization")
+                cur_headers = remove_header_ci(cur_headers, "Cookie")
+                cur_headers = remove_header_ci(cur_headers, "X-Amz-Date")
+                cur_headers = remove_header_ci(cur_headers, "X-Amz-Content-Sha256")
+                cur_headers = remove_header_ci(cur_headers, "X-Amz-Security-Token")
             if origin_changed(cur_url, next_url):
                 cur_headers = remove_header_ci(cur_headers, "Host")
 
@@ -1372,7 +1418,9 @@ fn execute_url(spec: RequestSpec, client: http.Client, jar: CookieJar, raw_url: 
     transport_failed := outcome.exit_code != 0 and outcome.exit_code != 22
 
     if not transport_failed and not suppress_body and outcome.streamed_path == "":
-        out_path_res := resolve_output_path(spec, explicit_output, outcome.final_url, outcome.final_resp)
+        # Derive -O filename from the initial URL (matching curl -LO) so an
+        # untrusted redirect target cannot pick a local filename like .purlrc.
+        out_path_res := resolve_output_path(spec, explicit_output, prep.url, outcome.final_resp)
         if out_path_res.is_err:
             final_code = 23
             final_err = out_path_res.err
@@ -1524,6 +1572,7 @@ pub fn execute_cli(parsed: ParsedCli) -> Int:
             if pair.1 != "":
                 job_tokens.push("--output")
                 job_tokens.push(pair.1)
+            job_tokens.push("--")
             job_tokens.push(pair.0)
             sem.acquire()
             tasks.push(spawn parallel_worker(sem, job_tokens))

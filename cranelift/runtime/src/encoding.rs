@@ -115,18 +115,31 @@ fn hex_encode_impl(input: &[u8]) -> *mut i8 {
     })
 }
 
-fn from_hex_impl(input: &[u8]) -> *mut i8 {
+fn hex_digit_opt(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn from_hex_impl(input: &[u8]) -> i64 {
     if input.len() % 2 != 0 {
-        return std::ptr::null_mut();
+        return 0;
     }
     let out_len = input.len() / 2;
-    crate::alloc_cstring_with(out_len, |out| {
-        for pair in input.chunks_exact(2) {
-            let hi = hex_digit(pair[0]);
-            let lo = hex_digit(pair[1]);
-            out.push((hi << 4) | lo);
-        }
-    })
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return 0;
+    }
+    for pair in input.chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (hex_digit_opt(pair[0]), hex_digit_opt(pair[1])) else {
+            return 0;
+        };
+        out.push((hi << 4) | lo);
+    }
+    crate::bytes::pith_bytes_from_vec(out)
 }
 
 /// Parse a string to an int, as the (is_ok, payload) register pair: the value,
@@ -183,23 +196,14 @@ pub unsafe extern "C" fn pith_hex_encode(s: *const i8) -> *mut i8 {
     unsafe { with_cstr_bytes(s, hex_encode_impl) }.unwrap_or(std::ptr::null_mut())
 }
 
-/// Decode a hex string back to the original string
+/// Decode a hex string into a fresh `PithBytes` handle, or `0` on invalid input.
 ///
 /// # Safety
-/// s must be a valid null-terminated C string of hex digits
+/// s must be null or a valid null-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn pith_from_hex(s: *const i8) -> *mut i8 {
+pub unsafe extern "C" fn pith_from_hex(s: *const i8) -> i64 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, from_hex_impl) }.unwrap_or(std::ptr::null_mut())
-}
-
-fn hex_digit(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
+    unsafe { with_cstr_bytes(s, from_hex_impl) }.unwrap_or(0)
 }
 
 /// Convert an integer to hex string (e.g., 255 → "ff")
@@ -232,7 +236,7 @@ pub unsafe extern "C" fn pith_int_to_bin(n: i64) -> *mut i8 {
     crate::pith_copy_bytes_to_cstring(s.as_bytes())
 }
 
-fn b64_decode_impl(input: &[u8]) -> *mut i8 {
+fn b64_decode_impl(input: &[u8]) -> i64 {
     const DECODE: [u8; 256] = {
         let mut t = [255u8; 256];
         let mut i = 0u8;
@@ -256,41 +260,68 @@ fn b64_decode_impl(input: &[u8]) -> *mut i8 {
     };
 
     let mut in_len = input.len();
+    let mut pad = 0usize;
     while in_len > 0 && input[in_len - 1] == b'=' {
         in_len -= 1;
+        pad += 1;
+        if pad > 2 {
+            return 0;
+        }
+    }
+    if pad > 0 && input.len() % 4 != 0 {
+        return 0;
+    }
+    if in_len % 4 == 1 {
+        return 0;
     }
     let out_len = in_len * 3 / 4;
-    crate::alloc_cstring_with(out_len, |out| {
-        let mut si = 0;
-        while si + 3 < in_len {
-            let a = DECODE[input[si] as usize] as u32;
-            let b = DECODE[input[si + 1] as usize] as u32;
-            let c = DECODE[input[si + 2] as usize] as u32;
-            let d = DECODE[input[si + 3] as usize] as u32;
-            let n = (a << 18) | (b << 12) | (c << 6) | d;
-            out.push((n >> 16) as u8);
-            out.push((n >> 8) as u8);
-            out.push(n as u8);
-            si += 4;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return 0;
+    }
+    let mut si = 0;
+    while si + 3 < in_len {
+        let a = DECODE[input[si] as usize];
+        let b = DECODE[input[si + 1] as usize];
+        let c = DECODE[input[si + 2] as usize];
+        let d = DECODE[input[si + 3] as usize];
+        if (a | b | c | d) == 255 {
+            return 0;
         }
-        if si + 1 < in_len {
-            let a = DECODE[input[si] as usize] as u32;
-            let b = DECODE[input[si + 1] as usize] as u32;
-            let n = (a << 18) | (b << 12);
-            out.push((n >> 16) as u8);
-            if si + 2 < in_len {
-                let c = DECODE[input[si + 2] as usize] as u32;
-                let n2 = (a << 18) | (b << 12) | (c << 6);
-                out.push(((n2 >> 8) & 0xff) as u8);
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        si += 4;
+    }
+    if si + 1 < in_len {
+        let a = DECODE[input[si] as usize];
+        let b = DECODE[input[si + 1] as usize];
+        if (a | b) == 255 {
+            return 0;
+        }
+        let n = ((a as u32) << 18) | ((b as u32) << 12);
+        out.push((n >> 16) as u8);
+        if si + 2 < in_len {
+            let c = DECODE[input[si + 2] as usize];
+            if c == 255 {
+                return 0;
             }
+            let n2 = n | ((c as u32) << 6);
+            out.push(((n2 >> 8) & 0xff) as u8);
         }
-    })
+    }
+    crate::bytes::pith_bytes_from_vec(out)
 }
 
+/// Decode a base64 string into a fresh `PithBytes` handle, or `0` on invalid input.
+///
+/// # Safety
+/// s must be null or a valid null-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn pith_b64_decode(s: *const i8) -> *mut i8 {
+pub unsafe extern "C" fn pith_b64_decode(s: *const i8) -> i64 {
     // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, b64_decode_impl) }.unwrap_or(std::ptr::null_mut())
+    unsafe { with_cstr_bytes(s, b64_decode_impl) }.unwrap_or(0)
 }
 
 
@@ -389,5 +420,37 @@ mod tests {
         assert_eq!(parse_f("inf"), err("float is not finite"));
         assert_eq!(parse_f("-Infinity"), err("float is not finite"));
         assert_eq!(parse_f("NaN"), err("float is not finite"));
+    }
+
+    #[test]
+    fn from_hex_and_b64_decode_return_valid_bytes_handles_or_zero() {
+        let hex_ok = CString::new("680069").unwrap();
+        let h_hex = unsafe { super::pith_from_hex(hex_ok.as_ptr()) };
+        assert_ne!(h_hex, 0);
+        unsafe {
+            assert_eq!(crate::bytes::pith_bytes_len(h_hex), 3);
+            assert_eq!(crate::bytes::pith_bytes_get(h_hex, 0), b'h' as i64);
+            assert_eq!(crate::bytes::pith_bytes_get(h_hex, 1), 0);
+            assert_eq!(crate::bytes::pith_bytes_get(h_hex, 2), b'i' as i64);
+            crate::bytes::pith_bytes_release(h_hex);
+        }
+        let hex_bad = CString::new("zz").unwrap();
+        assert_eq!(unsafe { super::pith_from_hex(hex_bad.as_ptr()) }, 0);
+        assert_eq!(unsafe { super::pith_from_hex(std::ptr::null()) }, 0);
+
+        let b64_ok = CString::new("aGVsbG8=").unwrap();
+        let h_b64 = unsafe { super::pith_b64_decode(b64_ok.as_ptr()) };
+        assert_ne!(h_b64, 0);
+        unsafe {
+            assert_eq!(crate::bytes::pith_bytes_len(h_b64), 5);
+            assert_eq!(crate::bytes::pith_bytes_get(h_b64, 0), b'h' as i64);
+            assert_eq!(crate::bytes::pith_bytes_get(h_b64, 4), b'o' as i64);
+            crate::bytes::pith_bytes_release(h_b64);
+        }
+        let b64_bad = CString::new("!!!!").unwrap();
+        assert_eq!(unsafe { super::pith_b64_decode(b64_bad.as_ptr()) }, 0);
+        let b64_bad_len = CString::new("a").unwrap();
+        assert_eq!(unsafe { super::pith_b64_decode(b64_bad_len.as_ptr()) }, 0);
+        assert_eq!(unsafe { super::pith_b64_decode(std::ptr::null()) }, 0);
     }
 }

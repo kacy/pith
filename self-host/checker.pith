@@ -2172,6 +2172,12 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
                 if mkey.len() == 0:
                     return false
                 method_idx := get_method_declaration_index(mkey)
+                if fn_decl_has_holding(method_idx):
+                    report_error_at(value_idx, "E272", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' declares holding, which callers through the interface cannot enforce")
+                    return true
+                if mn.value == "drop" and type_implements_drop(actual_tid):
+                    report_error_at(value_idx, "E320", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": Drop.drop() cannot be exposed through another interface")
+                    return true
                 method_node := get_node(method_idx)
                 iface_scope := enter_signature_scope(member)
                 iface_params := collect_function_param_types(mn)
@@ -2196,6 +2202,8 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
                         report_error_at(value_idx, "E219", get_type_name(actual_tid) + " cannot convert to " + iface_name + ": method '" + mn.value + "' returns " + get_type_name(impl_ret) + ", expected " + get_type_name(iface_ret))
                         return true
                 queue_dispatched_method(method_idx, actual_tid)
+    elif type_implements_drop(actual_tid) and interface_method_declaration(expected_tid, "drop") >= 0:
+        report_error_at(value_idx, "E320", get_type_name(actual_tid) + " cannot convert to " + get_type_info(expected_tid).name + ": Drop.drop() cannot be exposed through another interface")
     interface_coercions.insert(value_idx, expected_tid)
     return true
 
@@ -2459,19 +2467,84 @@ fn check_implementation_declaration(node: Node):
             # the impl header names the interface: record the reference
             record_definition(node.children[0], iface_idx)
             iface_node := get_node(iface_idx)
+            iface_tparams := collect_generic_parameter_names(iface_node)
+            mut iface_subst_names: List[String] := []
+            mut iface_subst_tids: List[Int] := []
+            if not is_generic_target and iface_tparams.len() > 0:
+                if first_type_node.kind == "generic_type" and first_type_node.children.len() == iface_tparams.len():
+                    for ti in 0..iface_tparams.len():
+                        iface_subst_names.push(iface_tparams[ti])
+                        iface_subst_tids.push(resolve_type_implementation(first_type_node.children[ti]))
+                else:
+                    raw_iargs := iface_type_arg_names(first_type_node)
+                    if raw_iargs.len() == iface_tparams.len():
+                        for ti in 0..iface_tparams.len():
+                            iface_subst_names.push(iface_tparams[ti])
+                            resolved_ti := lookup_type_id(raw_iargs[ti])
+                            iface_subst_tids.push(if resolved_ti >= 0: resolved_ti else: TID_ERR)
+            mut impl_subst_names: List[String] := []
+            mut impl_subst_tids: List[Int] := []
+            if not is_generic_target and concrete_tid >= 0:
+                iface_subst_names.push("Self")
+                iface_subst_tids.push(concrete_tid)
+                impl_subst_names.push("Self")
+                impl_subst_tids.push(concrete_tid)
+            concrete_is_drop := iface_base != "Drop" and check_type_implements_interface(concrete_name, "Drop")
             for member in iface_node.children:
                 mn := get_node(member)
+                if mn.kind != "fn_decl" and mn.kind != "fn_sig":
+                    continue
+                if concrete_is_drop and mn.value == "drop":
+                    report_error_at(node.children[0], "E320", "impl of " + iface_base + " for " + concrete_name + " cannot expose Drop.drop() through another interface")
+                own_in_impl := is_impl_own_method(node, method_start, mn.value)
+                mut resolved_method_idx := -1
+                if not is_generic_target and concrete_tid >= 0:
+                    mkey := user_method_declaration_key(concrete_tid, mn.value)
+                    if mkey.len() > 0:
+                        resolved_method_idx = get_method_declaration_index(mkey)
+                else:
+                    mkey := concrete_name + "." + mn.value
+                    if has_method_declaration(mkey):
+                        resolved_method_idx = get_method_declaration_index(mkey)
+                if not own_in_impl and resolved_method_idx >= 0 and resolved_method_idx != member and fn_decl_has_holding(resolved_method_idx):
+                    report_error_at(resolved_method_idx, "E272", "interface impl method '" + mn.value + "' cannot declare holding; callers through " + iface_base + " cannot enforce the lock")
                 if mn.kind == "fn_decl":
                     # a default the impl didn't override: type-check it here
-                    if not is_generic_target and is_impl_own_method(node, method_start, mn.value) == false:
+                    if not is_generic_target and own_in_impl == false:
                         check_method_body(concrete_name, concrete_tid, member, mn)
                         check_missing_returns(member)
                 elif mn.kind == "fn_sig":
                     # an abstract method: the impl must provide it directly.
                     # catching it here names the gap at the impl block instead
                     # of leaving a confusing "no method" error at the call site
-                    if is_impl_own_method(node, method_start, mn.value) == false:
+                    if own_in_impl == false:
                         report_error("E235", "impl of " + iface_base + " for " + concrete_name + " is missing method: " + mn.value)
+                # verify full method signature compatibility on concrete impls so
+                # interface calls cannot mismatch parameter count, parameter types,
+                # or return type at runtime.
+                if not is_generic_target and concrete_tid >= 0 and resolved_method_idx >= 0 and resolved_method_idx != member:
+                    impl_mnode := get_node(resolved_method_idx)
+                    if not declaration_has_generic_params(mn) and not declaration_has_generic_params(impl_mnode):
+                        iface_scope := enter_signature_scope(member)
+                        iface_params := collect_function_param_types_with_subst(mn, iface_subst_names, iface_subst_tids)
+                        iface_ret := collect_function_return_type_with_subst(mn, iface_subst_names, iface_subst_tids)
+                        leave_signature_scope(iface_scope)
+                        impl_scope := enter_signature_scope(resolved_method_idx)
+                        impl_params := collect_function_param_types_with_subst(impl_mnode, impl_subst_names, impl_subst_tids)
+                        impl_ret := collect_function_return_type_with_subst(impl_mnode, impl_subst_names, impl_subst_tids)
+                        leave_signature_scope(impl_scope)
+                        if impl_params.len() != iface_params.len():
+                            report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' expects " + impl_params.len().to_string() + " parameters, interface requires " + iface_params.len().to_string())
+                        else:
+                            mut pi := 0
+                            while pi < iface_params.len():
+                                if not is_error_type(impl_params[pi]) and not is_error_type(iface_params[pi]):
+                                    if not types_structurally_equal(impl_params[pi], iface_params[pi]):
+                                        report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' parameter type " + get_type_name(impl_params[pi]) + " does not match " + get_type_name(iface_params[pi]))
+                                pi += 1
+                        if not is_error_type(impl_ret) and not is_error_type(iface_ret):
+                            if not types_structurally_equal(impl_ret, iface_ret):
+                                report_error_at(resolved_method_idx, "E219", "impl of " + iface_base + " for " + concrete_name + ": method '" + mn.value + "' returns " + get_type_name(impl_ret) + ", expected " + get_type_name(iface_ret))
     active_assoc_bindings = {}
 
 # `impl Drop for T` is the destructor hook (docs/ownership.md): the emitter
@@ -2723,6 +2796,8 @@ fn drop_escape_param_name(decl: Int, pos: Int) -> String:
 # interface defaults at the call site's exact `(self_tid, call_tids)` so
 # another specialization's stale `definition_of` entries can never mask an escape.
 fn drop_escape_lend(site: Int, decl: Int, self_tid: Int, call_tids: List[Int], pname: String, callee: String, top: Bool) -> Bool:
+    if self_tid >= 0 and is_interface_type(self_tid):
+        return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
     mut body := -1
     if decl >= 0:
         body = drop_escape_body(get_node(decl))
@@ -7817,6 +7892,10 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         for ffi in 0..recv_info.fields.len():
             if recv_info.fields[ffi] == method_name:
                 if ffi < recv_info.field_types.len() and get_type_info(recv_info.field_types[ffi]).kind == "function":
+                    check_field_visible(checker_current_node_index(), receiver_type, recv_info, ffi)
+                    field_guard := struct_field_guard_of(receiver_type, method_name)
+                    if field_guard != "":
+                        check_guarded_field(checker_current_node_index(), node.children[0], method_name, field_guard, scope_id)
                     return check_callable_type_with_args(recv_info.field_types[ffi], arg_indices, scope_id)
     # a table that recognized the method may have reported already;
     # don't stack the generic "no method" on top of its specific error. a

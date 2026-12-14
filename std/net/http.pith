@@ -5586,7 +5586,27 @@ fn method_expects_body(method: String) -> Bool:
 # write the head of `req` for `target` directly into `out`. returns bit flags:
 # bit 0 = request body must be sent chunked, bit 1 = request's own Connection
 # header asks to close.
+# RFC 9112 §3.2: request-target is non-empty visible ASCII without whitespace or CTLs.
+fn is_valid_request_target(target: String) -> Bool:
+    if target.len() == 0:
+        return false
+    for i in 0..target.len():
+        b := ord(target[i])
+        if b <= 32 or b >= 127:
+            return false
+    return true
+
+fn is_valid_authority_str(authority: String) -> Bool:
+    if authority.len() == 0:
+        return false
+    b := bytes.from_string_utf8(authority)
+    return valid_host(b, 0, b.len())
+
 fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Int!:
+    if not is_field_name(req.method):
+        fail "http: invalid request method"
+    if not is_valid_request_target(target):
+        fail "http: invalid request target"
     mut has_host := false
     mut has_connection := false
     mut has_accept_encoding := false
@@ -5627,13 +5647,16 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
             elif header_key_matches(item.name, "Transfer-Encoding"):
                 te = item.value
 
-        out.write_string_utf8(strip_header_controls(req.method)) catch 0
+        out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
-        out.write_string_utf8(strip_header_controls(target)) catch 0
+        out.write_string_utf8(target) catch 0
         out.write_string_utf8(" HTTP/1.1\r\n") catch 0
         if not has_host:
+            host_val := host_header_value(req.host, req.port, req.use_tls)
+            if not is_valid_authority_str(host_val):
+                fail "http: invalid request host"
             out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(strip_header_controls(host_header_value(req.host, req.port, req.use_tls))) catch 0
+            out.write_string_utf8(host_val) catch 0
             out.write_word(2573, 2)
         for key in names:
             if header_key_matches(key, "Content-Length") or header_key_matches(key, "Transfer-Encoding"):
@@ -5662,13 +5685,16 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
             elif header_key_matches(item.name, "Transfer-Encoding"):
                 te = item.value
 
-        out.write_string_utf8(strip_header_controls(req.method)) catch 0
+        out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
-        out.write_string_utf8(strip_header_controls(target)) catch 0
+        out.write_string_utf8(target) catch 0
         out.write_string_utf8(" HTTP/1.1\r\n") catch 0
         if not has_host:
+            host_val := host_header_value(req.host, req.port, req.use_tls)
+            if not is_valid_authority_str(host_val):
+                fail "http: invalid request host"
             out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(strip_header_controls(host_header_value(req.host, req.port, req.use_tls))) catch 0
+            out.write_string_utf8(host_val) catch 0
             out.write_word(2573, 2)
     for item in req.extra_headers:
         if header_key_matches(item.name, "Content-Length") or header_key_matches(item.name, "Transfer-Encoding"):
@@ -6508,6 +6534,7 @@ pub struct OpenResponse:
     mut closed: Bool
     # ordered wire header fields, preserving repeated names.
     pub raw_headers: List[HeaderField] = []
+    mut chunk_excess: Int = 0
 
 # net/http's DefaultMaxIdleConnsPerHost and the idle timeout of its
 # DefaultTransport.
@@ -6733,17 +6760,18 @@ fn apply_route_proxy_auth(req: ClientRequest, route: ClientRoute) -> ClientReque
             if k.to_lower() != "proxy-authorization":
                 next_headers.insert(k, val)
         return ClientRequest(req.method, req.host, req.port, req.path, next_headers, req.body, req.use_tls, req.timeout_ms, req.redirect_limit, req.max_response_body_bytes, req.server_name, header_fields_without(req.extra_headers, "Proxy-Authorization"))
-    if route.absolute and route.proxy_auth != "" and header_lookup(req.headers, "Proxy-Authorization") == "":
+    if route.absolute and route.proxy_auth != "" and header_lookup(req.headers, "Proxy-Authorization") == "" and not header_fields_has(req.extra_headers, "Proxy-Authorization"):
         return req.header("Proxy-Authorization", route.proxy_auth)
     return req
 
 # format the CONNECT request head for an HTTPS proxy tunnel, including
 # Proxy-Authorization when credentials are supplied.
-fn connect_tunnel_request_bytes(req: ClientRequest, proxy_auth: String) -> Bytes:
+fn connect_tunnel_request_bytes(req: ClientRequest, proxy_auth: String) -> Bytes!:
     authority := "{host_header_value(req.host, 0, false)}:{req.port}"
-    safe_authority := strip_header_controls(authority)
+    if not is_valid_authority_str(authority):
+        fail "http: invalid CONNECT authority"
     crlf := "\r" + "\n"
-    mut head := "CONNECT " + safe_authority + " HTTP/1.1" + crlf + "Host: " + safe_authority + crlf
+    mut head := "CONNECT " + authority + " HTTP/1.1" + crlf + "Host: " + authority + crlf
     if proxy_auth != "":
         head = head + "Proxy-Authorization: " + strip_header_controls(proxy_auth) + crlf
     head = head + crlf
@@ -6757,7 +6785,7 @@ fn connect_tunnel_request_bytes(req: ClientRequest, proxy_auth: String) -> Bytes
 # appending to a growing value and rescanning it from the start made a
 # proxy's long head cost the square of its length.
 fn open_tunnel(stream: TcpStream, req: ClientRequest, proxy_auth: String) -> Int!:
-    stream.write_all_bytes(connect_tunnel_request_bytes(req, proxy_auth))!
+    stream.write_all_bytes(connect_tunnel_request_bytes(req, proxy_auth)!)!
     buf := bytes.buffer()
     defer buf.free()
     mut prev := -1
@@ -7093,6 +7121,8 @@ impl Client:
         proxy_host := target.0
         proxy_port := target.1
         mut proxy_auth := header_lookup(req.headers, "Proxy-Authorization")
+        if proxy_auth == "":
+            proxy_auth = raw_header_lookup_last(req.extra_headers, "Proxy-Authorization")
         if proxy_auth == "" and target.2 != "":
             proxy_auth = proxy_basic_auth_header(target.2)
         mut via := "proxy http://{proxy_host.to_lower()}:{proxy_port}"
@@ -7551,7 +7581,9 @@ impl OpenResponse:
 
     # read the next chunk's size. false at the last chunk, with its trailers read.
     fn next_chunk() -> Bool!:
-        size := chunk_size_from_line(source_read_line(self.src, CHUNK_LINE_LIMIT)!)!
+        line := source_read_line(self.src, CHUNK_LINE_LIMIT)!
+        size := chunk_size_from_line(line)!
+        self.chunk_excess = charge_chunk_framing(self.chunk_excess, line, size)!
         if size == 0:
             read_chunk_trailers(self.src, {})!
             return false
@@ -8803,10 +8835,10 @@ test "proxy target parses userinfo and CONNECT emits Proxy-Authorization":
     assert_eq(auth, "Basic YWxpY2U6czNjcjN0")
 
     req := https_request_port("GET", "api.example.com", 443, "/v1").header("Proxy-Authorization", auth)
-    connect_wire := connect_tunnel_request_bytes(req, auth).to_string_utf8()!
+    connect_wire := connect_tunnel_request_bytes(req, auth)!.to_string_utf8()!
     assert_eq(connect_wire, "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Basic YWxpY2U6czNjcjN0\r\n\r\n")
 
-    plain_connect := connect_tunnel_request_bytes(req, "").to_string_utf8()!
+    plain_connect := connect_tunnel_request_bytes(req, "")!.to_string_utf8()!
     assert_eq(plain_connect, "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n")
 
     # inside a TLS tunnel, Proxy-Authorization must not be forwarded to the origin.
@@ -9331,3 +9363,28 @@ test "sharded put_idle probes all shards and WireConn tracks deadline flags":
     assert(not wc.has_read_deadline and wc.has_write_deadline)
     arm_wire_deadline_at(wc, 0, false)
     assert(not wc.has_read_deadline and not wc.has_write_deadline)
+
+test "client rejects request-line and CONNECT injection and handles Proxy-Authorization in extra_headers":
+    bad_method := get_request("example.com", 80, "/")
+    bad_m := ClientRequest("GET /evil", "example.com", 80, "/", {}, bytes.empty(), false, 0, 0, 0, "")
+    assert(request_head_bytes(bad_m, "/", "close", false).is_err)
+    assert(request_head_bytes(bad_method, "/a b", "close", false).is_err)
+    assert(request_head_bytes(bad_method, "/a\t/b", "close", false).is_err)
+    bad_host := ClientRequest("GET", "evil.test HTTP/1.1", 80, "/", {}, bytes.empty(), false, 0, 0, 0, "")
+    assert(request_head_bytes(bad_host, "/", "close", false).is_err)
+    assert(connect_tunnel_request_bytes(bad_host, "").is_err)
+
+    # Proxy-Authorization supplied via extra_headers is picked up by route_for (both CONNECT and plain HTTP)
+    # and not duplicated by apply_route_proxy_auth.
+    c := client().with_proxy("http://proxy.test:3128")
+    r_https := ClientRequest("GET", "api.example.com", 443, "/", {}, bytes.empty(), true, 0, 0, 0, "", [HeaderField("Proxy-Authorization", "Basic ZXh0cmE=")])
+    rt_https := c.route_for(r_https)!
+    assert_eq(rt_https.proxy_auth, "Basic ZXh0cmE=")
+    assert(rt_https.key.contains("auth=Basic ZXh0cmE="))
+
+    r_http := ClientRequest("GET", "example.com", 80, "/", {}, bytes.empty(), false, 0, 0, 0, "", [HeaderField("Proxy-Authorization", "Basic ZXh0cmE=")])
+    rt_http := c.route_for(r_http)!
+    assert_eq(rt_http.proxy_auth, "Basic ZXh0cmE=")
+    applied := apply_route_proxy_auth(r_http, rt_http)
+    assert_eq(header_lookup(applied.headers, "Proxy-Authorization"), "")
+    assert_eq(raw_header_lookup_last(applied.extra_headers, "Proxy-Authorization"), "Basic ZXh0cmE=")

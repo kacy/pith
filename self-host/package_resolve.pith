@@ -192,8 +192,9 @@ fn pr_record_git_constraint(constraints_by_key: Map[String, GitConstraintSet], s
     elif spec.rev.len() > 0:
         if c.raw_rev.len() > 0 and not c.raw_rev.starts_with(spec.rev) and not spec.rev.starts_with(c.raw_rev):
             fail "conflicting git revs for " + spec.git + ": '" + c.raw_rev + "' (from " + c.raw_rev_owner + ") vs '" + spec.rev + "' (from " + owner_label + "); add an entry in [overrides] to pick one"
-        c.raw_rev = spec.rev
-        c.raw_rev_owner = owner_label
+        if spec.rev.len() > c.raw_rev.len():
+            c.raw_rev = spec.rev
+            c.raw_rev_owner = owner_label
     elif spec.branch.len() > 0:
         if c.raw_branch.len() > 0 and c.raw_branch != spec.branch:
             fail "conflicting git branches for " + spec.git + ": '" + c.raw_branch + "' (from " + c.raw_branch_owner + ") vs '" + spec.branch + "' (from " + owner_label + "); add an entry in [overrides] to pick one"
@@ -1099,3 +1100,14 @@ test "CHK-H4: frozen verification rejects short git rev, wrong HEAD ref, and spo
     r_ver := pr_verify_frozen(app_dir, true, "0.2.17")
     assert(r_ver.is_err)
     assert(r_ver.err.contains("does not match manifest version"))
+
+test "pr_record_git_constraint keeps longer compatible rev sha instead of truncating":
+    mut constraints: Map[String, GitConstraintSet] := {}
+    full_sha := "0123456789abcdef0123456789abcdef01234567"
+    short_sha := "0123456"
+    s1 := DependencySpec(name: "dep", git: "https://example.com/r.git", rev: full_sha)
+    s2 := DependencySpec(name: "dep", git: "https://example.com/r.git", rev: short_sha)
+    assert(pr_record_git_constraint(constraints, s1, "root", true)!)
+    assert(pr_record_git_constraint(constraints, s2, "trans", false)!)
+    key := pr_canon_git_key("https://example.com/r.git", "")
+    assert_eq(constraints[key].raw_rev, full_sha)

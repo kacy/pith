@@ -465,9 +465,14 @@ fn cstring_bytes(text: String) -> Bytes!:
 # the 20-byte auth salt from the initial handshake packet: an 8-byte part, then
 # fixed fields, then 12 more salt bytes.
 fn parse_salt(greeting: Bytes) -> Bytes!:
+    total := greeting.len()
+    if total < 2:
+        fail "mysql: truncated handshake greeting"
     r := Reader(data: greeting, pos: 0)
     r.skip(1)
     r.cstring()!
+    if r.pos + 4 + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10 + 12 > total:
+        fail "mysql: truncated handshake greeting"
     r.skip(4)
     salt1 := bytes.slice(greeting, r.pos, r.pos + 8)
     r.skip(8)
@@ -479,7 +484,10 @@ fn parse_salt(greeting: Bytes) -> Bytes!:
     r.skip(1)
     r.skip(10)
     salt2 := bytes.slice(greeting, r.pos, r.pos + 12)
-    return bytes.concat(salt1, salt2)
+    salt := bytes.concat(salt1, salt2)
+    if salt.len() != 20:
+        fail "mysql: invalid handshake salt length"
+    return salt
 
 # the auth plugin name the server advertises: it follows the second salt part
 # (12 bytes plus a null terminator). a server that omits it defaults to
@@ -1324,3 +1332,14 @@ test "mysql binary BIGINT UNSIGNED preserves values above i64 max and packet seq
     p513 := encode_packet(513, payload)!
     assert_eq(bytes.len(p513), 7)
     assert_eq(bytes.get(p513, 3), 1)
+
+test "mysql parse_salt fails closed on truncated handshake greeting":
+    # Only protocol byte + version cstring + 4-byte conn id + 4 bytes of salt1 (truncated)
+    g := bytes.buffer()
+    defer g.free()
+    g.write_byte(10)!
+    g.write_string_utf8("8.0.0")!
+    g.write_byte(0)!
+    g.write_string_utf8("1234abcd")!
+    assert(parse_salt(g.bytes()).is_err)
+    assert(parse_salt(bytes.empty()).is_err)

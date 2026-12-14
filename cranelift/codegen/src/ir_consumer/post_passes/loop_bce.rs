@@ -33,8 +33,8 @@ use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::loop_hoist::{
-    HoistCallSets, calls_out, compute_safe_releases, function_trivial_copies, is_pure, loop_copies,
-    resolve_copy, single_entry,
+    HoistCallSets, calls_out, compute_safe_releases, const_i64, function_trivial_copies, is_pure,
+    loop_copies, resolve_copy, single_entry,
 };
 use super::stack_slot_elim;
 
@@ -52,20 +52,6 @@ const MAX_GUARDS: usize = 8;
 
 /// Maximum versioning iterations per function (guards against runaway growth).
 const MAX_VERSIONED_LOOPS: usize = 16;
-
-fn const_i64(func: &Function, copies: &HashMap<Value, Value>, v: Value) -> Option<i64> {
-    let v = resolve_copy(func, copies, v);
-    let ValueDef::Result(inst, _) = func.dfg.value_def(v) else {
-        return None;
-    };
-    match func.dfg.insts[inst] {
-        InstructionData::UnaryImm {
-            opcode: Opcode::Iconst,
-            imm,
-        } => Some(i64::from(imm)),
-        _ => None,
-    }
-}
 
 /// Unwrap boolean comparisons produced by lowering (`icmp`, optional `uextend`,
 /// optional `icmp_imm eq/ne ..., 0`) into `(cc, lhs, rhs)` representing the

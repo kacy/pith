@@ -1093,41 +1093,6 @@ pub fn ir_emit_ret_err_value(err_r: Int):
     else:
         ir_emit("ret {ir_emit_err_result_tuple(err_r)}")
 
-# return one slot of a result box as the pair, taking the payload's count
-# the way `source` says (see ir_emit_return_box_as_pair). `sole_r` is the
-# register holding "this is the box's only count" for a local source.
-pub fn ir_emit_pair_payload_return(box_r: Int, slot: String, kind: String, source: String, sole_r: Int):
-    mut offset := "8"
-    mut flag := "1"
-    if slot == "err":
-        offset = "16"
-        flag = "0"
-    val_r := ir_reg()
-    ir_emit("field {val_r} {box_r} {offset} unknown {slot}")
-    if source == "local" and kind.len() > 0:
-        take_l := ir_label()
-        share_l := ir_label()
-        ir_emit("brif {sole_r} {take_l} {share_l}")
-        ir_emit_label(share_l)
-        ir_rc_retain_reg(val_r, kind)
-        ir_emit_pair_ret(box_r, true, flag, val_r)
-        ir_emit_label(take_l)
-        # the payload leaves with the box's count, so the shell is freed
-        # without the destructor a share may have given it
-        ir_emit_clear_result_box_dtor(box_r)
-    elif source == "borrowed":
-        ir_rc_retain_reg(val_r, kind)
-        ir_emit_pair_ret(box_r, false, flag, val_r)
-        return
-    ir_emit_pair_ret(box_r, true, flag, val_r)
-
-fn ir_emit_pair_ret(box_r: Int, release_shell: Bool, flag: String, val_r: Int):
-    if release_shell:
-        ir_emit_call1(ir_reg(), "pith_struct_release", "void", box_r)
-    flag_r := ir_reg()
-    ir_emit("iconst {flag_r} {flag}")
-    ir_emit("ret2 {flag_r} {val_r}")
-
 ## emit for loop value binding.
 pub fn ir_emit_for_loop_value_binding(value_name: String, index_name: String, item_kind: String, iter_name: String, index_name_internal: String):
     it_r := ir_reg()

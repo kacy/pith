@@ -585,6 +585,76 @@ pub struct IrFuncFrame:
     pub decode_partial_floor: Int
     pub current_func_display_name: String
 
+## reset the per-function body globals shared by ir_enter_nested_func and
+## ir_reset_func_frame.
+fn ir_reset_func_body_globals():
+    ir_var_regs = {}
+    ir_var_types = {}
+    ir_current_func_return_kind = ""
+    ir_current_func_optional_inner_kind = ""
+    ir_current_func_returns_result = false
+    ir_current_func_result_depth = 0
+    ir_current_func_miss_fails = false
+    ir_last_was_ret = false
+    ir_emitting_main_body = false
+    ir_current_arc_func = ""
+    ir_map_value_types = {}
+    ir_closure_return_kinds = {}
+    ir_local_lambda_targets = {}
+    ir_rc_locals = []
+    ir_rc_local_kinds = []
+    ir_untracked_rc_binds = []
+    ir_kinded_rc_binds = []
+    ir_task_owner_locals = []
+    ir_rc_prologue_captures = []
+    ir_stack_closure_names = []
+    ir_fn_arg_lambda_symbols = {}
+    ir_stack_closure_regs = []
+    ir_tuple_local_tid = {}
+    ir_tuple_cascade_names = []
+    ir_stack_tuple_names = []
+    ir_stack_box_call_idx = -1
+    ir_stack_box_built = false
+    ir_func_local_names = {}
+    ir_weak_capture_names = []
+    ir_getter_consumed_idx = -1
+    ir_opt_pair_consumed_idx = -1
+    ir_opt_pair_flag_regs = {}
+    ir_opt_pair_val_regs = {}
+    ir_opt_pair_kinds = {}
+    ir_inflight_regs = []
+    ir_inflight_kinds = []
+    ir_break_stack = []
+    ir_continue_stack = []
+    ir_loop_var_slots = {}
+    ir_loop_iter_vars = []
+    ir_loop_iter_kinds = []
+    ir_defer_nodes = []
+    ir_defer_is_err = []
+    ir_defer_loop_slots = []
+    ir_defer_unlock_slots = []
+    ir_defer_scope_starts = []
+    ir_defer_loop_base_stack = []
+    ir_inflight_loop_base_stack = []
+    ir_defer_emit_limit = -1
+    ir_counter_steps = {}
+    ir_plain_int_arith = false
+    ir_exact_int_arith = false
+    ir_caught_error_reg = 0
+    ir_select_takes_counts = false
+    ir_rcall_defer_idx = -1
+    ir_rcall_current_idx = -1
+    ir_rcall_pair_ready = false
+    ir_rcall_flag_reg = 0
+    ir_rcall_val_reg = 0
+    ir_match_subject_tid = -1
+    ir_match_pin_slot = ""
+    ir_match_pin_slot_kind = ""
+    ir_tail_match_node = -1
+    ir_decode_partial_regs = []
+    ir_decode_partial_kinds = []
+    ir_decode_partial_floor = 0
+
 ## save the entire active function frame and initialize a clean nested frame
 ## (for a lambda body, spawn wrapper, or named function-value wrapper).
 pub fn ir_enter_nested_func() -> IrFuncFrame:
@@ -662,75 +732,10 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_current_func_display_name
     )
     ir_builder_reset_function()
-    ir_var_regs = {}
-    ir_var_types = {}
-    ir_current_func_return_kind = ""
-    ir_current_func_optional_inner_kind = ""
-    ir_current_func_returns_result = false
-    ir_current_func_result_depth = 0
-    ir_current_func_miss_fails = false
+    ir_reset_func_body_globals()
     ir_result_abi_pair_return = false
-    ir_last_was_ret = false
-    ir_emitting_main_body = false
-    ir_current_arc_func = ""
-    ir_map_value_types = {}
-    ir_closure_return_kinds = {}
-    ir_local_lambda_targets = {}
-    ir_rc_locals = []
-    ir_rc_local_kinds = []
-    ir_untracked_rc_binds = []
-    ir_kinded_rc_binds = []
-    ir_task_owner_locals = []
-    ir_rc_prologue_captures = []
-    ir_stack_closure_names = []
     ir_active_fn_bindings = {}
-    ir_fn_arg_lambda_symbols = {}
-    ir_stack_closure_regs = []
-    ir_tuple_local_tid = {}
-    ir_tuple_cascade_names = []
-    ir_stack_tuple_names = []
-    ir_stack_box_call_idx = -1
-    ir_stack_box_built = false
-    ir_func_local_names = {}
-    ir_weak_capture_names = []
-    ir_getter_consumed_idx = -1
-    ir_opt_pair_consumed_idx = -1
-    ir_opt_pair_flag_regs = {}
-    ir_opt_pair_val_regs = {}
-    ir_opt_pair_kinds = {}
-    ir_inflight_regs = []
-    ir_inflight_kinds = []
-    ir_break_stack = []
-    ir_continue_stack = []
-    ir_loop_var_slots = {}
-    ir_loop_iter_vars = []
-    ir_loop_iter_kinds = []
-    ir_defer_nodes = []
-    ir_defer_is_err = []
-    ir_defer_loop_slots = []
-    ir_defer_unlock_slots = []
-    ir_defer_scope_starts = []
-    ir_defer_loop_base_stack = []
-    ir_inflight_loop_base_stack = []
-    ir_defer_emit_limit = -1
-    ir_counter_steps = {}
-    ir_plain_int_arith = false
-    ir_exact_int_arith = false
-    ir_caught_error_reg = 0
-    ir_select_takes_counts = false
-    ir_rcall_defer_idx = -1
-    ir_rcall_current_idx = -1
-    ir_rcall_pair_ready = false
-    ir_rcall_flag_reg = 0
-    ir_rcall_val_reg = 0
-    ir_match_subject_tid = -1
-    ir_match_pin_slot = ""
-    ir_match_pin_slot_kind = ""
-    ir_tail_match_node = -1
     ir_count_marks_seeded = {}
-    ir_decode_partial_regs = []
-    ir_decode_partial_kinds = []
-    ir_decode_partial_floor = 0
     ir_current_func_display_name = ""
     return saved
 
@@ -946,77 +951,13 @@ pub fn ir_reset_module_state():
 ## in ir_emit_generic_specialization and restored when specialization exits.
 pub fn ir_reset_func_frame(ret_type: String):
     ir_builder_reset_registers()
-    ir_var_regs = {}
-    ir_var_types = {}
+    ir_reset_func_body_globals()
     ir_current_func_return_kind = ret_type
-    ir_current_func_optional_inner_kind = ""
-    ir_current_func_returns_result = false
-    ir_current_func_result_depth = 0
-    ir_current_func_miss_fails = false
     ir_set_pair_return(ret_type == "result_reg")
-    ir_last_was_ret = false
-    ir_emitting_main_body = false
-    ir_current_arc_func = ""
-    ir_map_value_types = {}
-    ir_closure_return_kinds = {}
-    ir_local_lambda_targets = {}
     ir_last_lambda_symbol = ""
-    ir_rc_locals = []
-    ir_rc_local_kinds = []
-    ir_untracked_rc_binds = []
-    ir_kinded_rc_binds = []
-    ir_task_owner_locals = []
-    ir_rc_prologue_captures = []
-    ir_stack_closure_names = []
     ir_lambda_on_stack = false
     ir_lambda_borrows_captures = false
-    ir_fn_arg_lambda_symbols = {}
-    ir_stack_closure_regs = []
-    ir_tuple_local_tid = {}
-    ir_tuple_cascade_names = []
-    ir_stack_tuple_names = []
-    ir_stack_box_call_idx = -1
-    ir_stack_box_built = false
-    ir_func_local_names = {}
-    ir_weak_capture_names = []
-    ir_getter_consumed_idx = -1
-    ir_opt_pair_consumed_idx = -1
-    ir_opt_pair_flag_regs = {}
-    ir_opt_pair_val_regs = {}
-    ir_opt_pair_kinds = {}
-    ir_inflight_regs = []
-    ir_inflight_kinds = []
-    ir_break_stack = []
-    ir_continue_stack = []
-    ir_loop_var_slots = {}
-    ir_loop_iter_vars = []
-    ir_loop_iter_kinds = []
-    ir_defer_nodes = []
-    ir_defer_is_err = []
-    ir_defer_loop_slots = []
-    ir_defer_unlock_slots = []
-    ir_defer_scope_starts = []
-    ir_defer_loop_base_stack = []
-    ir_inflight_loop_base_stack = []
-    ir_defer_emit_limit = -1
-    ir_counter_steps = {}
-    ir_plain_int_arith = false
-    ir_exact_int_arith = false
-    ir_caught_error_reg = 0
-    ir_select_takes_counts = false
-    ir_rcall_defer_idx = -1
-    ir_rcall_current_idx = -1
-    ir_rcall_pair_ready = false
-    ir_rcall_flag_reg = 0
-    ir_rcall_val_reg = 0
-    ir_match_subject_tid = -1
-    ir_match_pin_slot = ""
-    ir_match_pin_slot_kind = ""
-    ir_tail_match_node = -1
     ir_decode_last_args = []
-    ir_decode_partial_regs = []
-    ir_decode_partial_kinds = []
-    ir_decode_partial_floor = 0
     ir_seed_global_types()
     if ir_count_marks:
         ir_count_marks_seeded = ir_var_types.copy()

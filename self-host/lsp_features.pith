@@ -18,7 +18,7 @@ from errors import Diagnostic
 from lexer import lex_all
 from formatter import fmt_source
 import std.log as log
-from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, open_document_uris, clear_dirty_if, dirty_is, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, text_line_count, text_has_at
+from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, open_document_uris, clear_dirty_if, dirty_is, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, text_line_count, text_has_at, is_ident_byte, word_at
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 import std.json as json
 import std.lsp.protocol as protocol
@@ -355,32 +355,6 @@ pub fn ensure_analyzed(uri: String) -> List[String]:
 ## the hover result for a position as a json handle, or -1 for null.
 ## finds the typed expression node starting closest before the position
 ## on its line and reports the checker's type for it.
-# true for the bytes an identifier is made of
-fn is_ident_byte(b: Int) -> Bool:
-    if b >= 97 and b <= 122:
-        return true
-    if b >= 65 and b <= 90:
-        return true
-    if b >= 48 and b <= 57:
-        return true
-    return b == 95
-
-# the identifier the cursor sits on, or "" when it sits on anything
-# else. pos_col is the 1-based byte column within the line.
-fn word_at(line_text: String, pos_col: Int) -> String:
-    mut idx := pos_col - 1
-    if idx >= line_text.len():
-        return ""
-    if not is_ident_byte(ord(line_text[idx])):
-        return ""
-    mut start := idx
-    while start > 0 and is_ident_byte(ord(line_text[start - 1])):
-        start -= 1
-    mut end := idx + 1
-    while end < line_text.len() and is_ident_byte(ord(line_text[end])):
-        end += 1
-    return line_text.substring(start, end)
-
 # the type and declaration node of the named binding declared on `line` of
 # `path`, preferring an exact declaration-line match so hovering an outer
 # binding does not return an inner shadowing binding's type. (-1, -1) if none.

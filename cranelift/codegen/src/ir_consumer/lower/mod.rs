@@ -17,7 +17,7 @@ use super::ir::{
     get_label, get_reg, parse_i64_operand, parse_reg, push_return_types, result_abi_payload_type,
 };
 use super::module::emit_main_prologue;
-use super::passes::nonneg::{nonneg_vars, var_ranges, IntRange};
+use super::passes::nonneg::{var_ranges, IntRange};
 use super::passes::scans::scan_known_closures;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
@@ -218,16 +218,9 @@ pub(super) fn compile_ir_function_with_loc(
         (HashMap::new(), HashMap::new())
     };
 
-    let nonneg_names = nonneg_vars(
-        &tokenized,
-        param_names,
-        |name| mctx.global_data.contains_key(name),
-        |name| mctx.declared_funcs.contains_key(name),
-    );
     let local_ranges = var_ranges(
         &tokenized,
         param_names,
-        &nonneg_names,
         |name| mctx.global_data.contains_key(name),
         |name| mctx.declared_funcs.contains_key(name),
     );

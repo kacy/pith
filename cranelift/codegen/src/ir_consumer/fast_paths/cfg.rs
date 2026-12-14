@@ -74,23 +74,8 @@ pub(super) fn brif_with_two_i64_args(
         .brif(cond, taken, &block_args([a, b]), fallthrough, &[]);
 }
 
-/// Leave for `exit` with `args` when `cond` is set, and otherwise go on in
+/// Leave for `exit` with `args` when `cond` is unset, and otherwise go on in
 /// a fresh block, where the builder is left.
-pub(super) fn exit_if<const N: usize>(
-    builder: &mut FunctionBuilder<'_>,
-    cond: Value,
-    exit: Block,
-    args: [Value; N],
-) {
-    let edge = builder.create_block();
-    let next = builder.create_block();
-    builder.ins().brif(cond, edge, &[], next, &[]);
-    builder.switch_to_block(edge);
-    builder.ins().jump(exit, &block_args(args));
-    builder.switch_to_block(next);
-}
-
-/// `exit_if` for a condition that is set when the path may go on.
 pub(super) fn exit_unless<const N: usize>(
     builder: &mut FunctionBuilder<'_>,
     cond: Value,

@@ -206,7 +206,11 @@ impl IntRange {
 
     /// Sound signed range of signed division `self / other`.
     pub(crate) fn sdiv(self, other: Self) -> Self {
-        if self.lo >= 0 && other.lo >= 0 && other.hi >= 1 {
+        if self.lo >= 0 && other.lo >= 0 {
+            if other.hi < 1 {
+                // Divisor is always 0: traps unconditionally, never yields negative.
+                return Self::NONNEG;
+            }
             let min_b = other.lo.max(1);
             Self {
                 lo: self.lo / other.hi,
@@ -219,7 +223,10 @@ impl IntRange {
 
     /// Sound signed range of signed remainder `self % other`.
     pub(crate) fn srem(self, other: Self) -> Self {
-        if self.lo >= 0 && other.lo >= 0 && other.hi >= 1 {
+        if self.lo >= 0 && other.lo >= 0 {
+            if other.hi < 1 {
+                return Self::NONNEG;
+            }
             Self {
                 lo: 0,
                 hi: self.hi.min(other.hi - 1),
@@ -257,6 +264,9 @@ impl IntRange {
                 lo: lo.clamp(min, max) as i64,
                 hi: hi.clamp(min, max) as i64,
             }
+        } else if traps_on_overflow && lo > max {
+            // Guaranteed positive overflow traps at runtime; never produces a negative value.
+            Self::NONNEG
         } else {
             Self::ANY
         }
@@ -318,150 +328,8 @@ pub(crate) const LENGTH_CALLS: &[&str] = &[
     "bytes_len",
 ];
 
-/// Whether `op`'s result is at least zero when both operands are: a checked
-/// add or multiply (which stops the program rather than wrap), an exact add,
-/// or signed division/remainder (where non-negative operands yield a
-/// non-negative quotient and remainder, and divisor zero traps).
-pub(crate) fn keeps_nonneg(op: &str) -> bool {
-    matches!(op, "addc" | "mulc" | "addnsw" | "div" | "mod")
-}
-
-/// How a register gets its value, as far as its sign goes.
-#[derive(Clone, Copy)]
-enum Def<'a> {
-    /// A constant of at least zero, or a length.
-    NonNeg,
-    /// A load of the named variable.
-    Load(&'a str),
-    /// A checked or exact sum or product of two registers.
-    Both(usize, usize),
-    /// Anything else.
-    Unknown,
-}
-
 fn reg_of(token: &str) -> Option<usize> {
     token.parse::<usize>().ok()
-}
-
-/// The variables of a function body that never hold a negative value.
-/// `tokenized` is the function's pre-tokenized instruction stream.
-pub(crate) fn nonneg_vars(
-    tokenized: &[Vec<&str>],
-    param_names: &[String],
-    is_global: impl Fn(&str) -> bool,
-    is_user_function: impl Fn(&str) -> bool,
-) -> HashSet<String> {
-    let mut local_names: HashSet<&str> = param_names.iter().map(String::as_str).collect();
-    for parts in tokenized {
-        if parts.first() == Some(&"store") && parts.len() >= 3 {
-            local_names.insert(parts[1]);
-        }
-    }
-    let mut defs: HashMap<usize, Vec<Def>> = HashMap::new();
-    let mut stores: Vec<(&str, Option<usize>)> = Vec::new();
-    for i in 0..param_names.len() {
-        defs.entry(i).or_default().push(Def::Unknown);
-    }
-    for parts in tokenized {
-        let Some(&op) = parts.first() else { continue };
-        let first = parts.get(1).and_then(|t| reg_of(t));
-        let def = match op {
-            "store" if parts.len() >= 3 => {
-                stores.push((parts[1], reg_of(parts[2])));
-                continue;
-            }
-            // count marks and source locations define no registers
-            "mark" | "loc" => continue,
-            "iconst" if parts.len() >= 3 => match parts[2].parse::<i64>() {
-                Ok(v) if v >= 0 => Def::NonNeg,
-                _ => Def::Unknown,
-            },
-            "load" if parts.len() >= 3 => Def::Load(parts[2]),
-            "call"
-                if parts.len() >= 3
-                    && LENGTH_CALLS.contains(&parts[2])
-                    && !is_user_function(parts[2])
-                    && !is_global(parts[2])
-                    && !local_names.contains(parts[2]) =>
-            {
-                Def::NonNeg
-            }
-            op if keeps_nonneg(op) && parts.len() >= 4 => {
-                match (reg_of(parts[2]), reg_of(parts[3])) {
-                    (Some(a), Some(b)) => Def::Both(a, b),
-                    _ => Def::Unknown,
-                }
-            }
-            _ => {
-                for reg in parts[1..].iter().filter_map(|t| reg_of(t)) {
-                    defs.entry(reg).or_default().push(Def::Unknown);
-                }
-                continue;
-            }
-        };
-        if let Some(reg) = first {
-            defs.entry(reg).or_default().push(def);
-        }
-    }
-
-    let mut vars: HashSet<String> = stores
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| !param_names.iter().any(|p| p == name) && !is_global(name))
-        .map(str::to_string)
-        .collect();
-    let mut memo: HashMap<usize, bool> = HashMap::new();
-    let mut visiting: HashSet<usize> = HashSet::new();
-    loop {
-        memo.clear();
-        let dropped: Vec<&str> = stores
-            .iter()
-            .filter(|(name, reg)| {
-                vars.contains(*name)
-                    && !reg.is_some_and(|r| {
-                        visiting.clear();
-                        reg_nonneg(r, &defs, &vars, &mut memo, &mut visiting)
-                    })
-            })
-            .map(|(name, _)| *name)
-            .collect();
-        if dropped.is_empty() {
-            return vars;
-        }
-        for name in dropped {
-            vars.remove(name);
-        }
-    }
-}
-
-fn reg_nonneg(
-    reg: usize,
-    defs: &HashMap<usize, Vec<Def>>,
-    vars: &HashSet<String>,
-    memo: &mut HashMap<usize, bool>,
-    visiting: &mut HashSet<usize>,
-) -> bool {
-    if let Some(&known) = memo.get(&reg) {
-        return known;
-    }
-    if !visiting.insert(reg) {
-        return false;
-    }
-    let result = match defs.get(&reg) {
-        None => false,
-        Some(list) => list.iter().all(|def| match *def {
-            Def::NonNeg => true,
-            Def::Load(name) => vars.contains(name),
-            Def::Both(a, b) => {
-                reg_nonneg(a, defs, vars, memo, visiting)
-                    && reg_nonneg(b, defs, vars, memo, visiting)
-            }
-            Def::Unknown => false,
-        }),
-    };
-    visiting.remove(&reg);
-    memo.insert(reg, result);
-    result
 }
 
 #[derive(Clone, Copy)]
@@ -549,7 +417,6 @@ fn is_no_dest_ir_op(op: &str) -> bool {
 pub(crate) fn var_ranges(
     tokenized: &[Vec<&str>],
     param_names: &[String],
-    nonneg_names: &HashSet<String>,
     is_global: impl Fn(&str) -> bool,
     is_user_function: impl Fn(&str) -> bool,
 ) -> HashMap<String, IntRange> {
@@ -699,18 +566,11 @@ pub(crate) fn var_ranges(
             *cnt = cnt.saturating_add(1);
             if *cnt > 2 {
                 if joined.lo < old.lo {
-                    joined.lo = if nonneg_names.contains(name) {
-                        0
-                    } else {
-                        i64::MIN
-                    };
+                    joined.lo = i64::MIN;
                 }
                 if joined.hi > old.hi {
                     joined.hi = i64::MAX;
                 }
-            }
-            if nonneg_names.contains(name) && joined.lo < 0 {
-                joined.lo = 0;
             }
             if joined != old {
                 state.insert(name, joined);
@@ -723,16 +583,10 @@ pub(crate) fn var_ranges(
     }
 
     let mut out = HashMap::new();
-    for (name, mut range) in state {
-        if nonneg_names.contains(name) && range.lo < 0 {
-            range.lo = 0;
-        }
+    for (name, range) in state {
         if !range.is_any() {
             out.insert(name.to_string(), range);
         }
-    }
-    for name in nonneg_names {
-        out.entry(name.clone()).or_insert(IntRange::NONNEG);
     }
     out
 }
@@ -828,20 +682,10 @@ mod tests {
     use super::*;
 
     fn vars(body: &str, params: &[&str]) -> Vec<String> {
-        let tokenized: Vec<Vec<&str>> = body
-            .lines()
-            .map(|l| l.split_whitespace().collect::<Vec<&str>>())
-            .filter(|p| !p.is_empty())
+        let mut out: Vec<String> = ranges(body, params)
+            .into_iter()
+            .filter_map(|(name, r)| r.is_nonneg().then_some(name))
             .collect();
-        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-        let mut out: Vec<String> = nonneg_vars(
-            &tokenized,
-            &params,
-            |name| name.starts_with("__g_"),
-            |name| name == "pith_auto_len",
-        )
-        .into_iter()
-        .collect();
         out.sort();
         out
     }
@@ -923,8 +767,10 @@ mod tests {
             store f 8
             iconst 9 2
             store __g_total 9
+            subc 10 3 1
+            store g 10
         ";
-        assert_eq!(vars(body, &["n"]), ["e"]);
+        assert_eq!(vars(body, &["n"]), ["c", "e"]);
     }
 
     #[test]
@@ -1007,16 +853,9 @@ mod tests {
             .filter(|p| !p.is_empty())
             .collect();
         let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-        let nn = nonneg_vars(
-            &tokenized,
-            &params,
-            |name| name.starts_with("__g_"),
-            |name| name == "pith_auto_len",
-        );
         var_ranges(
             &tokenized,
             &params,
-            &nn,
             |name| name.starts_with("__g_"),
             |name| name == "pith_auto_len",
         )

@@ -1419,6 +1419,31 @@ fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[
     for child in node.children:
         ir_collect_stack_closure_binds(child, stats, names)
 
+# filter poisoned bindings out of `ir_rc_locals`, promoting non-capture poisoned
+# bindings to kinded tracking (`ir_kinded_rc_binds`) and publishing `poisoned`.
+fn ir_partition_poisoned_rc_locals(poisoned: List[String]):
+    ir_kinded_rc_binds = []
+    ir_kinded_release_symbol = ir_local_sym("__kinded_release_m" + ir_module_count.to_string())
+    if poisoned.len() == 0:
+        return
+    mut kept: List[String] := []
+    mut kept_kinds: List[String] := []
+    mut pi := 0
+    while pi < ir_rc_locals.len():
+        pname := ir_rc_locals[pi]
+        if not poisoned.contains(pname):
+            kept.push(pname)
+            if pi < ir_rc_local_kinds.len():
+                kept_kinds.push(ir_rc_local_kinds[pi])
+            else:
+                kept_kinds.push("string")
+        elif not ir_rc_prologue_captures.contains(pname):
+            ir_kinded_rc_binds.push(pname)
+        pi += 1
+    ir_rc_locals = kept
+    ir_rc_local_kinds = kept_kinds
+    ir_untracked_rc_binds = poisoned
+
 ## emit the owned-local RC prologue for a multi-root function body (such as
 ## `__init_globals`, which lowers multiple global initializer expressions).
 pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
@@ -1428,26 +1453,7 @@ pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
         if node_idx >= 0:
             ir_collect_reassigned_string_params(node_idx, ir_rc_locals)
             ir_collect_rc_bind_names(node_idx, ir_rc_locals, poisoned)
-    ir_kinded_rc_binds = []
-    ir_kinded_release_symbol = ir_local_sym("__kinded_release_m" + ir_module_count.to_string())
-    if poisoned.len() > 0:
-        mut kept: List[String] := []
-        mut kept_kinds: List[String] := []
-        mut pi := 0
-        while pi < ir_rc_locals.len():
-            pname := ir_rc_locals[pi]
-            if not poisoned.contains(pname):
-                kept.push(pname)
-                if pi < ir_rc_local_kinds.len():
-                    kept_kinds.push(ir_rc_local_kinds[pi])
-                else:
-                    kept_kinds.push("string")
-            elif not ir_rc_prologue_captures.contains(pname):
-                ir_kinded_rc_binds.push(pname)
-            pi += 1
-        ir_rc_locals = kept
-        ir_rc_local_kinds = kept_kinds
-        ir_untracked_rc_binds = poisoned
+    ir_partition_poisoned_rc_locals(poisoned)
     ir_stack_closure_names = []
     ir_stack_closure_regs = []
     ir_fn_arg_lambda_symbols = {}
@@ -1480,33 +1486,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
     if body_idx >= 0:
         ir_collect_reassigned_string_params(body_idx, ir_rc_locals)
         ir_collect_rc_bind_names(body_idx, ir_rc_locals, poisoned)
-    ir_kinded_rc_binds = []
-    ir_kinded_release_symbol = ir_local_sym("__kinded_release_m" + ir_module_count.to_string())
-    if poisoned.len() > 0:
-        mut kept: List[String] := []
-        mut kept_kinds: List[String] := []
-        mut pi := 0
-        while pi < ir_rc_locals.len():
-            pname := ir_rc_locals[pi]
-            if not poisoned.contains(pname):
-                kept.push(pname)
-                if pi < ir_rc_local_kinds.len():
-                    kept_kinds.push(ir_rc_local_kinds[pi])
-                else:
-                    kept_kinds.push("string")
-            elif not ir_rc_prologue_captures.contains(pname):
-                # a poisoned name some site binds under an rc kind: it
-                # leaves the single-kind tracking for the kinded form, whose
-                # side slot records the kind of what the slot owns.
-                ir_kinded_rc_binds.push(pname)
-            pi += 1
-        ir_rc_locals = kept
-        ir_rc_local_kinds = kept_kinds
-        # publish the poisoned names. the kinded ones are zero-stored below
-        # with their side slots; the rest never hold a count, get no
-        # zero-store, and the match emitter skips the release-of-previous
-        # value for them, which would load a name the ir has not declared.
-        ir_untracked_rc_binds = poisoned
+    ir_partition_poisoned_rc_locals(poisoned)
     # with the final tracked set known, decide which tuple locals may cascade
     # their payload at cleanup (all uses provably safe); the rest stay shell-only
     mut has_borrowable_local := false

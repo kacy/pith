@@ -801,7 +801,9 @@ if [ "$h6_new_rc" -eq 0 ]; then
     if (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package check >/dev/null 2>&1) && \
        (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package lint >/dev/null 2>&1) && \
        (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package test >/dev/null 2>&1) && \
-       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package doc --check >/dev/null 2>&1); then
+       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package doc --check >/dev/null 2>&1) && \
+       (cd "$TMPDIR/h6/agents_demo" && PITH_OFFLINE=1 "$PITH_BIN" test >/dev/null 2>&1) && \
+       [ ! -e "$TMPDIR/h6/agents_demo/pith.lock" ]; then
         h6_pkg_ok=1
     fi
 fi

@@ -59,6 +59,12 @@ fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
     let Some(pkg_root) = find_package_root(target_path) else {
         return Ok(());
     };
+    // Match `package_verify_flags_at` in self-host/package_cli.pith: under
+    // PITH_OFFLINE=1 without PITH_FROZEN=1, only verify locked entries when
+    // pith.lock already exists, and never write a new pith.lock to disk.
+    if !frozen && !pkg_root.join("pith.lock").is_file() {
+        return Ok(());
+    }
     let compiler = find_self_hosted_compiler().map_err(|e| {
         format!(
             "Error: PITH_FROZEN/PITH_OFFLINE verification requires self-hosted compiler: {}",

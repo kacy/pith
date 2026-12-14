@@ -112,8 +112,8 @@ mod wait;
 mod tests;
 
 pub(crate) use transfer::{
-    pipe_read_blocking, pipe_write_blocking, read_yielding, socket_read_blocking,
-    socket_read_yielding, socket_write_blocking, socket_write_yielding, write_yielding, WriteError,
+    read_yielding, socket_read_blocking, socket_read_yielding, socket_write_blocking,
+    socket_write_yielding, write_yielding, WriteError,
 };
 pub(crate) use wait::{
     signal_wake_fd, wait_guarded_active, wait_guarded_level, wait_ready, wait_ready_level,

@@ -112,11 +112,31 @@ pub(crate) fn describe_exit(status: &std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
+        // SIGBUS is 10 on Darwin/BSD and 7 on Linux (where 7 on Darwin is SIGEMT).
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        const SIGBUS_NUM: i32 = 10;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        const SIGBUS_NUM: i32 = 7;
+
         if let Some(sig) = status.signal() {
             let name = match sig {
                 4 => " (SIGILL, illegal instruction)",
                 6 => " (SIGABRT, abort)",
-                7 => " (SIGBUS, bus error)",
+                SIGBUS_NUM => " (SIGBUS, bus error)",
                 8 => " (SIGFPE, arithmetic exception)",
                 9 => " (SIGKILL, killed)",
                 11 => " (SIGSEGV, segmentation fault)",

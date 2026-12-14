@@ -128,7 +128,12 @@ fn is_valid_change_cipher_spec(record: tls13.Record) -> Bool:
 # flood of them is an empty-fragment denial-of-service and is refused.
 MAX_HANDSHAKE_CHANGE_CIPHER_SPEC := 8
 MAX_HANDSHAKE_WARNING_ALERTS := 4
-MAX_POST_HANDSHAKE_RECORDS := 64
+# Cap both completed post-handshake messages and raw post-handshake records per
+# read call. Allowing up to 4096 non-empty records (within TLS_MAX_HANDSHAKE_FLIGHT
+# total bytes) lets RFC 8446 peers fragment NewSessionTicket into 1-byte records
+# while still bounding AEAD decrypts and message floods.
+MAX_POST_HANDSHAKE_MESSAGES := 64
+MAX_POST_HANDSHAKE_RECORDS := 4096
 
 TLS_VERSION_13 := 772
 TLS_VERSION_12 := 771
@@ -3412,6 +3417,8 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
     mut empty_records := 0
     mut warning_alerts := 0
     mut handshake_records := 0
+    mut handshake_messages := 0
+    mut handshake_bytes := 0
     while true:
         record := read_conn_record_alerting(cs, stream, next_lead)!
         next_lead = bytes.empty()
@@ -3474,6 +3481,9 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
             handshake_records += 1
             if handshake_records > MAX_POST_HANDSHAKE_RECORDS:
                 fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "too many tls post-handshake records")
+            handshake_bytes += inner.payload.len()
+            if handshake_bytes > TLS_MAX_HANDSHAKE_FLIGHT:
+                fail conn_refuse_with(cs, ALERT_DECODE_ERROR, "tls post-handshake flight is too large")
             # post-handshake messages may span records (a peer fragmenting its
             # session tickets, say); keep the incomplete tail for the next read.
             combined := bytes.concat(cs.handshake_tail, inner.payload)
@@ -3482,6 +3492,9 @@ fn read_conn_records(handle: Int, cs: NativeConnState, size: Int, lead: Bytes) -
             messages := tls13.decode_handshakes_prefix(combined)
             cs.handshake_tail = combined.slice(tls13.handshakes_encoded_len(messages), combined.len())
             msg_count := messages.len()
+            handshake_messages += msg_count
+            if handshake_messages > MAX_POST_HANDSHAKE_MESSAGES:
+                fail conn_refuse_with(cs, ALERT_UNEXPECTED_MESSAGE, "too many tls post-handshake messages")
             for msg_idx in 0..msg_count:
                 message := messages[msg_idx]
                 if cs.version == TLS_VERSION_12:
@@ -4763,6 +4776,35 @@ test "tls post-handshake rejects client-sent tickets, unknown messages, coalesce
     assert(r4.err.contains("unexpected tls 1.2 post-handshake message"))
     c4.close()
     done4.recv()
+
+fn tls_test_accept_and_send_fragmented_nst(listener: Listener, hs_payload: Bytes, done: Channel[Int]):
+    accepted := listener.accept()
+    if accepted.is_ok:
+        conn := accepted.ok
+        mut i := 0
+        while i < hs_payload.len():
+            tls_test_send_sealed_hs(conn, hs_payload.slice(i, i + 1)) catch 0
+            i += 1
+        conn.write_bytes(bytes.from_string_utf8("ok")) catch 0
+        conn.close()
+    done.send(1)
+
+test "tls 1.3 accepts 1-byte fragmented post-handshake NewSessionTicket above 64 records":
+    srv_cfg := server_config("tests/live/fixtures/localhost.crt", "tests/live/fixtures/localhost.key")!
+    cli_cfg := client_config_with_ca_file("tests/live/fixtures/localhost-ca.crt")!
+    defer srv_cfg.close()
+    defer cli_cfg.close()
+    l := listen("127.0.0.1", 18955, srv_cfg)!
+    defer l.close()
+    # 120-byte ticket -> >130 1-byte TLS records (previously failed at MAX_POST_HANDSHAKE_RECORDS = 64)
+    nst := tls13.encode_new_session_ticket(3600, 12345, bytes.from_string_utf8("n"), bytes.from_string_utf8("t".repeat(120)))!
+    done := Channel[Int](1)
+    spawn tls_test_accept_and_send_fragmented_nst(l, nst, done)
+    c := dial_with_config("127.0.0.1", 18955, "localhost", cli_cfg)!
+    defer c.close()
+    got := c.read_bytes(16)!
+    assert_eq(got.to_string_utf8()!, "ok")
+    done.recv()
 
 fn tls_test_raw_server_send(lfd: Int, payload: Bytes, done: Channel[Int]):
     fd := tcp_accept(lfd) catch -1

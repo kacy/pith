@@ -42,7 +42,7 @@ pub(crate) fn checkout_root() -> Option<PathBuf> {
 /// install root or the checkout this binary was built in so spawned compilers
 /// and drivers can locate `std` from any working directory.
 pub(crate) fn apply_pith_home(command: &mut Command) {
-    if env::var_os("PITH_HOME").is_none() {
+    if env::var_os("PITH_HOME").filter(|h| !h.is_empty()).is_none() {
         if let Some(home) = install_home().or_else(checkout_root) {
             command.env("PITH_HOME", home);
         }

@@ -377,19 +377,6 @@ fn write_channel(guard: &Guard, data: &[u8], channel: Channel) -> Result<usize, 
     }
 }
 
-/// one read from a pipe that blocks in the kernel (OS-thread backend).
-pub(crate) fn pipe_read_blocking(guard: &Guard, size: usize) -> Option<Vec<u8>> {
-    read_blocking_channel(guard, size, Channel::Pipe)
-}
-
-/// one write to a pipe that blocks in the kernel (OS-thread backend).
-pub(crate) fn pipe_write_blocking(guard: &Guard, data: &[u8]) -> Result<usize, WriteError> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    write_blocking_channel(guard, data, Channel::Pipe)
-}
-
 /// one read from a socket that blocks in the kernel: the os-thread backend,
 /// where there is no green task to suspend and no reactor to hand the fd to.
 ///

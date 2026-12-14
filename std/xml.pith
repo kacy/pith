@@ -1954,6 +1954,8 @@ impl Writer:
         raw := bytes.from_string_utf8(body)
         validate_xml_bytes(raw)!
         self.tag_has_inline[self.tag_has_inline.len() - 1] = true
+        if self.inline_depth < 0:
+            self.inline_depth = self.open_tags.len()
         escape_bytes_into(self.buf, raw, false)
         self.has_output = true
         return true
@@ -1996,6 +1998,8 @@ impl Writer:
         if body.contains("]]>"):
             fail "xml writer: CDATA section cannot contain ']]>'"
         self.tag_has_inline[self.tag_has_inline.len() - 1] = true
+        if self.inline_depth < 0:
+            self.inline_depth = self.open_tags.len()
         self.buf.write_string_utf8("<![CDATA[")!
         self.buf.write_range(raw, 0, raw.len())
         self.buf.write_string_utf8("]]>")!
@@ -2295,3 +2299,20 @@ test "xml writer and Element builders round-trip compact and pretty XML":
     assert(pretty.contains("\n  <Message>Key &lt;a &amp; b&gt; does not exist</Message>\n  <Empty/>\n</Error>"))
     reparsed_pretty := parse(pretty)!
     assert_eq(reparsed_pretty.root.child_text_or("Message", ""), "Key <a & b> does not exist")
+
+    # Direct streaming pretty_writer preserves mixed content without injecting newlines
+    mut sw := pretty_writer("  ")!
+    sw.start("doc", [])!
+    sw.start("p", [])!
+    sw.text("Hello ")!
+    sw.start("b", [])!
+    sw.text("world")!
+    sw.end()!
+    sw.text("!")!
+    sw.end()!
+    sw.start("after", [])!
+    sw.end()!
+    sw.end()!
+    streamed := sw.finish()!
+    assert_eq(streamed, "<doc>\n  <p>Hello <b>world</b>!</p>\n  <after>\n  </after>\n</doc>")
+    assert_eq(parse_element(streamed)!.child_text_or("p", ""), "Hello world!")

@@ -106,19 +106,19 @@ opt out ([docs/numbers.md](docs/numbers.md)).
 ## Performance
 
 Pith is in the same range as Go and Rust on most of the project's benchmark
-suite, and well behind on some of it. Measured on 2026-12-12 on a Ryzen 9
+suite, and well behind on some of it. Measured on 2026-12-14 on a Ryzen 9
 9950X, pinned to eight cores, median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 558 ms | 3605 ms | 1119 ms |
-| Regex matching, log lines | 97 ms | 201 ms | 27 ms |
-| Sort 100k ints, 30 rounds | 101 ms | 505 ms | 61 ms |
-| Levenshtein distance, 6,320 pairs | 1350 ms | 1284 ms | 1126 ms |
-| Search index (BM25), single thread | 548 ms | 333 ms | 302 ms |
-| SHA-512, 256 MB | 245 ms | 190 ms | 218 ms |
-| Spawn and await 2M tasks from main | 377 ms | 242 ms | 397 ms |
-| HTTP server, 256 connections | 2.05M req/s | 998k req/s (net/http) | 1.74M req/s (hyper) |
+| JSON decode, 20M small objects | 580 ms | 3398 ms | 1142 ms |
+| Regex matching, log lines | 95 ms | 202 ms | 27 ms |
+| Sort 100k ints, 30 rounds | 101 ms | 506 ms | 61 ms |
+| Levenshtein distance, 6,320 pairs | 1347 ms | 1282 ms | 1126 ms |
+| Search index (BM25), single thread | 549 ms | 334 ms | 303 ms |
+| SHA-512, 256 MB | 246 ms | 190 ms | 220 ms |
+| Spawn and await 2M tasks from main | 390 ms | 245 ms | 396 ms |
+| HTTP server, 256 connections | 2.17M req/s | 1.04M req/s (net/http) | 1.80M req/s (hyper) |
 
 Pith is slower than Go on protobuf decoding, recursive enum trees, large
 maps of heap values and the search index, and slower than Rust on most

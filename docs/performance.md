@@ -11,36 +11,36 @@ helpers in `bench/` before relying on them on different hardware.
 
 ## Where Pith stands
 
-The current numbers come from the 2026-12-12 full suite run on `main`
-(`0eee0073`) in [bench/README.md](../bench/README.md). Each benchmark runs
+The current numbers come from the 2026-12-14 full suite run on `main`
+(`cac66198`) in [bench/README.md](../bench/README.md). Each benchmark runs
 against Go 1.27.4 and Rust 1.100.1 ports on a Ryzen 9 9950X pinned to one
 CCD, with 5 interleaved trials, and all 62 rows print matching output. Of
-the 61 scored rows, Pith is as fast as Go or faster on 41 and as fast as
-Rust or faster on 26. Some rows, as median wall time:
+the 61 scored rows, Pith is as fast as Go or faster on 39 and as fast as
+Rust or faster on 23. Some rows, as median wall time:
 
 | Workload | Pith | Go | Rust |
 |---|---:|---:|---:|
-| JSON decode, 20M small objects | 558 ms | 3605 ms | 1119 ms |
-| JSON walk (`list_walk`), 32 x 5k | 49.9 ms | 50.6 ms | 30.8 ms |
-| JSON encode, writer / DOM | 118 / 121 ms | 141 / 178 ms | 58.2 / 59.6 ms |
-| Regex matching, logs / search | 96.8 / 53.1 ms | 201 / 217 ms | 27.0 / 14.6 ms |
-| Gzip codec, encode / decode | 28.1 / 24.4 ms | 27.0 / 34.8 ms | 41.0 / 13.0 ms |
-| TLS 1.3 loopback, 200 handshakes / 256 MiB | 50.9 / 61.4 ms | 81.5 / 71.3 ms | 37.6 / 57.2 ms |
-| HTTP head parsing, 1M requests | 260 ms | 494 ms | 121 ms |
-| Sort 100k ints, 30 rounds | 101 ms | 505 ms | 61.0 ms |
-| Sort 100k strings, 30 rounds | 197 ms | 649 ms | 319 ms |
-| Event ledger, 200k events | 59.7 ms | 98.3 ms | 51.1 ms |
-| Levenshtein DP, 80 words (6,320 pairs) | 1350 ms | 1284 ms | 1126 ms |
-| Search index (BM25), single / 16-worker parallel | 548 / 398 ms | 333 / 233 ms | 302 / 204 ms |
-| Channel fan-out, 1M messages | 38.6 ms | 49.2 ms | 482 ms |
-| Map updates, 100M int / 50M string / 50M bytes | 291 / 355 / 388 ms | 677 / 518 / 1253 ms | 708 / 466 / 483 ms |
-| Task ping-pong, 2M rounds | 269 ms | 316 ms | 517 ms |
-| Closure error handling, 2M calls | 189 ms | 184 ms | 166 ms |
-| Green fan-out, 2M tasks from main | 377 ms | 242 ms | 397 ms |
-| sha512, 256 MB (hash only) | 245 ms | 190 ms | 218 ms |
-| HTTP server at 32 / 256 connections (2026-12-12 sweep) | 1.24M / 2.05M req/s (p99 53 / 194 us) | 741k / 998k (net/http), 1.35M / 2.27M (minimal) | 1.06M / 1.74M (hyper, p99 81 / 274 us) |
-| API gateway, plain forwarding at 64 / 256 / 1024 conns | 664k / 670k / 625k req/s (p99 173 us at 64) | 286k / 397k / 347k (net/http) | 565k / 755k / 902k (hyper, p99 345 us at 64) |
-| RESP2 sharded LRU KV cache (`1:128` / `16:32` / `16:128`) | 2.13M / 15.40M / 23.16M ops/s | 1.98M / 15.70M / 28.46M ops/s | 1.52M / 14.88M / 20.62M ops/s (`tokio`) |
+| JSON decode, 20M small objects | 580 ms | 3398 ms | 1142 ms |
+| JSON walk (`list_walk`), 32 x 5k | 52.2 ms | 48.8 ms | 31.0 ms |
+| JSON encode, writer / DOM | 119 / 125 ms | 152 / 180 ms | 57.7 / 59.4 ms |
+| Regex matching, logs / search | 95.3 / 53.2 ms | 202 / 218 ms | 26.8 / 14.6 ms |
+| Gzip codec, encode / decode | 28.4 / 24.8 ms | 27.3 / 34.1 ms | 40.8 / 13.0 ms |
+| TLS 1.3 loopback, 200 handshakes / 256 MiB | 51.4 / 55.6 ms | 79.9 / 63.9 ms | 37.1 / 51.0 ms |
+| HTTP head parsing, 1M requests | 318 ms | 489 ms | 121 ms |
+| Sort 100k ints, 30 rounds | 101 ms | 506 ms | 60.6 ms |
+| Sort 100k strings, 30 rounds | 201 ms | 649 ms | 320 ms |
+| Event ledger, 200k events | 61.3 ms | 98.2 ms | 52.1 ms |
+| Levenshtein DP, 80 words (6,320 pairs) | 1347 ms | 1282 ms | 1126 ms |
+| Search index (BM25), single / 16-worker parallel | 549 / 401 ms | 334 / 232 ms | 303 / 204 ms |
+| Channel fan-out, 1M messages | 39.5 ms | 49.1 ms | 488 ms |
+| Map updates, 100M int / 50M string / 50M bytes | 290 / 355 / 386 ms | 677 / 535 / 1250 ms | 706 / 468 / 482 ms |
+| Task ping-pong, 2M rounds | 273 ms | 314 ms | 516 ms |
+| Closure error handling, 2M calls | 196 ms | 183 ms | 166 ms |
+| Green fan-out, 2M tasks from main | 390 ms | 245 ms | 396 ms |
+| sha512, 256 MB (hash only) | 246 ms | 190 ms | 220 ms |
+| HTTP server at 32 / 256 connections (2026-12-14 sweep) | 1.37M / 2.17M req/s (p99 47 / 199 us) | 768k / 1.04M (net/http), 1.39M / 2.16M (minimal) | 1.05M / 1.80M (hyper, p99 79 / 263 us) |
+| API gateway, plain forwarding at 64 / 256 / 1024 conns | 680k / 701k / 647k req/s (p99 173 us at 64) | 285k / 402k / 358k (net/http) | 575k / 800k / 958k (hyper, p99 386 us at 64) |
+| RESP2 sharded LRU KV cache (`1:128` / `16:32` / `16:128`) | 2.20M / 14.97M / 24.41M ops/s | 1.99M / 15.99M / 29.55M ops/s | 1.57M / 15.16M / 21.34M ops/s (`tokio`) |
 
 
 Pith is slower than Go on protobuf decoding, recursive enum trees, large

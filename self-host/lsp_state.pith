@@ -320,6 +320,32 @@ pub fn text_has_at(line_text: String, at: Int, word: String) -> Bool:
             return false
     return true
 
+## true for ASCII bytes that may appear inside a Pith identifier.
+pub fn is_ident_byte(b: Int) -> Bool:
+    if b >= 97 and b <= 122:
+        return true
+    if b >= 65 and b <= 90:
+        return true
+    if b >= 48 and b <= 57:
+        return true
+    return b == 95
+
+## the identifier the cursor sits on, or "" when it sits on anything
+## else. pos_col is the 1-based byte column within the line.
+pub fn word_at(line_text: String, pos_col: Int) -> String:
+    idx := pos_col - 1
+    if idx < 0 or idx >= line_text.len():
+        return ""
+    if not is_ident_byte(ord(line_text[idx])):
+        return ""
+    mut start := idx
+    while start > 0 and is_ident_byte(ord(line_text[start - 1])):
+        start -= 1
+    mut end := idx + 1
+    while end < line_text.len() and is_ident_byte(ord(line_text[end])):
+        end += 1
+    return line_text.substring(start, end)
+
 test "percent decoding handles escapes, case, and passthrough":
     assert_eq(percent_decode("plain"), "plain")
     assert_eq(percent_decode("a%20b"), "a b")

@@ -943,23 +943,29 @@ fn malformed_ir_bounds_duplicate_labels_and_arity_return_compile_error() {
 
 #[test]
 fn nonneg_ignores_shadowed_local_or_global_length_calls() {
-    use crate::ir_consumer::passes::nonneg::nonneg_vars;
+    use crate::ir_consumer::passes::nonneg::var_ranges;
     let body = vec![
         vec!["iconst", "1", "0"],
         vec!["store", "string_len", "1"],
         vec!["call", "2", "string_len", "int", "1", "1"],
         vec!["store", "x", "2"],
     ];
-    let vars = nonneg_vars(&body, &[], |_| false, |_| false);
-    assert!(!vars.contains("x"), "local-shadowed string_len must not be treated as nonneg");
+    let ranges = var_ranges(&body, &[], |_| false, |_| false);
+    assert!(
+        !ranges.get("x").is_some_and(|r| r.is_nonneg()),
+        "local-shadowed string_len must not be treated as nonneg"
+    );
 
     let body_global = vec![
         vec!["iconst", "1", "0"],
         vec!["call", "2", "bytes_len", "int", "1", "1"],
         vec!["store", "y", "2"],
     ];
-    let vars_g = nonneg_vars(&body_global, &[], |n| n == "bytes_len", |_| false);
-    assert!(!vars_g.contains("y"), "global-shadowed bytes_len must not be treated as nonneg");
+    let ranges_g = var_ranges(&body_global, &[], |n| n == "bytes_len", |_| false);
+    assert!(
+        !ranges_g.get("y").is_some_and(|r| r.is_nonneg()),
+        "global-shadowed bytes_len must not be treated as nonneg"
+    );
 }
 
 #[test]

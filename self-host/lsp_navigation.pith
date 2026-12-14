@@ -21,7 +21,7 @@ from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 from driver import file_for_node, node_range_for_file, dr_read_source
 from types import get_type_name, get_type_info, TID_ERR
 from ast import Node, get_node, node_count, binding_name, strip_generic_params
-from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line
+from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, is_ident_byte, word_at
 from lsp_features import analysis_is_checked, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
 import std.json as json
 
@@ -154,22 +154,6 @@ fn decl_site(decl_idx: Int) -> Site:
     path := file_for_node(decl_idx)
     return decl_site_with_text(decl_idx, path, file_text(path))
 
-# the identifier the cursor sits on, or "" when it sits on anything
-# else. pos_col is the 1-based byte column within the line.
-fn cursor_word(line_text: String, pos_col: Int) -> String:
-    mut idx := pos_col - 1
-    if idx >= line_text.len():
-        return ""
-    if not is_ident_byte(ord(line_text[idx])):
-        return ""
-    mut start := idx
-    while start > 0 and is_ident_byte(ord(line_text[start - 1])):
-        start -= 1
-    mut end := idx + 1
-    while end < line_text.len() and is_ident_byte(ord(line_text[end])):
-        end += 1
-    return line_text.substring(start, end)
-
 # the definition_of key under the cursor: the use node on the cursor's
 # line, in the cursor's file, whose column is nearest at or before the
 # cursor. call-node entries participate like any other key — a call
@@ -222,7 +206,7 @@ pub fn definition_location(uri: String, line0: Int, character: Int) -> Int:
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
-    word := cursor_word(text_line(text, pos.line - 1), pos.col)
+    word := word_at(text_line(text, pos.line - 1), pos.col)
     use_idx := use_node_at(path, pos, word)
     if use_idx < 0:
         return -1
@@ -324,7 +308,7 @@ pub fn references_locations(uri: String, line0: Int, character: Int, include_dec
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
-    word := cursor_word(text_line(text, pos.line - 1), pos.col)
+    word := word_at(text_line(text, pos.line - 1), pos.col)
     decl_idx := decl_node_at(path, text, pos, word)
     if decl_idx < 0:
         return arr
@@ -434,7 +418,7 @@ pub fn prepare_rename_range(uri: String, line0: Int, character: Int) -> Int:
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
     line_text := text_line(text, pos.line - 1)
-    word := cursor_word(line_text, pos.col)
+    word := word_at(line_text, pos.col)
     if word == "":
         return -1
     decl_idx := decl_node_at(path, text, pos, word)
@@ -460,7 +444,7 @@ pub fn rename_workspace_edit(uri: String, line0: Int, character: Int, new_name: 
     path := uri_to_path(uri)
     text := document_text(uri)
     pos := lsp_pos_to_line_col(text, line0, character, get_position_encoding())
-    word := cursor_word(text_line(text, pos.line - 1), pos.col)
+    word := word_at(text_line(text, pos.line - 1), pos.col)
     if word == "":
         return -1
     decl_idx := decl_node_at(path, text, pos, word)
@@ -494,15 +478,6 @@ pub fn rename_workspace_edit(uri: String, line0: Int, character: Int, new_name: 
 # ---------------------------------------------------------------
 # completion
 # ---------------------------------------------------------------
-
-fn is_ident_byte(c: Int) -> Bool:
-    if c >= 97 and c <= 122:
-        return true
-    if c >= 65 and c <= 90:
-        return true
-    if c >= 48 and c <= 57:
-        return true
-    return c == 95
 
 # bytes a member-completion receiver may end or continue with: the
 # heuristic walks back over identifiers, call/index closers.

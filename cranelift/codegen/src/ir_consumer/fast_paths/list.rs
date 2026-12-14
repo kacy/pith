@@ -1,7 +1,7 @@
 //! Inline fast paths for `List[T]` indexing, mutation, and length queries.
 
 use super::cfg::{
-    brif_with_two_i64_args, exit_if, exit_unless, finish_strict_fast_path, handle_is_addressable,
+    brif_with_two_i64_args, exit_unless, finish_strict_fast_path, handle_is_addressable,
     join_with_fallback_call, jump_with_i64_arg, jump_with_two_i64_args, sentinel_addr,
     strict_path_blocks,
 };
@@ -80,15 +80,14 @@ pub(super) fn inline_list_get_value(
 /// Inline a non-escaping `pith_list_get_opt` directly to `(is_some, value)`.
 /// Mirrors `list_ref` and bounds checks in the runtime so failure behavior is identical.
 ///
-/// When `sentinel_data` is available (normal compilation), probes the list
-/// header through `list_header` (`HEADER_FLAGS`) and loads elements with
-/// `ELEM_FLAGS`, allowing `loop_hoist` to hoist invariant list headers out of
-/// loops inside fallible (`-> T!`) functions.
+/// Probes the list header through `list_header` (`HEADER_FLAGS`) and loads
+/// elements with `ELEM_FLAGS`, allowing `loop_hoist` to hoist invariant list
+/// headers out of loops inside fallible (`-> T!`) functions.
 pub(in crate::ir_consumer) fn inline_list_get_opt(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     data_gv_cache: &mut HashMap<DataId, GlobalValue>,
-    sentinel_data: Option<DataId>,
+    sentinel: DataId,
     list: Value,
     index: Value,
 ) -> (Value, Value) {
@@ -97,77 +96,25 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
     builder.append_block_param(done, types::I64); // is_some
     builder.append_block_param(done, types::I64); // value
 
-    if let Some(sentinel) = sentinel_data {
-        // `ListImpl::sync_value_view` keeps `values8_len == 0` for non-8-byte
-        // lists and the invalid-handle sentinel is zeroed, so `list_header` +
-        // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`,
-        // `0 <= index < len`, and non-null `values8_ptr` without an extra load.
-        let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel, list);
-        let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
+    // `ListImpl::sync_value_view` keeps `values8_len == 0` for non-8-byte
+    // lists and the invalid-handle sentinel is zeroed, so `list_header` +
+    // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`,
+    // `0 <= index < len`, and non-null `values8_ptr` without an extra load.
+    let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel, list);
+    let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
 
-        let hit = builder.create_block();
-        let miss = builder.create_block();
-        builder.set_cold_block(miss);
-        builder.ins().brif(in_bounds, hit, &[], miss, &[]);
+    let hit = builder.create_block();
+    let miss = builder.create_block();
+    builder.set_cold_block(miss);
+    builder.ins().brif(in_bounds, hit, &[], miss, &[]);
 
-        builder.switch_to_block(miss);
-        jump_with_two_i64_args(builder, done, zero, zero);
+    builder.switch_to_block(miss);
+    jump_with_two_i64_args(builder, done, zero, zero);
 
-        builder.switch_to_block(hit);
-        let byte_offset = builder.ins().ishl_imm(index, 3);
-        let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-        let value = builder.ins().load(types::I64, ELEM_FLAGS, elem_addr, 0);
-        let one = builder.ins().iconst(types::I64, 1);
-        jump_with_two_i64_args(builder, done, one, value);
-
-        builder.switch_to_block(done);
-        let params = builder.block_params(done);
-        return (params[0], params[1]);
-    }
-
-    let addressable = handle_is_addressable(builder, list, LIST_HANDLE_ALIGN);
-    exit_unless(builder, addressable, done, [zero, zero]);
-
-    let magic = builder.ins().load(types::I32, MemFlags::new(), list, 0);
-    let magic_bad = builder
-        .ins()
-        .icmp_imm(IntCC::NotEqual, magic, LIST_MAGIC as i64);
-    exit_if(builder, magic_bad, done, [zero, zero]);
-
-    let elem_size = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        list,
-        LIST_IMPL_ELEM_SIZE_OFFSET,
-    );
-    let is_eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
-    exit_unless(builder, is_eight, done, [zero, zero]);
-
-    let len = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        list,
-        LIST_IMPL_VALUES8_LEN_OFFSET,
-    );
-    let out_of_bounds = builder
-        .ins()
-        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
-    exit_if(builder, out_of_bounds, done, [zero, zero]);
-
-    let data_ptr = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        list,
-        LIST_IMPL_VALUES8_PTR_OFFSET,
-    );
-    let data_is_null = builder.ins().icmp_imm(IntCC::Equal, data_ptr, 0);
-    exit_if(builder, data_is_null, done, [zero, zero]);
-
+    builder.switch_to_block(hit);
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-    let value = builder
-        .ins()
-        .load(types::I64, MemFlags::new(), elem_addr, 0);
+    let value = builder.ins().load(types::I64, ELEM_FLAGS, elem_addr, 0);
     let one = builder.ins().iconst(types::I64, 1);
     jump_with_two_i64_args(builder, done, one, value);
 

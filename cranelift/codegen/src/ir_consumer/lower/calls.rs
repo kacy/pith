@@ -283,17 +283,19 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             && !self.named_vars.contains_key(fname)
             && !self.mctx.global_data.contains_key(fname)
         {
-            let (flag_v, payload_v) = inline_list_get_opt(
-                self.codegen,
-                &mut self.builder,
-                &mut self.data_gv_cache,
-                self.mctx.invalid_sentinel,
-                args[0],
-                args[1],
-            );
-            self.regs.insert(flag_reg, flag_v);
-            self.regs.insert(val_reg, payload_v);
-            return Ok(());
+            if let Some(sentinel) = self.mctx.invalid_sentinel {
+                let (flag_v, payload_v) = inline_list_get_opt(
+                    self.codegen,
+                    &mut self.builder,
+                    &mut self.data_gv_cache,
+                    sentinel,
+                    args[0],
+                    args[1],
+                );
+                self.regs.insert(flag_reg, flag_v);
+                self.regs.insert(val_reg, payload_v);
+                return Ok(());
+            }
         }
         let fid = self
             .mctx

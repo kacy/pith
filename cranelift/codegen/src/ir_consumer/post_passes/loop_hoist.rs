@@ -336,7 +336,7 @@ pub(super) fn resolve_copy(func: &Function, copies: &HashMap<Value, Value>, mut 
     func.dfg.resolve_aliases(v)
 }
 
-fn const_i64(func: &Function, copies: &HashMap<Value, Value>, v: Value) -> Option<i64> {
+pub(super) fn const_i64(func: &Function, copies: &HashMap<Value, Value>, v: Value) -> Option<i64> {
     let v = resolve_copy(func, copies, v);
     let ValueDef::Result(inst, _) = func.dfg.value_def(v) else {
         return None;

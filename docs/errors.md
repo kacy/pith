@@ -1313,7 +1313,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E319` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E320` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -1731,8 +1731,10 @@ a value that is still named. On `std.bytes.ByteBuffer`, `drop` frees the
 storage, so an early `s.drop()` would leave `s` pointing at freed memory,
 and the next buffer would reuse it while both are live. The checker refuses every
 explicit call: `x.drop()`, `self.drop()` in the type's own methods and in an
-interface default, `T.drop()` through the type, and a call on a value of a type
-parameter whose specialization is a `Drop` type. A method value is not
+interface default, `T.drop()` through the type, a call on a value of a type
+parameter whose specialization is a `Drop` type, and exposing `Drop.drop()`
+through another non-`Drop` interface (`impl OtherIface for DropType` or
+converting to an interface declaring `drop`). A method value is not
 available either, since `x.drop` names no field. To give a resource back
 early, call the type's closer, such as `close()` or `free()`, which leaves the
 value safe for the destructor to run later.

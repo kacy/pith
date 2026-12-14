@@ -197,3 +197,35 @@ test "pgrep skips FIFOs without hanging when passed directly or inside a directo
     cfg_dir := pgrep.parse_args(["pgrep", "-s", "-w", "2", "needle_fifo_test", root])!
     res_dir := pgrep.run_grep(cfg_dir)!
     assert_eq(res_dir.matches, 1)
+
+test "pgrep regex stays line-scoped, handles non-UTF-8 with -a, and expands -i classes cleanly":
+    root := fs.make_temp_dir("pith-pgrep-regex-")!
+    defer fs.remove_tree(root)
+
+    # Cross-line patterns (\s, [^z]) must never match across newline boundaries.
+    two_lines := path.join(root, "lines.txt")
+    fs.write(two_lines, "foo\nbar\n")!
+    cfg_ws := pgrep.parse_args(["pgrep", "-w", "1", "foo\\s+bar", two_lines])!
+    assert_eq(pgrep.run_grep(cfg_ws)!.matches, 0)
+    cfg_neg := pgrep.parse_args(["pgrep", "-w", "1", "foo[^z]bar", two_lines])!
+    assert_eq(pgrep.run_grep(cfg_neg)!.matches, 0)
+
+    # Non-UTF-8 / binary files with -a still match ASCII regexes.
+    bin_path := path.join(root, "latin1.bin")
+    b := bytes.buffer()
+    defer b.free()
+    b.write_byte(255)!
+    b.write_string_utf8("foo123\n")!
+    fs.write_bytes(bin_path, b.bytes())!
+    cfg_bin := pgrep.parse_args(["pgrep", "-a", "-c", "-w", "1", "foo[0-9]+", bin_path])!
+    assert_eq(pgrep.run_grep(cfg_bin)!.matches, 1)
+
+    # -i class expansion keeps leading ']' in [^]a] and escaped range endpoints intact.
+    cls_path := path.join(root, "cls.txt")
+    fs.write(cls_path, "x\n]\na\nA\n")!
+    cfg_cls := pgrep.parse_args(["pgrep", "-i", "-c", "-w", "1", "[^]a]", cls_path])!
+    assert_eq(pgrep.run_grep(cfg_cls)!.matches, 1)
+
+    # -e -h treats -h as a pattern value, not a help flag.
+    cfg_dash := pgrep.parse_args(["pgrep", "-e", "-h", two_lines])!
+    assert_eq(cfg_dash.pattern, "-h")

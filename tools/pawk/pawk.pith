@@ -419,17 +419,74 @@ fn parse_col_ref(raw: String) -> Int!:
         fail "column index must be between 0 and {MAX_TRACKED_COLS}: " + raw
     return col
 
+fn str_matches_at(s: String, at: Int, pat: String) -> Bool:
+    if at + pat.len() > s.len():
+        return false
+    for j in 0..pat.len():
+        if ord(s[at + j]) != ord(pat[j]):
+            return false
+    return true
+
+fn split_outside_quotes(s: String, sep: String) -> List[String]:
+    mut parts: List[String] := []
+    mut in_quote := false
+    mut start := 0
+    mut i := 0
+    n := s.len()
+    while i < n:
+        c := ord(s[i])
+        if in_quote:
+            if c == 92 and i + 1 < n:
+                i += 2
+                continue
+            if c == 34:
+                in_quote = false
+            i += 1
+            continue
+        if c == 34:
+            in_quote = true
+            i += 1
+            continue
+        if str_matches_at(s, i, sep):
+            parts.push(s.substring(start, i))
+            i += sep.len()
+            start = i
+            continue
+        i += 1
+    parts.push(s.substring(start, n))
+    return parts
+
+fn find_op_outside_quotes(s: String, ops: List[String]) -> (Int, String):
+    mut in_quote := false
+    mut i := 0
+    n := s.len()
+    while i < n:
+        c := ord(s[i])
+        if in_quote:
+            if c == 92 and i + 1 < n:
+                i += 2
+                continue
+            if c == 34:
+                in_quote = false
+            i += 1
+            continue
+        if c == 34:
+            in_quote = true
+            i += 1
+            continue
+        if i > 0:
+            for candidate in ops:
+                if str_matches_at(s, i, candidate):
+                    return (i, candidate)
+        i += 1
+    return (-1, "")
+
 fn parse_single_where(raw: String) -> AwkPredicate!:
     s := raw.trim()
     ops := ["==", "!=", ">=", "<=", ">", "<", "~"]
-    mut found_op := ""
-    mut op_idx := -1
-    for candidate in ops:
-        idx := s.index_of(candidate)
-        if idx > 0:
-            found_op = candidate
-            op_idx = idx
-            break
+    found := find_op_outside_quotes(s, ops)
+    op_idx := found.0
+    found_op := found.1
     if op_idx < 0:
         fail "invalid --where clause: " + s
 
@@ -522,7 +579,7 @@ pub fn parse_args(argv: List[String]) -> AwkConfig!:
         if arg == "--where":
             if i + 1 >= argv.len():
                 fail "missing expression for --where"
-            for clause in argv[i + 1].split("&&"):
+            for clause in split_outside_quotes(argv[i + 1], "&&"):
                 pred := parse_single_where(clause)!
                 if pred.col > cfg.max_col:
                     cfg.max_col = pred.col
@@ -600,17 +657,34 @@ pub fn parse_args(argv: List[String]) -> AwkConfig!:
         i += 1
     return cfg
 
-fn main() -> Int:
-    argv := args()
-    for a in argv:
+fn pawk_flag_takes_value(arg: String) -> Bool:
+    return arg == "-F" or arg == "--field-separator" or arg == "-O" or arg == "--ofs" or arg == "--where" or arg == "--print" or arg == "--sum" or arg == "--gsub" or arg == "-w" or arg == "--workers"
+
+fn check_help_or_version(argv: List[String]) -> Int:
+    mut i := 1
+    while i < argv.len():
+        a := argv[i]
         if a == "--":
             break
+        if pawk_flag_takes_value(a):
+            i += 2
+            continue
         if a == "-h" or a == "--help":
-            io.write_stdout(usage_text()) catch 0
-            return 0
+            return 1
         if a == "-V" or a == "--version":
-            print("pawk 0.1.0")
-            return 0
+            return 2
+        i += 1
+    return 0
+
+fn main() -> Int:
+    argv := args()
+    hv := check_help_or_version(argv)
+    if hv == 1:
+        io.write_stdout(usage_text()) catch 0
+        return 0
+    if hv == 2:
+        print("pawk 0.1.0")
+        return 0
 
     cfg := parse_args(argv) catch e:
         io.write_stderr("pawk: {e}\n") catch 0

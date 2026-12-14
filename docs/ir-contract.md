@@ -94,14 +94,15 @@ addnsw REG A B                REG = A + B on an Int, where the front end proved
                               unlike `add` its result has not wrapped.
 ```
 
-The consumer narrows a check when an operand is known never to be negative: a
-constant of at least zero, a length, a load of a variable whose every store is
-one of these, or the `addc`, `mulc` or `addnsw` of two of them
-(`cranelift/codegen/src/ir_consumer/passes/nonneg.rs`). With such operands `a - b` needs no check,
-`x * c` compares `x` with the top of its range only, and `a + b` compares the
-sum with an operand instead of testing the overflow flag. `wrapping_add` lowers
-to a plain `add`, so an `add` says nothing about the sign of its result, and a
-sum the front end proved is written `addnsw`.
+The consumer narrows or elides overflow checks using the signed `[lo, hi]`
+interval analysis in `cranelift/codegen/src/ir_consumer/passes/nonneg.rs`
+(`var_ranges`), tracking constants, lengths, bitwise operations, shifts,
+divisions, narrow-type conversions, and `addc`/`subc`/`mulc`/`addnsw` results.
+When both operands are non-negative, `a - b` needs no check, `x * c` compares
+`x` with the top of its range only, `a + b` compares the sum with an operand
+instead of testing the overflow flag, and `div`/`mod` lower to unsigned
+division. `wrapping_add` lowers to a plain `add`, so an `add` says nothing
+about the sign of its result, and a sum the front end proved is written `addnsw`.
 
 **Float arithmetic and comparisons**
 
@@ -614,8 +615,9 @@ shapes alongside backend-native inline fast paths:
 These are distinct from code-generation choices that belong in the back end
 regardless: the consumer inlines `bytes_get`, `bytes_get_strict`, `byte_at`,
 `string_len`, `pith_list_get_value(_unchecked)`, `pith_list_get_value_strict`,
-and `rcall ... pith_list_get_opt_pair` as fast paths (a header read instead of
-a call), falling back to the runtime helper. Inlining and low-level closure
+`rcall ... pith_list_get_opt_pair`, and numeric helpers (`pith_float_to_int`,
+`pith_int_to_float`, `pith_abs`, `min`, `max`, `clamp`) as fast paths, falling
+back to the runtime helper when needed. Inlining and low-level closure
 specialization (`closure_opt`) are the back end's job; language-level type
 dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
 front end.

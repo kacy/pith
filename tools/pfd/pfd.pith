@@ -305,17 +305,34 @@ pub fn parse_args(argv: List[String]) -> FindConfig!:
             cfg.paths.push(positional[j])
     return cfg
 
-fn main() -> Int:
-    argv := args()
-    for a in argv:
+fn pfd_flag_takes_value(arg: String) -> Bool:
+    return arg == "-e" or arg == "--extension" or arg == "-t" or arg == "--type" or arg == "-d" or arg == "--max-depth" or arg == "-E" or arg == "--exclude" or arg == "-w" or arg == "--workers"
+
+fn check_help_or_version(argv: List[String]) -> Int:
+    mut i := 1
+    while i < argv.len():
+        a := argv[i]
         if a == "--":
             break
+        if pfd_flag_takes_value(a):
+            i += 2
+            continue
         if a == "-h" or a == "--help":
-            io.write_stdout(usage_text()) catch 0
-            return 0
+            return 1
         if a == "-V" or a == "--version":
-            print("pfd 0.1.0")
-            return 0
+            return 2
+        i += 1
+    return 0
+
+fn main() -> Int:
+    argv := args()
+    hv := check_help_or_version(argv)
+    if hv == 1:
+        io.write_stdout(usage_text()) catch 0
+        return 0
+    if hv == 2:
+        print("pfd 0.1.0")
+        return 0
 
     cfg := parse_args(argv) catch e:
         io.write_stderr("pfd: {e}\n") catch 0

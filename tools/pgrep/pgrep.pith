@@ -139,7 +139,7 @@ fn expand_regex_ignore_case(pattern: String) -> String:
     n := pattern.len()
     mut i := 0
     mut in_class := false
-    mut class_start := -1
+    mut class_first_idx := -1
     while i < n:
         c := ord(pattern[i])
         if c == 92 and i + 1 < n:
@@ -150,9 +150,13 @@ fn expand_regex_ignore_case(pattern: String) -> String:
         if not in_class:
             if c == 91:
                 in_class = true
-                class_start = i
+                class_first_idx = i + 1
                 _w := out.write_byte(c) catch 0
                 i += 1
+                if i < n and ord(pattern[i]) == 94:
+                    class_first_idx = i + 1
+                    _w2 := out.write_byte(94) catch 0
+                    i += 1
                 continue
             if is_ascii_lower(c):
                 _w1 := out.write_byte(91) catch 0
@@ -171,14 +175,21 @@ fn expand_regex_ignore_case(pattern: String) -> String:
             _w := out.write_byte(c) catch 0
             i += 1
             continue
-        # Inside character class [...]
-        if c == 93 and i > class_start + 1:
+        # Inside character class [...]: a literal ']' immediately after '[' or
+        # '[^' is a member of the class (escaped for std.regex's parse_class).
+        if c == 93 and i == class_first_idx:
+            _w1 := out.write_byte(92) catch 0
+            _w2 := out.write_byte(93) catch 0
+            i += 1
+            continue
+        if c == 93 and i > class_first_idx:
             in_class = false
             _w := out.write_byte(c) catch 0
             i += 1
             continue
         # Preserve ranges like a-z / A-Z by emitting both cases of the range.
-        if i + 2 < n and ord(pattern[i + 1]) == 45 and ord(pattern[i + 2]) != 93:
+        # Do not consume '\' as a range endpoint (e.g. [a-\]] or [a-\z]).
+        if i + 2 < n and ord(pattern[i + 1]) == 45 and ord(pattern[i + 2]) != 93 and ord(pattern[i + 2]) != 92:
             c2 := ord(pattern[i + 2])
             _w1 := out.write_byte(c) catch 0
             _w2 := out.write_byte(45) catch 0
@@ -200,6 +211,27 @@ fn expand_regex_ignore_case(pattern: String) -> String:
             _w2 := out.write_byte(c + 32) catch 0
         i += 1
     return out.string()
+
+# True when a regex pattern may match a newline byte ('\n'), which would allow
+# whole-buffer matching to bridge two lines.
+fn pattern_can_match_newline(pattern: String) -> Bool:
+    n := pattern.len()
+    mut i := 0
+    while i < n:
+        c := ord(pattern[i])
+        if c == 10:
+            return true
+        if c == 92 and i + 1 < n:
+            nxt := ord(pattern[i + 1])
+            # \s (115), \D (68), \W (87), \n (110) can all match '\n'.
+            if nxt == 115 or nxt == 68 or nxt == 87 or nxt == 110:
+                return true
+            i += 2
+            continue
+        if c == 91 and i + 1 < n and ord(pattern[i + 1]) == 94:
+            return true
+        i += 1
+    return false
 
 fn effective_patterns(cfg: GrepConfig) -> List[String]:
     if cfg.patterns.len() > 0:
@@ -238,7 +270,7 @@ fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
         for p in pats:
             parts.push("(?:" + p + ")")
         combined = parts.join("|")
-    anchored := pattern_has_line_anchor(combined)
+    anchored := pattern_has_line_anchor(combined) or pattern_can_match_newline(combined)
     mut final_pat := combined
     if cfg.ignore_case:
         final_pat = expand_regex_ignore_case(combined)
@@ -566,7 +598,7 @@ fn count_matching_lines_range(data: Bytes, plan: SearchPlan, first_pos: Int, end
         pos = find_next_literal(data, plan, nl + 1)
     return count
 
-fn search_bytes_literal_range(path: String, data: Bytes, start_off: Int, end_off: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
+fn search_bytes_literal_range_at(path: String, data: Bytes, start_off: Int, end_off: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, base_line_no: Int, buf: ByteBuffer) -> Int:
     if start_off >= end_off or end_off > data.len():
         return 0
     first_pos := find_next_literal(data, plan, start_off)
@@ -594,7 +626,7 @@ fn search_bytes_literal_range(path: String, data: Bytes, start_off: Int, end_off
             has_ctx := cfg.before_context > 0 or cfg.after_context > 0
             mut pos := first_pos
             mut count := 0
-            mut line_no := 1
+            mut line_no := base_line_no
             mut counted_up_to := start_off
             mut mstarts: List[Int] := []
             mut mends: List[Int] := []
@@ -623,18 +655,38 @@ fn search_bytes_literal_range(path: String, data: Bytes, start_off: Int, end_off
                 emit_lines_with_context(path, data, mstarts, mends, mlines, cfg, show_filename, buf)
             return count
 
+fn search_bytes_literal_range(path: String, data: Bytes, start_off: Int, end_off: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
+    return search_bytes_literal_range_at(path, data, start_off, end_off, plan, cfg, show_filename, skip_binary_check, 1, buf)
+
 fn search_bytes_literal(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
     return search_bytes_literal_range(path, data, 0, data.len(), plan, cfg, show_filename, skip_binary_check, buf)
 
-fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
+# Convert non-UTF-8 or binary bytes to a 1:1 byte-length-preserving UTF-8
+# string so regex byte positions still align with raw offsets in `data`.
+fn lossy_regex_text(data: Bytes) -> String:
+    n := data.len()
+    out := bytes.buffer_with_capacity(n)
+    defer out.free()
+    mut i := 0
+    while i < n:
+        b := data[i]
+        if b > 0 and b < 128:
+            _w := out.write_byte(b) catch 0
+        else:
+            # Replace NUL and non-ASCII bytes with ASCII SUB (0x1A) so every
+            # byte offset remains 1:1 with `data` and output lines still slice `data`.
+            _w := out.write_byte(26) catch 0
+        i += 1
+    return out.string()
+
+fn search_bytes_regex_at(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, base_line_no: Int, buf: ByteBuffer) -> Int:
     n := data.len()
     if n == 0:
         return 0
     if not skip_binary_check and not cfg.search_binary and looks_binary(data):
         return 0
     re := plan.compiled_re.value()
-    text := data.to_string_utf8() catch:
-        return 0
+    text := data.to_string_utf8() catch lossy_regex_text(data)
 
     if not plan.line_anchored_regex:
         first_pos := re.find_pos_from(text, 0)
@@ -674,7 +726,7 @@ fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConf
                 has_ctx := cfg.before_context > 0 or cfg.after_context > 0
                 mut pos := first_pos
                 mut count := 0
-                mut line_no := 1
+                mut line_no := base_line_no
                 mut counted_up_to := 0
                 mut mstarts: List[Int] := []
                 mut mends: List[Int] := []
@@ -703,10 +755,10 @@ fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConf
                     emit_lines_with_context(path, data, mstarts, mends, mlines, cfg, show_filename, buf)
                 return count
 
-    # Line-anchored regex (^ or $): evaluate per line.
+    # Line-anchored or newline-capable regex: evaluate strictly per line.
     has_ctx := cfg.before_context > 0 or cfg.after_context > 0
     mut line_start := 0
-    mut line_no := 1
+    mut line_no := base_line_no
     mut count := 0
     mut mstarts: List[Int] := []
     mut mends: List[Int] := []
@@ -755,6 +807,9 @@ fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConf
                 _unused := 0
     return count
 
+fn search_bytes_regex(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
+    return search_bytes_regex_at(path, data, plan, cfg, show_filename, skip_binary_check, 1, buf)
+
 fn search_bytes_plan(path: String, data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, skip_binary_check: Bool, buf: ByteBuffer) -> Int:
     if plan.use_regex:
         return search_bytes_regex(path, data, plan, cfg, show_filename, skip_binary_check, buf)
@@ -785,11 +840,71 @@ fn read_gitignore_bounded(file_path: String) -> String:
         return ""
     return raw.to_string_utf8() catch ""
 
+fn search_large_file_sequential(file_path: String, fsize: Int, first_data: Bytes, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
+    if not cfg.search_binary and looks_binary(first_data):
+        return 0
+    chunk_cfg := clone_config(cfg)
+    is_count_per_file := match cfg.mode:
+        OutputMode.CountPerFile => true
+        _ => false
+    if is_count_per_file:
+        chunk_cfg.mode = OutputMode.SummaryTotal
+    mut total := 0
+    mut offset := 0
+    mut base_line_no := 1
+    mut cur := first_data
+    while offset < fsize:
+        if cur.len() == 0:
+            break
+        mut usable := cur.len()
+        if offset + usable < fsize:
+            # Align chunk end to the last newline so lines never split across chunks.
+            mut cut := usable - 1
+            while cut >= 0 and cur[cut] != 10:
+                cut -= 1
+            if cut >= 0:
+                usable = cut + 1
+        chunk_slice := if usable == cur.len(): cur else: cur.slice(0, usable)
+        m := if plan.use_regex: search_bytes_regex_at(file_path, chunk_slice, plan, chunk_cfg, show_filename, true, base_line_no, buf) else: search_bytes_literal_range_at(file_path, chunk_slice, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf)
+        total += m
+        if m > 0:
+            match cfg.mode:
+                OutputMode.FilesWithMatches =>
+                    flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+                    return 1
+                _ =>
+                    _unused := 0
+        flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+        if cfg.line_numbers or cfg.before_context > 0 or cfg.after_context > 0:
+            base_line_no += count_newlines_between(chunk_slice, 0, usable)
+        offset += usable
+        if offset >= fsize:
+            break
+        rem := fsize - offset
+        mut req := MAX_SINGLE_READ_BYTES
+        if rem < req:
+            req = rem
+        cur = fs.read_bytes_range(file_path, offset, req) catch:
+            break
+    if is_count_per_file and total > 0:
+        if show_filename:
+            _w1 := buf.write_string_utf8(file_path) catch 0
+            _w2 := buf.write_byte(58) catch 0
+        _w3 := buf.write_string_utf8(total.to_string()) catch 0
+        _w4 := buf.write_byte(10) catch 0
+        flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+    return total
+
 fn search_file_into(file_path: String, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
     # Use read_bytes_range (O_NONBLOCK + regular-file fstat + bounded size) so
-    # direct FIFO/device arguments cannot hang or OOM.
+    # direct FIFO/device arguments cannot hang or OOM. Files larger than
+    # MAX_SINGLE_READ_BYTES stream sequentially in newline-aligned chunks.
     data := fs.read_bytes_range(file_path, 0, MAX_SINGLE_READ_BYTES) catch:
         return 0
+    if data.len() == MAX_SINGLE_READ_BYTES:
+        fsize := fs.size(file_path) catch data.len()
+        if fsize > MAX_SINGLE_READ_BYTES:
+            return search_large_file_sequential(file_path, fsize, data, plan, cfg, show_filename, buf, out_mu)
     m := search_bytes_plan(file_path, data, plan, cfg, show_filename, false, buf)
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
     return m
@@ -812,6 +927,16 @@ fn search_file_batch_into(batch_files: List[String], plan: SearchPlan, cfg: Grep
             if m > 0:
                 total += m
                 files_matched[0] = files_matched[0] + 1
+        else:
+            # read_bytes_batch returns empty Bytes when a file exceeds the
+            # 64 MiB per-file cap or exhausts the 256 MiB batch budget; fall
+            # back to search_file_into whenever the file is actually non-empty.
+            fsize := fs.size(batch_files[i]) catch 0
+            if fsize > 0:
+                m := search_file_into(batch_files[i], plan, cfg, show_filename, buf, out_mu)
+                if m > 0:
+                    total += m
+                    files_matched[0] = files_matched[0] + 1
         i += 1
     flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
     return total
@@ -1355,17 +1480,34 @@ pub fn parse_args(argv: List[String]) -> GrepConfig!:
             cfg.paths.push(positional[j])
     return cfg
 
-fn main() -> Int:
-    argv := args()
-    for a in argv:
+fn pgrep_flag_takes_value(arg: String) -> Bool:
+    return arg == "-e" or arg == "--regexp" or arg == "-A" or arg == "--after-context" or arg == "-B" or arg == "--before-context" or arg == "-C" or arg == "--context" or arg == "-g" or arg == "--glob" or arg == "--exclude" or arg == "-w" or arg == "--workers"
+
+fn check_help_or_version(argv: List[String]) -> Int:
+    mut i := 1
+    while i < argv.len():
+        a := argv[i]
         if a == "--":
             break
+        if pgrep_flag_takes_value(a):
+            i += 2
+            continue
         if a == "-h" or a == "--help":
-            io.write_stdout(usage_text()) catch 0
-            return 0
+            return 1
         if a == "-V" or a == "--version":
-            print("pgrep 0.2.0")
-            return 0
+            return 2
+        i += 1
+    return 0
+
+fn main() -> Int:
+    argv := args()
+    hv := check_help_or_version(argv)
+    if hv == 1:
+        io.write_stdout(usage_text()) catch 0
+        return 0
+    if hv == 2:
+        print("pgrep 0.2.0")
+        return 0
 
     mut cfg := parse_args(argv) catch e:
         io.write_stderr("pgrep: {e}\n") catch 0

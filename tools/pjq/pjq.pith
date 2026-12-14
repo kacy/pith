@@ -58,11 +58,14 @@ pub struct JqResult:
     pub sum_value: Int
     pub output: String
 
+enum ChunkSegment:
+    Text(String)
+    Fallback(Int, Int)
+
 struct ChunkResult:
     pub matched: Int
     pub sum_value: Int
-    pub output: String
-    pub fallback_lines: List[Int]
+    pub segments: List[ChunkSegment]
 
 fn default_config() -> JqConfig:
     return JqConfig(
@@ -150,6 +153,48 @@ fn compare_str_span(data: Bytes, start: Int, end: Int, op: CmpOp, target: Bytes)
 #   status = 1: matched (val_start, val_end, sum_add populated)
 #   status = 0: did not match predicates
 #   status = -1: non-flat / escaped / malformed -> caller falls back to std.json.parse
+fn is_valid_json_number(data: Bytes, start: Int, end: Int) -> Bool:
+    if start >= end:
+        return false
+    mut i := start
+    if data[i] == 45:
+        i += 1
+        if i >= end:
+            return false
+    if data[i] == 48:
+        i += 1
+    elif data[i] >= 49 and data[i] <= 57:
+        i += 1
+        while i < end and data[i] >= 48 and data[i] <= 57:
+            i += 1
+    else:
+        return false
+    if i < end and data[i] == 46:
+        i += 1
+        if i >= end or data[i] < 48 or data[i] > 57:
+            return false
+        while i < end and data[i] >= 48 and data[i] <= 57:
+            i += 1
+    if i < end and (data[i] == 101 or data[i] == 69):
+        i += 1
+        if i < end and (data[i] == 43 or data[i] == 45):
+            i += 1
+        if i >= end or data[i] < 48 or data[i] > 57:
+            return false
+        while i < end and data[i] >= 48 and data[i] <= 57:
+            i += 1
+    return i == end
+
+fn is_valid_json_scalar(data: Bytes, start: Int, end: Int) -> Bool:
+    len := end - start
+    if len == 4 and data[start] == 116 and data[start + 1] == 114 and data[start + 2] == 117 and data[start + 3] == 101:
+        return true
+    if len == 5 and data[start] == 102 and data[start + 1] == 97 and data[start + 2] == 108 and data[start + 3] == 115 and data[start + 4] == 101:
+        return true
+    if len == 4 and data[start] == 110 and data[start + 1] == 117 and data[start + 2] == 108 and data[start + 3] == 108:
+        return true
+    return is_valid_json_number(data, start, end)
+
 fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfig, pred_seen: List[Int], pred_ok: List[Int], target_span: List[Int]) -> Int:
     mut s := raw_start
     mut e := raw_end
@@ -193,7 +238,7 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
         kstart := i
         while i < e - 1:
             b := data[i]
-            if b == 92:
+            if b == 92 or b < 32:
                 return -1
             if b == 34:
                 break
@@ -221,7 +266,7 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
             i += 1
             while i < e - 1:
                 b := data[i]
-                if b == 92:
+                if b == 92 or b < 32:
                     return -1
                 if b == 34:
                     break
@@ -240,10 +285,10 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
                     break
                 i += 1
             vend = i
-            if vend <= vstart:
+            if vend <= vstart or not is_valid_json_scalar(data, vstart, vend):
                 return -1
 
-        # Evaluate matching predicates on this key.
+        # Evaluate matching predicates on this key (last-key-wins to match std.json.parse).
         for pi in 0..np:
             pred := cfg.predicates[pi]
             if bytes_eq_slice(data, kstart, kend, pred.field_bytes):
@@ -280,13 +325,15 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
                                 ok = not is_null
                             _ =>
                                 ok = false
-                if not ok:
-                    return 0
-                pred_ok[pi] = 1
+                if ok:
+                    pred_ok[pi] = 1
+                else:
+                    pred_ok[pi] = 0
 
-        # Record target field span if needed.
+        # Record target field span if needed (last-key-wins).
         if need_target and bytes_eq_slice(data, kstart, kend, cfg.target_field_bytes):
             target_span[0] = 1
+            target_span[4] = 0
             if is_str:
                 target_span[1] = vstart + 1
                 target_span[2] = vend
@@ -339,6 +386,10 @@ fn find_compact_field_value(data: Bytes, s: Int, e: Int, key_colon: Bytes, next_
                 vend := bytes.index_of_byte_from(data, 34, vstart)
                 if vend < 0 or vend >= e:
                     return (-1, 0, 0, false, pos)
+                # Duplicate key on the same line falls back to full last-key-wins scan.
+                dup := bytes.index_of_from(data, key_colon, vend + 1)
+                if dup >= 0 and dup < e:
+                    return (-1, 0, 0, false, pos)
                 return (1, vstart, vend, true, pos)
             vstart := i
             mut vend := i
@@ -347,7 +398,10 @@ fn find_compact_field_value(data: Bytes, s: Int, e: Int, key_colon: Bytes, next_
                 if b == 44 or b == 125 or is_ws(b):
                     break
                 vend += 1
-            if vend <= vstart:
+            if vend <= vstart or not is_valid_json_scalar(data, vstart, vend):
+                return (-1, 0, 0, false, pos)
+            dup := bytes.index_of_from(data, key_colon, vend)
+            if dup >= 0 and dup < e:
                 return (-1, 0, 0, false, pos)
             return (1, vstart, vend, false, pos)
         pos = bytes.index_of_from(data, key_colon, pos + klen)
@@ -359,7 +413,7 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
     out := io.string_buffer()
     mut matched := 0
     mut sum_val := 0
-    mut fallbacks: List[Int] := []
+    mut segments: List[ChunkSegment] := []
 
     np := cfg.predicates.len()
     mut pred_seen: List[Int] := []
@@ -417,8 +471,10 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                     is_flat = false
 
             mut status := -1
-            if is_flat:
-                # Fast SIMD key-jump path: evaluate predicates directly via packed_pair.
+            if is_flat and np > 0:
+                # Fast SIMD key-jump path for filtered queries; matched lines
+                # are still validated via eval_flat_object_line below so corrupt
+                # JSON never slips through.
                 status = 1
                 for pi in 0..np:
                     pred := cfg.predicates[pi]
@@ -520,11 +576,15 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                         elif has_space:
                             status = -1
 
-            if status < 0:
+            if status < 0 or status == 1:
+                # Validate matched lines (and lines that skipped the SIMD shortcut)
+                # through the full single-pass flat JSON object validator.
                 status = eval_flat_object_line(data, pos, nl, cfg, pred_seen, pred_ok, target_span)
             if status < 0:
-                fallbacks.push(pos)
-                fallbacks.push(nl)
+                if out.len() > 0:
+                    segments.push(ChunkSegment.Text(out.string()))
+                    out.clear()
+                segments.push(ChunkSegment.Fallback(pos, nl))
             elif status == 1:
                 matched += 1
                 match cfg.output_kind:
@@ -560,12 +620,16 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                             out.write(txt)
                             out.write("\n")
                     OutputKind.Project =>
-                        fallbacks.push(pos)
-                        fallbacks.push(nl)
+                        if out.len() > 0:
+                            segments.push(ChunkSegment.Text(out.string()))
+                            out.clear()
+                        segments.push(ChunkSegment.Fallback(pos, nl))
                         matched -= 1
         pos = nl + 1
 
-    return ChunkResult(matched, sum_val, out.string(), fallbacks)
+    if out.len() > 0:
+        segments.push(ChunkSegment.Text(out.string()))
+    return ChunkResult(matched, sum_val, segments)
 
 # Navigate a dotted path like "a.b.c" in a parsed std.json node handle.
 fn dom_navigate(root: Int, dotted: String) -> Int:
@@ -761,6 +825,21 @@ fn clone_jq_config(cfg: JqConfig) -> JqConfig:
         cfg.fast_eligible,
     )
 
+fn replay_chunk_result(data: Bytes, cr: ChunkResult, cfg: JqConfig, out: io.StringBuffer) -> (Int, Int):
+    mut matched := cr.matched
+    mut sum_val := cr.sum_value
+    for seg in cr.segments:
+        match seg:
+            ChunkSegment.Text(chunk_txt) =>
+                if chunk_txt.len() > 0:
+                    out.write(chunk_txt)
+            ChunkSegment.Fallback(ls, le) =>
+                line := bytes.substring_utf8(data, ls, le) catch ""
+                r := dom_eval_text(line, cfg, out)
+                matched += r.0
+                sum_val += r.1
+    return (matched, sum_val)
+
 # Execute the configured JSON/NDJSON query over raw input bytes.
 pub fn run_jq_bytes(data: Bytes, cfg: JqConfig) -> JqResult:
     out := io.string_buffer()
@@ -796,19 +875,9 @@ pub fn run_jq_bytes(data: Bytes, cfg: JqConfig) -> JqResult:
     mut total_sum := 0
     if cfg.workers <= 1 or n < 65536:
         cr := process_ndjson_chunk(data, 0, n, cfg)
-        total_matched += cr.matched
-        total_sum += cr.sum_value
-        if cr.output.len() > 0:
-            out.write(cr.output)
-        mut fi := 0
-        while fi + 1 < cr.fallback_lines.len():
-            ls := cr.fallback_lines[fi]
-            le := cr.fallback_lines[fi + 1]
-            line := bytes.substring_utf8(data, ls, le) catch ""
-            r := dom_eval_text(line, cfg, out)
-            total_matched += r.0
-            total_sum += r.1
-            fi += 2
+        replayed := replay_chunk_result(data, cr, cfg, out)
+        total_matched += replayed.0
+        total_sum += replayed.1
     else:
         mut nw := cfg.workers
         chunk_size := n / nw
@@ -844,33 +913,80 @@ pub fn run_jq_bytes(data: Bytes, cfg: JqConfig) -> JqResult:
             handles.push(spawn process_ndjson_chunk(data, s, e, wcfg))
         for h in handles:
             cr := await h
-            total_matched += cr.matched
-            total_sum += cr.sum_value
-            if cr.output.len() > 0:
-                out.write(cr.output)
-            mut fi := 0
-            while fi + 1 < cr.fallback_lines.len():
-                ls := cr.fallback_lines[fi]
-                le := cr.fallback_lines[fi + 1]
-                line := bytes.substring_utf8(data, ls, le) catch ""
-                r := dom_eval_text(line, cfg, out)
-                total_matched += r.0
-                total_sum += r.1
-                fi += 2
+            replayed := replay_chunk_result(data, cr, cfg, out)
+            total_matched += replayed.0
+            total_sum += replayed.1
 
     return finish_jq_result(total_matched, total_sum, cfg, out)
+
+fn str_matches_at(s: String, at: Int, pat: String) -> Bool:
+    if at + pat.len() > s.len():
+        return false
+    for j in 0..pat.len():
+        if ord(s[at + j]) != ord(pat[j]):
+            return false
+    return true
+
+fn split_outside_quotes(s: String, sep: String) -> List[String]:
+    mut parts: List[String] := []
+    mut in_quote := false
+    mut start := 0
+    mut i := 0
+    n := s.len()
+    while i < n:
+        c := ord(s[i])
+        if in_quote:
+            if c == 92 and i + 1 < n:
+                i += 2
+                continue
+            if c == 34:
+                in_quote = false
+            i += 1
+            continue
+        if c == 34:
+            in_quote = true
+            i += 1
+            continue
+        if str_matches_at(s, i, sep):
+            parts.push(s.substring(start, i))
+            i += sep.len()
+            start = i
+            continue
+        i += 1
+    parts.push(s.substring(start, n))
+    return parts
+
+fn find_op_outside_quotes(s: String, ops: List[String]) -> (Int, String):
+    mut in_quote := false
+    mut i := 0
+    n := s.len()
+    while i < n:
+        c := ord(s[i])
+        if in_quote:
+            if c == 92 and i + 1 < n:
+                i += 2
+                continue
+            if c == 34:
+                in_quote = false
+            i += 1
+            continue
+        if c == 34:
+            in_quote = true
+            i += 1
+            continue
+        if i > 0:
+            for candidate in ops:
+                if str_matches_at(s, i, candidate):
+                    return (i, candidate)
+        i += 1
+    return (-1, "")
 
 fn parse_single_predicate(raw: String) -> Predicate!:
     s := raw.trim()
     ops := ["==", "!=", ">=", "<=", ">", "<"]
-    mut found_op := ""
-    mut op_idx := -1
-    for candidate in ops:
-        idx := s.index_of(candidate)
-        if idx > 0:
-            found_op = candidate
-            op_idx = idx
-            break
+    found := find_op_outside_quotes(s, ops)
+    op_idx := found.0
+    found_op := found.1
     if op_idx < 0:
         fail "invalid predicate (expected comparison operator): " + s
 
@@ -910,14 +1026,14 @@ fn parse_filter_into(expr: String, cfg: JqConfig) -> Bool!:
     trimmed := expr.trim()
     if trimmed.len() == 0 or trimmed == ".":
         return true
-    mut stages := trimmed.split("|")
+    mut stages := split_outside_quotes(trimmed, "|")
     for raw_stage in stages:
         stage := raw_stage.trim()
         if stage.len() == 0 or stage == ".":
             continue
         if stage.starts_with("select(") and stage.ends_with(")"):
             inner := stage.substring(7, stage.len() - 1).trim()
-            parts := inner.split(" and ")
+            parts := split_outside_quotes(inner, " and ")
             for part in parts:
                 pred := parse_single_predicate(part)!
                 if pred.field.contains("."):
@@ -1053,17 +1169,34 @@ pub fn parse_args(argv: List[String]) -> JqConfig!:
 
     return cfg
 
-fn main() -> Int:
-    argv := args()
-    for a in argv:
+fn pjq_flag_takes_value(arg: String) -> Bool:
+    return arg == "--sum" or arg == "--stats" or arg == "-w" or arg == "--workers"
+
+fn check_help_or_version(argv: List[String]) -> Int:
+    mut i := 1
+    while i < argv.len():
+        a := argv[i]
         if a == "--":
             break
+        if pjq_flag_takes_value(a):
+            i += 2
+            continue
         if a == "-h" or a == "--help":
-            io.write_stdout(usage_text()) catch 0
-            return 0
+            return 1
         if a == "-V" or a == "--version":
-            print("pjq 0.1.0")
-            return 0
+            return 2
+        i += 1
+    return 0
+
+fn main() -> Int:
+    argv := args()
+    hv := check_help_or_version(argv)
+    if hv == 1:
+        io.write_stdout(usage_text()) catch 0
+        return 0
+    if hv == 2:
+        print("pjq 0.1.0")
+        return 0
 
     cfg := parse_args(argv) catch e:
         io.write_stderr("pjq: {e}\n") catch 0

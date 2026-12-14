@@ -219,16 +219,13 @@ Two compiler rules make multi-package graphs safe:
   non-40/64-character hex Git revisions, selector/ref/version drift, and forged
   transitive edges under local `path` dependencies. Never rewrites `pith.lock`
   (refused on `remove`, `update`, and `install --refresh`). Enforced on
-  `pith package <cmd>`, on top-level `check`, `lint`, and `doc` via both `pith`
-  and `pith_main`, and on top-level `build`, `run`, and `test` via `pith_main`
-  (native `pith` invokes `ir_driver` directly for top-level `build`/`run`/`test`,
-  so CI using native `pith` should run `pith package build/run/test --frozen --offline`).
+  `pith package <cmd>` and on top-level `check`, `lint`, `doc`, `build`, `run`,
+  and `test` via both native `pith` and `pith_main`.
 - **`--offline`** (or `PITH_OFFLINE=1`): forbids all network and Git remote
   operations, resolving strictly from `.pith/vendor/` and the local cache.
-  Enforced with the same scope as `PITH_FROZEN=1`: `pith package <cmd>`,
-  top-level `check`, `lint`, and `doc` via both `pith` and `pith_main`, and
-  top-level `build`, `run`, and `test` via `pith_main` (use
-  `pith package build/run/test --frozen --offline` with native `pith`).
+  Enforced with the same scope as `PITH_FROZEN=1`: `pith package <cmd>` and
+  top-level `check`, `lint`, `doc`, `build`, `run`, and `test` via both native
+  `pith` and `pith_main`.
 - **`pith package vendor`**: atomically copies every locked package into
   `.pith/vendor/` (verifying hashes). When `.pith/vendor/<id>` exists, the
   compiler prefers it over both the global cache and live local paths, enabling

@@ -29,6 +29,7 @@ tasks, or reach runtime memory they do not own:
 | E276 | A guarded buffer that is still reachable after the lock is released |
 | E309 | A module global that every task can reach and that is changed after init |
 | E318 | A `drop` body that lets `self` outlive the call |
+| E320 | Calling a `Drop.drop()` destructor explicitly or exposing it through a non-`Drop` interface |
 
 [docs/ownership.md](docs/ownership.md) describes the counting model
 and [docs/concurrency.md](docs/concurrency.md) lists the sharing rules.
@@ -245,8 +246,9 @@ from dependencies:
   IDs, vendor-directory collisions, orphan packages, non-40/64-character hex
   Git revisions, and selector, ref, or version drift, and validates local
   `path` manifests before trusting local dependency edges. `PITH_FROZEN=1`
-  and `PITH_OFFLINE=1` are enforced across `pith package` commands, top-level
-  `check`, `lint`, and `doc`, and `pith_main` `build`, `run`, and `test`.
+  and `PITH_OFFLINE=1` are enforced across `pith package` commands and
+  top-level `check`, `lint`, `doc`, `build`, `run`, and `test` via both native
+  `pith` and `pith_main`.
   `pith_main` never resolves a native backend from the current working
   directory and rejects arguments containing whitespace or control
   characters. Direct-dependency isolation (`E247`) walks up to depth 256 with

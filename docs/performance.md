@@ -113,7 +113,7 @@ for i in 1 2 3 4 5; do ./bench/catalog_workload 200000; done
 ./target/release/pith build bench/closure_error.pith      # closures + error paths
 for i in 1 2 3 4 5; do ./bench/closure_error 200000; done
 ./target/release/pith build bench/green_fanout.pith       # per-task memory under fan-out
-./bench/green_fanout 200000                               # green (the linux default): flat rss
+./bench/green_fanout 200000                               # green (the default on Linux, macOS, and BSDs): flat rss
 PITH_GREEN=0 ./bench/green_fanout 200000                  # os threads: watch rss grow
 ./bench/green_fanout 500000                               # peak rss should barely move
 bench/chan_fanout_bench.sh 1000000 9                      # channels, four languages, checksum-checked

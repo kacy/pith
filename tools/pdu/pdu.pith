@@ -238,17 +238,34 @@ pub fn parse_args(argv: List[String]) -> DuConfig!:
         i += 1
     return cfg
 
-fn main() -> Int:
-    argv := args()
-    for a in argv:
+fn pdu_flag_takes_value(arg: String) -> Bool:
+    return arg == "-d" or arg == "--max-depth" or arg == "-w" or arg == "--workers"
+
+fn check_help_or_version(argv: List[String]) -> Int:
+    mut i := 1
+    while i < argv.len():
+        a := argv[i]
         if a == "--":
             break
+        if pdu_flag_takes_value(a):
+            i += 2
+            continue
         if a == "--help":
-            io.write_stdout(usage_text()) catch 0
-            return 0
+            return 1
         if a == "-V" or a == "--version":
-            print("pdu 0.1.0")
-            return 0
+            return 2
+        i += 1
+    return 0
+
+fn main() -> Int:
+    argv := args()
+    hv := check_help_or_version(argv)
+    if hv == 1:
+        io.write_stdout(usage_text()) catch 0
+        return 0
+    if hv == 2:
+        print("pdu 0.1.0")
+        return 0
 
     cfg := parse_args(argv) catch e:
         io.write_stderr("pdu: {e}\n") catch 0

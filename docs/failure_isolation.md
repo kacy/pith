@@ -27,7 +27,7 @@ never stops the process on its own.
 |---|---|
 | Division by zero, integer division overflow, `.value()` on none (and integer overflow, code 7) | `pith_runtime_error(code)` in `runtime_core/mod.rs`, called from the slow block the codegen emits beside a checked `div`/`mod` (`emit_checked_int_div_or_mod` in `ir_consumer/arith.rs`) and from the none check |
 | Integer overflow in `+`, `-`, `*`, a narrow-type op, an integer conversion or a shift count | The trap instruction the codegen emits on the overflow path, which the `SIGILL` handler in `overflow_trap.rs` verifies against the `.rodata` trap table (`pith_register_overflow_traps`) and hands to `failure::fail_static_with_context("integer overflow", ctx)` (async-signal-safe, capturing raw PCs from signal `ucontext`) |
-| Integer overflow in `abs` and `Float.to_int`, and `to_int` on NaN | `pith_abs` and `pith_float_to_int` in `runtime_core/primitives.rs` |
+| Integer overflow in `abs` and `Float.to_int`, and `to_int` on NaN | `pith_abs` and `pith_float_to_int` in `runtime_core/primitives.rs` (inlined on the happy path in `ir_consumer/fast_paths/mod.rs`, calling the runtime on overflow/NaN) |
 | `xs[i]` and `xs[i] = v` out of range | `strict_index_out_of_bounds` in `collections/list/read.rs` and `strict_store_out_of_bounds` in `collections/list/write.rs`. The codegen inlines the in-bounds case (`inline_list_get_value_strict` in `ir_consumer/fast_paths/list.rs`) and calls `pith_list_get_value_strict` and the strict stores only on the slow path |
 | `m[k]` on a missing key, and the fused `m[k] += n` | `strict_miss` in `collections/map/ops.rs` (plus `ops_int.rs`, `ops_bytes.rs`, and `fused.rs` for integer/bytes lookups and fused updates) |
 | `s[i]` and `b[i]` out of range | `pith_cstring_char_at_strict` in `strings/mod.rs`, `pith_bytes_get_strict` in `bytes/ops.rs` (the latter also inlined via `inline_bytes_get_strict` in `ir_consumer/fast_paths/bytes.rs`) |
@@ -267,7 +267,7 @@ symbolized only after `isolate_resume` returns to normal execution.
   streamed body or connection takeover a handler set up before it failed is
   dropped, so the server does not run it.
 
-## Not covered in phase 1
+## Boundaries and limitations
 
 - A runtime error in main, in a task the handler spawned, or in any task that
   is not serving a request still exits with status 1.

@@ -273,10 +273,6 @@ iteration. `tight_loop.rs` and `closure_calls.rs` use `std::hint::black_box`
 on the loop accumulator so LLVM executes the loop instead of collapsing it to
 a closed-form sum.
 
-(c) `lock_sweep/readfile` native-filesystem figures are from the 2026-12-04
-run; inside the sandboxed 2026-12-11 run all three arms spend ~2.9 s in
-intercepted `open`/`read` syscalls (`2977.9 / 2866.4 / 2889.1 ms`).
-
 (d) `std.metrics` now stripes `Counter`, `Gauge` and `Histogram` cells across
 16 cache-line-aligned `AtomicInt` stripes per series (indexed by a per-task
 stripe), whereas the small Go and Rust comparator registries still write a
@@ -956,7 +952,7 @@ the 2026-07-26 table it replaces read 438 / 171 / 75 / 135 / 135):
 | lang | ms | messages/sec | peak rss |
 |---|---:|---:|---:|
 | pith (`PITH_GREEN=0`, os threads) | 250 | 4.0 m | 3.1 mb |
-| pith (green, the linux default) | 68 | 14.7 m | 3.1 mb |
+| pith (green, the default on Linux, macOS, and BSDs) | 68 | 14.7 m | 3.1 mb |
 | go | 72 | 13.9 m | 3.7 mb |
 | rust | 62 | 16.1 m | 2.4 mb |
 | zig | 272 | 3.7 m | 4.5 mb |

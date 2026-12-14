@@ -56,3 +56,43 @@ test "pjq rejects malformed predicates and invalid worker counts":
     assert(pjq.parse_args(["pjq", "select(broken)"]).is_err)
     assert(pjq.parse_args(["pjq", "-w", "0", "."]).is_err)
     assert(pjq.parse_args(["pjq", "--unknown", "."]).is_err)
+
+test "pjq preserves NDJSON order across fallbacks, validates JSON, honors duplicate keys, and handles quoted operators":
+    # Mixed escaped, flat, and array lines must emit in original order (1, 2, 3).
+    mixed := [
+        "{{\"id\":1,\"msg\":\"a\\nb\"}}",
+        "{{\"id\":2,\"msg\":\"plain\"}}",
+        "{{\"id\":3,\"tags\":[\"x\"]}}",
+    ].join("\n") + "\n"
+    cfg_id := pjq.parse_args(["pjq", ".id"])!
+    res_id := pjq.run_jq_bytes(bytes.from_string_utf8(mixed), cfg_id)
+    assert_eq(res_id.matched, 3)
+    assert_eq(res_id.output, "1\n2\n3\n")
+
+    # Malformed JSON on flat-looking lines is rejected, never echoed.
+    bad := "{{not valid json}}\n{{\"status\":200, broken}}\n{{\"status\":200}}\n"
+    cfg_dot := pjq.parse_args(["pjq", "."])!
+    res_dot := pjq.run_jq_bytes(bytes.from_string_utf8(bad), cfg_dot)
+    assert_eq(res_dot.matched, 1)
+    assert_eq(res_dot.output, "{{\"status\":200}}\n")
+    cfg_sel := pjq.parse_args(["pjq", "select(.status == 200)"])!
+    res_sel := pjq.run_jq_bytes(bytes.from_string_utf8(bad), cfg_sel)
+    assert_eq(res_sel.matched, 1)
+
+    # Duplicate keys follow last-key-wins parity with std.json.parse.
+    dup := "{{\"status\":100,\"status\":200}}\n{{\"status\":200,\"status\":100}}\n"
+    res_dup := pjq.run_jq_bytes(bytes.from_string_utf8(dup), cfg_sel)
+    assert_eq(res_dup.matched, 1)
+
+    # Quoted comparison operators and stage/conjunction delimiters parse cleanly.
+    quoted := [
+        "{{\"msg\":\"a == b\"}}",
+        "{{\"msg\":\"a and b\"}}",
+        "{{\"msg\":\"a|b\"}}",
+    ].join("\n") + "\n"
+    cfg_q1 := pjq.parse_args(["pjq", "-r", "select(.msg != \"a == b\") | .msg"])!
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q1).output, "a and b\na|b\n")
+    cfg_q2 := pjq.parse_args(["pjq", "-r", "select(.msg == \"a and b\") | .msg"])!
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q2).output, "a and b\n")
+    cfg_q3 := pjq.parse_args(["pjq", "-r", "select(.msg == \"a|b\") | .msg"])!
+    assert_eq(pjq.run_jq_bytes(bytes.from_string_utf8(quoted), cfg_q3).output, "a|b\n")

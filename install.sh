@@ -1,10 +1,10 @@
 #!/bin/sh
 # install the pith toolchain from a github release:
 #
-#   curl -fsSL https://pithlang.com/install.sh | sh
+#   curl -fsSL https://pithlang.org/install.sh | sh
 #
 # PITH_HOME     where to install (default: ~/.pith)
-# PITH_VERSION  a release tag such as v0.2.15 (default: the latest release)
+# PITH_VERSION  a release tag such as v0.2.17 (default: the latest release)
 set -eu
 
 say() { printf 'pith: %s\n' "$*"; }
@@ -125,7 +125,7 @@ main() {
                 printf '\n    export PATH="%s/bin:$PATH"\n\n' "$home"
             else
                 say "add pith to your PATH with:"
-                printf '\n    fish_add_path %s/bin\n\n' "$home"
+                printf '\n    fish_add_path "%s/bin"\n\n' "$home"
             fi
             ;;
     esac

@@ -27,7 +27,8 @@ set -euo pipefail
 kind="${1:-asan}"
 scope="${2:-all}"
 jobs="${PITH_SANITIZE_JOBS:-$(nproc)}"
-pith="./target/release/pith"
+repo_root="$PWD"
+pith="$repo_root/target/release/pith"
 
 case "$kind" in
   asan)
@@ -48,8 +49,8 @@ backends="${PITH_SANITIZE_BACKENDS:-os green}"
 export PITH_SANITIZE="$sanitizer"
 target_dir="target/sanitize-$kind"
 triple="x86_64-unknown-linux-gnu"
-runtime_lib="$target_dir/$triple/release/libpith_runtime.a"
-wrapper="$target_dir/cc"
+runtime_lib="$repo_root/$target_dir/$triple/release/libpith_runtime.a"
+wrapper="$repo_root/$target_dir/cc"
 rt="$(rustc --print sysroot)/lib/rustlib/$triple/lib/librustc-stable_rt.$kind.a"
 
 # a case whose expected output is a memory measurement. the sanitizer holds
@@ -109,8 +110,11 @@ nondeterministic_examples=(net_basics redis_client)
 # prints one "ok", "FAIL" or "REPORT" line per backend.
 check_case() {
   local work="$1" name="$2" backends="$3" exe="$1/$2"
-  if ! CC="$wrapper" PITH_KEEP_SYMBOLS=1 PITH_RUNTIME_LIB="$runtime_lib" \
-      timeout 300 "$pith" build "$exe.pith" >/dev/null 2>&1; then
+  # Build from inside $work with the relative path "$name.pith" so embedded
+  # source locations in stack traces match the repo-relative paths expected by
+  # tests (e.g. tests/cases/test_backtrace_isolated.pith).
+  if ! (cd "$work" && CC="$wrapper" PITH_KEEP_SYMBOLS=1 PITH_RUNTIME_LIB="$runtime_lib" \
+      timeout 300 "$pith" build "$name.pith") >/dev/null 2>&1; then
     echo "FAIL $name build"
     rm -f "$exe" "$exe.o"
     return
@@ -199,8 +203,8 @@ EOF
 chmod +x "$wrapper"
 
 if [ "$scope" = setup ]; then
-  echo "PITH_RUNTIME_LIB=$PWD/$runtime_lib"
-  echo "CC=$PWD/$wrapper"
+  echo "PITH_RUNTIME_LIB=$runtime_lib"
+  echo "CC=$wrapper"
   exit 0
 fi
 

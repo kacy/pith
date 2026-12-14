@@ -4,6 +4,7 @@
 #
 #   bin/pith                      the command
 #   lib/pith_main, lib/ir_driver  the self-hosted compiler and ir driver
+#   lib/ir_driver.abi             the runtime ABI stamp verified at startup
 #   lib/libpith_runtime.a         the runtime every program links against
 #   std/                          the standard library
 #   docs/                         the guides, which `pith doc <topic>` shows
@@ -11,6 +12,10 @@
 # the asset name carries no version, so the latest release always serves the
 # same url for a platform; the version is in the top-level directory name.
 set -eu
+
+# Clear ambient PITH_* overrides so packaging always builds and links against
+# this checkout rather than a previously installed toolchain.
+unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_NATIVE
 
 case "$(uname -s)" in
     Linux) os=linux ;;
@@ -49,11 +54,21 @@ rm -rf "$stage" "dist/$asset.tar.gz" "dist/$asset.tar.gz.sha256"
 mkdir -p "$stage/bin" "$stage/lib"
 cp target/release/pith "$stage/bin/"
 cp target/release/libpith_runtime.a self-host/pith_main self-host/ir_driver "$stage/lib/"
+if [ -f self-host/ir_driver.abi ]; then
+    cp self-host/ir_driver.abi "$stage/lib/"
+fi
 cp -R std "$stage/std"
 mkdir -p "$stage/docs"
 cp docs/*.md "$stage/docs/"
 cp LICENSE README.md "$stage/"
 
 tar -C dist -czf "dist/$asset.tar.gz" "$(basename "$stage")"
-(cd dist && shasum -a 256 "$asset.tar.gz" > "$asset.tar.gz.sha256")
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd dist && sha256sum "$asset.tar.gz" > "$asset.tar.gz.sha256")
+elif command -v shasum >/dev/null 2>&1; then
+    (cd dist && shasum -a 256 "$asset.tar.gz" > "$asset.tar.gz.sha256")
+else
+    echo "error: needs sha256sum or shasum to generate checksums" >&2
+    exit 1
+fi
 echo "dist/$asset.tar.gz"

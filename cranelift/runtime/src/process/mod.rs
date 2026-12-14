@@ -29,7 +29,6 @@
 //! still-running child onto `UNREAPED`.
 
 use crate::blocking::{self, Pool};
-use crate::concurrency::scheduler::{backend, Backend};
 use crate::fd_handle::{self, FdKind};
 use crate::fdio;
 use std::collections::HashMap;
@@ -103,19 +102,17 @@ impl ProcessHandle {
     }
 }
 
-/// register our end of a captured pipe as a handle, non-blocking under green.
+/// register our end of a captured pipe as a handle in non-blocking mode.
 ///
-/// under green the pipes have to be non-blocking, or a read with nothing on
-/// the other end sleeps the worker instead of yielding to the reactor. this
-/// is our end of each pipe only: the child's end is a separate open file
-/// description and keeps the blocking semantics it expects. the os-thread
-/// backend leaves them alone: there is no worker to protect and a blocking
-/// read is exactly what it wants.
+/// both backends drive parent-side pipe reads and writes through `fdio`'s
+/// readiness loop (`netpoll` under green, `poll(2)` + `WakeSignal` on OS
+/// threads) so `pith_process_close` and `pith_process_close_stdin` wake any
+/// concurrent reader or writer immediately even when a grandchild still holds
+/// the other end open. this is our end of each pipe only: the child's end is
+/// a separate open file description and keeps the blocking semantics it expects.
 pub(super) fn register_pipe(fd: Option<RawFd>) -> Option<i64> {
     let fd = fd?;
-    if backend() == Backend::Green {
-        fdio::set_nonblocking(fd);
-    }
+    fdio::set_nonblocking(fd);
     let handle = fd_handle::open(fd, FdKind::Pipe);
     if handle == 0 {
         // SAFETY: closing a pipe end we own that never became a handle.

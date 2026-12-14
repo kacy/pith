@@ -16,7 +16,6 @@
 //! closed meanwhile makes the call fail rather than read another fd.
 
 use crate::bytes::pith_bytes_from_vec;
-use crate::concurrency::scheduler::{backend, Backend};
 use crate::fd_handle::{self, FdKind, Guard};
 use crate::fdio;
 use crate::ffi_util::{write_bytes_result, write_cstr_result, ResultPair};
@@ -58,12 +57,7 @@ pub(super) fn read_pipe(handle: i64, pipe: Pipe, max_bytes: i64) -> PipeRead {
         None => return PipeRead::Failed,
     };
     let size = fdio::chunk_size(max_bytes);
-    let read = if backend() == Backend::Green {
-        fdio::read_yielding(&guard, size)
-    } else {
-        fdio::pipe_read_blocking(&guard, size)
-    };
-    match read {
+    match fdio::read_yielding(&guard, size) {
         Some(buf) => PipeRead::Data(buf),
         None => PipeRead::Failed,
     }
@@ -75,8 +69,7 @@ pub(super) fn read_pipe(handle: i64, pipe: Pipe, max_bytes: i64) -> PipeRead {
 /// write, which for a child that has exited or closed its stdin is `EPIPE`.
 fn write_stdin(handle: i64, data: &[u8]) -> Result<usize, fdio::WriteError> {
     match pipe_guard(handle, Pipe::Stdin) {
-        Some(Some(guard)) if backend() == Backend::Green => fdio::write_yielding(&guard, data),
-        Some(Some(guard)) => fdio::pipe_write_blocking(&guard, data),
+        Some(Some(guard)) => fdio::write_yielding(&guard, data),
         Some(None) => Err("the process has no stdin pipe".to_string()),
         None => Err("invalid or closed process handle".to_string()),
     }

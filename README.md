@@ -10,7 +10,7 @@ garbage collector. The compiler and the standard library are written in
 Pith.
 
 Pith is young. The first commit was in March 2026, the current release is
-v0.2.17, and the language still changes in breaking ways between releases.
+v0.2.18, and the language still changes in breaking ways between releases.
 It runs on Linux and macOS. If you try it and something breaks, please open
 an issue.
 
@@ -158,7 +158,7 @@ curl -fsSL https://pithlang.org/install.sh | sh
 
 The script installs the toolchain in `~/.pith` and prints the line to add
 to your `PATH`. Set `PITH_HOME` to install somewhere else, or
-`PITH_VERSION` to pin a release such as `v0.2.17`. Prebuilt toolchains
+`PITH_VERSION` to pin a release such as `v0.2.18`. Prebuilt toolchains
 cover Linux and macOS on x86_64 and arm64. Pith links each program with
 the system C compiler, so you also need `cc`: the Xcode command line tools
 on macOS, or GCC or Clang on Linux.

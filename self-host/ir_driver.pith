@@ -2,9 +2,10 @@ from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
-from ir_emitter import begin_combined_strings, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_current_module_path, set_current_source_file, set_test_mode, set_test_source_file, set_count_marks
+from ir_emitter import begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
+from program_graph import reachable_fn_nodes
 from sharing_lint import add_sharing_errors
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
 
@@ -429,6 +430,10 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
     # calls them in import order without any post-hoc textual IR rewriting.
     reset_startup_init_funcs()
     begin_combined_strings()
+    mut all_roots: List[Int] := [root]
+    for import_root in import_roots:
+        all_roots.push(import_root)
+    set_reachable_nodes(reachable_fn_nodes(all_roots, emit_tests))
     mut all_lines: List[String] := []
     roots_by_path := module_root_map(import_roots)
     configure_all_module_roots(import_roots)
@@ -443,6 +448,7 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
     if all_lines.len() > 0:
         all_lines.push("")
     all_lines.extend(emit_module_ir_lines(root, emission_module_roots(root, roots_by_path), "", path, emit_tests))
+    clear_reachable_nodes()
     end_combined_strings()
 
     combined_lines := drop_repeated_function_bodies(all_lines)

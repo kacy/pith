@@ -104,8 +104,29 @@ pub mut ir_startup_init_funcs: List[String] := []
 ## imported module tracer registration functions (`__cc_register_tracers_m*`)
 ## collected in emission order so every tracer is registered before any global init.
 pub mut ir_startup_tracer_funcs: List[String] := []
+## when true, skip emitting top-level functions and impl methods absent from
+## `ir_reachable_nodes` (populated by `ir_driver --combined` from ProgramFns).
+pub mut ir_reachable_filter_enabled := false
+## reachable AST declaration node indices (fn_decl / test_decl) for combined builds.
+pub mut ir_reachable_nodes: Map[Int, Bool] := {}
 
 # --- public driver configuration setters ---
+
+## enable reachability-filtered IR emission for the current combined build.
+pub fn set_reachable_nodes(nodes: Map[Int, Bool]):
+    ir_reachable_filter_enabled = true
+    ir_reachable_nodes = nodes
+
+## disable reachability-filtered IR emission after a combined build.
+pub fn clear_reachable_nodes():
+    ir_reachable_filter_enabled = false
+    ir_reachable_nodes = {}
+
+## true when `idx` must be emitted (either filtering is off or `idx` is reachable).
+pub fn ir_is_node_reachable(idx: Int) -> Bool:
+    if not ir_reachable_filter_enabled:
+        return true
+    return ir_reachable_nodes.contains_key(idx)
 
 ## clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():

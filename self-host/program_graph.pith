@@ -499,3 +499,270 @@ pub fn collect_subtree(idx: Int, out: Map[Int, Bool]):
 pub fn slot_field_name(slot: String) -> String:
     parts := slot.split(".")
     return parts[parts.len() - 1]
+
+fn bare_type_stem(raw: String) -> String:
+    s := strip_generic_params(raw)
+    dot := s.last_index_of(".")
+    if dot >= 0:
+        return s.substring(dot + 1, s.len())
+    return s
+
+fn impl_interface_and_target(impl_node: Node) -> List[String]:
+    mut iface := ""
+    mut target := ""
+    for child in impl_node.children:
+        cn := get_node(child)
+        if cn.kind == "for_type":
+            for tc in cn.children:
+                tcn := get_node(tc)
+                if tcn.kind == "type" or tcn.kind == "generic_type":
+                    target = bare_type_stem(tcn.value)
+        elif (cn.kind == "type" or cn.kind == "generic_type") and iface == "":
+            iface = bare_type_stem(cn.value)
+    if target == "":
+        return ["", iface]
+    return [iface, target]
+
+fn collect_iface_metadata(
+    roots: List[Int],
+    iface_decl_methods: Map[Int, Bool],
+    iface_defaults_by_name: Map[String, List[Int]],
+    iface_impls_by_type: Map[String, List[Int]],
+    free_fns_by_module: Map[Int, List[Int]],
+    module_by_path: Map[String, Int]
+):
+    for r, mod_i in roots:
+        mpath := get_resolved_module_path(r)
+        if mpath != "":
+            module_by_path.insert(mpath, mod_i)
+        mut mfree: List[Int] := []
+        for child in get_node(r).children:
+            top := unwrap_pub(child)
+            tn := get_node(top)
+            if tn.kind == "fn_decl":
+                mfree.push(top)
+            elif tn.kind == "interface_decl":
+                iname := bare_type_stem(tn.value)
+                mut defaults: List[Int] := []
+                for mc in tn.children:
+                    m_idx := unwrap_pub(mc)
+                    mn := get_node(m_idx)
+                    if mn.kind == "fn_decl":
+                        iface_decl_methods.insert(m_idx, true)
+                        defaults.push(m_idx)
+                if defaults.len() > 0:
+                    iface_defaults_by_name.insert(iname, defaults)
+        free_fns_by_module.insert(mod_i, mfree)
+
+    for r in roots:
+        for child in get_node(r).children:
+            top := unwrap_pub(child)
+            tn := get_node(top)
+            if tn.kind == "impl_decl":
+                pair := impl_interface_and_target(tn)
+                iface := pair[0]
+                target := pair[1]
+                if iface != "" and target != "":
+                    mut list: List[Int] := []
+                    if iface_impls_by_type.contains_key(target):
+                        list = iface_impls_by_type[target]
+                    for mc in tn.children:
+                        m_idx := unwrap_pub(mc)
+                        if get_node(m_idx).kind == "fn_decl":
+                            list.push(m_idx)
+                    if iface_defaults_by_name.contains_key(iface):
+                        for d_idx in iface_defaults_by_name[iface]:
+                            list.push(d_idx)
+                    iface_impls_by_type.insert(target, list)
+
+fn mark_type_reached(
+    tname: String,
+    iface_impls_by_type: Map[String, List[Int]],
+    reached_types: Map[String, Bool],
+    out: List[Int]
+):
+    if tname == "" or reached_types.contains_key(tname):
+        return
+    reached_types.insert(tname, true)
+    if iface_impls_by_type.contains_key(tname):
+        out.extend(iface_impls_by_type[tname])
+
+fn mark_tid_reached(
+    tid: Int,
+    iface_impls_by_type: Map[String, List[Int]],
+    reached_types: Map[String, Bool],
+    out: List[Int]
+):
+    if tid < 0 or is_error_type(tid):
+        return
+    info := get_type_info(tid)
+    if info.kind == "optional" or info.kind == "list" or info.kind == "set" or info.kind == "channel" or info.kind == "task":
+        mark_tid_reached(info.inner, iface_impls_by_type, reached_types, out)
+        return
+    if info.kind == "result":
+        mark_tid_reached(info.inner, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(info.value_type, iface_impls_by_type, reached_types, out)
+        return
+    if info.kind == "map":
+        mark_tid_reached(info.key_type, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(info.value_type, iface_impls_by_type, reached_types, out)
+        return
+    if info.kind == "struct" or info.kind == "enum":
+        mark_type_reached(bare_type_stem(get_type_name(tid)), iface_impls_by_type, reached_types, out)
+
+fn collect_reachable_edges(
+    idx: Int,
+    module: Int,
+    fns: ProgramFns,
+    iface_decl_methods: Map[Int, Bool],
+    iface_impls_by_type: Map[String, List[Int]],
+    reached_types: Map[String, Bool],
+    out: List[Int]
+):
+    node := get_node(idx)
+    # Track concrete types mentioned or inferred in this reachable subtree so
+    # their `impl I for S` interface methods are kept for vtable construction.
+    tid := c_get_expr_type(idx)
+    if not is_error_type(tid):
+        mark_tid_reached(tid, iface_impls_by_type, reached_types, out)
+    else:
+        for gtid in c_generic_node_tids(idx):
+            mark_tid_reached(gtid, iface_impls_by_type, reached_types, out)
+    if node.kind == "type" or node.kind == "generic_type" or node.kind == "ident":
+        stem := bare_type_stem(node.value)
+        if iface_impls_by_type.contains_key(stem):
+            mark_type_reached(stem, iface_impls_by_type, reached_types, out)
+
+    # Resolve direct/method/implicit calls and function-value references without
+    # stopping at `spawn`.
+    if node.kind == "method_call" and node.children.len() > 0:
+        decl := called_declaration(idx)
+        mut pushed_concrete := false
+        if decl >= 0 and fns.module_of.contains_key(decl) and not iface_decl_methods.contains_key(decl):
+            out.push(decl)
+            pushed_concrete = true
+        if not pushed_concrete:
+            if not push_module_call(module, node.children[0], node.value, fns, out):
+                rtid := c_get_expr_type(node.children[0])
+                if not is_error_type(rtid) and get_type_info(rtid).kind == "interface":
+                    if fns.methods_by_name.contains_key(node.value):
+                        out.extend(fns.methods_by_name[node.value])
+                else:
+                    push_method(node.children[0], node.value, fns, out)
+        if node.value == "to_string":
+            for t in node_typings(node.children[0]):
+                if get_type_info(t).kind == "result":
+                    push_show_for_type(t, fns, out)
+    else:
+        resolve_call(idx, module, fns, out)
+    resolve_function_name(idx, module, fns, out)
+    for call in implicit_calls(idx, fns):
+        resolve_call(call, module, fns, out)
+    for child in node.children:
+        collect_reachable_edges(child, module, fns, iface_decl_methods, iface_impls_by_type, reached_types, out)
+
+fn is_decode_synth_module(mod_path: String) -> Bool:
+    return mod_path == "std.json" or mod_path == "std.toml" or mod_path == "std.yaml" or mod_path == "std.config"
+
+## compute the set of AST declaration node indices (fn_decl / test_decl)
+## reachable from the entry module (`roots[0]`), module global initializers,
+## struct field defaults, and `Drop.drop` destructors across `roots`.
+pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
+    fns := build_program_fns(roots)
+    mut iface_decl_methods: Map[Int, Bool] := {}
+    mut iface_defaults_by_name: Map[String, List[Int]] := {}
+    mut iface_impls_by_type: Map[String, List[Int]] := {}
+    mut free_fns_by_module: Map[Int, List[Int]] := {}
+    mut module_by_path: Map[String, Int] := {}
+    collect_iface_metadata(roots, iface_decl_methods, iface_defaults_by_name, iface_impls_by_type, free_fns_by_module, module_by_path)
+
+    mut reachable: Map[Int, Bool] := {}
+    mut reached_types: Map[String, Bool] := {}
+    mut expanded_decode_mods: Map[Int, Bool] := {}
+    mut worklist: List[Int] := []
+
+    # 1. Seed from top-level non-fn/non-impl/non-test items of every module
+    # (globals, threadlocals, struct/enum field default expressions).
+    for r, mod_i in roots:
+        for child in get_node(r).children:
+            top := unwrap_pub(child)
+            kind := get_node(top).kind
+            if kind == "fn_decl" or kind == "impl_decl" or kind == "test_decl" or kind == "interface_decl":
+                continue
+            mut targets: List[Int] := []
+            collect_reachable_edges(top, mod_i, fns, iface_decl_methods, iface_impls_by_type, reached_types, targets)
+            for t in targets:
+                if not reachable.contains_key(t):
+                    reachable.insert(t, true)
+                    worklist.push(t)
+
+    # 2. Seed entry module (`roots[0]`): tests in test mode, else `main` (or all
+    # top-level functions if there is no `main`).
+    if roots.len() > 0:
+        mut has_main := false
+        mut entry_fns: List[Int] := []
+        for child in get_node(roots[0]).children:
+            top := unwrap_pub(child)
+            tn := get_node(top)
+            if emit_tests and tn.kind == "test_decl":
+                if not reachable.contains_key(top):
+                    reachable.insert(top, true)
+                    worklist.push(top)
+            elif not emit_tests and (tn.kind == "fn_decl" or tn.kind == "fn"):
+                entry_fns.push(top)
+                if tn.value == "main":
+                    has_main = true
+                    if not reachable.contains_key(top):
+                        reachable.insert(top, true)
+                        worklist.push(top)
+        if not emit_tests and not has_main:
+            for f_idx in entry_fns:
+                if not reachable.contains_key(f_idx):
+                    reachable.insert(f_idx, true)
+                    worklist.push(f_idx)
+
+    # 3. Seed all `Drop.drop` methods across loaded modules (destructors are
+    # emitted per declared struct and can run implicitly on release).
+    if fns.methods_by_name.contains_key("drop"):
+        for d_idx in fns.methods_by_name["drop"]:
+            if not reachable.contains_key(d_idx):
+                reachable.insert(d_idx, true)
+                worklist.push(d_idx)
+
+    # 4. Iterative worklist DFS over call graph.
+    mut wi := 0
+    while wi < worklist.len():
+        cur := worklist[wi]
+        wi += 1
+        if not fns.module_of.contains_key(cur):
+            continue
+        mod_i := fns.module_of[cur]
+        cur_node := get_node(cur)
+        # Synthesized decode[T] specializations in ir_decode_emit call internal
+        # helpers in std.json / std.toml / std.yaml / std.config (and
+        # std.bytes.from_string_utf8) that are not spelled in the generic AST.
+        if cur_node.value.starts_with("decode") and not expanded_decode_mods.contains_key(mod_i):
+            mpath := get_resolved_module_path(roots[mod_i])
+            if is_decode_synth_module(mpath) or mod_i == 0:
+                expanded_decode_mods.insert(mod_i, true)
+                if free_fns_by_module.contains_key(mod_i):
+                    for hf in free_fns_by_module[mod_i]:
+                        if not reachable.contains_key(hf):
+                            reachable.insert(hf, true)
+                            worklist.push(hf)
+                if module_by_path.contains_key("std.bytes"):
+                    bmod := module_by_path["std.bytes"]
+                    bkey := "{bmod}\tfrom_string_utf8"
+                    if fns.free_fns.contains_key(bkey):
+                        bf := fns.free_fns[bkey]
+                        if not reachable.contains_key(bf):
+                            reachable.insert(bf, true)
+                            worklist.push(bf)
+        mut targets: List[Int] := []
+        collect_reachable_edges(cur, mod_i, fns, iface_decl_methods, iface_impls_by_type, reached_types, targets)
+        for t in targets:
+            if not reachable.contains_key(t):
+                reachable.insert(t, true)
+                worklist.push(t)
+
+    return reachable

@@ -349,14 +349,13 @@ impl ServerConn:
     # any payload is buffered. then the whole frame is sliced out in one piece
     # and the cursor advanced, and the codec's reader parses it.
     fn read_frame() -> frames.Frame!:
-        mut full := bytes.empty()
         locked self.read_mu:
             self.fill(9)!
             total := frames.frame_total(self.buf, self.pos, frames.DEFAULT_MAX_FRAME_SIZE)!
             self.fill(total)!
-            full = self.buf.slice(self.pos, self.pos + total)
+            frame := frames.read_frame_at(self.buf, self.pos, frames.DEFAULT_MAX_FRAME_SIZE)!
             self.pos = self.pos + total
-        return frames.read_frame(binary.reader(full), frames.DEFAULT_MAX_FRAME_SIZE)!
+            return frame
 
     # write raw bytes to the transport, or record them when offline. the tls path
     # uses write_all_bytes so a short tls write is retried until the whole frame

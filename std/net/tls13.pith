@@ -527,11 +527,27 @@ fn sequence_nonce(static_iv: Bytes, sequence: Int) -> Bytes!:
 # the outer header of a protected record. it doubles as the aead additional
 # data (rfc 8446 §5.2), so seal and open build it from the ciphertext length.
 fn record_header(content_type: Int, length: Int) -> Bytes!:
+    if content_type < 0 or content_type > 255:
+        fail "invalid tls record content type"
+    if length < 0 or length > 65535:
+        fail "invalid tls record length"
     out := bytes.buffer_with_capacity(5)
-    errdefer out.free()
-    write_u8(out, content_type)!
-    write_u16_be(out, TLS_LEGACY_VERSION)!
-    write_u16_be(out, length)!
+    # 5-byte big-endian TLS record header packed into one little-endian word write:
+    # [content_type, version_hi, version_lo, len_hi, len_lo]
+    w := bits.bor(
+        content_type,
+        bits.bor(
+            bits.shl(bits.band(bits.shr(TLS_LEGACY_VERSION, 8), 255), 8),
+            bits.bor(
+                bits.shl(bits.band(TLS_LEGACY_VERSION, 255), 16),
+                bits.bor(
+                    bits.shl(bits.band(bits.shr(length, 8), 255), 24),
+                    bits.shl(bits.band(length, 255), 32)
+                )
+            )
+        )
+    )
+    out.write_word(w, 5)
     return out.take_bytes()
 
 # TLSInnerPlaintext without padding: the content, then its real content type,

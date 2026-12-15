@@ -62,7 +62,7 @@ pub fn is_lower(c: String) -> Bool:
 # returns true if every character is whitespace. Empty strings count.
 pub fn is_whitespace(s: String) -> Bool:
     for i in 0..s.len():
-        if not is_space(s[i]):
+        if not is_space_byte(ord(s[i])):
             return false
     return true
 
@@ -90,22 +90,30 @@ fn starts_with_at(s: String, substr: String, start: Int) -> Bool:
     if start < 0 or start + substr.len() > s.len():
         return false
     for j in 0..substr.len():
-        if s[start + j] != substr[j]:
+        if ord(s[start + j]) != ord(substr[j]):
             return false
     return true
 
 fn index_of_from(s: String, substr: String, start: Int) -> Int:
-    if substr.len() == 0:
+    sub_len := substr.len()
+    if sub_len == 0:
         return start
     mut start := start
     if start < 0:
         start = 0
-    if start >= s.len():
+    s_len := s.len()
+    if start + sub_len > s_len:
         return -1
+    first := ord(substr[0])
+    limit := s_len - sub_len
     mut i := start
-    while i + substr.len() <= s.len():
-        if starts_with_at(s, substr, i):
-            return i
+    while i <= limit:
+        if ord(s[i]) == first:
+            mut j := 1
+            while j < sub_len and ord(s[i + j]) == ord(substr[j]):
+                j += 1
+            if j == sub_len:
+                return i
         i += 1
     return -1
 
@@ -117,7 +125,7 @@ fn index_of_from(s: String, substr: String, start: Int) -> Int:
 pub fn trim_left(s: String) -> String:
     mut start := 0
     while start < s.len():
-        if not is_space(s[start]):
+        if not is_space_byte(ord(s[start])):
             break
         start += 1
     return s.substring(start, s.len())
@@ -126,7 +134,7 @@ pub fn trim_left(s: String) -> String:
 pub fn trim_right(s: String) -> String:
     mut end := s.len()
     while end > 0:
-        if not is_space(s[end - 1]):
+        if not is_space_byte(ord(s[end - 1])):
             break
         end -= 1
     return s.substring(0, end)
@@ -213,7 +221,21 @@ pub fn swap_case(s: String) -> String:
 # case-insensitivity over ascii and nothing wider. it is the wrong test for
 # text a user typed, which does not fold at all here: use text.eq_fold.
 pub fn equals_ignore_case(a: String, b: String) -> Bool:
-    return a.to_lower() == b.to_lower()
+    n := a.len()
+    if n != b.len():
+        return false
+    for i in 0..n:
+        mut ca := ord(a[i])
+        mut cb := ord(b[i])
+        if ca == cb:
+            continue
+        if ca >= 65 and ca <= 90:
+            ca += 32
+        if cb >= 65 and cb <= 90:
+            cb += 32
+        if ca != cb:
+            return false
+    return true
 
 # ---------------------------------------------------------------
 # Splitting

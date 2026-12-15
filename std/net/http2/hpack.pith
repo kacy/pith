@@ -178,14 +178,14 @@ fn low_mask(n: Int) -> Int:
 fn write_integer(out: ByteBuffer, value: Int, prefix_bits: Int, high_bits: Int):
     limit := low_mask(prefix_bits)
     if value < limit:
-        out.write_byte(bits.bor(high_bits, value)) catch 0
+        out.write_word(bits.bor(high_bits, value), 1)
         return
-    out.write_byte(bits.bor(high_bits, limit)) catch 0
+    out.write_word(bits.bor(high_bits, limit), 1)
     mut rest := value - limit
     while rest >= 128:
-        out.write_byte(bits.bor(bits.band(rest, 127), 128)) catch 0
+        out.write_word(bits.bor(bits.band(rest, 127), 128), 1)
         rest = bits.shr(rest, 7)
-    out.write_byte(rest) catch 0
+    out.write_word(rest, 1)
 
 # read an integer whose first octet is `first` and prefix is `prefix_bits`.
 fn read_integer(reader: binary.Reader, prefix_bits: Int, first: Int) -> Int!:
@@ -214,10 +214,12 @@ fn write_string(out: ByteBuffer, text: String, use_huffman: Bool):
     if use_huffman and huffman.encoded_length(raw) < raw.len():
         encoded := huffman.encode(raw)
         write_integer(out, encoded.len(), 7, 128)
-        out.write(encoded) catch 0
+        if encoded.len() > 0:
+            out.write_range(encoded, 0, encoded.len())
         return
     write_integer(out, raw.len(), 7, 0)
-    out.write(raw) catch 0
+    if raw.len() > 0:
+        out.write_range(raw, 0, raw.len())
 
 # read a string literal, undoing Huffman coding when the H bit is set.
 fn read_string(reader: binary.Reader) -> String!:
@@ -414,6 +416,57 @@ fn read_name(table: DynamicTable, reader: binary.Reader, first: Int, prefix_bits
         return read_string(reader)!
     return table.get_field(index)!.name
 
+# direct-cursor integer decoder over `block` starting at `pos`, returning (value, next_pos).
+fn decode_int_at(block: Bytes, pos: Int, n: Int, prefix_bits: Int, first: Int) -> (Int, Int)!:
+    limit := low_mask(prefix_bits)
+    prefix := bits.band(first, limit)
+    if prefix < limit:
+        return (prefix, pos)
+    mut result := limit
+    mut shift := 0
+    mut p := pos
+    while true:
+        if p >= n:
+            fail "hpack truncated"
+        b := block[p]
+        p += 1
+        result = result + bits.shl(bits.band(b, 127), shift)
+        shift = shift + 7
+        if bits.band(b, 128) == 0:
+            return (result, p)
+        if shift > 35:
+            fail "hpack integer is too large"
+    return (result, p)
+
+# direct-cursor string decoder over `block` starting at `pos`, returning (text, next_pos).
+fn decode_str_at(block: Bytes, pos: Int, n: Int) -> (String, Int)!:
+    if pos >= n:
+        fail "hpack truncated"
+    first := block[pos]
+    is_huffman := bits.band(first, 128) != 0
+    int_res := decode_int_at(block, pos + 1, n, 7, first)!
+    length := int_res.0
+    p := int_res.1
+    if length < 0 or p + length > n:
+        fail "hpack truncated"
+    if is_huffman:
+        raw := block.slice(p, p + length)
+        decoded := decode_utf8(huffman.decode(raw)!)!
+        return (decoded, p + length)
+    if length == 0:
+        return ("", p)
+    text_res := bytes.substring_utf8(block, p, p + length)
+    if text_res.is_err:
+        fail "hpack string is not valid utf-8"
+    return (text_res.ok, p + length)
+
+fn decode_name_at(table: DynamicTable, block: Bytes, pos: Int, n: Int, first: Int, prefix_bits: Int) -> (String, Int)!:
+    idx_res := decode_int_at(block, pos, n, prefix_bits, first)!
+    if idx_res.0 > 0:
+        entry := table.get_field(idx_res.0)!
+        return (entry.name, idx_res.1)
+    return decode_str_at(block, idx_res.1, n)!
+
 impl Decoder:
     # decode a complete header block into its header list, updating the
     # dynamic table as indexed and size-update instructions are processed. the
@@ -430,20 +483,24 @@ impl Decoder:
     # processed before an abort, but a caller that hits the bound tears the
     # connection down, so table state past that point does not matter.
     pub fn decode_bounded(block: Bytes, max_bytes: Int, max_fields: Int) -> List[HeaderField]!:
-        reader := binary.reader(block)
+        n := block.len()
+        mut pos := 0
         mut out: List[HeaderField] := []
         mut decoded_bytes := 0
         mut seen_header_field := false
         mut size_updates := 0
-        while binary.remaining(reader) > 0:
-            first := read_u8(reader)!
+        while pos < n:
+            first := block[pos]
+            pos += 1
             # the leading bits of the first octet select the representation
             # (RFC 7541 §6): 1xxxxxxx indexed field, 01xxxxxx literal with
             # incremental indexing, 001xxxxx table size update, and 0000xxxx /
             # 0001xxxx literal without indexing or never indexed.
             if bits.band(first, 128) != 0:
                 seen_header_field = true
-                index := read_integer(reader, 7, first)!
+                idx_res := decode_int_at(block, pos, n, 7, first)!
+                index := idx_res.0
+                pos = idx_res.1
                 if index == 0:
                     fail "hpack indexed field with index 0"
                 indexed := self.table.get_field(index)!
@@ -451,11 +508,12 @@ impl Decoder:
                 decoded_bytes = decoded_bytes + indexed.name.len() + indexed.value.len()
             elif bits.band(first, 64) != 0:
                 seen_header_field = true
-                name := read_name(self.table, reader, first, 6)!
-                value := read_string(reader)!
-                out.push(HeaderField(name, value))
-                self.table.add(name, value)
-                decoded_bytes = decoded_bytes + name.len() + value.len()
+                name_res := decode_name_at(self.table, block, pos, n, first, 6)!
+                val_res := decode_str_at(block, name_res.1, n)!
+                pos = val_res.1
+                out.push(HeaderField(name_res.0, val_res.0))
+                self.table.add(name_res.0, val_res.0)
+                decoded_bytes = decoded_bytes + name_res.0.len() + val_res.0.len()
             elif bits.band(first, 32) != 0:
                 # RFC 7541 §4.2: dynamic table size updates MUST occur at the
                 # beginning of a header block, and at most two are needed
@@ -465,7 +523,9 @@ impl Decoder:
                 size_updates += 1
                 if size_updates > 2:
                     fail "hpack: too many dynamic table size updates"
-                new_size := read_integer(reader, 5, first)!
+                sz_res := decode_int_at(block, pos, n, 5, first)!
+                new_size := sz_res.0
+                pos = sz_res.1
                 # a peer must not grow our decoder table past the size we
                 # advertised; an unbounded update would let indexable headers
                 # accumulate without eviction (RFC 7541 §6.3).
@@ -474,10 +534,11 @@ impl Decoder:
                 self.table.set_max_size(new_size)
             else:
                 seen_header_field = true
-                name := read_name(self.table, reader, first, 4)!
-                value := read_string(reader)!
-                out.push(HeaderField(name, value))
-                decoded_bytes = decoded_bytes + name.len() + value.len()
+                name_res := decode_name_at(self.table, block, pos, n, first, 4)!
+                val_res := decode_str_at(block, name_res.1, n)!
+                pos = val_res.1
+                out.push(HeaderField(name_res.0, val_res.0))
+                decoded_bytes = decoded_bytes + name_res.0.len() + val_res.0.len()
             # bound the decoded output as it grows, so a bomb is refused mid-decode.
             if out.len() > max_fields or decoded_bytes > max_bytes:
                 fail "hpack: decoded header list exceeds the budget"

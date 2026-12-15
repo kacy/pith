@@ -238,12 +238,39 @@ fn strip_padding(payload: Bytes, pad_length: Int, already_read: Int) -> Bytes!:
 
 # write a raw frame (9-byte header + payload) directly into an existing buffer.
 pub fn write_frame_into(out: bytes.ByteBuffer, frame_type: Int, flags: Int, stream_id: Int, payload: Bytes) -> Int!:
-    checked_write(binary.write_u24_be(out, payload.len()))!
-    checked_write(binary.write_u8(out, frame_type))!
-    checked_write(binary.write_u8(out, flags))!
-    checked_write(binary.write_u32_be(out, bits.band(stream_id, STREAM_ID_MASK)))!
-    out.write(payload)!
-    return 9 + payload.len()
+    length := payload.len()
+    if length > 16777215:
+        fail "http2: frame payload exceeds 24-bit length limit"
+    sid := bits.band(stream_id, STREAM_ID_MASK)
+    # 9-byte big-endian HTTP/2 frame header packed into an 8-byte word + 1 trailing byte:
+    # [len2, len1, len0, type, flags, sid3, sid2, sid1] + [sid0]
+    w0 := bits.bor(
+        bits.band(bits.shr(length, 16), 255),
+        bits.bor(
+            bits.shl(bits.band(bits.shr(length, 8), 255), 8),
+            bits.bor(
+                bits.shl(bits.band(length, 255), 16),
+                bits.bor(
+                    bits.shl(bits.band(frame_type, 255), 24),
+                    bits.bor(
+                        bits.shl(bits.band(flags, 255), 32),
+                        bits.bor(
+                            bits.shl(bits.band(bits.shr(sid, 24), 255), 40),
+                            bits.bor(
+                                bits.shl(bits.band(bits.shr(sid, 16), 255), 48),
+                                bits.shl(bits.band(bits.shr(sid, 8), 255), 56)
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    out.write_word(w0, 8)
+    out.write_word(bits.band(sid, 255), 1)
+    if length > 0:
+        out.write_range(payload, 0, length)
+    return 9 + length
 
 # serialize a frame (9-byte header + payload) to bytes.
 pub fn frame_bytes(frame: Frame) -> Bytes!:
@@ -261,10 +288,35 @@ pub FRAME_TOO_LARGE := "http2: frame length exceeds max frame size"
 # over `max_frame_size`, so a reader can reject the frame from its header
 # instead of buffering up to 16 MB that read_frame would refuse anyway.
 pub fn frame_total(buf: Bytes, pos: Int, max_frame_size: Int) -> Int!:
-    length := checked_read(binary.read_u24_be_at(buf, pos))!
+    if pos < 0 or pos + 9 > buf.len():
+        fail "http2: truncated frame header"
+    length := bits.bor(bits.shl(buf[pos], 16), bits.bor(bits.shl(buf[pos + 1], 8), buf[pos + 2]))
     if length > max_frame_size:
         fail FRAME_TOO_LARGE
     return 9 + length
+
+# read one frame directly from `buf` at offset `pos`, slicing the payload once
+# instead of copying header + payload into a temporary buffer and binary.Reader.
+pub fn read_frame_at(buf: Bytes, pos: Int, max_frame_size: Int) -> Frame!:
+    if pos < 0 or pos + 9 > buf.len():
+        fail "http2: truncated frame header"
+    length := bits.bor(bits.shl(buf[pos], 16), bits.bor(bits.shl(buf[pos + 1], 8), buf[pos + 2]))
+    if length > max_frame_size:
+        fail FRAME_TOO_LARGE
+    if pos + 9 + length > buf.len():
+        fail "http2: truncated frame payload"
+    frame_type := buf[pos + 3]
+    flags := buf[pos + 4]
+    raw_stream := bits.bor(
+        bits.shl(buf[pos + 5], 24),
+        bits.bor(
+            bits.shl(buf[pos + 6], 16),
+            bits.bor(bits.shl(buf[pos + 7], 8), buf[pos + 8])
+        )
+    )
+    stream_id := bits.band(raw_stream, STREAM_ID_MASK)
+    payload := if length == 0: bytes.empty() else: buf.slice(pos + 9, pos + 9 + length)
+    return Frame(FrameHeader(length, frame_type, flags, stream_id), payload)
 
 # read one frame from a binary reader, rejecting payloads larger than
 # `max_frame_size`. the reserved high bit of the stream id is masked off.
@@ -311,17 +363,23 @@ pub fn headers_frame(stream_id: Int, block_fragment: Bytes, end_stream: Bool, en
 
 # decode a HEADERS frame, unpacking any padding and priority section.
 pub fn parse_headers(frame: Frame) -> HeadersFrame!:
+    flags := frame.header.flags
+    end_stream := flag_set(flags, FLAG_END_STREAM)
+    end_headers := flag_set(flags, FLAG_END_HEADERS)
+    # fast path: unpadded, non-priority HEADERS (the common case for HTTP/2 and gRPC).
+    if bits.band(flags, bits.bor(FLAG_PADDED, FLAG_PRIORITY)) == 0:
+        return HeadersFrame(frame.header.stream_id, frame.payload, end_stream, end_headers, false, false, 0, 0)
     reader := binary.reader(frame.payload)
     mut consumed := 0
     mut pad_length := 0
-    if flag_set(frame.header.flags, FLAG_PADDED):
+    if flag_set(flags, FLAG_PADDED):
         pad_length = checked_read(binary.read_u8(reader))!
         consumed += 1
     mut has_priority := false
     mut exclusive := false
     mut dependency := 0
     mut weight := 0
-    if flag_set(frame.header.flags, FLAG_PRIORITY):
+    if flag_set(flags, FLAG_PRIORITY):
         has_priority = true
         raw := checked_read(binary.read_u32_be(reader))!
         exclusive = bits.band(raw, HIGH_BIT) != 0
@@ -329,8 +387,6 @@ pub fn parse_headers(frame: Frame) -> HeadersFrame!:
         weight = checked_read(binary.read_u8(reader))!
         consumed = consumed + 5
     fragment := strip_padding(frame.payload, pad_length, consumed)!
-    end_stream := flag_set(frame.header.flags, FLAG_END_STREAM)
-    end_headers := flag_set(frame.header.flags, FLAG_END_HEADERS)
     return HeadersFrame(frame.header.stream_id, fragment, end_stream, end_headers, has_priority, exclusive, dependency, weight)
 
 # --- PRIORITY ---

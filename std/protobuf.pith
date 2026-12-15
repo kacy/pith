@@ -178,37 +178,47 @@ impl Writer:
             self.buf.write_range(data, 0, n)
         return true
 
-    # infallible fast-path field writers (zero Result allocation per field).
+    # write a base-128 varint directly without Result boxing.
     pub fn put_varint(value: Int):
         buf_write_varint(self.buf, value)
 
+    # write a field key `(field << 3) | wire` without Result boxing.
     pub fn put_tag(field: Int, wire: Int):
         buf_write_varint(self.buf, bit_or(bit_shl(field, 3), wire))
 
+    # write an int32 varint field without Result boxing.
     pub fn put_int32(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
 
+    # write an int64 varint field without Result boxing.
     pub fn put_int64(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
 
+    # write a uint32 varint field without Result boxing.
     pub fn put_uint32(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
 
+    # write a uint64 varint field without Result boxing.
     pub fn put_uint64(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
 
+    # write an enum varint field without Result boxing.
     pub fn put_enum(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
 
+    # write a bool varint field without Result boxing.
     pub fn put_bool(field: Int, value: Bool):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, if value: 1 else: 0)
 
+    # write a zigzag sint32 field without Result boxing.
     pub fn put_sint32(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
 
+    # write a zigzag sint64 field without Result boxing.
     pub fn put_sint64(field: Int, value: Int):
         buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
 
+    # write a little-endian 32-bit fixed field without Result boxing.
     pub fn put_fixed32_field(field: Int, value: Int):
         if field > 0 and field <= 15:
             tag := bit_or(bit_shl(field, 3), WIRE_I32)
@@ -217,6 +227,7 @@ impl Writer:
         buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I32))
         self.buf.write_word(value, 4)
 
+    # write a little-endian 64-bit fixed field without Result boxing.
     pub fn put_fixed64_field(field: Int, value: Int):
         if field > 0 and field <= 15:
             self.buf.write_word(bit_or(bit_shl(field, 3), WIRE_I64), 1)
@@ -224,30 +235,36 @@ impl Writer:
             buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I64))
         self.buf.write_word(value, 8)
 
+    # write an IEEE-754 double field without Result boxing.
     pub fn put_double(field: Int, value: Float):
         self.put_fixed64_field(field, float_to_bits(value))
 
+    # write an IEEE-754 float field without Result boxing.
     pub fn put_float(field: Int, value: Float):
         self.put_fixed32_field(field, float32_bits(value))
 
+    # write a length-delimited UTF-8 string field without Result boxing.
     pub fn put_string(field: Int, text: String):
         tlen := text.len()
         buf_write_tag_and_varint(self.buf, field, WIRE_LEN, tlen)
         if tlen > 0:
             _w := self.buf.write_string_utf8(text)
 
+    # write a length-delimited bytes field without Result boxing.
     pub fn put_bytes_field(field: Int, data: Bytes):
         n := data.len()
         buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n)
         if n > 0:
             self.buf.write_range(data, 0, n)
 
+    # write a length-delimited embedded message field without Result boxing.
     pub fn put_message(field: Int, message: Bytes):
         n := message.len()
         buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n)
         if n > 0:
             self.buf.write_range(message, 0, n)
 
+    # write a packed repeated varint field without Result boxing.
     pub fn put_packed_varints(field: Int, values: List[Int]):
         n := values.len()
         mut total_len := 0
@@ -523,18 +540,23 @@ impl Reader:
             return -1
         return key
 
+    # sticky-error int64 varint reader.
     pub fn next_int64() -> Int:
         return self.next_varint()
 
+    # sticky-error int32 varint reader.
     pub fn next_int32() -> Int:
         return self.next_varint()
 
+    # sticky-error zigzag sint64 reader.
     pub fn next_sint64() -> Int:
         return zigzag_decode(self.next_varint())
 
+    # sticky-error bool varint reader.
     pub fn next_bool() -> Bool:
         return self.next_varint() != 0
 
+    # sticky-error little-endian fixed32 reader.
     pub fn next_fixed32() -> Int:
         pos := self.pos
         if 4 > self.bound() - pos:
@@ -544,6 +566,7 @@ impl Reader:
         self.pos = pos + 4
         return v
 
+    # sticky-error little-endian fixed64 reader.
     pub fn next_fixed64() -> Int:
         pos := self.pos
         if 8 > self.bound() - pos:
@@ -553,12 +576,15 @@ impl Reader:
         self.pos = pos + 8
         return v
 
+    # sticky-error IEEE-754 double reader.
     pub fn next_double() -> Float:
         return float_from_bits(self.next_fixed64())
 
+    # sticky-error IEEE-754 float reader.
     pub fn next_float() -> Float:
         return float32_from_bits(self.next_fixed32())
 
+    # sticky-error length-delimited UTF-8 string reader.
     pub fn next_string() -> String:
         length := self.next_varint()
         if self.err.len() > 0:
@@ -580,6 +606,7 @@ impl Reader:
             return ""
         return decoded.ok
 
+    # sticky-error length-delimited bytes reader.
     pub fn next_bytes() -> Bytes:
         length := self.next_varint()
         if self.err.len() > 0:
@@ -595,6 +622,7 @@ impl Reader:
         self.pos = pos + length
         return out
 
+    # sticky-error packed repeated varint reader.
     pub fn next_packed_varints() -> List[Int]:
         length := self.next_varint()
         if self.err.len() > 0:
@@ -649,6 +677,7 @@ impl Reader:
         self.pos = end
         return out
 
+    # sticky-error skip over an unknown field of the given wire type.
     pub fn next_skip(wire: Int):
         if wire == WIRE_VARINT:
             _v := self.next_varint()

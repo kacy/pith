@@ -94,6 +94,7 @@ struct BufferedBytesReaderState:
     mut cursor: Int
     mut closed: Bool
     mut pooled: Bool
+    mut gen: Int
 
 # a buffered bytes writer's state: its target, how much it holds before it
 # flushes, and what it holds.
@@ -568,24 +569,42 @@ pub fn string_buffer() -> StringBuffer:
 pub fn bytes_reader(data: Bytes) -> BytesCursor:
     return BytesCursor(allocate_bytes_reader_handle(data))
 
+BBR_SLOT_MASK := 16777215
+
+fn bbr_pack_handle(idx: Int, gen: Int) -> Int:
+    return bit_or(bit_shl(gen, 24), idx + 1)
+
 fn bbr_state(reader: BufferedBytesReader) -> BufferedBytesReaderState?:
-    idx := reader.handle - 1
+    raw := reader.handle
+    idx := bit_and(raw, BBR_SLOT_MASK) - 1
     if idx < 0 or idx >= buffered_bytes_readers.len():
         return none
-    return buffered_bytes_readers[idx]
+    if let state = buffered_bytes_readers[idx]:
+        if state.gen == bit_shr(raw, 24):
+            return state
+    return none
 
-fn bbr_alloc(state: BufferedBytesReaderState) -> Int:
+fn bbr_alloc(source: BytesReader, chunk_size: Int, pooled: Bool) -> Int:
     if let idx = buffered_bytes_reader_free.pop():
-        buffered_bytes_readers[idx] = state
-        return idx + 1
+        if let existing = buffered_bytes_readers[idx]:
+            existing.source = source
+            existing.chunk_size = chunk_size
+            existing.cache = bytes.empty()
+            existing.cursor = 0
+            existing.closed = false
+            existing.pooled = pooled
+            existing.gen += 1
+            return bbr_pack_handle(idx, existing.gen)
+        buffered_bytes_readers[idx] = BufferedBytesReaderState(source, chunk_size, bytes.empty(), 0, false, pooled, 1)
+        return bbr_pack_handle(idx, 1)
     idx := buffered_bytes_readers.len()
-    buffered_bytes_readers.push(state)
-    return idx + 1
+    buffered_bytes_readers.push(BufferedBytesReaderState(source, chunk_size, bytes.empty(), 0, false, pooled, 1))
+    return bbr_pack_handle(idx, 1)
 
 # a buffered reader over any bytes source. it reads `chunk_size` bytes at a
 # time, or the default chunk size when that is 0 or less.
 pub fn buffered_bytes_reader(source: BytesReader, chunk_size: Int) -> BufferedBytesReader:
-    handle := bbr_alloc(BufferedBytesReaderState(source, normalized_chunk_size(chunk_size), bytes.empty(), 0, false, false))
+    handle := bbr_alloc(source, normalized_chunk_size(chunk_size), false)
     return BufferedBytesReader(handle)
 
 # return an empty, closed buffered bytes reader placeholder.
@@ -599,7 +618,7 @@ pub fn acquire_tcp_bytes_reader(stream: TcpStream, chunk_size: Int) -> BufferedB
     size := normalized_chunk_size(chunk_size)
     if not pooled_tcp_reader_in_use:
         if pooled_tcp_reader_handle > 0:
-            idx := pooled_tcp_reader_handle - 1
+            idx := bit_and(pooled_tcp_reader_handle, BBR_SLOT_MASK) - 1
             if idx >= 0 and idx < buffered_bytes_readers.len():
                 if let existing = buffered_bytes_readers[idx]:
                     existing.source = stream
@@ -608,9 +627,11 @@ pub fn acquire_tcp_bytes_reader(stream: TcpStream, chunk_size: Int) -> BufferedB
                     existing.cursor = 0
                     existing.closed = false
                     existing.pooled = true
+                    existing.gen += 1
+                    pooled_tcp_reader_handle = bbr_pack_handle(idx, existing.gen)
                     pooled_tcp_reader_in_use = true
                     return BufferedBytesReader(pooled_tcp_reader_handle)
-        handle := bbr_alloc(BufferedBytesReaderState(stream, size, bytes.empty(), 0, false, true))
+        handle := bbr_alloc(stream, size, true)
         pooled_tcp_reader_handle = handle
         pooled_tcp_reader_in_use = true
         return BufferedBytesReader(handle)
@@ -619,11 +640,12 @@ pub fn acquire_tcp_bytes_reader(stream: TcpStream, chunk_size: Int) -> BufferedB
 # return a reader from `acquire_tcp_bytes_reader` to this task's reusable slot,
 # or clear it normally if it was a spill reader.
 pub fn release_tcp_bytes_reader(reader: BufferedBytesReader):
-    idx := reader.handle - 1
+    raw := reader.handle
+    idx := bit_and(raw, BBR_SLOT_MASK) - 1
     if idx < 0 or idx >= buffered_bytes_readers.len():
         return
     if let state = buffered_bytes_readers[idx]:
-        if state.closed:
+        if state.gen != bit_shr(raw, 24) or state.closed:
             return
         state.source = TcpStream(0)
         state.cache = bytes.empty()
@@ -632,7 +654,6 @@ pub fn release_tcp_bytes_reader(reader: BufferedBytesReader):
         if state.pooled:
             pooled_tcp_reader_in_use = false
         else:
-            buffered_bytes_readers[idx] = none
             buffered_bytes_reader_free.push(idx)
 
 # a buffered writer over any bytes target. it flushes once it holds

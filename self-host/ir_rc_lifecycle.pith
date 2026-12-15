@@ -9,7 +9,7 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
@@ -1278,7 +1278,7 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     parts := ir_collect_bind_parts(bind)
     name := parts.name
     local_kind := ir_rc_local_kind(name)
-    is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "map" or local_kind == "set"
+    is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "map" or local_kind == "set" or local_kind == "struct"
     if parts.val_idx < 0 or not is_field_borrow_kind:
         return false
     val := get_node(parts.val_idx)
@@ -1295,16 +1295,19 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
         # safe to borrow across the rest of the block (including loops) as long as
         # the receiver local is not reassigned and no field assignment occurs.
         base := get_node(val.children[0])
-        if base.kind != "ident" or ir_ident_names_module(val.children[0]) or ir_name_is_weak_read(base.value):
+        if base.kind == "self":
+            src = "self"
+        elif base.kind == "ident" and not ir_ident_names_module(val.children[0]) and not ir_name_is_weak_read(base.value):
+            src = base.value
+        else:
             return false
-        src = base.value
         if ir_loop_var_slot(src).len() > 0:
             return false
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
             return false
         loops_ok = true
     else:
-        if local_kind != "string" and local_kind != "bytes":
+        if local_kind != "string" and local_kind != "bytes" and local_kind != "struct":
             return false
         if val.kind != "index" or val.children.len() < 2 or ir_expr_is_fresh_string_index(parts.val_idx):
             return false
@@ -1339,9 +1342,13 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
     elif kind == "call":
         callee := get_node(node.children[0])
-        if callee.kind != "ident" or ir_is_declared_callable(ir_ident_callee(callee.value).name):
+        if callee.kind != "ident":
             return false
-        if not ["print", "ord", "chr"].contains(callee.value):
+        resolved := ir_ident_callee(callee.value).name
+        if ir_is_declared_callable(resolved):
+            if not ir_is_storage_keeper(resolved):
+                return false
+        elif not ["print", "ord", "chr", "bit_and", "bit_or", "bit_xor", "bit_not", "bit_shl", "bit_shr"].contains(callee.value):
             return false
         if ir_node_type_may_drop(idx):
             return false
@@ -1368,7 +1375,7 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and ir_node_type_may_drop(parts.val_idx):
             return false
-    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
+    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "struct_init", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
         if not loops_ok or not ["while", "while_stmt", "break", "continue"].contains(kind):
             return false
     for child in node.children:
@@ -1500,6 +1507,91 @@ pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
     ir_task_owner_locals = []
     ir_builder_clear_emitted_stores()
 
+fn ir_collect_pat_variant_borrow_info(idx: Int, in_safe_match: Bool, safe_cands: List[String], unsafe_binds: Set[String], lambda_mentions: Set[String], in_lambda: Bool):
+    n := get_node(idx)
+    k := n.kind
+    if in_lambda:
+        if k == "ident":
+            lambda_mentions.add(n.value)
+        for ch in n.children:
+            ir_collect_pat_variant_borrow_info(ch, false, safe_cands, unsafe_binds, lambda_mentions, true)
+        return
+    if k == "lambda":
+        for ch in n.children:
+            ir_collect_pat_variant_borrow_info(ch, false, safe_cands, unsafe_binds, lambda_mentions, true)
+        return
+    if ir_is_binding_kind(k):
+        parts := ir_collect_bind_parts(n)
+        if parts.name.len() > 0:
+            unsafe_binds.add(parts.name)
+    elif k == "if_let" or k == "while_let":
+        if n.children.len() > 0 and node_kind(n.children[0]) == "pat_binding":
+            unsafe_binds.add(node_value(n.children[0]))
+    elif k == "for" or k == "for_stmt":
+        if n.value.len() > 0:
+            unsafe_binds.add(n.value)
+    elif k == "match_expr" and n.children.len() > 1:
+        subj := get_node(n.children[0])
+        mut subj_safe := false
+        if subj.kind == "ident" or subj.kind == "self":
+            sname := if subj.kind == "self": "self" else: subj.value
+            if ir_var_regs.contains_key(sname) and ir_rc_local_kind(sname).len() == 0:
+                stid := c_get_expr_type(n.children[0])
+                if stid >= 0:
+                    sinfo := get_type_info(stid)
+                    if sinfo.kind == "enum" and ir_boxed_enums.contains_key(sinfo.name):
+                        subj_safe = true
+        ir_collect_pat_variant_borrow_info(n.children[0], false, safe_cands, unsafe_binds, lambda_mentions, false)
+        mut ai := 1
+        while ai < n.children.len():
+            arm := get_node(n.children[ai])
+            if arm.children.len() > 0:
+                ir_collect_pat_variant_borrow_info(arm.children[0], subj_safe, safe_cands, unsafe_binds, lambda_mentions, false)
+            mut bi := 1
+            while bi < arm.children.len():
+                ir_collect_pat_variant_borrow_info(arm.children[bi], false, safe_cands, unsafe_binds, lambda_mentions, false)
+                bi += 1
+            ai += 1
+        return
+    elif k == "pat_variant" and n.children.len() > 0:
+        for sub_idx in n.children:
+            sub := get_node(sub_idx)
+            if sub.kind == "pat_binding":
+                if in_safe_match:
+                    if not safe_cands.contains(sub.value):
+                        safe_cands.push(sub.value)
+                else:
+                    unsafe_binds.add(sub.value)
+            else:
+                ir_collect_pat_variant_borrow_info(sub_idx, false, safe_cands, unsafe_binds, lambda_mentions, false)
+        return
+    elif k == "pat_binding":
+        unsafe_binds.add(n.value)
+    for ch in n.children:
+        ir_collect_pat_variant_borrow_info(ch, false, safe_cands, unsafe_binds, lambda_mentions, false)
+
+# pat_variant payload bindings whose match subject is an unmodified borrowed
+# boxed-enum parameter can be treated as uncounted views: boxed enums are
+# immutable once constructed and the caller holds a live strong ref across the
+# entire function, even across recursive calls.
+fn ir_borrowed_pat_variant_binds(body_idx: Int, stats: IrBodyNameStats) -> List[String]:
+    if body_idx < 0:
+        return []
+    mut cands: List[String] := []
+    mut unsafe_binds: Set[String] := {}
+    mut lambda_mentions: Set[String] := {}
+    ir_collect_pat_variant_borrow_info(body_idx, false, cands, unsafe_binds, lambda_mentions, false)
+    mut out: List[String] := []
+    for name in cands:
+        if ir_rc_local_kind(name).len() == 0:
+            continue
+        if stats.assigned.contains_key(name):
+            continue
+        if unsafe_binds.contains(name) or lambda_mentions.contains(name):
+            continue
+        out.push(name)
+    return out
+
 # the owned-local prologue: collect the body's rc locals, zero-store each one
 # and retain reassigned params (params are locals under the same rule, so the
 # exit cleanup releasing them stays balanced with the caller's count).
@@ -1517,14 +1609,17 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
     mut has_borrowable_local := false
     mut has_closure_local := false
     for lk in ir_rc_local_kinds:
-        if lk == "string" or lk == "bytes" or lk == "list" or lk == "map" or lk == "set":
+        if lk == "string" or lk == "bytes" or lk == "list" or lk == "map" or lk == "set" or lk == "struct":
             has_borrowable_local = true
         elif lk == "closure":
             has_closure_local = true
+    ir_borrowed_pat_binds = []
     if has_borrowable_local or has_closure_local:
         body_name_stats := ir_collect_body_name_stats(body_idx)
         if has_borrowable_local:
             ir_untrack_rc_locals(ir_borrowed_element_binds(body_idx, body_name_stats))
+            ir_borrowed_pat_binds = ir_borrowed_pat_variant_binds(body_idx, body_name_stats)
+            ir_untrack_rc_locals(ir_borrowed_pat_binds)
         if has_closure_local:
             ir_stack_closure_names = ir_stack_closure_binds(body_idx, body_name_stats)
             ir_untrack_rc_locals(ir_stack_closure_names)

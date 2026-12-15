@@ -133,21 +133,15 @@ fn generate_docs(num_docs: Int, vocab: List[String], vocab_cap: List[String]) ->
         doc_id = doc_id + 1
     return docs
 
-fn add_token(token: String, doc_id: Int, vocab_id: Map[String, Int], term_docs: List[List[Int]], term_tfs: List[List[Int]]):
-    if let tid = vocab_id.get(token):
-        dlist := term_docs[tid]
-        tlist := term_tfs[tid]
-        last := dlist.len() - 1
-        if last >= 0 and dlist[last] == doc_id:
-            tlist[last] = tlist[last] + 1
-        else:
-            dlist.push(doc_id)
-            tlist.push(1)
+fn record_posting(tid: Int, doc_id: Int, term_docs: List[List[Int]], term_tfs: List[List[Int]]):
+    dlist := term_docs[tid]
+    tlist := term_tfs[tid]
+    last := dlist.len() - 1
+    if last >= 0 and dlist[last] == doc_id:
+        tlist[last] = tlist[last] + 1
     else:
-        tid := term_docs.len()
-        vocab_id.insert(token, tid)
-        term_docs.push([doc_id])
-        term_tfs.push([1])
+        dlist.push(doc_id)
+        tlist.push(1)
 
 fn build_index(docs: List[String], vocab: List[String]) -> SearchIndex!:
     mut vocab_id: Map[String, Int] := {}
@@ -186,18 +180,30 @@ fn build_index(docs: List[String], vocab: List[String]) -> SearchIndex!:
                     if tlen >= 2:
                         dlen = dlen + 1
                         if not has_upper:
-                            add_token(doc.substring(tok_start, i), doc_id, vocab_id, term_docs, term_tfs)
+                            if let tid = vocab_id.get(doc.substring(tok_start, i)):
+                                record_posting(tid, doc_id, term_docs, term_tfs)
+                            else:
+                                tid := term_docs.len()
+                                vocab_id.insert(doc.substring(tok_start, i), tid)
+                                term_docs.push([doc_id])
+                                term_tfs.push([1])
                         else:
                             tok_buf.clear()
                             mut k := tok_start
                             while k < i:
                                 c := ord(doc[k])
                                 if c >= 65 and c <= 90:
-                                    tok_buf.write_byte(c + 32)!
+                                    tok_buf.write_word(c + 32, 1)
                                 else:
-                                    tok_buf.write_byte(c)!
+                                    tok_buf.write_word(c, 1)
                                 k = k + 1
-                            add_token(tok_buf.string(), doc_id, vocab_id, term_docs, term_tfs)
+                            if let tid = vocab_id.get(tok_buf.string()):
+                                record_posting(tid, doc_id, term_docs, term_tfs)
+                            else:
+                                tid := term_docs.len()
+                                vocab_id.insert(tok_buf.string(), tid)
+                                term_docs.push([doc_id])
+                                term_tfs.push([1])
                     in_tok = false
                     has_upper = false
             i = i + 1
@@ -206,18 +212,30 @@ fn build_index(docs: List[String], vocab: List[String]) -> SearchIndex!:
             if tlen >= 2:
                 dlen = dlen + 1
                 if not has_upper:
-                    add_token(doc.substring(tok_start, n), doc_id, vocab_id, term_docs, term_tfs)
+                    if let tid = vocab_id.get(doc.substring(tok_start, n)):
+                        record_posting(tid, doc_id, term_docs, term_tfs)
+                    else:
+                        tid := term_docs.len()
+                        vocab_id.insert(doc.substring(tok_start, n), tid)
+                        term_docs.push([doc_id])
+                        term_tfs.push([1])
                 else:
                     tok_buf.clear()
                     mut k := tok_start
                     while k < n:
                         c := ord(doc[k])
                         if c >= 65 and c <= 90:
-                            tok_buf.write_byte(c + 32)!
+                            tok_buf.write_word(c + 32, 1)
                         else:
-                            tok_buf.write_byte(c)!
+                            tok_buf.write_word(c, 1)
                         k = k + 1
-                    add_token(tok_buf.string(), doc_id, vocab_id, term_docs, term_tfs)
+                    if let tid = vocab_id.get(tok_buf.string()):
+                        record_posting(tid, doc_id, term_docs, term_tfs)
+                    else:
+                        tid := term_docs.len()
+                        vocab_id.insert(tok_buf.string(), tid)
+                        term_docs.push([doc_id])
+                        term_tfs.push([1])
         doc_len.push(dlen)
         total_tokens = total_tokens + dlen
         doc_id = doc_id + 1
@@ -413,7 +431,8 @@ fn run_query_range(idx: SearchIndex, q_start: Int, q_end: Int) -> WorkerResult:
                                 tf0 := p_tfs[i0].to_float()
                                 tf1 := p_tfs[i1].to_float()
                                 sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
-                                hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                                if hlen < 10 or sc >= heap_scores[0]:
+                                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
                                 i0 = i0 + 1
                                 i1 = i1 + 1
                             elif d0 < d1:
@@ -469,7 +488,8 @@ fn run_query_range(idx: SearchIndex, q_start: Int, q_end: Int) -> WorkerResult:
                                     tf1 := p_tfs[i1].to_float()
                                     tf2 := p_tfs[i2].to_float()
                                     sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn) + idf2 * (tf2 * k1_plus_1) / (tf2 + dn)
-                                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                                    if hlen < 10 or sc >= heap_scores[0]:
+                                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
                                     i0 = i0 + 1
                                     i1 = i1 + 1
                                     i2 = i2 + 1
@@ -493,78 +513,83 @@ fn run_query_range(idx: SearchIndex, q_start: Int, q_end: Int) -> WorkerResult:
             mut term0 := vocab[w0]
             if qid % 20 == 19:
                 term0 = "zxqmissing"
-            has0 := vocab_id.contains_key(term0)
-            has1 := vocab_id.contains_key(vocab[w1])
-            if has0 and has1:
-                t0 := vocab_id.get(term0).unwrap_or(0)
-                t1 := vocab_id.get(vocab[w1]).unwrap_or(0)
-                mut i0 := p_off[t0]
-                e0 := p_off[t0 + 1]
-                idf0 := t_idf[t0]
-                mut i1 := p_off[t1]
-                e1 := p_off[t1 + 1]
-                idf1 := t_idf[t1]
-                while i0 < e0 and i1 < e1:
-                    d0 := p_docs[i0]
-                    d1 := p_docs[i1]
-                    if d0 == d1:
-                        dn := d_norm[d0]
-                        tf0 := p_tfs[i0].to_float()
-                        tf1 := p_tfs[i1].to_float()
-                        sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
-                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
-                        i0 = i0 + 1
-                        i1 = i1 + 1
-                    elif d0 < d1:
+            t0_opt := vocab_id.get(term0)
+            t1_opt := vocab_id.get(vocab[w1])
+            if let t0 = t0_opt:
+                if let t1 = t1_opt:
+                    mut i0 := p_off[t0]
+                    e0 := p_off[t0 + 1]
+                    idf0 := t_idf[t0]
+                    mut i1 := p_off[t1]
+                    e1 := p_off[t1 + 1]
+                    idf1 := t_idf[t1]
+                    while i0 < e0 and i1 < e1:
+                        d0 := p_docs[i0]
+                        d1 := p_docs[i1]
+                        if d0 == d1:
+                            dn := d_norm[d0]
+                            tf0 := p_tfs[i0].to_float()
+                            tf1 := p_tfs[i1].to_float()
+                            sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn) + idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                            if hlen < 10 or sc >= heap_scores[0]:
+                                hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                            i0 = i0 + 1
+                            i1 = i1 + 1
+                        elif d0 < d1:
+                            dn := d_norm[d0]
+                            tf0 := p_tfs[i0].to_float()
+                            sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
+                            if hlen < 10 or sc >= heap_scores[0]:
+                                hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                            i0 = i0 + 1
+                        else:
+                            dn := d_norm[d1]
+                            tf1 := p_tfs[i1].to_float()
+                            sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                            if hlen < 10 or sc >= heap_scores[0]:
+                                hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                            i1 = i1 + 1
+                    while i0 < e0:
+                        d0 := p_docs[i0]
                         dn := d_norm[d0]
                         tf0 := p_tfs[i0].to_float()
                         sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
-                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                        if hlen < 10 or sc >= heap_scores[0]:
+                            hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
                         i0 = i0 + 1
-                    else:
+                    while i1 < e1:
+                        d1 := p_docs[i1]
                         dn := d_norm[d1]
                         tf1 := p_tfs[i1].to_float()
                         sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
-                        hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                        if hlen < 10 or sc >= heap_scores[0]:
+                            hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
                         i1 = i1 + 1
-                while i0 < e0:
-                    d0 := p_docs[i0]
-                    dn := d_norm[d0]
-                    tf0 := p_tfs[i0].to_float()
-                    sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
-                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
-                    i0 = i0 + 1
-                while i1 < e1:
-                    d1 := p_docs[i1]
-                    dn := d_norm[d1]
-                    tf1 := p_tfs[i1].to_float()
-                    sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
-                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
-                    i1 = i1 + 1
-            elif has0:
-                t0 := vocab_id.get(term0).unwrap_or(0)
-                mut i0 := p_off[t0]
-                e0 := p_off[t0 + 1]
-                idf0 := t_idf[t0]
-                while i0 < e0:
-                    d0 := p_docs[i0]
-                    dn := d_norm[d0]
-                    tf0 := p_tfs[i0].to_float()
-                    sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
-                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
-                    i0 = i0 + 1
-            elif has1:
-                t1 := vocab_id.get(vocab[w1]).unwrap_or(0)
-                mut i1 := p_off[t1]
-                e1 := p_off[t1 + 1]
-                idf1 := t_idf[t1]
-                while i1 < e1:
-                    d1 := p_docs[i1]
-                    dn := d_norm[d1]
-                    tf1 := p_tfs[i1].to_float()
-                    sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
-                    hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
-                    i1 = i1 + 1
+                else:
+                    mut i0 := p_off[t0]
+                    e0 := p_off[t0 + 1]
+                    idf0 := t_idf[t0]
+                    while i0 < e0:
+                        d0 := p_docs[i0]
+                        dn := d_norm[d0]
+                        tf0 := p_tfs[i0].to_float()
+                        sc := idf0 * (tf0 * k1_plus_1) / (tf0 + dn)
+                        if hlen < 10 or sc >= heap_scores[0]:
+                            hlen = heap_push_top10(heap_docs, heap_scores, hlen, d0, sc)
+                        i0 = i0 + 1
+            else:
+                if let t1 = t1_opt:
+                    mut i1 := p_off[t1]
+                    e1 := p_off[t1 + 1]
+                    idf1 := t_idf[t1]
+                    while i1 < e1:
+                        d1 := p_docs[i1]
+                        dn := d_norm[d1]
+                        tf1 := p_tfs[i1].to_float()
+                        sc := idf1 * (tf1 * k1_plus_1) / (tf1 + dn)
+                        if hlen < 10 or sc >= heap_scores[0]:
+                            hlen = heap_push_top10(heap_docs, heap_scores, hlen, d1, sc)
+                        i1 = i1 + 1
 
         qh := fold_top_hits(qid, heap_docs, heap_scores, hlen)
         checksum = (checksum + qh) % 1000000007

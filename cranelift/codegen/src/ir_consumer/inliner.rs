@@ -19,10 +19,11 @@ use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Callees with more instructions than this keep their call.
-/// Sized to keep one-line std wrappers around magic-checked fast paths
-/// (such as `std.bytes.read_word`) eligible for inlining.
-const INLINE_MAX_INSTS: usize = 36;
+/// Callees with more hot (non-cold) instructions than this keep their call.
+/// Sized to keep small std wrappers around magic-checked fast paths and
+/// 1-2 line arithmetic helpers eligible for inlining while excluding cold
+/// fallback/trap blocks from the budget.
+const INLINE_MAX_INSTS: usize = 48;
 
 /// Runtime functions a loop may call and still have its list header reads hoisted.
 pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
@@ -974,10 +975,12 @@ fn inline_small_callees(
         return Ok(false);
     }
     let gv_len_before = ctx.func.global_values.len();
+    let caller_is_recursive = is_self_recursive(&ctx.func, func_id);
     let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
     let mut inlined_locs: Vec<(usize, RelSourceLoc)> = Vec::new();
     let inliner = SmallFnInliner {
         caller: func_id,
+        caller_is_recursive,
         bodies,
         inlined_gvs: &mut inlined_gvs,
         inlined_locs: &mut inlined_locs,
@@ -1071,20 +1074,44 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     if name == "main" || name.starts_with(INIT_GLOBALS) {
         return false;
     }
-    let mut insts = 0usize;
+    let mut hot_insts = 0usize;
+    let mut total_insts = 0usize;
     for block in func.layout.blocks() {
-        insts += func.layout.block_insts(block).count();
-        if insts > INLINE_MAX_INSTS {
+        let n = func.layout.block_insts(block).count();
+        total_insts += n;
+        if total_insts > INLINE_MAX_INSTS * 3 {
             return false;
+        }
+        if !func.layout.is_cold(block) {
+            hot_insts += n;
+            if hot_insts > INLINE_MAX_INSTS {
+                return false;
+            }
         }
     }
     true
+}
+
+/// Whether `func` directly calls itself. Self-recursive callers keep a tighter
+/// inlining budget so their stack frame does not grow and shrink max recursion depth.
+fn is_self_recursive(func: &Function, caller: FuncId) -> bool {
+    for ext in func.dfg.ext_funcs.values() {
+        let ExternalName::User(name_ref) = ext.name else {
+            continue;
+        };
+        let name = &func.params.user_named_funcs()[name_ref];
+        if name.namespace == 0 && FuncId::from_u32(name.index) == caller {
+            return true;
+        }
+    }
+    false
 }
 
 /// Directs Cranelift's inliner: a direct call to a small Pith function is
 /// inlined, everything else keeps its call.
 struct SmallFnInliner<'a> {
     caller: FuncId,
+    caller_is_recursive: bool,
     bodies: &'a InlineBodies,
     inlined_gvs: &'a mut Vec<Option<UserExternalName>>,
     inlined_locs: &'a mut Vec<(usize, RelSourceLoc)>,
@@ -1113,6 +1140,9 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
         }
         match self.bodies.get(&id) {
             Some((body, gv_names)) => {
+                if self.caller_is_recursive {
+                    return InlineCommand::KeepCall;
+                }
                 self.inlined_gvs.extend(gv_names.iter().cloned());
                 self.inlined_locs
                     .push((caller.dfg.num_insts(), caller.srclocs[call_inst]));

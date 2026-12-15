@@ -231,7 +231,8 @@ fn weak_field_calls_take_the_lock_on_a_shared_holder() {
     let (shared_store, local_store) = &branches[0];
     assert!(shared_store.contains(&call("pith_struct_weak_store_field")), "{clif}");
     assert!(!local_store.contains(&call("pith_struct_weak_store_field")), "{clif}");
-    assert!(local_store.contains(&call("pith_struct_weak_release")), "{clif}");
+    assert!(local_store.contains("icmp_imm ne"), "{clif}");
+    assert!(clif.contains(&call("pith_struct_weak_release")), "{clif}");
     let (shared_load, local_load) = &branches[1];
     assert!(shared_load.contains(&call("pith_struct_weak_load_field")), "{clif}");
     assert!(!local_load.contains(&call("pith_struct_weak_load_field")), "{clif}");

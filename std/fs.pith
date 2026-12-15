@@ -93,9 +93,9 @@ fn dir_entry_prefix(dir_path: String) -> String:
     if dir_path.len() == 0:
         return ""
     mut end := dir_path.len()
-    while end > 1 and dir_path[end - 1] == "/":
+    while end > 1 and ord(dir_path[end - 1]) == 47:
         end -= 1
-    trimmed := dir_path.substring(0, end)
+    trimmed := if end == dir_path.len(): dir_path else: dir_path.substring(0, end)
     if trimmed == "/":
         return "/"
     return trimmed + "/"
@@ -111,13 +111,16 @@ fn parse_dir_entries(dir_path: String, raw: List[String]) -> List[Entry]!:
             continue
         name := item.substring(slash + 1, item.len())
         entry_path := prefix + name
-        tag := item[0]
-        if tag == "D":
+        if ord(item[0]) == 68:
             entries.push(Entry(entry_path, name, true, 0))
         else:
             mut entry_size := 0
-            if slash > 1:
-                entry_size = parse_int(item.substring(1, slash)) catch 0
+            mut k := 1
+            while k < slash:
+                d := ord(item[k]) - 48
+                if d >= 0 and d <= 9:
+                    entry_size = entry_size * 10 + d
+                k += 1
             entries.push(Entry(entry_path, name, false, entry_size))
     return entries
 
@@ -291,6 +294,13 @@ pub fn read_dir(dir_path: String) -> List[Entry]!:
 # are reported as non-directory entries with their lstat size).
 pub fn read_dir_nofollow(dir_path: String) -> List[Entry]!:
     return parse_dir_entries(dir_path, list_dir_entries(dir_path, 1))
+
+# raw "<D|F><size>/<name>" entries without following symlinks, for zero-Entry walks.
+pub fn read_dir_raw_nofollow(dir_path: String) -> List[String]!:
+    raw := list_dir_entries(dir_path, 1)
+    if raw.len() == 1 and raw[0] == "":
+        fail "not a directory: " + dir_path
+    return raw
 
 # list direct entries with type classification only (`size` is 0; uses d_type
 # with 0 stat syscalls for regular files and directories, following symlinks).

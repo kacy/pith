@@ -173,12 +173,93 @@ impl Writer:
         return true
 
     fn put_bytes(data: Bytes) -> Bool!ProtoError:
-        if data.len() == 0:
-            return true
-        wrote := self.buf.write(data)
-        if wrote.is_err:
-            fail proto_fail(wrote.err)
+        n := data.len()
+        if n > 0:
+            self.buf.write_range(data, 0, n)
         return true
+
+    # infallible fast-path field writers (zero Result allocation per field).
+    pub fn put_varint(value: Int):
+        buf_write_varint(self.buf, value)
+
+    pub fn put_tag(field: Int, wire: Int):
+        buf_write_varint(self.buf, bit_or(bit_shl(field, 3), wire))
+
+    pub fn put_int32(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+
+    pub fn put_int64(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+
+    pub fn put_uint32(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+
+    pub fn put_uint64(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+
+    pub fn put_enum(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, value)
+
+    pub fn put_bool(field: Int, value: Bool):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, if value: 1 else: 0)
+
+    pub fn put_sint32(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
+
+    pub fn put_sint64(field: Int, value: Int):
+        buf_write_tag_and_varint(self.buf, field, WIRE_VARINT, zigzag_encode(value))
+
+    pub fn put_fixed32_field(field: Int, value: Int):
+        if field > 0 and field <= 15:
+            tag := bit_or(bit_shl(field, 3), WIRE_I32)
+            self.buf.write_word(bit_or(tag, bit_shl(bit_and(value, 4294967295), 8)), 5)
+            return
+        buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I32))
+        self.buf.write_word(value, 4)
+
+    pub fn put_fixed64_field(field: Int, value: Int):
+        if field > 0 and field <= 15:
+            self.buf.write_word(bit_or(bit_shl(field, 3), WIRE_I64), 1)
+        else:
+            buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I64))
+        self.buf.write_word(value, 8)
+
+    pub fn put_double(field: Int, value: Float):
+        self.put_fixed64_field(field, float_to_bits(value))
+
+    pub fn put_float(field: Int, value: Float):
+        self.put_fixed32_field(field, float32_bits(value))
+
+    pub fn put_string(field: Int, text: String):
+        tlen := text.len()
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, tlen)
+        if tlen > 0:
+            _w := self.buf.write_string_utf8(text)
+
+    pub fn put_bytes_field(field: Int, data: Bytes):
+        n := data.len()
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n)
+        if n > 0:
+            self.buf.write_range(data, 0, n)
+
+    pub fn put_message(field: Int, message: Bytes):
+        n := message.len()
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n)
+        if n > 0:
+            self.buf.write_range(message, 0, n)
+
+    pub fn put_packed_varints(field: Int, values: List[Int]):
+        n := values.len()
+        mut total_len := 0
+        mut i := 0
+        while i < n:
+            total_len += varint_encoded_len(values[i])
+            i += 1
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, total_len)
+        i = 0
+        while i < n:
+            buf_write_varint(self.buf, values[i])
+            i += 1
 
     # write a base-128 varint. a 64-bit value takes at most ten bytes; negative
     # ints are encoded as their full two's-complement width, matching how
@@ -328,25 +409,275 @@ impl Writer:
 
 # --- reader -----------------------------------------------------------------
 
-# a cursor over an encoded message. read fields in a loop until `at_end()`.
+# a cursor over an encoded message. read fields in a loop until `at_end()`,
+# or use the sticky-error `next_*` / `push_limit` / `check()` API to decode
+# without per-field Result boxing or submessage slicing.
 pub struct Reader:
     pub data: Bytes
     pub pos: Int
+    limit: Int = -1
+    err: String = ""
 
 # start a reader at the front of an encoded message.
 pub fn reader(data: Bytes) -> Reader:
-    return Reader(data: data, pos: 0)
+    return Reader(data: data, pos: 0, limit: data.len(), err: "")
 
 impl Reader:
-    # true once every byte has been consumed.
-    pub fn at_end() -> Bool:
-        return self.pos >= self.data.len()
+    fn bound() -> Int:
+        if self.limit >= 0:
+            return self.limit
+        return self.data.len()
 
-    # bytes left from the cursor.
+    fn set_err(msg: String):
+        if self.err.len() == 0:
+            self.err = msg
+
+    # true once every byte in the current limit has been consumed.
+    pub fn at_end() -> Bool:
+        return self.pos >= self.bound()
+
+    # bytes left from the cursor within the current limit.
     pub fn remaining() -> Int:
-        if self.pos >= self.data.len():
+        end := self.bound()
+        if self.pos >= end:
             return 0
-        return self.data.len() - self.pos
+        return end - self.pos
+
+    # check whether any sticky-error `next_*` call failed.
+    pub fn check() -> Bool!ProtoError:
+        if self.err.len() > 0:
+            fail proto_fail(self.err)
+        return true
+
+    # narrow the reader's active limit to `length` bytes from `self.pos` for
+    # zero-copy submessage decoding. returns the previous limit for `pop_limit`.
+    pub fn push_limit(length: Int) -> Int:
+        prev := self.bound()
+        if length < 0:
+            self.set_err("negative length")
+            return prev
+        if length > prev - self.pos:
+            self.set_err("unexpected end of buffer")
+            return prev
+        self.limit = self.pos + length
+        return prev
+
+    # restore the previous limit after reading a bounded submessage.
+    pub fn pop_limit(prev_limit: Int):
+        self.limit = prev_limit
+
+    # sticky-error varint reader (zero Result boxing).
+    pub fn next_varint() -> Int:
+        n := self.bound()
+        mut pos := self.pos
+        if pos >= n:
+            self.set_err("unexpected end of buffer")
+            return 0
+        b0 := self.data[pos]
+        if b0 < 128:
+            self.pos = pos + 1
+            return b0
+        pos += 1
+        if pos >= n:
+            self.set_err("unexpected end of buffer")
+            return 0
+        b1 := self.data[pos]
+        if b1 < 128:
+            self.pos = pos + 1
+            return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
+        mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+        mut shift := 14
+        pos += 1
+        while shift <= 63:
+            if pos >= n:
+                self.set_err("unexpected end of buffer")
+                return 0
+            b := self.data[pos]
+            pos += 1
+            chunk := bit_and(b, 127)
+            if shift == 63 and chunk > 1:
+                self.set_err("varint out of range")
+                return 0
+            result = bit_or(result, bit_shl(chunk, shift))
+            if b < 128:
+                self.pos = pos
+                return result
+            shift += 7
+        self.set_err("varint too long")
+        return 0
+
+    # read the next raw field key `(field << 3) | wire`, or -1 at end/error.
+    pub fn next_tag_raw() -> Int:
+        if self.err.len() > 0:
+            return -1
+        n := self.bound()
+        pos := self.pos
+        if pos >= n:
+            return -1
+        b := self.data[pos]
+        if b < 128:
+            self.pos = pos + 1
+            return b
+        key := self.next_varint()
+        if self.err.len() > 0:
+            return -1
+        return key
+
+    pub fn next_int64() -> Int:
+        return self.next_varint()
+
+    pub fn next_int32() -> Int:
+        return self.next_varint()
+
+    pub fn next_sint64() -> Int:
+        return zigzag_decode(self.next_varint())
+
+    pub fn next_bool() -> Bool:
+        return self.next_varint() != 0
+
+    pub fn next_fixed32() -> Int:
+        pos := self.pos
+        if 4 > self.bound() - pos:
+            self.set_err("unexpected end of buffer")
+            return 0
+        v := bytes.read_word(self.data, pos, 4)
+        self.pos = pos + 4
+        return v
+
+    pub fn next_fixed64() -> Int:
+        pos := self.pos
+        if 8 > self.bound() - pos:
+            self.set_err("unexpected end of buffer")
+            return 0
+        v := bytes.read_word(self.data, pos, 8)
+        self.pos = pos + 8
+        return v
+
+    pub fn next_double() -> Float:
+        return float_from_bits(self.next_fixed64())
+
+    pub fn next_float() -> Float:
+        return float32_from_bits(self.next_fixed32())
+
+    pub fn next_string() -> String:
+        length := self.next_varint()
+        if self.err.len() > 0:
+            return ""
+        if length < 0:
+            self.set_err("negative length")
+            return ""
+        pos := self.pos
+        if length > self.bound() - pos:
+            self.set_err("unexpected end of buffer")
+            return ""
+        end := pos + length
+        self.pos = end
+        if length == 0:
+            return ""
+        decoded := bytes.substring_utf8(self.data, pos, end)
+        if decoded.is_err:
+            self.set_err("field is not valid utf8")
+            return ""
+        return decoded.ok
+
+    pub fn next_bytes() -> Bytes:
+        length := self.next_varint()
+        if self.err.len() > 0:
+            return bytes.empty()
+        if length < 0:
+            self.set_err("negative length")
+            return bytes.empty()
+        pos := self.pos
+        if length > self.bound() - pos:
+            self.set_err("unexpected end of buffer")
+            return bytes.empty()
+        out := self.data.slice(pos, pos + length)
+        self.pos = pos + length
+        return out
+
+    pub fn next_packed_varints() -> List[Int]:
+        length := self.next_varint()
+        if self.err.len() > 0:
+            return []
+        if length < 0:
+            self.set_err("negative length")
+            return []
+        mut pos := self.pos
+        if length > self.bound() - pos:
+            self.set_err("unexpected end of buffer")
+            return []
+        end := pos + length
+        mut out: List[Int] := []
+        while pos < end:
+            b0 := self.data[pos]
+            if b0 < 128:
+                out.push(b0)
+                pos += 1
+            else:
+                pos += 1
+                if pos >= end:
+                    self.set_err("unexpected end of buffer")
+                    return []
+                b1 := self.data[pos]
+                if b1 < 128:
+                    out.push(bit_or(bit_and(b0, 127), bit_shl(b1, 7)))
+                    pos += 1
+                else:
+                    mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+                    mut shift := 14
+                    pos += 1
+                    mut done := false
+                    while shift <= 63:
+                        if pos >= end:
+                            self.set_err("unexpected end of buffer")
+                            return []
+                        b := self.data[pos]
+                        pos += 1
+                        chunk := bit_and(b, 127)
+                        if shift == 63 and chunk > 1:
+                            self.set_err("varint out of range")
+                            return []
+                        result = bit_or(result, bit_shl(chunk, shift))
+                        if b < 128:
+                            out.push(result)
+                            done = true
+                            break
+                        shift += 7
+                    if not done:
+                        self.set_err("varint too long")
+                        return []
+        self.pos = end
+        return out
+
+    pub fn next_skip(wire: Int):
+        if wire == WIRE_VARINT:
+            _v := self.next_varint()
+            return
+        if wire == WIRE_I64:
+            if 8 > self.bound() - self.pos:
+                self.set_err("unexpected end of buffer")
+                return
+            self.pos += 8
+            return
+        if wire == WIRE_LEN:
+            length := self.next_varint()
+            if self.err.len() > 0:
+                return
+            if length < 0:
+                self.set_err("negative length")
+                return
+            if length > self.bound() - self.pos:
+                self.set_err("unexpected end of buffer")
+                return
+            self.pos += length
+            return
+        if wire == WIRE_I32:
+            if 4 > self.bound() - self.pos:
+                self.set_err("unexpected end of buffer")
+                return
+            self.pos += 4
+            return
+        self.set_err("unknown wire type")
 
     fn read_byte() -> Int!ProtoError:
         if self.pos >= self.data.len():

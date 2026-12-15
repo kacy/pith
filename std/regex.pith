@@ -18,6 +18,8 @@
 # digit. a `{` that does not start a well-formed counted repeat matches
 # itself, as in go, so `a{`, `a{,2}` and `{x}` are literal text.
 
+import std.bytes
+
 # instruction opcodes
 OP_CHAR := 0
 OP_ANY := 1
@@ -93,6 +95,7 @@ pub struct Regex:
     has_start_filter: Bool = false
     start_bytes_lit: String = ""
     req_lit: String = ""
+    can_match_nl: Bool = true
     entry_pcs_cache: List[Int] = []
     has_onepass: Bool = false
     op_trans: List[Int] = []
@@ -1331,6 +1334,18 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         if req_lit == prefix_lit:
             req_lit = ""
 
+    # track whether any instruction in the pattern can consume '\n' (byte 10).
+    # OP_ANY ('.') never matches '\n'; only OP_CHAR(10) or a matching OP_CLASS can.
+    mut can_match_nl := false
+    for nl_i in 0..n_insts:
+        nl_op := ops[nl_i]
+        if nl_op == OP_CHAR and ia[nl_i] == 10:
+            can_match_nl = true
+            break
+        if nl_op == OP_CLASS and class_bits_match(class_bits, ia[nl_i], 10):
+            can_match_nl = true
+            break
+
     entry_pcs_cache := compute_entry_pcs(ops, ia, ib)
 
     # attempt compact bounded leftmost-first DFA construction when leaves <= 62
@@ -1456,6 +1471,7 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         has_start_filter,
         start_bytes_lit,
         req_lit,
+        can_match_nl,
         entry_pcs_cache,
         has_onepass,
         op_trans,
@@ -1595,6 +1611,64 @@ fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, m
         return -2
     return last_end
 
+# run the unanchored forward + reverse DFA bounded to [lo, hi) to find the
+# leftmost-first match within a single line or window.
+fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
+    nc := re.num_classes
+    bc := re.byte_class
+    ftrans := re.fwd_trans
+    facc := re.fwd_accept
+    has_sf := re.has_start_filter
+    sbo := re.start_byte_ok
+    sb_lit := re.start_bytes_lit
+    use_sb_simd := sb_lit.len() > 0
+
+    mut s := 1
+    mut last_end := -1
+    if facc[1] != 0:
+        last_end = lo
+    mut pos := lo
+    while pos < hi:
+        if s == 1 and has_sf:
+            if use_sb_simd:
+                next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
+                if next_pos < 0 or next_pos >= hi:
+                    break
+                pos = next_pos
+            else:
+                while pos < hi and sbo[ord(input[pos])] == 0:
+                    pos += 1
+                if pos >= hi:
+                    break
+        s = ftrans[s * nc + bc[ord(input[pos])]]
+        if s == 0:
+            break
+        pos += 1
+        if facc[s] != 0:
+            last_end = pos
+
+    regex_scratch.scan_end = pos
+    if last_end < 0:
+        return -1
+
+    mut best_start := -1
+    if re.rev_nullable:
+        best_start = last_end
+    rtrans := re.rev_trans
+    racc := re.rev_accept
+    mut rs := 1
+    mut rpos := last_end - 1
+    while rpos >= lo:
+        rs = rtrans[rs * nc + bc[ord(input[rpos])]]
+        if rs == 0:
+            break
+        if racc[rs] != 0:
+            best_start = rpos
+        rpos -= 1
+    if best_start < 0:
+        return -1
+    return pack_span(best_start, last_end)
+
 # find leftmost-first span at or after `start_at` using prefilter + DFA.
 # returns packed (start << 32) | stop, or -1 if no match.
 # records the furthest scanned position in threadlocal regex_scratch.scan_end.
@@ -1611,7 +1685,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         return pack_span(0, stop)
 
     # prefix-literal accelerated path: jump straight to prefix, then run a
-    # step-budgeted anchored DFA probe. if a probe stays alive past 64 bytes or
+    # step-budgeted anchored DFA probe. if a probe stays alive past 512 bytes or
     # cumulative failed probe steps exceed 4x input advance, fall back to the
     # single-pass linear unanchored DFA so pathological inputs like `a+b` on
     # `"a".repeat(N)` stay strictly O(N).
@@ -1628,7 +1702,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             if re.prefix_exact:
                 regex_scratch.scan_end = hit + plen
                 return pack_span(hit, hit + plen)
-            stop := dfa_anch_run_budgeted(re, input, hit + plen, re.prefix_after_state, 64)
+            stop := dfa_anch_run_budgeted(re, input, hit + plen, re.prefix_after_state, 512)
             steps := regex_scratch.scan_end
             if stop >= 0:
                 regex_scratch.scan_end = stop
@@ -1645,63 +1719,35 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             pos = hit + 1
         if not fallback:
             return -1
+    elif re.req_lit.len() > 0:
+        # inner required-literal SIMD prefilter: when the pattern cannot cross
+        # '\n', jump directly to each occurrence of req_lit and run the bounded
+        # DFA only on the enclosing line.
+        req_len := re.req_lit.len()
+        if not re.can_match_nl and not re.has_eol:
+            mut search_pos := start_at
+            while search_pos <= n:
+                req_hit := pith_cstring_index_of_from(input, re.req_lit, search_pos)
+                if req_hit < 0:
+                    return -1
+                mut line_lo := req_hit
+                while line_lo > start_at and ord(input[line_lo - 1]) != 10:
+                    line_lo -= 1
+                nl := pith_cstring_index_of_from(input, "\n", req_hit + req_len)
+                line_hi := if nl >= 0: nl else: n
+                sp := dfa_find_span_in_range(re, input, line_lo, line_hi)
+                if sp >= 0:
+                    return sp
+                if nl < 0:
+                    return -1
+                search_pos = nl + 1
+            return -1
+        else:
+            if pith_cstring_index_of_from(input, re.req_lit, start_at) < 0:
+                return -1
 
     # general unanchored leftmost-first forward DFA + reverse anchored DFA
-    nc := re.num_classes
-    bc := re.byte_class
-    ftrans := re.fwd_trans
-    facc := re.fwd_accept
-    has_sf := re.has_start_filter
-    sbo := re.start_byte_ok
-    sb_lit := re.start_bytes_lit
-    use_sb_simd := sb_lit.len() > 0
-
-    mut s := 1
-    mut last_end := -1
-    if facc[1] != 0:
-        last_end = dfa_start
-    mut pos := dfa_start
-    while pos < n:
-        if s == 1 and has_sf:
-            if use_sb_simd:
-                next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
-                if next_pos < 0:
-                    break
-                pos = next_pos
-            else:
-                while pos < n and sbo[ord(input[pos])] == 0:
-                    pos += 1
-                if pos >= n:
-                    break
-        s = ftrans[s * nc + bc[ord(input[pos])]]
-        if s == 0:
-            break
-        pos += 1
-        if facc[s] != 0:
-            last_end = pos
-
-    regex_scratch.scan_end = pos
-    if last_end < 0:
-        return -1
-
-    # reverse DFA from last_end down to `dfa_start` finds the leftmost start
-    mut best_start := -1
-    if re.rev_nullable:
-        best_start = last_end
-    rtrans := re.rev_trans
-    racc := re.rev_accept
-    mut rs := 1
-    mut rpos := last_end - 1
-    while rpos >= dfa_start:
-        rs = rtrans[rs * nc + bc[ord(input[rpos])]]
-        if rs == 0:
-            break
-        if racc[rs] != 0:
-            best_start = rpos
-        rpos -= 1
-    if best_start < 0:
-        return -1
-    return pack_span(best_start, last_end)
+    return dfa_find_span_in_range(re, input, dfa_start, n)
 
 fn slice_is_ascii(input: String, lo: Int, hi: Int) -> Bool:
     mut i := lo
@@ -2657,16 +2703,24 @@ impl Regex:
         spans := regex_scratch.spans
         if spans.len() == 0:
             return input
-        mut parts: List[String] := []
+        src := bytes.from_string_utf8(input)
+        rep := bytes.from_string_utf8(replacement)
+        rep_len := rep.len()
+        buf := bytes.buffer_with_capacity(src.len())
+        defer buf.free()
         mut last := 0
         mut i := 0
         while i < spans.len():
-            parts.push(input.substring(last, spans[i]))
-            parts.push(replacement)
+            s0 := spans[i]
+            if s0 > last:
+                buf.write_range(src, last, s0 - last)
+            if rep_len > 0:
+                buf.write_range(rep, 0, rep_len)
             last = spans[i + 1]
             i = i + 2
-        parts.push(input.substring(last, input.len()))
-        return parts.join("")
+        if last < src.len():
+            buf.write_range(src, last, src.len() - last)
+        return buf.string()
 
 test "zero-width patterns match the empty string":
     assert(compile("a*")!.is_match(""))

@@ -340,18 +340,37 @@ pub unsafe extern "C" fn pith_byte_buffer_write_string_utf8(handle: i64, s: *con
 
 /// Format a signed 64-bit integer as base-10 ASCII straight into `buffer`
 /// without allocating an intermediate string.
+const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 #[no_mangle]
 pub unsafe extern "C" fn pith_byte_buffer_write_int(handle: i64, value: i64) -> ResultPair {
     let mut digits = [0u8; 24];
     let mut pos = digits.len();
     let mut mag = value.unsigned_abs();
-    loop {
+    while mag >= 100 {
+        let idx = ((mag % 100) as usize) * 2;
+        mag /= 100;
+        pos -= 2;
+        digits[pos] = DIGIT_PAIRS[idx];
+        digits[pos + 1] = DIGIT_PAIRS[idx + 1];
+    }
+    if mag >= 10 {
+        let idx = (mag as usize) * 2;
+        pos -= 2;
+        digits[pos] = DIGIT_PAIRS[idx];
+        digits[pos + 1] = DIGIT_PAIRS[idx + 1];
+    } else {
         pos -= 1;
-        digits[pos] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        if mag == 0 {
-            break;
-        }
+        digits[pos] = b'0' + mag as u8;
     }
     if value < 0 {
         pos -= 1;

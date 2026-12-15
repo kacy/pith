@@ -425,18 +425,33 @@ pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
         return;
     }
     if matches!(tag, ListTypeTag::String) {
+        crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
         for &raw in &elems {
-            crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, 1);
-            // SAFETY: List owned one cstring count per element.
-            unsafe { crate::pith_cstring_release(raw as *const i8) };
+            if raw != 0 {
+                // SAFETY: List owned one cstring count per element.
+                unsafe { crate::pith_cstring_release(raw as *const i8) };
+            }
         }
         crate::runtime_core::pool::list_buf_pool_return(elems);
         return;
     }
+    if matches!(tag, ListTypeTag::Struct) {
+        crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
+        for &raw in &elems {
+            if raw != 0 {
+                // SAFETY: List owned one struct count per element.
+                unsafe { crate::runtime_core::release_struct(raw) };
+            }
+        }
+        crate::runtime_core::pool::list_buf_pool_return(elems);
+        return;
+    }
+    crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
     for &raw in &elems {
-        crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, 1);
-        // SAFETY: List owned one count per detached heap element.
-        unsafe { release_element(tag, raw) };
+        if raw != 0 {
+            // SAFETY: List owned one count per detached heap element.
+            unsafe { release_element(tag, raw) };
+        }
     }
     crate::runtime_core::pool::list_buf_pool_return(elems);
 }

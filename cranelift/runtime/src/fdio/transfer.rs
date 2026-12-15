@@ -262,6 +262,9 @@ fn read_channel_heap(guard: &Guard, size: usize, channel: Channel) -> Option<Vec
     let mut buf = Vec::<u8>::with_capacity(size);
     let mut budget = WaitBudget::Unasked;
     loop {
+        if buf.capacity() < size {
+            buf.reserve_exact(size);
+        }
         // SAFETY: reading into `buf`'s uninitialized spare capacity `[..size]`;
         // `fd` is held open by `guard` for the duration of this call.
         let n = unsafe { channel.read_uninit(fd as i32, &mut buf.spare_capacity_mut()[..size]) };
@@ -286,6 +289,9 @@ fn read_channel_heap(guard: &Guard, size: usize, channel: Channel) -> Option<Vec
         let err = errno();
         channel.check(fd, err, "read");
         if is_would_block(err) {
+            // Release the heap read buffer before parking so idle keep-alive
+            // connections do not pin 16 KB+ while waiting for readiness.
+            buf = Vec::new();
             if budget.wait(guard, true, channel) != 1 {
                 return None;
             }

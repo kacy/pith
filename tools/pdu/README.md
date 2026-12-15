@@ -30,11 +30,11 @@ Measured on a native Linux filesystem (median of 7 to 9 interleaved warm runs, c
 | Benchmark | `pdu` | `GNU du 9.12` | `pdu` vs `du` |
 |---|---:|---:|---:|
 | `/usr/share/doc` apparent bytes (`-sb`) | **6.22 ms** | 13.71 ms | **2.20x faster** |
-| `std/` apparent bytes (`-sb`) | 1.36 ms | **0.67 ms** | 2.03x slower |
+| `std/` apparent bytes (`-sb`) | 1.30 ms | **0.67 ms** | 1.94x slower |
 | `self-host/` apparent bytes (`-sb`) | 1.21 ms | **0.46 ms** | 2.63x slower |
-| `/usr/include` apparent bytes (`-sb`) | 47.21 ms | **43.40 ms** | 1.09x slower |
-| `/usr/include` human summary (`-sh`) | 47.25 ms | **45.88 ms** | 1.03x slower |
-| `/usr/include` depth 1 (`-b -d 1`) | 61.25 ms | **45.81 ms** | 1.34x slower |
+| `/usr/include` apparent bytes (`-sb`) | 47.80 ms | **43.59 ms** | 1.10x slower |
+| `/usr/include` human summary (`-sh`) | 46.92 ms | **42.99 ms** | 1.09x slower |
+| `/usr/include` depth 1 (`-b -d 1`) | **14.59 ms** | 42.16 ms | **2.89x faster** |
 
 Note: `/usr/share/doc`, `std/`, and `self-host/` match `du -sb` to the exact byte. Trees with hardlinked inodes (such as `/usr/include`) differ slightly because GNU `du` deduplicates hardlinks by inode.
 

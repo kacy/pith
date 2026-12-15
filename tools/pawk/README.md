@@ -29,12 +29,12 @@ Measured on a 22.1 MB TSV file (500,000 rows, 6 columns) on a native Linux files
 
 | Benchmark | `pawk` | `GNU awk 5.4.1` | `pawk` vs `gawk` |
 |---|---:|---:|---:|
-| Filter + count (`--count`, 1w) | **37.39 ms** | 186.10 ms | **5.0x faster** |
-| Filter + sum `$6` (1w) | **41.01 ms** | 197.37 ms | **4.8x faster** |
-| Filter + sum `$6` (`-w 8`) | **8.84 ms** | 197.66 ms | **22.4x faster** |
-| Filter + print `$1:$2` (`-O ':'`) | **46.84 ms** | 195.38 ms | **4.2x faster** |
-| Filter + sum + `gsub` stats (1w) | **42.86 ms** | 238.38 ms | **5.6x faster** |
-| Filter + sum + `gsub` stats (`-w 8`) | **10.55 ms** | 239.11 ms | **22.7x faster** |
+| Filter + count (`--count`, 1w) | **36.00 ms** | 184.30 ms | **5.1x faster** |
+| Filter + sum `$6` (1w) | **39.77 ms** | 194.32 ms | **4.9x faster** |
+| Filter + sum `$6` (`-w 8`) | **9.37 ms** | 197.99 ms | **21.1x faster** |
+| Filter + print `$1:$2` (`-O ':'`) | **45.48 ms** | 193.81 ms | **4.3x faster** |
+| Filter + sum + `gsub` stats (1w) | **40.71 ms** | 238.11 ms | **5.8x faster** |
+| Filter + sum + `gsub` stats (`-w 8`) | **9.31 ms** | 240.08 ms | **25.8x faster** |
 
 ## Testing
 

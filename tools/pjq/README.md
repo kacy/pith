@@ -32,11 +32,11 @@ Measured on a 48.3 MB NDJSON file (500,000 event records) on a native Linux file
 
 | Benchmark | `pjq` | `jq 1.8.2` | `pjq` vs `jq` |
 |---|---:|---:|---:|
-| Filter + raw extract (`-r`) | **139.07 ms** | 510.33 ms | **3.7x faster** |
-| Filter + compact projection (`-c`) | **553.21 ms** | 625.67 ms | **1.1x faster** |
-| Filter + count (`--count`, 1w) | **117.35 ms** | 515.86 ms | **4.4x faster** |
-| Filter + sum bytes (`--sum`, 1w) | **137.73 ms** | 532.70 ms | **3.9x faster** |
-| Filter + sum bytes (`-w 8 --sum`) | **32.10 ms** | 532.59 ms | **16.6x faster** |
+| Filter + raw extract (`-r`) | **123.28 ms** | 511.81 ms | **4.2x faster** |
+| Filter + compact projection (`-c`) | **437.44 ms** | 625.98 ms | **1.4x faster** |
+| Filter + count (`--count`, 1w) | **103.23 ms** | 514.67 ms | **5.0x faster** |
+| Filter + sum bytes (`--sum`, 1w) | **120.48 ms** | 531.81 ms | **4.4x faster** |
+| Filter + sum bytes (`-w 8 --sum`) | **28.77 ms** | 543.29 ms | **18.9x faster** |
 
 ## Testing
 

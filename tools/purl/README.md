@@ -191,13 +191,13 @@ Measured against the local `fixture_server` over loopback and `AF_UNIX` (median 
 
 | Benchmark | `purl` | `curl 8.23.0` | `purl` vs `curl` |
 |---|---:|---:|---:|
-| HTTP/1.1 GET `/hello` | **0.89 ms** | 2.65 ms | **3.0x faster** |
-| HTTP/1.1 GET `/big` (64 KiB) | **0.94 ms** | 2.58 ms | **2.7x faster** |
-| HTTP/1.1 gzip GET (`--compressed`) | **1.11 ms** | 2.82 ms | **2.5x faster** |
-| HTTP/1.1 zstd GET (`--compressed`) | **0.91 ms** | 2.54 ms | **2.8x faster** |
-| HTTPS TLS 1.3 GET `/hello` | **1.20 ms** | 3.13 ms | **2.6x faster** |
-| HTTP/2 (`h2` + TLS 1.3) GET `/hello` | 201.61 ms | **3.86 ms** | 52.2x slower |
-| Unix socket GET `/hello` | **0.83 ms** | 2.51 ms | **3.0x faster** |
+| HTTP/1.1 GET `/hello` | **0.85 ms** | 2.50 ms | **2.9x faster** |
+| HTTP/1.1 GET `/big` (64 KiB) | **0.89 ms** | 2.54 ms | **2.9x faster** |
+| HTTP/1.1 gzip GET (`--compressed`) | **1.09 ms** | 2.79 ms | **2.6x faster** |
+| HTTP/1.1 zstd GET (`--compressed`) | **0.86 ms** | 2.51 ms | **2.9x faster** |
+| HTTPS TLS 1.3 GET `/hello` | **1.16 ms** | 3.14 ms | **2.7x faster** |
+| HTTP/2 (`h2` + TLS 1.3) GET `/hello` | **2.63 ms** | 3.53 ms | **1.3x faster** |
+| Unix socket GET `/hello` | **0.83 ms** | 2.52 ms | **3.0x faster** |
 
 ## Binary size
 

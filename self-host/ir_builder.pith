@@ -20,12 +20,14 @@ mut ir_collected_string_roots: Map[Int, Bool] := {}
 mut ir_preseeded_error_strings := false
 mut ir_file_ids: Map[String, Int] := {}
 mut ir_next_file_id := 1
+mut ir_emitted_stores: Map[String, Bool] := {}
 
 ## saved buffer and counter state for nested emission.
 pub struct IrBuilderSnapshot:
     pub next_reg: Int
     pub lines: List[String]
     pub last_line: Int
+    pub emitted_stores: Map[String, Bool]
 
 # the quotes are compared byte by byte: a literal's text, such as the part of
 # an interpolated string after its last brace, can end in a multi-byte
@@ -68,11 +70,13 @@ pub fn ir_builder_reset_function():
     ir_lines = []
     ir_next_reg = 0
     ir_last_emitted_line = -1
+    ir_emitted_stores = {}
 
 ## reset only the register counter at a top-level function boundary.
 pub fn ir_builder_reset_registers():
     ir_next_reg = 0
     ir_last_emitted_line = -1
+    ir_emitted_stores = {}
 
 ## record the module ordinal used to qualify interned string symbols.
 pub fn ir_builder_set_string_module_count(module_count: Int):
@@ -80,13 +84,26 @@ pub fn ir_builder_set_string_module_count(module_count: Int):
 
 ## capture the current output buffer and register counter in O(1) for nested emission.
 pub fn ir_builder_snapshot() -> IrBuilderSnapshot:
-    return IrBuilderSnapshot(ir_next_reg, ir_lines, ir_last_emitted_line)
+    return IrBuilderSnapshot(ir_next_reg, ir_lines, ir_last_emitted_line, ir_emitted_stores)
 
 ## restore a previously captured output buffer and register counter in O(1).
 pub fn ir_builder_restore(snapshot: IrBuilderSnapshot):
     ir_next_reg = snapshot.next_reg
     ir_lines = snapshot.lines
     ir_last_emitted_line = snapshot.last_line
+    ir_emitted_stores = snapshot.emitted_stores
+
+## clear the tracked store set after the RC prologue zero-stores finish.
+pub fn ir_builder_clear_emitted_stores():
+    ir_emitted_stores = {}
+
+## mark a local slot as written (e.g. a retained parameter in the RC prologue).
+pub fn ir_builder_mark_emitted_store(name: String):
+    ir_emitted_stores.insert(name, true)
+
+## true when any store to `name` has been emitted in the current function body.
+pub fn ir_builder_has_emitted_store(name: String) -> Bool:
+    return ir_emitted_stores.contains_key(name)
 
 ## return the emitted lines currently in the buffer (treat as read-only).
 pub fn ir_builder_lines() -> List[String]:
@@ -102,6 +119,11 @@ pub fn ir_new_temp_name(prefix: String) -> String:
 
 ## append one IR line to the output buffer.
 pub fn ir_emit(line: String):
+    if line.starts_with("store "):
+        rest := line.substring(6, line.len())
+        sp := rest.index_of(" ")
+        if sp > 0:
+            ir_emitted_stores.insert(rest.substring(0, sp), true)
     ir_lines.push(line)
 
 ## begin cross-module string deduplication for a combined IR build.

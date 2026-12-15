@@ -8,8 +8,8 @@ from return_paths import statement_always_diverges, statement_always_leaves
 from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
-from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
+from ir_state import ir_active_fn_bindings, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
@@ -849,6 +849,7 @@ pub fn ir_emit_inflight_for_loop_jump():
 pub fn ir_emit_rc_cleanup(exclude: String):
     for r, ri in ir_inflight_regs:
         ir_release_inflight_kind(r, ir_inflight_kinds[ri])
+    outside_loop := ir_break_stack.len() == 0
     mut i := 0
     while i < ir_rc_locals.len():
         name := ir_rc_locals[i]
@@ -856,6 +857,11 @@ pub fn ir_emit_rc_cleanup(exclude: String):
         if i < ir_rc_local_kinds.len():
             kind = ir_rc_local_kinds[i]
         if name != exclude and ir_rc_release_enabled(kind):
+            # Definite-zero RC elision: outside loops (no back-edges), any RC
+            # local never written before this exit still holds its prologue 0.
+            if outside_loop and not ir_builder_has_emitted_store(name) and not ir_rc_prologue_captures.contains(name):
+                i += 1
+                continue
             r := ir_reg()
             ir_emit_local_slot_load(r, name)
             if ir_result_local_releases_by_count(kind, name):
@@ -1272,18 +1278,34 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
     parts := ir_collect_bind_parts(bind)
     name := parts.name
     local_kind := ir_rc_local_kind(name)
-    if parts.val_idx < 0 or (local_kind != "string" and local_kind != "bytes"):
+    is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "map" or local_kind == "set"
+    if parts.val_idx < 0 or not is_field_borrow_kind:
         return false
     val := get_node(parts.val_idx)
     mut src := ""
     mut loops_ok := false
-    if val.kind == "ident" and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
+    if val.kind == "ident" and (local_kind == "string" or local_kind == "bytes") and ir_name_is_threadlocal(val.value) and ir_threadlocal_kinds[ir_tls_key(val.value)] == local_kind:
         # a threadlocal string: no other thread or task can reach this task's
         # slot, so only code in the range below could replace the value, and
         # a loop's back edge is safe as well
         src = val.value
         loops_ok = true
+    elif val.kind == "field_access" and val.children.len() >= 1 and not ir_field_access_is_bare_variant(parts.val_idx):
+        # a read-only alias of a struct field (`bc := re.byte_class`, `data := self.data`):
+        # safe to borrow across the rest of the block (including loops) as long as
+        # the receiver local is not reassigned and no field assignment occurs.
+        base := get_node(val.children[0])
+        if base.kind != "ident" or ir_ident_names_module(val.children[0]) or ir_name_is_weak_read(base.value):
+            return false
+        src = base.value
+        if ir_loop_var_slot(src).len() > 0:
+            return false
+        if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
+            return false
+        loops_ok = true
     else:
+        if local_kind != "string" and local_kind != "bytes":
+            return false
         if val.kind != "index" or val.children.len() < 2 or ir_expr_is_fresh_string_index(parts.val_idx):
             return false
         base := get_node(val.children[0])
@@ -1326,6 +1348,8 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
     elif kind == "assignment":
         target := get_node(node.children[0])
         if target.kind == "ident" and target.value == src:
+            return false
+        if target.kind == "field_access":
             return false
         if target.kind == "index" and target.children.len() > 0 and ir_infer_type(target.children[0]).starts_with("list"):
             return false
@@ -1474,6 +1498,7 @@ pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
         ir_emit("iconst {code_r} 0")
         ir_emit("store {ir_kinded_tag_slot(kname)} {code_r}")
     ir_task_owner_locals = []
+    ir_builder_clear_emitted_stores()
 
 # the owned-local prologue: collect the body's rc locals, zero-store each one
 # and retain reassigned params (params are locals under the same rule, so the
@@ -1492,7 +1517,7 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
     mut has_borrowable_local := false
     mut has_closure_local := false
     for lk in ir_rc_local_kinds:
-        if lk == "string" or lk == "bytes":
+        if lk == "string" or lk == "bytes" or lk == "list" or lk == "map" or lk == "set":
             has_borrowable_local = true
         elif lk == "closure":
             has_closure_local = true
@@ -1548,6 +1573,12 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
         z := ir_reg()
         ir_emit("iconst {z} 0")
         ir_emit_name_store(tname, z)
+    # Clear prologue zero-stores so definite-zero RC elision only sees stores
+    # from the function body (plus retained params already holding a live count).
+    ir_builder_clear_emitted_stores()
+    for rname in ir_rc_locals:
+        if ir_var_regs.contains_key(rname):
+            ir_builder_mark_emitted_store(rname)
 
 # the locals of a function body that own their task: each is bound to a
 # `spawn` at every site that binds it, and otherwise only awaited, polled

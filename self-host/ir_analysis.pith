@@ -1770,7 +1770,7 @@ fn ir_is_length_bound(idx: Int) -> Bool:
 # whether `idx` is provably strictly below Int::MAX (either a built-in length,
 # a literal constant < 9223372036854775807, or an immutable binding to one), so
 # `i <= idx` proves `i + 1` cannot overflow.
-fn ir_is_upper_safe_bound(idx: Int, depth: Int) -> Bool:
+fn ir_is_upper_safe_bound_with_margin(idx: Int, margin: Int, depth: Int) -> Bool:
     if depth > 4:
         return false
     if ir_is_length_bound(idx):
@@ -1779,7 +1779,7 @@ fn ir_is_upper_safe_bound(idx: Int, depth: Int) -> Bool:
         return false
     n := get_node(idx)
     if n.kind == "int_lit":
-        return int_literal_value(n.value) < 9223372036854775807
+        return int_literal_value(n.value) <= 9223372036854775807 - margin
     if n.kind == "unary" and n.value == "negate" and n.children.len() == 1 and node_kind(n.children[0]) == "int_lit":
         return true
     if n.kind == "ident":
@@ -1787,8 +1787,11 @@ fn ir_is_upper_safe_bound(idx: Int, depth: Int) -> Bool:
         if defs.contains_key(idx):
             decl := get_node(defs[idx])
             if decl.kind == "binding" and not decl.value.contains(" mut") and decl.children.len() > 0:
-                return ir_is_upper_safe_bound(decl.children[decl.children.len() - 1], depth + 1)
+                return ir_is_upper_safe_bound_with_margin(decl.children[decl.children.len() - 1], margin, depth + 1)
     return false
+
+fn ir_is_upper_safe_bound(idx: Int, depth: Int) -> Bool:
+    return ir_is_upper_safe_bound_with_margin(idx, 1, depth)
 
 # whether `idx` is provably strictly above Int::MIN (a non-negative literal, a
 # negated literal > -9223372036854775808, or an immutable binding to one), so
@@ -1839,6 +1842,15 @@ fn ir_counter_candidates(cond_idx: Int, out: List[String]):
     elif n.value == "lte":
         if node_kind(left) == "ident" and get_type_name(c_get_expr_type(left)) == "Int" and ir_is_upper_safe_bound(right, 0):
             out.push(node_value(left) + "+")
+        # `i + k <= bound` (with positive literal k <= 1024 and upper-safe bound)
+        # proves `i + k` cannot overflow (e.g. `while pos + 4 <= data_len:`).
+        elif node_kind(left) == "binary" and node_value(left) == "add" and node_child_count(left) == 2:
+            l0 := node_child(left, 0)
+            l1 := node_child(left, 1)
+            if node_kind(l0) == "ident" and get_type_name(c_get_expr_type(l0)) == "Int" and node_kind(l1) == "int_lit" and ir_is_upper_safe_bound_with_margin(right, 1024, 0):
+                kv := int_literal_value(node_value(l1))
+                if kv >= 1 and kv <= 1024:
+                    out.push(node_value(l0) + "+" + node_value(l1))
         if node_kind(right) == "ident" and get_type_name(c_get_expr_type(right)) == "Int" and ir_is_lower_safe_bound(left, 0):
             out.push(node_value(right) + "-")
     elif n.value == "gte":
@@ -1847,24 +1859,48 @@ fn ir_counter_candidates(cond_idx: Int, out: List[String]):
         if node_kind(left) == "ident" and get_type_name(c_get_expr_type(left)) == "Int" and ir_is_lower_safe_bound(right, 0):
             out.push(node_value(left) + "-")
 
-# whether `n` is `name + 1` (dir "+") or `name - 1` (dir "-")
-fn ir_is_counter_step_sum(n: Node, name: String, dir: String) -> Bool:
+# whether `n` is `name + stride` (dir "+") or `name - stride` (dir "-")
+fn ir_is_counter_step_sum_stride(n: Node, name: String, dir: String, stride: String) -> Bool:
     op := if dir == "-": "sub" else: "add"
     if n.kind != "binary" or n.value != op or n.children.len() != 2:
         return false
-    return node_kind(n.children[0]) == "ident" and node_value(n.children[0]) == name and node_kind(n.children[1]) == "int_lit" and node_value(n.children[1]) == "1"
+    return node_kind(n.children[0]) == "ident" and node_value(n.children[0]) == name and node_kind(n.children[1]) == "int_lit" and node_value(n.children[1]) == stride
 
-# the node to mark when assignment `idx` steps `name` by one in direction
-# `dir` ("+" or "-"): the binary of `i = i + 1`, or the `i += 1` itself.
+# the node to mark when assignment `idx` steps `name` by `stride` in direction
+# `dir` ("+" or "-"): the binary of `i = i + k`, or the `i += k` itself.
 # -1 for any other assignment.
-fn ir_counter_step_node(idx: Int, name: String, dir: String) -> Int:
+fn ir_counter_step_node_stride(idx: Int, name: String, dir: String, stride: String) -> Int:
     n := get_node(idx)
     rhs := get_node(n.children[1])
-    if (n.value == dir + "=") and rhs.kind == "int_lit" and rhs.value == "1":
+    if (n.value == dir + "=") and rhs.kind == "int_lit" and rhs.value == stride:
         return idx
-    if n.value == "=" and ir_is_counter_step_sum(rhs, name, dir):
+    if n.value == "=" and ir_is_counter_step_sum_stride(rhs, name, dir, stride):
         return n.children[1]
     return -1
+
+# split a candidate token (`"i+"`, `"i-"`, or `"i+4"`) into (name, dir, stride).
+fn ir_parse_counter_cand_name(cand: String) -> String:
+    plus := cand.index_of("+")
+    if plus > 0:
+        return cand.substring(0, plus)
+    minus := cand.index_of("-")
+    if minus > 0:
+        return cand.substring(0, minus)
+    return cand
+
+fn ir_parse_counter_cand_dir(cand: String) -> String:
+    if cand.contains("-"):
+        return "-"
+    return "+"
+
+fn ir_parse_counter_cand_stride(cand: String) -> String:
+    plus := cand.index_of("+")
+    if plus > 0 and plus + 1 < cand.len():
+        return cand.substring(plus + 1, cand.len())
+    minus := cand.index_of("-")
+    if minus > 0 and minus + 1 < cand.len():
+        return cand.substring(minus + 1, cand.len())
+    return "1"
 
 # the statements of a block, or the node alone when it is one statement. an
 # `if` branch is a `then` holding one `block`, which runs the same
@@ -1884,28 +1920,28 @@ fn ir_block_statements(idx: Int) -> List[Int]:
 # mark the `name + 1` (or `name - 1`) sums in the subtree at idx. a deferred
 # statement runs at the end of its block, and a lambda or a spawned task may
 # run later still, so their subtrees are left alone.
-fn ir_mark_counter_sums(idx: Int, name: String, dir: String):
+fn ir_mark_counter_sums(idx: Int, name: String, dir: String, stride: String):
     n := get_node(idx)
     if n.kind == "defer" or n.kind == "errdefer" or n.kind == "lambda" or n.kind == "spawn":
         return
-    if ir_is_counter_step_sum(n, name, dir):
+    if ir_is_counter_step_sum_stride(n, name, dir, stride):
         ir_counter_steps.insert(idx, true)
     for child in n.children:
-        ir_mark_counter_sums(child, name, dir)
+        ir_mark_counter_sums(child, name, dir, stride)
 
 # mark the sums of a while counter in the statements of the body before its
 # step, when the step `step` marks is one of the body's own statements. the
 # condition was tested on the way in, and nothing before the step writes the
 # counter, so it is still within the bound there and `i + 1` (or `i - 1` for
 # a counter stepped down) stays in range, as the step itself does.
-fn ir_mark_counter_uses(body_idx: Int, step: Int, name: String, dir: String):
+fn ir_mark_counter_uses(body_idx: Int, step: Int, name: String, dir: String, stride: String):
     stmts := ir_block_statements(body_idx)
     for k in 0..stmts.len():
         stmt := stmts[k]
         if stmt == step or (node_kind(stmt) == "assignment" and node_child_count(stmt) == 2 and node_child(stmt, 1) == step):
             mut j := 0
             while j < k:
-                ir_mark_counter_sums(stmts[j], name, dir)
+                ir_mark_counter_sums(stmts[j], name, dir, stride)
                 j += 1
             return
 
@@ -1919,13 +1955,14 @@ pub fn ir_mark_guarded_steps(cond_idx: Int, body_idx: Int):
     mut candidates: List[String] := []
     ir_counter_candidates(cond_idx, candidates)
     for cand in candidates:
-        name := cand.substring(0, cand.len() - 1)
-        dir := cand.substring(cand.len() - 1, cand.len())
+        name := ir_parse_counter_cand_name(cand)
+        dir := ir_parse_counter_cand_dir(cand)
+        stride := ir_parse_counter_cand_stride(cand)
         if ir_assign_targets_global_slot(name):
             continue
         for stmt in ir_block_statements(body_idx):
             mut found: List[Int] := []
-            ir_counter_assignments(stmt, name, dir, false, found)
+            ir_counter_assignments(stmt, name, dir, stride, false, found)
             if found.len() > 0:
                 if node_kind(stmt) == "assignment" and found.len() == 1 and found[0] >= 0:
                     ir_counter_steps.insert(found[0], true)
@@ -1939,7 +1976,7 @@ pub fn ir_mark_guarded_steps(cond_idx: Int, body_idx: Int):
 # `match` payload of the same name would write the counter too, and so would a
 # parameter of that name. the checker rejects such a payload (E262), and the
 # rule stays so the proof does not lean on that.
-fn ir_counter_assignments(idx: Int, name: String, dir: String, nested: Bool, out: List[Int]):
+fn ir_counter_assignments(idx: Int, name: String, dir: String, stride: String, nested: Bool, out: List[Int]):
     n := get_node(idx)
     if ir_is_binding_kind(n.kind) and ir_binding_name(n) == name:
         out.push(-1)
@@ -1953,10 +1990,10 @@ fn ir_counter_assignments(idx: Int, name: String, dir: String, nested: Bool, out
         if nested:
             out.push(-1)
         else:
-            out.push(ir_counter_step_node(idx, name, dir))
+            out.push(ir_counter_step_node_stride(idx, name, dir, stride))
     inner := nested or n.kind == "lambda" or n.kind == "while" or n.kind == "while_stmt" or n.kind == "while_let" or n.kind == "for" or n.kind == "for_stmt"
     for child in n.children:
-        ir_counter_assignments(child, name, dir, inner, out)
+        ir_counter_assignments(child, name, dir, stride, inner, out)
 
 # mark the counter steps of a while loop that cannot overflow. with `i < e`
 # tested before every iteration, i is below the largest Int when the body
@@ -1970,15 +2007,16 @@ pub fn ir_mark_counter_steps(cond_idx: Int, body_idx: Int):
     mut candidates: List[String] := []
     ir_counter_candidates(cond_idx, candidates)
     for cand in candidates:
-        name := cand.substring(0, cand.len() - 1)
-        dir := cand.substring(cand.len() - 1, cand.len())
+        name := ir_parse_counter_cand_name(cand)
+        dir := ir_parse_counter_cand_dir(cand)
+        stride := ir_parse_counter_cand_stride(cand)
         if ir_assign_targets_global_slot(name):
             continue
         mut found: List[Int] := []
-        ir_counter_assignments(body_idx, name, dir, false, found)
+        ir_counter_assignments(body_idx, name, dir, stride, false, found)
         if found.len() == 1 and found[0] >= 0:
             ir_counter_steps.insert(found[0], true)
-            ir_mark_counter_uses(body_idx, found[0], name, dir)
+            ir_mark_counter_uses(body_idx, found[0], name, dir, stride)
 
 # true when the subtree has an `=` or compound assignment whose target
 # mentions name, including an index or field write through it

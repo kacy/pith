@@ -2472,13 +2472,38 @@ fn ir_emit_compound_assignment(node: Node):
         ir_emit_simple_binary(sum_r, ir_compound_op(node.children[0], compound_op), cur, rhs)
         ir_emit_name_store(name, ir_narrow_to_tid(c_get_expr_type(node.children[0]), sum_r))
 
+# emit a direct short-circuit CFG branch for boolean conditions in `if`, `elif`,
+# `while`, and `if`-expr without materializing intermediate 0/1 temp slots.
+fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
+    node := get_node(cond_idx)
+    if node.kind == "grouped" and node.children.len() >= 1:
+        ir_emit_cond_branch(node.children[0], true_label, false_label)
+        return
+    if node.kind == "unary" and node.value == "not" and node.children.len() >= 1:
+        ir_emit_cond_branch(node.children[0], false_label, true_label)
+        return
+    if node.kind == "binary" and node.children.len() >= 2:
+        if node.value == "and":
+            rhs_label := ir_label()
+            ir_emit_cond_branch(node.children[0], rhs_label, false_label)
+            ir_emit_label(rhs_label)
+            ir_emit_cond_branch(node.children[1], true_label, false_label)
+            return
+        if node.value == "or":
+            rhs_label := ir_label()
+            ir_emit_cond_branch(node.children[0], true_label, rhs_label)
+            ir_emit_label(rhs_label)
+            ir_emit_cond_branch(node.children[1], true_label, false_label)
+            return
+    cr := ir_expr(cond_idx)
+    ir_emit("brif {cr} {true_label} {false_label}")
+
 # emit a label and clear the return-tracking flag: a label starts a
 # fresh block, so whatever terminator came before it belongs to a
 # different path
 fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String, end_label: String):
     if branch.cond_idx >= 0:
-        cr := ir_expr(branch.cond_idx)
-        ir_emit("brif {cr} {then_label} {next_label}")
+        ir_emit_cond_branch(branch.cond_idx, then_label, next_label)
         if branch.body_idx >= 0:
             ir_mark_guarded_steps(branch.cond_idx, branch.body_idx)
     ir_emit_label(then_label)
@@ -2787,10 +2812,9 @@ fn ir_emit_if_or_let_expr(idx: Int, node: Node, emit_val: fn(Int) -> Int, takes_
         if ir_emit_if_let_arm(idx, node.children[0], node.children[1], node.children[2], result_temp, end_l, next_l, emit_val, takes_counts):
             stored_any = true
     else:
-        cond_r := ir_emit_call_arg(node.children[0])
         then_l := ir_label()
         next_l := ir_label()
-        ir_emit("brif {cond_r} {then_l} {next_l}")
+        ir_emit_cond_branch(node.children[0], then_l, next_l)
         ir_emit_label(then_l)
         if ir_emit_if_expr_branch_value(idx, node.children[1], result_temp, end_l, emit_val, takes_counts, false, 0):
             stored_any = true
@@ -2804,9 +2828,8 @@ fn ir_emit_if_or_let_expr(idx: Int, node: Node, emit_val: fn(Int) -> Int, takes_
             if ir_emit_if_let_arm(idx, branch.children[0], branch.children[1], branch.children[2], result_temp, end_l, after_l, emit_val, takes_counts):
                 stored_any = true
         else:
-            branch_cond_r := ir_emit_call_arg(branch.children[0])
             body_l := ir_label()
-            ir_emit("brif {branch_cond_r} {body_l} {after_l}")
+            ir_emit_cond_branch(branch.children[0], body_l, after_l)
             ir_emit_label(body_l)
             if ir_emit_if_expr_branch_value(idx, branch.children[1], result_temp, end_l, emit_val, takes_counts, false, 0):
                 stored_any = true
@@ -2927,8 +2950,7 @@ fn ir_emit_while_stmt(node: Node):
     end_label := ir_label()
     ir_emit_label(head_label)
     if node.children.len() >= 2:
-        cr := ir_expr(node.children[0])
-        ir_emit("brif {cr} {body_label} {end_label}")
+        ir_emit_cond_branch(node.children[0], body_label, end_label)
         ir_emit_label(body_label)
         ir_break_stack = ir_push_string(ir_break_stack, end_label)
         ir_continue_stack = ir_push_string(ir_continue_stack, head_label)

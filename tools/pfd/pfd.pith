@@ -1,3 +1,4 @@
+import std.bytes as bytes
 import std.fs as fs
 import std.io as io
 
@@ -44,20 +45,40 @@ fn default_config() -> FindConfig:
         DEFAULT_WORKERS,
     )
 
-fn is_default_ignored(name: String) -> Bool:
-    return name == ".git" or name == "target" or name == "node_modules"
+fn dir_prefix(dir_path: String) -> String:
+    mut end := dir_path.len()
+    while end > 1 and ord(dir_path[end - 1]) == 47:
+        end -= 1
+    trimmed := if end == dir_path.len(): dir_path else: dir_path.substring(0, end)
+    if trimmed == "/":
+        return "/"
+    return trimmed + "/"
 
-fn should_skip_name(name: String, cfg: FindConfig) -> Bool:
-    if not cfg.include_hidden and name.starts_with("."):
-        return true
-    if cfg.use_default_ignores and is_default_ignored(name):
-        return true
-    for ex in cfg.excludes:
-        if name == ex:
-            return true
+fn is_default_ignored_raw(item: String) -> Bool:
+    n := item.len()
+    if n == 6:
+        return item == "D/.git" or item == "F/.git"
+    if n == 8:
+        return item == "D/target" or item == "F/target"
+    if n == 14:
+        return item == "D/node_modules" or item == "F/node_modules"
     return false
 
-fn matches_entry(name: String, is_dir: Bool, cfg: FindConfig) -> Bool:
+fn should_skip_raw(item: String, cfg: FindConfig) -> Bool:
+    if item.len() <= 2:
+        return true
+    if not cfg.include_hidden and ord(item[2]) == 46:
+        return true
+    if cfg.use_default_ignores and is_default_ignored_raw(item):
+        return true
+    if cfg.excludes.len() > 0:
+        name := item.substring(2, item.len())
+        for ex in cfg.excludes:
+            if name == ex:
+                return true
+    return false
+
+fn matches_raw(item: String, is_dir: Bool, cfg: FindConfig, pat_safe_on_raw: Bool) -> Bool:
     match cfg.type_filter:
         TypeFilter.FileOnly =>
             if is_dir:
@@ -72,34 +93,48 @@ fn matches_entry(name: String, is_dir: Bool, cfg: FindConfig) -> Bool:
             return false
         mut ext_ok := false
         for ext in cfg.extensions:
-            if name.ends_with(ext):
+            if item.ends_with(ext):
                 ext_ok = true
                 break
         if not ext_ok:
             return false
     if cfg.pattern.len() > 0:
-        return name.contains(cfg.pattern)
+        if pat_safe_on_raw:
+            return item.contains(cfg.pattern)
+        return item.substring(2, item.len()).contains(cfg.pattern)
     return true
 
-fn walk_into(dir_path: String, depth: Int, cfg: FindConfig, buf: io.StringBuffer) -> Int:
+fn pattern_safe_on_raw(pat: String) -> Bool:
+    return pat.len() >= 2 and not pat.contains("/")
+
+fn walk_into(dir_path: String, depth: Int, cfg: FindConfig, pat_safe: Bool, buf: ByteBuffer) -> Int:
     if depth > MAX_WALK_DEPTH:
         return 0
     if cfg.max_depth > 0 and depth > cfg.max_depth:
         return 0
-    entries := fs.list_typed_nofollow(dir_path) catch:
+    raw := fs.list_typed_raw_nofollow(dir_path) catch:
         return 0
+    mut prefix := ""
     mut count := 0
-    for e in entries:
-        if should_skip_name(e.name, cfg):
+    can_descend := depth < MAX_WALK_DEPTH and (cfg.max_depth == 0 or depth < cfg.max_depth)
+    for item in raw:
+        if should_skip_raw(item, cfg):
             continue
-        if matches_entry(e.name, e.is_dir, cfg):
+        is_dir := ord(item[0]) == 68
+        matched := matches_raw(item, is_dir, cfg, pat_safe)
+        if matched:
             count += 1
-            if not cfg.count_only:
-                buf.write(e.path)
-                buf.write("\n")
-        if e.is_dir:
-            if cfg.max_depth == 0 or depth < cfg.max_depth:
-                count += walk_into(e.path, depth + 1, cfg, buf)
+        need_name := (matched and not cfg.count_only) or (is_dir and can_descend)
+        if need_name:
+            if prefix.len() == 0:
+                prefix = dir_prefix(dir_path)
+            name := item.substring(2, item.len())
+            if matched and not cfg.count_only:
+                _w1 := buf.write_string_utf8(prefix) catch 0
+                _w2 := buf.write_string_utf8(name) catch 0
+                _w3 := buf.write_word(10, 1)
+            if is_dir and can_descend:
+                count += walk_into(prefix + name, depth + 1, cfg, pat_safe, buf)
     return count
 
 fn clone_list_str(src: List[String]) -> List[String]:
@@ -123,25 +158,37 @@ fn clone_config(cfg: FindConfig) -> FindConfig:
     )
 
 fn worker(jobs: Channel[DirTask], pending: AtomicInt, cfg: FindConfig) -> FindResult:
-    buf := io.string_buffer()
+    buf := bytes.buffer()
+    defer buf.free()
+    pat_safe := pattern_safe_on_raw(cfg.pattern)
     mut total := 0
     while let task = jobs.recv():
         if task.depth <= MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth <= cfg.max_depth):
-            entries := fs.list_typed_nofollow(task.path) catch []
-            for e in entries:
-                if should_skip_name(e.name, cfg):
+            raw := fs.list_typed_raw_nofollow(task.path) catch []
+            mut prefix := ""
+            can_descend := task.depth < MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth < cfg.max_depth)
+            for item in raw:
+                if should_skip_raw(item, cfg):
                     continue
-                if matches_entry(e.name, e.is_dir, cfg):
+                is_dir := ord(item[0]) == 68
+                matched := matches_raw(item, is_dir, cfg, pat_safe)
+                if matched:
                     total += 1
-                    if not cfg.count_only:
-                        buf.write(e.path)
-                        buf.write("\n")
-                if e.is_dir:
-                    if task.depth < MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth < cfg.max_depth):
+                need_name := (matched and not cfg.count_only) or (is_dir and can_descend)
+                if need_name:
+                    if prefix.len() == 0:
+                        prefix = dir_prefix(task.path)
+                    name := item.substring(2, item.len())
+                    if matched and not cfg.count_only:
+                        _w1 := buf.write_string_utf8(prefix) catch 0
+                        _w2 := buf.write_string_utf8(name) catch 0
+                        _w3 := buf.write_word(10, 1)
+                    if is_dir and can_descend:
+                        child := prefix + name
                         pending.fetch_add(1)
-                        if not jobs.try_send(DirTask(e.path, task.depth + 1)):
+                        if not jobs.try_send(DirTask(child, task.depth + 1)):
                             pending.fetch_sub(1)
-                            total += walk_into(e.path, task.depth + 1, cfg, buf)
+                            total += walk_into(child, task.depth + 1, cfg, pat_safe, buf)
         if pending.fetch_sub(1) == 1:
             jobs.close()
     return FindResult(total, buf.string())
@@ -152,7 +199,9 @@ pub fn run_find(cfg: FindConfig) -> FindResult!:
     if roots.len() == 0:
         roots = ["."]
 
-    out := io.string_buffer()
+    out := bytes.buffer()
+    defer out.free()
+    pat_safe := pattern_safe_on_raw(cfg.pattern)
     mut total := 0
     mut work_dirs: List[DirTask] := []
 
@@ -164,25 +213,58 @@ pub fn run_find(cfg: FindConfig) -> FindResult!:
     if work_dirs.len() > 0:
         if cfg.workers <= 1:
             for t in work_dirs:
-                total += walk_into(t.path, t.depth, cfg, out)
+                total += walk_into(t.path, t.depth, cfg, pat_safe, out)
         else:
-            jobs := Channel[DirTask](16384)
-            pending := AtomicInt(0)
-            for t in work_dirs:
-                pending.fetch_add(1)
-                if not jobs.try_send(t):
-                    pending.fetch_sub(1)
-                    total += walk_into(t.path, t.depth, cfg, out)
-            if pending.load() > 0:
-                mut handles: List[Task[FindResult]] := []
-                for i in 0..cfg.workers:
-                    wcfg := clone_config(cfg)
-                    handles.push(spawn worker(jobs, pending, wcfg))
-                for h in handles:
-                    r := await h
-                    total += r.count
-                    if not cfg.count_only and r.output.len() > 0:
-                        out.write(r.output)
+            # Expand top directory level(s) synchronously so the worker pool
+            # starts with enough directories to spread across OS threads.
+            target_seeds := cfg.workers * 2
+            mut head := 0
+            while head < work_dirs.len() and (work_dirs.len() - head) < target_seeds:
+                task := work_dirs[head]
+                head += 1
+                if task.depth > MAX_WALK_DEPTH or (cfg.max_depth > 0 and task.depth > cfg.max_depth):
+                    continue
+                raw := fs.list_typed_raw_nofollow(task.path) catch []
+                mut prefix := ""
+                can_descend := task.depth < MAX_WALK_DEPTH and (cfg.max_depth == 0 or task.depth < cfg.max_depth)
+                for item in raw:
+                    if should_skip_raw(item, cfg):
+                        continue
+                    is_dir := ord(item[0]) == 68
+                    matched := matches_raw(item, is_dir, cfg, pat_safe)
+                    if matched:
+                        total += 1
+                    need_name := (matched and not cfg.count_only) or (is_dir and can_descend)
+                    if need_name:
+                        if prefix.len() == 0:
+                            prefix = dir_prefix(task.path)
+                        name := item.substring(2, item.len())
+                        if matched and not cfg.count_only:
+                            _w1 := out.write_string_utf8(prefix) catch 0
+                            _w2 := out.write_string_utf8(name) catch 0
+                            _w3 := out.write_word(10, 1)
+                        if is_dir and can_descend:
+                            work_dirs.push(DirTask(prefix + name, task.depth + 1))
+
+            remaining := work_dirs.len() - head
+            if remaining > 0:
+                jobs := Channel[DirTask](16384)
+                pending := AtomicInt(0)
+                for si in head..work_dirs.len():
+                    pending.fetch_add(1)
+                    if not jobs.try_send(work_dirs[si]):
+                        pending.fetch_sub(1)
+                        total += walk_into(work_dirs[si].path, work_dirs[si].depth, cfg, pat_safe, out)
+                if pending.load() > 0:
+                    mut handles: List[Task[FindResult]] := []
+                    for i in 0..cfg.workers:
+                        wcfg := clone_config(cfg)
+                        handles.push(spawn worker(jobs, pending, wcfg))
+                    for h in handles:
+                        r := await h
+                        total += r.count
+                        if not cfg.count_only and r.output.len() > 0:
+                            _w := out.write_string_utf8(r.output) catch 0
 
     if cfg.count_only:
         return FindResult(total, "{total}\n")

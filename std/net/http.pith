@@ -1350,8 +1350,8 @@ HTTP_TCHAR_HI := 6341068274398134270
 HTTP_HOST_LO := 3458623716202643456
 HTTP_HOST_HI := 5188146765093666814
 
-fn build_tchar_table() -> List[Int]:
-    mut tbl: List[Int] := []
+fn build_tchar_table() -> Bytes:
+    buf := bytes.buffer_with_capacity(256)
     for b in 0..256:
         mut ok := 0
         if b < 64:
@@ -1360,8 +1360,8 @@ fn build_tchar_table() -> List[Int]:
         elif b < 128:
             if bit_and(bit_shr(HTTP_TCHAR_HI, b - 64), 1) != 0:
                 ok = 1
-        tbl.push(ok)
-    return tbl
+        _w := buf.write_word(ok, 1)
+    return buf.take_bytes()
 
 HTTP_TCHAR_TABLE := build_tchar_table()
 
@@ -2078,7 +2078,7 @@ fn buffered_source(reader: BufferedBytesReader) -> ByteSource:
     return ByteSource(reader, tls.no_conn(), false, 0)
 
 fn tls_source(conn: tls.Conn) -> ByteSource:
-    return ByteSource(BufferedBytesReader(0), conn, true, 0)
+    return ByteSource(io.empty_buffered_bytes_reader(), conn, true, 0)
 
 # how many bytes of the next request are available, reading once when none
 # are buffered yet, so it returns when the first byte arrives. 0 means end of
@@ -3992,14 +3992,13 @@ fn read_request_head(src: ByteSource, cap: Int) -> Bytes!:
     return head
 
 fn read_head_once_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
-    head := reader.read_head_bounded(cap)
-    if head.is_err:
-        if io.is_read_until_limit_error(head.err):
+    head := reader.read_head_bounded(cap) catch err:
+        if io.is_read_until_limit_error(err):
             fail HEADER_LIMIT_MESSAGE
-        fail head.err
-    if head.ok.len() > cap:
+        fail err
+    if head.len() > cap:
         fail HEADER_LIMIT_MESSAGE
-    return head.ok
+    return head
 
 fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
     mut head := read_head_once_reader(reader, cap)!
@@ -4016,228 +4015,296 @@ fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
         head = read_head_once_reader(reader, cap)!
     return head
 
-# Read and parse one request directly from a buffered bytes reader via a fused
-# RFC 9112 pass, avoiding intermediate FieldScan and RequestHead allocations.
+# Read and parse one request directly from a buffered bytes reader via a single
+# fused RFC 9112 pass over the reader's inline cache, falling back to
+# `read_request_head_reader` only when a head spans chunk boundaries or starts
+# with leading empty lines.
 fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
-    raw := read_request_head_reader(reader, MAX_HEADER_BYTES)!
-    if raw.is_empty():
-        return empty_request()
-    skipped := skip_empty_lines(raw, 0)
-    mut head := raw
-    if skipped > 0:
-        head = raw.slice(skipped, raw.len())
-    n := head.len()
     tchar := HTTP_TCHAR_TABLE
+    mut pass := 0
+    while pass < 2:
+        direct := pass == 0
+        mut buf := bytes.empty()
+        mut start := 0
+        if direct:
+            avail := reader.fill_if_empty()!
+            if avail <= 0:
+                return empty_request()
+            buf = reader.cached_bytes()
+            start = reader.cached_cursor()
+            if buf[start] == 10 or buf[start] == 13:
+                pass = 1
+                continue
+        else:
+            raw := read_request_head_reader(reader, MAX_HEADER_BYTES)!
+            if raw.is_empty():
+                return empty_request()
+            skipped := skip_empty_lines(raw, 0)
+            if skipped > 0:
+                buf = raw.slice(skipped, raw.len())
+            else:
+                buf = raw
+            start = 0
 
-    mut pos := 0
-    mut method_end := 0
-    mut is_connect := false
-    mut method_text := ""
-    if n >= 5 and bytes_read_word(head, 0, 4) == 542393671:
-        method_end = 3
-        method_text = "GET"
-        pos = 4
-    else:
-        while pos < n and tchar[head[pos]] != 0:
+        n := buf.len()
+        mut pos := start
+        mut method_end := start
+        mut is_connect := false
+        mut method_text := ""
+        if pos + 5 <= n and bytes_read_word(buf, pos, 4) == 542393671:
+            method_end = pos + 3
+            method_text = "GET"
+            pos = pos + 4
+        else:
+            while pos < n and tchar[buf[pos]] != 0:
+                pos += 1
+            method_end = pos
+            if pos >= n:
+                if direct:
+                    pass = 1
+                    continue
+                fail bad_request("malformed request line")
+            if method_end == start or buf[pos] != 32:
+                fail bad_request("malformed request line")
             pos += 1
-        method_end = pos
-        if method_end == 0 or pos >= n or head[pos] != 32:
-            fail bad_request("malformed request line")
-        pos += 1
-        is_connect = method_end == 7 and bytes_equal_text(head, 0, method_end, "CONNECT")
-    target_start := pos
-    mut query_pos := -1
-    while pos < n:
-        tb := head[pos]
-        if tb <= 32 or tb == 127:
-            break
-        if tb == 63 and query_pos < 0:
-            query_pos = pos
-        pos += 1
-    target_end := pos
-    if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
-        fail TARGET_LIMIT_MESSAGE
-    if target_end == target_start or pos >= n or head[pos] != 32:
-        fail bad_request("malformed request line")
-    pos += 1
-    mut minor := 1
-    if pos + 10 <= n and bytes_read_word(head, pos, 8) == 3543824036068086856 and head[pos + 8] == 13 and head[pos + 9] == 10:
-        pos = pos + 10
-    else:
-        if not is_http_version(head, pos):
-            fail bad_request("malformed http version")
-        major := head[pos + 5] - 48
-        minor = head[pos + 7] - 48
-        pos = pos + 8
-        if pos < n and head[pos] == 13:
-            pos += 1
-        if pos >= n or head[pos] != 10:
-            fail bad_request("malformed request line")
-        pos += 1
-        if major != 1:
-            fail VERSION_MESSAGE
+            is_connect = (method_end - start) == 7 and bytes_equal_text(buf, start, method_end, "CONNECT")
 
-    mut path_start := target_start
-    mut path_end := target_end
-    mut authority_start := -1
-    mut authority_end := -1
-    mut query_start := -1
-    first := head[target_start]
-    if is_connect:
-        if first == 47 or not valid_host(head, target_start, target_end):
-            fail bad_request("CONNECT needs an authority-form target")
-        authority_start = target_start
-        authority_end = target_end
-        path_start = target_start
-        path_end = target_start
-    elif first == 47:
-        if query_pos >= 0:
-            path_end = query_pos
-            query_start = query_pos + 1
-    elif first == 42 and target_end == target_start + 1:
-        if not bytes_equal_text(head, 0, method_end, "OPTIONS"):
-            fail bad_request("only OPTIONS may use the asterisk-form target")
-    else:
-        mut i := target_start
-        while i < target_end and head[i] != 58:
-            i += 1
-        scheme_matches := header_name_matches(head, target_start, i, "http") or header_name_matches(head, target_start, i, "https")
-        if not scheme_matches or i + 3 > target_end or head[i + 1] != 47 or head[i + 2] != 47:
-            fail bad_request("malformed request target")
-        authority_start = i + 3
-        mut j := authority_start
-        while j < target_end and head[j] != 47 and head[j] != 63:
-            j += 1
-        authority_end = j
-        if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
-            fail bad_request("malformed request target authority")
-        path_start = authority_end
-        if query_pos >= 0:
-            path_end = query_pos
-            query_start = query_pos + 1
-
-    # scan header fields directly without allocating FieldScan or RequestHead.
-    mut content_length := -1
-    mut te_seen := false
-    mut te_last_chunked := false
-    mut te_chunked_count := 0
-    mut te_other := false
-    while true:
-        if pos >= n:
-            fail INCOMPLETE_HEAD_MESSAGE
-        line_start := pos
-        b := head[pos]
-        if b == 10:
-            break
-        if b == 13:
-            if pos + 1 < n and head[pos + 1] == 10:
+        target_start := pos
+        mut query_pos := -1
+        while pos < n:
+            tb := buf[pos]
+            if tb <= 32 or tb == 127:
                 break
-            fail bad_request("bare CR in the head")
-        if b == 32 or b == 9:
-            fail bad_request("folded or indented header field")
-        while pos < n and tchar[head[pos]] != 0:
+            if tb == 63 and query_pos < 0:
+                query_pos = pos
             pos += 1
-        name_end := pos
-        if name_end == line_start or pos >= n or head[pos] != 58:
-            fail bad_request("malformed header field")
+        target_end := pos
+        if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
+            fail TARGET_LIMIT_MESSAGE
+        if pos >= n:
+            if direct:
+                pass = 1
+                continue
+            fail bad_request("malformed request line")
+        if target_end == target_start or buf[pos] != 32:
+            fail bad_request("malformed request line")
         pos += 1
-        while pos < n and (head[pos] == 32 or head[pos] == 9):
+
+        mut minor := 1
+        if pos + 10 <= n and bytes_read_word(buf, pos, 8) == 3543824036068086856 and buf[pos + 8] == 13 and buf[pos + 9] == 10:
+            pos = pos + 10
+        else:
+            if direct and pos + 10 > n:
+                pass = 1
+                continue
+            if not is_http_version(buf, pos):
+                fail bad_request("malformed http version")
+            major := buf[pos + 5] - 48
+            minor = buf[pos + 7] - 48
+            pos = pos + 8
+            if pos < n and buf[pos] == 13:
+                pos += 1
+            if pos >= n or buf[pos] != 10:
+                fail bad_request("malformed request line")
             pos += 1
-        value_start := pos
-        mut value_end := pos
+            if major != 1:
+                fail VERSION_MESSAGE
+
+        mut path_start := target_start
+        mut path_end := target_end
+        mut authority_start := -1
+        mut authority_end := -1
+        mut query_start := -1
+        first := buf[target_start]
+        if is_connect:
+            if first == 47 or not valid_host(buf, target_start, target_end):
+                fail bad_request("CONNECT needs an authority-form target")
+            authority_start = target_start
+            authority_end = target_end
+            path_start = target_start
+            path_end = target_start
+        elif first == 47:
+            if query_pos >= 0:
+                path_end = query_pos
+                query_start = query_pos + 1
+        elif first == 42 and target_end == target_start + 1:
+            if not bytes_equal_text(buf, start, method_end, "OPTIONS"):
+                fail bad_request("only OPTIONS may use the asterisk-form target")
+        else:
+            mut i := target_start
+            while i < target_end and buf[i] != 58:
+                i += 1
+            scheme_matches := header_name_matches(buf, target_start, i, "http") or header_name_matches(buf, target_start, i, "https")
+            if not scheme_matches or i + 3 > target_end or buf[i + 1] != 47 or buf[i + 2] != 47:
+                fail bad_request("malformed request target")
+            authority_start = i + 3
+            mut j := authority_start
+            while j < target_end and buf[j] != 47 and buf[j] != 63:
+                j += 1
+            authority_end = j
+            if authority_end == authority_start or not valid_host(buf, authority_start, authority_end):
+                fail bad_request("malformed request target authority")
+            path_start = authority_end
+            if query_pos >= 0:
+                path_end = query_pos
+                query_start = query_pos + 1
+
+        # scan header fields directly without allocating FieldScan or RequestHead.
+        mut content_length := -1
+        mut te_seen := false
+        mut te_last_chunked := false
+        mut te_chunked_count := 0
+        mut te_other := false
+        mut need_fallback := false
+        mut head_end_pos := 0
         while true:
             if pos >= n:
-                fail INCOMPLETE_HEAD_MESSAGE
-            c := head[pos]
-            if c >= 33 and c != 127:
-                pos += 1
-                value_end = pos
-                continue
-            if c == 32 or c == 9:
-                pos += 1
-                continue
-            if c == 10:
-                break
-            if c == 13:
-                if pos + 1 < n and head[pos + 1] == 10:
+                if direct:
+                    need_fallback = true
                     break
-                fail bad_request("bare CR in a header field")
-            fail bad_request("control character in a header field")
-        if head[pos] == 13:
+                fail INCOMPLETE_HEAD_MESSAGE
+            if pos - start > MAX_HEADER_BYTES:
+                fail HEADER_LIMIT_MESSAGE
+            line_start := pos
+            b := buf[pos]
+            if b == 10:
+                head_end_pos = pos + 1
+                break
+            if b == 13:
+                if pos + 1 >= n:
+                    if direct:
+                        need_fallback = true
+                        break
+                    fail bad_request("bare CR in the head")
+                if buf[pos + 1] == 10:
+                    head_end_pos = pos + 2
+                    break
+                fail bad_request("bare CR in the head")
+            if b == 32 or b == 9:
+                fail bad_request("folded or indented header field")
+            while pos < n and tchar[buf[pos]] != 0:
+                pos += 1
+            name_end := pos
+            if pos >= n:
+                if direct:
+                    need_fallback = true
+                    break
+                fail bad_request("malformed header field")
+            if name_end == line_start or buf[pos] != 58:
+                fail bad_request("malformed header field")
             pos += 1
-        pos += 1
+            while pos < n and (buf[pos] == 32 or buf[pos] == 9):
+                pos += 1
+            value_start := pos
+            while pos < n and (buf[pos] >= 32 or buf[pos] == 9) and buf[pos] != 127:
+                pos += 1
+            if pos >= n:
+                if direct:
+                    need_fallback = true
+                    break
+                fail INCOMPLETE_HEAD_MESSAGE
+            raw_value_end := pos
+            c := buf[pos]
+            if c == 13:
+                if pos + 1 >= n:
+                    if direct:
+                        need_fallback = true
+                        break
+                    fail bad_request("bare CR in a header field")
+                if buf[pos + 1] != 10:
+                    fail bad_request("bare CR in a header field")
+                pos = pos + 2
+            elif c == 10:
+                pos += 1
+            else:
+                fail bad_request("control character in a header field")
 
-        name_len := name_end - line_start
-        if name_len == 14 and is_content_length_name(head, line_start):
-            length := parse_content_length(head, value_start, value_end)!
-            if content_length >= 0 and length != content_length:
-                fail bad_request("conflicting Content-Length")
-            content_length = length
-        elif name_len == 17 and header_name_matches(head, line_start, name_end, "transfer-encoding"):
-            te_seen = true
-            mut item := value_start
-            while item <= value_end:
-                mut item_end := item
-                while item_end < value_end and head[item_end] != 44:
-                    item_end += 1
-                coding_start := trim_ascii_start(head, item, item_end)
-                coding_end := trim_ascii_end(head, coding_start, item_end)
-                if coding_end > coding_start:
-                    if header_name_matches(head, coding_start, coding_end, "chunked"):
-                        te_chunked_count += 1
-                        te_last_chunked = true
-                    else:
-                        te_other = true
-                        te_last_chunked = false
-                item = item_end + 1
+            name_len := name_end - line_start
+            if name_len == 14 and is_content_length_name(buf, line_start):
+                mut value_end := raw_value_end
+                while value_end > value_start and (buf[value_end - 1] == 32 or buf[value_end - 1] == 9):
+                    value_end -= 1
+                length := parse_content_length(buf, value_start, value_end)!
+                if content_length >= 0 and length != content_length:
+                    fail bad_request("conflicting Content-Length")
+                content_length = length
+            elif name_len == 17 and header_name_matches(buf, line_start, name_end, "transfer-encoding"):
+                mut value_end := raw_value_end
+                while value_end > value_start and (buf[value_end - 1] == 32 or buf[value_end - 1] == 9):
+                    value_end -= 1
+                te_seen = true
+                mut item := value_start
+                while item <= value_end:
+                    mut item_end := item
+                    while item_end < value_end and buf[item_end] != 44:
+                        item_end += 1
+                    coding_start := trim_ascii_start(buf, item, item_end)
+                    coding_end := trim_ascii_end(buf, coding_start, item_end)
+                    if coding_end > coding_start:
+                        if header_name_matches(buf, coding_start, coding_end, "chunked"):
+                            te_chunked_count += 1
+                            te_last_chunked = true
+                        else:
+                            te_other = true
+                            te_last_chunked = false
+                    item = item_end + 1
 
-    if te_seen:
+        if need_fallback:
+            pass = 1
+            continue
+
+        if head_end_pos - start > MAX_HEADER_BYTES:
+            fail HEADER_LIMIT_MESSAGE
+
+        mut head := buf
+        if direct:
+            reader.advance_cached(head_end_pos - start)
+            head = buf.slice(start, head_end_pos)
+
+        if te_seen:
+            if minor == 0:
+                fail bad_request("Transfer-Encoding on an http/1.0 request")
+            if content_length >= 0:
+                fail bad_request("both Transfer-Encoding and Content-Length")
+            if not te_last_chunked or te_chunked_count > 1:
+                fail bad_request("chunked must be the final transfer coding, applied once")
+            if te_other:
+                fail NOT_IMPLEMENTED_PREFIX + "unsupported transfer coding"
+        if content_length < 0:
+            content_length = 0
+
+        mut body := bytes.empty()
+        if te_seen:
+            body = read_chunked_from(buffered_source(reader), MAX_REQUEST_BODY)!
+        elif content_length > 0:
+            if content_length > MAX_REQUEST_BODY:
+                fail BODY_LIMIT_MESSAGE
+            body = reader.read_exact_bytes(content_length)!
+
+        if method_text == "":
+            method_text = method_text_of(head, method_end - start)!
+        mut path_text := ""
+        if path_start < path_end:
+            path_text = bytes.substring_utf8(buf, path_start, path_end) catch:
+                fail bad_request("request line is not utf-8")
+        if path_text == "" and authority_start >= 0 and path_start == authority_end:
+            path_text = "/"
+        mut query_text := ""
+        if query_start >= 0 and query_start < target_end:
+            query_text = bytes.substring_utf8(buf, query_start, target_end) catch:
+                fail bad_request("request line is not utf-8")
+        mut version_text := "HTTP/1.1"
         if minor == 0:
-            fail bad_request("Transfer-Encoding on an http/1.0 request")
-        if content_length >= 0:
-            fail bad_request("both Transfer-Encoding and Content-Length")
-        if not te_last_chunked or te_chunked_count > 1:
-            fail bad_request("chunked must be the final transfer coding, applied once")
-        if te_other:
-            fail NOT_IMPLEMENTED_PREFIX + "unsupported transfer coding"
-    if content_length < 0:
-        content_length = 0
-
-    mut body := bytes.empty()
-    if te_seen:
-        body = read_chunked_from(buffered_source(reader), MAX_REQUEST_BODY)!
-    elif content_length > 0:
-        if content_length > MAX_REQUEST_BODY:
-            fail BODY_LIMIT_MESSAGE
-        body = reader.read_exact_bytes(content_length)!
-
-    if method_text == "":
-        method_text = method_text_of(head, method_end)!
-    mut path_text := ""
-    if path_start < path_end:
-        pt := bytes.substring_utf8(head, path_start, path_end)
-        if pt.is_err:
-            fail bad_request("request line is not utf-8")
-        path_text = pt.ok
-    if path_text == "" and authority_start >= 0 and path_start == authority_end:
-        path_text = "/"
-    mut query_text := ""
-    if query_start >= 0 and query_start < target_end:
-        qt := bytes.substring_utf8(head, query_start, target_end)
-        if qt.is_err:
-            fail bad_request("request line is not utf-8")
-        query_text = qt.ok
-    mut version_text := "HTTP/1.1"
-    if minor == 0:
-        version_text = "HTTP/1.0"
-    elif minor != 1:
-        version_text = "HTTP/1.{minor}"
-    mut overrides: Map[String, String]? := none
-    if authority_start >= 0:
-        mut host_map: Map[String, String] := {}
-        host_map.insert("Host", head_text(head, authority_start, authority_end)!)
-        overrides = host_map
-    return HttpRequestBytes(head: head, body: body, method_text: method_text, path_text: path_text, query_text: query_text, version_text: version_text, headers_text: "", body_text_cache: "", header_map: overrides, query_map: none, path_parts_cache: none)
+            version_text = "HTTP/1.0"
+        elif minor != 1:
+            version_text = "HTTP/1.{minor}"
+        mut overrides: Map[String, String]? := none
+        if authority_start >= 0:
+            mut host_map: Map[String, String] := {}
+            host_map.insert("Host", head_text(buf, authority_start, authority_end)!)
+            overrides = host_map
+        return HttpRequestBytes(head: head, body: body, method_text: method_text, path_text: path_text, query_text: query_text, version_text: version_text, headers_text: "", body_text_cache: "", header_map: overrides, query_map: none, path_parts_cache: none)
+    return empty_request()
 
 # read one request: the head, checked by parse_request_head, then the body it
 # frames. the stream is left at the start of the next request, so a keep-alive
@@ -5705,6 +5772,21 @@ struct WireConn:
     mut has_read_deadline: Bool
     mut has_write_deadline: Bool
 
+# an idle connection parked in the shared client pool. kept free of any
+# task-local BufferedBytesReader so shards hold only cross-task socket/TLS state.
+struct IdleConn:
+    stream: TcpStream
+    tls_conn: tls.Conn
+    use_tls: Bool
+    key: String
+    idle_since: Int
+
+fn idle_close(c: IdleConn):
+    if c.use_tls:
+        c.tls_conn.close()
+        return
+    c.stream.close()
+
 # a tls config that names none. config handles start at 0 and a Config
 # closes its handle when dropped, so a placeholder must use a handle that is
 # never issued.
@@ -5720,7 +5802,7 @@ fn tls_wire(stream: TcpStream, server_name: String, config: tls.Config, key: Str
     if conn.is_err:
         stream.close()
         fail conn.err
-    return WireConn(stream, BufferedBytesReader(0), conn!, true, key, 0, false, false, false)
+    return WireConn(stream, io.empty_buffered_bytes_reader(), conn!, true, key, 0, false, false, false)
 
 fn wire_source(c: WireConn) -> ByteSource:
     return ByteSource(c.reader, c.tls_conn, c.use_tls, c.stream.fd)
@@ -6222,7 +6304,7 @@ fn client_pool_stripe() -> Int:
 
 struct PoolShard:
     guard mu:
-        mut idle: Map[String, List[WireConn]]
+        mut idle: Map[String, List[IdleConn]]
         mut count: Int
 
 struct ConnPool:
@@ -6404,7 +6486,7 @@ IDLE_FRESH_SKIP_PROBE_MS := 50
 # too long, and nothing is waiting to be read on it. an idle connection with
 # bytes to read has been closed by the server, or sent something no request
 # asked for, and is not used again.
-fn idle_conn_usable(c: WireConn, idle_timeout_ms: Int, allow_skip_probe: Bool) -> Bool:
+fn idle_conn_usable(c: IdleConn, idle_timeout_ms: Int, allow_skip_probe: Bool) -> Bool:
     mut age := 0
     if idle_timeout_ms > 0 or allow_skip_probe:
         age = time_mod.mono_millis() - c.idle_since
@@ -6752,7 +6834,7 @@ impl Client:
     # close every idle connection. connections in use are not touched.
     fn close_idle_connections():
         for shard in self.pool.shards:
-            mut idle: Map[String, List[WireConn]] := {}
+            mut idle: Map[String, List[IdleConn]] := {}
             locked shard.mu:
                 if shard.count > 0:
                     idle = shard.idle
@@ -6760,7 +6842,7 @@ impl Client:
                     shard.count = 0
             for _, val in idle:
                 for c in val:
-                    wire_close(c)
+                    idle_close(c)
 
     # how many idle connections the client holds.
     fn idle_connections() -> Int:
@@ -6948,7 +7030,7 @@ impl Client:
         probes := if sharded: POOL_SHARDS else: 1
         while true:
             mut found := false
-            mut c := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, key, 0, false, false, false)
+            mut c := IdleConn(TcpStream(0), tls.no_conn(), false, key, 0)
             mut p := 0
             while p < probes:
                 idx := bit_and(start_shard + p, POOL_SHARDS - 1)
@@ -6969,14 +7051,13 @@ impl Client:
                 return self.dial(req, route, deadline)
             if idle_conn_usable(c, self.idle_conn_timeout_ms, allow_skip_probe):
                 if c.use_tls:
-                    c.reused = true
-                    return c
+                    return WireConn(c.stream, io.empty_buffered_bytes_reader(), c.tls_conn, true, c.key, c.idle_since, true, false, false)
                 # see put_idle: buffered readers belong to the task that built
                 # them, so this task acquires its own reusable reader slot.
                 checked_out := plain_wire(c.stream, key)
                 checked_out.reused = true
                 return checked_out
-            wire_close(c)
+            idle_close(c)
         fail "http: no connection"
 
     # dial a new connection for `route`, within dial_timeout_ms and the
@@ -7056,11 +7137,9 @@ impl Client:
         if c.has_write_deadline:
             tcp_set_write_deadline(c.stream.fd, 0)
             c.has_write_deadline = false
-        mut idle := c
         if not c.use_tls:
             io.release_tcp_bytes_reader(c.reader)
-            idle = WireConn(c.stream, BufferedBytesReader(0), c.tls_conn, false, c.key, 0, false, false, false)
-        idle.idle_since = time_mod.mono_millis()
+        idle := IdleConn(c.stream, c.tls_conn, c.use_tls, c.key, time_mod.mono_millis())
         key := c.key
         mut max_total := self.max_idle_conns_per_host * 4
         if max_total < 100:
@@ -7072,7 +7151,7 @@ impl Client:
         probes := if sharded: POOL_SHARDS else: 1
         mut stored := false
         mut has_evicted := false
-        mut evicted := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "", 0, false, false, false)
+        mut evicted := IdleConn(TcpStream(0), tls.no_conn(), false, "", 0)
         # once the connection is in the pool another task may take it, so
         # nothing here touches it after the push. total idle sockets are capped
         # at max(100, max_idle_conns_per_host * 4), evicting the oldest idle
@@ -7118,9 +7197,9 @@ impl Client:
                     stored = true
             p += 1
         if has_evicted:
-            wire_close(evicted)
+            idle_close(evicted)
         if not stored:
-            wire_close(idle)
+            idle_close(idle)
 
     # write `req` on `c` and read its response. the body is streamed into
     # `writer` when `streaming` is set, except a redirect's, which the caller
@@ -7762,7 +7841,7 @@ pub fn serve_connection_tls(conn: tls.Conn, handler: fn(HttpRequestBytes) -> Htt
 # serve_connection_tls with a ServerConfig. the deadlines go on the tcp
 # connection under the session, so they bound the tls reads and writes too.
 pub fn serve_connection_tls_with(conn: tls.Conn, handler: fn(HttpRequestBytes) -> HttpResponse, config: ServerConfig) -> Int!:
-    src := ByteSource(BufferedBytesReader(0), conn, true, conn.socket())
+    src := ByteSource(io.empty_buffered_bytes_reader(), conn, true, conn.socket())
     return serve_requests(server_conn(src, BufferedBytesWriter(0), handler, config))
 
 # accepts one client from a listener fd and serves exactly one request.
@@ -9144,18 +9223,18 @@ test "sharded put_idle probes all shards and WireConn tracks deadline flags":
     # prematurely closing connections after probing only 4 shards.
     c := client().with_max_idle_conns_per_host(32)
     for _ in 0..32:
-        w := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
+        w := WireConn(TcpStream(0), io.empty_buffered_bytes_reader(), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
         c.put_idle(w)
     assert_eq(c.idle_connections(), 32)
     # One more beyond the per-host cap is rejected/closed, keeping total at 32.
-    extra := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
+    extra := WireConn(TcpStream(0), io.empty_buffered_bytes_reader(), tls.no_conn(), false, "http://shard-test:80", 0, false, false, false)
     c.put_idle(extra)
     assert_eq(c.idle_connections(), 32)
     c.close_idle_connections()
     assert_eq(c.idle_connections(), 0)
 
     # WireConn deadline flag state machine
-    wc := WireConn(TcpStream(0), BufferedBytesReader(0), tls.no_conn(), false, "http://dl:80", 0, false, false, false)
+    wc := WireConn(TcpStream(0), io.empty_buffered_bytes_reader(), tls.no_conn(), false, "http://dl:80", 0, false, false, false)
     arm_wire_deadline_at(wc, 0, true)
     arm_wire_deadline_at(wc, 0, false)
     assert(not wc.has_read_deadline and not wc.has_write_deadline)

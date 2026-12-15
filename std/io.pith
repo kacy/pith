@@ -84,15 +84,17 @@ interface TextTarget:
     fn write_all(data: String) -> Int!
     fn write_all_ctx(ctx: Context, data: String) -> Int!BlockingError
 
-# a buffered bytes reader's state: the source a fill reads from, how much it
-# asks for at a time, what it has read and not handed out yet, and the read
-# cursor into `cache`. consuming advances `cursor` in O(1) instead of copying
-# the unconsumed suffix on every small read; the prefix is dropped on refill.
+# a buffered bytes reader's state: stored in a flat threadlocal slot table
+# indexed by `BufferedBytesReader.handle - 1` so reads avoid map hashing while
+# keeping `BufferedBytesReader` itself an immutable, shareable handle.
 struct BufferedBytesReaderState:
-    source: BytesReader
-    chunk_size: Int
-    cache: Bytes
-    cursor: Int
+    mut source: BytesReader
+    mut chunk_size: Int
+    mut cache: Bytes
+    mut cursor: Int
+    mut closed: Bool
+    mut pooled: Bool
+    mut gen: Int
 
 # a buffered bytes writer's state: its target, how much it holds before it
 # flushes, and what it holds.
@@ -102,8 +104,9 @@ struct BufferedBytesWriterState:
     mut cache: List[Bytes]
     mut cache_len: Int
 
-threadlocal mut buffered_bytes_readers: Map[Int, BufferedBytesReaderState] := {}
-threadlocal mut pooled_tcp_reader: BufferedBytesReader? := none
+threadlocal mut buffered_bytes_readers: List[BufferedBytesReaderState?] := []
+threadlocal mut buffered_bytes_reader_free: List[Int] := []
+threadlocal mut pooled_tcp_reader_handle: Int := 0
 threadlocal mut pooled_tcp_reader_in_use: Bool := false
 
 threadlocal mut buffered_bytes_writers: Map[Int, BufferedBytesWriterState] := {}
@@ -429,7 +432,9 @@ impl BufferedBytesReader:
     # are: it waits for the first byte of whatever comes next. 0 means end of
     # stream.
     fn wait_bytes() -> Int!:
-        if let state = buffered_bytes_readers.get(self.handle):
+        if let state = bbr_state(self):
+            if state.closed:
+                return 0
             cached := state.cache.len() - state.cursor
             if cached > 0:
                 return cached
@@ -444,16 +449,46 @@ impl BufferedBytesReader:
 
     # how many bytes this reader holds that nothing has read yet.
     fn cached_len() -> Int:
-        if let state = buffered_bytes_readers.get(self.handle):
-            return state.cache.len() - state.cursor
+        if let state = bbr_state(self):
+            if not state.closed:
+                return state.cache.len() - state.cursor
+        return 0
+
+    # return the backing cache slice currently held by this reader.
+    fn cached_bytes() -> Bytes:
+        if let state = bbr_state(self):
+            if not state.closed:
+                return state.cache
+        return bytes.empty()
+
+    # return the current read offset within `cached_bytes()`.
+    fn cached_cursor() -> Int:
+        if let state = bbr_state(self):
+            if not state.closed:
+                return state.cursor
+        return 0
+
+    # advance the read cursor past `consumed` cached bytes in O(1).
+    fn advance_cached(consumed: Int):
+        if let state = bbr_state(self):
+            if not state.closed:
+                buffered_bytes_reader_consume(state, consumed)
+
+    # ensure at least one byte is cached when the stream is not at EOF.
+    fn fill_if_empty() -> Int!:
+        if let state = bbr_state(self):
+            if state.closed:
+                return 0
+            avail := state.cache.len() - state.cursor
+            if avail > 0:
+                return avail
+            return buffered_bytes_reader_fill(state)
         return 0
 
     fn free():
         free_buffered_bytes_reader(self)
 
-# a reader nobody frees gives its entry back when its last value dies. the
-# source is released with the entry, so a source with a destructor of its own,
-# such as a file, closes then if nothing else holds it.
+# a reader nobody frees releases its source and cache when its last value dies.
 impl Drop for BufferedBytesReader:
     fn drop():
         self.free()
@@ -464,7 +499,9 @@ impl Drop for BufferedBytesReader:
 pub fn buffered_read_available(reader: BufferedBytesReader, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
         return bytes.empty()
-    if let state = buffered_bytes_readers.get(reader.handle):
+    if let state = bbr_state(reader):
+        if state.closed:
+            return bytes.empty()
         if state.cursor >= state.cache.len():
             if buffered_bytes_reader_fill(state)! <= 0:
                 return bytes.empty()
@@ -532,48 +569,92 @@ pub fn string_buffer() -> StringBuffer:
 pub fn bytes_reader(data: Bytes) -> BytesCursor:
     return BytesCursor(allocate_bytes_reader_handle(data))
 
+BBR_SLOT_MASK := 16777215
+
+fn bbr_pack_handle(idx: Int, gen: Int) -> Int:
+    return bit_or(bit_shl(gen, 24), idx + 1)
+
+fn bbr_state(reader: BufferedBytesReader) -> BufferedBytesReaderState?:
+    raw := reader.handle
+    idx := bit_and(raw, BBR_SLOT_MASK) - 1
+    if idx < 0 or idx >= buffered_bytes_readers.len():
+        return none
+    if let state = buffered_bytes_readers[idx]:
+        if state.gen == bit_shr(raw, 24):
+            return state
+    return none
+
+fn bbr_alloc(source: BytesReader, chunk_size: Int, pooled: Bool) -> Int:
+    if let idx = buffered_bytes_reader_free.pop():
+        if let existing = buffered_bytes_readers[idx]:
+            existing.source = source
+            existing.chunk_size = chunk_size
+            existing.cache = bytes.empty()
+            existing.cursor = 0
+            existing.closed = false
+            existing.pooled = pooled
+            existing.gen += 1
+            return bbr_pack_handle(idx, existing.gen)
+        buffered_bytes_readers[idx] = BufferedBytesReaderState(source, chunk_size, bytes.empty(), 0, false, pooled, 1)
+        return bbr_pack_handle(idx, 1)
+    idx := buffered_bytes_readers.len()
+    buffered_bytes_readers.push(BufferedBytesReaderState(source, chunk_size, bytes.empty(), 0, false, pooled, 1))
+    return bbr_pack_handle(idx, 1)
+
 # a buffered reader over any bytes source. it reads `chunk_size` bytes at a
 # time, or the default chunk size when that is 0 or less.
 pub fn buffered_bytes_reader(source: BytesReader, chunk_size: Int) -> BufferedBytesReader:
-    handle := next_io_handle()
-    buffered_bytes_readers.insert(handle, BufferedBytesReaderState(source, normalized_chunk_size(chunk_size), bytes.empty(), 0))
+    handle := bbr_alloc(source, normalized_chunk_size(chunk_size), false)
     return BufferedBytesReader(handle)
 
+# return an empty, closed buffered bytes reader placeholder.
+pub fn empty_buffered_bytes_reader() -> BufferedBytesReader:
+    return BufferedBytesReader(0)
+
 # acquire a per-task reusable buffered reader bound to `stream`, avoiding
-# per-request registry map insert/remove churn on pooled client connections.
+# per-request allocation churn on pooled client connections.
 # pair with `release_tcp_bytes_reader`.
 pub fn acquire_tcp_bytes_reader(stream: TcpStream, chunk_size: Int) -> BufferedBytesReader:
     size := normalized_chunk_size(chunk_size)
     if not pooled_tcp_reader_in_use:
-        if let existing = pooled_tcp_reader:
-            if let state = buffered_bytes_readers.get(existing.handle):
-                state.source = stream
-                state.chunk_size = size
-                state.cache = bytes.empty()
-                state.cursor = 0
-                pooled_tcp_reader_in_use = true
-                return existing
-        created := buffered_bytes_reader(stream, size)
-        pooled_tcp_reader = created
+        if pooled_tcp_reader_handle > 0:
+            idx := bit_and(pooled_tcp_reader_handle, BBR_SLOT_MASK) - 1
+            if idx >= 0 and idx < buffered_bytes_readers.len():
+                if let existing = buffered_bytes_readers[idx]:
+                    existing.source = stream
+                    existing.chunk_size = size
+                    existing.cache = bytes.empty()
+                    existing.cursor = 0
+                    existing.closed = false
+                    existing.pooled = true
+                    existing.gen += 1
+                    pooled_tcp_reader_handle = bbr_pack_handle(idx, existing.gen)
+                    pooled_tcp_reader_in_use = true
+                    return BufferedBytesReader(pooled_tcp_reader_handle)
+        handle := bbr_alloc(stream, size, true)
+        pooled_tcp_reader_handle = handle
         pooled_tcp_reader_in_use = true
-        return created
+        return BufferedBytesReader(handle)
     return buffered_bytes_reader(stream, size)
 
 # return a reader from `acquire_tcp_bytes_reader` to this task's reusable slot,
-# or free it normally if it was a spill reader.
+# or clear it normally if it was a spill reader.
 pub fn release_tcp_bytes_reader(reader: BufferedBytesReader):
-    if reader.handle <= 0:
+    raw := reader.handle
+    idx := bit_and(raw, BBR_SLOT_MASK) - 1
+    if idx < 0 or idx >= buffered_bytes_readers.len():
         return
-    if let existing = pooled_tcp_reader:
-        if reader.handle == existing.handle:
-            if pooled_tcp_reader_in_use:
-                if let state = buffered_bytes_readers.get(reader.handle):
-                    state.source = TcpStream(0)
-                    state.cache = bytes.empty()
-                    state.cursor = 0
-                pooled_tcp_reader_in_use = false
+    if let state = buffered_bytes_readers[idx]:
+        if state.gen != bit_shr(raw, 24) or state.closed:
             return
-    buffered_bytes_readers.remove(reader.handle)
+        state.source = TcpStream(0)
+        state.cache = bytes.empty()
+        state.cursor = 0
+        state.closed = true
+        if state.pooled:
+            pooled_tcp_reader_in_use = false
+        else:
+            buffered_bytes_reader_free.push(idx)
 
 # a buffered writer over any bytes target. it flushes once it holds
 # `chunk_size` bytes, or the default chunk size when that is 0 or less.
@@ -1662,7 +1743,9 @@ fn find_bytes_sep_from(data: Bytes, start: Int, sep: Bytes) -> Int:
 fn buffered_bytes_reader_read_internal(reader: BufferedBytesReader, max_bytes: Int) -> Bytes!:
     if max_bytes <= 0:
         return bytes.empty()
-    if let state = buffered_bytes_readers.get(reader.handle):
+    if let state = bbr_state(reader):
+        if state.closed:
+            return bytes.empty()
         avail := state.cache.len() - state.cursor
         if avail >= max_bytes:
             cached := state.cache
@@ -1720,7 +1803,9 @@ pub fn is_read_until_limit_error(message: String) -> Bool:
 fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReader, sep: Bytes, include_sep: Bool, cap: Int) -> Bytes!:
     if sep.is_empty():
         fail "empty separator"
-    if let state = buffered_bytes_readers.get(reader.handle):
+    if let state = bbr_state(reader):
+        if state.closed:
+            return bytes.empty()
         cached0 := state.cache
         cursor0 := state.cursor
         sep0 := find_bytes_sep_from(cached0, cursor0, sep)
@@ -1815,7 +1900,9 @@ pub fn head_end(data: Bytes, start: Int) -> Int:
 HEAD_END_OVERLAP := 2
 
 fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: Int) -> Bytes!:
-    if let state = buffered_bytes_readers.get(reader.handle):
+    if let state = bbr_state(reader):
+        if state.closed:
+            return bytes.empty()
         # the common case: the whole head is already cached, so it comes back as
         # one slice with no staging buffer and an O(1) cursor advance
         mut cached := state.cache
@@ -1830,6 +1917,23 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
             else:
                 state.cursor = end
             return cached.slice(cursor, end)
+        # when the cache was empty, try one direct fill before allocating a staging buffer
+        if cursor >= cached.len():
+            filled0 := buffered_bytes_reader_fill(state)!
+            if filled0 <= 0:
+                return bytes.empty()
+            cached = state.cache
+            cursor = state.cursor
+            end = head_end(cached, cursor)
+            if end >= 0:
+                if cap > 0 and (end - cursor) > cap:
+                    fail READ_UNTIL_LIMIT_PREFIX + "{cap} bytes without the separator"
+                if end >= cached.len():
+                    state.cache = bytes.empty()
+                    state.cursor = 0
+                else:
+                    state.cursor = end
+                return cached.slice(cursor, end)
         buf := bytes.buffer()
         # as in the read_until loop, the buffer has no destructor
         errdefer buf.free()
@@ -3346,7 +3450,7 @@ test "io string buffer survives repeated create, write and close cycles":
 
 # how many entries the registries hold on this task, across every map.
 fn registry_entries() -> Int:
-    return string_reader_data.len() + string_reader_offsets.len() + bytes_reader_data.len() + bytes_reader_offsets.len() + buffered_bytes_readers.len() + buffered_bytes_writers.len() + buffered_readers.len() + buffered_writers.len()
+    return string_reader_data.len() + string_reader_offsets.len() + bytes_reader_data.len() + bytes_reader_offsets.len() + buffered_bytes_writers.len() + buffered_readers.len() + buffered_writers.len()
 
 # one of each registry type, used and then let go without a close or a free.
 fn abandon_one_of_each(i: Int) -> Int!:

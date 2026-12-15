@@ -151,14 +151,47 @@ fn bucket_worker(jobs: Channel[DuTask], pending: AtomicInt, nbuckets: Int) -> Li
 fn sum_dir_parallel(root: String, workers: Int) -> Int:
     if workers <= 1:
         return walk_size_only(root, 0)
+    # Seed the channel with enough subdirectories before spawning workers so
+    # workers stay spread across OS threads instead of parking on an empty
+    # channel and collapsing onto one worker thread on wakeup.
+    target_seeds := workers * 2
+    mut seed_dirs: List[DuTask] := [DuTask(root, 0, 0)]
+    mut head := 0
+    mut total := 0
+    while head < seed_dirs.len() and (seed_dirs.len() - head) < target_seeds:
+        task := seed_dirs[head]
+        head += 1
+        if task.depth > MAX_WALK_DEPTH:
+            continue
+        raw := fs.read_dir_raw_nofollow(task.path) catch []
+        mut prefix := ""
+        for item in raw:
+            slash := item.index_of("/")
+            if slash < 1:
+                continue
+            if ord(item[0]) == 68:
+                if task.depth < MAX_WALK_DEPTH:
+                    if prefix.len() == 0:
+                        prefix = dir_prefix(task.path)
+                    child := prefix + item.substring(slash + 1, item.len())
+                    seed_dirs.push(DuTask(child, task.depth + 1, 0))
+            else:
+                total += parse_raw_size(item, slash)
+    remaining := seed_dirs.len() - head
+    if remaining <= 0:
+        return total
     jobs := Channel[DuTask](16384)
-    pending := AtomicInt(1)
-    if not jobs.try_send(DuTask(root, 0, 0)):
-        return walk_size_only(root, 0)
+    pending := AtomicInt(remaining)
+    for si in head..seed_dirs.len():
+        if not jobs.try_send(seed_dirs[si]):
+            pending.fetch_sub(1)
+            total += walk_size_only(seed_dirs[si].path, seed_dirs[si].depth)
+    if pending.load() == 0:
+        jobs.close()
+        return total
     mut handles: List[Task[Int]] := []
     for i in 0..workers:
         handles.push(spawn size_worker(jobs, pending))
-    mut total := 0
     for h in handles:
         total += await h
     return total

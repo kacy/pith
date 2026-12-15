@@ -48,6 +48,8 @@ pub struct JqConfig:
     pub target_field_bytes: Bytes
     pub target_colon_bytes: Bytes
     pub project_fields: List[String]
+    pub project_field_bytes: List[Bytes]
+    pub project_key_prefixes: List[String]
     pub raw_output: Bool
     pub compact: Bool
     pub workers: Int
@@ -76,6 +78,8 @@ fn default_config() -> JqConfig:
         "",
         bytes.empty(),
         bytes.empty(),
+        [],
+        [],
         [],
         false,
         true,
@@ -195,7 +199,7 @@ fn is_valid_json_scalar(data: Bytes, start: Int, end: Int) -> Bool:
         return true
     return is_valid_json_number(data, start, end)
 
-fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfig, pred_seen: List[Int], pred_ok: List[Int], target_span: List[Int]) -> Int:
+fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfig, pred_seen: List[Int], pred_ok: List[Int], target_span: List[Int], proj_start: List[Int], proj_end: List[Int]) -> Int:
     mut s := raw_start
     mut e := raw_end
     while s < e and is_ws(data[s]):
@@ -209,6 +213,10 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
     for pi in 0..np:
         pred_seen[pi] = 0
         pred_ok[pi] = 0
+    nproj := cfg.project_field_bytes.len()
+    for fi in 0..nproj:
+        proj_start[fi] = -1
+        proj_end[fi] = 0
     # target_span: [found, val_start, val_end, is_string, int_ok, int_val]
     target_span[0] = 0
     target_span[1] = 0
@@ -347,6 +355,13 @@ fn eval_flat_object_line(data: Bytes, raw_start: Int, raw_end: Int, cfg: JqConfi
                     target_span[4] = 1
                     target_span[5] = parsed_t.1
 
+        # Record projected field spans if needed (last-key-wins).
+        if nproj > 0:
+            for fi in 0..nproj:
+                if bytes_eq_slice(data, kstart, kend, cfg.project_field_bytes[fi]):
+                    proj_start[fi] = vstart
+                    proj_end[fi] = if is_str: vend + 1 else: vend
+
     for pi in 0..np:
         if pred_seen[pi] == 0 or pred_ok[pi] == 0:
             return 0
@@ -410,7 +425,8 @@ fn find_compact_field_value(data: Bytes, s: Int, e: Int, key_colon: Bytes, next_
     return (0, 0, 0, false, pos)
 
 fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig) -> ChunkResult:
-    out := io.string_buffer()
+    out := bytes.buffer()
+    defer out.free()
     mut matched := 0
     mut sum_val := 0
     mut segments: List[ChunkSegment] := []
@@ -423,6 +439,12 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
         pred_seen.push(0)
         pred_ok.push(0)
         pred_hints.push(-2)
+    nproj := cfg.project_field_bytes.len()
+    mut proj_start: List[Int] := []
+    mut proj_end: List[Int] := []
+    for _fi in 0..nproj:
+        proj_start.push(-1)
+        proj_end.push(0)
     mut target_span: List[Int] := [0, 0, 0, 0, 0, 0]
     mut target_hint := -2
 
@@ -579,7 +601,7 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
             if status < 0 or status == 1:
                 # Validate matched lines (and lines that skipped the SIMD shortcut)
                 # through the full single-pass flat JSON object validator.
-                status = eval_flat_object_line(data, pos, nl, cfg, pred_seen, pred_ok, target_span)
+                status = eval_flat_object_line(data, pos, nl, cfg, pred_seen, pred_ok, target_span, proj_start, proj_end)
             if status < 0:
                 if out.len() > 0:
                     segments.push(ChunkSegment.Text(out.string()))
@@ -600,31 +622,32 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                         mut trim_end := nl
                         if trim_end > pos and data[trim_end - 1] == 13:
                             trim_end -= 1
-                        line_txt := bytes.substring_utf8(data, pos, trim_end) catch ""
-                        out.write(line_txt)
-                        out.write("\n")
+                        _w1 := out.write_range(data, pos, trim_end - pos)
+                        _w2 := out.write_word(10, 1)
                     OutputKind.Field =>
                         if target_span[0] == 0:
-                            out.write("null\n")
+                            _w0 := out.write_string_utf8("null\n") catch 0
                         elif target_span[3] == 1:
-                            txt := bytes.substring_utf8(data, target_span[1], target_span[2]) catch ""
                             if cfg.raw_output:
-                                out.write(txt)
-                                out.write("\n")
+                                _w1 := out.write_range(data, target_span[1], target_span[2] - target_span[1])
+                                _w2 := out.write_word(10, 1)
                             else:
-                                out.write("\"")
-                                out.write(txt)
-                                out.write("\"\n")
+                                _w1 := out.write_word(34, 1)
+                                _w2 := out.write_range(data, target_span[1], target_span[2] - target_span[1])
+                                _w3 := out.write_word(2594, 2)
                         else:
-                            txt := bytes.substring_utf8(data, target_span[1], target_span[2]) catch "null"
-                            out.write(txt)
-                            out.write("\n")
+                            _w1 := out.write_range(data, target_span[1], target_span[2] - target_span[1])
+                            _w2 := out.write_word(10, 1)
                     OutputKind.Project =>
-                        if out.len() > 0:
-                            segments.push(ChunkSegment.Text(out.string()))
-                            out.clear()
-                        segments.push(ChunkSegment.Fallback(pos, nl))
-                        matched -= 1
+                        _wo := out.write_word(123, 1)
+                        for fi in 0..nproj:
+                            _wk := out.write_string_utf8(cfg.project_key_prefixes[fi]) catch 0
+                            ps := proj_start[fi]
+                            if ps >= 0:
+                                _wv := out.write_range(data, ps, proj_end[fi] - ps)
+                            else:
+                                _wn := out.write_string_utf8("null") catch 0
+                        _wc := out.write_word(2685, 2)
         pos = nl + 1
 
     if out.len() > 0:
@@ -635,6 +658,15 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
 fn dom_navigate(root: Int, dotted: String) -> Int:
     if dotted.len() == 0 or dotted == ".":
         return root
+    if not dotted.contains("."):
+        if json.type_of(root) == "object":
+            return json.object_get(root, dotted)
+        if json.type_of(root) == "array":
+            idx := parse_int(dotted) catch -1
+            if idx < 0:
+                return -1
+            return json.array_get(root, idx)
+        return -1
     mut cur := root
     for seg in dotted.split("."):
         if seg.len() == 0:
@@ -803,8 +835,15 @@ fn clone_jq_config(cfg: JqConfig) -> JqConfig:
             p.bool_val,
         ))
     mut proj: List[String] := []
+    mut proj_bytes: List[Bytes] := []
+    mut proj_prefixes: List[String] := []
     for f in cfg.project_fields:
         proj.push(f)
+        proj_bytes.push(bytes.from_string_utf8(f))
+        if proj_prefixes.len() == 0:
+            proj_prefixes.push("\"" + f + "\":")
+        else:
+            proj_prefixes.push(",\"" + f + "\":")
     mut t_bytes := bytes.empty()
     mut t_colon := bytes.empty()
     if cfg.target_field.len() > 0:
@@ -819,6 +858,8 @@ fn clone_jq_config(cfg: JqConfig) -> JqConfig:
         t_bytes,
         t_colon,
         proj,
+        proj_bytes,
+        proj_prefixes,
         cfg.raw_output,
         cfg.compact,
         cfg.workers,
@@ -1042,11 +1083,17 @@ fn parse_filter_into(expr: String, cfg: JqConfig) -> Bool!:
         elif stage.starts_with("{{") and stage.ends_with("}}"):
             inner := stage.substring(1, stage.len() - 1).trim()
             cfg.output_kind = OutputKind.Project
-            cfg.fast_eligible = false
             for item in inner.split(","):
                 name := item.trim()
                 if name.len() > 0:
+                    if name.contains(".") or name.contains("\"") or name.contains("\\"):
+                        cfg.fast_eligible = false
                     cfg.project_fields.push(name)
+                    cfg.project_field_bytes.push(bytes.from_string_utf8(name))
+                    if cfg.project_key_prefixes.len() == 0:
+                        cfg.project_key_prefixes.push("\"" + name + "\":")
+                    else:
+                        cfg.project_key_prefixes.push(",\"" + name + "\":")
         elif stage.starts_with("."):
             field := stage.substring(1, stage.len()).trim()
             if field.len() > 0:

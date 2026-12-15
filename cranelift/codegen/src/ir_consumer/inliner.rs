@@ -269,9 +269,12 @@ fn compile_one_built_function(
             err_msg, detail
         )));
     }
-    let code = ctx
-        .compiled_code()
-        .expect("compiled_code missing after successful compile");
+    let code = ctx.compiled_code().ok_or_else(|| {
+        CompileError::ModuleError(format!(
+            "IR consumer: compiled_code missing after compile for '{}'",
+            func_name
+        ))
+    })?;
 
     let mut overflow_traps = Vec::new();
     for trap in code.buffer.traps() {
@@ -348,53 +351,61 @@ pub(super) fn define_with_inlining(
         // each worker pulls an exclusive chunk of indices, takes `slots[i]`
         // (unique per index), and writes to its own `Vec<(usize, Result)>`.
         let slots_mut = std::sync::Mutex::new(slots);
-        let worker_results: Vec<Vec<(usize, Result<CompiledFuncOutput, CompileError>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let next_ref = &next_idx;
-                    let slots_ref = &slots_mut;
-                    let bodies_ref = &bodies;
-                    let hoist_ref = &effective_hoist_calls;
-                    let used_ref = &used_preempt_stub;
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let start = next_ref.fetch_add(4, Ordering::Relaxed);
-                            if start >= total {
-                                break;
-                            }
-                            let end = (start + 4).min(total);
-                            let batch: Vec<(usize, BuiltFunc)> = {
-                                let mut guard = slots_ref.lock().unwrap();
-                                (start..end)
-                                    .filter_map(|i| guard[i].take().map(|b| (i, b)))
-                                    .collect()
-                            };
-                            for (i, item) in batch {
-                                let res = compile_one_built_function(
-                                    item,
-                                    isa,
-                                    bodies_ref,
-                                    hoist_ref,
-                                    preempt_yield_id,
-                                    preempt_stub_id,
-                                    used_ref,
-                                    overflow_code,
-                                    enabled,
-                                );
-                                local.push((i, res));
-                            }
+        let worker_results: Result<
+            Vec<Vec<(usize, Result<CompiledFuncOutput, CompileError>)>>,
+            CompileError,
+        > = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next_idx;
+                let slots_ref = &slots_mut;
+                let bodies_ref = &bodies;
+                let hoist_ref = &effective_hoist_calls;
+                let used_ref = &used_preempt_stub;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let start = next_ref.fetch_add(4, Ordering::Relaxed);
+                        if start >= total {
+                            break;
                         }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("codegen worker panicked"))
-                    .collect()
-            });
-        for chunk in worker_results {
+                        let end = (start + 4).min(total);
+                        let batch: Vec<(usize, BuiltFunc)> = {
+                            let mut guard = slots_ref
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            (start..end)
+                                .filter_map(|i| guard[i].take().map(|b| (i, b)))
+                                .collect()
+                        };
+                        for (i, item) in batch {
+                            let res = compile_one_built_function(
+                                item,
+                                isa,
+                                bodies_ref,
+                                hoist_ref,
+                                preempt_yield_id,
+                                preempt_stub_id,
+                                used_ref,
+                                overflow_code,
+                                enabled,
+                            );
+                            local.push((i, res));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(handles.len());
+            for h in handles {
+                let chunk = h.join().map_err(|_| {
+                    CompileError::ModuleError("IR consumer: parallel codegen worker panicked".into())
+                })?;
+                all.push(chunk);
+            }
+            Ok(all)
+        });
+        for chunk in worker_results? {
             for (i, res) in chunk {
                 outputs[i] = Some(res);
             }
@@ -403,7 +414,9 @@ pub(super) fn define_with_inlining(
         let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
         let mut syms: Vec<CompiledSym> = Vec::with_capacity(total);
         for slot in outputs {
-            let compiled = slot.expect("missing compiled function")?;
+            let compiled = slot.ok_or_else(|| {
+                CompileError::ModuleError("IR consumer: missing compiled function output".into())
+            })??;
             codegen
                 .module
                 .define_function_bytes(

@@ -975,10 +975,12 @@ fn inline_small_callees(
         return Ok(false);
     }
     let gv_len_before = ctx.func.global_values.len();
+    let caller_is_recursive = is_self_recursive(&ctx.func, func_id);
     let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
     let mut inlined_locs: Vec<(usize, RelSourceLoc)> = Vec::new();
     let inliner = SmallFnInliner {
         caller: func_id,
+        caller_is_recursive,
         bodies,
         inlined_gvs: &mut inlined_gvs,
         inlined_locs: &mut inlined_locs,
@@ -1090,10 +1092,26 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     true
 }
 
+/// Whether `func` directly calls itself. Self-recursive callers keep a tighter
+/// inlining budget so their stack frame does not grow and shrink max recursion depth.
+fn is_self_recursive(func: &Function, caller: FuncId) -> bool {
+    for ext in func.dfg.ext_funcs.values() {
+        let ExternalName::User(name_ref) = ext.name else {
+            continue;
+        };
+        let name = &func.params.user_named_funcs()[name_ref];
+        if name.namespace == 0 && FuncId::from_u32(name.index) == caller {
+            return true;
+        }
+    }
+    false
+}
+
 /// Directs Cranelift's inliner: a direct call to a small Pith function is
 /// inlined, everything else keeps its call.
 struct SmallFnInliner<'a> {
     caller: FuncId,
+    caller_is_recursive: bool,
     bodies: &'a InlineBodies,
     inlined_gvs: &'a mut Vec<Option<UserExternalName>>,
     inlined_locs: &'a mut Vec<(usize, RelSourceLoc)>,
@@ -1122,6 +1140,9 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
         }
         match self.bodies.get(&id) {
             Some((body, gv_names)) => {
+                if self.caller_is_recursive {
+                    return InlineCommand::KeepCall;
+                }
                 self.inlined_gvs.extend(gv_names.iter().cloned());
                 self.inlined_locs
                     .push((caller.dfg.num_insts(), caller.srclocs[call_inst]));

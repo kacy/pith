@@ -3569,7 +3569,7 @@ fn native_conn_write_bytes(handle: Int, data: Bytes) -> Int!:
         mut count := data.len()
         if count > TLS_MAX_PLAINTEXT_RECORD:
             count = TLS_MAX_PLAINTEXT_RECORD
-        chunk := data.slice(0, count)
+        chunk := if count == data.len(): data else: data.slice(0, count)
         seq := cs.write_seq
         # consume the sequence number before the send: if the write fails partway,
         # the connection is poisoned and no retry can reseal at this same sequence.
@@ -4180,6 +4180,8 @@ impl Conn:
             if wrote <= 0:
                 fail "tls write returned 0"
             total = total + wrote
+            if wrote >= remaining.len():
+                break
             remaining = remaining.slice(wrote, remaining.len())
         return total
 

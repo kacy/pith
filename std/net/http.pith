@@ -1350,13 +1350,26 @@ HTTP_TCHAR_HI := 6341068274398134270
 HTTP_HOST_LO := 3458623716202643456
 HTTP_HOST_HI := 5188146765093666814
 
+fn build_tchar_table() -> List[Int]:
+    mut tbl: List[Int] := []
+    for b in 0..256:
+        mut ok := 0
+        if b < 64:
+            if bit_and(bit_shr(HTTP_TCHAR_LO, b), 1) != 0:
+                ok = 1
+        elif b < 128:
+            if bit_and(bit_shr(HTTP_TCHAR_HI, b - 64), 1) != 0:
+                ok = 1
+        tbl.push(ok)
+    return tbl
+
+HTTP_TCHAR_TABLE := build_tchar_table()
+
 # tchar (rfc 9110 5.6.2), the bytes of a method or a field name.
 fn is_tchar(b: Int) -> Bool:
-    if b >= 64:
-        if b < 128:
-            return bit_and(bit_shr(HTTP_TCHAR_HI, b - 64), 1) != 0
+    if b < 0 or b >= 256:
         return false
-    return b >= 0 and bit_and(bit_shr(HTTP_TCHAR_LO, b), 1) != 0
+    return HTTP_TCHAR_TABLE[b] != 0
 
 # whether `name` can go on the wire as a field name (rfc 9110 5.1): one or more
 # token characters. stripping control bytes would not be enough, because
@@ -1527,7 +1540,8 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
         if b == 32 or b == 9:
             # obs-fold, or whitespace before the first field (rfc 9112 2.2, 5.2)
             fail bad_request("folded or indented header field")
-        while pos < n and is_tchar(head[pos]):
+        tchar := HTTP_TCHAR_TABLE
+        while pos < n and tchar[head[pos]] != 0:
             pos += 1
         name_end := pos
         if name_end == line_start or pos >= n or head[pos] != 58:
@@ -1541,17 +1555,20 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
             if pos >= n:
                 fail INCOMPLETE_HEAD_MESSAGE
             c := head[pos]
+            if c >= 33 and c != 127:
+                pos += 1
+                value_end = pos
+                continue
+            if c == 32 or c == 9:
+                pos += 1
+                continue
             if c == 10:
                 break
             if c == 13:
                 if pos + 1 < n and head[pos + 1] == 10:
                     break
                 fail bad_request("bare CR in a header field")
-            if is_ctl(c):
-                fail bad_request("control character in a header field")
-            pos += 1
-            if c != 32 and c != 9:
-                value_end = pos
+            fail bad_request("control character in a header field")
         if head[pos] == 13:
             pos += 1
         pos += 1
@@ -3999,20 +4016,228 @@ fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
         head = read_head_once_reader(reader, cap)!
     return head
 
-# Read and parse one request directly from a buffered bytes reader via the shared
-# RFC 9112 head parser without wrapping `reader` in a ByteSource on non-chunked bodies.
+# Read and parse one request directly from a buffered bytes reader via a fused
+# RFC 9112 pass, avoiding intermediate FieldScan and RequestHead allocations.
 fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
     raw := read_request_head_reader(reader, MAX_HEADER_BYTES)!
     if raw.is_empty():
         return empty_request()
-    parsed := parse_request_head(raw, false)!
+    skipped := skip_empty_lines(raw, 0)
+    mut head := raw
+    if skipped > 0:
+        head = raw.slice(skipped, raw.len())
+    n := head.len()
+    tchar := HTTP_TCHAR_TABLE
+
+    mut pos := 0
+    mut method_end := 0
+    mut is_connect := false
+    mut method_text := ""
+    if n >= 5 and bytes_read_word(head, 0, 4) == 542393671:
+        method_end = 3
+        method_text = "GET"
+        pos = 4
+    else:
+        while pos < n and tchar[head[pos]] != 0:
+            pos += 1
+        method_end = pos
+        if method_end == 0 or pos >= n or head[pos] != 32:
+            fail bad_request("malformed request line")
+        pos += 1
+        is_connect = method_end == 7 and bytes_equal_text(head, 0, method_end, "CONNECT")
+    target_start := pos
+    mut query_pos := -1
+    while pos < n:
+        tb := head[pos]
+        if tb <= 32 or tb == 127:
+            break
+        if tb == 63 and query_pos < 0:
+            query_pos = pos
+        pos += 1
+    target_end := pos
+    if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
+        fail TARGET_LIMIT_MESSAGE
+    if target_end == target_start or pos >= n or head[pos] != 32:
+        fail bad_request("malformed request line")
+    pos += 1
+    mut minor := 1
+    if pos + 10 <= n and bytes_read_word(head, pos, 8) == 3543824036068086856 and head[pos + 8] == 13 and head[pos + 9] == 10:
+        pos = pos + 10
+    else:
+        if not is_http_version(head, pos):
+            fail bad_request("malformed http version")
+        major := head[pos + 5] - 48
+        minor = head[pos + 7] - 48
+        pos = pos + 8
+        if pos < n and head[pos] == 13:
+            pos += 1
+        if pos >= n or head[pos] != 10:
+            fail bad_request("malformed request line")
+        pos += 1
+        if major != 1:
+            fail VERSION_MESSAGE
+
+    mut path_start := target_start
+    mut path_end := target_end
+    mut authority_start := -1
+    mut authority_end := -1
+    mut query_start := -1
+    first := head[target_start]
+    if is_connect:
+        if first == 47 or not valid_host(head, target_start, target_end):
+            fail bad_request("CONNECT needs an authority-form target")
+        authority_start = target_start
+        authority_end = target_end
+        path_start = target_start
+        path_end = target_start
+    elif first == 47:
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
+    elif first == 42 and target_end == target_start + 1:
+        if not bytes_equal_text(head, 0, method_end, "OPTIONS"):
+            fail bad_request("only OPTIONS may use the asterisk-form target")
+    else:
+        mut i := target_start
+        while i < target_end and head[i] != 58:
+            i += 1
+        scheme_matches := header_name_matches(head, target_start, i, "http") or header_name_matches(head, target_start, i, "https")
+        if not scheme_matches or i + 3 > target_end or head[i + 1] != 47 or head[i + 2] != 47:
+            fail bad_request("malformed request target")
+        authority_start = i + 3
+        mut j := authority_start
+        while j < target_end and head[j] != 47 and head[j] != 63:
+            j += 1
+        authority_end = j
+        if authority_end == authority_start or not valid_host(head, authority_start, authority_end):
+            fail bad_request("malformed request target authority")
+        path_start = authority_end
+        if query_pos >= 0:
+            path_end = query_pos
+            query_start = query_pos + 1
+
+    # scan header fields directly without allocating FieldScan or RequestHead.
+    mut content_length := -1
+    mut te_seen := false
+    mut te_last_chunked := false
+    mut te_chunked_count := 0
+    mut te_other := false
+    while true:
+        if pos >= n:
+            fail INCOMPLETE_HEAD_MESSAGE
+        line_start := pos
+        b := head[pos]
+        if b == 10:
+            break
+        if b == 13:
+            if pos + 1 < n and head[pos + 1] == 10:
+                break
+            fail bad_request("bare CR in the head")
+        if b == 32 or b == 9:
+            fail bad_request("folded or indented header field")
+        while pos < n and tchar[head[pos]] != 0:
+            pos += 1
+        name_end := pos
+        if name_end == line_start or pos >= n or head[pos] != 58:
+            fail bad_request("malformed header field")
+        pos += 1
+        while pos < n and (head[pos] == 32 or head[pos] == 9):
+            pos += 1
+        value_start := pos
+        mut value_end := pos
+        while true:
+            if pos >= n:
+                fail INCOMPLETE_HEAD_MESSAGE
+            c := head[pos]
+            if c >= 33 and c != 127:
+                pos += 1
+                value_end = pos
+                continue
+            if c == 32 or c == 9:
+                pos += 1
+                continue
+            if c == 10:
+                break
+            if c == 13:
+                if pos + 1 < n and head[pos + 1] == 10:
+                    break
+                fail bad_request("bare CR in a header field")
+            fail bad_request("control character in a header field")
+        if head[pos] == 13:
+            pos += 1
+        pos += 1
+
+        name_len := name_end - line_start
+        if name_len == 14 and is_content_length_name(head, line_start):
+            length := parse_content_length(head, value_start, value_end)!
+            if content_length >= 0 and length != content_length:
+                fail bad_request("conflicting Content-Length")
+            content_length = length
+        elif name_len == 17 and header_name_matches(head, line_start, name_end, "transfer-encoding"):
+            te_seen = true
+            mut item := value_start
+            while item <= value_end:
+                mut item_end := item
+                while item_end < value_end and head[item_end] != 44:
+                    item_end += 1
+                coding_start := trim_ascii_start(head, item, item_end)
+                coding_end := trim_ascii_end(head, coding_start, item_end)
+                if coding_end > coding_start:
+                    if header_name_matches(head, coding_start, coding_end, "chunked"):
+                        te_chunked_count += 1
+                        te_last_chunked = true
+                    else:
+                        te_other = true
+                        te_last_chunked = false
+                item = item_end + 1
+
+    if te_seen:
+        if minor == 0:
+            fail bad_request("Transfer-Encoding on an http/1.0 request")
+        if content_length >= 0:
+            fail bad_request("both Transfer-Encoding and Content-Length")
+        if not te_last_chunked or te_chunked_count > 1:
+            fail bad_request("chunked must be the final transfer coding, applied once")
+        if te_other:
+            fail NOT_IMPLEMENTED_PREFIX + "unsupported transfer coding"
+    if content_length < 0:
+        content_length = 0
+
     mut body := bytes.empty()
-    if parsed.chunked:
+    if te_seen:
         body = read_chunked_from(buffered_source(reader), MAX_REQUEST_BODY)!
-    elif parsed.content_length > 0:
-        check_declared_length(parsed, MAX_REQUEST_BODY)!
-        body = reader.read_exact_bytes(parsed.content_length)!
-    return request_from_head(parsed, body)!
+    elif content_length > 0:
+        if content_length > MAX_REQUEST_BODY:
+            fail BODY_LIMIT_MESSAGE
+        body = reader.read_exact_bytes(content_length)!
+
+    if method_text == "":
+        method_text = method_text_of(head, method_end)!
+    mut path_text := ""
+    if path_start < path_end:
+        pt := bytes.substring_utf8(head, path_start, path_end)
+        if pt.is_err:
+            fail bad_request("request line is not utf-8")
+        path_text = pt.ok
+    if path_text == "" and authority_start >= 0 and path_start == authority_end:
+        path_text = "/"
+    mut query_text := ""
+    if query_start >= 0 and query_start < target_end:
+        qt := bytes.substring_utf8(head, query_start, target_end)
+        if qt.is_err:
+            fail bad_request("request line is not utf-8")
+        query_text = qt.ok
+    mut version_text := "HTTP/1.1"
+    if minor == 0:
+        version_text = "HTTP/1.0"
+    elif minor != 1:
+        version_text = "HTTP/1.{minor}"
+    mut overrides: Map[String, String]? := none
+    if authority_start >= 0:
+        mut host_map: Map[String, String] := {}
+        host_map.insert("Host", head_text(head, authority_start, authority_end)!)
+        overrides = host_map
+    return HttpRequestBytes(head: head, body: body, method_text: method_text, path_text: path_text, query_text: query_text, version_text: version_text, headers_text: "", body_text_cache: "", header_map: overrides, query_map: none, path_parts_cache: none)
 
 # read one request: the head, checked by parse_request_head, then the body it
 # frames. the stream is left at the start of the next request, so a keep-alive

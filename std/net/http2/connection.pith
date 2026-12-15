@@ -306,14 +306,13 @@ impl Connection:
     # payload slices and no concat to rejoin them. the codec's reader then parses
     # and bounds-checks it.
     fn read_frame() -> frames.Frame!:
-        mut full := bytes.empty()
         locked self.read_mu:
             self.fill(9)!
             total := frames.frame_total(self.buf, self.pos, frames.DEFAULT_MAX_FRAME_SIZE)!
             self.fill(total)!
-            full = self.buf.slice(self.pos, self.pos + total)
+            frame := frames.read_frame_at(self.buf, self.pos, frames.DEFAULT_MAX_FRAME_SIZE)!
             self.pos = self.pos + total
-        return frames.read_frame(binary.reader(full), frames.DEFAULT_MAX_FRAME_SIZE)!
+            return frame
 
     # write raw bytes to the transport (tcp for h2c, the tls session otherwise),
     # or record them when offline.
@@ -1502,6 +1501,7 @@ fn drain_coalesced(first: Bytes, outbound: Channel[Bytes]) -> Bytes:
 # one record and syscall.
 fn writer_loop(outbound: Channel[Bytes], conn: Connection, closed: AtomicInt, writer_done: Channel[Int]) -> Int:
     defer writer_done.close()
+    defer writer_done.try_send(1)
     while true:
         opt := outbound.recv()
         if opt == none:
@@ -2027,6 +2027,9 @@ impl Client:
             mut send_wire := bytes.empty()
             mut has_wire := false
             locked self.encode_mu:
+                mut max_frame := 0
+                mut can_fuse := false
+                body_len := body.len()
                 locked self.mu:
                     if self.closed.load() != 0:
                         fail "http2: client is closed"
@@ -2044,25 +2047,27 @@ impl Client:
                         if unary:
                             self.unary.insert(stream_id, true)
                         self.active.push(stream_id)
-                        block := self.conn.encode_block(fields)
-                        max_frame := self.peer_max_frame_size.load()
-                        body_len := body.len()
-                        can_fuse := body_len > 0 and body_len <= max_frame and self.peer_initial_window >= body_len and self.conn_send_window >= body_len
-                        built := build_open_stream_wire(stream_id, block, body, end_stream, max_frame, can_fuse)
-                        if built.is_err:
-                            build_error = built.err
-                        else:
-                            send_wire = built.ok.0
-                            fused = built.ok.1
-                            has_wire = true
-                            if fused:
-                                self.send_windows.insert(stream_id, self.peer_initial_window - body_len)
-                                self.conn_send_window = self.conn_send_window - body_len
-                                self.conn_sent_data_bytes = self.conn_sent_data_bytes + body_len
-                                self.stream_sent_data_bytes = self.stream_sent_data_bytes + body_len
-                            elif not end_stream:
-                                self.send_windows.insert(stream_id, self.peer_initial_window)
-                                self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
+                        max_frame = self.peer_max_frame_size.load()
+                        can_fuse = body_len > 0 and body_len <= max_frame and self.peer_initial_window >= body_len and self.conn_send_window >= body_len
+                        if can_fuse:
+                            self.send_windows.insert(stream_id, self.peer_initial_window - body_len)
+                            self.conn_send_window = self.conn_send_window - body_len
+                            self.conn_sent_data_bytes = self.conn_sent_data_bytes + body_len
+                            self.stream_sent_data_bytes = self.stream_sent_data_bytes + body_len
+                        elif not end_stream:
+                            self.send_windows.insert(stream_id, self.peer_initial_window)
+                            self.credit.insert(stream_id, Channel[Int](CREDIT_POKE_CAP))
+                if opened:
+                    # encode HPACK and copy the request wire frame under encode_mu
+                    # only, so reader_loop is not blocked on self.mu.
+                    block := self.conn.encode_block(fields)
+                    built := build_open_stream_wire(stream_id, block, body, end_stream, max_frame, can_fuse)
+                    if built.is_err:
+                        build_error = built.err
+                    else:
+                        send_wire = built.ok.0
+                        fused = built.ok.1
+                        has_wire = true
                 if has_wire:
                     # sent under encode_mu (outside self.mu), so HPACK encoding
                     # order matches wire order without blocking reader_loop/close().
@@ -2614,6 +2619,7 @@ fn offline_client(conn: Connection) -> Client:
     # no reader or writer task here, so their done-signals start closed and
     # close() does not wait on tasks that will never run.
     writer_done := Channel[Int](1)
+    writer_done.try_send(1)
     writer_done.close()
     reader_done := Channel[Int](1)
     reader_done.close()
@@ -3743,6 +3749,7 @@ test "writer_loop send failure sets closed and shuts down transport":
     w := spawn writer_loop(outbound, broken, closed, writer_done)
     assert_eq(await w, 0)
     assert_eq(closed.load(), 1)
+    assert_eq(writer_done.recv().unwrap_or(0), 1)
     assert(writer_done.recv() == none)
     assert(not outbound.send(bytes.from_string_utf8("more")))
 

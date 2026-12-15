@@ -68,6 +68,21 @@ fn be16(n: Int) -> Bytes:
     out.free()
     return result
 
+# write a 2-byte big-endian integer directly into `out` via one write_word.
+fn buf_write_be16(out: ByteBuffer, n: Int):
+    b0 := bits.mask8(bits.shr(n, 8))
+    b1 := bits.mask8(n)
+    out.write_word(bits.bor(b0, bits.shl(b1, 8)), 2)
+
+# write a 4-byte big-endian integer directly into `out` via one write_word.
+fn buf_write_be32(out: ByteBuffer, n: Int):
+    b0 := bits.mask8(bits.shr(n, 24))
+    b1 := bits.mask8(bits.shr(n, 16))
+    b2 := bits.mask8(bits.shr(n, 8))
+    b3 := bits.mask8(n)
+    w := bits.bor(b0, bits.bor(bits.shl(b1, 8), bits.bor(bits.shl(b2, 16), bits.shl(b3, 24))))
+    out.write_word(w, 4)
+
 # read a big-endian integer of `width` bytes at `off`.
 fn read_be(data: Bytes, off: Int, width: Int) -> Int:
     mut value := 0
@@ -136,10 +151,9 @@ impl Conn:
 
     # read one framed backend message: [type:1][length:4][payload:length-4].
     fn read_message() -> Message!:
-        head := self.recv_exact(1)!
+        head := self.recv_exact(5)!
         mtype := bytes.get(head, 0)
-        len_bytes := self.recv_exact(4)!
-        total := read_be(len_bytes, 0, 4)
+        total := read_be(head, 1, 4)
         # the length covers its own 4 bytes, so anything below 4 would ask
         # recv_exact for a negative payload. reject a malformed/hostile frame.
         if total < 4:
@@ -161,9 +175,9 @@ impl Conn:
     fn send(type_byte: Int, payload: Bytes) -> Int!:
         out := bytes.buffer()
         if type_byte != 0:
-            out.write_byte(type_byte) catch 0
-        out.write(be32(bytes.len(payload) + 4)) catch 0
-        out.write(payload) catch 0
+            out.write_word(type_byte, 1)
+        buf_write_be32(out, bytes.len(payload) + 4)
+        out.write_range(payload, 0, bytes.len(payload))
         return self.send_raw(out.take_bytes())!
 
     # close the connection: end the tls session (with its close_notify alert)
@@ -596,37 +610,45 @@ impl Conn:
         return true
 
     # Bind `params` (in text form) to the statement `stmt_name` through the
-    # unnamed portal, then Describe/Execute/Sync it. shared by the one-shot and
-    # prepared paths.
+    # unnamed portal, then Describe/Execute/Sync it in a single pipelined write.
+    # shared by the one-shot and prepared paths.
     fn send_bind_execute(stmt_name: String, params: List[String]) -> Bool!:
         if params.len() > 65535:
             fail "postgres: too many query parameters (maximum is 65535)"
         bind := bytes.buffer()
         errdefer bind.free()
-        bind.write(cstring("")!)!
-        bind.write(cstring(stmt_name)!)!
-        bind.write(be16(0))!
-        bind.write(be16(params.len()))!
+        bind.write_word(0, 1)
+        stmt_c := cstring(stmt_name)!
+        bind.write_range(stmt_c, 0, bytes.len(stmt_c))
+        bind.write_word(0, 2)
+        buf_write_be16(bind, params.len())
         for param in params:
             value := bytes.from_string_utf8(param)
-            bind.write(be32(bytes.len(value)))!
-            bind.write(value)!
-        bind.write(be16(0))!
-        self.send(66, bind.take_bytes())!
+            buf_write_be32(bind, bytes.len(value))
+            bind.write_range(value, 0, bytes.len(value))
+        bind.write_word(0, 2)
+        bind_payload := bind.take_bytes()
 
-        describe := bytes.buffer()
-        errdefer describe.free()
-        describe.write_byte(80)!
-        describe.write(cstring("")!)!
-        self.send(68, describe.take_bytes())!
-
-        execute := bytes.buffer()
-        errdefer execute.free()
-        execute.write(cstring("")!)!
-        execute.write(be32(0))!
-        self.send(69, execute.take_bytes())!
-
-        self.send(83, bytes.empty())!
+        # Coalesce Bind ('B'=66), Describe ('D'=68, 'P'=80 + ""), Execute ('E'=69, "" + 0),
+        # and Sync ('S'=83) into one socket write / TLS record.
+        wire := bytes.buffer()
+        errdefer wire.free()
+        wire.write_word(66, 1)
+        buf_write_be32(wire, bytes.len(bind_payload) + 4)
+        wire.write_range(bind_payload, 0, bytes.len(bind_payload))
+        # Describe portal "": ['D', len=6 (BE), 'P', 0]
+        wire.write_word(68, 1)
+        buf_write_be32(wire, 6)
+        wire.write_word(80, 1)
+        wire.write_word(0, 1)
+        # Execute portal "" (max rows 0): ['E', len=9 (BE), 0, 0, 0, 0, 0]
+        wire.write_word(69, 1)
+        buf_write_be32(wire, 9)
+        wire.write_word(0, 5)
+        # Sync: ['S', len=4 (BE)]
+        wire.write_word(83, 1)
+        buf_write_be32(wire, 4)
+        self.send_raw(wire.take_bytes())!
         return true
 
     # Parse/Bind/Describe/Execute/Sync for one parameterized statement using the

@@ -185,6 +185,20 @@ pith build tools/purl/fixture_server.pith
 sh tools/purl/run_integration.sh
 ```
 
+## Benchmarks
+
+Measured against the local `fixture_server` over loopback and `AF_UNIX` (median of 9 interleaved warm single-process runs, verifying byte-identical response bodies against `curl 8.23.0`):
+
+| Benchmark | `purl` | `curl 8.23.0` | `purl` vs `curl` |
+|---|---:|---:|---:|
+| HTTP/1.1 GET `/hello` | **0.89 ms** | 2.65 ms | **3.0x faster** |
+| HTTP/1.1 GET `/big` (64 KiB) | **0.94 ms** | 2.58 ms | **2.7x faster** |
+| HTTP/1.1 gzip GET (`--compressed`) | **1.11 ms** | 2.82 ms | **2.5x faster** |
+| HTTP/1.1 zstd GET (`--compressed`) | **0.91 ms** | 2.54 ms | **2.8x faster** |
+| HTTPS TLS 1.3 GET `/hello` | **1.20 ms** | 3.13 ms | **2.6x faster** |
+| HTTP/2 (`h2` + TLS 1.3) GET `/hello` | 201.61 ms | **3.86 ms** | 52.2x slower |
+| Unix socket GET `/hello` | **0.83 ms** | 2.51 ms | **3.0x faster** |
+
 ## Binary size
 
 `pith build tools/purl/purl.pith` produces a single standalone static-stdlib native binary with TLS 1.2/1.3, HTTP/1.1, HTTP/2, SOCKS5, `AF_UNIX`, gzip/deflate/zstd, and crypto built in, requiring only `libc` at runtime. Stripped, it is ~5.6 MiB (5.9 MB) with ~1,795 compiled functions (down from 3,369 functions before #1454 pruned the dead cycle-collector tracer, globals, and strings).

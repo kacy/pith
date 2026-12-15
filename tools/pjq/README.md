@@ -26,6 +26,18 @@ pith build tools/pjq/pjq.pith
 cat config.json | ./tools/pjq/pjq -r '.server.host'
 ```
 
+## Benchmarks
+
+Measured on a 48.3 MB NDJSON file (500,000 event records) on a native Linux filesystem (median of 5 interleaved warm runs, verifying byte-identical stdout against `jq 1.8.2` using streaming `reduce inputs` for aggregations):
+
+| Benchmark | `pjq` | `jq 1.8.2` | `pjq` vs `jq` |
+|---|---:|---:|---:|
+| Filter + raw extract (`-r`) | **139.07 ms** | 510.33 ms | **3.7x faster** |
+| Filter + compact projection (`-c`) | **553.21 ms** | 625.67 ms | **1.1x faster** |
+| Filter + count (`--count`, 1w) | **117.35 ms** | 515.86 ms | **4.4x faster** |
+| Filter + sum bytes (`--sum`, 1w) | **137.73 ms** | 532.70 ms | **3.9x faster** |
+| Filter + sum bytes (`-w 8 --sum`) | **32.10 ms** | 532.59 ms | **16.6x faster** |
+
 ## Testing
 
 ```sh

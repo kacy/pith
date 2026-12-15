@@ -1962,7 +1962,7 @@ pub fn ir_mark_guarded_steps(cond_idx: Int, body_idx: Int):
             continue
         for stmt in ir_block_statements(body_idx):
             mut found: List[Int] := []
-            ir_counter_assignments(stmt, name, dir, stride, false, found)
+            _c := ir_counter_assignments_path(stmt, name, dir, stride, false, found)
             if found.len() > 0:
                 if node_kind(stmt) == "assignment" and found.len() == 1 and found[0] >= 0:
                     ir_counter_steps.insert(found[0], true)
@@ -1976,33 +1976,61 @@ pub fn ir_mark_guarded_steps(cond_idx: Int, body_idx: Int):
 # `match` payload of the same name would write the counter too, and so would a
 # parameter of that name. the checker rejects such a payload (E262), and the
 # rule stays so the proof does not lean on that.
-fn ir_counter_assignments(idx: Int, name: String, dir: String, stride: String, nested: Bool, out: List[Int]):
+# returns the maximum number of assignments to `name` on any single execution
+# path through `idx`, pushing each valid step node (or -1 on invalid/nested
+# writes) into `out`. Mutually exclusive branches (if/elif/else, match_arm)
+# take the max across branches rather than summing, so 2-way/3-way merge loops
+# (`if d0 == d1: i0 += 1 elif d0 < d1: i0 += 1`) still prove single-step `addnsw`.
+fn ir_counter_assignments_path(idx: Int, name: String, dir: String, stride: String, nested: Bool, out: List[Int]) -> Int:
     n := get_node(idx)
+    mut count := 0
     if ir_is_binding_kind(n.kind) and ir_binding_name(n) == name:
         out.push(-1)
+        count += 1
     if (n.kind == "pat_binding" or n.kind == "param") and n.value == name:
         out.push(-1)
+        count += 1
     if n.kind == "for" or n.kind == "for_stmt":
         names := ir_for_binding_names(n)
         if names.value_name == name or names.index_name == name:
             out.push(-1)
+            count += 1
     if n.kind == "assignment" and n.children.len() == 2 and node_kind(n.children[0]) == "ident" and node_value(n.children[0]) == name:
         if nested:
             out.push(-1)
         else:
             out.push(ir_counter_step_node_stride(idx, name, dir, stride))
+        count += 1
     inner := nested or n.kind == "lambda" or n.kind == "while" or n.kind == "while_stmt" or n.kind == "while_let" or n.kind == "for" or n.kind == "for_stmt"
+    if n.kind == "if_stmt" or n.kind == "if_expr":
+        mut branch_max := 0
+        for child, ci in n.children:
+            ck := node_kind(child)
+            if ci == 0 and ck != "then" and ck != "elif" and ck != "elif_branch" and ck != "else":
+                count += ir_counter_assignments_path(child, name, dir, stride, inner, out)
+            else:
+                bc := ir_counter_assignments_path(child, name, dir, stride, inner, out)
+                if bc > branch_max:
+                    branch_max = bc
+        return count + branch_max
+    if n.kind == "match_expr" and n.children.len() > 1:
+        count += ir_counter_assignments_path(n.children[0], name, dir, stride, inner, out)
+        mut branch_max := 0
+        mut mi := 1
+        while mi < n.children.len():
+            bc := ir_counter_assignments_path(n.children[mi], name, dir, stride, inner, out)
+            if bc > branch_max:
+                branch_max = bc
+            mi += 1
+        return count + branch_max
     for child in n.children:
-        ir_counter_assignments(child, name, dir, stride, inner, out)
+        count += ir_counter_assignments_path(child, name, dir, stride, inner, out)
+    return count
 
 # mark the counter steps of a while loop that cannot overflow. with `i < e`
 # tested before every iteration, i is below the largest Int when the body
-# starts, so one `i = i + 1` in it stays in range; `i > e` does the same for
-# `i - 1`. that holds only when the step is the one assignment to i the body
-# makes per test of the condition: a second step, or one in a nested loop,
-# could pass the bound. a local cannot change behind the loop's back, since
-# a closure cannot assign what it captures (E269), so the body is the only
-# place to look.
+# starts, so at most one `i = i + 1` on any path through the body stays in
+# range; `i > e` does the same for `i - 1`.
 pub fn ir_mark_counter_steps(cond_idx: Int, body_idx: Int):
     mut candidates: List[String] := []
     ir_counter_candidates(cond_idx, candidates)
@@ -2013,10 +2041,18 @@ pub fn ir_mark_counter_steps(cond_idx: Int, body_idx: Int):
         if ir_assign_targets_global_slot(name):
             continue
         mut found: List[Int] := []
-        ir_counter_assignments(body_idx, name, dir, stride, false, found)
-        if found.len() == 1 and found[0] >= 0:
-            ir_counter_steps.insert(found[0], true)
-            ir_mark_counter_uses(body_idx, found[0], name, dir, stride)
+        max_steps := ir_counter_assignments_path(body_idx, name, dir, stride, false, found)
+        if max_steps == 1 and found.len() >= 1:
+            mut all_ok := true
+            for step_node in found:
+                if step_node < 0:
+                    all_ok = false
+                    break
+            if all_ok:
+                for step_node in found:
+                    ir_counter_steps.insert(step_node, true)
+                if found.len() == 1:
+                    ir_mark_counter_uses(body_idx, found[0], name, dir, stride)
 
 # true when the subtree has an `=` or compound assignment whose target
 # mentions name, including an index or field write through it

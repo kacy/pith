@@ -232,8 +232,34 @@ fn ir_try_emit_byte_compare(node: Node, op: String) -> Int:
 #
 #   or:  eval L; if L => merge (result = L); else => eval R (result = R)
 #   and: eval L; if L => eval R (result = R); else => merge (result = L)
+fn ir_expr_is_pure_non_trapping(idx: Int) -> Bool:
+    n := get_node(idx)
+    k := n.kind
+    if k == "int_lit" or k == "bool_lit" or k == "float_lit":
+        return true
+    if k == "ident":
+        return ir_rc_local_kind(n.value).len() == 0 and not ir_name_is_weak_read(n.value)
+    if k == "grouped" and n.children.len() == 1:
+        return ir_expr_is_pure_non_trapping(n.children[0])
+    if k == "unary" and n.value == "not" and n.children.len() == 1:
+        return ir_expr_is_pure_non_trapping(n.children[0])
+    if k == "binary" and n.children.len() == 2:
+        op := n.value
+        if op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge" or op == "and" or op == "or":
+            lt := ir_infer_type(n.children[0])
+            rt := ir_infer_type(n.children[1])
+            if (lt == "int" or lt == "bool") and (rt == "int" or rt == "bool"):
+                return ir_expr_is_pure_non_trapping(n.children[0]) and ir_expr_is_pure_non_trapping(n.children[1])
+    return false
+
 fn ir_emit_short_circuit_logic(node: Node) -> Int:
     op := node.value
+    if node.children.len() == 2 and ir_expr_is_pure_non_trapping(node.children[1]):
+        left_r := ir_expr(node.children[0])
+        right_r := ir_expr(node.children[1])
+        r := ir_reg()
+        ir_emit("{op} {r} {left_r} {right_r}")
+        return r
     temp_name := ir_new_temp_name(op)
     default_r := ir_reg()
     ir_emit("iconst {default_r} 0")

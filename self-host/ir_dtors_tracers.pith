@@ -504,12 +504,9 @@ fn ir_variant_needs_dtor(enum_name: String, variant_key: String, tid: Int) -> Bo
     return false
 
 # allocate a boxed enum value: slot 0 is the variant tag, slots 1..n hold
-# the payload. every box of the enum gets room for its largest variant, and
-# payload_count (this variant's own arity) only matters if it is larger.
+# this variant's own payload fields (exact arity).
 pub fn ir_emit_variant_alloc(enum_name: String, variant_key: String, payload_count: Int, tid: Int) -> Int:
-    mut slots := ir_enum_max_payload_count(enum_name)
-    if payload_count > slots:
-        slots = payload_count
+    slots := payload_count
     count_r := ir_reg()
     ir_emit("iconst {count_r} {slots + 1}")
     r := ir_reg()
@@ -815,6 +812,7 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
     pr := ir_emit_rc_walk_header(symbol)
     tag_r := ir_reg()
     ir_emit("field {tag_r} {pr} 0 int __enum_tag")
+    done_l := ir_label()
     for vi in 0..variant_kinds.len():
         if variant_kinds[vi].len() > 0:
             kinds := variant_kinds[vi].split(",")
@@ -841,7 +839,9 @@ fn ir_emit_enum_walk_body(symbol: String, variant_kinds: List[String], trace: Bo
                         ir_emit("field {slot_r} {pr} {(si + 1) * 8} unknown __p{si}")
                         ir_rc_walk_slot(slot_r, rk, trace)
                     si += 1
+                ir_emit("jmp " + done_l)
                 ir_emit_label(skip_l)
+    ir_emit_label(done_l)
     ir_emit_zero_ret_endfunc()
 
 fn ir_variant_kinds_have_trace(variant_kinds: List[String]) -> Bool:

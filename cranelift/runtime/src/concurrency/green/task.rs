@@ -522,7 +522,8 @@ pub(super) fn alloc_id() -> TaskId {
         }
     }
     if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) > 0 {
-        let mut extra: Vec<TaskId> = Vec::new();
+        let mut extra = [0usize; WORKER_IDS_REFILL];
+        let mut extra_len = 0usize;
         let can_cache = cache_owner().is_some() || os_eligible;
         let taken = {
             let mut shared = lock_ids();
@@ -531,17 +532,21 @@ pub(super) fn alloc_id() -> TaskId {
                 let want = (WORKER_IDS_REFILL - 1).min(shared.len());
                 if want > 0 {
                     let split_at = shared.len() - want;
-                    extra = shared.split_off(split_at);
+                    for id in shared.drain(split_at..) {
+                        extra[extra_len] = id;
+                        extra_len += 1;
+                    }
                 }
             }
             SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);
             first
         };
-        if !extra.is_empty() {
-            if with_own_cache(|cache| cache.ids.extend(extra.iter().copied())).is_none()
-                && os_eligible
-            {
-                crate::runtime_core::pool::with_os_green_cache(|ids, _| ids.extend(extra));
+        if extra_len > 0 {
+            let slice = &extra[..extra_len];
+            if with_own_cache(|cache| cache.ids.extend_from_slice(slice)).is_none() && os_eligible {
+                crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+                    ids.extend_from_slice(slice)
+                });
             }
         }
         if let Some(id) = taken {
@@ -564,40 +569,56 @@ pub(super) fn alloc_id() -> TaskId {
 
 /// give a retired task's id back for reuse.
 pub(super) fn free_id(id: TaskId) {
-    if let Some(spilled) = with_own_cache(|cache| {
+    let mut spill_buf = [0usize; WORKER_IDS_MAX + 1];
+    if let Some(spilled_len) = with_own_cache(|cache| {
         if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) < SHARED_IDS_LOW_WATER
             && cache.ids.len() >= 16
         {
-            let mut batch = cache.ids.split_off(cache.ids.len() / 2);
-            batch.push(id);
-            batch
+            let split_at = cache.ids.len() / 2;
+            let mut n = 0usize;
+            for x in cache.ids.drain(split_at..) {
+                spill_buf[n] = x;
+                n += 1;
+            }
+            spill_buf[n] = id;
+            n + 1
         } else if cache.ids.len() < WORKER_IDS_MAX {
             cache.ids.push(id);
-            Vec::new()
+            0
         } else {
-            let batch = cache.ids.split_off(cache.ids.len().saturating_sub(ARENA_CHUNK));
+            let split_at = cache.ids.len().saturating_sub(ARENA_CHUNK);
+            let mut n = 0usize;
+            for x in cache.ids.drain(split_at..) {
+                spill_buf[n] = x;
+                n += 1;
+            }
             cache.ids.push(id);
-            batch
+            n
         }
     }) {
-        if !spilled.is_empty() {
-            return_ids_to_shared(spilled);
+        if spilled_len > 0 {
+            return_ids_to_shared(spill_buf[..spilled_len].iter().copied());
         }
         return;
     }
     if is_os_thread_cache_eligible() {
-        if let Some(spilled) = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+        if let Some(spilled_len) = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
             if ids.len() < OS_IDS_MAX {
                 ids.push(id);
-                Vec::new()
+                0
             } else {
-                let batch = ids.split_off(ids.len() / 2);
+                let split_at = ids.len() / 2;
+                let mut n = 0usize;
+                for x in ids.drain(split_at..) {
+                    spill_buf[n] = x;
+                    n += 1;
+                }
                 ids.push(id);
-                batch
+                n
             }
         }) {
-            if !spilled.is_empty() {
-                return_ids_to_shared(spilled);
+            if spilled_len > 0 {
+                return_ids_to_shared(spill_buf[..spilled_len].iter().copied());
             }
             return;
         }

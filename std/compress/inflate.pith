@@ -57,6 +57,11 @@ fn br_align(r: BitReader):
         r.bit = 0
         r.pos += 1
 
+LENGTH_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+LENGTH_EXTRA := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+DIST_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+DIST_EXTRA := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
 # build a canonical decoder + 9-bit fast lookup table from code lengths
 # (0 = unused symbol), validating the Kraft inequality so an oversubscribed
 # dynamic tree cannot corrupt the 9-bit LUT or overflow code tables.
@@ -118,7 +123,12 @@ fn huffman_from_lengths(lengths: List[Int], incomplete_mode: Int) -> Huffman!:
         mut j := 0
         while j < cnt:
             s := symbols[idx]
-            entry := bit_or(bit_shl(s, 5), length)
+            mut entry := bit_or(bit_shl(s, 5), length)
+            if incomplete_mode == 1 and s >= 257 and s <= 285:
+                li := s - 257
+                entry = bit_or(entry, bit_or(bit_shl(LENGTH_EXTRA[li], 16), bit_shl(LENGTH_BASE[li], 20)))
+            elif incomplete_mode == 2 and s <= 29:
+                entry = bit_or(entry, bit_or(bit_shl(DIST_EXTRA[s], 16), bit_shl(DIST_BASE[s], 20)))
             mut slot := reverse_code(code, length)
             while slot < FAST_SIZE:
                 fast[slot] = entry
@@ -172,10 +182,6 @@ fn huffman_decode_slow(acc: Int, nbits: Int, h: Huffman) -> Int:
     return -1
 
 # length and distance tables (rfc 1951 section 3.2.5)
-LENGTH_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-LENGTH_EXTRA := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
-DIST_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
-DIST_EXTRA := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 CLEN_ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
 fn fixed_literal_huffman() -> Huffman:
@@ -191,7 +197,7 @@ fn fixed_literal_huffman() -> Huffman:
         else:
             lengths.push(8)
         i += 1
-    return huffman_from_lengths(lengths, 0) catch Huffman([], [], [])
+    return huffman_from_lengths(lengths, 1) catch Huffman([], [], [])
 
 fn fixed_distance_huffman() -> Huffman:
     mut lengths: List[Int] := []
@@ -199,7 +205,7 @@ fn fixed_distance_huffman() -> Huffman:
     while i < 32:
         lengths.push(5)
         i += 1
-    return huffman_from_lengths(lengths, 0) catch Huffman([], [], [])
+    return huffman_from_lengths(lengths, 2) catch Huffman([], [], [])
 
 FIXED_LIT_HUFFMAN := fixed_literal_huffman()
 FIXED_DIST_HUFFMAN := fixed_distance_huffman()
@@ -294,31 +300,23 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
     mut lit_cnt := 0
 
     # Fast loop while at least 8 input bytes remain: one branchless 64-bit
-    # refill guarantees nbits in [56, 63], which covers a full DEFLATE match
-    # (15-bit lit/len + 5-bit extra + 15-bit dist + 13-bit extra = 48 <= 56)
-    # with zero intermediate refill or nbits checks.
+    # refill guarantees nbits in [56, 63], which covers either 4-6 consecutive
+    # literals in the inner drain loop or a full DEFLATE match (<= 48 bits).
     fast_limit := data_len - 8
     while pos <= fast_limit:
-        acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
-        adv := bit_shr(63 - nbits, 3)
-        pos += adv
-        nbits += bit_shl(adv, 3)
+        if nbits < 48:
+            acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
+            adv := bit_shr(63 - nbits, 3)
+            pos += adv
+            nbits += bit_shl(adv, 3)
 
+        # Drain consecutive fast-table literals without refilling while nbits >= 15.
         mut entry := lit_fast[bit_and(acc, FAST_MASK)]
         mut clen := bit_and(entry, 31)
-        mut sym := bit_shr(entry, 5)
-        if clen == 0:
-            slow := huffman_decode_slow(acc, nbits, lit)
-            if slow == -2:
-                fail "inflate: unexpected end of stream"
-            if slow < 0:
-                fail "inflate: invalid huffman code"
-            clen = bit_and(slow, 31)
-            sym = bit_shr(slow, 5)
-        acc = bit_shr(acc, clen)
-        nbits -= clen
-
-        if sym < 256:
+        mut sym := bit_and(bit_shr(entry, 5), 2047)
+        while clen != 0 and sym < 256:
+            acc = bit_shr(acc, clen)
+            nbits -= clen
             if out_len >= max_output:
                 fail "inflate: output exceeds maximum size"
             lit_word = bit_or(lit_word, bit_shl(sym, lit_cnt * 8))
@@ -328,7 +326,66 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                 out.write_word(lit_word, 8)
                 lit_word = 0
                 lit_cnt = 0
-        elif sym == 256:
+            if nbits < 15:
+                break
+            entry = lit_fast[bit_and(acc, FAST_MASK)]
+            clen = bit_and(entry, 31)
+            sym = bit_and(bit_shr(entry, 5), 2047)
+        if clen != 0 and sym < 256:
+            continue
+
+        mut lex := 0
+        mut length := 0
+        if clen == 0:
+            if nbits < 48:
+                if pos <= fast_limit:
+                    acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
+                    adv := bit_shr(63 - nbits, 3)
+                    pos += adv
+                    nbits += bit_shl(adv, 3)
+                else:
+                    if nbits < 64:
+                        acc = bit_and(acc, bit_shl(1, nbits) - 1)
+                    while nbits <= 55 and pos < data_len:
+                        acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
+                        pos += 1
+                        nbits += 8
+            slow := huffman_decode_slow(acc, nbits, lit)
+            if slow == -2:
+                fail "inflate: unexpected end of stream"
+            if slow < 0:
+                fail "inflate: invalid huffman code"
+            clen = bit_and(slow, 31)
+            sym = bit_shr(slow, 5)
+            acc = bit_shr(acc, clen)
+            nbits -= clen
+            if sym < 256:
+                if out_len >= max_output:
+                    fail "inflate: output exceeds maximum size"
+                lit_word = bit_or(lit_word, bit_shl(sym, lit_cnt * 8))
+                lit_cnt += 1
+                out_len += 1
+                if lit_cnt == 8:
+                    out.write_word(lit_word, 8)
+                    lit_word = 0
+                    lit_cnt = 0
+                continue
+            if sym != 256:
+                if sym > 285:
+                    fail "inflate: invalid length symbol"
+                li := sym - 257
+                lex = len_extra[li]
+                length = len_base[li]
+        else:
+            acc = bit_shr(acc, clen)
+            nbits -= clen
+            if sym != 256:
+                if sym > 285:
+                    fail "inflate: invalid length symbol"
+                lex = bit_and(bit_shr(entry, 16), 15)
+                length = bit_shr(entry, 20)
+
+        if sym == 256:
             if lit_cnt > 0:
                 out.write_word(lit_word, lit_cnt)
             unused_bytes := bit_shr(nbits, 3)
@@ -340,50 +397,67 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                 r.pos = pos - unused_bytes
                 r.bit = 0
             return true
-        else:
-            if lit_cnt > 0:
-                out.write_word(lit_word, lit_cnt)
-                lit_word = 0
-                lit_cnt = 0
-            if sym > 285:
-                fail "inflate: invalid length symbol"
-            li := sym - 257
-            lex := len_extra[li]
-            mut length := len_base[li]
-            if lex > 0:
-                length += bit_and(acc, bit_shl(1, lex) - 1)
-                acc = bit_shr(acc, lex)
-                nbits -= lex
 
-            mut dentry := dist_fast[bit_and(acc, FAST_MASK)]
-            mut dclen := bit_and(dentry, 31)
-            mut dsym := bit_shr(dentry, 5)
-            if dclen == 0:
-                dslow := huffman_decode_slow(acc, nbits, dist)
-                if dslow == -2:
-                    fail "inflate: unexpected end of stream"
-                if dslow < 0:
-                    fail "inflate: invalid huffman code"
-                dclen = bit_and(dslow, 31)
-                dsym = bit_shr(dslow, 5)
+        if lit_cnt > 0:
+            out.write_word(lit_word, lit_cnt)
+            lit_word = 0
+            lit_cnt = 0
+        if nbits < 33:
+            if pos <= fast_limit:
+                acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
+                adv := bit_shr(63 - nbits, 3)
+                pos += adv
+                nbits += bit_shl(adv, 3)
+            else:
+                if nbits < 64:
+                    acc = bit_and(acc, bit_shl(1, nbits) - 1)
+                while nbits <= 55 and pos < data_len:
+                    acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
+                    pos += 1
+                    nbits += 8
+        if lex > 0:
+            length += bit_and(acc, bit_shl(1, lex) - 1)
+            acc = bit_shr(acc, lex)
+            nbits -= lex
+
+        dentry := dist_fast[bit_and(acc, FAST_MASK)]
+        mut dclen := bit_and(dentry, 31)
+        mut dex := 0
+        mut distance := 0
+        if dclen == 0:
+            dslow := huffman_decode_slow(acc, nbits, dist)
+            if dslow == -2:
+                fail "inflate: unexpected end of stream"
+            if dslow < 0:
+                fail "inflate: invalid huffman code"
+            dclen = bit_and(dslow, 31)
+            dsym := bit_shr(dslow, 5)
             acc = bit_shr(acc, dclen)
             nbits -= dclen
             if dsym > 29:
                 fail "inflate: invalid distance symbol"
-            dex := dist_extra[dsym]
-            mut distance := dist_base[dsym]
-            if dex > 0:
-                distance += bit_and(acc, bit_shl(1, dex) - 1)
-                acc = bit_shr(acc, dex)
-                nbits -= dex
+            dex = dist_extra[dsym]
+            distance = dist_base[dsym]
+        else:
+            dsym := bit_and(bit_shr(dentry, 5), 2047)
+            acc = bit_shr(acc, dclen)
+            nbits -= dclen
+            if dsym > 29:
+                fail "inflate: invalid distance symbol"
+            dex = bit_and(bit_shr(dentry, 16), 15)
+            distance = bit_shr(dentry, 20)
+        if dex > 0:
+            distance += bit_and(acc, bit_shl(1, dex) - 1)
+            acc = bit_shr(acc, dex)
+            nbits -= dex
 
-            if distance > out_len:
-                fail "inflate: distance beyond output"
-            if length > max_output - out_len:
-                fail "inflate: output exceeds maximum size"
-            if not out.copy_within(out_len - distance, length):
-                fail "inflate: back-reference copy failed"
-            out_len += length
+        if distance > out_len:
+            fail "inflate: distance beyond output"
+        if length > max_output - out_len:
+            fail "inflate: output exceeds maximum size"
+        if not out.copy_within(out_len - distance, length):
+            fail "inflate: back-reference copy failed"
+        out_len += length
 
     # Mask any peeked bits above nbits before entering the byte-wise tail loop.
     if nbits < 64:
@@ -404,7 +478,7 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
 
         mut entry := lit_fast[bit_and(acc, FAST_MASK)]
         mut clen := bit_and(entry, 31)
-        mut sym := bit_shr(entry, 5)
+        mut sym := bit_and(bit_shr(entry, 5), 2047)
         if clen == 0:
             slow := huffman_decode_slow(acc, nbits, lit)
             if slow == -2:
@@ -471,7 +545,7 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
 
             mut dentry := dist_fast[bit_and(acc, FAST_MASK)]
             mut dclen := bit_and(dentry, 31)
-            mut dsym := bit_shr(dentry, 5)
+            mut dsym := bit_and(bit_shr(dentry, 5), 2047)
             if dclen == 0:
                 dslow := huffman_decode_slow(acc, nbits, dist)
                 if dslow == -2:

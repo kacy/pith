@@ -10,13 +10,14 @@ use crate::{CodeGen, CompileError};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
-    AliasRegion, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
+    AliasRegion, ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
     InstructionData, RelSourceLoc, TrapCode, UserExternalName,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use cranelift::prelude::*;
-use cranelift_module::{FuncId, Module};
+use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Callees with more instructions than this keep their call.
 /// Sized to keep one-line std wrappers around magic-checked fast paths
@@ -194,6 +195,114 @@ pub(super) struct CompiledMetadata {
 
 type InlineBodies = HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>;
 
+/// Compiled output of one function ready for sequential emission into `ObjectModule`.
+struct CompiledFuncOutput {
+    func_id: FuncId,
+    func_name: String,
+    alignment: u64,
+    bytes: Vec<u8>,
+    relocs: Vec<ModuleReloc>,
+    overflow_traps: Vec<(FuncId, u32)>,
+    sym: Option<CompiledSym>,
+}
+
+fn compile_one_built_function(
+    item: BuiltFunc,
+    isa: &dyn cranelift::codegen::isa::TargetIsa,
+    bodies: &InlineBodies,
+    effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
+    preempt_yield_id: Option<FuncId>,
+    preempt_stub_id: Option<FuncId>,
+    used_preempt_stub: &AtomicBool,
+    overflow_code: TrapCode,
+    enabled: bool,
+) -> Result<CompiledFuncOutput, CompileError> {
+    let BuiltFunc {
+        func_id,
+        func_name,
+        display_name,
+        def_loc,
+        func,
+    } = item;
+    let mut ctx = cranelift::codegen::Context::new();
+    ctx.func = func;
+    let did_inline = inline_small_callees(&mut ctx, func_id, &func_name, bodies, enabled)?;
+
+    if did_inline {
+        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+    }
+    stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
+    select_fold::fold_pure_diamonds(&mut ctx.func);
+    loop_hoist::hoist_list_headers_with_calls(&mut ctx.func, effective_hoist_calls);
+    loop_bce::eliminate_counted_loop_bounds_checks(&mut ctx.func, effective_hoist_calls);
+    if let (Some(yield_id), Some(stub_id)) = (preempt_yield_id, preempt_stub_id) {
+        if promote_call_free_loop_safepoints_with_stub(&mut ctx.func, yield_id, stub_id) {
+            used_preempt_stub.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let mut ctrl_plane = cranelift::codegen::control::ControlPlane::default();
+    let compile_err = match ctx.compile(isa, &mut ctrl_plane) {
+        Ok(_) => None,
+        Err(e) => {
+            let detail = match &e.inner {
+                cranelift::codegen::CodegenError::Verifier(errors) => errors
+                    .0
+                    .iter()
+                    .map(|err| format!("  {}", err))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => format!("  {}", other),
+            };
+            Some((format!("{}", e.inner), detail))
+        }
+    };
+    if let Some((err_msg, detail)) = compile_err {
+        eprintln!(
+            "IR consumer verifier error in '{}':\n{}\nIR:\n{}",
+            func_name,
+            detail,
+            ctx.func.display()
+        );
+        return Err(CompileError::ModuleError(format!(
+            "IR consumer: {}\n{}",
+            err_msg, detail
+        )));
+    }
+    let code = ctx.compiled_code().ok_or_else(|| {
+        CompileError::ModuleError(format!(
+            "IR consumer: compiled_code missing after compile for '{}'",
+            func_name
+        ))
+    })?;
+
+    let mut overflow_traps = Vec::new();
+    for trap in code.buffer.traps() {
+        if trap.code == overflow_code {
+            overflow_traps.push((func_id, trap.offset));
+        }
+    }
+    let sym = collect_compiled_sym(func_id, &func_name, display_name, def_loc, code);
+    let alignment = code.buffer.alignment as u64;
+    let bytes = code.buffer.data().to_vec();
+    let relocs: Vec<ModuleReloc> = code
+        .buffer
+        .relocs()
+        .iter()
+        .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
+        .collect();
+
+    Ok(CompiledFuncOutput {
+        func_id,
+        func_name,
+        alignment,
+        bytes,
+        relocs,
+        overflow_traps,
+        sym,
+    })
+}
+
 /// Define every built function, first inlining the small functions it calls,
 /// then hoisting loop-invariant list header reads. Returns overflow trap sites
 /// and per-function symbol/line metadata collected from Cranelift's output.
@@ -215,8 +324,132 @@ pub(super) fn define_with_inlining(
         HashMap::new()
     };
     let overflow_code = TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
+    let total = built.len();
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+
+    // Parallel path for multi-function modules: run post-passes and
+    // `Context::compile` concurrently across threads, then emit compiled bytes
+    // into `ObjectModule` sequentially in deterministic input order.
+    if total >= 16 && num_threads > 1 {
+        let preempt_stub_id = if preempt_yield_id.is_some() {
+            Some(declare_preempt_yield_stub(codegen)?)
+        } else {
+            None
+        };
+        let used_preempt_stub = AtomicBool::new(false);
+        let isa = codegen.module.isa();
+        let workers = num_threads.min((total / 8).max(1));
+        let slots: Vec<Option<BuiltFunc>> = built.into_iter().map(Some).collect();
+        let mut outputs: Vec<Option<Result<CompiledFuncOutput, CompileError>>> =
+            (0..total).map(|_| None).collect();
+        let next_idx = AtomicUsize::new(0);
+
+        // SAFETY-free parallel work-stealing via Mutex-free index claiming:
+        // each worker pulls an exclusive chunk of indices, takes `slots[i]`
+        // (unique per index), and writes to its own `Vec<(usize, Result)>`.
+        let slots_mut = std::sync::Mutex::new(slots);
+        let worker_results: Result<
+            Vec<Vec<(usize, Result<CompiledFuncOutput, CompileError>)>>,
+            CompileError,
+        > = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next_idx;
+                let slots_ref = &slots_mut;
+                let bodies_ref = &bodies;
+                let hoist_ref = &effective_hoist_calls;
+                let used_ref = &used_preempt_stub;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let start = next_ref.fetch_add(4, Ordering::Relaxed);
+                        if start >= total {
+                            break;
+                        }
+                        let end = (start + 4).min(total);
+                        let batch: Vec<(usize, BuiltFunc)> = {
+                            let mut guard = slots_ref
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            (start..end)
+                                .filter_map(|i| guard[i].take().map(|b| (i, b)))
+                                .collect()
+                        };
+                        for (i, item) in batch {
+                            let res = compile_one_built_function(
+                                item,
+                                isa,
+                                bodies_ref,
+                                hoist_ref,
+                                preempt_yield_id,
+                                preempt_stub_id,
+                                used_ref,
+                                overflow_code,
+                                enabled,
+                            );
+                            local.push((i, res));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(handles.len());
+            for h in handles {
+                let chunk = h.join().map_err(|_| {
+                    CompileError::ModuleError("IR consumer: parallel codegen worker panicked".into())
+                })?;
+                all.push(chunk);
+            }
+            Ok(all)
+        });
+        for chunk in worker_results? {
+            for (i, res) in chunk {
+                outputs[i] = Some(res);
+            }
+        }
+
+        let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
+        let mut syms: Vec<CompiledSym> = Vec::with_capacity(total);
+        for slot in outputs {
+            let compiled = slot.ok_or_else(|| {
+                CompileError::ModuleError("IR consumer: missing compiled function output".into())
+            })??;
+            codegen
+                .module
+                .define_function_bytes(
+                    compiled.func_id,
+                    compiled.alignment,
+                    &compiled.bytes,
+                    &compiled.relocs,
+                )
+                .map_err(|e| {
+                    CompileError::ModuleError(format!(
+                        "IR consumer: define_function_bytes '{}': {}",
+                        compiled.func_name, e
+                    ))
+                })?;
+            overflow_traps.extend(compiled.overflow_traps);
+            if let Some(sym) = compiled.sym {
+                syms.push(sym);
+            }
+        }
+        if let (Some(stub_id), Some(yield_id)) = (preempt_stub_id, preempt_yield_id) {
+            // Always define the pre-declared local stub if referenced (or even
+            // if unused, defining it avoids an undefined local symbol in the object).
+            let _ = used_preempt_stub.load(Ordering::Relaxed);
+            define_preempt_yield_stub(codegen, stub_id, yield_id)?;
+        }
+        return Ok(CompiledMetadata {
+            overflow_traps,
+            syms,
+        });
+    }
+
     let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
-    let mut syms: Vec<CompiledSym> = Vec::with_capacity(built.len());
+    let mut syms: Vec<CompiledSym> = Vec::with_capacity(total);
     let mut preempt_yield_stub: Option<FuncId> = None;
 
     for BuiltFunc {
@@ -291,6 +524,136 @@ pub(super) fn define_with_inlining(
 /// calls) keep direct `pith_green_maybe_yield` calls because those other calls
 /// already clobber all caller-saved registers, so promoting the safepoint alone
 /// cannot free registers and can only perturb register allocator spill choices.
+/// Thread-safe variant of `promote_call_free_loop_safepoints` that imports a
+/// pre-declared `stub_id` directly into `func` without touching `ObjectModule`.
+fn promote_call_free_loop_safepoints_with_stub(
+    func: &mut Function,
+    yield_id: FuncId,
+    stub_id: FuncId,
+) -> bool {
+    let yield_idx = yield_id.as_u32();
+    let is_yield_fref = |func: &Function, fref: FuncRef| -> bool {
+        let ExternalName::User(name) = func.dfg.ext_funcs[fref].name else {
+            return false;
+        };
+        let u = &func.params.user_named_funcs()[name];
+        u.namespace == 0 && u.index == yield_idx
+    };
+
+    if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
+        return false;
+    }
+
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let mut loops = LoopAnalysis::new();
+    loops.compute(func, &cfg, &domtree);
+    if loops.loops().next().is_none() {
+        return false;
+    }
+
+    struct LoopInfo {
+        has_any_other_call: bool,
+        has_hot_other_call: bool,
+        yields: Vec<Inst>,
+    }
+
+    let mut info_by_loop: HashMap<Loop, LoopInfo> = HashMap::new();
+    for lp in loops.loops() {
+        let mut info = LoopInfo {
+            has_any_other_call: false,
+            has_hot_other_call: false,
+            yields: Vec::new(),
+        };
+        for block in func.layout.blocks() {
+            if !loops.is_in_loop(block, lp) {
+                continue;
+            }
+            let is_cold = func.layout.is_cold(block);
+            for inst in func.layout.block_insts(block) {
+                let data = &func.dfg.insts[inst];
+                if !data.opcode().is_call() {
+                    continue;
+                }
+                match *data {
+                    InstructionData::Call { func_ref, .. } if is_yield_fref(func, func_ref) => {
+                        info.yields.push(inst);
+                    }
+                    _ => {
+                        info.has_any_other_call = true;
+                        if !is_cold {
+                            info.has_hot_other_call = true;
+                        }
+                    }
+                }
+            }
+        }
+        info_by_loop.insert(lp, info);
+    }
+
+    let mut promoted_loops: HashSet<Loop> = info_by_loop
+        .iter()
+        .filter(|(_, info)| !info.has_any_other_call)
+        .map(|(&lp, _)| lp)
+        .collect();
+    let seeds: Vec<Loop> = promoted_loops.iter().copied().collect();
+    for seed in seeds {
+        let mut cur = loops.loop_parent(seed);
+        while let Some(parent) = cur {
+            let allow_parent = info_by_loop
+                .get(&parent)
+                .is_some_and(|info| !info.has_hot_other_call);
+            if !allow_parent {
+                break;
+            }
+            promoted_loops.insert(parent);
+            cur = loops.loop_parent(parent);
+        }
+    }
+
+    let mut to_promote: Vec<Inst> = Vec::new();
+    let mut seen: HashSet<Inst> = HashSet::new();
+    for lp in loops.loops() {
+        if promoted_loops.contains(&lp) {
+            if let Some(info) = info_by_loop.get(&lp) {
+                for &inst in &info.yields {
+                    if seen.insert(inst) {
+                        to_promote.push(inst);
+                    }
+                }
+            }
+        }
+    }
+
+    if to_promote.is_empty() {
+        return false;
+    }
+
+    let sig_ref = func.import_signature(Signature::new(
+        cranelift::codegen::isa::CallConv::PreserveAll,
+    ));
+    let name_ref = func.declare_imported_user_function(UserExternalName {
+        namespace: 0,
+        index: stub_id.as_u32(),
+    });
+    let stub_ref = func.import_function(ExtFuncData {
+        name: ExternalName::User(name_ref),
+        signature: sig_ref,
+        colocated: true,
+        patchable: false,
+    });
+
+    for inst in to_promote {
+        if let InstructionData::Call {
+            ref mut func_ref, ..
+        } = func.dfg.insts[inst]
+        {
+            *func_ref = stub_ref;
+        }
+    }
+    true
+}
+
 fn promote_call_free_loop_safepoints(
     codegen: &mut CodeGen,
     func: &mut Function,

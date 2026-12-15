@@ -85,11 +85,20 @@ pub unsafe extern "C" fn pith_struct_alloc(num_fields: i64) -> i64 {
     // SAFETY: `base` is an 8-aligned allocation of `total >= STRUCT_HEADER` bytes
     // whose field bytes `[STRUCT_HEADER..total]` are already zeroed.
     let ptr = unsafe {
-        (base as *mut u32).write(STRUCT_MAGIC);
-        (base.add(STRUCT_OFF_STRONG) as *mut u32).write(1);
-        // the implicit weak unit the strong refs hold together
-        (base.add(STRUCT_OFF_WEAK) as *mut u32).write(1);
-        (base.add(STRUCT_OFF_DEAD) as *mut u32).write(0);
+        #[cfg(target_endian = "little")]
+        {
+            // Pack [magic: u32, strong=1: u32] and [weak=1: u32, dead=0: u32] into two u64 stores.
+            (base as *mut u64).write((STRUCT_MAGIC as u64) | (1u64 << 32));
+            (base.add(STRUCT_OFF_WEAK) as *mut u64).write(1u64);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            (base as *mut u32).write(STRUCT_MAGIC);
+            (base.add(STRUCT_OFF_STRONG) as *mut u32).write(1);
+            // the implicit weak unit the strong refs hold together
+            (base.add(STRUCT_OFF_WEAK) as *mut u32).write(1);
+            (base.add(STRUCT_OFF_DEAD) as *mut u32).write(0);
+        }
         (base.add(STRUCT_OFF_SIZE) as *mut u64).write(size as u64);
         (base.add(STRUCT_OFF_DTOR) as *mut u64).write(0);
         base.add(STRUCT_HEADER) as i64

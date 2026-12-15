@@ -353,6 +353,12 @@ pub(super) fn inline_struct_weak_store_field(
     let slot = builder.ins().iadd(args[0], args[1]);
     let old = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
     builder.ins().store(MemFlags::new(), args[2], slot, 0);
+    let rel_old = builder.create_block();
+    builder.set_cold_block(rel_old);
+    let has_old = builder.ins().icmp_imm(IntCC::NotEqual, old, 0);
+    builder.ins().brif(has_old, rel_old, &[], done, &[]);
+
+    builder.switch_to_block(rel_old);
     builder.ins().call(release, &[old]);
     builder.ins().jump(done, &[]);
 

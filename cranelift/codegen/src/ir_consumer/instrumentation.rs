@@ -19,9 +19,18 @@ pub(super) fn cached_data_gv(
     data_gv_cache: &mut HashMap<DataId, GlobalValue>,
     data_id: DataId,
 ) -> GlobalValue {
-    *data_gv_cache
-        .entry(data_id)
-        .or_insert_with(|| codegen.module.declare_data_in_func(data_id, builder.func))
+    *data_gv_cache.entry(data_id).or_insert_with(|| {
+        let gv = codegen.module.declare_data_in_func(data_id, builder.func);
+        // All Pith runtime globals (PITH_PREEMPT_REQUESTED, PITH_RUNTIME_SWITCHES,
+        // PITH_INVALID_SENTINEL) and module globals/strings are linked statically
+        // into the final image, so PC-relative addressing avoids a GOT load.
+        if let cranelift::codegen::ir::GlobalValueData::Symbol { colocated, .. } =
+            &mut builder.func.global_values[gv]
+        {
+            *colocated = true;
+        }
+        gv
+    })
 }
 
 /// The reference the function being built calls `fid` through, declared in

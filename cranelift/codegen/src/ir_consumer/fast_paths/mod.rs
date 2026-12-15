@@ -13,8 +13,8 @@ mod list;
 mod structs;
 
 use self::bytes::{
-    inline_byte_buffer_write_word, inline_bytes_field, inline_bytes_get, inline_bytes_get_strict,
-    inline_bytes_read_word,
+    inline_byte_buffer_len, inline_byte_buffer_write_byte, inline_byte_buffer_write_word,
+    inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_read_word,
 };
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
@@ -373,6 +373,26 @@ pub(super) fn inline_runtime_call(
                 "byte_buffer_write_word",
             )?;
             inline_byte_buffer_write_word(builder, args[0], args[1], args[2], fallback)
+        }
+        ("byte_buffer_len" | "pith_byte_buffer_len", 1) => {
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "byte_buffer_len",
+            )?;
+            inline_byte_buffer_len(builder, args[0], fallback)
+        }
+        ("byte_buffer_write_byte" | "pith_byte_buffer_write_byte", 2) => {
+            let fallback = runtime_func_ref(
+                codegen,
+                builder,
+                func_ref_cache,
+                runtime_funcs,
+                "byte_buffer_write_byte",
+            )?;
+            inline_byte_buffer_write_byte(builder, args[0], args[1], fallback)
         }
         ("byte_at" | "pith_cstring_byte_at", 2) => {
             let Some(sentinel) = invalid_sentinel else {

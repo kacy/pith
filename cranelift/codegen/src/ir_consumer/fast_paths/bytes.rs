@@ -271,3 +271,124 @@ pub(super) fn inline_byte_buffer_write_word(
 
     join_with_fallback_call(builder, slow, done, fallback, &[handle, word, count])
 }
+
+/// Inline fast path for `byte_buffer_len(handle) -> i64`.
+pub(super) fn inline_byte_buffer_len(
+    builder: &mut FunctionBuilder<'_>,
+    handle: Value,
+    fallback: FuncRef,
+) -> Value {
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+
+    let handle_nonzero = builder.ins().icmp_imm(IntCC::NotEqual, handle, 0);
+    let handle_low = builder.ins().band_imm(handle, 7);
+    let handle_aligned = builder.ins().icmp_imm(IntCC::Equal, handle_low, 0);
+    let pre_ok = builder.ins().band(handle_nonzero, handle_aligned);
+
+    let check_magic = builder.create_block();
+    let read_len = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(pre_ok, check_magic, &[], slow, &[]);
+
+    builder.switch_to_block(check_magic);
+    let magic =
+        builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), handle, BYTE_BUFFER_MAGIC_OFFSET);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, BYTE_BUFFER_MAGIC as i64);
+    builder.ins().brif(magic_ok, read_len, &[], slow, &[]);
+
+    builder.switch_to_block(read_len);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_LEN_OFFSET,
+    );
+    jump_with_i64_arg(builder, done, len);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[handle])
+}
+
+/// Inline fast path for `byte_buffer_write_byte(handle, value) -> i64`.
+/// Handles the common in-capacity single-byte write without an FFI call;
+/// out-of-range bytes, growth, and invalid handles fall back to the runtime.
+pub(super) fn inline_byte_buffer_write_byte(
+    builder: &mut FunctionBuilder<'_>,
+    handle: Value,
+    value: Value,
+    fallback: FuncRef,
+) -> Value {
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+
+    let handle_nonzero = builder.ins().icmp_imm(IntCC::NotEqual, handle, 0);
+    let handle_low = builder.ins().band_imm(handle, 7);
+    let handle_aligned = builder.ins().icmp_imm(IntCC::Equal, handle_low, 0);
+    let val_ok = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, value, 255);
+    let h_ok = builder.ins().band(handle_nonzero, handle_aligned);
+    let pre_ok = builder.ins().band(h_ok, val_ok);
+
+    let check_magic = builder.create_block();
+    let check_cap = builder.create_block();
+    let write = builder.create_block();
+    let slow = builder.create_block();
+    builder.set_cold_block(slow);
+    builder.ins().brif(pre_ok, check_magic, &[], slow, &[]);
+
+    builder.switch_to_block(check_magic);
+    let magic =
+        builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), handle, BYTE_BUFFER_MAGIC_OFFSET);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, BYTE_BUFFER_MAGIC as i64);
+    builder.ins().brif(magic_ok, check_cap, &[], slow, &[]);
+
+    builder.switch_to_block(check_cap);
+    let len = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_LEN_OFFSET,
+    );
+    let cap = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_CAP_OFFSET,
+    );
+    let has_room = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    builder.ins().brif(has_room, write, &[], slow, &[]);
+
+    builder.switch_to_block(write);
+    let data_ptr = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        handle,
+        BYTE_BUFFER_DATA_PTR_OFFSET,
+    );
+    let dst = builder.ins().iadd(data_ptr, len);
+    let byte = builder.ins().ireduce(types::I8, value);
+    builder
+        .ins()
+        .store(MemFlags::new().with_notrap(), byte, dst, 0);
+    let new_len = builder.ins().iadd_imm(len, 1);
+    builder.ins().store(
+        MemFlags::trusted(),
+        new_len,
+        handle,
+        BYTE_BUFFER_DATA_LEN_OFFSET,
+    );
+    let one = builder.ins().iconst(types::I64, 1);
+    jump_with_i64_arg(builder, done, one);
+
+    join_with_fallback_call(builder, slow, done, fallback, &[handle, value])
+}

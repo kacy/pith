@@ -19,10 +19,11 @@ use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Callees with more instructions than this keep their call.
-/// Sized to keep one-line std wrappers around magic-checked fast paths
-/// (such as `std.bytes.read_word`) eligible for inlining.
-const INLINE_MAX_INSTS: usize = 36;
+/// Callees with more hot (non-cold) instructions than this keep their call.
+/// Sized to keep small std wrappers around magic-checked fast paths and
+/// 1-2 line arithmetic helpers eligible for inlining while excluding cold
+/// fallback/trap blocks from the budget.
+const INLINE_MAX_INSTS: usize = 48;
 
 /// Runtime functions a loop may call and still have its list header reads hoisted.
 pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
@@ -1071,11 +1072,19 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     if name == "main" || name.starts_with(INIT_GLOBALS) {
         return false;
     }
-    let mut insts = 0usize;
+    let mut hot_insts = 0usize;
+    let mut total_insts = 0usize;
     for block in func.layout.blocks() {
-        insts += func.layout.block_insts(block).count();
-        if insts > INLINE_MAX_INSTS {
+        let n = func.layout.block_insts(block).count();
+        total_insts += n;
+        if total_insts > INLINE_MAX_INSTS * 3 {
             return false;
+        }
+        if !func.layout.is_cold(block) {
+            hot_insts += n;
+            if hot_insts > INLINE_MAX_INSTS {
+                return false;
+            }
         }
     }
     true

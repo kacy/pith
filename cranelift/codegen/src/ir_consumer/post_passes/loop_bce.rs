@@ -280,6 +280,105 @@ fn can_clone_inst(func: &Function, inst: Inst, is_terminator: bool) -> bool {
     }
 }
 
+/// Walk from a loop header through unconditional jumps or small in-loop guard
+/// diamonds (such as an inlined `len()` fast-path check) to locate the loop's
+/// exit `Brif` block `(cond_blk, cond_val, true_blk, false_blk, body_on_true)`.
+fn find_loop_exit_brif(
+    func: &Function,
+    loops: &LoopAnalysis,
+    domtree: &DominatorTree,
+    lp: Loop,
+    header: Block,
+) -> Option<(Block, Value, Block, Block, bool)> {
+    let mut cur = header;
+    for _ in 0..6 {
+        let term = func.layout.last_inst(cur)?;
+        match func.dfg.insts[term] {
+            InstructionData::Jump { destination, .. } => {
+                let target = destination.block(&func.dfg.value_lists);
+                if target == header || !loops.is_in_loop(target, lp) {
+                    return None;
+                }
+                cur = target;
+            }
+            InstructionData::Brif {
+                opcode: Opcode::Brif,
+                arg: cond,
+                blocks: [h_true, h_false],
+            } => {
+                let ht_blk = h_true.block(&func.dfg.value_lists);
+                let hf_blk = h_false.block(&func.dfg.value_lists);
+                if ht_blk == hf_blk {
+                    return None;
+                }
+                let ht_in = loops.is_in_loop(ht_blk, lp);
+                let hf_in = loops.is_in_loop(hf_blk, lp);
+                if ht_in != hf_in {
+                    return Some((cur, cond, ht_blk, hf_blk, ht_in));
+                }
+                if !ht_in {
+                    return None;
+                }
+                let join = find_diamond_join(func, loops, domtree, lp, header, ht_blk, hf_blk)?;
+                cur = join;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn find_diamond_join(
+    func: &Function,
+    loops: &LoopAnalysis,
+    domtree: &DominatorTree,
+    lp: Loop,
+    header: Block,
+    a: Block,
+    b: Block,
+) -> Option<Block> {
+    let mut reach_a = Vec::new();
+    let mut stack = vec![(a, 0u8)];
+    while let Some((blk, depth)) = stack.pop() {
+        if blk == header || !loops.is_in_loop(blk, lp) || reach_a.contains(&blk) {
+            continue;
+        }
+        reach_a.push(blk);
+        if depth >= 3 {
+            continue;
+        }
+        if let Some(term) = func.layout.last_inst(blk) {
+            for dest in func.dfg.insts[term]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                stack.push((dest.block(&func.dfg.value_lists), depth + 1));
+            }
+        }
+    }
+    let mut stack_b = vec![(b, 0u8)];
+    let mut visited_b = Vec::new();
+    while let Some((blk, depth)) = stack_b.pop() {
+        if blk == header || !loops.is_in_loop(blk, lp) || visited_b.contains(&blk) {
+            continue;
+        }
+        visited_b.push(blk);
+        if reach_a.contains(&blk) && domtree.dominates(header, blk, &func.layout) {
+            return Some(blk);
+        }
+        if depth >= 3 {
+            continue;
+        }
+        if let Some(term) = func.layout.last_inst(blk) {
+            for dest in func.dfg.insts[term]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                stack_b.push((dest.block(&func.dfg.value_lists), depth + 1));
+            }
+        }
+    }
+    None
+}
+
 /// Try to version one innermost counted loop `lp`, returning `true` if `func`
 /// was modified.
 #[allow(clippy::too_many_arguments)]
@@ -339,30 +438,13 @@ fn try_version_loop(
         return false;
     }
 
-    let Some(header_term) = func.layout.last_inst(header) else {
-        return false;
-    };
-    let InstructionData::Brif {
-        opcode: Opcode::Brif,
-        arg: header_cond,
-        blocks: [h_true, h_false],
-    } = func.dfg.insts[header_term]
+    let Some((cond_blk, header_cond, ht_blk, hf_blk, body_on_true)) =
+        find_loop_exit_brif(func, loops, domtree, lp, header)
     else {
         return false;
     };
-    let ht_blk = h_true.block(&func.dfg.value_lists);
-    let hf_blk = h_false.block(&func.dfg.value_lists);
-    if ht_blk == hf_blk {
-        return false;
-    }
-    let ht_in = loops.is_in_loop(ht_blk, lp);
-    let hf_in = loops.is_in_loop(hf_blk, lp);
-    if ht_in == hf_in {
-        return false;
-    }
-    let body_on_true = ht_in;
     let body_blk = if body_on_true { ht_blk } else { hf_blk };
-    if body_blk == header {
+    if body_blk == header || !domtree.dominates(cond_blk, body_blk, &func.layout) {
         return false;
     }
 

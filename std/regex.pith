@@ -78,7 +78,7 @@ pub struct Regex:
     eol_anchored: Bool = false
     has_dfa: Bool = false
     num_classes: Int = 0
-    byte_class: List[Int] = []
+    byte_class: Bytes = bytes.empty()
     anch_trans: List[Int] = []
     anch_accept: List[Int] = []
     fwd_trans: List[Int] = []
@@ -102,6 +102,14 @@ pub struct Regex:
     op_saves: List[Int] = []
     op_end_saves: List[Int] = []
     op_end_ok: List[Int] = []
+    has_inner_split: Bool = false
+    pre_rev_trans: List[Int] = []
+    pre_rev_nullable: Bool = false
+    post_anch_trans: List[Int] = []
+    post_anch_init_acc: Int = 0
+    alt_lits: List[String] = []
+    alt_off: Int = 0
+    alt_chars: String = ""
 
 ## one match: the half-open [start, stop) range and its text.
 pub struct Match:
@@ -679,11 +687,19 @@ fn build_class_bits(classes: List[ClassDef]) -> List[Int]:
 
 # find the longest contiguous run of ASCII OP_CHAR instructions on the
 # mandatory backbone (visited by every path from pc 0 to OP_MATCH).
-fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: Int) -> String:
+struct ReqLitSpan:
+    lit: String
+    start_pc: Int
+    end_pc: Int
+
+fn extract_req_literal_span(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: Int) -> ReqLitSpan:
     n := ops.len()
     mut pc := start_pc
     mut best := ""
+    mut best_start := -1
+    mut best_end := -1
     mut cur := ""
+    mut cur_start := -1
     mut steps := 0
     while pc >= 0 and pc < n and steps < n * 2:
         steps += 1
@@ -691,13 +707,19 @@ fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: I
         if op == OP_CHAR:
             code := ia[pc]
             if code >= 0 and code < 128:
+                if cur.len() == 0:
+                    cur_start = pc
                 cur = cur + chr(code)
                 if cur.len() > best.len():
                     best = cur
+                    best_start = cur_start
+                    best_end = pc + 1
             else:
                 cur = ""
             pc += 1
         elif op == OP_SAVE or op == OP_BOL or op == OP_EOL:
+            if cur.len() > 0:
+                cur = ""
             pc += 1
         elif op == OP_JMP:
             if ia[pc] <= pc:
@@ -730,7 +752,279 @@ fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: I
             break
         else:
             break
-    return best
+    return ReqLitSpan(best, best_start, best_end)
+
+fn extract_req_literal(ops: List[Int], ia: List[Int], ib: List[Int], start_pc: Int) -> String:
+    return extract_req_literal_span(ops, ia, ib, start_pc).lit
+
+struct AltLitPrefilter:
+    lits: List[String]
+    off: Int
+    chars: String
+
+fn is_common_ascii_byte(b: Int) -> Bool:
+    return b == 69 or b == 101 or b == 84 or b == 116 or b == 65 or b == 97 or b == 32 or b == 48
+
+# Extract a pure alternation of 2..8 non-empty ASCII literals (`L1|L2|...|Lk`)
+# and pick the offset `off` minimizing distinct/common byte score for SIMD scanning.
+fn extract_pure_alt_lits(ops: List[Int], ia: List[Int], ib: List[Int]) -> AltLitPrefilter:
+    n := ops.len()
+    mut pc := 0
+    while pc < n and ops[pc] == OP_SAVE:
+        pc += 1
+    if pc >= n or ops[pc] != OP_SPLIT:
+        return AltLitPrefilter([], 0, "")
+    mut branches: List[Int] := []
+    mut cur := pc
+    while cur < n and ops[cur] == OP_SPLIT:
+        if ia[cur] != cur + 1 or ib[cur] <= ia[cur]:
+            return AltLitPrefilter([], 0, "")
+        branches.push(ia[cur])
+        cur = ib[cur]
+        if branches.len() > 8:
+            return AltLitPrefilter([], 0, "")
+    branches.push(cur)
+    if branches.len() < 2 or branches.len() > 8:
+        return AltLitPrefilter([], 0, "")
+
+    mut lits: List[String] := []
+    mut min_len := 1000000
+    mut join_pc := -1
+    for bi in 0..branches.len():
+        mut p := branches[bi]
+        mut s := ""
+        while p < n:
+            op := ops[p]
+            if op == OP_SAVE:
+                p += 1
+            elif op == OP_CHAR and ia[p] > 0 and ia[p] < 128:
+                s = s + chr(ia[p])
+                p += 1
+            elif op == OP_JMP:
+                target := ia[p]
+                if join_pc < 0:
+                    join_pc = target
+                elif join_pc != target:
+                    return AltLitPrefilter([], 0, "")
+                break
+            elif op == OP_MATCH:
+                if join_pc >= 0 and p != join_pc:
+                    return AltLitPrefilter([], 0, "")
+                join_pc = p
+                break
+            else:
+                return AltLitPrefilter([], 0, "")
+        if s.len() < 2:
+            return AltLitPrefilter([], 0, "")
+        if s.len() < min_len:
+            min_len = s.len()
+        lits.push(s)
+    if join_pc < 0:
+        return AltLitPrefilter([], 0, "")
+    mut tail := join_pc
+    while tail < n and ops[tail] == OP_SAVE:
+        tail += 1
+    if tail >= n or ops[tail] != OP_MATCH:
+        return AltLitPrefilter([], 0, "")
+
+    mut best_off := -1
+    mut best_score := 1000000
+    mut best_chars := ""
+    mut off := 0
+    while off < min_len:
+        mut uniq: List[Int] := []
+        for lit in lits:
+            b := ord(lit[off])
+            mut seen := false
+            for u in uniq:
+                if u == b:
+                    seen = true
+                    break
+            if not seen:
+                uniq.push(b)
+        if uniq.len() >= 1 and uniq.len() <= 4:
+            mut score := uniq.len() * 10
+            for u in uniq:
+                if is_common_ascii_byte(u):
+                    score += 3
+            if score < best_score:
+                best_score = score
+                best_off = off
+                mut ch := ""
+                for u in uniq:
+                    ch = ch + chr(u)
+                best_chars = ch
+        off += 1
+    if best_off < 0:
+        return AltLitPrefilter([], 0, "")
+    return AltLitPrefilter(lits, best_off, best_chars)
+
+# Pre-multiply next_state by `nc` and pack `(next_state * nc) << 2 | acc[next_state]`
+# so DFA loops eliminate both integer multiplication and separate accept-table loads.
+fn pack_dfa_trans(raw_trans: List[Int], raw_accept: List[Int], nc: Int) -> List[Int]:
+    mut out: List[Int] := []
+    mut i := 0
+    n := raw_trans.len()
+    while i < n:
+        ns := raw_trans[i]
+        if ns == 0:
+            out.push(0)
+        else:
+            out.push(bit_or(bit_shl(ns * nc, 2), raw_accept[ns]))
+        i += 1
+    return out
+
+struct InnerSplitDfa:
+    ok: Bool
+    pre_rev_trans: List[Int]
+    pre_rev_nullable: Bool
+    post_anch_trans: List[Int]
+    post_anch_init_acc: Int
+
+# Build sound bidirectional DFAs for `A · req_lit · B` when `req_lit` occupies
+# [req_start, req_end) in the top-level concatenation. Verifies every reachable
+# state of `A`'s anchored DFA dies when fed `req_lit`, proving L(A) cannot
+# contain `req_lit` and preserving exact leftmost-first semantics.
+fn build_inner_split_dfas(
+    ops: List[Int],
+    ia: List[Int],
+    ib: List[Int],
+    req_lit: String,
+    req_start: Int,
+    req_end: Int,
+    byte_class: Bytes,
+    num_classes: Int,
+    class_bits: List[Int]
+) -> InnerSplitDfa:
+    if req_start <= 0 or req_end >= ops.len() or req_lit.len() == 0:
+        return InnerSplitDfa(false, [], false, [], 0)
+    # Build subprogram A = ops[0..req_start) + OP_MATCH
+    mut pre_ops: List[Int] := []
+    mut pre_ia: List[Int] := []
+    mut pre_ib: List[Int] := []
+    for i in 0..req_start:
+        op := ops[i]
+        a := ia[i]
+        b := ib[i]
+        if op == OP_JMP and (a < 0 or a > req_start):
+            return InnerSplitDfa(false, [], false, [], 0)
+        if op == OP_SPLIT and (a < 0 or a > req_start or b < 0 or b > req_start):
+            return InnerSplitDfa(false, [], false, [], 0)
+        pre_ops.push(op)
+        pre_ia.push(a)
+        pre_ib.push(b)
+    pre_ops.push(OP_MATCH)
+    pre_ia.push(0)
+    pre_ib.push(0)
+
+    # Build subprogram B = ops[req_end..n) with targets shifted by -req_end
+    mut post_ops: List[Int] := []
+    mut post_ia: List[Int] := []
+    mut post_ib: List[Int] := []
+    n := ops.len()
+    for i in req_end..n:
+        op := ops[i]
+        mut a := ia[i]
+        mut b := ib[i]
+        if op == OP_JMP:
+            a = a - req_end
+            if a < 0 or a >= n - req_end:
+                return InnerSplitDfa(false, [], false, [], 0)
+        elif op == OP_SPLIT:
+            a = a - req_end
+            b = b - req_end
+            if a < 0 or a >= n - req_end or b < 0 or b >= n - req_end:
+                return InnerSplitDfa(false, [], false, [], 0)
+        post_ops.push(op)
+        post_ia.push(a)
+        post_ib.push(b)
+
+    # Map leaves and per-class bitmasks for A using the parent pattern's byte_class
+    mut pre_leaf_of: List[Int] := []
+    mut pre_leaf_pc: List[Int] := []
+    mut pre_match_leaf := -1
+    for i in 0..pre_ops.len():
+        op := pre_ops[i]
+        if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
+            if op == OP_MATCH:
+                pre_match_leaf = pre_leaf_pc.len()
+            pre_leaf_of.push(pre_leaf_pc.len())
+            pre_leaf_pc.push(i)
+        else:
+            pre_leaf_of.push(-1)
+    if pre_leaf_pc.len() > MAX_DFA_LEAVES or pre_match_leaf < 0:
+        return InnerSplitDfa(false, [], false, [], 0)
+    mut pre_cls_mask := zeros(num_classes)
+    for b in 0..256:
+        cls := byte_class[b]
+        mut m := 0
+        for lf in 0..pre_leaf_pc.len():
+            pc := pre_leaf_pc[lf]
+            op := pre_ops[pc]
+            if (op == OP_CHAR and pre_ia[pc] == b) or (op == OP_ANY and b != 10) or (op == OP_CLASS and class_bits_match(class_bits, pre_ia[pc], b)):
+                m = bit_or(m, bit_shl(1, lf))
+        pre_cls_mask[cls] = bit_or(pre_cls_mask[cls], m)
+
+    pre_anch := build_anchored_dfa(pre_ops, pre_ia, pre_ib, pre_leaf_of, pre_leaf_pc, pre_cls_mask)
+    if not pre_anch.ok:
+        return InnerSplitDfa(false, [], false, [], 0)
+
+    # Soundness check: every reachable state of A must die when fed `req_lit`.
+    num_pre_states := pre_anch.accept.len()
+    rlen := req_lit.len()
+    for st in 1..num_pre_states:
+        mut s := st
+        mut ri := 0
+        while ri < rlen and s != 0:
+            s = pre_anch.trans[s * num_classes + byte_class[ord(req_lit[ri])]]
+            ri += 1
+        if s != 0:
+            return InnerSplitDfa(false, [], false, [], 0)
+
+    mut pre_entry_mask := 0
+    for lf in pre_anch.init_leaves:
+        pre_entry_mask = bit_or(pre_entry_mask, bit_shl(1, lf))
+    pre_rev := build_reverse_dfa(pre_ops, pre_ia, pre_ib, pre_leaf_of, pre_leaf_pc, pre_match_leaf, pre_cls_mask, pre_entry_mask)
+    if not pre_rev.ok:
+        return InnerSplitDfa(false, [], false, [], 0)
+
+    # Map leaves and per-class bitmasks for B
+    mut post_leaf_of: List[Int] := []
+    mut post_leaf_pc: List[Int] := []
+    mut post_match_leaf := -1
+    for i in 0..post_ops.len():
+        op := post_ops[i]
+        if op == OP_CHAR or op == OP_ANY or op == OP_CLASS or op == OP_MATCH:
+            if op == OP_MATCH:
+                post_match_leaf = post_leaf_pc.len()
+            post_leaf_of.push(post_leaf_pc.len())
+            post_leaf_pc.push(i)
+        else:
+            post_leaf_of.push(-1)
+    if post_leaf_pc.len() > MAX_DFA_LEAVES or post_match_leaf < 0:
+        return InnerSplitDfa(false, [], false, [], 0)
+    mut post_cls_mask := zeros(num_classes)
+    for b in 0..256:
+        cls := byte_class[b]
+        mut m := 0
+        for lf in 0..post_leaf_pc.len():
+            pc := post_leaf_pc[lf]
+            op := post_ops[pc]
+            if (op == OP_CHAR and post_ia[pc] == b) or (op == OP_ANY and b != 10) or (op == OP_CLASS and class_bits_match(class_bits, post_ia[pc], b)):
+                m = bit_or(m, bit_shl(1, lf))
+        post_cls_mask[cls] = bit_or(post_cls_mask[cls], m)
+
+    post_anch := build_anchored_dfa(post_ops, post_ia, post_ib, post_leaf_of, post_leaf_pc, post_cls_mask)
+    if not post_anch.ok:
+        return InnerSplitDfa(false, [], false, [], 0)
+
+    return InnerSplitDfa(
+        true,
+        pack_dfa_trans(pre_rev.trans, pre_rev.accept, num_classes),
+        pre_anch.accept[1] == 1,
+        pack_dfa_trans(post_anch.trans, post_anch.accept, num_classes),
+        post_anch.accept[1]
+    )
 
 # ordered epsilon closure from `start_pc` returning leaf indices in priority
 # order. stops adding after a normal OP_MATCH (leftmost-first truncation).
@@ -1323,16 +1617,29 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         probe_end += 1
     prefix_exact := prefix_bytes.len() > 0 and probe_end < n_insts and ops[probe_end] == OP_MATCH and not has_eol
 
-    # extract required literal: longest literal starting after the prefix when
-    # a prefix exists (catching trailing literals like `b` in `a+b` or ` HTTP`
-    # in `GET .* HTTP`), otherwise longest required literal anywhere.
+    # extract required literal and its bytecode span for optional bidirectional split.
     mut req_lit := ""
+    mut req_start_pc := -1
+    mut req_end_pc := -1
     if prefix_lit.len() == 0:
-        req_lit = extract_req_literal(ops, ia, ib, 0)
+        rs := extract_req_literal_span(ops, ia, ib, 0)
+        req_lit = rs.lit
+        req_start_pc = rs.start_pc
+        req_end_pc = rs.end_pc
     elif not prefix_exact:
         req_lit = extract_req_literal(ops, ia, ib, pref_pc)
         if req_lit == prefix_lit:
             req_lit = ""
+
+    # extract rare-offset prefilter for pure literal alternations (`A|B|C`).
+    mut alt_lits: List[String] := []
+    mut alt_off := 0
+    mut alt_chars := ""
+    if prefix_lit.len() == 0 and not bol_anchored and not has_eol and not mid_anchor:
+        ap := extract_pure_alt_lits(ops, ia, ib)
+        alt_lits = ap.lits
+        alt_off = ap.off
+        alt_chars = ap.chars
 
     # track whether any instruction in the pattern can consume '\n' (byte 10).
     # OP_ANY ('.') never matches '\n'; only OP_CHAR(10) or a matching OP_CLASS can.
@@ -1352,7 +1659,7 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     # and anchors are only at start/end (unanchored + eol falls back to fast Pike VM)
     mut has_dfa := false
     mut num_classes := 0
-    mut byte_class: List[Int] := []
+    mut byte_class := bytes.empty()
     mut cls_mask: List[Int] := []
     mut anch_trans: List[Int] := []
     mut anch_accept: List[Int] := []
@@ -1365,17 +1672,24 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     mut start_byte_ok: List[Int] := []
     mut has_start_filter := false
     mut start_bytes_lit := ""
+    mut has_inner_split := false
+    mut pre_rev_trans: List[Int] := []
+    mut pre_rev_nullable := false
+    mut post_anch_trans: List[Int] := []
+    mut post_anch_init_acc := 0
 
     can_dfa := (not mid_anchor) and leaf_pc.len() <= MAX_DFA_LEAVES and match_leaf >= 0 and ((not has_eol) or bol_anchored)
     if can_dfa:
         bc := build_byte_classes(ops, ia, class_bits, leaf_pc)
         num_classes = bc.num_classes
-        byte_class = bc.byte_class
+        bc_buf := bytes.buffer_with_capacity(256)
+        for bi in 0..256:
+            _bw := bc_buf.write_word(bc.byte_class[bi], 1)
+        byte_class = bc_buf.take_bytes()
         cls_mask = bc.cls_mask
 
         anch := build_anchored_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask)
         mut dfa_ok := anch.ok
-        anch_trans = anch.trans
         anch_accept = anch.accept
 
         # compute anchored DFA state right after matching prefix_bytes
@@ -1383,9 +1697,12 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
             mut ps := 1
             mut pi := 0
             while pi < prefix_bytes.len() and ps != 0:
-                ps = anch_trans[ps * num_classes + byte_class[prefix_bytes[pi]]]
+                ps = anch.trans[ps * num_classes + byte_class[prefix_bytes[pi]]]
                 pi += 1
             prefix_after_state = ps
+
+        if dfa_ok:
+            anch_trans = pack_dfa_trans(anch.trans, anch.accept, num_classes)
 
         mut entry_mask := 0
         if dfa_ok and not bol_anchored:
@@ -1413,15 +1730,26 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
 
             fwd := build_forward_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask, anch.init_leaves, anch_accept[1])
             dfa_ok = fwd.ok
-            fwd_trans = fwd.trans
             fwd_accept = fwd.accept
+            if dfa_ok:
+                fwd_trans = pack_dfa_trans(fwd.trans, fwd.accept, num_classes)
 
             if dfa_ok and not prefix_exact:
                 rev_nullable = anch_accept[1] == 1
                 rev := build_reverse_dfa(ops, ia, ib, leaf_of, leaf_pc, match_leaf, cls_mask, entry_mask)
                 dfa_ok = rev.ok
-                rev_trans = rev.trans
                 rev_accept = rev.accept
+                if dfa_ok:
+                    rev_trans = pack_dfa_trans(rev.trans, rev.accept, num_classes)
+
+            if dfa_ok and prefix_lit.len() == 0 and alt_lits.len() == 0 and req_lit.len() > 0 and not has_eol and req_start_pc > 0:
+                split := build_inner_split_dfas(ops, ia, ib, req_lit, req_start_pc, req_end_pc, byte_class, num_classes, class_bits)
+                if split.ok:
+                    has_inner_split = true
+                    pre_rev_trans = split.pre_rev_trans
+                    pre_rev_nullable = split.pre_rev_nullable
+                    post_anch_trans = split.post_anch_trans
+                    post_anch_init_acc = split.post_anch_init_acc
 
         has_dfa = dfa_ok
 
@@ -1477,7 +1805,15 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         op_trans,
         op_saves,
         op_end_saves,
-        op_end_ok
+        op_end_ok,
+        has_inner_split,
+        pre_rev_trans,
+        pre_rev_nullable,
+        post_anch_trans,
+        post_anch_init_acc,
+        alt_lits,
+        alt_off,
+        alt_chars
     )
 
 # --- DFA fast paths ------------------------------------------------------
@@ -1551,23 +1887,23 @@ fn dfa_anch_run(re: Regex, input: String, pos0: Int, init_state: Int) -> Int:
     nc := re.num_classes
     bc := re.byte_class
     trans := re.anch_trans
-    acc := re.anch_accept
-    mut s := init_state
-    mut last_end := -1
-    if s == 0:
+    if init_state == 0:
         return -1
-    a0 := acc[s]
+    mut last_end := -1
+    a0 := re.anch_accept[init_state]
     if a0 == 1 or (a0 == 2 and pos0 == n):
         last_end = pos0
+    mut s := init_state * nc
     mut pos := pos0
     while pos < n:
-        s = trans[s * nc + bc[ord(input[pos])]]
-        if s == 0:
+        e := trans[s + bc[ord(input[pos])]]
+        if e == 0:
             break
         pos += 1
-        a := acc[s]
+        a := bit_and(e, 3)
         if a == 1 or (a == 2 and pos == n):
             last_end = pos
+        s = bit_shr(e, 2)
     return last_end
 
 # locate the next occurrence of prefix_lit at or after `start_at`, or -1.
@@ -1583,28 +1919,28 @@ fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, m
     nc := re.num_classes
     bc := re.byte_class
     trans := re.anch_trans
-    acc := re.anch_accept
-    mut s := init_state
-    mut last_end := -1
-    if s == 0:
+    if init_state == 0:
         regex_scratch.scan_end = 0
         return -1
-    a0 := acc[s]
+    mut last_end := -1
+    a0 := re.anch_accept[init_state]
     if a0 == 1 or (a0 == 2 and pos0 == n):
         last_end = pos0
     mut limit := pos0 + max_steps
     if limit > n:
         limit = n
+    mut s := init_state * nc
     mut pos := pos0
     while pos < limit:
-        s = trans[s * nc + bc[ord(input[pos])]]
-        if s == 0:
+        e := trans[s + bc[ord(input[pos])]]
+        if e == 0:
             regex_scratch.scan_end = pos - pos0 + 1
             return last_end
         pos += 1
-        a := acc[s]
+        a := bit_and(e, 3)
         if a == 1 or (a == 2 and pos == n):
             last_end = pos
+        s = bit_shr(e, 2)
     regex_scratch.scan_end = pos - pos0
     if pos < n:
         # still alive past step budget: let caller fall back to linear unanchored DFA
@@ -1617,19 +1953,18 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
     nc := re.num_classes
     bc := re.byte_class
     ftrans := re.fwd_trans
-    facc := re.fwd_accept
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
     sb_lit := re.start_bytes_lit
     use_sb_simd := sb_lit.len() > 0
 
-    mut s := 1
+    mut s := nc
     mut last_end := -1
-    if facc[1] != 0:
+    if re.fwd_accept[1] != 0:
         last_end = lo
     mut pos := lo
     while pos < hi:
-        if s == 1 and has_sf:
+        if s == nc and has_sf:
             if use_sb_simd:
                 next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
                 if next_pos < 0 or next_pos >= hi:
@@ -1640,12 +1975,13 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
                     pos += 1
                 if pos >= hi:
                     break
-        s = ftrans[s * nc + bc[ord(input[pos])]]
-        if s == 0:
+        e := ftrans[s + bc[ord(input[pos])]]
+        if e == 0:
             break
         pos += 1
-        if facc[s] != 0:
+        if bit_and(e, 1) != 0:
             last_end = pos
+        s = bit_shr(e, 2)
 
     regex_scratch.scan_end = pos
     if last_end < 0:
@@ -1655,19 +1991,30 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
     if re.rev_nullable:
         best_start = last_end
     rtrans := re.rev_trans
-    racc := re.rev_accept
-    mut rs := 1
+    mut rs := nc
     mut rpos := last_end - 1
     while rpos >= lo:
-        rs = rtrans[rs * nc + bc[ord(input[rpos])]]
-        if rs == 0:
+        e := rtrans[rs + bc[ord(input[rpos])]]
+        if e == 0:
             break
-        if racc[rs] != 0:
+        if bit_and(e, 1) != 0:
             best_start = rpos
+        rs = bit_shr(e, 2)
         rpos -= 1
     if best_start < 0:
         return -1
     return pack_span(best_start, last_end)
+
+fn lit_matches_at(input: String, at: Int, lit: String) -> Bool:
+    llen := lit.len()
+    if at < 0 or at + llen > input.len():
+        return false
+    mut i := 0
+    while i < llen:
+        if ord(input[at + i]) != ord(lit[i]):
+            return false
+        i += 1
+    return true
 
 # find leftmost-first span at or after `start_at` using prefilter + DFA.
 # returns packed (start << 32) | stop, or -1 if no match.
@@ -1683,6 +2030,29 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         if stop < 0:
             return -1
         return pack_span(0, stop)
+
+    # rare-offset literal-alternation prefilter (e.g. `ERROR|WARN|CRITICAL` -> offset 1 `"RA"`)
+    if re.alt_lits.len() > 0:
+        off := re.alt_off
+        chars := re.alt_chars
+        lits := re.alt_lits
+        nlits := lits.len()
+        mut pos := start_at + off
+        while pos < n:
+            hit := pith_cstring_index_of_any_from(input, chars, pos)
+            if hit < 0:
+                return -1
+            cand := hit - off
+            mut li := 0
+            while li < nlits:
+                lit := lits[li]
+                if lit_matches_at(input, cand, lit):
+                    stop := cand + lit.len()
+                    regex_scratch.scan_end = stop
+                    return pack_span(cand, stop)
+                li += 1
+            pos = hit + 1
+        return -1
 
     # prefix-literal accelerated path: jump straight to prefix, then run a
     # step-budgeted anchored DFA probe. if a probe stays alive past 512 bytes or
@@ -1717,6 +2087,67 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
                 fallback = true
                 break
             pos = hit + 1
+        if not fallback:
+            return -1
+    elif re.has_inner_split:
+        # sound inner-literal bidirectional split (`A · req_lit · B`): jump via
+        # SIMD to `req_lit`, walk backward with `pre_rev_trans` to find `s0`,
+        # then walk forward with `post_anch_trans` to find `s1`.
+        req_len := re.req_lit.len()
+        nc := re.num_classes
+        bc := re.byte_class
+        pre_t := re.pre_rev_trans
+        post_t := re.post_anch_trans
+        mut search_pos := start_at
+        mut total_probe_steps := 0
+        mut fallback := false
+        while search_pos <= n:
+            hit := pith_cstring_index_of_from(input, re.req_lit, search_pos)
+            if hit < 0:
+                return -1
+            mut best_start := if re.pre_rev_nullable: hit else: -1
+            mut rs := nc
+            mut rpos := hit - 1
+            mut steps := 0
+            while rpos >= start_at and steps < 512:
+                e := pre_t[rs + bc[ord(input[rpos])]]
+                steps += 1
+                if e == 0:
+                    break
+                if bit_and(e, 1) != 0:
+                    best_start = rpos
+                rs = bit_shr(e, 2)
+                rpos -= 1
+            if rpos >= start_at and steps >= 512:
+                fallback = true
+                break
+            if best_start >= 0:
+                p0 := hit + req_len
+                mut last_end := if re.post_anch_init_acc == 1: p0 else: -1
+                mut ps := nc
+                mut ppos := p0
+                mut fsteps := 0
+                while ppos < n and fsteps < 512:
+                    e := post_t[ps + bc[ord(input[ppos])]]
+                    fsteps += 1
+                    if e == 0:
+                        break
+                    ppos += 1
+                    if bit_and(e, 1) != 0:
+                        last_end = ppos
+                    ps = bit_shr(e, 2)
+                if ppos < n and fsteps >= 512:
+                    fallback = true
+                    break
+                if last_end >= 0:
+                    regex_scratch.scan_end = last_end
+                    return pack_span(best_start, last_end)
+                steps += fsteps
+            total_probe_steps += steps + 1
+            if total_probe_steps > 256 and total_probe_steps > (hit - start_at + 1) * 4:
+                fallback = true
+                break
+            search_pos = hit + 1
         if not fallback:
             return -1
     elif re.req_lit.len() > 0:
@@ -1758,9 +2189,11 @@ fn slice_is_ascii(input: String, lo: Int, hi: Int) -> Bool:
     return true
 
 fn span_utf8_safe(re: Regex, input: String, s0: Int, s1: Int) -> Bool:
+    if not re.can_split_utf8:
+        return true
     if not on_boundary(input, s0) or not on_boundary(input, s1):
         return false
-    if re.can_split_utf8 and re.ngroups > 1:
+    if re.ngroups > 1:
         return slice_is_ascii(input, s0, s1)
     return true
 
@@ -1768,6 +2201,13 @@ fn span_utf8_safe(re: Regex, input: String, s0: Int, s1: Int) -> Bool:
 fn dfa_is_match(re: Regex, input: String) -> Bool:
     if re.prefix_exact and not re.bol_anchored and not re.has_eol:
         return input.contains(re.prefix_lit)
+    if re.alt_lits.len() > 0 or re.has_inner_split or re.prefix_bytes.len() > 0:
+        sp := dfa_find_span(re, input, 0)
+        if sp < 0:
+            return false
+        if not re.can_split_utf8 or span_utf8_safe(re, input, span_start(sp), span_stop(sp)):
+            return true
+        return search(re, input, 0).len() >= 2
     if re.req_lit.len() > 0 and not input.contains(re.req_lit):
         return false
     if re.bol_anchored:
@@ -1777,29 +2217,21 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
         if not re.can_split_utf8 or span_utf8_safe(re, input, 0, stop):
             return true
         return search(re, input, 0).len() >= 2
-    if re.prefix_bytes.len() > 0:
-        sp := dfa_find_span(re, input, 0)
-        if sp < 0:
-            return false
-        if not re.can_split_utf8 or span_utf8_safe(re, input, span_start(sp), span_stop(sp)):
-            return true
-        return search(re, input, 0).len() >= 2
 
     n := input.len()
     nc := re.num_classes
     bc := re.byte_class
     ftrans := re.fwd_trans
-    facc := re.fwd_accept
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
     sb_lit := re.start_bytes_lit
     use_sb_simd := sb_lit.len() > 0
-    if facc[1] != 0:
+    if re.fwd_accept[1] != 0:
         return true
-    mut s := 1
+    mut s := nc
     mut pos := 0
     while pos < n:
-        if s == 1 and has_sf:
+        if s == nc and has_sf:
             if use_sb_simd:
                 next_pos := pith_cstring_index_of_any_from(input, sb_lit, pos)
                 if next_pos < 0:
@@ -1810,14 +2242,15 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
                     pos += 1
                 if pos >= n:
                     return false
-        s = ftrans[s * nc + bc[ord(input[pos])]]
-        if s == 0:
+        e := ftrans[s + bc[ord(input[pos])]]
+        if e == 0:
             return false
         pos += 1
-        if facc[s] != 0:
+        if bit_and(e, 1) != 0:
             if not re.can_split_utf8:
                 return true
             return search(re, input, 0).len() >= 2
+        s = bit_shr(e, 2)
     return false
 
 # --- the flat pike vm ----------------------------------------------------
@@ -2517,22 +2950,22 @@ fn collect_match_spans(re: Regex, input: String, out: List[Int]):
     if re.insts.len() == 0:
         return
     if re.has_dfa and not re.has_eol and not re.bol_anchored:
-        if re.req_lit.len() > 0 and not input.contains(re.req_lit):
-            return
         mut wasted := 0
         mut pos := 0
         mut prev_end := -1
         n := input.len()
+        check_utf8 := re.can_split_utf8
         while pos <= n:
-            while pos < n and not on_boundary(input, pos):
-                pos += 1
+            if check_utf8:
+                while pos < n and not on_boundary(input, pos):
+                    pos += 1
             regex_scratch.scan_end = pos
             sp := dfa_find_span(re, input, pos)
             if sp < 0:
                 return
             s0 := span_start(sp)
             s1 := span_stop(sp)
-            if not span_utf8_safe(re, input, s0, s1):
+            if check_utf8 and not span_utf8_safe(re, input, s0, s1):
                 out.clear()
                 collect_match_spans_scan(re, input, out)
                 return
@@ -2618,8 +3051,6 @@ impl Regex:
         if from_pos > input.len():
             return none
         if self.has_dfa:
-            if from_pos == 0 and self.req_lit.len() > 0 and not input.contains(self.req_lit):
-                return none
             sp := dfa_find_span(self, input, from_pos)
             if sp < 0:
                 return none
@@ -2643,8 +3074,6 @@ impl Regex:
         if from_pos > input.len():
             return -1
         if self.has_dfa:
-            if from_pos == 0 and self.req_lit.len() > 0 and not input.contains(self.req_lit):
-                return -1
             sp := dfa_find_span(self, input, from_pos)
             if sp < 0:
                 return -1
@@ -2662,8 +3091,6 @@ impl Regex:
     pub fn captures(input: String) -> List[String]?:
         if self.insts.len() == 0:
             return none
-        if self.req_lit.len() > 0 and not input.contains(self.req_lit):
-            return none
         mut slots: List[Int] := []
         if self.has_dfa:
             sp := dfa_find_span(self, input, 0)
@@ -2675,14 +3102,16 @@ impl Regex:
                 if self.ngroups == 1:
                     return [input.substring(s0, s1)]
                 elif self.has_onepass:
-                    nslots := self.ngroups * 2
+                    # span_utf8_safe already proved [s0, s1) is pure ASCII when can_split_utf8 is true.
                     if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots):
-                        if not self.can_split_utf8 or slots_aligned_prefix(input, regex_scratch.slots, nslots):
-                            return materialize_captures(input, regex_scratch.slots, self.ngroups)
+                        return materialize_captures(input, regex_scratch.slots, self.ngroups)
                 else:
                     cand := pike_captures_anchored(self, input, s0, s1)
-                    if cand.len() >= 2 and (not self.can_split_utf8 or slots_aligned(input, cand)):
+                    if cand.len() >= 2:
                         slots = cand
+        else:
+            if self.req_lit.len() > 0 and not input.contains(self.req_lit):
+                return none
         if slots.len() < 2:
             slots = search(self, input, 0)
         if slots.len() < 2:
@@ -2703,23 +3132,22 @@ impl Regex:
         spans := regex_scratch.spans
         if spans.len() == 0:
             return input
-        src := bytes.from_string_utf8(input)
-        rep := bytes.from_string_utf8(replacement)
-        rep_len := rep.len()
-        buf := bytes.buffer_with_capacity(src.len())
+        n := input.len()
+        rep_len := replacement.len()
+        buf := bytes.buffer_with_capacity(n)
         defer buf.free()
         mut last := 0
         mut i := 0
         while i < spans.len():
             s0 := spans[i]
             if s0 > last:
-                buf.write_range(src, last, s0 - last)
+                _w1 := buf.write_string_utf8(input.substring(last, s0)) catch 0
             if rep_len > 0:
-                buf.write_range(rep, 0, rep_len)
+                _w2 := buf.write_string_utf8(replacement) catch 0
             last = spans[i + 1]
             i = i + 2
-        if last < src.len():
-            buf.write_range(src, last, src.len() - last)
+        if last < n:
+            _w3 := buf.write_string_utf8(input.substring(last, n)) catch 0
         return buf.string()
 
 test "zero-width patterns match the empty string":

@@ -88,13 +88,7 @@ fn make_spans() -> List[TelemetrySpan]:
     return spans
 
 fn encode_span(s: TelemetrySpan) -> Bytes!protobuf.ProtoError:
-    mw := protobuf.writer()
-    mw.put_string(1, s.meta.key)
-    mw.put_string(2, s.meta.value)
-    mw.put_int64(3, s.meta.version)
-    meta_bytes := mw.take_bytes()
-    mw.free()
-
+    meta_len := protobuf.size_string_field(1, s.meta.key) + protobuf.size_string_field(2, s.meta.value) + protobuf.size_int64_field(3, s.meta.version)
     w := protobuf.writer()
     w.put_int64(1, s.id)
     w.put_string(2, s.trace_id)
@@ -106,7 +100,10 @@ fn encode_span(s: TelemetrySpan) -> Bytes!protobuf.ProtoError:
     w.put_double(7, s.score)
     w.put_bytes_field(8, s.payload)
     w.put_packed_varints(9, s.samples)
-    w.put_message(10, meta_bytes)
+    w.put_len_tag(10, meta_len)
+    w.put_string(1, s.meta.key)
+    w.put_string(2, s.meta.value)
+    w.put_int64(3, s.meta.version)
     out := w.take_bytes()
     w.free()
     return out
@@ -129,6 +126,9 @@ fn decode_meta_from(r: protobuf.Reader) -> SpanMeta:
             r.next_skip(bit_and(tag, 7))
     return SpanMeta(key, value, version)
 
+EMPTY_SAMPLES: List[Int] := []
+EMPTY_META := SpanMeta("", "", 0)
+
 fn decode_span(data: Bytes) -> TelemetrySpan!protobuf.ProtoError:
     r := protobuf.reader(data)
     mut id := 0
@@ -139,8 +139,8 @@ fn decode_span(data: Bytes) -> TelemetrySpan!protobuf.ProtoError:
     mut ok := false
     mut score := 0.0
     mut payload := bytes.empty()
-    mut samples: List[Int] := []
-    mut meta := SpanMeta("", "", 0)
+    mut samples := EMPTY_SAMPLES
+    mut meta := EMPTY_META
     while true:
         tag := r.next_tag_raw()
         if tag < 0:

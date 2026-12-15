@@ -768,7 +768,9 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
         if out_len + literal_length + match_length > max_output:
             fail "zstd: output would exceed the decode limit"
         if literal_length > 0:
-            if not out.write_range(literals, lit_pos, literal_length):
+            if literal_length <= 8 and lit_pos + 8 <= lit_len:
+                out.write_word(bytes_read_word(literals, lit_pos, literal_length), literal_length)
+            elif not out.write_range(literals, lit_pos, literal_length):
                 fail "zstd: literal write out of range"
             lit_pos = lit_pos + literal_length
             out_len = out_len + literal_length

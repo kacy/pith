@@ -187,19 +187,13 @@ pub fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: In
                     window_base = reader.window_base
             mut rel := pos - window_base - log
             e0 := entries[bits.band(bits.shr(window, rel), mask)]
-            nb0 := bits.band(e0, 255)
-            rel = rel - nb0
+            rel = rel - bits.band(e0, 255)
             e1 := entries[bits.band(bits.shr(window, rel), mask)]
-            nb1 := bits.band(e1, 255)
-            rel = rel - nb1
+            rel = rel - bits.band(e1, 255)
             e2 := entries[bits.band(bits.shr(window, rel), mask)]
-            nb2 := bits.band(e2, 255)
-            rel = rel - nb2
+            rel = rel - bits.band(e2, 255)
             e3 := entries[bits.band(bits.shr(window, rel), mask)]
-            nb3 := bits.band(e3, 255)
-            rel = rel - nb3
-            if nb0 == 0 or nb1 == 0 or nb2 == 0 or nb3 == 0:
-                fail "zstd: huffman code has no symbol"
+            rel = rel - bits.band(e3, 255)
             pos = window_base + rel + log
             quad := bits.bor(
                 bits.bor(bits.shr(e0, 8), bits.shl(bits.shr(e1, 8), 8)),
@@ -370,25 +364,149 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
         fail "zstd: literals jump table does not fit the section"
 
     segment := (regenerated + 3) / 4
-    starts := [body, body + size1, body + size1 + size2, body + size1 + size2 + size3]
-    sizes := [size1, size2, size3, size4]
-    mut produced := 0
-    mut i := 0
-    while i < 4:
-        mut want := segment
-        if i == 3:
-            want = regenerated - 3 * segment
-        if want < 0:
-            fail "zstd: literals segment sizes do not add up"
-        reader := stream.back_reader(data, starts[i], starts[i] + sizes[i])
-        if not reader.ok:
-            fail "zstd: malformed literals stream {i}"
-        decode_stream_into(table, reader, want, out)!
-        produced = produced + want
-        i += 1
+    want3 := regenerated - 3 * segment
+    if want3 < 0:
+        fail "zstd: literals segment sizes do not add up"
+    r0 := stream.back_reader(data, body, body + size1)
+    r1 := stream.back_reader(data, body + size1, body + size1 + size2)
+    r2 := stream.back_reader(data, body + size1 + size2, body + size1 + size2 + size3)
+    r3 := stream.back_reader(data, body + size1 + size2 + size3, end)
+    if not r0.ok or not r1.ok or not r2.ok or not r3.ok:
+        fail "zstd: malformed literals stream"
 
-    if produced != regenerated:
-        fail "zstd: literals streams produced the wrong length"
+    # Interleave all 4 independent Huffman bitstreams in lockstep (1 symbol per
+    # stream per step, packing 8-byte words into 4 buffers) so the CPU executes
+    # the 4 serial lookup chains in parallel, then finish each stream's tail.
+    log := table.log
+    if log > 0 and want3 >= 8:
+        entries := table.entries
+        mask := bits.shl(1, log) - 1
+        out1 := bytes.buffer_with_capacity(segment)
+        out2 := bytes.buffer_with_capacity(segment)
+        out3 := bytes.buffer_with_capacity(want3)
+        defer out1.free()
+        defer out2.free()
+        defer out3.free()
+
+        sb0 := r0.start_bit
+        sb1 := r1.start_bit
+        sb2 := r2.start_bit
+        sb3 := r3.start_bit
+        eb0 := r0.end_byte
+        eb1 := r1.end_byte
+        eb2 := r2.end_byte
+        eb3 := r3.end_byte
+        fl0 := sb0 + log + 64
+        fl1 := sb1 + log + 64
+        fl2 := sb2 + log + 64
+        fl3 := sb3 + log + 64
+
+        mut p0 := r0.pos
+        mut p1 := r1.pos
+        mut p2 := r2.pos
+        mut p3 := r3.pos
+        mut w0 := r0.window
+        mut w1 := r1.window
+        mut w2 := r2.window
+        mut w3 := r3.window
+        mut wb0 := r0.window_base
+        mut wb1 := r1.window_base
+        mut wb2 := r2.window_base
+        mut wb3 := r3.window_base
+        mut a0 := 0
+        mut a1 := 0
+        mut a2 := 0
+        mut a3 := 0
+        mut sh := 0
+        mut done := 0
+        while done < want3 and p0 >= fl0 and p1 >= fl1 and p2 >= fl2 and p3 >= fl3:
+            if p0 - log < wb0 or p0 > wb0 + 64:
+                mut bi0 := bits.shr(p0, 3) - 7
+                if bi0 + 8 > eb0:
+                    bi0 = eb0 - 8
+                w0 = bytes_read_word(data, bi0, 8)
+                wb0 = bits.shl(bi0, 3)
+            if p1 - log < wb1 or p1 > wb1 + 64:
+                mut bi1 := bits.shr(p1, 3) - 7
+                if bi1 + 8 > eb1:
+                    bi1 = eb1 - 8
+                w1 = bytes_read_word(data, bi1, 8)
+                wb1 = bits.shl(bi1, 3)
+            if p2 - log < wb2 or p2 > wb2 + 64:
+                mut bi2 := bits.shr(p2, 3) - 7
+                if bi2 + 8 > eb2:
+                    bi2 = eb2 - 8
+                w2 = bytes_read_word(data, bi2, 8)
+                wb2 = bits.shl(bi2, 3)
+            if p3 - log < wb3 or p3 > wb3 + 64:
+                mut bi3 := bits.shr(p3, 3) - 7
+                if bi3 + 8 > eb3:
+                    bi3 = eb3 - 8
+                w3 = bytes_read_word(data, bi3, 8)
+                wb3 = bits.shl(bi3, 3)
+            e0 := entries[bits.band(bits.shr(w0, p0 - wb0 - log), mask)]
+            e1 := entries[bits.band(bits.shr(w1, p1 - wb1 - log), mask)]
+            e2 := entries[bits.band(bits.shr(w2, p2 - wb2 - log), mask)]
+            e3 := entries[bits.band(bits.shr(w3, p3 - wb3 - log), mask)]
+            p0 = p0 - bits.band(e0, 255)
+            p1 = p1 - bits.band(e1, 255)
+            p2 = p2 - bits.band(e2, 255)
+            p3 = p3 - bits.band(e3, 255)
+            a0 = bits.bor(a0, bits.shl(bits.shr(e0, 8), sh))
+            a1 = bits.bor(a1, bits.shl(bits.shr(e1, 8), sh))
+            a2 = bits.bor(a2, bits.shl(bits.shr(e2, 8), sh))
+            a3 = bits.bor(a3, bits.shl(bits.shr(e3, 8), sh))
+            sh += 8
+            if sh == 64:
+                out.write_word(a0, 8)
+                out1.write_word(a1, 8)
+                out2.write_word(a2, 8)
+                out3.write_word(a3, 8)
+                a0 = 0
+                a1 = 0
+                a2 = 0
+                a3 = 0
+                sh = 0
+            done += 1
+        if sh > 0:
+            nbytes := bits.shr(sh, 3)
+            out.write_word(a0, nbytes)
+            out1.write_word(a1, nbytes)
+            out2.write_word(a2, nbytes)
+            out3.write_word(a3, nbytes)
+        r0.pos = p0
+        r0.window = w0
+        r0.window_base = wb0
+        r1.pos = p1
+        r1.window = w1
+        r1.window_base = wb1
+        r2.pos = p2
+        r2.window = w2
+        r2.window_base = wb2
+        r3.pos = p3
+        r3.window = w3
+        r3.window_base = wb3
+        if done < segment:
+            decode_stream_into(table, r0, segment - done, out)!
+            decode_stream_into(table, r1, segment - done, out1)!
+            decode_stream_into(table, r2, segment - done, out2)!
+        if done < want3:
+            decode_stream_into(table, r3, want3 - done, out3)!
+        b1 := out1.bytes()
+        b2 := out2.bytes()
+        b3 := out3.bytes()
+        if b1.len() > 0:
+            out.write_range(b1, 0, b1.len())
+        if b2.len() > 0:
+            out.write_range(b2, 0, b2.len())
+        if b3.len() > 0:
+            out.write_range(b3, 0, b3.len())
+        return out.take_bytes()
+
+    decode_stream_into(table, r0, segment, out)!
+    decode_stream_into(table, r1, segment, out)!
+    decode_stream_into(table, r2, segment, out)!
+    decode_stream_into(table, r3, want3, out)!
     return out.take_bytes()
 
 ## a parsed literals section header.

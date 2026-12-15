@@ -210,16 +210,18 @@ fn read_integer(reader: binary.Reader, prefix_bits: Int, first: Int) -> Int!:
 
 # write a string literal, Huffman-coding it when that is shorter and allowed.
 fn write_string(out: ByteBuffer, text: String, use_huffman: Bool):
-    raw := bytes.from_string_utf8(text)
-    if use_huffman and huffman.encoded_length(raw) < raw.len():
-        encoded := huffman.encode(raw)
-        write_integer(out, encoded.len(), 7, 128)
-        if encoded.len() > 0:
-            out.write_range(encoded, 0, encoded.len())
-        return
-    write_integer(out, raw.len(), 7, 0)
-    if raw.len() > 0:
-        out.write_range(raw, 0, raw.len())
+    if use_huffman:
+        raw := bytes.from_string_utf8(text)
+        if huffman.encoded_length(raw) < raw.len():
+            encoded := huffman.encode(raw)
+            write_integer(out, encoded.len(), 7, 128)
+            if encoded.len() > 0:
+                out.write_range(encoded, 0, encoded.len())
+            return
+    tlen := text.len()
+    write_integer(out, tlen, 7, 0)
+    if tlen > 0:
+        _w := out.write_string_utf8(text) catch 0
 
 # read a string literal, undoing Huffman coding when the H bit is set.
 fn read_string(reader: binary.Reader) -> String!:
@@ -455,10 +457,9 @@ fn decode_str_at(block: Bytes, pos: Int, n: Int) -> (String, Int)!:
         return (decoded, p + length)
     if length == 0:
         return ("", p)
-    text_res := bytes.substring_utf8(block, p, p + length)
-    if text_res.is_err:
+    text := bytes.substring_utf8(block, p, p + length) catch:
         fail "hpack string is not valid utf-8"
-    return (text_res.ok, p + length)
+    return (text, p + length)
 
 fn decode_name_at(table: DynamicTable, block: Bytes, pos: Int, n: Int, first: Int, prefix_bits: Int) -> (String, Int)!:
     idx_res := decode_int_at(block, pos, n, prefix_bits, first)!

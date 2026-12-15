@@ -74,13 +74,14 @@ fn hash_bytes(data: Bytes) -> Int:
     return h
 
 fn encode_writer_round(batch: List[OrderEvent]) -> Bytes!:
-    out := bytes.buffer()
+    out := bytes.buffer_with_capacity(8192)
+    errdefer out.free()
     json.write_array_start_bytes(out)!
     mut i := 0
     n := batch.len()
     while i < n:
         if i > 0:
-            out.write_byte(44)!
+            out.write_word(44, 1)
         ev := batch[i]
         json.write_object_start_bytes(out)!
         mut first := true
@@ -94,7 +95,7 @@ fn encode_writer_round(batch: List[OrderEvent]) -> Bytes!:
         json.write_object_end_bytes(out)!
         i = i + 1
     json.write_array_end_bytes(out)!
-    return out.bytes()
+    return out.take_bytes()
 
 fn encode_dom_round(batch: List[OrderEvent]) -> Bytes!:
     mark := json.checkpoint()

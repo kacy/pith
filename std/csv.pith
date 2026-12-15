@@ -231,13 +231,13 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
 # a field in quotes, with each quote inside it doubled. most quoted fields
 # hold a comma or a newline and no quote, and those are written as they are:
 # `replace` would build a copy that differs in nothing.
-fn csv_write_escaped_field(out: ByteBuffer, field: String) -> Int!:
-    mut total := out.write_byte(CSV_QUOTE)!
+fn csv_write_escaped_field(out: ByteBuffer, field: String):
+    out.write_word(CSV_QUOTE, 1)
     if field.contains("\""):
-        total = total + out.write_string_utf8(field.replace("\"", "\"\""))!
+        _w := out.write_string_utf8(field.replace("\"", "\"\""))
     else:
-        total = total + out.write_string_utf8(field)!
-    return total + out.write_byte(CSV_QUOTE)!
+        _w := out.write_string_utf8(field)
+    out.write_word(CSV_QUOTE, 1)
 
 # true when a field has to be quoted: it holds a comma, a quote or a
 # newline. index_of_any looks for all three in one pass over the field,
@@ -246,16 +246,14 @@ fn csv_write_escaped_field(out: ByteBuffer, field: String) -> Int!:
 fn csv_field_needs_quoting(field: String) -> Bool:
     return field.index_of_any(",\"\n") >= 0
 
-fn encode_row_bytes_to(out: ByteBuffer, row: List[String]) -> Int!:
-    mut total := 0
+fn encode_row_bytes_to(out: ByteBuffer, row: List[String]):
     for field, i in row:
         if i > 0:
-            total = total + out.write_byte(CSV_COMMA)!
+            out.write_word(CSV_COMMA, 1)
         if csv_field_needs_quoting(field):
-            total = total + csv_write_escaped_field(out, field)!
+            csv_write_escaped_field(out, field)
         else:
-            total = total + out.write_string_utf8(field)!
-    return total
+            _w := out.write_string_utf8(field)
 
 fn csv_test_bool_word(value: Bool) -> String:
     if value:
@@ -389,14 +387,15 @@ pub fn encode(rows: List[List[String]]) -> String:
 
 # encode rows into utf-8 csv bytes.
 pub fn encode_bytes(rows: List[List[String]]) -> Bytes:
-    out := bytes.buffer()
+    mut cap := rows.len() * 32
+    if cap < 256:
+        cap = 256
+    out := bytes.buffer_with_capacity(cap)
+    n := rows.len()
     for row, i in rows:
         encode_row_bytes_to(out, row)
-        if i + 1 < rows.len():
-            out.write_byte(CSV_LF)
-    # take_bytes hands the buffer's storage over and frees the buffer;
-    # bytes() would copy and leave the buffer registered for the life of
-    # the thread, which is what every call here used to do
+        if i + 1 < n:
+            out.write_word(CSV_LF, 1)
     return out.take_bytes()
 
 # write rows to a csv file.

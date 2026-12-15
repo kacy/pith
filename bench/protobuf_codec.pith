@@ -89,43 +89,44 @@ fn make_spans() -> List[TelemetrySpan]:
 
 fn encode_span(s: TelemetrySpan) -> Bytes!protobuf.ProtoError:
     mw := protobuf.writer()
-    mw.write_string(1, s.meta.key)!
-    mw.write_string(2, s.meta.value)!
-    mw.write_int64(3, s.meta.version)!
-    meta_bytes := mw.bytes()
+    mw.put_string(1, s.meta.key)
+    mw.put_string(2, s.meta.value)
+    mw.put_int64(3, s.meta.version)
+    meta_bytes := mw.take_bytes()
     mw.free()
 
     w := protobuf.writer()
-    w.write_int64(1, s.id)!
-    w.write_string(2, s.trace_id)!
-    w.write_string(3, s.service)!
-    w.write_fixed64(4, s.timestamp_ns)!
-    w.write_sint64(5, s.delta)!
+    w.put_int64(1, s.id)
+    w.put_string(2, s.trace_id)
+    w.put_string(3, s.service)
+    w.put_fixed64_field(4, s.timestamp_ns)
+    w.put_sint64(5, s.delta)
     if s.ok:
-        w.write_bool(6, true)!
-    w.write_double(7, s.score)!
-    w.write_bytes(8, s.payload)!
-    w.write_packed_varints(9, s.samples)!
-    w.write_message(10, meta_bytes)!
-    out := w.bytes()
+        w.put_bool(6, true)
+    w.put_double(7, s.score)
+    w.put_bytes_field(8, s.payload)
+    w.put_packed_varints(9, s.samples)
+    w.put_message(10, meta_bytes)
+    out := w.take_bytes()
     w.free()
     return out
 
-fn decode_meta(data: Bytes) -> SpanMeta!protobuf.ProtoError:
-    r := protobuf.reader(data)
+fn decode_meta_from(r: protobuf.Reader) -> SpanMeta:
     mut key := ""
     mut value := ""
     mut version := 0
-    while not r.at_end():
-        tag := r.read_tag()!
-        if tag.field == 1 and tag.wire == protobuf.WIRE_LEN:
-            key = r.read_string()!
-        elif tag.field == 2 and tag.wire == protobuf.WIRE_LEN:
-            value = r.read_string()!
-        elif tag.field == 3 and tag.wire == protobuf.WIRE_VARINT:
-            version = r.read_int64()!
+    while true:
+        tag := r.next_tag_raw()
+        if tag < 0:
+            break
+        if tag == 10:
+            key = r.next_string()
+        elif tag == 18:
+            value = r.next_string()
+        elif tag == 24:
+            version = r.next_int64()
         else:
-            r.skip(tag.wire)!
+            r.next_skip(bit_and(tag, 7))
     return SpanMeta(key, value, version)
 
 fn decode_span(data: Bytes) -> TelemetrySpan!protobuf.ProtoError:
@@ -140,31 +141,36 @@ fn decode_span(data: Bytes) -> TelemetrySpan!protobuf.ProtoError:
     mut payload := bytes.empty()
     mut samples: List[Int] := []
     mut meta := SpanMeta("", "", 0)
-    while not r.at_end():
-        tag := r.read_tag()!
-        if tag.field == 1 and tag.wire == protobuf.WIRE_VARINT:
-            id = r.read_int64()!
-        elif tag.field == 2 and tag.wire == protobuf.WIRE_LEN:
-            trace_id = r.read_string()!
-        elif tag.field == 3 and tag.wire == protobuf.WIRE_LEN:
-            service = r.read_string()!
-        elif tag.field == 4 and tag.wire == protobuf.WIRE_I64:
-            timestamp_ns = r.read_fixed64()!
-        elif tag.field == 5 and tag.wire == protobuf.WIRE_VARINT:
-            delta = r.read_sint64()!
-        elif tag.field == 6 and tag.wire == protobuf.WIRE_VARINT:
-            ok = r.read_bool()!
-        elif tag.field == 7 and tag.wire == protobuf.WIRE_I64:
-            score = r.read_double()!
-        elif tag.field == 8 and tag.wire == protobuf.WIRE_LEN:
-            payload = r.read_bytes()!
-        elif tag.field == 9 and tag.wire == protobuf.WIRE_LEN:
-            samples = r.read_packed_varints()!
-        elif tag.field == 10 and tag.wire == protobuf.WIRE_LEN:
-            meta_raw := r.read_message()!
-            meta = decode_meta(meta_raw)!
+    while true:
+        tag := r.next_tag_raw()
+        if tag < 0:
+            break
+        if tag == 8:
+            id = r.next_int64()
+        elif tag == 18:
+            trace_id = r.next_string()
+        elif tag == 26:
+            service = r.next_string()
+        elif tag == 33:
+            timestamp_ns = r.next_fixed64()
+        elif tag == 40:
+            delta = r.next_sint64()
+        elif tag == 48:
+            ok = r.next_bool()
+        elif tag == 57:
+            score = r.next_double()
+        elif tag == 66:
+            payload = r.next_bytes()
+        elif tag == 74:
+            samples = r.next_packed_varints()
+        elif tag == 82:
+            mlen := r.next_varint()
+            prev := r.push_limit(mlen)
+            meta = decode_meta_from(r)
+            r.pop_limit(prev)
         else:
-            r.skip(tag.wire)!
+            r.next_skip(bit_and(tag, 7))
+    r.check()!
     return TelemetrySpan(id, trace_id, service, timestamp_ns, delta, ok, score, payload, samples, meta)
 
 fn hash_bytes(data: Bytes) -> Int:

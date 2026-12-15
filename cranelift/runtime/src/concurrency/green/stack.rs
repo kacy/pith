@@ -111,35 +111,54 @@ const _: () = assert!(
 /// `min(excess_over_min, WORKER_STACK_SPILL)` stacks — pairs in steady state —
 /// which halves `STACK_POOL` lock traffic without hoarding stacks across idle
 /// workers in low-spawn workloads.
+/// Zero-alloc variant of `recycle_into_cache` writing spilled/donated stacks
+/// into a fixed stack-allocated buffer `out` and returning the count written.
+pub(super) fn recycle_into_cache_buf(
+    cache: &mut WorkerCache,
+    stack: &mut Option<corosensei::stack::DefaultStack>,
+    shared_len: impl FnOnce() -> usize,
+    out: &mut [Option<corosensei::stack::DefaultStack>; WORKER_STACK_SPILL],
+) -> usize {
+    let Some(cur) = stack.take() else {
+        return 0;
+    };
+    if cache.stacks.len() + 1 < WORKER_STACK_DONATE_AT {
+        cache.stacks.push(cur);
+        return 0;
+    }
+    if cache.stacks.len() >= WORKER_STACK_MAX {
+        let mut count = 0usize;
+        for s in cache.stacks.drain(..WORKER_STACK_SPILL) {
+            out[count] = Some(s);
+            count += 1;
+        }
+        cache.stacks.push(cur);
+        return count;
+    }
+    if shared_len() < STACK_POOL_LOW_WATER {
+        let donate = (cache.stacks.len() + 1 - WORKER_STACK_MIN).min(WORKER_STACK_SPILL);
+        let mut count = 0usize;
+        for s in cache.stacks.drain(..donate) {
+            out[count] = Some(s);
+            count += 1;
+        }
+        cache.stacks.push(cur);
+        return count;
+    }
+    cache.stacks.push(cur);
+    0
+}
+
+#[cfg(test)]
 pub(super) fn recycle_into_cache(
     cache: &mut WorkerCache,
     stack: &mut Option<corosensei::stack::DefaultStack>,
     shared_len: impl FnOnce() -> usize,
 ) -> Vec<corosensei::stack::DefaultStack> {
-    let Some(cur) = stack.take() else {
-        return Vec::new();
-    };
-    if cache.stacks.len() + 1 < WORKER_STACK_DONATE_AT {
-        cache.stacks.push(cur);
-        return Vec::new();
-    }
-    if cache.stacks.len() >= WORKER_STACK_MAX {
-        // Spill the oldest `WORKER_STACK_SPILL` stacks and keep the warmest
-        // just-finished stack `cur` on top of the local cache.
-        let spilled: Vec<_> = cache.stacks.drain(..WORKER_STACK_SPILL).collect();
-        cache.stacks.push(cur);
-        return spilled;
-    }
-    if shared_len() < STACK_POOL_LOW_WATER {
-        // Donate excess stacks above `WORKER_STACK_MIN` (capped at
-        // `WORKER_STACK_SPILL`) and keep the warmest just-finished stack `cur`.
-        let donate = (cache.stacks.len() + 1 - WORKER_STACK_MIN).min(WORKER_STACK_SPILL);
-        let donated: Vec<_> = cache.stacks.drain(..donate).collect();
-        cache.stacks.push(cur);
-        return donated;
-    }
-    cache.stacks.push(cur);
-    Vec::new()
+    let mut out: [Option<corosensei::stack::DefaultStack>; WORKER_STACK_SPILL] =
+        [const { None }; WORKER_STACK_SPILL];
+    let n = recycle_into_cache_buf(cache, stack, shared_len, &mut out);
+    out[..n].iter_mut().filter_map(Option::take).collect()
 }
 
 /// a pooled stack if one is free (this worker's own first, then a non-worker
@@ -157,7 +176,9 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
         }
     }
     if STACK_POOL_LEN.load(AtomicOrdering::Relaxed) > 0 {
-        let mut extra: Vec<corosensei::stack::DefaultStack> = Vec::new();
+        let mut extra: [Option<corosensei::stack::DefaultStack>; OS_STACK_REFILL] =
+            [const { None }; OS_STACK_REFILL];
+        let mut extra_len = 0usize;
         let is_worker = cache_owner().is_some();
         let refill = if is_worker {
             WORKER_STACK_REFILL
@@ -173,17 +194,32 @@ pub(super) fn take_stack() -> corosensei::stack::DefaultStack {
                 let want = (refill - 1).min(pool.len());
                 if want > 0 {
                     let split_at = pool.len() - want;
-                    extra = pool.split_off(split_at);
+                    for s in pool.drain(split_at..) {
+                        extra[extra_len] = Some(s);
+                        extra_len += 1;
+                    }
                 }
             }
             STACK_POOL_LEN.store(pool.len(), AtomicOrdering::Relaxed);
             first
         };
-        if !extra.is_empty() {
+        if extra_len > 0 {
             if is_worker {
-                with_own_cache(|cache| cache.stacks.extend(extra));
+                with_own_cache(|cache| {
+                    for slot in &mut extra[..extra_len] {
+                        if let Some(s) = slot.take() {
+                            cache.stacks.push(s);
+                        }
+                    }
+                });
             } else if os_eligible {
-                crate::runtime_core::pool::with_os_green_cache(|_, stacks| stacks.extend(extra));
+                crate::runtime_core::pool::with_os_green_cache(|_, stacks| {
+                    for slot in &mut extra[..extra_len] {
+                        if let Some(s) = slot.take() {
+                            stacks.push(s);
+                        }
+                    }
+                });
             }
         }
         if let Some(stack) = taken {
@@ -228,13 +264,33 @@ pub(super) fn recycle_stack(coro: SendCoroutine) {
         return;
     }
     let mut stack = Some(coro.0.into_stack());
-    let mut spilled: Vec<corosensei::stack::DefaultStack> = Vec::new();
+    let mut spilled: [Option<corosensei::stack::DefaultStack>; WORKER_STACK_SPILL] =
+        [const { None }; WORKER_STACK_SPILL];
+    let mut spilled_len = 0usize;
     with_own_cache(|cache| {
-        spilled = recycle_into_cache(cache, &mut stack, || {
-            STACK_POOL_LEN.load(AtomicOrdering::Relaxed)
-        });
+        spilled_len = recycle_into_cache_buf(
+            cache,
+            &mut stack,
+            || STACK_POOL_LEN.load(AtomicOrdering::Relaxed),
+            &mut spilled,
+        );
     });
-    return_stacks_to_shared(&mut spilled);
+    if spilled_len > 0 {
+        let mut pool = crate::sync::lock(&STACK_POOL);
+        let room = STACK_POOL_MAX.saturating_sub(pool.len());
+        let take = room.min(spilled_len);
+        for slot in &mut spilled[..take] {
+            if let Some(s) = slot.take() {
+                pool.push(s);
+            }
+        }
+        if take > 0 {
+            STACK_POOL_LEN.store(pool.len(), AtomicOrdering::Relaxed);
+        }
+        drop(pool);
+        // Any remaining excess stacks in `spilled[take..spilled_len]` drop here outside the lock.
+        drop(spilled);
+    }
     let Some(stack) = stack else {
         return;
     };

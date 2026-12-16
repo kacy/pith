@@ -89,6 +89,8 @@ fn flow_module(flow: TaskFlow, root: Int, module: Int):
         if node.kind == "binding":
             flow.globals.insert(idx, binding_name(node.value))
             flow_walk(flow, idx, module, "")
+        elif node.kind == "threadlocal" and node.children.len() > 0:
+            flow_walk(flow, node.children[0], module, "")
         elif node.kind == "struct_decl":
             for fchild in node.children:
                 fn_node := get_node(fchild)
@@ -173,9 +175,13 @@ fn expr_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
     node := get_node(idx)
     kind := node.kind
     if kind == "ident" or kind == "self" or kind == "field_access" or kind == "index":
-        for s in path_slots(flow, idx):
-            if not out.contains(s):
-                out.push(s)
+        slots := path_slots(flow, idx)
+        if slots.len() > 0:
+            for s in slots:
+                if not out.contains(s):
+                    out.push(s)
+        elif (kind == "field_access" or kind == "index") and node.children.len() >= 1:
+            expr_container_slots(flow, node.children[0], out)
         return
     if kind == "call" or kind == "method_call":
         if flow.call_targets.contains_key(idx) and flow.call_targets[idx].len() > 0:
@@ -243,7 +249,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
             add_flow(flow, slot, node.children[1])
             if is_index_write:
                 add_write(flow, slot, node.children[1])
-    elif kind == "return" and node.children.len() >= 1:
+    elif (kind == "return" or kind == "fail") and node.children.len() >= 1:
         add_flow(flow, ret_slot, node.children[0])
     elif kind == "for_stmt" and node.children.len() >= 3:
         add_flow(flow, "n{node.children[2]}", node.children[0])
@@ -509,8 +515,12 @@ fn mark_expr(flow: TaskFlow, idx: Int, why: String):
                 mark_slot(flow, "n{decl}", why)
         return
     if kind == "field_access":
-        for slot in path_slots(flow, idx):
-            mark_slot(flow, slot, why)
+        slots := path_slots(flow, idx)
+        if slots.len() > 0:
+            for slot in slots:
+                mark_slot(flow, slot, why)
+        elif node.children.len() >= 1:
+            mark_expr(flow, node.children[0], why)
         return
     if kind == "index" and node.children.len() >= 1:
         mark_expr(flow, node.children[0], why)

@@ -40,10 +40,11 @@ pub struct ProgramFns:
     pub defs: Map[Int, Int]
     pub implicit: Map[Int, List[Int]]
     pub implicit_nodes: Map[Int, Bool]
+    pub iface_decl_methods: Map[Int, Bool]
 
 ## build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {})
+    fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {})
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -132,8 +133,14 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
     if node.kind == "module" or node.kind == "pub":
         for child in node.children:
             collect_functions(child, module, in_impl, fns)
-    if node.kind == "impl_decl" or node.kind == "interface_decl":
+    if node.kind == "impl_decl":
         for child in node.children:
+            collect_functions(child, module, true, fns)
+    if node.kind == "interface_decl":
+        for child in node.children:
+            ci := unwrap_pub(child)
+            if get_node(ci).kind == "fn_decl":
+                fns.iface_decl_methods.insert(ci, true)
             collect_functions(child, module, true, fns)
 
 # each module's import aliases and `from` names, keyed by "module\tname",
@@ -183,7 +190,7 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
         resolve_implicit_call(node, fns, out)
         return
     decl := called_declaration(idx)
-    if decl >= 0 and fns.module_of.contains_key(decl):
+    if decl >= 0 and fns.module_of.contains_key(decl) and not fns.iface_decl_methods.contains_key(decl):
         out.push(decl)
     elif node.kind == "call" and node.children.len() > 0:
         callee := get_node(node.children[0])

@@ -1,0 +1,22 @@
+# Helper wrapping a list into a frozen struct must taint the backing list (E275).
+struct FrozenBox:
+    pub frozen items: List[Int]
+
+fn wrap(xs: List[Int]) -> FrozenBox:
+    return FrozenBox(xs)
+
+fn build_pair() -> (FrozenBox, List[Int]):
+    xs := [1, 2, 3]
+    fb := wrap(xs)
+    return (fb, xs)
+
+fn worker(fb: FrozenBox) -> Int:
+    return fb.items.len()
+
+fn main():
+    p := build_pair()
+    fb := p.0
+    xs := p.1
+    t := spawn worker(fb)
+    xs.push(4)
+    _n := await t

@@ -1,0 +1,23 @@
+# Overriding an interface default method must not blind program_graph.resolve_call (E275).
+interface Worker:
+    fn run():
+        return
+
+struct BadBox:
+    pub items: List[Int]
+
+impl Worker for BadBox:
+    fn run():
+        self.items.push(42)
+
+struct Holder:
+    pub frozen w: Worker
+
+fn task_fn(h: Holder):
+    h.w.run()
+
+fn main():
+    h := Holder(BadBox([1, 2, 3]))
+    t := spawn task_fn(h)
+    h.w.run()
+    await t

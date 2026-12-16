@@ -1,0 +1,13 @@
+# ByteBuffer.write_all_bytes on a shared global buffer must be caught by E309.
+import std.bytes as bytes
+import std.io as io
+
+G_BUF := bytes.buffer()
+
+fn worker():
+    _n := G_BUF.write_all_bytes(bytes.from_string_utf8("aaaa")) catch 0
+
+fn main():
+    t := spawn worker()
+    _n := G_BUF.write_all_bytes(bytes.from_string_utf8("bbbb")) catch 0
+    await t

@@ -15,7 +15,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type, TID
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
 ## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
-pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_string_utf8,write_line_utf8,write_range,write_word,copy_within,take_bytes,clear,reset,free,set,push,"
+pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,copy_within,take_bytes,clear,reset,free,set,push,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -312,14 +312,18 @@ pub fn locked_body_reassigns(idx: Int, path: String, names: List[String]) -> Str
     node := get_node(idx)
     if node.kind == "lambda":
         return ""
+    if node.kind == "locked_stmt" and node.children.len() >= 4:
+        return locked_body_reassigns(node.children[3], path, names)
     if node.kind == "assignment" and node.children.len() >= 1:
         target := locked_path_text(node.children[0])
         if target != "":
             if names.contains(target) or target == path or path.starts_with(target + ".") or path.starts_with(target + "["):
                 return target
-    if node.kind == "method_call" and node.children.len() >= 1 and COLLECTION_MUTATORS.contains("," + node.value + ","):
+    if node.kind == "method_call" and node.children.len() >= 1:
         target := locked_path_text(node.children[0])
-        if target != "" and path.starts_with(target + "["):
+        if node.value == "unlock" and target != "" and (target == path or names.contains(target)):
+            return target
+        if COLLECTION_MUTATORS.contains("," + node.value + ",") and target != "" and path.starts_with(target + "["):
             return target
     if node.kind == "binding":
         bound := binding_name(node.value)
@@ -1087,7 +1091,7 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
                 report_escape(node.children[1], name, "this stores its value where it outlives the block")
             else:
                 note_guarded_escape(node.children[1], "this stores its value where it outlives the block")
-    elif node.kind == "return" and node.children.len() >= 1:
+    elif (node.kind == "return" or node.kind == "fail") and node.children.len() >= 1:
         name := escaping_guarded_read(node.children[0])
         if name != "":
             report_escape(node.children[0], name, "this returns its value out of the block")

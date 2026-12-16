@@ -9,8 +9,8 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
-from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_type_from_tid
+from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names
+from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
@@ -1187,10 +1187,12 @@ fn ir_pattern_binds_view(pat_idx: Int) -> Bool:
                 return true
     return false
 
-fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
+## true when `part_idx` may drop or overwrite the borrowed subject `subj_idx`.
+pub fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
     subj := get_node(subj_idx)
     if subj.kind == "ident":
-        return ir_subtree_assigns_name(part_idx, subj.value) or ir_subtree_binds_name(part_idx, subj.value)
+        if ir_name_is_func_local(subj.value) or ir_loop_var_slot(subj.value).len() > 0:
+            return ir_subtree_assigns_name(part_idx, subj.value) or ir_subtree_binds_name(part_idx, subj.value)
     return not ir_subtree_keeps_storage(part_idx, -1, -1)
 
 # params are borrows: the caller keeps its count alive for the whole call,
@@ -1344,6 +1346,8 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         callee := get_node(node.children[0])
         if callee.kind != "ident":
             return false
+        if ir_name_is_func_local(callee.value) or ir_loop_var_slot(callee.value).len() > 0 or ir_global_slot_names.contains(callee.value):
+            return false
         resolved := ir_ident_callee(callee.value).name
         if ir_is_declared_callable(resolved):
             if not ir_is_storage_keeper(resolved):
@@ -1375,7 +1379,18 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and ir_node_type_may_drop(parts.val_idx):
             return false
-    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "struct_init", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
+    elif kind == "struct_init":
+        if ir_node_type_may_drop(idx):
+            return false
+        stid := c_get_expr_type(idx)
+        if stid < 0:
+            return false
+        sinfo := get_type_info(stid)
+        for fname in sinfo.fields:
+            d_idx := ir_struct_field_default_node(sinfo.name, fname)
+            if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
+                return false
+    elif not ["binary", "unary", "grouped", "index", "field_access", "arg", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
         if not loops_ok or not ["while", "while_stmt", "break", "continue"].contains(kind):
             return false
     for child in node.children:

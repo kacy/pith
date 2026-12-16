@@ -1,0 +1,25 @@
+# Cycle-collector tracers must traverse Channel[T] fields so keep_user_drops
+# preserves cycles reaching a Drop implementer instead of running Drop inside STW.
+
+struct Bomb:
+    pub tag: Int
+
+impl Drop for Bomb:
+    fn drop():
+        print("BOMB_DROP_RAN_IN_STW tag={self.tag}")
+
+struct Node:
+    pub mut next: Node?
+    pub ch: Channel[Bomb]
+
+fn make_cycle():
+    ch := Channel[Bomb](1)
+    a := Node(none, ch)
+    b := Node(a, ch)
+    a.next = b
+    ch.send(Bomb(99))
+
+fn main():
+    make_cycle()
+    c := pith_cycle_gc_collect_now()
+    print("collected={c}")

@@ -329,7 +329,7 @@ pub(crate) unsafe fn cstring_base(s: *const i8) -> Option<*mut u8> {
 #[inline(always)]
 unsafe fn cstring_base_for<const REPORT: bool>(s: *const i8, op: crate::quarantine::Op) -> Option<*mut u8> {
     let addr = s as usize;
-    if addr < CSTRING_HEADER_SIZE || addr % CSTRING_ALIGN != 0 {
+    if addr < 4096 || addr % CSTRING_ALIGN != 0 {
         return None;
     }
     // volatile, because for a literal this reads memory outside the literal.
@@ -541,7 +541,7 @@ pub(crate) unsafe fn cstring_refcount_for_tests(s: *const i8) -> Option<u32> {
 /// for anything without one. The same practical guard as `cstring_base`.
 pub(crate) unsafe fn cstring_header_len(s: *const i8) -> Option<i64> {
     let addr = s as usize;
-    if addr < CSTRING_HEADER_SIZE || addr % CSTRING_ALIGN != 0 {
+    if addr < 4096 || addr % CSTRING_ALIGN != 0 {
         return None;
     }
     // SAFETY: `addr >= CSTRING_HEADER_SIZE` and 8-aligned; probe the header magic.

@@ -1,0 +1,18 @@
+# Removing an entry via `m.remove(b.string())` must release the displaced value
+# after the ByteBuffer slice borrow ends so a re-entrant Drop can safely grow `b`.
+import std.bytes as bytes
+
+struct Evil:
+    buf: bytes.ByteBuffer
+
+impl Drop for Evil:
+    fn drop():
+        _n := self.buf.write_string_utf8("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX") catch 0
+
+fn main():
+    b := bytes.buffer()
+    _n := b.write_string_utf8("hello") catch 0
+    mut m: Map[String, Evil] := {}
+    m.insert("hello", Evil(b))
+    m.remove(b.string())
+    print("after remove buf_len={b.len()}")

@@ -16,7 +16,8 @@ use std::sync::{LazyLock, Mutex};
 /// free scrubs the word.
 #[inline(always)]
 pub(crate) fn plausibly_aligned<T>(ptr: *const ()) -> bool {
-    !ptr.is_null() && (ptr as usize) % std::mem::align_of::<T>() == 0
+    let addr = ptr as usize;
+    addr >= 4096 && addr % std::mem::align_of::<T>() == 0
 }
 
 /// Runtime heap object carrying a `u32` magic word validated via

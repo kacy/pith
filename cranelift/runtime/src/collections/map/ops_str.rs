@@ -527,18 +527,17 @@ pub unsafe extern "C" fn pith_map_remove_cstr(map_handle: i64, key: *const i8) {
 }
 
 #[inline(always)]
-unsafe fn map_remove_str_slice(map_handle: i64, bytes: &[u8]) {
+unsafe fn map_remove_str_slice_displaced(
+    map_handle: i64,
+    bytes: &[u8],
+) -> Option<(crate::collections::list::ListTypeTag, i64)> {
     let run = |impl_ref: &mut MapImpl| {
         require_key_flavor(impl_ref.key_type, KeyType::String, "map_remove");
         crate::perf_stats!(PERF_MAP_STRING_REMOVES += 1);
         remove_keyed(impl_ref, &KeyRef::Str(bytes))
     };
-    // SAFETY: `with_map_mut_handle` validates `map_handle`; release displaced value after borrow ends.
-    let displaced = unsafe { with_map_mut_handle(map_handle, run) }.flatten();
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `map_handle` under `tag`.
-        unsafe { release_element(tag, raw) };
-    }
+    // SAFETY: `with_map_mut_handle` validates `map_handle`; caller releases displaced value after borrows end.
+    unsafe { with_map_mut_handle(map_handle, run) }.flatten()
 }
 
 /// Zero-copy `map.remove(s.substring(start, end))`: validates `s[start..end]`
@@ -555,11 +554,16 @@ pub unsafe extern "C" fn pith_map_remove_cstr_substr(
     start: i64,
     end: i64,
 ) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe {
+    // SAFETY: Preconditions forwarded from caller; displaced value is released after `slice` borrow ends.
+    let displaced = unsafe {
         crate::strings::with_cstr_substring_bytes(s, start, end, |slice| {
-            map_remove_str_slice(map_handle, slice);
-        });
+            map_remove_str_slice_displaced(map_handle, slice)
+        })
+    }
+    .flatten();
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`, and all borrows of `s` have ended.
+        unsafe { release_element(tag, raw) };
     }
 }
 
@@ -571,14 +575,18 @@ pub unsafe extern "C" fn pith_map_remove_cstr_substr(
 /// * `buf_handle` must be a valid `PithByteBuffer` handle or garbage.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_remove_cstr_buf(map_handle: i64, buf_handle: i64) {
-    // SAFETY: Preconditions forwarded from caller.
-    let done = unsafe {
+    // SAFETY: Preconditions forwarded from caller; displaced value is released after `slice` borrow ends.
+    let displaced = match unsafe {
         crate::bytes::with_byte_buffer_slice(buf_handle, |slice| {
-            map_remove_str_slice(map_handle, slice);
+            map_remove_str_slice_displaced(map_handle, slice)
         })
+    } {
+        Some(d) => d,
+        // SAFETY: `map_handle` is validated inside `map_remove_str_slice_displaced`.
+        None => unsafe { map_remove_str_slice_displaced(map_handle, b"") },
     };
-    if done.is_none() {
-        // SAFETY: `map_handle` is validated inside `map_remove_str_slice`.
-        unsafe { map_remove_str_slice(map_handle, b"") };
+    if let Some((tag, raw)) = displaced {
+        // SAFETY: `raw` was owned by `map_handle` under `tag`, and all borrows of `buf_handle` have ended.
+        unsafe { release_element(tag, raw) };
     }
 }

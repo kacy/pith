@@ -59,6 +59,9 @@ impl TlsMap {
 
     #[inline]
     pub(crate) fn insert(&mut self, slot: i64, value: i64, tag: i64) {
+        if slot < 0 {
+            return;
+        }
         let i = slot as usize;
         if i >= self.values.len() {
             self.grow_slots(i + 1);

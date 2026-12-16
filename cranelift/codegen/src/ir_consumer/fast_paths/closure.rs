@@ -176,6 +176,7 @@ pub(in crate::ir_consumer) fn emit_closure_call(
     let sig_ref = builder.import_signature(sig);
     let mut indirect_args = vec![closure];
     indirect_args.extend_from_slice(args);
+    builder.ins().trapz(fn_ptr, TrapCode::unwrap_user(1));
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &indirect_args);
     builder.func.dfg.first_result(call)
 }

@@ -86,7 +86,11 @@ pub unsafe extern "C" fn pith_concat_cstr(a: *const i8, b: *const i8) -> *mut i8
     // SAFETY: Both `a` and `b` are non-null valid C strings per caller contract.
     let len_a = unsafe { join_cstr_len(a) };
     let len_b = unsafe { join_cstr_len(b) };
-    let result = alloc_cstring_raw(len_a + len_b);
+    let total = len_a
+        .checked_add(len_b)
+        // panic-guard: combined string length exceeding usize::MAX cannot be allocated safely
+        .expect("pith_concat_cstr: combined string length overflow");
+    let result = alloc_cstring_raw(total);
     // SAFETY: `a` and `b` are valid for `len_a` and `len_b` readable bytes, and
     // `result` is a fresh non-overlapping buffer of at least `len_a + len_b + 1` bytes.
     unsafe {
@@ -164,7 +168,10 @@ unsafe fn measure_join_parts(
             unsafe { join_cstr_len(part) }
         };
         lens[i] = len;
-        total += len;
+        total = total
+            .checked_add(len)
+            // panic-guard: combined join length exceeding usize::MAX cannot be allocated safely
+            .expect("measure_join_parts: combined string length overflow");
     }
     total
 }

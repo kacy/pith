@@ -107,7 +107,7 @@ fn struct_weak_upgrade_impl(h: &StructHeader, switches: u8) -> bool {
         let count = h.strong.load(Ordering::Relaxed);
         let live = h.flags.load(Ordering::Relaxed) & STRUCT_DEAD_BIT == 0
             && count != 0
-            && count < STRUCT_DTOR_GUARD;
+            && count < STRUCT_DTOR_GUARD - 1;
         if live {
             h.strong.store(count + 1, Ordering::Relaxed);
         }
@@ -227,18 +227,17 @@ pub(super) unsafe fn weak_holder_is_local_for<const HOOKED: bool>(
     holder: i64,
     switches: u8,
     op: &str,
-) -> bool {
-    // SAFETY: Caller guarantees `holder` is a live struct.
+) -> Option<bool> {
+    // SAFETY: Caller guarantees `holder` is a live struct or garbage (validated by `with_struct_header_for`).
     let local = unsafe {
         with_struct_header_for::<HOOKED, _>(holder, crate::quarantine::Op::Use, |h| {
             h.flags.load(Ordering::Relaxed) & STRUCT_SHARED_BIT == 0
         })
-    }
-    .unwrap_or(false);
+    }?;
     if HOOKED && local {
         crate::share::check_local(switches, holder, op);
     }
-    local
+    Some(local)
 }
 
 #[inline(always)]
@@ -247,11 +246,19 @@ unsafe fn struct_weak_load_field<const HOOKED: bool>(
     offset: i64,
     switches: u8,
 ) -> i64 {
-    let slot = holder + offset;
-    // SAFETY: Caller guarantees `holder + offset` points to an aligned `AtomicI64` weak field.
+    if offset < 0 || (offset & 7) != 0 {
+        return 0;
+    }
+    // Validate `holder` before dereferencing `holder + offset`.
+    let Some(local) = (unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field read") }) else {
+        return 0;
+    };
+    let Some(slot) = holder.checked_add(offset) else {
+        return 0;
+    };
+    // SAFETY: `holder` is a validated live struct and `offset` is non-negative and 8-byte aligned.
     let field = unsafe { &*(slot as *const AtomicI64) };
-    // SAFETY: Caller guarantees `holder` is a live struct.
-    if unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field read") } {
+    if local {
         // no other task can store into the field, so the field's weak count
         // keeps the target's header allocated through the upgrade
         // SAFETY: The field's weak count keeps `target`'s header allocated.
@@ -294,12 +301,22 @@ unsafe fn struct_weak_store_field<const HOOKED: bool>(
     target: i64,
     switches: u8,
 ) {
-    let slot = holder + offset;
-    // SAFETY: Caller guarantees `holder + offset` points to an aligned `AtomicI64` weak field.
+    if offset < 0 || (offset & 7) != 0 {
+        unsafe { struct_weak_release::<HOOKED>(target, switches) };
+        return;
+    }
+    // Validate `holder` before dereferencing `holder + offset`.
+    let Some(local) = (unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field store") }) else {
+        unsafe { struct_weak_release::<HOOKED>(target, switches) };
+        return;
+    };
+    let Some(slot) = holder.checked_add(offset) else {
+        unsafe { struct_weak_release::<HOOKED>(target, switches) };
+        return;
+    };
+    // SAFETY: `holder` is a validated live struct and `offset` is non-negative and 8-byte aligned.
     let field = unsafe { &*(slot as *const AtomicI64) };
-    // SAFETY: Caller guarantees `holder` is a live struct.
-    let old = if unsafe { weak_holder_is_local_for::<HOOKED>(holder, switches, "weak field store") }
-    {
+    let old = if local {
         // no reader in another task can sit between its load and its
         // upgrade, so the swap needs neither the lock nor a locked
         // instruction
@@ -357,7 +374,7 @@ pub(crate) fn weak_upgrade<C: crate::sync::Count32>(strong: &C, flags: &C) -> bo
     }
     let mut count = strong.load(Ordering::Acquire);
     loop {
-        if count == 0 || count >= STRUCT_DTOR_GUARD {
+        if count == 0 || count >= STRUCT_DTOR_GUARD - 1 {
             return false;
         }
         match strong.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Acquire) {

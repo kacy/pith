@@ -377,6 +377,9 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             };
 
             self.lower_inst(line_idx, line, parts, operands_range)?;
+            if matches!(parts[0], "call" | "rcall" | "callc" | "calli") {
+                self.tested_closures.clear();
+            }
 
             if let Some((reg, before)) = dst_before {
                 if let Some(&v) = self.regs.get(&reg) {

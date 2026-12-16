@@ -535,6 +535,8 @@ fn collect_iface_metadata(
     iface_decl_methods: Map[Int, Bool],
     iface_defaults_by_name: Map[String, List[Int]],
     iface_impls_by_type: Map[String, List[Int]],
+    type_decls_by_name: Map[String, List[Int]],
+    type_decl_modules: Map[Int, Int],
     free_fns_by_module: Map[Int, List[Int]],
     module_by_path: Map[String, Int]
 ):
@@ -548,6 +550,15 @@ fn collect_iface_metadata(
             tn := get_node(top)
             if tn.kind == "fn_decl":
                 mfree.push(top)
+            elif tn.kind == "struct_decl" or tn.kind == "struct" or tn.kind == "enum_decl" or tn.kind == "enum":
+                tstem := bare_type_stem(tn.value)
+                if tstem != "":
+                    mut tlist: List[Int] := []
+                    if type_decls_by_name.contains_key(tstem):
+                        tlist = type_decls_by_name[tstem]
+                    tlist.push(top)
+                    type_decls_by_name.insert(tstem, tlist)
+                    type_decl_modules.insert(top, mod_i)
             elif tn.kind == "interface_decl":
                 iname := bare_type_stem(tn.value)
                 mut defaults: List[Int] := []
@@ -584,8 +595,13 @@ fn collect_iface_metadata(
 
 fn mark_type_reached(
     tname: String,
+    fns: ProgramFns,
+    iface_decl_methods: Map[Int, Bool],
     iface_impls_by_type: Map[String, List[Int]],
+    type_decls_by_name: Map[String, List[Int]],
+    type_decl_modules: Map[Int, Int],
     reached_types: Map[String, Bool],
+    visited_tids: Map[Int, Bool],
     out: List[Int]
 ):
     if tname == "" or reached_types.contains_key(tname):
@@ -593,29 +609,56 @@ fn mark_type_reached(
     reached_types.insert(tname, true)
     if iface_impls_by_type.contains_key(tname):
         out.extend(iface_impls_by_type[tname])
+    if type_decls_by_name.contains_key(tname):
+        for decl_idx in type_decls_by_name[tname]:
+            if type_decl_modules.contains_key(decl_idx):
+                collect_reachable_edges(decl_idx, type_decl_modules[decl_idx], fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
 
 fn mark_tid_reached(
     tid: Int,
+    fns: ProgramFns,
+    iface_decl_methods: Map[Int, Bool],
     iface_impls_by_type: Map[String, List[Int]],
+    type_decls_by_name: Map[String, List[Int]],
+    type_decl_modules: Map[Int, Int],
     reached_types: Map[String, Bool],
+    visited_tids: Map[Int, Bool],
     out: List[Int]
 ):
-    if tid < 0 or is_error_type(tid):
+    if tid < 0 or is_error_type(tid) or visited_tids.contains_key(tid):
         return
+    visited_tids.insert(tid, true)
     info := get_type_info(tid)
     if info.kind == "optional" or info.kind == "list" or info.kind == "set" or info.kind == "channel" or info.kind == "task":
-        mark_tid_reached(info.inner, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(info.inner, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
         return
     if info.kind == "result":
-        mark_tid_reached(info.inner, iface_impls_by_type, reached_types, out)
-        mark_tid_reached(info.value_type, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(info.inner, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        mark_tid_reached(info.value_type, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
         return
     if info.kind == "map":
-        mark_tid_reached(info.key_type, iface_impls_by_type, reached_types, out)
-        mark_tid_reached(info.value_type, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(info.key_type, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        mark_tid_reached(info.value_type, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
         return
-    if info.kind == "struct" or info.kind == "enum":
-        mark_type_reached(bare_type_stem(get_type_name(tid)), iface_impls_by_type, reached_types, out)
+    if info.kind == "tuple":
+        for etid in info.elements:
+            mark_tid_reached(etid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        return
+    if info.kind == "function":
+        for ptid in info.param_types:
+            mark_tid_reached(ptid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        mark_tid_reached(info.return_type, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        return
+    if info.kind == "struct":
+        mark_type_reached(bare_type_stem(get_type_name(tid)), fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        for ftid in info.field_types:
+            mark_tid_reached(ftid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        return
+    if info.kind == "enum":
+        mark_type_reached(bare_type_stem(get_type_name(tid)), fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
+        for vlist in info.variant_types:
+            for vtid in vlist:
+                mark_tid_reached(vtid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
 
 fn collect_reachable_edges(
     idx: Int,
@@ -623,22 +666,25 @@ fn collect_reachable_edges(
     fns: ProgramFns,
     iface_decl_methods: Map[Int, Bool],
     iface_impls_by_type: Map[String, List[Int]],
+    type_decls_by_name: Map[String, List[Int]],
+    type_decl_modules: Map[Int, Int],
     reached_types: Map[String, Bool],
+    visited_tids: Map[Int, Bool],
     out: List[Int]
 ):
     node := get_node(idx)
     # Track concrete types mentioned or inferred in this reachable subtree so
-    # their `impl I for S` interface methods are kept for vtable construction.
+    # their `impl I for S` (including `Drop`) methods and field defaults are kept.
     tid := c_get_expr_type(idx)
     if not is_error_type(tid):
-        mark_tid_reached(tid, iface_impls_by_type, reached_types, out)
+        mark_tid_reached(tid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
     else:
         for gtid in c_generic_node_tids(idx):
-            mark_tid_reached(gtid, iface_impls_by_type, reached_types, out)
+            mark_tid_reached(gtid, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
     if node.kind == "type" or node.kind == "generic_type" or node.kind == "ident":
         stem := bare_type_stem(node.value)
-        if iface_impls_by_type.contains_key(stem):
-            mark_type_reached(stem, iface_impls_by_type, reached_types, out)
+        if iface_impls_by_type.contains_key(stem) or type_decls_by_name.contains_key(stem):
+            mark_type_reached(stem, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
 
     # Resolve direct/method/implicit calls and function-value references without
     # stopping at `spawn`.
@@ -666,38 +712,42 @@ fn collect_reachable_edges(
     for call in implicit_calls(idx, fns):
         resolve_call(call, module, fns, out)
     for child in node.children:
-        collect_reachable_edges(child, module, fns, iface_decl_methods, iface_impls_by_type, reached_types, out)
+        collect_reachable_edges(child, module, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
 
 fn is_decode_synth_module(mod_path: String) -> Bool:
     return mod_path == "std.json" or mod_path == "std.toml" or mod_path == "std.yaml" or mod_path == "std.config"
 
 ## compute the set of AST declaration node indices (fn_decl / test_decl)
 ## reachable from the entry module (`roots[0]`), module global initializers,
-## struct field defaults, and `Drop.drop` destructors across `roots`.
+## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
 pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
     fns := build_program_fns(roots)
     mut iface_decl_methods: Map[Int, Bool] := {}
     mut iface_defaults_by_name: Map[String, List[Int]] := {}
     mut iface_impls_by_type: Map[String, List[Int]] := {}
+    mut type_decls_by_name: Map[String, List[Int]] := {}
+    mut type_decl_modules: Map[Int, Int] := {}
     mut free_fns_by_module: Map[Int, List[Int]] := {}
     mut module_by_path: Map[String, Int] := {}
-    collect_iface_metadata(roots, iface_decl_methods, iface_defaults_by_name, iface_impls_by_type, free_fns_by_module, module_by_path)
+    collect_iface_metadata(roots, iface_decl_methods, iface_defaults_by_name, iface_impls_by_type, type_decls_by_name, type_decl_modules, free_fns_by_module, module_by_path)
 
     mut reachable: Map[Int, Bool] := {}
     mut reached_types: Map[String, Bool] := {}
+    mut visited_tids: Map[Int, Bool] := {}
     mut expanded_decode_mods: Map[Int, Bool] := {}
     mut worklist: List[Int] := []
 
-    # 1. Seed from top-level non-fn/non-impl/non-test items of every module
-    # (globals, threadlocals, struct/enum field default expressions).
+    # 1. Seed from top-level runtime items of every module (globals, threadlocals,
+    # guards). Struct/enum declarations are seeded on demand in mark_type_reached
+    # only when that type is actually reached.
     for r, mod_i in roots:
         for child in get_node(r).children:
             top := unwrap_pub(child)
             kind := get_node(top).kind
-            if kind == "fn_decl" or kind == "impl_decl" or kind == "test_decl" or kind == "interface_decl":
+            if kind == "fn_decl" or kind == "impl_decl" or kind == "test_decl" or kind == "interface_decl" or kind == "struct_decl" or kind == "struct" or kind == "enum_decl" or kind == "enum" or kind == "type_alias" or kind == "import" or kind == "from_import":
                 continue
             mut targets: List[Int] := []
-            collect_reachable_edges(top, mod_i, fns, iface_decl_methods, iface_impls_by_type, reached_types, targets)
+            collect_reachable_edges(top, mod_i, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, targets)
             for t in targets:
                 if not reachable.contains_key(t):
                     reachable.insert(t, true)
@@ -728,15 +778,8 @@ pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
                     reachable.insert(f_idx, true)
                     worklist.push(f_idx)
 
-    # 3. Seed all `Drop.drop` methods across loaded modules (destructors are
-    # emitted per declared struct and can run implicitly on release).
-    if fns.methods_by_name.contains_key("drop"):
-        for d_idx in fns.methods_by_name["drop"]:
-            if not reachable.contains_key(d_idx):
-                reachable.insert(d_idx, true)
-                worklist.push(d_idx)
-
-    # 4. Iterative worklist DFS over call graph.
+    # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
+    # automatically through `iface_impls_by_type` whenever their struct/enum is reached).
     mut wi := 0
     while wi < worklist.len():
         cur := worklist[wi]
@@ -766,7 +809,7 @@ pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
                             reachable.insert(bf, true)
                             worklist.push(bf)
         mut targets: List[Int] := []
-        collect_reachable_edges(cur, mod_i, fns, iface_decl_methods, iface_impls_by_type, reached_types, targets)
+        collect_reachable_edges(cur, mod_i, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, targets)
         for t in targets:
             if not reachable.contains_key(t):
                 reachable.insert(t, true)

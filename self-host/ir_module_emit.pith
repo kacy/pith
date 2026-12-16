@@ -2,6 +2,7 @@
 # specialization, global-init, and TLS-thunk emission driver (emit_ir).
 
 from ast import Node, get_node
+import std.time as time
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from types import get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
@@ -18,9 +19,9 @@ from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
-from ir_dtors_tracers import ir_emit_cc_register_tracers, ir_emit_enum_eq_fns, ir_emit_enum_walks, ir_emit_generic_enum_eq_fns, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
+from ir_dtors_tracers import ir_emit_all_enum_eq_fns, ir_emit_cc_register_tracers, ir_emit_enum_walks, ir_emit_generic_enum_instance_walks, ir_emit_generic_struct_instance_walks, ir_emit_kinded_release_helper, ir_emit_optional_tuple_walks, ir_emit_optional_walks, ir_emit_result_arg_release_helpers, ir_emit_result_unshare_helpers, ir_emit_share_expr, ir_emit_share_reg, ir_emit_startup_calls, ir_emit_struct_walks, ir_emit_tuple_cascade_helpers, ir_emit_tuple_walks
 from ir_synth_helpers import ir_append_lambda_bodies, ir_emit_fn_params, ir_emit_fn_params_with_types, ir_emit_interface_adapters, ir_emit_named_param, ir_prepare_func_emission
-from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_restore_enum_tables, ir_test_decl_tags, ir_use_module_names
+from ir_metadata_collect import ir_collect_root_import_metadata, ir_collect_root_phase_one_metadata, ir_collect_root_phase_two_metadata, ir_collect_strings, ir_collect_struct_field_strings, ir_collect_test_decls, ir_emit_global_bindings, ir_emit_module_type_decls_only, ir_emit_test_main, ir_global_needs_runtime_init, ir_preregister_all_impl_specializations, ir_preseed_synthesized_error_strings, ir_register_impl_method_entry, ir_restore_enum_tables, ir_test_decl_tags, ir_use_module_names
 from ir_lower import ir_block, ir_defer_emit_to_function_frame, ir_emit_value_for_target, ir_expr
 from ir_alpha_rename import ir_alpha_rename_fn, ir_alpha_rename_module, ir_alpha_undo
 
@@ -628,13 +629,6 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_global_bindings(root)
     ir_emit_tls_thunks(root)
     ir_emit_init_globals(root)
-    ir_emit_optional_walks(false)
-    ir_emit_struct_walks(false)
-    ir_emit_enum_walks(false)
-    ir_emit_optional_walks(true)
-    ir_emit_struct_walks(true)
-    ir_emit_enum_walks(true)
-    ir_emit_enum_eq_fns()
     # pre-register all impl method specializations across the module so that
     # an earlier impl's specialized body can dispatch to a later impl's
     # specialized version (e.g. MapIter[FilterIter[..], ..].next calling
@@ -650,10 +644,18 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     # are where such constructions (and their attaches) are recorded.
     ir_emit_generic_enum_instance_walks(false)
     ir_emit_generic_enum_instance_walks(true)
-    ir_emit_generic_enum_eq_fns()
     ir_append_lambda_bodies()
     # after every body that can build an interface value
     ir_emit_interface_adapters()
+    # emit non-generic and generic boxed-enum equality helpers together to a
+    # fixed point, plus non-generic optional/struct/enum walks on demand.
+    ir_emit_all_enum_eq_fns()
+    ir_emit_optional_walks(false)
+    ir_emit_struct_walks(false)
+    ir_emit_enum_walks(false)
+    ir_emit_optional_walks(true)
+    ir_emit_struct_walks(true)
+    ir_emit_enum_walks(true)
     # per-instance destructors for generic structs built through the struct
     # literal path, after every body: a construction inside a specialization or
     # a lambda registers its instance only as that body is emitted, and a
@@ -680,14 +682,46 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_cc_register_tracers()
     ir_alpha_undo(mod_undo)
 
+pub mut ir_prof_str_us := 0
+pub mut ir_prof_p1_us := 0
+pub mut ir_prof_p2_us := 0
+pub mut ir_prof_body_us := 0
+
+fn ir_module_needs_full_emit(root_idx: Int) -> Bool:
+    if ir_current_module_path.len() == 0:
+        return true
+    for item_idx in ir_root_items(root_idx):
+        node := get_node(item_idx)
+        kind := node.kind
+        if kind == "fn" or kind == "fn_decl":
+            if ir_is_node_reachable(item_idx):
+                return true
+        elif kind == "impl_decl":
+            impl_type := ir_impl_identity_type(node, ir_current_module_path)
+            if impl_type.len() > 0 and has_generic_declaration(impl_type):
+                return true
+            for child in node.children:
+                method_idx := ir_unwrap_pub_child(child)
+                if get_node(method_idx).kind == "fn_decl" and ir_is_node_reachable(method_idx):
+                    return true
+        elif ir_is_binding_kind(kind) or kind == "threadlocal" or kind == "guard":
+            return true
+    return false
+
 # --- main entry ---
 #
 # per module: intern every string first (the table heads the output),
 # collect import metadata so names resolve, then emit globals and
 # functions in declaration order.
 pub fn emit_ir_lines(root_idx: Int) -> List[String]:
+    t0 := time.mono_nanos()
     ir_reset_module_state()
     ir_tuple_walk_root = root_idx
+    if not ir_module_needs_full_emit(root_idx):
+        ir_emit_module_type_decls_only(root_idx)
+        lines := ir_builder_lines()
+        ir_finish_module_emit()
+        return lines
 
     root := get_node(root_idx)
     mut preload_i := 0
@@ -723,18 +757,26 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     ir_json_intern_nested_specs(prepass_roots)
     ir_emit_string_table()
     ir_current_source_file_id = ir_intern_file(ir_current_source_file)
+    t1 := time.mono_nanos()
 
     # collect aliases first so both type and callable metadata can resolve
     # through the same table.
     ir_collect_root_import_metadata(root_idx)
     ir_collect_root_phase_one_metadata(root_idx)
+    t2 := time.mono_nanos()
     ir_collect_root_phase_two_metadata(root_idx)
+    t3 := time.mono_nanos()
 
     ir_lambda_count = 0
     ir_lambda_bodies = []
     ir_emit_root_module(root_idx, root)
     lines := ir_builder_lines()
     ir_finish_module_emit()
+    t4 := time.mono_nanos()
+    ir_prof_str_us = ir_prof_str_us + (t1 - t0) / 1000
+    ir_prof_p1_us = ir_prof_p1_us + (t2 - t1) / 1000
+    ir_prof_p2_us = ir_prof_p2_us + (t3 - t2) / 1000
+    ir_prof_body_us = ir_prof_body_us + (t4 - t3) / 1000
     return lines
 
 ## emit textual IR for the module rooted at `root_idx` as a single newline-joined string.

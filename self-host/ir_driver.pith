@@ -3,11 +3,13 @@ from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
-from driver import init_driver, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports
+from driver import init_driver, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
 from program_graph import reachable_fn_nodes
 from sharing_lint import add_sharing_errors
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
+from ir_module_emit import ir_prof_str_us, ir_prof_p1_us, ir_prof_p2_us, ir_prof_body_us
+import std.time as time
 
 struct CliArgs:
     path: String
@@ -258,7 +260,9 @@ fn parse_and_check(path: String) -> ParsedModule!:
         exit(1)
 
     init_driver(path)
+    t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
+    t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
         print(render_diagnostics_for_path(get_driver_parse_diagnostics(), path, source)!)
         exit(1)
@@ -270,7 +274,13 @@ fn parse_and_check(path: String) -> ParsedModule!:
         c_run_module(import_root)
     set_checker_module_path("")
     set_checker_file_path(path)
-    diags := add_sharing_errors(c_run_module(root), root, path, import_roots)
+    t_chk1 := time.mono_millis()
+    entry_diags := c_run_module(root)
+    t_shr0 := time.mono_millis()
+    diags := add_sharing_errors(entry_diags, root, path, import_roots)
+    t_shr1 := time.mono_millis()
+    if env("PITH_TIMINGS") == "1":
+        print_err("ir_driver parse_check: imports={t_imp1 - t_imp0}ms ({import_timing_line()}) check_mods={t_chk1 - t_imp1}ms check_entry={t_shr0 - t_chk1}ms sharing={t_shr1 - t_shr0}ms")
     if has_errors(diags):
         print(render_diagnostics_for_path(diags, path, source)!)
         exit(1)
@@ -412,7 +422,10 @@ fn module_declares_main(root: Int) -> Bool:
     return false
 
 fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -> String!:
+    show_timings := env("PITH_TIMINGS") == "1"
+    t0 := time.mono_millis()
     parsed := parse_and_check(path)!
+    t1 := time.mono_millis()
     set_test_source_file(path)
     root := parsed.root
     import_roots := parsed.import_roots
@@ -434,6 +447,7 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
     for import_root in import_roots:
         all_roots.push(import_root)
     set_reachable_nodes(reachable_fn_nodes(all_roots, emit_tests))
+    t2 := time.mono_millis()
     mut all_lines: List[String] := []
     roots_by_path := module_root_map(import_roots)
     configure_all_module_roots(import_roots)
@@ -448,12 +462,16 @@ fn emit_combined_file(path: String, emit_tests: Bool, validate_combined: Bool) -
     if all_lines.len() > 0:
         all_lines.push("")
     all_lines.extend(emit_module_ir_lines(root, emission_module_roots(root, roots_by_path), "", path, emit_tests))
+    t3 := time.mono_millis()
     clear_reachable_nodes()
     end_combined_strings()
 
     combined_lines := drop_repeated_function_bodies(all_lines)
     if validate_combined:
         validate_combined_ir_contract(combined_lines)
+    t4 := time.mono_millis()
+    if show_timings:
+        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (str={ir_prof_str_us / 1000}ms p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms modules={all_roots.len()} lines={combined_lines.len()}")
     print(combined_lines.join("\n"))
     return ""
 

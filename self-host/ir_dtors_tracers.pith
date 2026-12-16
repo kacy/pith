@@ -10,7 +10,7 @@
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
 from types import get_type_info, get_type_name, lookup_type_id
 from ir_builder import ir_emit, ir_label, ir_reg
-from ir_state import ir_boxed_enums, ir_layout_only_structs, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs
+from ir_state import ir_boxed_enums, ir_layout_only_structs, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_startup_init_funcs, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
@@ -625,6 +625,7 @@ fn ir_emit_attach_dtor(struct_r: Int, raw_name: String):
     if not ir_struct_needs_dtor(raw_name):
         return
     sname := ir_struct_base_name(raw_name)
+    ir_used_struct_dtors.insert(sname, true)
     ir_emit_set_dtor_sym(struct_r, ir_local_sym("__dtor_" + sname))
 
 # --- module-level destructor, tracer, and enum-eq emitters -----------------
@@ -664,7 +665,8 @@ pub fn ir_emit_optional_tuple_walks():
     ir_emit_label(tdone_l)
     ir_emit_zero_ret_endfunc()
 
-## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`).
+## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`)
+## only for optional RC payload kinds actually attached in this module.
 pub fn ir_emit_optional_walks(trace: Bool):
     mut kinds: List[String] := ["struct", "list", "map", "set", "bytes", "closure", "string", "channel", "sync"]
     mut prefix := "__opt_dtor_"
@@ -672,17 +674,19 @@ pub fn ir_emit_optional_walks(trace: Bool):
         kinds = ["struct", "list", "map", "set", "closure", "channel"]
         prefix = "__opt_trace_"
     for k in kinds:
+        if not ir_used_opt_dtors.contains_key(k):
+            continue
         pr := ir_emit_rc_walk_header(ir_local_sym(prefix + k))
         vr := ir_reg()
         ir_emit("field {vr} {pr} 8 unknown value")
         ir_rc_walk_slot(vr, k, trace)
         ir_emit_zero_ret_endfunc()
 
-# one destructor (or tracer twin) per known struct with rc fields or Drop.
-# keys are sorted so emission order is independent of map hash order (#1125).
+# one destructor (or tracer twin) per struct whose destructor was attached in
+# this module. keys are sorted so emission order is independent of map hash order (#1125).
 pub fn ir_emit_struct_walks(trace: Bool):
-    for sname in ir_struct_names.keys().sort():
-        if sname.index_of("[") >= 0 or ir_layout_only_structs.contains_key(sname):
+    for sname in ir_used_struct_dtors.keys().sort():
+        if sname.index_of("[") >= 0 or not ir_struct_names.contains_key(sname) or ir_layout_only_structs.contains_key(sname):
             continue
         if ir_boxed_enums.contains_key(sname):
             continue
@@ -715,9 +719,11 @@ pub fn ir_emit_struct_walks(trace: Bool):
         ir_emit_zero_ret_endfunc()
 
 ## emit destructors (`trace == false`) or cycle tracers (`trace == true`) for
-## all non-generic boxed enums declared in this module.
+## non-generic boxed enums attached in this module.
 pub fn ir_emit_enum_walks(trace: Bool):
-    for ename in ir_boxed_enums.keys().sort():
+    for ename in ir_used_struct_dtors.keys().sort():
+        if not ir_boxed_enums.contains_key(ename):
+            continue
         if not ir_enum_variant_lists.contains_key(ename) or ir_layout_only_structs.contains_key(ename):
             continue
         if trace:
@@ -947,6 +953,7 @@ fn ir_emit_enum_eq_body(sym: String, ename: String, inst_tid: Int):
                     elif kinds[k] == "float":
                         ir_emit("feq {cmp_r} {fa} {fb}")
                     elif ir_boxed_enums.contains_key(kbase):
+                        ir_used_enum_eqs.insert(kbase, true)
                         ir_emit_call2(cmp_r, ir_local_sym("__enum_eq_" + kbase), "bool", fa, fb)
                     else:
                         ir_emit("eq {cmp_r} {fa} {fb}")
@@ -967,30 +974,32 @@ fn ir_emit_enum_eq_body(sym: String, ename: String, inst_tid: Int):
     ir_emit("ret {t_r}")
     ir_emit("endfunc")
 
-# one equality helper per boxed enum: same pointer or same tag with
-# equal payloads. string payloads compare by content and nested boxed
-# enums recurse; struct payloads keep pointer identity.
-pub fn ir_emit_enum_eq_fns():
-    for ename in ir_boxed_enums.keys().sort():
-        if not ir_enum_variant_lists.contains_key(ename) or ir_layout_only_structs.contains_key(ename):
-            continue
-        mut enum_tid := -1
-        if not has_generic_declaration(ename):
-            cand := lookup_type_id(ename)
-            if cand >= 0 and get_type_info(cand).kind == "enum":
-                enum_tid = cand
-        ir_emit_enum_eq_body(ir_local_sym("__enum_eq_" + ename), ename, enum_tid)
-
-## emit per-instance equality helpers for generic boxed enums compared with ==/!=.
-pub fn ir_emit_generic_enum_eq_fns():
-    mut emitted: Map[String, Bool] := {}
+# emit non-generic and generic boxed-enum equality helpers together to a fixed
+# point so a non-generic enum holding a generic enum payload (and vice versa)
+# always has its nested helper emitted.
+pub fn ir_emit_all_enum_eq_fns():
+    mut emitted_plain: Map[String, Bool] := {}
+    mut emitted_generic: Map[String, Bool] := {}
     mut progress := true
     while progress:
         progress = false
-        for sym in ir_generic_enum_eq_tids.keys().sort():
-            if emitted.contains_key(sym):
+        for ename in ir_used_enum_eqs.keys().sort():
+            if emitted_plain.contains_key(ename):
                 continue
-            emitted.insert(sym, true)
+            emitted_plain.insert(ename, true)
+            if not ir_boxed_enums.contains_key(ename) or not ir_enum_variant_lists.contains_key(ename) or ir_layout_only_structs.contains_key(ename):
+                continue
+            progress = true
+            mut enum_tid := -1
+            if not has_generic_declaration(ename):
+                cand := lookup_type_id(ename)
+                if cand >= 0 and get_type_info(cand).kind == "enum":
+                    enum_tid = cand
+            ir_emit_enum_eq_body(ir_local_sym("__enum_eq_" + ename), ename, enum_tid)
+        for sym in ir_generic_enum_eq_tids.keys().sort():
+            if emitted_generic.contains_key(sym):
+                continue
+            emitted_generic.insert(sym, true)
             progress = true
             inst_tid := ir_generic_enum_eq_tids[sym]
             ename := ir_struct_base_name(get_type_name(inst_tid))
@@ -1010,15 +1019,52 @@ fn ir_emit_cc_register_pair(dtor_name: String, trace_name: String):
     ir_emit("funcref {tr} {trace_name}")
     ir_emit_call2(ir_reg(), "pith_cc_register_tracer", "void", dr, tr)
 
+fn ir_cc_module_has_registrations() -> Bool:
+    opt_kinds := ["struct", "list", "map", "set", "closure", "channel"]
+    for k in opt_kinds:
+        if ir_used_opt_dtors.contains_key(k):
+            return true
+    if ir_optional_tuple_dtor_needed:
+        return true
+    for sig in ir_tuple_stack_cascade_sigs:
+        ok_k := ir_tuple_dtor_code_kind(sig[0])
+        err_k := ir_tuple_dtor_code_kind(sig.substring(1, 2))
+        if ir_trace_kind_enabled(ok_k) or ir_trace_kind_enabled(err_k):
+            return true
+    for sname in ir_used_struct_dtors.keys():
+        if sname.index_of("[") >= 0 or not ir_struct_names.contains_key(sname) or ir_layout_only_structs.contains_key(sname):
+            continue
+        if ir_boxed_enums.contains_key(sname):
+            if ir_enum_variant_lists.contains_key(sname) and ir_enum_needs_tracer(sname):
+                return true
+            continue
+        if not ir_struct_needs_dtor(sname):
+            continue
+        if ir_struct_drop_symbol(sname).len() > 0 or ir_struct_needs_tracer(sname):
+            return true
+    for sym in ir_generic_enum_dtor_base.keys():
+        if ir_variant_kinds_have_trace(ir_generic_enum_variant_kinds(sym)):
+            return true
+    for sig in ir_tuple_dtor_sigs:
+        if ir_tuple_sig_has_trace(sig):
+            return true
+    for sym in ir_generic_struct_dtor_base.keys():
+        if ir_generic_struct_dtor_drop.contains_key(sym) or ir_generic_struct_instance_needs_tracer(sym):
+            return true
+    return false
+
 ## emit the startup function that registers every destructor/tracer pair in this module.
 pub fn ir_emit_cc_register_tracers():
+    if ir_current_module_path.len() > 0 and not ir_cc_module_has_registrations():
+        return
     fn_name := ir_cc_register_fn_name()
     if ir_current_module_path.len() > 0:
         ir_startup_tracer_funcs.push(fn_name)
     ir_emit_func_header(fn_name, 0, "int")
     opt_kinds := ["struct", "list", "map", "set", "closure", "channel"]
     for k in opt_kinds:
-        ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_" + k), ir_local_sym("__opt_trace_" + k))
+        if ir_used_opt_dtors.contains_key(k):
+            ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_" + k), ir_local_sym("__opt_trace_" + k))
     if ir_optional_tuple_dtor_needed:
         ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_tuple"), ir_local_sym("__opt_trace_tuple"))
     for sig in ir_tuple_stack_cascade_sigs:
@@ -1026,8 +1072,8 @@ pub fn ir_emit_cc_register_tracers():
         err_k := ir_tuple_dtor_code_kind(sig.substring(1, 2))
         if ir_trace_kind_enabled(ok_k) or ir_trace_kind_enabled(err_k):
             ir_emit_cc_register_pair(ir_tuple_stack_cascade_helper_name(sig), ir_tuple_stack_cascade_helper_name(sig) + "_trace")
-    for sname in ir_struct_names.keys().sort():
-        if sname.index_of("[") >= 0 or ir_layout_only_structs.contains_key(sname):
+    for sname in ir_used_struct_dtors.keys().sort():
+        if sname.index_of("[") >= 0 or not ir_struct_names.contains_key(sname) or ir_layout_only_structs.contains_key(sname):
             continue
         if ir_boxed_enums.contains_key(sname):
             continue
@@ -1038,7 +1084,9 @@ pub fn ir_emit_cc_register_tracers():
         if not ir_struct_needs_tracer(sname):
             continue
         ir_emit_cc_register_pair(ir_local_sym("__dtor_" + sname), ir_local_sym("__cc_trace_" + sname))
-    for ename in ir_boxed_enums.keys().sort():
+    for ename in ir_used_struct_dtors.keys().sort():
+        if not ir_boxed_enums.contains_key(ename):
+            continue
         if not ir_enum_variant_lists.contains_key(ename) or ir_layout_only_structs.contains_key(ename):
             continue
         if not ir_enum_needs_tracer(ename):

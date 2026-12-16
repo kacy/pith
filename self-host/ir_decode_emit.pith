@@ -10,7 +10,7 @@ from types import TypeInfo, get_type_info, lookup_type_id
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_cached_decode_call_nodes, ir_root_items
 from ir_builder import ir_emit, ir_reg, ir_str, ir_str_interned, ir_label, ir_new_temp_name, ir_zero_reg
-from ir_state import IrDecodeHooks, ir_local_sym, ir_var_types, ir_module_aliases, ir_active_generic_params, ir_active_generic_concrete_types, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_names, ir_decode_last_args, ir_decode_partial_push, ir_decode_partial_begin, ir_decode_partial_end
+from ir_state import IrDecodeHooks, ir_local_sym, ir_var_types, ir_module_aliases, ir_active_generic_params, ir_active_generic_concrete_types, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_names, ir_decode_last_args, ir_decode_partial_push, ir_decode_partial_begin, ir_decode_partial_end, ir_used_struct_dtors
 from ir_types import ir_type_from_tid, ir_rc_kind, ir_resolve_type_hint, ir_struct_base_name, ir_struct_field_count, ir_struct_field_default_node, ir_struct_field_name_at, ir_struct_has_default_fields, ir_struct_needs_dtor, ir_struct_field_tid_at
 from ir_symbols import ir_param_name_at, ir_module_alias_member_name, ir_generic_preferred_name, ir_json_generic_name, ir_config_generic_name, ir_handle_generic_name, ir_queue_generic_specialization, ir_resolve_generic_module_call_name, ir_specialize_type_name
 from ir_primitives import ir_emit_call_text, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_rc_release_reg, ir_string_release_reg, ir_emit_json_field_ok, ir_emit_result_value_field, ir_emit_result_flag_field, ir_emit_registered_rcall_boxed_into, ir_emit_registered_rcall_pair, ir_emit_rcall_store_error_branch, ir_emit_rcall_decode_field_error_branch, ir_emit_rcall_return_error_branch, ir_emit_result_return_error_branch, ir_emit_result_store_error_branch, ir_emit_decode_field_error_branch, ir_emit_ok_result_tuple_raw, ir_emit_err_result_tuple_raw, ir_emit_struct_result_return, ir_emit_struct_result_store
@@ -1458,8 +1458,10 @@ fn ir_emit_json_decode_scan_fields(input_r: Int, target_info: TypeInfo, index_id
     ir_emit("iconst {count_r} {n}")
     ir_emit_call1(struct_r, "__struct_alloc", "struct:" + target_info.name, count_r)
     if ir_struct_needs_dtor(target_info.name):
+        base := ir_struct_base_name(target_info.name)
+        ir_used_struct_dtors.insert(base, true)
         dtor_r := ir_reg()
-        ir_emit("funcref " + dtor_r.to_string() + " " + ir_local_sym("__dtor_" + ir_struct_base_name(target_info.name)))
+        ir_emit("funcref " + dtor_r.to_string() + " " + ir_local_sym("__dtor_" + base))
         ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {struct_r} {dtor_r}")
     mut fields: List[JsonFillField] := []
     for field_name, i in target_info.fields:
@@ -1592,6 +1594,13 @@ fn ir_json_intern_nested_spec_of(decl_idx: Int):
 ## in the program targets, or of every struct that has one when a call's
 ## target cannot be resolved before specialization.
 pub fn ir_json_intern_nested_specs(roots: List[Int]):
+    mut has_decode := false
+    for root in roots:
+        if ir_cached_decode_call_nodes(root).len() > 0:
+            has_decode = true
+            break
+    if not has_decode:
+        return
     ir_json_nested_decls = {}
     mut ambiguous: List[String] := []
     for root in roots:
@@ -1718,8 +1727,10 @@ fn ir_emit_json_nested_alloc(target_info: TypeInfo) -> Int:
     ir_emit("iconst {count_r} {target_info.fields.len()}")
     ir_emit_call1(struct_r, "__struct_alloc", "struct:" + target_info.name, count_r)
     if ir_struct_needs_dtor(target_info.name):
+        base := ir_struct_base_name(target_info.name)
+        ir_used_struct_dtors.insert(base, true)
         dtor_r := ir_reg()
-        ir_emit("funcref " + dtor_r.to_string() + " " + ir_local_sym("__dtor_" + ir_struct_base_name(target_info.name)))
+        ir_emit("funcref " + dtor_r.to_string() + " " + ir_local_sym("__dtor_" + base))
         ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {struct_r} {dtor_r}")
     for field_name, i in target_info.fields:
         field_tid := ir_struct_field_tid_at(target_info.name, i, target_info.field_types[i])
@@ -1753,7 +1764,9 @@ fn ir_emit_json_decode_fill_nested(input_r: Int, target_info: TypeInfo, spec: St
             for name, k in dtor_names:
                 entry_r := ir_reg()
                 if ir_struct_needs_dtor(name):
-                    ir_emit("funcref " + entry_r.to_string() + " " + ir_local_sym("__dtor_" + ir_struct_base_name(name)))
+                    base := ir_struct_base_name(name)
+                    ir_used_struct_dtors.insert(base, true)
+                    ir_emit("funcref " + entry_r.to_string() + " " + ir_local_sym("__dtor_" + base))
                 else:
                     ir_emit("iconst {entry_r} 0")
                 ir_emit("sstore {table_r} {k} {entry_r}")

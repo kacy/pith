@@ -10,7 +10,83 @@ from ast import get_node, node_count, set_node_value, unwrap_pub, parse_import_s
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import LockedPackage, pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
+import std.bytes as bytes
 import std.time as time
+
+fn dr_is_test_header(src: String, start: Int, end: Int) -> Bool:
+    if end - start < 6:
+        return false
+    return ord(src[start]) == 116 and ord(src[start + 1]) == 101 and ord(src[start + 2]) == 115 and ord(src[start + 3]) == 116 and ord(src[start + 4]) == 32 and ord(src[start + 5]) == 34
+
+fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> Int:
+    mut depth := depth_in
+    mut in_str := false
+    mut i := start
+    while i < end:
+        b := ord(src[i])
+        if in_str:
+            if b == 92:
+                i += 2
+                continue
+            if b == 34:
+                in_str = false
+        else:
+            if b == 35:
+                break
+            if b == 34:
+                in_str = true
+            elif b == 40 or b == 91:
+                depth += 1
+            elif b == 41 or b == 93:
+                if depth > 0:
+                    depth -= 1
+        i += 1
+    return depth
+
+# Strip top-level `test "..."` blocks from imported modules before lexing.
+# Imported modules' colocated tests are never run or emitted when building or
+# checking the importing file; replacing their lines with blank newlines keeps
+# every remaining declaration's line number unchanged.
+fn dr_strip_imported_tests(src: String) -> String:
+    if not src.starts_with("test \"") and src.index_of("\ntest \"") < 0:
+        return src
+    n := src.len()
+    buf := bytes.buffer_with_capacity(n)
+    mut in_test := false
+    mut depth := 0
+    mut copy_start := 0
+    mut pos := 0
+    while pos < n:
+        mut line_end := pos
+        while line_end < n and ord(src[line_end]) != 10:
+            line_end += 1
+        next_pos := if line_end < n: line_end + 1 else: n
+        if not in_test:
+            if dr_is_test_header(src, pos, line_end):
+                if pos > copy_start:
+                    _w := buf.write_string_utf8(src.substring(copy_start, pos))
+                if line_end < n:
+                    _nl := buf.write_byte(10)
+                in_test = true
+                depth = dr_update_bracket_depth(src, pos, line_end, 0)
+        else:
+            mut exit_test := false
+            if depth == 0 and pos < line_end:
+                first := ord(src[pos])
+                if first != 32 and first != 9 and first != 13 and first != 35:
+                    if not dr_is_test_header(src, pos, line_end):
+                        exit_test = true
+            if exit_test:
+                in_test = false
+                copy_start = pos
+            else:
+                depth = dr_update_bracket_depth(src, pos, line_end, depth)
+                if line_end < n:
+                    _nl := buf.write_byte(10)
+        pos = next_pos
+    if not in_test and copy_start < n:
+        _w := buf.write_string_utf8(src.substring(copy_start, n))
+    return buf.string()
 
 # extract directory from a file path.
 # "foo/bar/baz.pith" -> "foo/bar", "baz.pith" -> "."
@@ -962,7 +1038,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         walk_read_files.push(file_path)
         walk_contents.push(content)
         lex_started := time.mono_nanos()
-        tokens := lex_all(content)
+        tokens := lex_all(dr_strip_imported_tests(content))
         range_start := node_count()
         parse_started := time.mono_nanos()
         mod_root := parse_with_file(tokens, file_path)

@@ -12,7 +12,7 @@
 from ast import get_node, set_node_value
 from ir_ast_helpers import ir_is_binding_kind, ir_unwrap_pub_child
 from ir_common import ir_root_items
-from ir_state import ir_current_module_path
+from ir_state import ir_current_module_path, ir_emit_tests, ir_is_node_reachable
 from ir_symbols import ir_has_generic_params
 from ir_type_infer import ir_impl_identity_type
 from checker import has_generic_declaration
@@ -348,17 +348,18 @@ pub fn ir_alpha_rename_module(root_idx: Int) -> IrAlphaUndo:
     for item_idx in ir_root_items(root_idx):
         actual_node := get_node(item_idx)
         if actual_node.kind == "fn" or actual_node.kind == "fn_decl":
-            if not ir_has_generic_params(actual_node):
+            if not ir_has_generic_params(actual_node) and ir_is_node_reachable(item_idx):
                 alpha_walk_fn(item_idx, undo)
         elif actual_node.kind == "test_decl":
-            alpha_walk_fn(item_idx, undo)
+            if ir_emit_tests and ir_is_node_reachable(item_idx):
+                alpha_walk_fn(item_idx, undo)
         elif actual_node.kind == "impl_decl":
             impl_type := ir_impl_identity_type(actual_node, ir_current_module_path)
             if not has_generic_declaration(impl_type):
                 for child in actual_node.children:
                     method_idx := ir_unwrap_pub_child(child)
                     mn := get_node(method_idx)
-                    if mn.kind == "fn_decl" and not ir_has_generic_params(mn):
+                    if mn.kind == "fn_decl" and not ir_has_generic_params(mn) and ir_is_node_reachable(method_idx):
                         alpha_walk_fn(method_idx, undo)
         elif ir_is_binding_kind(actual_node.kind):
             if actual_node.children.len() > 0:

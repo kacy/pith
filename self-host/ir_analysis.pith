@@ -10,7 +10,7 @@ from types import get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_is_known_returning_func
-from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_index_offsets_scanned, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
+from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_index_offsets_scanned, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
 from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
@@ -541,7 +541,7 @@ fn ir_walk_module_fns(root_idx: Int, generic_fns: Bool, record: fn(Int, String) 
     for item_idx in ir_root_items(root_idx):
         node := get_node(item_idx)
         if ir_is_fn_decl_kind(node.kind):
-            if generic_fns or not ir_has_generic_params(node):
+            if (generic_fns or not ir_has_generic_params(node)) and ir_is_node_reachable(item_idx):
                 ir_current_impl_type = ""
                 if record(item_idx, ir_local_sym(node.value)):
                     changed = true
@@ -552,7 +552,7 @@ fn ir_walk_module_fns(root_idx: Int, generic_fns: Bool, record: fn(Int, String) 
                 for child in node.children:
                     method_idx := ir_unwrap_pub_child(child)
                     method_node := get_node(method_idx)
-                    if method_node.kind == "fn_decl" and not ir_has_generic_params(method_node):
+                    if method_node.kind == "fn_decl" and not ir_has_generic_params(method_node) and ir_is_node_reachable(method_idx):
                         if record(method_idx, ir_local_sym(impl_type + "_" + method_node.value)):
                             changed = true
     ir_current_impl_type = saved_impl_type
@@ -1523,7 +1523,7 @@ pub fn ir_maybe_register_result_reg_method(impl_node: Node, impl_type: String, m
 
 # the ok payload kind a method returns in the register pair, or "" when the
 # method does not fit it.
-fn ir_result_reg_method_ok_kind(impl_type: String, method_idx: Int, method_node: Node) -> String:
+pub fn ir_result_reg_method_ok_kind(impl_type: String, method_idx: Int, method_node: Node) -> String:
     if impl_type.contains("[") or has_generic_declaration(impl_type) or ir_has_generic_params(method_node):
         return ""
     if ir_resolve_assoc_type(impl_type, ir_extract_return_type(method_idx)) != "tuple":

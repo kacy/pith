@@ -271,3 +271,38 @@ Also included in the same pass (not timed in `app_std.pith`): coalescing
 extended queries and switching `RowDescription` / `DataRow` column decoding to
 `bytes.index_of_byte_from` and `bytes.substring_utf8`.
 
+## Developer edit-compile-check loop (2026-12-16)
+
+Profiling `pith check bench/app_std.pith` and `pith build bench/app_std.pith`
+(60 transitive `std/` modules) showed `ir_driver` accounted for 87% of total
+build wall time (Cranelift + linking was ~115-128 ms):
+
+| metric | before | after | speedup |
+|---|---:|---:|---:|
+| `check_app_std_ms` (`pith check`) | 390 ms | 310 ms | 1.26x (-21%) |
+| `build_app_std_ms` (`pith build`) | 985 ms | 662 ms | 1.49x (-33%) |
+| `app_std.ir` emitted functions | 3,591 | 1,091 | 3.3x fewer |
+| `app_std.ir` lines | 123,154 | 90,697 | -26% |
+| `self-host/bootstrap/ir_driver.ir` | - | -30,079 lines | smaller seed |
+
+What drove the win:
+
+- Strip top-level `test "..."` blocks from imported modules in `driver.pith`
+  before lexing (preserving line numbers and multi-line bracket depth), avoiding
+  lexing, parsing, and type-checking ~21k lines of `std/` test blocks on every
+  check/build.
+- Emit non-generic optional, struct, and enum destructors, tracers, and
+  boxed-enum equality helpers on demand (only when referenced by an emitted
+  body), skipping empty `__cc_register_tracers_mN` startup functions in imported
+  modules.
+- Seed `Drop.drop` methods and struct/enum field defaults in `program_graph.pith`
+  only when their type is reached (recursing through struct fields, enum
+  variants, tuples, and function types), and skip unreachable functions in
+  `ir_alpha_rename_module` and `ir_walk_module_fns`.
+- Cache per-root struct/enum declarations, imported free-function return
+  signatures, and imported impl method signatures across modules in
+  `ir_metadata_collect.pith`, eliminating O(M^2) metadata re-collection (`p2`
+  dropped from 134 ms to 30 ms), and skip full emission for dead imported
+  modules.
+- Added `PITH_TIMINGS=1` phase reporting in `ir_driver.pith`.
+

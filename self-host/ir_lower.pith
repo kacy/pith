@@ -1805,12 +1805,14 @@ fn ir_arg_is_simple_move_operand(idx: Int) -> Bool:
 fn ir_prepare_return_ctor_moves(expr_child: Int):
     ir_return_move_candidates = {}
     ir_return_moved_names = {}
-    if ir_has_active_defers(false):
+    if ir_has_active_defers(false) or ir_has_active_defers(true):
         return
     n := get_node(expr_child)
     mut arg_exprs: List[Int] := []
     if n.kind == "struct_init" or n.kind == "call" or n.kind == "method_call":
         mut start_i := 1
+        if n.kind == "struct_init":
+            start_i = 0
         if n.kind == "method_call" and n.children.len() < 2:
             return
         if n.kind == "call" and n.children.len() < 2:
@@ -1837,7 +1839,7 @@ fn ir_prepare_return_ctor_moves(expr_child: Int):
     for name, cnt in counts:
         if cnt == 1:
             lk := ir_rc_local_kind(name)
-            if lk.len() > 0 and lk != "tuple" and not ir_name_is_weak_read(name) and not ir_name_is_threadlocal(name):
+            if lk.len() > 0 and lk != "tuple" and ir_loop_var_slot(name).len() == 0 and not ir_name_is_weak_read(name) and not ir_name_is_threadlocal(name):
                 ir_return_move_candidates.add(name)
 
 fn ir_emit_return_value(expr_child: Int):

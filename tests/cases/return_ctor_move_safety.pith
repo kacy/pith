@@ -1,0 +1,49 @@
+# Regression tests for return-constructor move safety:
+# 1. Nested function-value wrapper must preserve enclosing return_moved_names.
+# 2. For-loop variable shadowing an outer local must not move the outer slot.
+# 3. Brace struct_init child 0 and active errdefer must not trigger return-move UAF.
+
+struct FnPair:
+    pub x: String
+    pub cb: fn() -> Int
+
+struct StrPair:
+    pub a: String
+    pub b: Int
+
+struct Inner:
+    pub a: String
+    pub b: Int
+
+struct Outer:
+    pub i: Inner
+    pub s: String
+
+fn my_fn() -> Int:
+    return 42
+
+fn make_fn_pair() -> FnPair:
+    x := "hello" + "world"
+    return FnPair(x, my_fn)
+
+fn shadow_loop_return(s: String) -> StrPair:
+    x := "outer" + "str"
+    for x in s:
+        return StrPair(x, 1)
+    return StrPair(x, 0)
+
+fn always_fail() -> Int!:
+    fail "boom"
+
+fn brace_init_errdefer() -> Outer!:
+    mut x := "hello" + "world"
+    errdefer x = "cleanup" + "!"
+    return Outer{Inner(x, always_fail()!), x}
+
+fn main():
+    p1 := make_fn_pair()
+    print("fn_pair={p1.x}:{p1.cb()}")
+    p2 := shadow_loop_return("ab")
+    print("shadow={p2.a}:{p2.b}")
+    r := brace_init_errdefer()
+    print("errdefer_is_err={r.is_err}")

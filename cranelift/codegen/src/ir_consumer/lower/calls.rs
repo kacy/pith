@@ -529,7 +529,8 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             &args,
             name_is_shadowed || !self.mctx.fast_paths,
         )? {
-            self.regs.insert(reg, value);
+            let normalized = normalize_runtime_result(&mut self.builder, value, retkind);
+            self.regs.insert(reg, normalized);
             return Ok(());
         }
 

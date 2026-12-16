@@ -281,10 +281,7 @@ pub(super) fn inline_byte_buffer_len(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let handle_nonzero = builder.ins().icmp_imm(IntCC::NotEqual, handle, 0);
-    let handle_low = builder.ins().band_imm(handle, 7);
-    let handle_aligned = builder.ins().icmp_imm(IntCC::Equal, handle_low, 0);
-    let pre_ok = builder.ins().band(handle_nonzero, handle_aligned);
+    let pre_ok = handle_is_addressable(builder, handle, BYTE_BUFFER_HANDLE_ALIGN);
 
     let check_magic = builder.create_block();
     let read_len = builder.create_block();
@@ -326,14 +323,11 @@ pub(super) fn inline_byte_buffer_write_byte(
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
-    let handle_nonzero = builder.ins().icmp_imm(IntCC::NotEqual, handle, 0);
-    let handle_low = builder.ins().band_imm(handle, 7);
-    let handle_aligned = builder.ins().icmp_imm(IntCC::Equal, handle_low, 0);
+    let addressable = handle_is_addressable(builder, handle, BYTE_BUFFER_HANDLE_ALIGN);
     let val_ok = builder
         .ins()
         .icmp_imm(IntCC::UnsignedLessThanOrEqual, value, 255);
-    let h_ok = builder.ins().band(handle_nonzero, handle_aligned);
-    let pre_ok = builder.ins().band(h_ok, val_ok);
+    let pre_ok = builder.ins().band(addressable, val_ok);
 
     let check_magic = builder.create_block();
     let check_cap = builder.create_block();

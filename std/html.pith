@@ -83,31 +83,6 @@ fn entity_for(byte: Int) -> String:
         return "&#39;"
     return ""
 
-# Escapes text for html element content and for quoted attribute values.
-#
-# replaces `&` `<` `>` `"` `'` with their entities and leaves everything else
-# alone. an input with nothing to escape is returned as-is rather than rebuilt.
-#
-# `'` becomes the numeric `&#39;` and not `&apos;`, because `&apos;` is an xml
-# entity that html 4 never defined — a browser in quirks mode can render it
-# literally, which puts the quote back.
-#
-# there is deliberately no separate `escape_attr`. escaping both quote
-# characters means this one function is already correct inside `attr="..."`
-# and `attr='...'`, and a second function that did the same thing would only
-# raise the question of which one the call site should have used. the contexts
-# an attribute escaper is usually invented for — urls and unquoted attributes —
-# are not solved by escaping more characters; see `escape_url` and the module
-# header.
-#
-# there is no length cap and no truncation here. an escaper that silently
-# returns a prefix of what you gave it is a worse problem than the memory it
-# saves; bound the input where it arrives — `std.net.http` already caps request
-# bodies — and let this be a total function.
-#
-# the scan is over bytes, and every byte of a multi-byte utf-8 sequence is
-# >= 0x80, so no character is ever split by an entity and non-ascii text is
-# copied through whole.
 fn first_escape_index(input: String) -> Int:
     length := input.len()
     mut i := 0
@@ -152,6 +127,31 @@ pub fn write_escaped(buf: ByteBuffer, input: String) -> Int:
         return input.len()
     return write_escaped_from(buf, input, first)
 
+# Escapes text for html element content and for quoted attribute values.
+#
+# replaces `&` `<` `>` `"` `'` with their entities and leaves everything else
+# alone. an input with nothing to escape is returned as-is rather than rebuilt.
+#
+# `'` becomes the numeric `&#39;` and not `&apos;`, because `&apos;` is an xml
+# entity that html 4 never defined — a browser in quirks mode can render it
+# literally, which puts the quote back.
+#
+# there is deliberately no separate `escape_attr`. escaping both quote
+# characters means this one function is already correct inside `attr="..."`
+# and `attr='...'`, and a second function that did the same thing would only
+# raise the question of which one the call site should have used. the contexts
+# an attribute escaper is usually invented for — urls and unquoted attributes —
+# are not solved by escaping more characters; see `escape_url` and the module
+# header.
+#
+# there is no length cap and no truncation here. an escaper that silently
+# returns a prefix of what you gave it is a worse problem than the memory it
+# saves; bound the input where it arrives — `std.net.http` already caps request
+# bodies — and let this be a total function.
+#
+# the scan is over bytes, and every byte of a multi-byte utf-8 sequence is
+# >= 0x80, so no character is ever split by an entity and non-ascii text is
+# copied through whole.
 pub fn escape(input: String) -> String:
     first := first_escape_index(input)
     if first < 0:

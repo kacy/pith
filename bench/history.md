@@ -239,3 +239,35 @@ access), the Postgres and MySQL pool registries (every acquire and release),
 `std.crypto.jwks`, gRPC stream tracking and `std.shutdown`. None appeared in
 the profiles above, but none of these benchmarks exercises them.
 
+## Everyday stdlib hot paths (2026-12-16)
+
+`bench/app_std.pith` covers common application stdlib paths outside the
+cross-language suite in `bench/compare.list`: UUID v4/v7 generation and
+parsing, hex decoding, structured JSON logging to a file, 100-route web
+dispatch with global and scoped middleware, CSV parsing, and HTML template
+rendering. `bench/check_everyday.sh` runs both `bench/app_std.pith` and
+edit-compile-check timings (`build_small_ms`, `check_app_std_ms`,
+`build_app_std_ms`) against `bench/everyday_baseline.tsv` to catch regressions:
+
+```
+./bench/check_everyday.sh
+```
+
+Pure-Pith stdlib tuning (no runtime or compiler changes), median of 3 trials:
+
+| benchmark | before | after | speedup |
+|---|---:|---:|---:|
+| `uuid_v4` (`n=50000`) | 23 ms | 9 ms | 2.6x |
+| `uuid_v7` (`n=50000`) | 25 ms | 8 ms | 3.1x |
+| `uuid_parse` (`n=100000`) | 82 ms | 31 ms | 2.6x |
+| `hex_decode` (`n=100000`, 64-char) | 83 ms | 11 ms | 7.5x |
+| `log_json_file` (`n=5000`, 4 fields to file) | 35 ms | 25 ms | 1.4x |
+| `web_route_100` (`n=20000`, 100 routes + middleware) | 63 ms | 9 ms | 7.0x |
+| `csv_parse_50r` (`n=2000` x 50 rows) | 41 ms | 17 ms | 2.4x |
+| `template_render` (`n=10000`, loop + HTML escaping) | 17 ms | 11 ms | 1.5x |
+
+Also included in the same pass (not timed in `app_std.pith`): coalescing
+`Parse + Bind + Describe + Execute + Sync` into one write in `std.postgres`
+extended queries and switching `RowDescription` / `DataRow` column decoding to
+`bytes.index_of_byte_from` and `bytes.substring_utf8`.
+

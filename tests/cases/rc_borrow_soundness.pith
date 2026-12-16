@@ -1,0 +1,113 @@
+# Regression tests for compiler RC borrow, pinning, and capture soundness:
+# RC-4: interface implementer with Drop inside Map[String, Thing]
+# RC-5: closure parameter shadowing a pure builtin (`print`)
+# RC-6: generic method on tag-only enum must not be treated as pure Int method
+# RC-7: struct_init default field expressions that mutate storage
+# RC-8: match on mutable module global overwritten by helper call
+# RC-9: if let on borrowed optional tuple subject reassigned inside body
+# RC-10: generic impl method parameter captured by closure
+
+interface Thing:
+    fn id() -> Int
+
+struct Bomb:
+    pub xs: List[String]
+
+impl Thing for Bomb:
+    fn id() -> Int:
+        return 1
+
+impl Drop for Bomb:
+    fn drop():
+        self.xs.clear()
+
+fn rc4_iface_drop(xs: List[String], m: Map[String, Thing]) -> Int:
+    s := xs[0]
+    m.remove("k")
+    return s.len()
+
+fn rc5_shadow_builtin(print: fn(), xs: List[String]) -> Int:
+    s := xs[0]
+    print()
+    return s.len()
+
+enum Cmd:
+    Go
+
+impl Cmd:
+    fn run[T](xs: List[String], _x: T):
+        xs.clear()
+
+mut GLOBAL_XS: List[String] := []
+
+fn clobber_global_xs() -> Int:
+    GLOBAL_XS.clear()
+    return 1
+
+struct Trap:
+    a: Int
+    b: Int = clobber_global_xs()
+
+fn rc7_struct_init_default(xs: List[String]) -> Int:
+    s := xs[0]
+    _t := Trap{1}
+    return s.len()
+
+mut GLOBAL_PAIR := ("hello" + "world", 1)
+
+fn reset_global_pair():
+    GLOBAL_PAIR = ("new" + "val", 2)
+
+fn rc8_match_global() -> Int:
+    match GLOBAL_PAIR:
+        (s, _) =>
+            reset_global_pair()
+            return s.len()
+
+fn make_opt_pair() -> (String, Int)?:
+    return ("hello" + "world", 1)
+
+fn rc9_if_let_opt_tuple() -> Int:
+    mut opt := make_opt_pair()
+    if let p = opt:
+        opt = none
+        return p.0.len()
+    return 0
+
+struct Box[T]:
+    pub v: T
+
+impl Box[T]:
+    fn make_fn(x: T) -> fn() -> T:
+        return fn() => x
+
+fn rc10_generic_impl_capture() -> fn() -> String:
+    b := Box("a" + "b")
+    s := "hello" + "world"
+    return b.make_fn(s)
+
+fn main():
+    mut xs4 := ["hello" + "world"]
+    mut m4: Map[String, Thing] := {}
+    m4.insert("k", Bomb(xs4))
+    print("rc4={rc4_iface_drop(xs4, m4)}")
+
+    mut xs5 := ["hello" + "world"]
+    cb := fn():
+        xs5.clear()
+    print("rc5={rc5_shadow_builtin(cb, xs5)}")
+
+    mut xs6 := ["hello" + "world"]
+    for s in xs6:
+        Cmd.Go.run(xs6, 1)
+        print("rc6={s}")
+
+    mut xs7 := ["hello" + "world"]
+    GLOBAL_XS = xs7
+    print("rc7={rc7_struct_init_default(xs7)}")
+
+    print("rc8={rc8_match_global()}")
+    print("rc9={rc9_if_let_opt_tuple()}")
+
+    f10 := rc10_generic_impl_capture()
+    print("rc10={f10()}")

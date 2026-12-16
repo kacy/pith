@@ -23,7 +23,7 @@ from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_res
 # references. a string or bytes value is a leaf (it never points back),
 # and a weak field holds no strong count, so none of those are visited.
 fn ir_trace_kind_enabled(kind: String) -> Bool:
-    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "map" or kind == "set" or kind == "closure"
+    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "map" or kind == "set" or kind == "closure" or kind == "channel"
 
 # --- marking values another task can reach -------------------------------
 #
@@ -669,7 +669,7 @@ pub fn ir_emit_optional_walks(trace: Bool):
     mut kinds: List[String] := ["struct", "list", "map", "set", "bytes", "closure", "string", "channel", "sync"]
     mut prefix := "__opt_dtor_"
     if trace:
-        kinds = ["struct", "list", "map", "set", "closure"]
+        kinds = ["struct", "list", "map", "set", "closure", "channel"]
         prefix = "__opt_trace_"
     for k in kinds:
         pr := ir_emit_rc_walk_header(ir_local_sym(prefix + k))
@@ -1016,7 +1016,7 @@ pub fn ir_emit_cc_register_tracers():
     if ir_current_module_path.len() > 0:
         ir_startup_tracer_funcs.push(fn_name)
     ir_emit_func_header(fn_name, 0, "int")
-    opt_kinds := ["struct", "list", "map", "set", "closure"]
+    opt_kinds := ["struct", "list", "map", "set", "closure", "channel"]
     for k in opt_kinds:
         ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_" + k), ir_local_sym("__opt_trace_" + k))
     if ir_optional_tuple_dtor_needed:

@@ -3,7 +3,7 @@
 
 from ast import Node, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
 from lexer import int_literal_value
-from checker import c_argument_widens_to_optional, c_get_expr_type, get_definition_of, has_generic_declaration
+from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interface_value_type, get_definition_of, has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, is_runtime_buffer_type
 from types import get_type_info, get_type_name, is_error_type, lookup_type_id
@@ -11,7 +11,7 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_root_items
 from ir_metadata import ir_is_known_returning_func
 from ir_state import ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_index_offsets_scanned, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
-from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_type_from_tid
+from ir_types import ir_alias_target_node, ir_checked_index_type, ir_is_declared_callable, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
@@ -788,7 +788,7 @@ fn ir_is_pure_builtin(name: String) -> Bool:
 
 fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
     if tid < 0 or is_error_type(tid):
-        return ir_struct_drop_symbols.len() > 0
+        return true
     if visited.contains(tid):
         return false
     info := get_type_info(tid)
@@ -797,10 +797,8 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
         return false
     # an interface value, closure, or unresolved type parameter can hide a
     # Drop-implementing concrete type defined in another module.
-    if k == "interface" or k == "function" or k == "type_param":
+    if k == "interface" or k == "function" or k == "type_param" or c_is_interface_value_type(tid):
         return true
-    if ir_struct_drop_symbols.len() == 0:
-        return false
     visited.add(tid)
     if k == "struct":
         if ir_struct_drop_symbol(info.name).len() > 0:
@@ -841,8 +839,6 @@ pub fn ir_type_name_may_drop(raw_name: String) -> Bool:
         return false
     if raw_name == "closure":
         return true
-    if ir_struct_drop_symbols.len() == 0:
-        return false
     tid := lookup_type_id(raw_name)
     if tid >= 0:
         return ir_tid_may_drop(tid)
@@ -892,6 +888,15 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
     if kind == "struct_init" or kind == "list" or kind == "map" or kind == "tuple":
         if ir_node_type_may_drop(idx):
             return false
+        if kind == "struct_init":
+            stid := c_get_expr_type(idx)
+            if stid < 0:
+                return false
+            sinfo := get_type_info(stid)
+            for fname in sinfo.fields:
+                d_idx := ir_struct_field_default_node(sinfo.name, fname)
+                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, -1, -1):
+                    return false
     elif ir_is_binding_kind(kind):
         parts := ir_collect_bind_parts(node)
         if parts.val_idx >= 0 and ir_node_type_may_drop(parts.val_idx):
@@ -926,6 +931,8 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
         callee := get_node(node.children[0])
         if callee.kind != "ident":
             return false
+        if ir_name_is_bound_in(callee.value, decl_idx, body_idx) or ir_global_slot_names.contains(callee.value):
+            return false
         resolved := ir_resolve_static_callee(node.children[0])
         if ir_is_declared_callable(resolved.name):
             if not ir_is_storage_keeper(resolved.name):
@@ -954,6 +961,11 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
 # takes a function is left out, since it runs that function.
 fn ir_method_keeps_storage(idx: Int) -> Bool:
     node := get_node(idx)
+    recv_tid := c_get_expr_type(node.children[0])
+    if recv_tid >= 0:
+        rk := get_type_info(recv_tid).kind
+        if rk == "enum" or rk == "struct" or rk == "interface" or rk == "type_param" or c_is_interface_value_type(recv_tid):
+            return false
     recv_type := ir_infer_type(node.children[0])
     name := ir_plain_method_name(node.value)
     if recv_type == "string" or recv_type == "int" or recv_type == "float" or recv_type == "bool":

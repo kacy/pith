@@ -961,13 +961,20 @@ pub fn ir_subtree_keeps_storage(idx: Int, decl_idx: Int, body_idx: Int) -> Bool:
 # takes a function is left out, since it runs that function.
 fn ir_method_keeps_storage(idx: Int) -> Bool:
     node := get_node(idx)
+    recv_type := ir_infer_type(node.children[0])
+    name := ir_plain_method_name(node.value)
+    # a load releases nothing and hands nothing to another task. a store or a
+    # compare_set can release a lock a program built from the cell, the way
+    # unlock, done and release do, and the other task can then replace the
+    # field, element or global the caller read an argument from, sync handles
+    # included. so those never count, and neither do the other sync methods.
+    if recv_type == "AtomicInt" or recv_type == "opaque:AtomicInt":
+        return name == "load"
     recv_tid := c_get_expr_type(node.children[0])
     if recv_tid >= 0:
         rk := get_type_info(recv_tid).kind
         if rk == "enum" or rk == "struct" or rk == "interface" or rk == "type_param" or c_is_interface_value_type(recv_tid):
             return false
-    recv_type := ir_infer_type(node.children[0])
-    name := ir_plain_method_name(node.value)
     if recv_type == "string" or recv_type == "int" or recv_type == "float" or recv_type == "bool":
         return true
     if recv_type.starts_with("list"):
@@ -978,13 +985,6 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
         return ["len", "is_empty", "contains", "copy"].contains(name)
     if recv_type == "bytes":
         return ["len", "is_empty", "get", "slice"].contains(name)
-    # a load releases nothing and hands nothing to another task. a store or a
-    # compare_set can release a lock a program built from the cell, the way
-    # unlock, done and release do, and the other task can then replace the
-    # field, element or global the caller read an argument from, sync handles
-    # included. so those never count, and neither do the other sync methods.
-    if recv_type == "AtomicInt" or recv_type == "opaque:AtomicInt":
-        return name == "load"
     return false
 
 # true when `name` is a parameter of the function or bound inside its body,

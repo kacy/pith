@@ -237,7 +237,7 @@ fn note_alias_globals(af: AliasFlow, root: Int, module: Int):
                     gk := global_guard_key_of(idx)
                     if gk != "":
                         af.guard_buffer_slots.insert(gk, af.guard_buffer_slots.get_default(gk, 0) + 1)
-            elif node_may_share(af, node.children[node.children.len() - 1]):
+            elif node_may_share(af, idx) or node_may_share(af, node.children[node.children.len() - 1]):
                 af.globals.insert(idx, binding_name(node.value))
                 af.global_file.insert(idx, af.files[module])
 
@@ -275,6 +275,10 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
                 push_alias_event(body, "guarded_global_init", idx, value, value, -1, binding_name(node.value))
             else:
                 push_alias_event(body, "escape", -1, value, value, -1, "")
+        elif node.kind == "threadlocal" and node.children.len() > 0:
+            inner := get_node(node.children[0])
+            if inner.kind == "binding" and inner.children.len() > 0:
+                alias_collect(af, body, inner.children[inner.children.len() - 1], false, -1, -1)
         elif node.kind == "struct_decl":
             for fchild in node.children:
                 fnode := get_node(fchild)
@@ -668,7 +672,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event_loop(body, "store", tn.children[0], value, idx, block, "", loop_node)
         else:
             push_alias_event_loop(body, "store", target, value, idx, block, "", loop_node)
-    elif kind == "return" and node.children.len() >= 1:
+    elif (kind == "return" or kind == "fail") and node.children.len() >= 1:
         if in_lambda:
             push_alias_event(body, "escape", -1, node.children[0], idx, block, "")
         else:
@@ -1990,6 +1994,35 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                     add_local_source(groups.own, root, zsrc)
                     add_local_source(groups.all, root, zsrc)
                     frozen_tainted = true
+        elif ev.kind == "call" or ev.kind == "fv_call":
+            for t in event_targets(af, ev):
+                if af.summaries.contains_key(t):
+                    kept := af.summaries[t].consumed
+                    for key in kept.keys():
+                        if kept[key] == "E248f":
+                            arg := call_arg(af, ev.a, t, key)
+                            if arg >= 0 and node_may_share(af, arg):
+                                fr := alias_roots(af, st, arg)
+                                zsrc := "z0." + get_node(t).value
+                                mut froots: List[Int] := []
+                                for l in fr.locals:
+                                    if not body.initial.contains_key(l):
+                                        push_local(froots, uf_find(st, l))
+                                for l in fr.held_locals:
+                                    if not body.initial.contains_key(l):
+                                        push_local(froots, uf_find(st, l))
+                                mut fat := 0
+                                while fat < froots.len():
+                                    for h, i in st.holders:
+                                        if uf_find(st, h) == froots[fat]:
+                                            if not body.initial.contains_key(st.held[i]):
+                                                push_local(froots, uf_find(st, st.held[i]))
+                                    fat += 1
+                                for root in froots:
+                                    if not groups.mutated.contains_key(root) and not groups.escaped.contains_key(root):
+                                        add_local_source(groups.own, root, zsrc)
+                                        add_local_source(groups.all, root, zsrc)
+                                        frozen_tainted = true
     if frozen_tainted:
         mut prop := true
         while prop:

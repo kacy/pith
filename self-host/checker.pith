@@ -2277,7 +2277,9 @@ fn check_declaration_type_bounds(node: Node):
 fn check_declaration(node_idx: Int):
     node := get_node(node_idx)
     if node.kind == "threadlocal":
+        enter_guard_lambda()
         check_declaration(node.children[0])
+        leave_guard_lambda()
         return
     if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl":
         check_interface_value_types(node)
@@ -3413,13 +3415,19 @@ fn check_locked_statement(node: Node, scope_id: Int):
             if binding_is_module_level(scope_id, rname) and is_binding_mutable(scope_id, rname):
                 report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' starts at mutable global '" + rname + "', which a call inside the block could reassign", "bind it to a local first (e.g. `b := " + rname + "`), then lock `b.mu`")
                 return
+    elif get_node(mutex_idx).kind == "index" and get_node(mutex_idx).children.len() >= 2:
+        idx_names := locked_path_names(get_node(mutex_idx).children[1])
+        for nm in idx_names:
+            if binding_is_module_level(scope_id, nm) and is_binding_mutable(scope_id, nm):
+                report_error_with_fix_at(mutex_idx, "E272", "locked path '" + path + "' indexes by mutable global '" + nm + "', which a call inside the block could reassign", "bind '" + nm + "' to a local first, then lock with that local")
+                return
+    names := locked_path_names(mutex_idx)
     note_locked_path_fields(mutex_idx, path)
     key := locked_path_key(mutex_idx)
     if locked_paths_contains(key):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
         return
     body_idx := node.children[3]
-    names := locked_path_names(mutex_idx)
     reassigned := locked_body_reassigns(body_idx, path, names)
     if reassigned != "":
         report_error_with_fix_at(mutex_idx, "E272", "the body of this locked block changes '" + reassigned + "', so the unlock at its exit could reach a different mutex", "change '" + reassigned + "' outside the locked block")
@@ -3984,6 +3992,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
     if node.children.len() == 2:
         # has type annotation
         annotated := resolve_type_implementation(node.children[0])
+        if is_error_type(annotated) == false:
+            c_set_expr_type(node_idx, annotated)
         val_node := get_node(node.children[1])
         note_literal_target(node.children[1], annotated)
         mut val_type := c_check_expr(node.children[1], scope_id)
@@ -4030,6 +4040,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
         define_binding_at(scope_id, name, annotated, is_mut, node_idx)
     elif node.children.len() == 1:
         val_type := c_check_expr(node.children[0], scope_id)
+        if is_error_type(val_type) == false:
+            c_set_expr_type(node_idx, val_type)
         define_binding_at(scope_id, name, val_type, is_mut, node_idx)
         # an empty collection literal with no annotation has no element
         # type yet; remember the binding so the first value stored into

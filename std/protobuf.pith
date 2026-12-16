@@ -580,13 +580,12 @@ impl Reader:
 
     # sticky-error varint reader (zero Result boxing).
     pub fn next_varint() -> Int:
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         mut pos := self.pos
         if pos >= n:
             self.set_err(ERR_EOF)
             return 0
-        b0 := data[pos]
+        b0 := self.data[pos]
         if b0 < 128:
             self.pos = pos + 1
             return b0
@@ -594,7 +593,7 @@ impl Reader:
         if pos >= n:
             self.set_err(ERR_EOF)
             return 0
-        b1 := data[pos]
+        b1 := self.data[pos]
         if b1 < 128:
             self.pos = pos + 1
             return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
@@ -605,7 +604,7 @@ impl Reader:
             if pos >= n:
                 self.set_err(ERR_EOF)
                 return 0
-            b := data[pos]
+            b := self.data[pos]
             pos += 1
             chunk := bit_and(b, 127)
             if shift == 63 and chunk > 1:
@@ -623,12 +622,11 @@ impl Reader:
     pub fn next_tag_raw() -> Int:
         if self.err_code != 0:
             return -1
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         pos := self.pos
         if pos >= n:
             return -1
-        b := data[pos]
+        b := self.data[pos]
         if b < 128:
             self.pos = pos + 1
             return b
@@ -655,25 +653,23 @@ impl Reader:
 
     # sticky-error little-endian fixed32 reader.
     pub fn next_fixed32() -> Int:
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         pos := self.pos
         if 4 > n - pos:
             self.set_err(ERR_EOF)
             return 0
-        v := bytes.read_word(data, pos, 4)
+        v := bytes.read_word(self.data, pos, 4)
         self.pos = pos + 4
         return v
 
     # sticky-error little-endian fixed64 reader.
     pub fn next_fixed64() -> Int:
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         pos := self.pos
         if 8 > n - pos:
             self.set_err(ERR_EOF)
             return 0
-        v := bytes.read_word(data, pos, 8)
+        v := bytes.read_word(self.data, pos, 8)
         self.pos = pos + 8
         return v
 
@@ -693,8 +689,7 @@ impl Reader:
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return ""
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         pos := self.pos
         if length > n - pos:
             self.set_err(ERR_EOF)
@@ -703,7 +698,7 @@ impl Reader:
         self.pos = end
         if length == 0:
             return ""
-        return bytes.substring_utf8(data, pos, end) catch:
+        return bytes.substring_utf8(self.data, pos, end) catch:
             self.set_err(ERR_UTF8)
             return ""
 
@@ -715,13 +710,12 @@ impl Reader:
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return bytes.empty()
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         pos := self.pos
         if length > n - pos:
             self.set_err(ERR_EOF)
             return bytes.empty()
-        out := data.slice(pos, pos + length)
+        out := self.data.slice(pos, pos + length)
         self.pos = pos + length
         return out
 
@@ -733,8 +727,7 @@ impl Reader:
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return []
-        data := self.data
-        n := if self.limit >= 0: self.limit else: data.len()
+        n := if self.limit >= 0: self.limit else: self.data.len()
         mut pos := self.pos
         if length > n - pos:
             self.set_err(ERR_EOF)
@@ -742,7 +735,7 @@ impl Reader:
         end := pos + length
         mut out: List[Int] := []
         while pos < end:
-            b0 := data[pos]
+            b0 := self.data[pos]
             if b0 < 128:
                 out.push(b0)
                 pos += 1
@@ -751,7 +744,7 @@ impl Reader:
                 if pos >= end:
                     self.set_err(ERR_EOF)
                     return []
-                b1 := data[pos]
+                b1 := self.data[pos]
                 if b1 < 128:
                     out.push(bit_or(bit_and(b0, 127), bit_shl(b1, 7)))
                     pos += 1
@@ -764,7 +757,7 @@ impl Reader:
                         if pos >= end:
                             self.set_err(ERR_EOF)
                             return []
-                        b := data[pos]
+                        b := self.data[pos]
                         pos += 1
                         chunk := bit_and(b, 127)
                         if shift == 63 and chunk > 1:

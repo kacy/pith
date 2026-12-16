@@ -340,7 +340,10 @@ fn find_diamond_join(
     let mut reach_a = Vec::new();
     let mut stack = vec![(a, 0u8)];
     while let Some((blk, depth)) = stack.pop() {
-        if blk == header || !loops.is_in_loop(blk, lp) || reach_a.contains(&blk) {
+        if blk == header {
+            return None;
+        }
+        if !loops.is_in_loop(blk, lp) || reach_a.contains(&blk) {
             continue;
         }
         reach_a.push(blk);
@@ -358,7 +361,10 @@ fn find_diamond_join(
     let mut stack_b = vec![(b, 0u8)];
     let mut visited_b = Vec::new();
     while let Some((blk, depth)) = stack_b.pop() {
-        if blk == header || !loops.is_in_loop(blk, lp) || visited_b.contains(&blk) {
+        if blk == header {
+            return None;
+        }
+        if !loops.is_in_loop(blk, lp) || visited_b.contains(&blk) {
             continue;
         }
         visited_b.push(blk);
@@ -489,11 +495,16 @@ fn try_version_loop(
         return false;
     }
 
-    // Verify every back-edge to `header` inside `lp` steps `iv` by exactly +1.
+    // Verify every back-edge to `header` inside `lp` is dominated by `body_blk`
+    // (so `iv` cannot step past `bound` or wrap via a pre-exit back-edge) and
+    // steps `iv` by exactly +1.
     let mut saw_back_edge = false;
     for pred in cfg.pred_iter(header) {
         if !loops.is_in_loop(pred.block, lp) {
             continue;
+        }
+        if !domtree.dominates(body_blk, pred.block, &func.layout) {
+            return false;
         }
         saw_back_edge = true;
         let dests = func.dfg.insts[pred.inst]
@@ -518,12 +529,14 @@ fn try_version_loop(
         return false;
     }
 
-    // Scan loop blocks (excluding header) for affine unsigned bounds checks.
+    // Scan loop body blocks (strictly dominated by `body_blk`, so `iv` has
+    // already passed the exit condition `iv < bound` / `iv <= bound`) for
+    // affine unsigned bounds checks.
     let mut checks: HashMap<Block, ElimCheck> = HashMap::new();
     let mut guard_keys: Vec<(i64, Value)> = Vec::new();
     let mut guard_seen: HashSet<(i64, Value)> = HashSet::new();
     for &b in blocks {
-        if b == header {
+        if !domtree.dominates(body_blk, b, &func.layout) {
             continue;
         }
         let Some(term) = func.layout.last_inst(b) else {
@@ -1444,5 +1457,75 @@ mod tests {
         assert!(eliminate_counted_loop_bounds_checks(&mut func, &calls));
         verify(&func);
         assert_eq!(func.dfg.block_params(exit).len(), 1);
+    }
+
+    #[test]
+    fn does_not_eliminate_bounds_check_before_loop_exit_cond() {
+        // Bounds check evaluated in a diamond between `header` and `cond_blk`
+        // executes when `j == bound` (before the loop exit check), so it must
+        // never be eliminated by `loop_bce`.
+        let mut func = Function::new();
+        for _ in 0..4 {
+            func.signature.params.push(AbiParam::new(types::I64));
+        }
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        let mut ctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+        let entry = b.create_block();
+        let header = b.create_block();
+        let pre_ok = b.create_block();
+        let pre_oob = b.create_block();
+        let cond_blk = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(header, types::I64); // j
+        b.append_block_param(header, types::I64); // acc
+        b.append_block_param(cond_blk, types::I64); // loaded
+
+        b.switch_to_block(entry);
+        let start = b.block_params(entry)[0];
+        let bound = b.block_params(entry)[1];
+        let lim = b.block_params(entry)[2];
+        let ptr = b.block_params(entry)[3];
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins()
+            .jump(header, &[BlockArg::Value(start), BlockArg::Value(zero)]);
+
+        b.switch_to_block(header);
+        let j = b.block_params(header)[0];
+        let acc = b.block_params(header)[1];
+        let ib = b.ins().icmp(IntCC::UnsignedLessThan, j, lim);
+        b.ins().brif(ib, pre_ok, &[], pre_oob, &[]);
+
+        b.switch_to_block(pre_ok);
+        let addr = b.ins().iadd(ptr, j);
+        let v = b.ins().load(types::I64, MemFlags::new(), addr, 0);
+        b.ins().jump(cond_blk, &[BlockArg::Value(v)]);
+
+        b.switch_to_block(pre_oob);
+        let z = b.ins().iconst(types::I64, 0);
+        b.ins().jump(cond_blk, &[BlockArg::Value(z)]);
+
+        b.switch_to_block(cond_blk);
+        let loaded = b.block_params(cond_blk)[0];
+        let cond = b.ins().icmp(IntCC::SignedLessThan, j, bound);
+        b.ins().brif(cond, body, &[], exit, &[]);
+
+        b.switch_to_block(body);
+        let next_acc = b.ins().iadd(acc, loaded);
+        let j_next = b.ins().iadd_imm(j, 1);
+        b.ins()
+            .jump(header, &[BlockArg::Value(j_next), BlockArg::Value(next_acc)]);
+
+        b.switch_to_block(exit);
+        b.ins().return_(&[acc]);
+        b.seal_all_blocks();
+        b.finalize();
+
+        let calls = empty_calls();
+        assert!(!eliminate_counted_loop_bounds_checks(&mut func, &calls));
+        verify(&func);
     }
 }

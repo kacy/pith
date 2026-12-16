@@ -49,11 +49,23 @@ fn csv_trim_end(data: Bytes, start: Int, end: Int) -> Int:
     return pos
 
 fn csv_field_from_bytes(data: Bytes, start: Int, end: Int) -> String:
+    if start < end and data[start] > CSV_SPACE and data[end - 1] > CSV_SPACE:
+        return bytes.substring_utf8(data, start, end) catch ""
     trimmed_start := csv_trim_start(data, start, end)
     trimmed_end := csv_trim_end(data, trimmed_start, end)
     # decode the range directly instead of slice().to_string_utf8(), which
     # allocates a throwaway byte-slice handle per field.
     return bytes.substring_utf8(data, trimmed_start, trimmed_end) catch ""
+
+fn csv_extract_field(data: Bytes, start: Int, end: Int, quote_count: Int) -> String:
+    if quote_count == 0:
+        return csv_field_from_bytes(data, start, end)
+    if quote_count == 2:
+        trimmed_start := if start < end and data[start] > CSV_SPACE: start else: csv_trim_start(data, start, end)
+        trimmed_end := if trimmed_start < end and data[end - 1] > CSV_SPACE: end else: csv_trim_end(data, trimmed_start, end)
+        if trimmed_end - trimmed_start >= 2 and data[trimmed_start] == CSV_QUOTE and data[trimmed_end - 1] == CSV_QUOTE:
+            return bytes.substring_utf8(data, trimmed_start + 1, trimmed_end - 1) catch ""
+    return csv_field_from_quoted_bytes(data, start, end)
 
 fn csv_line_has_content(data: Bytes, start: Int, end: Int) -> Bool:
     return csv_trim_start(data, start, end) < csv_trim_end(data, start, end)
@@ -200,25 +212,26 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
     mut i := start
     while i < end:
         c := data[i]
-        if in_quotes:
-            if c == CSV_QUOTE:
-                if i + 1 < end and data[i + 1] == CSV_QUOTE:
-                    i += 1
-                else:
-                    in_quotes = false
-        else:
-            if c == CSV_QUOTE:
-                in_quotes = true
-                quoted = true
-            elif c == CSV_COMMA:
-                starts.push(field_start)
-                ends.push(i)
-                if quoted:
-                    quoted_fields.push(1)
-                else:
-                    quoted_fields.push(0)
-                field_start = i + 1
-                quoted = false
+        if c <= CSV_COMMA:
+            if in_quotes:
+                if c == CSV_QUOTE:
+                    if i + 1 < end and data[i + 1] == CSV_QUOTE:
+                        i += 1
+                    else:
+                        in_quotes = false
+            else:
+                if c == CSV_QUOTE:
+                    in_quotes = true
+                    quoted = true
+                elif c == CSV_COMMA:
+                    starts.push(field_start)
+                    ends.push(i)
+                    if quoted:
+                        quoted_fields.push(1)
+                    else:
+                        quoted_fields.push(0)
+                    field_start = i + 1
+                    quoted = false
         i += 1
     starts.push(field_start)
     ends.push(end)
@@ -332,10 +345,55 @@ pub fn rows_file(path: String) -> List[Row]!:
     return rows_bytes(read_file_bytes(path)!)
 
 # parse csv bytes into a list of rows, each row a list of fields.
+# single-pass byte scanner: avoids allocating intermediate Row views and
+# skips re-scanning fields that have no embedded quotes.
 pub fn parse_bytes(data: Bytes) -> List[List[String]]:
     mut rows: List[List[String]] := []
-    for row in rows_bytes(data):
-        rows.push(row.to_list())
+    n := data.len()
+    mut row: List[String] := []
+    mut line_start := 0
+    mut field_start := 0
+    mut quote_count := 0
+    mut in_quotes := false
+    mut i := 0
+    while i < n:
+        c := data[i]
+        if c <= CSV_COMMA:
+            if in_quotes:
+                if c == CSV_QUOTE:
+                    quote_count += 1
+                    if i + 1 < n and data[i + 1] == CSV_QUOTE:
+                        quote_count += 1
+                        i += 1
+                    else:
+                        in_quotes = false
+            else:
+                if c == CSV_COMMA:
+                    row.push(csv_extract_field(data, field_start, i, quote_count))
+                    field_start = i + 1
+                    quote_count = 0
+                elif c == CSV_QUOTE:
+                    in_quotes = true
+                    quote_count += 1
+                elif c == CSV_LF:
+                    mut line_end := i
+                    if line_end > line_start and data[line_end - 1] == CSV_CR:
+                        line_end -= 1
+                    if row.len() > 0 or quote_count > 0 or csv_line_has_content(data, line_start, line_end):
+                        row.push(csv_extract_field(data, field_start, line_end, quote_count))
+                        rows.push(row)
+                        row = []
+                    line_start = i + 1
+                    field_start = i + 1
+                    quote_count = 0
+        i += 1
+    if line_start < n:
+        mut tail_end := n
+        if tail_end > line_start and data[tail_end - 1] == CSV_CR:
+            tail_end -= 1
+        if row.len() > 0 or quote_count > 0 or csv_line_has_content(data, line_start, tail_end):
+            row.push(csv_extract_field(data, field_start, tail_end, quote_count))
+            rows.push(row)
     return rows
 
 # parse a csv file from disk.

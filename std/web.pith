@@ -370,6 +370,9 @@ struct Route:
     segments: List[String]
     handler: fn(Request) -> http.HttpResponse
     has_params: Bool
+    is_wildcard: Bool
+    param_names: List[String]
+    param_positions: List[Int]
 
 fn segments_have_params(segs: List[String]) -> Bool:
     for seg in segs:
@@ -379,7 +382,17 @@ fn segments_have_params(segs: List[String]) -> Bool:
 
 fn make_route(method: String, pattern: String, handler: fn(Request) -> http.HttpResponse) -> Route:
     segs := http.path_segments(pattern)
-    return Route(method, pattern, segs, handler, segments_have_params(segs))
+    has_p := segments_have_params(segs)
+    is_wc := segs.len() > 0 and segs[segs.len() - 1].starts_with("*")
+    mut pnames: List[String] := []
+    mut ppos: List[Int] := []
+    if has_p:
+        for i in 0..segs.len():
+            seg := segs[i]
+            if seg.starts_with(":") or seg.starts_with("*"):
+                pnames.push(seg.substring(1, seg.len()))
+                ppos.push(i)
+    return Route(method, pattern, segs, handler, has_p, is_wc, pnames, ppos)
 
 # a middleware bound to a path prefix by group(): it only wraps requests
 # whose path lives under that prefix. the fn-type is written out longhand
@@ -391,10 +404,66 @@ struct Scoped:
 
 # the routes and the middleware an App answers with. a router is built by the
 # App builder and never changed after, so every connection reads it.
+#
+# static_index maps "METHOD\tCANONICAL_PATH" -> route index for static routes
+# that are not shadowed by an earlier dynamic route and contain no percent
+# escapes, giving O(1) dispatch without splitting the request path.
+# static_scoped precomputes which scoped middlewares apply to each indexed
+# static route. dynamic_by_method lists non-indexed routes per method in
+# registration order so parameterized requests skip static routes.
 struct Router:
     frozen routes: List[Route]
     frozen middleware: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse]
     frozen scoped: List[Scoped]
+    frozen static_index: Map[String, Int]
+    frozen static_scoped: Map[Int, List[Int]]
+    frozen dynamic_by_method: Map[String, List[Int]]
+    has_head_dynamic: Bool
+
+fn canonical_static_path(segs: List[String]) -> String:
+    if segs.len() == 0:
+        return "/"
+    return "/" + segs.join("/")
+
+fn scoped_indices_for(parts: List[String], scoped: List[Scoped]) -> List[Int]:
+    mut out: List[Int] := []
+    for i in 0..scoped.len():
+        if path_in_scope(parts, scoped[i].segments):
+            out.push(i)
+    return out
+
+fn build_router(routes: List[Route], middleware: List[fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse], scoped: List[Scoped]) -> Router:
+    mut static_index: Map[String, Int] := {}
+    mut static_scoped: Map[Int, List[Int]] := {}
+    mut dynamic_by_method: Map[String, List[Int]] := {}
+    mut has_head_dynamic := false
+    for i in 0..routes.len():
+        route := routes[i]
+        mut can_static := not route.has_params and not parts_have_escape(route.segments)
+        if can_static:
+            key := route.method + "\t" + canonical_static_path(route.segments)
+            if static_index.get(key) != none:
+                can_static = false
+            else:
+                if let earlier_dyn = dynamic_by_method.get(route.method):
+                    for j in earlier_dyn:
+                        if http.segments_match(route.segments, routes[j].segments):
+                            can_static = false
+                            break
+            if can_static:
+                static_index.insert(key, i)
+                static_scoped.insert(i, scoped_indices_for(route.segments, scoped))
+        if not can_static:
+            if route.method == "HEAD":
+                has_head_dynamic = true
+            if let existing = dynamic_by_method.get(route.method):
+                mut updated: List[Int] := []
+                updated.extend(existing)
+                updated.push(i)
+                dynamic_by_method.insert(route.method, updated)
+            else:
+                dynamic_by_method.insert(route.method, [i])
+    return Router(routes, middleware, scoped, static_index, static_scoped, dynamic_by_method, has_head_dynamic)
 
 # a web application: an ordered list of routes plus the middleware that wraps
 # them. build one with new(), add routes with get/post/put/delete and middleware
@@ -426,7 +495,7 @@ pub fn new() -> App:
 # opinionated, observable default.
 pub fn bare() -> App:
     healthz := fn(req: Request) => http.text(200, "ok")
-    return App(config: server_config(), router: Router([make_route("GET", "/healthz", healthz)], [], []))
+    return App(config: server_config(), router: build_router([make_route("GET", "/healthz", healthz)], [], []))
 
 # return a copy of `routes` with `route` appended. building a new list keeps the
 # App builder pure: adding a route never mutates an App someone else is holding.
@@ -687,11 +756,50 @@ fn params_for(route: Route, parts: List[String]) -> Map[String, String]:
     mut params: Map[String, String] := {}
     if not route.has_params:
         return params
-    for segment in route.segments:
-        if segment.starts_with(":") or segment.starts_with("*"):
-            name := segment.substring(1, segment.len())
+    n := route.param_names.len()
+    for k in 0..n:
+        name := route.param_names[k]
+        pos := route.param_positions[k]
+        seg := route.segments[pos]
+        if seg.starts_with(":") and pos < parts.len():
+            raw := parts[pos]
+            val := if raw.index_of("%") >= 0: url_mod.decode_path(raw) else: raw
+            params.insert(name, val)
+        else:
             params.insert(name, http.segment_param(parts, route.segments, name))
     return params
+
+fn params_for_clean(route: Route, parts: List[String]) -> Map[String, String]:
+    mut params: Map[String, String] := {}
+    if not route.has_params:
+        return params
+    n := route.param_names.len()
+    for k in 0..n:
+        name := route.param_names[k]
+        pos := route.param_positions[k]
+        if route.is_wildcard and pos == route.segments.len() - 1:
+            params.insert(name, http.segment_param(parts, route.segments, name))
+        elif pos < parts.len():
+            params.insert(name, parts[pos])
+    return params
+
+fn segments_match_clean(parts: List[String], route: Route) -> Bool:
+    segs := route.segments
+    mut fixed := segs.len()
+    if route.is_wildcard:
+        fixed -= 1
+        if parts.len() < fixed:
+            return false
+    elif parts.len() != fixed:
+        return false
+    mut i := 0
+    while i < fixed:
+        pat := segs[i]
+        if pat.len() == 0 or ord(pat[0]) != 58:
+            if parts[i] != pat:
+                return false
+        i += 1
+    return true
 
 fn raw_path_in_scope(parts: List[String], prefix_parts: List[String]) -> Bool:
     if parts.len() < prefix_parts.len():
@@ -823,6 +931,61 @@ fn options_handler(options: Options) -> fn(Request) -> http.HttpResponse:
 fn asterisk_options_handler(options: Options) -> fn(Request) -> http.HttpResponse:
     return fn(req: Request) => http.response(200).header("Allow", options.allow)
 
+# run a pre-indexed static route using its precomputed scoped middleware list.
+fn run_static_route(router: Router, route_idx: Int, req: http.HttpRequestBytes) -> http.HttpResponse:
+    route := router.routes[route_idx]
+    empty_params: Map[String, String] := {}
+    empty_values: Map[String, String] := {}
+    web_req := Request(req, empty_params, route.pattern, empty_values)
+    mut scoped_ids: List[Int] := []
+    if let found_scoped = router.static_scoped.get(route_idx):
+        scoped_ids = found_scoped
+    mw_len := router.middleware.len()
+    sc_len := scoped_ids.len()
+    if mw_len == 0:
+        if sc_len == 0:
+            return route.handler(web_req)
+        if sc_len == 1:
+            mw0 := router.scoped[scoped_ids[0]].mw
+            return mw0(route.handler, web_req)
+    if mw_len == 1:
+        mw0 := router.middleware[0]
+        if sc_len == 0:
+            return mw0(route.handler, web_req)
+        if sc_len == 1:
+            mw1 := router.scoped[scoped_ids[0]].mw
+            h := route.handler
+            return mw0(fn(r: Request) => mw1(h, r), web_req)
+    mut chain := router.middleware
+    for idx in scoped_ids:
+        chain = with_mw(chain, router.scoped[idx].mw)
+    return invoke_middleware(chain, route.handler, web_req)
+
+# run `route`'s handler inside the middleware onion for an escape-free path.
+fn run_route_clean(router: Router, route: Route, req: http.HttpRequestBytes, parts: List[String]) -> http.HttpResponse:
+    empty_values: Map[String, String] := {}
+    web_req := Request(req, params_for_clean(route, parts), route.pattern, empty_values)
+    if router.middleware.len() == 1:
+        mut matched_idx := -1
+        mut matched_count := 0
+        for i in 0..router.scoped.len():
+            if exact_parts_in_scope(parts, router.scoped[i].segments):
+                matched_idx = i
+                matched_count += 1
+        if matched_count == 0:
+            mw0 := router.middleware[0]
+            return mw0(route.handler, web_req)
+        if matched_count == 1:
+            mw0 := router.middleware[0]
+            mw1 := router.scoped[matched_idx].mw
+            h := route.handler
+            return mw0(fn(r: Request) => mw1(h, r), web_req)
+    mut chain := router.middleware
+    for scope in router.scoped:
+        if exact_parts_in_scope(parts, scope.segments):
+            chain = with_mw(chain, scope.mw)
+    return invoke_middleware(chain, route.handler, web_req)
+
 # run `route`'s handler inside the middleware onion for the path.
 fn run_route(router: Router, route: Route, req: http.HttpRequestBytes, parts: List[String]) -> http.HttpResponse:
     empty_values: Map[String, String] := {}
@@ -893,6 +1056,35 @@ fn dispatch(router: Router, req: http.HttpRequestBytes) -> http.HttpResponse:
         return handler(Request(req, empty_values, "*", empty_values))
     if not http.path_is_clean(path):
         return clean_path_redirect(req, path)
+    if path.index_of("%") < 0:
+        lookup_path := if path.len() > 1 and ord(path[path.len() - 1]) == 47: path.substring(0, path.len() - 1) else: path
+        if let static_idx = router.static_index.get(method + "\t" + lookup_path):
+            return run_static_route(router, static_idx, req)
+        if method == "HEAD" and not router.has_head_dynamic:
+            if let get_static_idx = router.static_index.get("GET\t" + lookup_path):
+                return run_static_route(router, get_static_idx, req)
+        parts := http.path_segments(path)
+        if let dyn_list = router.dynamic_by_method.get(method):
+            for idx in dyn_list:
+                route := router.routes[idx]
+                if segments_match_clean(parts, route):
+                    return run_route_clean(router, route, req, parts)
+        if method == "HEAD":
+            if router.has_head_dynamic:
+                if let get_static_idx = router.static_index.get("GET\t" + lookup_path):
+                    return run_static_route(router, get_static_idx, req)
+            if let get_dyn = router.dynamic_by_method.get("GET"):
+                for idx in get_dyn:
+                    route := router.routes[idx]
+                    if segments_match_clean(parts, route):
+                        return run_route_clean(router, route, req, parts)
+        allow := allowed_methods(router, parts, false)
+        if allow.len() == 0:
+            return http.not_found_response()
+        if method == "OPTIONS":
+            options := make_route(method, route_for_path(router, parts).pattern, options_handler(Options(allow)))
+            return run_route(router, options, req, parts)
+        return http.method_not_allowed_response().header("Allow", allow)
     parts := http.path_segments(path)
     is_head := method == "HEAD"
     mut get_index := -1
@@ -1025,7 +1217,7 @@ impl App:
     # segment is percent-decoded.
     fn handle(method: String, pattern: String, handler: fn(Request) -> http.HttpResponse) -> App:
         r := self.current_router()
-        return App(config: self.config, router: Router(with_route(r.routes, make_route(method, pattern, handler)), r.middleware, r.scoped))
+        return App(config: self.config, router: build_router(with_route(r.routes, make_route(method, pattern, handler)), r.middleware, r.scoped))
 
     # register a GET route. it answers HEAD too, unless a HEAD route for the
     # same path comes first. returns a new App, so calls chain:
@@ -1085,7 +1277,7 @@ impl App:
     # here logging wraps auth wraps home.
     fn use_mw(mw: fn(fn(Request) -> http.HttpResponse, Request) -> http.HttpResponse) -> App:
         r := self.current_router()
-        return App(config: self.config, router: Router(r.routes, with_mw(r.middleware, mw), r.scoped))
+        return App(config: self.config, router: build_router(r.routes, with_mw(r.middleware, mw), r.scoped))
 
     # bind a middleware to a path prefix: it wraps only the routes that live
     # under that prefix, and runs after (inside) the app-wide middleware. the
@@ -1103,7 +1295,7 @@ impl App:
         mut out: List[Scoped] := []
         out.extend(r.scoped)
         out.push(Scoped(prefix, http.path_segments(prefix), mw))
-        return App(config: self.config, router: Router(r.routes, r.middleware, out))
+        return App(config: self.config, router: build_router(r.routes, r.middleware, out))
 
     # use `config` for the connections listen() and listen_tls() serve over
     # http/1.1: their timeouts, request-size limits and keep-alive policy. the

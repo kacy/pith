@@ -209,34 +209,44 @@ impl Drop for Conn:
     fn drop():
         self.abandon()
 
+fn check_no_nul(text: String) -> Bool!:
+    n := text.len()
+    mut i := 0
+    while i < n:
+        if ord(text[i]) == 0:
+            fail "postgres: string contains embedded null byte"
+        i += 1
+    return true
+
+fn write_cstring(out: ByteBuffer, text: String) -> Bool!:
+    check_no_nul(text)!
+    out.write_string_utf8(text)!
+    out.write_byte(0)!
+    return true
+
 # a string followed by a null terminator, the wire's cstring form. refuses
 # embedded NUL bytes so an untrusted username/database/statement cannot inject
 # extra startup parameters or truncate wire fields.
 fn cstring(text: String) -> Bytes!:
-    raw := bytes.from_string_utf8(text)
-    for i in 0..raw.len():
-        if raw[i] == 0:
-            fail "postgres: string contains embedded null byte"
-    out := bytes.buffer_with_capacity(raw.len() + 1)
+    out := bytes.buffer_with_capacity(text.len() + 1)
     errdefer out.free()
-    out.write(raw)!
-    out.write_byte(0)!
+    write_cstring(out, text)!
     return out.take_bytes()
 
 # pull the human-readable message out of an ErrorResponse payload: a series of
 # type-tagged cstrings, where 'M' holds the message.
 fn error_text(payload: Bytes) -> String:
+    plen := bytes.len(payload)
     mut i := 0
-    while i < bytes.len(payload):
+    while i < plen:
         field := bytes.get(payload, i)
         if field == 0:
             return "unknown error"
         start := i + 1
-        mut j := start
-        while j < bytes.len(payload) and bytes.get(payload, j) != 0:
-            j += 1
+        nul := bytes.index_of_byte_from(payload, 0, start)
+        j := if nul >= 0: nul else: plen
         if field == 77:
-            return bytes.to_string_utf8(bytes.slice(payload, start, j)) catch "error"
+            return bytes.substring_utf8(payload, start, j) catch "error"
         i = j + 1
     return "unknown error"
 
@@ -523,12 +533,12 @@ fn read_response(conn: Conn) -> QueryResult!:
             mut off := 2
             for f in 0..count:
                 start := off
-                while off < plen and bytes.get(msg.payload, off) != 0:
-                    off += 1
-                if off >= plen or off + 19 > plen:
+                nul := bytes.index_of_byte_from(msg.payload, 0, off)
+                if nul < 0 or nul + 19 > plen:
                     conn.abandon()
                     fail "postgres: truncated RowDescription field"
-                name_res := bytes.to_string_utf8(bytes.slice(msg.payload, start, off))
+                off = nul
+                name_res := bytes.substring_utf8(msg.payload, start, off)
                 if name_res.is_err:
                     if err_msg == "":
                         err_msg = name_res.err
@@ -566,7 +576,7 @@ fn read_response(conn: Conn) -> QueryResult!:
                         conn.abandon()
                         fail "postgres: DataRow field length {vlen} overruns the message"
                     if row_ok:
-                        raw_res := bytes.to_string_utf8(bytes.slice(msg.payload, off, off + vlen))
+                        raw_res := bytes.substring_utf8(msg.payload, off, off + vlen)
                         if raw_res.is_err:
                             # record the decode error and keep draining until
                             # ReadyForQuery ('Z') so the connection stays in sync.
@@ -596,17 +606,60 @@ fn read_response(conn: Conn) -> QueryResult!:
             # ParseComplete (49), BindComplete (50), notices, etc. — ignore.
             continue
 
+fn append_parse_frame(wire: ByteBuffer, name: String, text: String) -> Bool!:
+    check_no_nul(name)!
+    check_no_nul(text)!
+    # Parse ('P'=80): len = 4 + (name + NUL) + (text + NUL) + 2 (0 param types)
+    wire.write_word(80, 1)
+    buf_write_be32(wire, 4 + name.len() + 1 + text.len() + 1 + 2)
+    wire.write_string_utf8(name)!
+    wire.write_byte(0)!
+    wire.write_string_utf8(text)!
+    wire.write_word(0, 3)
+    return true
+
+fn append_bind_execute_sync(wire: ByteBuffer, stmt_name: String, params: List[String]) -> Bool!:
+    check_no_nul(stmt_name)!
+    mut param_bytes := 0
+    for param in params:
+        param_bytes += 4 + param.len()
+    # Bind ('B'=66): len = 4 + portal(1) + stmt(len+1) + fmt_count(2) + param_count(2) + params + res_fmt_count(2)
+    bind_len := 4 + 1 + stmt_name.len() + 1 + 2 + 2 + param_bytes + 2
+    wire.write_word(66, 1)
+    buf_write_be32(wire, bind_len)
+    wire.write_word(0, 1)
+    if stmt_name.len() > 0:
+        wire.write_string_utf8(stmt_name)!
+    wire.write_word(0, 3)
+    buf_write_be16(wire, params.len())
+    for param in params:
+        buf_write_be32(wire, param.len())
+        if param.len() > 0:
+            wire.write_string_utf8(param)!
+    wire.write_word(0, 2)
+    # Describe portal "": ['D', len=6 (BE), 'P', 0]
+    wire.write_word(68, 1)
+    buf_write_be32(wire, 6)
+    wire.write_word(80, 1)
+    wire.write_word(0, 1)
+    # Execute portal "" (max rows 0): ['E', len=9 (BE), 0, 0, 0, 0, 0]
+    wire.write_word(69, 1)
+    buf_write_be32(wire, 9)
+    wire.write_word(0, 5)
+    # Sync: ['S', len=4 (BE)]
+    wire.write_word(83, 1)
+    buf_write_be32(wire, 4)
+    return true
+
 impl Conn:
     # Parse a statement under `name` (empty for the unnamed statement). the query
     # text carries `$1`, `$2`, ... placeholders; no parameter types are declared,
     # so the server infers them.
     fn send_parse(name: String, text: String) -> Bool!:
-        parse := bytes.buffer()
-        errdefer parse.free()
-        parse.write(cstring(name)!)!
-        parse.write(cstring(text)!)!
-        parse.write(be16(0))!
-        self.send(80, parse.take_bytes())!
+        wire := bytes.buffer_with_capacity(name.len() + text.len() + 16)
+        errdefer wire.free()
+        append_parse_frame(wire, name, text)!
+        self.send_raw(wire.take_bytes())!
         return true
 
     # Bind `params` (in text form) to the statement `stmt_name` through the
@@ -615,51 +668,25 @@ impl Conn:
     fn send_bind_execute(stmt_name: String, params: List[String]) -> Bool!:
         if params.len() > 65535:
             fail "postgres: too many query parameters (maximum is 65535)"
-        bind := bytes.buffer()
-        errdefer bind.free()
-        bind.write_word(0, 1)
-        stmt_c := cstring(stmt_name)!
-        bind.write_range(stmt_c, 0, bytes.len(stmt_c))
-        bind.write_word(0, 2)
-        buf_write_be16(bind, params.len())
-        for param in params:
-            value := bytes.from_string_utf8(param)
-            buf_write_be32(bind, bytes.len(value))
-            bind.write_range(value, 0, bytes.len(value))
-        bind.write_word(0, 2)
-        bind_payload := bind.take_bytes()
-
-        # Coalesce Bind ('B'=66), Describe ('D'=68, 'P'=80 + ""), Execute ('E'=69, "" + 0),
-        # and Sync ('S'=83) into one socket write / TLS record.
-        wire := bytes.buffer()
+        wire := bytes.buffer_with_capacity(64 + stmt_name.len() + params.len() * 16)
         errdefer wire.free()
-        wire.write_word(66, 1)
-        buf_write_be32(wire, bytes.len(bind_payload) + 4)
-        wire.write_range(bind_payload, 0, bytes.len(bind_payload))
-        # Describe portal "": ['D', len=6 (BE), 'P', 0]
-        wire.write_word(68, 1)
-        buf_write_be32(wire, 6)
-        wire.write_word(80, 1)
-        wire.write_word(0, 1)
-        # Execute portal "" (max rows 0): ['E', len=9 (BE), 0, 0, 0, 0, 0]
-        wire.write_word(69, 1)
-        buf_write_be32(wire, 9)
-        wire.write_word(0, 5)
-        # Sync: ['S', len=4 (BE)]
-        wire.write_word(83, 1)
-        buf_write_be32(wire, 4)
+        append_bind_execute_sync(wire, stmt_name, params)!
         self.send_raw(wire.take_bytes())!
         return true
 
     # Parse/Bind/Describe/Execute/Sync for one parameterized statement using the
-    # unnamed statement and portal, so nothing is left prepared on the server.
+    # unnamed statement and portal, coalesced into one socket write / TLS record
+    # so nothing is left prepared on the server.
     fn send_extended(text: String, params: List[String]) -> Bool!:
-        # validate parameter count before sending Parse so an oversized
-        # parameter list never leaves an unsynced Parse message on the wire.
+        # validate parameter count and query NUL bytes before writing anything
+        # so an invalid call never leaves an unsynced message on the wire.
         if params.len() > 65535:
             fail "postgres: too many query parameters (maximum is 65535)"
-        self.send_parse("", text)!
-        self.send_bind_execute("", params)!
+        wire := bytes.buffer_with_capacity(80 + text.len() + params.len() * 16)
+        errdefer wire.free()
+        append_parse_frame(wire, "", text)!
+        append_bind_execute_sync(wire, "", params)!
+        self.send_raw(wire.take_bytes())!
         return true
 
 # run a query through the simple query protocol and collect its rows.

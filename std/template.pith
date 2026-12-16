@@ -101,6 +101,8 @@
 # `code_block`, whose html is trusted as `<%raw %>` is, so the audit looks
 # for `code_highlighter(` too.
 
+import std.bytes as bytes
+from std.bytes import ByteBuffer
 import std.fs as fs
 import std.html as html
 import std.json as json
@@ -157,6 +159,7 @@ struct Node:
     kind: NodeKind
     text: String = ""
     path: String = ""
+    path_parts: List[String] = []
     name: String = ""
     negate: Bool = false
     alt: Int = -1
@@ -289,11 +292,18 @@ fn is_path(path: String) -> Bool:
             segment_length += 1
     return segment_length > 0
 
+fn split_path(path: String) -> List[String]:
+    if path == "":
+        return []
+    if path.index_of(".") < 0:
+        return [path]
+    return path.split(".")
+
 fn node_text(text: String, offset: Int) -> Node:
     return Node(kind: NodeKind.Text, text: text, offset: offset)
 
 fn node_output(kind: NodeKind, path: String, offset: Int) -> Node:
-    return Node(kind: kind, path: path, offset: offset)
+    return Node(kind: kind, path: path, path_parts: split_path(path), offset: offset)
 
 fn fail_at(message: String, offset: Int) -> Node!TemplateError:
     fail TemplateError(message, offset)
@@ -332,7 +342,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             negate = true
         if not is_path(condition):
             return fail_at("expected a name or dotted path after 'if', got '{condition}'", offset)!
-        return Node(kind: NodeKind.If, path: condition, negate: negate, offset: offset)
+        return Node(kind: NodeKind.If, path: condition, path_parts: split_path(condition), negate: negate, offset: offset)
     if let rest = trimmed.strip_prefix("for "):
         parts := rest.split(" in ")
         if parts.len() != 2:
@@ -343,7 +353,7 @@ fn parse_tag(body: String, offset: Int) -> Node!TemplateError:
             return fail_at("'{name}' is not a usable loop variable name", offset)!
         if not is_path(source):
             return fail_at("expected a name or dotted path to loop over, got '{source}'", offset)!
-        return Node(kind: NodeKind.For, path: source, name: name, offset: offset)
+        return Node(kind: NodeKind.For, path: source, path_parts: split_path(source), name: name, offset: offset)
     return fail_at("unknown tag '{trimmed}'", offset)!
 
 # ---------------------------------------------------------------
@@ -866,7 +876,7 @@ pub fn compile(source: String) -> Template!TemplateError:
                         nodes.push(Node(kind: NodeKind.UnquotedStart, offset: open, mode: EscapeMode.Unquoted))
                         if is_url_attr(state.attr):
                             nodes.push(Node(kind: NodeKind.UrlStart, offset: open, mode: EscapeMode.UnquotedUrl))
-                    nodes.push(Node(kind: NodeKind.Escaped, path: node.path, offset: open, mode: mode))
+                    nodes.push(Node(kind: NodeKind.Escaped, path: node.path, path_parts: node.path_parts, offset: open, mode: mode))
                     state = after_value(state)
                 NodeKind.Raw =>
                     if state.kind == HtmlKind.BeforeValue:
@@ -920,14 +930,14 @@ impl Template:
 fn close_block(nodes: List[Node], opener: Int, closer: Int) -> List[Node]:
     old := nodes[opener]
     mut out := nodes
-    out[opener] = Node(old.kind, old.text, old.path, old.name, old.negate, old.alt, closer, old.offset, old.mode)
+    out[opener] = Node(old.kind, old.text, old.path, old.path_parts, old.name, old.negate, old.alt, closer, old.offset, old.mode)
     return out
 
 # record the matching `else` on the node that opened the block.
 fn set_alt(nodes: List[Node], opener: Int, alt: Int) -> List[Node]:
     old := nodes[opener]
     mut out := nodes
-    out[opener] = Node(old.kind, old.text, old.path, old.name, old.negate, alt, old.close, old.offset, old.mode)
+    out[opener] = Node(old.kind, old.text, old.path, old.path_parts, old.name, old.negate, alt, old.close, old.offset, old.mode)
     return out
 
 # ---------------------------------------------------------------
@@ -976,22 +986,30 @@ pub fn load_in(dir: String, name: String) -> Template!TemplateError:
 # rendering
 # ---------------------------------------------------------------
 
-# resolve a dotted path against the loop variables in scope, innermost first,
-# then against the root context. returns -1 when nothing matches.
-fn resolve(root: Int, names: List[String], values: List[Int], path: String) -> Int:
-    segments := path.split(".")
+# resolve a pre-split dotted path against the loop variables in scope, innermost
+# first, then against the root context. returns -1 when nothing matches.
+fn resolve_parts(root: Int, names: List[String], values: List[Int], segments: List[String]) -> Int:
+    seg_len := segments.len()
+    if seg_len == 0:
+        return -1
+    first := segments[0]
     mut handle := root
     mut start := 0
     mut frame := names.len() - 1
     while frame >= 0:
-        if names[frame] == segments[0]:
+        if names[frame] == first:
             handle = values[frame]
             start = 1
-            frame = -1
-        else:
-            frame -= 1
+            break
+        frame -= 1
+    if seg_len == 1:
+        if start == 1:
+            return handle
+        if handle < 0:
+            return -1
+        return json.object_get(handle, first)
     mut index := start
-    while index < segments.len():
+    while index < seg_len:
         if handle < 0:
             return -1
         handle = json.object_get(handle, segments[index])
@@ -1020,26 +1038,9 @@ fn truthy(handle: Int) -> Bool:
         "object" => true
         _ => false
 
-# a copy of the loop-variable scope with one more binding on top. copying keeps
-# the scope stack immutable across the recursive call, so an early return can
-# never leave a stale binding behind.
-fn extend_names(names: List[String], name: String) -> List[String]:
-    mut out: List[String] := []
-    for index in 0..names.len():
-        out.push(names[index])
-    out.push(name)
-    return out
-
-fn extend_values(values: List[Int], value: Int) -> List[Int]:
-    mut out: List[Int] := []
-    for index in 0..values.len():
-        out.push(values[index])
-    out.push(value)
-    return out
-
 struct RenderOut:
+    buf: ByteBuffer
     mut total: Int = 0
-    mut parts: List[String] = []
     mut url_active: Bool = false
     mut url_unquoted: Bool = false
     mut url_has_escaped: Bool = false
@@ -1075,13 +1076,13 @@ fn flush_url_attr(out: RenderOut):
             piece := out.url_rendered[i]
             if out.unquoted_active and piece.len() > 0:
                 out.unquoted_nonempty = true
-            out.parts.push(piece)
+            _w := out.buf.write_string_utf8(piece)
     elif out.url_unquoted:
         if out.unquoted_active:
             out.unquoted_nonempty = true
-        out.parts.push(escape_unquoted("about:blank"))
+        _w := out.buf.write_string_utf8(escape_unquoted("about:blank"))
     else:
-        out.parts.push("about:blank")
+        _w := out.buf.write_string_utf8("about:blank")
     out.url_active = false
     out.url_unquoted = false
     out.url_has_escaped = false
@@ -1097,17 +1098,18 @@ fn flush_unquoted_attr(out: RenderOut, offset: Int) -> Bool!TemplateError:
         # attributes/event handlers. Emit `""` when an unquoted attribute
         # resolves to empty.
         add_rendered_bytes(out, 2, offset)!
-        out.parts.push("\"\"")
+        _w := out.buf.write_string_utf8("\"\"")
     out.unquoted_active = false
     out.unquoted_nonempty = false
     return true
 
 fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[String], values: List[Int], out: RenderOut) -> Bool!TemplateError:
-    # collect rendered pieces in `out.parts` and join once at the end so nested
-    # `<% if %>` and `<% for %>` blocks stay linear and enforce MAX_OUTPUT_BYTES
-    # on every step. inside a url attribute (NodeKind.UrlStart..NodeKind.UrlEnd),
-    # pieces are buffered in `out.url_rendered`/`out.url_raw` and validated as a
-    # whole against `html.safe_url` when the attribute closes.
+    # stream rendered pieces into `out.buf` directly so nested `<% if %>` and
+    # `<% for %>` blocks stay linear without per-piece list overhead, while
+    # enforcing MAX_OUTPUT_BYTES on every step. inside a url attribute
+    # (NodeKind.UrlStart..NodeKind.UrlEnd), pieces are buffered in
+    # `out.url_rendered`/`out.url_raw` and validated as a whole against
+    # `html.safe_url` when the attribute closes.
     mut index := start
     while index < stop:
         node := t.nodes[index]
@@ -1137,23 +1139,31 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 else:
                     if out.unquoted_active and node.text.len() > 0:
                         out.unquoted_nonempty = true
-                    out.parts.push(node.text)
+                    _w := out.buf.write_string_utf8(node.text)
                 index += 1
             NodeKind.Escaped =>
-                raw_val := stringify(resolve(root, names, values, node.path))
-                piece := escape_for(node.mode, raw_val)
-                add_rendered_bytes(out, piece.len(), node.offset)!
-                if out.url_active:
-                    out.url_has_escaped = true
-                    out.url_rendered.push(piece)
-                    out.url_raw.push(raw_val)
-                else:
-                    if out.unquoted_active and piece.len() > 0:
+                raw_val := stringify(resolve_parts(root, names, values, node.path_parts))
+                if not out.url_active and node.mode == EscapeMode.Text:
+                    if out.total + raw_val.len() > MAX_OUTPUT_BYTES:
+                        fail TemplateError("rendered output is larger than {MAX_OUTPUT_BYTES} bytes", node.offset)
+                    wrote := html.write_escaped(out.buf, raw_val)
+                    add_rendered_bytes(out, wrote, node.offset)!
+                    if out.unquoted_active and wrote > 0:
                         out.unquoted_nonempty = true
-                    out.parts.push(piece)
+                else:
+                    piece := escape_for(node.mode, raw_val)
+                    add_rendered_bytes(out, piece.len(), node.offset)!
+                    if out.url_active:
+                        out.url_has_escaped = true
+                        out.url_rendered.push(piece)
+                        out.url_raw.push(raw_val)
+                    else:
+                        if out.unquoted_active and piece.len() > 0:
+                            out.unquoted_nonempty = true
+                        _w := out.buf.write_string_utf8(piece)
                 index += 1
             NodeKind.Raw =>
-                piece := stringify(resolve(root, names, values, node.path))
+                piece := stringify(resolve_parts(root, names, values, node.path_parts))
                 add_rendered_bytes(out, piece.len(), node.offset)!
                 if out.url_active:
                     out.url_rendered.push(piece)
@@ -1161,20 +1171,20 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                 else:
                     if out.unquoted_active and piece.len() > 0:
                         out.unquoted_nonempty = true
-                    out.parts.push(piece)
+                    _w := out.buf.write_string_utf8(piece)
                 index += 1
             NodeKind.Markdown =>
-                source := stringify(resolve(root, names, values, node.path))
+                source := stringify(resolve_parts(root, names, values, node.path_parts))
                 # a source longer than the whole output cap fails before it is
                 # parsed rather than after.
                 if source.len() > MAX_OUTPUT_BYTES:
                     fail TemplateError("markdown at '{node.path}' is larger than {MAX_OUTPUT_BYTES} bytes", node.offset)
                 piece := markdown.render(source, t.markdown_opts)
                 add_rendered_bytes(out, piece.len(), node.offset)!
-                out.parts.push(piece)
+                _w := out.buf.write_string_utf8(piece)
                 index += 1
             NodeKind.If =>
-                mut taken := truthy(resolve(root, names, values, node.path))
+                mut taken := truthy(resolve_parts(root, names, values, node.path_parts))
                 if node.negate:
                     taken = not taken
                 if taken:
@@ -1184,12 +1194,17 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
                     render_range(t, node.alt + 1, node.close, root, names, values, out)!
                 index = node.close + 1
             NodeKind.For =>
-                items := resolve(root, names, values, node.path)
+                items := resolve_parts(root, names, values, node.path_parts)
                 count := json.array_len(items)
-                for item_index in 0..count:
-                    inner_names := extend_names(names, node.name)
-                    inner_values := extend_values(values, json.array_get(items, item_index))
-                    render_range(t, index + 1, node.close, root, inner_names, inner_values, out)!
+                if count > 0:
+                    slot := names.len()
+                    names.push(node.name)
+                    values.push(0)
+                    for item_index in 0..count:
+                        values[slot] = json.array_get(items, item_index)
+                        render_range(t, index + 1, node.close, root, names, values, out)!
+                    names.pop()
+                    values.pop()
                 index = node.close + 1
             NodeKind.Else | NodeKind.End =>
                 index += 1
@@ -1204,11 +1219,11 @@ fn render_range(t: Template, start: Int, stop: Int, root: Int, names: List[Strin
 pub fn render(t: Template, data: Ctx) -> String!TemplateError:
     mut names: List[String] := []
     mut values: List[Int] := []
-    out := RenderOut()
+    out := RenderOut(buf: bytes.buffer_with_capacity(256))
     render_range(t, 0, t.nodes.len(), data.node, names, values, out)!
     flush_url_attr(out)
     flush_unquoted_attr(out, 0)!
-    return out.parts.join("")
+    return out.buf.string()
 
 # Compiles `source` and renders it in one step.
 #

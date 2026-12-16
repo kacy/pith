@@ -8,8 +8,6 @@ import std.bytes as bytes
 import std.hash as hash
 import std.crypto.random as crypto_random
 
-from std.collections import range
-
 # a canonical lowercase uuid string.
 pub struct Uuid:
     pub value: String
@@ -28,83 +26,82 @@ pub struct UuidError:
 V7_COUNTER_SPAN := 4096
 mut v7_state := AtomicInt(0)
 
+HEX_LOWER_BYTES := bytes.from_string_utf8("0123456789abcdef")
+UUID_RNG_CHUNK := 4096
+
+# per-task CSPRNG entropy buffer: amortizes OS random syscalls across 256 v4
+# or 512 v7 UUIDs while keeping every task completely lock-free.
+threadlocal mut uuid_rng_buf: Bytes := bytes.empty()
+threadlocal mut uuid_rng_pos := 0
+
 fn uuid_error(message: String) -> UuidError:
     return UuidError(message)
 
-fn hex_chars() -> String:
-    return "0123456789abcdef"
-
-fn nibble_hex(value: Int) -> String:
-    return hex_chars()[bits.band(value, 15)]
-
-fn byte_hex(value: Int) -> String:
-    return nibble_hex(bits.shr(value, 4)) + nibble_hex(value)
-
-fn hex_value(c: String) -> Int:
-    if c >= "0" and c <= "9":
-        return parse_int(c) catch 0
-    if c >= "a" and c <= "f":
-        return 10 + (ord(c) - ord("a"))
-    if c >= "A" and c <= "F":
-        return 10 + (ord(c) - ord("A"))
-    return 0
+fn hex_byte_value(b: Int) -> Int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    return -1
 
 fn is_hex_char(c: String) -> Bool:
-    return c >= "0" and c <= "9" or c >= "a" and c <= "f" or c >= "A" and c <= "F"
+    return c.len() == 1 and hex_byte_value(ord(c[0])) >= 0
 
 fn lowercase_hex(c: String) -> String:
-    if c >= "A" and c <= "F":
-        return chr(ord(c) + 32)
+    if c.len() == 1:
+        b := ord(c[0])
+        if b >= 65 and b <= 70:
+            return chr(b + 32)
     return c
 
 fn is_dash_index(index: Int) -> Bool:
     return index == 8 or index == 13 or index == 18 or index == 23
 
-fn hex_pair(high: String, low: String) -> Int:
-    return hex_value(high) * 16 + hex_value(low)
+fn write_hex_byte(out: bytes.ByteBuffer, value: Int):
+    hi := HEX_LOWER_BYTES[bits.band(bits.shr(value, 4), 15)]
+    lo := HEX_LOWER_BYTES[bits.band(value, 15)]
+    _ok := out.write_word(hi + lo * 256, 2)
 
-fn uuid_bytes_from_text(text: String) -> List[Int]:
-    mut out: List[Int] := []
-    mut i := 0
-    while i < text.len():
-        if text[i] == "-":
-            i += 1
-        else:
-            out.push(hex_pair(text[i], text[i + 1]))
-            i = i + 2
-    return out
+fn ensure_rng(need: Int) -> Int!:
+    if uuid_rng_pos + need > uuid_rng_buf.len():
+        uuid_rng_buf = crypto_random.bytes(UUID_RNG_CHUNK)!
+        uuid_rng_pos = 0
+    start := uuid_rng_pos
+    uuid_rng_pos = start + need
+    return start
 
 fn uuid_and_name_bytes(namespace: Uuid, name: String) -> Bytes:
-    out := bytes.buffer()
-    namespace_bytes := uuid_bytes_from_text(namespace.value)
-    for value in namespace_bytes:
-        out.write_byte(value)
-    out.write_string_utf8(name)
-    result := out.bytes()
-    out.free()
-    return result
+    out := bytes.buffer_with_capacity(16 + name.len())
+    defer out.free()
+    text := namespace.value
+    mut i := 0
+    while i < text.len():
+        b := ord(text[i])
+        if b == 45:
+            i += 1
+        else:
+            hi := hex_byte_value(b)
+            lo := hex_byte_value(ord(text[i + 1]))
+            _w := out.write_byte(hi * 16 + lo)
+            i = i + 2
+    _ws := out.write_string_utf8(name)
+    return out.take_bytes()
 
-fn format_uuid_bytes(raw: List[Int], version: Int) -> String:
-    mut parts: List[String] := []
-    for i in 0..raw.len():
+fn format_uuid_from_bytes(raw: Bytes, off: Int, version: Int) -> String:
+    out := bytes.buffer_with_capacity(36)
+    defer out.free()
+    for i in 0..16:
         if i == 4 or i == 6 or i == 8 or i == 10:
-            parts.push("-")
-        mut value := raw[i]
+            _d := out.write_byte(45)
+        mut value := raw[off + i]
         if i == 6:
             value = bits.bor(bits.shl(version, 4), bits.band(value, 15))
-        if i == 8:
+        elif i == 8:
             value = bits.bor(128, bits.band(value, 63))
-        parts.push(byte_hex(value))
-    return parts.join("")
-
-fn uuid_bytes_to_list(raw: Bytes) -> List[Int]:
-    mut out: List[Int] := []
-    for i in 0..raw.len():
-        out.push(raw[i])
-    return out
-
-fn random_uuid_bytes() -> List[Int]!:
-    return uuid_bytes_to_list(crypto_random.bytes(16)!)
+        write_hex_byte(out, value)
+    return out.take_bytes().to_string_utf8() catch ""
 
 fn next_v7_counter(ms: Int) -> Int:
     while true:
@@ -118,37 +115,10 @@ fn next_v7_counter(ms: Int) -> Int:
             return counter
     return 0
 
-fn timestamp48_bytes(ms: Int) -> List[Int]:
-    mut out: List[Int] := []
-    out.push(bits.band(bits.shr(ms, 40), 255))
-    out.push(bits.band(bits.shr(ms, 32), 255))
-    out.push(bits.band(bits.shr(ms, 24), 255))
-    out.push(bits.band(bits.shr(ms, 16), 255))
-    out.push(bits.band(bits.shr(ms, 8), 255))
-    out.push(bits.band(ms, 255))
-    return out
-
-fn v7_bytes(ms: Int) -> List[Int]!:
-    counter := next_v7_counter(ms)
-    mut out := timestamp48_bytes(ms)
-    tail := crypto_random.bytes(8)!
-    out.push(bits.shr(counter, 8))
-    out.push(bits.band(counter, 255))
-    for i in range(0, 8):
-        out.push(tail[i])
-    return out
-
-fn digest_prefix_bytes(digest: String) -> List[Int]:
-    mut out: List[Int] := []
-    mut i := 0
-    while i < 32:
-        out.push(hex_pair(digest[i], digest[i + 1]))
-        i = i + 2
-    return out
-
 # generate a random uuid v4 string.
 pub fn v4() -> String!:
-    return format_uuid_bytes(random_uuid_bytes()!, 4)
+    off := ensure_rng(16)!
+    return format_uuid_from_bytes(uuid_rng_buf, off, 4)
 
 # generate a sortable uuid v7 string using the current time.
 pub fn v7() -> String!:
@@ -156,12 +126,43 @@ pub fn v7() -> String!:
 
 # generate a sortable uuid v7 string for a unix millisecond timestamp.
 pub fn v7_at(ms: Int) -> String!:
-    return format_uuid_bytes(v7_bytes(ms)!, 7)
+    counter := next_v7_counter(ms)
+    off := ensure_rng(8)!
+    out := bytes.buffer_with_capacity(36)
+    defer out.free()
+    write_hex_byte(out, bits.band(bits.shr(ms, 40), 255))
+    write_hex_byte(out, bits.band(bits.shr(ms, 32), 255))
+    write_hex_byte(out, bits.band(bits.shr(ms, 24), 255))
+    write_hex_byte(out, bits.band(bits.shr(ms, 16), 255))
+    _d1 := out.write_byte(45)
+    write_hex_byte(out, bits.band(bits.shr(ms, 8), 255))
+    write_hex_byte(out, bits.band(ms, 255))
+    _d2 := out.write_byte(45)
+    write_hex_byte(out, bits.bor(112, bits.band(bits.shr(counter, 8), 15)))
+    write_hex_byte(out, bits.band(counter, 255))
+    _d3 := out.write_byte(45)
+    write_hex_byte(out, bits.bor(128, bits.band(uuid_rng_buf[off], 63)))
+    write_hex_byte(out, uuid_rng_buf[off + 1])
+    _d4 := out.write_byte(45)
+    for i in 2..8:
+        write_hex_byte(out, uuid_rng_buf[off + i])
+    return out.take_bytes().to_string_utf8() catch ""
 
 # generate a deterministic uuid v5 string from a namespace and name.
 pub fn v5(namespace: Uuid, name: String) -> String:
     digest := hash.sha1(uuid_and_name_bytes(namespace, name))
-    return format_uuid_bytes(digest_prefix_bytes(digest), 5)
+    out := bytes.buffer_with_capacity(36)
+    defer out.free()
+    for i in 0..16:
+        if i == 4 or i == 6 or i == 8 or i == 10:
+            _d := out.write_byte(45)
+        mut value := hex_byte_value(ord(digest[i * 2])) * 16 + hex_byte_value(ord(digest[i * 2 + 1]))
+        if i == 6:
+            value = bits.bor(80, bits.band(value, 15))
+        elif i == 8:
+            value = bits.bor(128, bits.band(value, 63))
+        write_hex_byte(out, value)
+    return out.take_bytes().to_string_utf8() catch ""
 
 # return the nil uuid.
 pub fn nil() -> Uuid:
@@ -191,18 +192,28 @@ pub fn namespace_x500() -> Uuid:
 pub fn canonical(text: String) -> String!UuidError:
     if text.len() != 36:
         fail uuid_error("uuid must be 36 characters")
-    mut out: List[String] := []
-    for i in 0..text.len():
-        c := text[i]
+    mut has_upper := false
+    for i in 0..36:
+        b := ord(text[i])
         if is_dash_index(i):
-            if c != "-":
+            if b != 45:
                 fail uuid_error("uuid has misplaced separator")
-            out.push(c)
+        elif (b >= 48 and b <= 57) or (b >= 97 and b <= 102):
+            _ok := 0
+        elif b >= 65 and b <= 70:
+            has_upper = true
         else:
-            if not is_hex_char(c):
-                fail uuid_error("uuid contains a non-hex character")
-            out.push(lowercase_hex(c))
-    return out.join("")
+            fail uuid_error("uuid contains a non-hex character")
+    if not has_upper:
+        return text
+    out := bytes.buffer_with_capacity(36)
+    defer out.free()
+    for i in 0..36:
+        mut b := ord(text[i])
+        if b >= 65 and b <= 70:
+            b += 32
+        _w := out.write_byte(b)
+    return out.take_bytes().to_string_utf8() catch ""
 
 # parse a uuid string into a canonical uuid value.
 pub fn parse(text: String) -> Uuid!UuidError:
@@ -219,7 +230,8 @@ impl Uuid:
         return self.value
 
     fn version() -> Int:
-        return hex_value(self.value[14])
+        v := hex_byte_value(ord(self.value[14]))
+        return if v >= 0: v else: 0
 
     fn is_nil() -> Bool:
         return self.value == nil().value

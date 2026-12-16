@@ -474,40 +474,42 @@ pub fn base58_decode(input: String) -> Bytes!:
         j -= 1
     return out.bytes()
 
-fn hex_nibble(c: String) -> Int:
-    if c >= "0" and c <= "9":
-        return ord(c) - 48
-    if c >= "a" and c <= "f":
-        return ord(c) - 97 + 10
-    if c >= "A" and c <= "F":
-        return ord(c) - 65 + 10
+fn hex_byte_nibble(b: Int) -> Int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
     return -1
 
-fn hex_with(input: Bytes, digits: String) -> String:
+HEX_LOWER_TABLE := bytes.from_string_utf8("0123456789abcdef")
+HEX_UPPER_TABLE := bytes.from_string_utf8("0123456789ABCDEF")
+
+fn hex_with_table(input: Bytes, table: Bytes) -> String:
     # appending each digit pair to the result string recopied the whole
     # accumulated string, which made hex encoding quadratic in the input.
     # both digits of a byte pack into one two-byte buffer append.
-    table := bytes.from_string_utf8(digits)
     out := bytes.buffer_with_capacity(input.len() * 2)
     defer out.free()
     for position in 0..input.len():
         byte_value := input[position]
-        out.write_word(table[byte_value / 16] + table[byte_value % 16] * 256, 2)
+        out.write_word(table[bits.shr(byte_value, 4)] + table[bits.band(byte_value, 15)] * 256, 2)
     # every byte written above came from an ascii digit table, so the decode
     # cannot fail; an empty result would be a visible total failure rather
     # than a silently wrong encoding.
-    return out.bytes().to_string_utf8() catch ""
+    return out.take_bytes().to_string_utf8() catch ""
 
 # encode bytes as lowercase hexadecimal.
 pub fn to_hex(input: Bytes) -> String:
-    return hex_with(input, "0123456789abcdef")
+    return hex_with_table(input, HEX_LOWER_TABLE)
 
 fn encoding_to_hex(input: Bytes) -> String:
     return to_hex(input)
 
 # encode bytes as uppercase hexadecimal.
 pub fn to_hex_upper(input: Bytes) -> String:
-    return hex_with(input, "0123456789ABCDEF")
+    return hex_with_table(input, HEX_UPPER_TABLE)
 
 # encode a utf-8 string as lowercase hexadecimal.
 pub fn to_hex_string(input: String) -> String:
@@ -518,20 +520,21 @@ fn encoding_to_hex_string(input: String) -> String:
 
 # decode lowercase or uppercase hexadecimal into bytes.
 pub fn from_hex(input: String) -> Bytes!:
-    if input.len() % 2 != 0:
+    n := input.len()
+    if n % 2 != 0:
         fail "invalid hex: odd length"
 
-    buf := bytes.buffer_with_capacity(input.len() / 2)
+    buf := bytes.buffer_with_capacity(n / 2)
     defer buf.free()
     mut position := 0
-    while position < input.len():
-        high_nibble := hex_nibble(input[position])
-        low_nibble := hex_nibble(input[position + 1])
+    while position < n:
+        high_nibble := hex_byte_nibble(ord(input[position]))
+        low_nibble := hex_byte_nibble(ord(input[position + 1]))
         if high_nibble < 0 or low_nibble < 0:
             fail "invalid hex character"
-        buf.write_byte(high_nibble * 16 + low_nibble)!
+        buf.write_byte(bits.bor(bits.shl(high_nibble, 4), low_nibble))!
         position = position + 2
-    return buf.bytes()
+    return buf.take_bytes()
 
 fn encoding_from_hex(input: String) -> Bytes!:
     return from_hex(input)

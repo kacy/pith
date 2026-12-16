@@ -54,6 +54,8 @@
 # left to guess can be pushed into an encoding where other byte sequences mean
 # `<`, and no amount of escaping helps.
 
+import std.bytes as bytes
+from std.bytes import ByteBuffer
 import std.strings as strings
 
 # ---------------------------------------------------------------
@@ -106,37 +108,64 @@ fn entity_for(byte: Int) -> String:
 # the scan is over bytes, and every byte of a multi-byte utf-8 sequence is
 # >= 0x80, so no character is ever split by an entity and non-ascii text is
 # copied through whole.
-pub fn escape(input: String) -> String:
-    # collect the runs and entities in a list and join once at the end:
-    # appending each piece to the result string recopied everything
-    # accumulated so far, which made escaping quadratic in the number of
-    # entities — input that alternates a plain character with an escaped one
-    # hit the worst case.
+fn first_escape_index(input: String) -> Int:
     length := input.len()
-    mut parts: List[String] := []
-    mut copied := 0
-    for position in 0..length:
-        entity := entity_for(ord(input[position]))
-        if entity != "":
-            if position > copied:
-                parts.push(input.substring(copied, position))
-            parts.push(entity)
-            copied = position + 1
-    if copied == 0:
+    mut i := 0
+    while i < length:
+        b := ord(input[i])
+        if b <= 62 and (b == 38 or b == 60 or b == 62 or b == 34 or b == 39):
+            return i
+        i += 1
+    return -1
+
+fn write_escaped_from(buf: ByteBuffer, input: String, first: Int) -> Int:
+    before := buf.len()
+    if first > 0:
+        _p := buf.write_string_utf8(input.substring(0, first))
+    length := input.len()
+    mut i := first
+    while i < length:
+        b := ord(input[i])
+        if b <= 62:
+            if b == 38:
+                _w := buf.write_string_utf8("&amp;")
+            elif b == 60:
+                _w := buf.write_string_utf8("&lt;")
+            elif b == 62:
+                _w := buf.write_string_utf8("&gt;")
+            elif b == 34:
+                _w := buf.write_string_utf8("&quot;")
+            elif b == 39:
+                _w := buf.write_string_utf8("&#39;")
+            else:
+                _w := buf.write_byte(b)
+        else:
+            _w := buf.write_byte(b)
+        i += 1
+    return buf.len() - before
+
+# Escapes `input` directly into `buf` and returns the number of bytes written.
+pub fn write_escaped(buf: ByteBuffer, input: String) -> Int:
+    first := first_escape_index(input)
+    if first < 0:
+        _w := buf.write_string_utf8(input)
+        return input.len()
+    return write_escaped_from(buf, input, first)
+
+pub fn escape(input: String) -> String:
+    first := first_escape_index(input)
+    if first < 0:
         return input
-    if copied < length:
-        parts.push(input.substring(copied, length))
-    return parts.join("")
+    buf := bytes.buffer_with_capacity(input.len() + 16)
+    _wrote := write_escaped_from(buf, input, first)
+    return buf.string()
 
 # Whether `input` contains a character `escape` would rewrite.
 #
 # useful for a caller that wants to reject rather than escape — a username
 # field, say, where the presence of a bracket is itself the bug.
 pub fn needs_escape(input: String) -> Bool:
-    for position in 0..input.len():
-        if entity_for(ord(input[position])) != "":
-            return true
-    return false
+    return first_escape_index(input) >= 0
 
 # ---------------------------------------------------------------
 # url attributes

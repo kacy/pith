@@ -1,0 +1,138 @@
+# app_std - microbenchmarks for everyday developer stdlib hot paths not covered
+# by compare.sh: uuid v4/v7/parse, structured JSON logging to file, web 100-route
+# dispatch, hex decoding, CSV parsing, and HTML template rendering.
+
+import std.bytes as bytes
+import std.csv as csv
+import std.encoding as encoding
+import std.fs as fs
+import std.log as log
+import std.net.http as http
+import std.template as template
+import std.uuid as uuid
+import std.web as web
+
+fn ok_handler(_req: web.Request) -> http.HttpResponse:
+    return http.text(200, "ok")
+
+fn passthrough_mw(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
+    return next(req)
+
+fn make_req(method: String, path: String) -> http.HttpRequestBytes:
+    return http.HttpRequestBytes(head: bytes.empty(), body: bytes.empty(), method_text: method, path_text: path, query_text: "", version_text: "HTTP/1.1", headers_text: "", body_text_cache: "", header_map: {}, query_map: {}, path_parts_cache: [])
+
+fn bench_uuid_v4(n: Int) -> Int!:
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        id := uuid.v4()!
+        total += id.len()
+    dt := time() - t0
+    print("uuid_v4          n={n}  {dt} ms  (sum={total})")
+    return dt
+
+fn bench_uuid_v7(n: Int) -> Int!:
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        id := uuid.v7()!
+        total += id.len()
+    dt := time() - t0
+    print("uuid_v7          n={n}  {dt} ms  (sum={total})")
+    return dt
+
+fn bench_uuid_parse(n: Int) -> Int:
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        r := uuid.parse("2ED6657D-E927-568B-95E1-2665A8AEA6A2")
+        if r.is_ok:
+            total += r.ok.value.len()
+    dt := time() - t0
+    print("uuid_parse       n={n}  {dt} ms  (sum={total})")
+    return dt
+
+fn bench_hex_decode(n: Int) -> Int!:
+    sample := "2ed6657de927568b95e12665a8aea6a20123456789abcdefABCDEF0123456789"
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        raw := encoding.from_hex(sample)!
+        total += raw.len()
+    dt := time() - t0
+    print("hex_decode       n={n}  {dt} ms  (sum={total})")
+    return dt
+
+fn bench_log_json_file(n: Int) -> Int:
+    path := "/tmp/pith_bench_app_std.log"
+    _rm := fs.remove(path)
+    logger := log.root().json().file(path).target("api").trace_context("017f22e279b07000", "a8aea6a2")
+    t0 := time()
+    for i in 0..n:
+        logger.info().str("method", "GET").str("path", "/api/v1/orders").int("status", 200).int("latency_ms", i % 50).msg("request handled")
+    dt := time() - t0
+    sz := fs.size(path) catch 0
+    _rm2 := fs.remove(path)
+    print("log_json_file    n={n}  {dt} ms  (bytes={sz})")
+    return dt
+
+fn bench_web_route(n: Int) -> Int:
+    mut app := web.bare().use_mw(passthrough_mw).group("/api", passthrough_mw)
+    for i in 0..90:
+        app = app.get("/api/v1/resource_{i}", ok_handler)
+    for i in 0..10:
+        app = app.get("/api/v1/items_{i}/:id", ok_handler)
+    req_static := make_req("GET", "/api/v1/resource_85")
+    req_param := make_req("GET", "/api/v1/items_8/42")
+    t0 := time()
+    mut total := 0
+    for i in 0..n:
+        resp := if (i % 2) == 0: app.serve(req_static) else: app.serve(req_param)
+        total += resp.status
+    dt := time() - t0
+    print("web_route_100    n={n}  {dt} ms  (sum={total})")
+    return dt
+
+fn bench_csv_parse(n: Int) -> Int:
+    mut lines: List[String] := ["id,region,service,status,latency,message"]
+    for i in 0..50:
+        lines.push("{i},us-east-1,checkout-api,200,{i * 3},\"order {i}, processed ok\"")
+    raw := bytes.from_string_utf8(lines.join("\n") + "\n")
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        rows := csv.parse_bytes(raw)
+        total += rows.len()
+    dt := time() - t0
+    print("csv_parse_50r    n={n}  {dt} ms  (rows={total})")
+    return dt
+
+fn bench_template_render(n: Int) -> Int!:
+    src := "<html><head><title><%= title %></title></head><body><h1><%= heading %></h1><ul><% for item in items %><li><%= item %></li><% end %></ul></body></html>"
+    tpl_r := template.compile(src)
+    if tpl_r.is_err:
+        fail tpl_r.err.message
+    tpl := tpl_r.ok
+    mut items := template.list()
+    items = items.push_text("Alpha & Beta").push_text("Gamma <Delta>").push_text("Epsilon \"Zeta\"").push_text("Eta").push_text("Theta")
+    ctx := template.context().set("title", "Orders & Invoices").set("heading", "Recent Activity").set_child("items", items)
+    t0 := time()
+    mut total := 0
+    for _i in 0..n:
+        r := template.render(tpl, ctx)
+        if r.is_ok:
+            total += r.ok.len()
+    dt := time() - t0
+    print("template_render  n={n}  {dt} ms  (bytes={total})")
+    return dt
+
+fn main() -> Int!:
+    _a := bench_uuid_v4(50000)!
+    _b := bench_uuid_v7(50000)!
+    _c := bench_uuid_parse(100000)
+    _d := bench_hex_decode(100000)!
+    _e := bench_log_json_file(5000)
+    _f := bench_web_route(20000)
+    _g := bench_csv_parse(2000)
+    _h := bench_template_render(10000)!
+    return 0

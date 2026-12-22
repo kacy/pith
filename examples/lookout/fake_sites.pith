@@ -1,0 +1,28 @@
+# three pretend sites for lookout to watch: one quick, one slow, one broken.
+import std.net.http as http
+import std.time as time
+import std.web as web
+
+fn quick(req: web.Request) -> http.HttpResponse:
+    time.delay(120)
+    return http.text(200, "hello")
+
+fn sleepy(req: web.Request) -> http.HttpResponse:
+    time.delay(800)
+    return http.text(200, "sorry, overslept")
+
+fn broken(req: web.Request) -> http.HttpResponse:
+    time.delay(400)
+    return http.text(503, "out to lunch")
+
+fn serve(app: web.App, port: Int) -> Int:
+    return app.listen("127.0.0.1", port) catch 0
+
+fn main():
+    blog := spawn serve(web.new().get("/", quick), 8081)
+    shop := spawn serve(web.new().get("/", sleepy), 8082)
+    docs := spawn serve(web.new().get("/", broken), 8083)
+    print("blog on 8081, shop on 8082, docs on 8083")
+    await blog
+    await shop
+    await docs

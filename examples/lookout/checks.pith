@@ -1,0 +1,53 @@
+# one check of one site, and the verdict it leads to.
+import std.net.http as http
+import std.time as time
+from sites import Site
+
+pub enum Status:
+    Up(Int)
+    Slow(Int)
+    Down(String)
+
+pub struct Report:
+    pub name: String
+    pub status: Status
+
+# turn an http status code and a duration into a verdict.
+pub fn judge(code: Int, millis: Int, slow_after: Int) -> Status:
+    if code >= 500:
+        return Status.Down("status {code}")
+    if millis > slow_after:
+        return Status.Slow(millis)
+    return Status.Up(millis)
+
+# fetch the site once and report how it went.
+pub fn check(site: Site) -> Report:
+    started := time.mono_millis()
+    response := http.client().with_timeout(2000).get(site.url) catch problem:
+        return Report(site.name, Status.Down(problem))
+    millis := time.mono_millis() - started
+    return Report(site.name, judge(response.status_code(), millis, site.slow_after))
+
+# check every site at once, and return the reports in the order given.
+pub fn check_all(sites: List[Site]) -> List[Report]:
+    mut pending: List[Task[Report]] := []
+    for site in sites:
+        pending.push(spawn check(site))
+    mut reports: List[Report] := []
+    for task in pending:
+        reports.push(await task)
+    return reports
+
+# say a status in words.
+pub fn describe(status: Status) -> String:
+    match status:
+        Status.Up(millis) => "up, {millis} ms"
+        Status.Slow(millis) => "slow, {millis} ms"
+        Status.Down(reason) => "down, {reason}"
+
+test "a 503 is down however fast it was":
+    assert(judge(503, 3, 500) == Status.Down("status 503"))
+
+test "slow starts after the limit":
+    assert(judge(200, 500, 500) == Status.Up(500))
+    assert(judge(200, 501, 500) == Status.Slow(501))

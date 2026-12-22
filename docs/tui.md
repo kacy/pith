@@ -1,25 +1,22 @@
-# Terminal UIs
+# Terminal apps
 
-Pith's terminal UI stack lives under `std.term`. The foundation (raw mode,
-escape sequences, input events, the session) is documented in
-[terminal.md](terminal.md); this page covers the layers an application
-builds with: the Elm-style runtime, styling and layout, and the widget
-set.
+`std.term.app` runs full-screen terminal programs. You write a struct that holds the
+state, say what each key does, and return the screen as a string. It handles the
+terminal, the timers and the drawing.
 
-## The application runtime
+`std.term.style` lays out text in boxes, and `std.term.ui` has the widgets: lists, tables,
+text fields and more.
 
-`std.term.app` is the Elm architecture: an application is a struct with a
-message type, an event handler, an update, and a view. The runtime owns
-the session, the loop, timers, and repainting only changed lines.
+## Write an app
 
 ```pith
 import std.term.app as app
-from std.term.app import App, Cmd
 import std.term.input as input
+from std.term.app import App, Cmd
 from std.term.input import Event
 
 enum Msg:
-    Inc
+    Add
     Halt
 
 struct Counter:
@@ -27,196 +24,239 @@ struct Counter:
 
 impl App for Counter:
     type Msg = Msg
+
     fn init() -> Cmd[Msg]:
         return app.nothing[Msg]()
+
     fn on_event(ev: Event) -> Cmd[Msg]:
-        match ev:
-            Event.KeyPress(k) =>
-                if input.key_name(k) == "+":
-                    return self.update(Msg.Inc)
-                if input.key_name(k) == "q":
-                    return self.update(Msg.Halt)
-                return app.nothing[Msg]()
-            _ =>
-                return app.nothing[Msg]()
+        if let Event.KeyPress(k) = ev:
+            match input.key_name(k):
+                "+" => return self.update(Msg.Add)
+                "q" => return self.update(Msg.Halt)
+                _ => return app.nothing[Msg]()
         return app.nothing[Msg]()
+
     fn update(msg: Msg) -> Cmd[Msg]:
         match msg:
-            Msg.Inc =>
-                self.count = self.count + 1
+            Msg.Add =>
+                self.count += 1
             Msg.Halt =>
                 return app.quit[Msg]()
         return app.nothing[Msg]()
+
     fn view() -> String:
-        return "count: {self.count}"
+        return "count: {self.count}   (+ to add, q to quit)"
 
 fn main() -> Int!:
     return app.run(Counter(count: 0))!
 ```
 
-`on_event` owns the event-to-message dispatch (usually a match that calls
-`update`) because the message type is the application's own business; the
-runtime only ever sees commands. `App` and `Cmd` can be imported unqualified
-for brevity (as shown), or qualified through the module alias (`impl app.App
-for Counter:`, `app.Cmd[Msg]`).
+An app has four methods:
 
-### Commands
+| Method | When it runs |
+| --- | --- |
+| `init()` | Once, at the start |
+| `on_event(ev)` | For each key, paste, resize or other [event](terminal.md#events). Usually it picks a message and calls `update` |
+| `update(msg)` | When a message arrives. This is where the state changes |
+| `view()` | After every change. Return the whole screen, and only the lines that changed are drawn |
 
-`update` and `view` are total. Side effects are command values the runtime
-interprets: `nothing[Msg]()`, `quit[Msg]()`, `emit(m)` (a follow-up message
-this turn), `perform(f)` (deferred work whose return value becomes a
-message; fold errors into the message, because the closure must be total),
-`after(ms, f)` and `every(ms, f)` (timers building a message from the
-clock), and `batch([...])`. Zero-argument constructors name the message
-type explicitly, since the parameter cannot be inferred from nothing.
+`Msg` is your own type. It's a list of the things that can happen in your app.
 
-This runtime is single-tasked: command work runs between frames and timers
-fire from the event loop, so a `perform` closure that blocks holds the
-next frame back exactly as long as it runs. Keep them quick. Idle polling
-uses `Event?` (`none` on timeout) rather than an `Event.FocusIn` sentinel, so
-genuine `Event.FocusIn` events reach `App.on_event` when focus reporting is
-enabled.
+Ctrl-C quits, unless you say otherwise in [the options](#change-how-it-runs).
 
-### Testing an application
+**Note:** put a space on a line you want blank. Empty lines are dropped from a view, and
+from text you give a style, a viewport or a textarea.
 
-`drive(application, events)` runs the same cycle headless over a scripted
-event list and returns every frame plus whether the application quit. It
-is deterministic, needs no terminal, and works with `assert_eq` on strings.
-`examples/tui_counter.pith` is exactly that shape, and its output is a CI
-golden.
+## Do something later
 
-## Styling and layout
+The first three methods return a command, which tells the app what to do next:
 
-`std.term.style` styles blocks of text and arranges them, all as pure
-string functions. A style is built once and applied with `render`; every
-builder returns a new style, so a base can be shared and specialised:
+| Command | What it does |
+| --- | --- |
+| `app.nothing[Msg]()` | Nothing |
+| `app.quit[Msg]()` | Quits |
+| `app.emit(msg)` | Sends another message right away |
+| `app.after(ms, f)` | Sends one message after a while |
+| `app.every(ms, f)` | Sends a message again and again |
+| `app.perform(f)` | Runs a function, and sends what it returns |
+| `app.batch([...])` | Several of these |
+
+The function you give a timer gets the time, and returns the message:
+`app.every(90, fn(now: Int) => Msg.Tick)`.
+
+For `perform`, return a message for a failure as well. There's nowhere else for the
+error to go.
+
+**Important:** everything runs on one task, so a slow `perform` freezes the screen until
+it's done. Keep it short.
+
+## Lay out the screen
+
+A style colors text, puts space around it and draws a border:
 
 ```pith
 import std.term.style as style
 
-accent := style.new().fg(6).bold()
-card := accent.pad(1).border(style.BORDER_ROUNDED)
-
-print(card.render("orders\n1,204"))
+fn main():
+    box := style.new().pad(1).border(style.BORDER_NORMAL)
+    orders := box.render("orders\n1,204")
+    errors := box.render("errors\n3")
+    print(style.join_h([orders, errors], style.TOP))
 ```
 
-The box model applies inner to outer: colors and attributes on the text,
-then padding, then the border, then the margin. Alignment (`LEFT`,
-`CENTER`, `RIGHT`) positions lines inside the content width, and
-`min_width`/`min_height` give a block a floor size.
+```
+┌────────┐┌────────┐
+│        ││        │
+│ orders ││ errors │
+│ 1,204  ││ 3      │
+│        ││        │
+└────────┘└────────┘
+```
 
-Blocks compose with three arrangers:
+Each method returns a new style, so you can keep a base and build on it.
 
-- `join_h(blocks, valign)`: side by side, aligned `TOP`, `MIDDLE`, or
-  `BOTTOM` against the tallest.
-- `join_v(blocks, halign)`: stacked, aligned against the widest.
-- `place(block, w, h, halign, valign)`: positioned inside a box, the
-  usual tool for putting a widget in a pane.
+| Method | What it sets |
+| --- | --- |
+| `fg(color)`, `bg(color)` | Colors: 0 to 255, or `ansi.rgb(r, g, b)` |
+| `bold()`, `dim()`, `italic()`, `underline()`, `reverse()`, `strike()` | Text styles |
+| `pad(n)`, `padding(top, right, bottom, left)` | Space inside the border |
+| `margin(top, right, bottom, left)` | Space outside it |
+| `border(kind)`, `border_fg(color)` | `BORDER_NORMAL`, `BORDER_ROUNDED`, `BORDER_DOUBLE`, `BORDER_THICK` or `BORDER_NONE` |
+| `min_width(n)`, `min_height(n)` | The smallest size of the text area |
+| `align(side)` | `LEFT`, `CENTER` or `RIGHT` |
+| `render(text)` | Gives you the result |
 
-`measure(block)` reports the visible size as `(columns, lines)`.
+To put blocks together:
 
-Two properties make layouts dependable. Geometry is display columns via
-`std.text.width`, never bytes: 日本 measures 4 columns, so borders stay
-straight around CJK text and emoji. Measurement also strips escape
-sequences first, so a styled block and its plain twin lay out identically.
-That means every layout is testable with `assert_eq` on a string, with no
-terminal required. `examples/tui_style.pith` renders a small dashboard
-this way.
+- `style.join_h(blocks, side)` sets them next to each other, lined up at the `TOP`,
+  `MIDDLE` or `BOTTOM`.
+- `style.join_v(blocks, side)` stacks them, lined up `LEFT`, `CENTER` or `RIGHT`.
+- `style.place(block, width, height, across, down)` puts one in a bigger space.
+- `style.measure(block)` tells you the columns and lines it takes.
 
-## Widgets
+Sizes are what you see on screen. `日本` is four columns wide, and colors take no room.
 
-`std.term.ui` is the widget set. Every widget renders to a plain `String`,
-takes its geometry in display columns, and mutates only through `key()`,
-`advance()`, or an explicit setter. A whole dashboard therefore prints
-deterministically, and every widget doubles as a snapshot test.
-`examples/tui_widgets.pith` renders one of everything as a CI golden.
+## Use a widget
 
-### Text and indicators
-
-- `wrap(text, cols)` word-fills to a width; a word wider than the box
-  breaks at a character boundary, never mid-cluster.
-- `span(text)` / `styled(text, st)` + `paragraph(spans, cols)`: styled
-  runs that keep their styling across line breaks.
-- `block().with_title("items").render(content)` draws a border around
-  content; a title wider than the content widens the box instead of
-  truncating.
-- `progress(cols)` renders a clamped ratio: `bar.view(0.4)`.
-- `spinner()` steps braille frames with `advance()`. Drive it from
-  `app.every`, one message per tick.
-- `tabs(titles, active, cols)` highlights the active tab and ellipsizes
-  on overflow.
-- `help_short(bindings, cols)` / `help_full(bindings, cols)` render the
-  same `app.Binding` list the application matches keys with, so the help
-  bar can never drift from the actual keymap.
-
-### Scrolling and selection
-
-Components with cursors embed in the model and mutate in place. The
-application forwards a key press and then reads whatever state it needs;
-widgets never produce commands:
+Every widget draws itself as a string, so you can print one to see it:
 
 ```pith
-items := ui.list_view(["build", "test", "deploy"], 4)
-items.key(k)                  # j/k, arrows, home/end, pgup/pgdn
-picked := items.selected()    # String? — none when empty
+import std.term.app as app
+import std.term.ui as ui
+
+fn main():
+    keys := [app.binding(["q"], "q", "quit"), app.binding(["up", "k"], "↑/k", "up")]
+    print(ui.tabs(["jobs", "logs"], 0, 20))
+    jobs := ui.list_view(["build", "test"], 2)
+    print(ui.block().with_title("jobs").render(jobs.view(12)))
+    print(ui.progress(10).view(0.4))
+    print(ui.help_short(keys, 40))
 ```
 
-- `viewport(cols, rows)` scrolls any text: `set_content`, `scroll_by`,
-  `to_bottom`, `at_bottom()` (for follow-the-log), `percent()`, and
-  `key()` for the usual motions. `view()` is always exactly `rows` lines.
-- `list_view(items, rows)` keeps the window invariant `offset <= cursor <
-  offset + rows`, so the selection is always visible.
-- `table(headers, rows_data, body_rows)` sizes columns by display width
-  (CJK cells pad to equal columns), fills ragged rows with empty cells,
-  and scrolls its body with `j`/`k`, arrows, and `home`/`end`.
-- `focus_ring(count)` tracks which pane is active: `next()`/`prev()`, and
-  the application routes keys to the widget at `ring.active`.
-
-### Text entry
-
-- `text_input(cols)` is a single-line field: cursor position is counted
-  in characters and rendered in columns, horizontal scrolling follows the
-  cursor, the cursor cell renders reverse-video (the session hides the
-  hardware cursor), and `paste()` accepts bracketed paste. A masked mode
-  covers passwords.
-- `textarea(cols, rows)` is the multi-line editor: enter splits,
-  backspace and delete join lines, vertical motion remembers the column
-  it started in, page keys move by a screenful, multi-line paste works,
-  and both scroll axes follow the cursor. Left out of v1 on purpose: undo,
-  selection, clipboard, soft-wrap, word motions, and mouse support.
-
-Focus is a convention shared by `ListView`, `Input`, and `TextArea`: `focus()` /
-`blur()` toggle `focused` to control whether the cursor or active highlight
-draws in `view()` (`TableView` exposes the `focused` field directly). `key()`
-does not ignore calls while blurred; the application routes keys only to the
-widget at `ring.active`. A form is a `FocusRing` plus widgets, with tab cycling
-in `update`:
-
-```pith
-match msg:
-    DemoMsg.Cycle =>
-        self.ring.next()
-        ...   # blur all, focus the one at self.ring.active
-    DemoMsg.Forward(k) =>
-        ...   # key(k) on the focused widget
+```
+[jobs]  logs 
+┌─jobs──┐
+│> build│
+│  test │
+└───────┘
+████░░░░░░ 40%
+q quit • ↑/k up
 ```
 
-`examples/tui_demo.pith` is the full composition (tabs, list, input,
-textarea, spinner, and a help bar with tab-cycled focus), meant to be run
-on a real terminal: `pith run examples/tui_demo.pith`.
+### Show something
 
-## Limitations
+| Widget | What it does |
+| --- | --- |
+| `ui.wrap(text, cols)` | Wraps text to a width. Runs of spaces become one |
+| `ui.paragraph(spans, cols)` | The same, for text with several styles. Make the pieces with `ui.span(text)` and `ui.styled(text, style)` |
+| `ui.block()` | A border, with `.with_title(text)`, `.with_border(kind)` and `.with_style(style)`, then `.render(text)` |
+| `ui.progress(cols)` | A bar. `.view(0.4)` draws it at 40% |
+| `ui.spinner()` | Something that turns. Call `.advance()` from an `app.every`. `ui.spinner_with(frames)` takes your own |
+| `ui.tabs(titles, active, cols)` | A row of tabs |
+| `ui.help_short(bindings, cols)`, `ui.help_full(bindings, cols)` | Key help, on one line or in a list |
 
-- The renderer diffs whole lines, not cells: a one-character change
-  repaints that line. That is fine in practice, and a cell-buffer layer
-  could be added without a rewrite.
-- A runtime trap mid-frame restores the terminal (the raw-mode atexit
-  hook), but SIGKILL or a segfault cannot. Run `reset` if a killed
-  program leaves the terminal raw.
-- Truecolor is available through `ansi.rgb()`, but the default palette
-  sticks to indexed colors; there is no terminal capability detection.
-- The session owns the process-global signal queue, so an open session
-  cannot coexist with `std.shutdown.on_signals` (see
-  [signals.md](signals.md)).
-- Textarea scope is listed above; East Asian ambiguous characters measure
-  narrow.
+A binding is a list of keys and its help text. Check a key with `binding.matches(k)`, and
+your help always says what the keys do.
+
+### Move and choose
+
+Keep these in your struct. Pass them each key with `.key(k)`, which returns whether they
+used it, then read what you need:
+
+| Widget | Keys | What to read |
+| --- | --- | --- |
+| `ui.list_view(items, rows)` | Arrows, `j`, `k`, Home, End, Page Up, Page Down | `selected()`, `selected_index()` |
+| `ui.table(headers, rows, visible)` | Arrows, `j`, `k`, Home, End | `selected_row()` |
+| `ui.viewport(cols, rows)` | The same keys as a list | `at_bottom()`, `percent()` |
+
+Draw a list with `.view(cols)`, and the others with `.view()`.
+
+`set_items` replaces what's in a list, and `set_content` what's in a viewport. A
+viewport also has `scroll_to`, `scroll_by`, `to_top` and `to_bottom`. A table fits its
+columns to what's in them, or to `.with_widths([...])`, where 0 means automatic.
+
+### Take text
+
+- `ui.text_input(cols)` is one line. Set its `placeholder`, or `masked` for a password.
+- `ui.textarea(cols, rows)` is several lines. `value()` gives you the text.
+
+Both take `.key(k)`, `.paste(text)` for a `Paste` event, and `set_value(text)`.
+
+**Note:** `text_input` can't give you its text yet, only draw it. Until it can, use
+`ui.textarea(cols, 1)`, and handle Enter yourself before you pass the key on.
+
+A textarea has no undo, selection, clipboard or soft wrap.
+
+### Move between widgets
+
+`ui.focus_ring(count)` remembers which widget is active. Call `next()` or `prev()` on
+Tab, and send keys to the one at `ring.active`.
+
+`focus()` and `blur()` on a list, an input or a textarea show and hide its cursor. For a
+table, set `focused`. They only change how it looks: a blurred widget still acts on any
+key you send it.
+
+`examples/tui_demo.pith` puts all of this together. Run it with
+`pith run examples/tui_demo.pith`.
+
+## Test your app
+
+`app.drive` runs an app on a list of events, with no terminal. You get each screen as a
+string:
+
+```pith no-check
+test "plus adds one and q quits":
+    plus := Event.KeyPress(input.Key(code: input.KeyCode.Char("+"), mods: 0))
+    q := Event.KeyPress(input.Key(code: input.KeyCode.Char("q"), mods: 0))
+    result := app.drive(Counter(count: 0), [plus, q])
+    assert(result.frames[1].starts_with("count: 1"))
+    assert(result.quit)
+```
+
+The first frame is the one before any event. Functions you gave to `perform` do run, and
+timers don't.
+
+## Change how it runs
+
+```pith no-check
+opts := app.runopts()
+opts.ctrl_c_quits = false
+opts.session_options.mouse = true
+app.run_with(Counter(count: 0), opts)!
+```
+
+| Option | What it does | Default |
+| --- | --- | --- |
+| `ctrl_c_quits` | Quits on Ctrl-C. When it's off, your app gets the key | on |
+| `max_chain` | How many messages one event can lead to before the rest are dropped | 64 |
+| `session_options` | The [terminal options](terminal.md#options), such as the mouse | |
+
+An app takes over signals, so it can't share a program with `shutdown.on_signals`. After a
+crash, you may need to [reset your terminal](terminal.md#if-your-program-crashes).
+
+## Related reading
+
+- [Terminals](terminal.md): events, colors and what's under all this.
+- [Unicode](unicode.md): why a width in columns isn't a count of characters.
+- `examples/tui_counter.pith` and `examples/tui_widgets.pith`: small programs to copy
+  from.

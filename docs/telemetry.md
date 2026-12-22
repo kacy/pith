@@ -1,314 +1,360 @@
 # Telemetry
 
-Pith ships its own observability stack, written in Pith like everything else:
-Prometheus metrics you scrape, and OpenTelemetry traces and metrics you push to
-a collector. The std HTTP and gRPC clients instrument themselves, so a service
-that talks over them gets request traces and RED metrics without you writing any
-of it.
+Pith comes with metrics and tracing. You can count things in your own code, serve the
+numbers to Prometheus, and send metrics and traces to any OpenTelemetry collector.
 
-There are three parts, and you can adopt them in any order:
+The standard HTTP, gRPC and database libraries report on themselves, so you get request
+counts, timings and traces before you add any of your own.
 
-- `std.metrics`: counters, gauges and histograms, with labels and units.
-- `std.prometheus`: serves those metrics at `/metrics` for Prometheus to scrape.
-- `std.trace` + `std.otlp` + `std.obs`: distributed tracing and OTLP push export.
+| Module | What it does |
+| --- | --- |
+| `std.obs` | Turns on tracing and sends everything to a collector |
+| `std.metrics` | Counters, gauges and histograms |
+| `std.prometheus` | Serves your metrics at `/metrics` |
+| `std.trace` | Spans, for timing one piece of work |
 
-## The zero-code path
+You can use any of them without the others.
 
-The whole setup is two environment variables and one call:
+## Send everything to a collector
+
+Call `obs.init()` first thing in `main`:
 
 ```pith
 import std.obs as obs
 
-fn main() -> Int!:
-    obs.init()          # reads OTEL_* from the environment
-    run_server()!
-    obs.shutdown()      # optional: flush one last time on the way out
-    return 0
+fn main():
+    obs.init()
+    # your program
+    obs.shutdown()
 ```
 
+Then say where the collector is:
+
+```sh
+export OTEL_SERVICE_NAME=checkout
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
 ```
-OTEL_SERVICE_NAME=checkout
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+
+From here on, every call through the standard HTTP, gRPC and database clients makes a
+span and updates the metrics below. A background task sends spans every 5 seconds and
+metrics every minute.
+
+With no endpoint set, `init` does nothing. You can leave the call in everywhere.
+
+### Settings
+
+These are the standard OpenTelemetry names:
+
+| Variable | What it sets | Default |
+| --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector's address. Without it, nothing is sent | none |
+| `OTEL_SERVICE_NAME` | The service's name | `pith-service` |
+| `OTEL_SERVICE_VERSION` | Its version | none |
+| `OTEL_SERVICE_INSTANCE_ID` | An ID for this process | made up at startup |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra details about the service, as `k1=v1,k2=v2` | none |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Headers for every request, as `k1=v1,k2=v2` | none |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | How long one request can take, in ms | 10000 |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `zstd` | none |
+| `OTEL_TRACES_SAMPLER` | Which traces to keep. See [Keep a share of your traces](#keep-a-share-of-your-traces) | `parentbased_always_on` |
+| `OTEL_TRACES_SAMPLER_ARG` | The share to keep, from 0 to 1 | 1.0 |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Time between sending metrics, in ms | 60000 |
+| `OTEL_BSP_SCHEDULE_DELAY` | Time between sending spans, in ms | 5000 |
+
+For a hosted service, put your API key in `OTEL_EXPORTER_OTLP_HEADERS`.
+
+HTTP requests go to `/v1/traces` and `/v1/metrics` under the endpoint, on port 4318 if you
+don't give one.
+
+**Important:** `grpc` needs an `https://` endpoint. With `http://`, nothing is sent and
+you don't see an error. For a local collector, use the default protocol.
+
+### Set it up in code
+
+To skip the environment, call `obs.start` in place of `init`:
+
+```pith
+import std.obs as obs
+
+fn main():
+    obs.start(
+        service_name: "checkout",
+        service_version: "1.4.0",
+        service_instance_id: "",
+        endpoint: "http://localhost:4318",
+        protocol: "http/protobuf",
+        headers: ["x-api-key", "secret"],
+        timeout_ms: 10000,
+        compression: "gzip",
+        metric_interval_ms: 60000,
+        span_delay_ms: 5000,
+        sampler_name: "parentbased_always_on",
+        sampler_arg: 1.0)
 ```
 
-With the endpoint set, `init()` turns tracing on, tells `std.metrics` to start
-collecting, and spawns a background task that ships finished spans and the
-current metric snapshot to the collector. Every call your service makes over the
-std gRPC or HTTP client now produces a client span and RED metrics, and any
-inbound `traceparent` is joined to the right trace.
+`obs.active()` tells you whether the exporter is running.
 
-With no endpoint set, `init()` returns immediately and the program runs
-uninstrumented. Leaving the call in costs nothing in production, so you don't
-need to guard it behind a build flag.
+### When the collector is down
 
-## Metrics
+Your program keeps going. A timeout, a dropped connection, a `429` or a `5xx` is retried
+up to four times, waiting longer each time. If the collector sends `Retry-After`, that's
+followed up to 60 seconds. Any other `4xx` drops the batch.
 
-`std.metrics` is a small registry of three instrument types. You name an
-instrument, optionally give it labels, a unit and help text, and record into it.
-Values are floats, so seconds and ratios are as natural as counts.
+Up to 2,048 finished spans wait in memory, and at most 256 of them from one trace. After
+that, new ones are dropped.
+
+## Count things
 
 ```pith
 import std.metrics as metrics
 
-metrics.counter("orders_total").inc()
-metrics.counter("orders_total").labels(["region", "eu"]).inc()
-metrics.gauge("cpu_load").set(0.7)
+fn main():
+    orders := metrics.counter("orders_total").describe("orders placed", "")
+    orders.inc()
+    orders.labels(["region", "eu"]).inc()
+    metrics.gauge("cpu_load").set(0.7)
 
-latency := metrics.histogram("request_seconds").buckets([0.005, 0.01, 0.05, 0.1, 0.5, 1.0])
-latency.describe("request latency", "s")
-latency.observe(0.234)
+    latency := metrics.histogram("request_seconds").buckets([0.01, 0.1, 1.0])
+    latency.observe(0.05)
+    latency.observe(0.234)
+
+    print(metrics.snapshot_text())
 ```
 
-`labels(["k1", "v1", "k2", "v2"])` takes a flat key/value list and returns an
-instrument bound to that label set. Each distinct set accumulates on its own, so
-the two `orders_total` lines above are separate series that render under one
-`# TYPE` line. `.buckets([...])` sets a histogram's boundaries (choose them
-before the first observation; the default is a 1..5000 ladder), bumps
-`registry_epoch` so cached snapshot views update immediately, and hands back
-the instrument to record into, since the boundaries decide how many bucket
-cells the series has. `describe(help, unit)` attaches a `# HELP` line and feeds the
-OTLP description and unit. Whole-number values still render cleanly: a count
-reads `5`, not `5.0`.
+```
+# TYPE cpu_load gauge
+cpu_load 0.7
+# HELP orders_total orders placed
+# TYPE orders_total counter
+orders_total 1
+orders_total{region="eu"} 1
+# TYPE request_seconds histogram
+request_seconds_bucket{le="0.01"} 0
+request_seconds_bucket{le="0.1"} 1
+request_seconds_bucket{le="1"} 2
+request_seconds_bucket{le="+Inf"} 2
+request_seconds_count 2
+request_seconds_sum 0.284
+request_seconds_min 0.05
+request_seconds_max 0.234
+```
 
-Recording is lock-free. An instrument is a handle onto the atomic cells of one
-series, resolved when you create it, so `inc`, `add`, `set` and `observe` take
-no lock at all: hot integer and histogram bucket cells are striped across 16
-cache-line-aligned `AtomicInt` cells per series (indexed per task and updated
-with hardware `fetch_add`, summed on scrape; fractional floats and histogram
-min/max use compare-and-swap). Name lookups are cached per task in thread-local
-maps (invalidated on `reset()`), so resolving a metric by name hits the
-8-shard registry mutex only once per task per series. An instrument is
-therefore safe to keep in a global and write from every task, and it is equally
-fine to resolve one per request the way the std clients do.
+| Kind | For | Methods |
+| --- | --- | --- |
+| `counter(name)` | A total that goes up | `inc()`, `add(n)`, `value()` |
+| `gauge(name)` | A number that goes up and down | `set(n)`, `add(n)`, `value()` |
+| `histogram(name)` | How values are spread, such as response times | `observe(n)`, `count()`, `sum()`, `min()`, `max()` |
 
-A scrape is coherent per series, not process-wide. Within one histogram the
-buckets never outrun the count and the `+Inf` bucket always equals it, which is
-the property Prometheus needs. Two different series may have been read
-microseconds apart and need not describe the same instant.
+Values are floats. Spaces in a name become underscores.
 
-`reset()` is for tests and short-lived tools. It clears the registry and leaves
-behind the cells that instruments already hold, so an instrument taken before a
-reset goes on writing to a series nothing can scrape. Take a fresh one after.
+All three can also take:
 
-The std clients register these on your behalf:
+- **`labels(["key", "value", ...])`** gives you the same metric for one set of labels.
+  Each set is counted separately, so don't put user IDs in there.
+- **`describe(help, unit)`** adds a description. The first one for a name wins.
 
-| Metric | Labels | Source |
-|--------|--------|--------|
-| `http_client_requests_total` | `method`, `status` | `http` client calls |
-| `http_client_duration_ms` | `method` | `http` client calls |
-| `http_server_requests_total` | `method`, `route`, `status` | `begin/end_server_span` |
-| `http_server_duration_ms` | `method`, `route` | `begin/end_server_span` |
+A histogram also has `buckets([...])`, which sets its boundaries. The default is 1, 5, 10,
+25, 50, 100, 250, 500, 1000 and 5000, which suits milliseconds. Call it before the first
+`observe`, and use the histogram it returns.
+
+You can keep a metric in a global and update it from any task, or look it up by name each
+time. Neither takes a lock.
+
+`metrics.snapshot()` returns the values as a list, for when you want to read them
+yourself.
+
+**Note:** `metrics.reset()` is for tests. A counter you got before the reset keeps
+counting, but nothing reads it any more. Get a new one after.
+
+### Metrics you get for free
+
+| Metric | Labels | From |
+| --- | --- | --- |
+| `http_server_requests_total` | `method`, `route`, `status` | `std.web` |
+| `http_server_duration_ms` | `method`, `route` | `std.web` |
+| `http_client_requests_total` | `method`, `status` | HTTP client calls |
+| `http_client_duration_ms` | `method` | HTTP client calls |
 | `rpc_client_requests_total` | `rpc_method`, `grpc_status` | gRPC client calls |
 | `rpc_client_duration_ms` | `rpc_method` | gRPC client calls |
-| `db_queries_total` | `driver`, `op`, `status` | Postgres and MySQL calls |
-| `db_query_duration_ms` | `driver`, `op` | Postgres and MySQL calls |
+| `db_queries_total` | `driver`, `op`, `status` | Postgres and MySQL |
+| `db_query_duration_ms` | `driver`, `op` | Postgres and MySQL |
 
-## Exposing /metrics for Prometheus
+[Web apps](web.md#metrics) lists a few more that `std.web` keeps.
 
-`std.prometheus` renders the registry in Prometheus text format and serves it.
-Run it in the background next to your app:
+**Note:** the `http_client_` and `rpc_client_` metrics are only recorded while tracing is
+on. If you use Prometheus without a collector, call `trace.set_active(true)` at startup.
+
+## Serve metrics to Prometheus
+
+A `std.web` app from `web.new()` already answers `/metrics`. In any other program, start a
+server for it:
 
 ```pith
 import std.metrics as metrics
 import std.prometheus as prometheus
 
-fn serve_metrics() -> Int!:
-    return prometheus.serve("0.0.0.0", 9464)!
-
 fn main() -> Int!:
-    spawn serve_metrics()
-    run_server()!
-    return 0
+    metrics.counter("orders_total").inc()
+    return prometheus.serve("127.0.0.1", 9464)!
 ```
 
-`serve` answers `GET /metrics` with the current snapshot (including any `# HELP`
-lines) and 404s everything else. It's pull-based, so there's no interval to
-configure: Prometheus scrapes on its own schedule. Prometheus metrics and OTLP
-push are independent; use either, both, or neither.
+```sh
+curl http://127.0.0.1:9464/metrics
+```
 
-It drains like every other std listener (see [signals and graceful
-shutdown](signals.md)). On a shutdown request the port stops accepting, so a
-scrape that arrives after the signal is refused, and a scrape already in flight
-is finished inside the grace period instead of being cut off mid-response.
-`serve` then returns how much was still unfinished when that period expired, or
-0 for a clean drain.
+```
+# TYPE orders_total counter
+orders_total 1
+```
 
-## Tracing
+`serve` runs until the program shuts down, so start it with `spawn` if you have other work
+to do. It answers `GET /metrics` and gives a 404 for the rest, and handles up to 64
+requests at once.
 
-A span is one timed unit of work: a name, a start and end, some attributes, a
-status, and its place in a trace. You start a span, do the work, and end it.
+On a [shutdown](signals.md) it stops accepting and lets open requests finish. It returns
+how many didn't, so 0 is a clean stop.
+
+If you'd rather put it on a server you have, `prometheus.metrics_response()` builds the
+response.
+
+**Important:** there's no sign-in on this port. Bind it to an address only Prometheus can
+reach.
+
+## Time a piece of work
+
+A span has a name, a start and an end, and belongs to a trace:
+
+```pith no-check
+import std.trace as trace
+
+fn charge(order: Order):
+    span := trace.start("charge")
+    defer span.end()
+
+    span.set_attr("order.id", order.id).set_attr_int("cents", order.cents)
+    if order.cents == 0:
+        span.add_event("free order")
+    span.set_status(trace.STATUS_OK, "")
+```
+
+| Call | What it does |
+| --- | --- |
+| `trace.start(name)` | Starts a span |
+| `trace.start_kind(name, kind)` | The same, with a kind: `trace.INTERNAL` (the default), `SERVER`, `CLIENT`, `PRODUCER` or `CONSUMER` |
+| `set_attr(key, text)` | Adds a detail. Also `set_attr_int`, `set_attr_float` and `set_attr_bool` |
+| `add_event(name)` | Marks a moment. `add_event_attrs` takes a list of `trace.Attr` too |
+| `add_link(ctx)` | Points at a span in another trace |
+| `set_status(code, message)` | `trace.STATUS_OK` or `trace.STATUS_ERROR` |
+| `context()` | The span's IDs, for passing on |
+| `end()` | Finishes the span |
+
+A span keeps up to 128 attributes, 128 events and 128 links, and counts what it drops.
+
+While tracing is off, these calls do next to nothing, so leave them in. `obs.init()` turns
+it on when there's an endpoint, and `trace.set_active(true)` turns it on by hand.
+
+### Spans nest
+
+A span you start inside another one becomes its child:
 
 ```pith
 import std.trace as trace
 
-fn handle_request():
-    span := trace.start("handle_request")
-    span.set_attr("http.route", "/api").set_attr_int("http.status_code", 200)
-    span.add_event("cache.miss")
-    ... work ...
-    span.set_status(trace.STATUS_OK, "")
+fn main():
+    trace.set_active(true)
+    outer := trace.start("outer")
+    inner := trace.start("inner")
+    print("{inner.parent_id == outer.span_id}")
+    inner.end()
+    outer.end()
+```
+
+```
+true
+```
+
+### Carry a trace into a task
+
+A new task starts with no current span. Take the context first, and restore it inside:
+
+```pith
+import std.trace as trace
+
+fn resize(ctx: trace.SpanContext):
+    trace.with_context(ctx)
+    span := trace.start("resize")
+    print("same trace: {span.trace_id == ctx.trace_id}")
     span.end()
+
+fn main():
+    trace.set_active(true)
+    upload := trace.start("upload")
+    ctx := trace.current_context()
+    await spawn resize(ctx)
+    upload.end()
 ```
 
-Attributes are typed: `set_attr` (string), `set_attr_int`, `set_attr_bool`, and
-`set_attr_float`, each chainable. `add_event(name)` records a timestamped point
-on the span (`add_event_attrs` adds attributes to it), and `add_link(ctx)` links
-to another span's context. A span caps its attributes, events and links at 128
-each and counts what it drops, so a runaway loop can't grow one without bound.
-`start_kind(name, kind)` picks the span kind (`SERVER`, `CLIENT`, `PRODUCER`,
-`CONSUMER`, or the default `INTERNAL`); the auto-instrumentation uses `CLIENT`
-and `SERVER`.
-
-### Spans nest on their own
-
-The current span is held in `threadlocal` state (one copy per green task on the
-green backend, one per OS thread on the OS-thread backend), so a span started
-inside another is parented under it automatically. You don't thread a context
-object through every call.
-
-```pith
-outer := trace.start("outer")
-inner := trace.start("inner")   # parented under outer, same trace id
-inner.end()                     # current span is outer again
-outer.end()
+```
+same trace: true
 ```
 
-When tracing is off, `start` returns a non-recording span that touches no
-per-task state, and `end` on it does nothing. The check is a single bool, so
-instrumented code you leave in an uninstrumented build stays cheap.
+**Important:** give the context a name before the `spawn`. In
+`spawn resize(trace.current_context())`, the argument is worked out on the new task, where
+there's no span yet.
 
-### Crossing a spawn
+### Carry a trace between services
 
-A spawned task starts with its own copy of that state and so has no current
-span, which makes `spawn` the one place where propagation is explicit. Capture
-the parent context before the spawn and restore it inside:
+The standard HTTP and gRPC clients send a `traceparent` header, so the service you call
+joins your trace. On the way in, `std.web` reads it for you.
 
-```pith
-ctx := trace.current_context()
-spawn work_item(ctx)
+If you write your own server on `std.net.http`, wrap each request:
 
-fn work_item(ctx: trace.SpanContext):
-    trace.with_context(ctx)     # re-establish the parent in this task
-    span := trace.start("work_item")
-    ... work ...
-    span.end()
-```
-
-## Sampling
-
-By default every span in an active trace is recorded (the
-`parentbased_always_on` sampler). In production you usually sample a fraction to
-control volume and cost. `std.obs` reads the standard variables:
-
-```
-OTEL_TRACES_SAMPLER=parentbased_traceidratio
-OTEL_TRACES_SAMPLER_ARG=0.1        # keep 10%
-```
-
-The samplers are `always_on`, `always_off`, `traceidratio`, and the
-`parentbased_` variants of each. The ratio decision is deterministic on the
-trace ID, so every service that sees a trace makes the same call and a trace is
-kept or dropped as a whole. The `parentbased_` samplers inherit an incoming
-decision from the `traceparent`, which keeps a distributed trace intact: a
-downstream service records its spans only if the caller's were sampled.
-
-An unsampled span is not a no-op. It still carries a valid context and
-propagates (so downstream and child spans agree), but it isn't recorded or
-exported. The sampling decision rides out in the `traceparent` flags (`-01`
-sampled, `-00` not).
-
-## Propagation across services
-
-Trace context crosses a process boundary as a W3C `traceparent` header
-(`00-{trace}-{span}-{flags}`). The std clients handle both ends of it:
-
-- **Outbound**: the gRPC and HTTP clients inject `traceparent` from the current
-  span, so the service you call joins your trace.
-- **Inbound**: on a server, `begin_server_span(req)` reads any incoming
-  `traceparent`, opens a `SERVER` span under it, and makes it current;
-  `end_server_span(span, status)` closes it and records the server RED metrics.
-
-```pith
+```pith no-check
 span := http.begin_server_span(req)
 resp := route(req)
 http.end_server_span(span, resp.status)
 ```
 
-If you're speaking a protocol the std clients don't cover, `format_traceparent`
-and `parse_traceparent` give you the raw header both ways.
+`end_server_span` also records the two `http_server_` metrics while tracing is on. Its
+`route` label is the path as it was sent, so paths with IDs in them make a lot of series.
 
-An inbound header is untrusted input, so `parse_traceparent` validates it before
-it trusts it. The version, trace ID, span ID and flags must each be exactly
-their spec width in hex; anything else returns `none` and starts a fresh trace
-instead of joining a bogus one. The sampled decision is read as bit 0 of the
-flags byte, as the spec defines it, so a peer that sets another flag alongside
-it (`-03`) is still understood as sampled.
+For any other protocol, `trace.format_traceparent(ctx)` makes the header, and
+`trace.parse_traceparent(text)` reads one. A header that isn't valid gives you `none`, and
+the request starts a new trace.
 
-The spec writes the IDs in lowercase, and `format_traceparent` emits them that
-way, but an uppercase header is still accepted and joined, because an upstream
-that gets the case wrong is easier to diagnose from a connected trace than from
-a silently broken one. The IDs are lowercased as they are parsed, so what the
-service propagates and exports is canonical whatever a peer sent.
+## Keep a share of your traces
 
-## OTLP export
+By default you keep every trace. In a busy service, keep some of them:
 
-`std.obs.init()` reads the environment and wires everything up. The variables
-follow the OpenTelemetry SDK names:
+```sh
+export OTEL_TRACES_SAMPLER=parentbased_traceidratio
+export OTEL_TRACES_SAMPLER_ARG=0.1
+```
 
-| Variable | Meaning | Default |
-|----------|---------|---------|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector base URL; unset means off | None |
-| `OTEL_SERVICE_NAME` | `service.name` on exported data | `pith-service` |
-| `OTEL_SERVICE_VERSION` | `service.version` | None |
-| `OTEL_SERVICE_INSTANCE_ID` | `service.instance.id` | Generated per process |
-| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attrs, `k1=v1,k2=v2` | None |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
-| `OTEL_EXPORTER_OTLP_HEADERS` | Auth/tenant headers, `k1=v1,k2=v2` | None |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-request timeout (ms) | `10000` |
-| `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `zstd` to compress request bodies | None |
-| `OTEL_TRACES_SAMPLER` / `_ARG` | Sampler and argument (see sampling) | `parentbased_always_on` |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between metric flushes | `60000` |
-| `OTEL_BSP_SCHEDULE_DELAY` | Milliseconds between span flushes | `5000` |
+That keeps 10%. The choice comes from the trace ID, so every service that sees a trace
+decides the same way.
 
-The exporter batches in the background: it drains finished spans on the span
-interval, POSTs a metric snapshot on the metric interval, and does one final
-flush on `shutdown()`. It retries transient failures (a timeout, a dropped
-connection, `429`, or any `5xx`) with exponential backoff, honoring a
-`Retry-After` header clamped to `0..=60` seconds (`0..=60000 ms`); a permanent
-`4xx` is dropped without retry. Spans that
-finish faster than the collector drains them are capped, so a burst can't grow
-the buffer without bound.
+| Sampler | Keeps |
+| --- | --- |
+| `always_on` | Everything |
+| `always_off` | Nothing |
+| `traceidratio` | The share you set |
+| `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` | What the caller decided. With no caller, the same as above |
 
-The exported data is complete. Spans carry typed attributes, events, links and
-a status; histograms carry their explicit bucket bounds, per-bucket counts, and
-min/max (so a backend can estimate percentiles); and the resource carries
-`service.name`/`version`/`instance.id`, the `telemetry.sdk.*` identity, and any
-`OTEL_RESOURCE_ATTRIBUTES`. `OTEL_EXPORTER_OTLP_HEADERS` is what lets you reach
-a hosted backend: an API key or tenant header rides on every request over both
-transports.
+A trace you don't keep is still passed on, marked as not sampled, so the next service
+knows.
 
-### Transports
-
-`http/protobuf` (the default) POSTs protobuf to `/v1/traces` and `/v1/metrics`,
-optionally gzip- or zstd-compressed. `grpc` makes a unary call to the
-collector's `TraceService`/`MetricsService` `Export` methods carrying the
-identical protobuf, with the auth headers as gRPC metadata. The gRPC transport
-is TLS-only: the exporter dials with `grpc.dial` and never with `grpc.dial_h2c`,
-so a `grpc` target needs an `https://` endpoint. A plain `http://` gRPC endpoint
-fails with a clear message instead of mis-dialing.
+In code, use `trace.set_sampler(trace.SAMPLER_PARENT_TRACEIDRATIO, 0.1)`.
 
 ## Flushing on exit
 
-The exporter batches, so at any moment there is a span batch in memory that the
-collector has not seen. A process killed at that moment loses it, and the spans
-worth having are usually the ones from the minute a deploy went wrong.
+Spans wait in memory for up to 5 seconds, so a program that just stops loses the last few.
 
-A graceful shutdown does not lose them. When `obs.start()` spawns its exporter,
-it registers with `std.shutdown` as a subsystem with shutdown work of its own,
-and answers only once its final export has finished. A server that drains on
-`SIGTERM` therefore waits for that export before returning:
+A server that shuts down cleanly doesn't. `listen` waits for the final send before it
+returns:
 
 ```pith
+import std.net.http as http
 import std.obs as obs
 import std.shutdown as shutdown
 import std.web as web
@@ -316,42 +362,30 @@ import std.web as web
 fn main() -> Int!:
     obs.init()
     shutdown.on_signals()!
-    # returns after the in-flight requests AND the final span batch are done
-    web.new().get("/", home).listen("0.0.0.0", 8080)!
+    app := web.new().get("/", fn(req: web.Request) => http.text(200, "hello"))
+    app.listen("0.0.0.0", 8080)!
     return 0
 ```
 
-No extra call is needed, because `listen` already waits. The whole drain is
-bounded by `shutdown.set_drain_deadline(ms)` (15 seconds by default), so an
-unreachable collector delays a shutdown but cannot wedge it. The export is best
-effort, and a failed POST is dropped with no retry past the deadline.
+The whole shutdown has 15 seconds, so a collector that's down can't hold it up for longer.
+Change that with `shutdown.set_drain_deadline(ms)`. [Signals](signals.md) has the rest.
 
-The exporter notices a shutdown within about 100ms instead of at the end of its
-own interval. The span delay defaults to 5 seconds and the metric interval to a
-minute, so a batch that waited a full interval after `SIGTERM` would already
-have spent the grace period.
+In a program without a server, call `obs.shutdown()` before you return. It waits up to 5
+seconds for the last send.
 
-Calling `obs.shutdown()` by hand does the same thing for a program with no
-server: it stops the exporter and waits (up to 5 seconds) for the final export
-instead of guessing at how long it takes.
+## What's missing
 
-In `std.shutdown`, `shutdown.leave()` clamps `inflight_count` at `0`, and
-`await_signal()` ignores signals other than `SIGTERM`, `SIGINT`, and `SIGHUP`.
-See [docs/signals.md](signals.md) for the drain itself.
+- **Logs aren't sent.** `std.log` doesn't know about the current span either. Pass the IDs
+  in yourself, as [Logging](logging.md#tie-logs-to-a-trace) shows.
+- **The exporter watches itself.** Its own requests to the collector show up as
+  `HTTP POST` spans and in the `http_client_` metrics.
+- **Metrics are cumulative only.** There are no exemplars and no delta temporality.
 
-## What isn't here yet
+## Related reading
 
-- **OTLP logs**: logs aren't exported over OTLP, and `std.log` does not read
-  the active span. It has no dependency on `std.trace`, so a record emitted
-  inside a `trace.start()` span carries no trace or span ID of its own. To
-  correlate logs with traces, pass the IDs into the logger yourself with
-  `logger.trace_context(trace_id, span_id)`. In `std.log`, console field keys
-  containing whitespace, control characters, or `=` are quoted and escaped,
-  and non-finite floats serialize as `null` in JSON output.
-- **gRPC without TLS**: the OTLP/gRPC transport requires TLS. The gRPC client
-  can speak cleartext h2c (`grpc.dial_h2c`), but the exporter does not use it,
-  so a bare local collector on `:4317` is unreachable. Use `http/protobuf` or an
-  `https` gRPC endpoint.
-- **Exemplars and delta temporality**: metrics export as cumulative, which
-  matches how Pith accumulates them. There are no exemplars or delta
-  temporality.
+- [Web apps](web.md#see-what-the-server-is-doing): metrics, traces and access logs in a
+  server.
+- [Logging](logging.md): structured logs, and adding trace IDs to them.
+- [Signals](signals.md): stopping a program cleanly.
+- [How telemetry works inside](internals/telemetry.md): the lock-free cells behind a
+  metric, for people working on it.

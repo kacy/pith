@@ -1,14 +1,21 @@
-# Web
+# Web apps
 
-`std.web` is a small, opinionated layer over `std.net.http`. It owns two things:
-routing and the accept loop. The request and response types still come from
-`std.net.http`, so there is only one set of builders to learn.
+`std.web` is Pith's web framework. You give it routes and handlers, and it runs
+the server: one task per connection, with timeouts, size limits and metrics
+already on.
 
-## A server in ten lines
+It also has sessions, sign-in, CSRF and CORS protection, static files,
+WebSockets and HTTP/2. Requests and responses come from `std.net.http`, which
+[HTTP servers and clients](http_apps.md) covers.
+
+If you're new to it, [A page to look at](book/web.md) builds a small app from
+scratch.
+
+## Start a server
 
 ```pith
-import std.web as web
 import std.net.http as http
+import std.web as web
 
 fn main() -> Int!:
     app := web.new().get("/", fn(req: web.Request) => http.text(200, "hello"))
@@ -16,38 +23,72 @@ fn main() -> Int!:
     return 0
 ```
 
-`web.new()` gives you an app that already answers `GET /healthz` with `200 ok`, so a
-load balancer has something to poll before you have written a single route. `listen`
-binds the socket and serves forever.
-
-## Routes
-
-Add routes with `get`, `post`, `put`, `patch`, `delete`, and `head`, or with
-`handle(method, pattern, handler)` for any other method. Each one returns a new
-app, so calls chain:
-
-```pith
-app := web.new().get("/", home).post("/users", create)
+```sh
+curl http://127.0.0.1:8080/
 ```
 
-A line that starts with `.` does not continue the line before it, so a chain stays
-on one line unless it is wrapped in parentheses. Once you have more than a couple of
-routes, it is often clearer to add them one per line:
+```
+hello
+```
+
+`listen` binds the address and serves until the program is told to stop. It
+returns when a [shutdown](#shut-down-cleanly) finishes.
+
+`web.new()` starts you off with two routes: `GET /healthz`, which answers `ok`
+for your load balancer, and `GET /metrics`. `web.bare()` has only `/healthz` and
+records no metrics.
+
+**Important:** `/metrics` is open to anyone who can reach the server. If that's
+the internet, put a guard on it with [`group`](#guard-some-of-your-routes).
+
+## Add routes
+
+There's a method for each verb: `get`, `post`, `put`, `patch`, `delete` and
+`head`. Use `handle(method, pattern, handler)` for anything else.
+
+Each one returns a new app, so you can chain them:
+
+```pith
+app := (web.new()
+    .get("/", home)
+    .get("/users/:id", show)
+    .post("/users", create))
+```
+
+A chain that spans lines needs the parentheses. You can also assign as you go:
 
 ```pith
 mut app := web.new()
 app = app.get("/", home)
 app = app.get("/users/:id", show)
-app = app.post("/users", create)
 ```
 
-Routes match in the order you add them and the first match wins, so put your most
-specific paths first.
+**Note:** the first route that matches wins, in the order you added them. With
+`/users/:id` first, a later `/users/me` never runs. Put specific paths before
+general ones.
 
-## Path parameters
+A trailing slash doesn't matter. `/users/42` and `/users/42/` reach the same
+route.
 
-A segment that starts with `:` is a parameter. The router pulls it out of the request
-path and hands it to the handler by name:
+### What a request without a handler gets
+
+| Request | Answer |
+| --- | --- |
+| A path no route has | `404 Not Found` |
+| A path you have, under a method you don't | `405 Method Not Allowed`, with an `Allow` header |
+| `HEAD` on a `GET` route | The `GET` handler's headers, including `Content-Length`, and no body |
+| `OPTIONS` on a path you have | `204`, with an `Allow` header |
+| `OPTIONS *` | `200`, with every method the app uses in `Allow` |
+| A handler that crashes, such as an index out of range | `500`, and [the server keeps running](failure_isolation.md) |
+
+If you can answer `HEAD` without building the body, add a `head` route for the
+path. It wins over the `GET` one.
+
+Middleware runs for both kinds of `OPTIONS`. It doesn't run for a 404 or a 405.
+
+## Take parameters from the path
+
+Start a segment with `:` to capture it, and read it by name:
 
 ```pith
 fn show(req: web.Request) -> http.HttpResponse:
@@ -56,226 +97,139 @@ fn show(req: web.Request) -> http.HttpResponse:
 app := web.new().get("/users/:id", show)
 ```
 
-`GET /users/42` calls `show` with `req.param("id")` equal to `"42"`. A trailing slash
-is ignored, so `/users/42` and `/users/42/` hit the same route. In net/http, `/dir`
-redirects to `/dir/` only when a subtree pattern is registered. This router
-has no subtree patterns, so both spellings reach the route and neither is
-redirected.
+To capture the rest of the path, start the last segment with `*`. For
+`/files/*path`:
 
-A last segment that starts with `*` matches the rest of the path, including
-nothing at all. `/files/*path` matches `/files`, `/files/a.txt` and
-`/files/docs/a.txt`, and `req.param("path")` is `""`, `"a.txt"` and
-`"docs/a.txt"`.
+| Request | `req.param("path")` |
+| --- | --- |
+| `/files` | `""` |
+| `/files/a.txt` | `"a.txt"` |
+| `/files/docs/a.txt` | `"docs/a.txt"` |
 
 ### Percent-encoding
 
-The router splits the path on its literal `/` characters first and decodes
-each segment after that. So:
+The path is split on `/` first, and each piece is decoded after that:
 
-- A literal pattern segment matches the decoded segment: `/café` matches a
-  request for `/caf%C3%A9`, and `/api` matches `/%61pi`.
-- An encoded slash stays inside its segment. `/files/:name` matches
-  `/files/a%2Fb` with `name` equal to `"a/b"`, and `/files/:dir/:name` does
-  not match it.
-- A parameter is decoded the way a path is decoded, so `%20` is a space and
-  `+` stays a `+`. Only a query string or a form body uses `+` for a space.
-- A `*` parameter is the remaining segments, each decoded and joined with
-  `/`, so an encoded slash in it looks like any other slash. A handler that
-  uses one as a file name has to check it, as `http.serve_dir` does.
+- `/files/:name` matches `/files/a%2Fb`, and `name` is `"a/b"`. The encoded
+  slash doesn't make a new segment.
+- `/café` matches a request for `/caf%C3%A9`, and `/api` matches `/%61pi`.
+- `%20` is a space and `+` stays a `+`. Only query strings and form bodies use
+  `+` for a space.
 
-Group prefixes are compared the same way, so `/%61pi/me` is inside
-`group("/api", guard)`. Whenever `%` appears in the request path,
-`app.group(...)` scope matching also checks decoded slash-split and
-dot-resolved segments, so encodings such as `%2F` or `%2F..%2F` cannot bypass
-a deeper group guard.
+**Important:** a captured value can hold a slash or `..` that was encoded in the
+request. Check it before you use it as a file name, or let
+[`static`](#serve-static-files) do the work.
 
 ### Canonical paths
 
-A request path that is not in canonical form gets a `301` to the one that is,
-with the query string kept. This is what net/http's `ServeMux` does, and it
-happens before any route or middleware sees the request:
+An untidy path gets a `301` to the tidy one, with the query string kept, before
+any route or middleware sees it. `/a//b`, `/a/./b` and `/a/x/../b` all go to
+`/a/b`, and a trailing slash is kept.
 
-- Repeated slashes collapse: `/a//b` goes to `/a/b`
-- `.` segments are dropped: `/a/./b` goes to `/a/b`
-- `..` segments remove the segment before them: `/a/b/../c` goes to `/a/c`.
-  A `..` at the root stays at the root, so `/../etc/passwd` goes to
-  `/etc/passwd` and a path never climbs above `/`
-- An encoded dot counts as a dot, so `/a/%2e%2e/b` goes to `/b`
-- A trailing slash is kept
+An encoded dot counts as a dot, so `/a/%2e%2e/b` goes to `/b`. A path can't
+climb above `/`: `/../etc/passwd` goes to `/etc/passwd`, on your site.
 
-`http.clean_path(path)` computes the canonical form and
-`http.path_is_clean(path)` checks for it. The check reads the path in place
-and allocates nothing, so a request whose path is already clean costs one
-scan. Because repeated slashes collapse, a `Location` never starts with `//`,
-which a browser would read as a different host.
+`http.clean_path(path)` gives you the tidy form and `http.path_is_clean(path)`
+checks for it.
 
-## The request
+## Read the request
 
-A handler receives a `web.Request`. The common accessors are:
+| Call | What you get |
+| --- | --- |
+| `req.param(name)` | A path parameter, or `""` |
+| `req.query(name)` | A query-string value, or `""` |
+| `req.query_or(name, fallback)` | The same, with a fallback for missing or empty |
+| `req.form_value(name)` | A form field, from the body and then the query string, or `""` |
+| `req.header(name)` | A header, or `""` |
+| `req.body()` | The body as text |
+| `req.is_json()` | Whether `Content-Type` is `application/json` |
+| `req.method()`, `req.path()` | The method and the path, without the query string |
+| `req.peer_ip()`, `req.peer_address()` | The client's IP, or `ip:port` |
+| `req.value(key)` | Something a middleware attached, or `""` |
 
-- `req.param(name)`: a path parameter, or `""`
-- `req.query(name)`: a query-string value, or `""`
-- `req.query_or(name, fallback)`: a query-string value, or `fallback` when it is
-  missing or empty
-- `req.header(name)`: a request header, or `""`
-- `req.body()`: the body as text
-- `req.is_json()`: true when the `Content-Type` is `application/json`
-- `req.method()` and `req.path()`
-- `req.peer_address()` and `req.peer_ip()`: the client's address, as `ip:port` or
-  just the IP. This is the peer of the connection, so behind a proxy it is the
-  proxy, and it is `""` in a task the handler spawned
+For cookies, uploads and raw bytes, use `req.raw`, the `std.net.http` request
+underneath.
 
-When you need more, like cookies, multipart parts, or the raw bytes, reach through
-`req.raw`, which is the underlying `std.net.http` request.
+**Note:** the peer is whoever holds the other end of the connection. Behind a
+proxy, that's the proxy. In a task your handler spawned, it's `""`.
 
-## Request bodies & JSON
+A body field counts only on `POST`, `PUT` and `PATCH`.
+[Forms](http_apps.md#forms) has the parsing rules and the calls that return
+every value.
 
-Most JSON APIs read a struct out of the request body. `web.parse[T]` does that:
-give it the request and the struct you expect, and it hands back a typed value
-or a decode error. The struct's fields have to be `pub` so the decoder can fill them
-in.
+## Accept JSON
+
+Describe the body as a struct, and `web.parse[T]` fills it in. The fields have
+to be `pub`:
 
 ```pith
+import std.json as json
+import std.net.http as http
+import std.web as web
+
 struct NewUser:
     pub name: String
     pub age: Int
 
 fn create_user(req: web.Request) -> http.HttpResponse:
     if not req.is_json():
-        return http.bad_request_response()
-    parsed := web.parse[NewUser](req)
-    if parsed.is_err:
-        return http.bad_request_response()
-    user := parsed.ok
-    return http.json(201, user_json(user))
+        return http.text(415, "send application/json")
+    user := web.parse[NewUser](req) catch problem:
+        return http.text(400, problem.message)
+    body := json.make_object()
+    json.object_set(body, "name", json.make_string(user.name))
+    json.object_set(body, "age", json.make_int(user.age))
+    return http.json(201, json.encode(body))
 ```
 
-A handler returns a response instead of propagating an error, so check
-`parsed.is_err` and answer with a 400 instead of using `!`. `req.is_json()` turns
-away anything that is not `application/json` before you try to decode, and a
-malformed body still lands in the `is_err` branch, so both cases come back as a clean
-400. The error's message says which it was: `invalid json at byte 0` for a body
-that is not JSON, with the byte the parser stopped at, and `missing json field: age`
-for an object that leaves a field out.
-
-Under the hood, `web.parse[T]` is just `json.decode_text[T](req.body())`. Use
-`json.decode_text` directly when you already have the body text and not a request.
-
-A target's fields may be `Int`, `String`, `Bool`, `Float`, an optional of those
-(`Float?` reads as `none` when the key is absent), or another struct with the
-same kinds of fields, which is filled in place. A `Float` field takes any JSON
-number: `1.5`, `-2.5e-3`, and an integer such as `3`, which widens to `3.0`. An
-`Int` field takes only an integer, so `1.5` under one is a decode error. `NaN`
-and `Infinity` are not JSON and are refused, as is an exponent past the range
-of a 64-bit float.
-
-```pith
-struct Reading:
-    pub sensor: String
-    pub value: Float
-    pub delta: Float?
-
-fn record(req: web.Request) -> http.HttpResponse:
-    parsed := web.parse[Reading](req)
-    if parsed.is_err:
-        return http.bad_request_response()
-    r := parsed.ok
-    return http.text(200, "{r.sensor}: {r.value}")
+```sh
+curl -H 'Content-Type: application/json' -d '{"name": "ada", "age": 36}' http://127.0.0.1:8080/users
+curl -H 'Content-Type: application/json' -d '{"name": "ada"}' http://127.0.0.1:8080/users
 ```
 
-A field may also be a `List` of any of those scalars or of another struct, so
-an array in the document decodes in the same call. The filler builds the list
-as it reads the array, and builds each element struct with it. A wrong element
-is reported by its position (`expected int element: sizes[2]`,
-`items[1]: missing string field: sku`):
-
-```pith
-struct Item:
-    pub sku: String
-    pub qty: Int
-
-struct Order:
-    pub id: Int
-    pub tags: List[String]
-    pub items: List[Item]
-
-fn place(req: web.Request) -> http.HttpResponse:
-    parsed := web.parse[Order](req)
-    if parsed.is_err:
-        return http.bad_request_response()
-    order := parsed.ok
-    return http.text(200, "{order.id}: {order.items.len()} items")
+```
+{"name":"ada","age":36}
+missing json field: age
 ```
 
-A field may also be a `Map[String, _]`, for an object whose keys are data
-rather than field names. Lists and maps nest: the value of a map or the
-element of a list may be a scalar, a struct, another list or another map. A
-map's members are inserted as they are read, and a repeated key keeps its last
-value. A wrong value is reported by its path (`expected int element:
-scores.bob`, `variants.xl: missing int field: qty`, `expected int element:
-grid[1][3]`):
+A handler returns a response and can't fail, so catch the error and turn it into
+a 400.
 
-```pith
-struct Variant:
-    pub qty: Int
-    pub price: Float
+### What a field can be
 
-struct Product:
-    pub sku: String
-    pub scores: Map[String, Int]
-    pub variants: Map[String, Variant]
-    pub grid: List[List[Int]]
-    pub labels: Map[String, List[String]]
+| Type | In the JSON |
+| --- | --- |
+| `Int` | An integer. `1.5` is an error |
+| `Float` | Any number, `3` and `-2.5e-3` included |
+| `String`, `Bool` | The same |
+| `Int?`, `String?` and so on | `none` when the key is missing |
+| Another struct | An object |
+| `List[...]` | An array of numbers, strings, booleans, structs, lists or maps |
+| `Map[String, ...]` | An object whose keys are data |
 
-fn stock(req: web.Request) -> http.HttpResponse:
-    parsed := web.parse[Product](req)
-    if parsed.is_err:
-        return http.bad_request_response()
-    p := parsed.ok
-    mut total := 0
-    for size in p.variants.keys():
-        total = total + p.variants[size].qty
-    return http.text(200, "{p.sku}: {total} in stock")
-```
+Keys your struct doesn't mention are ignored. A key repeated in a map keeps its
+last value.
 
-The checker refuses a `Map` whose key is not a `String`, and a `List` or a `Map`
-whose element is an optional (`docs/limitations.md`). Decode such a
-document through `json.parse` and the node accessors instead. A document
-whose arrays and objects nest 128 levels deep or more is refused, as
-`json.parse` refuses it; 127 levels is the deepest that decodes.
+An error inside a list or map says where it is, as in
+`items[1]: missing string field: sku` or `expected int element: scores.bob`.
 
-Going the other way, build the response body with the `std.json` constructors and
-send it with `http.json`:
+These don't decode:
 
-```pith
-fn user_json(user: NewUser) -> String:
-    obj := json.make_object()
-    json.object_set(obj, "name", json.make_string(user.name))
-    json.object_set(obj, "age", json.make_int(user.age))
-    return json.encode(obj)
-```
+- `NaN` and `Infinity`, or a number too big for a 64-bit float.
+- A document nested 128 levels deep or more.
+- A `Map` with keys other than `String`, or a list or map of optionals. The
+  compiler refuses these. Use `json.parse` and read the document by hand.
 
-`examples/web_json_api.pith` is a complete, self-checking version of this: a
-small book catalog with routes to list, read, create and delete. `POST /books`
-decodes a `NewBook` from the body and answers 400, 415 or 422 when the body is
-not JSON, not sent as JSON, or not a valid book.
+If you already have the text, call `json.decode_text[T](text)`.
 
-## The JSON node pool
+### The JSON node pool
 
-`json.parse` does not return a tree of objects. It returns an `Int` handle into
-a node pool that `std.json` keeps in per-task storage, and nothing in that pool
-is freed when the handle goes out of scope. On a keep-alive connection (one
-task, many requests, a body parsed per request), that adds up.
+`json.parse` returns a number, a handle into a pool that belongs to the current
+task. Your handlers don't have to think about it. The server empties the pool
+after each request, and `web.parse` cleans up after itself.
 
-Servers do not have to manage this. `http.serve_connection`, the other
-`http.serve_*` entry points, and the HTTP/2 stream handler all run your handler
-inside a pool scope and reclaim it when the handler returns, so each request
-starts from an empty pool. The same is true of `web.parse[T]` and every other
-typed decode: the compiler brackets the lowered body and gives the nodes back
-once the struct is built.
-
-That leaves a long-lived task that calls `json.parse` on its own, outside a
-request. Bracket it yourself:
+If you call `json.parse` in a long-running task outside a request, the pool
+grows until you say otherwise. Put a scope around the work:
 
 ```pith
 scope := json.open_scope()
@@ -284,51 +238,87 @@ root := json.parse(text)
 name := json.object_get_string(root, "name")
 ```
 
-A scope reclaims everything parsed since it opened, so scopes nest, but they have
-to close innermost-first: closing an outer scope also closes anything opened
-inside it. Copy the values you want out before the scope closes. Strings and
-numbers pulled out of the tree are independent, but a handle is not. Reading a
-handle after its scope closed reports `invalid` instead of another document's
-value, because node IDs are never reused.
+Copy out the strings and numbers you need before the scope closes. They're safe
+to keep. A handle isn't: read one after its scope closed and you get `invalid`.
+Scopes nest, and closing an outer one closes the ones inside it.
 
-`std.toml` has the same pool and the same `open_scope`/`close_scope`, for
-configuration that gets reloaded instead of read once at startup. Like
-`yaml.parse`, `toml.parse` automatically reclaims allocated pool nodes on
-parse failure.
+`std.toml` has the same pool and the same two calls.
 
-## Responses
-
-`std.web` has no response type of its own. You return an `http.HttpResponse`,
-built with the same helpers you would use anywhere:
+## Send a response
 
 ```pith
 http.text(200, "ok")
 http.json(200, body)
 http.html(200, "<h1>hi</h1>")
+http.no_content()
 http.not_found_response()
 ```
 
-A request that matches no route gets `http.not_found_response()` automatically.
-A request for a path some route serves, under a method none of those routes
-accepts, gets `405 Method Not Allowed` with an `Allow` header that lists the
-methods the path does accept. Neither answer runs middleware.
+[Responses](http_apps.md#build-a-response) lists the rest, with headers and
+cookies.
 
-### HEAD
+### Send HTML safely
 
-A `GET` route answers `HEAD` as well, as net/http's `ServeMux` does. The
-router runs the `GET` handler and the server sends the headers without the
-body, including the `Content-Length` the body would have had. A `HEAD` route
-registered for the same path wins over the `GET` one, for a handler that can
-answer without building the body. `Allow` lists `HEAD` wherever it lists
-`GET`.
+`http.html` sends exactly what you give it. If a value came from outside your
+program, escape it, or it can carry a `<script>` into your page. That includes
+query and path parameters, headers, and anything in your database that arrived
+in a request once.
 
-### Streaming a response
-
-A handler can send its body as it is produced, which suits server-sent events and
-large downloads. Return `http.stream_response` with the head and a function that
-writes the pieces to the `io.BytesWriter` it is given:
+For a fragment, call `html.escape`:
 
 ```pith
+import std.html as html
+
+fn greet(req: web.Request) -> http.HttpResponse:
+    return http.html(200, "<h1>hello, " + html.escape(req.param("name")) + "</h1>")
+```
+
+For a page, use `std.template`. It escapes every value for the place it lands,
+without being asked:
+
+```pith
+import std.template as template
+
+fn greet_page(page: template.Template, req: web.Request) -> http.HttpResponse:
+    ctx := template.context().set("name", req.param("name"))
+    return http.html(200, template.render(page, ctx) catch "")
+```
+
+Compile your templates once, at startup. A syntax error then stops the program
+from starting, where otherwise it would be a 500 on somebody's request.
+
+[HTML and templates](html.md) covers URLs, attributes, scripts and the places
+where escaping isn't enough.
+
+**Note:** `http.html` sends `Content-Type: text/html` with no charset. Put
+`<meta charset="utf-8">` in the page.
+
+### Redirect somewhere the request asked for
+
+A login page often gets a `next` parameter saying where to go afterwards. Send
+the browser there with `web.local_redirect`:
+
+```pith
+fn after_login(req: web.Request) -> http.HttpResponse:
+    return web.local_redirect(req.query("next"), "/")
+```
+
+It answers 303 to `next` only when that's a path on your site: one leading `/`,
+not `//` or `/\`, and no control characters. Otherwise it uses the fallback.
+
+**Important:** don't pass a value from the request to `http.redirect_response`.
+Anyone could make a link to your site that lands on theirs. `web.is_local_path`
+is the check on its own.
+
+### Stream a response
+
+To send a body as you produce it, return `http.stream_response` with the headers
+and a function that writes the rest:
+
+```pith
+import std.bytes as bytes
+import std.io as io
+
 fn ticks(out: io.BytesWriter) -> Int!:
     for i in 0..3:
         out.write_bytes(bytes.from_string_utf8("tick {i}\n"))!
@@ -338,29 +328,447 @@ fn feed(req: web.Request) -> http.HttpResponse:
     return http.stream_response(http.response(200).content_type("text/plain"), ticks)
 ```
 
-The head passes through the middleware like any response, and the function runs
-after it returns, on the same task. HTTP/1.1 sends chunks unless the head has a
-`Content-Length`, and HTTP/2 sends DATA frames. A function that fails, or a client
-that went away, ends the response early, and the client can tell it was cut short.
-
-The client side of this is `client.open(request)`, which returns once the head
-arrives. `read()` hands over the body as it comes and is empty at the end, and
-`close()` returns the connection to the pool:
-
-```pith
-stream := client.open(http.request("GET", "localhost", 8080, "/feed"))!
-defer stream.close()
-while true:
-    piece := stream.read()!
-    if piece.is_empty():
-        break
-    use(piece)
+```
+tick 0
+tick 1
+tick 2
 ```
 
-### WebSockets
+**Note:** if you serve this with `listen_tls`, [raise the idle
+timeout](#http2-and-tls). A stream over HTTP/2 is cut off at 5 seconds
+otherwise.
 
-A route upgrades to a WebSocket session by returning
-`websocket.take_connection` with the request and the function that runs the
+The headers go through your middleware first, and then the function runs on the
+same task. If it fails, or the client leaves, the response stops there and the
+client can tell it was cut short.
+
+To read a stream from the other side, see [Read a response as it
+arrives](http_apps.md#read-a-response-as-it-arrives).
+
+## Wrap handlers in middleware
+
+A middleware takes the rest of the chain and the request, and returns a
+response:
+
+```pith
+fn logging(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
+    print(req.method() + " " + req.path())
+    return next(req)
+
+app := web.new().use_mw(logging).use_mw(auth).get("/", home)
+```
+
+Work before `next` sees the request, and work after it sees the response. Return
+without calling `next` and the handler never runs.
+
+The first one you add is the outermost. Here a request goes through `logging`,
+then `auth`, then `home`, and the response comes back the other way. Middleware
+wraps every route, including `/healthz` and `/metrics`.
+
+### Guard some of your routes
+
+`group` binds a middleware to a path prefix, so your public routes stay public:
+
+```pith
+app := (web.new()
+    .post("/login", handle_login)
+    .group("/api", require_token)
+    .get("/api/me", handle_me))
+```
+
+`/login` and `/healthz` are open. Everything under `/api` goes through
+`require_token`, inside any app-wide middleware.
+
+The prefix covers itself and everything below it. `/api` covers `/api` and
+`/api/me`, and doesn't cover `/apiary`. Spelling a path with `%` escapes doesn't
+get around a group.
+
+### Hand a value to the handler
+
+A guard usually finds out who's calling. Attach that with `with_value`, and read
+it back with `value`:
+
+```pith
+fn require_token(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
+    session := jwt.verify_hs256(req.raw.bearer_token() catch "", secret, expected) catch:
+        return http.unauthorized_response()
+    return next(req.with_value("user", session.subject()))
+
+fn handle_me(req: web.Request) -> http.HttpResponse:
+    return http.response(200).json_body(json.of("user", req.value("user")))
+```
+
+`examples/web_auth.pith` runs this end to end, with the requests a bad token
+gets back. [Passwords and tokens](auth.md) covers `secret` and `expected`.
+
+### Middleware that comes with it
+
+| Middleware | What it does |
+| --- | --- |
+| `web.access_log` | Logs one line per request to stderr |
+| `web.max_body(bytes)` | Answers 413 to a longer body |
+| `web.rate_limit(limiter)` | Answers 429 when the bucket is empty |
+| `web.circuit(breaker)` | Answers 503 while a breaker is open. A 5xx counts as a failure |
+| `session.middleware(store)` | Loads and saves the [session](#remember-a-visitor-with-a-session) |
+| `csrf.middleware(guard)` | Refuses [cross-site](#refuse-cross-site-requests) changes |
+| `cors.middleware(policy)` | Lets [other origins](#let-another-origin-read-your-responses) read responses |
+| `auth.require(guard)` | Turns away anyone who isn't [signed in](#sign-people-in) |
+
+The limiter and breaker come from [Resilience](resilience.md).
+
+Order matters for the last four. Add CORS first, then the session, then CSRF,
+and bind `auth.require` with `group`.
+
+## Remember a visitor with a session
+
+`std.web.session` keeps data about a visitor on the server and gives the browser
+an ID in a signed cookie. Ending a session deletes it, so a sign-out takes
+effect at once.
+
+```pith
+import std.bytes as bytes
+import std.web as web
+import std.web.session as session
+
+fn main() -> Int!:
+    store := session.store(bytes.from_string_utf8(env("SESSION_SECRET")))!
+    app := web.new().use_mw(session.middleware(store)).post("/login", log_in)
+    app.listen("0.0.0.0", 8080)!
+    return 0
+```
+
+The secret signs the cookie. It must be at least 32 bytes, and `store` fails if
+it isn't. Keep it in the environment, out of your source. Changing it signs
+everybody out.
+
+Build the store once in `main`, and let your handlers capture it.
+
+| Call | What it does |
+| --- | --- |
+| `store.set(req, key, value)` | Stores a string. Creates the session if there isn't one |
+| `store.get(req, key)` | The value, or `""` |
+| `store.get_or(req, key, fallback)` | The value, or a fallback |
+| `store.has(req, key)`, `store.keys(req)` | What's in the session |
+| `store.remove(req, key)` | Drops one key |
+| `store.active(req)` | Whether this visitor has a session |
+| `store.rotate(req)` | Moves the session to a new ID, contents included |
+| `store.destroy(req)` | Ends the session and clears the cookie |
+| `store.count()`, `store.sweep()` | How many sessions there are, and drop the expired ones now |
+
+Values are strings, and a key can't be empty or hold a newline. A visitor who
+never has anything stored gets no session and no cookie.
+
+**Important:** `set` and `rotate` return `false` when the store is full. Check,
+and answer 503. Don't send a page that assumes the write worked.
+
+### Change the cookie
+
+The cookie is `HttpOnly`, `Secure` and `SameSite=Lax`, with `Path=/`. It holds
+the ID and a signature, and none of your data.
+
+| Method | Default | What it sets |
+| --- | --- | --- |
+| `.ttl(seconds)` | 86400 (one day) | How long an unused session lives. Each visit extends it |
+| `.cookie_name(name)` | `pith_session` | The cookie's name |
+| `.path(value)` | `/` | The cookie's `Path` |
+| `.same_site(value)` | `Lax` | `Lax`, `Strict` or `None` |
+| `.insecure_over_http()` | off | Drops `Secure`, for local development |
+
+**Important:** without `Secure`, any network between the browser and you can
+steal the session. Never call `insecure_over_http()` in production.
+
+### Rotate the ID when someone signs in
+
+Call `store.rotate(req)` at the top of a successful login, before you record who
+it is. [`guard.sign_in`](#sign-people-in) does this for you.
+
+If you skip it, an attacker can plant a session ID in someone's browser, wait
+for them to sign in, and then use that same ID as them. Rotating retires the
+planted ID.
+
+### How many sessions fit
+
+Sessions live in this process's memory, shared by all its tasks. Restarting the
+program signs everybody out.
+
+Another copy of your program can't see them. If you run two behind a load
+balancer, a visitor who reaches the other one is signed out. Run one, use sticky
+sessions, or keep the state somewhere both can reach.
+
+There's room for 100,000 sessions in the process, across every store. After
+that, a request that needs a new one can't have it.
+
+A login form needs a session before anyone has signed in, to hold its CSRF
+token. A flood of visitors could fill the store that way, so values like that go
+in with `store.set_provisional(req, key, value)`. A session with only
+provisional values lives for at most an hour (`session.PROVISIONAL_TTL`) and is
+evicted first, oldest first, when the store is full. `set` or `rotate` turns it
+into a full session, and full sessions are never evicted.
+
+## Sign people in
+
+`std.web.auth` connects a session to a person. This is a whole login, with the
+[CSRF protection](#refuse-cross-site-requests) a form needs:
+
+```pith
+import std.bytes as bytes
+import std.crypto.password as password
+import std.net.http as http
+import std.web as web
+import std.web.auth as auth
+import std.web.csrf as csrf
+import std.web.session as session
+
+struct Site:
+    door: auth.Guard
+    forms: csrf.Guard
+    # a real app looks this up by username
+    stored_hash: String
+
+fn login_form(site: Site, req: web.Request) -> http.HttpResponse:
+    token := site.forms.token(req)
+    return http.html(200, "<form method=\"post\">" +
+        "<input type=\"hidden\" name=\"csrf_token\" value=\"" + token + "\">" +
+        "<input name=\"user\"><input name=\"password\" type=\"password\">" +
+        "<button>Sign in</button></form>")
+
+fn log_in(site: Site, req: web.Request) -> http.HttpResponse:
+    name := req.form_value("user")
+    if name != "ada" or not password.verify(req.form_value("password"), site.stored_hash):
+        return http.unauthorized_response()
+    if not site.door.sign_in(req, name):
+        return http.text(503, "try again shortly")
+    return http.response(303).header("Location", "/app/me")
+
+fn main() -> Int!:
+    store := session.store(bytes.from_string_utf8(env("SESSION_SECRET")))!
+    site := Site(auth.guard(store), csrf.guard(store), password.hash("correct horse battery staple")!)
+    mut app := web.new()
+    app = app.use_mw(session.middleware(store))
+    app = app.use_mw(csrf.middleware(site.forms))
+    app = app.get("/login", fn(req: web.Request) => login_form(site, req))
+    app = app.post("/login", fn(req: web.Request) => log_in(site, req))
+    app = app.group("/app", auth.require(site.door))
+    app = app.get("/app/me", fn(req: web.Request) => http.text(200, "hello " + req.value("user")))
+    app.listen("127.0.0.1", 8080)!
+    return 0
+```
+
+To try it over plain HTTP on your own machine, add `.insecure_over_http()` to
+the store. Here's what it answers:
+
+| Request | Answer |
+| --- | --- |
+| `GET /app/me`, not signed in | `401 Unauthorized` |
+| `POST /login` without the token | `403 Forbidden`, `csrf token missing or invalid` |
+| `POST /login` with the wrong password | `401 Unauthorized` |
+| `POST /login` with the right one | `303 See Other`, to `/app/me` |
+| `GET /app/me` after that | `hello ada` |
+
+Give an unknown user and a wrong password the same answer, so nobody can use the
+form to find out who has an account.
+
+| Call | What it does |
+| --- | --- |
+| `guard.sign_in(req, subject)` | Rotates the session ID and the CSRF token, then records who it is. `false` when the store is full |
+| `guard.sign_out(req)` | Ends the session on the server |
+| `guard.user(req)` | Who's signed in, or `""` |
+| `guard.signed_in(req)` | Whether anyone is |
+| `guard.redirect_to(path)` | Sends people who aren't signed in there with a 303, where the default is a 401 |
+| `auth.require(guard)` | The middleware. It has to run inside the session middleware |
+
+`require` also puts the subject on the request, so handlers can read
+`req.value("user")`.
+
+Use `redirect_to` for pages. Leave it off for a JSON API, because a script can't
+do much with a redirect to a login form.
+
+**Note:** having a session isn't the same as being signed in. A visitor with a
+shopping cart has one, and `require` still turns them away.
+
+There's no user table in here, and nothing that checks a password. Your app does
+the lookup, and [`std.crypto.password`](auth.md#store-a-password) does the
+checking.
+
+### Slow down password guessing
+
+Put a rate limiter in front of the login route:
+
+```pith
+app = app.group("/login", web.rate_limit(resilience.rate_limiter(5, 10)))
+```
+
+**Important:** that's one bucket for every caller. It caps the total number of
+attempts, but one busy client can use it all up and lock everyone else out until
+it refills. To limit each client, keep a limiter per `req.peer_ip()` in your own
+middleware and cap how many you hold, or have a proxy do it.
+
+## Refuse cross-site requests
+
+A browser sends your cookies with a request even when another site's page caused
+it. That page could submit a form to you as your signed-in user. `std.web.csrf`
+stops that by asking for a token only your own pages can read.
+
+```pith
+import std.web.csrf as csrf
+
+protection := csrf.guard(store)
+app = app.use_mw(session.middleware(store))
+app = app.use_mw(csrf.middleware(protection))
+```
+
+Add it after the session middleware, because the token lives in the session.
+
+`GET`, `HEAD`, `OPTIONS` and `TRACE` pass through. Everything else has to send
+the token, or it gets a 403.
+
+**Important:** never change anything in a `GET` handler. The middleware lets it
+through, and so do browsers.
+
+### Send the token
+
+In a form, put `protection.token(req)` in a hidden field called `csrf_token`:
+
+```pith
+fn render_form(req: web.Request) -> http.HttpResponse:
+    return http.html(200, "<input type=hidden name=csrf_token value=" + protection.token(req) + ">")
+```
+
+From JavaScript, send it in the `X-CSRF-Token` header. The middleware puts a
+copy in a cookie called `csrf_token` that your script can read from
+`document.cookie`.
+
+The token is made the first time you ask for it, and stays the same after that.
+Signing in replaces it, so read it again afterwards.
+
+**Note:** a urlencoded form over 64 KiB isn't searched for the token. Send it in
+the header.
+
+`.header_name(n)`, `.field_name(n)` and `.cookie_name(n)` rename the three
+places.
+
+### Why SameSite isn't enough
+
+The session cookie is `SameSite=Lax`, which stops most of this by itself. You
+still want the token, because `Lax` doesn't cover:
+
+- Another subdomain of your site. A page on `evil.example.com` counts as the
+  same site as `app.example.com`.
+- Old browsers that ignore `SameSite`, and sessions you set to `SameSite=None`.
+- A cookie you wrote yourself without `SameSite`. For its first two minutes,
+  Chrome sends one with a cross-site form post.
+
+The copy in the cookie is a convenience. The check is always against the
+session, so a cookie an attacker planted matches nothing.
+
+## Let another origin read your responses
+
+A browser won't let a page's JavaScript read a response from another origin
+unless that server allows it. `std.web.cors` says which origins you allow, and
+answers the `OPTIONS` preflight browsers send first:
+
+```pith
+import std.web.cors as cors
+
+policy := cors.origins(["https://app.example.com"]).max_age(600)
+app := web.new().use_mw(cors.middleware(policy)).get("/api/items", list_items)
+```
+
+Pick the constructor with care, because it's the security decision:
+
+| Constructor | Who can read | With the user's cookies |
+| --- | --- | --- |
+| `cors.any_origin()` | Everyone. For a public, read-only API | No |
+| `cors.origins(list)` | The origins you list | No |
+| `cors.credentialed_origins(list)` | The origins you list | Yes |
+
+**Important:** every origin in `credentialed_origins` can act as your signed-in
+user. Keep the list short. There's no wildcard, and `"*"` in the list matches
+nothing.
+
+An origin is compared whole: scheme, host and port. `https://app.example.com`
+doesn't match a subdomain, another port, or `http://`.
+
+| Method | Default | What it sets |
+| --- | --- | --- |
+| `.methods(names)` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` | Methods a page may use |
+| `.headers(names)` | `Content-Type`, `Authorization` | Request headers it may send |
+| `.expose(names)` | none | Response headers it may read |
+| `.max_age(seconds)` | not sent | How long a browser may remember the preflight |
+
+Add this middleware first, outside anything that can answer 401. Otherwise a
+plain 401 shows up in the browser's console as a CORS error, and you go looking
+in the wrong place.
+
+An origin you didn't allow gets a 403 for its preflight. An ordinary request
+from it still runs, and the browser keeps the answer from the page.
+
+**Important:** CORS controls who can read. It doesn't stop a request from being
+made, and it isn't a replacement for [CSRF
+protection](#refuse-cross-site-requests).
+
+## Serve static files
+
+```pith
+app := web.new().static("/assets", "public")
+```
+
+`GET /assets/app.js` answers with `public/app.js`. You get:
+
+- `Content-Type` from the extension, or from the first 512 bytes when the
+  extension isn't known.
+- `Last-Modified`, `ETag` and `304` answers, so browsers don't download a file
+  twice.
+- Range requests, for video and resumed downloads.
+- `index.html` for a directory, and 404 if there isn't one. Directories are
+  never listed.
+
+Nothing outside the directory is served. An encoded slash or backslash gets 404,
+and so does a symbolic link that leads out.
+
+**Important:** everything inside it is served, hidden files too. Keep a `.env`
+or a `.git` out of that directory.
+
+[Serve files](http_apps.md#serve-files) has the details, and the calls to use
+from your own handler.
+
+## Serve Markdown as pages
+
+`std.web.pages` renders a directory of Markdown files into a layout template:
+
+```pith
+import std.web.pages as pages
+
+# layout is a compiled template, such as template.load("layout.html")
+app := web.new().get("/docs/*path", pages.handler("docs", layout))
+```
+
+Raw HTML in the files shows up as text, and nothing outside the directory is
+served. [Markdown](markdown.md#pages-in-stdweb) covers the layout and front
+matter.
+
+## Ask for a password without a login page
+
+`req.raw.basic_auth()` reads an `Authorization: Basic` header, and
+`http.basic_auth_challenge(realm)` is the 401 that makes a browser ask:
+
+```pith
+import std.crypto.subtle as subtle
+
+fn admin(req: web.Request) -> http.HttpResponse:
+    creds := req.raw.basic_auth() catch:
+        return http.basic_auth_challenge("admin")
+    if not subtle.equal(bytes.from_string_utf8(creds.password), expected):
+        return http.basic_auth_challenge("admin")
+    return http.text(200, "hello " + creds.user)
+```
+
+**Important:** compare secrets with `subtle.equal`. `==` stops at the first
+difference, and the time that takes tells an attacker how much they got right.
+
+## Talk over a WebSocket
+
+Return `websocket.take_connection` with the request and a function that runs the
 session:
 
 ```pith
@@ -379,749 +787,46 @@ fn upgrade(req: web.Request) -> http.HttpResponse:
 app := web.new().get("/ws", upgrade)
 ```
 
-Once the handler returns, the server writes the `101` handshake and calls the
-session function on the connection's task, over the reader and writer
-`http.take_connection` hands over (see docs/http_apps.md). The connection
-closes when the function returns. A request that is not a valid HTTP/1.1
-WebSocket upgrade (including a canonical 16-byte Base64 `Sec-WebSocket-Key`)
-gets a `400` instead. `websocket.accept_io(req, reader, writer)` is the same
-upgrade for code that already holds an `io.BytesReader` and an
-`io.BytesWriter`. Frame headers are validated before reading payloads,
-`OP_TEXT` messages validate UTF-8 (closing with `1007` on invalid UTF-8),
-control frames are capped at 64 consecutive (reset only on non-empty data
-frames) and 256 per message, and payload masking runs in 8-byte words.
+The server sends the handshake, runs `echo` on the connection's task, and closes
+the connection when it returns. A request that isn't a WebSocket upgrade gets a
+400.
 
-A session can be shared between tasks. Any task may call `send`,
-`send_text`, `ping` or `close` on it, and each message goes out under a lock
-the session holds, so two tasks sending at once never mix their frames.
-Receiving stays with one task at a time: a message can span several frames,
-and two tasks reading would split them. A chat room keeps its members'
-sessions in a `guard` block and sends each line on all of them from the task
-that read it, as `examples/websocket_chat.pith` does. A session made with
-`websocket.from_buffered` writes through a buffered writer, which belongs to
-the task that made it, so use that session on that task only.
+**Important:** the upgrade doesn't look at the `Origin` header, and CSRF
+protection doesn't cover it because it's a `GET`. If the session trusts a
+cookie, compare `req.header("Origin")` with your own origin before you upgrade.
 
-## Middleware
+`recv` and `send` carry bytes, and `recv_text` and `send_text` carry strings.
+There's also `ping` and `close(code, reason)`.
 
-Middleware wraps every matched route. A middleware is a function that takes `next`
-(the rest of the chain) and the request, and returns a response:
+Any task can send, and messages from two tasks never mix. Only one task at a
+time should receive. `examples/websocket_chat.pith` is a chat room built that
+way.
 
-```pith
-fn logging(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
-    print(req.method() + " " + req.path())
-    return next(req)
-```
+A message can be up to 16 MiB. A bigger one closes the connection with code
+1009, and text that isn't valid UTF-8 closes it with 1007.
 
-Register it with `use_mw`, which returns a new app just like the route builders:
+**Note:** a session from `websocket.from_buffered` writes through a buffer that
+belongs to one task. Use it only there.
 
-```pith
-app := web.new().use_mw(logging).get("/", home)
-```
+## Timeouts and limits
 
-Because a middleware receives `next`, it decides what happens around it. Run code
-before calling `next` to inspect or rewrite the request, run code after to touch the
-response, or skip `next` entirely to answer on your own. An auth check that rejects a
-request never has to reach the handler.
+Every app starts with limits, so one slow or greedy client can't tie up the
+server:
 
-Keep the order straight. The first middleware you register runs
-outermost, so it sees the request first and the response last:
-
-```pith
-app := web.new().use_mw(logging).use_mw(auth).get("/", home)
-```
-
-Here `logging` wraps `auth`, which wraps `home`. A request goes `logging` → `auth` → `home`,
-and the response comes back the other way. Middleware wraps every route, including the
-default `GET /healthz`.
-
-Write middleware as a named function, as above. `examples/web_middleware.pith` is a
-complete, self-checking example: an app-wide middleware adds a header to every
-response, including the 401 that an API key check bound to `/admin` returns.
-
-Two middleware are built in. `web.rate_limit(limiter)` answers 429 when a shared
-token bucket runs dry, and `web.circuit(breaker)` answers 503 while a circuit
-breaker is open, counting the handler's 5xx responses as failures. Both take
-their state from `std.resilience`; see [docs/resilience.md](resilience.md).
-
-## Route groups
-
-`use_mw` wraps every route, but a guard usually belongs to some routes and
-not others. A service splits into a public handful (login, health, metrics)
-and a protected rest. `group` binds a middleware to a path prefix, so the
-split is spelled at one site instead of as an allowlist inside the guard:
-
-```pith
-app := (web.new()
-    .post("/login", handle_login)
-    .group("/api", require_token)
-    .get("/api/me", handle_me))
-```
-
-`/login` and `/healthz` stay open. Everything under `/api` runs through
-`require_token`, inside whatever app-wide middleware is registered. The
-prefix covers itself and anything below it: `/api` scopes `/api` and
-`/api/me`, but not `/apiary`.
-
-A guard usually learns something the handler wants: who the caller is,
-which tenant, what role. `with_value` attaches it to the request that flows
-down the chain, and `value` reads it back:
-
-```pith
-fn require_token(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
-    session := jwt.verify_hs256(req.raw.bearer_token() catch "", secret, expected) catch:
-        return http.unauthorized_response()
-    return next(req.with_value("user", session.subject()))
-
-fn handle_me(req: web.Request) -> http.HttpResponse:
-    return http.response(200).json_body(json.of("user", req.value("user")))
-```
-
-`examples/web_auth.pith` runs this exact shape end to end: login, group
-guard, and the requests a bad token gets back.
-
-## Sessions
-
-`std.web.session` keeps the state a request carries about who is on the other
-end of it. The browser holds an ID and nothing else. Everything real lives on
-the server, so revoking a session is a delete instead of a hope that a token
-expires soon.
-
-```pith
-import std.web.session as session
-
-fn main() -> Int!:
-    store := session.store(bytes.from_string_utf8(env("SESSION_SECRET")))!
-    app := web.new().use_mw(session.middleware(store)).post("/login", log_in)
-    app.listen("0.0.0.0", 8080)!
-    return 0
-```
-
-A handler only ever takes the request, so the store it reads and writes is
-closed over. Build it once in `main` and capture it in the handlers, the way
-`examples/web_session.pith` does.
-
-```pith
-store.set(req, "user", "u-7")             # false when the store is full
-store.set_provisional(req, "note", "x")  # see provisional sessions below
-store.get(req, "user")                  # "" when there is no session
-store.get_or(req, "theme", "dark")
-store.has(req, "user")
-store.remove(req, "theme")              # one key; the session stays
-store.keys(req)
-store.active(req)
-store.rotate(req)                       # a new id, same contents
-store.destroy(req)                      # the session ends here
-```
-
-`store.count()` and `store.sweep()` are the housekeeping: how many sessions
-are live, and dropping the expired ones now instead of waiting for traffic to
-do it.
-
-### The cookie
-
-The cookie carries the ID and a MAC over it, and nothing else. A session
-cookie that carries data is a session cookie whose data the browser can be
-talked into replaying. The ID is 32 bytes from the OS random source
-(`std.crypto.random`), base64url encoded. The MAC is HMAC-SHA256 under the
-store's secret and is compared with `std.crypto.subtle`. The MAC adds nothing
-against guessing, since 256 bits already handles that, but a forged or truncated
-cookie is thrown out on arithmetic before it becomes a store lookup, so a
-flood of made-up cookies cannot be used to probe the store.
-
-It is `HttpOnly`, `Secure` and `SameSite=Lax`, at `Path=/`, with a `Max-Age`
-of the store's TTL. The builder moves each of those:
-
-- `.ttl(seconds)`: the idle timeout, one day by default. A request that
-  arrives with a live session slides the window forward
-- `.cookie_name(name)`: defaults to `pith_session`
-- `.path(value)`, `.same_site(value)`
-- `.insecure_over_http()`: drops the `Secure` flag, for local development,
-  and is the only way to drop it
-
-The secret must be at least 32 bytes and belongs in the environment, not in the
-source. `store()` refuses anything shorter. Changing it invalidates every
-cookie already issued, which is the blunt way to sign everybody out.
-
-### Rotate, and why a login needs it
-
-Call `store.rotate(req)` at the top of a successful login, before writing who
-the caller is. Without it, an attacker plants a session ID in a victim's
-browser (a crafted link, an injected cookie), waits for them to sign in, and
-finds the ID they already hold has become an authenticated one. Rotating
-retires that ID at the exact moment it would become worth having, and carries
-the session's contents across to a fresh one.
-
-### What one process holds
-
-The store is this process's memory behind one mutex, shared by every serving
-task: green or OS thread, one store, as many tasks as you like. It is not
-shared between processes. Two instances behind a load balancer each
-hold their own sessions, so a request that lands on the other one finds a
-signature it accepts and an ID it has never heard of, and treats the caller as
-signed out. Run one instance, pin sessions to it with a sticky load balancer,
-or put the state somewhere both can reach.
-
-An ID is minted per request but only written to the store when a handler
-stores something, so a request that reads nothing and writes nothing occupies
-no row and gets no `Set-Cookie` back. The store holds at most 100,000 sessions
-and refuses to grow past that instead of running the process out of memory.
-Expired sessions are swept in the background of ordinary traffic.
-
-### Provisional sessions
-
-A login form's CSRF token has to live in a session before anybody has signed
-in. `store.set_provisional(req, key, value)` writes a value like that. A
-session that only provisional writes have touched is provisional: it lives at
-most `session.PROVISIONAL_TTL` (an hour) instead of the store's TTL, and when
-the store is full the oldest provisional session is evicted to make room for
-a new one. A `set` or `rotate` turns it into a full session, and full sessions
-are never evicted. `csrf` stores its token this way, so a flood of cookieless
-requests for the login page only churns through provisional sessions, and
-sign-in keeps working.
-
-Eviction takes the oldest provisional session first. Least-recently-used
-eviction would be the wrong choice here: a flood is made of the newest
-sessions, so it would evict the idle sessions of real users first and sign
-them out. Evicting the oldest provisional session costs a real visitor at most
-a CSRF token, and reloading the form gets a new one.
-
-`set`, `set_provisional` and `rotate` return false when the store is full of
-full sessions and they could not write, and `guard.sign_in` returns false
-with them. Answer that with a 503 instead of a page that assumes the write
-happened.
-
-## Signing in
-
-`std.web.auth` is the binding between a session and an identity: the three
-moments of signing in, guarding, and signing out.
-
-```pith
-import std.web.auth as auth
-
-guard := auth.guard(store)
-
-app = app.use_mw(session.middleware(store))
-app = app.post("/login", log_in)
-app = app.group("/app", auth.require(guard))
-app = app.get("/app/me", me)
-```
-
-```pith
-fn log_in(req: web.Request) -> http.HttpResponse:
-    if not password.verify(submitted, stored_hash):
-        return http.unauthorized_response()
-    if not guard.sign_in(req, "u-7"):
-        return http.text(503, "try again shortly")
-    return http.text(200, "welcome")
-
-fn me(req: web.Request) -> http.HttpResponse:
-    return http.text(200, "hello " + guard.user(req))
-```
-
-- `guard.sign_in(req, subject)`: rotate the session ID, rotate any existing
-  `csrf.token` to a fresh 32-byte random base64url token, and record who the
-  caller is. This is what a successful password check ends with. It returns
-  false when the session store is full
-- `guard.sign_out(req)`: end the session on the server
-- `guard.user(req)`: the subject, or `""`
-- `guard.signed_in(req)`: whether anybody is
-- `auth.require(guard)`: the middleware. It must sit inside the session
-  middleware, since what it reads is the session
-
-`require` also attaches the subject to the request, so a handler that already
-says `req.value("user")` (the shape the token guard above uses) works
-unchanged when it moves onto sessions.
-
-An unauthenticated caller gets a 401. `guard.redirect_to("/login")` changes
-that to a 303 at the login page, which is what a browser app wants and what a
-`fetch()` caller cannot do anything useful with. Leave it alone for a JSON
-API.
-
-`sign_in` calls `store.rotate(req)` before it writes, and right after that it
-explicitly rotates any existing `csrf.token` to a fresh 32-byte random
-base64url token. That blocks both session fixation and pre-auth login CSRF
-fixation in the one place every login goes through. Having a session is
-not the same as being signed in: an anonymous visitor with a shopping cart has
-one, and the guard turns them away all the same.
-
-### What it deliberately is not
-
-It is not a user database and it does not check passwords. Where the
-credentials live, what a subject means, and how a password is checked belong
-to the application, and `std.crypto.password` already does the last one
-properly; see [docs/auth.md](auth.md). An API that took a password here
-would have to take a user lookup with it, and would be wrong for every
-application that keeps its users somewhere other than where it guessed.
-
-Put a rate limiter in front of the login route. The Argon2id cost makes each
-attempt expensive, and the limiter bounds how many are made:
-
-```pith
-app = app.group("/login", web.rate_limit(resilience.rate_limiter(5, 10)))
-```
-
-This limiter is one bucket for every caller. It bounds the total cost of
-login attempts, but one client sending as fast as it can spends the whole
-budget, and everyone else's sign-in gets a 429 until the bucket refills.
-`web.rate_limit` has no per-client mode. To limit each client separately,
-keep a limiter per `req.peer_ip()` in your own middleware and bound how many
-it holds, or put a proxy that limits by address in front of the app.
-
-`examples/web_login.pith` runs the whole stack end to end: the login page
-with its CSRF token, a wrong password, a right one, the rotation, the
-protected page, three ways of faking the cookie, and a sign-out.
-
-## CSRF
-
-A browser attaches a site's cookies to a request whatever page caused it,
-which is what lets another site put a form on its own page, point it at
-yours, and have it arrive fully authenticated. `std.web.csrf` demands
-something on every state-changing request that a cross-site page has no way
-to read: a token that lives in the session and has to be sent back.
-
-```pith
-import std.web.csrf as csrf
-
-protection := csrf.guard(store)
-app = app.use_mw(session.middleware(store))
-app = app.use_mw(csrf.middleware(protection))   # inside the session
-```
-
-Register it inside the session middleware, since the token it compares
-against lives in the session.
-
-`GET`, `HEAD`, `OPTIONS` and `TRACE` pass through untouched. Everything else
-must present the token, in the `X-CSRF-Token` header or in a `csrf_token`
-form field (both a urlencoded and a multipart body are read), and gets a 403
-if it does not. The comparison goes through `std.crypto.subtle.equal`, so it
-looks at every byte whether or not the first one matched.
-
-A handler that renders a form asks for the token:
-
-```pith
-fn render_form(req: web.Request) -> http.HttpResponse:
-    return http.html(200, "<input type=hidden name=csrf_token value=" + protection.token(req) + ">")
-```
-
-`protection.token(req)` returns the session's token, minting one (and with
-it the session) if there is none yet. Asking twice returns the same token.
-Bare `store.rotate(req)` preserves session keys (including `csrf.token`),
-whereas `guard.sign_in(req, subject)` explicitly rotates any existing
-`csrf.token` to a fresh 32-byte random base64url token right after
-`store.rotate(req)` to block pre-auth login CSRF fixation. The CSRF middleware
-then mirrors the current (or newly rotated) token into a readable response
-cookie on the way out, so a fetch-based front end can read it from
-`document.cookie` and put it in the header without a round trip.
-
-`.header_name(n)`, `.field_name(n)` and `.cookie_name(n)` rename the three
-places, for a front end that expects other spellings.
-
-### Why the mirror cookie is not the scheme
-
-Handing out a readable cookie and comparing it against the header is the
-"double submit" pattern, and on its own it leans on the attacker not being
-able to write a cookie for your domain, which a sibling subdomain, or
-anything else that gets to set one, can do. Here the cookie is a copy for
-convenience and the session is the authority. The comparison is always
-against what the store holds, so a cookie the attacker planted alongside a
-matching header matches nothing.
-
-`SameSite=Lax` on the session cookie, the default in `std.web.session`,
-turns away most of this on its own: a browser that honors it leaves the
-cookie off a POST, a fetch, or a form that another site starts. The token
-covers what `Lax` does not:
-
-- A sibling subdomain. `SameSite` compares sites, and `evil.example.com` is
-  the same site as `app.example.com`, so a page on any subdomain you do not
-  control gets the cookie attached.
-- A `GET` that changes state. `Lax` sends the cookie on a top-level
-  navigation from another site, and the middleware lets `GET` through, so
-  keep every change behind `POST`, `PUT`, `PATCH` or `DELETE`.
-- A browser that ignores `SameSite`, and a session deliberately set to
-  `SameSite=None`.
-- Chrome's grace period for a cookie set with no `SameSite` attribute: for
-  its first two minutes, a cross-site top-level POST still carries it.
-  `std.web.session` always sets the attribute, so this applies only to a
-  cookie written some other way.
-
-A urlencoded body larger than 64 KiB is not scanned for the token, because
-splitting a ten megabyte body on `&` to find one field is work an attacker
-can ask for repeatedly. A form that big should send the token in the header,
-which costs nothing to read.
-
-`examples/web_csrf.pith` runs both halves: the legitimate post with the token in
-a header and in a form field, and then the cross-site version (session
-cookie attached, no token), plus a token borrowed from another session and a
-near miss.
-
-## CORS
-
-A browser will not let page JavaScript on one origin read a response from
-another unless the server says it may. `std.web.cors` is the middleware that
-says so, and the preflight handler that answers the `OPTIONS` request the
-browser sends first.
-
-```pith
-import std.web.cors as cors
-
-policy := cors.origins(["https://app.example.com"]).max_age(600)
-app := web.new().use_mw(cors.middleware(policy)).get("/api/items", list_items)
-```
-
-There are three constructors, and which one you pick is the whole security
-decision:
-
-- `cors.any_origin()`: answers `Access-Control-Allow-Origin: *`. The policy
-  for a public, read-only API. No credentials.
-- `cors.origins(list)`: an explicit allowlist, compared whole: scheme, host
-  and port. `https://app.example.com` does not match a subdomain of itself,
-  a different port, or the same host over HTTP. No credentials.
-- `cors.credentialed_origins(list)`: the same allowlist, and the browser may
-  attach the user's cookies. Every origin on the list can act as the signed-in
-  user, so keep it short.
-
-The classic CORS hole is to reflect whatever `Origin` arrived back in
-`Access-Control-Allow-Origin` and send `Access-Control-Allow-Credentials:
-true` next to it, which tells every site on the internet that it may read this
-one's responses with the user's session attached. That cannot be written here.
-Credentials come only from `credentialed_origins`, which has no wildcard, and
-`any_origin` has no credential switch. They are separate constructors instead
-of two builder methods, so there is no way to combine them by accident. An
-entry of `"*"` in a credentialed list is compared literally, so it matches an
-origin spelled exactly `*`. No browser sends that origin, so the entry allows
-nothing.
-
-The builder narrows the rest:
-
-- `.methods(names)`: what a preflight may ask for. Defaults to `GET`, `HEAD`,
-  `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`
-- `.headers(names)`: which request headers a preflight may ask for. Defaults
-  to `Content-Type` and `Authorization`
-- `.expose(names)`: which response headers page JavaScript is allowed to read
-- `.max_age(seconds)`: how long the browser may cache the preflight answer
-
-Register it outermost, before any guard that can answer 401, so a rejected
-request still carries the headers that let the browser read the rejection.
-Otherwise a plain 401 shows up in the console as a CORS error and sends
-whoever is debugging it looking in the wrong place.
-
-What happens to a request from an origin that is not allowed depends on which
-kind it is. A preflight is refused with 403: it exists only to ask permission,
-and the answer is no. A real request still runs: the server has no standing
-to refuse it, and the same request without an `Origin` header would be
-served. But the response carries no `Access-Control-Allow-Origin`, so the
-browser withholds the body from the page. That is the same-origin policy
-working as designed.
-
-`examples/web_cors.pith` runs the whole thing: a real request from an allowed
-origin and from somewhere else, the preflight for each, and the headers that
-come back.
-
-### OPTIONS
-
-`use_mw` middleware only wraps a route the router matched, and a preflight
-arrives as `OPTIONS` on a path registered for `GET` or `POST`, so before the
-CORS middleware existed those requests fell straight through to a 404 with no
-middleware in sight. `std.web` now answers an `OPTIONS` request to any path some route
-claims with `204` and an `Allow` header listing that path's methods, and runs
-it through the middleware chain like any other request. CORS middleware
-intercepts the preflight ones, and the rest get the ordinary `Allow` answer. An
-`OPTIONS` to a path no route claims is still a 404.
-
-`OPTIONS *` asks about the server instead of a path (RFC 9110 9.3.7).
-`std.web` answers it with `200`, an empty body and an `Allow` header that
-lists every method the app's routes use, again through the app-wide middleware.
-
-## Static files
-
-`static(prefix, root)` serves the files under a directory, as net/http's
-`FileServer` does:
-
-```pith
-app := web.new().static("/assets", "public")
-```
-
-`GET /assets/app.js` answers with `public/app.js`. The route is an ordinary
-`GET` on `/assets/*path`, so it also answers `HEAD` and runs inside the
-middleware. Each answer comes from `http.serve_dir`, which adds:
-
-- `Content-Type` from the extension, or sniffed from the first 512 bytes
-  when the extension is unknown or missing (see `http.detect_content_type`)
-- `Last-Modified` from the file's modification time, and a strong `ETag`
-  built from the modification time and the size
-- `304` for `If-None-Match` and `If-Modified-Since`, and `412` for
-  `If-Match` and `If-Unmodified-Since`, evaluated in the order of RFC 9110
-  13.2.2
-- `Accept-Ranges: bytes` and range requests. One range gets `206` with
-  `Content-Range`, several get `206` with a `multipart/byteranges` body
-  (reading all requested ranges in a single forward pass), and
-  a range no byte of the file satisfies gets `416` with
-  `Content-Range: bytes */size`. `If-Range` is honored. `HEAD` ignores
-  `Range`, as RFC 9110 14.2 requires
-- `index.html` for a directory, or `404` when there is none. Directories are
-  never listed
-
-A `Range` header the server cannot honor is ignored and the whole file
-is sent, which RFC 9110 allows. That covers a malformed range, a unit other
-than `bytes`, more than 32 ranges, and ranges that add up to more than the
-file.
-
-Nothing outside `root` is ever read. A `..` segment, plain or encoded, is
-redirected to the canonical path before the route runs (see [canonical
-paths](#canonical-paths)). Any percent-encoded separator (`%2F`/`%2f` or
-`%5C`/`%5c`) gets `404`, and a NUL byte gets `400`. Symbolic links under `root`
-are checked with `realpath` and followed only when they resolve inside `root`;
-symlinks resolving outside `root` get `404`.
-
-## Markdown pages
-
-`std.web.pages` serves a directory of Markdown files through a
-`std.template` layout, with front matter, a table of contents and heading
-IDs:
-
-```pith
-import std.web.pages as pages
-
-# layout is a compiled template, such as template.load("layout.html")
-app := web.new().get("/docs/*path", pages.handler("docs", layout))
-```
-
-It keeps the rules of static files: nothing outside the directory is read, any
-percent-encoded separator (`%2F` or `%5C`) or symbolic link resolving outside
-`dir` gets `404` (only symlinks staying inside `dir` are followed), and the
-validators and conditional requests come from `http.serve_content`. Only `.md`
-files are ever opened. The layout writes
-the body with `<%md content %>`, so it needs no `<%raw %>`.
-[docs/markdown.md](markdown.md#pages-in-stdweb) covers the layout's context
-and the rest.
-
-## Forms and basic auth
-
-`req.form_value(name)` reads one form field. It looks in an
-`application/x-www-form-urlencoded` or `multipart/form-data` body first and
-then in the query string, as net/http's `FormValue` does. `req.raw.form()`
-returns every value of every field, and `req.raw.post_form()` only the body's.
-A body counts only on `POST`, `PUT` and `PATCH`. See
-[HTTP apps](http_apps.md#forms) for the parsing rules.
-
-`req.raw.basic_auth()` reads an `Authorization: Basic` header, and
-`http.basic_auth_challenge(realm)` is the `401` to send when it fails:
-
-```pith
-fn admin(req: web.Request) -> http.HttpResponse:
-    creds := req.raw.basic_auth() catch:
-        return http.basic_auth_challenge("admin")
-    if not subtle.equal(bytes.from_string_utf8(creds.password), expected):
-        return http.basic_auth_challenge("admin")
-    return http.text(200, "hello " + creds.user)
-```
-
-## Request body limits
-
-The server reads a request body before the handler runs and refuses one
-longer than the app's `ServerConfig.max_body_bytes` with `413` (see
-[timeouts and limits](#timeouts-and-limits)). That is the limit that bounds
-memory. `web.max_body(limit)` is a middleware that narrows it for some
-routes, the way net/http's `MaxBytesReader` wraps one handler:
-
-```pith
-app := web.new().group("/avatars", web.max_body(262144)).post("/avatars", upload)
-```
-
-A request to those routes with a longer body gets `413 Content Too Large`.
-
-## Observability
-
-A server built with `web.new()` is observable out of the box. Every route is wrapped
-in a built-in middleware that records metrics and opens a trace span, and `web.new()`
-serves a `/metrics` endpoint. You write none of this. The built-in middleware sits
-outside any middleware you add, so it measures the whole request.
-
-### Metrics
-
-For every request the middleware records three series, labeled by method and route
-pattern. The label is the pattern (`/users/:id`), not the concrete path, so a busy
-route stays one series instead of thousands:
-
-- `http_server_requests_total{method,route,status}`: a request counter
-- `http_server_requests_in_flight{method,route}`: a gauge of in-flight requests
-- `http_server_duration_ms{method,route}`: a request-duration histogram
-
-The accept loop records two more, unlabeled, about connections instead of
-requests: `http_server_connections` and
-`http_server_connections_refused_total`. Those come from `listen` itself, so a
-`web.bare()` app has them even though it has no request middleware. [How many at
-once](#how-many-at-once) covers what they mean.
-
-These live in memory and are always on: they need no setup, cache resolved
-route/method instruments per task in thread-local storage, and update
-16-striped atomic cells via `fetch_add` with no per-request map lock.
-`web.new()` also registers `GET /metrics`, which renders every `std.metrics`
-series as Prometheus text, so a scraper reads them straight off your server:
-
-```pith
-app := web.new().get("/users/:id", show)
-# GET /metrics now returns the prometheus exposition, including
-# http_server_requests_total{method="GET",route="/users/:id",status="200"} 12
-```
-
-`examples/web_observability.pith` runs the whole loop: it makes a few requests to a
-route, then reads the request count back out of `/metrics`, with no instrumentation
-code in the handler.
-
-### Traces
-
-The same middleware opens a server span per request, tagged with the method, path, and
-status. It reads an inbound `traceparent` header, so a request that arrives already in
-a trace joins it. Until you turn tracing on, the span is a cheap no-op: it takes no IDs
-and records nothing, so an app without an exporter pays nothing for it.
-
-To export spans, initialize `std.obs` before you start serving. `obs.init()` reads the
-standard `OTEL_*` environment variables and, when `OTEL_EXPORTER_OTLP_ENDPOINT` is set,
-turns tracing on and starts the OTLP exporter:
-
-```pith
-import std.obs as obs
-
-fn main() -> Int!:
-    obs.init()
-    web.new().get("/", home).listen("0.0.0.0", 8080)!
-    return 0
-```
-
-Spans then flow to your collector. `docs/telemetry.md` covers the exporter and the
-sampler in full.
-
-### Access logs
-
-Access logging is opt-in. Metrics and traces already make a server observable by
-default without printing anything, and a log line per request would clutter an
-example or a benchmark, so you add it when you want it:
-
-```pith
-app := web.new().use_mw(web.access_log).get("/", home)
-```
-
-`web.access_log` writes one structured line per request to `std.log` (which goes to
-stderr) with the method, route, path, status, and elapsed time.
-
-### Opting out
-
-Observability adds a little work to every request, so for a benchmark or a bare-bones
-server, build the app with `web.bare()` instead of `web.new()`. A bare app has only the
-default `/healthz` route: no observability middleware and no `/metrics`.
-
-## A task per connection
-
-`listen` accepts connections in a loop and hands each one to its own task with
-`spawn`, so a slow client only ever holds up itself. This works the same whether you
-run on OS threads or on the green runtime:
-
-```
-./your_server              # green on linux, macos, and bsds; os threads elsewhere
-PITH_GREEN=0 ./your_server # one os thread per connection, anywhere
-```
-
-On the green runtime those per-connection tasks are green threads, so a server can
-carry many more connections than it has OS threads.
-
-Whatever goes wrong on one connection stays on its task. A client that fails a
-TLS handshake, hangs up mid-request, or sends something unparseable costs itself
-its own connection and nothing else. The loop itself only gives up when the
-listener stops producing connections at all. It backs off after a failed accept
-instead of spinning, and stops after a bounded run of failures with nothing
-accepted in between, which is as much as it can tell from the outside. That
-matters because a listener that has silently stopped accepting still answers a
-TCP health check: the socket is open, the kernel is filling the backlog, and
-nobody is serving.
-
-### How many at once
-
-`listen` and `listen_tls` serve at most 512 connections at a time, between them.
-A task costs a stack and its buffers, so a loop that spawns one per accept with
-no ceiling lets a client trade cheap sockets for expensive server memory: open
-them faster than they complete and the server runs out.
-
-Past the cap, the loop keeps accepting and refuses immediately with `503 Service
-Unavailable` and `Retry-After: 1`, written by the accept loop itself, with no task
-spawned. Over TLS the socket is closed instead, before the handshake: saying 503
-in HTTP would mean completing the key exchange first, which is the expensive work
-being refused.
-
-The 503 is best-effort. Closing a socket that still holds unread data resets it
-instead of finishing it cleanly, and a client that gets a reset drops what it had
-buffered. So a peer that had already sent its request (most of them, when
-a cap is firing) sees a connection error instead of the status line. Draining the
-request first would fix that, but even a bounded read would hold the
-accept loop for up to its deadline against every silent peer, which breaks the
-property that the accept loop never waits. So treat the refusal metric as the
-signal and the 503 as a courtesy to the clients that happen to be waiting.
-
-This deliberately differs from the HTTP/2 server, which waits for a
-connection to end before accepting another. The difference is the protocol. An
-HTTP/2 connection multiplexes, so requests keep arriving on connections that are
-already open and a loop that stops accepting still serves at full rate. HTTP/1.1
-has no such decoupling: a request needs a connection, so a loop that stops
-accepting stops answering *everything*, including the load balancer's probe and
-your `/healthz`. An orchestrator then kills the process for being unresponsive at
-exactly the moment it is healthy and full, and the replacement comes up into the
-same load. Refusing keeps the server reachable, and a load balancer that gets an
-immediate answer (a 503 or a reset) sheds to another instance instead of
-waiting on a socket that will never reply.
-
-`listen_h2c` is not part of this budget. It delegates to `std.net.http2.server`
-and is bounded by that module's own cap of 512.
-
-Two metrics make the cap visible. Both are recorded by the accept loop instead
-of the request middleware, so a `web.bare()` app has them too:
-
-- `http_server_connections`: a gauge of connections being served right now
-- `http_server_connections_refused_total`: a counter of connections turned away
-
-A refusal counter that is climbing is the cap shedding load, which is what it is
-for. A gauge pinned at 512 with no requests flowing is the other case: slots held
-by connections that are not going anywhere. The timeouts below reclaim such a
-slot within a few seconds, so a pinned gauge means clients are opening
-connections faster than that. The server keeps answering every new
-connection either way, which it would not if the loop had blocked.
-
-### Timeouts and limits
-
-An app carries an `http.ServerConfig` (see
-[HTTP apps](http_apps.md#server-configuration)) that sets the time limits,
-request-size limits and keep-alive policy of every HTTP/1.1 connection `listen`
-and `listen_tls` serve. `web.server_config()` is the default:
-
-| Field | Default | What it bounds |
+| Setting | Default | What it limits |
 | --- | --- | --- |
 | `read_header_timeout_ms` | 5000 | The whole request head, from its first byte |
-| `idle_timeout_ms` | 5000 | A keep-alive connection's wait for its next request |
-| `read_timeout_ms` | off | The head and the body together |
-| `read_body_timeout_ms` | 60000 | The body, from the end of the request head |
-| `write_timeout_ms` | off | The response, from the end of the request head |
-| `max_header_bytes` | `http.MAX_HEADER_BYTES` (64 KB) | The request head |
-| `max_body_bytes` | `http.MAX_REQUEST_BODY` (10 MB) | The request body |
+| `read_body_timeout_ms` | 60000 | The whole body, from the end of the head |
+| `idle_timeout_ms` | 5000 | The wait for the next request on an open connection |
+| `read_timeout_ms` | none | Head and body together |
+| `write_timeout_ms` | none | The response, handler included, from the end of the head |
+| `max_header_bytes` | 65536 (64 KB) | The request head. Past it, 431 |
+| `max_body_bytes` | 10485760 (10 MB) | The request body. Past it, 413 |
 | `keep_alives` | true | Whether a connection serves more than one request |
-| `max_requests_per_conn` | 0, no limit | How many requests one connection serves |
-| `max_connections` | 0, which means 512 | How many connections `listen` and `listen_tls` serve at once, counted across every such listener in the process |
+| `max_requests_per_conn` | 0, no limit | Requests per connection |
+| `max_connections` | 0, which means 512 | Connections at once |
 
-Past `max_connections`, a new connection is refused with a 503.
-
-By default net/http turns every timeout off, and a server built that way can be
-held open by a client that sends one byte of its head every few seconds. The
-read-header timeout here is a deadline on the socket, so the head has 5 s in
-total however the bytes are spaced. The body has 60 s in total from the end of
-the head, whether it is sized, chunked, or streamed to the handler through
-`http.read_body_part`. Without that total, a client that sends one body byte
-every few seconds would hold its connection slot indefinitely, and 512 such
-clients would fill `max_connections`. 60 s carries the default 10 MB body at about 170 KB/s. An
-app that takes larger or slower uploads raises it with
-`with_read_body_timeout(ms)`, and 0 turns it off. Every read must also make
-progress within 5 s, or within the longest of `read_timeout_ms`,
-`read_header_timeout_ms` and `idle_timeout_ms` when that is longer. A config
-with no read timeouts at all turns that bound off too.
-
-Change any of it with `with_config`:
+To change one, start from `web.server_config()`:
 
 ```pith
 config := (web.server_config()
@@ -1131,91 +836,160 @@ config := (web.server_config()
 app := web.new().with_config(config).get("/", home)
 ```
 
-A request that runs out of time after its first byte gets `408 Request Timeout`
-and the connection closes. A handler reading a streamed body sees the body
-deadline as a `read_body_part` failure equal to `http.BODY_TIMEOUT_MESSAGE`,
-and should answer 408 itself. A connection that times out before sending anything,
-or that sits idle between requests, is closed with no response, as net/http
-does. A response that runs out of write time is cut off and the connection
-closes. When `listen_tls` negotiates `h2`, it passes `app.config` through to
-`std.net.http2.server` (applying `max_header_bytes`, `max_body_bytes`, and
-`idle_timeout_ms`/`read_timeout_ms` as the connection timeout); `listen_h2c`
-still uses the HTTP/2 server's default limits below.
+**Important:** there's no time limit on the response, which includes the time
+your handler takes, unless you set `with_write_timeout`.
 
-## HTTP/2
+These are totals. A client that sends one byte every few seconds still runs out
+of time. Each read also has to make progress within 5 seconds, or within your
+longest read, header or idle timeout if that's longer. A config with no read
+timeouts at all turns that off too.
 
-The same app serves HTTP/2 with a different call. `listen_h2c` speaks cleartext
-HTTP/2 (h2c), and `listen_tls` speaks HTTP/2 over TLS with an HTTP/1.1 fallback.
-Either way the request runs through the same routing, middleware, and
-observability as `listen`. Only the transport changes, so nothing in your app
-has to know which one it is.
+A request that runs out of time gets `408 Request Timeout`, and its connection
+closes. One that never sent anything is closed without an answer. A response
+that runs out of time is cut off.
 
+If you take big uploads, raise the body timeout with
+`with_read_body_timeout(ms)`. The default is enough for 10 MB at about 170 KB/s,
+and 0 turns it off.
+
+### Allow less on some routes
+
+`web.max_body` lowers the size limit for a prefix:
+
+```pith
+app := web.new().group("/avatars", web.max_body(262144)).post("/avatars", upload)
 ```
-# cleartext http/2, no certificate needed
+
+It can't raise the limit. The server has already read the body by then, up to
+`max_body_bytes`.
+
+### When the server is full
+
+`listen` and `listen_tls` serve 512 connections at once between them, across the
+whole process. One more gets `503 Service Unavailable` with `Retry-After: 1`,
+straight away. Over TLS it's closed before the handshake.
+
+The server keeps answering while it's full, so your load balancer finds out and
+tries another copy.
+
+A client that had already sent its request may see a connection error where
+you'd expect the 503. To know what happened, watch
+[`http_server_connections_refused_total`](#metrics).
+
+If the listener itself breaks and stops accepting, `listen` fails instead of
+leaving you with a server nobody can reach. Let your process manager restart it.
+
+## HTTP/2 and TLS
+
+The same app runs over HTTP/2. Only the call at the end changes:
+
+```pith no-check
+# http/2 over tls, or http/1.1 for a client that asks for it
+app.listen_tls("0.0.0.0", 8443, "cert.pem", "key.pem")!
+
+# http/2 without tls, for behind a proxy that handles certificates
 app.listen_h2c("0.0.0.0", 8080)!
 ```
 
-`listen_tls` offers ALPN `["h2", "http/1.1"]` and branches per connection. A
-client that negotiates `h2` is served over HTTP/2. Anything else, including a
-client that sends no ALPN, is served as HTTP/1.1 over the same TLS session. One
-listener handles a modern HTTP/2 client and a plain HTTPS client alike.
+`cert.pem` and `key.pem` are the certificate chain and its private key.
+[TLS](tls.md) covers the formats.
 
-```
-# http/2 over tls, falling back to http/1.1 for clients that ask for it
-app.listen_tls("0.0.0.0", 8443, "cert.pem", "key.pem")!
-```
+Over `listen_tls`, an HTTP/2 connection uses your `max_header_bytes`,
+`max_body_bytes` and idle timeout. `listen_h2c` uses the fixed limits below and
+ignores your config.
 
-`cert` and `key` are paths to PEM files: the server certificate and its private
-key. h2c needs neither, which makes it the easy choice behind a load balancer
-that terminates TLS. Use `listen_tls` when the Pith server terminates TLS
-itself.
+**Important:** with HTTP/2 over TLS, the idle timeout keeps running while your
+handler works or streams. If the client has nothing to send for 5 seconds, the
+default, it's cut off in the middle. For slow handlers and long streams, raise
+it:
+
+```pith
+app := web.new().with_config(web.server_config().with_idle_timeout(60000))
+```
 
 ### HTTP/2 limits
 
-An HTTP/2 connection is served by `std.net.http2.server`, using these default
-limits (overridden by `app.config` for `max_header_bytes`, `max_body_bytes`,
-and connection timeout when negotiated via `listen_tls`):
-
 | Limit | Value | Past it |
 | --- | --- | --- |
-| Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
-| Net rapid stream resets | 256 (`MAX_RAPID_RESETS`, counting client and server resets) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Control frames without offsetting progress | 1024 (`MAX_CONTROL_FRAMES`: non-ACK `PING`/`SETTINGS`, small or unmatched `WINDOW_UPDATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Ignored frames per connection | 512 (`MAX_IGNORED_FRAMES`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Empty `DATA` frames without `END_STREAM` | 64 (`MAX_EMPTY_DATA_FRAMES`, CVE-2019-9518) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Header fields per request | 100 | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`) |
-| Decoded header list per request | 64 KB, names plus values (tightened by `app.config.max_header_bytes` on `listen_tls`) | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`); if `max_header_bytes` is configured above 64 KB, the post-decode check caps at 64 KB and resets the stream with `ENHANCE_YOUR_CALM` |
-| Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
-| `CONTINUATION` frames per header block | 64 | The connection ends with `GOAWAY` |
-| Request body | `http.MAX_REQUEST_BODY` (10 MB) | The stream is reset with `ENHANCE_YOUR_CALM` |
-| Outbound frame queue per connection | 256 | The reader uses non-blocking `try_send` and fails fast with `GOAWAY` (`ENHANCE_YOUR_CALM`) when full; handlers still wait on `send`, and `writer_loop` enforces the connection timeout as a per-write deadline |
-| Send flow-control credit wait | 30 s (`SEND_CREDIT_TIMEOUT_MS`) | The stalled stream is reset with `RST_STREAM` (`CANCEL`) |
-| Connections, across every HTTP/2 listener in the process | 512 | The accept loop waits for one to finish |
-| Socket inactivity | 120 s | The connection is dropped |
+| Requests at once on a connection | 128 | `REFUSED_STREAM` |
+| Request body | 10 MB | Stream reset, `ENHANCE_YOUR_CALM` |
+| Header fields per request | 100 | `GOAWAY` (`PROTOCOL_ERROR`) |
+| Headers per request, decoded | 64 KB. `max_header_bytes` can lower it, not raise it | `GOAWAY` (`PROTOCOL_ERROR`), or a stream reset |
+| Headers per request, compressed | 80 KB, in at most 64 `CONTINUATION` frames | `GOAWAY` |
+| Stream resets, net of finished requests | 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Control frames without progress | 1024 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Ignored frames | 512 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Empty `DATA` frames | 64 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| One frame | 16 KiB | `GOAWAY` (`FRAME_SIZE_ERROR`) |
+| Frames waiting to be sent | 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| Wait for a client that won't take data | 30 s | Stream reset, `CANCEL` |
+| Quiet connection | 120 s. Your idle timeout replaces it on `listen_tls` | Dropped |
+| Connections, across every HTTP/2 listener | 512 | The next one waits |
 
-A stream holds its `inflight_handlers` slot against the 128-stream cap until
-its handler finishes, including after a reset. A client that opens and
-immediately resets streams (Rapid Reset) or provokes server-initiated resets
-(MadeYouReset, CVE-2025-8671) cannot keep more than 128 handlers running on one
-connection (streams past that are refused with `REFUSED_STREAM`), and
-`MAX_RAPID_RESETS` (256) counts both client-initiated `RST_STREAM` frames and
-server-initiated stream resets without offsetting completed streams before
-closing the connection with `GOAWAY` (`ENHANCE_YOUR_CALM`).
+A client can't get around the 128 by resetting its requests. A reset one still
+counts until its handler finishes, which is what stops the Rapid Reset attack.
 
-The server also rejects client `PUSH_PROMISE` frames, unsolicited
-`CONTINUATION` frames, and `DATA`, `RST_STREAM`, or `WINDOW_UPDATE` frames on
-idle streams with `PROTOCOL_ERROR`, along with invalid `content-length`
-values and `CONNECT` requests. Response bodies are suppressed on the wire for
-`HEAD`, `1xx`, `204`, and `304` responses. HPACK uses an O(1) circular-ring
-dynamic table and a 256-state nibble Huffman DFA.
+## See what the server is doing
 
-## Graceful shutdown
+### Metrics
 
-`listen` and `listen_tls` serve forever until a shutdown is requested. One call
-wires that to `SIGTERM`:
+Every app from `web.new()` counts its requests and serves the numbers at
+`/metrics`, in the Prometheus text format:
+
+| Metric | What it is |
+| --- | --- |
+| `http_server_requests_total` | Requests, by `method`, `route` and `status` |
+| `http_server_requests_in_flight` | Requests running now, by `method` and `route` |
+| `http_server_duration_ms` | How long they took, by `method` and `route` |
+| `http_server_connections` | Open connections |
+| `http_server_connections_refused_total` | Connections turned away by the cap |
+
+`route` is the pattern, such as `/users/:id`. A million users still make one
+series.
+
+A `web.bare()` app keeps the two connection metrics and drops the others.
+
+If refusals are climbing, the server is shedding load. If connections sit at 512
+and few requests come in, clients are opening connections and not using them.
+
+### Traces
+
+Each request also gets a trace span, and joins the caller's trace if it sent a
+`traceparent` header. To export them, call `obs.init()` first and set
+`OTEL_EXPORTER_OTLP_ENDPOINT`:
+
+```pith
+import std.obs as obs
+import std.web as web
+
+fn main() -> Int!:
+    obs.init()
+    web.new().get("/", home).listen("0.0.0.0", 8080)!
+    return 0
+```
+
+Until then spans cost nothing. [Telemetry](telemetry.md) has the exporter's
+settings.
+
+### Access logs
+
+There's no log line per request until you ask for one:
+
+```pith
+app := web.new().use_mw(web.access_log).get("/", home)
+```
+
+Each line has the method, route, path, status and time taken, and goes to
+stderr.
+
+## Shut down cleanly
+
+Call `shutdown.on_signals()` before `listen`, and a `SIGTERM` lets requests
+finish first:
 
 ```pith
 import std.shutdown as shutdown
+import std.web as web
 
 fn main() -> Int!:
     shutdown.on_signals()!
@@ -1223,79 +997,56 @@ fn main() -> Int!:
     return 0
 ```
 
-On `SIGTERM` (or `SIGINT`/`SIGHUP`) the listener stops accepting and releases its
-port, the in-flight requests are given a grace period to finish, and `listen`
-returns the work that was still unfinished when that period expired (`0` for a
-clean drain). A rolling deploy no longer severs responses mid-flight. Without the
-`on_signals()` call nothing changes and `listen` blocks forever, as before.
+The server stops accepting, frees the port, and gives open requests 15 seconds.
+`listen` returns how many were still unfinished, and `0` means none.
 
-[docs/signals.md](signals.md) covers the drain, the coordinator, and what
-becomes of a stream that would otherwise never end.
+Without that call, `SIGTERM` kills the process and cuts off whatever was
+running. [Signals and graceful shutdown](signals.md) covers the rest.
 
-## A runnable example
+## Test without a network
 
-`examples/web_hello.pith` is a complete, self-checking server: it defines a couple of
-routes, spawns the server, makes a few requests against itself, and prints the
-replies. `examples/web_cors.pith` puts a CORS policy in front of an API and drives it
-from two origins, one allowed and one not. `examples/web_session.pith` runs the whole
-life of one session: an anonymous visit, a sign-in that rotates the ID, a forged
-cookie, and a sign-out. `examples/web_csrf.pith` posts a form the legitimate way and then
-the way another site would. `examples/web_login.pith` puts the whole stack together
-(Argon2id, a session, a CSRF token and a guard) and drives a login, a protected page
-and a sign-out through it. `examples/web_observability.pith` does the
-same and then scrapes `/metrics` to show the request counter the framework kept on its
-own. `examples/web_h2.pith` serves
-the same kind of app over HTTP/2 (h2c) and drives it with the `std.net.http2` client.
-`bench/web_hello.pith` is the same idea as a real blocking server, wired up for
-`bench/http_bench.sh`. `examples/graceful_shutdown.pith` serves, signals itself,
-and prints the drain outcome.
-
-## Rendering HTML
-
-`http.html(200, body)` will send whatever body you hand it, so what goes into
-that body is the whole of your XSS story. Anything the caller controls (a
-query parameter, a path parameter, a header, a stored value that arrived from a
-request once) goes through `std.html` on the way in:
+`app.serve(request)` answers one request as the server would, routing and
+middleware included:
 
 ```pith
-import std.html as html
+import std.bytes as bytes
+import std.net.http as http
+import std.web as web
 
-fn greet(req: web.Request) -> http.HttpResponse:
-    return http.html(200, "<h1>hello, " + html.escape(req.param("name")) + "</h1>")
+fn show(req: web.Request) -> http.HttpResponse:
+    return http.text(200, "user " + req.param("id"))
+
+fn build_app() -> web.App:
+    return web.new().get("/users/:id", show)
+
+test "a user page names the user":
+    req := http.build_http_request(bytes.from_string_utf8("GET /users/42 HTTP/1.1\r\nHost: test\r\n\r\n"), bytes.empty())!
+    resp := build_app().serve(req)
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text()!, "user 42")
 ```
 
-For a whole page instead of a fragment, `std.template` renders from a context
-and escapes every interpolated value for where it lands in the page, so the
-safe thing is what happens when you do not think about it:
+## Examples to run
 
-```pith
-import std.template as template
+Each of these starts a server, makes requests to it and prints what came back:
 
-fn greet(req: web.Request) -> http.HttpResponse:
-    ctx := template.context().set("name", req.param("name"))
-    return http.html(200, template.render_string("<h1>hello, <%= name %></h1>", ctx) catch "")
-```
+| File | What it shows |
+| --- | --- |
+| `examples/web_hello.pith` | Routes and handlers |
+| `examples/web_json_api.pith` | A small JSON API with validation |
+| `examples/web_middleware.pith` | An app-wide middleware and an API key on `/admin` |
+| `examples/web_login.pith` | Password, session, CSRF token and guard together |
+| `examples/web_session.pith` | One session, from first visit to sign-out |
+| `examples/web_csrf.pith`, `examples/web_cors.pith` | Allowed and refused cross-site requests |
+| `examples/web_observability.pith` | Reading the request count from `/metrics` |
+| `examples/web_h2.pith` | The same app over HTTP/2 |
+| `examples/graceful_shutdown.pith` | Finishing work after a `SIGTERM` |
 
-A page served per request should be `compile`d once at startup instead of on
-every call, so that a syntax error is a failure to boot instead of a 500.
+## Related reading
 
-A `<%= %>` in element text or a quoted attribute is HTML-escaped. One in an
-unquoted attribute has every character that could end the attribute turned
-into an entity. One in a URL attribute such as `href` or `src` is checked with
-`html.safe_url` first, after `std.template` decodes HTML character references
-across the combined literal and `<%= %>` attribute value, so `javascript:`,
-`data:` and `//other.host` (including entity-encoded or split spellings) become
-`about:blank`. Compile refuses a `<%= %>` where escaping cannot help: inside
-`<script>` or `<style>`, in an `on...` event handler, `style` or `srcdoc`
-attribute, or in a tag or attribute name.
-
-[docs/html.md](html.md) is the full account of both: the five characters, why
-there is no separate attribute escaper, why a URL in an `href` needs
-`html.escape_url` when you build the page by hand, the contexts where escaping
-is not the fix, and the template syntax with its one greppable opt-out.
-
-To send a browser to a destination the request named, such as a `next`
-parameter after login, use `web.local_redirect(target, fallback)`. It answers
-303 to `target` only when `web.is_local_path` accepts it as a path on this
-site (one leading `/`, not `//` or `/\`, no control characters), and to
-`fallback` otherwise.
+- [HTTP servers and clients](http_apps.md): requests, responses, uploads and the
+  HTTP client.
+- [HTML and templates](html.md): escaping, and pages with values in them.
+- [Passwords and tokens](auth.md): hashing passwords and checking JWTs.
+- [How std.web works](internals/web.md): the design behind the limits, for
+  people working on Pith.

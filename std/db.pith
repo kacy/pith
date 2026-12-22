@@ -53,16 +53,16 @@ pub struct Dsn:
 pub DEFAULT_POOL_SIZE := 8
 
 # redact userinfo credentials from a database url so errors and logs never leak
-# usernames, passwords, or tokens.
+# usernames, passwords, or tokens. everything up to the last `@` goes, because
+# an unescaped password may hold a `/`, a `?` or an `@` of its own. a url with
+# an `@` after the host loses the host too, which is the safe way to be wrong.
 pub fn redact_url(url: String) -> String:
     mut prefix := ""
     mut rest := url
     if let sp = url.split_once("://"):
         prefix = sp.0 + "://"
         rest = sp.1
-    slash := rest.index_of("/")
-    before_slash := if slash >= 0: rest.substring(0, slash) else: rest
-    cred_at := before_slash.last_index_of("@")
+    cred_at := rest.last_index_of("@")
     if cred_at < 0:
         return url
     return prefix + "***@" + rest.substring(cred_at + 1, rest.len())
@@ -323,3 +323,11 @@ test "parse_url handles slash inside query without dbname and redacts credential
     e5 := parse_url("postgres://alice:s3cr3t/app")
     assert(e5.is_err and not e5.err.contains("s3cr3t"))
     assert_eq(redact_url("postgres://alice:s3cr3t@db.internal:5432/app"), "postgres://***@db.internal:5432/app")
+
+test "redact_url hides a password whatever characters it holds":
+    assert_eq(redact_url("postgres://me:a/b@db.internal/app"), "postgres://***@db.internal/app")
+    assert_eq(redact_url("postgres://me:a@b/c@d@db.internal/app"), "postgres://***@db.internal/app")
+    assert_eq(redact_url("mysql://me:a?b#c@db.internal/app"), "mysql://***@db.internal/app")
+    assert_eq(redact_url("me:a/b@db.internal/app"), "***@db.internal/app")
+    # nothing to hide
+    assert_eq(redact_url("postgres://db.internal/app"), "postgres://db.internal/app")

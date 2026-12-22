@@ -85,12 +85,14 @@ impl Verified:
 #   token := jwt.claims().issuer("chat").subject(user).expires_in(3600).sign_hs256(secret)!
 #
 # `expires_in` counts seconds from the moment of signing and stamps both
-# `iat` and `exp`, so callers never touch epoch arithmetic.
+# `iat` and `exp`, so callers never touch epoch arithmetic. a setter returns a
+# new value and leaves the one it was called on alone, so several tokens can
+# start from one shared base.
 pub struct Claims:
     issuer_v: String
     audience_v: String
     subject_v: String
-    lifetime: Int
+    lifetime: Int?
     text_keys: List[String]
     text_values: List[String]
     int_keys: List[String]
@@ -99,7 +101,7 @@ pub struct Claims:
 # an empty claims builder; describe it with the setters and finish with a
 # sign_* method.
 pub fn claims() -> Claims:
-    return Claims("", "", "", 0, [], [], [], [])
+    return Claims("", "", "", none, [], [], [], [])
 
 impl Claims:
     fn issuer(v: String) -> Claims:
@@ -112,21 +114,23 @@ impl Claims:
         return Claims(self.issuer_v, self.audience_v, v, self.lifetime, self.text_keys, self.text_values, self.int_keys, self.int_values)
 
     # the token is valid for this many seconds from the moment it is signed.
+    # signing fails unless the number is positive: a token that was asked to
+    # expire never goes out without an expiry.
     fn expires_in(seconds: Int) -> Claims:
         return Claims(self.issuer_v, self.audience_v, self.subject_v, seconds, self.text_keys, self.text_values, self.int_keys, self.int_values)
 
     # a custom string claim. reserved names are refused at signing time.
     fn claim(key: String, value: String) -> Claims:
-        mut keys := self.text_keys
-        mut values := self.text_values
+        mut keys := self.text_keys.copy()
+        mut values := self.text_values.copy()
         keys.push(key)
         values.push(value)
         return Claims(self.issuer_v, self.audience_v, self.subject_v, self.lifetime, keys, values, self.int_keys, self.int_values)
 
     # a custom integer claim. reserved names are refused at signing time.
     fn claim_int(key: String, value: Int) -> Claims:
-        mut keys := self.int_keys
-        mut values := self.int_values
+        mut keys := self.int_keys.copy()
+        mut values := self.int_values.copy()
         keys.push(key)
         values.push(value)
         return Claims(self.issuer_v, self.audience_v, self.subject_v, self.lifetime, self.text_keys, self.text_values, keys, values)
@@ -168,10 +172,12 @@ fn build_claims_json(c: Claims) -> String!:
         json.object_set(root, "aud", json.make_string(c.audience_v))
     if c.subject_v.len() > 0:
         json.object_set(root, "sub", json.make_string(c.subject_v))
-    if c.lifetime > 0:
+    if let lifetime = c.lifetime:
+        if lifetime <= 0:
+            fail "expires_in needs a positive number of seconds, got {lifetime}"
         now := time.now() / 1000
         json.object_set(root, "iat", json.make_int(now))
-        json.object_set(root, "exp", json.make_int(now + c.lifetime))
+        json.object_set(root, "exp", json.make_int(now + lifetime))
     for key, i in c.text_keys:
         if claims_key_reserved(key):
             fail "claim '" + key + "' is registered; set it through the builder"
@@ -848,6 +854,28 @@ test "the builder escapes claim values":
     tricky := claims().subject("a\"b\\c").sign_hs256(secret())!
     got := verify_hs256(tricky, secret(), without_time_checks(default_options()))!
     assert_eq(got.subject(), "a\"b\\c")
+
+test "tokens built from one shared base keep their own claims":
+    secret := bytes.from_string_utf8("0123456789abcdef0123456789abcdef")
+    base := claims().issuer("chat").claim("tenant", "acme").claim_int("plan", 1).expires_in(60)
+    admin := base.subject("root").claim("role", "admin").claim_int("level", 9)
+    guest := base.subject("guest")
+
+    guest_token := verify_hs256(guest.sign_hs256(secret)!, secret, default_options())!
+    assert_eq(guest_token.claim("role"), "")
+    assert_eq(guest_token.claim_int("level"), 0)
+    assert_eq(guest_token.claim("tenant"), "acme")
+    admin_token := verify_hs256(admin.sign_hs256(secret)!, secret, default_options())!
+    assert_eq(admin_token.claim("role"), "admin")
+    assert_eq(admin_token.claim("tenant"), "acme")
+    assert_eq(admin_token.claim_int("plan"), 1)
+
+test "a lifetime that is not positive is refused instead of never expiring":
+    secret := bytes.from_string_utf8("0123456789abcdef0123456789abcdef")
+    assert(claims().subject("u").expires_in(0).sign_hs256(secret).is_err)
+    assert(claims().subject("u").expires_in(-60).sign_hs256(secret).is_err)
+    # leaving expires_in out is still how a token without an expiry is made
+    assert(claims().subject("u").sign_hs256(secret).is_ok)
 
 test "a custom claim cannot spell a registered name":
     assert(claims().claim("exp", "soon").sign_hs256(secret()).is_err)

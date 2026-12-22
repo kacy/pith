@@ -1,0 +1,67 @@
+# an http/2 client that is waiting for its response sends nothing, and the
+# server must not read that as an idle connection. the idle timeout here is far
+# shorter than the handler and than the gaps in the streamed response, so a
+# server that counts it while a stream is open cuts both off.
+#
+# once the last response is out the timeout does count, and the server closes the
+# connection. run_server returns only when it has, so the case finishing at all is
+# the check for that half.
+
+import std.bytes as bytes
+import std.io as io
+import std.net.http as http
+import std.net.http2.connection as http2
+import std.net.http2.server as server
+import std.net.tls as tls
+import std.time as time
+
+CERT_PATH := "tests/live/fixtures/localhost.crt"
+KEY_PATH := "tests/live/fixtures/localhost.key"
+CA_PATH := "tests/live/fixtures/localhost-ca.crt"
+
+IDLE_MS := 200
+PAUSE_MS := 700
+
+fn ticks(writer: io.BytesWriter) -> Int!:
+    mut total := 0
+    for n in 0..3:
+        total += writer.write_bytes(bytes.from_string_utf8("[tick {n}]"))!
+        time.delay(PAUSE_MS)
+    return total
+
+fn answer(req: http.HttpRequestBytes) -> http.HttpResponse:
+    if (req.path() catch "") == "/stream":
+        return http.stream_response(http.response(200), ticks)
+    time.delay(PAUSE_MS)
+    return http.text(200, "slow")
+
+fn choose_port(start: Int) -> Int!:
+    for port in start..start + 200:
+        probe := tcp_listen("127.0.0.1", port)
+        if probe.is_ok:
+            tcp_close(probe.ok)
+            return port
+    fail "no free tcp port"
+
+fn run_server(listener: tls.Listener) -> Int!:
+    config := http.server_config().with_idle_timeout(IDLE_MS)
+    server.serve_h2_tls_connection_with(listener.accept()!, answer, config)
+    listener.close()
+    return 0
+
+fn main() -> Int!:
+    port := choose_port(18960)!
+    config := tls.server_config(CERT_PATH, KEY_PATH)!.with_alpn(["h2"])
+    listener := tls.listen("127.0.0.1", port, config)!
+    server_task := spawn run_server(listener)
+    client := http2.open_with_config("127.0.0.1", port, tls.client_config_with_ca_file(CA_PATH)!.with_alpn(["h2"]))!
+
+    slow := client.get("localhost", "/slow")!
+    print("slow handler: {slow.status} {slow.body.to_string_utf8()!}")
+    streamed := client.get("localhost", "/stream")!
+    print("streamed: {streamed.status} {streamed.body.to_string_utf8()!}")
+
+    (await server_task)!
+    print("closed once idle")
+    client.close()
+    return 0

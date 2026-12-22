@@ -545,11 +545,13 @@ struct Server:
         send_windows: Map[Int, Int]
         credit: Map[Int, Channel[Int]]
         # what check_quiet decides from, on the time.mono_millis clock: when
-        # the client last sent a frame, when the connection last had work, and
-        # whether the client owes an answer to a PING.
+        # the client last sent a frame, when the connection last had work,
+        # whether this silence got its PING, and whether the client owes an
+        # answer to one.
         mut last_read_ms: Int
         mut last_busy_ms: Int
         mut pinged: Bool
+        mut ack_owed: Bool
         # set when the connection closes for being idle. a stream that arrives
         # after that is refused, which tells the client to retry it elsewhere.
         mut going_away: Bool
@@ -561,6 +563,15 @@ impl Server:
         locked self.mu:
             self.last_read_ms = now
             self.pinged = false
+
+    # whether a PING answer is the one the client owes. an answer nobody asked
+    # for counts toward the flood limits; this one must not, or a stream that is
+    # quiet for hours would reach them.
+    fn take_owed_ack() -> Bool:
+        locked self.mu:
+            owed := self.ack_owed
+            self.ack_owed = false
+            return owed
 
     # whether the connection stopped taking new streams because it was idle.
     fn is_going_away() -> Bool:
@@ -585,6 +596,7 @@ impl Server:
                     verdict = QUIET_GONE
                 elif not self.pinged and silent >= self.handlers.silence_timeout_ms / 2:
                     self.pinged = true
+                    self.ack_owed = true
                     verdict = QUIET_PING
             elif now - max(self.last_read_ms, self.last_busy_ms) >= self.handlers.idle_timeout_ms:
                 self.going_away = true
@@ -1608,9 +1620,8 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
                 fail CONTROL_FLOOD_ERROR
             if not server.enqueue_frame(frames.ping_ack_frame(pf.opaque)!):
                 fail CONTROL_FLOOD_ERROR
-        else:
-            if not server.note_ignored_frame():
-                fail CONTROL_FLOOD_ERROR
+        elif not server.take_owed_ack() and not server.note_ignored_frame():
+            fail CONTROL_FLOOD_ERROR
         return true
     if t == frames.FRAME_RST_STREAM:
         rs := frames.parse_rst_stream(frame)!
@@ -2178,7 +2189,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
     now := time.mono_millis()
-    server := Server(conn, handlers, outbound, closed, peer_max_frame, writing, streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, 0, 0, send_windows, credit, now, now, false, false)
+    server := Server(conn, handlers, outbound, closed, peer_max_frame, writing, streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, 0, 0, send_windows, credit, now, now, false, false, false)
     # the watcher runs for this connection's whole life and stops when the
     # connection does, so it is spawned rather than awaited.
     spawn watch_connection(server)
@@ -2405,7 +2416,7 @@ fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
     reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, 0, 0, send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, 0, 0, 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, 0, 0, send_windows, credit, time.mono_millis(), time.mono_millis(), false, false, false)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -3351,6 +3362,25 @@ test "a silent client with a stream open is asked with a PING before it is dropp
     # the write limit covers a write that is stuck, so this one leaves it alone
     s.writing.store(1)
     assert_eq(s.check_quiet(start + 5000), QUIET_OK)
+
+test "answering the server's PINGs never counts as a flood":
+    s := timed_test_server(100, 1000, 0)
+    s.register(1, Channel[StreamEvent](4), true)
+    ack := frames.ping_ack_frame(bytes.from_string_utf8("pithping"))!
+    for _ in 0..(MAX_IGNORED_FRAMES + 5):
+        mut start := 0
+        locked s.mu:
+            start = s.last_read_ms
+        assert_eq(s.check_quiet(start + 500), QUIET_PING)
+        s.note_read()
+        assert(handle_frame(s, ack)!)
+    # an answer to no PING still does
+    mut flooded := false
+    for _ in 0..(MAX_IGNORED_FRAMES + 5):
+        if handle_frame(s, ack).is_err:
+            flooded = true
+            break
+    assert(flooded)
 
 test "a stream that arrives as an idle connection closes is refused":
     s := timed_test_server(100, 1000, 0)

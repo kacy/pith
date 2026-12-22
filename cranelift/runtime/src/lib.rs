@@ -159,7 +159,8 @@ pub use strings::substring;
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
 pub use collections::list::{
     pith_list_slice, pith_list_slice_copy, pith_list_sort, pith_list_sort_copy,
-    pith_list_sort_strings, pith_list_sort_strings_copy,
+    pith_list_sort_floats_copy, pith_list_sort_strings, pith_list_sort_strings_copy,
+    pith_list_sort_uints_copy,
 };
 pub use concurrency::{
     pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,

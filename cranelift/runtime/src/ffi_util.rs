@@ -169,6 +169,49 @@ pub fn write_result(builtin: &str, outcome: Result<usize, String>) -> ResultPair
     }
 }
 
+/// What a fallible builtin's work came to: its value, or why it failed.
+///
+/// The work may run on a pool thread, and `blocking::run` reports a job that
+/// panicked as the default, so the default is a failure with a reason of its own.
+pub struct Outcome<T>(pub Result<T, String>);
+
+impl<T> Default for Outcome<T> {
+    fn default() -> Self {
+        Outcome(Err("the operation did not complete".to_string()))
+    }
+}
+
+impl<T> From<std::io::Result<T>> for Outcome<T> {
+    fn from(result: std::io::Result<T>) -> Self {
+        Outcome(result.map_err(|err| err.to_string()))
+    }
+}
+
+/// The result of a builtin that works on something the caller named: a path, an
+/// address, a program. A failure reads `"<builtin> failed: <name>: <reason>"`,
+/// so it says which one it was.
+pub fn named_result(builtin: &str, name: &str, outcome: Result<i64, String>) -> ResultPair {
+    match outcome {
+        Ok(value) => result_ok(value),
+        Err(reason) => result_err(format!("{builtin} failed: {name}: {reason}").as_bytes()),
+    }
+}
+
+/// Borrow the path a builtin was given, run `f` on it, and pack the outcome as
+/// [`named_result`] does.
+///
+/// # Safety
+/// `path` must be null or a valid null-terminated C string for the duration of `f`.
+pub unsafe fn path_result(
+    builtin: &str,
+    path: *const i8,
+    f: impl FnOnce(&str) -> Result<i64, String>,
+) -> ResultPair {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { with_cstr_str(path, |text| named_result(builtin, text, f(text))) }
+        .unwrap_or_else(|| result_err(format!("{builtin} failed: the path is not valid UTF-8").as_bytes()))
+}
+
 /// Borrow a C string's raw bytes, run a write operation `f`, and pack the
 /// outcome as a [`ResultPair`].
 ///

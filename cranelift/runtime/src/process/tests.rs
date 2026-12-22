@@ -8,8 +8,7 @@ fn closing_stdin_lets_a_child_read_to_the_end() {
     use crate::process_io::{pith_process_read, pith_process_write};
     use std::ffi::CStr;
 
-    let handle = unsafe { pith_process_spawn(c"wc -l".as_ptr()) };
-    assert_ne!(handle, 0);
+    let handle = unsafe { unbox_result(pith_process_spawn(c"wc -l".as_ptr())) }.unwrap();
     let written = unsafe { pith_process_write(handle, c"a\nb\nc\n".as_ptr()) };
     assert_eq!(written.is_ok, 1);
     assert_eq!(pith_process_close_stdin(handle), 1);
@@ -105,8 +104,36 @@ fn process_spawn_rejects_null_and_invalid_utf8() {
     let invalid = [0xffu8, 0x00];
 
     unsafe {
-        assert_eq!(pith_process_spawn(std::ptr::null()), 0);
-        assert_eq!(pith_process_spawn(invalid.as_ptr() as *const i8), 0);
+        assert!(unbox_result(pith_process_spawn(std::ptr::null())).is_err());
+        assert!(unbox_result(pith_process_spawn(invalid.as_ptr() as *const i8)).is_err());
+    }
+}
+
+/// a failed start names the program. it leaves out the arguments, which end up
+/// in logs with the error and can hold a password.
+#[test]
+fn a_program_that_cannot_start_is_named_without_its_arguments() {
+    use crate::collections::list::{pith_list_new, pith_list_push_value_owned};
+
+    let missing = "No such file or directory (os error 2)";
+    unsafe {
+        assert_eq!(
+            unbox_result(pith_exec_output(c"no-such-program --password=hunter2".as_ptr())),
+            Err(format!("exec_output failed: no-such-program: {missing}"))
+        );
+        let argv = pith_list_new(8, 1);
+        let secret = crate::pith_copy_bytes_to_cstring(b"--password=hunter2") as i64;
+        pith_list_push_value_owned(argv, secret);
+        let none = pith_list_new(8, 1);
+        let (program, cwd) = (c"no-such-program".as_ptr(), c"".as_ptr());
+        assert_eq!(
+            unbox_result(pith_process_spawn_argv(program, argv, cwd, none, none)),
+            Err(format!("process_spawn_argv failed: no-such-program: {missing}"))
+        );
+        assert_eq!(
+            unbox_result(pith_process_output_argv(program, argv, cwd, none, none)),
+            Err(format!("process_output_argv failed: no-such-program: {missing}"))
+        );
     }
 }
 
@@ -134,8 +161,7 @@ fn a_wait_does_not_block_a_reader_draining_the_same_child() {
     use crate::process::{pith_process_close, pith_process_spawn, pith_process_wait};
 
     let cmd = c"head -c 300000 /dev/zero";
-    let handle = unsafe { pith_process_spawn(cmd.as_ptr()) };
-    assert_ne!(handle, 0);
+    let handle = unsafe { unbox_result(pith_process_spawn(cmd.as_ptr())) }.unwrap();
     let (done, waited) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(pith_process_wait(handle)).unwrap());
     let (sent, drained) = std::sync::mpsc::channel();

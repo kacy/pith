@@ -802,8 +802,8 @@ fn a_green_wait_without_a_pidfd_keeps_the_process_lock_free() {
     NO_PIDFD_FOR_TESTS.store(true, AtomicOrdering::Relaxed);
 
     let cmd = std::ffi::CString::new("sleep 3").unwrap();
-    let handle = unsafe { pith_process_spawn(cmd.as_ptr()) };
-    assert_ne!(handle, 0, "sh should spawn");
+    let handle = unsafe { crate::ffi_util::unbox_result(pith_process_spawn(cmd.as_ptr())) }
+        .expect("sh should spawn");
     let killer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         let start = Instant::now();

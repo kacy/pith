@@ -31,6 +31,7 @@
 use crate::blocking::{self, Pool};
 use crate::fd_handle::{self, FdKind};
 use crate::fdio;
+use crate::ffi_util::Outcome;
 use std::collections::HashMap;
 use std::os::unix::io::{IntoRawFd, RawFd};
 use std::process::{Child, Command};
@@ -46,8 +47,8 @@ static POOL: Pool = Pool::new("pith-proc", 4);
 /// run `command.output()` (spawn, drain both pipes, wait) without holding a
 /// green worker for the child's lifetime. off a green task it runs inline.
 /// `None` is any spawn/read failure.
-pub(crate) fn command_output(mut command: Command) -> Option<std::process::Output> {
-    blocking::run(&POOL, move || command.output().ok())
+pub(crate) fn command_output(mut command: Command) -> Result<std::process::Output, String> {
+    blocking::run(&POOL, move || Outcome::from(command.output())).0
 }
 
 /// run `command.status()` (spawn and wait, stdio inherited) with the same

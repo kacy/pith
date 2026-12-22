@@ -1,11 +1,11 @@
 //! TCP listen, connect, accept, peer address, timeout, and deadline builtins.
 
 use super::{
-    accept_socket, finish_listener, finish_nonblocking_connect, is_green, open_socket,
-    set_nodelay_raw, socket, stream_socket,
+    accept_socket, finish_listener, finish_nonblocking_connect, is_green, open_socket_handle,
+    set_nodelay_raw, socket, stream_socket, NO_ADDRESS,
 };
 use crate::fd_handle;
-use crate::ffi_util::with_cstr_str_or_empty;
+use crate::ffi_util::{named_result, with_cstr_str_or_empty, ResultPair};
 
 /// fill a zeroed `sockaddr_storage` from a resolved `SocketAddr`, returning the
 /// address length for `connect`. handles both v4 and v6; ports and addresses go
@@ -45,28 +45,27 @@ fn fill_sockaddr(
 /// green-mode connect: a non-blocking socket whose `connect` returns `EINPROGRESS`
 /// and completes asynchronously. we yield the task until the socket is writable,
 /// then check `SO_ERROR` to distinguish a completed connection from a refusal.
-/// returns the fd on success or `0` on failure, matching the blocking path.
+/// returns the handle, or why the connect failed, matching the blocking path.
 ///
 /// the name lookup runs on the resolver pool (see `crate::dns`) so getaddrinfo
 /// blocks one of its threads rather than this worker. we try every resolved
 /// address in order and keep the first that connects, matching
 /// `TcpStream::connect`: a name like `localhost` often resolves to `::1` before
 /// `127.0.0.1`, and a server bound only to IPv4 refuses the first before the
-/// second succeeds. no addresses (a resolver failure or an empty answer) falls
-/// through to `0`.
-fn green_connect(host: &str, port: i64) -> i64 {
+/// second succeeds. when none connects, the last one's reason is the answer.
+fn green_connect(host: &str, port: i64) -> Result<i64, String> {
+    let mut failure = NO_ADDRESS.to_string();
     for addr in crate::dns::resolve(host, port) {
-        let fd = green_connect_addr(&addr);
-        if fd != 0 {
-            return fd;
+        match green_connect_addr(&addr) {
+            Ok(handle) => return Ok(handle),
+            Err(reason) => failure = reason,
         }
     }
-    0
+    Err(failure)
 }
 
-/// green-mode connect to a single resolved address. returns the fd on success or
-/// `0` on failure so the caller can fall through to the next resolved address.
-fn green_connect_addr(addr: &std::net::SocketAddr) -> i64 {
+/// green-mode connect to a single resolved address.
+fn green_connect_addr(addr: &std::net::SocketAddr) -> Result<i64, String> {
     let family = match addr {
         std::net::SocketAddr::V4(_) => libc::AF_INET,
         std::net::SocketAddr::V6(_) => libc::AF_INET6,
@@ -74,7 +73,7 @@ fn green_connect_addr(addr: &std::net::SocketAddr) -> i64 {
 
     let fd = stream_socket(family);
     if fd < 0 {
-        return 0;
+        return Err(std::io::Error::last_os_error().to_string());
     }
     set_nodelay_raw(fd);
 
@@ -91,21 +90,21 @@ fn green_connect_addr(addr: &std::net::SocketAddr) -> i64 {
     };
     finish_nonblocking_connect(fd, rc, false)
 }
-fn tcp_listen_impl(host: &str, port: i64) -> i64 {
+fn tcp_listen_impl(host: &str, port: i64) -> ResultPair {
     use std::net::TcpListener;
     use std::os::unix::io::IntoRawFd;
 
     let host = if host.is_empty() { "0.0.0.0" } else { host };
     let bind_addr = format!("{}:{}", host, port);
-    match TcpListener::bind(&bind_addr) {
-        Ok(listener) => finish_listener(listener.into_raw_fd()),
-        Err(_) => 0,
-    }
+    let listening = TcpListener::bind(&bind_addr)
+        .map_err(|err| err.to_string())
+        .and_then(|listener| finish_listener(listener.into_raw_fd()));
+    named_result("tcp_listen", &bind_addr, listening)
 }
 
 /// TCP listen: bind and listen on addr:port, return the listener's handle
 #[no_mangle]
-pub unsafe extern "C" fn pith_tcp_listen(addr: *const i8, port: i64) -> i64 {
+pub unsafe extern "C" fn pith_tcp_listen(addr: *const i8, port: i64) -> ResultPair {
     // the first socket of the process is where SIGPIPE stops being fatal: a peer
     // that hangs up mid-response must give this server an EPIPE to handle, not a
     // signal that kills it. see signals::ignore_sigpipe.
@@ -114,23 +113,23 @@ pub unsafe extern "C" fn pith_tcp_listen(addr: *const i8, port: i64) -> i64 {
     unsafe { with_cstr_str_or_empty(addr, |host| tcp_listen_impl(host, port)) }
 }
 
-fn tcp_connect_impl(host: &str, port: i64) -> i64 {
+fn tcp_connect_impl(host: &str, port: i64) -> ResultPair {
     use std::net::TcpStream;
     use std::os::unix::io::IntoRawFd;
 
     let host = if host.is_empty() { "127.0.0.1" } else { host };
 
     // green mode: a non-blocking connect that yields the task on EINPROGRESS.
+    let connect_addr = format!("{}:{}", host, port);
     if is_green() {
-        return green_connect(host, port);
+        return named_result("tcp_connect", &connect_addr, green_connect(host, port));
     }
 
-    let connect_addr = format!("{}:{}", host, port);
     let connected = {
         let _native = crate::cycle::native_bracket();
         TcpStream::connect(&connect_addr)
     };
-    match connected {
+    let handle = match connected {
         Ok(stream) => {
             // no read deadline: a fresh connection waits indefinitely, exactly as
             // the green path leaves it. a client that wants bounded reads sets
@@ -140,15 +139,16 @@ fn tcp_connect_impl(host: &str, port: i64) -> i64 {
             // otherwise collides with the peer's delayed acks for a ~40ms stall
             // per round-trip.
             let _ = stream.set_nodelay(true);
-            open_socket(stream.into_raw_fd())
+            open_socket_handle(stream.into_raw_fd())
         }
-        Err(_) => 0,
-    }
+        Err(err) => Err(err.to_string()),
+    };
+    named_result("tcp_connect", &connect_addr, handle)
 }
 
 /// TCP connect: connect to addr:port, return the connection's handle
 #[no_mangle]
-pub unsafe extern "C" fn pith_tcp_connect(addr: *const i8, port: i64) -> i64 {
+pub unsafe extern "C" fn pith_tcp_connect(addr: *const i8, port: i64) -> ResultPair {
     // as in pith_tcp_listen: a client writing to a server that closed first must
     // see EPIPE rather than be killed.
     crate::signals::ignore_sigpipe();

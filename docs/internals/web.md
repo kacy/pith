@@ -1141,8 +1141,9 @@ and should answer 408 itself. A connection that times out before sending anythin
 or that sits idle between requests, is closed with no response, as net/http
 does. A response that runs out of write time is cut off and the connection
 closes. When `listen_tls` negotiates `h2`, it passes `app.config` through to
-`std.net.http2.server` (applying `max_header_bytes`, `max_body_bytes`, and
-`idle_timeout_ms`/`read_timeout_ms` as the connection timeout); `listen_h2c`
+`std.net.http2.server` (applying `max_header_bytes`, `max_body_bytes`, the idle
+timeout while no stream is open, the body timeout per stream, and the write
+timeout per socket write); `listen_h2c`
 still uses the HTTP/2 server's default limits below.
 
 ## HTTP/2
@@ -1177,7 +1178,7 @@ itself.
 
 An HTTP/2 connection is served by `std.net.http2.server`, using these default
 limits (overridden by `app.config` for `max_header_bytes`, `max_body_bytes`,
-and connection timeout when negotiated via `listen_tls`):
+and the timeouts when negotiated via `listen_tls`):
 
 | Limit | Value | Past it |
 | --- | --- | --- |
@@ -1191,10 +1192,12 @@ and connection timeout when negotiated via `listen_tls`):
 | Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
 | `CONTINUATION` frames per header block | 64 | The connection ends with `GOAWAY` |
 | Request body | `http.MAX_REQUEST_BODY` (10 MB) | The stream is reset with `ENHANCE_YOUR_CALM` |
-| Outbound frame queue per connection | 256 | The reader uses non-blocking `try_send` and fails fast with `GOAWAY` (`ENHANCE_YOUR_CALM`) when full; handlers still wait on `send`, and `writer_loop` enforces the connection timeout as a per-write deadline |
+| Outbound frame queue per connection | 256 | The reader uses non-blocking `try_send` and fails fast with `GOAWAY` (`ENHANCE_YOUR_CALM`) when full; handlers still wait on `send`, and `writer_loop` enforces the write timeout as a per-write deadline |
 | Send flow-control credit wait | 30 s (`SEND_CREDIT_TIMEOUT_MS`) | The stalled stream is reset with `RST_STREAM` (`CANCEL`) |
 | Connections, across every HTTP/2 listener in the process | 512 | The accept loop waits for one to finish |
-| Socket inactivity | 120 s | The connection is dropped |
+| Connection with no open stream | 120 s, or `app.config`'s idle timeout on `listen_tls` | `GOAWAY`, then the connection closes |
+| Silent client with a stream open | 120 s, with a `PING` sent after 60 s | The connection is dropped |
+| Ordinary request body on `listen_tls` | `app.config`'s body timeout, 60 s by default | `408`, then the stream is reset |
 
 A stream holds its `inflight_handlers` slot against the 128-stream cap until
 its handler finishes, including after a reset. A client that opens and

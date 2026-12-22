@@ -1,228 +1,282 @@
-# Tooling standard library
+# Command-line tools
 
-Pith now has a small set of stdlib modules aimed at tools: walking files,
-scanning source-like text, parsing command lines, rendering diagnostics,
-lexing and highlighting Pith source, and writing tighter tests.
+The standard library has the parts you need for a command-line tool: reading arguments,
+finding files, scanning text, and showing errors that point at a line. There's also what
+you need for a tool that works on Pith code itself.
 
-## File discovery
+| Module | What it does |
+| --- | --- |
+| [`std.cli`](#read-the-command-line) | Options, subcommands and help |
+| [`std.glob`](#find-files) | Finds files by pattern |
+| [`std.text.scanner`](#scan-text) | Steps through text and keeps track of lines and columns |
+| [`std.diagnostic`](#show-an-error) | Prints an error with its source line, or as JSON |
+| [`std.debug`](#get-a-stack-trace) | Stack traces |
+| [`std.pith.highlight`, `std.pith.lexer`](#color-pith-code) | Colors Pith code, or splits it into tokens |
+| [`std.lsp`](#talk-to-an-editor) | The messages editors and language servers send |
 
-`std.glob` matches file paths with `*`, `?`, and `**`.
+To start another program, see [Files and streams](io_foundation.md#run-another-program).
+For colors, see [Terminals](terminal.md).
 
-```pith
-import std.glob as glob
+## Read the command line
 
-files := glob.find(".", ["std/**/*.pith"])!
-for file in files:
-    print(file)
-```
-
-By default it skips hidden entries and common build folders like `.git`,
-`.pith-build`, `target`, `zig-cache`, `zig-out`, and `.zig-cache`, and caps
-recursive directory traversal at `MAX_WALK_DEPTH = 128` (matching
-`std.fs.walk`).
-
-Use `find_matches` when you need to know which pattern matched a file, and
-`find_excluding` when a tool has include and exclude patterns.
-
-## Text scanning
-
-`std.text.scanner` is a tiny value-oriented cursor for source-like text. It
-tracks byte position plus 1-based line and column while callers peek, advance,
-and take slices.
-
-The cursor moves in **characters**. `pos` is a byte offset (that is how a
-`String` is indexed), but it only ever lands where a character starts, `peek`
-returns one whole character, and `col` counts characters. This matters because
-taking a slice at a position inside a multi-byte character is a runtime abort.
-
-```pith
-import std.text.scanner as scanner
-
-source := "name: pith\nversion: 1"
-key := scanner.take_until(scanner.new(source), ":")
-line := scanner.take_line(scanner.new(source))
-
-print(key.slice.text)
-print(line.slice.text)
-```
-
-Use it for tooling code that needs predictable EOF behavior, line handling,
-or source positions without writing another local `while i < text.len()` loop.
-
-## CLI parsing
-
-`std.cli` is intentionally stateless. Build a spec, pass `argv`, and inspect
-the parsed result.
+Say what your tool accepts, then parse the arguments:
 
 ```pith
 import std.cli as cli
 
-fmt := cli.command("fmt", "format files", [cli.flag("check", "c", "check only")], ["pattern"])
-spec := cli.app("pith-tool", "small tooling cli", [], [], [fmt])
-parsed := cli.parse(spec, ["fmt", "--check", "std/**/*.pith"])!
+fn main() -> Int:
+    check := cli.flag("check", "c", "only check, don't write")
+    width := cli.option("width", "w", "line length", "88")
+    fmt := cli.command("fmt", "format files", [check, width], ["pattern"])
+    spec := cli.app("tidy", "keeps files tidy", [], [], [fmt])
 
-print(parsed.command)
-print(cli.flag_value(parsed, "check").to_string())
-print(cli.positional(parsed, 0))
+    parsed := cli.parse(spec, ["fmt", "--check", "-w100", "*.txt"]) catch why:
+        print("error: {why.message}")
+        print(cli.help(spec))
+        return 2
+
+    checking := cli.flag_value(parsed, "check")
+    pattern := cli.positional(parsed, 0)
+    columns := cli.int_or(parsed, "width", 88)
+    print("{parsed.command} {pattern} check={checking} width={columns}")
+    return 0
 ```
 
-The first argument that is not an option or an option's value names the
-command. Options declared on the app are accepted anywhere on the line, before
-or after the command, so an option every command takes is declared once. After
-the command, an option the command defines with the same name or short name
-takes precedence over the app's.
+```
+fmt *.txt check=true width=100
+```
 
-This layer is for small Pith tools that want options, flags, subcommands, and
-help text without each tool reimplementing the same argument loop. It also
-supports POSIX short-flag clustering (`-fsSL`), attached short option values
-(`-XPOST`), repeatable `multi_option` flags (read with `cli.strings(parsed, name)`),
-`--no-<flag>` negations, and the `--` end-of-options separator.
+In a real tool, pass `args().slice(1, args().len())` instead of that list. `args()` has
+your program's name first.
 
-## Diagnostics
+**Note:** `pith run` doesn't pass arguments on. Use `pith build tidy.pith -o tidy`, and
+run `./tidy fmt '*.txt'`.
 
-`std.diagnostic` gives tools one shape for human-readable and JSON output.
+| Describe | What it takes |
+| --- | --- |
+| `cli.app(name, description, options, positionals, commands)` | The whole tool |
+| `cli.command(name, description, options, positionals)` | A subcommand |
+| `cli.flag(name, short, description)` | On or off |
+| `cli.option(name, short, description, default)` | A value |
+| `cli.required_option(name, short, description)` | A value you have to give |
+| `cli.multi_option(name, short, description)` | A value you can give more than once |
+
+| Read | What you get |
+| --- | --- |
+| `parsed.command` | The subcommand, or `""` |
+| `cli.flag_value(parsed, name)` | `true` or `false` |
+| `cli.string(parsed, name)`, `cli.int_or(parsed, name, fallback)` | A value |
+| `cli.strings(parsed, name)` | Every value of a `multi_option` |
+| `cli.positional(parsed, index)` | An argument that isn't an option, or `""` |
+
+It understands `--width 100`, `--width=100`, `-w 100`, `-w100`, several short flags in
+one as in `-cv`, `--no-check` to turn a flag off, and `--` to end the options.
+
+An option you give the app works before or after the subcommand. If a subcommand has one
+with the same name, that one is used after it.
+
+`cli.help(spec)` lists the app's options and its commands. It leaves out the options of
+each command. There's no built-in `--help`, so add a flag for it.
+
+## Find files
+
+```pith no-check
+import std.glob as glob
+
+fn main() -> Int!:
+    for file in glob.find(".", ["src/**/*.pith"])!:
+        print(file)
+    return 0
+```
+
+```
+./src/main.pith
+./src/net/client.pith
+```
+
+`*` matches part of a name, `?` matches one character, and `**` matches any number of
+directories.
+
+**Important:** a pattern has to match the whole path, with the directory you started
+from. In `glob.find("src", ...)`, write `src/*.pith` and not `*.pith`.
+
+| Call | What it does |
+| --- | --- |
+| `glob.find(root, patterns)` | The files that match |
+| `glob.find_matches(root, patterns, options)` | The same, with the pattern each one matched |
+| `glob.find_excluding(root, include, exclude, options)` | Leaves out files that match the second list |
+| `glob.matches(pattern, path)` | Checks one path, without looking at the disk |
+
+Hidden files are skipped, and so are the directories `.git`, `.pith-build`, `target`,
+`zig-cache`, `zig-out` and `.zig-cache`. To change that, start from
+`glob.default_options()` and set `include_hidden`, `ignore_dirs` or `max_depth`, where 0
+means no limit of your own.
+
+More than 128 directories deep is an error. That usually means a link that points back up.
+
+## Scan text
+
+A scanner steps through text one character at a time and knows its line and column:
+
+```pith
+import std.text.scanner as scanner
+
+fn main():
+    key := scanner.take_until(scanner.new("name: pith\nversion: 1"), ":")
+    print(key.slice.text)
+    rest := scanner.take_line(scanner.advance(key.cursor))
+    print("{rest.slice.text.trim()} at column {rest.slice.col}")
+```
+
+```
+name
+pith at column 6
+```
+
+A cursor never changes. Each call gives you a new one.
+
+| Call | What it does |
+| --- | --- |
+| `new(text)` | A cursor at the start |
+| `peek(cursor)`, `peek_at(cursor, n)` | The next character, or one further on |
+| `starts_with(cursor, prefix)` | Whether the text here starts with something |
+| `advance(cursor)`, `advance_by(cursor, n)` | Moves on |
+| `take_until(cursor, text)`, `take_line(cursor)`, `take_while(cursor, f)` | Takes a piece. You get a `slice` and the new `cursor` |
+| `remaining(cursor)`, `done(cursor)` | What's left, and whether that's nothing |
+
+Lines and columns start at 1, and columns count characters. `pos` is in bytes.
+
+## Show an error
 
 ```pith
 import std.diagnostic as diagnostic
 
-diag := diagnostic.with_fix(
-    diagnostic.with_span(diagnostic.error("expected expression"), "main.pith", 3, 7, "value ="),
-    "add an expression",
-)
-
-print(diagnostic.render(diag))
-print(diagnostic.render_json(diag))
+fn main():
+    problem := diagnostic.with_fix(
+        diagnostic.with_span(
+            diagnostic.error("expected a number"), "sites.txt", 3, 6, "shop soon"),
+        "write a number of milliseconds")
+    print(diagnostic.render(problem))
+    print(diagnostic.render_json(problem))
 ```
 
-The structs stay simple on purpose: severity, message, a `Span` (empty when
-absent), and a `Fix` (empty when absent). That makes it useful for
-compiler-adjacent tools without coupling every caller to compiler internals.
-
-## Editor wire protocol
-
-`std.lsp.transport` and `std.lsp.protocol` are the wire layer for editor
-tooling: Content-Length framing over bytes, and the JSON-RPC 2.0 envelope
-over `std.json` handles. Both are pure data-plane layers with no sockets and
-no tasks, so a server loop can be tested entirely with in-memory bytes.
-
-```pith
-import std.bytes as bytes
-import std.lsp.transport as transport
-import std.lsp.protocol as protocol
-
-r := transport.reader()
-r.feed(chunk)
-body := r.next()
-
-m := protocol.parse_message(bytes.to_string_utf8(body.unwrap_or(bytes.empty()))!)
-if m.kind == "request":
-    reply := protocol.response_body(m.id, m.id_text, m.id_is_text, result)
+```
+sites.txt:3:6: error: expected a number
+shop soon
+     ^
+fix: write a number of milliseconds
+{"severity":"error","message":"expected a number","file":"sites.txt","line":3,"col":6,"fix":"write a number of milliseconds"}
 ```
 
-The reader queues incoming chunks in O(1), tolerates what editors actually send
-(case-insensitive header names, extra headers like Content-Type, bare `\n` line
-endings), and poisons itself with a message from `error()` (releasing its
-buffered bytes immediately) when a header block exceeds 16 KiB, repeats
-`Content-Length`, is malformed, declares a body over 64 MiB, or pushes total
-buffered data past `16 KiB + 64 MiB`, so a corrupt length cannot balloon
-memory. `parse_message` classifies bodies as request, notification, response,
-or invalid with a reason, setting `Message.has_int_id` so integer IDs are
-distinguished from absent IDs even when negative (including `-1`). Use
-`response_for`, `error_for`, and the `*_body_opt` builders (alongside the
-`*_body` builders) to preserve negative integer IDs in outgoing envelopes.
+There's `error`, `warning` and `note`. The place and the fix are optional. `render_all`
+and `render_json_all` take a list.
 
-## Pith source: lexing and highlighting
+## Get a stack trace
 
-`std.pith.lexer` is the lexer the compiler runs, and `std.pith.highlight`
-colors Pith code with it. The compiler's front end reads the same token
-stream, so a highlighted page and the compiler agree on where a string ends
-and which words are keywords.
-
-```pith
-import std.pith.highlight as highlight
-
-code := "fn add(a: Int, b: Int) -> Int:\n    return a + b\n"
-style := "<style>" + highlight.STYLESHEET + "</style>"
-block := "<pre><code class=\"language-pith\">" + highlight.highlight_html(code) + "</code></pre>"
-```
-
-`highlight_html(code)` returns the inside of a code block. It escapes all text
-with `std.html` and wraps each span that is not plain in
-`<span class="...">`. The class names are stable:
-
-| Kind          | Class        | Covers                                                        |
-|---------------|--------------|---------------------------------------------------------------|
-| `keyword`     | `pith-kw`    | Keywords, plus `locked`, `guard`, `holding`, `where` and `frozen` where a name follows them |
-| `type`        | `pith-ty`    | A name that starts with an uppercase letter                   |
-| `function`    | `pith-fn`    | A name called directly, `f(`, or declared, `fn f`             |
-| `variable`    | `pith-var`   | Any other name                                                |
-| `string`      | `pith-str`   | String literals, the literal text of an interpolated string, a format spec |
-| `number`      | `pith-num`   | Integer and float literals                                    |
-| `comment`     | `pith-com`   | `#` and `##` comments                                         |
-| `operator`    | `pith-op`    | `+`, `->`, `:=`, `==`, `..`, `?`, `|` and the rest            |
-| `punctuation` | `pith-punct` | `.`, `,`, `:`, brackets, and the braces of an interpolation   |
-| `plain`       | None         | Whitespace, `_`, and bytes the lexer rejects                  |
-
-The expression inside an interpolation highlights as code, so
-`"total {format(n):>8}"` shows a function call between two pieces of string.
-`STYLESHEET` is a default theme for these classes, with a light scheme and a
-dark one under `prefers-color-scheme: dark`. Variables and plain text keep the
-page's own color. A site with its own theme can skip it and style the classes
-directly.
-
-`spans(code)` is the form for other renderers, such as a terminal. It returns
-a `List[Span]`, where each span has a byte `start`, a byte `len` and a `kind`
-from the table above. The spans cover every byte of the input once, in order,
-and never split a UTF-8 character. Adjacent spans never share a kind, and only
-a plain span holds a line break, so a renderer can color line by line.
-
-Neither function fails on any input: half-typed code, an unterminated string,
-control bytes and invalid UTF-8 all highlight, and the work is linear in the
-input. The language server builds its semantic tokens from `spans` as well, so
-an editor and a rendered page color code the same way.
-
-`std.pith.lexer` also works on its own. `lex(src)` returns the token stream
-the compiler parses, ending in an `eof` token. `lex_with_comments(src)` adds a
-token for each comment that sits alone on its line, which `lex` skips like a
-blank line. Each `Token` has a `kind`, the source text as its `value`, a
-1-based `line` and `column`, and a byte `offset` and `len`. A lexing error
-becomes an `err` token and scanning continues. All scan state belongs to one
-call, so tasks can lex at the same time. The compiler's `self-host/lexer.pith`
-adds what only the compiler needs: the 16 MiB source limit, the token table
-the parser reads by index, and integer literal values.
-
-## Stack traces and debugging
-
-`std.debug` exposes runtime stack trace capture for tools and server error
-reporting:
+`debug.backtrace()` returns the calls that led here, with files and lines:
 
 ```pith
 import std.debug as debug
 
-trace := debug.backtrace()
-if trace.len() > 0:
-    print(trace)
+fn report(problem: String):
+    print("{problem}\n{debug.backtrace()}")
 ```
 
-- `debug.backtrace()` captures the caller's current native call stack with
-  function names and `file:line` locations (or `""` if symbol metadata is
-  unavailable).
-- `debug.last_error_backtrace()` returns the stack trace captured by the most
-  recent trapped `isolate_call` on the current task or thread (or `""` when the
-  last isolated call succeeded or `PITH_BACKTRACE=0` is set).
+It's `""` if the program has no line information.
 
-## Testing helpers
+`debug.last_error_backtrace()` is for code that uses `isolate_call`. It returns the
+trace of the last crash that was caught on this task. [Failure
+isolation](failure_isolation.md) covers that. With `PITH_BACKTRACE=0`, it's always `""`.
 
-`std.testing` now includes a few helpers for stdlib and self-hosting tests:
+## Color Pith code
 
-- `assert_eq_text(got, want)` for string comparisons, showing a window around
-  the first byte that differs
-- `assert_file_exists(path)` for file checks
-- `assert_dir_exists(path)` for directory checks
-- `with_temp_dir(prefix, run)` for scoped filesystem tests
+`highlight_html` turns Pith code into HTML with a class on each piece:
 
-Prefer these in examples and small helper programs when they make the test
-intent clearer than hand-written checks. A failing `std.testing` check both
-tallies and fails the colocated `test` block it runs inside, so it does not
-vanish into a count nobody reads. See [testing.md](testing.md) for the full
-picture.
+```pith
+import std.pith.highlight as highlight
+
+fn main():
+    print(highlight.highlight_html("total := add(1)"))
+```
+
+```
+<span class="pith-var">total</span> <span class="pith-op">:=</span> <span class="pith-fn">add</span><span class="pith-punct">(</span><span class="pith-num">1</span><span class="pith-punct">)</span>
+```
+
+It gives you what goes inside `<pre><code>`, already escaped. `STYLESHEET` has light and
+dark colors, or you can style the classes yourself:
+
+| Kind | Class | What it's for |
+| --- | --- | --- |
+| `keyword` | `pith-kw` | Keywords |
+| `type` | `pith-ty` | A name with a capital first letter |
+| `function` | `pith-fn` | A name you call or declare |
+| `variable` | `pith-var` | Any other name |
+| `string` | `pith-str` | Text in a string, and format specs |
+| `number` | `pith-num` | Numbers |
+| `comment` | `pith-com` | Comments |
+| `operator` | `pith-op` | `+`, `->`, `:=` and the rest |
+| `punctuation` | `pith-punct` | Dots, commas, colons and brackets |
+| `plain` | none | Spaces, `_` and anything that isn't Pith |
+
+Code inside `{...}` in a string is colored as code. Half-finished or broken code is fine
+too: nothing you pass in is an error.
+
+To color code blocks in Markdown, give [`std.markdown`](markdown.md)
+`highlight.code_block` as its highlighter.
+
+For anything other than HTML, `highlight.spans(code)` returns a list of pieces with a
+`start`, a `len` and a `kind`, in bytes. They cover the whole input in order, and only a
+`plain` one has a line break in it.
+
+### Get the tokens
+
+`std.pith.lexer` is the compiler's own lexer. `lexer.lex(code)` returns a list of tokens
+that ends with `eof`. `lexer.lex_with_comments(code)` keeps comments that are on a line
+of their own.
+
+Each token has a `kind`, a `value`, a `line` and `column` from 1, and an `offset` and
+`len` in bytes. A mistake becomes an `err` token, and the rest is still read.
+
+## Talk to an editor
+
+If you're writing a language server, `std.lsp.transport` splits the input into messages,
+and `std.lsp.protocol` reads and writes them. You do the reading and writing, so you can
+test a server on bytes in memory:
+
+```pith
+import std.bytes as bytes
+import std.lsp.protocol as protocol
+import std.lsp.transport as transport
+
+fn main() -> Int!:
+    sent := protocol.request_body(1, "shutdown", -1)
+    reader := transport.reader()
+    reader.feed(transport.encode_frame(bytes.from_string_utf8(sent)))
+    while let body = reader.next():
+        msg := protocol.parse_message(bytes.to_string_utf8(body)!)
+        print("{msg.kind} {msg.method} {msg.id}")
+        print(protocol.error_for(msg, protocol.METHOD_NOT_FOUND, "not here"))
+    return 0
+```
+
+```
+request shutdown 1
+{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not here"}}
+```
+
+`msg.kind` is `request`, `notification`, `response` or `invalid`, and then `error_text`
+says why. `params` is a `std.json` node. Answer with `response_for`
+or `error_for`, and start your own messages with `request_body` and `notification_body`.
+
+**Note:** after a bad header, `next()` gives you nothing more and `error()` says what
+was wrong. A header can be 16 KiB and a message 64 MiB.
+
+`examples/stdlib_cli.pith` is a small tool to copy from.
+
+## Related reading
+
+- [Testing](testing.md): `std.testing`, with a temporary directory for tests that write
+  files.
+- [Files and streams](io_foundation.md): reading, writing and running other programs.
+- [Terminal apps](tui.md): when your tool needs a whole screen.

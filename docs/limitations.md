@@ -1,285 +1,203 @@
 # Limitations
 
-Pith is self-hosting and runs real programs, but it is not finished. This page
-lists what does not work yet, or works with a catch, so you can plan around it.
-Open defects carry their issue number. If something here now works, the page is
-out of date, and a fix to it is welcome.
+Pith isn't finished. This page lists what doesn't work yet, or works with a catch, so
+you can plan around it.
+
+If something here works for you, the page is out of date, and a fix is welcome. For a
+gentler tour of the ones you're likely to meet first, read [Rough
+edges](book/rough-edges.md).
 
 ## Language
 
-- **A variant pattern must be qualified**. Write `Color.Red`, not `Red`, or
-  `colors.Color.Red` for an enum another module declares. A bare
-  name in a pattern is a binding that matches every value, so one that names a
-  variant of the matched enum is rejected (E228). `==` and `!=` on enums
-  with payloads compare tags and then payloads structurally, comparing `String`,
-  `Bytes`, `Float`, nested and generic enums, optionals, tuples, results,
-  lists, sets, and maps by content; only structs (and interface values) compare
-  by identity: `Box.Holds(P(1)) == Box.Holds(P(1))` is false.
-- **`==` is refused on lists, maps and sets**. It would compare the
-  handles, so the checker reports E217 instead. Use `lists_equal` or
-  `sets_equal` from `std.collections`, or compare a map's length and look up
-  each key. `==` on structs still compares identity.
-- **Range patterns take integer literals or compile-time integer constants**.
-  `0..=9 => ...`, `0..10 => ...`, `-5..=-1 => ...`, `LO..=HI => ...`,
-  `-LO..=-HI => ...`, and `mod.LO..=mod.HI => ...` work on integer subjects,
-  with or-patterns and guards. Mutable bindings, parameters, and non-constant
-  expressions are rejected (E228), and a `Float` subject is E228. Use a guard
-  for runtime bounds: `n if n < limit => ...`.
-- **`while let` is a statement**. `if let` works as both a statement and an
-  expression (with `elif let`, mixed `if`/`elif let` chains, and a mandatory
-  `else` branch), while `while let` is statement-only. In both forms, the let
-  position takes a variant pattern or an optional binding only; a literal
-  (`if let 3 = f():`) is E245. A variant pattern on an optional enum matches
-  the payload in both `if let` (`if let Shape.Circle(r) = maybe_shape:`) and
-  `match` (alongside a `none` arm for exhaustiveness).
-- **An unannotated `none` takes its type from the first assignment**.
-  `mut x := none` followed by `x = 5` makes `x` an `Int?`, and a later
-  `x = "s"` is rejected. Annotate the binding when the first assignment is far
-  from the declaration.
-- **Where a plain value does not widen into an optional**. `3` is accepted
-  wherever an `Int?` is expected (bindings, returns, arguments, fields, container
-  stores and literals, variant payloads, generic parameters, arrow-bodied
-  lambdas with a declared optional return), with two exceptions:
-  - Ordering operators: `o < 5` on an `Int?` is E217. `==` and `!=` do widen;
-    `o == 5` is true only when `o` holds `5`.
-  - A set element or a map key. See the next entry.
-- **`Optional` (`T?`) and `Result` (`T!`) never silently auto-unwrap**. Calling
-  an inner type's method directly on an `Optional` or `Result` without
-  unwrapping is rejected with E209, and indexing one directly is rejected with
-  E217. Unwrap first with `if let`, `match`, `!`, or `unwrap_or`.
-- **Set elements and map keys must be ints, strings or bytes**. `Set[T]` and
-  `Map[K, V]` hash those three kinds only, and any other element or key type
-  (an optional, `Float`, `Bool`, a struct, an enum, a tuple, a container, a
-  function value) is rejected with E254. Key by a string, integer or bytes
-  encoding of the value instead. Bytes keys hash and compare by content. An
-  optional map *value* is allowed.
-- **Some runtime errors stop the process**. `xs[i]` and `xs[i] = v` out of
-  range, `m[k]` on a missing key and `.value()` on a `none` print
-  `pith runtime error: ...` and exit, except inside a `T!` or `T!String`
-  function, where they propagate as an error. Division by zero and integer
-  overflow exit in either case.
-  `xs.get(i)` and `m.get(k)` return an optional, and `if let`, `match` and
-  `unwrap_or` handle a `none` without stopping.
+- **A variant pattern must be qualified**. Write `Color.Red`, or `colors.Color.Red` for
+  an enum from another module. A bare name in a pattern matches every value, so `Red` on
+  its own is an error (E228). `==` on two enums compares the variant and what's in it,
+  by content. The exceptions are structs and interface values, which compare by
+  identity, so `Box.Holds(P(1)) == Box.Holds(P(1))` is false.
+- **`==` is refused on lists, maps and sets**. You get E217. Use `lists_equal` or
+  `sets_equal` from `std.collections`. For a map, compare the lengths and look up each
+  key. `==` on two structs asks whether they're the same struct, not whether their
+  fields match.
+- **Range patterns take integer literals or compile-time integer constants**. `0..=9`,
+  `0..10`, `-5..=-1`, `LO..=HI`, `-LO..=-HI` and `mod.LO..=mod.HI` all work on an
+  integer, with `|` and guards. A variable, a parameter or a `Float` is an error (E228).
+  For a limit you only know at run time, use a guard: `n if n < limit => ...`.
+- **`while let` is a statement**. `if let` can also be an expression, if it has an
+  `else`. Both take a variant pattern or a name for an optional's value. A literal, as
+  in `if let 3 = f():`, is E245. For an optional enum,
+  `if let Shape.Circle(r) = maybe_shape:` looks inside the optional for you, and so does
+  `match`, which needs a `none` arm.
+- **An unannotated `none` takes its type from the first assignment**. After
+  `mut x := none` and `x = 5`, `x` is an `Int?`, and `x = "s"` is an error. If the first
+  assignment is far away, write the type yourself.
+- **Where a plain value does not widen into an optional**. You can use `3` nearly
+  anywhere an `Int?` is expected, with two exceptions:
+  - `<`, `>` and the other ordering operators: `o < 5` on an `Int?` is E217. `==` and
+    `!=` are fine, and `o == 5` is true only when `o` holds `5`.
+  - A set element or a map key can't be an optional at all.
+- **`Optional` (`T?`) and `Result` (`T!`) never silently auto-unwrap**. Calling a method
+  on one is E209, and indexing one is E217. Take the value out first with `if let`,
+  `match`, `!` or `unwrap_or`.
+- **Set elements and map keys must be ints, strings or bytes**. Any other type is E254,
+  including `Float`, `Bool`, structs, enums, tuples and optionals. Make a key out of the
+  value, such as a string. A map's values can be any type, optionals too.
+- **Some runtime errors stop the process**. A list index out of range, a missing map key
+  and `.value()` on `none` print `pith runtime error: ...` and exit. In a function that
+  returns `T!` or `T!String`, they become an error you can catch. Division by zero and
+  integer overflow exit either way. To avoid the question, use `xs.get(i)` and
+  `m.get(k)`, which return an optional.
 
-  Inside an HTTP handler (std.net.http, std.web, the HTTP/2 server), a streamed
-  response producer, a connection takeover (such as a WebSocket loop), a TLS
-  handshake callback, or a gRPC method, the same errors fail only that request
-  or connection. The client gets a 500, or gRPC status `INTERNAL`, or a closed
-  stream/connection, the message goes to stderr with context, and the server
-  keeps serving. What the failed frame held is not freed and its `defer` blocks
-  do not run, though a `Mutex` it held is unlocked (and `std.web`'s `observe`
-  and `circuit` middlewares isolate traps internally). An error in main or in
-  any other task, a stack overflow and a failed allocation still stop the
-  process. docs/failure_isolation.md has the details.
-- **A local that shadows a module global takes the name for the whole
-  function**. Nested blocks (`:=`, `match`, `if let`, `while let`, `select`,
-  `catch`, `for`, and closures) may shadow enclosing locals cleanly with
-  independent lexical slots. A local that shadows a module global still takes
-  the name for the whole function: the global is unreachable from that
-  function, except on either side of a `for` loop whose variable shadows it.
-  Reading the global and then binding a local of the same name in one function
-  is E266. `pith lint` reports the shadowing as E308.
-- **A local spelled like an import alias hides the module in its scope**. With
-  `import std.text as text`, a parameter, local, loop variable, payload binding
-  or closure parameter named `text` is that value wherever it is in scope, as a
-  receiver too: `text.len()` is the String method. The module is reachable
-  again outside that scope, and a module global spelled like an alias does not
-  hide it. The parser still reads one spelling by name: a call with written
-  type arguments, `text.describe[Int](v)`, on a local spelled like an alias
-  parses as an index followed by a call, so bind the method's receiver under
-  another name first.
-- **Same-named types in different modules**. Two modules can each declare a
-  struct or enum, plain or generic, with the same name, and each value
-  dispatches to its own module's methods. A second impl block that declares a
-  method the struct already has is E263 (an interface impl may repeat an
-  inherent method of the same name, as std/io does).
-- **Interface values have no downcasts or equality**. A value of an
-  interface type cannot be tested for or converted back to its concrete type,
-  and `==` on two of them compares identity. An interface with type
-  parameters or associated types, or with a method that has type parameters,
-  cannot be a value type (E316). Generic structs can implement an interface
-  with either `impl Shape for Box[T]:` or `impl Shape for Box:` and convert to
-  interface values. See docs/interface_values.md.
-- **Method syntax never reaches a free function**. There is no UFCS. A
-  primitive receiver resolves builtins only, so `(1.5).to_int()` is the
-  `Float` builtin even when a free `fn to_int` exists.
-- **Where clauses attach to functions and methods only**. Struct, interface
-  and impl headers take inline bounds (`[T: Display]`), and a method's `where`
-  clause may name only the method's own type parameters, not the owner's
-  (E264).
-- **An index into a field of closures can read as type arguments**.
-  `t.items[MAX](y)`, with `MAX` a screaming-case constant or a type-shaped name,
-  parses as a generic method call, and the checker refuses it with E209. Group
-  the index: `(t.items[MAX])(y)`. See docs/generics.md.
-- **Unannotated payload-free generic enum variants**. `Chain[Int].Link(...)`
-  and `Opt[Int].Nothing` construct explicit instances, and bare variants infer
-  their instance from payload arguments, compound payloads, generic function
-  arguments, or a typed target (binding, return, argument, assignment, field,
-  or list element). A payload-free bare variant bound with no annotation or
-  type arguments (`b := Opt.Nothing`) has nothing to infer from and is E262.
-- **A generic body is checked only at the types the program uses**. Each
-  specialization is type checked against its concrete types, so a body that is
-  wrong for some type its bound admits is reported only when a caller reaches
-  that type. `pith check` names the specialization (`... in bad[String]`).
-- **Destructor limits**. The cycle collector does not collect a garbage cycle
-  that runs through or transitively reaches a `Drop` struct, so that cycle
-  leaks. See docs/ownership.md.
+  In an HTTP, WebSocket or gRPC handler, a crash like these ends only that request, and
+  the server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed
+  connection. The `defer` lines in the crashed handler don't run and the memory it held
+  isn't freed, though a lock it held is released. A crash in `main` or in any other task
+  stops the program, and so do a stack overflow and running out of memory. [Failure
+  isolation](failure_isolation.md) has the details.
+- **A local that shadows a module global takes the name for the whole function**. You
+  can't reach the global from that function at all, except before or after a `for` loop
+  whose variable has its name. Reading the global and then making a local with the same
+  name is E266, and `pith lint` warns about the local (E308). A local can shadow another
+  local without trouble.
+- **A local spelled like an import alias hides the module in its scope**. After
+  `import std.text as text`, a parameter called `text` is the parameter, so `text.len()`
+  is its length. A module global with that name doesn't hide it. There's one odd case: a
+  call with written type arguments on such a local, as in `text.describe[Int](v)`, is
+  read as an index. Give the local another name.
+- **Same-named types in different modules**. Two modules can each have a type with the
+  same name, and each keeps its own methods. Declaring the same method twice on one
+  struct is E263, unless the second is for an interface.
+- **Interface values have no downcasts or equality**. Once a struct is an interface
+  value, you can't ask which struct it was or get it back, and `==` compares identity.
+  An interface with type parameters, associated types or generic methods can't be used
+  as a value type (E316). [Interface values](interface_values.md) has more.
+- **Method syntax never reaches a free function**. `n.double()` doesn't find your
+  `fn double(n: Int)`. On a number or a string, only the built-in methods work.
+- **Where clauses attach to functions and methods only**. On a struct, an interface or
+  an `impl`, put the bound inline, as in `[T: Display]`. A method's `where` can only
+  name the method's own type parameters (E264).
+- **An index into a field of closures can read as type arguments**. `t.items[MAX](y)` is
+  an error (E209) when the index is an all-capitals constant or looks like a type name.
+  Add parentheses: `(t.items[MAX])(y)`.
+- **Unannotated payload-free generic enum variants**. `b := Opt.Nothing` doesn't say
+  which `Opt` you mean, so it's E262. Write `Opt[Int].Nothing`, or give `b` a type. When
+  the variant holds a value, or goes somewhere that already has a type, Pith works it
+  out.
+- **A generic body is checked only at the types the program uses**. A mistake that only
+  matters for `String` shows up when somebody calls the function with a `String`. The
+  error names the type, as in `bad[String]`.
+- **Destructor limits**. The experimental cycle collector skips any loop that reaches a
+  struct with a `Drop`, so that loop leaks. [Memory and ownership](ownership.md)
+  explains how to break it.
 
 ## Standard library
 
-- **TLS 1.2 is a fallback**. The client and server speak TLS 1.3 and fall back
-  to 1.2 with ECDHE and AEAD suites only, refusing anything older.
-  `require_tls13()` locks a config to 1.3. The 1.2 path does client
-  certificates but no session resumption or renegotiation.
-- **A destructor is a backstop for `close()`**. Files, processes, I/O readers,
-  writers and buffers, TLS connections and listeners, HTTP and HTTP/2
-  connections, HTTP/2 and gRPC streams, WebSocket sessions and database
-  connections, transactions and statements release what they hold when their
-  last value dies. A destructor does no network I/O, so a TLS connection
-  dropped without `close()` sends no close_notify, a dropped WebSocket sends no
-  close frame, a buffered writer dropped without `flush()` loses what it held,
-  and a dropped `std.db` transaction is rolled back by closing its connection.
-  A dropped stream that is still open queues its reset only when the
-  connection's send queue has room. Call `close()` where the peer must see a
-  clean end. `concurrent.Group` also implements `Drop` to stop its
-  parent-context watcher task, though callers still call `wait()` or `cancel()`
-  for its spawned tasks. A few types still close by hand: `http2.Client` and
-  `term.session.Terminal` (whose own tasks keep them alive), `TcpStream` (a
-  view over a socket another value owns), parser scopes
-  (`open_scope`/`close_scope`), and `concurrent.Ticker`/`CancelToken`.
-  `pith lint` flags a local of a type without a destructor that is never closed
-  (E307). docs/destructors_roadmap.md tracks the rest.
-- **Testing has no benchmarks**. `pith test` runs `test` blocks with
-  `--filter`, `--tag`, `--exclude-tag` and `--json`, and `std/testing` adds
-  assertions, fixtures and parameterized cases, but there is no benchmark
-  runner.
-- **JSON decode targets**. `json.decode[T]` and `json.decode_text[T]` fill a
-  struct whose public fields are `Int`, `String`, `Bool`, `Float`, optionals
-  of those, nested structs, `List`s and `Map[String, _]`s, nested to any depth.
-  Two shapes are refused with E219: a map with a non-`String` key, and a list
-  or map whose element is an optional (`List[Int?]`). Reach those documents
-  through `json.parse` and the node accessors. Documents whose arrays and
-  objects nest 128 levels deep or more are refused on parse, and encoding caps
-  nesting at 256 levels (rejecting cyclic DOM graphs instead of overflowing the
-  stack). Non-finite floats (`NaN`, `Infinity`, `-Infinity`) encode as `null`,
-  and finite floats use shortest round-trip decimal/scientific notation.
-- **TOML, YAML and config decode targets are narrower**. `toml.decode`,
-  `yaml.decode` and `config.decode` refuse `Float`, `List` and `Map` fields
-  (E219). Read those through the parsed document instead.
-- **Plaintext HTTP/2 needs its own listener**. `web.listen_tls` negotiates h2
-  or HTTP/1.1 over ALPN. Without TLS there is no negotiation, so plaintext
-  HTTP/2 means calling `listen_h2c`. `std.net.http` itself is HTTP/1.1.
-- **Regex is deliberately small**. `std.regex` covers literals, `.`, classes,
-  `\d \w \s` and their negations, greedy `* + ?`, counted repeats `{n}`,
-  `{n,}` and `{n,m}` up to 1000, alternation, capturing groups, `(?:...)`
-  groups and `^ $`. Matching uses a precompiled DFA (with literal prefilters
-  that fall back to the linear unanchored DFA on a step budget, plus one-pass
-  capture fast paths) and a Pike VM fallback, and is linear in
-  the input; `find_all` and `replace_all` are linear in the input too. Compile refuses
-  lazy and possessive quantifiers, backreferences, lookaround, atomic and
-  named groups, inline flags, `\b`, POSIX classes and other escaped letters,
-  with an error that names the feature. A `{` that does not start a counted
-  repeat is a literal, as in Go: `a{,2}` matches the text `a{,2}`. Iteration
-  skips an empty match right after a match, as Go does. Matching works on
-  bytes, so `.` consumes one byte, not one character. Match and capture
-  boundaries commit only at UTF-8 character boundaries (enforced directly on
-  `OP_SAVE` in both the Pike VM and the 2-pass checkpointed scan), so a match
-  never splits a multi-byte character and search and iteration stay linear in
-  time and bounded in memory even on non-ASCII and multi-megabyte inputs.
-- **Gzip compresses with fixed Huffman codes only**. It reads any DEFLATE
-  stream and writes valid gzip and zlib. Without dynamic Huffman trees, the
-  output is a few percent larger than it could be.
-- **`os.set_env` does not reach C code**. `os.set_env` and `os.unset_env`
-  write an overlay the runtime owns instead of calling libc's `setenv`, which is
-  unsafe once threads exist. Pith's reads (`env.get`, `os.get_env`) and spawned
-  children see the overlay, but C code inside the process does not:
-  `RES_OPTIONS` set from Pith never reaches the resolver. Set such variables in
-  the environment the process starts with.
-- **`metrics.reset()` orphans live instruments**. An instrument taken before a
-  reset keeps writing to a series nothing scrapes. Take a fresh one after the
-  reset.
-- **The TLS root bundle cache holds eight bundles**. A process that trusts
-  more than eight distinct CA bundles keeps working but re-parses the ones past
-  the cap on every config, and a cached bundle is never evicted.
+- **TLS 1.2 is a fallback**. Clients and servers use TLS 1.3 when they can, and
+  otherwise 1.2 with ECDHE and AEAD cipher suites only. Anything older is refused.
+  `require_tls13()` turns 1.2 off. Over 1.2, client certificates work, and session
+  resumption and renegotiation don't.
+- **A destructor is a backstop for `close()`**. Files, processes, readers, writers,
+  buffers, TLS and HTTP connections, gRPC streams, WebSockets and database handles close
+  themselves when nothing holds them. They do it quietly: a TLS connection or a
+  WebSocket sends no goodbye, a buffered writer drops what you didn't `flush()`, and a
+  `std.db` transaction is rolled back. An open HTTP/2 or gRPC stream is reset only if
+  there's room to send it. Call `close()` when the other side should see a clean end. A
+  few types you always close yourself: `http2.Client`, `term.session.Terminal`,
+  `TcpStream`, parser scopes, `concurrent.Ticker` and `CancelToken`. For a
+  `concurrent.Group`, call `wait()` or `cancel()`. `pith lint` warns about one you never
+  close (E307).
+- **Testing has no benchmarks**. `pith test` can filter, tag, skip and print JSON, and
+  it can run one check over many cases. It can't time anything.
+- **JSON decode targets**. `json.decode[T]` fills a struct whose public fields are
+  `Int`, `String`, `Bool`, `Float`, optionals of those, other structs, lists, and maps
+  with `String` keys. A map with any other key is E219, and so is a list or map of
+  optionals, such as `List[Int?]`. Read those with `json.parse`. A document nested 128
+  levels deep or more is refused, and 256 is the most you can write. `NaN` and the
+  infinities are written as `null`.
+- **TOML, YAML and config decode targets are narrower**. `toml.decode`, `yaml.decode`
+  and `config.decode` refuse `Float`, `List` and `Map` fields (E219). Read those from
+  the parsed document.
+- **Plaintext HTTP/2 needs its own listener**. `web.listen_tls` speaks HTTP/2 or
+  HTTP/1.1, whichever the client asks for. Without TLS, call `listen_h2c` for HTTP/2.
+  `std.net.http` on its own is HTTP/1.1.
+- **Regex is deliberately small**. `std.regex` has literals, `.`, classes, `\d \w \s`
+  and their opposites, `* + ?`, counted repeats up to 1000, alternation, groups with or
+  without capture, and `^ $`. Matching takes time in proportion to the text, whatever
+  the pattern. Lazy and possessive repeats, backreferences, lookaround, atomic and named
+  groups, inline flags, `\b`, POSIX classes and other escaped letters are errors that
+  name the feature. `.` matches one byte and not one character, though a match never
+  cuts a character in half. `a{,2}` is literal text, and an empty match right after
+  another match is skipped, both as in Go.
+- **Gzip compresses with fixed Huffman codes only**. It reads any gzip or zlib data.
+  What it writes is valid, and a few percent bigger than it could be.
+- **`os.set_env` does not reach C code**. Your Pith code and the programs you start see
+  the change. C libraries in the same process don't, so setting `RES_OPTIONS` this way
+  never reaches the DNS resolver. Set such variables before the program starts.
+- **`metrics.reset()` orphans live instruments**. A counter you got before the reset
+  keeps counting where nothing reads it. Get a new one after.
+- **The TLS root bundle cache holds eight bundles**. A program that trusts more than
+  eight different CA bundles still works, but reads the extra ones again for each
+  config. Bundles stay cached until the program ends.
 
 ## Tooling
 
-- **The language server caches one import closure**. An edit to the open
-  document re-checks that document alone, but an edit to an imported module
-  re-checks the whole closure, and switching between two open documents misses
-  the cache on each switch. References on a common name in a large closure can
-  fail to answer (#1071). See docs/lsp.md.
-- **A declaration or a statement points at its last token**. An expression,
-  type or pattern diagnostic points at where it starts, but one about a
-  function or a statement names the line of its last token: a duplicate method
-  is reported on the last line of its body.
-- **No central package registry (by design)**. Packages are decentralized and
-  fetched directly from local `path`, `git` repositories (with SemVer version
-  ranges resolved via Go-style MVS, plus `branch`, `tag`, `rev`, and monorepo
-  `subdir`), or HTTPS tarball `url` archives verified by normalized SHA-256
-  directory hashes in `pith.lock` (see `docs/packages.md`). There is no central
-  index or registry server.
-- **No interactive debugger**. Runtime errors, integer overflows, stack
-  overflows, and isolated server handler failures print native stack traces
-  with function names and `file:line` locations (`PITH_BACKTRACE=0` disables
-  them, `PITH_BACKTRACE=full` walks past `isolate_call` boundaries, and
-  `std.debug.backtrace()` captures the current stack). There is no DWARF debug
-  output or step-through debugger yet.
+- **The language server caches one import closure**. Editing a module that others import
+  checks everything again, and so does switching between two open files. In a large
+  program, finding the references of a common name can fail to answer (#1071). [The
+  language server](lsp.md) lists what else to expect.
+- **A declaration or a statement points at its last token**. An error in an expression,
+  a type or a pattern points at where it starts. One about a whole function or statement
+  names its last line, so a duplicate method is reported at the end of its body.
+- **No central package registry (by design)**. A package is a local directory, a Git
+  repository or an HTTPS archive, and `pith.lock` holds its hash. There's no index to
+  search. [Packages](packages.md) shows how to add one.
+- **No interactive debugger**. When a program crashes, you get a stack trace with
+  functions, files and lines, and `std.debug.backtrace()` gives you one at any point.
+  `PITH_BACKTRACE=0` turns them off, and `PITH_BACKTRACE=full` shows the frames above a
+  server handler too. You can't step through a program yet, and there's no DWARF output
+  for another debugger to use.
 
 ## Memory
 
-- **An unmarked strong reference cycle leaks**. Reclamation is reference
-  counting, so a cycle with no `weak` edge is never freed. Break it with a
-  `weak` field, a `weak name := expr` local, or a closure that captures a weak
-  binding (docs/ownership.md). `pith lint` reports a strong cycle between a
-  module's structs as E306. An experimental cycle collector runs behind
-  `PITH_CYCLE_GC=1`, off by default, with `std.concurrent.gc_collect()` to force
-  a pass.
-- **Channels allocate their buffer eagerly**. A channel costs about 448 bytes
-  plus 16 bytes per buffered slot (rounded up to a power of two) for as long as
-  it lives. Closing seals the ring atomically so every accepted send is still
-  drained before `recv` returns `none`.
+- **An unmarked strong reference cycle leaks**. If values point at each other, their
+  memory is never freed. Break the loop with a `weak` field, or with a weak name in a
+  closure, as [Memory and ownership](ownership.md) shows. `pith lint` finds loops
+  between the structs in a module (E306). An experimental cycle collector runs with
+  `PITH_CYCLE_GC=1`, and `std.concurrent.gc_collect()` starts it by hand.
+- **Channels allocate their buffer eagerly**. A channel takes about 448 bytes plus 16
+  for each slot, rounded up to a power of two, for as long as it lives.
 
 ## Concurrency
 
-- **The green backend is the default on Linux, macOS, and BSDs**. Spawned
-  tasks run on an M:N green scheduler with a per-worker reactor (`epoll` on
-  Linux, `kqueue` on macOS and the BSDs). `PITH_GREEN=0` switches to one OS
-  thread per task. Other platforms fall back to OS threads because they have
-  no reactor yet (`PITH_GREEN=1` opts in there, but a green task waiting on a
-  socket blocks its whole worker).
-- **A call with no yield point holds its worker**. Sockets, DNS, file reads
-  and writes, child processes, sleeps, Argon2id password hashing, and OS CA
-  bundle loading all park the task (Argon2id and OS CA loading are offloaded
-  to `CRYPTO_POOL`). The cheap filesystem calls (`exists`, `size`, `rename`,
-  `mkdir`, removing one file) run on the worker, so on a slow network mount
-  they hold every task on it until they return. A file call from inside a task
-  pays a thread handoff that a call from `main` does not.
-- **A green task's stack does not grow**. It is 1 MiB unless
-  `PITH_GREEN_STACK_KB` sets another size, and recursion that needs more
-  stops the process with a stack overflow report.
-- **Preemption costs a check per loop back-edge**. Compute-bound tasks are
-  preempted at safe-points so a spinning loop cannot starve the tasks that
-  share its worker. Building with `PITH_GREEN_PREEMPT=0` removes the check,
-  and with it the guarantee. Each worker tracks its own arming state and
-  clears the shared `PITH_PREEMPT_REQUESTED` doorbell immediately on yield or
-  task exit, so sibling workers do not stay on the slow path for the rest of
-  a monitor tick once the overrunning task yields. While an overrunning worker
-  is blocked inside a long native runtime call without hitting a Pith
-  back-edge, the doorbell stays raised until it returns and yields.
-- **A call through a function value is followed to every closure**. The
-  sharing rules (E248, E276) send its arguments to any closure parameter and
-  take its result from any closure result, not from the one closure it
-  calls, so an argument passed through a function value counts as kept where
-  the checker cannot follow it. `std.net.tls`'s `config_edit` stores a copy
-  of the record its edit closure changed for this reason.
-- **The sharing rules are flow-insensitive within a function**. A local
-  counts as used again after a handoff when its name appears later in the
-  source, outside another branch of the same `if` or `match` and before any
-  `return` that follows the handoff. It counts as changed when it is changed
-  anywhere in the function. Reorder the code, or read what is needed before
-  the handoff.
-- **A blocked pipe read under `PITH_GREEN=0` ignores a close**. Closing a
-  child's pipe from another task fails every later call on the handle, but a
-  read already blocked in the kernel returns only when the child writes or
-  exits. The green backend wakes it at once.
+- **The green backend is the default on Linux, macOS, and BSDs**. There, many tasks
+  share a few threads. `PITH_GREEN=0` gives each task a thread of its own, which is also
+  what other platforms do. `PITH_GREEN=1` turns sharing on there, but a task that waits
+  on a socket then holds up every task on its thread.
+- **A call with no yield point holds its worker**. Sockets, DNS, file reads and writes,
+  child processes, sleeps, Argon2id and loading the system's CA certificates all let
+  other tasks run while they wait. The quick file calls don't: `exists`, `size`,
+  `rename`, `mkdir` and removing one file. On a slow network drive, they hold up the
+  other tasks on that thread. A file read or write costs a little more from a task than
+  from `main`.
+- **A green task's stack does not grow**. It's 1 MiB, or what you set in
+  `PITH_GREEN_STACK_KB`. Recursion that needs more stops the program with a stack
+  overflow.
+- **Preemption costs a check per loop back-edge**. That check is what keeps a busy loop
+  from starving the other tasks on its thread. Building with `PITH_GREEN_PREEMPT=0`
+  removes it, and the guarantee with it.
+- **A call through a function value is followed to every closure**. The sharing rules
+  (E248, E276) can't tell which closure you're calling, so they assume it could be any
+  of them. An argument you pass that way may count as kept when it isn't. Copy it first
+  if you get an error you don't expect.
+- **The sharing rules are flow-insensitive within a function**. After you hand a value
+  to a task, it counts as used again if its name appears later in the function, outside
+  another branch of the same `if` or `match` and before any `return` that follows. It
+  counts as changed if you change it anywhere in the function. Reorder the code, or read
+  what you need before you hand it over.
+- **A blocked pipe read under `PITH_GREEN=0` ignores a close**. If you close a child's
+  pipe from another task, a read that's already waiting returns only when the child
+  writes or exits. With the default backend, it returns at once.
+
+## Related reading
+
+- [Rough edges](book/rough-edges.md): the short version, from the book.
+- [Compiler errors](errors.md): every code on this page, with a fix.

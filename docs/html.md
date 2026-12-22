@@ -1,260 +1,80 @@
-# HTML escaping and templates
+# HTML and templates
 
-`std.html` sits between a request and a page. A server that renders
-`req.query_param("name")` into `<h1>hello, {name}</h1>` serves whatever the
-caller wrote, including a `<script>` tag, to the next person who follows the
-link. `html.escape` is the call that stops that, and escaping is all this
-module does.
+Text that came from outside your program can carry markup. Put a visitor's name
+in a page as it is, and `<script>` in that name runs in the next visitor's
+browser.
 
-```pith
-import std.html as html
+Pith has two modules for this. `std.html` escapes a value you put in a page
+yourself. `std.template` renders a whole page and escapes every value for you.
+If you're building more than a line or two, use the template.
 
-greeting := "<h1>hello, " + html.escape(name) + "</h1>"
-```
+## Render a page
 
-`examples/http_api.pith` and `examples/http_websocket_app.pith` both render
-a query parameter and both go through here.
-
-## Escape
-
-`escape` replaces the five characters that can change the meaning of markup:
-
-| Character | Becomes  |
-| --------- | -------- |
-| `&`       | `&amp;`  |
-| `<`       | `&lt;`   |
-| `>`       | `&gt;`   |
-| `"`       | `&quot;` |
-| `'`       | `&#39;`  |
-
-`&` is handled in the same table as the others, not in a separate first pass.
-That makes double-escaping impossible: each input byte is read once and
-produces one output, so the `&` inside an entity this call just emitted is
-never looked at again. A two-pass escaper that escapes `&` second turns `<`
-into `&amp;lt;`, which is the usual way pages end up displaying their own
-markup.
-
-`'` becomes the numeric `&#39;` instead of `&apos;`. `&apos;` is an XML entity
-that HTML 4 never defined, and a browser in quirks mode can render it
-literally, which puts the quote character back.
-
-An input with nothing to escape is returned unchanged instead of rebuilt. The
-scan is over bytes, so non-ASCII text is copied through whole.
-
-There is no separate attribute escaper. Because it escapes both quote
-characters, `escape` is already correct inside `attr="…"` and inside
-`attr='…'`. A second function that did the same thing would only raise the
-question of which one a given call site should have used. An attribute escaper
-is usually written for URLs and unquoted attributes, and escaping more
-characters fixes neither of those (see below).
-
-## Where escaping is enough
-
-Two contexts, which together cover nearly all of a page:
-
-- Element text: `<p>HERE</p>`, `<title>HERE</title>`, `<td>HERE</td>`
-- A quoted attribute value: `<input value="HERE">` or `value='HERE'`
-
-## Where escaping is not enough
-
-`escape` is not a sanitizer. Calling it in the wrong context gives no
-protection.
-
-**Inside `<script>`.** HTML entities are not decoded in a script block. The
-value stays live JavaScript, and `&lt;` reaches the parser as the four
-characters `&lt;`, not as `<`. Escaping there has no effect. Serialize the
-value as JSON and read it from a `<script type="application/json">` block or
-from a data attribute instead of pasting it into code.
-
-**Inside `<style>`.** The same reason applies, and CSS also has an injection
-surface of its own in `url(…)` and the legacy `expression(…)`.
-
-**A URL attribute** (`href`, `src`, `action`, `formaction`). There is nothing
-to escape in `javascript:alert(1)`: it survives `escape` word for word and is
-still clickable. Use `escape_url`.
-
-**An unquoted attribute** (`<a class=HERE>`). A space, a tab or a newline ends
-the attribute and starts a new one, and none of those are escaped. Quote your
-attributes; this module assumes you did.
-
-`std.template` handles both of these for a `<%= %>` value; see
-[where a value lands](#where-a-value-lands).
-
-**An HTML comment, a tag name, or an attribute name.** None of those are text.
-If untrusted data decides what your tags are called, escaping cannot fix the
-problem.
-
-## URLs
-
-`safe_url` filters a URL by its scheme. Its contract is deliberately narrow:
-it returns exactly what you gave it, or it returns `"about:blank"`. It never
-rewrites, encodes, or repairs a URL, so nothing downstream has to work out
-whether the string changed shape.
-
-```pith
-html.safe_url("https://example.com/x")   # "https://example.com/x"
-html.safe_url("/relative/path")          # "/relative/path"
-html.safe_url("javascript:alert(1)")     # "about:blank"
-```
-
-Accepted: `http`, `https`, `mailto`, `tel`, and a relative URL with no scheme.
-Refused: every other scheme, and a protocol-relative URL (`//evil.example`,
-along with the backslash spellings browsers also accept).
-
-`safe_url` stops a link from running script. It does not keep a link on your
-site: `https://evil.example` is an `https` URL and passes unchanged. Refusing
-`//evil.example` only stops a relative-looking value from leaving the site
-under the page's own scheme. For a redirect to a destination the request
-chose, which is where an open redirect comes from, use
-`web.local_redirect(target, fallback)` from `std.web`. It accepts only a path
-on this site: one leading `/`, not followed by `/` or `\`, with no control
-characters.
-
-The check runs on a copy of the URL with control characters, spaces, and
-delete removed, because a browser does the same before it decides what the
-scheme is. `java<TAB>script:alert(1)` looks harmless to a naive
-`starts_with("javascript:")` test and runs in a browser; the allowlist here
-sees the same string the browser will.
-
-`escape_url` is `safe_url` followed by `escape`, and is what belongs in an
-attribute:
-
-```pith
-link := "<a href=\"" + html.escape_url(target) + "\">go</a>"
-```
-
-## Encoding
-
-The entities are ASCII and the scan is byte-wise, so UTF-8 passes through
-untouched. The output is only safe in a document actually served as UTF-8.
-Declare it in the `Content-Type` header or with `<meta charset="utf-8">`. A
-page whose charset the browser is left to guess can be pushed into an encoding
-where some other byte sequence means `<`, and then no amount of escaping helps.
-
-## JSON is not HTML
-
-A JSON body built by pasting strings has the same kind of bug, and the HTML
-fix does not apply to it. This:
-
-```pith
-body := "{{\"agent\":\"{ua}\"}}"
-```
-
-breaks as soon as a `User-Agent` contains a double quote, and lets the caller
-add fields of their own. Use the builder, which quotes and escapes as it goes:
-
-```pith
-import std.json as json
-
-body := json.make_object()
-json.object_set(body, "status", json.make_string("ok"))
-json.object_set(body, "agent", json.make_string(ua))
-return http.json_response(200, json.encode(body))
-```
-
-## Templates
-
-`std.html` is the call you have to remember. `std.template` is the one you do
-not: it renders a page from a context and escapes every interpolated value for
-where it lands, unless the template's author wrote the opt-out.
+Write the page with `<%= %>` where the values go, compile it once, and render it
+with a context:
 
 ```pith
 import std.template as template
 
-page := template.compile("<h1>hello, <%= name %></h1>")!
-ctx := template.context().set("name", "<script>alert(1)</script>")
-template.render(page, ctx)!
-# "<h1>hello, &lt;script&gt;alert(1)&lt;/script&gt;</h1>"
+PAGE := "<h1><%= heading %></h1>\n<% for note in notes %><p><a href=\"<%= note.link %>\"><%= note.title %></a></p>\n<% end %>"
+
+fn render_notes() -> String!template.TemplateError:
+    page := template.compile(PAGE)!
+    notes := template.list()
+    notes.push(template.context().set("title", "Tea & cake").set("link", "/notes/1"))
+    notes.push(template.context().set("title", "<script>alert(1)</script>").set("link", "javascript:alert(1)"))
+    ctx := template.context().set("heading", "Notes").set_child("notes", notes)
+    return template.render(page, ctx)!
+
+fn main():
+    page := render_notes() catch problem:
+        print("{problem.message}, at byte {problem.offset}")
+        return
+    print(page)
 ```
 
-A helper you have to call protects only the pages where you remembered it. A
-renderer that escapes by default also protects the ones you forgot, and the
-ones you forgot are the ones that get exploited.
+```
+<h1>Notes</h1>
+<p><a href="/notes/1">Tea &amp; cake</a></p>
+<p><a href="about:blank">&lt;script&gt;alert(1)&lt;/script&gt;</a></p>
+```
+
+The second note tried two attacks. The script in its title came out as text, and
+the `javascript:` link came out as `about:blank`. You didn't have to call
+anything.
+
+**Note:** these calls fail with a `TemplateError`, so `!` doesn't work in a
+function that returns a plain `Int!`. Catch it, or give the function
+`String!template.TemplateError`.
 
 `examples/templating.pith` renders a page from hostile input and prints what
 survived.
 
-### The syntax
+## Write a template
 
-| Tag | Does |
-| --- | ---- |
-| `<%= path %>` | Escaped output (the default) |
-| `<%md path %>` | The value rendered as Markdown with the safe defaults |
-| `<%raw path %>` | Unescaped output |
-| `<% if path %> … <% end %>` | Conditional |
-| `<% if not path %> … <% end %>` | Negated conditional |
-| `<% if path %> … <% else %> … <% end %>` | With an alternative |
-| `<% for item in path %> … <% end %>` | Loop |
-| `<%# … %>` | Comment, dropped |
+| Tag | What it does |
+| --- | --- |
+| `<%= path %>` | Writes a value, escaped |
+| `<%md path %>` | Writes a value as [Markdown](#put-markdown-in-a-page) |
+| `<%raw path %>` | Writes a value as it is |
+| `<% if path %> … <% end %>` | Shows a part when the value is true |
+| `<% if not path %> … <% end %>` | Shows it when the value is false |
+| `<% if path %> … <% else %> … <% end %>` | Picks one of two |
+| `<% for item in path %> … <% end %>` | Repeats for each item in a list |
+| `<%# … %>` | A comment, left out of the page |
 
-That is the whole syntax. A `path` is a name or dot-joined names (`user.name`)
-and nothing else: no function calls, no arithmetic, no comparisons, no
-filters, no `and`/`or`, no inheritance, no partials or includes, no whitespace
-control. If you need a comparison, do it in Pith and put a boolean in the
-context. Keeping the syntax this small means there is no second language to
-debug.
+A `path` is a name, or names joined with dots, such as `user.name`. That's the
+whole language. There are no comparisons, no `and` or `or`, no function calls,
+no includes and no layout inheritance. When you need a comparison, do it in Pith
+and put the answer in the context.
 
-### Why `<% %>` and not `{{ }}`
+Missing, `null`, `false`, `0`, `""` and an empty list all count as false. A
+`for` over something that isn't a list runs zero times.
 
-Pith already uses `{` and `}` inside a string literal for its own
-interpolation, and a literal brace has to be doubled. A Mustache-style tag
-written inline would be `"{{{{name}}}}"` to mean `{{name}}`, in every template
-and in every test. `<% %>` cannot collide with Pith syntax, so a template reads
-the same in a `.html` file and in a Pith string.
+**Note:** a name that isn't in the context renders as nothing, and there's no
+error. If a missing value would be a bug, check before you render.
 
-### The opt-out
-
-`<%raw value %>` emits a value untouched. It is spelled with a word instead of
-punctuation on purpose: `grep -rn '<%raw' templates/` is a complete audit of
-every place your templates trust a value, and `<%== %>` and `{{{ }}}` do not
-give you that.
-
-Use it for markup your own program produced, and for a value you have already
-escaped by hand, where a second pass of `escape` would corrupt the `&amp;` it
-wrote. A URL from outside does not need it: `<%= %>` in an `href` already
-filters the scheme and escapes.
-
-```
-<a href="<%= note.link %>"><%= note.title %></a>
-```
-
-`<%raw %>` is allowed in every position, including the ones where `<%= %>` is
-refused below. Compilation assumes that what it writes does not move the page
-into a different context, such as opening a tag or an attribute it does not
-close.
-
-### Markdown
-
-`<%md path %>` renders the value as Markdown with `std.markdown`'s safe
-defaults and writes the HTML in place. Raw HTML in the value is shown as text,
-and link and image URLs go through `html.safe_url` after their entities are
-decoded. No tag and no option lets raw HTML through, so every `<%md` is safe
-and the `<%raw` audit can skip it. Text that should keep its raw HTML is
-rendered in Pith with `markdown.options().allow_html(true)` and written with
-`<%raw %>`, where the audit finds it.
-
-```
-<article><h1><%= post.title %></h1><%md post.body %></article>
-```
-
-The HTML it writes is block content, so compile accepts `<%md %>` only in
-element text, where a `<div>` could go. In an attribute value, a tag, a
-comment, `<script>`, `<style>`, `<title>` or `<textarea>`, the template fails
-to compile. `heading_ids(true)` and `heading_anchors(true)` on a compiled
-template give the headings it renders IDs and links to themselves.
-`code_highlighter(highlight.code_block)` highlights its Pith code blocks. The
-template trusts what a highlighter returns the way it trusts `<%raw %>`, so the
-audit looks for `code_highlighter(` too. The Markdown side is in
-[docs/markdown.md](markdown.md), and `std.web.pages` serves whole directories
-of Markdown through a layout.
-
-### The context
-
-A context is a `std.json` object node behind a typed front, so a value that
-arrived as JSON can be rendered directly with `template.from_json(handle)`, and
-the node pool's scoping rules apply (see the JSON node pool section of
-[docs/web.md](web.md)). Inside a request handler the pool is already scoped for
-you and there is nothing to do.
+### Fill the context
 
 ```pith
 rows := template.list()
@@ -268,72 +88,226 @@ ctx.set_bool("admin", false)
 ctx.set_child("rows", rows)
 ```
 
-A path that does not resolve renders as empty and is falsy. That is deliberate
-for a page renderer: a missing field should leave a hole in the page instead
-of taking the response down. If a missing field is a bug for you, check the
-context before rendering.
+There's also `set_float`, and `push_text` and `push_int` for lists of plain
+values. If you already have parsed JSON, `template.from_json(handle)` uses it as
+it is.
 
-`if` treats missing, null, `false`, `0`, `""`, and the empty list as false.
-`for` over anything that is not a list runs zero times.
+A context lives in the [JSON node pool](web.md#the-json-node-pool). Inside a
+request you can ignore that. In a long-running task, put a scope around the
+rendering.
 
-### Compiling, and files
+### Load a template from a file
 
-`compile` checks everything: an unknown tag, an unbalanced `end`, an expression
-that is not a plain dotted path, nesting deeper than 32. Compile your pages at
-startup, and a broken template fails the boot instead of a request.
+`template.load(path)` compiles a file of up to 1 MiB. The path is used exactly
+as given.
 
-`load(path)` compiles a template from a file, capped at 1 MiB. The path is used
-exactly as given, so it has to come from your own code or configuration.
-`load_in(dir, name)` is the one for a name that came from a request: `name` must
-be a plain file name with no `/`, no `\`, no `..`, and no leading `.`. The rule
-is checked on the name as written, not on a resolved path, so there is no
-window between the check and the read and no symlink to race. A name that
-cannot express a traversal cannot become one.
+**Important:** never pass `load` a path that came from a request. Use
+`template.load_in(dir, name)`, which takes only a plain file name: no `/`, no
+`\`, no `..` and no leading dot.
 
-### Where a value lands
+### Compile once, at startup
 
-`compile` reads the literal HTML of the template with a small tokenizer that
-follows the HTML spec's states for text, tags, attribute names and values,
-comments, and the raw text of `<script>` and `<style>`. Each `<%= %>` is
-escaped for the place where it sits:
+`compile` finds every mistake a template can have, so a broken page stops your
+program from starting, and nobody gets a 500. Keep the result and render it for
+each request.
 
-| Where | How |
+```
+unknown tag 'iff a', at byte 0
+expected a name or dotted path after 'if', got 'a == b', at byte 0
+missing 'end', at byte 0
+```
+
+`if` and `for` can nest 32 deep. A rendered page can be up to 8 MiB, and
+rendering fails past that. `template.render_string(source, ctx)` compiles and
+renders in one call, for one-offs.
+
+## Where a value can go
+
+`compile` reads the HTML around each `<%= %>` and escapes the value for that
+spot:
+
+| Where the value is | What happens to it |
 | --- | --- |
-| Element text, a comment, `<title>`, `<textarea>` | `html.escape` |
-| A quoted attribute value | `html.escape` |
-| An unquoted attribute value | Every ASCII byte other than a letter, a digit, `-`, `_` or `.` becomes a numeric entity |
-| A URL attribute, quoted or not | `html.safe_url`, then the escaping for its quoting |
+| Text, a comment, `<title>` or `<textarea>` | Escaped |
+| A quoted attribute | Escaped |
+| An unquoted attribute | Every character that isn't a letter, a digit, `-`, `_` or `.` becomes an entity |
+| A URL attribute, such as `href` or `src` | [Checked as a URL](#check-a-url), then escaped. A bad one becomes `about:blank` |
+
+The URL check looks at the finished attribute, with your text and all the values
+joined up. With `href="/<%= path %>"`, a `path` of `/evil.example` would make
+`//evil.example`, which leads to another site, so it's refused.
+`href="/users/<%= id %>"` accepts any ID.
 
 The URL attributes are `href`, `src`, `action`, `formaction`, `xlink:href`,
-`poster`, `cite`, `background`, `data`, `codebase`, `longdesc`, `manifest`
-and `icon`. A value that `safe_url` refuses is written as `about:blank`. The
-check runs on the entire assembled URL attribute value (literal prefix, literal
-suffix, entity references, control-flow branches, and all `<%= %>` slots
-together), so `href="/<%= path %>"` with `path` set to `/evil.example` is
-refused as `//evil.example`, `href="/users/<%= id %>"` passes any id, and
-split schemes or entities across multiple slots cannot bypass validation.
+`poster`, `cite`, `background`, `data`, `codebase`, `longdesc`, `manifest` and
+`icon`.
 
-`compile` refuses a `<%= %>` in these places, where no escaping makes a value
-safe:
+### Where it can't go
 
-- Inside `<script>` or `<style>`. Pass data to a script as JSON in a data
-  attribute or a `<script type="application/json">` block.
-- In an event handler attribute (any name starting with `on`), in `style`,
-  and in an iframe's `srcdoc`. Put the value in a data attribute and read it
-  from script, or choose a class with `<% if %>`.
-- In a tag name or an attribute name. Choose between fixed names with
-  `<% if %>`.
+Escaping can't make a value safe everywhere. In these places the template
+doesn't compile:
 
-The paths through an `if`, with or without an `else`, must leave the HTML in
-the same place, and so must a `for` body, so that a value after the block has
-one context. A template that opens a tag or an attribute value in one branch
-and not the other fails to compile.
+| Where | Do this |
+| --- | --- |
+| Inside `<script>` or `<style>` | Put the data in a `data-` attribute, or as JSON in a `<script type="application/json">` block |
+| In `onclick` and other `on...` attributes, `style`, or an iframe's `srcdoc` | Put it in a `data-` attribute and read it from a script, or pick a class with `<% if %>` |
+| In a tag name or an attribute name | Pick between fixed names with `<% if %>` |
 
-Rendered output is capped at 8 MiB; a page that exceeds it fails instead of
-growing until the process does.
+Every branch of an `if`, and the body of a `for`, has to leave the HTML where it
+found it. A branch that opens a tag and doesn't close it is an error.
 
-## See also
+## Put markup in without escaping it
 
-- [docs/web.md](web.md): the routing and middleware layer these responses go
-  back through
-- [docs/http_apps.md](http_apps.md): request helpers and response builders
+`<%raw value %>` writes a value untouched. It's for HTML your own program made.
+
+**Important:** never use it for anything that came from outside. It works
+everywhere, including the places where `<%= %>` is refused, and nothing checks
+what it writes.
+
+You can find every place your templates trust a value with one search:
+
+```sh
+grep -rn '<%raw' templates/
+```
+
+You don't need it for links. `<%= %>` in an `href` already checks the URL:
+
+```html
+<a href="<%= note.link %>"><%= note.title %></a>
+```
+
+## Put Markdown in a page
+
+`<%md path %>` renders a value as Markdown:
+
+```html
+<article><h1><%= post.title %></h1><%md post.body %></article>
+```
+
+It's safe for text other people wrote. Raw HTML in the value shows up as text,
+links are checked, and there's no option to change that. If a document you trust
+needs its raw HTML, render it in Pith with `markdown.options().allow_html(true)`
+and write it with `<%raw %>`.
+
+It writes block content, so it can only go where a `<div>` could. In an
+attribute, a comment, `<title>` or the like, the template doesn't compile.
+
+| Call on a compiled template | What it does |
+| --- | --- |
+| `page.heading_ids(true)` | Gives each heading an ID made from its text |
+| `page.heading_anchors(true)` | Gives each heading a link to itself, too |
+| `page.code_highlighter(highlight.code_block)` | Colors Pith code blocks |
+
+**Important:** whatever a highlighter returns goes in unescaped, like
+`<%raw %>`. If you write your own, escape the code in it, and search for
+`code_highlighter(` when you audit.
+
+[Markdown](markdown.md) covers the rest. To serve a whole directory of Markdown
+files, use [`std.web.pages`](markdown.md#pages-in-stdweb).
+
+## Escape a value yourself
+
+For a fragment you build by hand, call `html.escape`:
+
+```pith
+import std.html as html
+
+fn main():
+    name := "<b>\"Tea\" & 'cake'</b>"
+    print("<h1>hello, " + html.escape(name) + "</h1>")
+```
+
+```
+<h1>hello, &lt;b&gt;&quot;Tea&quot; &amp; &#39;cake&#39;&lt;/b&gt;</h1>
+```
+
+It replaces `&`, `<`, `>`, `"` and `'`, and leaves everything else alone.
+
+Escape a value once, when you write it into the page. Escape it twice and
+`&amp;` shows up as text.
+
+It's enough in two places: text between tags, and inside a **quoted** attribute.
+
+**Important:** in these places, `escape` gives you no protection:
+
+- Inside `<script>`. Entities aren't decoded there, so the value is still live
+  JavaScript.
+- Inside `<style>`, for the same reason.
+- In a URL attribute. There's nothing to escape in `javascript:alert(1)`. Use
+  [`escape_url`](#check-a-url).
+- In an unquoted attribute, such as `<a class=HERE>`. A space ends it and starts
+  a new one. Always quote.
+- In a comment, a tag name or an attribute name.
+
+### Check a URL
+
+`html.safe_url` gives you back the same URL, or `about:blank` if it isn't safe
+to link to:
+
+```pith
+import std.html as html
+
+fn main():
+    print(html.safe_url("https://example.com/x"))
+    print(html.safe_url("/relative/path"))
+    print(html.safe_url("javascript:alert(1)"))
+    print(html.safe_url("//evil.example"))
+```
+
+```
+https://example.com/x
+/relative/path
+about:blank
+about:blank
+```
+
+It accepts `http`, `https`, `mailto`, `tel` and relative URLs. It sees through
+the tabs and spaces that browsers ignore, so `java<TAB>script:` doesn't get past
+it.
+
+In an attribute, use `html.escape_url`, which checks and then escapes:
+
+```pith
+link := "<a href=\"" + html.escape_url(target) + "\">go</a>"
+```
+
+**Important:** `safe_url` stops a link from running a script. It doesn't keep a
+link on your site, because `https://evil.example` is a fine URL. To redirect to
+a place the request named, use
+[`web.local_redirect`](web.md#redirect-somewhere-the-request-asked-for).
+
+### Declare the charset
+
+Escaping is only safe when the browser reads the page as UTF-8. Left to guess,
+it can be tricked into an encoding where other bytes mean `<`.
+
+`http.html` doesn't send a charset, so put it in the page:
+
+```html
+<meta charset="utf-8">
+```
+
+## Build JSON with the builder
+
+JSON has the same problem and a different answer. Paste a value between quotes,
+and one `"` in it breaks the document or adds fields you didn't write.
+`html.escape` doesn't help.
+
+Let `std.json` do the quoting:
+
+```pith
+import std.json as json
+
+body := json.make_object()
+json.object_set(body, "status", json.make_string("ok"))
+json.object_set(body, "agent", json.make_string(user_agent))
+return http.json(200, json.encode(body))
+```
+
+## Related reading
+
+- [Web apps](web.md): the routes and handlers that send these pages.
+- [Markdown](markdown.md): options, front matter and serving a directory of
+  pages.
+- [HTTP servers and clients](http_apps.md): response builders, headers and
+  cookies.

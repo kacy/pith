@@ -788,6 +788,9 @@ pub extern "C" fn pith_test_summary() -> i64 {
             filtered,
             json_string_array(&unmatched)
         );
+    } else if passed + failed + filtered + skipped == 0 && unmatched.is_empty() {
+        // nothing ran and nothing was filtered out: the file has no tests.
+        println!("no tests in {}", locked_string(&TEST_FILE));
     } else {
         println!();
         let mut line = format!("{} passed, {} failed", passed, failed);

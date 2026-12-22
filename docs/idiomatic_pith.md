@@ -248,8 +248,8 @@ important one first.
 A key function runs once for each item. A comparison runs many times, so keep it cheap. It must
 return `false` for two equal items.
 
-**Important:** don't call `sort()` on a list of structs. It compiles, and the order it gives you
-means nothing.
+`sort()` works on strings, numbers and `Bool`. On a list of structs, lists or enums it's a
+compile error (E219), because Pith can't guess the order you want.
 
 ## Something missing, or something wrong
 

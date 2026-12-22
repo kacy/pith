@@ -126,15 +126,15 @@ u-1024 is admin
 `expires_in` counts in seconds from now. It also stamps the time the token was
 issued.
 
-Three things to get right:
+Two things to get right:
 
-- **Always set `expires_in`.** Without it, or with 0 or less, the token has no
-  expiry and is good forever.
+- **Always set `expires_in`.** Without it, the token has no expiry and is good
+  forever. Signing fails if you give it 0 or less.
 - **Use a long random secret**, at least 32 bytes, from the environment. Nothing
   checks its length, and anyone who guesses it can sign tokens as you.
-- **Start each token from a fresh `jwt.claims()`.** `claim` and `claim_int` add
-  to the value you call them on, so a claim added to a shared one shows up in
-  every token made from it.
+
+Each of these methods returns a new value, so you can keep a base with the issuer and
+expiry and build every token from it.
 
 A token is signed, and it isn't encrypted. Whoever holds it can read it.
 

@@ -230,9 +230,8 @@ never waits. The work queues up inside its own task.
 Each piece of work is a `fn() -> Int!`, and `wait()` doesn't return their results. If
 you need those, send them to a channel.
 
-**Note:** if several fail, `wait()` reports the one you added first, which might not
-be the one that failed first. Give every failure a message, because `wait()` treats
-an empty one as success.
+If several fail, `wait()` reports the one that failed first. The others are usually
+stopping because it did.
 
 ## Timers
 

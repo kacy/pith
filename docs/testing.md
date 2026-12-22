@@ -43,8 +43,7 @@ file.
 Tests aren't compiled into your program, and a test can call private functions in its
 file.
 
-**Note:** point `pith test` at a file that has tests. If there are none, it stops with a
-linker error, `undefined symbol: main`.
+If a file has no tests, `pith test` says so and exits with status 0.
 
 ### Each test gets its own process
 

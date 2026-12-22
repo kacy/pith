@@ -8183,6 +8183,7 @@ fn check_bool_method_call(method: String, args: List[Int], scope_id: Int) -> Int
 fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     elem := info.inner
     tid_int := lookup_type_id("Int")
+    tid_float := lookup_type_id("Float")
     tid_string := lookup_type_id("String")
     tid_bool := lookup_type_id("Bool")
     tid_void := lookup_type_id("Void")
@@ -8229,6 +8230,10 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         return intern_list_type(elem)
     if method == "sort":
         expect_no_arguments(method, args)
+        # the runtime compares raw values, so any other element would be put in
+        # the order of its address in memory.
+        if not is_error_type(elem) and elem != tid_string and elem != tid_bool and elem != tid_float and not is_integer_type(elem):
+            report_error("E219", "sort requires a list of String, number or Bool elements, got List[" + get_type_name(elem) + "]; use sorted_by from std.collections and say how to compare two of them")
         return intern_list_type(elem)
     if method == "map":
         return check_list_map_method(info, args, scope_id)

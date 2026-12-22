@@ -115,6 +115,8 @@ pub(crate) const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
     "list_copy",
     "list_sort_copy",
     "list_sort_strings_copy",
+    "list_sort_floats_copy",
+    "list_sort_uints_copy",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live

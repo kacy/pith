@@ -37,17 +37,17 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     let output = command
         .arg(&safe_path)
         .output()
-        .map_err(|e| format!("run ir_driver: {}", e))?;
+        .map_err(|e| format!("Error getting IR: run ir_driver: {}", e))?;
     if !output.status.success() {
         let combined = combined_output(&output);
         let status = describe_exit(&output.status);
         if combined.trim().is_empty() {
             return Err(format!(
-                "IR driver {} on {} with no diagnostics — this is a compiler bug, not a problem in your program",
+                "Error getting IR: IR driver {} on {} with no diagnostics — this is a compiler bug, not a problem in your program",
                 status, path
             ));
         }
-        return Err(format!("IR driver failed on {}: {}", path, combined));
+        return Err(driver_failure_message(path, &combined));
     }
     let ir = String::from_utf8(output.stdout)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
@@ -56,12 +56,24 @@ pub(crate) fn get_ir_from_compiler(path: &str, emit_tests: bool) -> Result<Strin
     // baffling "undefined reference to main"
     if !ir.lines().any(|l| l.starts_with("func ")) {
         return Err(format!(
-            "IR driver exited cleanly but emitted no functions for {} ({} bytes of IR) — this is a compiler bug, not a problem in your program",
+            "Error getting IR: IR driver exited cleanly but emitted no functions for {} ({} bytes of IR) — this is a compiler bug, not a problem in your program",
             path,
             ir.len()
         ));
     }
     Ok(ir)
+}
+
+/// What to print when the IR driver fails with output. A diagnostic about the
+/// program (`error[E...]`) is already the whole message, the same one
+/// `pith check` prints. Anything else is the driver itself failing, so the
+/// message says which stage it came from.
+pub(crate) fn driver_failure_message(path: &str, output: &str) -> String {
+    let output = output.trim_end();
+    if output.contains("error[E") {
+        return output.to_string();
+    }
+    format!("Error getting IR: IR driver failed on {}: {}", path, output)
 }
 
 pub(crate) use pith_codegen::ir_consumer::validate_combined_ir_contract;
@@ -70,8 +82,7 @@ pub(crate) fn compile_to_object(path: &str, emit_tests: bool) -> Result<(Vec<u8>
     // the ir driver says nothing when it cannot read its input, which would
     // be reported as a compiler bug, so a missing file is caught here
     readable_source(path)?;
-    let ir_text =
-        get_ir_from_compiler(path, emit_tests).map_err(|e| format!("Error getting IR: {}", e))?;
+    let ir_text = get_ir_from_compiler(path, emit_tests)?;
     object_from_ir(&ir_text)
 }
 

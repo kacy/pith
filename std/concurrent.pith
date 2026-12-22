@@ -51,6 +51,16 @@ pub struct Group:
     tasks: List[Task[Int!]]
     slots: Semaphore
     watch_stop: AtomicInt
+    failure: GroupFailure
+
+# the first failure in a group, shared by its tasks. it is recorded when a unit
+# fails, because the order the units were added in says nothing about which one
+# failed first. it is a flag and a message so that a unit that fails with an
+# empty message still counts.
+struct GroupFailure:
+    guard mu:
+        failed: Bool
+        message: String
 
 # the cap a group runs under when the caller asks for no limit. it is a number
 # no fan-out reaches rather than a special case, which keeps one code path for
@@ -136,11 +146,14 @@ fn watch_deadline(done_ch: Channel[Bool], err: AtomicInt, at_ms: Int):
 # a failure cancels the group's context before the error is reported, so the
 # siblings learn about it while this task is still unwinding rather than after
 # wait() has collected everything.
-fn run_group_task(work: fn() -> Int!, token: CancelToken, slots: Semaphore) -> Int!:
+fn run_group_task(work: fn() -> Int!, token: CancelToken, slots: Semaphore, failure: GroupFailure) -> Int!:
     slots.acquire()
     outcome := work()
     slots.release()
     if outcome.is_err:
+        # recorded before the cancel, so a sibling that stops because of the
+        # cancel cannot be mistaken for the cause of it.
+        failure.record(outcome.err)
         token.cancel()
         fail outcome.err
     return outcome.ok
@@ -208,7 +221,7 @@ pub fn group_limited(parent: Context, limit: Int) -> Group:
     mut permits := limit
     if permits < 1:
         permits = 1
-    return Group(pair.0, pair.1, pending, Semaphore(permits), stop)
+    return Group(pair.0, pair.1, pending, Semaphore(permits), stop, GroupFailure(false, ""))
 
 # wait for a task unless the context is cancelled first.
 pub fn await_ctx[T](task: Task[T], ctx: Context) -> T!WaitError:
@@ -309,6 +322,21 @@ impl Context:
             return none
         return self.deadline_ms
 
+impl GroupFailure:
+    # keep `message` if nothing has failed yet.
+    fn record(message: String):
+        locked self.mu:
+            if not self.failed:
+                self.failed = true
+                self.message = message
+
+    # the message of the first failure, or none if every unit succeeded.
+    fn first() -> String?:
+        locked self.mu:
+            if self.failed:
+                return self.message
+        return none
+
 impl Group:
     ## add one unit of work to the group. returns immediately; the work runs on
     ## its own task.
@@ -322,26 +350,24 @@ impl Group:
         # task plain values rather than a receiver to walk.
         token := self.token
         slots := self.slots
-        self.tasks.push(spawn run_group_task(work, token, slots))
+        failure := self.failure
+        self.tasks.push(spawn run_group_task(work, token, slots, failure))
 
     ## wait for every unit of work, then report the first failure.
     ##
     ## every task is awaited even after one has failed, so when this returns
     ## nothing from the group is still running — which is what makes it safe to
-    ## release whatever the work borrowed. the first error is the one reported;
-    ## later ones are discarded, as they are usually the cancellation that the
-    ## first one caused.
+    ## release whatever the work borrowed. the failure reported is the one that
+    ## happened first, whatever order the units were added in; later ones are
+    ## discarded, as they are usually the cancellation that the first one caused.
     fn wait() -> Int!:
-        mut first := ""
         for task in self.tasks:
-            outcome := await task
-            if outcome.is_err and first == "":
-                first = outcome.err
+            await task
         # stop the parent-context watcher now that every task in the group has
         # finished, without cancelling self.ctx when all tasks succeeded.
         self.watch_stop.store(1)
-        if first != "":
-            fail first
+        if let message = self.failure.first():
+            fail message
         return 0
 
     ## cancel the group's context without waiting. the caller still has to
@@ -404,6 +430,15 @@ fn group_test_quick() -> Int!:
 fn group_test_fails() -> Int!:
     fail "unit failed"
 
+fn group_test_fails_silently() -> Int!:
+    fail ""
+
+# fails only because another unit did.
+fn group_test_stops_when_cancelled(ctx: Context) -> Int!:
+    while not ctx.is_cancelled():
+        time.delay(1)
+    fail "told to stop"
+
 # slow enough that its siblings are still running when another unit fails.
 fn group_test_slow() -> Int!:
     time.delay(60)
@@ -449,6 +484,21 @@ test "a group reports the first failure and cancels its context":
     assert_eq(outcome.err, "unit failed")
     # the siblings were told to stop, whether or not they were looking
     assert(g.ctx.is_cancelled())
+
+test "a group reports the failure that happened first, not the one added first":
+    g := group(background())
+    ctx := g.ctx
+    g.go(fn() => group_test_stops_when_cancelled(ctx))
+    g.go(group_test_fails)
+
+    outcome := g.wait()
+    assert(outcome.is_err)
+    assert_eq(outcome.err, "unit failed")
+
+test "a group counts a failure with an empty message":
+    g := group(background())
+    g.go(group_test_fails_silently)
+    assert(g.wait().is_err)
 
 test "an empty group succeeds without waiting for anything":
     assert(group(background()).wait().is_ok)

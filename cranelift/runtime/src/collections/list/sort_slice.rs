@@ -59,6 +59,35 @@ fn sort_i64_impl(impl_ref: &mut ListImpl) {
     impl_ref.sync_value_view();
 }
 
+/// Order two floats held as raw bits: by value, `-0.0` before `0.0`, and NaN
+/// last. The NaN rule is explicit because `0.0 / 0.0` has its sign bit set on
+/// x86-64 and clear on ARM64, and `total_cmp` alone would follow the sign.
+fn compare_f64_bits(a: i64, b: i64) -> std::cmp::Ordering {
+    let (a, b) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.total_cmp(&b),
+        (a_nan, b_nan) => a_nan.cmp(&b_nan),
+    }
+}
+
+/// Sort a list of `f64` values, stored as their bits, in numeric order.
+fn sort_f64_impl(impl_ref: &mut ListImpl) {
+    if impl_ref.elem_size != 8 {
+        return;
+    }
+    impl_ref.values8.sort_by(|&a, &b| compare_f64_bits(a, b));
+    impl_ref.sync_value_view();
+}
+
+/// Sort 64-bit unsigned values, whose top bit is part of the number.
+fn sort_u64_impl(impl_ref: &mut ListImpl) {
+    if impl_ref.elem_size != 8 {
+        return;
+    }
+    impl_ref.values8.sort_by_key(|&value| value as u64);
+    impl_ref.sync_value_view();
+}
+
 /// Sort a list of `i64` values in-place.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_sort(list_ptr: i64) {
@@ -138,6 +167,26 @@ pub unsafe extern "C" fn pith_list_sort_copy(list_ptr: i64) -> i64 {
     // SAFETY: `new_list` is a freshly allocated valid list.
     unsafe { pith_list_sort(new_list.ptr as i64) };
     new_list.ptr as i64
+}
+
+/// Return a copy of a `List[Float]` in numeric order.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_sort_floats_copy(list_ptr: i64) -> i64 {
+    // SAFETY: `pith_list_copy` validates `list_ptr` and returns a fresh list.
+    let copy = unsafe { pith_list_copy(list_ptr) };
+    // SAFETY: `copy` is a freshly allocated valid list.
+    unsafe { with_list_mut_handle(copy, sort_f64_impl) };
+    copy
+}
+
+/// Return a copy of a `List[UInt]` or `List[UInt64]` in numeric order.
+#[no_mangle]
+pub unsafe extern "C" fn pith_list_sort_uints_copy(list_ptr: i64) -> i64 {
+    // SAFETY: `pith_list_copy` validates `list_ptr` and returns a fresh list.
+    let copy = unsafe { pith_list_copy(list_ptr) };
+    // SAFETY: `copy` is a freshly allocated valid list.
+    unsafe { with_list_mut_handle(copy, sort_u64_impl) };
+    copy
 }
 
 #[no_mangle]

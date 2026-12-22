@@ -269,7 +269,8 @@ impl Request:
     #
     #   return next(req.with_value("user", session.subject()))
     fn with_value(key: String, value: String) -> Request:
-        mut updated := self.values
+        # a copy, so the request the caller still holds does not change
+        mut updated := self.values.copy()
         updated.insert(key, value)
         return Request(self.raw, self.params, self.pattern, updated)
 
@@ -1573,6 +1574,14 @@ struct ParsedUser:
 fn request_with_body(body: String) -> Request:
     raw := http.HttpRequestBytes(head: bytes.empty(), body: bytes.from_string_utf8(body), method_text: "POST", path_text: "/users", query_text: "", version_text: "HTTP/1.1", headers_text: "", body_text_cache: body, header_map: {}, query_map: {}, path_parts_cache: [])
     return Request(raw, {}, "/users", {})
+
+test "with_value leaves the request it was called on alone":
+    req := request_with_body("")
+    signed_in := req.with_value("user", "ada")
+    assert_eq(signed_in.value("user"), "ada")
+    assert_eq(req.value("user"), "")
+    assert_eq(signed_in.with_value("role", "admin").value("user"), "ada")
+    assert_eq(signed_in.value("role"), "")
 
 test "web.parse decodes a valid json body into a typed struct":
     dq := "\""

@@ -309,6 +309,16 @@ too, because a freshly built `Some(3)` would not compare equal to the one the
 container holds; see `docs/limitations.md`. (Optional map keys and set elements
 are rejected earlier by `E254`.)
 
+`xs.sort()` reports here when the elements are not `String`, `Bool` or a
+number, since there is no order to put them in. Use `sorted_by` from
+`std.collections` and pass the comparison.
+
+```
+error[E219]: sort requires a list of String, number or Bool elements, got List[Player]; use sorted_by from std.collections and say how to compare two of them
+  6 |     ranked := players.sort()
+                       ^
+```
+
 ### E220: pipe operator error
 
 The right side of a pipe operator (`|`) is not a valid function.

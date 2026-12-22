@@ -1088,7 +1088,7 @@ struct field, an optional's payload or a list element with plain loads, and
 with the struct and closure pools on, the freed block usually already holds
 another value. Building with `PITH_SANITIZE=address` or `PITH_SANITIZE=thread`
 instruments generated field, optional, and global accesses and disables inline
-fast paths (see [testing.md](../testing.md)); linking a sanitized runtime without
+fast paths (see [testing.md](testing.md)); linking a sanitized runtime without
 `PITH_SANITIZE` sees only runtime-side reads.
 
 `PITH_QUARANTINE=1` turns those reads into a report. It has to be set when

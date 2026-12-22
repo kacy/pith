@@ -1,156 +1,218 @@
-# XML (`std.xml`)
+# XML
 
-`std.xml` provides a safe, bounded XML 1.0 parser, a typed `Element` tree, a
-zero-DOM streaming event API (`each_event` / `each_event_bytes`), and an
-atomic, validating compact/pretty writer.
+`std.xml` reads and writes XML. You can load a whole document and look things up in it, go
+through a large one piece by piece, or build one of your own.
 
-- `examples/xml_ops.pith` parses an S3-style listing, queries namespaced
-  elements, builds a pretty-printed request with `Writer`, and demonstrates
-  XXE rejection.
-- `examples/xml_streaming.pith` streams an Atom feed with `each_event` and
-  stops early without building a DOM.
+It's safe to use on XML from strangers. Document type definitions are refused, so the
+usual XML attacks don't work, and every size has a limit.
+
+## Read a document
 
 ```pith
 import std.xml as xml
 
 fn main() -> Int!:
-    doc := xml.parse("<bucket><key>logs/app.log</key><size>42</size></bucket>")!
-    print(doc.root.child_text_or("key", ""))
-    print(doc.root.child_text_or("size", "0"))
+    first := "<file size=\"42\">app.log</file>"
+    second := "<file size=\"7\">a &amp; b.txt</file>"
+    root := xml.parse_element("<list>{first}{second}</list>")!
+    for file in root.children_named("file"):
+        print("{file.attr_or("size", "0")} {file.text()}")
     return 0
 ```
 
-## Safe defaults
-
-XML parsers have well-known denial-of-service and file-disclosure attack
-surfaces. `std.xml` refuses them by default:
-
-- **No DTDs or custom entities (XXE / billion laughs)**: `<!DOCTYPE ...>`,
-  `<!ENTITY ...>`, `<!ELEMENT ...>`, `<!ATTLIST ...>`, and `<!NOTATION ...>`
-  are rejected unconditionally.
-- **Predefined entities and bounded character references only**: Only the five
-  XML 1.0 predefined entities (`&lt;`, `&gt;`, `&amp;`, `&apos;`, `&quot;`) and
-  valid numeric character references (`&#...;`, `&#x...;`) are expanded. Any
-  other named entity fails the parse. Entity and character references inside
-  `<?xml ...?>` declarations or outside the root element are rejected.
-- **Strict XML 1.0 character validation**: Illegal C0 control bytes, UTF-16
-  surrogates (`U+D800`..`U+DFFF`), `U+FFFE`/`U+FFFF`, invalid or overlong UTF-8
-  sequences, and out-of-range code points are rejected in both parsing and
-  writing.
-- **Explicit resource caps**: `MAX_DOCUMENT_BYTES` (4 MiB),
-  `MAX_NESTING_DEPTH` (64), `MAX_NODES` (262,144, counting skipped comments and
-  PIs too), `MAX_ATTRIBUTES` (256 per element), `MAX_NAME_BYTES` (4,096), and
-  `MAX_TEXT_BYTES` (1 MiB) bound every parse. Override any limit through
-  `xml.options()`.
-- **Iterative implementation**: Parsing, `Element.text()`, and
-  `Writer.write_element()` use explicit stacks rather than call-stack
-  recursion, with a traversal depth cap (`MAX_TRAVERSAL_DEPTH`) guarding
-  against cyclic programmatic trees.
-
-## Parsing and querying elements
-
-`xml.parse(text)` returns a `Document` (with `version`, `encoding`,
-`standalone`, and `root: Element`). `xml.parse_element(text)` returns the root
-`Element` directly, and `xml.parse_bytes(data)` parses UTF-8 bytes directly in
-a single pass after stripping an optional UTF-8 BOM. `xml.parse_events(text)`
-returns the ordered `List[Event]` directly.
-
-```pith
-import std.xml as xml
-
-fn parse_s3_listing(body: String) -> List[String]!:
-    root := xml.parse_element(body)!
-    mut keys: List[String] := []
-    for item in root.children_named("Contents"):
-        keys.push(item.child_text_or("Key", ""))
-    return keys
+```
+42 app.log
+7 a & b.txt
 ```
 
-For namespaced XML, use `prefix()`, `local_name()`, `child_local()`,
-`children_local()`, `child_local_text()`, `find_local()`, and
-`find_all_local()`:
+| Call | What you get |
+| --- | --- |
+| `xml.parse_element(text)` | The outermost element |
+| `xml.parse(text)` | A `Document`: `root`, plus `version`, `encoding` and `standalone` from the `<?xml ...?>` line |
+| `xml.parse_bytes(data)` | The same, from bytes. A byte order mark at the start is skipped |
 
-```pith
-import std.xml as xml
+`parse_with` and `parse_bytes_with` take [options](#options) too. The input has to be
+UTF-8, and a document that says it's something else is refused.
 
-fn read_entry(body: String) -> String!:
-    root := xml.parse_element(body)!
-    if let title = root.find_local("entry/title"):
-        return title.text()
-    return ""
+If the document is broken, the error says where:
+
+```
+xml: mismatched closing tag '</b>', expected '</a>' at line 1, col 6 (byte 5)
 ```
 
-## Streaming large documents without a DOM
+### Look things up
 
-`xml.each_event(input, opts, on_event)` and `xml.each_event_bytes(data, opts,
-on_event)` deliver `Event` values (`Decl`, `Start`, `Empty`, `End`, `Text`,
-`CData`, `Comment`, `PI`) without building an `Element` tree. Returning `false`
-from `on_event` stops scanning immediately (remaining unparsed bytes after the
-early stop are not validated):
+| Call on an element | What you get |
+| --- | --- |
+| `attr(name)`, `attr_or(name, fallback)`, `has_attr(name)` | An attribute |
+| `text()` | All the text inside, however deep |
+| `direct_text()` | Only the text that isn't in a child element |
+| `child(name)` | The first child with that name, or `none` |
+| `children_named(name)`, `elements()` | Every child with that name, or every child |
+| `child_text(name)`, `child_text_or(name, fallback)` | The text of a child |
+| `find(path)`, `find_all(path)` | Elements further down, such as `find("entry/title")` |
+
+You can also read the `name`, `attrs` and `children` fields yourself.
+
+### Names with a prefix
+
+In `<x:note>`, the name is `x:note`, so `child("note")` doesn't find it. These ignore the
+prefix: `child_local`, `children_local`, `child_local_text`, `child_local_text_or`,
+`find_local` and `find_all_local`.
+
+`prefix()` and `local_name()` give you the two halves. Prefixes aren't matched up with
+their namespace URLs.
+
+## Go through a large document
+
+`each_event` calls your function for each piece and never holds the whole tree. Return
+`false` to stop:
 
 ```pith
 import std.xml as xml
 
-fn first_two_keys(body: String) -> List[String]!:
-    mut keys: List[String] := []
-    mut in_key: List[Bool] := [false]
-    _n := xml.each_event(body, xml.options(), fn(ev: xml.Event) -> Bool!:
+fn main() -> Int!:
+    body := "<list><name>a</name><name>b</name><name>c</name></list>"
+    mut names: List[String] := []
+    xml.each_event(body, xml.options(), fn(ev: xml.Event) -> Bool!:
         match ev:
-            xml.Event.Start(name, _) =>
-                if name == "Key":
-                    in_key[0] = true
-            xml.Event.End(name) =>
-                if name == "Key":
-                    in_key[0] = false
             xml.Event.Text(text) =>
-                if in_key[0]:
-                    keys.push(text)
-                    if keys.len() >= 2:
-                        return false
-            _ =>
-                return true
-        return true
+                names.push(text)
+                return names.len() < 2
+            _ => return true
     )!
-    return keys
+    print("{names}")
+    return 0
 ```
 
-## Building and writing XML
+```
+[a, b]
+```
 
-Build small trees fluently with `xml.element`, `xml.text_element`, and `with_*`
-(which copy the element), or mutate in place in `O(1)` with `add_attr`,
-`add_child`, `add_text`, `add_cdata`, and `add_comment` (or stream directly
-into `xml.writer()` / `xml.pretty_writer("  ")!`) when building large trees.
-Programmatic `Element` trees must remain acyclic.
+The events are `Start(name, attrs)`, `End(name)`, `Empty(name, attrs)` for `<a/>`,
+`Text(text)`, `CData(text)`, `Comment(text)`, `PI(target, data)` for a processing
+instruction, and `Decl(version, encoding, standalone)`.
 
-`Writer` validates every call atomically before writing to its buffer: invalid
-names, duplicate attributes, non-whitespace `indent`, `]]>` in CDATA, `--` or
-trailing `-` in comments, `text`/`cdata` outside a root element, multiple
-roots, and unclosed tags all fail cleanly without corrupting the buffer.
-`Document.to_string()` omits the XML declaration when `version == ""` (and
-fails if `encoding` or `standalone` is set without `version`).
-`xml.escape_text` and `xml.escape_attr` escape special bytes (including `\r` as
-`&#13;`) without rejecting forbidden control characters; use `Writer` for full
-validation.
+It returns how many events you got. `each_event_bytes` takes bytes, and
+`xml.parse_events(text)` puts them all in a list.
+
+**Note:** if you stop early, the rest of the document isn't checked.
+
+## Write XML
+
+A writer checks each call and escapes your text for you:
 
 ```pith
 import std.xml as xml
 
-fn build_error(code: String, msg: String) -> String!:
-    root := xml.element("Error").with_attr("code", code).with_child(xml.text_element("Message", msg))
-    return xml.document(root).to_pretty_string("  ")!
+fn main() -> Int!:
+    out := xml.pretty_writer("  ")!
+    out.decl()!
+    out.start("files", [xml.attr("count", "1")])!
+    out.text_element("file", [], "a & b.txt")!
+    out.empty("end", [])!
+    out.end()!
+    print(out.finish()!)
+    return 0
 ```
 
-## Parser options
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<files count="1">
+  <file>a &amp; b.txt</file>
+  <end/>
+</files>
+```
 
-Customize limits and whitespace/comment handling via `xml.options()`:
+| Call | What it writes |
+| --- | --- |
+| `xml.writer()`, `xml.pretty_writer(indent)!` | A new writer, on one line or indented. The indent is spaces or tabs, up to 64 |
+| `decl()` | `<?xml version="1.0" encoding="UTF-8"?>`. `decl_with(version, encoding, standalone)` sets your own |
+| `start(name, attrs)`, `end()` | An opening tag, and the closing tag for the last one |
+| `empty(name, attrs)` | `<name/>` |
+| `text(body)`, `text_element(name, attrs, body)` | Text, or text with a tag around it |
+| `cdata(body)`, `comment(body)`, `pi(target, data)` | The rest of XML |
+| `write_element(element)` | An element you built, as below |
+| `finish()` | Gives you the text |
 
-- `with_max_document_bytes(n)`
-- `with_max_nesting_depth(n)`
-- `with_max_nodes(n)` (bounds total nodes and skipped comments/PIs)
-- `with_max_attributes(n)`
-- `with_max_name_bytes(n)`
-- `with_max_text_bytes(n)`
-- `with_preserve_comments(true)` (comments are always syntax-checked; enable to emit them)
-- `with_preserve_pi(true)` (processing instructions are always syntax-checked; enable to emit them)
-- `with_trim_text(true)` (trims ASCII XML whitespace; text nodes trimmed to empty are omitted)
-- `with_drop_blank_text(true)` (omits whitespace-only text nodes)
+A mistake is an error on that call, and nothing is written for it. That covers a bad name,
+the same attribute twice, a second root, text outside the root, `]]>` in a CDATA section,
+`--` in a comment, and a tag you never closed.
+
+### Build a small document
+
+```pith
+import std.xml as xml
+
+fn main() -> Int!:
+    root := (xml.element("Error")
+        .with_attr("code", "NoSuchKey")
+        .with_child(xml.text_element("Message", "a < b")))
+    print(xml.document(root).to_pretty_string("  ")!)
+    return 0
+```
+
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<Error code="NoSuchKey">
+  <Message>a &lt; b</Message>
+</Error>
+```
+
+`to_string()` puts it on one line. Call either on the element to leave out the
+`<?xml ...?>` line.
+
+`with_attr`, `with_child`, `with_text`, `with_cdata` and `with_comment` each return a
+copy. For a big tree, use `add_attr`, `add_child`, `add_text`, `add_cdata` and
+`add_comment`, which change the element in place, or use a writer.
+
+Don't put an element inside itself.
+
+**Important:** `xml.escape_text` and `xml.escape_attr` only escape. They don't remove
+characters XML doesn't allow, so prefer a writer.
+
+## What gets refused
+
+- **Document types.** `<!DOCTYPE>`, `<!ENTITY>`, `<!ELEMENT>`, `<!ATTLIST>` and
+  `<!NOTATION>` are always errors. They're how XML can read your files or fill your
+  memory, and there's no option to allow them.
+- **Entities you'd have to define.** `&lt;`, `&gt;`, `&amp;`, `&apos;`, `&quot;` and
+  numeric ones such as `&#233;` work. Any other name is an error.
+- **Characters XML doesn't allow.** That includes most control characters and invalid
+  UTF-8, when you read and when you write.
+
+## Options
+
+Pass these to `parse_with`, `parse_bytes_with`, `parse_events_with`, `each_event` or
+`each_event_bytes`. Start from `xml.options()`, and each method returns new options:
+
+```pith
+import std.xml as xml
+
+fn read_small(body: String) -> xml.Document!:
+    limits := xml.options().with_max_document_bytes(65536).with_trim_text(true)
+    return xml.parse_with(body, limits)!
+```
+
+| Method | Limits | Default |
+| --- | --- | --- |
+| `with_max_document_bytes(n)` | The whole document | 4 MiB |
+| `with_max_nesting_depth(n)` | How deep it nests | 64 |
+| `with_max_nodes(n)` | Pieces in one document. Skipped comments count | 262,144 |
+| `with_max_attributes(n)` | Attributes on one element | 256 |
+| `with_max_name_bytes(n)` | One name | 4096 bytes |
+| `with_max_text_bytes(n)` | One piece of text, or one attribute | 1 MiB |
+
+| Method | What it does |
+| --- | --- |
+| `with_trim_text(true)` | Trims spaces around text, and drops text that's only spaces |
+| `with_drop_blank_text(true)` | Drops text that's only spaces |
+| `with_preserve_comments(true)` | Keeps comments. By default they're checked and dropped |
+| `with_preserve_pi(true)` | Keeps processing instructions, on the same rule |
+
+## Related reading
+
+- [YAML](yaml.md): the same idea, for configuration.
+- [HTML](html.md): for web pages, which aren't XML.
+- `examples/xml_ops.pith` and `examples/xml_streaming.pith`: an S3 listing and an Atom
+  feed.

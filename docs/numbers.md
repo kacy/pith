@@ -1,283 +1,332 @@
 # Numbers
 
-Pith has four numeric types. Three of them are exact and one is not, and most
-of this page is about knowing which is which.
+Pith has whole numbers, floating point, and two exact types for when those aren't
+enough. Pick by what you're counting:
 
-| Type | Holds | Exact | Cost |
-| --- | --- | --- | --- |
-| `Int` | Whole numbers, 64 bits, two's complement | Yes; overflow stops the program | A machine register |
-| `Float` | IEEE 754 binary double | No | A machine register |
-| `std.bigint.BigInt` | Whole numbers, any size | Yes | A heap value; one machine word of magnitude under 10^18 |
-| `std.decimal.Decimal` | Decimal fractions, any size | Yes | A heap value wrapping a BigInt |
+| Type | Use it for | Exact? |
+|---|---|---|
+| `Int` | Counts, indexes, IDs, bytes | Yes, within 64 bits |
+| `Float` | Measurements, ratios, charts | No |
+| `Decimal`, from `std.decimal` | Money, tax, anything somebody will check against a statement | Yes, any size |
+| `BigInt`, from `std.bigint` | Whole numbers past 64 bits | Yes, any size |
 
-In short: use `Int` for counts, indices, IDs, and bytes; `Float` for
-measurements, ratios, and anything headed for a chart; `Decimal` for money,
-tax, invoice lines, and anything a person will later reconcile against a
-statement; and `BigInt` when a whole number outgrows 64 bits.
+There are also sized integers: `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`,
+`UInt32`, `UInt64` and `UInt`, which is 64 bits.
 
-## Literals
+## Write a number
 
-An integer literal is an `Int`, written in decimal, hex (`0xff`), binary
-(`0b1010`) or octal (`0o17`), with `_` allowed between digits (`1_000_000`).
-It has to fit: `9223372036854775807` is the largest and
-`-9223372036854775808` the smallest, and a literal past either is a compile
-error (E319). A literal in a `match` arm takes the type of the value it is
-compared against, so a `UInt` arm can name `18446744073709551615`.
+You can write an `Int` in decimal, hex (`0xff`), binary (`0b1010`) or octal (`0o17`), with
+underscores to break it up (`1_000_000`).
 
-## Overflow
+It has to fit. The range is `-9223372036854775808` to `9223372036854775807`, and anything
+past that is a compile error (E319).
 
-`+`, `-` and `*` on an `Int` stop the program when the result does not fit in
-64 bits, and so does `-x` on the most negative `Int`:
+Types don't mix on their own. `3 + 4.5` is an error, and so is adding an `Int` to an
+`Int32`. Convert first:
+
+```pith
+fn main():
+    print("{7 / 2} {-7 / 2} {-7 % 2}")
+    print("{7.0 / 2.0}")
+    print("{(3).to_float() + 4.5}")
+    print("{(2.9).to_int()} {(-2.9).to_int()}")
+    print("{Int32(5) + Int32(3)}")
+```
+
+```
+3 -3 -1
+3.5
+7.5
+2 -2
+8
+```
+
+Whole-number division drops the remainder, and `%` takes the sign of the number on the
+left. `to_int` drops the fraction.
+
+## Overflow stops the program
+
+If a result doesn't fit its type, the program stops where it happened:
 
 ```
 pith runtime error: integer overflow
 ```
 
-`UInt` and `UInt64` stop the same way when a result leaves 0 to 2^64 - 1, so
-`UInt(3) - UInt(5)` and `-UInt(1)` are errors instead of wrapping to large
-numbers (`-UInt(0)` is `0`). The narrow
-types (`Int8`, `Int16`, `Int32`, `UInt8`, `UInt16` and `UInt32`) stop when a
-result of `+`, `-`, `*`, `/` or `-x` leaves the type's range, so
-`Int8(127) + Int8(1)` and `Int8(-128) / Int8(-1)` are errors too.
+That goes for every integer type, so `Int8(127) + Int8(1)` and `UInt(3) - UInt(5)` both
+stop. These do too:
 
-The rest of the integer operations follow the same rule:
-
-| Operation | Stops the program when |
-| --- | --- |
-| `Int8(x)`, `Int16(x)`, `Int32(x)`, `UInt8(x)`, `UInt16(x)`, `UInt32(x)` | `x` is outside the target type's range |
+| Operation | Stops when |
+|---|---|
+| `Int8(x)`, `UInt16(x)` and the other sized conversions | `x` is outside that type's range |
 | `UInt(x)`, `UInt64(x)` | `x` is negative |
-| `Int64(x)` | Never; every `Int` fits |
-| `abs(x)` | `x` is the most negative `Int` |
-| `f.to_int()` | `f` is NaN, or outside the `Int` range once truncated toward zero |
-| `bit_shl(x, n)`, `bit_shr(x, n)` | `n` is outside 0 to 63 |
+| `abs(x)` and `-x` | `x` is the lowest value of its type |
+| `f.to_int()` | `f` is too big for an `Int`, or isn't a number |
+| `bit_shl(x, n)`, `bit_shr(x, n)` | `n` isn't between 0 and 63 |
+| `x / 0`, `x % 0` | Always, with `division by zero` |
 
-The error is `integer overflow` in every case except NaN, which reports
-`NaN converted to an integer`. A shift drops any bits it moves past either
-end without an error, so `bit_shl(x, 1)` on a large `x` loses its top bit.
-The rotates in `std.bits` take their amount modulo the width.
+`Int64(x)` never stops, because every `Int` fits. A shift drops the bits it pushes off the
+end, and doesn't count that as an overflow.
 
-Hashing, checksums and random number generators want the wrapping result. They
-ask for it by name:
+In a server, only the request stops. See [When a handler crashes](failure_isolation.md).
 
-```pith
-h = h.wrapping_mul(1099511628211)
-seed = seed.wrapping_add(1)
-```
+### Ask for wrapping
 
-`wrapping_add`, `wrapping_sub` and `wrapping_mul` take a value of the
-receiver's type and return one, wrapping at 64 bits for `Int`, `UInt` and
-`UInt64`, and into the type's range for the narrow ones. When the number is
-meant to grow without bound, use `std.bigint`.
-
-A conversion that should keep the low bits asks for it by name too.
-`wrapping_int8()`, `wrapping_int16()`, `wrapping_int32()`, `wrapping_uint8()`,
-`wrapping_uint16()`, `wrapping_uint32()`, `wrapping_uint()` and
-`wrapping_uint64()` work on any integer and keep the bits of its two's
-complement value that fit the target type:
+A hash or a random number generator wants the number to wrap. Say so by name:
 
 ```pith
-print("{h.wrapping_uint64()}")      # a 64-bit hash, printed unsigned
-low := (300).wrapping_uint8()       # 44
+fn main():
+    mut hash := 14695981039346
+    hash = hash.wrapping_mul(1099511628211)
+    print("{hash}")
+    print("{hash.wrapping_uint64()}")
+    print("{(300).wrapping_uint8()}")
+    print("{Int8(127).wrapping_add(Int8(1))}")
 ```
 
-Masking first works as well when the target is unsigned:
-`UInt8(bit_and(x, 255))`.
+```
+-4983892503513893578
+13462851570195658038
+44
+-128
+```
 
-`examples/overflow_wrapping.pith` uses them for a hash, a random number
-generator and a sequence number, and checks a sum before it can overflow.
+- `wrapping_add`, `wrapping_sub` and `wrapping_mul` work on any integer type and wrap
+  within it.
+- `wrapping_int8()`, `wrapping_int16()`, `wrapping_int32()`, `wrapping_uint8()`,
+  `wrapping_uint16()`, `wrapping_uint32()`, `wrapping_uint()` and `wrapping_uint64()`
+  convert to that type and keep whatever bits fit.
 
-## Text to a number
+`std.bits` has masks, 32-bit and 64-bit wrapping adds, and rotates. A rotate takes its
+amount modulo the width, so it never stops.
 
-`parse_int(text)` returns `Int!String` and `parse_float(text)` returns
-`Float!String`. Both trim surrounding whitespace first.
+## Read a number from text
 
-`parse_float` accepts an optional sign, digits with an optional fraction
-(`5`, `5.`, `.5`, `5.25`) and an optional exponent (`2.5e3`, `1E-9`). Every
-finite value is a success, zeros included: `0`, `0.0` and `-0.0` parse, a
-negative zero keeps its sign, and a value too small for a `Float` (`1e-400`)
-rounds to a zero of the text's sign. The errors are:
-
-| Text | Error |
-| --- | --- |
-| Not a number (`abc`, `1.5x`, the empty string) | `invalid float` |
-| An exponent past a Float's range (`1e400`, `-1e400`) | `float out of range` |
-| A NaN or an infinity spelled out (`nan`, `inf`, `Infinity`) | `float is not finite` |
-
-So a successful `parse_float` is always a finite number. `std.env.float_or` and
-`std.config.get_float_or` read through it and return their fallback exactly
-when it fails (`std.config.from_toml` and `std.config.from_json` flatten parsed
-ASTs directly, eliminating separate-scanner differentials and O(N^2) JSON
-flattening). `parse_int`'s errors are `invalid integer` and `integer
-overflow`.
-
-## Why money is never a Float
-
-A `Float` stores a binary fraction. `0.1` is not a binary fraction, so a Float
-cannot hold it; it holds the nearest one it can, which is slightly off. The
-error is invisible in one value and accumulates across many:
+`parse_int` and `parse_float` return a result, because people type things:
 
 ```pith
-mut total := 0.0
-mut count := 0
-while count < 10:
-    total = total + 0.1
-    count = count + 1
-print("{total}")          # 1, printed to 15 significant digits
-print("{total == 1.0}")   # false
+fn main():
+    port := parse_int(" 8080 ") catch 80
+    print("{port}")
+    ratio := parse_float("1.5x") catch why:
+        print("no good: {why}")
+        return
+    print("{ratio}")
 ```
 
-The same loop over `Decimal` gives `1.00`, because a decimal fraction is what it
-stores.
+```
+8080
+no good: invalid float
+```
 
-The second failure is size. A `Float` has 53 bits of mantissa, so past 2^53 it
-can no longer name consecutive integers. A ledger balance of
-`12345678901234567.89`, comfortably inside a `NUMERIC(20,2)` column, comes back
-from a Float as `12345678901234568`. The cents are gone, the integer part is
-off by one, and nothing anywhere reports an error.
+Both ignore spaces around the number and accept a `+` or `-`. `parse_int` reads plain
+decimal digits only, so `1_000` and `0xff` are refused. `parse_float` also takes `5.`,
+`.5` and exponents such as `2.5e3`.
 
-Neither failure announces itself, which is why money gets a type instead of a
-warning in a comment.
+| Function | Error | When |
+|---|---|---|
+| `parse_int` | `invalid integer` | It isn't a whole number |
+| `parse_int` | `integer overflow` | It doesn't fit in 64 bits |
+| `parse_float` | `invalid float` | It isn't a number |
+| `parse_float` | `float out of range` | It's too big, such as `1e400` |
+| `parse_float` | `float is not finite` | Somebody wrote `nan` or `inf` |
 
-`examples/money.pith` runs both versions side by side.
+If `parse_float` succeeds, you have a finite number. A value too small to hold, such as
+`1e-400`, comes back as zero.
 
-## std.decimal
+## Don't keep money in a Float
 
-A `Decimal` is an arbitrary-precision integer and a scale: the value is
-`unscaled / 10^scale`. This is Java's `BigDecimal`, and it is also exactly what
-SQL `NUMERIC(p, s)` means, which is why a database column round-trips through
-it without losing a digit.
+A `Float` stores binary fractions, and `0.1` isn't one. It keeps the closest thing it can,
+and the difference adds up:
+
+```pith
+fn main():
+    mut total := 0.0
+    for _ in 0..10:
+        total += 0.1
+    print("{total}")
+    print("{total == 1.0}")
+    print("{12345678901234567.89}")
+```
+
+```
+1
+false
+12345678901234568
+```
+
+`total` prints as `1`, because floats print with 15 significant digits. It isn't `1`, as the
+second line shows.
+
+Size is a problem too. Past 9,007,199,254,740,992, a `Float` can't hold every whole number,
+so the cents are gone and the balance is off by one. Nothing reported an error.
+
+For numbers like these, use a `Decimal`.
+
+## Work with money
+
+A `Decimal` is exact. Parse it from text, and say how to round:
 
 ```pith
 import std.decimal as decimal
 
-price := decimal.parse("19.99")!
-quantity := decimal.from_int(3)
-subtotal := decimal.mul(price, quantity)          # 59.97
-tax := decimal.mul(subtotal, decimal.parse("0.0825")!)
-total := decimal.add(subtotal, decimal.rescale(tax, 2, decimal.half_even())!)
-print(decimal.to_string(total))                   # 64.92
+fn main() -> Int!:
+    price := decimal.parse("19.99")!
+    subtotal := decimal.mul(price, decimal.from_int(3))
+    tax := decimal.mul(subtotal, decimal.parse("0.0825")!)
+    rounded := decimal.rescale(tax, 2, decimal.half_even())!
+    total := decimal.add(subtotal, rounded)
+
+    print("subtotal {decimal.to_string(subtotal)}")
+    print("tax      {decimal.to_string(tax)}")
+    print("total    {decimal.to_string(total)}")
+    return 0
 ```
 
-### The scale is part of the value
+```
+subtotal 59.97
+tax      4.947525
+total    64.92
+```
 
-`1.10` parses to an unscaled 110 at scale 2 and prints back as `1.10`, not `1.1`.
-That is deliberate: a `NUMERIC(10,2)` column stores the trailing zero and prints
-it, so keeping it is what makes the round-trip byte-identical.
+**Important:** use `decimal.add`, `decimal.equals` and `decimal.to_string`. `+` doesn't compile
+for a `Decimal`, `==` asks whether it's the same object, and `{total}` prints the struct.
 
-Comparison ignores the scale (`1.0` and `1.00` are equal), so the scale never
-changes an answer, only how the value reads. `strip_trailing_zeros` drops it when
-the shorter form is what you want.
+A `Decimal` remembers how many places it has. `1.10` prints back as `1.10`, and still equals
+`1.1`. Adding keeps the longer of the two. Multiplying adds the places together, which is
+why the tax above has six.
 
-Addition and subtraction take the wider of the two scales, so no digit of either
-operand is dropped. Multiplication takes the sum of the two scales when it fits
-within `DECIMAL_MAX_SCALE` (16383): `1.05 * 1.05` is `1.1025` at scale 4. If
-two valid high-scale decimals would exceed `DECIMAL_MAX_SCALE`, `decimal.mul`
-trims trailing fractional zeros when needed and rounds with `half_even` at
-scale 16383; `decimal.mul_checked` fails explicitly when the exact product
-scale cannot fit within `DECIMAL_MAX_SCALE`. Rescale a product when you want it
-back at a lower scale such as 2, and say how it should round.
+### Round
 
-### There is no conversion from Float
-
-This is on purpose. Java's `new BigDecimal(0.1)` gives
-`0.1000000000000000055511151231257827021181583404541015625`, which is the exact
-answer and almost never the wanted one. The alternative, taking the decimal a
-Float was *printed* as and treating it as exact, hides the error instead of
-removing it. Neither belongs behind a function that looks safe.
-
-If you do hold a `Float` and want a `Decimal`, format it and parse the text, so
-the lossy step is the one you wrote:
+Division has to be told what to do with the rest:
 
 ```pith
-approximate := decimal.parse(fmt_float(measurement, 4))!
+import std.decimal as decimal
+
+fn main() -> Int!:
+    bill := decimal.parse("64.92")!
+    share := decimal.div(bill, decimal.from_int(7), 2, decimal.half_even())!
+    print(decimal.to_string(share))
+    half := decimal.div_exact(bill, decimal.from_int(2))!
+    print(decimal.to_string(half))
+    third := decimal.div_exact(decimal.from_int(1), decimal.from_int(3)) catch why:
+        print(why)
+        return 0
+    print(decimal.to_string(third))
+    return 0
 ```
 
-`to_float` goes the other way and is documented as lossy, because printing and
-plotting are real needs.
+```
+9.27
+32.46
+decimal: 1 / 3 does not terminate; use div with an explicit scale and rounding mode
+```
 
-### Division says how it rounds
+`div` takes the number of places and a rounding mode. `div_exact` is for when you expect it
+to come out even, and fails if it doesn't.
 
-Division is the only operation here that can be inexact (`1/3` has no decimal
-form), so `div` takes the scale and the rounding mode at the call site. There is
-no default, because a default is how a fraction of a cent goes missing:
+| Mode | An exact half goes | Everything else goes |
+|---|---|---|
+| `half_even()` | To the even digit | To the nearest |
+| `half_up()` | Away from zero | To the nearest |
+| `half_down()` | Toward zero | To the nearest |
+| `down()` | Toward zero | Toward zero |
+| `up()` | Away from zero | Away from zero |
+| `floor()` | Toward negative infinity | Toward negative infinity |
+| `ceiling()` | Toward positive infinity | Toward positive infinity |
+
+Use `half_even` for money. `half_up`, the one from school, pushes every half the same way.
+Round 0.125, 0.135, 0.145 and 0.155 to cents and add them up: `half_up` gives 0.58, and
+`half_even` gives 0.56, which is the right total.
+
+### Split an amount
+
+Split 10.00 three ways and you get 3.33 each, with a cent missing. `allocate` hands it out:
 
 ```pith
-share := decimal.div(total, decimal.from_int(3), 2, decimal.half_even())!
+import std.decimal as decimal
+
+fn main() -> Int!:
+    shares := decimal.allocate(decimal.parse("10.00")!, [1, 1, 1])!
+    for share in shares:
+        print(decimal.to_string(share))
+    return 0
 ```
 
-The seven modes are `down` (truncate toward zero), `up` (away from zero), `floor`
-(toward negative infinity), `ceiling` (toward positive infinity), `half_up`,
-`half_down`, and `half_even`.
-
-**`half_even` is the one to reach for with money.** It sends an exact midpoint to
-whichever neighbour ends in an even digit, so midpoints go up and down about
-equally often and a long run of transactions does not drift. `half_up`, the
-rounding taught in school, pushes every midpoint away from zero. Rounding
-`0.125`, `0.135`, `0.145` and `0.155` to cents sums to `0.58` under `half_up` and
-to `0.56` under `half_even`; the exact total is `0.56`.
-
-When you expect a division to come out even, say so:
-
-```pith
-half := decimal.div_exact(amount, decimal.from_int(2))!
+```
+3.34
+3.33
+3.33
 ```
 
-`div_exact` computes the quotient exactly and fails when it does not terminate,
-so an assumption that stops holding surfaces as an error instead of as a silent
-rounding. It keeps at least as many places as the dividend had beyond the
-divisor, so `10.00 / 2` is `5.00`, not `5`, and no more than it needs, so
-`1.00 / 8` is `0.125`.
+The numbers are weights, so `[3, 7]` splits it 30/70. The parts always add up to the total.
+Leftover cents go to the largest remainders first, and never to a weight of zero. A
+negative weight is an error.
 
-### Splitting an amount without losing a cent
+### Every function
 
-Dividing `10.00` three ways and rounding each share gives `3.33` three times,
-which is `9.99`. `allocate` hands the leftover minor units out one at a time so
-the parts sum back to exactly the total:
+| Do this | With |
+|---|---|
+| Make one | `zero()`, `from_int(n)`, `from_int_scaled(1999, 2)` for 19.99, `from_bigint(n, scale)`, `parse(text)` |
+| Arithmetic | `add`, `sub`, `mul`, `mul_checked`, `sum(list)`, `div`, `div_exact`, `negate`, `abs`, `allocate` |
+| Compare | `equals`, `compare` (returns -1, 0 or 1), `min_of`, `max_of`, `is_zero`, `sign_of` |
+| Change the places | `rescale(value, places, mode)`, `rescale_exact(value, places)`, `strip_trailing_zeros` |
+| Look inside | `scale_of`, `unscaled_of` |
+| Get it out | `to_string`, `to_int` (drops the fraction, `none` if it doesn't fit), `to_bigint(value, mode)`, `to_float` |
 
-```pith
-shares := decimal.allocate(decimal.parse("10.00")!, [1, 1, 1])!
-# 3.34, 3.33, 3.33
-```
+`decimal.parse` is stricter than `parse_float`. Spaces and thousands separators are errors.
 
-The weights are integer proportions, so `[3, 7]` splits 30/70. Weight sums use
-`BigInt` (avoiding `i64` overflow), and leftover minor units are distributed in
-O(n log n) by largest absolute remainder (ties broken by earliest index) among
-nonzero-weight recipients only.
+There's no way to make one straight from a `Float`, because the `Float` has already lost the
+number you wanted. If a `Float` is all you have, choose the places yourself:
+`decimal.parse(fmt_float(measurement, 4))!`.
 
-## std.bigint
+### Limits
 
-`BigInt` is the arbitrary-precision integer `Decimal` is built on, and it also
-stands alone for whole numbers that outgrow 64 bits.
+A `Decimal` can have up to 16,383 places, the same as Postgres. If a product needs more,
+`mul` rounds it with `half_even`, and `mul_checked` fails.
+
+`parse` refuses an exponent that would expand past a million digits, so a short string from
+a stranger can't use up your memory.
+
+## Whole numbers past 64 bits
 
 ```pith
 import std.bigint as bigint
 
-value := bigint.parse("170141183460469231731687303715884105727")!
-print(bigint.to_string(bigint.mul(value, value)))
+fn main() -> Int!:
+    big := bigint.parse("170141183460469231731687303715884105727")!
+    print(bigint.to_string(bigint.mul(big, big)))
+    parts := bigint.divmod(bigint.from_int(-7), bigint.from_int(2))!
+    print("{bigint.to_string(parts.quotient)} remainder {bigint.to_string(parts.remainder)}")
+    return 0
 ```
 
-`add`, `sub` and `mul` are exact. `divmod` truncates toward zero and gives the
-remainder the sign of the dividend, matching Pith's own `/` and `%` on `Int`,
-and fails on a zero divisor instead of returning a fabricated value.
+```
+28948022309329048855892746252171976962977213799489202546401021394546514198529
+-3 remainder -1
+```
 
-A magnitude of at most 18 decimal digits lives in a machine `Int` inside the
-value, with no list and no loop, so ordinary-sized arithmetic does not pay for
-the general path.
+`divmod` rounds toward zero, like `/` and `%` on an `Int`, and fails if you divide by zero.
 
-Two things it deliberately does not do:
+| Do this | With |
+|---|---|
+| Make one | `zero()`, `one()`, `from_int(n)`, `parse(text)` |
+| Arithmetic | `add`, `sub`, `mul`, `divmod`, `divmod_int`, `pow`, `negate`, `abs` |
+| Powers of ten | `ten_pow(n)`, `mul_pow10`, `divmod_pow10` |
+| Compare | `equals`, `compare`, `is_zero`, `is_even`, `sign_of` |
+| Digits | `digit_count`, `trailing_zeros` |
+| Get it out | `to_string`, `to_int` (`none` if it doesn't fit), `to_float` |
 
-- **No bitwise or shift operations.** The limb base is 10^9 instead of a power
-  of two, which makes decimal conversion and scaling by a power of ten linear
-  (the workload this type exists for) at the cost of making bit twiddling
-  expensive. `std.bits` operates on `Int` and is the right tool for that.
-- **Not for cryptography.** Nothing here is constant-time and there is no
-  modular exponentiation. Key material and signatures belong in `std.crypto`,
-  which is backed by a reviewed implementation.
+Numbers of up to 18 digits skip the slow path, so you don't pay much for using a `BigInt`
+just in case. `pow` and `ten_pow` refuse a result past 1.8 million digits.
 
-## Numbers out of a database
+There are no bitwise operations. `std.bits` has those, for an `Int`.
 
-A `NUMERIC` (Postgres) or `DECIMAL` (MySQL) column decodes to
-`std.sql.Value.Numeric`, carrying a `Decimal`. Read it with `row.decimal(name)`:
+**Important:** don't build cryptography on `BigInt`. Its timing depends on the numbers, which
+can leak a key. Use `std.crypto`.
+
+## Numbers from a database
+
+A Postgres `NUMERIC` or MySQL `DECIMAL` column arrives as a `Decimal`:
 
 ```pith
 import std.db.postgres as db
@@ -290,33 +339,17 @@ for row in handle.query("select amount from ledger", [])!:
 print(decimal.to_string(balance))
 ```
 
-`float4` and `float8` still decode to `Value.Real`, because those really are
-floats. Reading a numeric column with `row.float(name)` still works and still
-rounds. That coercion is not a good idea. It exists only so code written
-before `Numeric` existed keeps compiling.
+To write one back, bind its text: `[decimal.to_string(amount)]`.
 
-Bind a decimal back by its text, which is exact:
+`row.float("amount")` works on these columns too, and rounds. Don't use it for money.
 
-```pith
-handle.exec("insert into ledger (amount) values ($1)", [decimal.to_string(amount)])!
-```
+A numeric column can also hold `NaN` or infinity in Postgres. Those arrive as text, and never
+as a zero. `float4` and `float8` columns arrive as a `Float`.
 
-A value the driver cannot parse as a number (Postgres sends `NaN`, `Infinity`
-and `-Infinity` for a numeric) decodes to `Value.Text` holding the original
-string. It is never turned into a zero. A `float4` or `float8` column holds
-those three as values, so there they decode to `Value.Real` with the NaN or
-the infinity itself.
+## Related reading
 
-See [docs/db.md](db.md) for the rest of the database surface.
-
-## Limits
-
-`Decimal` caps its scale at `DECIMAL_MAX_SCALE` (16383), which is Postgres's
-own ceiling on a numeric's display scale (`decimal.mul` trims trailing
-fractional zeros when needed and rounds with `half_even` at 16383 if a product
-exceeds it, while `decimal.mul_checked` fails explicitly). `parse` refuses an
-exponent that would expand past a million digits instead of letting untrusted
-input turn into an allocation.
-`bigint.ten_pow` and `bigint.pow` refuse a result past 1.8 million digits for
-the same reason. These types are meant for money and measurements; computing a
-constant to a million places is outside what they are for.
+- [Values and functions](book/values.md): numbers and strings from the start.
+- [Databases](db.md): reading rows, and transactions.
+- `examples/money.pith`: the same bill, in `Float` and in `Decimal`.
+- `examples/overflow_wrapping.pith`: a hash, a random number generator, and checking a sum
+  before it overflows.

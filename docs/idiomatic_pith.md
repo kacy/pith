@@ -1,177 +1,193 @@
 # Idiomatic Pith
 
-This is the current style for everyday Pith code. It favors direct data flow,
-small helpers, and examples that read like application code instead of compiler
-tests. For naming, layout and comments, see [STYLE.md](STYLE.md).
+You've read [the book](book/README.md) and your code works. This page is about writing it the
+way other Pith programmers would expect to find it: which of two things to reach for, and
+where people trip.
 
-## Printing and strings
+For names, layout and comments, see the [style guide](STYLE.md).
 
-Prefer interpolation for one-off values:
+## Strings
 
-```pith
-print("count: {items.len()}")
-print("best: {record.name} ({record.score})")
-```
-
-An optional interpolates as its payload's text, or as `none` when it is empty,
-so a value that may be missing needs no unwrapping to be shown:
+Put values straight into the string. An optional prints as its value, or as `none`:
 
 ```pith
-mut found: Int? := lookup(key)
-print("found: {found}")    # "found: 4" or "found: none"
+struct Record:
+    name: String
+    score: Int?
+
+fn main():
+    for r in [Record("ada", 9), Record("lin", none)]:
+        print("{r.name}: {r.score}")
 ```
 
-Use `std.fmt` when formatting is reused or when a value is a common collection
-shape:
+```
+ada: 9
+lin: none
+```
+
+Lists of numbers and strings print too. A list of structs prints memory addresses, so `map` it
+to something readable first.
+
+When you build text in a loop, use a buffer. Adding to a string copies everything so far, every
+time around:
 
 ```pith
-import std.fmt as fmt
+import std.io as io
 
-print("scores: {fmt.ints(scores)}")
-print("names: {fmt.join_strings(names, ", ")}")
+fn main() -> Int!:
+    out := io.string_buffer()
+    for word in ["one", "two"]:
+        out.write_line(word)!
+    print(out.string().trim())
+    return 0
 ```
 
-Use `std.io.string_buffer()` for builders and parsers that append in a loop.
-Do not build long strings by repeatedly adding `value.to_string()` unless that
-is the clearest expression.
+```
+one
+two
+```
 
-## Collections
+`std.fmt` has helpers for lists and tables of numbers, such as `fmt.join_ints(scores, ", ")`,
+`fmt.float_fixed(x, 2)` and `fmt.hex(n)`.
 
-Use `for item in items`, `for item, index in items`, or `for key, value in map`
-before reaching for a manual `while index < items.len()` loop or `for key in map: value := map[key]`.
-When you need an integer index, use range-for instead of building a list of integers:
+## Loops
+
+Let the loop hand you what you need:
+
+| Instead of | Write |
+|---|---|
+| A counter and `while i < items.len()` | `for item in items:` |
+| A counter next to the loop | `for item, i in items:` |
+| `for key in map:` and then `map[key]` | `for key, value in map:` |
+| A list of numbers to count over | `for i in 0..n:`, or `0..=n` to include `n` |
+
+Ranges don't build a list.
+
+## Transform a list
+
+`map`, `filter` and `reduce` chain, and read from top to bottom. For more than one line of
+work, put the body underneath:
 
 ```pith
-for i in 0..items.len():
-    print("{i}: {items[i]}")
+struct Record:
+    team: String
+    score: Int
 
-for i in 0..=10:    # inclusive upper bound
-    total = total + i
+fn main():
+    records := [Record("red", 3), Record("blue", 5), Record("red", 4)]
+    high := records.filter(fn(r: Record) => r.score > 3).map(fn(r: Record) => r.team)
+    print(high.join(", "))
+
+    totals := records.reduce({}, fn(sums: Map[String, Int], r: Record) -> Map[String, Int]:
+        sums[r.team] = sums.get(r.team).unwrap_or(0) + r.score
+        return sums
+    )
+    print("red has {totals["red"]}")
 ```
 
-Both forms compile to a counted loop with no allocation. They're the
-default for "do this N times" or "index into a parallel list".
-
-For everyday list transforms, prefer the method form on the list, which
-reads top to bottom and chains:
-
-```pith
-names := records.map(fn(r: Record) => r.name)
-seniors := records.filter(fn(r: Record) => r.years >= 5)
-total := records.reduce(0, fn(acc: Int, r: Record) => acc + r.score)
+```
+blue, red
+red has 7
 ```
 
-When the callback needs more than one expression, write it as a block lambda
-in place. The body goes on the lines below the header, and the call continues
-on the first line indented less than the body:
+To group things, `get_or_insert` saves you a lookup:
 
-```pith
-by_team := records.reduce({}, fn(acc: Map[String, Int], r: Record) -> Map[String, Int]:
-    mut out := acc
-    out[r.team] = out.get(r.team).unwrap_or(0) + r.score
-    return out
-)
+```pith no-check
+by_team.get_or_insert(r.team, []).push(r)
 ```
 
-An empty `{}` or `[]` accumulator takes its type from the callback's first
-parameter.
+`std.collections` has the ones that aren't methods: `find`, `any`, `all`, `count_where`,
+`group_by`, `index_by`, `flat_map`, `partition`, `min_by` and `max_by`.
 
-The free-function forms in `std.collections` (`map_list`, `filter_list`,
-`fold_list`, `max_by`, …) are still there when you already hold a
-function and want to pipe it, or when you need a helper the method
-surface doesn't cover yet:
+If the list is long and you only want the first few, use the lazy helpers in
+[`std.iter`](iterators.md).
 
-```pith
-import std.collections as collections
+### List, map and set methods
 
-best := collections.max_by(records, fn(record: Record) => record.score)!
+| On | Methods |
+|---|---|
+| Lists | `push`, `pop`, `insert`, `remove(i)`, `extend`, `slice`, `contains`, `index_of`, `first`, `last`, `get`, `join`, `sort`, `reverse`, `copy`, `clear` |
+| Maps | `get`, `contains_key`, `get_or_insert`, `pop`, `remove`, `keys`, `values`, `copy`, `clear` |
+| Sets | `add`, `contains`, `remove`, `copy`, `clear` |
+
+All of them have `len` and `is_empty`.
+
+**Important:** `sort` returns a sorted copy, but `reverse` changes the list you call it on.
+
+## Empty lists and maps
+
+An empty `[]` or `{}` gets its type from an annotation, from the parameter you pass it to, or
+from the first thing you put in:
+
+```pith no-check
+mut names: List[String] := []
+mut tasks := []
+tasks.push(spawn worker())
 ```
 
-A closure captures each outer variable it uses by value, when the closure is
-created. Assigning a captured variable inside the closure is rejected with
-E269, since the write would only change the closure's copy. To carry state
-out of a closure, return it, or keep it in a struct field or a collection:
-the closure copies the handle, so `counts.push(x)` or `acc.total += x` inside
-it updates the value the caller sees.
+Write the annotation when the first `push` is far enough away that a reader would have to go
+looking.
 
-```pith
-mut n := 0
-bump := fn() => n + 1      # reads n as it was when bump was created
-n = bump()                 # assign outside the closure
-```
+Set elements and map keys are `Int`, `String` or `Bytes`. Nothing else works (E254). `Bytes`
+are compared by content, so the same bytes from two places find the same entry.
 
-When a pipeline runs over a large collection or you only need the first
-few elements, switch to the lazy adapters in `std.iter`. The chain
-fuses and the source is walked once. See `docs/iterators.md` for the
-protocol and worked examples.
+## Share or copy
 
-An empty literal takes its element type from an annotation when you give one
-(`mut names: List[String] := []`), from the parameter it is written into
-(`f([])` where `f` takes a `List[String]`), and otherwise from the first value
-stored into it: `mut tasks := []` followed by `tasks.push(spawn worker())`
-types `tasks` as a list of tasks. Annotate when the first store sits far from
-the declaration and a reader would have to hunt for it.
+Assigning a list, map, set or struct gives it a second name. A change through one shows up
+through the other.
 
-Collections are shared handles. If a function needs to mutate its own top-level
-container, call `.copy()` (or `copy_list`, `copy_map`, `copy_set` from
-`std.collections`). Lists also support `.pop() -> T?` and `.extend(other)`,
-maps support `.pop(k) -> V?` and `.get_or_insert(k, default) -> V` (handy for
-grouping: `groups.get_or_insert(k, []).push(item)`), and strings support
-`.strip_prefix(p) -> String?`, `.strip_suffix(s) -> String?`, and
-`.split_once(sep) -> (String, String)?`.
+If your function wants to change its argument for its own use, call `.copy()` first, so the
+caller isn't surprised. A copy is one level deep. A copied list of structs holds the same
+structs.
 
-A set element or a map key is an `Int`, a `String`, or `Bytes`; the checker
-rejects anything else (E254). A `Set[Bytes]` or `Map[Bytes, V]` compares its
-keys by content, so a key read off a socket and the same bytes built from a
-string find one entry, and the container keeps its own copy of each key
-rather than a count on your bytes value:
-
-```pith
-mut seen: Set[Bytes] := {}
-seen.add(bytes.from_string_utf8("abc"))
-print("{seen.contains(frame.slice(0, 3))}")   # true when the frame starts with abc
-
-mut names: Map[Bytes, String] := {}
-names[digest] = "release-1"
-for key in names:                             # fresh bytes values, in no fixed order
-    print("{key.len()}")
-```
-
-`==` and `!=` are not defined on lists, maps and sets: on a collection they
-would compare the handles, so two lists with the same elements would compare
-unequal. The checker refuses them (E217). Compare contents with
-`lists_equal(a, b)` or `sets_equal(a, b)` from `std.collections`, or with
-`assert_eq(a, b)` in a test. A comparison with `none` (`maybe_items == none`)
-is still allowed.
+Because of that, `==` doesn't work on lists, maps and sets (E217). Compare what's in them:
 
 ```pith
 from std.collections import lists_equal
 
-if lists_equal(parts, ["a", "b"]):
-    print("match")
+fn main():
+    parts := "a,b".split(",")
+    print("{lists_equal(parts, ["a", "b"])}")
 ```
 
-Struct fields can be updated in place. Structs are heap-allocated reference
-values, so a write through one handle is visible through every other handle
-to the same instance. That is useful for stateful iterators and small caches,
-and a foot-gun when you wanted a copy:
+```
+true
+```
+
+There's `sets_equal` too, and in a test, `assert_eq` compares contents. Comparing two structs
+with `==` compiles, and asks whether they're the same one.
+
+## Closures
+
+A closure keeps the values it uses from around it, as they were when you made it:
 
 ```pith
-struct Counter:
-    cur: Int
-    hi: Int
+fn main():
+    mut n := 1
+    add := fn(x: Int) => x + n
+    n = 100
+    print("{add(1)}")
 
-impl Counter:
-    fn next() -> Int?:
-        if self.cur >= self.hi:
-            return none
-        v := self.cur
-        self.cur = self.cur + 1
-        return v
+    seen: List[Int] := []
+    note := fn(x: Int) -> Void:
+        seen.push(x)
+    note(5)
+    print("{seen.len()}")
 ```
 
-Build a struct positionally, or name the fields when that reads better. Named
-fields can come in any order, and any field with a default may be left out.
+```
+2
+1
+```
+
+You can't assign to an outside variable from inside a closure (E269), because only the copy
+would change. Return the new value, or keep it in a list, a map or a struct field, as `seen`
+does.
+
+## Build structs
+
+Name the fields when two have the same type, or when one is a `Bool`. Give a field a default
+when most callers won't care:
 
 ```pith
 struct Config:
@@ -179,247 +195,184 @@ struct Config:
     port: Int = 8080
     tls: Bool = false
 
-dev := Config(host: "localhost")
-prod := Config(host: "example.com", port: 443, tls: true)
+fn main():
+    dev := Config(host: "localhost")
+    prod := Config(host: "example.com", port: 443, tls: true)
+    print("{dev.host}:{dev.port}, {prod.host}:{prod.port}")
 ```
 
-Named fields work on generic structs too, whether the type argument is
-written out (`Box[Int](value: 5)`) or inferred (`Box(value: 5, label: "hi")`).
+```
+localhost:8080, example.com:443
+```
 
-## Sorting
+`Point(3, 4)` is fine without names.
 
-`std.collections` holds the generic sorts. `sorted_by` (and its alias
-`sort_by`) takes a comparator, `sort_by_key` takes an integer key, and
-`std.algo.sort_by_key` takes a string key. All of them return a fresh list and
-leave the input alone, so an alias to the argument still reads the original
-order.
+## Sort
 
 ```pith
 import std.algo as algo
 import std.collections as collections
 
-by_score := collections.sort_by_key(players, fn(p: Player) => p.score)
-by_name := algo.sort_by_key(players, fn(p: Player) => p.name)
-by_age := collections.sorted_by(players, fn(l: Player, r: Player) => l.age < r.age)
+struct Player:
+    name: String
+    age: Int
+    score: Int
+
+fn main():
+    players := [Player("lin", 31, 7), Player("ada", 36, 9), Player("bo", 24, 7)]
+    by_score := collections.sort_by_key(players, fn(p: Player) => p.score)
+    by_name := algo.sort_by_key(players, fn(p: Player) => p.name)
+    by_age := collections.sorted_by(players, fn(a: Player, b: Player) => a.age < b.age)
+    for list in [by_score, by_name, by_age]:
+        print(list.map(fn(p: Player) => p.name).join(", "))
 ```
 
-All of them are stable sorts, so elements that compare equal keep their input
-order. `collections.sorted_by` and `sort_by` use natural merge sort;
-`collections.sort_by_key` (`Int` keys) and `algo.sort` use stable LSD radix
-sort (with an O(n) sorted/reverse run check and insertion/merge for small
-inputs), and `algo.sort_by_key` (`String` keys) and `algo.sort_strings` use
-LCP-aware 8-byte-word LSD radix sort with tie-group refinement. Sort on a
-secondary key first and a primary key second and you get a compound order.
-`algo.sort_by_key_desc` is the one exception: it sorts ascending and then
-reverses, so equal keys come back in reverse input order rather than input
-order.
+```
+lin, bo, ada
+ada, bo, lin
+bo, lin, ada
+```
 
-The key-taking sorts call the key function exactly once per element, in input
-order, before any comparison happens, and sort against the cached keys. This
-matters in two ways. An expensive key, one that formats a string or hashes a
-field, is paid for n times instead of n log n, and a key function with a side
-effect runs exactly n times.
+| You have | Use |
+|---|---|
+| Numbers or strings | `xs.sort()` |
+| An `Int` to sort by | `collections.sort_by_key` |
+| A `String` to sort by | `algo.sort_by_key`, or `algo.sort_by_key_desc` for Z to A |
+| Your own idea of order | `collections.sorted_by`, also called `sort_by` |
+| Two lists to put in the same order | `sorted_int_positions`, `sorted_string_positions` or `sorted_positions`, then `gather_positions` |
 
-The comparator in `sorted_by` carries no such promise. It runs O(n log n) times
-and the exact count is not part of the contract. It must be a strict order,
-meaning `less(x, x)` is false and `less(a, b)` and `less(b, a)` are never both
-true. Anything else gives an undefined result.
+They all return a new list, and items that tie keep their order. The exception is
+`sort_by_key_desc`, which leaves ties in reverse. To sort by two things, sort by the less
+important one first.
 
-When you want the permutation rather than the sorted list, `sorted_positions`
-(and `sorted_int_positions` / `sorted_string_positions` for key-based sorts)
-returns the input positions in sorted order and `gather_positions` copies
-elements out in a given order. The other sorts are built on those position
-helpers. Use them directly to reorder two parallel lists by the same key, or
-when what you want is where an element moved rather than the element itself.
+A key function runs once for each item. A comparison runs many times, so keep it cheap. It must
+return `false` for two equal items.
 
-## Errors and tests
+**Important:** don't call `sort()` on a list of structs. It compiles, and the order it gives you
+means nothing.
 
-Use bare `T!` for simple string errors. Use `T!SomeError` when callers need to
-inspect the error payload.
+## Something missing, or something wrong
 
-Prefer `catch`, `unwrap_or`, and `or_else` when they make recovery clearer than
-manual `is_err` branching.
+A function that might not have an answer returns `T?`. A function that might not work returns
+`T!`.
 
-## Cleanup with `defer` and `errdefer`
+- **`T?`** when nothing there is normal: a search with no hits, an optional setting, a closed
+  channel. The caller uses `if let`, `match` or `unwrap_or`.
+- **`T!`** when somebody will want to know why: files, networks, bad input. The caller uses `!`
+  or `catch`.
 
-Pair a cleanup with the thing it cleans up, right where you acquire it. `defer`
-schedules a statement to run on every exit from the block: falling off the end,
-a `return`, a `fail`, or a `!` that propagates. You write the close once, next to
-the open, and the error path can't skip it:
+If you can't decide, picture the call. If you'd mostly write `!`, it's a `T!`. Avoid `T?!` unless
+"nothing there" and "it broke" really are two different answers.
+
+A plain `T!` carries a message. Use `T!YourError` when callers need to tell failures apart:
 
 ```pith
-fn write_report(path: String) -> Int!:
-    f := open(path)!
-    defer f.close()
+enum LoadError:
+    Missing(String)
+    BadLine(Int)
 
-    f.write("line one")!    # if this fails, f still closes on the way out
-    f.write("line two")!
-    return 2
+fn load(n: Int) -> Int!LoadError:
+    if n == 0:
+        fail LoadError.Missing("sites.txt")
+    if n == 1:
+        fail LoadError.BadLine(4)
+    return n
+
+fn main():
+    for n in 0..3:
+        got := load(n) catch why:
+            match why:
+                LoadError.Missing(path) => print("no {path}")
+                LoadError.BadLine(line) => print("line {line} is broken")
+            continue
+        print("loaded {got}")
 ```
 
-Reach for it wherever you'd otherwise close a file, unlock a mutex, or release
-any resource by hand. Defers within a block run last-in-first-out, and a defer
-inside a loop belongs to that iteration.
+```
+no sites.txt
+line 4 is broken
+loaded 2
+```
 
-`errdefer` is the error-only sibling: it runs when the block exits through a
-`fail` or a `!`, and stays quiet on a normal return. Use it to undo a
-half-finished change. A transaction rollback is the motivating case:
+A `catch` with a block has to leave: `return`, `fail`, `continue` or `break`. With a plain value,
+as in `load(n) catch 0`, it fills in the gap.
+
+## Get something from a list or map
+
+There are two ways to ask, and they mean different things:
+
+| You write | It means | If it isn't there |
+|---|---|---|
+| `xs[i]`, `m[key]`, `s[i]` | "I know it's there" | The program stops, with a message and a line number |
+| `xs.get(i)`, `m.get(key)`, `s.get(i)`, `xs.first()`, `xs.last()` | "Is it there?" | You get `none` |
+
+Setting `xs[i] = v` past the end stops the program too. Setting `m[key] = v` adds the key.
+
+Inside a function that returns a plain `T!`, a miss with `xs[i]` or `m[key]` becomes an error the
+caller can catch:
 
 ```pith
-fn transfer(db: Db, src: Int, dst: Int, cents: Int) -> Int!:
-    tx := db.begin()!
-    errdefer tx.rollback()   # only if we leave through an error
+fn setting(config: Map[String, Int], key: String) -> Int!:
+    return config[key]
 
-    tx.debit(src, cents)!
-    tx.credit(dst, cents)!
-    tx.commit()!
-    return cents
+fn main():
+    config := {"workers": 4}
+    print("{setting(config, "workers") catch 1}")
+    print("{setting(config, "port") catch 8080}")
 ```
 
-If `debit` or `credit` fails, the `!` propagates and the rollback runs. If the
-`commit` succeeds, the `errdefer` does not fire. A plain `defer` would roll back
-the commit you just made. See [defer.md](defer.md) for the full rules, including
-what you can and can't defer.
+```
+4
+8080
+```
 
-## Absence: `T?` vs `T!`
+The message is a general one (`index out of bounds`), so check with `get` and write your own
+`fail` if somebody's going to read it.
 
-Pith has two distinct shapes for "no value here". Pick by intent:
+**Note:** with an error type of your own, such as `T!LoadError`, a miss still stops the program.
+Pith can't invent a `LoadError` for you. Use `get`.
 
-- **`T?` (Optional)**: for *predictable* absence the caller routinely
-  handles. Lookup misses, end-of-stream, optional config fields, channel
-  closure. Construct with `none`; consume with `if let`, `match`,
-  `unwrap_or`, or `?` inside a `T!` function. Examples: `Map.get`, `Channel.recv`,
-  `std.strings.get`.
-- **`T!` (Result)**: for *unexpected* failure the caller usually wants to
-  propagate. I/O, parsing, network, anything with an external cause.
-  Construct with `fail`; consume with `!`, `catch`, `unwrap_or`, `or_else`.
-  Examples: `fs.read`, `parse_port`, `tls.dial`.
+For a default, write `m.get(key).unwrap_or(0)`. It reads the same on lists, maps and strings.
 
-Rule of thumb: if the caller would write `if x == none: ...` more often than
-`!`, use `T?`. If they'd write `v := x!` more often than `match`, use `T!`.
-Don't double-wrap (`T?!` or `T!?`) unless absence and failure are distinct
-outcomes; usually one or the other tells the whole story.
+`env.get(name)` from `std.env` works this way too. A variable that's set but empty gives you `""`,
+and `none` means it isn't set.
 
-## Safe access on containers
+Two `index_of` methods differ here. On a list you get an `Int?`, and on a string you get `-1` for
+"not there".
 
-`map[k]`, `list[i]`, `s[i]`, and `bytes[i]` are the "I know it's there"
-form. If the key or index isn't there, the runtime prints a structured
-`pith runtime error: ...` with a native `file:line` stack trace (unless
-`PITH_BACKTRACE=0`) and exits. A store `list[i] = v` with `i` outside
-the list and `.value()` on a `none` stop the same way; `map[k] = v` inserts a
-missing key. That's the right behavior for tables you just populated, loops
-that already bounded `i`, and struct fields you invariantly initialized. There
-a miss is a real bug and should crash loudly instead of flowing through as a
-zero.
+## Clean up
 
-Inside a `T!` function, `map[k]`, `list[i]`, `list[i] = v` and `.value()`
-instead propagate the miss as an error, which the caller can `catch` or
-`unwrap_or`. So the same syntax means "assert" outside a Result context and
-"propagate" inside, with no special operator. (The propagated error carries a
-generic message, `index out of bounds` or `value() on none`; supply your own
-with an explicit `fail` when the caller needs one.)
+Put the `defer` on the line after you open something. Use `errdefer` for undoing work that didn't
+finish, such as rolling back a transaction. [defer](defer.md) has the rules.
 
-This applies only when the error type is a String: `T!` or `T!String`. A
-`T!E` function with a struct or enum `E` has no `E` to build from a miss, so
-there the miss stops the program as it does outside a fallible function. Use
-`.get(i)` or `.get(k)` and `fail` with your own `E` when the caller should
-handle it. Inside an isolated HTTP or gRPC handler, the stop fails that one
-request (see [failure isolation](failure_isolation.md)).
+If the cleanup belongs to a type of yours, give it a
+[`Drop`](ownership.md#run-cleanup-when-a-value-dies), and nobody has to remember.
+
+## Interfaces and generics
+
+If every item has the same type, use a bound: `fn total[T: Shape](items: List[T])`. If they're
+mixed, use the interface as the type: `fn total(items: List[Shape])`.
+[Interface values](interface_values.md) compares the two.
+
+## Tests
+
+Put a `test` next to the code it checks, in the same file. `assert_eq` shows you both sides when
+it fails:
 
 ```pith
-fn config_value(cfg: Map[String, Int], key: String) -> Int!:
-    return cfg[key]                              # propagates on miss
+fn slug(title: String) -> String:
+    return title.to_lower().replace(" ", "-")
 
-fn main() -> Int!:
-    port := config_value(cfg, "PORT") catch 8080 # recover here
-    ...
+test "a slug has no spaces":
+    assert_eq(slug("Two Names"), "two-names")
 ```
 
-When the recovery is control flow instead of a value (answer a 401, skip
-this item, stop the loop), `catch` takes a block. The block runs only on the
-error path and has to leave (`return`, `fail`, `continue` or `break`), since
-it produces no value for the binding:
+A project made by `pith new` runs them with `make test`, and has `make check`, `make lint` and
+`make fmt` as well.
 
-```pith
-fn handle(req: web.Request) -> http.HttpResponse:
-    session := jwt.verify_hs256(token, secret, expected) catch:
-        return http.unauthorized_response()
-    ...
+## Related reading
 
-for line in lines:
-    parsed := parse_row(line) catch:
-        continue                       # skip the malformed row
-```
-
-Name the error after `catch` when the block needs it. The name holds the
-result's error and is visible only inside the block:
-
-```pith
-for line in lines:
-    parsed := parse_row(line) catch err:
-        print("skipping row: {err}")
-        continue
-```
-
-When you want to _observe_ the miss without crashing or propagating, for
-example to distinguish "not present" from "present with value 0", use the
-`.get()` methods, which return `T?`:
-
-```pith
-count := stats.get("hits").unwrap_or(0)          # None -> 0, Some(0) -> 0
-hit := stats.get("hits")                         # distinguishes the two:
-if hit != none:                                  #   Some means it was recorded,
-    record(hit?)                                 #   none means missing
-first := xs.first()                              # List[T] -> T?
-last := xs.last()                                # ditto
-peek := xs.get(i)                                # index-checked
-letter := s.get(i)                               # String -> String?
-```
-
-Prefer `.get(k).unwrap_or(d)` over `Map.get_default(k, d)`. Both work,
-but the composed form reads left-to-right and is spelled the same on lists,
-maps and strings.
-
-`env.get(key)` returns `String?`: `Some(value)` when set (including
-empty string), `none` when unset.
-
-The same rule applies to iterators (`std.iter.next() -> T?`) and channel
-receives (`Channel[T].recv() -> T?`): the safe-access surface uses `T?`,
-the assertion surface uses direct dereference.
-
-Write colocated `test` declarations for stdlib behavior. Inside a `test` block
-use the built-in `assert` and `assert_eq` (which compares by value and reports
-decoded failures); keep golden stdout examples for end-to-end behavior. See
-[testing.md](testing.md) for the full picture.
-
-## Interfaces: bound or value
-
-An interface works two ways. As a bound, `fn total[T: Shape](items: List[T])`
-is specialized for each `T`, and every item in one call has the same type. As
-a type, `fn total(items: List[Shape])` takes items of any mix of implementing
-types, and each method call is dispatched at run time.
-
-```pith
-shapes: List[Shape] := [Circle(r: 1.0), Square(side: 2.0)]
-for s in shapes:
-    print(s.name())
-```
-
-Use the bound when the items share a type or the call is hot; use the
-interface type when the values really are mixed (handlers, plugins, a scene of
-shapes). A conversion boxes the value, so it costs an allocation, and a call
-through it cannot be inlined. See [interface values](interface_values.md).
-
-## Packages
-
-`pith new <name>` should produce a project that can immediately run:
-
-```sh
-make check
-make test
-make lint
-make fmt
-```
-
-Keep public functions documented, keep examples small, and prefer one module per
-file with directories as namespaces.
+- [Style guide](STYLE.md): naming, comments and layout.
+- [Memory and ownership](ownership.md): what sharing a value means for its lifetime.
+- [Concurrency](concurrency.md): what you can share between tasks.
+- [Testing](testing.md): everything `test` can do.

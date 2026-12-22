@@ -1,0 +1,34 @@
+# lookout watches a few sites and serves a status page.
+import board
+import std.html as html
+import std.net.http as http
+import std.shutdown as shutdown
+import std.time as time
+import std.web as web
+from checks import check_all
+from sites import load_sites
+
+# check every site, write the results on the board, wait, repeat.
+fn watch(path: String, every_ms: Int):
+    while true:
+        sites := load_sites(path) catch problem:
+            print("cannot read {path}: {problem}")
+            time.delay(every_ms)
+            continue
+        for report in check_all(sites):
+            board.record(report)
+        time.delay(every_ms)
+
+fn status_page(req: web.Request) -> http.HttpResponse:
+    mut rows := ""
+    for line in board.lines():
+        rows = rows + "<li>" + html.escape(line) + "</li>\n"
+    return http.html(200, "<h1>lookout</h1>\n<ul>\n" + rows + "</ul>\n")
+
+fn main() -> Int!:
+    shutdown.on_signals()!
+    watcher := spawn watch("sites.txt", 10000)
+    watcher.detach()
+    app := web.new().get("/", status_page)
+    print("lookout is on http://127.0.0.1:8080")
+    return app.listen("127.0.0.1", 8080)!

@@ -1,0 +1,44 @@
+# the sites lookout watches, and the file that lists them.
+import std.fs as fs
+
+pub struct Site:
+    pub name: String
+    pub url: String
+    pub slow_after: Int = 500
+
+# read one line of the sites file: a name, a url and an optional limit in
+# milliseconds.
+pub fn parse_site(line: String) -> Site!:
+    fields := line.trim().split(" ")
+    if fields.len() < 2:
+        fail "expected a name and a url, got \"{line}\""
+    if not fields[1].starts_with("http"):
+        fail "{fields[0]}: {fields[1]} is not an http url"
+    if fields.len() == 2:
+        return Site(name: fields[0], url: fields[1])
+    limit := parse_int(fields[2]) catch:
+        fail "{fields[0]}: {fields[2]} is not a number of milliseconds"
+    return Site(name: fields[0], url: fields[1], slow_after: limit)
+
+# read a whole sites file, skipping blank lines and comments.
+pub fn load_sites(path: String) -> List[Site]!:
+    mut sites: List[Site] := []
+    for line in fs.read(path)!.split("\n"):
+        if line.trim() == "" or line.starts_with("#"):
+            continue
+        sites.push(parse_site(line)!)
+    return sites
+
+test "a line needs a name and a url":
+    site := parse_site("blog http://127.0.0.1:8081/ 250")!
+    assert_eq(site.name, "blog")
+    assert_eq(site.slow_after, 250)
+
+test "the limit defaults to 500 ms":
+    site := parse_site("shop http://127.0.0.1:8082/")!
+    assert_eq(site.slow_after, 500)
+
+test "a bad limit names the site":
+    parsed := parse_site("shop http://127.0.0.1:8082/ soon")
+    assert(parsed.is_err)
+    assert_eq(parsed.err, "shop: soon is not a number of milliseconds")

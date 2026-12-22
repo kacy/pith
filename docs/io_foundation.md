@@ -33,8 +33,11 @@ fn main() -> Int!:
 Use `write_atomic` for anything another program might be reading. It sees the old file
 or the whole new one.
 
-**Note:** the errors are short. A missing file gives you `read_file failed`, without the
-path, so add it yourself when you report the error.
+An error names the file and the reason. A missing one gives you:
+
+```
+read_file failed: notes.txt: No such file or directory (os error 2)
+```
 
 ## Read a file line by line
 

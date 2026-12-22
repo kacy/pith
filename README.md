@@ -77,6 +77,9 @@ traps on overflow at every width, and so do integer conversions, `abs`,
 `Float.to_int` and shift counts outside 0 to 63. The `wrapping_*` methods
 opt out ([docs/numbers.md](docs/numbers.md)).
 
+To learn the language from the start, read [the Pith book](docs/book/README.md).
+It is short, and it builds one program from the first line to a running server.
+
 ## What is in it
 
 - The compiler is written in Pith: lexer, parser, type checker, formatter,

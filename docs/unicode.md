@@ -1,26 +1,71 @@
 # Unicode
 
-A Pith `String` is a sequence of UTF-8 bytes. `s.len()` counts bytes, `s[i]`
-reads a byte, and `s.substring(a, b)` cuts between bytes. Go and Rust use the
-same model, and it is the right one for a server language: string indexing
-stays O(1) and no program pays for character bookkeeping it never asked for.
+A `String` is a run of UTF-8 bytes. `len()` counts bytes, `s[i]` reads one, and
+`substring` cuts between them.
 
-The cost of that model is that byte offsets and character offsets agree only
-while the text is ASCII. `std.text` is the layer that closes the gap.
+That's fine for ASCII, where one character is one byte. For names, messages and anything
+else a person typed, use `std.text`. It counts characters.
 
 ```pith
 import std.text as text
 
-text.char_count("Ärger")     # 5, where "Ärger".len() is 6
-text.truncate("Ärger", 1)    # "Ä"
-text.is_valid(raw)           # is this really utf-8?
+fn main():
+    name := "Ärger"
+    print("{name.len()} bytes, {text.char_count(name)} characters")
+    print(text.truncate(name, 1))
 ```
 
-## Substring aborts rather than corrupt a character
+```
+6 bytes, 5 characters
+Ä
+```
 
-A cut inside a character would leave half of it, a lead byte with its
-continuation missing, which no longer round-trips through UTF-8. So
-`substring` aborts instead:
+## Which kind of length do you need?
+
+One family emoji, measured five ways:
+
+```pith
+import std.text as text
+import std.text.graphemes as graphemes
+import std.text.utf16 as utf16
+import std.text.width as width
+
+fn main():
+    family := "👨‍👩‍👧"
+    print("{family.len()} bytes")
+    print("{text.char_count(family)} characters")
+    print("{graphemes.count(family)} grapheme")
+    print("{width.of(family)} columns")
+    print("{utf16.length(family)} UTF-16 units")
+```
+
+```
+18 bytes
+5 characters
+1 grapheme
+2 columns
+8 UTF-16 units
+```
+
+| Unit | Use it for | With |
+|---|---|---|
+| Byte | Protocols, storage limits, ASCII parsing | `s.len()`, `s[i]`, `substring` |
+| Character | Working with the text itself: parsing, validating, encoding | `std.text` |
+| Grapheme | What a person sees: a display name, a "140 left" counter | `std.text.graphemes` |
+| Column | Lining things up in a terminal | `std.text.width` |
+| UTF-16 unit | Talking to JavaScript or a language server | `std.text.utf16` |
+
+A character here is one Unicode code point. What a reader calls one character can be several:
+an `e` with a separate accent is two, and a flag is two. A grapheme counts each of those as
+one.
+
+**Note:** `s.chars()` and `for c in s` go byte by byte, so they break up anything that isn't
+ASCII. Use `text.chars(s)`.
+
+## Cut text safely
+
+`substring` takes byte positions. If one lands inside a character, the program stops rather
+than hand you half of it:
 
 ```
 pith runtime error: substring(0, 1) would split the character 'Ä' at byte 1 (it occupies bytes 0..2)
@@ -30,297 +75,192 @@ pith runtime error: substring(0, 1) would split the character 'Ä' at byte 1 (it
     text.truncate_bytes(s, n)   keep n bytes, ending on a boundary
 ```
 
-This follows the strict accessors already in the runtime
-(`pith_list_get_value_strict`, `pith_bytes_get_strict`, and the strict map
-accessors), which all abort with a diagnostic instead of returning a silently
-wrong value. `substring` keeps its `String` return type, and code that cuts on
-boundaries never reaches the abort.
+Pick the cut that matches your limit:
 
-The check only fires when the cut lands strictly inside a *well-formed*
-multi-byte character. A `String` is a byte string, and code holding binary
-data in one may slice it anywhere; only real text has boundaries to respect.
-If you are slicing arbitrary bytes, use `Bytes`, which is what the rest of the
-standard library does.
+| Call | Keeps |
+|---|---|
+| `text.slice(s, start, end)` | The characters from `start` up to `end` |
+| `text.truncate(s, 20)` | At most 20 characters |
+| `text.truncate_with(s, 20, "...")` | At most 20, counting the `...` it adds if it had to cut |
+| `text.truncate_bytes(s, 255)` | At most 255 bytes, ending on a whole character. Right for a `varchar(255)` or a header limit |
+| `graphemes.truncate(s, 20)` | At most 20 things a reader would count. Never strips an accent or splits an emoji |
 
-## A length check does not make an offset safe
+`graphemes` has a `truncate_with` as well.
 
-The abort is correct and the caller is what needs fixing, so this section
-names the mistake that produces one. `len()` counts bytes and `substring` takes
-byte offsets, so **a length check never proves an offset falls on a character
-boundary**. `s.len() >= 2` says nothing about where character two starts.
-Neither does "this field is thirteen characters by the spec", when the field
-came off a socket and the spec is the peer's to ignore.
+### When a byte position is safe
 
-Three things do prove it:
+**Important:** checking the length first doesn't help. `s.len() >= 2` says nothing about where
+the second character starts, and text from a request can hold anything.
 
-- **An ASCII byte you matched.** An ASCII byte can never appear inside a
-  multi-byte character, so the position of one is always a boundary. This
-  covers most parsing: `index_of("=")`, a scan that stops on `:`, a cursor that
-  only moved across digits it checked. It is why slicing at a delimiter is safe
-  without thinking about it.
-- **An ASCII prefix or suffix you matched.** `starts_with("Bearer ")` proves
-  offset 7 is a boundary; `ends_with("Z")` proves `len - 1` is.
-- **A boundary helper.** `text.floor_boundary` (which safely clamps any
-  `byte_index >= s.len()` to `s.len()`), `text.ceil_boundary`,
-  `text.byte_offset_of` and the `std.text` slicing functions answer the question
-  directly.
+A position is safe to cut at if you got it from:
 
-These do not prove it: a fixed offset on unvalidated input, an arithmetic index
-like `len - 1` behind nothing but a length check, a count of bytes read or
-written, or a position from a scan that steps one byte at a time over arbitrary
-text. When you have one of those and need to cut, either move to the boundary
-beside it or read the byte in place with `s[i]`, which returns one byte and
-never cuts anything.
+- **An ASCII character you found.** `s.index_of("=")` is always between characters.
+- **An ASCII prefix or suffix you matched.** After `s.starts_with("Bearer ")`, position 7 is
+  safe.
+- **A helper.** `text.floor_boundary(s, i)` moves back to the nearest safe position, and
+  `text.ceil_boundary(s, i)` moves forward. `text.byte_offset_of(s, n)` tells you where
+  character `n` starts, and `text.is_boundary(s, i)` checks one.
 
-Comparing is the common case, and comparing does not need a cut at all.
-Testing whether a word sits at a position by slicing it out produced the worst
-of these bugs. Compare the bytes one at a time instead, which is both safe and
-cheaper.
+A fixed position, `len() - 1`, or a count of bytes you've read isn't safe. If you only want to
+look at a byte, `s[i]` always works.
 
-## Picking a unit
+`substring` only stops for real text. If the bytes aren't valid UTF-8, it cuts where you say.
 
-Three units, in increasing order of how much they cost and how closely they
-match what a reader sees:
+## Check text from outside
 
-| Unit | What it is | Use it for |
-| --- | --- | --- |
-| Byte | `s.len()`, `s[i]`, `substring` | Protocol framing, storage limits, ASCII parsing |
-| Character | `text.char_count`, `text.slice` | Anything that must not corrupt text |
-| Grapheme | `graphemes.count`, `graphemes.truncate` | Text a person reads |
-
-A "character" here is a Unicode scalar value, the unit Go's `for range` and
-Rust's `chars()` yield. It is not always one mark on screen: `e` followed by a
-combining acute accent is two scalar values but one thing a reader sees, and
-a family emoji is several. When you are truncating a display name or a chat
-message, graphemes are the right unit.
-
-There is a fourth unit that Pith never uses for its own strings but has to
-speak at protocol boundaries: the UTF-16 code unit, which the Language Server
-Protocol and the JavaScript world count positions in. `std.text.utf16`
-converts between UTF-16 offsets and byte offsets (`length`, `to_byte_offset`,
-`from_byte_offset`); a code point outside the Basic Multilingual Plane counts
-as two units, everything else as one.
-
-## Validation at the edge
-
-Bytes arriving from a socket, a file, or a form field are not text until you
-have checked them.
+Bytes from a socket, a file or a form might not be text at all. Check, or repair:
 
 ```pith
-if not text.is_valid(field):
-    fail "field is not utf-8"
+import std.bytes as bytes
+import std.text as text
+
+fn main() -> Int!:
+    buf := bytes.buffer()
+    buf.write_string_utf8("caf")!
+    buf.write_byte(233)!
+    order := buf.string()
+    print("{text.is_valid(order)}")
+    print("first bad byte at {text.find_invalid(order)}")
+    print(text.sanitize(order))
+    return 0
 ```
 
-Or repair them, when rejecting is too strict:
+```
+false
+first bad byte at 3
+caf�
+```
+
+`find_invalid` returns `-1` if everything's fine. `sanitize` swaps each bad byte for `�`
+(U+FFFD).
+
+These also refuse overlong encodings, surrogates and values past U+10FFFF. Those are ways to
+sneak a character past a check that a later decoder would read differently.
+
+## Compare what people typed
+
+`to_upper` and `to_lower` only change ASCII, so `"Ärger".to_lower()` is still `"Ärger"`. To
+compare names without caring about case, use `eq_fold`:
 
 ```pith
-safe := text.sanitize(field)   # every undecodable byte becomes U+FFFD
+import std.text as text
+
+fn main():
+    print("Ärger".to_lower())
+    print("{text.eq_fold("Ärger", "ärger")}")
+    print("{text.eq_fold("ΣΣ", "σς")}")
+    print("{text.eq_fold("straße", "STRASSE")}")
 ```
 
-`decode_at` rejects overlong encodings, surrogates, and values above U+10FFFF,
-as well as structurally broken sequences. Those shapes are well-formed enough
-to fool a lenient decoder, which is how a string gets past a validation check
-as one thing and is read downstream as another.
+```
+Ärger
+true
+true
+false
+```
 
-`find_invalid` returns the byte offset of the first bad byte, for when the
-error message should say where.
+`text.fold(s)` gives you the folded text, to store or use as a key. It's for comparing, and
+not for showing to anyone.
 
-## Truncation
+As the last line shows, `ß` doesn't match `ss`. Each character folds to exactly one other.
 
-Each of these three functions answers a different question:
+### Don't fold protocol names
+
+**Important:** only use `fold` on text a person typed. For header names, tokens and anything a
+spec defines, use `strings.equals_ignore_case` or `to_lower`.
+
+Two characters outside ASCII fold into it: `ſ` (U+017F) becomes `s`, and the Kelvin sign
+(U+212A) becomes `k`. So `text.eq_fold("cloſe", "close")` is true. If you compared an HTTP
+header that way, you'd accept a value the spec says is different, and that's how requests slip
+past filters.
+
+### The same letter, spelled two ways
+
+`é` can be one character, or an `e` followed by an accent. They look the same on screen and
+they're different bytes, so they don't compare equal:
 
 ```pith
-text.truncate(s, 20)              # at most 20 characters
-text.truncate_bytes(s, 255)       # at most 255 bytes, ending on a boundary
-text.truncate_with(s, 20, "...")  # at most 20 characters, and say it was cut
+import std.text as text
+
+fn main() -> Int!:
+    one := "é"
+    two := "e" + text.encode(0x301)!
+    print("{one == two}")
+    print("{one == text.normalize(two)}")
+    print("{text.eq_fold_normalized("É", two)}")
+    return 0
 ```
 
-`truncate_bytes` is the one to reach for when the limit comes from storage: a
-`varchar(255)`, a header size cap, a log field budget. It never returns a
-partial character, so the result is always valid UTF-8.
-
-## Fold to compare, to_lower to display
-
-`to_lower` and `to_upper` on `String` are ASCII-only. `"Ärger".to_lower()` is
-`"Ärger"`, unchanged. `"ПРИВЕТ".to_lower()` is `"ПРИВЕТ"`, unchanged.
-
-That matters because most `to_lower()` calls in auth, routing and header code
-are really caseless comparisons, written with the only tool that was there:
-
-```pith
-if header.to_lower() == "content-type":   # fine, headers are ascii
-    ...
-if username.to_lower() == stored:         # broken the moment a name is not
-    ...
+```
+false
+true
+true
 ```
 
-The second one is the bug. Use `fold`:
+Normalize text when it arrives, and store the result. Otherwise the same name can end up in
+your database twice. `eq_fold_normalized` ignores case and spelling together, which is what you
+want for a username.
 
-```pith
-text.fold("Ärger")              # "ärger"
-text.eq_fold("Ärger", "ärger")  # true
-```
+`normalize` produces NFC, the form to store and compare. The others (NFD, NFKC and NFKD) aren't
+available.
 
-Folding and lowercasing are different operations, and the difference has
-consequences. Greek final sigma lowercases to itself but folds to a plain
-sigma, so `"ΣΣ"` and `"σς"` are the same word and only folding says so.
-Folding produces a comparison key; lowercasing produces text for a reader.
-Keep `to_lower` for the second job.
+## Line things up in a terminal
 
-This is **simple** folding: every character folds to exactly one character.
-`"ß"` folds to itself, not to `"ss"`, so `fold("straße")` and
-`fold("STRASSE")` are not equal. Full folding would close that gap with a
-mapping that changes length; it is not implemented, and the tests pin the
-current behaviour so it cannot drift by accident.
-
-### But do not fold a protocol token
-
-`fold` is for text a person typed. It is the wrong tool for an identifier a
-specification defines, and using it there is a security regression.
-
-Two non-ASCII code points fold *into* ASCII:
-
-| Code point | Folds to |
-| --- | --- |
-| U+017F LATIN SMALL LETTER LONG S `ſ` | `s` |
-| U+212A KELVIN SIGN `K` | `k` |
-
-So `text.eq_fold("cloſe", "close")` is **true**, and so is
-`text.eq_fold("websocKet", "websocket")` with a Kelvin sign. HTTP, WebSocket
-and TLS all define their keywords as ASCII case-insensitive and nothing wider;
-folding them would accept values the RFC says are different, which is the
-shape a header-smuggling or filter-bypass bug takes.
-
-For those, `strings.equals_ignore_case` and `to_lower` are correct, and this
-is why the standard library's own `Connection: close`, `Upgrade: websocket`,
-`Bearer ` and header-name comparisons were deliberately left alone:
-
-```pith
-strings.equals_ignore_case(header_name, "content-type")   # protocol token
-text.eq_fold(display_name, stored_name)                   # text a user typed
-```
-
-Decide by where the value came from, even when a token and typed text look
-alike. A specification wrote the token; a person wrote the text.
-
-## Normalize so equal-looking text is equal
-
-`"é"` can be one code point or an `"e"` followed by a combining acute accent.
-They render identically, a user cannot tell them apart, and they are different
-bytes, so they hash differently, compare unequal, and land in a database as
-two rows.
-
-```pith
-text.normalize(name)    # NFC, the composed form
-```
-
-Normalize at the edge, where text arrives, and store the result. For an
-identifier a user typed, you usually want both operations:
-
-```pith
-text.eq_fold_normalized(typed, stored)
-```
-
-Only NFC is implemented. NFD, NFKC and NFKD are not. NFC is the form to store
-and compare. The compatibility forms discard information (they flatten a
-fullwidth letter and its ASCII form into the same string), which is the wrong
-default for text you are keeping. During canonical ordering, `canonical_order`
-switches to an O(R) stable counting sort over the 256 combining classes for
-mark runs longer than 16.
-
-## Graphemes, for anything a person reads
-
-A scalar value is still not what a reader counts. `"é"` written as an `e` plus
-a combining accent is two scalar values and one mark on screen. A family emoji
-is five. A flag is two. Truncating by scalar value can strip an accent off its
-letter, take the skin tone off a person, or leave half a flag.
-
-`std.text.graphemes` splits on what a reader would call a character:
-
-```pith
-import std.text.graphemes as graphemes
-
-graphemes.count("👨‍👩‍👧")            # 1, where text.char_count is 5
-graphemes.truncate(name, 20)     # never cuts a cluster in half
-graphemes.split(message)
-```
-
-Use graphemes when the number or the cut is user-visible: a display name, a
-chat message, a character counter next to an input box. Use the scalar
-functions in `std.text` when you are working with the text itself: parsing,
-validating, encoding. Graphemes cost a table lookup per code point and a small
-amount of state, which is worth paying for a truncation and not for a parser.
-
-These are the extended grapheme cluster rules from Unicode Annex 29, the same
-definition Swift's `Character` and a text editor's arrow keys use. The
-implementation is checked against the standard's own test file: all 1187 cases
-of `GraphemeBreakTest.txt` run as a colocated test, from data the generator
-packs into the tables, so regenerating for a new Unicode release re-verifies
-the segmenter as well as replacing its data.
-
-## Display width, for terminal layout
-
-A terminal cell is a fourth unit, alongside bytes, characters and graphemes:
-日 fills two columns, a combining accent fills none, and a family emoji built
-from several code points fills two. `std.text.width` counts columns and lays
-text out against that count:
+`日` takes two columns in a terminal, and an accent takes none. `std.text.width` counts them:
 
 ```pith
 import std.text.width as width
 
-width.of("日本")                        # 4 — two columns per character
-width.pad_right("日", 5)                # "日   "
-width.center("abc", 6)                  # " abc  "
-width.truncate_to_with("日本語です", 7, "…")  # "日本語…"
+fn main():
+    for name in ["tea", "日本茶"]:
+        print("{width.pad_right(name, 8)}|")
+    print(width.truncate_to_with("日本語です", 7, "…"))
 ```
 
-Counting is grapheme-aware: a flag pair measures 2, an accented letter 1, and
-truncation never splits a cluster. A two-column character that half-fits is
-dropped, so the result can come up one column short but never overflows.
-Widths follow East Asian Width with Ambiguous counted narrow (wcwidth's
-default); variation selector 16 forces emoji presentation and two columns.
-The byte-based padders in `std.strings` are unchanged. They are for byte work,
-and terminal layout should use this module instead.
-
-## The tables
-
-The case folding and normalization data is generated from the Unicode
-Character Database, pinned at **15.1.0**, by `tools/unicodegen/generate.py`:
-
 ```
-python3 tools/unicodegen/generate.py
+tea     |
+日本茶  |
+日本語…
 ```
 
-The generated modules are checked in, so building Pith never needs the
-network. To move to a new Unicode release, change `UNICODE_VERSION` in that
-script, rerun it, and commit the diff. The version is recorded in
-`text.unicode_version()` and in the header of every generated file.
+There's also `pad_left`, `center`, `truncate_to` and `of`, which measures. A two-column
+character that only half fits is left out, so you can come up a column short but never over.
 
-The generator checks every table it emits against Python's `unicodedata`
-before writing, and refuses to run if that module's version does not match the
-pin. A generator that only parses the UCD files can confirm that it read them
-consistently, but it cannot confirm that it read them correctly.
+`pad_left` and `pad_right` on a `String`, and `center` in `std.strings`, count bytes. Use them
+for ASCII.
 
-The tables are packed into string constants instead of list literals, and
-binary-searched in place, so they cost nothing at startup.
+Characters that some terminals draw wide and others narrow count as one column.
 
-| Table | Records | Size |
-| --- | --- | --- |
-| Case folding | 205 runs (from 1457 pairs) | 4.0 KB |
-| Combining classes, decompositions, compositions | 388 + 2061 + 941 | 42.0 KB |
-| Grapheme break properties, plus the conformance cases | 733 ranges + 3009 | 25.0 KB |
-| Display width (wide and zero-width runs) | 120 + 356 runs | 4.7 KB |
+## Everything in std.text
 
-That is 76 KB in total, all of it compiled in instead of loaded, and a program
-that does not call into these functions touches none of it.
+| Do this | With |
+|---|---|
+| Count and split | `char_count`, `chars`, `code_points`, `char_offsets` |
+| Read one | `char_at(s, n)`, which returns an optional, and `decode_at(s, byte)` |
+| Build | `from_chars`, `from_code_points`, `encode(code_point)` |
+| Cut | `slice`, `truncate`, `truncate_with`, `truncate_bytes` |
+| Positions | `byte_offset_of`, `is_boundary`, `floor_boundary`, `ceil_boundary` |
+| Check and repair | `is_valid`, `find_invalid`, `sanitize` |
+| Compare | `fold`, `eq_fold`, `normalize`, `is_normalized`, `eq_fold_normalized` |
 
-## What is not here
+`std.text.graphemes` has `count`, `split`, `offsets`, `truncate` and `truncate_with`.
+`std.text.utf16` has `length`, `to_byte_offset` and `from_byte_offset`.
 
-`std.text` carries no locale. Tags, message catalogs and plural rules belong
-in `std.intl` (see [i18n.md](i18n.md)), which builds on this module.
-`std.text` never depends on `std.intl`, so a program that only needs correct
-text does not pull in locale data.
+String literals don't have a `\u` escape. Type the character, or use `text.encode(0x301)!`.
 
-Also not implemented, deliberately: full and special case mapping (`ß` → `SS`,
-Turkish dotted and dotless i), NFD/NFKC/NFKD, word and sentence segmentation,
-and bidirectional text.
+## What's missing
+
+- Anything that depends on a language, such as plurals, dates and number formats. That's
+  [`std.intl`](i18n.md).
+- Case changes that depend on spelling or language, such as `ß` to `SS`, or the Turkish dotless
+  `ı`.
+- Splitting into words or sentences, and right-to-left layout.
+
+Pith uses Unicode 15.1.0. `text.unicode_version()` tells you which one your build has.
+
+## Related reading
+
+- [Text and bytes](text_and_bytes.md): splitting, trimming, and raw data.
+- [Internationalization](i18n.md): languages, plurals and formats.
+- [How Unicode support is built](internals/unicode.md): the tables, and how to move to a new
+  Unicode release.

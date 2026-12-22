@@ -217,7 +217,7 @@ dated performance notes are in
 Bug reports and small pull requests are welcome. Start with
 [docs/contributing.md](docs/contributing.md) for the development loop,
 [docs/architecture.md](docs/architecture.md) for how the compiler fits
-together, and [docs/testing.md](docs/testing.md) for the test suites.
+together, and [docs/internals/testing.md](docs/internals/testing.md) for the test suites.
 `make test` runs the full suite.
 
 ## License

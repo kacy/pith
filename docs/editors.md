@@ -1,16 +1,14 @@
 # Editor setup
 
-`pith lsp` speaks the Language Server Protocol over stdio (see
-[lsp.md](lsp.md) for what it supports). Any editor with a generic LSP
-client can use it. This page gives the exact setup for Neovim and VS Code.
+Pith has a [language server](lsp.md) for errors, types, completion and renaming, and
+syntax highlighting files for Neovim and VS Code. This page sets both up.
+
+You need `pith` on your `PATH`. The highlighting files and the VS Code extension are in
+the [Pith repository](https://github.com/kacy/pith), so clone that too.
 
 ## Neovim
 
-Put this in your `init.lua`. It teaches Neovim the `pith` filetype and
-starts the server. It works on current Neovim (0.11+, via
-`vim.lsp.config`) and on 0.10 (via a `vim.lsp.start` autocommand).
-`vim.lsp.config` does not exist before 0.11, so an unguarded call to it
-errors on older installs:
+Put this in your `init.lua`. It works on Neovim 0.10 and later:
 
 ```lua
 vim.filetype.add({ extension = { pith = "pith" } })
@@ -38,60 +36,63 @@ else
 end
 ```
 
-Open any `.pith` file inside a project (a directory with a `pith.toml`
-or `.git`) and the server works with no further setup: diagnostics,
-hover (`K`), go-to-definition, references, completion, document and
-workspace symbols, rename, code actions, signature help, inlay hints,
-semantic tokens, and formatting (`vim.lsp.buf.format()`).
+Then open a `.pith` file in a directory that has a `pith.toml` or a `.git`, or is inside
+one that does. Press `K` on a name to see its type. To format the file, run
+`:lua vim.lsp.buf.format()`.
 
-If `pith` is not on your PATH, put an absolute path in `pith_cmd` (for example
-`{ "/path/to/repo/target/release/pith", "lsp" }` or
-`{ "/path/to/repo/self-host/pith_main", "lsp" }`). The `pith` wrapper resolves
-`pith_main` relative to its own executable location (or `PITH_SELF_HOST` /
-`PITH_HOME`), so launching the editor from outside the repo works cleanly.
+If `pith` isn't on your `PATH`, put its full path in `pith_cmd`.
+
+### Highlighting
+
+The language server colors your code by itself. To have colors without it, or before it
+starts, add the syntax file from your clone:
+
+```lua
+vim.opt.runtimepath:append("/path/to/pith/tooling/editors/nvim")
+```
+
+That also teaches Neovim the `.pith` extension.
 
 ## VS Code
 
-A minimal extension lives in `tooling/editors/vscode/`. It has no build
-step. Install its one dependency and run it as a development
-extension:
+The extension isn't in the marketplace, so run it from your clone. There's no build step:
 
-```
+```sh
 cd tooling/editors/vscode
 npm install
-code --extensionDevelopmentPath="$PWD" /path/to/your/pith/project
+code --extensionDevelopmentPath="$PWD" /path/to/your/project
 ```
 
-The extension starts `pith lsp` using the `pith` binary on your PATH,
-and the `pith.serverPath` setting overrides that with an absolute path.
-See `tooling/editors/vscode/README.md` for details.
+It highlights your code and starts the language server when you open a `.pith` file.
+
+If `pith` isn't on your `PATH`, set the full path in your settings:
+
+```json
+{
+  "pith.serverPath": "/home/you/pith/target/release/pith"
+}
+```
+
+## Other editors
+
+Any editor with a Language Server Protocol client can use Pith. Set the command to
+`pith lsp`, the transport to stdio, and the project root to the directory with
+`pith.toml`.
+
+For highlighting, the TextMate grammar is `tooling/highlighting/pith.tmLanguage.json`.
 
 ## Troubleshooting
 
-- The server logs to stderr. Neovim collects that in the LSP log
-  (`:LspLog`), and VS Code shows it in the Output panel under
-  "Pith Language Server".
-- In Neovim, `:LspInfo` (`:checkhealth vim.lsp` on 0.11+) shows whether
-  the client attached and which command it ran.
-- If nothing attaches, check that the `pith` binary is on the PATH of
-  the editor process. GUI editors often launch with a shorter PATH
-  than your shell.
+**Nothing happens.** The editor probably can't find `pith`. Editors you start from a menu
+often have a shorter `PATH` than your terminal, so use the full path.
 
-## Syntax highlighting in Neovim
+**You want to know if it's running.** In Neovim, run `:checkhealth vim.lsp`, or
+`:LspInfo` on 0.10. It shows the command it ran.
 
-The TextMate grammar serves VS Code and GitHub. Neovim uses a classic
-Vim syntax file instead, shipped in `tooling/editors/nvim/` with an
-ftdetect rule, so `.pith` files are recognized without any filetype
-configuration. Point your runtimepath at it:
+**You want the log.** In Neovim, run `:LspLog`. In VS Code, open View, then Output, and
+pick "Pith Language Server".
 
-```lua
-vim.opt.runtimepath:append("/path/to/repo/tooling/editors/nvim")
-```
+## Related reading
 
-The file highlights keywords, builtin and PascalCase types, strings with
-interpolation, numbers in every base, and comments. The grammar in
-`tooling/highlighting/` stays the source of truth, so update both when the
-language gains a keyword. The language server already serves lexer-based
-semantic tokens (`textDocument/semanticTokens/full`, via `std.pith.highlight`)
-on top of this base so highlighting keeps working mid-edit when a file does
-not yet parse.
+- [The language server](lsp.md): what it can do, and what it can't yet.
+- [Your first program](book/first-program.md): something to open in it.

@@ -1,13 +1,13 @@
-# Packages and Dependencies
+# Packages
 
-Pith has decentralized package management with no central registry. Packages are
-referenced directly by local path, Git repository URL, or HTTPS tarball URL, and
-locked deterministically in `pith.lock` using normalized directory-tree SHA-256
-hashes.
+A Pith package is a directory with a `pith.toml` in it. You can depend on a package by
+its path on your disk, its Git repository, or the HTTPS address of an archive. There's no
+central registry and no account to make.
 
-## Quick start
+The exact versions and their hashes go into `pith.lock`, so everyone who builds your
+project gets the same code.
 
-Scaffold a new package:
+## Start a package
 
 ```sh
 pith new myapp
@@ -16,38 +16,52 @@ pith check
 pith test
 ```
 
-`pith new` creates `pith.toml`, `lib.pith` (with a starter test), `Makefile`,
-`README.md`, `.gitignore`, and `AGENTS.md`. The generated `AGENTS.md` is a
-zero-prior-knowledge guide for coding agents covering the build/check/test
-loop, language rules, the standard library map, and `pith doc` / `pith package`
-discovery.
+You get a `pith.toml`, a `lib.pith` with one test, a `Makefile`, a `README.md`, a
+`.gitignore`, and a short guide to the language in `AGENTS.md`.
 
-Inside any directory containing `pith.toml`, `pith check`, `pith build`,
-`pith run`, and `pith test` default to the package's `root` file (`lib.pith`
-unless set otherwise) when no source file argument is given.
+In a directory with a `pith.toml`, `pith check`, `pith build`, `pith run` and `pith test`
+use the package's `root` file when you don't name one. For a program, create `main.pith`
+and set `root = "main.pith"`.
 
-Add dependencies:
+## Add a dependency
 
 ```sh
-# Local sibling package (resolved live)
+# a directory next to this one
 pith package add ../greeter
 
-# Git repository with a SemVer range (resolved with MVS)
+# a Git repository, by version
 pith package add https://github.com/org/utils.git --version "^1.2.0"
 
-# Git repository pinned to a branch, tag, commit SHA, or monorepo subdir
-pith package add https://github.com/org/mono.git --branch main --subdir packages/http_extra
+# a branch, tag or commit
+pith package add https://github.com/org/utils.git --branch main
 pith package add https://github.com/org/utils.git --tag v1.4.0
 pith package add https://github.com/org/utils.git --rev a1b2c3d4e5f6
 
-# Release tarball URL (auto-computes and pins sha256 directory hash)
+# one directory of a bigger repository
+pith package add https://github.com/org/mono.git --branch main --subdir packages/http_extra
+
+# an archive
 pith package add https://github.com/org/lib/archive/refs/tags/v1.0.0.tar.gz --as mylib
 ```
 
-## Manifest (`pith.toml`)
+Each one updates `pith.toml` and `pith.lock`. If it fails, `pith.toml` stays as it was.
 
-A package manifest declares metadata, direct dependencies, and optional
-graph-wide overrides:
+Then import it by name:
+
+```pith no-check
+import greeter
+
+fn main():
+    print(greeter.hello())
+```
+
+`--as` picks the name, and the default is the package's own. To change a version, run
+`add` again with the new one. To drop the package, run `pith package remove greeter`.
+
+**Note:** you can only import what your own `pith.toml` lists. If `mid` uses `leaf` and
+you want `leaf` too, add it yourself. Otherwise the import fails with E247.
+
+## `pith.toml`
 
 ```toml
 [package]
@@ -59,106 +73,92 @@ license = "MIT"
 pith = ">=0.2.17"
 
 [dependencies]
-# Local path dependency (read live from disk unless vendored into .pith/vendor/)
 greeter = { path = "../greeter" }
-
-# Git dependency with a SemVer range (Go-style Minimal Version Selection)
 utils = { git = "https://github.com/org/utils.git", version = "^1.2.0" }
-
-# Git dependency tracking a branch inside a monorepo subdirectory
-sub = { git = "https://github.com/org/mono.git", branch = "main", subdir = "pkgs/sub" }
-
-# Git dependency pinned to a tag or exact commit SHA
-exact = { git = "https://github.com/org/exact.git", tag = "v2.0.1" }
-pinned = { git = "https://github.com/org/pinned.git", rev = "0123456789abcdef0123456789abcdef01234567" }
-
-# HTTPS tarball (.tar.gz / .tgz / .tar) verified by normalized directory hash
 archive = { url = "https://example.com/lib-1.0.0.tar.gz", hash = "sha256-..." }
-
-[overrides]
-# Redirect any direct or transitive dependency named `utils` to a local checkout
-utils = { path = "../local-utils" }
 ```
 
-### `[package]` fields
+| `[package]` field | What it does |
+| --- | --- |
+| `name` | The name others import it by |
+| `version` | A version such as `0.1.0`. In a dependency, a missing one counts as `0.0.0` |
+| `root` | The main file, relative to the package. The default is `lib.pith` |
+| `pith` | The Pith versions it works with, such as `>=0.2.17`. Locking fails on any other |
+| `description`, `license` | Shown by `pith package inspect` |
 
-- `name`: package identifier (used as default import name and in `pith.lock`).
-- `version`: SemVer string (defaults to `"0.0.0"` if omitted on dependencies).
-- `root`: entry module path relative to the package root (default `"lib.pith"`).
-- `description`, `license`: optional metadata displayed by `pith package inspect`.
-- `pith`: optional minimum compiler version range (for example `">=0.2.17"`).
-  Resolution fails with a clear error if the active compiler does not satisfy it.
+### Dependency fields
 
-### Dependency sources
+Each dependency has one source: `path`, `git` or `url`.
 
-Each entry in `[dependencies]` (or `[overrides]`) specifies exactly one source:
+| Field | Goes with | What it does |
+| --- | --- | --- |
+| `path` | | A directory, relative to this `pith.toml`. Edits there take effect right away |
+| `git` | | A Git repository, over HTTPS or SSH |
+| `version` | `git` | A range of versions, matched against the repository's tags |
+| `tag` | `git` | One tag |
+| `branch` | `git` | A branch, held at one commit until you run `update` |
+| `rev` | `git` | One commit |
+| `url` | | A `.tar.gz`, `.tgz` or `.tar` over HTTPS |
+| `hash` | `url`, `git` | The hash to expect. `add` fills it in for a `url` |
+| `subdir` | `git`, `url` | The directory the package is in |
 
-1. **`path`**: Local directory relative to the declaring package's `pith.toml`.
-   Path dependencies are resolved live so edits take effect immediately without
-   copying files (unless vendored into `.pith/vendor/`, which takes precedence).
-2. **`git`**: Remote or local Git repository. Accepts at most one selector:
-   - `version`: SemVer range resolved across repository tags via MVS.
-   - `tag`: specific Git tag (annotated tags resolve to their peeled commit SHA).
-   - `branch`: Git branch name, pinned to an exact commit SHA in `pith.lock`
-     until explicitly advanced with `pith package update`.
-   - `rev`: exact commit SHA.
-   - *(none)*: default repository `HEAD`, pinned in `pith.lock`.
-   - Optional `subdir`: relative subdirectory inside the repository for monorepos.
-3. **`url`**: Pure-Pith HTTPS archive download (`.tar.gz`, `.tgz`, or `.tar`).
-   - Supports optional `hash = "sha256-..."` and `subdir`.
-   - Single enclosing top-level archive directories (like GitHub's `repo-1.0.0/`)
-     are stripped automatically on extraction.
+Use at most one of `version`, `tag`, `branch` and `rev`. With none of them, you get the
+repository's default branch, held at one commit.
 
-Both inline tables (`dep = { git = "...", version = "^1.0.0" }`) and subtables
-(`[dependencies.dep]`) are supported, along with `"../path"` shorthand for local
-path dependencies.
+If an archive has a single directory at the top, as GitHub's do, it's stripped for you.
 
-## Version ranges and Minimal Version Selection (MVS)
+You can also write `greeter = "../greeter"` for a path, or give a dependency its own
+`[dependencies.greeter]` table.
 
-When multiple packages in the dependency graph depend on the same Git repository
-using `version` ranges (or SemVer `tag`s), Pith resolves them using Go-style
-Minimal Version Selection: it picks the **lowest** SemVer tag that satisfies
-every active constraint across the entire graph.
+## Version ranges
 
-Supported version range syntax:
+| You write | You accept |
+| --- | --- |
+| `1.2.0` | The same as `^1.2.0` |
+| `^1.2.3` | `>=1.2.3, <2.0.0` |
+| `^0.2.3` | `>=0.2.3, <0.3.0` |
+| `^0.0.3` | `>=0.0.3, <0.0.4` |
+| `~1.2.3` | `>=1.2.3, <1.3.0` |
+| `>=1.2.0, <2.0.0` | Both conditions |
+| `=1.2.3` | Only that version |
+| `*`, `1.*`, `1.2.*` | Anything that fits |
 
-- Bare minimum (Go-style compatible range): `"1.2.0"` (same as `"^1.2.0"`).
-- Caret: `"^1.2.3"` (`>=1.2.3, <2.0.0`), `"^0.2.3"` (`>=0.2.3, <0.3.0`),
-  `"^0.0.3"` (`>=0.0.3, <0.0.4`).
-- Tilde: `"~1.2.3"` (`>=1.2.3, <1.3.0`).
-- Comparators (comma-separated AND): `">=1.2.0, <2.0.0"`.
-- Exact: `"=1.2.3"`.
-- Wildcard: `"*"`, `"1.*"`, `"1.2.*"`.
+A pre-release such as `1.2.3-rc.1` only matches a range that names a pre-release of the
+same version.
 
-Pre-release tags (such as `1.2.3-rc.1`) only match ranges that explicitly name a
-pre-release on the same `major.minor.patch` tuple.
+**Important:** you get the lowest version that fits, as in Go. With tags `v1.0.0` and
+`v1.2.0`, `^1.0.0` gives you 1.0.0. To move up, raise the number.
 
-Because MVS selects a single version per repository across the build, nominal
-types from shared dependencies stay identical across package boundaries. If two
-packages require incompatible ranges (for example `^1.0.0` and `^2.0.0`) or
-conflicting raw `rev`/`branch` selectors, resolution fails with a diagnostic
-listing the conflicting consumers and pointing to `[overrides]`.
+### When two packages want the same one
 
-## Lockfile (`pith.lock`) and content hashing
+A build has one version of each Git repository that's picked by `version` or `tag`. Pith
+takes the lowest that suits everybody. If you ask for `^1.0.0` of `leaf` and `mid` asks
+for `^1.1.0`, you both get 1.1.0.
 
-`pith.lock` (`lock_version = 1`) is machine-generated and should be committed
-to version control. It records the complete transitive dependency graph in
-deterministic sorted order:
+If nothing suits everybody, you get an error that names who asked for what:
+
+```
+error: version conflict for https://github.com/org/leaf.git (requested by mid@0.4.0, app): no version satisfies all constraints (^1.1.0 AND ^2.0.0); available tags: v1.0.0, v1.1.0, v1.3.0, v2.0.0. Use [overrides] in root pith.toml if needed
+```
+
+### Replace a package everywhere
+
+An override in your own `pith.toml` applies to the whole build, including your
+dependencies' dependencies. Use it to settle a conflict, or to try a local fix:
 
 ```toml
-# generated by pith package lock — do not edit by hand
-lock_version = 1
+[overrides]
+leaf = { path = "../leaf" }
+```
 
-[root]
-greeter = "greeter@0.1.0"
-utils = "utils@1.2.0"
+Then run `pith package lock`.
 
-[[package]]
-id = "greeter@0.1.0"
-name = "greeter"
-version = "0.1.0"
-source = "path:../greeter"
+## `pith.lock`
 
+Commit this file, and don't edit it by hand. It records the commit and the hash of every
+package in the build:
+
+```toml
 [[package]]
 id = "utils@1.2.0"
 name = "utils"
@@ -168,140 +168,106 @@ rev = "0123456789abcdef0123456789abcdef01234567"
 hash = "sha256-..."
 ```
 
-When applicable, a `[[package]]` entry also records `ref` (`"branch:<name>"`,
-`"tag:<name>"`, or `"HEAD"`), `subdir = "<path>"` for monorepo subdirectories,
-and a `[package.deps]` subtable mapping that package's direct dependency names
-to their locked package IDs.
+The hash covers the package's files and their paths, so packing the same files again
+doesn't change it. It leaves out `.git`, `.pith`, `.pith-build`, `target` and `zig-out`.
 
-### Normalized directory hashing (`dirhash`)
+To move branches forward and look at tags again, run `pith package update`, or name the
+packages: `pith package update utils`. It prints what changed.
 
-Remote packages (`git` and `url`) are verified by hashing their extracted source
-tree rather than raw compressed bytes:
+After you clone a project, run `pith package fetch`.
 
-- All regular files are sorted lexicographically by relative forward-slash path.
-- `.git/`, `.pith/`, `.pith-build/`, `target/`, and `zig-out/` are excluded.
-- Each file contributes its relative path, byte length, and SHA-256 digest to a
-  manifest hashed with SHA-256 (`sha256-<64 lowercase hex chars>`).
+### Where packages go
 
-This keeps hashes immune to tarball timestamps, file ordering, and gzip
-recompression churn while detecting any modified, added, or missing file.
+Downloads are kept in one cache for all your projects. It's the first of these that
+applies:
 
-### Global content-addressed cache
+1. `$PITH_CACHE_DIR`
+2. `$XDG_CACHE_HOME/pith/pkg`
+3. `$HOME/.cache/pith/pkg`
 
-Fetched packages are staged in a temporary directory, verified against their
-expected hash, and atomically moved into the global content-addressed cache:
+## Build in CI or without a network
 
-- `$PITH_CACHE_DIR/<hash>/` if `PITH_CACHE_DIR` is set.
-- `$XDG_CACHE_HOME/pith/pkg/<hash>/` if `XDG_CACHE_HOME` is set.
-- `$HOME/.cache/pith/pkg/<hash>/` otherwise.
-
-Identical trees across projects share one cached directory on disk.
-
-## Module isolation and direct-dependency visibility
-
-Two compiler rules make multi-package graphs safe:
-
-1. **Package-scoped module namespaces**: Every dependency package's modules
-   compile under a canonical package-scoped prefix derived from its lockfile
-   package ID. If package `mid` and package `leaf` both contain an internal
-   `util.pith` with same-named structs or functions, they never collide in the
-   type checker or IR emitter.
-2. **Strict direct-dependency visibility**: When a `pith.lock` is present, each
-   package can import only the dependencies declared in its own `pith.toml`. If
-   `app` depends on `mid` and `mid` depends on `leaf`, `app` cannot import
-   `leaf` directly unless `app/pith.toml` declares `leaf` (otherwise `E247`).
-
-## Vendoring, `--frozen`, and `--offline`
-
-- **`--frozen`** (or `PITH_FROZEN=1`): verifies that `pith.toml` and `pith.lock`
-  agree and that every locked package matches its `sha256-...` dirhash on disk.
-  Before fetching or vendoring, it also rejects orphan lockfile entries,
-  non-40/64-character hex Git revisions, selector/ref/version drift, and forged
-  transitive edges under local `path` dependencies. Never rewrites `pith.lock`
-  (refused on `remove`, `update`, and `install --refresh`). Enforced on
-  `pith package <cmd>` and on top-level `check`, `lint`, `doc`, `build`, `run`,
-  and `test` via both native `pith` and `pith_main`.
-- **`--offline`** (or `PITH_OFFLINE=1`): forbids all network and Git remote
-  operations, resolving strictly from `.pith/vendor/` and the local cache.
-  Enforced with the same scope as `PITH_FROZEN=1`: `pith package <cmd>` and
-  top-level `check`, `lint`, `doc`, `build`, `run`, and `test` via both native
-  `pith` and `pith_main`.
-- **`pith package vendor`**: atomically copies every locked package into
-  `.pith/vendor/` (verifying hashes). When `.pith/vendor/<id>` exists, the
-  compiler prefers it over both the global cache and live local paths, enabling
-  completely air-gapped builds:
+To keep a copy of every dependency in your project, run:
 
 ```sh
 pith package vendor
+```
+
+They go into `.pith/vendor/`, and builds use that copy before anything else. That
+includes your `path` dependencies, so run it again after you edit one, or delete the
+directory.
+
+Then build from those files only:
+
+```sh
 pith package build --frozen --offline
 pith package test --frozen --offline
 ```
 
-## Security properties
+| Flag | Environment variable | What it does |
+| --- | --- | --- |
+| `--frozen` | `PITH_FROZEN=1` | Stops if `pith.lock` doesn't match `pith.toml`, or a package doesn't match its hash. Never writes `pith.lock` |
+| `--offline` | `PITH_OFFLINE=1` | Uses `.pith/vendor/` and the cache, and no network |
 
-- **HTTPS by default**: `url` dependencies require `https://` and refuse
-  `https://` to `http://` redirect downgrades unconditionally (even to
-  loopback). Root manifests may use loopback `http://127.0.0.1` /
-  `http://localhost` (or set `PITH_ALLOW_INSECURE_HTTP=1`) for local testing.
-- **Remote trust boundary**: Transitive manifests inside remote `git` or `url`
-  packages cannot declare local `path` dependencies, `file://` or local
-  filesystem Git paths, or plain `http://` URLs. Only the root project's
-  `pith.toml` (and `[overrides]`) can reference local host paths.
-- **Hardened archive extraction**: The pure-Pith tar/gzip extractor enforces
-  download (64 MiB), decompressed output (128 MiB), and file count (10,000)
-  caps, skips `.git`, `.pith`, `.pith-build`, `target`, and `zig-out` entries,
-  validates headers, path cleanliness (no control characters, no `//`), and
-  case-insensitive file/directory collision rules in a pre-pass before writing
-  to disk. It supports POSIX ustar prefixes, PAX headers (`path=` and `size=`,
-  parsed in raw bytes with overflow-checked lengths), and GNU long names, and
-  rejects symlinks, hardlinks, device nodes, absolute paths, and `..`
-  traversal.
-- **Bare-repo `git archive` (no working-tree checkout)**: Git dependencies are
-  fetched into a temporary bare repository with per-scheme `GIT_ALLOW_PROTOCOL`,
-  `core.symlinks=false`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
-  `submodule.recurse=false`, `protocol.ext.allow=never`,
-  `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, and
-  `--no-recurse-submodules`, verified with `git rev-parse --verify`, and
-  exported via incremental bounded `git archive --format=tar` streaming
-  (capped at 128 MiB) straight through the hardened tar extractor. Symlinks
-  committed in Git repositories are rejected automatically and checkout
-  hooks/smudge filters never execute.
-- **Contained package entrypoints**: `[package].root` and `subdir` must be safe
-  relative paths inside the package directory; absolute paths, `..` traversal,
-  skipped dirhash segments (`.git`, `.pith`, `.pith-build`, `target`,
-  `zig-out`), and leading `-` are rejected.
-- **Lockfile and module isolation checks**: Lockfile loading rejects empty or
-  duplicate package IDs and colliding `.pith/vendor/` directory names, and
-  direct-dependency visibility (`E247`) resolves arbitrary-depth package paths
-  by walking up to depth 256 with a longest-prefix containment fallback.
-- **No build scripts**: Fetching or locking a package never executes untrusted
-  code from the dependency.
+The flags work on `pith package` commands. For `pith check`, `build`, `run`, `test`,
+`lint` and `doc`, set the variables. `remove`, `update` and `install --refresh` refuse
+`--frozen`, because changing the lockfile is their job.
 
-## Command reference
+**Important:** use `--frozen` in CI. Hashes are checked when a package is fetched or
+vendored and under `--frozen`. A plain `pith run` doesn't check them again.
 
-```text
-pith new <name>                       scaffold a new package directory
-pith package add <source> [flags]     add a path, git, or url dependency and lock (rolls back pith.toml on failure)
-pith package remove <name> [--offline]
-                                      remove a dependency and prune pith.lock (rolls back pith.toml on failure)
-pith package lock [--frozen] [--offline]
-                                      resolve dependency graph and write pith.lock
-pith package update [name...] [--offline]
-                                      re-resolve git branches/tags/versions in pith.lock (reports diff; rejects unknown names)
-pith package fetch [--frozen] [--offline]
-                                      download and hash-verify all locked packages
-pith package vendor [--frozen] [--offline]
-                                      copy locked packages into .pith/vendor/
-pith package install [--refresh] [--frozen] [--offline]
-                                      resolve, fetch, and write pith.lock
-pith package deps                     list dependencies and resolved locations
-pith package inspect [pkg] [--api|--files]
-                                      inspect current package or a direct dependency
-pith package context [pkg]            emit markdown package context for agents
-pith package check [--json] [--frozen] [--offline]
-pith package build [-o <out>] [--frozen] [--offline]
-pith package run [--frozen] [--offline]
-pith package test [--frozen] [--offline] [test flags...]
-pith package lint [--json] [--frozen] [--offline]
-pith package doc [--json|--check] [--frozen] [--offline]
+## Publish a package
+
+Push it to a Git repository and tag it, such as `v1.2.0`.
+
+**Important:** set `version` in `pith.toml` to match the tag. If they differ, `--frozen`
+fails for everyone who depends on that version:
+
 ```
+error: --frozen: locked version '1.2.0' for 'greeter@1.2.0' does not match manifest version '0.1.0'
+```
+
+## What Pith does to keep you safe
+
+- **No build scripts.** Locking or fetching a package never runs code from it. That
+  includes Git hooks and filters.
+- **No plain HTTP.** Archives come over `https://`, and a redirect from there to `http://`
+  is refused. For testing, your own `pith.toml` can use `http://` on `localhost` or
+  `127.0.0.1`, and `PITH_ALLOW_INSECURE_HTTP=1` allows it for other hosts.
+- **No reaching into your disk.** A package you downloaded can't point at a local path, a
+  `file://` address or plain `http://`. Only your own `pith.toml` can.
+- **Careful unpacking.** An archive can be 64 MiB to download, 128 MiB unpacked and 10,000
+  files. Symlinks, hard links, device files, absolute paths and `..` are refused, in
+  archives and in Git repositories.
+- **Files stay in the package.** `root` and `subdir` can't be absolute or contain `..`.
+
+A matching hash tells you the code is what was locked. It doesn't tell you the code is
+good, so read what you depend on.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pith new <name>` | Make a new package |
+| `pith package add <source>` | Add a dependency. Takes `--as`, `--version`, `--tag`, `--rev`, `--branch`, `--subdir` and `--hash` |
+| `pith package remove <name>` | Remove one |
+| `pith package lock` | Work out versions and write `pith.lock` |
+| `pith package update [name...]` | Look for newer commits on branches, and check tags again |
+| `pith package fetch` | Download what's in `pith.lock`, and check hashes |
+| `pith package install [--refresh]` | Lock and fetch in one step |
+| `pith package vendor` | Copy dependencies into `.pith/vendor/` |
+| `pith package deps` | List dependencies and where they are |
+| `pith package inspect [name]` | Show a package's details, files and public functions. `--api` or `--files` shows only those |
+| `pith package context [name]` | Print the same as Markdown, with the commands |
+| `pith package check`, `build`, `run`, `test`, `lint`, `doc` | Run that command on the package's `root` |
+
+`check` and `lint` take `--json`. `build` takes `-o <file>`. `doc` takes `--json` or
+`--check`. `test` takes [the test flags](testing.md#options).
+
+## Related reading
+
+- [Modules and tests](book/modules-and-tests.md): splitting a program into files, before
+  you need a package.
+- [Testing](testing.md): what `pith package test` runs.
+- [How packages are resolved and fetched](internals/packages.md): hashing, extraction and
+  Git settings in detail.

@@ -1,167 +1,249 @@
-# Generics: how a generic body is checked
+# Generics
 
-A generic function, a generic method on a concrete type, a method of a
-generic struct, and a generic method of a generic struct all have bodies with
-no concrete types of their own. `T` is a name until something instantiates the
-declaration. This page describes when those bodies are type-checked, what the
-check knows, and how to read what it reports.
+A generic function works on any type. You write it once, with a name like `T` standing
+in for the type, and the compiler makes a version for each type you use it with:
 
-## The two passes
+```pith
+fn first_or[T](items: List[T], fallback: T) -> T:
+    if items.len() == 0:
+        return fallback
+    return items[0]
 
-Pass 2 of the checker (`c_check_all` in `self-host/checker.pith`) walks every
-concrete body with every top-level name in scope. It skips a generic body: with
-`T` unresolved there is nothing to check a `T`-typed expression against, and
-an error reported there would name a type the program may never use.
-
-The generic-body pass runs after it, once per module, over a work queue:
-
-- Every generic call the concrete code makes records the type arguments the
-  checker inferred for it (or resolved from an explicit `f[Int](x)` or
-  `x.describe[Int](v)` spelling) and queues the pair (declaration, type
-  arguments);
-- Every method call whose receiver is a generic struct instance
-  (`holder.size()` on a `Holder[String]`, or the `next` a `for` loop calls on
-  an iterator instance) queues that method against that instance. A method
-  the program never calls at some instance is not walked there: `size()`
-  reading `self.item.len()` is fine on a `Holder[List[Int]]` and would be a
-  fault on a `Holder[Int?]` the program only ever builds;
-- A method with type parameters of its own on a generic struct
-  (`fn map[U](f: fn(T) -> U) -> Box[U]` in `impl Box:` or `impl Box[T]:` for a
-  `Box[T]`; interface impls likewise accept both `impl Shape for Box:` and
-  `impl Shape for Box[T]:`) queues the triple
-  (declaration, receiver instance, method type arguments): `Box[Int].map` at
-  `String` and `Box[String].map` at `String` are two entries, and each is
-  walked with the owner's parameters resolving to the instance's arguments
-  and the method's to the call's;
-- A queued body is walked with its type parameters resolving to the concrete
-  types, `self` bound to the instance where there is one, and the associated
-  types of the instance's impl in force. A generic call met inside the body
-  queues in turn, so the pass reaches every specialization the program can
-  run.
-
-Each (declaration, types) pair is walked once per build. A body a program
-never instantiates is still never checked.
-
-## What a report looks like
-
-A fault inside a generic body is reported at the line it sits on, with the
-specialization it was found at appended to the message:
-
-```
-error[E209]: Int has no method 'nonexistent' in first[Int]
+fn main():
+    print("{first_or([3, 1], 0)}")
+    print(first_or([], "nobody"))
 ```
 
-The same fault at the same node reports once, named after the first type set
-that reached it. A body that is wrong at one type and right at another (`t + 1`
-called with `String` and with `Int`) reports for the type that fails, which is
-what the suffix is for. A generic method of a generic struct names both lists,
-`in Box[Int].map[String]`.
+```
+3
+nobody
+```
 
-The check does not verify that a body uses only what its bounds promise. A body
-that compiles at every type the program instantiates it at is accepted, even if
-another type satisfying the same bound would not compile. This is a known
-limitation.
+You don't say what `T` is. The compiler works it out from the arguments.
 
-## The mode switch
+## Structs and enums
 
-`PITH_CHECK_GENERIC_BODIES` selects what the pass does. It is read once per
-check run.
+Types can be generic too, and so can their methods:
 
-| Value | Effect |
-|---|---|
-| `off` | The pass does not run; generic bodies are left as pass 2 leaves them |
-| `silent` | The pass runs and records nothing; the emitter's type reads still benefit |
-| `count` | Faults are recorded as warnings, so `pith check --json` prints them and exits 0 (plain `pith check` prints `ok`) |
-| `on` | Faults are recorded as errors |
+```pith
+struct Page[T]:
+    number: Int
+    items: List[T]
 
-The default is `on`: a fault inside a generic body is an error. The pass ran
-silently for a while so the corpus could be surveyed for faults inside bodies
-that nothing had ever checked; the survey's findings were settled and it reads
-zero, so the reports are on. `tooling/generic_body_dryrun.sh` still runs the
-checker in `count` mode over `tests/cases`, `examples`, `std` and `self-host`
-and tallies what it finds by code and by file, which is how a large body of
-new code is surveyed before its faults become errors. `silent` keeps the walk
-(the emitter still needs it) and drops the reports for one run.
+impl Page:
+    fn size() -> Int:
+        return self.items.len()
 
-## What the emitter reads
+    fn map[U](convert: fn(T) -> U) -> Page[U]:
+        return Page(number: self.number, items: self.items.map(convert))
 
-The expression types the pass computes are one specialization's answers for
-the body's nodes. The pass keeps them out of the cache pass 2 filled, so a
-`c_get_expr_type` on a node inside a generic body still answers the error type
-after the pass. When the emitter is about to emit a specialization it asks the
-checker for the same walk again, silently (`c_check_specialization` for a
-generic function or a generic method on a concrete owner,
-`c_check_method_specialization` for a method of a generic struct instance),
-and reads the types for that body straight after. The type arguments the
-checker recorded at the call that first asked for the specialization
-(`c_generic_call_subst`) name the walk; the emitter copies them into its
-specialization record when it queues the body, since the call's own entry is
-overwritten by later checks of the same node.
+fn main():
+    page := Page(number: 1, items: [10, 20])
+    named := page.map(fn(n: Int) => "item {n}")
+    print("{named.size()} {named.items[0]}")
+```
 
-A specialization is keyed by those recorded type arguments, and its symbol is
-spelled from them: a primitive, struct or enum spells as its emission kind
-(`first__int`, `nothing__CounterMsg`), a composite spells its structure
-(`first__opt_int`, `first__opt_string`, `walk__list_int`), so two type-argument
-lists that share an emission kind get two bodies. Two type ids with the same
-spelling denote the same type, which is what dedupes them, since optional and
-tuple types are not interned. The record exists for every generic call the
-checker resolves, including a bare call to a generic imported by name and the
-builtin spelling of `assert_eq`; the emitter has no type inference of its own.
-A request that arrives with no call node (a JSON or config decode target) is
-still keyed by emission kinds, and a body requested both ways is emitted once.
+```
+2 item 10
+```
 
-A specialization is emitted in the module whose code instantiates it, which
-is often not the module that declares it. Its body still resolves names as
-its declaring module does: the emitter swaps in that module's imports while
-it emits the body, so a call to a third module's generic (`gather(xs)` or
-`b.gather(xs)`) lowers to that module's symbol. For this to work, the driver
-gives each module's emission the imports of every generic module it depends
-on. The checker also types the signature in the declaring module, so
-`iter.map_iter` returns std.iter's `MapIter` even when the caller declares its
-own `MapIter`.
+`impl Page:` and `impl Page[T]:` mean the same thing. A method can add type parameters
+of its own, as `map` does with `U`. Give them different names from the type's, or you'll
+get E265.
 
-For a generic method of a generic struct the record is the whole key: the
-receiver instance's type arguments first, then the method's own. The symbol
-keeps the two lists apart by putting them where each already lives. The
-instance arguments go between the owner and the method name, as the
-per-instance copies of the struct's plain methods spell them (`Box_int_show`),
-and the method's own go after the method name, as every specialization does.
-So `Box_int_map__string` is `Box[Int].map[String]`, and
-`Box_string_map__string` is a different body. The emitter splits the record at the owner's parameter
-count, finds the instance the leading arguments name, and emits the body in
-that instance's context with both lists substituting.
+A generic enum looks the same:
 
-## Writing the type arguments
+```pith
+enum Lookup[T]:
+    Found(T)
+    Missing(String)
 
-A generic function's type arguments can be written at the call, `f[Int](x)`,
-and so can a generic method's (`x.describe[Int](v)` or `x.blank[Int]()`) and
-a generic enum constructor's (`Opt[Int].Nothing`, `Chain[Int].Link(1, Chain[Int].Empty)`,
-or module-qualified `mod.Opt[Int].Nothing`). The written list is resolved
-against the declaration's bracket list in order, must match its length (E221),
-and is checked against the bounds the way an inferred list is; it is the only
-way to fix a parameter that appears in no argument (which a bare generic call
-refuses with E222, and an unannotated payload-free generic enum variant refuses
-with E262).
+fn find[T](items: Map[String, T], key: String) -> Lookup[T]:
+    if let value = items.get(key):
+        return Lookup.Found(value)
+    return Lookup.Missing(key)
 
-The parser decides what the bracket after `.name` means with one rule, from
-tokens alone: it is a type-argument list when the token after its closing `]`
-is `(`, everything inside it is a token a type can be spelled from, its first
-word is a type name (an identifier beginning with an uppercase letter, or `fn`,
-with `(` allowed ahead of one for a grouped or tuple type), and the receiver
-is not one of the file's import aliases. Everything else keeps its meaning: an
-index into a field of closures followed by a call, `t.items[0](y)` or
-`t.items[i](y)`, holds a literal or a lowercase binding and stays an index; a
-module function called with type arguments, `json.decode[Row](s)`, has an
-import alias as its receiver and stays the shape the module paths read. The
-rule misreads an index that is itself type-shaped: a SCREAMING_CASE constant
-or an enum variant indexing a field of closures, `t.items[MAX](y)` or
-`t.handlers[Kind.Click](ev)`. The checker names the repair (E209), which is to
-group the index, `(t.items[MAX])(y)`, or bind the element first.
+fn main():
+    stock := {"tea": 4}
+    match find(stock, "cake"):
+        Lookup.Found(n) => print("{n} left")
+        Lookup.Missing(name) => print("no {name}")
+```
 
-## A generic that never stops
+```
+no cake
+```
 
-A generic that calls itself at a larger type (`grow(x)` calling `grow([x])`)
-asks for `T`, then `List[T]`, then `List[List[T]]`. The queue refuses a
-declaration after 64 distinct type sets and reports E267 once. Recursive
-generic struct or enum type instantiation also stops at nesting depth 32 with
-E267.
+## Ask for a method
+
+To call a method on a `T`, name an interface it has to implement:
+
+```pith
+interface Priced:
+    fn cents() -> Int
+
+struct Book:
+    price: Int
+
+struct Coffee:
+    grams: Int
+
+impl Priced for Book:
+    fn cents() -> Int:
+        return self.price
+
+impl Priced for Coffee:
+    fn cents() -> Int:
+        return self.grams * 3
+
+fn total[T: Priced](items: List[T]) -> Int:
+    return items.reduce(0, fn(sum: Int, item: T) => sum + item.cents())
+
+fn main():
+    print("{total([Book(1200), Book(850)])}")
+    print("{total([Coffee(250)])}")
+```
+
+```
+2050
+750
+```
+
+Pass something that doesn't implement `Priced`, and the compiler says so:
+
+```
+error[E226]: type 'Int' does not implement interface 'Priced'
+  8 |     print("{total([1, 2])}")
+                  ^
+  fix: add `impl Priced for Int:`. methods with the right names do not satisfy an interface on their own
+```
+
+As it says, having a `cents` method isn't enough. You need the `impl` block.
+
+For more than one interface, use `+`. A `where` clause does the same job and reads
+better once the list grows:
+
+```pith no-check
+fn price_list[T](items: List[T]) -> List[String] where T: Priced + Named:
+```
+
+You can put a bound on a generic struct (`struct Earliest[T: Ordered[T]]:`), but `where`
+only works on functions and methods, and only for their own type parameters (E264).
+
+**Note:** `total` takes a list of books or a list of coffees. For one list that mixes
+them, use an [interface value](interface_values.md).
+
+### Interfaces with a type inside
+
+An interface can leave a type for each `impl` to fill in:
+
+```pith
+interface Source:
+    type Item
+    fn first() -> Item
+
+struct Shelf:
+    books: List[String]
+
+impl Source for Shelf:
+    type Item = String
+    fn first() -> String:
+        return self.books[0]
+
+fn take[S: Source](source: S) -> S.Item:
+    return source.first()
+
+fn main():
+    print(take(Shelf(["dune"])))
+```
+
+```
+dune
+```
+
+An interface can also take a type parameter, as in `interface Ordered[T]:`.
+`examples/generic_interfaces.pith` uses one to find the smallest of anything.
+
+## Say which type you mean
+
+Sometimes there's nothing to work `T` out from. Write it in brackets:
+
+```pith
+struct Cache[K, V]:
+    mut items: Map[K, V] = {}
+
+fn empty[T]() -> List[T]:
+    out: List[T] := []
+    return out
+
+fn main():
+    ids := empty[Int]()
+    cache := Cache[String, Int]()
+    also: Cache[String, Int] := Cache()
+    print("{ids.len()} {cache.items.len()} {also.items.len()}")
+```
+
+```
+0 0 0
+```
+
+This works for functions, methods (`x.blank[Int]()`), struct constructors and enum
+constructors (`Lookup[Int].Missing("tea")`). You have to write all of them or none (E221).
+
+An annotation works as well, as `also` shows. So does returning the value, or passing it
+somewhere that declares a type.
+
+Leave it out, and you get E222, or E262 for an enum:
+
+```
+error[E222]: cannot infer type parameter K of 'Cache' from this constructor
+  4 |     c := Cache()
+               ^
+  fix: name the type, as Cache[...](), or store the value where its type is declared
+```
+
+## Reading an error from a generic
+
+The compiler checks a generic function once for each type you use it with. If something's
+wrong, the message ends with the type it was checking:
+
+```pith no-check
+fn add_one[T](x: T) -> T:
+    return x + 1
+
+fn main():
+    print("{add_one(1)}")
+    print("{add_one(1.5)}")
+```
+
+```
+error[E217]: operator + type mismatch: Float vs Int in add_one[Float]
+  2 |     return x + 1
+                 ^
+```
+
+`add_one` is fine for an `Int`. The call with `1.5` is the one to look at.
+
+**Important:** a generic you never call is never checked. And if the body uses something
+its bounds don't promise, you only find out when somebody passes a type without it. If
+you're writing a library, call each generic from a [test](testing.md) with a couple of
+different types.
+
+## Limits
+
+- A generic that calls itself with a bigger type each time (`grow(x)` calling
+  `grow([x])`) would never end. The compiler stops after 64 types (E267). Generic types
+  can nest 32 deep.
+- `t.items[MAX](4)` reads as a method call with a type argument, because `MAX` looks like
+  a type name. If you're calling a function stored in a list, write `(t.items[MAX])(4)`.
+  Lowercase names and numbers don't have this problem.
+- Each type you use gets its own compiled copy of the function. That makes calls direct,
+  and the binary a little bigger.
+
+## Related reading
+
+- [Interface values](interface_values.md): choose the type while the program runs.
+- [Iterators](iterators.md): the generic interface you'll meet first.
+- [Error codes](errors.md): E221, E222, E226 and the rest.
+- [How generic bodies are checked and compiled](internals/generics.md): for people
+  working on the compiler.

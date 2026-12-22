@@ -1,11 +1,9 @@
 # defer
 
-`defer` schedules a statement to run when control leaves the enclosing
-block. It lets you pair a cleanup with the thing it cleans up: open a
-file and defer closing it, take a lock and defer releasing it. The
-cleanup then runs no matter how the block exits.
+`defer` runs a line when the block it's in ends, however it ends. Put it right after
+you open something, and it gets closed on every path.
 
-```pith
+```pith no-check
 fn write_report(path: String) -> Int!:
     f := open(path)!
     defer f.close()
@@ -15,132 +13,162 @@ fn write_report(path: String) -> Int!:
     return 2
 ```
 
-`f.close()` runs whether the function returns normally, fails, or an `!`
-propagates an error out of one of the `write` calls. You write the close
-once, next to the open, and it runs on every exit.
+If either `write` fails, the file still gets closed.
 
 ## When it runs
 
-A deferred statement runs on every exit from its block:
+At the end of the block, whether you got there by:
 
-- Falling off the end of the block
-- A `return`
-- A `fail`
-- A `!` or `?` that propagates an error (or an index, map, or `.value()` miss
-  propagated inside a `T!` function)
+- falling off the end
+- `return`, `break` or `continue`
+- `fail`
+- a `!` or `?` that passes an error on
+- a bad index, a missing key or a `.value()` on `none`, in a function that returns `T!`
 
-It does not run if control never reaches the `defer`: a `defer` in an
-`if` branch that is not taken never fires, because the defer is only
-scheduled once execution reaches it.
+A `defer` inside an `if` runs when the `if` ends, before the rest of the function:
 
 ```pith
 fn maybe(x: Int):
     if x > 0:
-        defer print("cleanup")   # only when x > 0
+        defer print("cleanup")
         print("work")
     print("done")
+
+fn main():
+    maybe(1)
+    maybe(0)
 ```
 
-For `x > 0` this prints `work`, `cleanup`, `done`. The defer runs at the
-end of the `if` block rather than at the end of the function.
+```
+work
+cleanup
+done
+done
+```
+
+For `maybe(0)`, the program never reached the `defer`, so there was nothing to run.
+
+**Important:** if a runtime error stops the program, deferred lines don't run. The same
+goes for a [request handler that crashes](failure_isolation.md).
 
 ## Order
 
-Within a scope, defers run last-in-first-out. The last one you wrote is
-the first to run, which is what you want when a later step depends on an
-earlier one:
+The last one you wrote runs first. In a loop, it runs at the end of every pass:
 
 ```pith
-conn := connect()!
-defer conn.close()
-buf := conn.attach_buffer()!
-defer buf.flush()        # flushes before the connection closes
+fn main():
+    defer print("first in, last out")
+    defer print("second in, first out")
+    for name in ["a", "b", "c"]:
+        defer print("closed {name}")
+        if name == "b":
+            continue
+        print("used {name}")
 ```
 
-Nested blocks unwind innermost first: an inner block's defers all run
-before the defers of the block around it.
+```
+used a
+closed a
+closed b
+used c
+closed c
+second in, first out
+first in, last out
+```
 
-## In loops
+That's the order you want when one thing depends on another. Open a connection, then a
+buffer on top of it, and the buffer is flushed before the connection closes.
 
-A `defer` inside a loop body belongs to that iteration. It runs at the
-end of each pass, and also on the way out through `break` or `continue`:
+In a `locked` block, deferred lines run while you still hold the lock.
+
+## Values are read at the end
+
+The line runs later, and so does everything in it:
 
 ```pith
-for item in items:
-    lock(item)
-    defer unlock(item)       # unlocks at the end of every iteration
-    process(item)
+fn main():
+    mut x := 1
+    defer print("x is {x}")
+    x = 2
 ```
+
+```
+x is 2
+```
+
+If you're used to Go, this is different. Go works out the arguments at the `defer`. If you
+want the value from now, save it in its own name first.
+
+## Clean up only when something failed
+
+`errdefer` works the same way, but only runs if you leave through an error. It's how you
+undo something half done:
+
+```pith
+fn transfer(cents: Int) -> Int!:
+    print("begin")
+    errdefer print("rollback")
+    defer print("disconnect")
+    if cents > 100:
+        fail "not enough money"
+    print("commit")
+    return cents
+
+fn main():
+    for cents in [50, 500]:
+        moved := transfer(cents) catch why:
+            print("failed: {why}")
+            continue
+        print("moved {moved}")
+```
+
+```
+begin
+commit
+disconnect
+moved 50
+begin
+disconnect
+rollback
+failed: not enough money
+```
+
+With a real database, that's `errdefer tx.rollback()` right after `begin`, and a `commit`
+at the end. [Databases](db.md) has the full version.
+
+`defer` and `errdefer` share one order, last in first out. `errdefer` stays quiet for
+`return`, `break`, `continue` and falling off the end. You can only use it in a function
+that returns `T!`, because nothing else can fail.
 
 ## What you can defer
 
-A deferred statement is a plain side effect, usually a call. The
-compiler rejects shapes that would make the cleanup itself exit the
-scope, because that would re-enter the cleanup in progress:
+One line that does something, usually a call. The compiler refuses these (E260):
 
-- No `return`, `fail`, `break`, or `continue`
-- No `!` or `?` propagation
-- No nested `defer` or `locked` block
-- No binding (its name would never be in scope anyway)
+- `return`, `fail`, `break` or `continue`
+- anything with `!` or `?`
+- another `defer`, or a `locked` block
+- a new name, as in `defer x := close()`
 
-If you need any of those, move the logic into a helper and defer a call
-to it.
+If your cleanup needs any of those, put it in a function and defer the call.
 
-## errdefer
+**Note:** if a deferred call fails, the error is dropped and your function returns what it
+was going to. When you need to know, for example that a file really was written, call it
+yourself before you return and check it with `!`.
 
-`errdefer` is the error-only sibling of `defer`. It runs only when the
-scope exits through an error (a `fail`, a `!` or `?` that propagates, or an
-index/map/`.value()` miss propagated inside a `T!` function). It
-stays silent on a normal `return`, on falling off the end, and on `break`
-or `continue`. Use it for cleanup that should happen only when something
-went wrong: undo a half-finished change, roll back a transaction, delete a
-partial file.
+## Do you need one?
 
-The motivating case is a transaction. You begin it, do the work, and
-commit. If any step fails, you want a rollback, but never after a
-successful commit:
+Files, processes, connections and database handles also close themselves when nothing
+holds them any more. `defer` is for when you want it to happen at a point you can see, or
+when the other end should get a clean goodbye.
+[What the standard library closes for you](ownership.md#what-the-standard-library-closes-for-you)
+has the list.
 
-```pith
-fn transfer(db: Db, payer: Int, payee: Int, cents: Int) -> Int!:
-    tx := db.begin()!
-    errdefer tx.rollback()       # only if we leave through an error
+A deferred line costs nothing beyond running it. The compiler copies it to each way out
+of the block, so there's no list to keep.
 
-    tx.debit(payer, cents)!      # any of these can fail and propagate
-    tx.credit(payee, cents)!
-    tx.commit()!
-    return cents
-```
+## Related reading
 
-If `debit` or `credit` fails, the `!` propagates and the `errdefer` rolls
-the transaction back on the way out. If everything succeeds, the `commit`
-runs and the `errdefer` does not. A plain `defer tx.rollback()` would roll
-back every time, undoing the commit you just made.
-
-`errdefer` follows all the same rules as `defer`: same allowed shapes,
-same last-in-first-out order, same scope and loop behavior. The two
-interleave by registration. Given
-
-```pith
-defer a()
-errdefer b()
-defer c()
-```
-
-A success exit runs `c`, then `a` (the `errdefer` is skipped); an error
-exit runs `c`, then `b`, then `a`. Because `errdefer` only makes sense
-where an error can leave the function, the compiler requires the enclosing
-function to return a result (`T!`).
-
-## How it works
-
-`defer` is a compile-time rewrite with no runtime machinery. The compiler
-re-emits the deferred statement at each exit edge of the block, in
-reverse order, just before it releases the block's values. Because the
-statement is physically placed at every exit, conditional and looping
-defers are correct without extra work. There is no runtime list of pending
-cleanups to walk. This is the same approach Zig takes.
-
-`errdefer` uses the same machinery: each entry is tagged as always-run
-or error-only, and the success exits (return, fall-through, break,
-continue) skip the error-only ones while the error exits (`fail`, `!`, `?`,
-and propagated `T!` misses) emit them all.
+- [When things go wrong](book/failure.md): `fail`, `!` and `catch`.
+- [Memory and ownership](ownership.md): `Drop`, for cleanup that belongs to a type.
+- `examples/defer_cleanup.pith` and `examples/errdefer_rollback.pith`: both in full
+  programs.

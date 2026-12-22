@@ -4,7 +4,8 @@ use crate::driver::{
     seed_runtime_abi, stamp_if_ir_driver,
 };
 use crate::pipeline::{
-    check_readable_file, default_exe_path, object_from_ir, validate_combined_ir_contract,
+    check_readable_file, default_exe_path, driver_failure_message, object_from_ir,
+    validate_combined_ir_contract,
 };
 use crate::temp_run::{create_private_dir, run_temp_paths, TempBuildDir};
 use pith_codegen::runtime_imports::RUNTIME_ABI;
@@ -192,6 +193,18 @@ fn parse_test_command_options_without_mutating_env() {
         parse_args(&argv(&["pith", "test"])),
         Err(ArgError::Usage("test requires a file argument".to_string()))
     );
+}
+
+#[test]
+fn a_diagnostic_is_reported_without_naming_the_driver() {
+    let diagnostic = "a.pith:3:5: error[E204]: non-exhaustive match: missing variants: Slow\n\n\n";
+    assert_eq!(
+        driver_failure_message("a.pith", diagnostic),
+        "a.pith:3:5: error[E204]: non-exhaustive match: missing variants: Slow"
+    );
+    let crash = driver_failure_message("a.pith", "pith runtime error: list index out of bounds\n");
+    assert!(crash.starts_with("Error getting IR: IR driver failed on a.pith: "));
+    assert!(crash.contains("list index out of bounds"));
 }
 
 #[test]

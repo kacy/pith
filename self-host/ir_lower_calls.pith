@@ -7,7 +7,7 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type
-from types import get_type_info, lookup_type_id
+from types import TID_UINT, TID_UINT64, get_type_info, lookup_type_id
 from ir_common import ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_zero_reg
@@ -1573,6 +1573,17 @@ fn ir_attach_method_result_opt_dtor(idx: Int, emit_name: String, call_name: Stri
             ir_optional_tuple_dtor_needed = true
         ir_emit_optional_attach_dtor(r, owned_getter_kind)
 
+# the runtime sort for a list expression that is not a list of strings. a list
+# stores every number as 64 raw bits, so the element type picks how to compare
+# them: float and full-width unsigned bits are not in signed integer order.
+fn ir_list_sort_emit_name(list_idx: Int) -> String:
+    if ir_list_element_kind(list_idx) == "float":
+        return "list_sort_floats_copy"
+    elem_tid := ir_list_element_tid(list_idx)
+    if elem_tid == TID_UINT or elem_tid == TID_UINT64:
+        return "list_sort_uints_copy"
+    return "list_sort_copy"
+
 # the general method dispatch: self-hosted list builtins, closure-typed struct
 # fields, and ordinary impl/builtin methods with ARC bookkeeping.
 fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
@@ -1587,6 +1598,8 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     mut emit_name := ir_method_emit_name(mname, obj_type)
     if emit_name == "list_join" and ir_list_element_kind(node.children[0]) == "int":
         emit_name = "list_join_int"
+    elif emit_name == "list_sort_copy":
+        emit_name = ir_list_sort_emit_name(node.children[0])
     if ir_is_bool_returning_method(emit_name):
         ir_var_types.insert("__last_call", "bool")
 

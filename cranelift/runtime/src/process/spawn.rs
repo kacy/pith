@@ -86,7 +86,7 @@ unsafe fn run_argv_command(
 ) -> ResultPair {
     // SAFETY: Caller guarantees `program`, `cwd`, and all list elements are valid C strings or null.
     let Some(program_text) = (unsafe { pith_required_cstring(program) }) else {
-        return named_result(builtin, "\"\"", Err("no program named".to_string()));
+        return named_result(builtin, "", Err("no program named".to_string()));
     };
     // SAFETY: Preconditions forwarded from caller.
     let args = unsafe { pith_string_list_to_vec(argv) };
@@ -219,7 +219,7 @@ const INVALID_COMMAND: &str = "the command is not valid UTF-8";
 fn exec_output_impl(cmd_str: &str) -> ResultPair {
     let mut parts = cmd_str.split_whitespace();
     let Some(program) = parts.next() else {
-        return named_result("exec_output", "\"\"", Err("no program named".to_string()));
+        return named_result("exec_output", "", Err("no program named".to_string()));
     };
     let mut command = Command::new(program);
     crate::env_overlay::apply(&mut command);
@@ -245,6 +245,6 @@ fn exec_output_impl(cmd_str: &str) -> ResultPair {
 pub unsafe extern "C" fn pith_exec_output(cmd: *const i8) -> ResultPair {
     // SAFETY: `cmd` is null or a valid null-terminated C string.
     unsafe { with_cstr_str(cmd, exec_output_impl) }.unwrap_or_else(|| {
-        named_result("exec_output", "\"\"", Err(INVALID_COMMAND.to_string()))
+        named_result("exec_output", "", Err(INVALID_COMMAND.to_string()))
     })
 }

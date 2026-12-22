@@ -81,7 +81,7 @@ fn a_failed_listen_or_connect_names_the_address_and_the_reason() {
         );
         assert_eq!(
             unbox_result(pith_unix_listen(c"".as_ptr())),
-            Err("unix_listen failed: : the socket path is empty".to_string())
+            Err("unix_listen failed: \"\": the socket path is empty".to_string())
         );
     }
 }

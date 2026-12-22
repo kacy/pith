@@ -193,11 +193,14 @@ impl<T> From<std::io::Result<T>> for Outcome<T> {
 pub fn named_result(builtin: &str, name: &str, outcome: Result<i64, String>) -> ResultPair {
     match outcome {
         Ok(value) => result_ok(value),
-        Err(reason) => result_err(format!("{builtin} failed: {name}: {reason}").as_bytes()),
+        Err(reason) => {
+            let name = if name.is_empty() { "\"\"" } else { name };
+            result_err(format!("{builtin} failed: {name}: {reason}").as_bytes())
+        }
     }
 }
 
-/// Borrow the path a builtin was given, run `f` on it, and pack the outcome as
+/// Borrow the path or host name a builtin was given, run `f` on it, and pack the outcome as
 /// [`named_result`] does.
 ///
 /// # Safety
@@ -209,7 +212,7 @@ pub unsafe fn path_result(
 ) -> ResultPair {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { with_cstr_str(path, |text| named_result(builtin, text, f(text))) }
-        .unwrap_or_else(|| result_err(format!("{builtin} failed: the path is not valid UTF-8").as_bytes()))
+        .unwrap_or_else(|| result_err(format!("{builtin} failed: the name is not valid UTF-8").as_bytes()))
 }
 
 /// Borrow a C string's raw bytes, run a write operation `f`, and pack the

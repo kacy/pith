@@ -1,92 +1,90 @@
 # Passwords and tokens
 
-Authentication in Pith is four modules. `std.crypto.password` handles the
-password at rest, `std.crypto.jwt` handles the session that follows,
-`std.crypto.jwks` handles the tokens somebody else signed, and
-`std.crypto.oauth2` handles OAuth 2.0 and OpenID Connect client flows (see
-[docs/oauth2.md](oauth2.md)).
-`examples/auth.pith` runs the first two end to end,
-`examples/web_auth.pith` wires them into a `std.web` server (a login route
-that issues tokens and a middleware that guards everything else),
-`examples/jwks_verify.pith` verifies against a key set an issuer publishes,
-and `examples/oauth2_pkce_oidc.pith` / `examples/oauth2_service_account.pith`
-demonstrate OAuth 2.0 and OIDC client flows.
+This page covers storing passwords and checking JSON Web Tokens (JWTs).
 
-For a browser instead of an API, the session is the better carrier: a token
-in a cookie cannot be revoked before it expires, and a server-side session
-can. `std.web.session`, `std.web.csrf` and `std.web.auth` are that path.
-`docs/web.md` covers them, and `examples/web_login.pith` runs a password
-login through all three. This file covers the password, JWT, and JWKS
-modules underneath; see [docs/oauth2.md](oauth2.md) for OAuth 2.0 and
-OpenID Connect client flows.
+Which one you need depends on who's signing in:
 
-## Hashing a password
+| You have | Use |
+| --- | --- |
+| People signing in through a browser | A password here, and a [session](web.md#sign-people-in) to remember them |
+| An API of your own, with its own clients | A password or key, then a [token you sign](#issue-a-token) |
+| Tokens from an identity provider | [`std.crypto.jwks`](#check-tokens-from-an-identity-provider) |
+| "Sign in with..." | [OAuth 2.0 and OpenID Connect](oauth2.md) |
 
-`hash` takes a password and returns a PHC string. `verify` takes the password
-and the stored string and says whether they match.
+**Note:** for browsers, prefer a session. You can end one whenever you like. A
+token stays good until it expires.
+
+## Store a password
+
+`password.hash` gives you a string to put in your database, and
+`password.verify` checks an attempt against it:
 
 ```pith
 import std.crypto.password as password
 
-stored := password.hash("correct horse battery staple")!
-# $argon2id$v=19$m=19456,t=2,p=1$hMDYzMFA5NHRoZQ$Zk5MPFY7...
-
-password.verify("correct horse battery staple", stored)  # true
-password.verify("something else", stored)                # false
+fn main() -> Int!:
+    stored := password.hash("correct horse battery staple")!
+    print("{stored.len()} characters")
+    print("{password.verify("correct horse battery staple", stored)}")
+    print("{password.verify("something else", stored)}")
+    return 0
 ```
 
-The salt is fresh OS randomness on every call, so hashing the same password
-twice gives two different strings. Temporary Argon2id and BLAKE2b buffers are
-cleared with volatile zeroization before release. The comparison at the end of
-`verify` goes through `std.crypto.subtle` (guarded with `#[inline(never)]` and
-`black_box` so the compiler cannot fold or short-circuit it), so it looks at
-every byte whether or not the first one matched. A comparison that returns
-early leaks how much of the tag was right, one request at a time.
+```
+97 characters
+true
+false
+```
 
-`verify` returns a `Bool` instead of a result. A hash it cannot parse is a
-failed verification, which is the only safe reading: an API that returned an
-error there would sooner or later be called by something that treated
-"unparseable" as "fine".
+The string holds everything `verify` needs, so one column is enough:
 
-## The parameters, and why these ones
+```
+$argon2id$v=19$m=19456,t=2,p=1$VisbROaV41xJYXaRI8j5sA$eBP7uW83uVhbq2cWeJELgqWBsZKFJ3uS8BbTME2PyeM
+```
 
-The defaults are OWASP's Argon2id parameters: 19 MiB of memory, two passes, one
-lane, a 16 byte salt and a 32 byte tag. That measures around 30 ms per hash on
-a modest core.
+Every call makes its own random salt. Hash the same password twice and you get
+two different strings.
 
-| | Memory | Passes | Lanes | Measured |
-| --- | --- | --- | --- | --- |
-| The default | 19 MiB | 2 | 1 | ~30 ms |
-| RFC 9106 first option | 2 GiB | 1 | 4 | Over the runtime's 1 GiB cap |
-| RFC 9106 second option | 64 MiB | 3 | 4 | ~230 ms |
+`verify` returns `false` for a stored value it can't read. There's no error for
+you to mistake for a match.
 
-30 ms is a deliberate middle. It is expensive enough that an attacker who
-steals the database is buying time by the CPU-year, and cheap enough that a
-login endpoint under load is not attacking itself. An auth path that spends a
-quarter of a second per attempt hands anyone with a script a way to saturate
-it. The runtime derives single-threaded, so raising `lanes` costs wall clock
-time instead of saving it.
+**Important:** hashing is slow on purpose. Put a [rate
+limiter](web.md#slow-down-password-guessing) in front of your login, so nobody
+can guess at full speed or keep your CPU busy.
 
-To move off the defaults, build a `Params` and use `hash_with`:
+### Change the cost
+
+The defaults are OWASP's for Argon2id: 19 MiB of memory, 2 passes, 1 lane, a 16
+byte salt and a 32 byte tag. One hash takes around 30 ms on a modest core.
+
+To make it harder, build your own parameters:
 
 ```pith
-strict := password.params(65536, 3, 1)   # memory kib, passes, lanes
+strict := password.params(65536, 3, 1)   # memory in kib, passes, lanes
 stored := password.hash_with(secret, strict)!
 ```
 
-`params_with_lengths` also sets the salt and tag sizes. Everything is range
-checked before any derivation happens: at least 8 KiB of memory per lane and up
-to 1 GiB of memory, 1 to 1024 passes, 1 to 64 lanes, a salt of 8 to 1024 bytes,
-a tag of 16 to 1024 bytes, and passwords up to 4096 bytes. When verifying or
-parsing an untrusted stored PHC hash, `verify` and `parse_params` enforce
-tighter ceilings (at most 152 MiB of memory, 16 passes, and 4 lanes) so a
-crafted hash cannot trigger a denial of service.
+| Setting | Allowed |
+| --- | --- |
+| Memory | 8 KiB per lane, up to 1 GiB |
+| Passes | 1 to 1024 |
+| Lanes | 1 to 64 |
+| Salt, with `params_with_lengths` | 8 to 1024 bytes |
+| Tag, with `params_with_lengths` | 16 to 1024 bytes |
+| Password | Up to 4096 bytes |
 
-## Raising the parameters later
+More lanes make it slower and nothing else, because one thread does all the
+work.
 
-The cost parameters are written into the PHC string, so a hash stored under old
-parameters stays verifiable after you raise them. `needs_rehash` tells you
-which ones to replace:
+**Important:** `verify` won't check a hash that costs more than 152 MiB, 16
+passes or 4 lanes. That stops a planted hash from tying up your server. Stay
+under those, or nobody can sign in.
+
+### Raise the cost later
+
+A stored hash remembers its own parameters, so the old ones keep working.
+Replace each one when its owner signs in, because that's the only time you have
+the password:
 
 ```pith
 wanted := password.params(65536, 3, 1)
@@ -97,104 +95,125 @@ if password.verify(attempt, stored):
         save(user, stored)
 ```
 
-The rehash happens inside the successful login, because that is the only moment
-the plaintext password is in hand. A hash that cannot be parsed at all also
-reports as needing a rehash, which silently migrates anything left over from an
-older scheme the first time its owner signs in.
+## Issue a token
 
-## JSON Web Tokens
-
-`std.crypto.jwt` reads and writes the JWS compact serialization. Every
-algorithm both signs and verifies: HS256, HS384 and HS512 take a shared
-secret, and PS256, RS256, ES256 and EdDSA take a PKCS#8 private key (the DER
-inside what `openssl genpkey` writes, once the PEM armor is stripped).
-
-Which one to pick: HS\* when a single service both issues and checks its own
-tokens; EdDSA or PS256 when other parties need to verify without being able to
-forge; RS256 when the other end demands it, which hosted issuers commonly do.
-ES256 is there for the ecosystems that standardized on P-256.
+A JWT is a small signed document. Say what's in it, then sign it:
 
 ```pith
 import std.bytes as bytes
 import std.crypto.jwt as jwt
 
-secret := bytes.from_string_utf8(env("SESSION_SECRET"))
+fn main() -> Int!:
+    secret := bytes.from_string_utf8(env("TOKEN_SECRET"))
+    token := (jwt.claims()
+        .issuer("chat")
+        .audience("web")
+        .subject("u-1024")
+        .claim("role", "admin")
+        .expires_in(3600)
+        .sign_hs256(secret)!)
 
-token := jwt.claims().issuer("chat").subject("u-1024").expires_in(3600).sign_hs256(secret)!
-session := jwt.verify_hs256(token, secret, jwt.default_options())!
-print(session.subject())
+    expected := jwt.with_audience(jwt.with_issuer(jwt.default_options(), "chat"), "web")
+    session := jwt.verify_hs256(token, secret, expected)!
+    print("{session.subject()} is {session.claim("role")}")
+    return 0
 ```
 
-The builder writes the JSON, escapes the values, and stamps `iat` and `exp`
-at signing time. `expires_in` counts seconds from now, so no epoch arithmetic
-reaches your code. Custom claims go on with `.claim("role",
-"admin")` and `.claim_int("level", 9)`; a custom claim that spells a
-registered name (`iss`, `exp`, ...) is refused instead of silently
-overriding the setters. The `sign_*` methods cover every algorithm the
-module signs with.
+```
+u-1024 is admin
+```
 
-`verify_*` hands back a `Verified`. Read the registered subject with
-`.subject()` and anything else with `.claim(name)` / `.claim_int(name)`.
-For a struct of your own, the claims JSON is still there:
-`json.decode_text[T]` on `.claims` fills it. Raw claims JSON can also be
-signed directly with `jwt.sign_hs256(text, secret)` when it comes from
-somewhere else; a Pith string literal writes JSON with doubled braces,
-since a single `{` starts an interpolation.
+`expires_in` counts in seconds from now. It also stamps the time the token was
+issued.
 
-## The two things JWT libraries get wrong
+Three things to get right:
 
-### Algorithm confusion
+- **Always set `expires_in`.** Without it, or with 0 or less, the token has no
+  expiry and is good forever.
+- **Use a long random secret**, at least 32 bytes, from the environment. Nothing
+  checks its length, and anyone who guesses it can sign tokens as you.
+- **Start each token from a fresh `jwt.claims()`.** `claim` and `claim_int` add
+  to the value you call them on, so a claim added to a shared one shows up in
+  every token made from it.
 
-Every verifier names the algorithm it accepts. `verify_hs256` verifies HS256
-and nothing else; the token's own `alg` header is only ever compared against
-the name the caller passed, and no code path selects a verifier from it.
+A token is signed, and it isn't encrypted. Whoever holds it can read it.
 
-This closes the classic attack: take a token meant for an RSA verifier,
-re-sign it as HS256 using the RSA *public* key as the HMAC secret, and hand it
-to a verifier that trusts the header. Against `verify_rs256` that token is
-refused on its `alg` before its signature is looked at.
+Your own claims go in with `claim(name, value)` and `claim_int(name, value)`.
+The names JWT reserves, such as `iss` and `exp`, are refused there. Read them
+back with the same two names on what `verify` returns: a missing one is `""` or
+`0`. For the whole set, `json.decode_text[T](session.claims)` fills in a struct.
 
-### alg: none
+If the claims come from somewhere else as JSON, sign the text with
+`jwt.sign_hs256(text, secret)`.
 
-Such a token is refused outright, in any spelling of case, with or without a
-signature field bolted on the end, and there is no option to turn it back on.
-The spec may describe an unsecured JWS, but a verifier should never accept
-one.
+### Pick an algorithm
 
-### And the smaller ones
+| Algorithm | Use it when | Key to sign | Key to verify |
+| --- | --- | --- | --- |
+| HS256, HS384, HS512 | One service issues and checks | The shared secret | The same secret |
+| EdDSA | Others check, and can't forge | PKCS#8 private key | The raw 32 byte public key |
+| PS256 | The same, with RSA | PKCS#8 private key | PKCS#1 `RSAPublicKey` DER |
+| RS256 | The other side asks for it | PKCS#8 private key | PKCS#1 `RSAPublicKey` DER |
+| ES256 | The other side uses P-256 | PKCS#8 private key | The uncompressed point: `0x04`, x, y |
 
-A `crit` header parameter is rejected per RFC 7515 section 4.1.11, since a
-verifier that ignores an extension the issuer marked critical is ignoring the
-thing the issuer said not to ignore. Signature comparison goes through
-`std.crypto.subtle`. The token length, header parameter count, claim count and
-audience list are all bounded.
+Each has a `sign_` and a `verify_` function, such as `sign_eddsa` and
+`verify_eddsa`.
 
-## Checking the claims
+Read a private key from a `BEGIN PRIVATE KEY` file with
+`encoding.pem_decode(text)!.body`. If yours says `BEGIN RSA PRIVATE KEY`,
+convert it first with `openssl pkcs8 -topk8`. For an RSA public key from a
+certificate, use the `subject_public_key` that `std.crypto.x509` gives you.
 
-`Options` decides which registered claims get checked. The defaults check
-`exp`, `nbf` and `iat` with a minute of clock skew, and compare nothing the
-caller has not named:
+## Check a token
+
+Say what you expect, and verify against it:
 
 ```pith
 expected := jwt.with_audience(jwt.with_issuer(jwt.default_options(), "chat"), "web")
-session := jwt.verify_hs256(token, secret, expected)!
+session := jwt.verify_hs256(token, secret, expected) catch:
+    return http.unauthorized_response()
 ```
 
-The builders compose, each returning a new `Options`:
+By default, it checks the expiry and the other times, with a minute of leeway
+for clocks that disagree.
 
-- `with_issuer`, `with_audience`, `with_subject`: compare `iss`, `sub`, and
-  `aud`, which may be a string or an array of them
-- `with_leeway`: how much clock skew the time comparisons tolerate
-- `requiring_exp`: refuse a token that carries no `exp` at all
-- `at_time`: validate against a fixed Unix timestamp instead of the clock
-- `without_time_checks`: turn off `exp`, `nbf` and `iat`, for replaying a
-  fixed vector and not for traffic
+**Important:** the defaults don't check who issued the token or who it's for,
+and they accept one with no expiry. Name what you expect:
 
-## Tokens you did not mint
+| Option | What it does |
+| --- | --- |
+| `with_issuer(options, name)` | Requires this `iss` |
+| `with_audience(options, name)` | Requires this in `aud` |
+| `with_subject(options, name)` | Requires this `sub` |
+| `requiring_exp(options)` | Refuses a token with no expiry |
+| `with_leeway(options, seconds)` | Changes the 60 seconds of leeway |
+| `at_time(options, seconds)` | Checks against a fixed time, for tests |
+| `without_time_checks(options)` | Skips the times. For test vectors only |
 
-`jwt.verify_*` wants the key in hand. An identity provider does not hand you
-one: it publishes a JSON Web Key Set at a URL and rotates what is in it when
-it likes. `std.crypto.jwks` handles that side.
+A failure says what was wrong, such as `token expired` or
+`token audience does not match`. Log that, and tell the caller only that it's a
+401.
+
+### Attacks it stops for you
+
+**A token that picks its own algorithm.** `verify_rs256` checks RS256 and
+nothing else. A forger who re-signs a token as HS256, with your public key as
+the secret, is refused before the signature is looked at:
+
+```
+token is signed with HS256, expected RS256
+```
+
+**A token that isn't signed.** `alg: none` is refused however it's spelled, and
+there's no option to allow it.
+
+A token with a `crit` header is refused too. Tokens can be up to 8192 bytes,
+with up to 64 claims.
+
+## Check tokens from an identity provider
+
+A provider publishes its public keys at a URL and changes them when it likes.
+`std.crypto.jwks` fetches them and picks the right one:
 
 ```pith
 import std.crypto.jwks as jwks
@@ -204,108 +223,62 @@ expected := jwt.with_issuer(jwt.default_options(), "https://issuer.example.com")
 session := keys.verify(token, expected)!
 ```
 
-Build the cache once at startup and share it. It fetches on first use and
-again when its TTL has passed (`.ttl(seconds)`, an hour by default), so an
-issuer is asked for its keys on a timer instead of on a request. The fetch
-has a timeout (`.timeout_ms`) and a response size cap (`.max_bytes`), and the
-lock is never held across it.
+Make one cache at startup and share it. It fetches the keys when they're first
+needed, and again when they're an hour old.
 
-With a document you already have (vendored, or read from disk at startup),
-skip the cache:
+**Important:** name the issuer, and your own audience with `with_audience`.
+Without that, a token the provider made for another app works on yours.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `.ttl(seconds)` | 3600 | How long fetched keys are used |
+| `.refresh_cooldown(seconds)` | 60 | The shortest gap between early fetches |
+| `.timeout_ms(ms)` | 5000 | How long a fetch may take |
+| `.max_bytes(n)` | 262144 (256 KiB) | The biggest key set |
+
+When a token names a key you don't have, the provider has probably changed its
+keys, so the cache fetches again. The cooldown keeps made-up key names from
+turning into a flood of requests. To fetch right now, call `keys.refresh()`.
+
+The URL has to be `https`. Whoever controls those keys can sign tokens you'll
+accept. `http` works only for this machine, such as a sidecar on `127.0.0.1`.
+
+If you already have the document, skip the cache:
 
 ```pith
 set := jwks.parse(document)!
 session := set.verify(token, expected)!
 ```
 
-`set.keys` is the parsed list. Each `Key` carries its `kid`, the algorithm it
-verifies, and the `material` in the form the matching `jwt.verify_*` takes:
-the PKCS#1 RSAPublicKey DER for RS256 and PS256, the uncompressed point for
-ES256, the raw 32 bytes for EdDSA. A caller who wants to do the verification
-itself can, without redoing the JWK conversion.
+`set.keys` has each key's `kid`, algorithm and material, in the form
+`jwt.verify_*` takes.
 
-### The algorithm comes from the key
+### Which keys are used
 
-Which algorithm a key verifies is a property of the key: an RSA key verifies
-RS256 (or PS256 if it says so), a P-256 key verifies ES256, an Ed25519 key
-verifies EdDSA. `jwks` reads that off the key material (the JWK's own `alg`
-when it states one, `kty` and `crv` otherwise) and hands the answer to the
-matching `jwt.verify_*`, which then compares the token's `alg` header against
-that name and refuses the token if they differ.
+The key decides the algorithm, and the token doesn't. An RSA key checks RS256,
+or PS256 if it says so. A P-256 key checks ES256, and an Ed25519 key checks
+EdDSA.
 
-So the token's header selects nothing. Its `kid` picks which key to try, and
-that is all it does. This is the same shape `std.crypto.jwt` already has,
-extended one step out, so a rotated key set cannot introduce an algorithm
-either.
+A key set can hold up to 32 keys. Ones for encryption, and kinds Pith doesn't
+support, are skipped. If nothing's left, the parse fails.
 
-A JWK missing `kty` or carrying a symmetric key (`kty: oct`) is refused
-outright, and the whole parse fails instead of skipping it. A key set is a
-public document; a shared secret in one hands every reader the ability to sign.
-A JWK that claims an algorithm from a different key family (`kty: RSA` with
-`alg: ES256`) is refused for the same reason: it describes something that does
-not exist, and the interesting question is who wrote it.
+The whole set is refused if it has a shared secret in it (`kty: oct`), a key
+with no `kty`, or a key that claims an algorithm its type can't do.
 
-`jwks.parse` skips keys of a type this module does not implement, keys marked
-`use: enc`, keys with unsupported curves (non-P-256 `EC`, non-Ed25519 `OKP`),
-and keys declaring unsupported algorithms (`RS384`, `RS512`, `PS384`, `PS512`,
-`ES384`, `ES512`, `RSA-OAEP*`, `ECDH*`) when paired with their matching key
-family, instead of treating them as fatal: an issuer publishing one key you can
-use and one you cannot is publishing a set you can still use.
+A token with no `kid` is tried against every key.
 
-### Rotation
+## Examples to run
 
-A token naming a `kid` the cached set does not hold is what a rotation looks
-like from here, so it is worth one refetch, but no more than one per cooldown
-(`.refresh_cooldown(seconds)`, a minute by default). Otherwise a stream of
-invented `kid`s becomes a stream of requests at the issuer. `refresh()`
-fetches now, whatever the TTL says, for when something outside told you the
-keys moved.
+| File | What it shows |
+| --- | --- |
+| `examples/auth.pith` | A password, a token, and what gets turned away |
+| `examples/web_auth.pith` | A login that issues tokens, and a guard that checks them |
+| `examples/web_login.pith` | A browser login with a session |
+| `examples/jwks_verify.pith` | Tokens from an issuer, and the forgeries |
 
-A token with no `kid` is tried against every key in the set, which is what a
-single-key issuer needs; a set with exactly one key reports that key's own
-refusal instead of a generic one, so an expired token still says "expired".
+## Related reading
 
-### HTTPS
-
-The key set is the root of trust for every token you accept. Over plain HTTP
-anyone on the path replaces it with keys of their own and mints whatever they
-like. `jwks.cache` allows an `http` URL only for a loopback host (such as a
-sidecar on `127.0.0.1`, `::1`, or `localhost`), and actively refuses
-non-loopback `http` as well as any other non-`https` scheme.
-
-`examples/jwks_verify.pith` runs the whole thing against an issuer in the
-same process: the published set, a token it signed, and the forgeries that
-get turned away.
-
-## Interoperability
-
-The tests verify the RFC 7515 appendix A.1 HS256 token and the appendix A.3
-ES256 token against the exact serializations the RFC prints, and
-`tests/cases/test_jwt_asymmetric.pith` verifies an RS256 and an EdDSA token
-signed with OpenSSL. A token that only round trips against the module that
-made it says nothing about talking to anyone else.
-
-The signing half is held to the same standard. RSA PKCS#1 v1.5 and Ed25519 are
-deterministic, so for a fixed key and claims there is exactly one valid token,
-and the tests check that `sign_rs256` and `sign_eddsa` produce, byte for byte,
-the token OpenSSL produces. ES256 cannot be pinned like that (every signature
-uses a fresh nonce on purpose, because a repeated ECDSA nonce forfeits the
-private key), so it is tested by round trip and by checking that two
-signatures over the same input differ.
-
-ES256 needs a small translation on the way in: JWS carries the ECDSA signature
-as r and s glued together at a fixed width, and the runtime's verifier reads
-the ASN.1 DER encoding, so `verify_es256` re-wraps it. Signing needs no
-translation, because the runtime signs in the fixed-width form directly.
-
-Key formats, which are the usual place to get stuck:
-
-- `verify_eddsa` takes the raw 32 byte Ed25519 public key
-- `verify_es256` takes the uncompressed P-256 point: `0x04`, then x, then y
-- `verify_rs256` and `verify_ps256` take the PKCS#1 RSAPublicKey DER, which is
-  what `std.crypto.x509` returns as a certificate's `subject_public_key`
-- Every asymmetric `sign_*` (`sign_ps256`, `sign_rs256`, `sign_es256`,
-  `sign_eddsa`) takes a PKCS#8 private key (`encoding.pem_decode(text)!.body`
-  from a `BEGIN PRIVATE KEY` file), whereas `sign_hs*` take the shared secret
-  `Bytes`. An RSA key in the older `BEGIN RSA PRIVATE KEY` form needs one pass
-  through `openssl pkcs8 -topk8` first
+- [Web apps](web.md#sign-people-in): sessions, sign-in and CSRF protection.
+- [OAuth 2.0 and OpenID Connect](oauth2.md): signing in through another service.
+- [How the auth modules work](internals/auth.md): the reasons for the defaults
+  and the interoperability tests, for people working on Pith.

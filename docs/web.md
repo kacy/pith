@@ -334,10 +334,6 @@ tick 1
 tick 2
 ```
 
-**Note:** if you serve this with `listen_tls`, [raise the idle
-timeout](#http2-and-tls). A stream over HTTP/2 is cut off at 5 seconds
-otherwise.
-
 The headers go through your middleware first, and then the function runs on the
 same task. If it fails, or the client leaves, the response stops there and the
 client can tell it was cut short.
@@ -895,17 +891,21 @@ app.listen_h2c("0.0.0.0", 8080)!
 [TLS](tls.md) covers the formats.
 
 Over `listen_tls`, an HTTP/2 connection uses your `max_header_bytes`,
-`max_body_bytes` and idle timeout. `listen_h2c` uses the fixed limits below and
-ignores your config.
+`max_body_bytes`, and your idle, body and write timeouts. `listen_h2c` uses the
+fixed limits below and ignores your config.
 
-**Important:** with HTTP/2 over TLS, the idle timeout keeps running while your
-handler works or streams. If the client has nothing to send for 5 seconds, the
-default, it's cut off in the middle. For slow handlers and long streams, raise
-it:
+The timeouts work a little differently here, because one connection carries many
+requests:
 
-```pith
-app := web.new().with_config(web.server_config().with_idle_timeout(60000))
-```
+- The idle timeout counts only while no request is open. A slow handler or a
+  long stream can take as long as it needs.
+- The write timeout limits each write to the connection, not a whole response.
+- A body that runs out of time gets `408`, and the other requests on the
+  connection carry on.
+
+If a client goes quiet for a minute with a request open, the server sends it a
+`PING`. One that's still there answers, and nothing happens. One that sends
+nothing for two minutes is gone, and its connection closes.
 
 ### HTTP/2 limits
 
@@ -923,7 +923,8 @@ app := web.new().with_config(web.server_config().with_idle_timeout(60000))
 | One frame | 16 KiB | `GOAWAY` (`FRAME_SIZE_ERROR`) |
 | Frames waiting to be sent | 256 | `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Wait for a client that won't take data | 30 s | Stream reset, `CANCEL` |
-| Quiet connection | 120 s. Your idle timeout replaces it on `listen_tls` | Dropped |
+| Connection with no open request | 120 s. Your idle timeout replaces it on `listen_tls` | `GOAWAY`, then closed |
+| Client that answers nothing, not even a `PING` | 120 s | Dropped |
 | Connections, across every HTTP/2 listener | 512 | The next one waits |
 
 A client can't get around the 128 by resetting its requests. A reset one still

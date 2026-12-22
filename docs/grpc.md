@@ -470,7 +470,8 @@ You can't change these yet. They're well above what normal traffic needs.
 | Calls at once on a connection | 128 | `REFUSED_STREAM` |
 | Connections, with every other HTTP/2 server in the process | 512 | The next one waits |
 | Control frames a client takes without progress | 1024 | The connection closes |
-| A quiet connection | 2 minutes | Dropped |
+| A connection with no open call | 2 minutes | Closed |
+| A client that answers nothing, not even a `PING` | 2 minutes | Dropped |
 | Waiting for a peer that won't take data | 30 seconds | The stream is cancelled |
 
 A request that's cut off, or a second message where one was expected, gets

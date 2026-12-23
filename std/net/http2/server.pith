@@ -80,8 +80,12 @@ FLOW_CONTROL_OVERFLOW := "http2: flow-control window overflow"
 
 # CVE-2023-44487 / CVE-2025-8671 (HTTP/2 Rapid Reset & MadeYouReset) guard:
 # maximum net client- or server-initiated stream resets without offsetting
-# completed streams before terminating with GOAWAY(ENHANCE_YOUR_CALM).
+# completed streams before terminating with GOAWAY(ENHANCE_YOUR_CALM). the count
+# also falls by FORGIVEN_RESETS each time the connection's watcher looks at it,
+# ten times a second, so a client that gives up on requests now and then can keep
+# one connection for days.
 MAX_RAPID_RESETS := 256
+FORGIVEN_RESETS := 25
 RAPID_RESET_ERROR := "http2: too many rapid stream resets"
 
 # CVE-2019-9518 guard: cap consecutive empty non-END_STREAM DATA frames. control
@@ -910,6 +914,11 @@ impl Server:
             if self.rapid_resets > 0:
                 self.rapid_resets -= 1
             self.empty_data_frames = 0
+
+    # let a little of the reset count go (see MAX_RAPID_RESETS).
+    fn forgive_resets():
+        locked self.mu:
+            self.rapid_resets = max(0, self.rapid_resets - FORGIVEN_RESETS)
 
     # hand every open stream a cancel event, so a handler parked on recv_event()
     # wakes and can end its rpc itself.
@@ -2240,6 +2249,7 @@ fn watch_connection(server: Server):
             return
         now := time.mono_millis()
         server.expire_bodies(now)
+        server.forgive_resets()
         verdict := server.check_quiet(now)
         if verdict == QUIET_PING:
             send_ping(server)
@@ -3155,6 +3165,21 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
     assert_eq(s4.active_count(), 1)
     handle_frame(s4, frames.data_frame(1, bytes.from_string_utf8("d"), false))!
     assert_eq(s4.active_count(), 0)
+
+test "resets that are spread out do not end the connection":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    s.register(1, new_inbox(4))
+    # a client that cancels 100 requests a second, for a minute
+    for _ in 0..600:
+        for _ in 0..10:
+            handle_frame(s, frames.rst_stream_frame(1, frames.ERROR_CANCEL)!)!
+        s.forgive_resets()
+    # and a burst still does
+    mut result := handle_frame(s, frames.rst_stream_frame(1, frames.ERROR_CANCEL)!)
+    for _ in 0..MAX_RAPID_RESETS:
+        result = handle_frame(s, frames.rst_stream_frame(1, frames.ERROR_CANCEL)!)
+    assert_eq(result.err, RAPID_RESET_ERROR)
+    s.shutdown_streams()
 
 test "http2 request validation enforces :scheme, host/:authority agreement, forbidden headers, and trailer END_STREAM":
     # missing :scheme rejected

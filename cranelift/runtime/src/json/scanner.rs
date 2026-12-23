@@ -9,37 +9,61 @@ pub(super) fn skip_ws(input: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// The end of the number span at `pos`: the maximal run of the bytes a
-/// json number is written with. The span is the unit the filler hands to
-/// the float conversion and the unit a number is read by.
+/// The end of the digits at `pos`, or None when there is none.
 #[inline(always)]
-pub(super) fn number_span_end(input: &[u8], pos: usize) -> usize {
+fn digits_end(input: &[u8], pos: usize) -> Option<usize> {
     let mut i = pos;
-    while i < input.len() && nested_is_number_char(input[i]) {
+    while i < input.len() && input[i].is_ascii_digit() {
         i += 1;
     }
-    i
+    (i > pos).then_some(i)
 }
 
-/// The f64 a json number span denotes, or None when the span is not a
-/// finite number. The conversion is std's `f64::from_str`, the one
-/// `parse_float` uses, so the filler, the generated flat decoder and the
-/// node parser agree on the value to the last bit. The span's bytes are digits, sign, `.`, `e` and
-/// `E` only, so `NaN` and `Infinity` can never reach the conversion; an
-/// exponent past the type's range comes back infinite and is refused
-/// here, which leaves `1.7976931348623157e308` the largest value a field
-/// takes and `5e-324` the smallest positive one. An integer span (`3`)
-/// converts like any other and widens to `3.0`; `-0.0` keeps its sign.
+/// The end of the json number at `pos`, or None when there is no number there.
+/// The grammar is rfc 8259's: an optional `-`, an integer part that has no
+/// zero in front of another digit, then an optional fraction and an optional
+/// exponent, each with a digit. `010` ends after its zero, and the caller finds
+/// a digit where a separator belongs.
 #[inline(always)]
-pub(super) fn float_of_span(span: &[u8]) -> Option<f64> {
-    let text = std::str::from_utf8(span).ok()?;
-    let value: f64 = text.parse().ok()?;
-    if value.is_finite() {
-        Some(value)
+fn number_end(input: &[u8], pos: usize) -> Option<usize> {
+    let start = pos + usize::from(input.get(pos) == Some(&b'-'));
+    let mut i = if input.get(start) == Some(&b'0') {
+        start + 1
     } else {
-        None
+        digits_end(input, start)?
+    };
+    if input.get(i) == Some(&b'.') {
+        i = digits_end(input, i + 1)?;
+    }
+    if matches!(input.get(i), Some(b'e' | b'E')) {
+        let signed = matches!(input.get(i + 1), Some(b'+' | b'-'));
+        i = digits_end(input, i + 1 + usize::from(signed))?;
+    }
+    Some(i)
+}
+
+/// The f64 of the json number at `pos`, as its bits, and the position after it.
+/// `Err` when there is no json number there or it is not a finite f64. The
+/// conversion is std's `f64::from_str`, the one `parse_float` uses, so the
+/// filler, the generated flat decoder and the node parser agree on the value to
+/// the last bit. It takes more than json does (`1.`, `.5`, `+5`, `NaN`), which
+/// is why the grammar decides the span. An exponent past the type's range
+/// comes back infinite and is refused here, which leaves
+/// `1.7976931348623157e308` the largest value a field takes and `5e-324` the
+/// smallest positive one. An integer (`3`) converts like any other number and
+/// widens to `3.0`; `-0.0` keeps its sign.
+#[inline(always)]
+pub(super) fn nested_read_float(input: &[u8], pos: usize) -> Result<(i64, usize), ()> {
+    let end = number_end(input, pos).ok_or(())?;
+    let text = std::str::from_utf8(&input[pos..end]).map_err(|_| ())?;
+    let value: f64 = text.parse().map_err(|_| ())?;
+    if value.is_finite() {
+        Ok((value.to_bits() as i64, end))
+    } else {
+        Err(())
     }
 }
+
 /// std.json's json_utf8_encode.
 fn nested_push_utf8(out: &mut Vec<u8>, code: u32) {
     if code < 0x80 {
@@ -126,7 +150,8 @@ pub(super) fn nested_unescape(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// std.json's parse_string_raw: the content of the string opening at
 /// `pos`, decoded when it carried an escape, and the position after its
-/// closing quote. `Err` is an unterminated string or a bad escape.
+/// closing quote. `Err` is an unterminated string, a bad escape or a control
+/// byte, which json writes as an escape.
 pub(super) fn nested_read_string(input: &[u8], pos: usize) -> Result<(std::borrow::Cow<'_, [u8]>, usize), ()> {
     // one scan finds the end quote and whether a backslash sat before it,
     // so a string without escapes, which is nearly every one, is looked at
@@ -143,6 +168,7 @@ pub(super) fn nested_read_string(input: &[u8], pos: usize) -> Result<(std::borro
                 escaped = true;
                 i += 2;
             }
+            0..=31 => return Err(()),
             _ => i += 1,
         }
     };
@@ -158,33 +184,24 @@ pub(super) fn nested_read_string(input: &[u8], pos: usize) -> Result<(std::borro
 
 #[inline(always)]
 pub(super) fn nested_is_number_start(b: u8) -> bool {
-    b.is_ascii_digit() || b == b'-' || b == b'+'
+    b.is_ascii_digit() || b == b'-'
 }
 
-#[inline(always)]
-fn nested_is_number_char(b: u8) -> bool {
-    b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')
-}
-
-/// std.json's number branch with parse_integer_manual: the span of number
-/// characters at `pos`; `Ok(None)` when it holds a `.`, `e` or `E` and so
-/// parses as a float, `Err` when the integer is outside i64, as json.parse
-/// refuses it. Signs and stray number characters inside the span are
-/// skipped the way the parser skipped them, so `1-2` reads as 12 and `-`
-/// alone as 0. The digits are accumulated as a negative number, since
-/// i64::MIN has no positive counterpart.
+/// The number at `pos` and the position after it: `Ok(None)` when it has a
+/// fraction or an exponent and so parses as a float, `Err` when it is not a
+/// json number or its integer is outside i64, as json.parse refuses it. The
+/// digits are accumulated as a negative number, since i64::MIN has no positive
+/// counterpart.
 pub(super) fn nested_read_number(input: &[u8], pos: usize) -> Result<(Option<i64>, usize), ()> {
-    let i = number_span_end(input, pos + 1);
-    if input[pos + 1..i].iter().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-        return Ok((None, i));
-    }
-    let span = &input[pos..i];
-    let neg = span[0] == b'-';
+    let i = number_end(input, pos).ok_or(())?;
+    let neg = input[pos] == b'-';
+    let digits = &input[pos + usize::from(neg)..i];
     let mut value: i64 = 0;
-    for &b in span {
-        if b.is_ascii_digit() {
-            value = value.checked_mul(10).and_then(|v| v.checked_sub((b - b'0') as i64)).ok_or(())?;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return Ok((None, i));
         }
+        value = value.checked_mul(10).and_then(|v| v.checked_sub((b - b'0') as i64)).ok_or(())?;
     }
     let value = if neg { value } else { value.checked_neg().ok_or(())? };
     Ok((Some(value), i))

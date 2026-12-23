@@ -34,12 +34,15 @@ pub struct JsonCheckpoint:
 # shallow scalar fields from a json object. a number lands in `ints` when
 # it is written as an integer and in `floats` when it carries a fraction
 # or an exponent; the float accessors read both, widening an integer.
+# `others` names the keys that hold an array or an object. a null is not
+# recorded, so a key that holds one reads as absent.
 pub struct JsonScalarObject:
     pub ok: Bool
     pub strings: Map[String, String]
     pub ints: Map[String, Int]
     pub bools: Map[String, Bool]
     pub floats: Map[String, Float]
+    pub others: List[String]
 
 # error returned by the typed json decoding helpers.
 pub struct JsonDecodeError:
@@ -519,7 +522,7 @@ fn json_scalar_object(ok: Bool) -> JsonScalarObject:
     mut int_values_map: Map[String, Int] := {}
     mut bool_values_map: Map[String, Bool] := {}
     mut float_values_map: Map[String, Float] := {}
-    return JsonScalarObject(ok, string_values_map, int_values_map, bool_values_map, float_values_map)
+    return JsonScalarObject(ok, string_values_map, int_values_map, bool_values_map, float_values_map, [])
 
 # -0.0: the sign bit alone, which the tests below expect a `-0.0` to read
 # as. spelled as a subtraction because the literal 9223372036854775808
@@ -876,6 +879,8 @@ fn json_scalar_clear_key(result: JsonScalarObject, key: String):
     result.ints.remove(key)
     result.bools.remove(key)
     result.floats.remove(key)
+    if let at = result.others.index_of(key):
+        result.others.remove(at)
 
 fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
     result := json_scalar_object(true)
@@ -949,11 +954,12 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             handled = true
         if not handled and (b == 123 or b == 91):
             # a nested value under a key no scalar field reads: walked
-            # past, not recorded.
+            # past, and its key kept.
             skipped := fill_skip_value(input, pos)
             if skipped < 0:
                 return json_scalar_object(false)
             json_scalar_clear_key(result, key.value)
+            result.others.push(key.value)
             pos = skipped
             handled = true
         if not handled:
@@ -965,7 +971,7 @@ fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
             continue
         if pos < input.len() and input[pos] == 125:
             pos = json_byte_skip_whitespace(input, pos + 1)
-            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats)
+            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats, result.others)
         return json_scalar_object(false)
     return json_scalar_object(false)
 
@@ -1493,6 +1499,18 @@ pub fn scalar_float_or(object: JsonScalarObject, key: String, default_value: Flo
 pub fn scalar_has_float(object: JsonScalarObject, key: String) -> Bool:
     return object.floats.contains_key(key) or object.ints.contains_key(key)
 
+ # returns true when a scanned scalar object has a value under the key, of any
+ # kind but null. the typed decoder asks this about an optional field and one
+ # with a default, so a value of the wrong type is an error for them as it is
+ # for a required field.
+pub fn scalar_has(object: JsonScalarObject, key: String) -> Bool:
+    return scalar_has_float(object, key) or scalar_has_string(object, key) or scalar_has_bool(object, key) or object.others.contains(key)
+
+fn json_scalar_field_error(object: JsonScalarObject, kind: String, key: String) -> JsonDecodeError:
+    if scalar_has(object, key):
+        return json_wrong_field_error(kind, key)
+    return json_missing_field_error(kind, key)
+
  # decodes a shallow scalar object or returns a typed error.
 pub fn decode_scalars_bytes(input: Bytes) -> JsonScalarObject!JsonDecodeError:
     object := scan_object_scalars_bytes(input)
@@ -1508,19 +1526,19 @@ pub fn decode_scalars(input: String) -> JsonScalarObject!JsonDecodeError:
 pub fn require_string(object: JsonScalarObject, key: String) -> String!JsonDecodeError:
     if object.strings.contains_key(key):
         return object.strings[key]
-    fail JsonDecodeError("missing string field: " + key)
+    fail json_scalar_field_error(object, "string", key)
 
  # gets a required int field from a scanned scalar object.
 pub fn require_int(object: JsonScalarObject, key: String) -> Int!JsonDecodeError:
     if object.ints.contains_key(key):
         return object.ints[key]
-    fail JsonDecodeError("missing int field: " + key)
+    fail json_scalar_field_error(object, "int", key)
 
  # gets a required bool field from a scanned scalar object.
 pub fn require_bool(object: JsonScalarObject, key: String) -> Bool!JsonDecodeError:
     if object.bools.contains_key(key):
         return object.bools[key]
-    fail JsonDecodeError("missing bool field: " + key)
+    fail json_scalar_field_error(object, "bool", key)
 
  # gets a required float field from a scanned scalar object. a number
  # written as an integer in the document widens (`3` reads 3.0).
@@ -1529,7 +1547,7 @@ pub fn require_float(object: JsonScalarObject, key: String) -> Float!JsonDecodeE
         return object.floats[key]
     if object.ints.contains_key(key):
         return object.ints[key].to_float()
-    fail JsonDecodeError("missing float field: " + key)
+    fail json_scalar_field_error(object, "float", key)
 
  # scans one required string field from object bytes without building a map.
 pub fn scan_required_string_bytes(input: Bytes, key: String) -> String!JsonDecodeError:
@@ -2151,6 +2169,12 @@ fn json_object_get_in(pool: JsonPool, handle: Int, key: String) -> Int:
 # Returns true if an object contains the specified key.
 pub fn object_has(handle: Int, key: String) -> Bool:
     return json_object_get_in(json_pool, handle, key) >= 0
+
+## whether an object has a value under the key that is not null. the typed
+## decoder treats a null as a field that is not there.
+pub fn object_has_value(handle: Int, key: String) -> Bool:
+    value := json_object_get_in(json_pool, handle, key)
+    return value >= 0 and not handle_has_type_in(json_pool, value, JsonKind.Null)
 
 # requires an object handle or returns a typed decode error.
 pub fn require_object_handle(handle: Int) -> Int!JsonDecodeError:

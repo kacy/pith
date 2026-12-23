@@ -10,15 +10,28 @@ mod tests;
 use crate::bytes::with_bytes;
 use crate::ffi_util::with_cstr_bytes;
 use fill::nested_fill_object;
-use scanner::{float_of_span, nested_unescape, skip_ws};
+use scanner::{nested_read_float, nested_unescape, skip_ws};
 use targets::{DtorTable, ObjectTarget};
 
 /// What `pith_json_float_bits` answers for a span that is not a finite
 /// number: a NaN, which no finite value's bit pattern can be.
 pub const JSON_FLOAT_REFUSED: i64 = 0x7ff8_0000_0000_0001;
 
+/// The data pointer of a bytes handle that holds valid utf-8, or 0. The flat
+/// decoder copies its strings straight out of the input, so a `Bytes` input is
+/// checked once, before it starts.
+///
+/// # Safety
+/// handle must be a valid PithBytes or garbage.
+#[no_mangle]
+pub unsafe extern "C" fn pith_json_text_ptr(handle: i64) -> i64 {
+    let text_ptr = |data: &[u8]| std::str::from_utf8(data).map_or(0, |text| text.as_ptr() as i64);
+    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
+    unsafe { crate::bytes::with_bytes(handle, text_ptr) }.unwrap_or(0)
+}
+
 /// The f64 bit pattern of the json number span `ptr[start..end]`, through
-/// `float_of_span`, or `JSON_FLOAT_REFUSED`. The flat decoder the compiler
+/// `nested_read_float`, or `JSON_FLOAT_REFUSED` when the span is not one number. The flat decoder the compiler
 /// generates scans the span itself and hands it here, so a Float field
 /// gets the value `parse_float` and the node parser give the same text.
 ///
@@ -33,9 +46,9 @@ pub unsafe extern "C" fn pith_json_float_bits(ptr: i64, start: i64, end: i64) ->
     let span = unsafe {
         std::slice::from_raw_parts((ptr as *const u8).add(start as usize), (end - start) as usize)
     };
-    match float_of_span(span) {
-        Some(value) => value.to_bits() as i64,
-        None => JSON_FLOAT_REFUSED,
+    match nested_read_float(span, 0) {
+        Ok((bits, read)) if read == span.len() => bits,
+        _ => JSON_FLOAT_REFUSED,
     }
 }
 

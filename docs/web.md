@@ -202,7 +202,8 @@ a 400.
 | `Int` | An integer. `1.5` is an error |
 | `Float` | Any number, `3` and `-2.5e-3` included |
 | `String`, `Bool` | The same |
-| `Int?`, `String?` and so on | `none` when the key is missing |
+| `Int?`, `String?` and so on | The same, or `none` when the key is missing or `null` |
+| A field with a default | The same, or the default when the key is missing or `null` |
 | Another struct | An object |
 | `List[...]` | An array of numbers, strings, booleans, structs, lists or maps |
 | `Map[String, ...]` | An object whose keys are data |

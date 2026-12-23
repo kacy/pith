@@ -34,7 +34,7 @@ fn main() -> Int!:
 shop on 0.0.0.0:8080
 ```
 
-A field with a default can be missing from the document, and so can an optional one.
+A field with a default can be missing from the document or null, and so can an optional one.
 Anything else has to be there, with the right type:
 
 ```

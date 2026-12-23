@@ -48,8 +48,10 @@ pub fn parse_line(re: Regex, line: String) -> Hit?:
         status := parse_int(c[5]) catch -1
         if status < 0:
             return none
-        size := parse_int(c[6]) catch 0
-        millis := parse_int(c[7]) catch 0
+        size := parse_int(c[6]) catch -1
+        millis := parse_int(c[7]) catch -1
+        if size < 0 or millis < 0:
+            return none
         return Hit(c[1], c[2], c[3], c[4], status, size, millis)
     return none
 
@@ -80,10 +82,16 @@ pub fn analyze_file(path: String) -> Report!:
         text = gzip.decompress(raw)!.to_string_utf8()!
     else:
         text = fs.read(path)!
-    return analyze_text(text)
+    return analyze_text(text)!
 
-# # fold raw log text into a report.
-pub fn analyze_text(text: String) -> Report:
+# # the sum of two totals read from the log, which can hold any numbers.
+fn add_total(total: Int, more: Int, what: String) -> Int!:
+    if total > 9223372036854775807 - more:
+        fail "the total of the {what} does not fit in 64 bits"
+    return total + more
+
+# # fold raw log text into a report. fails when a total does not fit an Int.
+pub fn analyze_text(text: String) -> Report!:
     mut by_class: Map[String, Int] := {}
     mut by_path_hits: Map[String, Int] := {}
     mut by_path_millis: Map[String, Int] := {}
@@ -91,17 +99,17 @@ pub fn analyze_text(text: String) -> Report:
     mut total := 0
     mut errors := 0
     mut served := 0
-    re := line_pattern() catch Regex([], [], 0)
+    re := line_pattern()!
     for line in text.split("\n"):
         if line.trim() == "":
             continue
         if let h = parse_line(re, line):
             total += 1
-            served = served + h.size
+            served = add_total(served, h.size, "response sizes")!
             cls := status_class(h.status)
             by_class.insert(cls, by_class.get_default(cls, 0) + 1)
             by_path_hits.insert(h.path, by_path_hits.get_default(h.path, 0) + 1)
-            by_path_millis.insert(h.path, by_path_millis.get_default(h.path, 0) + h.millis)
+            by_path_millis.insert(h.path, add_total(by_path_millis.get_default(h.path, 0), h.millis, "times for {h.path}")!)
             hr := hour_of(h.stamp)
             by_hour.insert(hr, by_hour.get_default(hr, 0) + 1)
         else:
@@ -158,3 +166,22 @@ pub fn export_csv(r: Report) -> String:
         rows.push([p, hits.to_string(), avg.to_string()])
     t := table.from_rows(["path", "hits", "avg_ms"], rows)
     return table.to_csv(t)
+
+fn test_line(size: String, millis: String) -> String:
+    return "127.0.0.1 - - [06/Jul/2026:14:03:22] \"GET /a HTTP/1.1\" 200 {size} {millis}\n"
+
+test "logscan reports a total that does not fit instead of stopping":
+    big := "9223372036854775807"
+    sizes := analyze_text(test_line(big, "1") + test_line("1", "1"))
+    assert(sizes.is_err)
+    assert(sizes.err.contains("response sizes does not fit"))
+    times := analyze_text(test_line("1", big) + test_line("1", "1"))
+    assert(times.is_err)
+    assert(times.err.contains("times for /a does not fit"))
+    assert_eq(analyze_text(test_line(big, "1") + test_line("0", "1"))!.bytes_served, 9223372036854775807)
+
+test "logscan counts a line with a number past 64 bits as malformed":
+    report := analyze_text(test_line("9223372036854775808", "1") + test_line("5", "99999999999999999999") + test_line("5", "7"))!
+    assert_eq(report.parse_errors, 2)
+    assert_eq(report.total, 1)
+    assert_eq(report.bytes_served, 5)

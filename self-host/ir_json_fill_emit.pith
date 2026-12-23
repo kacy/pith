@@ -15,9 +15,9 @@
 # path a well-formed document takes.
 #
 # a string with a backslash in it is the runtime's too: `v.esc` says whether
-# the scan passed one, and then the text (`pith_json_unescape_span`) or the
-# field a key names (`pith_json_escaped_key_index`) comes from there. nearly no
-# key and few values have one, so neither call is on the usual path.
+# the scan passed one, and then its text comes from there
+# (`pith_json_unescape_span`). nearly no key and few values have one, so the
+# call is not on the usual path.
 #
 # keys are matched against the field names, which are known here, so
 # there is no spec to walk. the decoder keeps a guess, the field after
@@ -380,7 +380,7 @@ fn ir_jf_emit_string(v: JsonFillVars, fail_l: String, done_l: String):
     ir_jf_jmp(stored_l)
     ir_emit_cold_label(escaped_l)
     text := ir_reg()
-    ir_emit_call_text(text, "pith_json_unescape_span", "int", 2, " {start} {count}")
+    ir_emit_call_text(text, "pith_json_unescape_span", "string", 2, " {start} {count}")
     ir_jf_store_slot(v, text)
     ir_jf_brif(v, ir_jf_op_const("eq", text, 0), fail_l, stored_l)
     ir_emit_label(stored_l)
@@ -487,27 +487,37 @@ fn ir_jf_emit_guess_dispatch(v: JsonFillVars, lo: Int, hi: Int, try_ls: List[Str
     ir_emit_label(high_l)
     ir_jf_emit_guess_dispatch(v, mid + 1, hi, try_ls)
 
-# a key with escapes in it: the runtime decodes it and says which field it
-# names, and the dispatch the guess uses goes there.
+# a key with escapes in it: the runtime decodes it, the decoded text is compared
+# with each field name, and the dispatch the guess uses goes to the match. a key
+# that names no field leaves `next` past the last one, so the key after it takes
+# the general path.
 fn ir_jf_emit_escaped_key(v: JsonFillVars, ks_var: String, fields: List[JsonFillField], entry_l: String, hit_ls: List[String], unknown_l: String, bad_l: String):
+    compare_l := ir_label()
     named_l := ir_label()
-    other_l := ir_label()
-    names := fields.map(fn(f: JsonFillField) -> String => f.name).join("\"")
     ir_emit_cold_label(entry_l)
-    names_r := ir_reg()
-    ir_emit("strref {names_r} {ir_str(names)}")
     start := ir_jf_op("add", ir_jf_load(v.ptr), ir_jf_load(ks_var))
     count := ir_jf_op("sub", ir_jf_load(v.scan), ir_jf_load(ks_var))
-    index := ir_reg()
-    ir_emit_call_text(index, "pith_json_escaped_key_index", "int", 3, " {names_r} {start} {count}")
-    ir_emit("store {v.next} {index}")
-    ir_jf_brif(v, ir_jf_op_const("gte", index, 0), named_l, other_l)
+    key := ir_reg()
+    ir_emit_call_text(key, "pith_json_unescape_span", "string", 2, " {start} {count}")
+    ir_jf_brif(v, ir_jf_op_const("eq", key, 0), bad_l, compare_l)
+    ir_emit_cold_label(compare_l)
+    ir_jf_store_const(v.next, fields.len())
+    for f, k in fields:
+        match_l := ir_label()
+        next_l := ir_label()
+        name_r := ir_reg()
+        ir_emit("strref {name_r} {ir_str(f.name)}")
+        same := ir_reg()
+        ir_emit_call_text(same, "pith_cstring_eq", "bool", 2, " {key} {name_r}")
+        ir_jf_brif(v, same, match_l, next_l)
+        ir_emit_cold_label(match_l)
+        ir_jf_store_const(v.next, k)
+        ir_jf_jmp(next_l)
+        ir_emit_cold_label(next_l)
+    ir_emit_call1(ir_reg(), "pith_cstring_release", "void", key)
+    ir_jf_brif(v, ir_jf_op_const("lt", ir_jf_load(v.next), fields.len()), named_l, unknown_l)
     ir_emit_cold_label(named_l)
     ir_jf_emit_guess_dispatch(v, 0, fields.len() - 1, hit_ls)
-    ir_emit_cold_label(other_l)
-    # the guess stays aimed at a field, or past them all, for the next key
-    ir_jf_store_const(v.next, fields.len())
-    ir_jf_brif(v, ir_jf_op_const("eq", index, -1), unknown_l, bad_l)
 
 # the index of a field kind's shared value parser.
 fn ir_jf_kind_index(kind: String) -> Int:

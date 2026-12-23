@@ -39,51 +39,21 @@ pub unsafe extern "C" fn pith_json_float_bits(ptr: i64, start: i64, end: i64) ->
     }
 }
 
-/// The bytes of a string span the generated flat decoder found a backslash in,
-/// with its escapes decoded, or `None` for an escape json does not have.
-///
-/// # Safety
-/// The `count` bytes at `start` must be readable.
-unsafe fn unescape_span(start: i64, count: i64) -> Option<Vec<u8>> {
-    if start == 0 || count < 0 {
-        return None;
-    }
-    // SAFETY: Caller guarantees the `count` bytes at `start` are readable.
-    nested_unescape(unsafe { std::slice::from_raw_parts(start as *const u8, count as usize) })
-}
-
-/// A string value with escapes, as a fresh pith string, or 0 for a bad escape.
-/// The flat decoder copies a value without a backslash itself and calls this
-/// for the rest, so the escapes read the same as in every other decode.
+/// The text of a json string span with a backslash in it, as a fresh pith string,
+/// or 0 for an escape json does not have. The generated flat decoder copies a
+/// span without one itself and calls this for the rest, so an escape reads the
+/// same there as in every other decode.
 ///
 /// # Safety
 /// The `count` bytes at `start` must be readable.
 #[no_mangle]
 pub unsafe extern "C" fn pith_json_unescape_span(start: i64, count: i64) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    match unsafe { unescape_span(start, count) } {
-        Some(text) => crate::pith_copy_bytes_to_cstring(&text) as i64,
-        None => 0,
+    if start == 0 || count < 0 {
+        return 0;
     }
-}
-
-/// Which field a key with escapes names. `names` is the struct's field names in
-/// order, with a `"` between them, which no field name holds. Answers the
-/// field's index, -1 for a key that names none of them, and -2 for a bad escape.
-///
-/// # Safety
-/// `names` must be a valid C string, and the `count` bytes at `start` readable.
-#[no_mangle]
-pub unsafe extern "C" fn pith_json_escaped_key_index(names: *const i8, start: i64, count: i64) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    let Some(key) = (unsafe { unescape_span(start, count) }) else {
-        return -2;
-    };
-    // SAFETY: Preconditions forwarded from caller.
-    let index = unsafe {
-        with_cstr_bytes(names, |names| names.split(|b| *b == b'"').position(|name| name == key))
-    };
-    index.flatten().map_or(-1, |i| i as i64)
+    // SAFETY: Caller guarantees the `count` bytes at `start` are readable.
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, count as usize) };
+    nested_unescape(raw).map_or(0, |text| crate::pith_copy_bytes_to_cstring(&text) as i64)
 }
 
 /// Format an IEEE-754 `f64` (passed as raw bit pattern `i64`) as a valid,

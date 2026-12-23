@@ -7,7 +7,7 @@ use super::ops::{
 };
 use super::{
     map_magic_ok, require_key_flavor, with_cstr_key, with_map_mut_handle, with_map_ref_handle,
-    KeyRef, KeyType, MapImpl,
+    KeyRef, KeyType, MapImpl, MapVal,
 };
 use crate::collections::list::{element_tag_from_code, release_element, ListTypeTag};
 use crate::collections::{store_with_barrier, StoreBarrier};
@@ -118,6 +118,24 @@ unsafe fn insert_cstr_inner(
     takes_caller_count: bool,
 ) {
     if key.is_null() {
+        return;
+    }
+    // a map of ints, floats or bools holds no counts, so there is nothing to
+    // take, mark shared or release around the store
+    // SAFETY: `with_map_mut_handle` validates `map_handle`, and `key` is a valid C string.
+    let plain = unsafe {
+        with_map_mut_handle(map_handle, |impl_mut| {
+            if impl_mut.key_type != KeyType::String || impl_mut.val_is_heap() {
+                return false;
+            }
+            crate::perf_stats!(PERF_MAP_STRING_INSERTS += 1);
+            with_cstr_key(key, |map_key| {
+                impl_mut.insert(map_key, MapVal::Word(value));
+            });
+            true
+        })
+    };
+    if plain == Some(true) {
         return;
     }
     // SAFETY: `store_with_barrier` validates magic, runs the barrier outside `&mut`, and releases displaced.

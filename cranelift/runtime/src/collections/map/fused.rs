@@ -6,7 +6,6 @@ use super::{
     require_key_flavor, with_bytes_key, with_cstr_key, with_map_mut_handle, KeyRef, KeyType,
     MapImpl, MapVal,
 };
-use hashbrown::hash_map::EntryRef;
 
 #[cold]
 #[inline(never)]
@@ -41,21 +40,15 @@ fn int_insert_vacant(data: &mut hashbrown::HashMap<i64, i64, SeededState>, key: 
 #[cold]
 #[inline(never)]
 fn data_insert_vacant(
-    data: &mut hashbrown::HashMap<super::MapKey, MapVal, SeededState>,
+    data: &mut crate::collections::key::KeyTable<MapVal>,
     key: &KeyRef<'_>,
     init: i64,
 ) -> i64 {
-    match data.entry_ref(key) {
-        EntryRef::Occupied(mut entry) => match entry.get_mut() {
-            MapVal::Word(word) => *word,
-            #[cfg(test)]
-            MapVal::Wide(_) => {
-                fused_wide_value_exit();
-            }
-        },
-        EntryRef::Vacant(entry) => {
-            entry.insert(MapVal::Word(init));
-            init
+    match data.get_or_insert(key, MapVal::Word(init)).0 {
+        MapVal::Word(word) => *word,
+        #[cfg(test)]
+        MapVal::Wide(_) => {
+            fused_wide_value_exit();
         }
     }
 }

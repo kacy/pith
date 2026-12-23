@@ -4,7 +4,7 @@
 use super::{with_set_mut, with_set_ref, PithSet};
 use super::{
     require_set_flavor as require_flavor, with_bytes_elem, with_cstr_elem, with_set_mut_handle,
-    with_set_ref_handle, ElemRef, ElemType, SetElement, SetImpl,
+    with_set_ref_handle, ElemRef, ElemType, SetImpl,
 };
 use crate::collections::empty_list_handle;
 
@@ -48,9 +48,9 @@ fn set_to_list_int_impl(impl_ref: &SetImpl) -> crate::collections::list::PithLis
     let list = unsafe { pith_list_new(std::mem::size_of::<i64>() as i64, 0) };
 
     for elem in impl_ref.iter() {
-        if let SetElement::Int(n) = elem {
+        if let Some(n) = elem.as_int() {
             // SAFETY: `list` is freshly allocated and primitive-tagged.
-            unsafe { pith_list_push_value(list, *n) };
+            unsafe { pith_list_push_value(list, n) };
         }
     }
 

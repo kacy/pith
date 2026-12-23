@@ -1,7 +1,7 @@
 //! Map reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
-use crate::collections::key::SeededState;
-use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapKey, MapVal, PithMap};
+use crate::collections::key::{KeyTable, SeededState};
+use super::{with_map_mut_handle, with_map_ref_handle, MapImpl, MapVal, PithMap};
 use crate::collections::list::{release_element, ListTypeTag};
 use crate::collections::{
     cycle_clear_buffered, cycle_guard_strong, cycle_mark_shared, cycle_strong_count,
@@ -15,7 +15,7 @@ use hashbrown::HashMap;
 pub(super) enum DetachedValues {
     Empty,
     Int8(HashMap<i64, i64, SeededState>),
-    General(HashMap<MapKey, MapVal, SeededState>),
+    General(KeyTable<MapVal>),
 }
 
 impl MapImpl {

@@ -1,11 +1,12 @@
 //! Shared owned and borrowed key types for `Map` and `Set`.
 //!
-//! Both hash tables store `OwnedKey` entries and probe with borrowed `KeyRef`
-//! values via `hashbrown::HashMap::entry_ref`, so lookups, membership tests,
-//! removals, and overwrites never allocate an owned key copy. Only a missing
-//! insert/add allocates via `From<&KeyRef> for OwnedKey`.
+//! Both store `OwnedKey` entries in a [`KeyTable`] and probe it with a borrowed
+//! key's `Probe`, so lookups, membership tests, removals, and overwrites never
+//! allocate an owned key copy. Only a missing insert/add of a long key allocates,
+//! via `From<&Probe> for OwnedKey`.
 
-use hashbrown::Equivalent;
+use hashbrown::hash_table::Entry;
+use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
@@ -55,132 +56,267 @@ fn pick_hash_keys() -> &'static ahash::RandomState {
 /// Maximum byte length stored inline inside [`OwnedKey`] without a heap allocation.
 pub const INLINE_KEY_MAX: usize = 22;
 
+/// What an [`OwnedKey`] holds, in its last byte.
+const INT: u8 = 0;
+const STR: u8 = 1;
+const BYTES: u8 = 2;
+/// Added to `STR` or `BYTES` when the content is in a heap block.
+const HEAP: u8 = 4;
+
 /// Owned hash-table key / set element.
 ///
-/// Integer, string, and bytes variants stay distinct so a collection never
-/// mixes flavors; the constructor's flavor tag keeps each entry point in its
-/// own flavor (see [`require_flavor`]).
+/// Three words. In memory order a short string or bytes key is its content
+/// padded with zeros to 22 bytes, its length, and its tag; an int is the int
+/// and zeros; a longer key is the address of its content, the length, and its
+/// tag. So two short keys are equal exactly when their words are, tag and
+/// length included, and comparing, hashing and moving one never goes byte by
+/// byte or through a call.
 ///
-/// String and bytes keys up to [`INLINE_KEY_MAX`] (22) bytes live inline in
-/// the 24-byte enum itself, avoiding per-key heap allocation and pointer-chase
-/// cache misses during probes and rehashes.
-#[derive(Clone, Debug)]
-pub enum OwnedKey {
-    Int(i64),
-    StringInline { len: u8, buf: [u8; INLINE_KEY_MAX] },
-    StringHeap(Box<[u8]>),
-    BytesInline { len: u8, buf: [u8; INLINE_KEY_MAX] },
-    BytesHeap(Box<[u8]>),
+/// The tag keeps ints, strings and bytes apart, so a collection never mixes
+/// flavors; the constructor's flavor tag keeps each entry point in its own
+/// flavor (see [`require_flavor`]).
+#[repr(transparent)]
+pub struct OwnedKey {
+    words: [u64; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<OwnedKey>() == 24);
 
-impl OwnedKey {
-    /// Build an owned string key, storing up to `INLINE_KEY_MAX` bytes inline.
-    #[inline]
-    pub fn string(bytes: &[u8]) -> Self {
-        if bytes.len() <= INLINE_KEY_MAX {
-            let mut buf = [0u8; INLINE_KEY_MAX];
-            buf[..bytes.len()].copy_from_slice(bytes);
-            OwnedKey::StringInline {
-                len: bytes.len() as u8,
-                buf,
-            }
-        } else {
-            OwnedKey::StringHeap(bytes.into())
+/// The eight bytes at `at`.
+///
+/// # Safety
+/// `at + 8 <= bytes.len()`.
+#[inline(always)]
+unsafe fn word_at(bytes: &[u8], at: usize) -> u64 {
+    // SAFETY: in bounds per the contract above; the read is unaligned.
+    unsafe { (bytes.as_ptr().add(at) as *const u64).read_unaligned() }
+}
+
+/// Up to eight bytes as a word, padded with zeros at the end.
+#[inline(always)]
+#[cfg(target_endian = "little")]
+fn short_word(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len >= 4 {
+        // two halves that overlap in the middle, where they agree
+        // SAFETY: `len >= 4`, so both reads are in bounds.
+        let (head, tail) = unsafe {
+            let at = bytes.as_ptr();
+            (
+                (at as *const u32).read_unaligned() as u64,
+                (at.add(len - 4) as *const u32).read_unaligned() as u64,
+            )
+        };
+        return head | tail << ((len - 4) * 8);
+    }
+    match *bytes {
+        [] => 0,
+        [a] => a as u64,
+        [a, b] => a as u64 | (b as u64) << 8,
+        [a, b, c, ..] => a as u64 | (b as u64) << 8 | (c as u64) << 16,
+    }
+}
+
+/// The words of a key of at most [`INLINE_KEY_MAX`] bytes.
+#[inline(always)]
+#[cfg(target_endian = "little")]
+fn pack(bytes: &[u8], tag: u8) -> [u64; 3] {
+    let len = bytes.len();
+    // the last, partial word is read as the eight bytes that end the key and
+    // shifted down, so nothing past the key is touched
+    let rest = |from: usize| {
+        let keep = len - from;
+        if keep == 0 {
+            return 0;
         }
+        // SAFETY: called with `len >= 8`.
+        unsafe { word_at(bytes, len - 8) >> ((8 - keep) * 8) }
+    };
+    // SAFETY: each branch checks the length its reads need.
+    let (a, b, c) = unsafe {
+        if len >= 16 {
+            (word_at(bytes, 0), word_at(bytes, 8), rest(16))
+        } else if len >= 8 {
+            (word_at(bytes, 0), rest(8), 0)
+        } else {
+            (short_word(bytes), 0, 0)
+        }
+    };
+    [a, b, c | (len as u64) << 48 | (tag as u64) << 56]
+}
+
+#[cfg(not(target_endian = "little"))]
+fn pack(bytes: &[u8], tag: u8) -> [u64; 3] {
+    let mut raw = [0u8; 24];
+    raw[..bytes.len()].copy_from_slice(bytes);
+    raw[22] = bytes.len() as u8;
+    raw[23] = tag;
+    let word = |at: usize| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&raw[at..at + 8]);
+        u64::from_ne_bytes(word)
+    };
+    [word(0), word(8), word(16)]
+}
+
+/// The tag in a key's last word.
+#[inline(always)]
+fn tag_of(words: &[u64; 3]) -> u8 {
+    (u64::from_le(words[2]) >> 56) as u8
+}
+
+/// Hash a short key's words.
+///
+/// In 128-bit blocks, because that is what ahash multiplies by keys picked for
+/// this process: a lone word is multiplied by a constant everyone knows, and
+/// whoever chooses the strings can work with that.
+///
+/// No two keys feed the hasher the same blocks. Up to 14 bytes, the bits of the
+/// second word that the length and the tag are mixed into are zero. A longer key
+/// adds its last word as a block of its own.
+#[inline(always)]
+fn hash_words<H: Hasher>(words: &[u64; 3], state: &mut H) {
+    state.write_u128(words[0] as u128 | ((words[1] ^ words[2]) as u128) << 64);
+    if (u64::from_le(words[2]) >> 48) as u8 > 14 {
+        state.write_u128(words[2] as u128);
+    }
+}
+
+impl OwnedKey {
+    #[inline(always)]
+    pub fn int(n: i64) -> Self {
+        OwnedKey { words: [n as u64, 0, 0] }
+    }
+
+    /// Build an owned string key, storing up to `INLINE_KEY_MAX` bytes inline.
+    #[inline(always)]
+    pub fn string(bytes: &[u8]) -> Self {
+        Self::content(bytes, STR)
     }
 
     /// Build an owned bytes key, storing up to `INLINE_KEY_MAX` bytes inline.
-    #[inline]
+    #[inline(always)]
     pub fn bytes(bytes: &[u8]) -> Self {
+        Self::content(bytes, BYTES)
+    }
+
+    #[inline(always)]
+    fn content(bytes: &[u8], tag: u8) -> Self {
         if bytes.len() <= INLINE_KEY_MAX {
-            let mut buf = [0u8; INLINE_KEY_MAX];
-            buf[..bytes.len()].copy_from_slice(bytes);
-            OwnedKey::BytesInline {
-                len: bytes.len() as u8,
-                buf,
-            }
+            OwnedKey { words: pack(bytes, tag) }
         } else {
-            OwnedKey::BytesHeap(bytes.into())
+            Self::on_heap(bytes, tag)
         }
     }
 
-    /// Borrow string key bytes when this key is a string variant.
+    #[inline(never)]
+    fn on_heap(bytes: &[u8], tag: u8) -> Self {
+        let block: Box<[u8]> = bytes.into();
+        let len = block.len() as u64;
+        let at = Box::into_raw(block) as *mut u8 as u64;
+        OwnedKey { words: [at, len, (((tag | HEAP) as u64) << 56).to_le()] }
+    }
+
+    #[inline(always)]
+    fn tag(&self) -> u8 {
+        tag_of(&self.words)
+    }
+
+    /// The content of a string or bytes key.
+    #[inline(always)]
+    fn slice(&self) -> &[u8] {
+        if self.tag() & HEAP != 0 {
+            // SAFETY: `on_heap` stored the address and length of a block this key owns.
+            unsafe { std::slice::from_raw_parts(self.words[0] as *const u8, self.words[1] as usize) }
+        } else {
+            let len = (u64::from_le(self.words[2]) >> 48) as u8 as usize;
+            // SAFETY: the first 22 of the key's 24 bytes are the content, and
+            // `pack` never stores a length above that.
+            unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, len) }
+        }
+    }
+
+    /// The int this key holds, when it holds one.
+    #[inline(always)]
+    pub fn as_int(&self) -> Option<i64> {
+        (self.tag() == INT).then_some(self.words[0] as i64)
+    }
+
+    /// Borrow string key bytes when this key is a string.
     #[inline(always)]
     pub fn as_string_bytes(&self) -> Option<&[u8]> {
-        match self {
-            OwnedKey::StringInline { len, buf } => Some(&buf[..*len as usize]),
-            OwnedKey::StringHeap(b) => Some(b),
-            _ => None,
-        }
+        (self.tag() & !HEAP == STR).then(|| self.slice())
     }
 
-    /// Borrow bytes key data when this key is a bytes variant.
+    /// Borrow bytes key data when this key is a bytes value.
     #[inline(always)]
     pub fn as_bytes_slice(&self) -> Option<&[u8]> {
-        match self {
-            OwnedKey::BytesInline { len, buf } => Some(&buf[..*len as usize]),
-            OwnedKey::BytesHeap(b) => Some(b),
-            _ => None,
+        (self.tag() & !HEAP == BYTES).then(|| self.slice())
+    }
+
+    /// Format the key as text for traces and strict-miss diagnostics.
+    pub(crate) fn display(&self) -> String {
+        match (self.as_int(), self.as_string_bytes()) {
+            (Some(n), _) => n.to_string(),
+            (_, Some(b)) => format!("{:?}", String::from_utf8_lossy(b)),
+            _ => format!("bytes{:?}", self.slice()),
         }
+    }
+}
+
+impl Drop for OwnedKey {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.tag() & HEAP != 0 {
+            let block = std::ptr::slice_from_raw_parts_mut(self.words[0] as *mut u8, self.words[1] as usize);
+            // SAFETY: `on_heap` took the block out of a `Box`, and this key owns it.
+            drop(unsafe { Box::from_raw(block) });
+        }
+    }
+}
+
+impl Clone for OwnedKey {
+    fn clone(&self) -> Self {
+        let tag = self.tag();
+        if tag & HEAP != 0 {
+            Self::on_heap(self.slice(), tag & !HEAP)
+        } else {
+            OwnedKey { words: self.words }
+        }
+    }
+}
+
+impl std::fmt::Debug for OwnedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display())
     }
 }
 
 impl PartialEq for OwnedKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (OwnedKey::Int(a), OwnedKey::Int(b)) => a == b,
-            (
-                OwnedKey::StringInline { len: la, buf: ba },
-                OwnedKey::StringInline { len: lb, buf: bb },
-            ) => la == lb && ba[..*la as usize] == bb[..*lb as usize],
-            (OwnedKey::StringHeap(a), OwnedKey::StringHeap(b)) => a == b,
-            (
-                OwnedKey::BytesInline { len: la, buf: ba },
-                OwnedKey::BytesInline { len: lb, buf: bb },
-            ) => la == lb && ba[..*la as usize] == bb[..*lb as usize],
-            (OwnedKey::BytesHeap(a), OwnedKey::BytesHeap(b)) => a == b,
-            _ => false,
+        if self.tag() & HEAP == 0 {
+            return self.words == other.words;
         }
+        self.tag() == other.tag() && self.slice() == other.slice()
     }
 }
 
 impl Eq for OwnedKey {}
 
 impl Hash for OwnedKey {
-    #[inline]
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            OwnedKey::Int(n) => {
-                0u8.hash(state);
-                n.hash(state);
-            }
-            OwnedKey::StringInline { len, buf } => {
-                1u8.hash(state);
-                buf[..*len as usize].hash(state);
-            }
-            OwnedKey::StringHeap(bytes) => {
-                1u8.hash(state);
-                bytes.hash(state);
-            }
-            OwnedKey::BytesInline { len, buf } => {
-                2u8.hash(state);
-                buf[..*len as usize].hash(state);
-            }
-            OwnedKey::BytesHeap(bytes) => {
-                2u8.hash(state);
-                bytes.hash(state);
-            }
+        let tag = self.tag();
+        if tag & HEAP == 0 {
+            hash_words(&self.words, state);
+        } else {
+            Probe::Long(self.slice(), tag & !HEAP).hash(state);
         }
     }
 }
 
-/// Borrowed probe form of [`OwnedKey`].
-///
-/// The `Hash` implementation writes the exact same tag byte and slice bytes as
-/// `OwnedKey`, so `hashbrown` probes match stored entries without allocating.
+/// A borrowed key, as the runtime's entry points hand it in.
 #[derive(Clone, Copy, Debug)]
 pub enum KeyRef<'a> {
     Int(i64),
@@ -188,76 +324,190 @@ pub enum KeyRef<'a> {
     Bytes(&'a [u8]),
 }
 
-impl Hash for KeyRef<'_> {
-    #[inline]
+impl<'a> KeyRef<'a> {
+    /// The form the tables are probed with. A short key is packed once here,
+    /// and the hash, every comparison and the stored copy all use the words.
+    #[inline(always)]
+    pub(crate) fn probe(&self) -> Probe<'a> {
+        let (bytes, tag) = match *self {
+            KeyRef::Int(n) => return Probe::Short([n as u64, 0, 0]),
+            KeyRef::Str(bytes) => (bytes, STR),
+            KeyRef::Bytes(bytes) => (bytes, BYTES),
+        };
+        if bytes.len() <= INLINE_KEY_MAX {
+            Probe::Short(pack(bytes, tag))
+        } else {
+            Probe::Long(bytes, tag)
+        }
+    }
+
+    /// Format the key as text for traces and strict-miss diagnostics.
+    pub(crate) fn display(&self) -> String {
+        OwnedKey::from(&self.probe()).display()
+    }
+}
+
+/// Borrowed probe form of [`OwnedKey`].
+///
+/// The `Hash` implementation feeds the hasher exactly what `OwnedKey` does, so
+/// probes match stored entries without allocating.
+#[derive(Clone, Copy)]
+pub(crate) enum Probe<'a> {
+    /// The words the owned key would have.
+    Short([u64; 3]),
+    /// Content that would go to the heap, and its tag without `HEAP`.
+    Long(&'a [u8], u8),
+}
+
+impl Hash for Probe<'_> {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            KeyRef::Int(n) => {
-                0u8.hash(state);
-                n.hash(state);
-            }
-            KeyRef::Str(bytes) => {
-                1u8.hash(state);
-                bytes.hash(state);
-            }
-            KeyRef::Bytes(bytes) => {
-                2u8.hash(state);
-                bytes.hash(state);
-            }
-        }
-    }
-}
-
-impl Equivalent<OwnedKey> for KeyRef<'_> {
-    #[inline]
-    fn equivalent(&self, key: &OwnedKey) -> bool {
-        match (*self, key) {
-            (KeyRef::Int(a), OwnedKey::Int(b)) => a == *b,
-            (KeyRef::Str(a), OwnedKey::StringInline { len, buf }) => a == &buf[..*len as usize],
-            (KeyRef::Str(a), OwnedKey::StringHeap(b)) => a == b.as_ref(),
-            (KeyRef::Bytes(a), OwnedKey::BytesInline { len, buf }) => a == &buf[..*len as usize],
-            (KeyRef::Bytes(a), OwnedKey::BytesHeap(b)) => a == b.as_ref(),
-            _ => false,
-        }
-    }
-}
-
-/// Allocate the table's own copy of a borrowed key. Reached only when an insert
-/// or set add misses; keys up to [`INLINE_KEY_MAX`] bytes stay inline.
-impl From<&KeyRef<'_>> for OwnedKey {
-    #[inline]
-    fn from(key: &KeyRef<'_>) -> OwnedKey {
-        match *key {
-            KeyRef::Int(n) => OwnedKey::Int(n),
-            KeyRef::Str(bytes) => OwnedKey::string(bytes),
-            KeyRef::Bytes(bytes) => OwnedKey::bytes(bytes),
-        }
-    }
-}
-
-impl KeyRef<'_> {
-    /// Format the key as text for traces and strict-miss diagnostics.
-    pub(crate) fn display(&self) -> String {
-        match *self {
-            KeyRef::Int(n) => n.to_string(),
-            KeyRef::Str(b) => format!("{:?}", String::from_utf8_lossy(b)),
-            KeyRef::Bytes(b) => format!("bytes{:?}", b),
-        }
-    }
-}
-
-impl OwnedKey {
-    /// Format the key as text for traces and strict-miss diagnostics.
-    pub(crate) fn display(&self) -> String {
         match self {
-            OwnedKey::Int(n) => n.to_string(),
-            OwnedKey::StringInline { len, buf } => {
-                format!("{:?}", String::from_utf8_lossy(&buf[..*len as usize]))
+            Probe::Short(words) => hash_words(words, state),
+            Probe::Long(bytes, tag) => {
+                tag.hash(state);
+                bytes.hash(state);
             }
-            OwnedKey::StringHeap(b) => format!("{:?}", String::from_utf8_lossy(b)),
-            OwnedKey::BytesInline { len, buf } => format!("bytes{:?}", &buf[..*len as usize]),
-            OwnedKey::BytesHeap(b) => format!("bytes{:?}", b),
         }
+    }
+}
+
+impl Probe<'_> {
+    /// Whether this is the key `key` holds.
+    #[inline(always)]
+    pub(crate) fn matches(&self, key: &OwnedKey) -> bool {
+        match self {
+            Probe::Short(words) => {
+                (words[0] ^ key.words[0]) | (words[1] ^ key.words[1]) | (words[2] ^ key.words[2]) == 0
+            }
+            Probe::Long(bytes, tag) => key.tag() == tag | HEAP && *bytes == key.slice(),
+        }
+    }
+}
+
+/// The table's own copy of a borrowed key. Reached only when an insert or set
+/// add misses; keys up to [`INLINE_KEY_MAX`] bytes stay inline.
+impl From<&Probe<'_>> for OwnedKey {
+    #[inline(always)]
+    fn from(key: &Probe<'_>) -> OwnedKey {
+        match *key {
+            Probe::Short(words) => OwnedKey { words },
+            Probe::Long(bytes, tag) => OwnedKey::on_heap(bytes, tag),
+        }
+    }
+}
+
+/// The hash of a key, owned or borrowed.
+#[inline(always)]
+fn hash_of_key(key: &impl Hash) -> u64 {
+    let mut state = SeededState.build_hasher();
+    key.hash(&mut state);
+    state.finish()
+}
+
+/// The table behind a string- or bytes-keyed map and behind every set.
+///
+/// `hashbrown`'s `HashMap` shares its hash and its probe between all of its
+/// methods, so each stays a call of its own and a lookup went through five
+/// frames. Here every operation is one straight run of code in the entry point
+/// that needs it; only growing the table is a call.
+pub(crate) struct KeyTable<V>(HashTable<(OwnedKey, V)>);
+
+impl<V> Default for KeyTable<V> {
+    fn default() -> Self {
+        KeyTable(HashTable::new())
+    }
+}
+
+impl<V: Clone> Clone for KeyTable<V> {
+    fn clone(&self) -> Self {
+        KeyTable(self.0.clone())
+    }
+}
+
+impl<V> KeyTable<V> {
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, key: &KeyRef<'_>) -> Option<&V> {
+        let probe = key.probe();
+        self.0.find(hash_of_key(&probe), |entry| probe.matches(&entry.0)).map(|entry| &entry.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self, key: &KeyRef<'_>) -> Option<&mut V> {
+        let probe = key.probe();
+        self.0.find_mut(hash_of_key(&probe), |entry| probe.matches(&entry.0)).map(|entry| &mut entry.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains_key(&self, key: &KeyRef<'_>) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// The value under `key`, stored as `new` when there was none, and whether
+    /// there was. The table's own copy of the key is built only then.
+    #[inline(always)]
+    pub(crate) fn get_or_insert(&mut self, key: &KeyRef<'_>, new: V) -> (&mut V, bool) {
+        let probe = key.probe();
+        let hash = hash_of_key(&probe);
+        match self.0.entry(hash, |entry| probe.matches(&entry.0), |entry| hash_of_key(&entry.0)) {
+            Entry::Occupied(slot) => (&mut slot.into_mut().1, true),
+            Entry::Vacant(slot) => {
+                (&mut slot.insert((OwnedKey::from(&probe), new)).into_mut().1, false)
+            }
+        }
+    }
+
+    /// Store `value` under `key` and hand back what it replaced.
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, key: &KeyRef<'_>, value: V) -> Option<V> {
+        let probe = key.probe();
+        let hash = hash_of_key(&probe);
+        match self.0.entry(hash, |entry| probe.matches(&entry.0), |entry| hash_of_key(&entry.0)) {
+            Entry::Occupied(slot) => Some(std::mem::replace(&mut slot.into_mut().1, value)),
+            Entry::Vacant(slot) => {
+                slot.insert((OwnedKey::from(&probe), value));
+                None
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, key: &KeyRef<'_>) -> Option<V> {
+        let probe = key.probe();
+        match self.0.find_entry(hash_of_key(&probe), |entry| probe.matches(&entry.0)) {
+            Ok(slot) => Some(slot.remove().0 .1),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&OwnedKey, &V)> {
+        self.0.iter().map(|(key, value)| (key, value))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &OwnedKey> {
+        self.0.iter().map(|(key, _)| key)
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, value)| value)
+    }
+
+    pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
+        self.0.into_iter().map(|(_, value)| value)
     }
 }
 
@@ -346,9 +596,9 @@ mod tests {
     fn key_ref_hashes_and_matches_owned_key() {
         let long = b"a-key-longer-than-twenty-two-bytes-to-exercise-heap";
         let pairs: &[(OwnedKey, KeyRef<'_>)] = &[
-            (OwnedKey::Int(0), KeyRef::Int(0)),
-            (OwnedKey::Int(-42), KeyRef::Int(-42)),
-            (OwnedKey::Int(i64::MAX), KeyRef::Int(i64::MAX)),
+            (OwnedKey::int(0), KeyRef::Int(0)),
+            (OwnedKey::int(-42), KeyRef::Int(-42)),
+            (OwnedKey::int(i64::MAX), KeyRef::Int(i64::MAX)),
             (OwnedKey::string(b""), KeyRef::Str(b"")),
             (OwnedKey::string(b"hello"), KeyRef::Str(b"hello")),
             (OwnedKey::string(b"exactly-22-bytes-long!"), KeyRef::Str(b"exactly-22-bytes-long!")),
@@ -358,11 +608,91 @@ mod tests {
             (OwnedKey::bytes(long), KeyRef::Bytes(long)),
         ];
         for (owned, borrowed) in pairs {
-            assert_eq!(hash_of(owned), hash_of(borrowed));
-            assert!(borrowed.equivalent(owned));
-            assert_eq!(&OwnedKey::from(borrowed), owned);
+            assert_eq!(hash_of(owned), hash_of(&borrowed.probe()));
+            assert!(borrowed.probe().matches(owned));
+            assert_eq!(&OwnedKey::from(&borrowed.probe()), owned);
         }
-        assert!(!KeyRef::Str(b"a").equivalent(&OwnedKey::bytes(b"a")));
-        assert!(!KeyRef::Bytes(b"a").equivalent(&OwnedKey::string(b"a")));
+        assert!(!KeyRef::Str(b"a").probe().matches(&OwnedKey::bytes(b"a")));
+        assert!(!KeyRef::Bytes(b"a").probe().matches(&OwnedKey::string(b"a")));
+    }
+
+    /// Every length around every branch in `pack`, each in a block of exactly
+    /// its size so that a read past the end is one a checker sees.
+    #[test]
+    fn a_short_key_is_its_bytes_padded_with_zeros() {
+        let mut next = 0x9e37_79b9_u32;
+        for len in 0..=INLINE_KEY_MAX + 10 {
+            for _ in 0..50 {
+                let content: Box<[u8]> = (0..len)
+                    .map(|_| {
+                        next = next.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (next >> 24) as u8
+                    })
+                    .collect();
+                for (key, tag, read) in [
+                    (OwnedKey::string(&content), STR, OwnedKey::as_string_bytes as fn(&OwnedKey) -> Option<&[u8]>),
+                    (OwnedKey::bytes(&content), BYTES, OwnedKey::as_bytes_slice),
+                ] {
+                    assert_eq!(read(&key), Some(&content[..]));
+                    assert_eq!(read(&key.clone()), Some(&content[..]));
+                    assert_eq!(key.as_int(), None);
+                    if len <= INLINE_KEY_MAX {
+                        let mut raw = [0u8; 24];
+                        raw[..len].copy_from_slice(&content);
+                        (raw[22], raw[23]) = (len as u8, tag);
+                        let words: Vec<u8> = key.words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                        assert_eq!(words, raw);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Changing, adding or dropping any one byte makes another key, and the
+    /// hash sees it.
+    #[test]
+    fn keys_that_differ_anywhere_are_different_keys() {
+        let base = b"0123456789abcdefghijklmnopqrstuv";
+        for len in 0..=base.len() {
+            let key = OwnedKey::string(&base[..len]);
+            let probe = KeyRef::Str(&base[..len]).probe();
+            assert!(probe.matches(&key));
+            let mut others: Vec<Vec<u8>> = (0..len)
+                .map(|at| {
+                    let mut other = base[..len].to_vec();
+                    other[at] ^= 0x80;
+                    other
+                })
+                .collect();
+            others.push([&base[..len], b"\0"].concat());
+            others.extend(len.checked_sub(1).map(|short| base[..short].to_vec()));
+            for other in others {
+                assert!(!probe.matches(&OwnedKey::string(&other)), "{len}: {other:?}");
+                assert_ne!(key, OwnedKey::string(&other));
+                assert_ne!(hash_of_key(&probe), hash_of_key(&OwnedKey::string(&other)));
+            }
+            assert!(!probe.matches(&OwnedKey::bytes(&base[..len])));
+            assert!(!probe.matches(&OwnedKey::int(0)));
+        }
+    }
+
+    /// The same flood as above, through the hash the tables really use, and
+    /// one of keys whose length and last bytes are made to cancel out.
+    #[test]
+    fn a_table_spreads_keys_built_to_collide() {
+        let ends_in_a_known_key = (0..64u64).map(|n| [&n.to_le_bytes()[..], b"\x89lN\xec\x98\xfa.\x08"].concat());
+        let cancels_its_length = (0..64u8).map(|n| {
+            let mut key = vec![b'k'; 14 + n as usize % 3];
+            key[0] = n / 3;
+            if let Some(last) = key.get_mut(14) {
+                *last = 14 ^ (14 + n % 3);
+            }
+            key
+        });
+        for flood in [ends_in_a_known_key.collect::<Vec<_>>(), cancels_its_length.collect()] {
+            let hashes: std::collections::HashSet<u64> =
+                flood.iter().map(|key| hash_of_key(&KeyRef::Bytes(key).probe())).collect();
+            assert_eq!(hashes.len(), flood.len());
+        }
     }
 }

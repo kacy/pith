@@ -15,7 +15,6 @@ use crate::collections::list::{
 };
 use crate::collections::{store_with_barrier, StoreBarrier};
 use crate::runtime_core::optional_from;
-use hashbrown::hash_map::EntryRef;
 
 /// Store `value` under a key given as bytes, with `pith_map_insert_cstr`'s
 /// contract when `takes_caller_count` is false and `pith_map_insert_cstr_owned`'s
@@ -268,13 +267,7 @@ pub(super) unsafe fn get_or_insert_keyed_handle(
             _ => ListTypeTag::Primitive,
         };
         if val_tag == ListTypeTag::Primitive && extra == ListTypeTag::Primitive {
-            return match impl_mut.data.entry_ref(map_key) {
-                EntryRef::Occupied(entry) => entry.get().word().unwrap_or(0),
-                EntryRef::Vacant(entry) => {
-                    entry.insert(MapVal::Word(default));
-                    default
-                }
-            };
+            return impl_mut.data.get_or_insert(map_key, MapVal::Word(default)).0.word().unwrap_or(0);
         }
         if let Some(existing) = get_keyed(impl_mut, map_key) {
             return existing;

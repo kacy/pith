@@ -5,10 +5,9 @@
 //! an owned one.
 
 pub use crate::collections::key::{KeyFlavor as KeyType, KeyRef, OwnedKey as MapKey};
-use crate::collections::key::{flavor_mismatch_exit, SeededState};
+use crate::collections::key::{flavor_mismatch_exit, KeyTable, SeededState};
 use crate::collections::list::{element_tag_from_code, ListTypeTag};
 use crate::handle_registry;
-use hashbrown::hash_map::EntryRef;
 use hashbrown::HashMap;
 
 mod fused;
@@ -99,7 +98,7 @@ pub struct MapImpl {
     /// Shared-handle refcount (see ListImpl.rc)
     pub(super) rc: std::sync::atomic::AtomicU32,
     /// The actual hash map storing key -> value mappings
-    pub(super) data: HashMap<MapKey, MapVal, SeededState>,
+    pub(super) data: KeyTable<MapVal>,
     /// Specialized storage for int-key maps with 8-byte scalar values
     pub(super) int_values8: Option<HashMap<i64, i64, SeededState>>,
     /// Struct values kept as records in the table; `magic` says so too (see
@@ -131,7 +130,7 @@ impl MapImpl {
         MapImpl {
             magic: MAP_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            data: HashMap::default(),
+            data: KeyTable::default(),
             int_values8,
             rows: None,
             key_type,
@@ -192,25 +191,23 @@ impl MapImpl {
             != 0
     }
 
+    #[inline(always)]
     pub(super) fn insert(&mut self, key: &KeyRef<'_>, value: MapVal) -> Option<MapVal> {
-        match self.data.entry_ref(key) {
-            EntryRef::Occupied(mut entry) => Some(entry.insert(value)),
-            EntryRef::Vacant(entry) => {
-                entry.insert(value);
-                None
-            }
-        }
+        self.data.insert(key, value)
     }
 
+    #[inline(always)]
     pub(super) fn get(&self, key: &KeyRef<'_>) -> Option<&MapVal> {
         self.data.get(key)
     }
 
 
+    #[inline(always)]
     pub(super) fn remove(&mut self, key: &KeyRef<'_>) -> Option<MapVal> {
         self.data.remove(key)
     }
 
+    #[inline(always)]
     pub(super) fn contains_key(&self, key: &KeyRef<'_>) -> bool {
         self.data.contains_key(key)
     }

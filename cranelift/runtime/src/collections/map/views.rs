@@ -50,9 +50,9 @@ unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, tex
         }
         None => {
             for (at, k) in impl_ref.data.keys().enumerate() {
-                match k {
-                    MapKey::Int(n) => add(Some(*n), int_text(*n), at),
-                    _ => add(None, k.as_string_bytes().map_or_else(|| k.display(), |b| String::from_utf8_lossy(b).into_owned()), at),
+                match k.as_int() {
+                    Some(n) => add(Some(n), int_text(n), at),
+                    None => add(None, k.as_string_bytes().map_or_else(|| k.display(), |b| String::from_utf8_lossy(b).into_owned()), at),
                 }
             }
         }
@@ -143,10 +143,7 @@ fn map_keys_ikey_impl(impl_ref: &MapImpl) -> i64 {
         Some(data) => data.keys().copied().collect(),
         None => impl_ref
             .stored_keys()
-            .filter_map(|k| match k {
-                MapKey::Int(n) => Some(*n),
-                _ => None,
-            })
+            .filter_map(MapKey::as_int)
             .collect(),
     };
     // SAFETY: Primitive i64 keys need no retain.
@@ -244,8 +241,8 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
     let mut vals_vec = Vec::with_capacity(len);
     let key_tag = match impl_ref.key_type {
         KeyType::Int => {
-            for (k, v) in &impl_ref.data {
-                let MapKey::Int(n) = k else {
+            for (k, v) in impl_ref.data.iter() {
+                let Some(n) = k.as_int() else {
                     crate::collections::key::flavor_mismatch_exit(
                         "map",
                         "keys",
@@ -254,13 +251,13 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
                         "pith_map_entries",
                     );
                 };
-                keys_vec.push(*n);
+                keys_vec.push(n);
                 vals_vec.push(v.word().unwrap_or(0));
             }
             ListTypeTag::Primitive
         }
         KeyType::String => {
-            for (k, v) in &impl_ref.data {
+            for (k, v) in impl_ref.data.iter() {
                 let Some(bytes) = k.as_string_bytes() else {
                     crate::collections::key::flavor_mismatch_exit(
                         "map",
@@ -276,7 +273,7 @@ fn map_entries_impl(impl_ref: &MapImpl) -> i64 {
             ListTypeTag::String
         }
         KeyType::Bytes => {
-            for (k, v) in &impl_ref.data {
+            for (k, v) in impl_ref.data.iter() {
                 let Some(bytes) = k.as_bytes_slice() else {
                     crate::collections::key::flavor_mismatch_exit(
                         "map",

@@ -1,7 +1,6 @@
 use super::lifecycle::*;
 use super::ops::*;
 use super::*;
-use hashbrown::Equivalent;
 use std::hash::{Hash, Hasher};
 
 fn bogus_set() -> PithSet {
@@ -152,53 +151,54 @@ fn elem_ref_hashes_like_set_element() {
     let state = std::collections::hash_map::RandomState::new();
     for bytes in hash_probe_inputs() {
         assert_eq!(
-            hash_with(&state, &ElemRef::Str(&bytes)),
+            hash_with(&state, &ElemRef::Str(&bytes).probe()),
             hash_with(&state, &SetElement::string(&bytes)),
             "string flavor, {} bytes",
             bytes.len()
         );
         assert_eq!(
-            hash_with(&state, &ElemRef::Bytes(&bytes)),
+            hash_with(&state, &ElemRef::Bytes(&bytes).probe()),
             hash_with(&state, &SetElement::bytes(&bytes)),
             "bytes flavor, {} bytes",
             bytes.len()
         );
         assert_ne!(
-            hash_with(&state, &ElemRef::Str(&bytes)),
-            hash_with(&state, &ElemRef::Bytes(&bytes)),
+            hash_with(&state, &ElemRef::Str(&bytes).probe()),
+            hash_with(&state, &ElemRef::Bytes(&bytes).probe()),
             "flavors must not collide, {} bytes",
             bytes.len()
         );
-        assert!(ElemRef::Str(&bytes).equivalent(&SetElement::string(&bytes)));
-        assert!(ElemRef::Bytes(&bytes).equivalent(&SetElement::bytes(&bytes)));
-        assert!(!ElemRef::Str(&bytes).equivalent(&SetElement::bytes(&bytes)));
+        assert!(ElemRef::Str(&bytes).probe().matches(&SetElement::string(&bytes)));
+        assert!(ElemRef::Bytes(&bytes).probe().matches(&SetElement::bytes(&bytes)));
+        assert!(!ElemRef::Str(&bytes).probe().matches(&SetElement::bytes(&bytes)));
         assert_eq!(
-            SetElement::from(&ElemRef::Str(&bytes)),
+            SetElement::from(&ElemRef::Str(&bytes).probe()),
             SetElement::string(&bytes)
         );
         assert_eq!(
-            SetElement::from(&ElemRef::Bytes(&bytes)),
+            SetElement::from(&ElemRef::Bytes(&bytes).probe()),
             SetElement::bytes(&bytes)
         );
 
         // and through the table rather than the hasher
-        let mut table: HashMap<SetElement, ()> = HashMap::new();
-        table.insert(SetElement::string(&bytes), ());
-        table.insert(SetElement::bytes(&bytes), ());
+        let mut table: KeyTable<()> = KeyTable::default();
+        table.insert(&ElemRef::Str(&bytes), ());
+        table.insert(&ElemRef::Bytes(&bytes), ());
+        assert_eq!(table.len(), 2);
         assert!(table.contains_key(&ElemRef::Str(&bytes)));
         assert!(table.contains_key(&ElemRef::Bytes(&bytes)));
     }
     assert_ne!(
-        hash_with(&state, &ElemRef::Str(b"ab")),
-        hash_with(&state, &ElemRef::Str(b"abc"))
+        hash_with(&state, &ElemRef::Str(b"ab").probe()),
+        hash_with(&state, &ElemRef::Str(b"abc").probe())
     );
     for n in [i64::MIN, -1, 0, 1, 255, i64::MAX] {
         assert_eq!(
-            hash_with(&state, &ElemRef::Int(n)),
-            hash_with(&state, &SetElement::Int(n)),
+            hash_with(&state, &ElemRef::Int(n).probe()),
+            hash_with(&state, &SetElement::int(n)),
             "int flavor, {n}"
         );
-        assert!(ElemRef::Int(n).equivalent(&SetElement::Int(n)));
+        assert!(ElemRef::Int(n).probe().matches(&SetElement::int(n)));
     }
 }
 
@@ -317,8 +317,8 @@ fn with_set_mut_and_ref_handles_self_aliasing_and_distinct_sets() {
             b,
             |dst, src| {
                 for elem in src.iter() {
-                    if let SetElement::Int(n) = elem {
-                        dst.insert(&ElemRef::Int(*n));
+                    if let Some(n) = elem.as_int() {
+                        dst.insert(&ElemRef::Int(n));
                     }
                 }
                 "distinct"

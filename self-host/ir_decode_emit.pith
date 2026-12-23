@@ -1447,7 +1447,7 @@ fn ir_json_decode_all_required_scalar(target_info: TypeInfo) -> Bool:
             return false
     return true
 
-fn ir_emit_json_decode_scan_fields(input_r: Int, target_info: TypeInfo, index_idx: Int, check_utf8: Bool) -> Int:
+fn ir_emit_json_decode_scan_fields(input_r: Int, target_info: TypeInfo, index_idx: Int) -> Int:
     n := target_info.fields.len()
     struct_r := ir_reg()
     count_r := ir_reg()
@@ -1466,7 +1466,7 @@ fn ir_emit_json_decode_scan_fields(input_r: Int, target_info: TypeInfo, index_id
     skip_fn := ir_resolve_decode_call_name(index_idx, "fill_skip_value")
     error_fn := ir_resolve_decode_call_name(index_idx, "fill_missing_error")
     malformed_fn := ir_resolve_decode_call_name(index_idx, "fill_malformed_error")
-    return ir_emit_json_fill_flat(input_r, struct_r, fields, check_utf8, skip_fn, error_fn, malformed_fn)
+    return ir_emit_json_fill_flat(input_r, struct_r, fields, skip_fn, error_fn, malformed_fn)
 
 # bare struct name -> declaration node index, over every root of the program;
 # ambiguous names are excluded so nested-fill never binds the wrong struct.
@@ -1875,7 +1875,7 @@ pub fn ir_emit_json_decode_call(idx: Int, node: Node, text_input: Bool, hooks: I
         ir_emit_call1(converted_r, "std_bytes_from_string_utf8", "bytes", input_r)
         input_r = converted_r
     if ir_json_decode_all_required_scalar(target_info):
-        scan_r := ir_emit_json_decode_scan_fields(input_r, target_info, node.children[0], not text_input)
+        scan_r := ir_emit_json_decode_scan_fields(input_r, target_info, node.children[0])
         if owns_input:
             ir_rc_release_reg(input_r, "bytes")
         if fresh_text_input:

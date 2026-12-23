@@ -14,9 +14,9 @@
 # `fill_missing_error`, `fill_malformed_error`), since they are off the
 # path a well-formed document takes.
 #
-# a string with a backslash in it is the runtime's too: `v.esc` says whether
-# the scan passed one, and then its text comes from there
-# (`pith_json_unescape_span`). nearly no key and few values have one, so the
+# a string with a backslash or a byte past ascii in it is the runtime's too:
+# `v.esc` says whether the scan passed one, and then its text comes from there
+# (`pith_json_unescape_span`), checked. few keys and values have one, so the
 # call is not on the usual path.
 #
 # keys are matched against the field names, which are known here, so
@@ -244,9 +244,15 @@ fn ir_jf_has_stop_byte(x: Int) -> Int:
     high := ir_jf_op_const("band", ir_jf_op("bxor", x, ir_jf_const(-1)), 0 - 9187201950435737472)
     return ir_jf_op("band", ir_jf_op("bor", ir_jf_op("bor", quote, slash), control), high)
 
+# keep the bits of `x` under `mask`, the high bits of its bytes, in `v.esc`.
+fn ir_jf_note_wide(v: JsonFillVars, x: Int, mask: Int):
+    ir_emit("store " + v.esc + " " + ir_jf_op("bor", ir_jf_load(v.esc), ir_jf_op_const("band", x, mask)).to_string())
+
 # scan the string whose opening quote is at pos: leaves the index of its
-# closing quote in `v.scan` and whether it passed a backslash in `v.esc`, or
-# branches to `fail_l` when it runs off the end or meets a control byte. a
+# closing quote in `v.scan`, and in `v.esc` whether the span needs more than a
+# copy: it is not 0 when the span has a backslash, or a byte past ascii, which
+# has to be part of valid utf-8. branches to `fail_l` when it runs off the end or
+# meets a control byte. a
 # backslash takes the byte after it along, which the unescape then checks. eight
 # bytes at a time while none of them is one to stop at, then a byte at a time to
 # the one that is: a byte loop alone ran a 256-byte value 17% slower than
@@ -258,6 +264,7 @@ fn ir_jf_scan_string(v: JsonFillVars, fail_l: String):
     skip8_l := ir_label()
     top_l := ir_label()
     chk_l := ir_label()
+    high_l := ir_label()
     low_l := ir_label()
     other_l := ir_label()
     plain_l := ir_label()
@@ -271,21 +278,27 @@ fn ir_jf_scan_string(v: JsonFillVars, fail_l: String):
     room := ir_jf_op_const("add", ir_jf_load(v.scan), 8)
     ir_jf_brif(v, ir_jf_op("lte", room, ir_jf_load(v.len)), test_l, top_l)
     ir_emit_label(test_l)
-    stops := ir_jf_has_stop_byte(ir_jf_word_at(v, ir_jf_load(v.scan), 8))
+    word := ir_jf_word_at(v, ir_jf_load(v.scan), 8)
+    stops := ir_jf_has_stop_byte(word)
     ir_jf_brif(v, ir_jf_op_const("eq", stops, 0), skip8_l, top_l)
     ir_emit_label(skip8_l)
+    ir_jf_note_wide(v, word, 0 - 9187201950435737472)
     ir_emit("store " + v.scan + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 8).to_string())
     ir_jf_jmp(word_l)
     ir_emit_label(top_l)
     ir_jf_brif(v, ir_jf_op("lt", ir_jf_load(v.scan), ir_jf_load(v.len)), chk_l, fail_l)
     ir_emit_label(chk_l)
-    ir_jf_brif(v, ir_jf_op_const("gt", ir_jf_byte_at(v, ir_jf_load(v.scan)), 92), one_l, low_l)
+    b := ir_jf_byte_at(v, ir_jf_load(v.scan))
+    ir_jf_brif(v, ir_jf_op_const("gt", b, 92), high_l, low_l)
+    ir_emit_label(high_l)
+    ir_jf_note_wide(v, b, 128)
+    ir_jf_jmp(one_l)
     ir_emit_label(low_l)
-    ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_byte_at(v, ir_jf_load(v.scan)), 34), done_l, other_l)
+    ir_jf_brif(v, ir_jf_op_const("eq", b, 34), done_l, other_l)
     ir_emit_label(other_l)
-    ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_byte_at(v, ir_jf_load(v.scan)), 92), esc_l, plain_l)
+    ir_jf_brif(v, ir_jf_op_const("eq", b, 92), esc_l, plain_l)
     ir_emit_label(plain_l)
-    ir_jf_brif(v, ir_jf_op_const("lt", ir_jf_byte_at(v, ir_jf_load(v.scan)), 32), fail_l, one_l)
+    ir_jf_brif(v, ir_jf_op_const("lt", b, 32), fail_l, one_l)
     ir_emit_label(esc_l)
     ir_jf_store_const(v.esc, 1)
     ir_emit("store " + v.scan + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 2).to_string())
@@ -551,13 +564,12 @@ fn ir_jf_kind_index(kind: String) -> Int:
 
 ## emit the generated decoder for a flat struct: `input_r` holds the
 ## object bytes, `struct_r` the pre-allocated struct (zeroed, destructor
-## attached) whose slots follow `fields`. `check_utf8` is set for a Bytes
-## input: its strings have to be text, as a String input's are. `skip_fn`, `error_fn` and
+## attached) whose slots follow `fields`. `skip_fn`, `error_fn` and
 ## `malformed_fn` are std.json's fill_skip_value, fill_missing_error and
 ## fill_malformed_error under the names this call reaches them by.
 ## returns the register holding the decode's result box: the ok box
 ## around the struct, or an error box after the struct was released.
-pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFillField], check_utf8: Bool, skip_fn: String, error_fn: String, malformed_fn: String) -> Int:
+pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFillField], skip_fn: String, error_fn: String, malformed_fn: String) -> Int:
     mut v := JsonFillVars(ir_jf_var("jf_in"), ir_jf_var("jf_ptr"), ir_jf_var("jf_len"), ir_jf_var("jf_pos"), ir_jf_var("jf_obj"), ir_jf_var("jf_scan"), ir_jf_var("jf_esc"), ir_jf_var("jf_aux"), ir_jf_var("jf_neg"), ir_jf_var("jf_slot"), ir_jf_var("jf_next"), "", [])
     ks_var := ir_jf_var("jf_key")
     result_var := ir_new_temp_name("json_decode")
@@ -594,8 +606,7 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     ir_emit("store {v.input} {input_r}")
     ir_emit("store {v.obj} {struct_r}")
     ptr_r := ir_reg()
-    ptr_fn := if check_utf8: "pith_json_text_ptr" else: "pith_bytes_data_ptr"
-    ir_emit_call_text(ptr_r, ptr_fn, "int", 1, " {input_r}")
+    ir_emit_call_text(ptr_r, "pith_bytes_data_ptr", "int", 1, " {input_r}")
     ir_emit("store {v.ptr} {ptr_r}")
     len_r := ir_reg()
     ir_emit_call_text(len_r, "bytes_len", "int", 1, " {input_r}")

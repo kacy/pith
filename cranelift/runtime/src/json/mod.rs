@@ -17,19 +17,6 @@ use targets::{DtorTable, ObjectTarget};
 /// number: a NaN, which no finite value's bit pattern can be.
 pub const JSON_FLOAT_REFUSED: i64 = 0x7ff8_0000_0000_0001;
 
-/// The data pointer of a bytes handle that holds valid utf-8, or 0. The flat
-/// decoder copies its strings straight out of the input, so a `Bytes` input is
-/// checked once, before it starts.
-///
-/// # Safety
-/// handle must be a valid PithBytes or garbage.
-#[no_mangle]
-pub unsafe extern "C" fn pith_json_text_ptr(handle: i64) -> i64 {
-    let text_ptr = |data: &[u8]| std::str::from_utf8(data).map_or(0, |text| text.as_ptr() as i64);
-    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
-    unsafe { crate::bytes::with_bytes(handle, text_ptr) }.unwrap_or(0)
-}
-
 /// The f64 bit pattern of the json number span `ptr[start..end]`, through
 /// `nested_read_float`, or `JSON_FLOAT_REFUSED` when the span is not one number. The flat decoder the compiler
 /// generates scans the span itself and hands it here, so a Float field
@@ -52,10 +39,10 @@ pub unsafe extern "C" fn pith_json_float_bits(ptr: i64, start: i64, end: i64) ->
     }
 }
 
-/// The text of a json string span with a backslash in it, as a fresh pith string,
-/// or 0 for an escape json does not have. The generated flat decoder copies a
-/// span without one itself and calls this for the rest, so an escape reads the
-/// same there as in every other decode.
+/// The text of a json string span as a fresh pith string, or 0 when it has an
+/// escape json does not have or is not utf-8. The generated flat decoder copies
+/// a span of plain ascii itself and calls this for the rest, so an escape reads
+/// the same there as in every other decode.
 ///
 /// # Safety
 /// The `count` bytes at `start` must be readable.
@@ -66,6 +53,9 @@ pub unsafe extern "C" fn pith_json_unescape_span(start: i64, count: i64) -> i64 
     }
     // SAFETY: Caller guarantees the `count` bytes at `start` are readable.
     let raw = unsafe { std::slice::from_raw_parts(start as *const u8, count as usize) };
+    if std::str::from_utf8(raw).is_err() {
+        return 0;
+    }
     nested_unescape(raw).map_or(0, |text| crate::pith_copy_bytes_to_cstring(&text) as i64)
 }
 

@@ -316,7 +316,7 @@ pub fn get_type_name(tid: Int) -> String:
     return "<unknown>"
 
 ## a type the way a program writes it: `List[Int]`, `Map[String, Int]`, `Int?`,
-## `Int!`, `fn(Int) -> Int`. messages and editor text use this. get_type_name
+## `Int!`, `Int!ParseError`, `fn(Int) -> Int`. messages and editor text use this. get_type_name
 ## answers "List" for every list, and `expected List, got List` helps nobody.
 pub fn type_text(tid: Int) -> String:
     info := get_type_info(tid)
@@ -333,7 +333,8 @@ pub fn type_text(tid: Int) -> String:
     if info.kind == "optional":
         return wrapped_type_text(info.inner) + "?"
     if info.kind == "result":
-        return wrapped_type_text(info.inner) + "!"
+        failure := if info.value_type < 0 or info.value_type == TID_STRING: "" else: type_text(info.value_type)
+        return wrapped_type_text(info.inner) + "!" + failure
     if info.kind == "tuple":
         return "(" + type_list_text(info.elements) + ")"
     if info.kind == "function":

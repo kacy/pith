@@ -99,6 +99,9 @@ The failed handler is abandoned where it stood. Nothing in it runs again.
   handler that crashes on every request leaks on every request.
 - **`defer` doesn't run.** Files, transactions and temporary directories stay as they
   were.
+- **A transaction or prepared statement keeps its database connection.** With
+  `pool=8`, eight crashes inside a transaction use up the pool. Queries then wait 30
+  seconds and fail, until you restart the server.
 - **Locks are released.** Any mutex the handler still held is unlocked. The data
   behind it might be half updated.
 - **Permits and counts aren't given back.** A `Semaphore` place, a `WaitGroup` count or

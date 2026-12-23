@@ -336,6 +336,11 @@ pub fn compile_from_ir_with_options(
                 let name = format!("__irstr_{}", idx);
                 let data_id = crate::declare_string_data(&mut codegen.module, &name, content)
                     .map_err(|e| CompileError::ModuleError(format!("string data: {:?}", e)))?;
+                let mut bytes = content.bytes();
+                codegen.literal_prefixes.insert(
+                    data_id,
+                    [bytes.next().unwrap_or(0), bytes.next().unwrap_or(0)],
+                );
                 content_to_data.insert(content.as_str(), data_id);
                 string_lits.insert(idx.clone(), data_id);
             }

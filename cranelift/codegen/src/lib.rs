@@ -40,6 +40,9 @@ pub use runtime_imports::declare_runtime_functions;
 
 pub struct CodeGen {
     pub module: ObjectModule,
+    /// The first two bytes of each string literal (its terminator included),
+    /// so a comparison against one can test them inline.
+    pub(crate) literal_prefixes: std::collections::HashMap<cranelift_module::DataId, [u8; 2]>,
 }
 
 #[derive(Debug)]
@@ -114,6 +117,7 @@ pub fn create_codegen() -> Result<CodeGen, CompileError> {
     .map_err(|e| CompileError::ModuleError(e.to_string()))?;
     Ok(CodeGen {
         module: ObjectModule::new(builder),
+        literal_prefixes: std::collections::HashMap::new(),
     })
 }
 

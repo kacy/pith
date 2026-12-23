@@ -34,6 +34,7 @@ use cranelift_module::{DataId, FuncId};
 use pith_runtime::abi::CSTRING_HEADER_SIZE;
 use std::collections::{HashMap, HashSet};
 
+pub(super) use self::cstring::inline_cstring_eq_literal;
 pub(super) use self::cfg::jump_with_i64_arg;
 pub(super) use self::closure::emit_closure_call;
 pub(super) use self::list::{

@@ -3,8 +3,8 @@
 
 use super::FuncLowerer;
 use crate::ir_consumer::fast_paths::{
-    checked_store_branch, emit_closure_call, inline_list_get_opt, inline_list_set_value_branch,
-    inline_runtime_call, is_noop_count_call, is_null_safe_release,
+    checked_store_branch, emit_closure_call, inline_cstring_eq_literal, inline_list_get_opt,
+    inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
 };
 use crate::ir_consumer::instrumentation::{cached_func_ref, coerce_call_args, runtime_func_ref};
 use crate::ir_consumer::ir::{
@@ -471,6 +471,36 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);
             return Ok(());
+        }
+
+        // `s == "literal"`: settle the common mismatch on the first bytes.
+        if self.mctx.fast_paths
+            && !name_is_shadowed
+            && fname == "pith_cstring_eq"
+            && args.len() == 2
+        {
+            let literal = match (
+                self.literal_prefixes.get(&args[0]),
+                self.literal_prefixes.get(&args[1]),
+            ) {
+                (_, Some(&prefix)) => Some((args[0], args[1], prefix)),
+                (Some(&prefix), None) => Some((args[1], args[0], prefix)),
+                (None, None) => None,
+            };
+            if let Some((s, lit, prefix)) = literal {
+                let fallback = runtime_func_ref(
+                    self.codegen,
+                    &mut self.builder,
+                    &mut self.func_ref_cache,
+                    self.mctx.runtime_funcs,
+                    fname,
+                )?;
+                let value =
+                    inline_cstring_eq_literal(&mut self.builder, s, lit, prefix, fallback);
+                let normalized = normalize_runtime_result(&mut self.builder, value, retkind);
+                self.regs.insert(reg, normalized);
+                return Ok(());
+            }
         }
 
         // Fused checked list store + immediately following `brif`.

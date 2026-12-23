@@ -204,7 +204,7 @@ pub(crate) unsafe fn cycle_drop_map_shell(ptr: usize) {
 }
 
 /// Free a dead map's box, or quarantine it.
-unsafe fn drop_map_shell(ptr: *mut MapImpl) {
+pub(super) unsafe fn drop_map_shell(ptr: *mut MapImpl) {
     // SAFETY: Caller passes a valid `Box::into_raw` `MapImpl` pointer to free or quarantine.
     unsafe {
         let magic = std::ptr::addr_of_mut!((*ptr).magic);
@@ -215,6 +215,10 @@ unsafe fn drop_map_shell(ptr: *mut MapImpl) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_retain_handle(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_MAP_RETAIN);
+    // SAFETY: `rows::retain` checks the handle before reading it.
+    if unsafe { super::rows::retain(handle) } {
+        return;
+    }
     // SAFETY: `retain_rc_handle` validates magic before atomic increment.
     unsafe { retain_rc_handle::<MapImpl>(handle) };
 }
@@ -224,6 +228,10 @@ pub unsafe extern "C" fn pith_map_retain_handle(handle: i64) {
 /// panicking value destructors).
 pub(crate) unsafe fn release_map(handle: i64) {
     crate::perf::perf_rc_op(crate::perf::RC_MAP_RELEASE);
+    // SAFETY: `rows::release` checks the handle before reading it.
+    if unsafe { super::rows::release(handle) } {
+        return;
+    }
     // SAFETY: Preconditions forwarded from caller.
     unsafe {
         pith_map_release(PithMap {

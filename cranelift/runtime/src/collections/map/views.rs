@@ -325,6 +325,7 @@ fn map_copy_impl(impl_ref: &MapImpl) -> i64 {
         rc: std::sync::atomic::AtomicU32::new(1),
         data: impl_ref.data.clone(),
         int_values8: impl_ref.int_values8.clone(),
+        rows: None,
         key_type: impl_ref.key_type,
         val_size: impl_ref.val_size,
         val_tag: impl_ref.val_tag,

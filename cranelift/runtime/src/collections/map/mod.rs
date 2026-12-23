@@ -17,6 +17,7 @@ mod ops;
 mod ops_bytes;
 mod ops_int;
 mod ops_str;
+mod rows;
 mod views;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ pub use ops::*;
 pub use ops_bytes::*;
 pub use ops_int::*;
 pub use ops_str::*;
+pub use rows::*;
 pub use views::*;
 
 #[inline(always)]
@@ -100,6 +102,9 @@ pub struct MapImpl {
     pub(super) data: HashMap<MapKey, MapVal, SeededState>,
     /// Specialized storage for int-key maps with 8-byte scalar values
     pub(super) int_values8: Option<HashMap<i64, i64, SeededState>>,
+    /// Struct values kept as records in the table; `magic` says so too (see
+    /// `rows.rs`). `int_values8` is empty while this holds anything.
+    pub(super) rows: Option<rows::Rows>,
     /// Type tag for keys (0=int, 1=string, 2=bytes)
     pub(super) key_type: KeyType,
     /// Size of values in bytes
@@ -128,6 +133,7 @@ impl MapImpl {
             rc: std::sync::atomic::AtomicU32::new(1),
             data: HashMap::default(),
             int_values8,
+            rows: None,
             key_type,
             val_size,
             val_tag,
@@ -166,6 +172,9 @@ impl MapImpl {
     }
 
     pub(super) fn len(&self) -> usize {
+        if let Some(rows) = &self.rows {
+            return rows.len();
+        }
         match &self.int_values8 {
             Some(data) => data.len(),
             None => self.data.len(),
@@ -331,6 +340,11 @@ unsafe impl handle_registry::MagicHandle for MapImpl {
         // SAFETY: Field projection only; caller verifies alignment before reading.
         unsafe { std::ptr::addr_of!((*ptr).magic) }
     }
+    #[inline(always)]
+    unsafe fn on_miss(ptr: *const Self) -> bool {
+        // SAFETY: Preconditions forwarded from caller.
+        unsafe { rows::leave_rows(ptr) }
+    }
 }
 
 impl super::RefCountedHandle for MapImpl {
@@ -355,13 +369,6 @@ impl super::CycleTrackedHandle for MapImpl {
 pub(super) unsafe fn map_magic_ok(ptr: *const ()) -> bool {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { handle_registry::magic_ok::<MapImpl>(ptr) }
-}
-
-/// Validate `map` and borrow its `MapImpl` immutably for the duration of `f`.
-#[inline(always)]
-pub(super) unsafe fn with_map_ref<R>(map: PithMap, f: impl FnOnce(&MapImpl) -> R) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle_registry::with_handle_ref::<MapImpl, R>(map.ptr as *const (), f) }
 }
 
 /// Validate `map` and borrow its `MapImpl` mutably for the duration of `f`.
@@ -512,7 +519,7 @@ pub(crate) unsafe fn new_string_keyed_handle(val_tag: ListTypeTag) -> i64 {
 #[no_mangle]
 pub extern "C" fn pith_map_len(map: PithMap) -> i64 {
     // SAFETY: `with_map_ref` validates `map` before reading its length.
-    unsafe { with_map_ref(map, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
+    unsafe { pith_map_len_handle(map.ptr as i64) }
 }
 /// Clear all entries from map (test-only legacy pointer helper).
 #[cfg(test)]
@@ -530,6 +537,10 @@ pub(super) unsafe fn pith_map_clear(map: *mut PithMap) {
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_len_handle(map_handle: i64) -> i64 {
+    // SAFETY: `rows::len` checks the handle before reading it.
+    if let Some(len) = unsafe { rows::len(map_handle) } {
+        return len as i64;
+    }
     // SAFETY: `with_map_ref_handle` validates `map_handle` before reading its length.
     unsafe { with_map_ref_handle(map_handle, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
 }
@@ -554,6 +565,10 @@ pub unsafe extern "C" fn pith_map_clear_handle(map_handle: i64) {
 /// * `map_handle` must be a valid `MapImpl` pointer cast to i64.
 #[no_mangle]
 pub unsafe extern "C" fn pith_map_is_empty_handle(map_handle: i64) -> i64 {
+    // SAFETY: `rows::len` checks the handle before reading it.
+    if let Some(len) = unsafe { rows::len(map_handle) } {
+        return i64::from(len == 0);
+    }
     // SAFETY: `with_map_ref_handle` validates `map_handle` before checking its length.
     let empty = unsafe { with_map_ref_handle(map_handle, |impl_ref| impl_ref.len() == 0) }
         .unwrap_or(true);

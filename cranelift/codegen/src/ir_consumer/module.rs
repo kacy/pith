@@ -18,6 +18,7 @@ use super::ir::{
     decode_string_literal, ir_functions, is_count_mark, parse_i64_operand, push_return_types,
 };
 use super::lower::{compile_ir_function_with_loc, ModuleCtx};
+use super::passes::map_rows::keep_records_in_rows;
 use super::passes::closure_opt::{build_closure_opt_ctx, optimize_closures, ClosureOptCtx};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::ir_symbols::{
@@ -94,7 +95,11 @@ pub fn compile_from_ir_with_options(
     // `mark` lines are notes for the count checker and generate nothing. they
     // go before any pass reads the text, so they can't split a pattern the
     // rewrites below look for and change the code (see docs/ir-contract.md).
-    let lines: Vec<&str> = ir_text.lines().filter(|line| !is_count_mark(line)).collect();
+    let mut lines: Vec<&str> = ir_text.lines().filter(|line| !is_count_mark(line)).collect();
+    let in_rows = keep_records_in_rows(&lines, options.map_rows);
+    if let Some(text) = &in_rows {
+        lines = text.lines().collect();
+    }
     let functions = ir_functions(&lines);
     let live = live_functions(&functions);
     let is_live = |name: &str| live.as_ref().map_or(true, |set| set.contains(name));

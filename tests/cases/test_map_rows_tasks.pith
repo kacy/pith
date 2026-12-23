@@ -1,0 +1,58 @@
+# a map of records handed to another task, held by a mutex, and sent down a
+# channel: each crossing has to leave a map the other side can use.
+struct Fixed:
+    id: Int
+    name: String
+
+struct Work:
+    m: Map[Int, Fixed]
+
+fn fill(n: Int) -> Map[Int, Fixed]:
+    mut m: Map[Int, Fixed] := {}
+    for i in 0..n:
+        m.insert(i, Fixed(i, "n" + i.to_string()))
+    return m
+
+fn total_of(m: Map[Int, Fixed]) -> Int:
+    mut total := 0
+    for i in 0..60:
+        if let r = m.get(i):
+            total = total + r.id + r.name.len()
+    for _, r in m:
+        total = total + r.id * r.name.len()
+    return total
+
+fn grow(m: Map[Int, Fixed]) -> Int:
+    mut mine := m
+    for i in 0..400:
+        mine.insert(i, Fixed(i * 2, "g" + i.to_string()))
+        if i % 5 == 0:
+            mine.remove(i)
+    return total_of(mine)
+
+fn send(out: Channel[Work]):
+    for i in 1..5:
+        out.send(Work(fill(i * 10)))
+    out.close()
+
+fn main():
+    mut tasks: List[Task[Int]] := []
+    for i in 0..8:
+        tasks.push(spawn grow(fill(i * 20)))
+    mut sums := ""
+    for t in tasks:
+        sums = sums + "{await t} "
+    print(sums)
+    moved := fill(50)
+    a := spawn total_of(moved)
+    print("{await a}")
+    ch := Channel[Work](2)
+    feeder := spawn send(ch)
+    mut got := 0
+    while true:
+        if let w = ch.recv():
+            got = got + total_of(w.m)
+        else:
+            break
+    await feeder
+    print("{got}")

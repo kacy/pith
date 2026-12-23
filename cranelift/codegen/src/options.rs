@@ -34,6 +34,31 @@ impl CountCheckMode {
     }
 }
 
+/// When maps keep small structs in their table (`PITH_MAP_ROWS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapRows {
+    /// `0`: every struct in a map is a box.
+    Off,
+    /// The default: for the types where it pays.
+    On,
+    /// `trace`: also say on stderr which types, and why not the others.
+    Trace,
+    /// `force`: also for types some read of which needs a box, so that tests
+    /// can drive maps out of rows. Slower, and never wrong.
+    Force,
+}
+
+impl MapRows {
+    pub fn from_env_str(value: Option<&str>) -> Self {
+        match value {
+            Some("0") => Self::Off,
+            Some("trace") => Self::Trace,
+            Some("force") => Self::Force,
+            _ => Self::On,
+        }
+    }
+}
+
 /// Build-time compiler flags resolved from the process environment.
 #[derive(Clone, Copy, Debug)]
 pub struct CompileOptions {
@@ -48,6 +73,10 @@ pub struct CompileOptions {
     pub sanitize_hooks: Option<(&'static str, &'static str)>,
     /// Run post-lowering small-function inlining (`PITH_INLINE`, default `true`).
     pub inline_small_fns: bool,
+    /// Keep small structs that are never written to inside their map
+    /// (`PITH_MAP_ROWS`; off under quarantine, which audits every struct as a
+    /// box).
+    pub map_rows: MapRows,
 }
 
 impl CompileOptions {
@@ -62,7 +91,13 @@ impl CompileOptions {
         let sanitize_hooks = sanitize_hook_names(std::env::var("PITH_SANITIZE").ok().as_deref())
             .map_err(CompileError::ModuleError)?;
         let inline_small_fns = std::env::var("PITH_INLINE").map_or(true, |v| v != "0");
+        let map_rows = if quarantine {
+            MapRows::Off
+        } else {
+            MapRows::from_env_str(std::env::var("PITH_MAP_ROWS").ok().as_deref())
+        };
         Ok(Self {
+            map_rows,
             count_check,
             green_preempt,
             quarantine,

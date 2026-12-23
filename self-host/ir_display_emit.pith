@@ -6,10 +6,11 @@
 
 from types import get_type_info
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
-from ir_state import ir_boxed_enums, ir_struct_names
+from ir_collections_ops import ir_for_iter_conversion_call
+from ir_state import ir_boxed_enums, ir_struct_names, ir_var_types
 from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_type_from_tid
-from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
-from ir_type_infer import ir_lookup_impl_method_name
+from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
+from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name
 
 ALIGN_LEFT_BYTE := 60 # '<'
 ALIGN_CENTER_BYTE := 94 # '^'
@@ -67,36 +68,114 @@ pub fn ir_interp_spec_fill(spec: String) -> Int:
         return FILL_ZERO_BYTE
     return FILL_SPACE_BYTE
 
-# kind codes shared with the runtime display helpers:
-# 0=int, 1=float, 2=bool, 3=string
-fn ir_display_kind_code(kind: String) -> Int:
+# the code the runtime's display helpers know a value of type `tid` by: 0=int,
+# 1=float, 2=bool, 3=string, 4=an unsigned 64-bit int. -1 for any other type,
+# which the runtime sees only as a pointer and cannot render.
+fn ir_display_kind_code(tid: Int) -> Int:
+    kind := ir_type_from_tid(tid)
+    if kind == "int":
+        return if ir_is_unsigned_word(tid): 4 else: 0
     if kind == "float":
         return 1
     if kind == "bool":
         return 2
     if kind == "string":
         return 3
-    return 0
+    return -1
 
-## emit a `pith_display_list` call to render a list or set register as a string.
-pub fn ir_emit_display_list(list_r: Int, elem_kind: String, sorted: Bool) -> Int:
-    kind_r := ir_reg()
-    ir_emit("iconst {kind_r} {ir_display_kind_code(elem_kind)}")
-    sort_r := ir_reg()
-    sort_flag := if sorted: "1" else: "0"
-    ir_emit("iconst {sort_r} {sort_flag}")
+# the text of every element of the list `values_r`, as a list of strings. this
+# takes `values_r` over and releases it at the end. it is a copy, so an element
+# stays alive while its show() runs, whatever that does to the container.
+fn ir_emit_element_texts(values_r: Int, elem_tid: Int) -> Int:
+    texts := ir_new_temp_name("display_texts")
+    values := ir_new_temp_name("display_values")
+    at := ir_new_temp_name("display_at")
+    ir_var_types.insert(texts, "list")
+    ir_var_types.insert(values, "list")
+    ir_var_types.insert(at, "int")
+    texts_r := ir_reg()
+    ir_emit("call {texts_r} pith_list_new_cstr list 0")
+    ir_emit("store {texts} {texts_r}")
+    ir_emit("store {values} {values_r}")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("store {at} {zero_r}")
+    head_l := ir_label()
+    body_l := ir_label()
+    end_l := ir_label()
+    ir_emit("jmp " + head_l)
+    ir_emit_label(head_l)
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "pith_list_len", "int", ir_display_load(values))
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {ir_display_load(at)} {len_r}")
+    ir_emit("brif {more_r} {body_l} {end_l}")
+    ir_emit_label(body_l)
+    elem_r := ir_reg()
+    ir_emit_call2(elem_r, "pith_list_get_value", "unknown", ir_display_load(values), ir_display_load(at))
+    text_r := ir_owned_payload_text(elem_r, elem_tid)
+    ir_emit_call2(ir_reg(), "pith_list_push_value_owned", "void", ir_display_load(texts), text_r)
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    next_r := ir_reg()
+    ir_emit("addnsw {next_r} {ir_display_load(at)} {one_r}")
+    ir_emit("store {at} {next_r}")
+    ir_emit("jmp " + head_l)
+    ir_emit_label(end_l)
+    ir_rc_release_reg(ir_display_load(values), "list")
+    return ir_display_load(texts)
+
+fn ir_display_load(name: String) -> Int:
     r := ir_reg()
-    ir_emit_call3(r, "pith_display_list", "string", list_r, kind_r, sort_r)
+    ir_emit("load {r} {name}")
     return r
 
-## emit a `pith_display_map` call to render a map register as a sorted string.
-pub fn ir_emit_display_map(map_r: Int, key_kind: String, val_kind: String) -> Int:
-    kk_r := ir_reg()
-    ir_emit("iconst {kk_r} {ir_display_kind_code(key_kind)}")
-    vk_r := ir_reg()
-    ir_emit("iconst {vk_r} {ir_display_kind_code(val_kind)}")
+fn ir_emit_display_call(fname: String, value_r: Int, first: Int, second: Int) -> Int:
+    first_r := ir_reg()
+    ir_emit("iconst {first_r} {first}")
+    second_r := ir_reg()
+    ir_emit("iconst {second_r} {second}")
     r := ir_reg()
-    ir_emit_call3(r, "pith_display_map", "string", map_r, kk_r, vk_r)
+    ir_emit_call3(r, fname, "string", value_r, first_r, second_r)
+    return r
+
+# render a list register as a string. `sorted` is set for the elements of a set.
+fn ir_emit_display_list(list_r: Int, elem_tid: Int, sorted: Bool) -> Int:
+    order := if sorted: 1 else: 0
+    code := ir_display_kind_code(elem_tid)
+    if code >= 0:
+        return ir_emit_display_call("pith_display_list", list_r, code, order)
+    copy_r := ir_reg()
+    ir_emit_call1(copy_r, "list_copy", "list", list_r)
+    texts_r := ir_emit_element_texts(copy_r, elem_tid)
+    r := ir_emit_display_call("pith_display_list", texts_r, 3, order)
+    ir_rc_release_reg(texts_r, "list")
+    return r
+
+# render a map register as a string, sorted by key. the values' own text is made
+# here when the runtime cannot make it, and paired with the keys by position. the
+# map is held meanwhile, since a show() may drop what the program holds it by.
+fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
+    code := ir_display_kind_code(val_tid)
+    if code >= 0:
+        return ir_emit_display_call("pith_display_map", map_r, ir_display_kind_code(key_tid), code)
+    ir_rc_retain_reg(map_r, "map")
+    values_r := ir_reg()
+    ir_emit_call1(values_r, "map_values", "list", map_r)
+    texts_r := ir_emit_element_texts(values_r, val_tid)
+    key_code_r := ir_reg()
+    ir_emit("iconst {key_code_r} {ir_display_kind_code(key_tid)}")
+    r := ir_reg()
+    ir_emit_call3(r, "pith_display_map_texts", "string", map_r, key_code_r, texts_r)
+    ir_rc_release_reg(texts_r, "list")
+    ir_rc_release_reg(map_r, "map")
+    return r
+
+fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:
+    list_r := ir_reg()
+    ir_emit_call1(list_r, ir_for_iter_conversion_call(ir_type_from_tid(set_tid)), "list", set_r)
+    r := ir_emit_display_list(list_r, elem_tid, true)
+    ir_rc_release_reg(list_r, "list")
     return r
 
 # a struct in interpolation renders through its show() impl when one
@@ -105,8 +184,12 @@ pub fn ir_emit_display_map(map_r: Int, key_kind: String, val_kind: String) -> In
 pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String, struct_tid: Int) -> Int:
     show_name := ir_lookup_impl_method_name(full_name, "show")
     if show_name.len() > 0:
+        # show() may drop what holds the value, such as the global it was read
+        # from
+        ir_rc_retain_reg(obj_r, "struct")
         r := ir_reg()
         ir_emit_call1(r, show_name, "string", obj_r)
+        ir_rc_release_reg(obj_r, "struct")
         return r
     mut acc_r := ir_reg()
     ir_emit("strref " + acc_r.to_string() + " " + ir_str(struct_name + "("))
@@ -114,10 +197,12 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
     for fi in 0..total:
         field_name := ir_struct_field_name_at(struct_name, fi)
         mut field_kind := ir_struct_field_type_name(struct_name, field_name)
+        mut field_tid := -1
         if struct_tid >= 0:
             sinfo := get_type_info(struct_tid)
             if sinfo.kind == "struct" and fi < sinfo.field_types.len():
-                concrete_fk := ir_type_from_tid(sinfo.field_types[fi])
+                field_tid = sinfo.field_types[fi]
+                concrete_fk := ir_type_from_tid(field_tid)
                 if concrete_fk.len() > 0:
                     field_kind = concrete_fk
         mut label := field_name + ": "
@@ -133,7 +218,7 @@ pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_name: String
         mut text_r := field_r
         if field_kind == "int":
             text_r = ir_reg()
-            ir_emit_call1(text_r, "int_to_string", "string", field_r)
+            ir_emit_call1(text_r, ir_int_text_fn(field_tid), "string", field_r)
         elif field_kind == "float":
             text_r = ir_reg()
             ir_emit_call1(text_r, "float_to_string", "string", field_r)
@@ -244,7 +329,13 @@ pub fn ir_displayable_struct_name(type_name: String) -> String:
         return display_name
     return ""
 
-fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
+# the runtime call that makes the text of an int of type `tid`.
+fn ir_int_text_fn(tid: Int) -> String:
+    return if ir_is_unsigned_word(tid): "uint_to_string" else: "int_to_string"
+
+## render a value as text. a string comes back as it is; any other text is a new
+## string that the caller releases.
+pub fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
     value_type := ir_type_from_tid(value_tid)
     if value_type == "string":
         return value_r
@@ -256,7 +347,7 @@ fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
         ir_emit_call1(out_r, "float_to_string", "string", value_r)
         return out_r
     if value_type == "int":
-        ir_emit_call1(out_r, "int_to_string", "string", value_r)
+        ir_emit_call1(out_r, ir_int_text_fn(value_tid), "string", value_r)
         return out_r
     if value_tid >= 0:
         value_info := get_type_info(value_tid)
@@ -269,9 +360,11 @@ fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
         # made `"{xs.get(0)}"` on a struct element release the struct as if it
         # were the string
         if value_info.kind == "list":
-            return ir_emit_display_list(value_r, ir_type_from_tid(value_info.inner), false)
+            return ir_emit_display_list(value_r, value_info.inner, false)
         if value_info.kind == "map":
-            return ir_emit_display_map(value_r, ir_type_from_tid(value_info.key_type), ir_type_from_tid(value_info.value_type))
+            return ir_emit_display_map(value_r, value_info.key_type, value_info.value_type)
+        if value_info.kind == "set":
+            return ir_emit_display_set(value_r, value_tid, value_info.inner)
     display_name := ir_displayable_struct_name(value_type)
     if display_name.len() > 0:
         return ir_emit_display_struct(value_r, value_type, display_name, value_tid)

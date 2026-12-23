@@ -1495,8 +1495,8 @@ by calling it or by naming it without a call:
 it. A named function may be called wherever the value goes, so it counts as
 reached where it is named. Calls the compiler inserts count as well: a `for`
 loop over an iterator calls `next()`, and an interpolated string calls `show()`
-on a struct part or on the payload of an optional or result part, as
-`r.to_string()` does on a result. The other sharing checks treat these calls
+on a struct part, on the payload of an optional or result part, or on each
+element of a container part, as `r.to_string()` does on a result. The other sharing checks treat these calls
 like written ones, so a `next()` that hands its receiver to a task is refused
 (E248). A call is resolved to its module's function, its
 import or, for a method, its receiver's type; a method on a receiver whose

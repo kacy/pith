@@ -333,7 +333,9 @@ pub extern "C" fn pith_atan2(y: f64, x: f64) -> f64 {
 //
 // interpolating a list or map renders it through these. the emitter passes
 // an element-kind code because the runtime cannot tell an int list from a
-// float list (both store 8-byte values): 0=int, 1=float, 2=bool, 3=string.
+// float list (both store 8-byte values): 0=int, 1=float, 2=bool, 3=string,
+// 4=an unsigned 64-bit int. it renders every other element type itself and
+// passes the texts.
 
 pub(crate) unsafe fn display_value_for_map(out: &mut String, raw: i64, kind: i64) {
     // SAFETY: Preconditions forwarded from caller.
@@ -348,6 +350,9 @@ unsafe fn display_value(out: &mut String, raw: i64, kind: i64) {
         2 => out.push_str(if raw != 0 { "true" } else { "false" }),
         // SAFETY: Caller guarantees `raw` is a valid C string handle when `kind == 3`.
         3 => out.push_str(&unsafe { cstr_to_display(raw as *const i8) }),
+        4 => {
+            let _ = write!(out, "{}", raw as u64);
+        }
         _ => {
             let _ = write!(out, "{raw}");
         }
@@ -386,6 +391,7 @@ pub unsafe extern "C" fn pith_display_list(handle: i64, elem_kind: i64, sorted: 
                 // SAFETY: Caller guarantees elements are valid C strings when `elem_kind == 3`.
                 unsafe { cstr_to_display(*v as *const i8) }
             }),
+            4 => values.sort_by_key(|v| *v as u64),
             _ => values.sort(),
         }
     }

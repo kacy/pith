@@ -129,14 +129,10 @@ pub fn parse_accept_language(header: String) -> List[String]:
             continue
         mut tag := piece
         mut weight := 1000
-        if piece.contains(";"):
-            parts := piece.split(";")
-            tag = parts[0].trim()
-            for part, index in parts:
-                if index == 0:
-                    continue
-                setting := part.trim()
-                if let rest = setting.strip_prefix("q="):
+        if let cut = piece.split_once(";"):
+            tag = cut.0.trim()
+            for part in cut.1.split(";"):
+                if let rest = part.trim().strip_prefix("q="):
                     weight = quality_to_thousandths(rest)
         if tag != "" and weight > 0:
             tags.push(tag)
@@ -663,3 +659,6 @@ test "interpolate handles large templates and unclosed braces in linear time":
         unclosed_parts.push(open_brace())
     unclosed := unclosed_parts.join("")
     assert_eq(interpolate(unclosed, values), unclosed)
+
+test "an accept-language entry with no tag is skipped":
+    assert_eq(parse_accept_language("en, ;, ;;q=1, de;q=0.5, ; ").join(","), "en,de")

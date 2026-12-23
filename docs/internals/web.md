@@ -1184,15 +1184,17 @@ and the timeouts when negotiated via `listen_tls`):
 | --- | --- | --- |
 | Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
 | Net rapid stream resets | 256 (`MAX_RAPID_RESETS`, counting client and server resets) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Control frames without offsetting progress | 1024 (`MAX_CONTROL_FRAMES`: non-ACK `PING`/`SETTINGS`, small or unmatched `WINDOW_UPDATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Ignored frames per connection | 512 (`MAX_IGNORED_FRAMES`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| `PING`, `SETTINGS` (each entry counts), `PRIORITY`, unknown frames, and `DATA` for a stream the server has reset | 4096 in one second (`MAX_CONTROL_RATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| `WINDOW_UPDATE` frames | 1024 (`UPDATE_ALLOWANCE`), plus 4 for each stream opened, plus 4 and one per 256 bytes for each `DATA` frame sent | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Empty `DATA` frames without `END_STREAM` | 64 (`MAX_EMPTY_DATA_FRAMES`, CVE-2019-9518) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| Header fields per request | 100 | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`) |
-| Decoded header list per request | 64 KB, names plus values (tightened by `app.config.max_header_bytes` on `listen_tls`) | HPACK decode fails and the connection ends with `GOAWAY` (`PROTOCOL_ERROR`); if `max_header_bytes` is configured above 64 KB, the post-decode check caps at 64 KB and resets the stream with `ENHANCE_YOUR_CALM` |
+| Header fields per request | 100 | The stream is reset with `ENHANCE_YOUR_CALM` |
+| Decoded header list per request | 64 KB, names plus values. `app.config.max_header_bytes` can lower it on `listen_tls` | The stream is reset with `ENHANCE_YOUR_CALM` |
 | Compressed header block | 80 KB, `HEADERS` plus `CONTINUATION` | The connection ends with `GOAWAY` |
 | `CONTINUATION` frames per header block | 64 | The connection ends with `GOAWAY` |
 | Request body | `http.MAX_REQUEST_BODY` (10 MB) | The stream is reset with `ENHANCE_YOUR_CALM` |
-| Outbound frame queue per connection | 256 | The reader uses non-blocking `try_send` and fails fast with `GOAWAY` (`ENHANCE_YOUR_CALM`) when full; handlers still wait on `send`, and `writer_loop` enforces the write timeout as a per-write deadline |
+| Unread body data per stream | 64 KB, the flow-control window | The client has no credit to send more. A client that sends anyway has the stream reset with `FLOW_CONTROL_ERROR` |
+| Buffered request bodies per connection | 32 MB (`BODY_BUDGET`), plus one largest body, plus a window per stream | The server holds back credit until another request finishes |
+| Outbound frame queue per connection | 512, of which responses fill at most 256 (`OUTBOUND_RESPONSE_CAP`) | Handlers wait for a place. The reader never waits: when a control frame finds the queue full, the connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`). `writer_loop` enforces the write timeout as a per-write deadline |
 | Send flow-control credit wait | 30 s (`SEND_CREDIT_TIMEOUT_MS`) | The stalled stream is reset with `RST_STREAM` (`CANCEL`) |
 | Connections, across every HTTP/2 listener in the process | 512 | The accept loop waits for one to finish |
 | Connection with no open stream | 120 s, or `app.config`'s idle timeout on `listen_tls` | `GOAWAY`, then the connection closes |
@@ -1207,6 +1209,32 @@ connection (streams past that are refused with `REFUSED_STREAM`), and
 `MAX_RAPID_RESETS` (256) counts both client-initiated `RST_STREAM` frames and
 server-initiated stream resets without offsetting completed streams before
 closing the connection with `GOAWAY` (`ENHANCE_YOUR_CALM`).
+
+The limit on `WINDOW_UPDATE` frames is proportional to what the server sends. A
+client that returns credit for the data it received stays below it for any
+length of download. A `DATA` frame that the client's window cut below 256 bytes
+earns nothing, so a client that opens its window one byte at a time (CVE-2019-9511)
+uses up its 1024 and is cut off.
+
+Connection-level credit goes back to the client as soon as `DATA` arrives, so a
+stream that nobody reads never stalls the others. Stream-level credit goes back
+when the handler side takes the bytes: in `recv_event` for a streaming handler,
+and in `assemble_request_with_limit` for a buffered request. The bytes wait in an
+`Inbox` (`std/net/http2/connection.pith`), which joins small `DATA` frames once 64
+events are queued, so a burst of them never overflows it.
+
+A buffered request keeps its body until its handler returns, so its credit also
+comes out of the connection's `BodyBudget`. When the budget is used up, one
+stream may still go past it and the others wait. That stream needs nothing from
+the others to finish, and its bytes come back when it does, so the uploads that
+wait get their turn. The time a client waits for this credit does not count
+toward the body timeout. The connection's watcher ends the wait for an overdue
+body, up to 100 ms late.
+
+A header block is always decoded to its end, because a block that is skipped
+leaves the HPACK table out of step for every later request. A value that is not
+UTF-8 becomes an empty string, as in HTTP/1.1, and a name that is not UTF-8 is
+refused with `RST_STREAM` (`PROTOCOL_ERROR`).
 
 The server also rejects client `PUSH_PROMISE` frames, unsolicited
 `CONTINUATION` frames, and `DATA`, `RST_STREAM`, or `WINDOW_UPDATE` frames on

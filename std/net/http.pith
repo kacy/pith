@@ -5085,55 +5085,17 @@ pub fn serve_file(req: HttpRequestBytes, file_path: String) -> HttpResponse:
     modified := fs.modified(file_path) catch 0
     return answer_content(req, file_path, modified, ContentSource(file_path, bytes.empty(), meta.size)) catch server_error_response()
 
-fn run_argv_stdout(program: String, argv: List[String]) -> String!:
-    empty: List[String] := []
-    handle := process_output_argv(program, argv, "", empty, empty)!
-    defer process_output_close(handle)
-    if process_output_status(handle) != 0:
-        fail "command failed: " + program
-    return process_output_stdout(handle)
-
-fn canonicalize_existing_path(p: String) -> String!:
-    if p == "" or p.index_of(chr(0)) >= 0:
-        fail "invalid path"
-    mut resolved := run_argv_stdout("realpath", ["--", p])!
-    if resolved.ends_with("\n"):
-        resolved = resolved.substring(0, resolved.len() - 1)
-    if resolved == "" or not resolved.starts_with("/"):
-        fail "invalid canonical path"
-    return resolved
-
 # True when `target` resolves (after following all symlinks) to `root` itself
 # or a descendant strictly inside `root`. Fails closed when either path is
-# missing or cannot be canonicalized.
+# missing or cannot be resolved.
 pub fn path_within_root(root: String, target: String) -> Bool:
-    if root == "" or target == "" or root.index_of(chr(0)) >= 0 or target.index_of(chr(0)) >= 0:
+    # the runtime reads a path up to its first NUL, so one that has a NUL is not
+    # the path that would be opened
+    if root.index_of(chr(0)) >= 0 or target.index_of(chr(0)) >= 0:
         return false
-    if not fs.exists(root) or not fs.exists(target):
+    canon_root := fs.real_path(root) catch:
         return false
-    mut canon_root := ""
-    mut canon_target := ""
-    if root.index_of("\n") < 0 and target.index_of("\n") < 0:
-        mut text := run_argv_stdout("realpath", ["--", root, target]) catch:
-            return false
-        if text.ends_with("\n"):
-            text = text.substring(0, text.len() - 1)
-        nl := text.index_of("\n")
-        if nl <= 0:
-            return false
-        canon_root = text.substring(0, nl)
-        canon_target = text.substring(nl + 1, text.len())
-        if canon_target.index_of("\n") >= 0:
-            canon_root = canonicalize_existing_path(root) catch:
-                return false
-            canon_target = canonicalize_existing_path(target) catch:
-                return false
-    else:
-        canon_root = canonicalize_existing_path(root) catch:
-            return false
-        canon_target = canonicalize_existing_path(target) catch:
-            return false
-    if not canon_root.starts_with("/") or not canon_target.starts_with("/"):
+    canon_target := fs.real_path(target) catch:
         return false
     if canon_root == "/":
         return true
@@ -5522,7 +5484,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
     mut has_connection := false
     mut has_accept_encoding := false
     mut req_wants_close := false
-    mut te := ""
     has_map := req.headers.len() > 0
     if has_map:
         names := req.headers.keys()
@@ -5540,8 +5501,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(key, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(key, "Transfer-Encoding"):
-                te = req.headers[key]
         for item in req.extra_headers:
             if not is_field_name(item.name):
                 fail "invalid header field name: " + strip_header_controls(item.name)
@@ -5555,8 +5514,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(item.name, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(item.name, "Transfer-Encoding"):
-                te = item.value
 
         out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
@@ -5593,8 +5550,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(item.name, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(item.name, "Transfer-Encoding"):
-                te = item.value
 
         out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
@@ -5622,7 +5577,7 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
         out.write_word(2573, 2)
     if accept_gzip and not has_accept_encoding:
         out.write_string_utf8("Accept-Encoding: gzip\r\n") catch 0
-    chunked := te != "" and te.trim().to_lower() == "chunked"
+    chunked := request_sends_chunked(req)
     if chunked:
         out.write_string_utf8("Transfer-Encoding: chunked\r\n") catch 0
     elif not req.body.is_empty() or method_expects_body(req.method):
@@ -5972,11 +5927,12 @@ fn finish_http_client_span(span: trace.Span, method: String, status: Int, start_
 pub fn begin_server_span(req: HttpRequestBytes) -> trace.Span:
     if not trace.is_active():
         return trace.start_kind("", trace.SERVER)
-    incoming := req.header("traceparent") catch ""
-    if incoming != "":
-        parsed := trace.parse_traceparent(incoming)
-        if parsed != none:
-            trace.with_context(parsed.value())
+    # a request without a usable header starts its own trace. a connection's
+    # requests share a task, so the context the last one left has to go.
+    if let parsed = trace.parse_traceparent(req.header("traceparent") catch ""):
+        trace.with_context(parsed)
+    else:
+        trace.clear_context()
     span := trace.start_kind(req.method_text + " " + req.path_text, trace.SERVER)
     span.set_attr("http.request.method", req.method_text).set_attr("url.path", req.path_text)
     return span
@@ -5996,6 +5952,32 @@ pub fn finish_server_span(span: trace.Span, status: Int):
     else:
         span.set_status(trace.STATUS_OK, "")
     span.end()
+
+# the `method` label for a request: the method, or "OTHER" for one that http does
+# not define. a client can send any word as its method, and each new label value
+# is a series the process keeps for good.
+pub fn metric_method(method: String) -> String:
+    return match method:
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE" => method
+        _ => "OTHER"
+
+# how many different paths end_server_span keeps a series for.
+MAX_METRIC_ROUTES := 200
+
+guard metric_routes_mu:
+    mut metric_routes: Set[String] := {}
+
+# the `route` label for a path: the path itself for the first MAX_METRIC_ROUTES
+# of them, then "other". here the path is whatever the client sent, so without a
+# limit a scan of the server grows its memory with every url tried.
+fn metric_route(path: String) -> String:
+    locked metric_routes_mu:
+        if metric_routes.contains(path):
+            return path
+        if metric_routes.len() >= MAX_METRIC_ROUTES:
+            return "other"
+        metric_routes.add(path)
+        return path
 
 # finish a server span from begin_server_span: close it (finish_server_span) and
 # record the http_server RED metrics labeled by method, route, and status. a
@@ -6017,8 +5999,10 @@ pub fn end_server_span(span: trace.Span, status: Int):
         method = name.substring(0, space)
         route = name.substring(space + 1, name.len())
     elapsed_ms := time_mod.now() - (started_ns / 1000000)
-    metrics.counter("http_server_requests_total").labels(["method", method, "route", route, "status", status_label]).inc()
-    metrics.histogram("http_server_duration_ms").labels(["method", method, "route", route]).observe(elapsed_ms.to_float())
+    method_label := metric_method(method)
+    route_label := metric_route(route)
+    metrics.counter("http_server_requests_total").labels(["method", method_label, "route", route_label, "status", status_label]).inc()
+    metrics.histogram("http_server_duration_ms").labels(["method", method_label, "route", route_label]).observe(elapsed_ms.to_float())
 
 # the request a streamed redirect leads to, with `redirects_left` as its
 # redirect limit. the redirect's body was already read and dropped, so the
@@ -9169,8 +9153,8 @@ test "serve_dir rejects symlinks escaping root, encoded slashes, and reads multi
     outside := path_mod.join(base, "outside.txt")
     fs.write(outside, "outside-secret")!
     # create a symlink inside root pointing outside root and one pointing inside root
-    run_argv_stdout("ln", ["-s", outside, path_mod.join(root, "escape.txt")])!
-    run_argv_stdout("ln", ["-s", path_mod.join(root, "ok.txt"), path_mod.join(root, "inside.txt")])!
+    assert_eq(exec_output("ln -s {outside} {path_mod.join(root, "escape.txt")}")!, "")
+    assert_eq(exec_output("ln -s {path_mod.join(root, "ok.txt")} {path_mod.join(root, "inside.txt")}")!, "")
 
     req_escape := build_http_request(bytes.from_string_utf8("GET /static/escape.txt HTTP/1.1\r\nHost: h\r\n\r\n"), bytes.empty())!
     assert_eq(serve_dir(req_escape, root, "escape.txt").status, 404)
@@ -9319,3 +9303,90 @@ test "client rejects request-line and CONNECT injection and handles Proxy-Author
     applied := apply_route_proxy_auth(r_http, rt_http)
     assert_eq(header_lookup(applied.headers, "Proxy-Authorization"), "")
     assert_eq(raw_header_lookup_last(applied.extra_headers, "Proxy-Authorization"), "Basic ZXh0cmE=")
+
+# a request with no body whose head is `head`, for the tests below.
+fn request_from_text(head: String) -> HttpRequestBytes!:
+    return build_http_request(bytes.from_string_utf8(head), bytes.empty())
+
+test "server metrics keep a bounded number of series whatever a client sends":
+    was_active := trace.is_active()
+    trace.set_active(true)
+    metrics.reset()
+    for i in 0..MAX_METRIC_ROUTES + 50:
+        req := request_from_text("M{i} /scan/{i} HTTP/1.1\r\nHost: x\r\n\r\n")!
+        end_server_span(begin_server_span(req), 404)
+    lines := metrics.snapshot_text().split("\n").filter(fn(l: String) -> Bool => l.starts_with("http_server_requests_total\{"))
+    assert(lines.len() <= MAX_METRIC_ROUTES + 1)
+    assert_eq(lines.filter(fn(l: String) -> Bool => l.contains("route=\"other\"") and l.contains("method=\"OTHER\"")).len(), 1)
+    metrics.reset()
+    trace.set_active(was_active)
+
+test "a request without a traceparent does not join the last request's trace":
+    was_active := trace.is_active()
+    trace.set_active(true)
+    sent := "0af7651916cd43dd8448eb211c80319c"
+    with_parent := request_from_text("GET /a HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{sent}-b7ad6b7169203331-01\r\n\r\n")!
+    first := begin_server_span(with_parent)
+    assert_eq(first.trace_id, sent)
+    finish_server_span(first, 200)
+    plain := request_from_text("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")!
+    second := begin_server_span(plain)
+    assert(second.trace_id != sent)
+    finish_server_span(second, 200)
+    trace.clear_context()
+    trace.set_active(was_active)
+
+test "header parsing takes time in line with the number of fields":
+    mut lines: List[String] := ["HTTP/1.1 200 OK", "X-Kept: old"]
+    for i in 0..20000:
+        lines.push("h{i}: v")
+    lines.push("x-kept: new")
+    lines.push("Content-Length: 0")
+    lines.push("\r\n")
+    started := time_mod.mono_millis()
+    resp := parse_response(lines.join("\r\n"))!
+    # the quadratic parser took over two seconds here
+    assert(time_mod.mono_millis() - started < 1000)
+    assert_eq(resp.headers.len(), 20002)
+    # a later field replaces one whose name differs only in case
+    assert_eq(resp.header_value("X-KEPT"), "new")
+    assert(not resp.headers.contains_key("X-Kept"))
+    part := lines.slice(1, lines.len() - 1).join("\r\n")
+    fields := parse_header_text_map(part)
+    assert_eq(fields.len(), 20002)
+    assert_eq(fields["x-kept"], "new")
+
+fn file_answer(file_path: String, range_value: String) -> HttpResponse:
+    head := if range_value == "": "" else: "Range: {range_value}\r\n"
+    req := request_from_text("GET / HTTP/1.1\r\nHost: x\r\n{head}\r\n") catch:
+        return server_error_response()
+    return call_isolated(fn(r: HttpRequestBytes) -> HttpResponse => serve_file(r, file_path), req, handler_failed_response)
+
+struct GatheredBody:
+    out: bytes.ByteBuffer
+
+impl io.BytesWriter for GatheredBody:
+    fn write_bytes(data: Bytes) -> Int!:
+        return self.out.write(data)
+
+test "a server streams a large file and a handler called directly gets its bytes":
+    dir := fs.make_temp_dir("pith-http-stream")!
+    big := path_mod.join(dir, "big.bin")
+    content := bytes.from_string_utf8("0123456789".repeat((FILE_STREAM_MIN + 5000) / 10))
+    assert(fs.write_bytes(big, content)!)
+    for range_value in ["", "bytes=7-", "bytes=10-19", "bytes=0-9,20-29", "bytes=0-200000,200001-262200"]:
+        resp := file_answer(big, range_value)
+        long := range_value == "" or range_value == "bytes=7-" or range_value.contains("200001")
+        assert_eq(response_is_streaming_for(resp), long)
+        if long:
+            start := if range_value == "bytes=7-": 7 else: 0
+            assert_eq(resp.status, if start == 7: 206 else: 200)
+            assert_eq(resp.header_value("Content-Length"), (content.len() - start).to_string())
+            got := GatheredBody(bytes.buffer())
+            producer := take_response_producer()
+            producer(got)!
+            assert(got.out.bytes() == content.slice(start, content.len()))
+    direct := serve_file(request_from_text("GET / HTTP/1.1\r\nHost: x\r\n\r\n")!, big)
+    assert(not response_is_streaming())
+    assert_eq(direct.body.len(), content.len())
+    fs.remove_tree(dir)

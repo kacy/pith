@@ -901,6 +901,170 @@ fn params_read_as_lists(
     found
 }
 
+/// Values this function certainly holds a count on, at the points where that
+/// matters: just after each call that may release something.
+///
+/// A release gives up a count the function holds. So when every path from a
+/// point reaches a release of `v` with no retain of `v` on the way, the count
+/// that release gives up is already held at that point, and no call made in
+/// between can free `v`: what a callee may drop is a count of its own. This
+/// needs no knowledge of what the calls do, only that counts balance, which is
+/// what the count checker verifies (docs/ir-contract.md, "Count marks").
+///
+/// A path that ends in a trap reads nothing afterwards and constrains nothing.
+/// A path that never leaves a loop proves nothing either, so `v` must also
+/// have a release that can be reached.
+struct HeldCounts {
+    /// One bit per value that some release in the function names.
+    index: HashMap<Value, usize>,
+    /// For each call that may release something, the values held after it.
+    after: HashMap<Inst, Vec<bool>>,
+}
+
+impl HeldCounts {
+    fn compute(
+        func: &Function,
+        rpo: &[Block],
+        calls: &HoistCallSets<'_>,
+        trivial_copies: &HashMap<Value, Value>,
+    ) -> Self {
+        let canon = |v: Value| resolve_copy(func, trivial_copies, v);
+        // a block's calls in order: what each does to a count, or None for one
+        // that may release something of anyone's
+        #[derive(Clone, Copy)]
+        enum Step {
+            Retain(Value),
+            Release(Inst, Value),
+            Unknown(Inst),
+        }
+        let mut index: HashMap<Value, usize> = HashMap::new();
+        let mut steps: HashMap<Block, Vec<Step>> = HashMap::new();
+        for &b in rpo {
+            let mut here = Vec::new();
+            for inst in func.layout.block_insts(b) {
+                if !func.dfg.insts[inst].opcode().is_call() {
+                    continue;
+                }
+                let step = match (call_user_index(func, inst), call_arg0(func, inst)) {
+                    (Some(idx), Some(arg)) if retain_kind(calls, idx).is_some() => {
+                        Step::Retain(canon(arg))
+                    }
+                    (Some(idx), Some(arg)) if release_kind(calls, idx).is_some() => {
+                        let arg = canon(arg);
+                        let next = index.len();
+                        index.entry(arg).or_insert(next);
+                        Step::Release(inst, arg)
+                    }
+                    (Some(idx), _)
+                        if calls.is_keep_call(idx)
+                            || calls.preserve_live.contains(&idx)
+                            || alloc_kind(calls, idx).is_some() =>
+                    {
+                        continue;
+                    }
+                    _ => Step::Unknown(inst),
+                };
+                here.push(step);
+            }
+            steps.insert(b, here);
+        }
+        let mut after: HashMap<Inst, Vec<bool>> = HashMap::new();
+        if index.is_empty() {
+            return HeldCounts { index, after };
+        }
+
+        // `certain` starts full and shrinks, `possible` starts empty and grows
+        let n = index.len();
+        let ends_in_trap = |b: Block| {
+            func.layout
+                .last_inst(b)
+                .is_some_and(|i| func.dfg.insts[i].opcode() == Opcode::Trap)
+        };
+        // `brif v, ..` guards most releases of `v`: on the other side it is null,
+        // and there is no count to hold
+        let null_on_else = |b: Block| -> Option<usize> {
+            let InstructionData::Brif { arg, .. } = func.dfg.insts[func.layout.last_inst(b)?] else {
+                return None;
+            };
+            index.get(&canon(arg)).copied()
+        };
+        let mut certain_in: HashMap<Block, Vec<bool>> =
+            rpo.iter().map(|&b| (b, vec![true; n])).collect();
+        let mut possible_in: HashMap<Block, Vec<bool>> =
+            rpo.iter().map(|&b| (b, vec![false; n])).collect();
+        let at_exit = |b: Block,
+                       certain_in: &HashMap<Block, Vec<bool>>,
+                       possible_in: &HashMap<Block, Vec<bool>>| {
+            let mut certain = vec![true; n];
+            let mut possible = vec![false; n];
+            let mut leaves = false;
+            let null = null_on_else(b);
+            for (arm, succ) in func.block_successors(b).enumerate() {
+                leaves = true;
+                for i in 0..n {
+                    certain[i] &= certain_in[&succ][i] || (arm == 1 && null == Some(i));
+                    possible[i] |= possible_in[&succ][i];
+                }
+            }
+            if !leaves && !ends_in_trap(b) {
+                certain = vec![false; n];
+            }
+            (certain, possible)
+        };
+        let mut record = false;
+        loop {
+            let mut changed = false;
+            for &b in rpo.iter().rev() {
+                let (mut certain, mut possible) = at_exit(b, &certain_in, &possible_in);
+                for step in steps[&b].iter().rev() {
+                    match *step {
+                        Step::Unknown(inst) | Step::Release(inst, _) if record => {
+                            let both = certain
+                                .iter()
+                                .zip(&possible)
+                                .map(|(&c, &p)| c && p)
+                                .collect();
+                            after.insert(inst, both);
+                        }
+                        _ => {}
+                    }
+                    match *step {
+                        Step::Release(_, v) => {
+                            let i = index[&v];
+                            certain[i] = true;
+                            possible[i] = true;
+                        }
+                        Step::Retain(v) => {
+                            if let Some(&i) = index.get(&v) {
+                                certain[i] = false;
+                                possible[i] = false;
+                            }
+                        }
+                        Step::Unknown(_) => {}
+                    }
+                }
+                if certain_in[&b] != certain || possible_in[&b] != possible {
+                    certain_in.insert(b, certain);
+                    possible_in.insert(b, possible);
+                    changed = true;
+                }
+            }
+            if record {
+                return HeldCounts { index, after };
+            }
+            // settled: one more pass writes the answers down
+            record = !changed;
+        }
+    }
+
+    fn is_held_after(&self, inst: Inst, v: Value) -> bool {
+        match (self.index.get(&v), self.after.get(&inst)) {
+            (Some(&i), Some(after)) => after[i],
+            _ => false,
+        }
+    }
+}
+
 /// Forward intersectional must-analysis of `(handle, magic_offset)` pairs
 /// guaranteed dereferenceable at the exit of each block, together with the set
 /// of release calls proven (after fixed-point convergence) to be no-ops or
@@ -1067,6 +1231,11 @@ fn compute_proven_live(
     };
 
     let list_params = params_read_as_lists(func, rpo, trivial_copies);
+    let held = HeldCounts::compute(func, rpo, calls, trivial_copies);
+    // what stays live across a call that may release something
+    let forget = |live: &mut HashSet<(Value, i32)>, inst: Inst| {
+        live.retain(|&(v, _)| held.is_held_after(inst, v));
+    };
 
     let merge_entry = |b: Block,
                        out_live: &HashMap<Block, HashSet<(Value, i32)>>,
@@ -1224,7 +1393,7 @@ fn compute_proven_live(
                 continue;
             }
             let Some(idx) = call_user_index(func, inst) else {
-                live.clear();
+                forget(live, inst);
                 owned.retain(|_, st| *st == OwnedState::Zero);
                 continue;
             };
@@ -1320,14 +1489,14 @@ fn compute_proven_live(
                     // and hold no child handles or destructors, so freeing one
                     // cannot free or mutate handles of other kinds.
                     let drop_off = kind.magic_offset();
-                    live.retain(|&(_, off)| off != drop_off);
+                    live.retain(|&(v, off)| off != drop_off || held.is_held_after(inst, v));
                     owned.retain(|_, st| match *st {
                         OwnedState::Zero => true,
                         OwnedState::Owned { kind: k, .. }
                         | OwnedState::ZeroOrOwned { kind: k, .. } => k != kind,
                     });
                 } else {
-                    live.clear();
+                    forget(live, inst);
                     owned.retain(|_, st| *st == OwnedState::Zero);
                 }
                 continue;
@@ -1343,11 +1512,11 @@ fn compute_proven_live(
                         continue;
                     }
                 }
-                live.clear();
+                forget(live, inst);
                 owned.retain(|_, st| *st == OwnedState::Zero);
                 continue;
             }
-            live.clear();
+            forget(live, inst);
             owned.retain(|_, st| *st == OwnedState::Zero);
         }
     };
@@ -3257,6 +3426,87 @@ endfunc
             "unsafe pith_list_release_handle must clear List proven_live facts:\n{}",
             func_blocked.display()
         );
+    }
+
+    #[test]
+    fn a_list_the_function_holds_a_count_on_stays_live_across_unknown_calls() {
+        // `xs` comes out of a box and is retained, as `xs := self.items` is.
+        // The call in between may release anything, but not the count this
+        // function gives up at the end, so the reads behind a branch in the
+        // loop can still use a header read once before it.
+        let held = "\
+func holds_a_count 3 int
+param box word
+param n word
+param cond word
+load 1 box
+field 2 1 8 int items
+call 3 pith_list_retain_handle void 1 2
+store xs 2
+call 4 other void 0
+iconst 5 0
+store i 5
+store acc 5
+label L0
+load 6 i
+load 7 n
+lt 8 6 7
+brif 8 L1 L2
+label L1
+load 9 cond
+brif 9 L3 L4
+label L3
+load 10 xs
+load 11 i
+call 12 pith_list_get_value_strict int 2 10 11
+load 13 acc
+add 14 13 12
+store acc 14
+label L4
+load 15 i
+iconst 16 1
+add 17 15 16
+store i 17
+jmp L0
+label L2
+load 18 xs
+call 19 pith_list_release_handle void 1 18
+load 20 acc
+ret 20
+endfunc
+func other 0 void
+iconst 1 0
+ret 1
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(held);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // without the release, the retain may have been for something the
+        // call then released
+        let never_released = held.replace("call 19 pith_list_release_handle void 1 18\n", "");
+        // a release on one way out only
+        let sometimes_released = held.replace(
+            "call 19 pith_list_release_handle void 1 18\n",
+            "load 30 cond\nbrif 30 L5 L6\nlabel L5\ncall 19 pith_list_release_handle void 1 18\nlabel L6\n",
+        );
+        // a retain after the call may be where the released count came from
+        let retained_again = held.replace(
+            "label L2\nload 18 xs\n",
+            "label L2\nload 18 xs\ncall 31 pith_list_retain_handle void 1 18\n",
+        );
+        // the count is given up before the call
+        let released_first = held
+            .replace("call 19 pith_list_release_handle void 1 18\n", "")
+            .replace(
+                "call 4 other void 0\n",
+                "call 19 pith_list_release_handle void 1 2\ncall 4 other void 0\n",
+            );
+        for ir in [never_released, sometimes_released, retained_again, released_first] {
+            assert_ne!(ir, held);
+            let func = lower_and_hoist_with_full_sets(&ir);
+            assert!(count_in_loop_header_loads(&func) > 0, "{ir}\n{}", func.display());
+        }
     }
 
     #[test]

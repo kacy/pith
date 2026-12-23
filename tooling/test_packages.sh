@@ -657,6 +657,60 @@ else
     bad "[package].root traversal (C4)" "$c4_out"
 fi
 
+# H2: a git dependency whose version is "override" gets the id a local override
+# would have. its own pith.lock must still not be read: only the root's counts.
+mkdir -p "$TMPDIR/h2/evil/smuggled" "$TMPDIR/h2/app/src"
+git_clean -C "$TMPDIR/h2/evil" init -q -b main
+cat > "$TMPDIR/h2/evil/pith.toml" <<'EOF'
+[package]
+name = "evil"
+version = "override"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/h2/evil/lib.pith" <<'EOF'
+import smuggled
+pub fn total() -> Int:
+    return smuggled.bonus()
+EOF
+cat > "$TMPDIR/h2/evil/smuggled/pith.toml" <<'EOF'
+[package]
+name = "smuggled"
+version = "0.1.0"
+root = "lib.pith"
+EOF
+cat > "$TMPDIR/h2/evil/smuggled/lib.pith" <<'EOF'
+pub fn bonus() -> Int:
+    return 666
+EOF
+cat > "$TMPDIR/h2/evil/pith.lock" <<'EOF'
+[dependencies]
+smuggled = { path = "smuggled", version = "0.1.0" }
+EOF
+git_clean -C "$TMPDIR/h2/evil" add .
+git_clean -C "$TMPDIR/h2/evil" commit -q -m "version named override"
+cat > "$TMPDIR/h2/app/pith.toml" <<EOF
+[package]
+name = "h2_app"
+version = "0.1.0"
+root = "src/main.pith"
+
+[dependencies]
+evil = { git = "file://$TMPDIR/h2/evil", branch = "main" }
+EOF
+cat > "$TMPDIR/h2/app/src/main.pith" <<'EOF'
+import evil
+
+fn main():
+    print(evil.total().to_string())
+EOF
+h2_lock=$(cd "$TMPDIR/h2/app" && "$PITH_BIN" package lock 2>&1) || true
+h2_run=$(cd "$TMPDIR/h2/app" && "$PITH_BIN" run 2>&1) || true
+if ! echo "$h2_run" | grep -q "666" && echo "$h2_run" | grep -q "E247"; then
+    ok "a dependency versioned 'override' cannot have its own lockfile trusted"
+else
+    bad "dependency versioned 'override'" "$h2_lock | $h2_run"
+fi
+
 # H3: Local [overrides] package with its OWN transitive dependency compiles cleanly when locked
 mkdir -p "$TMPDIR/h3/ov_helper" "$TMPDIR/h3/local_ov" "$TMPDIR/h3/app"
 cat > "$TMPDIR/h3/ov_helper/pith.toml" <<'EOF'

@@ -1,6 +1,7 @@
 use super::io::*;
 use super::unix::*;
 use super::*;
+use crate::ffi_util::unbox_result;
 
 /// whether `fd` has close-on-exec and non-blocking set.
 fn cloexec_and_nonblocking(fd: RawFd) -> (bool, bool) {
@@ -50,8 +51,38 @@ fn dns_resolve_rejects_null_and_invalid_utf8() {
     let invalid = [0xffu8, 0x00];
 
     unsafe {
-        assert!(pith_dns_resolve(std::ptr::null()).is_null());
-        assert!(pith_dns_resolve(invalid.as_ptr() as *const i8).is_null());
+        assert!(unbox_result(pith_dns_resolve(std::ptr::null())).is_err());
+        assert!(unbox_result(pith_dns_resolve(invalid.as_ptr() as *const i8)).is_err());
+    }
+}
+
+/// the first failure most servers meet is a port that is taken, and the first
+/// most clients meet is a server that is not up. each names its address.
+#[test]
+fn a_failed_listen_or_connect_names_the_address_and_the_reason() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port() as i64;
+    let host = c"127.0.0.1".as_ptr();
+    let reason = |code| std::io::Error::from_raw_os_error(code);
+    unsafe {
+        assert_eq!(
+            unbox_result(pith_tcp_listen(host, port)),
+            Err(format!("tcp_listen failed: 127.0.0.1:{port}: {}", reason(libc::EADDRINUSE)))
+        );
+        drop(taken);
+        assert_eq!(
+            unbox_result(pith_tcp_connect(host, port)),
+            Err(format!("tcp_connect failed: 127.0.0.1:{port}: {}", reason(libc::ECONNREFUSED)))
+        );
+        let path = c"/nonexistent/pith.sock".as_ptr();
+        assert_eq!(
+            unbox_result(pith_unix_connect(path)),
+            Err(format!("unix_connect failed: /nonexistent/pith.sock: {}", reason(libc::ENOENT)))
+        );
+        assert_eq!(
+            unbox_result(pith_unix_listen(c"".as_ptr())),
+            Err("unix_listen failed: \"\": the socket path is empty".to_string())
+        );
     }
 }
 
@@ -94,10 +125,8 @@ fn unix_socket_listen_connect_accept_roundtrip() {
     let _ = std::fs::remove_file(&sock_path);
     let cpath = std::ffi::CString::new(sock_path.to_str().unwrap()).unwrap();
 
-    let listener = unsafe { pith_unix_listen(cpath.as_ptr()) };
-    assert!(listener != 0, "pith_unix_listen failed");
-    let client = unsafe { pith_unix_connect(cpath.as_ptr()) };
-    assert!(client != 0, "pith_unix_connect failed");
+    let listener = unsafe { unbox_result(pith_unix_listen(cpath.as_ptr())) }.unwrap();
+    let client = unsafe { unbox_result(pith_unix_connect(cpath.as_ptr())) }.unwrap();
     let server = pith_unix_accept(listener);
     assert!(server != 0, "pith_unix_accept failed");
 
@@ -117,8 +146,7 @@ fn unix_socket_listen_connect_accept_roundtrip() {
 #[test]
 fn tcp_shutdown_wakes_non_green_accept_immediately() {
     let host = std::ffi::CString::new("127.0.0.1").unwrap();
-    let listener = unsafe { pith_tcp_listen(host.as_ptr(), 0) };
-    assert!(listener > 0, "pith_tcp_listen failed");
+    let listener = unsafe { unbox_result(pith_tcp_listen(host.as_ptr(), 0)) }.unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
@@ -154,26 +182,25 @@ fn tcp_write_all_buf_roundtrips_and_rejects_invalid_handles() {
         got
     });
 
-    let client = unsafe { pith_tcp_connect(host.as_ptr(), port) };
-    assert!(client > 0);
+    let client = unsafe { unbox_result(pith_tcp_connect(host.as_ptr(), port)) }.unwrap();
 
     unsafe {
         // Empty buffer succeeds with 0 bytes written.
         let empty = crate::bytes::pith_byte_buffer_new();
-        let res = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, empty));
+        let res = unbox_result(pith_tcp_write_all_buf(client, empty));
         assert_eq!(res, Ok(0));
         crate::bytes::pith_byte_buffer_free(empty);
 
         // Invalid buffer handle returns an error cleanly.
-        let bad = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, 0));
+        let bad = unbox_result(pith_tcp_write_all_buf(client, 0));
         assert!(bad.is_err());
 
         // Multi-chunk 128 KiB payload round-trips intact.
         let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
         let bytes = crate::bytes::pith_bytes_from_slice(&payload);
         let buf = crate::bytes::pith_byte_buffer_with_capacity(payload.len() as i64);
-        let _ = crate::ffi_util::unbox_result(crate::bytes::pith_byte_buffer_write(buf, bytes));
-        let sent = crate::ffi_util::unbox_result(pith_tcp_write_all_buf(client, buf));
+        let _ = unbox_result(crate::bytes::pith_byte_buffer_write(buf, bytes));
+        let sent = unbox_result(pith_tcp_write_all_buf(client, buf));
         assert_eq!(sent, Ok(payload.len() as i64));
 
         crate::bytes::pith_bytes_release(bytes);

@@ -7378,12 +7378,20 @@ fn client_timeout_failure(err: String, deadline: Int, header_due: Int) -> String
         return CLIENT_TIMEOUT_MESSAGE
     return err
 
+# what a dial_worker came to: an open handle, or 0 and why there is none.
+struct Dialed:
+    fd: Int
+    err: String
+
 # the half of a dial with a timeout that runs as a task of its own: connect,
 # then hand the handle over, or close it when the dial was given up on.
-fn dial_worker(host: String, port: Int, out: Channel[Int]) -> Int:
-    fd := tcp_connect(host, port) catch 0
-    if not out.send(fd) and fd > 0:
-        tcp_close(fd)
+fn dial_worker(host: String, port: Int, out: Channel[Dialed]) -> Int:
+    connected := tcp_connect(host, port)
+    if connected.is_err:
+        out.send(Dialed(0, connected.err))
+        return 0
+    if not out.send(Dialed(connected.ok, "")):
+        tcp_close(connected.ok)
     return 0
 
 # connect to host:port, giving up after `timeout_ms` when it is above 0. the
@@ -7395,24 +7403,21 @@ fn dial_worker(host: String, port: Int, out: Channel[Int]) -> Int:
 fn dial_tcp(host: String, port: Int, timeout_ms: Int) -> TcpStream!:
     if timeout_ms <= 0:
         return io.connect(host, port)
-    out := Channel[Int](1)
+    out := Channel[Dialed](1)
     spawn dial_worker(host, port, out)
     picked := select:
         value := out.recv() => (1, value)
         timeout timeout_ms => (0, none)
     if picked.0 == 0:
         out.close()
-        late := out.try_recv()
-        if late != none:
-            if late? > 0:
-                tcp_close(late?)
+        if let late = out.try_recv():
+            if late.fd > 0:
+                tcp_close(late.fd)
         fail "http: dial tcp {host}:{port}: timed out after {timeout_ms} ms"
-    mut fd := 0
-    if picked.1 != none:
-        fd = picked.1?
-    if fd <= 0:
-        fail "http: dial tcp {host}:{port}: connection failed"
-    return io.from_fd(fd)
+    dialed := picked.1.unwrap_or(Dialed(0, "the dial task ended early"))
+    if dialed.fd <= 0:
+        fail dialed.err
+    return io.from_fd(dialed.fd)
 
 # the most one read() of an open response returns.
 OPEN_RESPONSE_READ_BYTES := 65536

@@ -3,7 +3,7 @@
 use super::POOL;
 use crate::blocking;
 use crate::bytes::pith_bytes_from_vec;
-use crate::ffi_util::{with_cstr_str, write_bytes_result, write_cstr_result, ResultPair};
+use crate::ffi_util::{path_result, write_bytes_result, write_cstr_result, Outcome, ResultPair};
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -19,7 +19,7 @@ static NEXT_FILE_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 /// the open itself, with no pith types anywhere near it so it can run on a pool
 /// thread.
-pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) -> Option<File> {
+pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) -> std::io::Result<File> {
     use std::fs::OpenOptions;
 
     let mut options = OpenOptions::new();
@@ -28,7 +28,7 @@ pub(super) fn open_file_at(path: &str, create: bool, write: bool, append: bool) 
     options.create(create || append);
     options.truncate(write && !append);
     options.append(append);
-    options.open(path).ok()
+    options.open(path)
 }
 
 /// give an opened file its pith-visible handle. always runs on the calling
@@ -67,61 +67,57 @@ fn read_chunk(mut file: &File, size: usize) -> Option<Vec<u8>> {
 /// write once, returning the bytes accepted. a short write is reported as it
 /// happened; the caller loops. a failure is the os's description of it
 /// (`Bad file descriptor (os error 9)` for a handle opened for reading).
-fn write_chunk(mut file: &File, data: &[u8]) -> FileWrite {
+fn write_chunk(mut file: &File, data: &[u8]) -> Outcome<usize> {
     use std::io::Write;
 
-    FileWrite(file.write(data).map_err(|err| err.to_string()))
-}
-
-/// the outcome of one file write, which may come back from a pool thread.
-/// `blocking::run` reports a job that panicked as the default, so the default
-/// is a failure with a reason of its own rather than a count.
-struct FileWrite(Result<usize, String>);
-
-impl Default for FileWrite {
-    fn default() -> Self {
-        FileWrite(Err("the write did not complete".to_string()))
-    }
+    file.write(data).into()
 }
 
 /// the reason a write names when its handle is not in the table: never
 /// opened, or closed since.
 const UNKNOWN_FILE_HANDLE: &str = "invalid or closed file handle";
 
-/// open the file at `path` and register it, returning its handle or 0 on failure.
-fn open_file_handle_str(path_str: &str, create: bool, write: bool, append: bool) -> i64 {
+/// open the file at `path` and register it, answering its handle. the shared
+/// body of the three `pith_file_open_*` exports.
+unsafe fn open_file_handle(
+    builtin: &str,
+    path: *const i8,
+    create: bool,
+    write: bool,
+    append: bool,
+) -> ResultPair {
     // the path is the only thing to hand over and it is short, so this one does
     // not bother with a separate direct arm: `blocking::run` runs the open
     // right here when there is no worker to protect.
-    let path = path_str.to_string();
-    match blocking::run(&POOL, move || open_file_at(&path, create, write, append)) {
-        Some(file) => register_file(file),
-        None => 0,
+    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
+    unsafe {
+        path_result(builtin, path, |path| {
+            let owned = path.to_owned();
+            blocking::run(&POOL, move || {
+                Outcome::from(open_file_at(&owned, create, write, append))
+            })
+            .0
+            .map(register_file)
+        })
     }
 }
 
-/// open the file at `path` (a C string) and register it, returning its handle
-/// or 0 on failure. the shared body of the three `pith_file_open_*` exports.
-unsafe fn open_file_handle(path: *const i8, create: bool, write: bool, append: bool) -> i64 {
-    // SAFETY: Caller guarantees `path` is null or a valid null-terminated C string.
-    unsafe { with_cstr_str(path, |s| open_file_handle_str(s, create, write, append)) }.unwrap_or(0)
-}
 #[no_mangle]
-pub unsafe extern "C" fn pith_file_open_read(path: *const i8) -> i64 {
+pub unsafe extern "C" fn pith_file_open_read(path: *const i8) -> ResultPair {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { open_file_handle(path, false, false, false) }
+    unsafe { open_file_handle("file_open_read", path, false, false, false) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_file_open_write(path: *const i8) -> i64 {
+pub unsafe extern "C" fn pith_file_open_write(path: *const i8) -> ResultPair {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { open_file_handle(path, true, true, false) }
+    unsafe { open_file_handle("file_open_write", path, true, true, false) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_file_open_append(path: *const i8) -> i64 {
+pub unsafe extern "C" fn pith_file_open_append(path: *const i8) -> ResultPair {
     // SAFETY: Preconditions forwarded from caller.
-    unsafe { open_file_handle(path, true, false, true) }
+    unsafe { open_file_handle("file_open_append", path, true, false, true) }
 }
 
 /// read one chunk from an open handle, on a pool thread when there is a worker

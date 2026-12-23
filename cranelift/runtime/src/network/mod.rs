@@ -7,7 +7,7 @@
 
 use crate::concurrency::scheduler::{backend, Backend};
 use crate::fd_handle::{self, FdKind, Guard};
-use crate::ffi_util::with_cstr_str;
+use crate::ffi_util::{path_result, ResultPair};
 use crate::netpoll;
 use std::os::unix::io::RawFd;
 
@@ -205,10 +205,19 @@ pub(super) fn widen_backlog(fd: RawFd) {
 /// Finalize a newly bound listening socket: widen its accept backlog, enable
 /// non-blocking mode on both backends (so `accept_socket` never blocks inside
 /// kernel `accept(2)` outside `NonGreenWaitGuard`), and register its handle.
-pub(super) fn finish_listener(fd: RawFd) -> i64 {
+pub(super) fn finish_listener(fd: RawFd) -> Result<i64, String> {
     widen_backlog(fd);
     crate::fdio::set_nonblocking(fd);
-    open_socket(fd)
+    open_socket_handle(fd)
+}
+
+/// give a connected or listening socket its pith-visible handle, or say why there
+/// is none to give.
+pub(super) fn open_socket_handle(fd: RawFd) -> Result<i64, String> {
+    match open_socket(fd) {
+        0 => Err("too many open sockets".to_string()),
+        handle => Ok(handle),
+    }
 }
 
 /// Complete a non-blocking `connect(2)` call: wait for writability and check
@@ -217,19 +226,25 @@ pub(super) fn finish_nonblocking_connect(
     fd: RawFd,
     connect_rc: libc::c_int,
     allow_eagain: bool,
-) -> i64 {
+) -> Result<i64, String> {
     if connect_rc != 0 {
-        let err = crate::fdio::errno();
-        let in_progress = err == libc::EINPROGRESS || (allow_eagain && err == libc::EAGAIN);
-        if !in_progress
-            || crate::fdio::wait_ready(fd as i64, false, -1) != 1
-            || socket_error(fd) != 0
-        {
+        let mut err = crate::fdio::errno();
+        if err == libc::EINPROGRESS || (allow_eagain && err == libc::EAGAIN) {
+            // a refused connect ends the wait as an error, so the socket is asked
+            // for the reason either way.
+            let waited = crate::fdio::wait_ready(fd as i64, false, -1);
+            err = match (socket_error(fd), waited) {
+                (0, 1) => 0,
+                (0, _) => libc::ECONNABORTED,
+                (pending, _) => pending,
+            };
+        }
+        if err != 0 {
             close_raw(fd);
-            return 0;
+            return Err(std::io::Error::from_raw_os_error(err).to_string());
         }
     }
-    open_socket(fd)
+    open_socket_handle(fd)
 }
 
 /// Shared non-blocking accept loop for TCP and Unix listening sockets across
@@ -317,23 +332,25 @@ pub extern "C" fn pith_tcp_shutdown(conn: i64) -> i64 {
     }
 }
 
-fn dns_resolve_impl(host: &str) -> *mut i8 {
-    match crate::dns::resolve(host, 0).first() {
-        Some(addr) => crate::pith_strdup_string(&addr.ip().to_string()),
-        None => std::ptr::null_mut(),
-    }
-}
+/// the reason a lookup gives when it has no address to answer with, whether the
+/// resolver failed or found nothing (see `dns::resolve`).
+pub(super) const NO_ADDRESS: &str = "no address found for this host name";
 
 /// DNS resolve: resolve hostname to IP address string
 ///
 /// under the green backend the lookup runs on the resolver pool and this task
 /// parks, so the worker stays free; under os threads it blocks here.
-/// either way a failed lookup and one that returns no address both come back
-/// null, which is what the caller already treats as an error.
 #[no_mangle]
-pub unsafe extern "C" fn pith_dns_resolve(hostname: *const i8) -> *mut i8 {
+pub unsafe extern "C" fn pith_dns_resolve(hostname: *const i8) -> ResultPair {
     // SAFETY: Caller guarantees `hostname` is null or a valid null-terminated C string.
-    unsafe { with_cstr_str(hostname, dns_resolve_impl) }.unwrap_or(std::ptr::null_mut())
+    unsafe {
+        path_result("dns_resolve", hostname, |host| {
+            match crate::dns::resolve(host, 0).first() {
+                Some(addr) => Ok(crate::pith_strdup_string(&addr.ip().to_string()) as i64),
+                None => Err(NO_ADDRESS.to_string()),
+            }
+        })
+    }
 }
 
 pub mod dns;

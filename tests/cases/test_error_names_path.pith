@@ -1,0 +1,79 @@
+# a file or socket call that fails says what it was working on and why.
+# these builtins return their result as a register pair, so the case also takes
+# each kind of ok value (int, bool, string, bytes) through every way a caller can
+# consume one: `!`, `catch`, a `catch:` block, `unwrap_or`, a bound result, a
+# function value, and a wrapper that returns the result unchanged.
+
+import std.bytes as bytes
+import std.fs as fs
+
+fn pass_text(path: String) -> String!:
+    return read_file(path)
+
+fn pass_flag(path: String) -> Bool!:
+    return write_file(path, "text")
+
+fn unwrap_bytes(path: String) -> Int!:
+    return read_file_bytes(path)!.len()
+
+fn open_through_io(path: String) -> Int!:
+    file := fs.open(path)!
+    file.close()
+    return 1
+
+# the error number is left out because macos numbers them differently
+fn report(label: String, message: String, dir: String):
+    text := message.replace(dir, "DIR").split(" (os error ")
+    print("{label}: {text[0]}")
+
+fn main() -> Int!:
+    dir := fs.make_temp_dir("pith-error-names")!
+    defer fs.remove_tree(dir)
+    missing := dir + "/missing.txt"
+    nested := dir + "/no/such/file.txt"
+    here := dir + "/here.txt"
+
+    # string
+    read := read_file(missing)
+    assert(read.is_err)
+    report("bound", read.err, dir)
+    report("returned", pass_text(missing).err, dir)
+    print(read_file(missing) catch "caught")
+    print(read_file(missing).unwrap_or("fallback"))
+    for path in [missing]:
+        text := read_file(path) catch err:
+            report("block", err, dir)
+            continue
+        print(text)
+    readers: List[fn(String) -> String!] := [pass_text]
+    for reader in readers:
+        report("function value", reader(missing).err, dir)
+
+    # bool
+    wrote := write_file(nested, "text")
+    report("write", wrote.err, dir)
+    report("write returned", pass_flag(nested).err, dir)
+    print((append_file(nested, "text") catch false).to_string())
+    assert(write_file(here, "one ")!)
+    assert(append_file(here, "two")!)
+    print(read_file(here)!)
+
+    # bytes
+    report("bytes", unwrap_bytes(missing).err, dir)
+    report("range", read_file_bytes_range(missing, 0, 4).err, dir)
+    report("write bytes", write_file_bytes(nested, bytes.from_string_utf8("x")).err, dir)
+    print(unwrap_bytes(here)!.to_string())
+    print(read_file_bytes_range(here, 4, 3)!.to_string_utf8()!)
+    assert_eq((read_file_bytes(missing) catch bytes.empty()).len(), 0)
+
+    # int
+    report("open", open_through_io(missing).err, dir)
+    report("open write", file_open_write(nested).err, dir)
+    print(open_through_io(here)!.to_string())
+    report("directory", read_file(dir).err, dir)
+    report("unix", unix_connect(dir + "/none.sock").err, dir)
+    listener := tcp_listen("127.0.0.1", 18991)!
+    report("listen", tcp_listen("127.0.0.1", 18991).err, dir)
+    tcp_close(listener)
+    report("connect", tcp_connect("127.0.0.1", 18991).err, dir)
+    return 0

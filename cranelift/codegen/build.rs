@@ -28,7 +28,8 @@ fn generate_runtime_table() -> Result<(), String> {
     // Collect rows in a BTreeMap keyed by `key` so the generated table is
     // strictly sorted and `runtime_imports::runtime_decl` can use binary search.
     let mut rows: BTreeMap<&str, String> = BTreeMap::new();
-    let mut param_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    // each key's parameter count, and whether it returns the register pair.
+    let mut shapes: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
     let mut symbol_sigs: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
     // FNV-1a over the entry lines, comments and blank lines left out. the
     // bootstrap seed and a built ir_driver carry it, so the cli can tell
@@ -61,7 +62,7 @@ fn generate_runtime_table() -> Result<(), String> {
                 "a runtime function returns nothing, one value, or the pair I64,I64",
             ));
         }
-        if param_counts.insert(key, params.len()).is_some() {
+        if shapes.insert(key, (params.len(), returns.len() == 2)).is_some() {
             return Err(at(&format!("duplicate runtime key '{key}'")));
         }
         if let Some((prev_params, prev_returns)) = symbol_sigs.get(symbol) {
@@ -95,17 +96,17 @@ fn generate_runtime_table() -> Result<(), String> {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|e| e.to_string())?);
     fs::write(out_dir.join("runtime_table.rs"), out).map_err(|e| e.to_string())?;
-    generate_ownership_table(&manifest_dir, &param_counts)
+    generate_ownership_table(&manifest_dir, &shapes)
 }
 
 // cranelift/runtime-abi/runtime_ownership.txt says what each runtime function
 // does with the counts of its arguments and its result, for the count checker.
 // every key in runtime_functions.txt needs exactly one row with the same
-// number of parameters, so a new runtime function can't be added without
-// deciding its ownership.
+// number of parameters and the same return shape, so a runtime function can't
+// be added, or start returning the pair, without deciding its ownership.
 fn generate_ownership_table(
     manifest_dir: &std::path::Path,
-    param_counts: &BTreeMap<&str, usize>,
+    shapes: &BTreeMap<&str, (usize, bool)>,
 ) -> Result<(), String> {
     let path = manifest_dir.join("../runtime-abi/runtime_ownership.txt");
     println!("cargo:rerun-if-changed={}", path.display());
@@ -128,7 +129,7 @@ fn generate_ownership_table(
             ));
         }
         let key = parts[0].trim();
-        let Some(&expected) = param_counts.get(key) else {
+        let Some(&(expected, returns_pair)) = shapes.get(key) else {
             return Err(at(format!("'{key}' is not a key in runtime_functions.txt")));
         };
         if rows.contains_key(key) {
@@ -159,7 +160,14 @@ fn generate_ownership_table(
                 }
             });
         }
-        let result = parse_result_token(parts[2].trim(), params.len()).map_err(at)?;
+        let result_text = parts[2].trim();
+        if result_text.starts_with("pair:") != returns_pair {
+            return Err(at(format!(
+                "'{key}' says '{result_text}', which disagrees with runtime_functions.txt about \
+                 whether it returns the register pair"
+            )));
+        }
+        let result = parse_result_token(result_text, params.len()).map_err(at)?;
         rows.insert(
             key,
             format!(
@@ -173,7 +181,7 @@ fn generate_ownership_table(
         table.push_str(row);
     }
     table.push_str("];\n");
-    let missing: Vec<&str> = param_counts
+    let missing: Vec<&str> = shapes
         .keys()
         .copied()
         .filter(|k| !rows.contains_key(*k))

@@ -530,14 +530,17 @@ consumer's `normalize_runtime_result` applies this. It is the reason a runtime
 function that can fail returns 0 for failure and its real (nonnegative) value
 plus one otherwise.
 
-The sentinel only works for a builtin whose success can never be a raw 0. One
-whose success can be 0 returns the `(is_ok, payload)` pair in two registers
-instead, reached by `rcall`, so the error carries the runtime's own message:
-`parse_int`, `parse_float` (#1140), and the byte-count writes `file_write`,
-`file_write_bytes`, `tcp_write`, `tcp_write_bytes`, `pith_tcp_write_all_buf`,
-`process_write`, `process_write_bytes`, `byte_buffer_write`,
-`byte_buffer_write_string_utf8`, and `pith_byte_buffer_write_int`,
-where an empty write is a success of 0 (#1153). The self-hosted emitter fuses
+The sentinel only works for a builtin whose success can never be a raw 0, and
+its error can say no more than `<name> failed`. Every other fallible builtin
+returns the `(is_ok, payload)` pair in two registers instead, reached by
+`rcall`, so the error carries the runtime's own message. That covers the
+parsers (#1140), the byte-count writes, where an empty write is a success of 0
+(#1153), and the calls that fail for reasons outside the program: opening,
+reading or writing a file by path, connecting, listening, resolving a host name
+and starting a process. The `PAIR_*_FUNCS` tables in `ir_metadata.pith` list
+them by the kind of their ok value. An error about something the caller named
+reads `<name> failed: <path, address or program>: <reason>`
+(`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
 `pith_byte_buffer_write_int`, `tcp.write_all_bytes(fd, buf.bytes())` directly
 into `pith_tcp_write_all_buf`, and temporary substring/buffer/slice map keys
@@ -545,9 +548,9 @@ directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
 wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
-in `ir_metadata.pith` is the list, and names them `tuple` because that is the
-kind of the box a call site folds the pair into wherever it keeps the result
-whole (a bound local, an argument, a field read). A call site that consumes
+names them `tuple` because that is the kind of the box a call site folds the
+pair into wherever it keeps the result whole (a bound local, an argument, a
+field read). A call site that consumes
 the pair on the spot (`!`, `catch`, a `catch:` block, `unwrap_or`, a pair
 return) builds no box at all (#1162).
 

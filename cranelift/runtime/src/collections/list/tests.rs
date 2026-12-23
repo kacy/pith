@@ -21,6 +21,40 @@ fn a_live_list_is_a_list_and_a_freed_one_is_not() {
     }
 }
 
+/// Compiled code reads elements through the cached pointer and length, which
+/// say null and zero for an empty list even when it still has a buffer. A push
+/// has to bring both up to date whichever way the list got empty.
+#[test]
+fn a_push_onto_an_emptied_list_updates_the_view_compiled_code_reads() {
+    unsafe {
+        let emptied: [(&str, unsafe fn(PithList)); 3] = [
+            ("clear", |l| pith_list_clear_value(l)),
+            ("pop", |l| {
+                pith_list_pop(l);
+                pith_list_pop(l);
+            }),
+            ("remove", |l| {
+                pith_list_remove_value(l, 0);
+                pith_list_remove_value(l, 0);
+            }),
+        ];
+        for (how, empty) in emptied {
+            let list = pith_list_new(8, 0);
+            pith_list_push_value(list, 1);
+            pith_list_push_value(list, 2);
+            empty(list);
+            for (len, value) in [(1, 41), (2, 42)] {
+                pith_list_push_value(list, value);
+                let view = &*(list.ptr as *const ListImpl);
+                assert_eq!(view.values8_len, len, "{how}");
+                assert_eq!(view.values8_ptr, view.values8.as_ptr(), "{how}");
+                assert_eq!(*view.values8_ptr.add(len - 1), value, "{how}");
+            }
+            pith_list_release(list);
+        }
+    }
+}
+
 #[test]
 fn a_list_literal_call_takes_over_the_counts_on_its_values() {
     unsafe {

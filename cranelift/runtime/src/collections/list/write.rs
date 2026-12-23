@@ -63,6 +63,16 @@ pub(crate) unsafe fn pith_list_push(list: *mut PithList, elem: *const u8, elem_s
 /// its own count and the list takes one of its own.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_push_value(list: PithList, value: i64) {
+    // SAFETY: Magic check validates `list.ptr` before the exclusive borrow,
+    // which ends with the statement.
+    unsafe {
+        if list_magic_ok(list.ptr as *const ())
+            && (*(list.ptr as *mut ListImpl)).push_word_in_place(value)
+        {
+            crate::perf_stats!(PERF_LIST_PUSHES += 1);
+            return;
+        }
+    }
     // SAFETY: Preconditions forwarded from caller.
     unsafe { push_value_inner(list, value, false) };
 }

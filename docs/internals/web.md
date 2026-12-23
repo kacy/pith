@@ -1184,7 +1184,7 @@ and the timeouts when negotiated via `listen_tls`):
 | --- | --- | --- |
 | Concurrent streams per connection | 128, advertised in `SETTINGS` | A new stream is refused with `RST_STREAM` `REFUSED_STREAM` |
 | Net rapid stream resets | 256 (`MAX_RAPID_RESETS`, counting client and server resets) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
-| `PING`, `SETTINGS` (each entry counts), `PRIORITY`, unknown frames, and `DATA` for a stream the server has reset | 4096 in one second (`MAX_CONTROL_RATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
+| `PING`, `SETTINGS` (each entry counts), `PRIORITY` and unknown frames | 4096 in one second (`MAX_CONTROL_RATE`) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | `WINDOW_UPDATE` frames | 1024 (`UPDATE_ALLOWANCE`), plus 4 for each stream opened, plus 4 and one per 256 bytes for each `DATA` frame sent | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Empty `DATA` frames without `END_STREAM` | 64 (`MAX_EMPTY_DATA_FRAMES`, CVE-2019-9518) | The connection ends with `GOAWAY` (`ENHANCE_YOUR_CALM`) |
 | Header fields per request | 100 | The stream is reset with `ENHANCE_YOUR_CALM` |
@@ -1208,7 +1208,11 @@ immediately resets streams (Rapid Reset) or provokes server-initiated resets
 connection (streams past that are refused with `REFUSED_STREAM`), and
 `MAX_RAPID_RESETS` (256) counts both client-initiated `RST_STREAM` frames and
 server-initiated stream resets without offsetting completed streams before
-closing the connection with `GOAWAY` (`ENHANCE_YOUR_CALM`).
+closing the connection with `GOAWAY` (`ENHANCE_YOUR_CALM`). A handler may answer
+before it has read the whole request. The first `DATA` frame that arrives after
+that gets an `RST_STREAM` (`STREAM_CLOSED`) and counts as one reset. The server
+ignores up to 64 KB more on that stream, because the client may have sent it
+before the reset arrived.
 
 The limit on `WINDOW_UPDATE` frames is proportional to what the server sends. A
 client that returns credit for the data it received stays below it for any

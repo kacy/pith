@@ -603,9 +603,9 @@ struct Server:
         mut inflight_handlers: Int
         half_closed_remote: Map[Int, Bool]
         reset_streams: Map[Int, Bool]
-        # streams the client was sent an RST_STREAM for, the latest ones only.
-        # its frames that were on their way then are ignored.
-        mut told_closed: Map[Int, Bool]
+        # streams the client was sent an RST_STREAM for, the latest ones only,
+        # and how many bytes of DATA may still be on their way for each.
+        mut told_closed: Map[Int, Int]
         # send-side flow control (RFC 9113 §6.9): we may not send more
         # response DATA than the client's windows allow. `conn_send_window` is
         # the connection-level credit (starts at the default, grows only on a
@@ -732,10 +732,15 @@ impl Server:
             res := self.half_closed_remote.contains_key(stream_id)
             return res
 
-    fn was_told_closed(stream_id: Int) -> Bool:
+    # whether a DATA frame of `size` bytes may have left the client before our
+    # RST_STREAM for its stream arrived. that is at most a window of them.
+    fn was_in_flight(stream_id: Int, size: Int) -> Bool:
         locked self.mu:
-            res := self.told_closed.contains_key(stream_id)
-            return res
+            left := self.told_closed.get_default(stream_id, 0) - max(size, 1)
+            if left < 0:
+                return false
+            self.told_closed.insert(stream_id, left)
+            return true
 
     fn is_reset(stream_id: Int) -> Bool:
         locked self.mu:
@@ -869,9 +874,10 @@ impl Server:
             # IDs would accumulate unboundedly in the map for the connection's life.
             if self.streams.contains_key(stream_id) or self.send_windows.contains_key(stream_id):
                 self.reset_streams.insert(stream_id, true)
-            if self.told_closed.len() >= SERVER_MAX_CONCURRENT_STREAMS:
-                self.told_closed = {}
-            self.told_closed.insert(stream_id, true)
+            if not self.told_closed.contains_key(stream_id):
+                if self.told_closed.len() >= SERVER_MAX_CONCURRENT_STREAMS:
+                    self.told_closed = {}
+                self.told_closed.insert(stream_id, DEFAULT_INITIAL_WINDOW)
             self.rapid_resets += 1
             if self.rapid_resets > MAX_RAPID_RESETS:
                 too_many = true
@@ -1656,9 +1662,7 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         if inbox_opt == none:
             # what a client sent before our RST_STREAM reached it is no mistake
             # of its own, and can be many small frames.
-            if server.was_told_closed(df.stream_id):
-                if not server.note_control_frame():
-                    fail CONTROL_FLOOD_ERROR
+            if server.was_in_flight(df.stream_id, frame.header.length):
                 return true
             # Closed (finished/forgotten) or skipped client stream: RFC 9113
             # §5.1 requires STREAM_CLOSED. Charge empty_data_frames for empty
@@ -3389,8 +3393,8 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     assert(empty_res.is_err)
     assert_eq(empty_res.err, CONTROL_FLOOD_ERROR)
 
-    # DATA on ever more closed streams trips RAPID_RESET_ERROR. on one closed
-    # stream it is what was in flight, until the rate limit says otherwise.
+    # DATA on ever more closed streams trips RAPID_RESET_ERROR, and so does more
+    # than a window of it on one closed stream. the first window was in flight.
     s2 := test_server(server_conn_from_bytes(bytes.empty()))
     s2.register(2001, new_inbox(4), true)
     late := bytes.from_string_utf8("x")
@@ -3408,11 +3412,15 @@ test "http2 server rejects closed/skipped stream DATA, meters WINDOW_UPDATE(0), 
     assert(closed_flood_tripped)
     s2b := test_server(server_conn_from_bytes(bytes.empty()))
     s2b.register(101, new_inbox(4), true)
+    chunk := bytes.from_string_utf8("x".repeat(MIN_MAX_FRAME_SIZE))
     closed_flood_tripped = false
-    for _ in 0..(MAX_CONTROL_RATE + 5):
-        r := handle_frame(s2b, frames.data_frame(3, late, false))
+    for n in 0..(MAX_RAPID_RESETS + 10):
+        s2b.outbound.try_recv()
+        s2b.outbound.try_recv()
+        r := handle_frame(s2b, frames.data_frame(3, chunk, false))
         if r.is_err:
-            assert_eq(r.err, CONTROL_FLOOD_ERROR)
+            assert_eq(r.err, RAPID_RESET_ERROR)
+            assert(n > MAX_RAPID_RESETS)
             closed_flood_tripped = true
             break
     assert(closed_flood_tripped)

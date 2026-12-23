@@ -1470,12 +1470,13 @@ fn handle_frame(client: Client, frame: frames.Frame, accums: Map[Int, UnaryAccum
         inbox_opt := inbox_for(client, df.stream_id)
         if inbox_opt == none:
             accums.remove(df.stream_id)
-            if not client.note_control_frame():
+            # a stream that was cancelled here can still have a window of small
+            # frames on its way, so only frames without data count.
+            if df.data.len() == 0 and not client.note_control_frame():
                 fail CLIENT_CONTROL_FLOOD
             # Replenish only connection window 0 for unknown/closed stream DATA;
             # never emit an illegal stream-level WINDOW_UPDATE for an unknown id.
-            if frame.header.length > 0:
-                client.replenish(frame.header.length)!
+            client.replenish(frame.header.length)!
             return true
         # 0-byte DATA without END_STREAM makes no progress (CVE-2019-9518).
         if df.data.len() == 0 and not df.end_stream and not client.note_control_frame():
@@ -4054,3 +4055,11 @@ test "a queued upload leaves room for the reader's control frames":
     # the sender gives up when the connection closes
     fail_all(client)
     assert(await sender < window)
+
+test "what was in flight for a cancelled stream is no flood":
+    accums: Map[Int, UnaryAccum] := {}
+    client := offline_client(connection_from_frames(bytes.empty()))
+    stream := client.open_stream_with_fields(post_fields(), true, false)!
+    stream.close()
+    for _ in 0..MAX_CONTROL_RATE * 2:
+        assert(handle_frame(client, frames.data_frame(1, bytes.from_string_utf8("tick"), false), accums)!)

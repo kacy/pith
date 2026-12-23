@@ -44,6 +44,12 @@ const MAX_LOOP_BLOCKS: usize = 48;
 /// Maximum total instructions in a loop eligible for fast/slow versioning.
 const MAX_LOOP_INSTS: usize = 320;
 
+/// Most blocks of a loop for each check its copy drops. A check that passes is
+/// cheap, and choosing between the two copies costs something on every entry:
+/// in a long, branchy body run a few times over (`clean_part_count`, 33 blocks
+/// for one check) dropping it lost 25%.
+const MAX_BLOCKS_PER_CHECK: usize = 16;
+
 /// Maximum recursion depth when hoisting pure loop-invariant limit expressions.
 const MAX_PURE_DEPTH: usize = 8;
 
@@ -619,7 +625,7 @@ fn try_version_loop(
             },
         );
     }
-    if checks.is_empty() {
+    if checks.len() * MAX_BLOCKS_PER_CHECK < blocks.len() {
         return false;
     }
 

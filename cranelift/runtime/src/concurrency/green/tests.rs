@@ -354,9 +354,9 @@ fn await_retires_the_task_and_its_handle() {
     let (id, handle) = spawn_unqueued(returning(5));
     run_task(id);
     assert_eq!(green_is_done(handle), 1);
-    assert_eq!(green_await(handle), 5);
+    assert_eq!(green_await(handle), Some(5));
     assert_eq!(green_is_done(handle), 0, "a retired handle names no task");
-    assert_eq!(green_await(handle), 0, "await consumes the handle");
+    assert_eq!(green_await(handle), None, "await consumes the handle");
 
     let block = sync_block(id).unwrap();
     assert!(!block.is_live());
@@ -370,10 +370,10 @@ fn a_stale_generation_resolves_to_no_task() {
     let (_, generation) = split_handle(handle).unwrap();
     let stale = make_handle(id, generation.wrapping_add(1) & GEN_MASK);
     assert_eq!(green_is_done(stale), 0);
-    assert_eq!(green_await(stale), 0);
+    assert_eq!(green_await(stale), None);
     green_detach(stale);
     run_task(id);
-    assert_eq!(green_await(handle), 1, "the real handle still works");
+    assert_eq!(green_await(handle), Some(1), "the real handle still works");
 }
 
 // detaching a running task retires it when it finishes.
@@ -384,7 +384,7 @@ fn a_detached_task_retires_when_it_finishes() {
     assert!(sync_block(id).unwrap().is_live(), "still running");
     run_task(id);
     assert!(!sync_block(id).unwrap().is_live());
-    assert_eq!(green_await(handle), 0);
+    assert_eq!(green_await(handle), None);
 }
 
 // detaching a finished task retires it at once.
@@ -994,7 +994,7 @@ fn teardown_blocking_closure_and_tls_drop_parks_green_task_on_single_worker() {
     assert_eq!(take_pinned_on_0(), Some(a), "mutex unlock must wake task a");
     run_task(a);
     assert!(mutex_done.load(AtomicOrdering::SeqCst));
-    assert_eq!(green_await(a_handle), 123);
+    assert_eq!(green_await(a_handle), Some(123));
 
     unsafe {
         pith_channel_release(ch);
@@ -1053,8 +1053,8 @@ fn single_worker_pool_does_not_deadlock_when_drop_blocks_on_channel_and_mutex() 
             unsafe { pith_mutex_unlock(m_addr as *mut crate::concurrency::mutex::PithMutexHandle) };
             1
         });
-        assert_eq!(green_await(t2), 1);
-        assert_eq!(green_await(t1), 777);
+        assert_eq!(green_await(t2), Some(1));
+        assert_eq!(green_await(t1), Some(777));
         assert_eq!(recv_out.load(AtomicOrdering::SeqCst), 888);
         assert!(mutex_done.load(AtomicOrdering::SeqCst));
         unsafe {
@@ -1188,7 +1188,7 @@ fn teardown_drop_tls_access_stays_isolated_and_redrains_without_leaking_to_worke
     });
 
     run_task(id);
-    assert_eq!(green_await(handle), 11);
+    assert_eq!(green_await(handle), Some(11));
 
     assert!(
         TEARDOWN_TLS_TASK_PRESENT.load(AtomicOrdering::SeqCst),
@@ -1264,7 +1264,7 @@ fn panic_during_teardown_still_completes_join_and_keeps_worker_alive() {
     });
     run_task(id1);
     assert_eq!(green_is_done(handle1), 1, "J_DONE must be published despite teardown panics");
-    assert_eq!(green_await(handle1), 91);
+    assert_eq!(green_await(handle1), Some(91));
     assert_eq!(
         PANIC_TEARDOWN_SURVIVOR_DROPS.load(AtomicOrdering::SeqCst),
         1,
@@ -1286,7 +1286,7 @@ fn panic_during_teardown_still_completes_join_and_keeps_worker_alive() {
     });
     run_task(id2);
     assert_eq!(green_is_done(handle2), 1);
-    assert_eq!(green_await(handle2), 0);
+    assert_eq!(green_await(handle2), Some(0));
 
     // Case 3: finish_task fallback path when a raw coroutine bypassed in-coroutine teardown.
     let c_drop3 = unsafe { pith_struct_alloc(1) };
@@ -1301,12 +1301,12 @@ fn panic_during_teardown_still_completes_join_and_keeps_worker_alive() {
     let handle3 = make_handle(id3, gen3);
     run_task(id3);
     assert_eq!(green_is_done(handle3), 1, "finish_task fallback must still publish J_DONE");
-    assert_eq!(green_await(handle3), 55);
+    assert_eq!(green_await(handle3), Some(55));
 
     // Worker still runs subsequent tasks normally.
     let (id4, handle4) = spawn_unqueued(returning(99));
     run_task(id4);
-    assert_eq!(green_await(handle4), 99);
+    assert_eq!(green_await(handle4), Some(99));
 
     set_current_worker(None);
 }
@@ -1368,11 +1368,11 @@ fn single_worker_pool_runnext_pingpong_stays_fair_and_loses_no_wakes() {
 
         // Wake the bystander via cross-thread send onto worker 0's shared FIFO.
         assert_eq!(unsafe { pith_channel_send(bystander_ch, 42) }, 1);
-        assert_eq!(green_await(bystander), 42);
+        assert_eq!(green_await(bystander), Some(42));
         assert!(bystander_ran.load(AtomicOrdering::SeqCst));
         let expected = rounds * (rounds + 1) / 2;
-        assert_eq!(green_await(ping), expected);
-        assert_eq!(green_await(pong), rounds);
+        assert_eq!(green_await(ping), Some(expected));
+        assert_eq!(green_await(pong), Some(rounds));
 
         unsafe {
             pith_channel_release(req);

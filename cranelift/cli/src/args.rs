@@ -265,4 +265,5 @@ pub(crate) fn print_usage() {
     println!("  PITH_SELF_HOST    Path to self-hosted compiler (default: self-host/pith_main in this checkout)");
     println!("  PITH_IR_DRIVER    Path to the IR driver (default: self-host/ir_driver in this checkout)");
     println!("  PITH_DUMP_IR      Path to dump combined IR text (for debugging)");
+    println!("  PITH_HASH_SEED    A number that fixes the order maps and sets iterate in (default: random per run)");
 }

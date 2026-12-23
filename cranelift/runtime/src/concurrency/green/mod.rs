@@ -608,20 +608,18 @@ fn spin_claim_done(block: &SyncBlock, expected_gen: u64) -> ClaimOutcome {
     }
 }
 
-pub(crate) fn green_await(task_handle: i64) -> i64 {
-    let Some((id, generation)) = split_handle(task_handle) else {
-        return 0;
-    };
-    let Some(block) = sync_block(id) else {
-        return 0;
-    };
+/// wait for a green task and take its result, or `None` when there is none to
+/// take: an earlier await has it, or the task was detached.
+pub(crate) fn green_await(task_handle: i64) -> Option<i64> {
+    let (id, generation) = split_handle(task_handle)?;
+    let block = sync_block(id)?;
     let expected_gen = join_gen_bits(generation);
     match block.try_claim_done(expected_gen) {
         ClaimOutcome::Done(result) => {
             free_id(id);
-            return result;
+            return Some(result);
         }
-        ClaimOutcome::Stale => return 0,
+        ClaimOutcome::Stale => return None,
         ClaimOutcome::Pending => {}
     }
 
@@ -630,9 +628,9 @@ pub(crate) fn green_await(task_handle: i64) -> i64 {
         match spin_claim_done(block, expected_gen) {
             ClaimOutcome::Done(result) => {
                 free_id(id);
-                return result;
+                return Some(result);
             }
-            ClaimOutcome::Stale => return 0,
+            ClaimOutcome::Stale => return None,
             ClaimOutcome::Pending => {}
         }
     }
@@ -640,11 +638,11 @@ pub(crate) fn green_await(task_handle: i64) -> i64 {
     let mut waiters = lock_join(&block.join);
     loop {
         match block.claim_or_mark_waiters(expected_gen) {
-            ClaimOutcome::Stale => return 0,
+            ClaimOutcome::Stale => return None,
             ClaimOutcome::Done(result) => {
                 drop(waiters);
                 free_id(id);
-                return result;
+                return Some(result);
             }
             ClaimOutcome::Pending => {}
         }

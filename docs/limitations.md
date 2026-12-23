@@ -41,6 +41,9 @@ edges](book/rough-edges.md).
 - **Set elements and map keys must be ints, strings or bytes**. Any other type is E254,
   including `Float`, `Bool`, structs, enums, tuples and optionals. Make a key out of the
   value, such as a string. A map's values can be any type, optionals too.
+- **Maps and sets have no order**. `keys()` and a `for` loop can give a different order
+  on every run, so sort when it matters. To repeat a run's order while you debug, set
+  `PITH_HASH_SEED` to a number.
 - **Some runtime errors stop the process**. A list index out of range, a missing map key
   and `.value()` on `none` print `pith runtime error: ...` and exit. In a function that
   returns `T!` or `T!String`, they become an error you can catch. Division by zero and
@@ -193,6 +196,9 @@ edges](book/rough-edges.md).
   another branch of the same `if` or `match` and before any `return` that follows. It
   counts as changed if you change it anywhere in the function. Reorder the code, or read
   what you need before you hand it over.
+- **Two `select`s can't meet on an unbuffered channel**. If one task sends in a `select`
+  and the other receives in one, neither sees the other waiting. Give the channel room
+  for one value, `Channel[Int](1)`, or use a plain `send` or `recv` on one side.
 - **A blocked pipe read under `PITH_GREEN=0` ignores a close**. If you close a child's
   pipe from another task, a read that's already waiting returns only when the child
   writes or exits. With the default backend, it returns at once.

@@ -384,10 +384,13 @@ pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
             candidate := struct_info.fields[field_index]
             if ir_struct_field_index_lookup.get_default(prefix + candidate, "") == want:
                 return candidate
+    # two structs of one name can leave two fields at an index. the first by name is
+    # the answer, so that it does not depend on the order the map gives them in.
+    mut found := ""
     for key in ir_struct_field_index_lookup:
-        if key.starts_with(prefix) and ir_struct_field_index_lookup[key] == want:
-            return key.substring(prefix.len(), key.len())
-    return ""
+        if key.starts_with(prefix) and ir_struct_field_index_lookup[key] == want and (found == "" or key < found):
+            found = key
+    return found.strip_prefix(prefix).unwrap_or("")
 
 ## emission kind recorded for a struct field, or "".
 pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> String:

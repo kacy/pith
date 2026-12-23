@@ -8,7 +8,8 @@
 #   - passed to a call: consume(await t)             (owned arg, released after call)
 #   - returned:         return await t               (count transfers to caller)
 #   - scalar:           await (Task[Int])            (no count, must be untouched)
-#   - second await:     await the same handle twice  (safe after slot reclaim)
+#   - second await:     await the same handle twice  (a runtime error, and the
+#                       first value is still intact)
 #
 # run under `make memcheck` (os-thread) and with PITH_GREEN=1. the printed total
 # only flags a behavior regression; valgrind flags the memory bug.
@@ -74,15 +75,14 @@ fn main() -> Int!:
         total = total + await (spawn work(p))
         p = p + 1
 
-    # second await of the same handle: the slot is reclaimed on the first await,
-    # so the second must be safe (returns a default) and must not double-free.
+    # second await of the same handle: the first took the result, so the second
+    # is a runtime error and must not release the value again.
     mut q := 0
     while q < 100:
         t := spawn make_str(q)
         first := await t
+        assert(isolate_call(fn() -> Int => (await t).len()).contains("already awaited"))
         total = total + first.len()
-        second := await t
-        total = total + second.len()
         q = q + 1
 
     print("await-ownership total={total}")

@@ -8,7 +8,7 @@ use crate::pipeline::{
     write_object_and_link,
 };
 use crate::temp_run::{child_exit_code, run_temp_paths, TempBuildDir};
-use crate::toolchain::{apply_pith_home, find_self_hosted_compiler, run_frontend_capture};
+use crate::toolchain::{apply_compiler_env, apply_program_env, find_self_hosted_compiler, run_frontend_capture};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn enforce_package_env_flags(target_path: &str) -> Result<(), String> {
         )
     })?;
     let mut cmd = Command::new(&compiler);
-    apply_pith_home(&mut cmd);
+    apply_compiler_env(&mut cmd);
     cmd.current_dir(&pkg_root);
     cmd.env("PITH_PKG_ENV_VERIFIED", "1");
     if frozen {
@@ -191,7 +191,7 @@ fn compile_and_run(path: &str, test_opts: Option<&TestOpts>) -> Result<i32, Stri
     )?;
 
     let mut cmd = Command::new(&exe_path);
-    apply_pith_home(&mut cmd);
+    apply_program_env(&mut cmd);
     if let Some(opts) = test_opts {
         opts.apply_env(&mut cmd);
     }
@@ -217,7 +217,7 @@ fn delegate_to_frontend(args: &[String]) -> Result<i32, String> {
     let compiler = find_self_hosted_compiler().map_err(|e| format!("Error: {}", e))?;
 
     let mut command = Command::new(&compiler);
-    apply_pith_home(&mut command);
+    apply_compiler_env(&mut command);
     command.args(args);
     if let Ok(current_exe) = env::current_exe() {
         if let Some(driver) = resolve_driver_for_frontend() {

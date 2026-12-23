@@ -5,7 +5,7 @@
 //! (`ElemRef`) and never build an owned one.
 
 pub use crate::collections::key::{KeyFlavor as ElemType, KeyRef as ElemRef, OwnedKey as SetElement};
-use crate::collections::key::require_flavor;
+use crate::collections::key::{require_flavor, SeededState};
 use crate::handle_registry;
 use hashbrown::hash_map::EntryRef;
 use hashbrown::HashMap;
@@ -45,7 +45,7 @@ pub struct SetImpl {
     /// `entry_ref`: it probes with the caller's own bytes and builds the set's
     /// copy of the element only when the add misses. `HashSet` is that same
     /// table with the values fixed at `()`, so this costs nothing per element.
-    pub(super) data: HashMap<SetElement, ()>,
+    pub(super) data: HashMap<SetElement, (), SeededState>,
     /// Type tag for elements (0=int, 1=string, 2=bytes)
     pub(super) elem_type: ElemType,
 }
@@ -55,7 +55,7 @@ impl SetImpl {
         SetImpl {
             magic: SET_MAGIC,
             rc: std::sync::atomic::AtomicU32::new(1),
-            data: HashMap::new(),
+            data: HashMap::default(),
             elem_type,
         }
     }

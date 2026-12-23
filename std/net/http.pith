@@ -5483,7 +5483,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
     mut has_connection := false
     mut has_accept_encoding := false
     mut req_wants_close := false
-    mut te := ""
     has_map := req.headers.len() > 0
     if has_map:
         names := req.headers.keys()
@@ -5501,8 +5500,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(key, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(key, "Transfer-Encoding"):
-                te = req.headers[key]
         for item in req.extra_headers:
             if not is_field_name(item.name):
                 fail "invalid header field name: " + strip_header_controls(item.name)
@@ -5516,8 +5513,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(item.name, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(item.name, "Transfer-Encoding"):
-                te = item.value
 
         out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
@@ -5554,8 +5549,6 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
                         req_wants_close = true
             elif header_key_matches(item.name, "Accept-Encoding"):
                 has_accept_encoding = true
-            elif header_key_matches(item.name, "Transfer-Encoding"):
-                te = item.value
 
         out.write_string_utf8(req.method) catch 0
         out.write_word(32, 1)
@@ -5583,7 +5576,7 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
         out.write_word(2573, 2)
     if accept_gzip and not has_accept_encoding:
         out.write_string_utf8("Accept-Encoding: gzip\r\n") catch 0
-    chunked := te != "" and te.trim().to_lower() == "chunked"
+    chunked := request_sends_chunked(req)
     if chunked:
         out.write_string_utf8("Transfer-Encoding: chunked\r\n") catch 0
     elif not req.body.is_empty() or method_expects_body(req.method):

@@ -43,7 +43,7 @@ pub unsafe extern "C" fn pith_os_getcwd() -> *const i8 {
             return crate::pith_strdup_string(text);
         }
     }
-    std::ptr::null()
+    crate::pith_cstring_empty()
 }
 
 #[no_mangle]
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn pith_os_temp_dir() -> *const i8 {
     if let Some(text) = path.to_str() {
         return crate::pith_strdup_string(text);
     }
-    std::ptr::null()
+    crate::pith_cstring_empty()
 }
 
 #[no_mangle]
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn pith_os_home_dir() -> *const i8 {
     if let Some(home) = crate::env_overlay::get("USERPROFILE") {
         return crate::pith_strdup_string(&home);
     }
-    std::ptr::null()
+    crate::pith_cstring_empty()
 }
 
 /// Set an environment variable as the program sees it.

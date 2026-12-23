@@ -10,7 +10,7 @@ mod tests;
 use crate::bytes::with_bytes;
 use crate::ffi_util::with_cstr_bytes;
 use fill::nested_fill_object;
-use scanner::{float_of_span, skip_ws};
+use scanner::{float_of_span, nested_unescape, skip_ws};
 use targets::{DtorTable, ObjectTarget};
 
 /// What `pith_json_float_bits` answers for a span that is not a finite
@@ -37,6 +37,23 @@ pub unsafe extern "C" fn pith_json_float_bits(ptr: i64, start: i64, end: i64) ->
         Some(value) => value.to_bits() as i64,
         None => JSON_FLOAT_REFUSED,
     }
+}
+
+/// The text of a json string span with a backslash in it, as a fresh pith string,
+/// or 0 for an escape json does not have. The generated flat decoder copies a
+/// span without one itself and calls this for the rest, so an escape reads the
+/// same there as in every other decode.
+///
+/// # Safety
+/// The `count` bytes at `start` must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn pith_json_unescape_span(start: i64, count: i64) -> i64 {
+    if start == 0 || count < 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees the `count` bytes at `start` are readable.
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, count as usize) };
+    nested_unescape(raw).map_or(0, |text| crate::pith_copy_bytes_to_cstring(&text) as i64)
 }
 
 /// Format an IEEE-754 `f64` (passed as raw bit pattern `i64`) as a valid,

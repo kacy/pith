@@ -748,6 +748,17 @@ fn dr_first_module_segment(mod_path: String) -> String:
         return mod_path
     return mod_path.substring(0, dot)
 
+# whether `id` stands for a package the root manifest overrides with a local
+# directory. the directory has to match: an id is a name and a version, both from
+# the package's own manifest, so a downloaded one that calls its version
+# "override" has an id that looks the same, and must not have its own lockfile
+# read in place of the root's.
+fn dr_is_override_id(id: String) -> Bool:
+    if let name = id.strip_suffix("@override"):
+        if let dir = package_overrides_by_name.get(name):
+            return dr_abs_path(dir) == package_abs_dir_by_id.get_default(id, "")
+    return false
+
 fn dr_dependency_root_for(source_path: String, dep_name: String) -> String:
     if root_has_v1_lock:
         owner_id := dr_find_owner_package_id(source_path)
@@ -756,7 +767,7 @@ fn dr_dependency_root_for(source_path: String, dep_name: String) -> String:
             target_id := package_dep_id_by_owner[key]
             return package_dir_by_id.get_default(target_id, "")
         # Un-locked local [overrides] package may declare its own path deps
-        if owner_id.ends_with("@override"):
+        if dr_is_override_id(owner_id):
             ov_dir := package_dir_by_id.get_default(owner_id, "")
             if ov_dir.len() > 0:
                 dr_load_package_dependencies(ov_dir)

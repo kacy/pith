@@ -79,7 +79,8 @@ struct TaskState {
 
 struct TaskShared {
     done: bool,
-    result: i64,
+    /// the task's result until an await takes it.
+    result: Option<i64>,
     /// awaiters currently blocked in `cvar.wait`. completion only signals the
     /// condvar when this is non-zero: a detached or not-yet-awaited task then
     /// skips the notify entirely, and a later awaiter sees `done` before it
@@ -258,7 +259,7 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
     let shared = Arc::new((
         Mutex::new(TaskShared {
             done: false,
-            result: 0,
+            result: None,
             waiters: 0,
         }),
         Condvar::new(),
@@ -301,7 +302,7 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
             let (lock, cvar) = &*shared_clone;
             let mut state = lock_shared(lock);
             state.done = true;
-            state.result = result;
+            state.result = Some(result);
             if state.waiters > 0 {
                 cvar.notify_all();
             }
@@ -354,34 +355,38 @@ pub(crate) unsafe fn os_thread_spawn(closure_handle: i64) -> i64 {
 
 /// Codegen-facing await entrypoint. Routes through the scheduler seam, the
 /// mirror of `pith_spawn`.
+///
+/// a task hands its result over once, with the count it holds on it. a second
+/// await has nothing to return: a zero would be a wrong answer for an int and a
+/// null pointer for a struct, so it is a runtime error.
 #[no_mangle]
 pub unsafe extern "C" fn pith_await(task_handle: i64) -> i64 {
-    crate::concurrency::scheduler::await_task(task_handle)
+    match crate::concurrency::scheduler::await_task(task_handle) {
+        Some(result) => result,
+        None => crate::failure::fail_static(
+            "this task was already awaited or detached. a task's result can be taken once",
+        ),
+    }
 }
 
 /// Join an os-thread task and return its result. Awaiting consumes the handle
 /// (Rust-style), so once the result is read the slab slot is reclaimed and the
 /// handle unregistered; a second await of the same handle, whether it runs
 /// after the first or alongside it, and an await of a stale/garbage one,
-/// safely return 0.
-pub(crate) fn os_thread_await(task_handle: i64) -> i64 {
-    let Some((index, generation)) = split_handle(task_handle) else {
-        return 0;
-    };
+/// answer `None`.
+pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
+    let (index, generation) = split_handle(task_handle)?;
     // clone the join arc and take the JoinHandle out under the slab lock. the
     // clone lets us wait for the result without holding the slab lock (running
     // pith code can spawn, which needs the same lock). a stale handle whose slot
-    // was reused resolves to `None` here and we return the safe default.
+    // was reused resolves to `None` here.
     let taken = {
         let mut t = lock_tasks();
         t.get_checked(index, generation)
             .map(|task| (task.shared.clone(), task.handle.take()))
     };
 
-    let (shared, join_handle) = match taken {
-        Some(v) => v,
-        None => return 0,
-    };
+    let (shared, join_handle) = taken?;
     if let Some(join_handle) = join_handle {
         // a native window for the cycle collector: the join blocks until the
         // task thread exits and reads no heap handle while it does. without
@@ -400,10 +405,10 @@ pub(crate) fn os_thread_await(task_handle: i64) -> i64 {
         }
         // the result carries the task's count on whatever it returned, so
         // only one awaiter may have it. the first to get here takes it, under
-        // the lock; an await of the same handle racing this one reads 0, the
+        // the lock; an await of the same handle racing this one gets `None`, the
         // answer green gives once the first await has retired the task. two
         // awaiters each handed the value used to release it twice.
-        std::mem::take(&mut state.result)
+        state.result.take()
     };
 
     // the task is finished and we have consumed its result (we still hold `shared`
@@ -474,7 +479,7 @@ mod tests {
             shared: Arc::new((
                 Mutex::new(TaskShared {
                     done: finished,
-                    result: 0,
+                    result: None,
                     waiters: 0,
                 }),
                 Condvar::new(),
@@ -592,13 +597,13 @@ mod tests {
     }
 
     // the FFI entrypoints must survive a garbage or stale handle: an unregistered
-    // id fails the registry check and returns the safe default (0 / not-done /
+    // id fails the registry check and returns the safe default (nothing / not-done /
     // no-op) without ever indexing the slab. these never spawn, so they touch no
     // real task; they only prove the guard rejects a bogus i64 without panicking.
     #[test]
     fn ffi_entrypoints_reject_garbage_handles() {
         for &bogus in &[0_i64, -1, i64::MAX, i64::MIN, 999_999_999] {
-            assert_eq!(os_thread_await(bogus), 0);
+            assert_eq!(os_thread_await(bogus), None);
             assert_eq!(os_thread_is_done(bogus), 0);
             os_thread_detach(bogus); // must not panic
         }
@@ -615,7 +620,7 @@ mod tests {
         });
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).ok(),
-            Some(0),
+            Some(Some(0)),
             "os_thread_await must unblock and return 0 if the task panics"
         );
         joiner.join().unwrap();
@@ -646,7 +651,7 @@ mod tests {
         });
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(2)).ok(),
-            Some(77),
+            Some(Some(77)),
             "os_thread_await must unblock even when release_thread_tls panics"
         );
         joiner.join().unwrap();

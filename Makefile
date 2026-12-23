@@ -216,7 +216,7 @@ bootstrap-ir-invariants-only:
 	else \
 		echo "FAIL explicit struct call retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at / { b=1 } END { if (b) exit 0; exit 1 }'; then \
+	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at_strict / { b=1 } END { if (b) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   single-char comparison lowers to the byte read"; \
 	else \
 		echo "FAIL single-char comparison lowers to the byte read"; fail=$$((fail+1)); \
@@ -1582,6 +1582,7 @@ MEMCHECK_CASES := \
 	tests/cases/test_http2_server_roundtrip tests/cases/test_http2_tls_roundtrip \
 	tests/cases/test_http2_close_frees_fd \
 	tests/cases/test_error_names_path \
+	tests/cases/test_json_fill_escapes \
 	tests/cases/test_http2_slow_response \
 	tests/cases/test_http2_threaded_body_paths \
 	tests/cases/test_http1_tls_fallback \

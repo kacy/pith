@@ -384,7 +384,7 @@ fn apply_option(st: ParseState, name: String, value: String, has_value: Bool) ->
         st.disable_rc = true
         return 0
     if name == "next":
-        st.specs.push(st.cur)
+        finish_spec(st)!
         st.cur = default_spec()
         return 0
     if name == "url":
@@ -737,6 +737,20 @@ fn apply_option(st: ParseState, name: String, value: String, has_value: Bool) ->
         return 0
     fail "option --{name}: unknown option"
 
+# Parse all the tokens, then keep the last request.
+fn parse_all_tokens(st: ParseState, tokens: List[String]) -> Int!:
+    parse_tokens(st, tokens)!
+    return finish_spec(st)!
+
+# Keep the request the options so far describe.
+fn finish_spec(st: ParseState) -> Int!:
+    # -C adds to a file that is there, and -J lets the server name the file, so
+    # together the server could add to any file in the output directory.
+    if st.cur.remote_header_name and st.cur.continue_at != "":
+        fail "--continue-at and --remote-header-name cannot be combined"
+    st.specs.push(st.cur)
+    return 0
+
 fn parse_tokens(st: ParseState, tokens: List[String]) -> Int!:
     mut i := 0
     mut positional_only := false
@@ -826,11 +840,9 @@ pub fn parse_cli(argv: List[String]) -> ParsedCli:
                     if rc_res.is_err:
                         return ParsedCli([], false, false, false, false, 50, rc_res.err)
 
-    res := parse_tokens(st, raw_tokens)
+    res := parse_all_tokens(st, raw_tokens)
     if res.is_err:
         return ParsedCli([], false, false, st.disable_rc, st.parallel, st.parallel_max, res.err)
-
-    st.specs.push(st.cur)
     return ParsedCli(st.specs, st.show_help, st.show_version, st.disable_rc, st.parallel, st.parallel_max, "")
 
 # Parse raw option tokens without argv[0] and without reading ~/.purlrc.
@@ -838,8 +850,7 @@ pub fn parse_cli(argv: List[String]) -> ParsedCli:
 pub fn parse_tokens_standalone(tokens: List[String]) -> ParsedCli:
     specs_init: List[RequestSpec] := []
     st := ParseState(specs_init, default_spec(), false, false, true, false, 50, 0)
-    res := parse_tokens(st, tokens)
+    res := parse_all_tokens(st, tokens)
     if res.is_err:
         return ParsedCli([], false, false, true, false, 50, res.err)
-    st.specs.push(st.cur)
     return ParsedCli(st.specs, st.show_help, st.show_version, true, st.parallel, st.parallel_max, "")

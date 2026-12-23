@@ -67,6 +67,28 @@ millis := 84
 print("{name}: {millis * 2}")
 ```
 
+That works for more than strings and numbers. Lists, maps, sets, optionals and
+structs all print, and so do lists of them. Give a struct a `show()` method to
+choose how it looks:
+
+```pith
+struct Host:
+    name: String
+
+impl Host:
+    fn show() -> String:
+        return "@" + self.name
+
+fn main():
+    hosts := [Host("blog"), Host("shop")]
+    slow := {"blog": [84, 91], "shop": []}
+    print("{hosts} {slow}")
+```
+
+```
+[@blog, @shop] {blog: [84, 91], shop: []}
+```
+
 To write a literal brace, double it: `{{`.
 
 `+` joins two strings. `+=` doesn't work on strings yet, so write

@@ -2,7 +2,6 @@
 
 use super::{require_key_flavor, with_map_ref_handle, KeyType, MapImpl, MapKey};
 use crate::collections::empty_list_handle;
-use std::fmt::Write as _;
 
 fn map_keys_bkey_impl(impl_ref: &MapImpl) -> i64 {
     use crate::collections::list::{list_from_words, ListTypeTag};
@@ -29,62 +28,87 @@ pub unsafe extern "C" fn pith_map_keys_bkey(map_handle: i64) -> i64 {
     unsafe { with_map_ref_handle(map_handle, map_keys_bkey_impl) }
         .unwrap_or_else(empty_list_handle)
 }
-unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, out: &mut String) {
-    if let Some(fast) = &impl_ref.int_values8 {
-        let mut entries: Vec<(i64, i64)> = fast.iter().map(|(&k, &v)| (k, v)).collect();
-        entries.sort_unstable_by_key(|&(k, _)| k);
-        for (i, &(k, raw)) in entries.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
+/// The entries of a map as "k: v, k: v", sorted by key. `texts` holds the
+/// values' text in the map's own order, for values this side cannot render;
+/// without it the values are `val_kind` words.
+///
+/// # Safety
+/// `val_kind` must match the map's stored values, or `texts` hold valid strings.
+unsafe fn display_map_impl(impl_ref: &MapImpl, key_kind: i64, val_kind: i64, texts: Option<&[i64]>, out: &mut String) {
+    let words = impl_ref.value_words();
+    let (words, val_kind) = texts.map_or((&words[..], val_kind), |texts| (texts, 3));
+    let mut entries: Vec<(Option<i64>, String, i64)> = Vec::with_capacity(words.len());
+    let mut add = |int_key: Option<i64>, text: String, at: usize| {
+        entries.push((int_key, text, words.get(at).copied().unwrap_or(0)));
+    };
+    let int_text = |n: i64| if key_kind == 4 { (n as u64).to_string() } else { n.to_string() };
+    match &impl_ref.int_values8 {
+        Some(fast) => {
+            for (at, &k) in fast.keys().enumerate() {
+                add(Some(k), int_text(k), at);
             }
-            let _ = write!(out, "{k}: ");
-            // SAFETY: Caller guarantees `val_kind` matches the map's stored values.
-            unsafe { crate::display_value_for_map(out, raw, val_kind) };
         }
-        return;
-    }
-    let mut entries: Vec<(String, i64)> = Vec::with_capacity(impl_ref.data.len());
-    for (k, val) in &impl_ref.data {
-        let key_text = match k {
-            MapKey::Int(n) => n.to_string(),
-            _ if k.as_string_bytes().is_some() => {
-                String::from_utf8_lossy(k.as_string_bytes().unwrap_or(&[])).into_owned()
+        None => {
+            for (at, k) in impl_ref.data.keys().enumerate() {
+                match k {
+                    MapKey::Int(n) => add(Some(*n), int_text(*n), at),
+                    _ => add(None, k.as_string_bytes().map_or_else(|| k.display(), |b| String::from_utf8_lossy(b).into_owned()), at),
+                }
             }
-            _ => k.display(),
-        };
-        entries.push((key_text, val.word().unwrap_or(0)));
+        }
     }
-    if key_kind == 0 {
-        entries.sort_by_key(|e| e.0.parse::<i64>().unwrap_or(0));
-    } else {
-        entries.sort();
-    }
-    for (i, (k, raw)) in entries.iter().enumerate() {
+    entries.sort_by(|a, b| match (a.0, b.0) {
+        (Some(x), Some(y)) if key_kind == 4 => (x as u64).cmp(&(y as u64)),
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.1.cmp(&b.1),
+    });
+    for (i, (_, k, raw)) in entries.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
         out.push_str(k);
         out.push_str(": ");
-        // SAFETY: Caller guarantees `val_kind` matches the map's stored values.
+        // SAFETY: Caller guarantees `val_kind` matches the values.
         unsafe { crate::display_value_for_map(out, *raw, val_kind) };
     }
 }
 
-/// Render a map as "{k: v, ...}" with sorted keys, for interpolation.
-/// Sorting keeps the output deterministic; hashbrown iteration is not.
-/// Kind codes match pith_display_list: 0=int, 1=float, 2=bool, 3=string.
-#[no_mangle]
-pub unsafe extern "C" fn pith_display_map(handle: i64, key_kind: i64, val_kind: i64) -> i64 {
+unsafe fn display_map(handle: i64, key_kind: i64, val_kind: i64, texts: Option<&[i64]>) -> i64 {
     let mut out = String::from("{");
-    // SAFETY: `with_map_ref_handle` validates `handle`; `val_kind` matches stored values.
+    // SAFETY: `with_map_ref_handle` validates `handle`; the caller vouches for the values.
     unsafe {
         with_map_ref_handle(handle, |impl_ref| {
-            display_map_impl(impl_ref, key_kind, val_kind, &mut out)
+            display_map_impl(impl_ref, key_kind, val_kind, texts, &mut out)
         })
     };
     out.push('}');
     crate::pith_copy_bytes_to_cstring(out.as_bytes()) as i64
 }
+
+/// Render a map as "{k: v, ...}" with sorted keys, for interpolation.
+/// Sorting keeps the output deterministic; hashbrown iteration is not.
+/// Kind codes match pith_display_list.
+#[no_mangle]
+pub unsafe extern "C" fn pith_display_map(handle: i64, key_kind: i64, val_kind: i64) -> i64 {
+    // SAFETY: Caller guarantees `val_kind` matches the map's stored values.
+    unsafe { display_map(handle, key_kind, val_kind, None) }
+}
+
+/// `pith_display_map` for values only the program can render: `texts` is the
+/// list of their texts, in the order `pith_map_values_handle` gives the values.
+#[no_mangle]
+pub unsafe extern "C" fn pith_display_map_texts(handle: i64, key_kind: i64, texts: i64) -> i64 {
+    // SAFETY: `with_list_ref_handle` validates `texts`, whose elements it keeps alive.
+    let words = unsafe {
+        crate::collections::list::with_list_ref_handle(texts, |list| {
+            (0..list.len()).map(|i| list.get_value(i).unwrap_or(0)).collect::<Vec<i64>>()
+        })
+    }
+    .unwrap_or_default();
+    // SAFETY: Every word is a valid string, or 0, which displays as nothing.
+    unsafe { display_map(handle, key_kind, 3, Some(&words)) }
+}
+
 fn map_keys_cstr_impl(impl_ref: &MapImpl) -> i64 {
     use crate::collections::list::{list_from_words, ListTypeTag};
 

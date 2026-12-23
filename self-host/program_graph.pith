@@ -211,8 +211,8 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
 
 ## the calls the lowering makes at `idx` that the source does not spell: the
 ## `next()` a `for` loop over an iterator runs on each pass, and the `show()`
-## an interpolated string runs for a struct part, or for the payload of an
-## optional or a result part. each is built once, as a `method_call` node over
+## an interpolated string runs for a struct part, for the payload of an
+## optional or a result part, or for the elements of a container part. each is built once, as a `method_call` node over
 ## the real receiver, so the passes resolve and judge it like a written call.
 ## the nodes sit after every module's node range, and nothing walks into them
 ## from a module root. a call that resolves to no function gets no node.
@@ -260,8 +260,9 @@ fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
     for t in typings:
         push_show_for_type(t, fns, out)
 
-# the show() a value of type `tid` renders through, if any: a struct's own,
-# or the payload's for an optional or a result. an untyped value may be any.
+# the show() a value of type `tid` renders through, if any: a struct's own, the
+# payload's for an optional or a result, or the elements' for a container. an
+# untyped value may be any.
 fn push_show_for_type(tid: Int, fns: ProgramFns, out: List[Int]):
     if tid < 0:
         return
@@ -274,6 +275,12 @@ fn push_show_for_type(tid: Int, fns: ProgramFns, out: List[Int]):
         push_show_for_type(info.inner, fns, out)
         if info.kind == "result":
             push_show_for_type(info.value_type, fns, out)
+        return
+    if info.kind == "list" or info.kind == "set":
+        push_show_for_type(info.inner, fns, out)
+        return
+    if info.kind == "map":
+        push_show_for_type(info.value_type, fns, out)
         return
     if info.kind != "struct":
         return

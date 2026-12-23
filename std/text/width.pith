@@ -119,6 +119,9 @@ pub fn truncate_to(s: String, max_cols: Int) -> String:
 pub fn truncate_to_with(s: String, max_cols: Int, suffix: String) -> String:
     if of(s) <= max_cols:
         return s
+    # a box with no room, which subtracting a margin from a narrow terminal gives
+    if max_cols <= 0:
+        return ""
     if of(suffix) >= max_cols:
         # the suffix alone would blow the budget; cut it instead, so the
         # promise "never wider than max_cols" holds even for a tiny box.
@@ -196,3 +199,8 @@ test "truncation never splits a wide character":
     # "never wider than max_cols" holds even for a one-column box
     assert_eq(truncate_to_with("hello", 1, "..."), ".")
     assert_eq(of(truncate_to_with("hello", 2, "...")), 2)
+
+test "a box with no columns holds nothing":
+    assert_eq(truncate_to("hello", 0), "")
+    assert_eq(truncate_to("hello", -3), "")
+    assert_eq(truncate_to_with("hello", -1, "..."), "")

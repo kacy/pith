@@ -119,6 +119,9 @@ edges](book/rough-edges.md).
 - **TOML, YAML and config decode targets are narrower**. `toml.decode`, `yaml.decode`
   and `config.decode` refuse `Float`, `List` and `Map` fields (E219). Read those from
   the parsed document.
+- **TOML has no dates or times**. `std.toml` reads the rest of TOML v1.0. A document
+  with a date or a time in it is an error, so put the value in quotes. An integer has to
+  fit an `Int`.
 - **Plaintext HTTP/2 needs its own listener**. `web.listen_tls` speaks HTTP/2 or
   HTTP/1.1, whichever the client asks for. Without TLS, call `listen_h2c` for HTTP/2.
   `std.net.http` on its own is HTTP/1.1.

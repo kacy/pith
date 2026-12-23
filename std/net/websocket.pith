@@ -17,6 +17,7 @@ import std.crypto.random as crypto_random
 import std.net.http as http
 import std.io as io
 import std.text.scanner as scanner
+import std.time as time
 from std.bytes import ByteBuffer
 from std.io import BufferedBytesReader, BufferedBytesWriter, BytesReader, BytesWriter, TcpStream
 from std.net.http import HttpRequestBytes
@@ -839,9 +840,10 @@ fn enforce_message_limits(ws: WebSocket, message_buf: ByteBuffer, fragments: Int
     ws.close(WS_CLOSE_MESSAGE_TOO_BIG, "message too big") catch 0
     fail "websocket message exceeds the maximum size"
 
-# cap on consecutive control frames (PING/PONG) between non-empty data frames
-# and total control frames during a single message assembly so a peer interleaving
-# 0-byte continuation fragments with PING/PONG cannot amplify control traffic.
+# caps on the control frames (PING/PONG) that may arrive within one second: in a
+# row, and between empty fragments of a message. a peer cannot amplify its
+# traffic by flooding pings. the count starts over each second, so a session
+# that sits idle for hours on one ping every few seconds stays open.
 MAX_CONSECUTIVE_CONTROL_FRAMES := 64
 MAX_CONTROL_FRAMES_PER_MESSAGE := 256
 WS_CLOSE_INVALID_PAYLOAD := 1007
@@ -864,9 +866,15 @@ fn receive_message(ws: WebSocket) -> WebSocketMessage!:
     mut fragments := 0
     mut control_frames := 0
     mut total_control_frames := 0
+    mut counting_since := time.mono_millis()
     while true:
         frame := read_frame_validated(ws.reader, true, ws.client)!
         if handle_control_frame(ws, frame)!:
+            now := time.mono_millis()
+            if now - counting_since >= 1000:
+                counting_since = now
+                control_frames = 0
+                total_control_frames = 0
             control_frames += 1
             total_control_frames += 1
             if control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES or total_control_frames > MAX_CONTROL_FRAMES_PER_MESSAGE:

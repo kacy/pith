@@ -9,7 +9,7 @@ from sample_gen import Inventory, Bin, encode_Inventory, decode_Inventory
 from sample_gen import Node, encode_Node, decode_Node
 from sample_gen import Event, encode_Event, decode_Event, Timestamp, Duration, Int32Value
 from sample_gen import encode_Timestamp, decode_Timestamp, Empty, encode_Empty, decode_Empty
-from protogen_lib import parse, generate
+from protogen_lib import parse, generate, Field, EnumValue
 from std.protobuf import writer, MAX_NESTING_DEPTH
 import std.bits as bits
 import std.bytes as bytes
@@ -519,3 +519,48 @@ test "nesting past the limit is refused instead of recursing":
     refused := decode_Node(deep)
     assert(refused.is_err)
     assert(refused.err.message.contains("nesting"))
+
+fn refusal(src: String) -> String:
+    parsed := parse(src) catch err:
+        return err.message
+    generated := generate(parsed) catch err:
+        return err.message
+    return "accepted: " + generated
+
+test "a token that is not a name, a type or a number is refused":
+    # each of these once put its text into the generated module as it was
+    code := "x: Int\nfn evil():\n    print(1)\n#"
+    for src in [
+        "message \"{code}\" \{}",
+        "message M \{ int32 \"{code}\" = 1; }",
+        "message M \{ int32 '{code}' = 1; }",
+        "message M \{ \"{code}\" f = 1; }",
+        "message M \{ oneof \"{code}\" \{ int32 a = 1; } }",
+        "message M \{ map<string, \"{code}\"> f = 1; }",
+        "message M \{ map<string, int32> \"{code}\" = 1; }",
+        "enum \"{code}\" \{ A = 0; }",
+        "enum E \{ \"{code}\" = 0; }",
+        "package \"{code}\";",
+        "service \"{code}\" \{}",
+        "message M \{} service S \{ rpc \"{code}\"(M) returns (M); }",
+        "message M \{} service S \{ rpc R(\"{code}\") returns (M); }",
+        "message M \{} service S \{ rpc R(M) returns (\"{code}\"); }",
+    ]:
+        assert(refusal(src).starts_with("expected a "))
+    # a quoted word is not a name either, nor quoted punctuation punctuation
+    assert_eq(refusal("message \"M\" \{}"), "expected a name but found '\"M'")
+    assert(refusal("message M \"\{\" }").starts_with("expected '\{'"))
+    for name in ["1a", "a.b", "a-b", "a$", "é", "="]:
+        assert(not refusal("message M \{ int32 " + name + " = 1; }").starts_with("accepted"))
+    assert(refusal("message M \{ pkg..T f = 1; }").starts_with("expected a type name"))
+    assert(refusal("message M \{} message N \{ .pkg.M f = 1; }").starts_with("accepted"))
+
+test "numbers are read as protobuf writes them":
+    for number in ["0", "x", "\"1\"", "-1", "1x", "0x", "08", "536870912", "99999999999999999999999", "true", ""]:
+        assert(not refusal("message M \{ int32 f = " + number + "; }").starts_with("accepted"))
+    parsed := parse("message M \{ option deprecated = true; int32 a = 0x10; int32 b = 010; int32 c = 536870911; } enum E \{ reserved 5; A = 0; B = -1; C = 0x7fffffff; D = -2147483648; }")!
+    fields := parsed.messages[0].fields
+    assert_eq(fields.map(fn(f: Field) => f.number), [16, 8, 536870911])
+    assert_eq(parsed.enums[0].values.map(fn(v: EnumValue) => v.value), [0, -1, 2147483647, -2147483648])
+    assert(not refusal("enum E \{ A = 2147483648; }").starts_with("accepted"))
+    assert(not refusal("enum E \{ A = \"0\"; }").starts_with("accepted"))

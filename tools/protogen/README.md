@@ -246,6 +246,9 @@ above (`Any`, `Struct`/`Value`/`ListValue`, `FieldMask`, ...). The `syntax`
 header is not enforced, and proto2-only constructs (such as `required` fields)
 are not supported.
 
+A quoted string where the grammar wants a name, a type or a number is also an
+error, because those tokens become part of the generated module.
+
 ## Example
 
 `sample.proto` and its generated `sample_gen.pith` are checked in;

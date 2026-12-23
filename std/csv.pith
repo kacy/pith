@@ -13,9 +13,15 @@
 ##   save(path: String, rows: List[List[String]]) -> Int!
 ##   save_chunked(path: String, rows: List[List[String]], chunk_size: Int) -> Int!
 ##   encode_row(row: List[String]) -> String
+##
+## A field is what is between its separators, spaces included (RFC 4180). It is
+## quoted when a quote is its first byte. A byte that is not valid UTF-8 reads
+## as U+FFFD; Row.bytes has the field as it was written. Rows end with LF or
+## CRLF, and an empty line is not a row.
 
 import std.bytes as bytes
 from std.bytes import ByteBuffer
+from std.text import sanitize
 
 CSV_FILE_CHUNK_SIZE := 4096
 CSV_QUOTE := 34
@@ -48,28 +54,60 @@ fn csv_trim_end(data: Bytes, start: Int, end: Int) -> Int:
         pos -= 1
     return pos
 
-fn csv_field_from_bytes(data: Bytes, start: Int, end: Int) -> String:
-    if start < end and data[start] > CSV_SPACE and data[end - 1] > CSV_SPACE:
-        return bytes.substring_utf8(data, start, end) catch ""
-    trimmed_start := csv_trim_start(data, start, end)
-    trimmed_end := csv_trim_end(data, trimmed_start, end)
-    # decode the range directly instead of slice().to_string_utf8(), which
-    # allocates a throwaway byte-slice handle per field.
-    return bytes.substring_utf8(data, trimmed_start, trimmed_end) catch ""
+# the text of a byte range, with U+FFFD for each byte that is not valid utf-8.
+fn csv_text(data: Bytes, start: Int, end: Int) -> String:
+    return bytes.substring_utf8(data, start, end) catch csv_repaired_text(data, start, end)
 
+fn csv_repaired_text(data: Bytes, start: Int, end: Int) -> String:
+    raw := bytes.buffer_with_capacity(end - start)
+    raw.write_range(data, start, end - start)
+    return sanitize(raw.string())
+
+# where the text of the quoted field in [start, end) stops, when the text is one
+# run of bytes: at a quote that ends the field, or at `end` when the quote is
+# never closed. -1 when a doubled quote or text after the quotes has to be
+# taken out.
+fn csv_quoted_run_end(data: Bytes, start: Int, end: Int) -> Int:
+    close := bytes.index_of_byte_from(data, CSV_QUOTE, start + 1)
+    if close < 0 or close >= end:
+        return end
+    if close == end - 1:
+        return close
+    return -1
+
+# the content of the quoted field in [start, end): a doubled quote is one quote,
+# and text after the closing quote is kept as it is.
+fn csv_unquote(data: Bytes, start: Int, end: Int) -> Bytes:
+    out := bytes.buffer_with_capacity(end - start)
+    mut i := start + 1
+    while i < end:
+        c := data[i]
+        if c == CSV_QUOTE:
+            i += 1
+            if i >= end or data[i] != CSV_QUOTE:
+                out.write_range(data, i, end - i)
+                break
+        out.write_byte(c)
+        i += 1
+    return out.take_bytes()
+
+fn csv_quoted_text(data: Bytes, start: Int, end: Int) -> String:
+    run_end := csv_quoted_run_end(data, start, end)
+    if run_end >= 0:
+        return csv_text(data, start + 1, run_end)
+    content := csv_unquote(data, start, end)
+    return csv_text(content, 0, content.len())
+
+# one field for parse_bytes, which counts the quotes of a quoted field. two mean
+# there is nothing to take out.
 fn csv_extract_field(data: Bytes, start: Int, end: Int, quote_count: Int) -> String:
     if quote_count == 0:
-        return csv_field_from_bytes(data, start, end)
-    if quote_count == 2:
-        trimmed_start := if start < end and data[start] > CSV_SPACE: start else: csv_trim_start(data, start, end)
-        trimmed_end := if trimmed_start < end and data[end - 1] > CSV_SPACE: end else: csv_trim_end(data, trimmed_start, end)
-        if trimmed_end - trimmed_start >= 2 and data[trimmed_start] == CSV_QUOTE and data[trimmed_end - 1] == CSV_QUOTE:
-            return bytes.substring_utf8(data, trimmed_start + 1, trimmed_end - 1) catch ""
-    return csv_field_from_quoted_bytes(data, start, end)
+        return csv_text(data, start, end)
+    if quote_count == 2 and data[end - 1] == CSV_QUOTE:
+        return csv_text(data, start + 1, end - 1)
+    return csv_quoted_text(data, start, end)
 
-fn csv_line_has_content(data: Bytes, start: Int, end: Int) -> Bool:
-    return csv_trim_start(data, start, end) < csv_trim_end(data, start, end)
-
+# a number can have blanks around it.
 fn csv_parse_int_bytes(data: Bytes, start: Int, end: Int) -> Int:
     trimmed_start := csv_trim_start(data, start, end)
     trimmed_end := csv_trim_end(data, trimmed_start, end)
@@ -105,40 +143,6 @@ fn csv_parse_int_bytes(data: Bytes, start: Int, end: Int) -> Int:
         pos += 1
     return value * sign
 
-fn csv_field_from_quoted_bytes(data: Bytes, start: Int, end: Int) -> String:
-    trimmed_start := csv_trim_start(data, start, end)
-    trimmed_end := csv_trim_end(data, trimmed_start, end)
-    if trimmed_end - trimmed_start >= 2 and data[trimmed_start] == CSV_QUOTE and data[trimmed_end - 1] == CSV_QUOTE:
-        mut escaped := false
-        mut scan := trimmed_start + 1
-        while scan < trimmed_end - 1:
-            if data[scan] == CSV_QUOTE:
-                escaped = true
-            scan += 1
-        if not escaped:
-            return bytes.substring_utf8(data, trimmed_start + 1, trimmed_end - 1) catch ""
-    out := bytes.buffer()
-    mut in_quotes := false
-    mut i := trimmed_start
-    while i < trimmed_end:
-        c := data[i]
-        if in_quotes:
-            if c == CSV_QUOTE:
-                if i + 1 < trimmed_end and data[i + 1] == CSV_QUOTE:
-                    out.write_byte(CSV_QUOTE)
-                    i += 1
-                else:
-                    in_quotes = false
-            else:
-                out.write_byte(c)
-        else:
-            if c == CSV_QUOTE:
-                in_quotes = true
-            else:
-                out.write_byte(c)
-        i += 1
-    return out.take_bytes().to_string_utf8() catch ""
-
 fn csv_row_field_count(row: Row) -> Int:
     return row.starts.len()
 
@@ -149,28 +153,20 @@ fn csv_row_get(row: Row, index: Int) -> String:
     if not csv_row_has_index(row, index):
         return ""
     if row.quoted[index] != 0:
-        return csv_field_from_quoted_bytes(row.data, row.starts[index], row.ends[index])
-    return csv_field_from_bytes(row.data, row.starts[index], row.ends[index])
+        return csv_quoted_text(row.data, row.starts[index], row.ends[index])
+    return csv_text(row.data, row.starts[index], row.ends[index])
 
 fn csv_row_bytes(row: Row, index: Int) -> Bytes:
     if not csv_row_has_index(row, index):
         return bytes.empty()
-    if row.quoted[index] != 0:
-        trimmed_start := csv_trim_start(row.data, row.starts[index], row.ends[index])
-        trimmed_end := csv_trim_end(row.data, trimmed_start, row.ends[index])
-        if trimmed_end - trimmed_start >= 2 and row.data[trimmed_start] == CSV_QUOTE and row.data[trimmed_end - 1] == CSV_QUOTE:
-            mut escaped := false
-            mut scan := trimmed_start + 1
-            while scan < trimmed_end - 1:
-                if row.data[scan] == CSV_QUOTE:
-                    escaped = true
-                scan += 1
-            if not escaped:
-                return row.data.slice(trimmed_start + 1, trimmed_end - 1)
-        return bytes.from_string_utf8(csv_row_get(row, index))
-    trimmed_start := csv_trim_start(row.data, row.starts[index], row.ends[index])
-    trimmed_end := csv_trim_end(row.data, trimmed_start, row.ends[index])
-    return row.data.slice(trimmed_start, trimmed_end)
+    start := row.starts[index]
+    end := row.ends[index]
+    if row.quoted[index] == 0:
+        return row.data.slice(start, end)
+    run_end := csv_quoted_run_end(row.data, start, end)
+    if run_end >= 0:
+        return row.data.slice(start + 1, run_end)
+    return csv_unquote(row.data, start, end)
 
 fn csv_row_get_int(row: Row, index: Int) -> Int:
     if not csv_row_has_index(row, index):
@@ -180,12 +176,11 @@ fn csv_row_get_int(row: Row, index: Int) -> Int:
     return csv_parse_int_bytes(row.data, row.starts[index], row.ends[index])
 
 fn csv_row_eq_unquoted(row: Row, index: Int, value: String) -> Bool:
-    trimmed_start := csv_trim_start(row.data, row.starts[index], row.ends[index])
-    trimmed_end := csv_trim_end(row.data, trimmed_start, row.ends[index])
-    if trimmed_end - trimmed_start != value.len():
+    start := row.starts[index]
+    if row.ends[index] - start != value.len():
         return false
     for i in 0..value.len():
-        if row.data[trimmed_start + i] != ord(value[i]):
+        if row.data[start + i] != ord(value[i]):
             return false
     return true
 
@@ -221,8 +216,9 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
                         in_quotes = false
             else:
                 if c == CSV_QUOTE:
-                    in_quotes = true
-                    quoted = true
+                    if i == field_start:
+                        in_quotes = true
+                        quoted = true
                 elif c == CSV_COMMA:
                     starts.push(field_start)
                     ends.push(i)
@@ -252,14 +248,23 @@ fn csv_write_escaped_field(out: ByteBuffer, field: String):
         _w := out.write_string_utf8(field) catch 0
     out.write_word(CSV_QUOTE, 1)
 
-# true when a field has to be quoted: it holds a comma, a quote or a
-# newline. index_of_any looks for all three in one pass over the field,
-# eight bytes at a time. three `contains` calls walked it three times and
-# were half of the encoder's instructions.
+# true when a field has to be quoted: it holds a comma, a quote or a line
+# break. a field with a blank at either end is quoted too, because many readers
+# trim one that is not. index_of_any looks for all four bytes in one pass over
+# the field, eight bytes at a time.
 fn csv_field_needs_quoting(field: String) -> Bool:
-    return field.index_of_any(",\"\n") >= 0
+    size := field.len()
+    if size == 0:
+        return false
+    if ord(field[0]) <= CSV_SPACE or ord(field[size - 1]) <= CSV_SPACE:
+        return true
+    return field.index_of_any(",\"\n\r") >= 0
 
 fn encode_row_bytes_to(out: ByteBuffer, row: List[String]):
+    # one empty field alone would be an empty line, which is not a row
+    if row.len() == 1 and row[0].len() == 0:
+        csv_write_escaped_field(out, "")
+        return
     for field, i in row:
         if i > 0:
             out.write_word(CSV_COMMA, 1)
@@ -296,6 +301,14 @@ impl Row:
 pub fn parse(text: String) -> List[List[String]]:
     return parse_bytes(bytes.from_string_utf8(text))
 
+# where the last line ends when no LF ends it. a CR there still belongs to the
+# line's end, unless quotes that are never closed hold it.
+fn csv_tail_end(data: Bytes, line_start: Int, in_quotes: Bool) -> Int:
+    n := data.len()
+    if n > line_start and data[n - 1] == CSV_CR and not in_quotes:
+        return n - 1
+    return n
+
 # fold csv bytes row by row without building a full string table first.
 pub fn fold_bytes[T](data: Bytes, init: T, reducer: fn(T, Row, Int) -> T) -> T:
     mut acc := init
@@ -310,20 +323,24 @@ pub fn fold_bytes[T](data: Bytes, init: T, reducer: fn(T, Row, Int) -> T) -> T:
         # (letters, digits, commas, slashes) skip both checks in one compare.
         if c <= CSV_QUOTE:
             if c == CSV_QUOTE:
-                in_quotes = not in_quotes
+                if not in_quotes:
+                    # only the first byte of a field opens quotes
+                    in_quotes = i == line_start or data[i - 1] == CSV_COMMA
+                elif i + 1 < n and data[i + 1] == CSV_QUOTE:
+                    i += 1
+                else:
+                    in_quotes = false
             elif c == CSV_LF and not in_quotes:
                 mut line_end := i
                 if line_end > line_start and data[line_end - 1] == CSV_CR:
                     line_end -= 1
-                if csv_line_has_content(data, line_start, line_end):
+                if line_end > line_start:
                     acc = reducer(acc, csv_row_from_bytes(data, line_start, line_end), row_index)
                     row_index += 1
                 line_start = i + 1
         i += 1
-    if line_start < n and csv_line_has_content(data, line_start, n):
-        mut tail_end := n
-        if tail_end > line_start and data[tail_end - 1] == CSV_CR:
-            tail_end -= 1
+    tail_end := csv_tail_end(data, line_start, in_quotes)
+    if tail_end > line_start:
         acc = reducer(acc, csv_row_from_bytes(data, line_start, tail_end), row_index)
     return acc
 
@@ -373,13 +390,18 @@ pub fn parse_bytes(data: Bytes) -> List[List[String]]:
                     field_start = i + 1
                     quote_count = 0
                 elif c == CSV_QUOTE:
-                    in_quotes = true
-                    quote_count += 1
+                    # only the first byte of a field opens quotes. a quote after
+                    # the closing one is text, and counts so that it is kept.
+                    if i == field_start:
+                        in_quotes = true
+                        quote_count = 1
+                    elif quote_count > 0:
+                        quote_count += 1
                 elif c == CSV_LF:
                     mut line_end := i
                     if line_end > line_start and data[line_end - 1] == CSV_CR:
                         line_end -= 1
-                    if row.len() > 0 or quote_count > 0 or csv_line_has_content(data, line_start, line_end):
+                    if line_end > line_start:
                         row.push(csv_extract_field(data, field_start, line_end, quote_count))
                         rows.push(row)
                         row = []
@@ -387,13 +409,10 @@ pub fn parse_bytes(data: Bytes) -> List[List[String]]:
                     field_start = i + 1
                     quote_count = 0
         i += 1
-    if line_start < n:
-        mut tail_end := n
-        if tail_end > line_start and data[tail_end - 1] == CSV_CR:
-            tail_end -= 1
-        if row.len() > 0 or quote_count > 0 or csv_line_has_content(data, line_start, tail_end):
-            row.push(csv_extract_field(data, field_start, tail_end, quote_count))
-            rows.push(row)
+    tail_end := csv_tail_end(data, line_start, in_quotes)
+    if tail_end > line_start:
+        row.push(csv_extract_field(data, field_start, tail_end, quote_count))
+        rows.push(row)
     return rows
 
 # parse a csv file from disk.
@@ -476,45 +495,9 @@ pub fn save_bytes_chunked(path: String, rows: List[List[String]], chunk_size: In
 
 ## Encode a single row into a CSV line
 pub fn encode_row(row: List[String]) -> String:
-    mut fields: List[String] := []
-    for field in row:
-        if csv_field_needs_quoting(field):
-            # quote the field: escape internal quotes by doubling them
-            escaped := field.replace("\"", "\"" + "\"")
-            fields.push("\"" + escaped + "\"")
-        else:
-            fields.push(field)
-    return fields.join(",")
-
-# Parse a single CSV line into fields (handles quoted fields)
-fn parse_row(line: String) -> List[String]:
-    mut fields: List[String] := []
-    mut current := ""
-    mut in_quotes := false
-    mut i := 0
-    while i < line.len():
-        c := line[i]
-        if in_quotes:
-            if c == "\"":
-                # check for escaped quote (doubled)
-                if i + 1 < line.len() and line[i + 1] == "\"":
-                    current = current + "\""
-                    i += 1
-                else:
-                    in_quotes = false
-            else:
-                current = current + c
-        else:
-            if c == "\"":
-                in_quotes = true
-            elif c == ",":
-                fields.push(current.trim())
-                current = ""
-            else:
-                current = current + c
-        i += 1
-    fields.push(current.trim())
-    return fields
+    out := bytes.buffer()
+    encode_row_bytes_to(out, row)
+    return out.take_bytes().to_string_utf8() catch ""
 
 test "csv parses rows and headers":
     rows := parse("name,score" + "\n" + "ada,10" + "\n" + "grace,20")
@@ -564,6 +547,8 @@ test "csv fold skips blank lines like parse":
     text := "name" + nl + nl + "ada" + nl + "   " + nl + "grace"
     count := fold_bytes(bytes.from_string_utf8(text), 0, fn(acc: Int, row: Row, index: Int) => acc + 1)
 
+    # the line of blanks is a row with one field
+    assert_eq(count, 4)
     assert_eq(count, parse(text).len())
 
 test "csv handles quoted non-numeric ints, multiline quoted fields, and max 64-bit ints":
@@ -580,17 +565,71 @@ test "csv handles quoted non-numeric ints, multiline quoted fields, and max 64-b
     assert_eq(parsed[0][1], "line1" + nl + "line2")
     assert_eq(parsed[1][0], "d")
 
-test "csv preserves inner spaces in escaped quoted fields and stays linear on many quotes":
+test "csv stays linear on a field with many quotes":
     q := "\""
-    spaced := parse("  " + q + "  hello " + q + q + "world" + q + q + "  " + q + "  ")
-    assert_eq(spaced.len(), 1)
-    assert_eq(spaced[0][0], "  hello " + q + "world" + q + "  ")
-
-    # adversarial alternating quotes must stay O(N) in time and memory
     mut parts: List[String] := []
     for i in 0..4000:
-        parts.push("a" + q + "b" + q)
-    hostile := parts.join("")
-    rows := parse(hostile)
+        parts.push("a" + q + q + "b")
+    rows := parse(q + parts.join("") + q)
     assert_eq(rows.len(), 1)
-    assert_eq(rows[0][0].len(), 8000)
+    assert_eq(rows[0][0].len(), 12000)
+    # outside quotes they are text
+    plain := parse(parts.join(""))
+    assert_eq(plain[0][0].len(), 16000)
+
+test "csv keeps the spaces of a field":
+    rows := parse(" a ,\tb, \"c\" ,\"  d  \"\n  \n")
+    assert_eq(rows.len(), 2)
+    assert_eq(rows[0].join("|"), " a |\tb| \"c\" |  d  ")
+    assert_eq(rows[1].join("|"), "  ")
+    view := rows_bytes(bytes.from_string_utf8(" a , 7 ,\"x\"\"y\"z\n"))[0]
+    assert_eq(view.get(0), " a ")
+    assert(view.eq(0, " a "))
+    assert(not view.eq(0, "a"))
+    assert_eq(view.bytes(0).to_string_utf8()!, " a ")
+    # a number can have blanks around it
+    assert_eq(view.get_int(1), 7)
+    assert_eq(view.get(2), "x\"yz")
+    assert_eq(view.bytes(2).to_string_utf8()!, "x\"yz")
+
+test "csv opens quotes only at the start of a field":
+    text := "5\" pipe,a\"b,c\"\n\"x\"\"\",\"y\"\"z\"\"\",\"a\"b\"c\"\n"
+    rows := parse(text)
+    assert_eq(rows[0].join("|"), "5\" pipe|a\"b|c\"")
+    assert_eq(rows[1].join("|"), "x\"|y\"z\"|ab\"c\"")
+    views := rows_bytes(bytes.from_string_utf8(text))
+    assert_eq(views.len(), 2)
+    assert_eq(views[0].to_list().join("|"), rows[0].join("|"))
+    assert_eq(views[1].to_list().join("|"), rows[1].join("|"))
+
+test "csv encodes tables that parse back to the same fields":
+    table := [["name", "note"], ["ada", "  indented  "], ["", ""], [""], ["cr\rhere", "end\r"], ["\t", "\"q\"", "a,b", "x\ny"], ["last "]]
+    text := encode(table)
+    back := parse(text)
+    assert_eq(back.len(), table.len())
+    for row, i in table:
+        assert_eq(back[i].len(), row.len())
+        for field, j in row:
+            assert_eq(back[i][j], field)
+        assert_eq(parse(encode_row(row))[0].len(), row.len())
+    # a reader that trims unquoted fields keeps these spaces as well
+    assert_eq(encode_row([" a", "b ", "c d"]), "\" a\",\"b \",c d")
+    assert_eq(encode_row([""]), "\"\"")
+
+test "csv replaces a byte that is not utf-8 and keeps the rest":
+    data := bytes.buffer()
+    data.write_string_utf8("name,\"")!
+    data.write_byte(233)
+    data.write_string_utf8("té\"\"\"\ncaf")!
+    data.write_byte(233)
+    data.write_string_utf8(",x\n")!
+    raw := data.take_bytes()
+    rows := parse_bytes(raw)
+    assert_eq(rows[0][1], "�té\"")
+    assert_eq(rows[1][0], "caf�")
+    assert_eq(rows[1][1], "x")
+    view := rows_bytes(raw)[1]
+    assert_eq(view.get(0), "caf�")
+    # the bytes are still there
+    assert_eq(view.bytes(0).len(), 4)
+    assert_eq(view.bytes(0)[3], 233)

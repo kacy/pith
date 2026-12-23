@@ -13,6 +13,8 @@ pub struct DuConfig:
     pub max_depth: Int
     pub workers: Int
 
+# A size of -1 stands for a total that does not fit in 64 bits. Sparse files can
+# claim far more than the disk holds, so a few of them are enough.
 pub struct DuEntry:
     pub bytes: Int
     pub path: String
@@ -25,12 +27,18 @@ pub struct DuResult:
 fn default_config() -> DuConfig:
     return DuConfig([], false, false, true, -1, DEFAULT_WORKERS)
 
-# Format a byte count into a compact binary-unit string (B, K, M, G, T).
+# The sum of two sizes, or -1 when either is -1 or it does not fit.
+pub fn add_size(a: Int, b: Int) -> Int:
+    if a < 0 or b < 0 or a > 9223372036854775807 - b:
+        return -1
+    return a + b
+
+# Format a byte count into a compact binary-unit string (B, K, M, G, T, P, E).
 pub fn format_human(size: Int) -> String:
     if size < 1024:
         return "{size}B"
     mut value := size
-    units := ["K", "M", "G", "T"]
+    units := ["K", "M", "G", "T", "P", "E"]
     mut unit_idx := 0
     while unit_idx + 1 < units.len() and value >= 1024 * 1024:
         value = value / 1024
@@ -47,7 +55,7 @@ pub fn format_size(size: Int, cfg: DuConfig) -> String:
         return format_human(size)
     if cfg.bytes_mode:
         return "{size}"
-    kb := (size + 1023) / 1024
+    kb := size / 1024 + (if size % 1024 > 0: 1 else: 0)
     return "{kb}"
 
 fn dir_prefix(dir_path: String) -> String:
@@ -85,9 +93,9 @@ fn walk_size_only(dir_path: String, depth: Int) -> Int:
         if ord(item[0]) == 68:
             if prefix.len() == 0:
                 prefix = dir_prefix(dir_path)
-            total += walk_size_only(prefix + item.substring(slash + 1, item.len()), depth + 1)
+            total = add_size(total, walk_size_only(prefix + item.substring(slash + 1, item.len()), depth + 1))
         else:
-            total += parse_raw_size(item, slash)
+            total = add_size(total, parse_raw_size(item, slash))
     return total
 
 struct DuTask:
@@ -113,9 +121,9 @@ fn size_worker(jobs: Channel[DuTask], pending: AtomicInt) -> Int:
                         pending.fetch_add(1)
                         if not jobs.try_send(DuTask(child, task.depth + 1, 0)):
                             pending.fetch_sub(1)
-                            total += walk_size_only(child, task.depth + 1)
+                            total = add_size(total, walk_size_only(child, task.depth + 1))
                 else:
-                    total += parse_raw_size(item, slash)
+                    total = add_size(total, parse_raw_size(item, slash))
         if pending.fetch_sub(1) == 1:
             jobs.close()
     return total
@@ -141,9 +149,9 @@ fn bucket_worker(jobs: Channel[DuTask], pending: AtomicInt, nbuckets: Int) -> Li
                         pending.fetch_add(1)
                         if not jobs.try_send(DuTask(child, task.depth + 1, b)):
                             pending.fetch_sub(1)
-                            totals[b] = totals[b] + walk_size_only(child, task.depth + 1)
+                            totals[b] = add_size(totals[b], walk_size_only(child, task.depth + 1))
                 else:
-                    totals[b] = totals[b] + parse_raw_size(item, slash)
+                    totals[b] = add_size(totals[b], parse_raw_size(item, slash))
         if pending.fetch_sub(1) == 1:
             jobs.close()
     return totals
@@ -176,7 +184,7 @@ fn sum_dir_parallel(root: String, workers: Int) -> Int:
                     child := prefix + item.substring(slash + 1, item.len())
                     seed_dirs.push(DuTask(child, task.depth + 1, 0))
             else:
-                total += parse_raw_size(item, slash)
+                total = add_size(total, parse_raw_size(item, slash))
     remaining := seed_dirs.len() - head
     if remaining <= 0:
         return total
@@ -185,7 +193,7 @@ fn sum_dir_parallel(root: String, workers: Int) -> Int:
     for si in head..seed_dirs.len():
         if not jobs.try_send(seed_dirs[si]):
             pending.fetch_sub(1)
-            total += walk_size_only(seed_dirs[si].path, seed_dirs[si].depth)
+            total = add_size(total, walk_size_only(seed_dirs[si].path, seed_dirs[si].depth))
     if pending.load() == 0:
         jobs.close()
         return total
@@ -193,7 +201,7 @@ fn sum_dir_parallel(root: String, workers: Int) -> Int:
     for i in 0..workers:
         handles.push(spawn size_worker(jobs, pending))
     for h in handles:
-        total += await h
+        total = add_size(total, await h)
     return total
 
 fn walk_collect(dir_path: String, depth: Int, max_depth: Int, workers: Int, out: List[DuEntry]) -> Int:
@@ -215,7 +223,7 @@ fn walk_collect(dir_path: String, depth: Int, max_depth: Int, workers: Int, out:
             if e.is_dir:
                 child_dirs.push(e.path)
             else:
-                total += e.size
+                total = add_size(total, e.size)
         nbuckets := child_dirs.len()
         if nbuckets > 0:
             jobs := Channel[DuTask](16384)
@@ -235,19 +243,19 @@ fn walk_collect(dir_path: String, depth: Int, max_depth: Int, workers: Int, out:
             for h in handles:
                 part := await h
                 for b in 0..nbuckets:
-                    fallback_totals[b] = fallback_totals[b] + part[b]
+                    fallback_totals[b] = add_size(fallback_totals[b], part[b])
             for b in 0..nbuckets:
                 sz := fallback_totals[b]
                 out.push(DuEntry(sz, child_dirs[b]))
-                total += sz
+                total = add_size(total, sz)
         out.push(DuEntry(total, dir_path))
         return total
 
     for e in entries:
         if e.is_dir:
-            total += walk_collect(e.path, depth + 1, max_depth, workers, out)
+            total = add_size(total, walk_collect(e.path, depth + 1, max_depth, workers, out))
         else:
-            total += e.size
+            total = add_size(total, e.size)
     out.push(DuEntry(total, dir_path))
     return total
 
@@ -264,19 +272,21 @@ pub fn run_du(cfg: DuConfig) -> DuResult!:
             if cfg.summarize or cfg.max_depth == 0:
                 sz := sum_dir_parallel(root, cfg.workers)
                 collected.push(DuEntry(sz, root))
-                grand_total += sz
+                grand_total = add_size(grand_total, sz)
             else:
                 sz := walk_collect(root, 0, cfg.max_depth, cfg.workers, collected)
-                grand_total += sz
+                grand_total = add_size(grand_total, sz)
         elif fs.exists(root):
             sz := fs.size(root) catch 0
             collected.push(DuEntry(sz, root))
-            grand_total += sz
+            grand_total = add_size(grand_total, sz)
         else:
             fail "path does not exist: " + root
 
     buf := io.string_buffer()
     for item in collected:
+        if item.bytes < 0:
+            fail "the total size of {item.path} does not fit in 64 bits"
         buf.write(format_size(item.bytes, cfg))
         buf.write("\t")
         buf.write(item.path)

@@ -153,8 +153,10 @@ pub struct Span:
     pub mut dropped_links_count: Int
 
 # a compact 32-hex-character id from a uuid (dashes stripped) — the trace-id
-# width; a 16-hex span id is its first half. these match std.log's id format so
-# a trace id lines up whether it came from here or from a log record.
+# width. a 16-hex span id is its last half, which is the random one: the first
+# half is the time and a counter, so two processes that start a span in the same
+# millisecond would pick the same id. these match std.log's id format so a trace
+# id lines up whether it came from here or from a log record.
 fn compact_uuid() -> String:
     raw := uuid.v7() catch (uuid.v4() catch "")
     return raw.replace("-", "")
@@ -166,7 +168,7 @@ fn new_id(width: Int) -> String:
             return hex
         return "00000000000000000000000000000000"
     if hex.len() >= 16:
-        return hex.substring(0, 16)
+        return hex.substring(hex.len() - 16, hex.len())
     return "0000000000000000"
 
 # unix time in nanoseconds, at millisecond resolution (the wall clock is ms; a

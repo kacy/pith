@@ -2,7 +2,7 @@
 
 Fast parallel disk usage estimator written in Pith.
 
-Walks directory trees in parallel with `std.fs.read_dir_nofollow` (zero-`stat` directory classification, one `stat` per file, non-following symlink sizing) and green-thread workers.
+Walks directory trees in parallel with `std.fs.read_dir_nofollow` (zero-`stat` directory classification, one `stat` per file, non-following symlink sizing) and green-thread workers. A total that does not fit in 64 bits is an error with exit status 2.
 
 ## Build
 

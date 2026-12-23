@@ -45,11 +45,15 @@ pub struct AwkConfig:
     pub workers: Int
     pub max_col: Int
 
+# `output` is bytes because the input need not be UTF-8, and its fields are
+# printed as they were read. `overflow` says that the sum does not fit an Int,
+# and then `sum_value` is not the sum.
 pub struct AwkResult:
     pub matched: Int
     pub sum_value: Int
     pub replaced_len: Int
-    pub output: String
+    pub output: Bytes
+    pub overflow: Bool
 
 fn default_config() -> AwkConfig:
     return AwkConfig(
@@ -103,6 +107,12 @@ fn parse_int_span(data: Bytes, start: Int, end: Int) -> (Bool, Int):
         return (true, 0 - val)
     return (true, val)
 
+# True when `sum + more` does not fit an Int.
+fn sum_overflows(sum: Int, more: Int) -> Bool:
+    if more > 0:
+        return sum > 9223372036854775807 - more
+    return sum < (0 - 9223372036854775807 - 1) - more
+
 fn compare_int(lhs: Int, op: AwkOp, rhs: Int) -> Bool:
     return match op:
         AwkOp.Eq => lhs == rhs
@@ -112,6 +122,17 @@ fn compare_int(lhs: Int, op: AwkOp, rhs: Int) -> Bool:
         AwkOp.Lt => lhs < rhs
         AwkOp.Le => lhs <= rhs
         _ => false
+
+# Below, at or above zero as the span sorts before, with or after `target`.
+fn compare_span(data: Bytes, start: Int, end: Int, target: Bytes) -> Int:
+    n := end - start
+    mut i := 0
+    while i < n and i < target.len():
+        diff := data[start + i] - target[i]
+        if diff != 0:
+            return diff
+        i += 1
+    return n - target.len()
 
 # Split one line `[line_start, line_end)` into up to `limit` 1-based column
 # byte spans stored in `starts[col]` and `ends[col]`. Returns number of columns found.
@@ -175,10 +196,10 @@ fn count_occurrences_in_span(data: Bytes, start: Int, end: Int, needle: Bytes) -
         i += 1
     return count
 
-fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_str: String, out: io.StringBuffer):
+fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_bytes: Bytes, out: ByteBuffer):
     nlen := old_bytes.len()
     if nlen == 0 or end - start < nlen:
-        out.write(bytes.substring_utf8(data, start, end) catch "")
+        out.write_range(data, start, end - start)
         return
     mut last := start
     mut i := start
@@ -192,15 +213,13 @@ fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_str:
                     ok = false
                     break
             if ok:
-                if i > last:
-                    out.write(bytes.substring_utf8(data, last, i) catch "")
-                out.write(new_str)
+                out.write_range(data, last, i - last)
+                _w := out.write(new_bytes) catch 0
                 i += nlen
                 last = i
                 continue
         i += 1
-    if last < end:
-        out.write(bytes.substring_utf8(data, last, end) catch "")
+    out.write_range(data, last, end - last)
 
 fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], preds: List[AwkPredicate]) -> Bool:
     for pred in preds:
@@ -226,21 +245,16 @@ fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int
                     if count_occurrences_in_span(data, s, e, pred.str_bytes) == 0:
                         return false
                 _ =>
-                    txt := bytes.substring_utf8(data, s, e) catch ""
-                    ok := match pred.op:
-                        AwkOp.Gt => txt > pred.str_val
-                        AwkOp.Ge => txt >= pred.str_val
-                        AwkOp.Lt => txt < pred.str_val
-                        AwkOp.Le => txt <= pred.str_val
-                        _ => false
-                    if not ok:
+                    if not compare_int(compare_span(data, s, e, pred.str_bytes), pred.op, 0):
                         return false
     return true
 
 fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> AwkResult:
-    out := io.string_buffer()
+    out := bytes.buffer()
+    ofs := bytes.from_string_utf8(cfg.ofs)
     mut matched := 0
     mut sum_val := 0
+    mut overflow := false
     mut replaced_len := 0
 
     mut limit := cfg.max_col
@@ -270,7 +284,10 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
                 if cfg.sum_col > 0 and cfg.sum_col <= num_cols:
                     parsed := parse_int_span(data, starts[cfg.sum_col], ends[cfg.sum_col])
                     if parsed.0:
-                        sum_val += parsed.1
+                        if sum_overflows(sum_val, parsed.1):
+                            overflow = true
+                        else:
+                            sum_val += parsed.1
                 if cfg.gsub_spec.active and cfg.gsub_spec.col <= num_cols:
                     gs := starts[cfg.gsub_spec.col]
                     ge := ends[cfg.gsub_spec.col]
@@ -279,36 +296,34 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
                 if emit_rows:
                     if cfg.print_cols.len() == 0:
                         if cfg.gsub_spec.active and cfg.gsub_spec.col == 0:
-                            write_gsub_span(data, pos, line_end, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
-                            out.write("\n")
+                            write_gsub_span(data, pos, line_end, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
+                            out.write_word(10, 1)
                         elif cfg.gsub_spec.active and cfg.gsub_spec.col > 0 and cfg.gsub_spec.col <= num_cols:
                             gs := starts[cfg.gsub_spec.col]
                             ge := ends[cfg.gsub_spec.col]
-                            if gs > pos:
-                                out.write(bytes.substring_utf8(data, pos, gs) catch "")
-                            write_gsub_span(data, gs, ge, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
-                            if ge < line_end:
-                                out.write(bytes.substring_utf8(data, ge, line_end) catch "")
-                            out.write("\n")
+                            out.write_range(data, pos, gs - pos)
+                            write_gsub_span(data, gs, ge, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
+                            out.write_range(data, ge, line_end - ge)
+                            out.write_word(10, 1)
                         else:
-                            out.write(bytes.substring_utf8(data, pos, line_end) catch "")
-                            out.write("\n")
+                            out.write_range(data, pos, line_end - pos)
+                            out.write_word(10, 1)
                     else:
                         for ci in 0..cfg.print_cols.len():
                             if ci > 0:
-                                out.write(cfg.ofs)
+                                _w := out.write(ofs) catch 0
                             col := cfg.print_cols[ci]
                             if col <= num_cols:
                                 cs := starts[col]
                                 ce := ends[col]
                                 if cfg.gsub_spec.active and cfg.gsub_spec.col == col:
-                                    write_gsub_span(data, cs, ce, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_str, out)
+                                    write_gsub_span(data, cs, ce, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
                                 else:
-                                    out.write(bytes.substring_utf8(data, cs, ce) catch "")
-                        out.write("\n")
+                                    out.write_range(data, cs, ce - cs)
+                        out.write_word(10, 1)
         pos = nl + 1
 
-    return AwkResult(matched, sum_val, replaced_len, out.string())
+    return AwkResult(matched, sum_val, replaced_len, out.take_bytes(), overflow)
 
 fn clone_awk_config(cfg: AwkConfig) -> AwkConfig:
     # Mint fresh per-worker Bytes handles so parallel workers never bounce a
@@ -338,75 +353,55 @@ fn clone_awk_config(cfg: AwkConfig) -> AwkConfig:
 # Execute the configured delimited text query over raw input bytes.
 pub fn run_awk_bytes(data: Bytes, cfg: AwkConfig) -> AwkResult:
     n := data.len()
-    if n == 0:
-        if cfg.stats_mode:
-            return AwkResult(0, 0, 0, "0 0 0\n")
-        if cfg.count_only:
-            return AwkResult(0, 0, 0, "0\n")
-        if cfg.sum_col > 0:
-            return AwkResult(0, 0, 0, "0\n")
-        return AwkResult(0, 0, 0, "")
-
-    out := io.string_buffer()
-    mut total_matched := 0
-    mut total_sum := 0
-    mut total_replaced := 0
-
     if cfg.workers <= 1 or n < 65536:
-        r := process_chunk(data, 0, n, cfg)
-        total_matched = r.matched
-        total_sum = r.sum_value
-        total_replaced = r.replaced_len
-        if r.output.len() > 0:
-            out.write(r.output)
-    else:
-        nw := cfg.workers
-        chunk_size := n / nw
-        mut starts: List[Int] := []
-        mut ends: List[Int] := []
-        mut cur := 0
-        for wi in 0..nw:
-            if cur >= n:
-                break
-            starts.push(cur)
-            if wi + 1 == nw:
-                ends.push(n)
-                cur = n
-            else:
-                target := cur + chunk_size
-                if target >= n:
-                    ends.push(n)
-                    cur = n
-                else:
-                    nl := bytes.index_of_byte_from(data, 10, target)
-                    if nl < 0:
-                        ends.push(n)
-                        cur = n
-                    else:
-                        ends.push(nl + 1)
-                        cur = nl + 1
+        return summarized(process_chunk(data, 0, n, cfg), cfg)
 
-        mut handles: List[Task[AwkResult]] := []
-        for ci in 0..starts.len():
-            s := starts[ci]
-            e := ends[ci]
-            wcfg := clone_awk_config(cfg)
-            handles.push(spawn process_chunk(data, s, e, wcfg))
-        for h in handles:
-            r := await h
-            total_matched += r.matched
-            total_sum += r.sum_value
-            total_replaced += r.replaced_len
-            if r.output.len() > 0:
-                out.write(r.output)
+    chunk_size := n / cfg.workers
+    mut handles: List[Task[AwkResult]] := []
+    mut start := 0
+    while start < n:
+        # a chunk ends after a line
+        mut end := n
+        if handles.len() + 1 < cfg.workers and start + chunk_size < n:
+            nl := bytes.index_of_byte_from(data, 10, start + chunk_size)
+            if nl >= 0:
+                end = nl + 1
+        wcfg := clone_awk_config(cfg)
+        handles.push(spawn process_chunk(data, start, end, wcfg))
+        start = end
 
+    out := bytes.buffer()
+    mut matched := 0
+    mut sum_val := 0
+    mut replaced_len := 0
+    mut overflow := false
+    for h in handles:
+        r := await h
+        matched += r.matched
+        replaced_len += r.replaced_len
+        if r.overflow or sum_overflows(sum_val, r.sum_value):
+            overflow = true
+        else:
+            sum_val += r.sum_value
+        _w := out.write(r.output) catch 0
+    return summarized(AwkResult(matched, sum_val, replaced_len, out.take_bytes(), overflow), cfg)
+
+# The result with the summary line in place of the rows, when the options ask
+# for one. A sum that does not fit is not printed.
+fn summarized(r: AwkResult, cfg: AwkConfig) -> AwkResult:
+    mut line := ""
     if cfg.stats_mode:
-        return AwkResult(total_matched, total_sum, total_replaced, "{total_matched} {total_sum} {total_replaced}\n")
-    if cfg.count_only:
-        return AwkResult(total_matched, total_sum, total_replaced, "{total_matched}\n")
-    if cfg.sum_col > 0:
-        return AwkResult(total_matched, total_sum, total_replaced, "{total_sum}\n")
-    return AwkResult(total_matched, total_sum, total_replaced, out.string())
+        line = "{r.matched} {r.sum_value} {r.replaced_len}\n"
+    elif cfg.count_only:
+        line = "{r.matched}\n"
+    elif cfg.sum_col > 0:
+        line = "{r.sum_value}\n"
+    else:
+        return r
+    overflow := r.overflow and (cfg.stats_mode or not cfg.count_only)
+    if overflow:
+        line = ""
+    return AwkResult(r.matched, r.sum_value, r.replaced_len, bytes.from_string_utf8(line), overflow)
 
 fn parse_col_ref(raw: String) -> Int!:
     s := raw.trim()
@@ -690,16 +685,8 @@ fn main() -> Int:
         io.write_stderr("pawk: {e}\n") catch 0
         return 2
 
-    if cfg.files.len() == 0:
-        stdin_data := io.read_stdin_bytes() catch e:
-            io.write_stderr("pawk: {e}\n") catch 0
-            return 2
-        res := run_awk_bytes(stdin_data, cfg)
-        if res.output.len() > 0:
-            io.write_stdout(res.output) catch 0
-        return 0
-
-    for file_path in cfg.files:
+    mut status := 0
+    for file_path in if cfg.files.len() == 0: ["-"] else: cfg.files:
         mut data := bytes.empty()
         if file_path == "-":
             data = io.read_stdin_bytes() catch e:
@@ -711,5 +698,9 @@ fn main() -> Int:
                 return 2
         res := run_awk_bytes(data, cfg)
         if res.output.len() > 0:
-            io.write_stdout(res.output) catch 0
-    return 0
+            io.write_stdout_bytes(res.output) catch 0
+        if res.overflow:
+            name := if file_path == "-": "stdin" else: file_path
+            io.write_stderr("pawk: {name}: the sum of column {cfg.sum_col} does not fit in 64 bits\n") catch 0
+            status = 2
+    return status

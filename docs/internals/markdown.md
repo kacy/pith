@@ -494,11 +494,10 @@ Each request reads and renders its page, so there is no cache to go stale.
 Served this way on the development machine, this file (10 KB) takes about
 0.27 ms a request and `docs/web.md` (55 KB) about 1.4 ms.
 
-`std.toml` does not parse dates yet, so TOML front matter with a bare date
-fails to parse; quote the date or use YAML. It supports TOML v1.0 basic-string
-and quoted-key unescaping, rejects raw CR/LF, `\`+newline escapes in basic
-strings, and line smuggling, and reclaims allocated pool nodes automatically
-when `parse` fails.
+`std.toml` does not parse dates or times, so TOML front matter with a bare
+date fails to parse; quote the date or use YAML. It reads the rest of TOML
+v1.0, refuses a key or a table that is defined twice, and reclaims the pool
+nodes of a parse that fails.
 
 ## A docs site in twenty-five lines
 

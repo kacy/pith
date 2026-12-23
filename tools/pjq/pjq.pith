@@ -2,6 +2,7 @@ import std.bytes as bytes
 import std.fs as fs
 import std.io as io
 import std.json as json
+import std.text as text
 
 MAX_WORKERS := 64
 DEFAULT_WORKERS := 1
@@ -55,19 +56,47 @@ pub struct JqConfig:
     pub workers: Int
     pub fast_eligible: Bool
 
+# `output` is bytes because a record can be passed through as it was read, and
+# the input need not be UTF-8. `error` says why the input could not be read to
+# its end or summed, and is "" when nothing went wrong.
 pub struct JqResult:
     pub matched: Int
     pub sum_value: Int
-    pub output: String
+    pub output: Bytes
+    pub error: String
 
 enum ChunkSegment:
-    Text(String)
+    Text(Bytes)
     Fallback(Int, Int)
 
 struct ChunkResult:
-    pub matched: Int
-    pub sum_value: Int
-    pub segments: List[ChunkSegment]
+    matched: Int
+    sum: Sum
+    segments: List[ChunkSegment]
+
+# a running sum. a sum that does not fit an Int is an error and not a crash, so
+# it is marked here and reported at the end.
+struct Sum:
+    value: Int
+    overflow: Bool
+
+impl Sum:
+    fn add(more: Int):
+        value := self.value
+        if (more > 0 and value > 9223372036854775807 - more) or (more < 0 and value < (0 - 9223372036854775807 - 1) - more):
+            self.overflow = true
+        else:
+            self.value = value + more
+
+# what a query has found so far.
+struct Run:
+    out: ByteBuffer
+    matched: Int
+    sum: Sum
+    error: String
+
+fn new_run() -> Run:
+    return Run(bytes.buffer(), 0, Sum(0, false), "")
 
 fn default_config() -> JqConfig:
     return JqConfig(
@@ -428,7 +457,7 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
     out := bytes.buffer()
     defer out.free()
     mut matched := 0
-    mut sum_val := 0
+    sum := Sum(0, false)
     mut segments: List[ChunkSegment] := []
 
     np := cfg.predicates.len()
@@ -604,8 +633,7 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                 status = eval_flat_object_line(data, pos, nl, cfg, pred_seen, pred_ok, target_span, proj_start, proj_end)
             if status < 0:
                 if out.len() > 0:
-                    segments.push(ChunkSegment.Text(out.string()))
-                    out.clear()
+                    segments.push(ChunkSegment.Text(out.take_bytes()))
                 segments.push(ChunkSegment.Fallback(pos, nl))
             elif status == 1:
                 matched += 1
@@ -614,10 +642,10 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
                         mut _counted := 1
                     OutputKind.Sum =>
                         if target_span[0] == 1 and target_span[4] == 1:
-                            sum_val += target_span[5]
+                            sum.add(target_span[5])
                     OutputKind.Stats =>
                         if target_span[0] == 1 and target_span[4] == 1:
-                            sum_val += target_span[5]
+                            sum.add(target_span[5])
                     OutputKind.Whole =>
                         mut trim_end := nl
                         if trim_end > pos and data[trim_end - 1] == 13:
@@ -651,8 +679,8 @@ fn process_ndjson_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: JqConfig
         pos = nl + 1
 
     if out.len() > 0:
-        segments.push(ChunkSegment.Text(out.string()))
-    return ChunkResult(matched, sum_val, segments)
+        segments.push(ChunkSegment.Text(out.take_bytes()))
+    return ChunkResult(matched, sum, segments)
 
 # Navigate a dotted path like "a.b.c" in a parsed std.json node handle.
 fn dom_navigate(root: Int, dotted: String) -> Int:
@@ -736,45 +764,44 @@ fn dom_eval_predicates(root: Int, preds: List[Predicate]) -> Bool:
                         return false
     return true
 
-fn dom_emit_node(node: Int, raw_output: Bool, out: io.StringBuffer):
+fn dom_emit_node(node: Int, raw_output: Bool, out: ByteBuffer):
     if node < 0:
-        out.write("null\n")
-        return
-    if raw_output and json.type_of(node) == "string":
-        out.write(json.get_string(node))
-        out.write("\n")
-        return
-    out.write(json.encode(node))
-    out.write("\n")
+        _w0 := out.write_string_utf8("null") catch 0
+    elif raw_output and json.type_of(node) == "string":
+        _w1 := out.write_string_utf8(json.get_string(node)) catch 0
+    else:
+        _w2 := json.write_bytes_to(out, node) catch 0
+    _wn := out.write_word(10, 1)
 
-fn dom_eval_text(text: String, cfg: JqConfig, out: io.StringBuffer) -> (Int, Int):
-    trimmed := text.trim()
+# Run the query on the bytes `[start, end)`, read as one JSON value. False when
+# they are not one. A blank range is no value at all, which is fine.
+fn eval_value(data: Bytes, start: Int, end: Int, cfg: JqConfig, run: Run) -> Bool:
+    # json has to be utf-8, but a log can have a stray byte in it, and that is
+    # no reason to lose the record
+    source := bytes.substring_utf8(data, start, end) catch repaired_text(data, start, end)
+    trimmed := source.trim()
     if trimmed.len() == 0:
-        return (0, 0)
+        return true
     scope := json.open_scope()
     defer json.close_scope(scope)
     root := json.parse(trimmed)
     if root < 0:
-        return (0, 0)
+        return false
     if not dom_eval_predicates(root, cfg.predicates):
-        return (0, 0)
-    mut sum_add := 0
+        return true
+    run.matched += 1
     match cfg.output_kind:
         OutputKind.Count =>
             mut _counted := 1
         OutputKind.Sum =>
-            node := dom_navigate(root, cfg.target_field)
-            if node >= 0 and json.type_of(node) == "int":
-                sum_add = json.get_int(node)
+            dom_add_target(root, cfg, run)
         OutputKind.Stats =>
-            node := dom_navigate(root, cfg.target_field)
-            if node >= 0 and json.type_of(node) == "int":
-                sum_add = json.get_int(node)
+            dom_add_target(root, cfg, run)
         OutputKind.Whole =>
-            dom_emit_node(root, cfg.raw_output, out)
+            dom_emit_node(root, cfg.raw_output, run.out)
         OutputKind.Field =>
             node := dom_navigate(root, cfg.target_field)
-            dom_emit_node(node, cfg.raw_output, out)
+            dom_emit_node(node, cfg.raw_output, run.out)
         OutputKind.Project =>
             obj := json.make_object()
             for f in cfg.project_fields:
@@ -783,10 +810,103 @@ fn dom_eval_text(text: String, cfg: JqConfig, out: io.StringBuffer) -> (Int, Int
                     json.object_set(obj, f, v)
                 else:
                     json.object_set(obj, f, json.make_null())
-            dom_emit_node(obj, false, out)
-    return (1, sum_add)
+            dom_emit_node(obj, false, run.out)
+    return true
 
-fn looks_like_single_doc(data: Bytes) -> Bool:
+fn repaired_text(data: Bytes, start: Int, end: Int) -> String:
+    raw := bytes.buffer_with_capacity(end - start)
+    raw.write_range(data, start, end - start)
+    return text.sanitize(raw.string())
+
+fn dom_add_target(root: Int, cfg: JqConfig, run: Run):
+    node := dom_navigate(root, cfg.target_field)
+    if node >= 0 and json.type_of(node) == "int":
+        run.sum.add(json.get_int(node))
+
+# The end of the JSON value that starts at `start`, or -1 when it has none: a
+# bracket or a string that is never closed. This only finds where the value
+# stops, and the parser decides whether it is one.
+fn value_end(data: Bytes, start: Int) -> Int:
+    n := data.len()
+    mut depth := 0
+    mut i := start
+    while i < n:
+        b := data[i]
+        i += 1
+        if b == 34:
+            while i < n and data[i] != 34:
+                # a string stays on its line
+                if data[i] == 10:
+                    return -1
+                i += if data[i] == 92: 2 else: 1
+            if i >= n:
+                return -1
+            i += 1
+        elif b == 123 or b == 91:
+            depth += 1
+        elif b == 125 or b == 93:
+            depth -= 1
+        elif depth == 0:
+            # a number or a word
+            while i < n and not is_ws(data[i]) and data[i] != 34 and data[i] != 123 and data[i] != 91:
+                i += 1
+        if depth <= 0:
+            return i
+    return -1
+
+fn line_end_from(data: Bytes, pos: Int) -> Int:
+    nl := bytes.index_of_byte_from(data, 10, pos)
+    return if nl < 0: data.len() else: nl
+
+# Where to go on after a value that is never closed: the next line that starts
+# with a bracket. The lines before it are the rest of the broken value.
+fn next_record(data: Bytes, pos: Int) -> Int:
+    n := data.len()
+    mut at := line_end_from(data, pos) + 1
+    while at < n:
+        if data[at] == 123 or data[at] == 91:
+            return at
+        at = line_end_from(data, at) + 1
+    return n
+
+# Read the input as JSON values one after another, on any number of lines each,
+# in a single pass. Text that is not JSON is skipped and the first of it is
+# reported.
+fn run_values(data: Bytes, cfg: JqConfig) -> Run:
+    run := new_run()
+    n := data.len()
+    mut pos := 0
+    mut line_end := -1
+    while true:
+        while pos < n and is_ws(data[pos]):
+            pos += 1
+        if pos >= n:
+            return run
+        # most lines are one value, which the parser finds the end of by itself
+        if pos > line_end:
+            line_end = line_end_from(data, pos)
+            if eval_value(data, pos, line_end, cfg, run):
+                pos = line_end
+                continue
+        end := value_end(data, pos)
+        if end >= 0 and eval_value(data, pos, end, cfg, run):
+            pos = end
+            continue
+        if run.error == "":
+            run.error = "line {count_newlines(data, pos) + 1} is not valid JSON"
+        pos = if end >= 0: end else: next_record(data, pos)
+    return run
+
+fn count_newlines(data: Bytes, end: Int) -> Int:
+    mut count := 0
+    mut at := bytes.index_of_byte_from(data, 10, 0)
+    while at >= 0 and at < end:
+        count += 1
+        at = bytes.index_of_byte_from(data, 10, at + 1)
+    return count
+
+# True when the first line leaves a bracket open, so the input is not NDJSON.
+fn starts_multi_line(data: Bytes) -> Bool:
     n := data.len()
     mut s := 0
     while s < n and is_ws(data[s]):
@@ -796,8 +916,6 @@ fn looks_like_single_doc(data: Bytes) -> Bool:
     first_nl := bytes.index_of_byte_from(data, 10, s)
     if first_nl < 0:
         return false
-    # If the first line does not close its own brace/bracket, treat the whole
-    # payload as a single multi-line JSON document.
     mut e := first_nl
     while e > s and is_ws(data[e - 1]):
         e -= 1
@@ -811,12 +929,23 @@ fn looks_like_single_doc(data: Bytes) -> Bool:
         return true
     return false
 
-fn finish_jq_result(matched: Int, sum_val: Int, cfg: JqConfig, out: io.StringBuffer) -> JqResult:
-    return match cfg.output_kind:
-        OutputKind.Count => JqResult(matched, sum_val, "{matched}\n")
-        OutputKind.Sum => JqResult(matched, sum_val, "{sum_val}\n")
-        OutputKind.Stats => JqResult(matched, sum_val, "{matched} {sum_val}\n")
-        _ => JqResult(matched, sum_val, out.string())
+fn finish_run(run: Run, cfg: JqConfig) -> JqResult:
+    sum := run.sum.value
+    mut error := run.error
+    mut output := bytes.empty()
+    match cfg.output_kind:
+        OutputKind.Count =>
+            output = bytes.from_string_utf8("{run.matched}\n")
+        OutputKind.Sum =>
+            output = bytes.from_string_utf8("{sum}\n")
+        OutputKind.Stats =>
+            output = bytes.from_string_utf8("{run.matched} {sum}\n")
+        _ =>
+            output = run.out.take_bytes()
+    if run.sum.overflow:
+        output = bytes.empty()
+        error = "the sum of .{cfg.target_field} does not fit in 64 bits"
+    return JqResult(run.matched, sum, output, error)
 
 fn clone_jq_config(cfg: JqConfig) -> JqConfig:
     # Mint fresh per-worker Bytes handles so parallel workers never bounce a
@@ -866,99 +995,59 @@ fn clone_jq_config(cfg: JqConfig) -> JqConfig:
         cfg.fast_eligible,
     )
 
-fn replay_chunk_result(data: Bytes, cr: ChunkResult, cfg: JqConfig, out: io.StringBuffer) -> (Int, Int):
-    mut matched := cr.matched
-    mut sum_val := cr.sum_value
+# Add a chunk's result to the run, in the order of its lines. False when a line
+# that needed the parser is not one JSON value.
+fn replay_chunk_result(data: Bytes, cr: ChunkResult, cfg: JqConfig, run: Run) -> Bool:
+    run.matched += cr.matched
+    run.sum.add(cr.sum.value)
+    if cr.sum.overflow:
+        run.sum.overflow = true
     for seg in cr.segments:
         match seg:
-            ChunkSegment.Text(chunk_txt) =>
-                if chunk_txt.len() > 0:
-                    out.write(chunk_txt)
+            ChunkSegment.Text(lines) =>
+                _w := run.out.write(lines) catch 0
             ChunkSegment.Fallback(ls, le) =>
-                line := bytes.substring_utf8(data, ls, le) catch ""
-                r := dom_eval_text(line, cfg, out)
-                matched += r.0
-                sum_val += r.1
-    return (matched, sum_val)
+                if not eval_value(data, ls, le, cfg, run):
+                    return false
+    return true
 
 # Execute the configured JSON/NDJSON query over raw input bytes.
 pub fn run_jq_bytes(data: Bytes, cfg: JqConfig) -> JqResult:
-    out := io.string_buffer()
+    if data.len() == 0:
+        return JqResult(0, 0, bytes.empty(), "")
+    # nested paths need the parser for every record
+    if cfg.fast_eligible and not starts_multi_line(data):
+        run := new_run()
+        if run_ndjson(data, cfg, run):
+            return finish_run(run, cfg)
+        # some line is not a value by itself: the values are laid out in
+        # another way, or some of the input is not json
+    return finish_run(run_values(data, cfg), cfg)
+
+# Fast zero-allocation NDJSON path (parallel across newline boundaries when
+# workers > 1). False when the input is not NDJSON after all.
+fn run_ndjson(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
     n := data.len()
-    if n == 0:
-        return JqResult(0, 0, "")
-
-    # Multi-line single JSON document -> parse whole input with std.json.
-    if looks_like_single_doc(data):
-        text := bytes.to_string_utf8(data) catch ""
-        r := dom_eval_text(text, cfg, out)
-        return finish_jq_result(r.0, r.1, cfg, out)
-
-    # If the query needs nested paths or object projection, stream line-by-line via DOM.
-    if not cfg.fast_eligible:
-        mut matched := 0
-        mut sum_val := 0
-        mut pos := 0
-        while pos < n:
-            mut nl := bytes.index_of_byte_from(data, 10, pos)
-            if nl < 0:
-                nl = n
-            if nl > pos:
-                line := bytes.substring_utf8(data, pos, nl) catch ""
-                r := dom_eval_text(line, cfg, out)
-                matched += r.0
-                sum_val += r.1
-            pos = nl + 1
-        return finish_jq_result(matched, sum_val, cfg, out)
-
-    # Fast zero-allocation NDJSON path (parallel across newline boundaries when workers > 1).
-    mut total_matched := 0
-    mut total_sum := 0
     if cfg.workers <= 1 or n < 65536:
-        cr := process_ndjson_chunk(data, 0, n, cfg)
-        replayed := replay_chunk_result(data, cr, cfg, out)
-        total_matched += replayed.0
-        total_sum += replayed.1
-    else:
-        mut nw := cfg.workers
-        chunk_size := n / nw
-        mut starts: List[Int] := []
-        mut ends: List[Int] := []
-        mut cur := 0
-        for wi in 0..nw:
-            if cur >= n:
-                break
-            starts.push(cur)
-            if wi + 1 == nw:
-                ends.push(n)
-                cur = n
-            else:
-                mut target := cur + chunk_size
-                if target >= n:
-                    ends.push(n)
-                    cur = n
-                else:
-                    nl := bytes.index_of_byte_from(data, 10, target)
-                    if nl < 0:
-                        ends.push(n)
-                        cur = n
-                    else:
-                        ends.push(nl + 1)
-                        cur = nl + 1
-
-        mut handles: List[Task[ChunkResult]] := []
-        for ci in 0..starts.len():
-            s := starts[ci]
-            e := ends[ci]
-            wcfg := clone_jq_config(cfg)
-            handles.push(spawn process_ndjson_chunk(data, s, e, wcfg))
-        for h in handles:
-            cr := await h
-            replayed := replay_chunk_result(data, cr, cfg, out)
-            total_matched += replayed.0
-            total_sum += replayed.1
-
-    return finish_jq_result(total_matched, total_sum, cfg, out)
+        return replay_chunk_result(data, process_ndjson_chunk(data, 0, n, cfg), cfg, run)
+    chunk_size := n / cfg.workers
+    mut handles: List[Task[ChunkResult]] := []
+    mut start := 0
+    while start < n:
+        # a chunk ends after a line
+        mut end := n
+        if handles.len() + 1 < cfg.workers and start + chunk_size < n:
+            end = line_end_from(data, start + chunk_size)
+            if end < n:
+                end += 1
+        wcfg := clone_jq_config(cfg)
+        handles.push(spawn process_ndjson_chunk(data, start, end, wcfg))
+        start = end
+    mut all_lines := true
+    for h in handles:
+        cr := await h
+        all_lines = all_lines and replay_chunk_result(data, cr, cfg, run)
+    return all_lines
 
 fn str_matches_at(s: String, at: Int, pat: String) -> Bool:
     if at + pat.len() > s.len():
@@ -1249,16 +1338,8 @@ fn main() -> Int:
         io.write_stderr("pjq: {e}\n") catch 0
         return 2
 
-    if cfg.files.len() == 0:
-        stdin_data := io.read_stdin_bytes() catch e:
-            io.write_stderr("pjq: {e}\n") catch 0
-            return 2
-        res := run_jq_bytes(stdin_data, cfg)
-        if res.output.len() > 0:
-            io.write_stdout(res.output) catch 0
-        return 0
-
-    for file_path in cfg.files:
+    mut status := 0
+    for file_path in if cfg.files.len() == 0: ["-"] else: cfg.files:
         mut data := bytes.empty()
         if file_path == "-":
             data = io.read_stdin_bytes() catch e:
@@ -1270,5 +1351,9 @@ fn main() -> Int:
                 return 2
         res := run_jq_bytes(data, cfg)
         if res.output.len() > 0:
-            io.write_stdout(res.output) catch 0
-    return 0
+            io.write_stdout_bytes(res.output) catch 0
+        if res.error != "":
+            name := if file_path == "-": "stdin" else: file_path
+            io.write_stderr("pjq: {name}: {res.error}\n") catch 0
+            status = 2
+    return status

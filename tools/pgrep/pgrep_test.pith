@@ -229,3 +229,30 @@ test "pgrep regex stays line-scoped, handles non-UTF-8 with -a, and expands -i c
     # -e -h treats -h as a pattern value, not a help flag.
     cfg_dash := pgrep.parse_args(["pgrep", "-e", "-h", two_lines])!
     assert_eq(cfg_dash.pattern, "-h")
+
+test "pgrep prints the lines of a large file in file order":
+    # the order is lost only on the way to stdout, so this runs the program with
+    # the toolchain `make cli-tools-check` tests with
+    toolchain := "./target/release/pith"
+    if not fs.exists(toolchain):
+        return
+    root := fs.make_temp_dir("pith-pgrep-order-")!
+    defer fs.remove_tree(root)
+    program := path.join(root, "pgrep")
+    built := process.command(toolchain).args(["build", "tools/pgrep/pgrep.pith", "-o", program]).output()!
+    assert_eq(built.status, 0)
+    big := path.join(root, "big.txt")
+    mut lines: List[String] := []
+    mut expected: List[String] := []
+    for i in 0..90000:
+        lines.push("{i} " + "filler text ".repeat(5))
+        if i % 100 == 0:
+            lines.push("hit {i}")
+            expected.push("hit {i}\n")
+    fs.write(big, lines.join("\n") + "\n")!
+    assert(fs.size(big)! > pgrep.LARGE_FILE_CHUNK_THRESHOLD)
+    for pattern in ["hit", "hit [0-9]+"]:
+        for run in 0..3:
+            found := process.command(program).args(["-w", "8", pattern, big]).output()!
+            assert_eq(found.status, 0)
+            assert(found.stdout == expected.join(""))

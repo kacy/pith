@@ -1,0 +1,77 @@
+# values that used to be left behind on the way out of a function: the locals of the
+# last pass when a loop's condition fails, a local returned as an interface value,
+# an optional built before a later argument failed, and the subject of a match
+# whose last arm returns it.
+
+struct Res:
+    name: String
+
+impl Drop for Res:
+    fn drop():
+        print("  drop {self.name}")
+
+interface Logger:
+    fn log(text: String)
+
+struct FileLogger:
+    res: Res
+
+impl Logger for FileLogger:
+    fn log(text: String):
+        print("  {self.res.name}: {text}")
+
+struct Rows:
+    mut at: Int
+
+impl Rows:
+    fn next() -> Int?!:
+        self.at += 1
+        if self.at == 3:
+            fail "row 3"
+        return self.at
+
+struct User:
+    res: Res?
+    age: Int
+
+enum Token:
+    Word(Res)
+    Space
+
+fn finish(log: List[String]):
+    log.push("finished")
+
+fn read_rows(rows: Rows, log: List[String]) -> Int!:
+    defer finish(log)
+    while let row = rows.next()!:
+        r := Res("row {row}")
+        log.push(r.name)
+    return 0
+
+fn open_log(name: String) -> Logger:
+    logger := FileLogger(Res(name))
+    return logger
+
+fn parse_user(name: String, age: String) -> User!:
+    return User(Res(name), parse_int(age)!)
+
+fn next_token(name: String) -> Token:
+    return Token.Word(Res(name))
+
+fn skip_space(name: String) -> Token:
+    match next_token(name):
+        Token.Space => return Token.Space
+        other => return other
+
+fn main():
+    log: List[String] := []
+    print("loop: " + read_rows(Rows(0), log).err)
+    print("interface:")
+    for name in ["a.log", "b.log"]:
+        open_log(name).log("hello")
+    print("argument: " + parse_user("ann", "old").err)
+    print("match:")
+    for name in ["one", "two"]:
+        token := skip_space(name)
+        print("  got it")
+    print("end")

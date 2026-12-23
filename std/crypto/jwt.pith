@@ -39,6 +39,9 @@ MAX_HEADER_PARAMS := 16
 MAX_CLAIMS := 64
 MAX_AUDIENCE_ENTRIES := 32
 
+# the last date an Int can hold
+MAX_DATE := 9223372036854775807
+
 # a p-256 signature carries r and s as 32 bytes each (rfc 7518 section 3.4).
 P256_COORDINATE_LEN := 32
 
@@ -176,6 +179,8 @@ fn build_claims_json(c: Claims) -> String!:
         if lifetime <= 0:
             fail "expires_in needs a positive number of seconds, got {lifetime}"
         now := time.now() / 1000
+        if lifetime > MAX_DATE - now:
+            fail "expires_in is too long, got {lifetime} seconds"
         json.object_set(root, "iat", json.make_int(now))
         json.object_set(root, "exp", json.make_int(now + lifetime))
     for key, i in c.text_keys:
@@ -349,6 +354,16 @@ fn resolved_now(options: Options) -> Int:
     # stamped token look a thousand times older than it was.
     return time.now() / 1000
 
+# the date `seconds` after `date`, held at the ends of Int's range. a token can
+# carry any date and a caller can pass any leeway, so a plain sum could
+# overflow, which stops the program.
+fn date_after(date: Int, seconds: Int) -> Int:
+    if seconds > 0 and date > MAX_DATE - seconds:
+        return MAX_DATE
+    if seconds < 0 and date < (0 - MAX_DATE - 1) - seconds:
+        return 0 - MAX_DATE - 1
+    return date + seconds
+
 # read a numeric-date claim. rfc 7519 allows a fraction of a second, which
 # nothing that matters here cares about, so a float is floored.
 fn numeric_claim(root: Int, name: String) -> Int!:
@@ -400,15 +415,15 @@ fn check_claims(claims: String, options: Options) -> String!:
         fail "token has no exp claim"
     if options.check_exp and has_exp:
         exp := numeric_claim(root, "exp")!
-        if now > exp + options.leeway:
+        if now > date_after(exp, options.leeway):
             fail "token expired"
     if options.check_nbf and json.object_has(root, "nbf"):
         nbf := numeric_claim(root, "nbf")!
-        if now + options.leeway < nbf:
+        if date_after(now, options.leeway) < nbf:
             fail "token is not valid yet"
     if options.check_iat and json.object_has(root, "iat"):
         iat := numeric_claim(root, "iat")!
-        if now + options.leeway < iat:
+        if date_after(now, options.leeway) < iat:
             fail "token was issued in the future"
 
     if options.issuer.len() > 0 and json.object_get_string(root, "iss") != options.issuer:
@@ -880,3 +895,20 @@ test "a lifetime that is not positive is refused instead of never expiring":
 test "a custom claim cannot spell a registered name":
     assert(claims().claim("exp", "soon").sign_hs256(secret()).is_err)
     assert(claims().claim_int("iat", 0).sign_hs256(secret()).is_err)
+
+test "a date or a leeway at the end of Int's range does not overflow":
+    now := 1_700_000_000
+    far := sign_hs256("{{\"exp\":9223372036854775807,\"nbf\":-9223372036854775808,\"iat\":-9223372036854775808}}", secret())!
+    assert(verify_hs256(far, secret(), at_time(default_options(), now)).is_ok)
+    assert(verify_hs256(far, secret(), with_leeway(at_time(default_options(), now), -60)).is_ok)
+    old := sign_hs256("{{\"exp\":-9223372036854775808}}", secret())!
+    assert(verify_hs256(old, secret(), with_leeway(at_time(default_options(), now), -60)).is_err)
+    unborn := sign_hs256("{{\"nbf\":9223372036854775807}}", secret())!
+    assert(verify_hs256(unborn, secret(), at_time(default_options(), now)).is_err)
+    # a leeway as long as Int allows accepts any date
+    late := sign_hs256("{{\"exp\":1,\"nbf\":1700009999,\"iat\":1700009999}}", secret())!
+    assert(verify_hs256(late, secret(), with_leeway(at_time(default_options(), now), 9223372036854775807)).is_ok)
+
+test "a lifetime past the last date Int can hold is refused":
+    assert(claims().subject("u").expires_in(9223372036854775807).sign_hs256(secret()).is_err)
+    assert(claims().subject("u").expires_in(9000000000000000000).sign_hs256(secret()).is_ok)

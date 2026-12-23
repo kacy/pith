@@ -1,22 +1,23 @@
 # ir_rc_lifecycle.pith: ownership/borrow classification, RC prologue prepass,
 # task-owner/stack-closure/cascade analysis, operand pinning, and exit cleanup.
 
-from ast import Node, get_node, node_kind, node_value
+from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target
 from types import get_type_info
 from return_paths import statement_always_diverges, statement_always_leaves
 from ir_ast_helpers import ir_is_binding_kind
 from ir_common import ir_collect_bind_parts, ir_push_string
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
+from ir_count_marks import ir_count_mark_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_loop_head_depth
+from ir_state import ir_active_fn_bindings, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_count_marks, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_loop_head_depth
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_variant_pattern_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_qualified_enum_name, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
-from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
+from ir_analysis import IrBodyNameStats, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
 
 # release an in-flight register by the kind it went in with. `result:TID` is a
 # result box this frame owns: it has no destructor, so its payload is dropped
@@ -1026,7 +1027,18 @@ fn ir_prepass_poison_uncounted_pat_binds(pat_idx: Int, names: List[String], pois
 # under-approximation is safe (a missed name is never released, a leak),
 # while emission-time classification only widens, never narrows, so every
 # collected name really does hold owned counts.
+#
+# an operator binds nothing itself, and a chain of them is as deep as it is
+# long. it recurses here, in a small stack frame, not in the large one of
+# ir_collect_rc_binds_at.
 fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String]):
+    if node_kind(idx) != "binary":
+        ir_collect_rc_binds_at(idx, names, poisoned)
+        return
+    for i in 0..node_child_count(idx):
+        ir_collect_rc_bind_names(node_child(idx, i), names, poisoned)
+
+fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String]):
     node := get_node(idx)
     if node.kind == "lambda" or node.kind == "spawn":
         return
@@ -1261,13 +1273,14 @@ pub fn ir_untrack_rc_locals(names: List[String]):
     ir_rc_locals = kept
     ir_rc_local_kinds = kept_kinds
 
-# string bindings that can borrow a list element instead of counting it.
+# bindings that can borrow a list element instead of counting it.
 # `k := keys[i]` normally retains the element and releases the previous k
 # on every pass. that pair is pure overhead when nothing can drop the
 # element while k is in use, so a binding qualifies, and leaves this frame's
 # tracking the way an unmodified string param does, when all of these hold:
 #
-#   - k is a string, bound only here, never assigned, and not mut
+#   - k is a string, bytes, struct or container, bound only here, never
+#     assigned, and not mut
 #   - the value is xs[...] where xs is a list param or an owned list local
 #   - k is used only in the statements after the binding in its own block
 #   - those statements pass ir_borrow_range_is_safe: no user code, no loop
@@ -1290,8 +1303,19 @@ fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, names: Li
     for i in 0..node.children.len():
         child := node.children[i]
         if ir_bind_can_borrow_element(node, i, stats):
-            names.push(ir_collect_bind_parts(get_node(child)).name)
+            parts := ir_collect_bind_parts(get_node(child))
+            names.push(parts.name)
+            if ir_count_marks:
+                ir_emit("mark borrow {ir_count_mark_name(parts.name)} {ir_borrow_source_name(parts.val_idx)}")
         ir_collect_borrowed_element_binds(child, stats, names)
+
+# the name a borrowed binding reads from: `xs` of `xs[i]` and of `xs.items`
+fn ir_borrow_source_name(val_idx: Int) -> String:
+    val := get_node(val_idx)
+    if val.kind == "ident":
+        return val.value
+    base := get_node(val.children[0])
+    return if base.kind == "self": "self" else: base.value
 
 # true when the binding at `block.children[pos]` qualifies under the rules
 # listed at ir_borrowed_element_binds. the closing count is what proves the
@@ -1336,8 +1360,6 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
             return false
         loops_ok = true
     else:
-        if local_kind != "string" and local_kind != "bytes" and local_kind != "struct":
-            return false
         if val.kind != "index" or val.children.len() < 2 or ir_expr_is_fresh_string_index(parts.val_idx):
             return false
         base := get_node(val.children[0])
@@ -1389,14 +1411,16 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
         if target.kind == "field_access":
             return false
-        if target.kind == "index" and target.children.len() > 0 and ir_infer_type(target.children[0]).starts_with("list"):
+        if target.kind == "index" and target.children.len() > 0 and ir_infer_type(target.children[0]).starts_with("list") and not ir_index_stores_plain_word(target):
             return false
         if ir_node_type_may_drop(node.children[0]):
             return false
         if node.children.len() > 1 and ir_node_type_may_drop(node.children[1]):
             return false
     elif kind == "assign":
-        if node.value == src or node.children.len() >= 2:
+        if node.value == src:
+            return false
+        if node.children.len() >= 2 and not ir_index_stores_plain_word(get_node(node.children[0])):
             return false
         if ir_type_name_may_drop(ir_lookup_name_type(node.value)):
             return false
@@ -1426,8 +1450,9 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
     return true
 
 # a builtin method that cannot drop a list element: any method on a set or a
-# string, read-only methods on a list, and map methods (excluding evicting
-# `insert`/`remove` when the map's value type can run a re-entrant `Drop`).
+# string, the methods of a list that only read or append, and map methods
+# (excluding evicting `insert`/`remove` when the map's value type can run a
+# re-entrant `Drop`).
 fn ir_borrow_method_is_safe(idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() == 0 or ir_resolve_module_alias_method_call_name(idx).len() > 0:
@@ -1442,7 +1467,7 @@ fn ir_borrow_method_is_safe(idx: Int) -> Bool:
     if recv_type == "bytes":
         return ["len", "is_empty"].contains(node.value)
     if recv_type.starts_with("list"):
-        return ["len", "contains", "is_empty"].contains(node.value)
+        return ["len", "contains", "is_empty", "push"].contains(node.value)
     return false
 
 # closure bindings that can be built in a stack slot instead of on the heap.

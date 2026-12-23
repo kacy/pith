@@ -1,0 +1,108 @@
+# `row := grid[i]` can use the inner list without a count of its own when
+# nothing after it can drop the row. these cases are the ones that may, and the
+# ones where the row has to stay alive after its place in the grid is gone.
+
+struct Table:
+    pub mut rows: List[List[Int]]
+    pub mut index: Map[String, List[Int]]
+
+fn note(tid: Int, doc: Int, docs: List[List[Int]], counts: List[List[Int]]):
+    d := docs[tid]
+    c := counts[tid]
+    last := d.len() - 1
+    if last >= 0 and d[last] == doc:
+        c[last] = c[last] + 1
+    else:
+        d.push(doc)
+        c.push(1)
+
+fn grow_while_held(grid: List[List[Int]]) -> Int:
+    row := grid[0]
+    grid.push([7, 7])
+    grid.push([8, 8])
+    row.push(5)
+    return row.len()
+
+fn cleared(grid: List[List[Int]]) -> Int:
+    row := grid[0]
+    grid.clear()
+    fresh := [9, 9, 9, 9]
+    return row[0] * 100 + row.len() + fresh.len()
+
+fn replaced(grid: List[List[Int]]) -> Int:
+    row := grid[0]
+    grid[0] = [4, 4, 4]
+    fresh := [9, 9, 9, 9]
+    return row[0] * 100 + row.len() + fresh.len()
+
+fn popped(grid: List[List[Int]]) -> Int:
+    row := grid[grid.len() - 1]
+    grid.pop()
+    fresh := [9, 9, 9, 9]
+    return row[0] * 100 + row.len() + fresh.len()
+
+fn grid_let_go() -> Int:
+    mut grid: List[List[Int]] := [[3, 1], [2]]
+    row := grid[0]
+    grid = [[0]]
+    fresh := [9, 9]
+    return row[0] * 100 + row.len() + fresh.len() + grid.len()
+
+fn handed_back(grid: List[List[Int]], i: Int) -> List[Int]:
+    row := grid[i]
+    row.push(11)
+    return row
+
+fn put_elsewhere(grid: List[List[Int]], other: List[List[Int]]):
+    row := grid[0]
+    other.push(row)
+
+fn drop_rows(t: Table):
+    t.rows = []
+
+fn behind_a_call(t: Table) -> Int:
+    rows := t.rows
+    row := rows[0]
+    drop_rows(t)
+    fresh := [9, 9, 9]
+    return row[0] * 100 + row.len() + fresh.len()
+
+fn maps_in_a_list(maps: List[Map[String, Int]]) -> Int:
+    m := maps[0]
+    m.insert("b", 2)
+    m.insert("a", 10)
+    return m.len() * 100 + m.get_default("a", 0)
+
+fn cell(cube: List[List[List[Int]]], i: Int, j: Int) -> Int:
+    plane := cube[i]
+    line := plane[j]
+    line.push(1)
+    return line.len() * 10 + plane.len()
+
+fn main():
+    docs: List[List[Int]] := [[], []]
+    counts: List[List[Int]] := [[], []]
+    for doc in [1, 1, 2, 2, 2, 3]:
+        note(doc % 2, doc, docs, counts)
+    print("{docs} {counts}")
+
+    print("grow {grow_while_held([[1, 2], [3]])}")
+    print("cleared {cleared([[1, 2], [3]])}")
+    print("replaced {replaced([[1, 2], [3]])}")
+    print("popped {popped([[1, 2], [3, 4, 5]])}")
+    print("let go {grid_let_go()}")
+
+    mut grid: List[List[Int]] := [[1], [2]]
+    back := handed_back(grid, 1)
+    grid.clear()
+    print("handed back {back}")
+
+    from_here: List[List[Int]] := [[6, 7]]
+    to_there: List[List[Int]] := []
+    put_elsewhere(from_here, to_there)
+    from_here.clear()
+    print("elsewhere {to_there}")
+
+    print("behind a call {behind_a_call(Table([[1, 2], [3]], {}))}")
+    print("maps {maps_in_a_list([{"a": 1}])}")
+    print("cube {cell([[[1, 2], [3]], [[4]]], 0, 1)}")

@@ -216,7 +216,7 @@ bootstrap-ir-invariants-only:
 	else \
 		echo "FAIL explicit struct call retkinds"; fail=$$((fail+1)); \
 	fi; \
-	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at / { b=1 } END { if (b) exit 0; exit 1 }'; then \
+	if timeout 15 ./self-host/ir_driver --combined tests/cases/test_byte_compare_scan.pith | awk 'BEGIN { b=0 } /^call [0-9]+ pith_cstring_byte_at_strict / { b=1 } END { if (b) exit 0; exit 1 }'; then \
 		pass=$$((pass+1)); echo "ok   single-char comparison lowers to the byte read"; \
 	else \
 		echo "FAIL single-char comparison lowers to the byte read"; fail=$$((fail+1)); \

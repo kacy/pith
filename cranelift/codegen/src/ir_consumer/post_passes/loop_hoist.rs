@@ -15,6 +15,10 @@
 //! running one before its guard is safe. Some runtime calls are known to
 //! leave every list header alone (see `keep_calls`), and a loop may make
 //! those.
+//!
+//! A string is different: it never changes, so its header reads the same for
+//! as long as it lives, whatever is called in between. In a loop that makes
+//! other calls the pass moves string headers only.
 
 use cranelift::codegen::cursor::{Cursor, FuncCursor};
 use cranelift::codegen::dominator_tree::DominatorTree;
@@ -26,7 +30,7 @@ use cranelift::codegen::ir::{
 #[cfg(test)]
 use cranelift::codegen::ir::UserExternalName;
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
-use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, LIST_MAGIC};
+use pith_runtime::abi::{BYTES_MAGIC_OFFSET, CSTRING_MAGIC_OFFSET, CSTRING_STATIC_MAGIC, LIST_MAGIC};
 use std::collections::{HashMap, HashSet};
 
 /// The flags the codegen puts on a list or bytes header read, and the mark
@@ -131,12 +135,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
         let Some(entry) = single_entry(func, &cfg, &loops, lp) else {
             continue;
         };
-        if blocks
-            .iter()
-            .any(|&b| calls_out(func, b, calls, &safe_releases))
-        {
-            continue;
-        }
+        let movable = Movable::in_blocks(func, &blocks, calls, &safe_releases);
         let Some(at) = func.layout.last_inst(entry) else {
             continue;
         };
@@ -159,6 +158,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
             lp,
             at,
             copies,
+            movable,
         };
 
         // Pass 1: guaranteed entry blocks (before any trap/call/branch). Any
@@ -242,12 +242,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
                 .copied()
                 .filter(|&b| loops.is_in_loop(b, lp))
                 .collect();
-            if blocks
-                .iter()
-                .any(|&b| calls_out(func, b, calls, &safe_releases))
-            {
-                continue;
-            }
+            let movable = Movable::in_blocks(func, &blocks, calls, &safe_releases);
             let Some(entry) = single_entry(func, &cfg, &loops, lp) else {
                 continue;
             };
@@ -262,6 +257,7 @@ pub(crate) fn hoist_list_headers_with_calls(func: &mut Function, calls: &HoistCa
                 &blocks,
                 &trivial_copies,
                 &proven_at_entry,
+                movable,
             ) {
                 did_one = true;
                 break;
@@ -1760,8 +1756,9 @@ fn can_hoist_to_preheader(
     copies: &HashMap<Value, Value>,
     inst: Inst,
     depth: usize,
+    movable: Movable,
 ) -> bool {
-    if depth > 32 {
+    if depth > 32 || !movable.allows(func, copies, inst) {
         return false;
     }
     for raw in func.dfg.inst_values(inst) {
@@ -1781,7 +1778,7 @@ fn can_hoist_to_preheader(
         }
         match def_inst {
             Some(i) if is_pure(func, i) || is_header_read(func, i) => {
-                if !can_hoist_to_preheader(func, loops, lp, copies, i, depth + 1) {
+                if !can_hoist_to_preheader(func, loops, lp, copies, i, depth + 1, movable) {
                     return false;
                 }
             }
@@ -1806,6 +1803,7 @@ fn try_guarded_preheader(
     blocks: &[Block],
     trivial_copies: &HashMap<Value, Value>,
     proven_at_entry: &HashSet<(Value, i32)>,
+    movable: Movable,
 ) -> bool {
     let header = loops.loop_header(lp);
     let Some(entry_term) = func.layout.last_inst(entry) else {
@@ -1896,7 +1894,7 @@ fn try_guarded_preheader(
     'scan: for &b in &guaranteed_body {
         for inst in func.layout.block_insts(b) {
             if is_header_read(func, inst) {
-                if can_hoist_to_preheader(func, loops, lp, &copies, inst, 0) {
+                if can_hoist_to_preheader(func, loops, lp, &copies, inst, 0, movable) {
                     found_candidate = true;
                     break 'scan;
                 }
@@ -2058,6 +2056,7 @@ fn try_guarded_preheader(
         lp,
         at: at_guarded,
         copies,
+        movable,
     };
     'body_blocks: for block in guaranteed_body {
         let insts: Vec<Inst> = hoist.func.layout.block_insts(block).collect();
@@ -2260,6 +2259,47 @@ pub(super) fn is_pure(func: &Function, inst: Inst) -> bool {
         && func.dfg.inst_results(inst).len() == 1
 }
 
+/// Which header reads of a loop read the same on every pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Movable {
+    /// The loop calls nothing that could change a header.
+    Any,
+    /// It might push to a list, so only a string's can be relied on. Every
+    /// read the program makes is of a live string, so the first one and the
+    /// ones after it agree.
+    Strings,
+}
+
+impl Movable {
+    fn in_blocks(
+        func: &Function,
+        blocks: &[Block],
+        calls: &HoistCallSets<'_>,
+        safe_releases: &HashSet<Inst>,
+    ) -> Self {
+        if blocks.iter().any(|&b| calls_out(func, b, calls, safe_releases)) {
+            Movable::Strings
+        } else {
+            Movable::Any
+        }
+    }
+
+    /// Whether `inst`, if it reads a header, reads one of these.
+    fn allows(self, func: &Function, copies: &HashMap<Value, Value>, inst: Inst) -> bool {
+        self == Movable::Any
+            || !is_header_read(func, inst)
+            || matches!(
+                classify_header_load(func, inst, copies),
+                Some(HeaderAccess::Magic { offset: CSTRING_MAGIC_OFFSET, .. })
+            )
+            || matches!(
+                classify_header_load(func, inst, copies),
+                Some(HeaderAccess::Field { magic_off: CSTRING_MAGIC_OFFSET, expected_magic, .. })
+                    if expected_magic == i64::from(CSTRING_STATIC_MAGIC)
+            )
+    }
+}
+
 struct Hoist<'a> {
     func: &'a mut Function,
     loops: &'a LoopAnalysis,
@@ -2268,6 +2308,7 @@ struct Hoist<'a> {
     at: Inst,
     /// The loop's parameters that only ever hold one value, and that value.
     copies: HashMap<Value, Value>,
+    movable: Movable,
 }
 
 impl Hoist<'_> {
@@ -2279,6 +2320,9 @@ impl Hoist<'_> {
         proven: &HashSet<(Value, i32)>,
         allow_unproven_header: bool,
     ) -> bool {
+        if !self.movable.allows(self.func, &self.copies, inst) {
+            return false;
+        }
         let args: Vec<Value> = self
             .func
             .dfg
@@ -3507,6 +3551,62 @@ endfunc
             let func = lower_and_hoist_with_full_sets(&ir);
             assert!(count_in_loop_header_loads(&func) > 0, "{ir}\n{}", func.display());
         }
+    }
+
+    #[test]
+    fn a_string_header_is_read_once_in_a_loop_that_calls_anything() {
+        // a tokenizer's loop: it reads a byte of `text` on every pass and calls
+        // a function that may push to any list
+        let string_ir = "\
+func scan 2 int
+param text word
+param n word
+iconst 1 0
+store i 1
+store acc 1
+label L0
+load 2 i
+load 3 n
+lt 4 2 3
+brif 4 L1 L2
+label L1
+load 5 text
+load 6 i
+call 7 pith_cstring_byte_at_strict int 2 5 6
+call 8 other void 0
+load 9 acc
+add 10 9 7
+store acc 10
+load 11 i
+iconst 12 1
+add 13 11 12
+store i 13
+jmp L0
+label L2
+load 14 acc
+ret 14
+endfunc
+func other 0 void
+iconst 1 0
+ret 1
+endfunc
+";
+        let func = lower_and_hoist_with_full_sets(string_ir);
+        assert_eq!(count_in_loop_header_loads(&func), 0, "{}", func.display());
+
+        // a list can change under the call, so its header is read every time,
+        // and a string read after it stays where it is too
+        let list_ir = string_ir.replace("pith_cstring_byte_at_strict", "pith_list_get_value_strict");
+        let func = lower_and_hoist_with_full_sets(&list_ir);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
+
+        // a string that is another one on each pass has a header of its own
+        let rebound = string_ir.replace(
+            "call 8 other void 0\n",
+            "call 8 other void 0\nload 20 text\ncall 21 pith_concat_cstr string 2 20 20\nstore text 21\n",
+        );
+        let func = lower_and_hoist_with_full_sets(&rebound);
+        assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());
     }
 
     #[test]

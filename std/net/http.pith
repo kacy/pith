@@ -462,7 +462,8 @@ fn multipart_header_bounds(data: Bytes, start: Int) -> List[Int]:
     return []
 
 fn parse_header_text_map(text: String) -> Map[String, String]:
-    mut result: Map[String, String] := {}
+    result: Map[String, String] := {}
+    stored: Map[String, String] := {}
     mut cur := scanner.new(text)
     while not scanner.done(cur):
         scanned := scanner.take_line(cur)
@@ -475,7 +476,7 @@ fn parse_header_text_map(text: String) -> Map[String, String]:
                 continue
             name := kv.0.trim()
             value := kv.1.trim()
-            result = header_with(result, name, value)
+            put_header(result, stored, name, value)
     return result
 
 # the next boundary delimiter from `start`, with the line ending before it,
@@ -649,6 +650,19 @@ fn header_with(headers: Map[String, String], name: String, value: String) -> Map
     copied := header_without(headers, name)
     copied.insert(name, value)
     return copied
+
+# put a parsed field in `headers`, replacing one whose name differs only in case.
+# `stored` holds each name's spelling in `headers` under the name in lower case,
+# so a field costs one lookup however many came before it. comparing it with
+# each of them let one upload with 30,000 header lines hold a core for half a
+# minute.
+fn put_header(headers: Map[String, String], stored: Map[String, String], name: String, value: String):
+    key := name.to_lower()
+    if let spelling = stored.get(key):
+        if spelling != name:
+            headers.remove(spelling)
+    stored.insert(key, name)
+    headers.insert(name, value)
 
 fn append_query_param_to_path(path: String, name: String, value: String) -> String:
     encoded_name := url_mod.encode(name)
@@ -2623,7 +2637,7 @@ struct ParsedResponseHeaders:
 
 fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
     mut headers: Map[String, String] := {}
-    mut names: List[String] := []
+    stored: Map[String, String] := {}
     mut set_cookies: List[String] := []
     mut raw_headers: List[HeaderField] := []
     mut content_type := ""
@@ -2651,18 +2665,7 @@ fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
                     else:
                         if name_len == 10 and header_name_matches(raw_head, name_s, name_e, "Set-Cookie"):
                             set_cookies.push(val)
-                        if headers.contains_key(name):
-                            headers.insert(name, val)
-                        else:
-                            mut i := 0
-                            while i < names.len() and not header_key_matches(names[i], name):
-                                i += 1
-                            if i < names.len():
-                                headers.remove(names[i])
-                                names[i] = name
-                            else:
-                                names.push(name)
-                            headers.insert(name, val)
+                        put_header(headers, stored, name, val)
         line_start = nl + 1
     return ParsedResponseHeaders(content_type, headers, set_cookies, raw_headers)
 
@@ -3404,6 +3407,10 @@ struct ResponseProducer:
     mut resp: HttpResponse
 
 threadlocal mut pending_producer: ResponseProducer? := none
+
+# whether this task is running a handler for a server, which is what sends a body
+# the handler asked to stream.
+threadlocal mut serving_request: Bool := false
 
 # answer with `head` and a body `producer` writes piece by piece.
 pub fn stream_response(head: HttpResponse, producer: fn(io.BytesWriter) -> Int!) -> HttpResponse:
@@ -4669,6 +4676,12 @@ pub fn detect_content_type(data: Bytes) -> String:
 # how much of a file is read at a time when its content is served.
 FILE_READ_CHUNK := 65536
 
+# file content longer than this is sent as it is read, a chunk at a time. a
+# response that held the whole file cost its size in memory for as long as the
+# client took to read it, so a few slow downloads of a big file were enough to
+# run a server out.
+FILE_STREAM_MIN := 262144
+
 # a Range header asking for more parts than this is ignored and the whole
 # content is sent, so a request cannot make the server assemble thousands of
 # tiny parts. a request whose parts add up to more than the content is
@@ -4688,29 +4701,44 @@ fn source_range(src: ContentSource, start: Int, length: Int) -> Bytes!:
         return src.data.slice(start, start + length)
     return read_file_range(src.file_path, start, length)
 
-# read `length` bytes from `start` of a file. there is no seek, so the bytes
-# before `start` are read and dropped.
+# read `length` bytes from `start` of a file.
 fn read_file_range(file_path: String, start: Int, length: Int) -> Bytes!:
-    file := fs.open(file_path)!
-    defer file.close()
-    reader := file.buffered_bytes_reader_chunked(FILE_READ_CHUNK)
-    defer reader.free()
-    mut skipped := 0
-    while skipped < start:
-        chunk := reader.read_bytes(min(FILE_READ_CHUNK, start - skipped))!
-        if chunk.is_empty():
-            fail "file ended before the requested range: " + file_path
-        skipped = skipped + chunk.len()
     out := bytes.buffer_with_capacity(length)
     errdefer out.free()
-    mut got := 0
-    while got < length:
-        chunk := reader.read_bytes(min(FILE_READ_CHUNK, length - got))!
+    # one call reads at most 256 MB
+    while out.len() < length:
+        chunk := fs.read_bytes_range(file_path, start + out.len(), length - out.len())!
         if chunk.is_empty():
             fail "file ended before the requested range: " + file_path
         out.write(chunk)!
-        got = got + chunk.len()
     return out.take_bytes()
+
+# write `length` bytes from `start` of an open file to `out`. there is no seek,
+# so the bytes before `start` are read and dropped. the file stays the one that
+# was opened, so replacing it during a download does not mix the two.
+fn copy_file_range(file: FileStream, start: Int, length: Int, out: io.BytesWriter) -> Int!:
+    defer file.close()
+    reader := file.buffered_bytes_reader_chunked(FILE_READ_CHUNK)
+    defer reader.free()
+    mut at := 0
+    while at < start + length:
+        ahead := if at < start: start - at else: start + length - at
+        chunk := reader.read_bytes(min(FILE_READ_CHUNK, ahead))!
+        if chunk.is_empty():
+            fail "http: file ended before the requested range"
+        if at >= start:
+            out.write_bytes(chunk)!
+        at += chunk.len()
+    return length
+
+# `resp` carrying `length` bytes from `start` of `src`: as its body, or for a
+# long stretch of a file as a body the server streams. only a server runs a
+# streamed body, so a handler called any other way gets the bytes.
+fn with_source_range(resp: HttpResponse, src: ContentSource, start: Int, length: Int) -> HttpResponse!:
+    if src.file_path == "" or length <= FILE_STREAM_MIN or not serving_request:
+        return resp.with_body_bytes(source_range(src, start, length)!)
+    file := fs.open(src.file_path)!
+    return stream_response(resp.header("Content-Length", length.to_string()), fn(out: io.BytesWriter) => copy_file_range(file, start, length, out))
 
 # the value of `text` when it is one or more ascii digits and fits an Int
 # with room to spare, else -1.
@@ -4943,6 +4971,12 @@ fn read_file_ranges_single_pass(file_path: String, plan: RangePlan) -> List[Byte
         results.push(bufs[i].take_bytes())
     return results
 
+fn ranges_total(plan: RangePlan) -> Int:
+    mut total := 0
+    for length in plan.lengths:
+        total += length
+    return total
+
 # a multipart/byteranges body (rfc 9110 14.6) holding each planned range.
 fn byteranges_body(src: ContentSource, plan: RangePlan, content_type: String, boundary: String) -> Bytes!:
     mut range_slices: List[Bytes] := []
@@ -5006,19 +5040,24 @@ fn answer_content(req: HttpRequestBytes, name: String, modified: Int, src: Conte
         if_range := req.header_or("If-Range", "")
         if if_range == "" or if_range_holds(if_range, etag, modified):
             plan = plan_ranges(range_value, src.size)
+            # several parts are put together in memory, so a file's have to be
+            # small. ignoring a Range is always allowed (rfc 9110 14.2).
+            if plan.starts.len() > 1 and src.file_path != "" and ranges_total(plan) > FILE_STREAM_MIN:
+                plan = ignore_ranges()
     if plan.status == 416:
         return text(416, reason_phrase(416)).header("Content-Range", "bytes */" + src.size.to_string())
     if plan.status == 206 and plan.starts.len() == 1:
         start := plan.starts[0]
         length := plan.lengths[0]
-        return with_status(base, 206).header("Content-Type", content_type).header("Content-Range", content_range(start, length, src.size)).with_body_bytes(source_range(src, start, length)!)
+        partial := with_status(base, 206).header("Content-Type", content_type).header("Content-Range", content_range(start, length, src.size))
+        return with_source_range(partial, src, start, length)
     if plan.status == 206:
         boundary := multipart_random_boundary()!
         return with_status(base, 206).header("Content-Type", "multipart/byteranges; boundary=" + boundary).with_body_bytes(byteranges_body(src, plan, content_type, boundary)!)
     full := base.header("Content-Type", content_type)
     if method == "HEAD":
         return full.header("Content-Length", src.size.to_string())
-    return full.with_body_bytes(source_range(src, 0, src.size)!)
+    return with_source_range(full, src, 0, src.size)
 
 # answer `req` with `content`, as net/http's ServeContent does: the content
 # type from `name`'s extension, or sniffed from the content when it has none
@@ -7659,7 +7698,10 @@ pub fn report_handler_failure(req: HttpRequestBytes, failure: String):
 # failed(req, message) instead of stopping the process.
 pub fn call_isolated(handler: fn(HttpRequestBytes) -> HttpResponse, req: HttpRequestBytes, failed: fn(HttpRequestBytes, String) -> HttpResponse) -> HttpResponse:
     out := HandlerResult(none)
+    nested := serving_request
+    serving_request = true
     failure := isolate_call(fn() -> Int => store_handler_response(out, handler, req))
+    serving_request = nested
     if failure == "":
         if let resp = out.response:
             return resp

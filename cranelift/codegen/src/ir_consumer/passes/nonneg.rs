@@ -313,6 +313,7 @@ impl IntRange {
             "UInt" | "UInt64" => Some(Self::NONNEG),
             // `pith_cstring_byte_at` returns -1 on out-of-bounds, 0..=255 in bounds.
             "byte_at" | "pith_cstring_byte_at" => Some(Self { lo: -1, hi: 255 }),
+            "pith_cstring_byte_at_strict" => Some(Self { lo: 0, hi: 255 }),
             _ => None,
         }
     }

@@ -75,7 +75,7 @@ fn nested_hex4(raw: &[u8], at: usize) -> Option<u32> {
 
 /// std.json's json_unescape_text: rfc 8259 escapes, a surrogate pair
 /// combined into one code point, anything else invalid.
-fn nested_unescape(raw: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn nested_unescape(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {

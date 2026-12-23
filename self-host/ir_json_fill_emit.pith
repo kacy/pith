@@ -14,6 +14,11 @@
 # `fill_missing_error`, `fill_malformed_error`), since they are off the
 # path a well-formed document takes.
 #
+# a string with a backslash in it is the runtime's too: `v.esc` says whether
+# the scan passed one, and then the text (`pith_json_unescape_span`) or the
+# field a key names (`pith_json_escaped_key_index`) comes from there. nearly no
+# key and few values have one, so neither call is on the usual path.
+#
 # keys are matched against the field names, which are known here, so
 # there is no spec to walk. the decoder keeps a guess, the field after
 # the one it matched last, since an encoder writes keys in declaration
@@ -33,8 +38,9 @@
 #
 # the grammar and the outcomes are those of the runtime fill this
 # replaced (pith_json_fill_struct, #1104), except that an Int out of
-# range fails where the runtime fill saturated: keys and string values are
-# taken raw (no escape decoding, no utf-8 check), an Int field takes an
+# range fails where the runtime fill saturated, and that escapes are decoded
+# in keys and string values, which it took raw. there is no utf-8 check, an
+# escape json does not have fails the decode, an Int field takes an
 # optional `-` and digits and fails outside Int's range, a Float field
 # any number span (`3` widens to 3.0), a Bool field `true` or `false` by
 # prefix, a repeated key's last value wins (a string slot releases the
@@ -63,6 +69,7 @@ struct JsonFillVars:
     pos: String
     obj: String
     scan: String
+    esc: String
     aux: String
     neg: String
     slot: String
@@ -232,8 +239,9 @@ fn ir_jf_has_zero_byte(x: Int) -> Int:
     return ir_jf_op("band", low, high)
 
 # scan the string whose opening quote is at pos: leaves the index of its
-# closing quote in `v.scan`, or branches to `fail_l` when it runs off the
-# end. a backslash takes the byte after it along. eight bytes at a time
+# closing quote in `v.scan` and whether it passed a backslash in `v.esc`, or
+# branches to `fail_l` when it runs off the end. a backslash takes the byte
+# after it along. eight bytes at a time
 # while none of them is a quote or a backslash, then a byte at a time to
 # the one that is: a byte loop alone ran a 256-byte value 17% slower than
 # the runtime fill did.
@@ -248,6 +256,7 @@ fn ir_jf_scan_string(v: JsonFillVars, fail_l: String):
     one_l := ir_label()
     done_l := ir_label()
     ir_emit("store " + v.scan + " " + ir_jf_op_const("add", ir_jf_load(v.pos), 1).to_string())
+    ir_jf_store_const(v.esc, 0)
     ir_jf_jmp(word_l)
     ir_emit_label(word_l)
     room := ir_jf_op_const("add", ir_jf_load(v.scan), 8)
@@ -267,6 +276,7 @@ fn ir_jf_scan_string(v: JsonFillVars, fail_l: String):
     ir_emit_label(other_l)
     ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_byte_at(v, ir_jf_load(v.scan)), 92), esc_l, one_l)
     ir_emit_label(esc_l)
+    ir_jf_store_const(v.esc, 1)
     ir_emit("store " + v.scan + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 2).to_string())
     ir_jf_jmp(word_l)
     ir_emit_label(one_l)
@@ -342,10 +352,11 @@ fn ir_jf_emit_int(v: JsonFillVars, fail_l: String, done_l: String):
     ir_jf_store_slot(v, ir_jf_load(v.aux))
     ir_jf_jmp(done_l)
 
-# a String value: the raw bytes between the quotes, as a fresh string the
+# a String value: the text between the quotes, as a fresh string the
 # struct owns. the struct is allocated zeroed, so a slot holds a string
 # only when a repeated key filled it before, and that string is released
-# (a zero slot releases nothing).
+# (a zero slot releases nothing). a bad escape leaves the slot empty before
+# the decode fails, since the struct's release reads it.
 fn ir_jf_emit_string(v: JsonFillVars, fail_l: String, done_l: String):
     open_l := ir_label()
     ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_byte_at(v, ir_jf_load(v.pos)), 34), open_l, fail_l)
@@ -358,9 +369,21 @@ fn ir_jf_emit_string(v: JsonFillVars, fail_l: String, done_l: String):
     first := ir_jf_op_const("add", ir_jf_load(v.pos), 1)
     start := ir_jf_op("add", ir_jf_load(v.ptr), first)
     count := ir_jf_op("sub", ir_jf_load(v.scan), first)
+    plain_l := ir_label()
+    escaped_l := ir_label()
+    stored_l := ir_label()
+    ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_load(v.esc), 0), plain_l, escaped_l)
+    ir_emit_label(plain_l)
     s := ir_reg()
     ir_emit_call_text(s, "pith_cstring_from_raw", "string", 2, " {start} {count}")
     ir_jf_store_slot(v, s)
+    ir_jf_jmp(stored_l)
+    ir_emit_cold_label(escaped_l)
+    text := ir_reg()
+    ir_emit_call_text(text, "pith_json_unescape_span", "int", 2, " {start} {count}")
+    ir_jf_store_slot(v, text)
+    ir_jf_brif(v, ir_jf_op_const("eq", text, 0), fail_l, stored_l)
+    ir_emit_label(stored_l)
     ir_emit("store " + v.pos + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 1).to_string())
     ir_jf_jmp(done_l)
 
@@ -464,6 +487,28 @@ fn ir_jf_emit_guess_dispatch(v: JsonFillVars, lo: Int, hi: Int, try_ls: List[Str
     ir_emit_label(high_l)
     ir_jf_emit_guess_dispatch(v, mid + 1, hi, try_ls)
 
+# a key with escapes in it: the runtime decodes it and says which field it
+# names, and the dispatch the guess uses goes there.
+fn ir_jf_emit_escaped_key(v: JsonFillVars, ks_var: String, fields: List[JsonFillField], entry_l: String, hit_ls: List[String], unknown_l: String, bad_l: String):
+    named_l := ir_label()
+    other_l := ir_label()
+    names := fields.map(fn(f: JsonFillField) -> String => f.name).join("\"")
+    ir_emit_cold_label(entry_l)
+    names_r := ir_reg()
+    ir_emit("strref {names_r} {ir_str(names)}")
+    start := ir_jf_op("add", ir_jf_load(v.ptr), ir_jf_load(ks_var))
+    count := ir_jf_op("sub", ir_jf_load(v.scan), ir_jf_load(ks_var))
+    index := ir_reg()
+    ir_emit_call_text(index, "pith_json_escaped_key_index", "int", 3, " {names_r} {start} {count}")
+    ir_emit("store {v.next} {index}")
+    ir_jf_brif(v, ir_jf_op_const("gte", index, 0), named_l, other_l)
+    ir_emit_cold_label(named_l)
+    ir_jf_emit_guess_dispatch(v, 0, fields.len() - 1, hit_ls)
+    ir_emit_cold_label(other_l)
+    # the guess stays aimed at a field, or past them all, for the next key
+    ir_jf_store_const(v.next, fields.len())
+    ir_jf_brif(v, ir_jf_op_const("eq", index, -1), unknown_l, bad_l)
+
 # the index of a field kind's shared value parser.
 fn ir_jf_kind_index(kind: String) -> Int:
     if kind == "i":
@@ -482,7 +527,7 @@ fn ir_jf_kind_index(kind: String) -> Int:
 ## returns the register holding the decode's result box: the ok box
 ## around the struct, or an error box after the struct was released.
 pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFillField], skip_fn: String, error_fn: String, malformed_fn: String) -> Int:
-    mut v := JsonFillVars(ir_jf_var("jf_in"), ir_jf_var("jf_ptr"), ir_jf_var("jf_len"), ir_jf_var("jf_pos"), ir_jf_var("jf_obj"), ir_jf_var("jf_scan"), ir_jf_var("jf_aux"), ir_jf_var("jf_neg"), ir_jf_var("jf_slot"), ir_jf_var("jf_next"), "", [])
+    mut v := JsonFillVars(ir_jf_var("jf_in"), ir_jf_var("jf_ptr"), ir_jf_var("jf_len"), ir_jf_var("jf_pos"), ir_jf_var("jf_obj"), ir_jf_var("jf_scan"), ir_jf_var("jf_esc"), ir_jf_var("jf_aux"), ir_jf_var("jf_neg"), ir_jf_var("jf_slot"), ir_jf_var("jf_next"), "", [])
     ks_var := ir_jf_var("jf_key")
     result_var := ir_new_temp_name("json_decode")
     ir_var_types.insert(result_var, "tuple")
@@ -525,7 +570,7 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     ir_emit("store {v.len} {len_r}")
     for name in have:
         ir_jf_store_const(name, 0)
-    for name in [v.pos, v.scan, v.aux, v.neg, v.slot, v.next, ks_var]:
+    for name in [v.pos, v.scan, v.esc, v.aux, v.neg, v.slot, v.next, ks_var]:
         ir_jf_store_const(name, 0)
     ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_load(v.ptr), 0), bad_l, start_l)
 
@@ -558,6 +603,11 @@ pub fn ir_emit_json_fill_flat(input_r: Int, struct_r: Int, fields: List[JsonFill
     ir_jf_scan_string(v, bad_l)
     ir_emit("store " + ks_var + " " + ir_jf_op_const("add", ir_jf_load(v.pos), 1).to_string())
     ir_emit("store " + v.pos + " " + ir_jf_op_const("add", ir_jf_load(v.scan), 1).to_string())
+    plain_key_l := ir_label()
+    escaped_key_l := ir_label()
+    ir_jf_brif(v, ir_jf_op_const("eq", ir_jf_load(v.esc), 0), plain_key_l, escaped_key_l)
+    ir_jf_emit_escaped_key(v, ks_var, fields, escaped_key_l, hit_ls, unknown_l, bad_l)
+    ir_emit_label(plain_key_l)
     for f, k in fields:
         bytes_l := ir_label()
         miss_l := ir_label()

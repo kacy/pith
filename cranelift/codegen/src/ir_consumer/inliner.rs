@@ -52,6 +52,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "byte_buffer_copy_within",
     "pith_byte_buffer_write_int",
     "byte_at",
+    "pith_cstring_byte_at_strict",
     "string_len",
     "pith_cstring_eq",
     "pith_cstring_compare",

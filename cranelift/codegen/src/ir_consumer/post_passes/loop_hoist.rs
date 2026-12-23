@@ -2458,10 +2458,10 @@ call 3 pith_cstring_len int 1 2
 store slen 3
 load 14 s
 load 15 off
-call 16 pith_cstring_byte_at int 2 14 15
+call 16 pith_cstring_byte_at_strict int 2 14 15
 load 19 s
 load 20 off
-call 23 pith_cstring_byte_at int 2 19 20
+call 23 pith_cstring_byte_at_strict int 2 19 20
 add 24 16 23
 ret 24
 endfunc

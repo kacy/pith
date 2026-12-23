@@ -21,6 +21,7 @@
 
 import std.bytes as bytes
 from std.bytes import ByteBuffer
+from std.text import sanitize
 
 CSV_FILE_CHUNK_SIZE := 4096
 CSV_QUOTE := 34
@@ -58,22 +59,9 @@ fn csv_text(data: Bytes, start: Int, end: Int) -> String:
     return bytes.substring_utf8(data, start, end) catch csv_repaired_text(data, start, end)
 
 fn csv_repaired_text(data: Bytes, start: Int, end: Int) -> String:
-    mut parts: List[String] := []
-    mut i := start
-    while i < end:
-        # a character is one to four bytes
-        mut size := 1
-        mut char := bytes.substring_utf8(data, i, i + 1)
-        while char.is_err and size < 4 and i + size < end:
-            size += 1
-            char = bytes.substring_utf8(data, i, i + size)
-        if char.is_ok:
-            parts.push(char.ok)
-            i += size
-        else:
-            parts.push("�")
-            i += 1
-    return parts.join("")
+    raw := bytes.buffer_with_capacity(end - start)
+    raw.write_range(data, start, end - start)
+    return sanitize(raw.string())
 
 # where the text of the quoted field in [start, end) stops, when the text is one
 # run of bytes: at a quote that ends the field, or at `end` when the quote is

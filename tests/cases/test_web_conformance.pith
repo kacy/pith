@@ -102,7 +102,8 @@ fn is_imf_fixdate(value: String) -> Bool:
 
 # the wire text with CRLF shown as `|`, a Date value replaced by its shape,
 # the validators of a file on disk by placeholders, and a multipart boundary
-# by BOUNDARY.
+# by BOUNDARY. the fields of a head come out sorted, since a map holds them and
+# their order on the wire means nothing.
 fn render(wire: String) -> String:
     mut text := wire
     marker := "boundary="
@@ -121,7 +122,25 @@ fn render(wire: String) -> String:
             lines.push("Last-Modified: <file-mtime>")
         else:
             lines.push(line)
-    return lines.join("|")
+    return sort_fields(lines).join("|")
+
+fn is_field_line(line: String) -> Bool:
+    colon := line.index_of(": ")
+    return colon > 0 and not line.substring(0, colon).contains(" ")
+
+# each run of field lines in order, with every other line where it was.
+fn sort_fields(lines: List[String]) -> List[String]:
+    mut out: List[String] := []
+    mut fields: List[String] := []
+    for line in lines:
+        if is_field_line(line):
+            fields.push(line)
+            continue
+        out.extend(fields.sort())
+        fields = []
+        out.push(line)
+    out.extend(fields.sort())
+    return out
 
 fn run_once(app: web.App, raw: Bytes, chunk: Int) -> String:
     reader := io.bytes_reader(raw.concat(bytes.from_string_utf8(AFTER))).buffered_chunked(chunk)

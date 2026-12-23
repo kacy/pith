@@ -775,9 +775,13 @@ impl StreamEvent:
 # the per-stream inbox capacity. large enough that the reader rarely blocks
 # handing an event to a stream whose consumer is momentarily behind.
 STREAM_INBOX_CAP := 256
-# the shared outbound frame buffer. the writer drains it continuously, so a
-# generous buffer keeps request() and the reader from stalling as they enqueue.
-OUTBOUND_CAP := 256
+# how many frames may wait for the writer. requests and their bodies fill no
+# more than half of the queue, and a sender waits when they have. the other half
+# is for the control frames the reader queues, which it may not wait for: an
+# upload to a server that reads slowly must not take those places, or the
+# reader's next frame would look like a flood.
+OUTBOUND_CAP := 512
+OUTBOUND_REQUEST_CAP := 256
 # a per-stream flow-control credit poke: capacity one, since a blocked body
 # sender only needs to learn "a send window grew, re-check it". coalesced pokes
 # never lose a wakeup — if one is already buffered, the sender will still wake.
@@ -888,6 +892,9 @@ pub struct Client:
     # lock, while the reader can change it at any time.
     peer_max_frame_size: AtomicInt
     outbound: Channel[Bytes]
+    # holds one value for each HEADERS or DATA item in `outbound`, so its
+    # capacity limits them (see OUTBOUND_CAP).
+    request_room: Channel[Int]
     closed: AtomicInt
     writer: Task[Int]
     # closed by the writer task on exit so close() can wait briefly for a
@@ -1024,14 +1031,15 @@ fn client_from_connection(conn: Connection) -> Client:
     windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
     outbound := Channel[Bytes](OUTBOUND_CAP)
+    request_room := Channel[Int](OUTBOUND_REQUEST_CAP)
     closed := AtomicInt(0)
     writer_done := Channel[Int](1)
     reader_done := Channel[Int](1)
     # spawn the writer before the client exists so its handle can be stored. it
     # parks on `outbound` through the inline phase (inline calls write directly)
     # and is ready to drain it the moment the client promotes.
-    writer := spawn writer_loop(outbound, conn, closed, writer_done)
-    client := Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, updates_left: UPDATE_ALLOWANCE, send_windows: windows, credit: credit, max_concurrent: 0, control: new_control_meter(), peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: outbound, closed: closed, writer: writer, writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_INLINE, inline_busy: false, threaded: AtomicInt(0), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: Channel[Int](1), encode_mu: Mutex())
+    writer := spawn writer_loop(outbound, request_room, conn, closed, writer_done)
+    client := Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, updates_left: UPDATE_ALLOWANCE, send_windows: windows, credit: credit, max_concurrent: 0, control: new_control_meter(), peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: outbound, request_room: request_room, closed: closed, writer: writer, writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_INLINE, inline_busy: false, threaded: AtomicInt(0), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: Channel[Int](1), encode_mu: Mutex())
     # spawn the reader too, but it parks on `promote_gate` and reads nothing until
     # promotion releases it. spawning both tasks here — never from the request
     # path — keeps task startup off the hot path and has proven the reliable place
@@ -1492,16 +1500,26 @@ fn fail_all(client: Client):
     # unblock any request queued for a concurrency slot.
     client.slot_free.close()
 
+# give back the place a request's item held in the outbound queue. every item
+# starts with a frame header, and only a request's items start with HEADERS or
+# DATA.
+fn free_request_room(wire: Bytes, request_room: Channel[Int]):
+    if wire.len() > 3 and wire[3] <= frames.FRAME_HEADERS:
+        request_room.try_recv()
+
 # given the frame just pulled from the outbound channel, drain any frames already
 # queued behind it (with try_recv) and return them concatenated in FIFO order, so
 # a burst can go out in one write. returns `first` untouched when nothing else is
 # queued: the common single-frame case, with no extra allocation.
-fn drain_coalesced(first: Bytes, outbound: Channel[Bytes]) -> Bytes:
+fn drain_coalesced(first: Bytes, outbound: Channel[Bytes], request_room: Channel[Int]) -> Bytes:
+    free_request_room(first, request_room)
     if let second = outbound.try_recv():
+        free_request_room(second, request_room)
         buf := bytes.buffer_with_capacity(first.len() + 256)
         buf.write(first) catch 0
         buf.write(second) catch 0
         while let more = outbound.try_recv():
+            free_request_room(more, request_room)
             buf.write(more) catch 0
         return buf.take_bytes()
     return first
@@ -1518,14 +1536,14 @@ fn drain_coalesced(first: Bytes, outbound: Channel[Bytes]) -> Bytes:
 # hpack/DATA ordering — are unchanged. under concurrency many streams queue frames
 # between writer wakeups, collapsing a burst of one-record-per-frame writes into
 # one record and syscall.
-fn writer_loop(outbound: Channel[Bytes], conn: Connection, closed: AtomicInt, writer_done: Channel[Int]) -> Int:
+fn writer_loop(outbound: Channel[Bytes], request_room: Channel[Int], conn: Connection, closed: AtomicInt, writer_done: Channel[Int]) -> Int:
     defer writer_done.close()
     defer writer_done.try_send(1)
     while true:
         opt := outbound.recv()
         if opt == none:
             return 0
-        wire := drain_coalesced(opt.unwrap_or(bytes.empty()), outbound)
+        wire := drain_coalesced(opt.unwrap_or(bytes.empty()), outbound, request_room)
         sent := conn.send(wire)
         if sent.is_err:
             closed.store(1)
@@ -1759,11 +1777,20 @@ fn grant_send_credit(client: Client, stream_id: Int, increment: Int) -> Bool!:
 # returns the bytes sent; stops early if the connection drops (the waiting reader
 # then fails on the closed inbox). runs on its own task for a unary body so the
 # response is read as the body flows.
-# queue a serialized frame onto `client.outbound`, honoring an optional
-# deadline (or SEND_CREDIT_TIMEOUT_MS fallback) so a stalled writer never hangs
-# request_with_timeout or upload tasks forever.
+# queue a request's serialized frames onto `client.outbound`, honoring an
+# optional deadline (or SEND_CREDIT_TIMEOUT_MS fallback) so a stalled writer
+# never hangs request_with_timeout or upload tasks forever.
 fn send_outbound_until(client: Client, wire: Bytes, has_deadline: Bool, deadline_ms: Int) -> Bool:
-    if client.outbound.try_send(wire):
+    if not send_until(client, client.request_room, 1, has_deadline, deadline_ms):
+        return false
+    if send_until(client, client.outbound, wire, has_deadline, deadline_ms):
+        return true
+    client.request_room.try_recv()
+    return false
+
+# send `value` on `ch`, waiting for room as send_outbound_until does.
+fn send_until[T](client: Client, ch: Channel[T], value: T, has_deadline: Bool, deadline_ms: Int) -> Bool:
+    if ch.try_send(value):
         return true
     if client.closed.load() != 0:
         return false
@@ -1778,7 +1805,7 @@ fn send_outbound_until(client: Client, wire: Bytes, has_deadline: Bool, deadline
         if step > 25:
             step = 25
         sent := select:
-            client.outbound.send(wire) => true
+            ch.send(value) => true
             timeout step => false
         if sent:
             return true
@@ -2625,7 +2652,7 @@ fn offline_client(conn: Connection) -> Client:
     writer_done.close()
     reader_done := Channel[Int](1)
     reader_done.close()
-    return Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, updates_left: UPDATE_ALLOWANCE, send_windows: windows, credit: credit, max_concurrent: 0, control: new_control_meter(), peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: Channel[Bytes](OUTBOUND_CAP), closed: AtomicInt(0), writer: spawn idle_writer(), writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_THREADED, inline_busy: false, threaded: AtomicInt(1), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: gate, encode_mu: Mutex())
+    return Client(conn: conn, next_stream_id: AtomicInt(1), streams: table, active: ids, unary: unary_streams, finished: finished_streams, going_away: false, last_peer_stream: 0, peer_max_header_list: 0, conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW, updates_left: UPDATE_ALLOWANCE, send_windows: windows, credit: credit, max_concurrent: 0, control: new_control_meter(), peer_max_frame_size: AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), outbound: Channel[Bytes](OUTBOUND_CAP), request_room: Channel[Int](OUTBOUND_REQUEST_CAP), closed: AtomicInt(0), writer: spawn idle_writer(), writer_done: writer_done, reader_done: reader_done, slot_free: Channel[Int](SLOT_POKE_CAP), mode: MODE_THREADED, inline_busy: false, threaded: AtomicInt(1), handoff: Channel[Int](1), ready: Channel[Int](1), promote_gate: gate, encode_mu: Mutex())
 
 # pull the next event off an inbox, failing if the channel closed first.
 fn next_event(inbox: Channel[StreamEvent]) -> StreamEvent!:
@@ -3159,7 +3186,7 @@ test "open_stream registers a stream that recv reads incrementally":
 
 test "drain_coalesced leaves a single frame untouched":
     outbound := Channel[Bytes](8)
-    only := drain_coalesced(bytes.from_string_utf8("solo"), outbound)
+    only := drain_coalesced(bytes.from_string_utf8("solo"), outbound, Channel[Int](1))
     assert_eq(only.to_string_utf8()!, "solo")
 
 test "drain_coalesced merges queued frames into one buffer in fifo order":
@@ -3168,7 +3195,7 @@ test "drain_coalesced merges queued frames into one buffer in fifo order":
     outbound.send(bytes.from_string_utf8("CC"))
     # "AA" stands in for the frame recv() already pulled; BB and CC were queued
     # behind it and must come out concatenated, in order, in one buffer.
-    merged := drain_coalesced(bytes.from_string_utf8("AA"), outbound)
+    merged := drain_coalesced(bytes.from_string_utf8("AA"), outbound, Channel[Int](1))
     assert_eq(merged.to_string_utf8()!, "AABBCC")
     # the channel is fully drained afterwards
     assert(outbound.try_recv() == none)
@@ -3386,9 +3413,7 @@ test "streams dropped without close() do not accumulate":
     client := offline_client(connection_from_frames(bytes.empty()))
     for i in 0..10000:
         open_and_drop(client)!
-        mut draining := true
-        while draining:
-            draining = client.outbound.try_recv() != none
+        drain_coalesced(client.outbound.recv()?, client.outbound, client.request_room)
         client.slot_free.try_recv()
     locked client.mu:
         assert_eq(client.streams.len(), 0)
@@ -3742,7 +3767,7 @@ test "writer_loop send failure sets closed and shuts down transport":
     closed := AtomicInt(0)
     writer_done := Channel[Int](1)
     outbound.send(bytes.from_string_utf8("ping"))
-    w := spawn writer_loop(outbound, broken, closed, writer_done)
+    w := spawn writer_loop(outbound, Channel[Int](1), broken, closed, writer_done)
     assert_eq(await w, 0)
     assert_eq(closed.load(), 1)
     assert_eq(writer_done.recv().unwrap_or(0), 1)
@@ -3802,3 +3827,30 @@ test "keepalive PINGs are limited by rate and not by number":
     # the next second starts from nothing
     meter.since_ms -= CONTROL_RATE_PERIOD_MS
     assert(meter.note(1))
+
+test "a queued upload leaves room for the reader's control frames":
+    accums: Map[Int, UnaryAccum] := {}
+    client := offline_client(connection_from_frames(bytes.empty()))
+    window := 8 * 1048576
+    arm_send_stream(client, 1, window, window, MIN_MAX_FRAME_SIZE)
+    body := bytes.from_string_utf8("x".repeat(window))
+    sender := spawn send_stream_data(client, 1, body, true)
+    # nothing takes frames off the queue, so the sender fills its share and waits
+    while client.outbound.len() < OUTBOUND_REQUEST_CAP:
+        time.delay(1)
+    time.delay(20)
+    assert_eq(client.outbound.len(), OUTBOUND_REQUEST_CAP)
+    ping := frames.ping_frame(bytes.from_string_utf8("12345678"))!
+    assert(handle_frame(client, ping, accums)!)
+    # the writer gives each DATA frame's place to the next one, and a control
+    # frame has none to give
+    first := client.outbound.recv()?
+    free_request_room(first, client.request_room)
+    while client.outbound.len() < OUTBOUND_REQUEST_CAP + 1:
+        time.delay(1)
+    free_request_room(frames.frame_bytes(ping)!, client.request_room)
+    time.delay(20)
+    assert_eq(client.outbound.len(), OUTBOUND_REQUEST_CAP + 1)
+    # the sender gives up when the connection closes
+    fail_all(client)
+    assert(await sender < window)

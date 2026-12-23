@@ -98,10 +98,13 @@ BODY_TIMEOUT := "http2: request body did not arrive in time"
 # refused with RST_STREAM rather than spawned.
 pub SERVER_MAX_CONCURRENT_STREAMS := 128
 
-# the outbound work queue depth. the writer drains it continuously; a generous
-# buffer keeps the reader (queuing control frames) and handlers (queuing
-# responses) from stalling under a burst of concurrent streams.
-OUTBOUND_CAP := 256
+# how many frames may wait for the writer. responses fill no more than half of
+# the queue, and a handler waits when they have. the other half is for control
+# frames, which the reader queues and which it may not wait for: a client that
+# leaves so many of them unread is cut off. DATA for a client that reads slowly
+# must not take those places, or the reader's next frame would look like a flood.
+OUTBOUND_CAP := 512
+OUTBOUND_RESPONSE_CAP := 256
 
 # the per-stream inbox depth. a request is a small number of events (headers,
 # maybe a few body chunks, end-of-stream), so a modest buffer keeps the reader
@@ -196,15 +199,17 @@ TRANSPORT_TLS := 2
 # --- outbound work items ---
 
 # what the writer pulls off its queue. OUT_RAW is a pre-serialized control frame
-# the reader produced (a SETTINGS ack, PING ack, WINDOW_UPDATE, RST_STREAM, or
-# GOAWAY); OUT_RESPONSE is a handler's response, still to be encoded and framed by
-# the writer so the encoder stays single-owner.
+# (a SETTINGS ack, PING ack, WINDOW_UPDATE, RST_STREAM, or GOAWAY); OUT_RESPONSE
+# is a handler's response, still to be encoded and framed by the writer so the
+# encoder stays single-owner; OUT_DATA is a pre-serialized DATA frame. the last
+# two hold a place in Server.response_room until the writer takes them.
 OUT_RAW := 0
 OUT_RESPONSE := 1
+OUT_DATA := 2
 
 # one item on the writer's queue. only the fields for its kind are meaningful:
-# OUT_RAW carries `raw` (a pre-serialized frame — a control frame, or a DATA
-# frame a handler has already flow-control-gated); OUT_RESPONSE carries the
+# OUT_RAW and OUT_DATA carry `raw` (a pre-serialized frame, and for DATA one the
+# handler has already flow-control-gated); OUT_RESPONSE carries the
 # `stream_id`, the already-built response header fields, and `end_stream` (true
 # only for a bodiless response, which half-closes on the HEADERS frame).
 #
@@ -212,7 +217,7 @@ OUT_RESPONSE := 1
 # whole http.HttpResponse on purpose: the handler flattens the response to plain
 # header fields before queuing, so the encoding happens on the writer and the
 # encoder stays single-owner. the response body is not carried here: the handler streams it as flow-controlled DATA frames
-# (OUT_RAW) after the headers, so the writer never blocks on a send window.
+# (OUT_DATA) after the headers, so the writer never blocks on a send window.
 struct Outbound:
     kind: Int
     raw: Bytes
@@ -225,10 +230,13 @@ fn no_fields() -> List[hpack.HeaderField]:
     fields: List[hpack.HeaderField] := []
     return fields
 
-# a pre-serialized frame for the writer to send as-is: control frames, and the
-# DATA frames the body path produces.
+# a pre-serialized control frame for the writer to send as-is.
 fn raw_item(wire: Bytes) -> Outbound:
     return Outbound(OUT_RAW, wire, 0, no_fields(), false)
+
+# a pre-serialized DATA frame.
+fn data_item(wire: Bytes) -> Outbound:
+    return Outbound(OUT_DATA, wire, 0, no_fields(), false)
 
 # an http/2 connection over one transport. it mirrors the client's Connection but
 # reads requests rather than responses. `transport` selects the byte transport:
@@ -501,7 +509,7 @@ fn streaming_handlers(handler: fn(ServerStream) -> Int) -> Handlers:
     return Handlers(handler: streaming_unused_handler, streaming: true, stream_handler: handler, max_header_bytes: MAX_HEADER_LIST_BYTES, max_body_bytes: http.MAX_REQUEST_BODY, idle_timeout_ms: CONNECTION_TIMEOUT_MS, silence_timeout_ms: CONNECTION_TIMEOUT_MS, write_timeout_ms: CONNECTION_TIMEOUT_MS, body_timeout_ms: 0)
 
 # the state one connection's tasks share. the reader and handler tasks receive
-# the whole Server; the writer receives only `conn`, `outbound`, and `closed`
+# the whole Server; the writer receives only `conn`, the two channels, and `closed`
 # (the send side) so its handle can be spawned before the Server is built. the
 # mutex guards the stream table (`streams` plus the `active` id list that mirrors
 # its keys) and `last_stream_id`; the channels are already safe across tasks.
@@ -509,6 +517,9 @@ struct Server:
     conn: ServerConn
     handlers: Handlers
     outbound: Channel[Outbound]
+    # holds one value for each response item in `outbound`, so its capacity
+    # limits them (see OUTBOUND_CAP).
+    response_room: Channel[Int]
     closed: AtomicInt
     peer_max_frame_atomic: AtomicInt
     # 1 while the writer holds frames it has not finished sending
@@ -710,6 +721,12 @@ impl Server:
             inbox = self.streams.get(stream_id)
         return inbox
 
+    # queue a response's HEADERS, DATA or trailers for the writer, waiting while
+    # responses have filled their share of the queue. false when the connection
+    # is closed. only handler tasks call it.
+    fn send_response(item: Outbound) -> Bool:
+        return self.response_room.send(1) and self.outbound.send(item)
+
     # queue a pre-serialized control frame for the writer without ever blocking
     # the reader task. returns false if the outbound queue is full or closed
     # (CVE-2019-9512 / CVE-2019-9515 flood/stalled-peer defense).
@@ -865,7 +882,7 @@ impl ServerStream:
     # by-value struct moved into a constructor inside a helper loses its heap
     # fields), same as the buffered path.
     pub fn send_headers(fields: List[hpack.HeaderField], end_stream: Bool):
-        self.server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), self.id, fields, end_stream))
+        self.server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), self.id, fields, end_stream))
 
     # send a chunk of response body as flow-controlled DATA, blocking while the
     # client's send windows are exhausted until a WINDOW_UPDATE grows them.
@@ -878,7 +895,7 @@ impl ServerStream:
     # queue the response trailers — a trailing HEADERS block, which always ends
     # the stream. grpc carries its grpc-status here.
     pub fn send_trailers(fields: List[hpack.HeaderField]):
-        self.server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), self.id, fields, true))
+        self.server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), self.id, fields, true))
 
 # the default streaming handler: refuse the stream, so a misconfigured server
 # fails loudly instead of leaving clients waiting on a stream nobody serves.
@@ -1124,7 +1141,7 @@ fn send_stream_data(server: Server, stream_id: Int, data: Bytes, end_stream: Boo
             wire := frames.frame_bytes(frames.data_frame(stream_id, bytes.empty(), true))
             if wire.is_err:
                 return 0
-            server.outbound.send(raw_item(wire.ok))
+            server.send_response(data_item(wire.ok))
         return 0
     mut off := 0
     while off < total:
@@ -1140,7 +1157,7 @@ fn send_stream_data(server: Server, stream_id: Int, data: Bytes, end_stream: Boo
         wire := frames.frame_bytes(frames.data_frame(stream_id, data.slice(off, stop), last and end_stream))
         if wire.is_err:
             return off
-        if not server.outbound.send(raw_item(wire.ok)):
+        if not server.send_response(data_item(wire.ok)):
             return off
         off = stop
     return off
@@ -1152,7 +1169,7 @@ fn send_stream_data(server: Server, stream_id: Int, data: Bytes, end_stream: Boo
 WRITER_COALESCE_MAX_BYTES := 65536
 
 fn append_outbound_item(conn: ServerConn, out: bytes.ByteBuffer, item: Outbound, max_frame: Int) -> Int!:
-    if item.kind == OUT_RAW:
+    if item.kind != OUT_RESPONSE:
         out.write(item.raw)!
         return 0
     return write_headers_into(conn, out, item.stream_id, item.fields, item.end_stream, max_frame)
@@ -1181,7 +1198,7 @@ fn send_headers_with_write_deadline(conn: ServerConn, timeout_ms: Int, stream_id
 # coalesced into one buffer and flushed in a single transport write, preserving
 # FIFO order so hpack/DATA wire ordering is unchanged while collapsing per-frame
 # syscalls (HEADERS + DATA + TRAILERS and concurrent streams).
-fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt, peer_max_frame: AtomicInt, writing: AtomicInt, write_timeout_ms: Int) -> Int:
+fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], response_room: Channel[Int], closed: AtomicInt, peer_max_frame: AtomicInt, writing: AtomicInt, write_timeout_ms: Int) -> Int:
     mut failed := false
     while true:
         writing.store(0)
@@ -1191,11 +1208,13 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
             return 0
         # already handled none above; the default is never reached.
         first := opt.unwrap_or(raw_item(bytes.empty()))
+        if first.kind != OUT_RAW:
+            response_room.try_recv()
         if failed:
             continue
         next := outbound.try_recv()
         if next == none:
-            if first.kind == OUT_RAW:
+            if first.kind != OUT_RESPONSE:
                 sent := send_with_write_deadline(conn, write_timeout_ms, first.raw)
                 if sent.is_err:
                     closed.store(1)
@@ -1214,6 +1233,8 @@ fn writer_loop(conn: ServerConn, outbound: Channel[Outbound], closed: AtomicInt,
         mut more := next
         while more != none:
             item := more.unwrap_or(raw_item(bytes.empty()))
+            if item.kind != OUT_RAW:
+                response_room.try_recv()
             if not build_err:
                 if append_outbound_item(conn, buf, item, max_frame).is_err:
                     build_err = true
@@ -1338,7 +1359,7 @@ fn send_streamed_response(server: Server, stream_id: Int, req: http.HttpRequestB
     producer := http.take_response_producer()
     is_head := req.method_text == "HEAD"
     no_body := is_head or response.status < 200 or response.status == 204 or response.status == 304
-    server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, response_fields(response), no_body))
+    server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, response_fields(response), no_body))
     if no_body:
         server.forget(stream_id)
         return
@@ -1385,7 +1406,7 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
         elif result.err == CONTENT_LENGTH_MISMATCH:
             server.reset(stream_id, frames.ERROR_PROTOCOL_ERROR)
         elif result.err == BODY_TIMEOUT:
-            server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, response_fields(http.response(408)), true))
+            server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, response_fields(http.response(408)), true))
             server.reset(stream_id, frames.ERROR_NO_ERROR)
         else:
             server.forget(stream_id)
@@ -1411,7 +1432,7 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     trailer_fields := response_trailer_fields(response)
     has_trailers := trailer_fields.len() > 0
     # queue the HEADERS first: END_STREAM rides on them only when nothing follows.
-    server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, fields, not has_body and not has_trailers))
+    server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, fields, not has_body and not has_trailers))
     mut body_ok := true
     if has_body:
         # stream the body as flow-controlled DATA frames on this handler task, so a
@@ -1433,7 +1454,7 @@ fn handle_stream(server: Server, stream_id: Int, inbox: Channel[StreamEvent]):
     if has_trailers and not server.is_reset(stream_id):
         # a second HEADERS block after the body is the trailers; it always ends
         # the stream. queued after the DATA on the same FIFO, so ordering holds.
-        server.outbound.send(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, trailer_fields, true))
+        server.send_response(Outbound(OUT_RESPONSE, bytes.empty(), stream_id, trailer_fields, true))
     if not server.is_reset(stream_id):
         server.note_completed_stream()
     server.forget(stream_id)
@@ -1963,6 +1984,7 @@ fn run_reader(server: Server):
             break
     server.shutdown_streams()
     send_goaway(server, frames.ERROR_NO_ERROR)
+    server.response_room.close()
     server.outbound.close()
 
 # best-effort GOAWAY to the client, naming the highest stream id we accepted.
@@ -2126,10 +2148,11 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     conn.clear_read_timeout()
     conn.send_frame(server_settings_frame()!)!
     outbound := Channel[Outbound](OUTBOUND_CAP)
+    response_room := Channel[Int](OUTBOUND_RESPONSE_CAP)
     closed := AtomicInt(0)
     peer_max_frame := AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE)
     writing := AtomicInt(0)
-    writer := spawn writer_loop(conn, outbound, closed, peer_max_frame, writing, handlers.write_timeout_ms)
+    writer := spawn writer_loop(conn, outbound, response_room, closed, peer_max_frame, writing, handlers.write_timeout_ms)
     streams: Map[Int, Channel[StreamEvent]] := {}
     ids: List[Int] := []
     half_closed_remote: Map[Int, Bool] := {}
@@ -2139,7 +2162,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
     now := time.mono_millis()
-    server := Server(conn, handlers, outbound, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, now, now, false, false)
+    server := Server(conn, handlers, outbound, response_room, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, now, now, false, false)
     # the watcher runs for this connection's whole life and stops when the
     # connection does, so it is spawned rather than awaited.
     spawn watch_connection(server)
@@ -2366,7 +2389,7 @@ fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
     reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), Channel[Int](OUTBOUND_RESPONSE_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -3447,3 +3470,32 @@ test "keepalive PINGs that are answered never add up to a flood":
     for _ in 0..3000:
         assert(handle_frame(s, frames.ping_frame(bytes.from_string_utf8("12345678"))!)!)
         assert(s.outbound.try_recv() != none)
+
+test "queued response data leaves room for the reader's control frames":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    s.register(1, Channel[StreamEvent](4), true)
+    window := 8 * 1048576
+    apply_peer_settings(s, [frames.setting(SETTINGS_INITIAL_WINDOW_SIZE, window)])!
+    grant_send_credit(s, 0, window)!
+    body := bytes.from_string_utf8("x".repeat(window))
+    sender := spawn send_stream_data(s, 1, body, true)
+    # nothing takes frames off the queue, so the sender fills its share and waits
+    while s.outbound.len() < OUTBOUND_RESPONSE_CAP:
+        time.delay(1)
+    time.delay(20)
+    assert_eq(s.outbound.len(), OUTBOUND_RESPONSE_CAP)
+    ping := frames.ping_frame(bytes.from_string_utf8("12345678"))!
+    assert(handle_frame(s, ping)!)
+    # a client that sends PINGs and reads nothing is still cut off
+    mut flooded := false
+    for _ in 0..OUTBOUND_CAP:
+        got := handle_frame(s, ping)
+        if got.is_err:
+            assert_eq(got.err, CONTROL_FLOOD_ERROR)
+            flooded = true
+            break
+    assert(flooded)
+    # the sender gives up when the connection closes
+    s.response_room.close()
+    s.outbound.close()
+    assert(await sender < window)

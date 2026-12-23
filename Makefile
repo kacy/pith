@@ -1583,7 +1583,7 @@ MEMCHECK_CASES := \
 	tests/cases/test_http2_close_frees_fd \
 	tests/cases/test_error_names_path \
 	tests/cases/test_json_fill_escapes \
-	tests/cases/test_http2_slow_response \
+	tests/cases/test_http2_slow_response tests/cases/test_http2_flow_limits \
 	tests/cases/test_http2_threaded_body_paths \
 	tests/cases/test_http1_tls_fallback \
 	tests/cases/test_protobuf_roundtrip tests/cases/test_module_ctor_heap_field \

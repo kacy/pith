@@ -41,8 +41,10 @@ use std::sync::{LazyLock, Mutex};
 /// the threads that run whole-child commands (`Command::output`/`status`) for
 /// green tasks. a child decides for itself when it exits, so one of these can
 /// be held for an unbounded time: its own small pool keeps that from queueing
-/// behind (or in front of) file i/o or dns.
-static POOL: Pool = Pool::new("pith-proc", 4);
+/// behind (or in front of) file i/o or dns. a thread starts only when a child is
+/// waiting for one, so the limit is high enough that a few slow children do not
+/// hold up the rest.
+static POOL: Pool = Pool::new("pith-proc", 64);
 
 /// run `command.output()` (spawn, drain both pipes, wait) without holding a
 /// green worker for the child's lifetime. off a green task it runs inline.

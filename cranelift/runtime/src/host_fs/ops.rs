@@ -508,14 +508,15 @@ pub unsafe extern "C" fn pith_append_file_bytes(path: *const i8, content: i64) -
 }
 
 /// the entry names of a directory, in whatever order the filesystem gives them,
-/// or `None` if it cannot be read. names that are not utf-8 are dropped, which
-/// is what the pith-facing list has always done with them.
+/// or `None` if it cannot be read. a String holds utf-8, so a name that is not
+/// utf-8 comes back with replacement characters. opening it then fails and names
+/// it, where leaving it out made a copy or an archive quietly incomplete.
 pub(super) fn list_dir_at(path: &str) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(path).ok()?;
     Some(
         entries
             .flatten()
-            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect(),
     )
 }
@@ -567,9 +568,7 @@ pub(super) fn list_dir_entries_at(path: &str, flags: i64) -> Option<Vec<String>>
     let entries = std::fs::read_dir(path).ok()?;
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+        let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else {
             continue;
         };

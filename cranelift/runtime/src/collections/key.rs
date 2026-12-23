@@ -326,6 +326,22 @@ mod tests {
         h.finish()
     }
 
+    /// these strings end in one of ahash's built-in keys, which cancels the rest
+    /// of the string out of the hash. under hashbrown's default hasher all of them
+    /// hash alike, on every machine; an attacker sends them as form fields.
+    #[test]
+    fn strings_built_against_the_default_keys_do_not_collide() {
+        let flood: Vec<Vec<u8>> = (0..64u64)
+            .map(|n| [&n.to_le_bytes()[..], b"\x89lN\xec\x98\xfa.\x08"].concat())
+            .collect();
+        let distinct = |hash: &dyn Fn(&[u8]) -> u64| {
+            flood.iter().map(|key| hash(key)).collect::<std::collections::HashSet<_>>().len()
+        };
+        let default = hashbrown::hash_map::DefaultHashBuilder::default();
+        assert_eq!(distinct(&|key| default.hash_one(key)), 1);
+        assert_eq!(distinct(&|key| SeededState.hash_one(key)), flood.len());
+    }
+
     #[test]
     fn key_ref_hashes_and_matches_owned_key() {
         let long = b"a-key-longer-than-twenty-two-bytes-to-exercise-heap";

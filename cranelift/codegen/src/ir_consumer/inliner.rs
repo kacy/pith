@@ -69,6 +69,7 @@ pub(crate) const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_last_index_of",
     "pith_cstring_index_of_any",
     "pith_cstring_index_of_any_from",
+    "pith_cstring_json_escape_from",
     "pith_cstring_retain",
     "pith_map_retain_handle",
     "pith_set_retain_handle",

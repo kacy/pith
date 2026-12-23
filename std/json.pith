@@ -3021,12 +3021,7 @@ fn write_escaped_framed_bytes(
     trail_len: Int
 ) -> Int:
     n := s.len()
-    mut i := 0
-    while i < n:
-        b := ord(s[i])
-        if b <= 92 and (b < 32 or b == 34 or b == 92):
-            break
-        i += 1
+    mut i := pith_cstring_json_escape_from(s, 0)
     if i == n:
         total := lead_len + n + trail_len
         if total <= 8:
@@ -3062,16 +3057,14 @@ fn write_escaped_framed_bytes(
         total += i
     total += write_json_escape_byte(out, ord(s[i]))
     mut run_start := i + 1
-    i += 1
+    i = pith_cstring_json_escape_from(s, run_start)
     while i < n:
-        b := ord(s[i])
-        if b <= 92 and (b < 32 or b == 34 or b == 92):
-            if i > run_start:
-                write_string_slice_bytes(out, s, run_start, i)
-                total += i - run_start
-            total += write_json_escape_byte(out, b)
-            run_start = i + 1
-        i += 1
+        if i > run_start:
+            write_string_slice_bytes(out, s, run_start, i)
+            total += i - run_start
+        total += write_json_escape_byte(out, ord(s[i]))
+        run_start = i + 1
+        i = pith_cstring_json_escape_from(s, run_start)
     if i > run_start:
         write_string_slice_bytes(out, s, run_start, i)
         total += i - run_start

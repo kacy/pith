@@ -76,6 +76,67 @@ pub unsafe extern "C" fn pith_cstring_index_of_any_from(
     .unwrap_or(-1)
 }
 
+/// Offset of the first byte at or after `start` that JSON must escape (a
+/// control byte, `"` or `\\`), or the string's length when there is none.
+///
+/// # Safety
+/// `s` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn pith_cstring_json_escape_from(s: *const i8, start: i64) -> i64 {
+    // SAFETY: `s` is null or a valid null-terminated C string.
+    unsafe {
+        crate::ffi_util::with_cstr_bytes(s, |bytes| {
+            let from = (start.max(0) as usize).min(bytes.len());
+            (from + json_plain_len(&bytes[from..])) as i64
+        })
+    }
+    .unwrap_or(0)
+}
+
+/// How many leading bytes of `bytes` JSON copies as they are. Eight bytes are
+/// tested per step. As in `find_any_byte`, a borrow can flag a byte above a
+/// real hit but never one below it, so the lowest flag is real.
+fn json_plain_len(bytes: &[u8]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let hits = |w: u64| {
+        let quote = w ^ (LOW * b'"' as u64);
+        let slash = w ^ (LOW * b'\\' as u64);
+        ((w.wrapping_sub(LOW * 0x20) & !w)
+            | (quote.wrapping_sub(LOW) & !quote)
+            | (slash.wrapping_sub(LOW) & !slash))
+            & HIGH
+    };
+    let mut at = 0;
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let hit = hits(u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
+        if hit != 0 {
+            return at + (hit.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    let tail = words.remainder();
+    match bytes.last_chunk::<8>() {
+        // the bytes that overlap the last word were just found plain
+        Some(last) if !tail.is_empty() => {
+            let hit = hits(u64::from_le_bytes(*last));
+            if hit != 0 {
+                return bytes.len() - 8 + (hit.trailing_zeros() / 8) as usize;
+            }
+        }
+        _ => {
+            for &b in tail {
+                if b < 0x20 || b == b'"' || b == b'\\' {
+                    return at;
+                }
+                at += 1;
+            }
+        }
+    }
+    bytes.len()
+}
+
 /// Offset of the first byte of `haystack` that equals any byte of `set`, or
 /// `None`. Eight bytes are tested per step: xor with a byte repeated across
 /// the word turns a match into a zero byte, and the usual zero-byte test
@@ -467,6 +528,30 @@ mod tests {
     /// The word-at-a-time search has to agree with the obvious loop for every
     /// set size, match position and tail length, including the bytes whose
     /// neighbours make the zero-byte test over-report (a 0x01 above a match).
+    #[test]
+    fn json_plain_len_matches_a_byte_loop() {
+        let naive = |b: &[u8]| {
+            b.iter()
+                .position(|&c| c < 0x20 || c == b'"' || c == b'\\')
+                .unwrap_or(b.len())
+        };
+        for len in 0..40usize {
+            let plain: Vec<u8> = (0..len).map(|i| [b'a', 0x7f, 0x80, 0xff, 0x20, b'!', b'#', b'[', b']'][i % 9]).collect();
+            assert_eq!(json_plain_len(&plain), naive(&plain), "plain {len}");
+            for at in 0..len {
+                for c in 0..=255u8 {
+                    let mut one = plain.clone();
+                    one[at] = c;
+                    assert_eq!(json_plain_len(&one), naive(&one), "{len} {at} {c}");
+                    if at + 1 < len {
+                        one[at + 1] = b'"';
+                        assert_eq!(json_plain_len(&one), naive(&one), "{len} {at} {c} pair");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn find_any_byte_matches_a_byte_loop() {
         let naive = |h: &[u8], set: &[u8]| h.iter().position(|b| set.contains(b));

@@ -736,8 +736,9 @@ impl Server:
             res := self.half_closed_remote.contains_key(stream_id)
             return res
 
-    # whether a DATA frame of `size` bytes may have left the client before our
-    # RST_STREAM for its stream arrived. that is at most a window of them.
+    # whether a DATA frame of `size` bytes, or trailers with a `size` of 0, may
+    # have left the client before our RST_STREAM for its stream arrived. that is
+    # at most a window of them.
     fn was_in_flight(stream_id: Int, size: Int) -> Bool:
         locked self.mu:
             left := self.told_closed.get_default(stream_id, 0) - max(size, 1)
@@ -2049,6 +2050,10 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
         return true
     # RFC 9113 §5.1.1: newly initiated stream ids must be strictly increasing.
     if stream_id <= last_sid:
+        # the trailers of a request that was answered before its end, sent before
+        # our RST_STREAM arrived.
+        if hf.end_stream and server.was_in_flight(stream_id, 0):
+            return true
         fail "http2: stream id is not strictly increasing"
     # record the stream id before any stream-level rejection so the peer cannot
     # replay or reuse this id after a reset.
@@ -3165,6 +3170,21 @@ test "http2 server rejects stream-0 DATA, non-monotonic stream ids, rapid resets
     assert_eq(s4.active_count(), 1)
     handle_frame(s4, frames.data_frame(1, bytes.from_string_utf8("d"), false))!
     assert_eq(s4.active_count(), 0)
+
+test "trailers that arrive after an early answer are ignored":
+    s := test_server(server_conn_from_bytes(bytes.empty()))
+    request := [hpack.header_field(":method", "POST"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http"), hpack.header_field(":authority", "example.com")]
+    s.register(1, new_inbox(4))
+    open_stream(s, frames.parse_headers(frames.headers_frame(3, encode_block(request), false, true))!, request)!
+    s.reset(3, frames.ERROR_NO_ERROR)
+    trailers := [hpack.header_field("x-sum", "1")]
+    late := frames.parse_headers(frames.headers_frame(3, encode_block(trailers), true, true))!
+    assert(open_stream(s, late, trailers).is_ok)
+    # a stream that was never answered cannot be reused
+    stale := frames.parse_headers(frames.headers_frame(1, encode_block(trailers), true, true))!
+    s.forget(1)
+    assert(open_stream(s, stale, trailers).is_err)
+    s.shutdown_streams()
 
 test "resets that are spread out do not end the connection":
     s := test_server(server_conn_from_bytes(bytes.empty()))

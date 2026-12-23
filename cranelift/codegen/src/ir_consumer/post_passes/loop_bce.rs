@@ -39,25 +39,44 @@ use super::loop_hoist::{
 use super::stack_slot_elim;
 
 /// Maximum number of blocks in a loop eligible for fast/slow versioning.
-const MAX_LOOP_BLOCKS: usize = 32;
+const MAX_LOOP_BLOCKS: usize = 48;
 
 /// Maximum total instructions in a loop eligible for fast/slow versioning.
-const MAX_LOOP_INSTS: usize = 220;
+const MAX_LOOP_INSTS: usize = 320;
 
 /// Maximum recursion depth when hoisting pure loop-invariant limit expressions.
 const MAX_PURE_DEPTH: usize = 8;
 
 /// Maximum number of distinct `(offset, limit)` guard predicates per loop.
-const MAX_GUARDS: usize = 8;
+const MAX_GUARDS: usize = 16;
 
 /// Maximum versioning iterations per function (guards against runaway growth).
 const MAX_VERSIONED_LOOPS: usize = 16;
+
+/// Whether `v` is the 0 or 1 of a compare, widened to a word.
+fn is_widened_flag(func: &Function, copies: &HashMap<Value, Value>, v: Value) -> bool {
+    let inst_of = |v: Value| match func.dfg.value_def(resolve_copy(func, copies, v)) {
+        ValueDef::Result(inst, _) => Some(func.dfg.insts[inst]),
+        ValueDef::Param(..) | ValueDef::Union(..) => None,
+    };
+    let Some(InstructionData::Unary {
+        opcode: Opcode::Uextend,
+        arg,
+    }) = inst_of(v)
+    else {
+        return false;
+    };
+    matches!(
+        inst_of(arg),
+        Some(InstructionData::IntCompare { .. } | InstructionData::IntCompareImm { .. })
+    )
+}
 
 /// Unwrap boolean comparisons produced by lowering (`icmp`, optional `uextend`,
 /// optional `icmp_imm eq/ne ..., 0`) into `(cc, lhs, rhs)` representing the
 /// predicate that evaluates to true when `cond != 0` (if `want_true`) or when
 /// `cond == 0` (if `!want_true`).
-fn decode_bool_cmp(
+pub(super) fn decode_bool_cmp(
     func: &Function,
     copies: &HashMap<Value, Value>,
     mut cond: Value,
@@ -92,6 +111,19 @@ fn decode_bool_cmp(
             } => {
                 cond = arg;
             }
+            // `icmp_imm eq/ne flag, 0` as an inlined body spells it: its CLIF
+            // is kept after legalization, which has no compare with an
+            // immediate
+            InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond: cc @ (IntCC::Equal | IntCC::NotEqual),
+                args: [flag, zero],
+            } if is_widened_flag(func, copies, flag)
+                && const_i64(func, copies, zero) == Some(0) =>
+            {
+                cond = flag;
+                want_true ^= cc == IntCC::Equal;
+            }
             InstructionData::IntCompare {
                 opcode: Opcode::Icmp,
                 cond: cc,
@@ -115,7 +147,7 @@ fn decode_bool_cmp(
 }
 
 /// Return `Some(d)` if `v` equals `iv + d` (for constant `d: i64`).
-fn match_affine_iv(
+pub(super) fn match_affine_iv(
     func: &Function,
     copies: &HashMap<Value, Value>,
     v: Value,
@@ -164,7 +196,7 @@ fn match_affine_iv(
     }
 }
 
-fn value_def_block(func: &Function, v: Value) -> Option<Block> {
+pub(super) fn value_def_block(func: &Function, v: Value) -> Option<Block> {
     match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
         ValueDef::Result(inst, _) => func.layout.inst_block(inst),
         ValueDef::Param(block, _) => Some(block),
